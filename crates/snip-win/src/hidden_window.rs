@@ -44,8 +44,12 @@ pub struct Shown {
 /// Another program's window that hides itself over a captured area.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HiddenWindow {
-    /// Its title, or its program's name when it has none (or "A window").
+    /// Its title (at most [`TITLE_MAX`] UTF-16 units of it, as the window gives it: shape it
+    /// for display with `snip_render::hidden_window_name`), or its program's name when it
+    /// has none (or "A window").
     pub name: String,
+    /// Whether `name` is the window's own title, text another program chose.
+    pub titled: bool,
     /// Its process.
     pub pid: u32,
     /// How it hides.
@@ -202,13 +206,15 @@ fn hides_by(affinity: u32) -> Hides {
 fn hidden_window(w: Shown, hides: Hides) -> HiddenWindow {
     let hwnd = HWND(w.hwnd as *mut core::ffi::c_void);
     let title = title(hwnd);
-    let name = if title.trim().is_empty() {
-        program_name(w.pid).unwrap_or_else(|| "A window".to_owned())
-    } else {
+    let titled = !title.trim().is_empty();
+    let name = if titled {
         title
+    } else {
+        program_name(w.pid).unwrap_or_else(|| "A window".to_owned())
     };
     HiddenWindow {
         name,
+        titled,
         pid: w.pid,
         hides,
     }
@@ -324,10 +330,14 @@ fn frame_bounds(h: HWND, fallback: Rect) -> Rect {
     }
 }
 
+/// The most of a window's title read, in UTF-16 units: more than any message shows, and
+/// a bound on what another program can make Facet hold.
+pub const TITLE_MAX: usize = 256;
+
 fn title(h: HWND) -> String {
     // SAFETY: plain query.
     let len = unsafe { GetWindowTextLengthW(h) };
-    let mut buf = vec![0u16; usize::try_from(len).unwrap_or(0) + 1];
+    let mut buf = vec![0u16; usize::try_from(len).unwrap_or(0).min(TITLE_MAX) + 1];
     // SAFETY: the buffer is valid for its length, which the call is given.
     let copied = unsafe { GetWindowTextW(h, &mut buf) };
     let end = usize::try_from(copied).unwrap_or(0).min(buf.len());

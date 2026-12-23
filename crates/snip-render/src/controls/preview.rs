@@ -78,7 +78,10 @@ pub enum PreviewNote {
 impl PreviewNote {
     /// The note for the window `name` that hides itself from captures, showing black
     /// (`black`) or what is behind it.
+    /// `name` is shaped first ([`crate::hidden_window_name`]); it is cut and cleaned again
+    /// here as [`crate::hides_itself_line`] does.
     pub fn hides_itself(name: &str, black: bool) -> PreviewNote {
+        let name = snip_text::one_line(name, super::toast::NAME_CHARS);
         PreviewNote::HidesItself {
             title: format!("{name} hides itself from screenshots"),
             black,

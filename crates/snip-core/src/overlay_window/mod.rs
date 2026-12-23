@@ -5713,8 +5713,9 @@ impl State {
             pid = found.pid,
             black, "overlay: a window over the screen hides itself from screenshots"
         );
+        let name = snip_render::hidden_window_name(&found.name, found.titled);
         s.hidden = Some(extractor::NoticeSays::hidden(
-            snip_render::hides_itself_line(&found.name, black),
+            snip_render::hides_itself_line(&name, black),
         ));
         self.redraw();
     }

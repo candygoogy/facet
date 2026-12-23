@@ -2046,7 +2046,8 @@ fn hidden_from_capture(area: Rect) -> Option<PreviewNote> {
         ms = ms_since(started),
         "capture: a window over the area hides itself from captures"
     );
-    Some(PreviewNote::hides_itself(&found.name, black))
+    let name = snip_render::hidden_window_name(&found.name, found.titled);
+    Some(PreviewNote::hides_itself(&name, black))
 }
 
 /// What the toast says once Windows' Alt+PrtScn has copied the active window: that it was
@@ -2056,7 +2057,8 @@ fn window_copy_says(hidden: Option<&snip_win::HiddenWindow>) -> ToastSays {
     let Some(h) = hidden else {
         return ToastSays::WindowCopied;
     };
-    let line = snip_render::hides_itself_line(&h.name, h.hides == snip_win::Hides::Black);
+    let name = snip_render::hidden_window_name(&h.name, h.titled);
+    let line = snip_render::hides_itself_line(&name, h.hides == snip_win::Hides::Black);
     ToastSays::Say(
         snip_render::ToastKind::Problem,
         snip_render::kept_line(line).unwrap_or(snip_render::HIDES_ITSELF_TEXT),
@@ -8901,6 +8903,7 @@ mod tests {
         assert_eq!(window_copy_says(None), ToastSays::WindowCopied);
         let game = snip_win::HiddenWindow {
             name: "Battlefield\u{2122} 6".to_owned(),
+            titled: true,
             pid: 7,
             hides: snip_win::Hides::Excluded,
         };
@@ -8908,8 +8911,8 @@ mod tests {
         assert_eq!(says.kind(), snip_render::ToastKind::Problem);
         assert_eq!(
             says.text(),
-            "Battlefield\u{2122} 6 hides itself from screenshots, so what\u{2019}s behind it \
-             shows instead"
+            "\u{201C}Battlefield\u{2122} 6\u{201D} hides itself from screenshots, so what\u{2019}s \
+             behind it shows instead"
         );
     }
 
