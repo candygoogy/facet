@@ -32,7 +32,7 @@ pub const DEADLINE: Duration = Duration::from_millis(150);
 pub const MAX_ELEMENTS: i32 = 4000;
 
 // Allow skipped siblings without letting a mostly offscreen list run unbounded.
-const MAX_VISITS: usize = 2 * MAX_ELEMENTS as usize;
+pub(crate) const MAX_VISITS: usize = 2 * MAX_ELEMENTS as usize;
 const CLOCK_BATCH: usize = 64;
 
 pub(crate) struct Snapshot<T> {
@@ -291,7 +291,8 @@ impl Client {
                 page,
                 cached_children,
                 |e| cached_part(e, groups),
-                shows_a_child,
+                // Only a page has a body Chromium calls offscreen.
+                |e, limit, looked| groups && shows_a_child(e, limit, looked),
                 || Instant::now() >= deadline,
             )
         })();
@@ -317,16 +318,17 @@ impl Client {
 /// The parts under `root`'s cached subtree in pre-order with their parents, at most
 /// [`MAX_ELEMENTS`]; offscreen parts and tooltips are left out with their subtrees.
 ///
-/// An offscreen part one of whose first [`PEEK`] children is on screen (`shown`, which
-/// spends a visit per child it looks at) stays as a wrapper without bounds: Chromium calls
-/// a `body` one viewport tall offscreen once the page scrolls past it, while the content
-/// that overflows it is in view.
-fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
+/// An offscreen part one of whose first children is on screen (`shown`, which looks at no
+/// more than the children it is given and spends a visit per child it looks at) stays as a
+/// wrapper without bounds: Chromium calls a `body` one viewport tall offscreen once the
+/// page scrolls past it, while the content that overflows it is in view. The clock is read
+/// once every [`CLOCK_BATCH`] visits however many a peek spends.
+pub(crate) fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
     root: &T,
     page: Option<Rect>,
     children: impl Fn(&T) -> Option<I>,
     read: impl Fn(&T) -> Option<(u16, Rect)>,
-    shown: impl Fn(&T, &mut usize) -> bool,
+    shown: impl Fn(&T, usize, &mut usize) -> bool,
     mut expired: impl FnMut() -> bool,
 ) -> Result<Snapshot<RawPart>, ReadError> {
     if expired() {
@@ -338,6 +340,7 @@ fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
         stack.push((cursor, None));
     }
     let mut visits = 0usize;
+    let mut next_check = CLOCK_BATCH;
     while let Some((cursor, parent)) = stack.last_mut() {
         if cursor.len() == 0 {
             stack.pop();
@@ -346,8 +349,11 @@ fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
         if raw.len() >= MAX_ELEMENTS as usize || visits >= MAX_VISITS {
             break;
         }
-        if visits != 0 && visits.is_multiple_of(CLOCK_BATCH) && expired() {
-            return Err(ReadError::TimedOut);
+        if visits >= next_check {
+            if expired() {
+                return Err(ReadError::TimedOut);
+            }
+            next_check = (visits / CLOCK_BATCH + 1) * CLOCK_BATCH;
         }
         visits += 1;
         // Failed GetElement calls and rejected elements both spend a visit.
@@ -357,7 +363,7 @@ fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
         let parent = *parent;
         let Some((control, rect)) = read(&elem).or_else(|| {
             let mut looked = 0;
-            let shows = shown(&elem, &mut looked);
+            let shows = shown(&elem, PEEK.min(MAX_VISITS - visits), &mut looked);
             visits += looked;
             shows.then_some((0, Rect::default()))
         }) else {
@@ -391,11 +397,11 @@ fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
 }
 
 /// How many children of an offscreen part [`walk`] looks at for one on screen.
-const PEEK: usize = 16;
+pub(crate) const PEEK: usize = 16;
 
-/// Whether offscreen `elem` has one of its first [`PEEK`] children on screen; `looked`
+/// Whether offscreen `elem` has one of its first `limit` children on screen; `looked`
 /// counts the children read.
-fn shows_a_child(elem: &IUIAutomationElement, looked: &mut usize) -> bool {
+fn shows_a_child(elem: &IUIAutomationElement, limit: usize, looked: &mut usize) -> bool {
     // SAFETY: cached reads stay in this process on the same MTA thread.
     if !unsafe { elem.CachedIsOffscreen() }.is_ok_and(|b| b.as_bool()) {
         return false;
@@ -403,7 +409,7 @@ fn shows_a_child(elem: &IUIAutomationElement, looked: &mut usize) -> bool {
     let Some(kids) = cached_children(elem) else {
         return false;
     };
-    kids.take(PEEK).any(|kid| {
+    kids.take(limit).any(|kid| {
         *looked += 1;
         // SAFETY: as above.
         kid.is_some_and(|k| unsafe { k.CachedIsOffscreen() }.is_ok_and(|b| !b.as_bool()))
@@ -430,13 +436,16 @@ fn cached_part(elem: &IUIAutomationElement, groups: bool) -> Option<(u16, Rect)>
         Ok(c) if groups && c == UIA_GroupControlTypeId => web_group(elem),
         c => c.map_or(0, |c| u16::try_from(c.0).unwrap_or(0)),
     };
+    // Bounds within ±2²⁸ pixels: a provider gives anything for an element scrolled far
+    // out, and the rules add edges and tolerances.
+    const FAR: i32 = 1 << 28;
     // SAFETY: as above.
     let rect = match unsafe { elem.CachedBoundingRectangle() } {
         Ok(r) => Rect {
-            left: r.left,
-            top: r.top,
-            right: r.right,
-            bottom: r.bottom,
+            left: r.left.clamp(-FAR, FAR),
+            top: r.top.clamp(-FAR, FAR),
+            right: r.right.clamp(-FAR, FAR),
+            bottom: r.bottom.clamp(-FAR, FAR),
         },
         Err(_) => Rect::default(),
     };
@@ -784,7 +793,7 @@ mod tests {
                 })
             };
             let read = |&i: &i32| (visible || i % 100 == 0).then_some((i as u16, Rect::default()));
-            let snapshot = walk(&0, None, children, read, |_, _| false, || false).unwrap();
+            let snapshot = walk(&0, None, children, read, |_, _, _| false, || false).unwrap();
             assert!(
                 snapshot
                     .parts
@@ -803,7 +812,7 @@ mod tests {
                 None,
                 children,
                 read,
-                |_, _| false,
+                |_, _, _| false,
                 || {
                     checks += 1;
                     checks == 2
@@ -827,10 +836,10 @@ mod tests {
         };
         let offscreen = |id: i32| matches!(id, 1 | 2);
         let read = |&id: &i32| (!offscreen(id)).then_some((50_026, rect(0, 0, 100, 100)));
-        let shown = |&id: &i32, looked: &mut usize| {
+        let shown = |&id: &i32, limit: usize, looked: &mut usize| {
             offscreen(id)
                 && kids(&id).is_some_and(|k| {
-                    k.take(PEEK).any(|k| {
+                    k.take(limit).any(|k| {
                         *looked += 1;
                         k.is_some_and(|k| !offscreen(k))
                     })
@@ -851,8 +860,49 @@ mod tests {
             ]
         );
         // Without the peek the whole page is gone.
-        let none = walk(&0, None, kids, read, |_, _| false, || false).unwrap();
+        let none = walk(&0, None, kids, read, |_, _, _| false, || false).unwrap();
         assert!(none.parts.is_empty());
+    }
+
+    #[test]
+    fn peeks_spend_visits_the_clock_sees_and_stop_at_the_budget() {
+        // Every child but the first is offscreen, and looking at its children for one on
+        // screen costs `k` visits. The clock is still read every CLOCK_BATCH visits, and
+        // the walk spends no more than its budget.
+        for k in [1, 15, 16] {
+            let reads = Cell::new(0usize);
+            let peeked = Cell::new(0usize);
+            let checks = Cell::new(0usize);
+            let kids = |&i: &usize| (i == 0).then(|| (1..100_000).map(Some));
+            let result = walk(
+                &0,
+                None,
+                kids,
+                |&i| {
+                    reads.set(reads.get() + 1);
+                    (i == 1).then_some((1, Rect::default()))
+                },
+                |_, limit, looked| {
+                    let k = k.min(limit);
+                    *looked += k;
+                    peeked.set(peeked.get() + k);
+                    false
+                },
+                || {
+                    checks.set(checks.get() + 1);
+                    false
+                },
+            )
+            .unwrap();
+            let visits = reads.get() + peeked.get();
+            assert!(result.truncated, "k {k}");
+            assert!(visits <= MAX_VISITS, "k {k}: {visits} visits");
+            assert!(
+                checks.get() >= visits / CLOCK_BATCH,
+                "k {k}: {} checks for {visits} visits",
+                checks.get()
+            );
+        }
     }
 
     #[test]
@@ -871,7 +921,7 @@ mod tests {
                     })
                 },
                 |_| Some((1, Rect::default())),
-                |_, _| false,
+                |_, _, _| false,
                 || false,
             )
             .unwrap();
@@ -917,12 +967,12 @@ mod tests {
                 _ => (50_026, page),
             })
         };
-        let full = walk(&0, None, children, read, |_, _| false, || false)
+        let full = walk(&0, None, children, read, |_, _, _| false, || false)
             .unwrap()
             .parts;
         assert_eq!(full.len(), MAX_ELEMENTS as usize);
         assert_eq!(full.last().unwrap().control, 50_026);
-        let browser = walk(&0, Some(page), children, read, |_, _| false, || false).unwrap();
+        let browser = walk(&0, Some(page), children, read, |_, _, _| false, || false).unwrap();
         assert!(!browser.truncated);
         let browser = browser.parts;
         assert_eq!(browser.len(), 4);

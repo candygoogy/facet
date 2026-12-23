@@ -19,36 +19,34 @@ pub(super) struct Part {
     pub flags: u32,
 }
 
-/// The recording `text` as a document node for [`edge`], and its parts.
+/// The recording `text` as a document node for [`edge`], and its parts, read as the page
+/// reader's walk reads it ([`crate::uia`]): offscreen parts and tooltips left out with
+/// their subtrees, at most [`crate::uia::MAX_ELEMENTS`] parts and
+/// [`crate::uia::MAX_VISITS`] visits. With `peek`, an offscreen part one of whose first
+/// [`crate::uia::PEEK`] children is on screen stays as a wrapper without bounds or type
+/// (a body one viewport tall whose content overflows it), each child looked at a visit.
 pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
-    // Per recorded part: whether one of its direct children is on screen.
-    let rows: Vec<(i64, i64)> = text
+    use crate::uia::{MAX_ELEMENTS, MAX_VISITS, PEEK};
+    let rows: Vec<Vec<i64>> = text
         .lines()
         .filter(|l| !l.trim().is_empty())
-        .map(|l| {
-            let mut it = l.split_whitespace().map(|s| s.parse::<i64>().unwrap());
-            let parent = it.next().unwrap();
-            let _control = it.next();
-            (parent, it.next().unwrap())
-        })
+        .map(|l| l.split_whitespace().map(|s| s.parse().unwrap()).collect())
         .collect();
-    let mut on_screen_child = vec![false; rows.len()];
-    for &(parent, flags) in &rows {
-        if parent >= 0 && flags & 1 == 0 {
-            on_screen_child[parent as usize] = true;
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
+    for (i, v) in rows.iter().enumerate() {
+        if v[0] >= 0 {
+            kids[v[0] as usize].push(i);
         }
     }
+    let offscreen = |i: usize| rows[i][2] & 1 != 0;
     let mut nodes: Vec<(i32, N)> = Vec::new();
     let mut parts = Vec::new();
-    // Recorded index to kept index: offscreen parts are left out with their subtrees, as
-    // the walk leaves them out.
+    // Recorded index to kept index: what the walk leaves out goes with its subtree.
     let mut kept: Vec<Option<usize>> = Vec::new();
-    for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let v: Vec<i64> = line
-            .split_whitespace()
-            .map(|s| s.parse().unwrap())
-            .collect();
-        let (parent, control, flags) = (v[0] as i32, v[1] as u16, v[2] as u32);
+    let mut visits = 0usize;
+    for (i, v) in rows.iter().enumerate() {
+        let (parent, mut control, flags) = (v[0] as i32, v[1] as u16, v[2] as u32);
+        // The first row is the page's own element, where the walk starts.
         let parent_kept = if parent < 0 {
             None
         } else {
@@ -60,16 +58,31 @@ pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
                 }
             }
         };
-        // An offscreen part: left out with its subtree, or with `peek` kept as structure
-        // when one of its children is on screen (a body one viewport tall whose content
-        // overflows it).
+        if i > 0 {
+            if nodes.len() > MAX_ELEMENTS as usize || visits >= MAX_VISITS {
+                break;
+            }
+            visits += 1;
+        }
         let mut structure = false;
-        if flags & 1 != 0 {
-            if !peek || !on_screen_child[kept.len()] {
+        if i > 0 && offscreen(i) {
+            let limit = PEEK.min(MAX_VISITS - visits);
+            let mut looked = 0;
+            let shows = peek
+                && kids[i].iter().take(limit).any(|&k| {
+                    looked += 1;
+                    !offscreen(k)
+                });
+            visits += looked;
+            if !shows {
                 kept.push(None);
                 continue;
             }
             structure = true;
+            control = 0;
+        } else if control == 50_022 {
+            kept.push(None);
+            continue;
         }
         let dip = |h: i64, up: bool| {
             if up {
@@ -111,8 +124,6 @@ pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
             flags,
         });
     }
-    // The walk stops at its element cap.
-    nodes.truncate(crate::uia::MAX_ELEMENTS as usize);
     // Children back into their parents, last first so each parent is complete when moved.
     let mut slots: Vec<Option<N>> = Vec::with_capacity(nodes.len());
     let mut parents = Vec::with_capacity(nodes.len());
@@ -335,4 +346,240 @@ fn recorded_pages_light_what_a_person_would_capture_at_every_scale() {
         }
     }
     assert!(misses.is_empty(), "\n{misses}");
+}
+
+/// The controls of `raw` (in the page or window `clip`, at `scale`) the page's overlap rules
+/// take off their own chain: on screen by their ancestors alone, and at the centre of what
+/// shows of them a level of the chain the wheel walks is them (or what they are one level
+/// with) in the tree without the rules (no Document). Each is `lost` when no point of what
+/// shows of it (a grid of 4 × 4 px cells) reaches it in the tree with the rules, and
+/// `aside` when one does but not the centre; each line with both chains at the centre.
+fn lost_controls(raw: &[RawPart], clip: Rect, scale: u32) -> (Vec<String>, Vec<String>) {
+    let z = ZoneScale::new(scale);
+    let plain: Vec<RawPart> = raw
+        .iter()
+        .map(|p| RawPart {
+            control: if p.control == DOCUMENT {
+                50_033
+            } else {
+                p.control
+            },
+            ..*p
+        })
+        .collect();
+    let tree = |raw: &[RawPart]| {
+        ZoneTree::at_scale(
+            clip,
+            snip_geometry::clip_parts_to_ancestors(clip, raw, z),
+            z,
+        )
+    };
+    let (ruled, bare) = (tree(raw), tree(&plain));
+    let levels = |tree: &ZoneTree, p: Point| {
+        let mut chain = tree.chain(p);
+        let _ = ZoneLevel::default().build(&mut chain, z);
+        chain
+    };
+    let reaches = |tree: &ZoneTree, v: Rect, p: Point| {
+        levels(tree, p).iter().any(|l| {
+            let r = l.rect;
+            let within =
+                v.left <= r.left && v.top <= r.top && r.right <= v.right && r.bottom <= v.bottom;
+            r.contains(p) && (within || z.near(&r, &v))
+        })
+    };
+    let show = |tree: &ZoneTree, p: Point| {
+        levels(tree, p)
+            .iter()
+            .map(|l| {
+                let r = l.rect;
+                format!(
+                    "{:?}{} [{} {} {} {}]",
+                    l.kind, l.control, r.left, r.top, r.right, r.bottom
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" > ")
+    };
+    // What each part's children are clipped to, by its ancestors alone.
+    let mut clips: Vec<Option<Rect>> = Vec::with_capacity(raw.len());
+    let (mut lost, mut aside) = (Vec::new(), Vec::new());
+    for (i, part) in raw.iter().enumerate() {
+        let up = match part.parent {
+            None => Some(clip),
+            Some(q) if q < i => clips[q],
+            Some(_) => None,
+        };
+        let shown = up.filter(|_| !part.skip).and_then(|u| {
+            if part.rect.is_empty() {
+                Some(u)
+            } else {
+                part.rect.intersect(&u)
+            }
+        });
+        clips.push(shown);
+        let control = matches!(
+            part.control,
+            50_000 | 50_002
+                ..=50_005 | 50_007 | 50_011 | 50_013 | 50_019 | 50_024 | 50_029 | 50_031 | 50_035
+        );
+        let Some(v) = shown.filter(|v| control && !part.rect.is_empty() && z.large_enough(v))
+        else {
+            continue;
+        };
+        let p = Point {
+            x: v.left + (v.right - v.left) / 2,
+            y: v.top + (v.bottom - v.top) / 2,
+        };
+        if !reaches(&bare, v, p) || reaches(&ruled, v, p) {
+            continue;
+        }
+        let elsewhere = (v.top..v.bottom)
+            .step_by(4)
+            .flat_map(|y| (v.left..v.right).step_by(4).map(move |x| Point { x, y }))
+            .any(|q| reaches(&ruled, v, q));
+        let line = format!(
+            "part {i} control {} {v:?}\n    with the rules: {}\n    without: {}",
+            part.control,
+            show(&ruled, p),
+            show(&bare, p)
+        );
+        if elsewhere {
+            aside.push(line);
+        } else {
+            lost.push(line);
+        }
+    }
+    (lost, aside)
+}
+
+/// Both readers' raw parts of `layout` at `scale`, each with what it is clipped to.
+fn reader_raws(layout: &Layout, scale: u32) -> [(&'static str, Vec<RawPart>, Rect); 2] {
+    let raw = raw_of(layout, scale);
+    [
+        ("page", raw.page, to_rect(layout.children[0], scale)),
+        ("window", raw.whole, window_of(layout, scale)),
+    ]
+}
+
+#[test]
+fn no_overlap_rule_takes_a_control_on_screen_off_its_chain_in_the_recorded_pages() {
+    let mut out = String::new();
+    for (name, text, _) in RECORDED {
+        let layout = layout_with(name, text, true);
+        for scale in [100, 150, 200] {
+            for (reader, raw, clip) in reader_raws(&layout, scale) {
+                for miss in lost_controls(&raw, clip, scale).0 {
+                    let _ = writeln!(out, "{name} {scale}% {reader}: {miss}");
+                }
+            }
+        }
+    }
+    assert!(out.is_empty(), "\n{out}");
+}
+
+/// [`no_overlap_rule_takes_a_control_on_screen_off_its_chain_in_the_recorded_pages`] over
+/// every recording `*.tree` in `SNIP_ZONE_PAGES`; the misses into `lost.txt` there.
+#[test]
+#[ignore = "offline measurement: reads recorded pages from SNIP_ZONE_PAGES"]
+fn zone_pages_lose_no_control() {
+    let Some(dir) = std::env::var_os("SNIP_ZONE_PAGES") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "tree"))
+        .collect();
+    names.sort();
+    let (mut out, mut checked) = (String::new(), 0);
+    let (mut lost, mut aside, mut replay) = (0, 0, 0);
+    for path in names {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let name: &'static str = Box::leak(stem.clone().into_boxed_str());
+        if let Err(e) = replay_matches_walk(&text) {
+            replay += 1;
+            let _ = writeln!(out, "{stem}: the replay differs from the walk: {e}");
+        }
+        let layout = layout_of(name, &text);
+        for scale in [100, 150, 200] {
+            for (reader, raw, clip) in reader_raws(&layout, scale) {
+                checked += 1;
+                let (gone, off) = lost_controls(&raw, clip, scale);
+                lost += gone.len();
+                aside += off.len();
+                for miss in gone {
+                    let _ = writeln!(out, "{stem} {scale}% {reader} lost: {miss}");
+                }
+                for miss in off {
+                    let _ = writeln!(out, "{stem} {scale}% {reader} away from its centre: {miss}");
+                }
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "states checked {checked}: lost {lost}, reachable only away from the centre {aside}, replays differing {replay}"
+    );
+    std::fs::write(dir.join("lost.txt"), &out).unwrap();
+    assert_eq!((lost, replay), (0, 0), "\n{out}");
+}
+
+/// Whether [`document_of`] keeps what the page reader's walk keeps from the recording
+/// `text`, read through a cache that answers as Edge did: the same parts in the same order
+/// with the same parents and types.
+fn replay_matches_walk(text: &str) -> Result<(), String> {
+    let rows: Vec<Vec<i64>> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.split_whitespace().map(|s| s.parse().unwrap()).collect())
+        .collect();
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
+    for (i, v) in rows.iter().enumerate() {
+        if v[0] >= 0 {
+            kids[v[0] as usize].push(i);
+        }
+    }
+    let offscreen = |i: usize| rows[i][2] & 1 != 0;
+    let walked = crate::uia::walk(
+        &0usize,
+        None,
+        |&i| Some(kids[i].iter().map(|&k| Some(k))),
+        |&i| {
+            (!offscreen(i) && rows[i][1] != 50_022).then_some((rows[i][1] as u16, Rect::default()))
+        },
+        |&i, limit, looked| {
+            offscreen(i)
+                && kids[i].iter().take(limit).any(|&k| {
+                    *looked += 1;
+                    !offscreen(k)
+                })
+        },
+        || false,
+    )
+    .map_err(|_| "the walk failed".to_string())?;
+    let walked: Vec<(i32, u16)> = walked
+        .parts
+        .iter()
+        .map(|p| (p.parent.map_or(0, |q| q as i32 + 1), p.control))
+        .collect();
+    let (_, parts) = document_of(text, true);
+    let replayed: Vec<(i32, u16)> = parts[1..].iter().map(|p| (p.parent, p.control)).collect();
+    match walked.iter().zip(&replayed).position(|(a, b)| a != b) {
+        None if walked.len() == replayed.len() => Ok(()),
+        at => Err(format!(
+            "walk {} parts, replay {}, first difference at {at:?}",
+            walked.len(),
+            replayed.len()
+        )),
+    }
+}
+
+#[test]
+fn the_replay_keeps_what_the_walk_keeps_in_the_recorded_pages() {
+    for (name, text, _) in RECORDED {
+        assert_eq!(replay_matches_walk(text), Ok(()), "{name}");
+    }
 }
