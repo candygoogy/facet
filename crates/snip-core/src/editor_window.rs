@@ -74,7 +74,7 @@ use snip_win::{
     take_foreground_on_helper,
 };
 use tracing::{debug, info, warn};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient, ValidateRect};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -7086,6 +7086,7 @@ mod tests {
     use crate::text_actions::redacted_rects;
     use crate::win_input::hold_keys_for_tests;
     use snip_ocr::QrHit;
+    use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 
