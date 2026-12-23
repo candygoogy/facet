@@ -15,6 +15,8 @@
 //! as [`PinEvent`]s; call it after each message, as Core's loop does. Pins do not survive a
 //! restart, are captured like any window and never touch the clipboard.
 
+#[cfg(test)]
+mod measure;
 mod window;
 
 use std::cell::{Cell, RefCell};

@@ -13,7 +13,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::*;
 use crate::win_input::hold_keys_for_tests;
+use windows::Win32::System::Threading::GetCurrentThread;
 use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_CONTROL;
 use windows::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
 
@@ -50,6 +52,31 @@ fn lp(p: Point) -> LPARAM {
 struct Cost {
     held: f64,
     paint: f64,
+    /// The thread's own processor time (its cycles), which no wait counts in.
+    cpu: f64,
+    /// How long the graphics card took after the message to finish what it was given.
+    gpu: f64,
+}
+
+/// The thread's cycles so far.
+fn cycles() -> u64 {
+    let mut c = 0u64;
+    // SAFETY: the current thread's pseudo handle and a live local.
+    let _ = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
+    c
+}
+
+/// The thread's cycles per millisecond, from a 40 ms spin.
+fn cycles_per_ms() -> f64 {
+    use std::sync::OnceLock;
+    static PER_MS: OnceLock<f64> = OnceLock::new();
+    *PER_MS.get_or_init(|| {
+        let (t, c) = (Instant::now(), cycles());
+        while t.elapsed() < std::time::Duration::from_millis(40) {
+            std::hint::spin_loop();
+        }
+        (cycles() - c) as f64 / (t.elapsed().as_secs_f64() * 1000.0)
+    })
 }
 
 /// Sends `msg` and gives what it cost.
@@ -61,16 +88,24 @@ fn timed(e: &Editor, msg: u32, wp: usize, l: LPARAM) -> Cost {
         unsafe { WaitForSingleObject(h, 100) };
     }
     e.state.borrow_mut().frame_ms.clear();
-    let t = Instant::now();
+    let per_ms = cycles_per_ms();
+    let (t, c) = (Instant::now(), cycles());
     // SAFETY: our own window, on its thread.
     unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wp)), Some(l)) };
     let all = t.elapsed().as_secs_f64() * 1000.0;
+    let cpu = (cycles() - c) as f64 / per_ms;
     let s = e.state.borrow();
     let paint: f64 = s.frame_ms.iter().map(|f| f.0).sum();
     let present: f64 = s.frame_ms.iter().map(|f| f.1).sum();
+    let g = Instant::now();
+    if let Some(target) = &s.target {
+        target.wait_for_gpu(std::time::Duration::from_secs(2));
+    }
     Cost {
         held: all - present,
         paint,
+        cpu,
+        gpu: g.elapsed().as_secs_f64() * 1000.0,
     }
 }
 
@@ -101,6 +136,8 @@ fn summary(mut s: Vec<f64>) -> (f64, f64, f64) {
 fn report(label: &str, moves: &[Cost], end: Cost) {
     let (med, p95, max) = summary(moves.iter().map(|c| c.held).collect());
     let (pmed, pp95, pmax) = summary(moves.iter().map(|c| c.paint).collect());
+    let (cmed, cp95, cmax) = summary(moves.iter().map(|c| c.cpu).collect());
+    let (gmed, gp95, gmax) = summary(moves.iter().map(|c| c.gpu).collect());
     let sum: f64 = moves.iter().map(|c| c.held).sum();
     let worst = moves
         .iter()
@@ -111,6 +148,8 @@ fn report(label: &str, moves: &[Cost], end: Cost) {
     eprintln!(
         "MEASURE draw {label} n={} med_ms={med:.3} p95_ms={p95:.3} max_ms={max:.3} \
          paint_med_ms={pmed:.3} paint_p95_ms={pp95:.3} paint_max_ms={pmax:.3} \
+         cpu_med_ms={cmed:.3} cpu_p95_ms={cp95:.3} cpu_max_ms={cmax:.3} \
+         gpu_med_ms={gmed:.3} gpu_p95_ms={gp95:.3} gpu_max_ms={gmax:.3} \
          sum_ms={sum:.1} end_ms={:.3} worst_at={worst} over8={over}",
         moves.len(),
         end.held
@@ -120,6 +159,8 @@ fn report(label: &str, moves: &[Cost], end: Cost) {
 const NONE: Cost = Cost {
     held: 0.0,
     paint: 0.0,
+    cpu: 0.0,
+    gpu: 0.0,
 };
 
 /// A drag of the main button through window points `path`: each move's time, and the
@@ -284,35 +325,30 @@ fn round(label: &str, w: u32, h: u32) {
         let start = at(&e, w as f32 / 3.0, (h.min(2160) / 3) as f32);
         let (moves, end) = drag(&e, &scribble(start, 300, 12.0, c));
         report(&format!("{label} pen125 objs={objects}"), &moves, end);
-        let from = Point {
-            x: c.left + (c.right - c.left) / 4,
-            y: c.top + (c.bottom - c.top) / 4,
+        // The picture's top 2160 rows, where the drawing is, in picture pixels.
+        let hh = h.min(2160) as f32;
+        let w = w as f32;
+        let path = |e: &Editor, a: (f32, f32), b: (f32, f32)| {
+            let (p, q) = (at(e, w * a.0, hh * a.1), at(e, w * b.0, hh * b.1));
+            line(
+                p,
+                300,
+                (q.x - p.x) as f32 / 300.0,
+                (q.y - p.y) as f32 / 300.0,
+            )
         };
-        let diag = ((c.right - c.left) / 2) as f32 / 300.0;
         click(&e, ControlId::Shapes);
-        let (moves, end) = drag(&e, &line(from, 300, diag, diag * 0.5));
+        let (moves, end) = drag(&e, &path(&e, (0.25, 0.25), (0.6, 0.6)));
         report(&format!("{label} rect objs={objects}"), &moves, end);
         e.state.borrow_mut().key(EditorKey::Blur);
-        let from = Point {
-            x: from.x + 40,
-            y: from.y + 40,
-        };
-        let (moves, end) = drag(&e, &line(from, 300, diag, diag * 0.5));
+        let (moves, end) = drag(&e, &path(&e, (0.3, 0.3), (0.65, 0.65)));
         report(&format!("{label} blur objs={objects}"), &moves, end);
-        // Moving the blur just drawn, then the rectangle, with the Select tool.
+        // Moving the blur just drawn by its middle, with the Select tool.
         e.state.borrow_mut().key(EditorKey::Select);
-        let mid = Point {
-            x: from.x + (diag * 150.0) as i32,
-            y: from.y + (diag * 75.0) as i32,
-        };
-        let (moves, end) = drag(&e, &line(mid, 300, -0.7, 0.4));
+        let (moves, end) = drag(&e, &path(&e, (0.475, 0.475), (0.4, 0.55)));
         report(&format!("{label} move-blur objs={objects}"), &moves, end);
         // Resize by the moved blur's far corner.
-        let corner = Point {
-            x: mid.x + (diag * 150.0) as i32 - 210,
-            y: mid.y + (diag * 75.0) as i32 + 120,
-        };
-        let (moves, end) = drag(&e, &line(corner, 300, 0.5, 0.3));
+        let (moves, end) = drag(&e, &path(&e, (0.575, 0.725), (0.7, 0.8)));
         report(&format!("{label} resize objs={objects}"), &moves, end);
         // Undo and redo, 40 each.
         hold_keys_for_tests(&[VK_CONTROL.0]);
@@ -365,11 +401,7 @@ fn round(label: &str, w: u32, h: u32) {
     {
         let e = hidden(Arc::clone(&pic));
         click(&e, ControlId::AddText);
-        let c = canvas(&e);
-        let p = Point {
-            x: c.left + 100,
-            y: c.top + 100,
-        };
+        let p = at(&e, w as f32 * 0.2, (h.min(2160) as f32) * 0.2);
         timed(&e, WM_LBUTTONDOWN, MK_LBUTTON, lp(p));
         timed(&e, WM_LBUTTONUP, 0, lp(p));
         let typed: Vec<Cost> = (0..120)
