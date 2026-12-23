@@ -1064,17 +1064,14 @@ fn record_frame(a: &Args, log: &mut String, n: usize, crop: Rect, sample: &Settl
     write_png(&a.out.join(format!("f{n:03}.png")), w, &rows)
 }
 
-/// One report, retried twice past the time limit.
+/// Same initial and retry budgets as a live report.
 fn read_retry(
     reader: &ScrollReader,
     owner: &ScrollOwner,
 ) -> Result<ScrollReport, snip_capture::scroll_report::ReportError> {
     let mut r = reader.read(owner, Instant::now() + Duration::from_millis(250));
-    for _ in 0..2 {
-        if r.is_ok() {
-            break;
-        }
-        r = reader.read(owner, Instant::now() + Duration::from_millis(250));
+    if r.is_err() {
+        r = reader.read(owner, Instant::now() + Duration::from_millis(500));
     }
     r
 }
