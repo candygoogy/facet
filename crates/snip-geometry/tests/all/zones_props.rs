@@ -3,11 +3,28 @@
 
 use proptest::prelude::*;
 use snip_geometry::{
-    BAR_LEVEL_SIDE_DIP, DEFAULT_LEVEL_AREA_DIP2, DEFAULT_LEVEL_SIDE_DIP, MIN_LEVEL_SIDE_DIP, Point,
-    Rect, Zone, ZoneKind, ZoneLevel, ZoneScale, ZoneTree,
+    BAR_LEVEL_SIDE_DIP, DEFAULT_LEVEL_AREA_DIP2, DEFAULT_LEVEL_SIDE_DIP, ITEM_GROUP, LAYOUT_GROUP,
+    MIN_LEVEL_SIDE_DIP, NEAR_LEVEL_DIP, NEAR_RECT_PX, Point, Rect, Zone, ZoneKind, ZoneLevel,
+    ZoneScale, ZoneTree,
 };
 
 const SCALES: [u32; 8] = [100, 125, 150, 175, 200, 225, 250, 300];
+
+/// A zone of any kind below the window: 0 a part, 1 a child window, 2 a covered part.
+fn zone_of(rect: Rect, kind: u8, control: u16) -> Zone {
+    let kind = match kind {
+        1 => ZoneKind::Child,
+        2 => ZoneKind::Covered,
+        _ => ZoneKind::Part,
+    };
+    Zone {
+        rect,
+        kind,
+        depth: 0,
+        raw_depth: 0,
+        control: if kind == ZoneKind::Child { 0 } else { control },
+    }
+}
 
 fn zone(rect: Rect, child: bool, control: u16) -> Zone {
     Zone {
@@ -23,6 +40,11 @@ fn zone(rect: Rect, child: bool, control: u16) -> Zone {
     }
 }
 
+/// Any UI Automation control type, or one of the web Groups the page reader makes.
+fn control() -> impl Strategy<Value = u16> {
+    prop_oneof![8 => 49_990u16..50_045, 1 => Just(LAYOUT_GROUP), 1 => Just(ITEM_GROUP)]
+}
+
 /// A window and up to ten levels, each inset from the one above by 0..40 px per edge.
 fn chain() -> impl Strategy<Value = Vec<Zone>> {
     (
@@ -35,7 +57,7 @@ fn chain() -> impl Strategy<Value = Vec<Zone>> {
                 0i32..40,
                 0i32..40,
                 any::<bool>(),
-                49_990u16..50_045,
+                control(),
             ),
             0..10,
         ),
@@ -76,73 +98,147 @@ fn at_least_dip(px: u32, dip: u32, scale: u32) -> bool {
     u64::from(px) * 100 >= u64::from(dip) * u64::from(scale)
 }
 
+/// The level rules for one chain at one scale, restated.
+fn check_levels(input: &[Zone], scale: u32) -> Result<(), TestCaseError> {
+    let rules = ZoneScale::new(scale);
+    let mut levels = input.to_vec();
+    let mut level = ZoneLevel::default();
+    let picked = level.build(&mut levels, rules);
+
+    prop_assert_eq!(levels[0].rect, input[0].rect);
+    prop_assert_eq!(levels[0].kind, ZoneKind::Window);
+    for z in &levels[1..] {
+        prop_assert!(at_least_dip(z.rect.width(), MIN_LEVEL_SIDE_DIP, scale));
+        prop_assert!(at_least_dip(z.rect.height(), MIN_LEVEL_SIDE_DIP, scale));
+        prop_assert!(
+            input.iter().any(|i| i.rect == z.rect),
+            "a level keeps an input rect"
+        );
+    }
+    for pair in levels.windows(2) {
+        prop_assert!(!rules.near(&pair[0].rect, &pair[1].rect));
+    }
+    // The smallest level worth it; for a layout wrapper inside a button, link or item, the
+    // smallest other level there worth it, else that holder.
+    let mut expect = levels
+        .iter()
+        .rposition(|z| rules.worth_default(z))
+        .unwrap_or(0);
+    if levels[expect].control == LAYOUT_GROUP
+        && let Some(holder) = levels[..expect]
+            .iter()
+            .rposition(|z| matches!(z.control, 50000 | 50005 | ITEM_GROUP))
+    {
+        expect = (holder + 1..expect)
+            .rev()
+            .find(|&i| levels[i].control != LAYOUT_GROUP && rules.worth_default(&levels[i]))
+            .unwrap_or(holder);
+    }
+    let Some(default) = levels.iter().position(|z| Some(*z) == picked) else {
+        return Err(TestCaseError::fail("the pick is not a level"));
+    };
+    // Inset actions, card illustrations, app bar rows and table cells can yield to their
+    // parent.
+    if default != expect {
+        prop_assert_eq!(default + 1, expect);
+        let (outer, inner) = (levels[default], levels[expect]);
+        let (row, action) = (outer.rect, inner.rect);
+        let page = levels[..default].iter().any(|z| z.control == 50030);
+        let held = row.left <= action.left
+            && row.top <= action.top
+            && row.right >= action.right
+            && row.bottom >= action.bottom;
+        let tol = (NEAR_LEVEL_DIP * scale / 100).max(NEAR_RECT_PX);
+        let cell = action.top.abs_diff(row.top) <= tol && action.bottom.abs_diff(row.bottom) <= tol;
+        if outer.control == 50040 {
+            prop_assert!(matches!(inner.control, 50010 | 50018 | 50021 | 50037));
+            prop_assert_eq!((action.left, action.right), (row.left, row.right));
+        } else if inner.control == 50006 {
+            prop_assert!(matches!(outer.control, 50026 | LAYOUT_GROUP | ITEM_GROUP));
+            prop_assert!(action.width() * action.height() * 2 <= row.width() * row.height());
+            prop_assert!(page);
+        } else if outer.control == 50029 && inner.control == 50029 {
+            prop_assert!(held && cell);
+        } else {
+            prop_assert!(matches!(
+                outer.control,
+                50007 | 50011 | 50019 | 50024 | 50029
+            ));
+            prop_assert!(action.width() * 4 >= row.width() * 3);
+            prop_assert!(action.height() * 2 >= row.height());
+        }
+    }
+    if default > 0 {
+        let r = levels[default].rect;
+        // A bar (menu, menu bar, status bar, tab, tool bar, title bar, app bar) lights
+        // from its own, lower side.
+        let bar = matches!(
+            levels[default].control,
+            50009 | 50010 | 50017 | 50018 | 50021 | 50037 | 50040
+        );
+        let side = if bar {
+            BAR_LEVEL_SIDE_DIP
+        } else {
+            DEFAULT_LEVEL_SIDE_DIP
+        };
+        prop_assert!(at_least_dip(r.width().min(r.height()), side, scale));
+        prop_assert!(
+            u64::from(r.width()) * u64::from(r.height()) * 10_000
+                >= DEFAULT_LEVEL_AREA_DIP2 * u64::from(scale) * u64::from(scale)
+        );
+    }
+    // Wheel down from the default reaches every smaller level, wheel up comes back.
+    let last = levels.len() - 1;
+    prop_assert_eq!(level.wheel(&levels, -32), Some(levels[last]));
+    prop_assert_eq!(
+        level.wheel(
+            &levels,
+            i32::try_from(last - default).map_err(|e| TestCaseError::fail(e.to_string()))?
+        ),
+        Some(levels[default])
+    );
+    prop_assert_eq!(level.pick(&levels), Some(levels[default]));
+    Ok(())
+}
+
+/// A table's row (DataItem) whose cell (DataItem, as tall as the row) is under three
+/// quarters of its width: the row lights by the table rule, not as a padded action.
+#[test]
+fn a_table_row_whose_cell_is_narrower_than_three_quarters_still_passes_the_oracle() {
+    let r = |l, t, rr, b| Rect {
+        left: l,
+        top: t,
+        right: rr,
+        bottom: b,
+    };
+    let input = [
+        Zone {
+            rect: r(0, 0, 1000, 800),
+            kind: ZoneKind::Window,
+            depth: 0,
+            raw_depth: 0,
+            control: 0,
+        },
+        zone(r(10, 10, 990, 790), false, 50_030),
+        zone(r(100, 100, 300, 300), false, 50_029),
+        zone(r(135, 100, 265, 300), false, 50_029),
+    ];
+    check_levels(&input, 100).unwrap();
+}
+
 proptest! {
     #[test]
     fn built_levels_keep_the_window_pass_the_floor_are_never_near_and_pick_the_default(
         input in chain(),
         scale in prop::sample::select(&SCALES[..]),
     ) {
-        let rules = ZoneScale::new(scale);
-        let mut levels = input.clone();
-        let mut level = ZoneLevel::default();
-        let picked = level.build(&mut levels, rules);
-
-        prop_assert_eq!(levels[0].rect, input[0].rect);
-        prop_assert_eq!(levels[0].kind, ZoneKind::Window);
-        for z in &levels[1..] {
-            prop_assert!(at_least_dip(z.rect.width(), MIN_LEVEL_SIDE_DIP, scale));
-            prop_assert!(at_least_dip(z.rect.height(), MIN_LEVEL_SIDE_DIP, scale));
-            prop_assert!(input.iter().any(|i| i.rect == z.rect), "a level keeps an input rect");
-        }
-        for pair in levels.windows(2) {
-            prop_assert!(!rules.near(&pair[0].rect, &pair[1].rect));
-        }
-        // Inset actions, card illustrations and app bar rows can yield to their parent.
-        let last_worth = levels.iter().rposition(|z| rules.worth_default(z)).unwrap_or(0);
-        let default = levels.iter().position(|z| Some(*z) == picked).unwrap();
-        if default != last_worth {
-            prop_assert_eq!(default + 1, last_worth);
-            let row = levels[default].rect;
-            let action = levels[last_worth].rect;
-            if levels[default].control == 50040 {
-                prop_assert!(matches!(levels[last_worth].control, 50010 | 50018 | 50021 | 50037));
-                prop_assert_eq!((action.left, action.right), (row.left, row.right));
-            } else if levels[default].control == 50026 {
-                prop_assert_eq!(levels[last_worth].control, 50006);
-                prop_assert!(action.width() * action.height() * 2 <= row.width() * row.height());
-                prop_assert!(levels[..default].iter().any(|z| z.control == 50030));
-            } else {
-                prop_assert!(matches!(levels[default].control, 50007 | 50011 | 50019 | 50024 | 50029));
-                prop_assert!(action.width() * 4 >= row.width() * 3);
-                prop_assert!(action.height() * 2 >= row.height());
-            }
-        }
-        if default > 0 {
-            let r = levels[default].rect;
-            // A bar (menu, menu bar, status bar, tab, tool bar, title bar, app bar) lights
-            // from its own, lower side.
-            let bar = matches!(
-                levels[default].control,
-                50009 | 50010 | 50017 | 50018 | 50021 | 50037 | 50040
-            );
-            let side = if bar { BAR_LEVEL_SIDE_DIP } else { DEFAULT_LEVEL_SIDE_DIP };
-            prop_assert!(at_least_dip(r.width().min(r.height()), side, scale));
-            prop_assert!(
-                u64::from(r.width()) * u64::from(r.height()) * 10_000
-                    >= DEFAULT_LEVEL_AREA_DIP2 * u64::from(scale) * u64::from(scale)
-            );
-        }
-        // Wheel down from the default reaches every smaller level, wheel up comes back.
-        let last = levels.len() - 1;
-        prop_assert_eq!(level.wheel(&levels, -32), Some(levels[last]));
-        prop_assert_eq!(level.wheel(&levels, i32::try_from(last - default).unwrap()), Some(levels[default]));
-        prop_assert_eq!(level.pick(&levels), Some(levels[default]));
+        check_levels(&input, scale)?;
     }
 
     #[test]
     fn tree_chains_pass_the_floor_and_hold_no_near_levels(
         zones in prop::collection::vec(
-            (0i32..900, 0i32..700, 1i32..400, 1i32..400, any::<bool>(), 50_000u16..50_041),
+            (0i32..900, 0i32..700, 1i32..400, 1i32..400, 0u8..3, 50_000u16..50_041),
             0..60,
         ),
         scale in prop::sample::select(&SCALES[..]),
@@ -150,8 +246,8 @@ proptest! {
     ) {
         let window = Rect { left: 0, top: 0, right: 1000, bottom: 800 };
         let rules = ZoneScale::new(scale);
-        let inner = zones.into_iter().map(|(x, y, w, h, child, control)| {
-            zone(Rect { left: x, top: y, right: x + w, bottom: y + h }, child, control)
+        let inner = zones.into_iter().map(|(x, y, w, h, kind, control)| {
+            zone_of(Rect { left: x, top: y, right: x + w, bottom: y + h }, kind, control)
         });
         let tree = ZoneTree::at_scale(window, inner, rules);
         for (x, y) in points {
@@ -167,15 +263,15 @@ proptest! {
     #[test]
     fn tree_chains_step_one_level_at_a_time_into_held_zones_of_the_tree(
         zones in prop::collection::vec(
-            (0i32..900, 0i32..700, 1i32..400, 1i32..400, any::<bool>(), 50_000u16..50_041),
+            (0i32..900, 0i32..700, 1i32..400, 1i32..400, 0u8..3, 50_000u16..50_041),
             0..80,
         ),
         scale in prop::sample::select(&SCALES[..]),
         points in prop::collection::vec((-20i32..1020, -20i32..820), 1..16),
     ) {
         let window = Rect { left: 0, top: 0, right: 1000, bottom: 800 };
-        let inner = zones.into_iter().map(|(x, y, w, h, child, control)| {
-            zone(Rect { left: x, top: y, right: x + w, bottom: y + h }, child, control)
+        let inner = zones.into_iter().map(|(x, y, w, h, kind, control)| {
+            zone_of(Rect { left: x, top: y, right: x + w, bottom: y + h }, kind, control)
         });
         let tree = ZoneTree::at_scale(window, inner, ZoneScale::new(scale));
         let all: Vec<Zone> = tree.zones().collect();
@@ -196,8 +292,14 @@ proptest! {
                 let (o, i) = (pair[0].rect, pair[1].rect);
                 prop_assert!(o.left <= i.left && o.top <= i.top && o.right >= i.right && o.bottom >= i.bottom);
             }
+            // A covered level after the walk's last level is a piece of a covered zone.
             for z in &chain {
-                prop_assert!(all.contains(z));
+                let piece = |t: &Zone| {
+                    t.kind == ZoneKind::Covered
+                        && t.control == z.control
+                        && t.rect.intersect(&z.rect) == Some(z.rect)
+                };
+                prop_assert!(all.contains(z) || (z.kind == ZoneKind::Covered && all.iter().any(piece)));
             }
             let last = chain[chain.len() - 1].rect;
             prop_assert!(last.contains(p) || last.contains(end));
