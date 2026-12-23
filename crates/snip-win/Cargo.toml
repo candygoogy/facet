@@ -18,6 +18,7 @@ test-support = []
 
 [dependencies]
 snip-geometry = { path = "../snip-geometry" }
+snip-names = { path = "../snip-names" }
 snip-settings = { path = "../snip-settings" }
 serde.workspace = true
 thiserror.workspace = true
@@ -44,6 +45,7 @@ features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
     "Win32_System_Ole",
     "Win32_System_Power",
     "Win32_System_Registry",

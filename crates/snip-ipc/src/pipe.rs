@@ -1,14 +1,25 @@
 //! The named pipe between the programs: Core's [`Server`] and the client's [`send`].
 //!
 //! Only the current user can open the pipe. Its security descriptor grants access to the
-//! user's SID alone, and remote clients are rejected (`PIPE_REJECT_REMOTE_CLIENTS`). The
+//! user's SID alone, its integrity label refuses reading, writing and running to anything
+//! below Medium integrity (a sandboxed program of the same user cannot even hold one of its
+//! places), and remote clients are rejected (`PIPE_REJECT_REMOTE_CLIENTS`). The
 //! server checks every connection again: the client's session before a byte is read, and
 //! the client's user, from the client's own token (impersonated at the identification level
 //! the client connects with), once the request has arrived and before it is decoded. The
 //! client checks the server's process: same user, same session, and an integrity level no
-//! lower than its own. The first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+//! lower than its own. Only a command ([`send_command`]) also goes to a server at Medium from a
+//! launch above it (an administrator terminal), and nothing but whether it was taken comes
+//! back from there. The first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`,
 //! so a server never shares a name another program created first, and the listener always
 //! keeps one instance open, so the name stays Core's while it listens.
+//!
+//! The name is predictable, and pipe names are one namespace for the whole PC: another
+//! program, of any account, can make it first. A server that finds its name held by a
+//! process that fails the client's own check listens on the name followed by a random part
+//! instead, and publishes that name in Facet's private namespace (`published`), where only
+//! this user's programs can write or read. A client that finds no trusted server on the
+//! usual name looks there. In normal use the usual name is free and nothing else happens.
 //!
 //! A connection carries one request and one reply, then closes. A client that has not sent
 //! its whole request within [`REQUEST_TIME`] is dropped; a request that does not decode is
@@ -73,6 +84,8 @@ pub const REQUEST_TIME: Duration = Duration::from_secs(2);
 pub const MAX_CONNECTIONS: usize = 16;
 /// Each instance's buffer, each way. Messages are a few hundred bytes.
 const BUFFER: u32 = 4096;
+/// How long a server looks at what holds its name before taking another one.
+const PROBE_TIME: Duration = Duration::from_millis(300);
 /// The wait before an instance that could not be made is tried again.
 const RETRY_GAP: Duration = Duration::from_millis(50);
 /// How long [`Server::stop`] waits for the connections under way.
@@ -188,6 +201,12 @@ impl Identity {
     /// one could be a sandboxed program that made the name first). Anything that cannot be
     /// checked counts as not.
     fn trusted_server(&self, pipe: HANDLE) -> Option<u32> {
+        self.server_at(pipe, self.integrity).map(|(pid, _)| pid)
+    }
+
+    /// The process id and the integrity level of the server at the other end of `pipe`, when
+    /// it runs as this identity's user, in its session, at `lowest` or above.
+    fn server_at(&self, pipe: HANDLE, lowest: u32) -> Option<(u32, u32)> {
         let (mut pid, mut session) = (0u32, 0u32);
         // SAFETY: `pipe` is a live client end; `pid` and `session` are live locals.
         unsafe {
@@ -207,7 +226,7 @@ impl Identity {
             return None;
         }
         let integrity = token_integrity(raw(&token)).ok()?;
-        (integrity >= self.integrity).then_some(pid)
+        (integrity >= lowest).then_some((pid, integrity))
     }
 
     /// Whether the client at the other end of `pipe` is in this identity's session.
@@ -374,8 +393,15 @@ fn token_integrity(token: HANDLE) -> Result<u32, IpcError> {
     })
 }
 
-/// The pipe's security descriptor: full access for one user, nothing for anyone else, and
-/// nothing inherited.
+/// The pipe's descriptor as SDDL. `D:P`: a protected DACL, one entry allowing GENERIC_ALL
+/// to the user's SID. `S:(ML;;NWNRNX;;;ME)`: a Medium integrity label that refuses writing,
+/// reading and running to any lower process.
+fn descriptor_sddl(sid: &str) -> String {
+    format!("D:P(A;;GA;;;{sid})S:(ML;;NWNRNX;;;ME)")
+}
+
+/// The pipe's security descriptor: full access for one user, nothing for anyone else, no
+/// access from below Medium integrity, and nothing inherited.
 struct Descriptor(PSECURITY_DESCRIPTOR);
 
 // SAFETY: the descriptor is a block of memory that Windows only reads (CreateNamedPipeW),
@@ -386,8 +412,7 @@ unsafe impl Sync for Descriptor {}
 
 impl Descriptor {
     fn for_user(sid: &str) -> Result<Descriptor, IpcError> {
-        // D:P: a protected DACL; one entry allowing GENERIC_ALL to the user's SID.
-        let sddl = HSTRING::from(format!("D:P(A;;GA;;;{sid})"));
+        let sddl = HSTRING::from(descriptor_sddl(sid));
         let mut sd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
         // SAFETY: `sddl` is NUL-terminated and outlives the call; `sd` is a live local that
         // receives a LocalAlloc'd descriptor, freed on drop.
@@ -659,6 +684,43 @@ pub fn send_with(
     send_with_as::<CoreProtocol>(name, r, timeout_ms, before)
 }
 
+/// [`send_with`] for a command of `facet.exe`'s command line: it also reaches a Core that runs
+/// normally from a launch above it (an administrator terminal, a Setup started from one).
+/// From such a Core only whether it took the command comes back: [`Reply::Ok`], or
+/// [`Reply::Refused`] with no reason. Never for anything that reads what Core says.
+pub fn send_command(
+    name: &str,
+    r: &Request,
+    timeout_ms: u32,
+    before: impl FnOnce(u32),
+) -> Result<Reply, IpcError> {
+    send_command_from(Identity::current()?, name, r, timeout_ms, before)
+}
+
+fn send_command_from(
+    me: &Identity,
+    name: &str,
+    r: &Request,
+    timeout_ms: u32,
+    before: impl FnOnce(u32),
+) -> Result<Reply, IpcError> {
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    let lowest = snip_names::command_level(me.integrity);
+    let (conn, server, level) = connect(me, name, deadline, lowest)?;
+    before(server);
+    let reply = exchange::<CoreProtocol>(&conn, r, deadline)?;
+    Ok(if level >= me.integrity {
+        reply
+    } else {
+        match reply {
+            Reply::Refused { .. } => Reply::Refused {
+                reason: String::new(),
+            },
+            Reply::Ok | Reply::Status { .. } => Reply::Ok,
+        }
+    })
+}
+
 fn send_with_as<P: Protocol>(
     name: &str,
     r: &P::Request,
@@ -667,16 +729,21 @@ fn send_with_as<P: Protocol>(
 ) -> Result<P::Reply, IpcError> {
     let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
     let me = Identity::current()?;
-    let conn = Conn::new(open(&HSTRING::from(name), deadline)?)?;
-    let Some(server) = me.trusted_server(conn.h()) else {
-        warn!("pipe: the server is not this user's, in this session, at this level; nothing sent");
-        return Err(IpcError::NoServer);
-    };
+    let (conn, server, _) = connect(me, name, deadline, me.integrity)?;
     before(server);
+    exchange::<P>(&conn, r, deadline)
+}
+
+/// Sends `r` on the connection `conn` and reads its reply, until `deadline`.
+fn exchange<P: Protocol>(
+    conn: &Conn,
+    r: &P::Request,
+    deadline: Instant,
+) -> Result<P::Reply, IpcError> {
     let encoded = encode_message_small(r);
     conn.write_all(encoded.as_slice(), deadline, None)?;
     let mut reader = Reader {
-        conn: &conn,
+        conn,
         deadline,
         stop: None,
         timed_out: false,
@@ -695,8 +762,52 @@ fn send_with_as<P: Protocol>(
     P::decode_reply(body.as_slice())
 }
 
+/// Connects to the trusted server of the pipe `name`: the one on `name` itself, or, when what
+/// is there is not this user's (or cannot be opened), the one on the name its server
+/// published ([`crate::published`]). Trusted: this user's, in this session, at the integrity
+/// level `lowest` or above. Its process id and level with the connection.
+fn connect(
+    me: &Identity,
+    name: &str,
+    deadline: Instant,
+    lowest: u32,
+) -> Result<(Conn, u32, u32), IpcError> {
+    let mut stranger = false;
+    match open(&HSTRING::from(name), deadline, Some(name)) {
+        Ok(h) => {
+            let conn = Conn::new(h)?;
+            if let Some((pid, level)) = me.server_at(conn.h(), lowest) {
+                return Ok((conn, pid, level));
+            }
+            stranger = true;
+        }
+        Err(IpcError::NoServer) => {}
+        Err(e) => return Err(e),
+    }
+    let Some(instead) = crate::published::lookup(name) else {
+        if stranger {
+            warn!(
+                "pipe: the server is not this user's, in this session, at this level; nothing sent"
+            );
+        }
+        return Err(IpcError::NoServer);
+    };
+    let conn = Conn::new(open(&HSTRING::from(instead.as_str()), deadline, None)?)?;
+    let Some((pid, level)) = me.server_at(conn.h(), lowest) else {
+        warn!("pipe: the published server is not this user's; nothing sent");
+        return Err(IpcError::NoServer);
+    };
+    Ok((conn, pid, level))
+}
+
 /// Opens the client end of `name`, waiting until `deadline` while every instance is busy.
-fn open(name: &HSTRING, deadline: Instant) -> Result<OwnedHandle, IpcError> {
+/// With `published` (the pipe's usual name), a busy name whose server published another
+/// one reads as [`IpcError::NoServer`] at once: what keeps it busy is not that server.
+fn open(
+    name: &HSTRING,
+    deadline: Instant,
+    published: Option<&str>,
+) -> Result<OwnedHandle, IpcError> {
     let absent = |code: HRESULT| {
         [
             ERROR_FILE_NOT_FOUND,
@@ -734,6 +845,9 @@ fn open(name: &HSTRING, deadline: Instant) -> Result<OwnedHandle, IpcError> {
         }
         if e != ERROR_PIPE_BUSY.to_hresult() {
             return Err(IpcError::Windows(e.0));
+        }
+        if published.is_some_and(|p| crate::published::lookup(p).is_some()) {
+            return Err(IpcError::NoServer);
         }
         let ms = wait_ms(Some(deadline));
         if ms == 0 {
@@ -773,6 +887,9 @@ enum Served {
 /// What every thread of one server shares.
 struct Shared {
     name: HSTRING,
+    /// The name published in place of the usual one, when that was taken; kept while the
+    /// server listens.
+    _published: Option<crate::published::Published>,
     descriptor: Descriptor,
     me: Identity,
     handle: Handler,
@@ -802,35 +919,45 @@ impl Shared {
 
     /// Makes one instance of the pipe; the `first` one fails if the name exists already.
     fn instance(&self, first: bool) -> Result<OwnedHandle, IpcError> {
-        let attributes = SECURITY_ATTRIBUTES {
-            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: self.descriptor.0.0,
-            bInheritHandle: false.into(),
-        };
-        let mut open = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
-        if first {
-            open |= FILE_FLAG_FIRST_PIPE_INSTANCE;
-        }
-        // SAFETY: `name` is NUL-terminated and `attributes` with its descriptor outlive the
-        // call; the handle is owned below.
-        let h = unsafe {
-            CreateNamedPipeW(
-                &self.name,
-                open,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                PIPE_UNLIMITED_INSTANCES,
-                BUFFER,
-                BUFFER,
-                0,
-                Some(&attributes),
-            )
-        };
-        if h.is_invalid() {
-            return Err(windows_error(&windows::core::Error::from_thread()));
-        }
-        // SAFETY: CreateNamedPipeW succeeded; nothing else owns the handle.
-        Ok(unsafe { OwnedHandle::from_raw_handle(h.0) })
+        make_instance(&self.name, &self.descriptor, first)
     }
+}
+
+/// Makes one instance of the pipe `name` with `descriptor`; the `first` one fails if the
+/// name exists already.
+fn make_instance(
+    name: &HSTRING,
+    descriptor: &Descriptor,
+    first: bool,
+) -> Result<OwnedHandle, IpcError> {
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: descriptor.0.0,
+        bInheritHandle: false.into(),
+    };
+    let mut open = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
+    if first {
+        open |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
+    // SAFETY: `name` is NUL-terminated and `attributes` with its descriptor outlive the
+    // call; the handle is owned below.
+    let h = unsafe {
+        CreateNamedPipeW(
+            name,
+            open,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            PIPE_UNLIMITED_INSTANCES,
+            BUFFER,
+            BUFFER,
+            0,
+            Some(&attributes),
+        )
+    };
+    if h.is_invalid() {
+        return Err(windows_error(&windows::core::Error::from_thread()));
+    }
+    // SAFETY: CreateNamedPipeW succeeded; nothing else owns the handle.
+    Ok(unsafe { OwnedHandle::from_raw_handle(h.0) })
 }
 
 /// The connections under way.
@@ -1054,9 +1181,12 @@ impl Server {
         handle: impl Fn(P::Request) -> P::Reply + Send + Sync + 'static,
     ) -> Result<Server, IpcError> {
         let me = Identity::current()?.clone();
+        let descriptor = Descriptor::for_user(&me.user)?;
+        let (name, first, published) = first_instance(&me, name, &descriptor)?;
         let shared = Arc::new(Shared {
-            name: HSTRING::from(name),
-            descriptor: Descriptor::for_user(&me.user)?,
+            name,
+            _published: published,
+            descriptor,
             me,
             handle: Box::new(move |body| match P::decode_request(body) {
                 Err(e) => Served::Refused(e),
@@ -1072,7 +1202,6 @@ impl Server {
             pool: WorkerPool::default(),
             drops: DropLog::default(),
         });
-        let first = shared.instance(true)?;
         let thread_shared = Arc::clone(&shared);
         let listener = std::thread::Builder::new()
             .name("snip-pipe".into())
@@ -1107,6 +1236,99 @@ impl Drop for Server {
             .pool
             .wait_empty(deadline.saturating_duration_since(Instant::now()));
     }
+}
+
+/// The first instance of a server of `name`: on `name` itself, or, when the name is held by
+/// a process that fails the client's own check, on a name of its own that it publishes
+/// ([`crate::published`]). The name it listens on, its first instance, and the
+/// publication to keep. Fails as before when a trusted server holds the name (another copy
+/// of this program, or one still ending), or when no other name can be published.
+#[allow(clippy::type_complexity, reason = "one private call site")]
+fn first_instance(
+    me: &Identity,
+    name: &str,
+    descriptor: &Descriptor,
+) -> Result<(HSTRING, OwnedHandle, Option<crate::published::Published>), IpcError> {
+    let usual = HSTRING::from(name);
+    let taken = match make_instance(&usual, descriptor, true) {
+        Ok(first) => return Ok((usual, first, None)),
+        Err(e) => e,
+    };
+    if !held_by_stranger(me, &usual) {
+        return Err(taken);
+    }
+    let instead = format!("{name}-{}", random_part());
+    let wide = HSTRING::from(instead.as_str());
+    let first = make_instance(&wide, descriptor, true)?;
+    let Some(published) = crate::published::Published::new(name, &instead) else {
+        error!("pipe: the name is held by another program and no other can be published");
+        return Err(taken);
+    };
+    warn!("pipe: the name is held by another program; listening on a name of its own");
+    Ok((wide, first, Some(published)))
+}
+
+/// Whether what holds the pipe name `name` is not this user's trusted server: one that
+/// fails the client's check, cannot be opened by this user, or stays busy.
+fn held_by_stranger(me: &Identity, name: &HSTRING) -> bool {
+    let deadline = Instant::now() + PROBE_TIME;
+    loop {
+        // SAFETY: `name` is NUL-terminated and outlives the call; the handle is owned below.
+        let opened = unsafe {
+            CreateFileW(
+                name,
+                (GENERIC_READ | GENERIC_WRITE).0,
+                FILE_SHARE_NONE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                None,
+            )
+        };
+        match opened {
+            Ok(h) => {
+                // SAFETY: CreateFileW succeeded; nothing else owns the handle.
+                let h = unsafe { OwnedHandle::from_raw_handle(h.0) };
+                return me.trusted_server(raw(&h)).is_none();
+            }
+            Err(e) if e.code() == ERROR_PIPE_BUSY.to_hresult() => {
+                if Instant::now() >= deadline {
+                    return true;
+                }
+                // SAFETY: `name` is NUL-terminated and outlives the call.
+                let _ = unsafe { WaitNamedPipeW(name, wait_ms(Some(deadline)).max(1)) };
+            }
+            // Gone meanwhile: the caller fails as before and tries again later.
+            Err(e)
+                if e.code() == ERROR_FILE_NOT_FOUND.to_hresult()
+                    || e.code() == ERROR_PATH_NOT_FOUND.to_hresult() =>
+            {
+                return false;
+            }
+            Err(_) => return true,
+        }
+    }
+}
+
+/// 128 random bits as hex, from the keys Rust seeds its hash maps with (the system's random
+/// source), so the name cannot be guessed ahead.
+fn random_part() -> String {
+    use std::hash::{BuildHasher, Hasher};
+    let half = |salt: u64| {
+        let mut h = std::collections::hash_map::RandomState::new().build_hasher();
+        h.write_u64(salt);
+        h.write_u128(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos()),
+        );
+        h.finish()
+    };
+    format!(
+        "{:016x}{:016x}",
+        half(1),
+        half(u64::from(std::process::id()))
+    )
 }
 
 /// The listener's thread: waits for a client on one instance, makes the next instance,
@@ -1369,5 +1591,160 @@ mod tests {
             threads <= 2,
             "expected pooled worker reuse across 6 sequential requests, got {threads} threads"
         );
+    }
+
+    fn status() -> Reply {
+        Reply::Status {
+            paused: false,
+            recording: false,
+            hook_alive: true,
+            version: "test".into(),
+            always: crate::Always::Off,
+            failed_shortcuts: vec![],
+            first_run_done: true,
+        }
+    }
+
+    #[test]
+    fn the_descriptor_refuses_everything_below_medium_integrity() {
+        assert_eq!(
+            descriptor_sddl("S-1-5-21-1"),
+            "D:P(A;;GA;;;S-1-5-21-1)S:(ML;;NWNRNX;;;ME)"
+        );
+    }
+
+    /// A sandboxed program of the same user (Low integrity) cannot open the pipe at all,
+    /// not even to read, so it cannot hold its places; this user's own programs still can.
+    #[test]
+    fn a_low_integrity_program_cannot_open_the_pipe() {
+        let name = format!(r"\\.\pipe\snip-label-test-{}", std::process::id());
+        let _server = Server::listen(&name, |_| status()).unwrap();
+        let wide = HSTRING::from(name.as_str());
+        let open_for = |access: u32| {
+            // SAFETY: `wide` is NUL-terminated; a handle that opens is closed at once.
+            unsafe {
+                CreateFileW(
+                    &wide,
+                    access,
+                    FILE_SHARE_NONE,
+                    None,
+                    OPEN_EXISTING,
+                    Default::default(),
+                    None,
+                )
+            }
+            .map(|h| drop(unsafe { OwnedHandle::from_raw_handle(h.0) }))
+            .map_err(|e| e.code())
+        };
+        for access in [GENERIC_READ.0, GENERIC_WRITE.0] {
+            let low = snip_names::with_low_integrity(|| open_for(access)).unwrap();
+            assert_eq!(
+                low,
+                Err(ERROR_ACCESS_DENIED.to_hresult()),
+                "access {access:#x}"
+            );
+        }
+        assert_eq!(send(&name, &Request::Status, 2000), Ok(status()));
+    }
+
+    /// A launch above the server's level (an administrator terminal, and Core as it normally
+    /// runs) has its command taken, and learns only whether it was; anything else it sends
+    /// finds no server there.
+    #[test]
+    fn a_command_from_a_higher_level_is_taken_and_only_its_outcome_comes_back() {
+        let name = format!(r"\\.\pipe\snip-command-test-{}", std::process::id());
+        let _server = Server::listen(&name, |r| match r {
+            Request::Quit => Reply::Refused {
+                reason: "the server's words".into(),
+            },
+            _ => status(),
+        })
+        .unwrap();
+        let mut higher = Identity::query_current().unwrap();
+        higher.integrity += 0x1000;
+        let command = |me: &Identity, r| send_command_from(me, &name, &r, 2000, |_| {});
+        assert_eq!(command(&higher, Request::Status), Ok(Reply::Ok));
+        assert_eq!(
+            command(&higher, Request::Quit),
+            Ok(Reply::Refused {
+                reason: String::new()
+            })
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(matches!(
+            connect(&higher, &name, deadline, higher.integrity),
+            Err(IpcError::NoServer)
+        ));
+        // At the server's own level the whole reply comes back.
+        let same = Identity::current().unwrap();
+        assert_eq!(command(same, Request::Status), Ok(status()));
+    }
+
+    /// What the Low integrity child of the test below is told to squat.
+    const CHILD_VAR: &str = "SNIP_TEST_LOW_SQUATTER";
+
+    /// Not a test of its own: run by the test below as its Low integrity child. It makes
+    /// the pipe name it is given first and keeps it for 20 s.
+    #[test]
+    #[ignore = "the Low integrity child of the squatter test"]
+    fn low_integrity_squatter_child() {
+        let Some(name) = std::env::var_os(CHILD_VAR) else {
+            return;
+        };
+        let name = HSTRING::from(name.to_string_lossy().as_ref());
+        // SAFETY: `name` is NUL-terminated and outlives the call; the handle is kept until
+        // the process ends.
+        let h = unsafe {
+            CreateNamedPipeW(
+                &name,
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_TYPE_BYTE | PIPE_WAIT,
+                PIPE_UNLIMITED_INSTANCES,
+                BUFFER,
+                BUFFER,
+                0,
+                None,
+            )
+        };
+        assert!(!h.is_invalid(), "the squatter could not make the name");
+        std::thread::sleep(Duration::from_secs(20));
+    }
+
+    /// A program at Low integrity (or of another account) that made the pipe's name first
+    /// no longer keeps the server from listening: the server takes a name of its own and
+    /// clients find it.
+    #[test]
+    fn a_name_taken_first_by_a_low_integrity_program_does_not_stop_the_server() {
+        let name = format!(r"\\.\pipe\snip-squat-test-{}", std::process::id());
+        let exe = std::env::current_exe().unwrap();
+        let _squatter = snip_names::LowChild::start(
+            &exe,
+            &[
+                "--exact",
+                "pipe::tests::low_integrity_squatter_child",
+                "--ignored",
+            ],
+            CHILD_VAR,
+            &name,
+        )
+        .unwrap();
+        let wide = HSTRING::from(name.as_str());
+        let end = Instant::now() + Duration::from_secs(20);
+        // SAFETY: `wide` is NUL-terminated and outlives the call.
+        while !unsafe { WaitNamedPipeW(&wide, 1) }.as_bool()
+            && windows::core::Error::from_thread().code() != ERROR_SEM_TIMEOUT.to_hresult()
+        {
+            assert!(Instant::now() < end, "the squatter never made the name");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let server = Server::listen(&name, |_| status());
+        assert!(server.is_ok(), "listen failed: {:?}", server.err());
+        for _ in 0..3 {
+            assert_eq!(send(&name, &Request::Status, 2000), Ok(status()));
+        }
+        drop(server);
+        // Nothing trusted is left: what holds the name gets nothing.
+        assert!(send(&name, &Request::Status, 500).is_err());
+        assert!(send_command(&name, &Request::Status, 500, |_| {}).is_err());
     }
 }

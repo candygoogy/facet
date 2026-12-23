@@ -42,7 +42,7 @@ use snip_core::logging::CrashLog;
 use snip_core::{
     App, Command, Options, Switch, USAGE, cleanup, core_pipe_name, helper_path, keep_ipc, logging,
     parse_command, ran_before, request_for, start_ui, system_store, test_registry,
-    video_helper_path, warm_capture_sound,
+    video_helper_path, warm_capture_sound, window_may_carry,
 };
 use snip_ipc::{IpcError, Reply, Request, data_dir_instance};
 use snip_win::legacy::{self, FolderMove};
@@ -117,6 +117,11 @@ fn main() -> ExitCode {
     };
     let command = match parse_command(&args) {
         Ok(c) => c,
+        // A link comes from outside: its text is never shown back.
+        Err(e) if args.first().is_some_and(|a| a == "--uri") => {
+            print_to_console(&format!("facet: {e}\n"));
+            return ExitCode::from(2);
+        }
         Err(e) => {
             message(&format!("{e}\n\n{USAGE}"));
             return ExitCode::from(2);
@@ -148,8 +153,17 @@ fn main() -> ExitCode {
     if command == Command::UninstallCleanup {
         return uninstall_cleanup(&folders.journal_dirs(), &instance);
     }
-    if let Some(code) = request_for(command).and_then(|r| send_to_core(&r, command)) {
-        return code;
+    if let Some(request) = request_for(command) {
+        if let Some(code) = send_to_core(&request, command) {
+            return code;
+        }
+        // Quit, pause and the switch go only over the pipe (`window_may_carry`): a Core
+        // still starting gets its pipe a moment after its instance.
+        if !window_may_carry(&command)
+            && let Some(code) = wait_for_pipe(&request, command, &instance)
+        {
+            return code;
+        }
     }
     if restarted {
         // The copy that crashed started this one and is ending; until it has, the instance
@@ -264,9 +278,10 @@ fn main() -> ExitCode {
 }
 
 /// Sends a later launch's `request` to the running Core over its pipe, and returns how the
-/// launch ends. `None` when no Core listens there that this launch trusts (none runs, one
-/// is still starting, or this launch runs elevated and Core does not): the launch then goes
-/// on as before, starting Core or handing it the command line.
+/// launch ends. `None` when no Core listens there that this launch trusts (none runs, or one
+/// is still starting): the launch then goes on as before, starting Core or handing it the
+/// command line. A launch from an administrator terminal reaches a Core that runs normally,
+/// and hears only whether it took the request ([`snip_ipc::send_command`]).
 ///
 /// Core gets this launch's right to bring a window to the front first, as the command
 /// line's forwarding gives it: a capture's overlay must take the focus.
@@ -277,8 +292,12 @@ fn send_to_core(request: &snip_ipc::Request, command: Command) -> Option<ExitCod
         // SAFETY: plain call; it fails harmlessly when this launch holds no such right.
         let _ = unsafe { AllowSetForegroundWindow(pid) };
     };
-    match snip_ipc::send_with(&name, request, PIPE_TIMEOUT_MS, allow_front) {
+    match snip_ipc::send_command(&name, request, PIPE_TIMEOUT_MS, allow_front) {
         Err(IpcError::NoServer) => None,
+        Ok(Reply::Refused { reason }) if reason.is_empty() => {
+            print_to_console("facet: Facet did not do that\n");
+            Some(ExitCode::FAILURE)
+        }
         Ok(Reply::Refused { reason }) => {
             print_to_console(&format!("facet: {reason}\n"));
             Some(ExitCode::FAILURE)
@@ -294,6 +313,27 @@ fn send_to_core(request: &snip_ipc::Request, command: Command) -> Option<ExitCod
             Some(ExitCode::FAILURE)
         }
     }
+}
+
+/// How often [`wait_for_pipe`] asks again.
+const PIPE_POLL: Duration = Duration::from_millis(100);
+
+/// Sends `request` to a Core that holds the instance but does not listen yet (it is
+/// starting), asking again until it answers or [`PIPE_TIMEOUT_MS`] has passed. `None` once
+/// no Core holds the instance: this launch then starts Core, which runs the command itself.
+fn wait_for_pipe(request: &Request, command: Command, instance: &str) -> Option<ExitCode> {
+    let end = Instant::now() + Duration::from_millis(u64::from(PIPE_TIMEOUT_MS));
+    while !wait_for_instance_free(instance, Duration::ZERO) {
+        if Instant::now() >= end {
+            print_to_console("Facet did not answer\n");
+            return Some(ExitCode::FAILURE);
+        }
+        std::thread::sleep(PIPE_POLL);
+        if let Some(code) = send_to_core(request, command) {
+            return Some(code);
+        }
+    }
+    None
 }
 
 /// `uninstall-cleanup`: first ends the windows helper beside this program (it could start
@@ -418,7 +458,7 @@ fn quit_core(instance: &str) -> bool {
     let start = Instant::now();
     let answered = core_pipe_name().is_ok_and(|name| {
         let ms = u32::try_from(QUIT_WAIT.as_millis()).unwrap_or(PIPE_TIMEOUT_MS);
-        snip_ipc::send(&name, &Request::Quit, ms).is_ok()
+        snip_ipc::send_command(&name, &Request::Quit, ms, |_| {}).is_ok()
     });
     if !answered {
         // No pipe yet (Core still starting) or none at all (an older copy): the
@@ -610,13 +650,13 @@ impl Folders {
     }
 
     /// The folders whose journal `uninstall-cleanup` puts back: Facet's data folder, then
-    /// the copy named snip's.
+    /// the copy named snip's (never another program's of that name).
     fn journal_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![self.data_dir.clone()];
         dirs.extend(
             self.legacy
                 .iter()
-                .filter(|(_, new)| *new == self.data_dir)
+                .filter(|(old, new)| *new == self.data_dir && legacy::holds_journal(old))
                 .map(|(old, _)| old.clone()),
         );
         dirs

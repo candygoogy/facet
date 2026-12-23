@@ -326,7 +326,9 @@ const WARM_FPS: u8 = 60;
 /// recording to take if its size and rate match ([`take_warm`]): its writer then exists
 /// already (writer creation 685 -> 0.6 ms on a size match, 2026-12-11). Otherwise it is made at 1920 x 1080, up to its streams'
 /// types, and let go at once. With `keep`, nothing is made once a recording has made its
-/// writer. A recording that comes while the kept writer is still being made for its size
+/// writer, and nothing when the one kept is for this size and rate already; one kept for
+/// another size is let go and made again for this one (the selection changed before
+/// Start). A recording that comes while the kept writer is still being made for its size
 /// and rate waits for it ([`WARM_WAIT`]) rather than make a second one beside it.
 pub(crate) fn warm_writer(
     device: &GraphicsDevice,
@@ -431,15 +433,27 @@ impl<T> WarmCell<T> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// A warm-up for `key` begins (at `started`): `false` when no writer it makes would be
-    /// kept (a recording has made its writer already, or one is kept).
-    fn begin(&self, key: WarmKey, started: std::time::Instant) -> bool {
+    /// A warm-up for `key` begins (at `started`), also over a writer kept for another key
+    /// (`key_of` tells a writer's): the selection changed before Start. `Some` when it may
+    /// make one, holding the writer it replaces (to be let go); `None` when no writer it
+    /// makes would be kept (a recording has made its writer, one is being made, or the one
+    /// kept is for `key` already).
+    fn begin_again(
+        &self,
+        key: WarmKey,
+        started: std::time::Instant,
+        key_of: impl Fn(&T) -> WarmKey,
+    ) -> Option<Option<T>> {
         let mut slot = self.lock();
-        if !matches!(*slot, WarmSlot::Open) {
-            return false;
+        match &*slot {
+            WarmSlot::Open => {}
+            WarmSlot::Ready(kept) if key_of(kept) != key => {}
+            _ => return None,
         }
-        *slot = WarmSlot::Making { key, started };
-        true
+        match std::mem::replace(&mut *slot, WarmSlot::Making { key, started }) {
+            WarmSlot::Ready(kept) => Some(Some(kept)),
+            _ => Some(None),
+        }
     }
 
     /// The warm-up's writer (`None`: it made none): kept for the recording if the slot still
@@ -515,10 +529,19 @@ fn keep_warm_writer(
         return Ok(false);
     }
     let key = WarmKey::new(size, fps, device);
-    if !WARM.begin(key, std::time::Instant::now()) {
-        // A recording is making its writer already: warming now would only slow it.
-        tracing::info!("encoder: no warm-up, a recording's writer is made already");
+    let Some(replaced) = WARM.begin_again(key, std::time::Instant::now(), |w| w.key) else {
+        // A recording is making its writer already (warming now would only slow it), or the
+        // one kept is for this size and rate already.
+        tracing::info!("encoder: no warm-up, a writer for it is kept or a recording's is made");
         return Ok(false);
+    };
+    if let Some(old) = replaced {
+        tracing::info!(
+            kept_w = old.key.size.w,
+            kept_h = old.key.size.h,
+            "encoder: the one kept is made again for the selection"
+        );
+        let_go(old);
     }
     // Whatever happens, the slot hears the outcome, so a recording waiting for it goes on.
     let (warm, outcome) = match make_warm_writer(device, key, runtime) {
@@ -1244,7 +1267,12 @@ impl VideoWriter {
                 }
                 Err(e) => {
                     tracing::warn!("hardware encoder unavailable ({e}); using the software one");
-                    let _ = std::fs::remove_file(path);
+                    // Emptied, not removed: the name stays this recording's, and the software
+                    // writer writes the file again.
+                    let _ = std::fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(path);
                 }
             }
         } else {
@@ -1684,7 +1712,7 @@ mod tests {
     fn record_during_warm_up(key: WarmKey, outcome: Option<u32>) -> (u32, u32, Option<u32>) {
         let cell = Arc::new(WarmCell::<u32>::new());
         let made = Arc::new(AtomicU32::new(0));
-        assert!(cell.begin(KEY, Instant::now()));
+        assert_eq!(cell.begin_again(KEY, Instant::now(), |_| KEY), Some(None));
         let recording = {
             let (cell, made) = (Arc::clone(&cell), Arc::clone(&made));
             std::thread::spawn(move || record(&cell, key, NO_LIMIT, &made))
@@ -1761,12 +1789,40 @@ mod tests {
         let cell = WarmCell::<u32>::new();
         let made = AtomicU32::new(0);
         let long_ago = Instant::now().checked_sub(WARM_WAIT * 2).unwrap();
-        assert!(cell.begin(KEY, long_ago));
+        assert_eq!(cell.begin_again(KEY, long_ago, |_| KEY), Some(None));
         assert_eq!(record(&cell, KEY, WARM_WAIT, &made), 2);
         assert_eq!(cell.waited.load(Ordering::SeqCst), 0);
         assert_eq!(cell.finish(Some(1)), Some(1));
         // Closed for good: no later warm-up begins.
-        assert!(!cell.begin(KEY, Instant::now()));
+        assert_eq!(cell.begin_again(KEY, Instant::now(), |_| KEY), None);
+    }
+
+    #[test]
+    fn a_writer_kept_for_another_size_is_handed_back_when_the_selection_changes() {
+        let other = WarmKey {
+            size: Size { w: 2564, h: 1556 },
+            ..KEY
+        };
+        // Writer 1 is for `KEY`, writer 3 for `other`.
+        let key_of = |n: &u32| if *n == 1 { KEY } else { other };
+        let cell = WarmCell::<u32>::new();
+        assert_eq!(cell.begin_again(KEY, Instant::now(), key_of), Some(None));
+        assert_eq!(cell.finish(Some(1)), None);
+        // Kept for its key already: nothing to make.
+        assert_eq!(cell.begin_again(KEY, Instant::now(), key_of), None);
+        // Another size: the one kept is handed back to be let go, and the new one is made.
+        assert_eq!(
+            cell.begin_again(other, Instant::now(), key_of),
+            Some(Some(1))
+        );
+        // While it is made, no second warm-up begins.
+        assert_eq!(cell.begin_again(KEY, Instant::now(), key_of), None);
+        assert_eq!(cell.finish(Some(3)), None);
+        let made = AtomicU32::new(0);
+        assert_eq!(record(&cell, other, NO_LIMIT, &made), 3);
+        assert_eq!(made.load(Ordering::SeqCst), 0);
+        // Closed once a recording took one.
+        assert_eq!(cell.begin_again(KEY, Instant::now(), key_of), None);
     }
 
     #[test]

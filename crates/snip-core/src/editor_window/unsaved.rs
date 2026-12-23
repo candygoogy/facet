@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN,
 };
 
-use super::{SHADOW_REACH_DIP, State, grow};
+use super::{SHADOW_REACH_DIP, Saving, State, grow};
 use crate::win_input::{client_point, key_down};
 
 /// The question, in Snipping Tool's words; Save is the accent button.
@@ -108,7 +108,7 @@ impl State {
                         snip_render::Appearing::new(snip_render::FLYOUT, self.animations, same);
                     self.paint_logged(false);
                 }
-                if self.save_over_file() {
+                if self.save_over_file(Saving::Wait) {
                     self.close_now();
                 }
             }

@@ -15,6 +15,8 @@
 //! as [`PinEvent`]s; call it after each message, as Core's loop does. Pins do not survive a
 //! restart, are captured like any window and never touch the clipboard.
 
+#[cfg(test)]
+mod measure;
 mod window;
 
 use std::cell::{Cell, RefCell};
@@ -411,6 +413,12 @@ impl PinManager {
                 windows::Win32::Foundation::E_INVALIDARG.0,
             ));
         }
+        let started = std::time::Instant::now();
+        let ms = |t: std::time::Instant| t.elapsed().as_secs_f64() * 1000.0;
+        let spare = self
+            .spare
+            .as_ref()
+            .is_some_and(|w| !w.state.destroyed.get());
         let window = match self.spare.take().filter(|w| !w.state.destroyed.get()) {
             Some(w) => w,
             None => PinWindow::new(
@@ -463,6 +471,7 @@ impl PinManager {
             }
         }
         window.state.placed.set(placed);
+        let framed_ms = ms(started);
         let shown = (|| {
             let layer = &window.state.layer;
             let mut target = renderer.pin_picture(layer, size)?;
@@ -482,6 +491,7 @@ impl PinManager {
             self.failed = true;
         }
         shown?;
+        let painted_ms = ms(started);
         // On top (no `below`, the common case): no walk of the Z order, no list.
         let under = if below.is_empty() {
             None
@@ -520,7 +530,16 @@ impl PinManager {
                 (false, false) => window::show_chrome_over(c, window.hwnd, placed.chrome, show),
             }
         }
-        info!(id = id.0, w = size.w, h = size.h, "pin: shown");
+        info!(
+            id = id.0,
+            w = size.w,
+            h = size.h,
+            spare,
+            framed_ms,
+            painted_ms,
+            shown_ms = ms(started),
+            "pin: shown"
+        );
         if window.state.trace_on() {
             window.state.record_trace(
                 window.hwnd,

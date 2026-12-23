@@ -931,6 +931,72 @@ fn a_scrolled_page_shows_a_line_under_its_title(app: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A page turned back to while it still fades out keeps its scroll: its rows stay where they
+/// are on the screen, and the wheel goes on from there. A page newly chosen starts at its top.
+#[gpui::test]
+fn a_page_turned_back_half_way_keeps_its_scroll(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollEvent, point};
+    let core = FakeCore::start();
+    let (dir, path) = scratch("turned-back", None);
+    let (view, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    draw(cx);
+    let row = leak(setting_selector("shortcuts.text_extractor.caps"));
+    let row_y = |cx: &mut VisualTestContext| {
+        f32::from(cx.debug_bounds(row).expect("the row is drawn").origin.y)
+    };
+    let choose = |cx: &mut VisualTestContext, page: Page| {
+        cx.update(|_, cx| view.update(cx, |v, cx| v.show_page(page, cx)));
+        draw(cx);
+    };
+    let scroll = |cx: &mut VisualTestContext, delta: ScrollDelta| {
+        cx.simulate_mouse_move(point(px(600.0), px(400.0)), None, Modifiers::default());
+        cx.simulate_event(ScrollEvent {
+            position: point(px(600.0), px(400.0)),
+            delta,
+            ..Default::default()
+        });
+        draw(cx);
+    };
+    let wait = |cx: &mut VisualTestContext, ms: u64| {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        draw(cx);
+    };
+    let at_top = row_y(cx);
+    scroll(cx, ScrollDelta::Pixels(point(px(0.0), px(-120.0))));
+    let scrolled = row_y(cx);
+    assert!(scrolled < at_top - 50.0, "{at_top} to {scrolled}");
+
+    // To About, too short to scroll, and back while Shortcuts still shows, twice.
+    for _ in 0..2 {
+        choose(cx, Page::About);
+        wait(cx, 30);
+        assert!((row_y(cx) - scrolled).abs() < 0.5, "it goes as it was");
+        choose(cx, Page::Shortcuts);
+        let back = row_y(cx);
+        assert!(
+            (back - scrolled).abs() < 0.5,
+            "turned back it jumped from {scrolled} to {back}"
+        );
+        wait(cx, 30);
+    }
+    wait(cx, 400);
+    assert!((row_y(cx) - scrolled).abs() < 0.5, "and it stays there");
+    let line = f32::from(cx.update(|window, _| window.line_height()));
+    scroll(cx, ScrollDelta::Lines(point(0.0, 1.0)));
+    wait(cx, 600);
+    let up = row_y(cx) - scrolled;
+    assert!((up - line).abs() < 1.0, "a notch up went {up}, not {line}");
+
+    // Once it has gone, it is a page newly chosen.
+    choose(cx, Page::About);
+    wait(cx, 400);
+    choose(cx, Page::Shortcuts);
+    wait(cx, 400);
+    assert!((row_y(cx) - at_top).abs() < 0.5, "from its top");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A mouse-wheel notch on the Settings page eases over time instead of jumping at once,
 /// settles at the target offset, and stops requesting frames once idle.
 #[gpui::test]

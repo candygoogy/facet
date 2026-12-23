@@ -1193,9 +1193,11 @@ fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> Save
         }
         SavePicture::PinPng(png) => (Arc::clone(png), ImageFormat::Png),
     };
-    let path = match &job.target {
-        SaveTarget::Auto { folder, name } => unique_path(folder, name, Path::exists),
-        SaveTarget::Exact(path) => path.clone(),
+    // Save as replaces the file the user chose (its dialog asked); an automatic save never
+    // replaces one, also one that appears after its name was picked.
+    let (path, replace) = match &job.target {
+        SaveTarget::Auto { folder, name } => (unique_path(folder, name, Path::exists), false),
+        SaveTarget::Exact(path) => (path.clone(), true),
     };
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
         return SaveOutcome::NeedsOtherFolder {
@@ -1205,7 +1207,12 @@ fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> Save
             kind: SaveFailure::Other,
         };
     };
-    snip_output::save_encoded(&bytes, folder, &name.to_string_lossy(), format)
+    let name = name.to_string_lossy();
+    if replace {
+        snip_output::save_encoded_replacing(&bytes, folder, &name, format)
+    } else {
+        snip_output::save_encoded(&bytes, folder, &name, format)
+    }
 }
 
 /// The auto-save of pinned capture `capture`, into `folder` as `name`: a PNG save makes
@@ -1609,12 +1616,12 @@ fn should_warm_duplication(full_screen_app: bool) -> bool {
     !full_screen_app
 }
 
-/// Env switch (`SNIP_FS_PREFIX_WARM=1`) for screen A/B testing of off-screen marks warm-up
-/// (`Overlay::prefix_warm`) on `Win+Shift` over a full-screen app. Off by default so holding
-/// `Win+Shift` over a game submits zero GPU work.
+/// Env switch (`SNIP_FS_PREFIX_WARM=1`, builds with test hooks only) for screen A/B testing
+/// of off-screen marks warm-up (`Overlay::prefix_warm`) on `Win+Shift` over a full-screen
+/// app. Off by default so holding `Win+Shift` over a game submits zero GPU work.
 fn full_screen_prefix_warm_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("SNIP_FS_PREFIX_WARM").is_some_and(|v| v == "1"))
+    *ENABLED.get_or_init(|| snip_win::test_var_os!("SNIP_FS_PREFIX_WARM").is_some_and(|v| v == "1"))
 }
 
 /// Whether `on_prefix(true)` may run off-screen marks warm-up (`Overlay::prefix_warm`):
@@ -1687,6 +1694,18 @@ fn instant_game_record_target(
     let game_hwnd = check.verified_full_screen_game()?;
     let monitor = check.monitor?;
     Some((game_hwnd, monitor))
+}
+
+/// The mode an `ms-screenclip:` link that names a mode or a delay opens the overlay in: the
+/// one it names, else the remembered one, else the saved one, but never Full screen, which
+/// takes the picture with no selection. Windows' own keys send neither, so only links that
+/// any page or program can open come here, and they always wait for the user, as Snipping
+/// Tool's do.
+fn link_mode(named: Option<Mode>, remembered: Option<Mode>, saved: Mode) -> Mode {
+    match named.or(remembered).unwrap_or(saved) {
+        Mode::FullScreen => Mode::Rectangle,
+        m => m,
+    }
 }
 
 /// The region a capture of `start` takes at once, with no overlay; `None` when the overlay
@@ -1975,6 +1994,69 @@ const FAST_READ_POLL_WINDOW: Duration = Duration::from_millis(2);
 /// returns at once or reports the lost device.
 const READ_LIMIT: Duration = Duration::from_secs(1);
 
+/// What a flattening of an editor's picture for a pin is for ([`App::poll_pin_flattens`]).
+#[derive(Clone, Copy)]
+enum PinFlat {
+    /// The pin's PNG, for its menu.
+    Png(PinId),
+    /// A picture too large for a pin's layer, scaled down and then pinned centred on
+    /// `centre` ([`App::pin_large_from_editor`]); `editor` says so if still open.
+    Large {
+        editor: Option<isize>,
+        centre: Point,
+    },
+}
+
+/// A flattening for a pin on its way back from the graphics card ([`App::pin_flattens`]).
+struct PinWork {
+    what: PinFlat,
+    work: Flattening,
+    /// The bands back at the last look ([`Flattening::arrived`]).
+    arrived: usize,
+    /// When the card last gave something back: a band, or at first the start.
+    since: Instant,
+}
+
+impl PinWork {
+    fn new(what: PinFlat, work: Flattening) -> PinWork {
+        PinWork {
+            what,
+            work,
+            arrived: 0,
+            since: Instant::now(),
+        }
+    }
+
+    /// Whether the card has given nothing back for [`READ_LIMIT`] at `now`. A picture made in
+    /// bands may take longer than that in all: each band that comes starts the time again.
+    fn stuck(&mut self, now: Instant) -> bool {
+        let arrived = self.work.arrived();
+        if arrived != self.arrived {
+            self.arrived = arrived;
+            self.since = now;
+        }
+        now.saturating_duration_since(self.since) >= READ_LIMIT
+    }
+
+    /// The picture if it is back, without waiting, unless the card is stuck: then waiting,
+    /// for a picture made in bands only for its next one.
+    fn take(&mut self, now: Instant) -> Result<Option<Bitmap>, WinError> {
+        if self.stuck(now) {
+            self.work.wait_next()
+        } else {
+            self.work.poll()
+        }
+    }
+}
+
+/// The picture [`App::fit_large_pin`] scales down.
+enum LargePin {
+    /// Flattened with its drawing.
+    Flat(Bitmap),
+    /// The editor's own copy, with no drawing: read, not taken.
+    Original(Arc<Bitmap>),
+}
+
 /// High-frequency pointer messages whose per-packet `App::drain()` is deferred to the end of
 /// the `PeekMessageW` burst loop in [`App::animation_turn`] and [`App::pump`].
 fn is_high_freq_pointer_msg(msg: u32) -> bool {
@@ -2193,8 +2275,8 @@ pub struct App {
     /// woke the loop for may be done, so the loop looks again instead of waiting.
     woken: bool,
     /// Pictures pinned from an editor, on their way back from the graphics card for the
-    /// pin's PNG ([`App::poll_pin_flattens`]), with when each started.
-    pin_flattens: Vec<(PinId, Flattening, Instant)>,
+    /// pin's PNG ([`App::poll_pin_flattens`]).
+    pin_flattens: Vec<PinWork>,
     /// Pins' "Save as" on the saving thread: each job's number ([`PIN_SAVE`] and a count)
     /// and where its pin was, for the toast should it fail.
     pin_saves: Vec<(u64, Rect)>,
@@ -3033,6 +3115,15 @@ impl App {
         }
     }
 
+    /// Tells the user that Core's pipe still cannot listen ([`crate::ipc_server::NO_PIPE`]).
+    pub(crate) fn tell_no_pipe(&mut self) {
+        let area = self.toast_area();
+        self.show_toast(
+            area,
+            ToastSays::Say(snip_render::ToastKind::Problem, crate::ipc_server::NO_PIPE),
+        );
+    }
+
     /// Starts the windows helper's `window` ([`Options::ui`]); a failure is logged.
     fn open_ui(&self, window: UiWindow) {
         if let Err(e) = (self.ui)(window) {
@@ -3055,8 +3146,13 @@ impl App {
                 self.on_trigger(Trigger::Screenshot);
             }
             ClipKind::Screenshot if self.paused => self.drop_warm(DropReason::Unused),
+            // A link that names a mode or a delay is no key: it waits for a selection.
             ClipKind::Screenshot => self.on_command(Command::Capture {
-                mode: request.mode.map(mode_from_name),
+                mode: Some(link_mode(
+                    request.mode.map(mode_from_name),
+                    self.remembered.map(|(m, _)| m),
+                    mode_from_name(self.settings.screenshots.mode),
+                )),
                 delay: (request.delay_seconds > 0).then_some(request.delay_seconds),
             }),
             ClipKind::TextExtractor => self.on_trigger(Trigger::TextExtractor),
@@ -3812,7 +3908,11 @@ impl App {
             // The trim releases the resources the prefix paints to warm. This can
             // happen five seconds before the usual quiet period would expire.
             self.prefix_warm = PrefixWarm::default();
-            info!(ms = ms_since(started), "renderer: idle memory given back");
+            info!(
+                ms = ms_since(started),
+                private_mb = idle_trim::private_mb(),
+                "renderer: idle memory given back"
+            );
         }
     }
 
@@ -3936,6 +4036,8 @@ impl App {
         };
         let editor = Editor::open_with(picture, file, options)?;
         self.editors.push(editor);
+        // An open editor keeps the idle trim away; it reads nothing back through them.
+        snip_capture::release_kept_staging();
         Ok(())
     }
 
@@ -4158,7 +4260,8 @@ impl App {
             }
             Event::StopRecording(why) => self.stop_recording_for(why),
             Event::Args(args) => match parse_command(&args) {
-                Ok(c) => self.on_command(c),
+                Ok(c) if crate::command::window_may_carry(&c) => self.on_command(c),
+                Ok(c) => warn!(?c, "command line: only taken over the pipe; dropped"),
                 Err(e) => warn!("command line: {e}"),
             },
             Event::Tray(command) => self.on_tray(command),
@@ -4318,7 +4421,8 @@ impl App {
         );
         self.sync_display_hold();
         match started {
-            Ok(()) => {}
+            // A recording keeps the idle trim away; it reads nothing back through them.
+            Ok(()) => snip_capture::release_kept_staging(),
             Err(RecordRefusal::AlreadyRunning) => self.say_already_running(),
             Err(RecordRefusal::NoFolder) => self.show_endings(vec![Ending::Message {
                 title: crate::record_flow::STOPPED_TITLE,
@@ -4391,6 +4495,14 @@ impl App {
         });
         let offered = self.settings.recording_offered();
         self.recorder.sync_ahead(open, record_ready, offered);
+        if open && record_ready && offered {
+            let settled = self
+                .overlay
+                .as_ref()
+                .and_then(crate::overlay_window::Overlay::settled_record_selection);
+            self.recorder
+                .expect(settled.as_ref(), self.settings.recording.fps);
+        }
     }
 
     fn say_already_running(&mut self) {
@@ -7118,13 +7230,13 @@ impl App {
         let started = Instant::now();
         let folder = snip_ipc::temporary_recordings_folder(&self.data_dir);
         let name = snip_output::file_name(snip_output::Kind::Screenshot, local_now(), "png");
-        let path = snip_output::unique_path(&folder, &name, Path::exists);
-        let written =
-            std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, png.as_slice()));
-        if let Err(e) = written {
-            warn!("pin: cannot write its picture to drag it out: {e}");
-            return;
-        }
+        let path = match snip_output::write_unique(&folder, &name, png.as_slice()) {
+            Ok(path) => path,
+            Err(e) => {
+                warn!("pin: cannot write its picture to drag it out: {e}");
+                return;
+            }
+        };
         let thumb = self.pins.thumb(id);
         let offset = match (thumb.as_deref(), self.pins.rect(id)) {
             (Some(t), Some(r)) => (
@@ -7314,33 +7426,42 @@ impl App {
             x: (src.shown.left + src.shown.right) / 2,
             y: (src.shown.top + src.shown.bottom) / 2,
         };
-        let flat = if crate::editor_window::uses_original_pixels(&src.drawing) {
-            None
-        } else {
-            match snip_render::flatten_image(
-                renderer,
-                &src.picture,
-                &src.image,
-                &src.drawing,
-                Point { x: 0, y: 0 },
-                &Region::Rect(src.part),
-            ) {
-                Ok(b) => Some(b),
-                Err(e) => {
-                    error!("editor: cannot pin the picture: {e}");
-                    return;
-                }
+        if crate::editor_window::uses_original_pixels(&src.drawing) {
+            self.fit_large_pin(editor, centre, LargePin::Original(src.picture));
+            return;
+        }
+        // Painted and read back band by band on later turns ([`App::poll_pin_flattens`]),
+        // never all at once on this thread.
+        match snip_render::start_flatten_image(
+            renderer,
+            &src.picture,
+            &src.image,
+            &src.drawing,
+            Point { x: 0, y: 0 },
+            &Region::Rect(src.part),
+            None,
+        ) {
+            Ok(mut work) => {
+                work.wake_with(self.mailbox.waker());
+                self.pin_flattens
+                    .push(PinWork::new(PinFlat::Large { editor, centre }, work));
+                self.poll_pin_flattens();
             }
-        };
-        let picture = src.picture;
+            Err(e) => error!("editor: cannot pin the picture: {e}"),
+        }
+    }
+
+    /// Scales a picture too large for a pin down to fit ([`fit_bitmap_side`], on a worker
+    /// thread) and pins it ([`App::on_large_editor_pin`]).
+    fn fit_large_pin(&mut self, editor: Option<isize>, centre: Point, picture: LargePin) {
         let mb = self.mailbox.clone();
         let spawned = std::thread::Builder::new()
             .name("snip-pin-fit".into())
             .spawn(move || {
                 let started = Instant::now();
-                let fitted = match flat {
-                    Some(b) => fit_bitmap_side(b),
-                    None => fit_bitmap_side_of(&picture),
+                let fitted = match picture {
+                    LargePin::Flat(b) => fit_bitmap_side(b),
+                    LargePin::Original(picture) => fit_bitmap_side_of(&picture),
                 };
                 info!(
                     ms = ms_since(started),
@@ -7477,7 +7598,7 @@ impl App {
             None,
         ) {
             Ok(work) => {
-                self.pin_flattens.push((id, work, Instant::now()));
+                self.pin_flattens.push(PinWork::new(PinFlat::Png(id), work));
                 self.poll_pin_flattens();
             }
             Err(e) => warn!("pin: no PNG for its menu: {e}"),
@@ -7485,25 +7606,33 @@ impl App {
     }
 
     /// Takes the editors' pinned pictures that are back from the graphics card, without
-    /// waiting (past [`READ_LIMIT`], waiting), and encodes each as its pin's PNG.
+    /// waiting (waiting once the card is stuck: [`PinWork::take`]), and encodes each as its
+    /// pin's PNG.
     fn poll_pin_flattens(&mut self) {
+        self.poll_pin_flattens_at(Instant::now());
+    }
+
+    fn poll_pin_flattens_at(&mut self, now: Instant) {
         let mut i = 0;
-        while let Some((id, work, started)) = self.pin_flattens.get_mut(i) {
-            let id = *id;
-            let taken = if started.elapsed() >= READ_LIMIT {
-                work.wait()
-            } else {
-                work.poll()
-            };
-            match taken {
-                Ok(None) => i += 1,
-                Ok(Some(bitmap)) => {
+        while let Some(pin) = self.pin_flattens.get_mut(i) {
+            let what = pin.what;
+            match (pin.take(now), what) {
+                (Ok(None), _) => i += 1,
+                (Ok(Some(bitmap)), PinFlat::Png(id)) => {
                     self.pin_flattens.swap_remove(i);
                     self.encode_pin_png(id, Arc::new(bitmap));
                 }
-                Err(e) => {
+                (Ok(Some(bitmap)), PinFlat::Large { editor, centre }) => {
+                    self.pin_flattens.swap_remove(i);
+                    self.fit_large_pin(editor, centre, LargePin::Flat(bitmap));
+                }
+                (Err(e), PinFlat::Png(id)) => {
                     self.pin_flattens.swap_remove(i);
                     warn!(pin = id.0, "pin: no PNG for its menu: {e}");
+                }
+                (Err(e), PinFlat::Large { .. }) => {
+                    self.pin_flattens.swap_remove(i);
+                    error!("editor: cannot pin the picture: {e}");
                 }
             }
         }
@@ -8569,24 +8698,19 @@ fn keep_display_on(on: bool) {
 }
 
 /// The session display's state a `PBT_POWERSETTINGCHANGE` notice's `lp` carries; `None`
-/// for any other power setting, or no setting.
-///
-/// # Safety
-///
-/// `lp` is 0 or points to a `POWERBROADCAST_SETTING` followed by its `DataLength` bytes.
-unsafe fn session_display_state(lp: LPARAM) -> Option<u32> {
-    let setting = lp.0 as *const POWERBROADCAST_SETTING;
-    if setting.is_null() {
+/// for any other power setting, or no setting. Read only from memory that is there, so a
+/// made-up notice cannot end the program.
+fn session_display_state(lp: LPARAM) -> Option<u32> {
+    let setting = snip_win::message_data::read::<POWERBROADCAST_SETTING>(lp)?;
+    if setting.PowerSetting != GUID_SESSION_DISPLAY_STATUS
+        || (setting.DataLength as usize) < size_of::<u32>()
+    {
         return None;
     }
-    // SAFETY: the caller's promise; read through the raw pointer, without a reference.
-    let (guid, length) = unsafe { ((*setting).PowerSetting, (*setting).DataLength) };
-    if guid != GUID_SESSION_DISPLAY_STATUS || (length as usize) < size_of::<u32>() {
-        return None;
-    }
-    // SAFETY: the setting's data, at least the four bytes of its DWORD, at `Data`; the
-    // struct's one-byte array does not align it.
-    Some(unsafe { (&raw const (*setting).Data).cast::<u32>().read_unaligned() })
+    // The setting's DWORD starts at `Data`, the struct's one-byte array.
+    let data =
+        lp.0.checked_add(std::mem::offset_of!(POWERBROADCAST_SETTING, Data) as isize)?;
+    snip_win::message_data::read::<u32>(LPARAM(data))
 }
 
 /// The longest the session's end waits for the settings file's writer; a write takes
@@ -8645,10 +8769,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 snip_win::invalidate_monitors_cache();
             }
             let display = if msg == WM_POWERBROADCAST && wp.0 == PBT_POWERSETTINGCHANGE as usize {
-                // SAFETY: for PBT_POWERSETTINGCHANGE, lParam points to a
-                // POWERBROADCAST_SETTING with its data, live while the message is handled
-                // (WM_POWERBROADCAST's documentation); 0 is checked.
-                unsafe { session_display_state(lp) }
+                session_display_state(lp)
             } else {
                 None
             };
@@ -9677,6 +9798,100 @@ mod tests {
         );
     }
 
+    /// A flattening of a very tall picture (ten bands) on its way for a pin, in a headless
+    /// Core, with the time it began by the test's clock.
+    fn app_with_tall_pin(dir: &Path) -> (App, Instant) {
+        let size = snip_geometry::Size { w: 16, h: 40_960 };
+        let picture = Bitmap::new(size);
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let image = renderer.image(&picture).unwrap();
+        let mut doc = Document::new(size);
+        doc.add(snip_draw::Object::Redaction(snip_draw::Redaction {
+            rect: snip_geometry::RectF {
+                left: 2.0,
+                top: 100.0,
+                right: 12.0,
+                bottom: 200.0,
+            },
+        }));
+        let whole = Region::Rect(Rect {
+            left: 0,
+            top: 0,
+            right: 16,
+            bottom: 40_960,
+        });
+        let at = Point { x: 0, y: 0 };
+        let work =
+            snip_render::start_flatten_image(&renderer, &picture, &image, &doc, at, &whole, None)
+                .unwrap();
+        let mut app = headless_app(dir);
+        let pin = PinWork::new(PinFlat::Png(PinId(1)), work);
+        let start = pin.since;
+        app.pin_flattens.push(pin);
+        (app, start)
+    }
+
+    /// A very tall picture on a slow card, each band 900 ms after the one before: longer in
+    /// all than [`READ_LIMIT`], but the card is working, so Core's thread is never held for
+    /// the bands still to come. (A look that does not wait takes the two bands already
+    /// painted at most.)
+    #[test]
+    fn a_slow_card_s_bands_never_hold_core_for_the_rest_of_a_tall_pin() {
+        let dir = app_test_path("tall-pin-slow");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut app, mut now) = app_with_tall_pin(&dir);
+        let mut before = 0;
+        let mut looks = 0;
+        while let Some(pin) = app.pin_flattens.first() {
+            let arrived = pin.work.arrived();
+            assert!(arrived <= before + 2, "from {before} to {arrived} bands");
+            if arrived != before {
+                now += Duration::from_millis(900);
+                before = arrived;
+            }
+            looks += 1;
+            assert!(looks < 60_000, "never came");
+            std::thread::sleep(Duration::from_micros(500));
+            app.poll_pin_flattens_at(now);
+        }
+        assert!(before >= 8, "the picture came after band {before} of 10");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A card that stops half-way is given up [`READ_LIMIT`] after the last band it gave, not
+    /// sooner and not later.
+    #[test]
+    fn a_card_that_hangs_half_way_through_a_tall_pin_is_given_up_after_the_limit() {
+        let dir = app_test_path("tall-pin-hangs");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut app, start) = app_with_tall_pin(&dir);
+        let last = start + Duration::from_millis(900);
+        for _ in 0..60_000 {
+            if app.pin_flattens[0].work.arrived() > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(500));
+            app.poll_pin_flattens_at(last);
+        }
+        assert!(app.pin_flattens[0].work.arrived() > 0, "no band came");
+        app.pin_flattens[0].work.hang_for_tests();
+        app.poll_pin_flattens_at(last);
+        app.poll_pin_flattens_at(last + READ_LIMIT - Duration::from_millis(1));
+        assert_eq!(app.pin_flattens.len(), 1, "given up too soon");
+        // The band given last may still be on the copy thread, which is not the card's fault.
+        for _ in 0..60_000 {
+            app.poll_pin_flattens_at(last + READ_LIMIT);
+            if app.pin_flattens.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(500));
+        }
+        assert!(app.pin_flattens.is_empty(), "never given up");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A clipboard picture is pinned centred on the work area at 100 %, or zoomed out to
     /// fit 80 % of it.
     #[test]
@@ -10587,6 +10802,22 @@ mod tests {
         assert!(due.borrow().is_none());
     }
 
+    /// A link with a mode or a delay never takes a picture by itself: Full screen, named or
+    /// remembered, opens the overlay in Rectangle; every other mode is kept.
+    #[test]
+    fn a_link_with_a_mode_or_a_delay_never_takes_the_whole_screen_by_itself() {
+        use Mode::{Freeform, FullScreen, Rectangle, Window};
+        assert_eq!(link_mode(Some(FullScreen), None, Rectangle), Rectangle);
+        assert_eq!(link_mode(None, Some(FullScreen), Window), Rectangle);
+        assert_eq!(link_mode(None, None, FullScreen), Rectangle);
+        assert_eq!(
+            link_mode(Some(Window), Some(FullScreen), FullScreen),
+            Window
+        );
+        assert_eq!(link_mode(None, Some(Freeform), FullScreen), Freeform);
+        assert_eq!(link_mode(None, None, Window), Window);
+    }
+
     /// Windows may open the `ms-screenclip:` link for a press the keyboard hook
     /// already took. That press starts one capture; a link later on is a press of its
     /// own. Headless: a capture taken up is counted and goes no further.
@@ -10842,8 +11073,14 @@ mod tests {
         );
         assert_eq!(std::fs::read(&first).unwrap(), before, "the first is kept");
         assert_ne!(std::fs::read(&second).unwrap(), before);
-        // A recording's file: the helper makes it at the name Core gives.
+        // A recording's file: Core takes the name with an empty file, and the helper writes
+        // there.
         let clip = crate::record_flow::clip_path(&dir, when);
+        assert_eq!(
+            std::fs::metadata(&clip).unwrap().len(),
+            0,
+            "the name is taken"
+        );
         std::fs::write(&clip, b"first clip").unwrap();
         let next = crate::record_flow::clip_path(&dir, when);
         assert_eq!(
@@ -10851,6 +11088,12 @@ mod tests {
             "Screen Recording 2026-10-25 023000 (2).mp4"
         );
         assert_eq!(std::fs::read(&clip).unwrap(), b"first clip");
+        // A name taken and not written yet is held too: the next recording passes it by.
+        let third = crate::record_flow::clip_path(&dir, when);
+        assert_eq!(
+            third.file_name().unwrap(),
+            "Screen Recording 2026-10-25 023000 (3).mp4"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

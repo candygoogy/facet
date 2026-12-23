@@ -340,3 +340,34 @@ fn first_turn() {
     report("first_turn_first_frame", &mut first);
     report("second_turn_first_frame", &mut second);
 }
+
+/// Opening the main window at each view, headless: from making its view to the end of its
+/// first frame (layout, prepaint and paint on this thread; GPUI's window, the GPU and the
+/// present are not included). The first open in each app pays for its text caches; the
+/// figures are over all opens.
+#[test]
+#[ignore = "a measurement: run it in a release build, see the file's head"]
+fn open_times() {
+    let opens = [
+        ("home", Open::Home),
+        ("general", Open::Settings(Some(Page::General))),
+        ("shortcuts", Open::Settings(Some(Page::Shortcuts))),
+        ("screenshots", Open::Settings(Some(Page::Screenshots))),
+        ("recording", Open::Settings(Some(Page::Recording))),
+        ("text", Open::Settings(Some(Page::Text))),
+        ("about", Open::Settings(Some(Page::About))),
+    ];
+    let mut times: Vec<Vec<Duration>> = vec![Vec::new(); opens.len()];
+    for _ in 0..9 {
+        for (ix, (_, at)) in opens.iter().enumerate() {
+            with_app(|cx| {
+                let start = Instant::now();
+                let (_main, _cx, _core) = open(cx, *at);
+                times[ix].push(start.elapsed());
+            });
+        }
+    }
+    for ((name, _), mut t) in opens.iter().zip(times) {
+        report(&format!("open_{name}"), &mut t);
+    }
+}

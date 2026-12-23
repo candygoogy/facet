@@ -1586,7 +1586,7 @@ fn remux_if_room(
 ) -> Remux {
     let folder = path.parent().unwrap_or(Path::new(""));
     // One remux of the file at a time (a clip window may open it meanwhile).
-    let _lock = match crate::remux::RemuxLock::take(path, cancelled) {
+    let _lock = match crate::remux::RemuxLock::take(path, crate::remux::LOCK_WAIT, cancelled) {
         Ok(l) => l,
         Err(MediaError::Cancelled) => return Remux::Cancelled,
         Err(e) => {
@@ -1764,7 +1764,14 @@ fn frame_thread(
             );
             (made, Some(primed))
         });
-        let writer = made?.0;
+        let writer = match made {
+            Ok(w) => w.0,
+            Err(e) => {
+                // The name Core took for this recording, empty or partly written: it goes.
+                remove_clip(&job.out_path);
+                return Err(e);
+            }
+        };
         let kind = writer.kind();
         let first = Arc::clone(&ctx.first);
         let out = match WriterOut::new(writer, &g, first, job.thumbnail_path.clone()) {

@@ -44,12 +44,12 @@ fn unveil_skip_wanted(value: Option<&std::ffi::OsStr>) -> bool {
     value.is_some_and(|v| v == "1")
 }
 
-/// Opt-in env switch (`SNIP_UNVEIL_SKIP=1`) to skip `frame_drawn` before unveiling when
+/// Opt-in env switch (`SNIP_UNVEIL_SKIP=1`, builds with test hooks only) to skip `frame_drawn` before unveiling when
 /// `Window::marks_clean` proved the previous front buffer is transparent `[0, 0, 0, 0]`, for
 /// screen A/B verification. Off by default.
 pub(super) fn unveil_skip_enabled() -> bool {
     static SKIP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *SKIP.get_or_init(|| unveil_skip_wanted(std::env::var_os("SNIP_UNVEIL_SKIP").as_deref()))
+    *SKIP.get_or_init(|| unveil_skip_wanted(snip_win::test_var_os!("SNIP_UNVEIL_SKIP").as_deref()))
 }
 
 /// Waits, for at most [`UNVEIL_WAIT`], until the graphics card has drawn the marks' frame
@@ -1518,6 +1518,15 @@ impl State {
                     t.commit_done_qpc = Some(vblank_guard::qpc_now());
                 }
             }
+            // Nothing to show on this window at this pass of a drag, its signal already taken:
+            // the next moves leave it to the compositor clock's next frame
+            // ([`window_waits_frame_driven`]).
+            w.idle_paced_at = (frame_driven
+                && w.signal_taken
+                && !presented_marks
+                && !commit
+                && !underlay_painted)
+                .then_some(now);
             // A frame of the fade, with its swap chain's statistics, or the one that started
             // it (not sampled: it is the show's first frame, whose time counts); what the
             // thread did before it goes with it.
@@ -1723,10 +1732,11 @@ impl State {
                 .session
                 .as_ref()
                 .map(|s| (s.activation, s.full_screen_game));
+            let pointer = self.session.as_ref().and_then(|s| s.last_pointer);
             let mut all_wait = true;
             let mut armed_cooldown = false;
             for w in &mut self.windows {
-                if window_waits_frame_driven(w, now, taker, game_ctx) {
+                if window_waits_frame_driven(w, now, taker, game_ctx, pointer) {
                     if skip_len < STACK_SKIP {
                         skip_stack[skip_len] = w.hwnd;
                         skip_len += 1;
@@ -2165,6 +2175,7 @@ fn window_waits_frame_driven(
     now: Instant,
     taker: Taker,
     game_ctx: Option<(super::Activation, Option<Option<Rect>>)>,
+    pointer: Option<Point>,
 ) -> bool {
     let shown_yet = w.picture_shown || w.marks.presented.is_some();
     if !shown_yet {
@@ -2191,9 +2202,13 @@ fn window_waits_frame_driven(
         .vblank
         .nominal_period()
         .unwrap_or(Duration::from_millis(16));
-    let waits_for_clock = w.signal_taken
-        && w.underlay_paced_at
-            .is_some_and(|at| now.saturating_duration_since(at) < underlay_period);
+    let recent = |at: Option<Instant>| {
+        at.is_some_and(|at| now.saturating_duration_since(at) < underlay_period)
+    };
+    // An idle window waits so only while the pointer is on another monitor: the one under
+    // the pointer answers a move at once, as before.
+    let idle = pointer.is_some_and(|p| !w.monitor.bounds.contains(p)) && recent(w.idle_paced_at);
+    let waits_for_clock = w.signal_taken && (recent(w.underlay_paced_at) || idle);
     (waits_for_marks || waits_for_clock) && !w.commit_pending && !input_due
 }
 

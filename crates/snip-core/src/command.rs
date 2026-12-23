@@ -106,6 +106,21 @@ pub const USAGE: &str = "usage: facet [capture [rectangle|window|full-screen|fre
                          | resume | quit | screenclip on|off|status \
                          | --uri <ms-screenclip link> | uninstall-cleanup]";
 
+/// Whether `command` is taken when it arrives through the single-instance window, which
+/// cannot tell who sent it (any program on the desktop, another account's too, can send
+/// to it). What a link launch or a plain start needs is; quitting, pausing and the
+/// Win+Shift+S switch come only over the pipe, which checks the sender. A later launch
+/// sends those over the pipe first, and waits for it while Core is starting.
+pub fn window_may_carry(command: &Command) -> bool {
+    !matches!(
+        command,
+        Command::Pause
+            | Command::Resume
+            | Command::Quit
+            | Command::Screenclip(Switch::On | Switch::Off)
+    )
+}
+
 /// Reads the arguments after the program name.
 pub fn parse_command(args: &[String]) -> Result<Command, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -222,6 +237,22 @@ mod tests {
 
     fn args(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn the_window_carries_links_and_starts_but_not_quit_pause_or_the_switch() {
+        for line in ["", "capture", "record", "home", "--uri ms-screenclip:"] {
+            assert!(
+                window_may_carry(&parse_command(&args(line)).unwrap()),
+                "{line}"
+            );
+        }
+        for line in ["quit", "pause", "resume", "screenclip on", "screenclip off"] {
+            assert!(
+                !window_may_carry(&parse_command(&args(line)).unwrap()),
+                "{line}"
+            );
+        }
     }
 
     #[test]

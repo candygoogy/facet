@@ -10,6 +10,10 @@
 //! [`snip_win::TEST_HOOKS_MARKER`] ([`has_hooks_marker`]): `cargo xtask check` builds the
 //! programs both ways and wants the marker in the tools' build and not in the shipped one,
 //! and the tools refuse to start a test copy whose programs lack it.
+//!
+//! The guard also wants no path with a drive letter in them ([`drive_paths`]): the
+//! installer's flags remap every folder source code comes from, so one is a folder of the PC
+//! the programs were built on.
 
 /// The shipped programs the guard scans, in the release folder.
 pub const PROGRAMS: [&str; 3] = ["facet.exe", "facet-ui.exe", "facet-video.exe"];
@@ -64,6 +68,68 @@ pub fn snip_names(bytes: &[u8]) -> Vec<String> {
     names.sort_unstable();
     names.dedup();
     names
+}
+
+/// What the installer's flags remap source folders to. A literal that ends in a letter and
+/// a colon may stand right before one, which then reads like a drive's path.
+const REMAPPED: [&str; 3] = ["/facet", "/cargo", "/rustc"];
+/// Windows' own folder, which libraries name in their source; the same on every PC.
+const WINDOWS: &str = r"C:\Windows\";
+
+/// A character of a file or folder name, as far as [`drive_paths`] reads one.
+fn path_char(c: u8) -> bool {
+    c.is_ascii_alphanumeric() || b"._- +@()~".contains(&c)
+}
+
+/// Every path in `bytes` that starts at a drive letter and goes at least two names deep
+/// (`X:\folder\name`, either separator, the second name at least 3 characters, which random
+/// bytes do not make), as UTF-8 or as UTF-16LE, once each, sorted. String literals sit next
+/// to each other without a separator, so what stands before the letter does not matter.
+/// Left out: remapped folders ([`REMAPPED`]) and [`WINDOWS`].
+pub fn drive_paths(bytes: &[u8]) -> Vec<String> {
+    let mut found = Vec::new();
+    for (colon, _) in bytes.iter().enumerate().filter(|(_, b)| **b == b':') {
+        for step in [1, 2] {
+            // The character `n` places after the colon; `None` when it is no character of
+            // this width.
+            let at = |n: usize| {
+                let i = colon + n * step;
+                let c = *bytes.get(i)?;
+                (step == 1 || bytes.get(i + 1) == Some(&0)).then_some(c)
+            };
+            let Some(letter) = colon.checked_sub(step).map(|i| bytes[i]) else {
+                continue;
+            };
+            let wide_letter = step == 1 || bytes[colon - 1] == 0;
+            let separator = |n| at(n).is_some_and(|c| c == b'\\' || c == b'/');
+            if !letter.is_ascii_alphabetic() || !wide_letter || !separator(1) {
+                continue;
+            }
+            let name = |from: usize| {
+                (from..)
+                    .take_while(|&n| at(n).is_some_and(path_char))
+                    .count()
+            };
+            let first = name(2);
+            if first == 0 || !separator(2 + first) || name(3 + first) < 3 {
+                continue;
+            }
+            let rest = (1..)
+                .map_while(at)
+                .take_while(|&c| path_char(c) || c == b'\\' || c == b'/');
+            let path: String = [letter, b':']
+                .into_iter()
+                .chain(rest)
+                .map(char::from)
+                .collect();
+            if !path.starts_with(WINDOWS) && !REMAPPED.iter().any(|r| path[2..].starts_with(r)) {
+                found.push(path);
+            }
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
 }
 
 /// Whether `bytes` (a program) holds [`snip_win::TEST_HOOKS_MARKER`]: it was built with
@@ -173,6 +239,32 @@ mod tests {
             snip_names(&bytes),
             ["SNIP_DATA_DIR", "SNIP_UI_MEASURE", "SNIP_X1_Y"]
         );
+    }
+
+    #[test]
+    fn local_paths_are_found_as_utf8_and_as_utf16_and_remapped_ones_are_not() {
+        let mut bytes = b"panickedQ:\\tools\\rust\\lib/core/str.rs\0R:/b/cargo/x.rs\0".to_vec();
+        for c in "zS:\\src\\facet\0".encode_utf16() {
+            bytes.extend(c.to_le_bytes());
+        }
+        assert_eq!(
+            drive_paths(&bytes),
+            [
+                r"Q:\tools\rust\lib/core/str.rs",
+                "R:/b/cargo/x.rs",
+                r"S:\src\facet"
+            ]
+        );
+        for clean in [
+            &b"/rustc/src/library/core/str.rs /cargo/registry/src/x"[..],
+            b"https://github.com/candygoogy/facet",
+            b"of:/cargo\\registry\\src C:\\Windows\\Fonts",
+            b"A:\\$,uSI N:\\:k:y: E:\\$|tVA x:\\a\\b :\\ab\\cde",
+            b":",
+            b"",
+        ] {
+            assert!(drive_paths(clean).is_empty(), "{:?}", drive_paths(clean));
+        }
     }
 
     #[test]

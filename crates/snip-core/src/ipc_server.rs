@@ -22,6 +22,11 @@ use crate::command::{Command, Switch, mode_from_name, name_from_mode};
 
 /// How often [`keep_ipc`] tries again to listen.
 const LISTEN_RETRY: Duration = Duration::from_secs(3);
+/// After this many failed tries in a row the user is told once ([`NO_PIPE`]); the tries go on.
+const TRIES_BEFORE_TELLING: u32 = 5;
+/// What the user is told when Core still cannot listen: its windows and its helper cannot
+/// reach it until then.
+pub(crate) const NO_PIPE: &str = "Facet’s windows cannot reach it. Restart Facet";
 
 /// The pipe of this session's Core ([`session_pipe_name`]), for the data folder that
 /// `SNIP_DATA_DIR` names, if any: a test copy's pipe is its own, and a test's `snip quit`
@@ -102,6 +107,7 @@ fn lock(m: &Mutex<Kept>) -> std::sync::MutexGuard<'_, Kept> {
 
 fn retry_listen(state: &(Mutex<Kept>, Condvar), app: &Arc<AppHandle>) {
     let (kept, wake) = state;
+    let mut failed = 0u32;
     loop {
         let guard = lock(kept);
         let (guard, _) = wake
@@ -120,6 +126,11 @@ fn retry_listen(state: &(Mutex<Kept>, Condvar), app: &Arc<AppHandle>) {
                 guard.server = Some(server);
             }
             return;
+        }
+        failed += 1;
+        if failed == TRIES_BEFORE_TELLING {
+            error!("pipe: still cannot listen; the user is told");
+            let _ = app.call(App::tell_no_pipe);
         }
     }
 }

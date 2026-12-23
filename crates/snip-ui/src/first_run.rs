@@ -16,7 +16,7 @@
 //! footer with Done; the whole page fits the window without scrolling.
 //!
 //! Entrance: from its first frame, the header and then each group's rows rise into place one
-//! after the other, as Settings' rows do when it drills in ([`drill::stagger`]). The footer
+//! after the other as the window opens ([`drill::stagger`]). The footer
 //! stays put, and input is never held back. With Windows' "Animation effects" off the page
 //! shows at once.
 

@@ -43,7 +43,7 @@ features = [
 
 [dev-dependencies.windows]
 workspace = true
-features = ["Win32_System_LibraryLoader"]
+features = ["Win32_System_LibraryLoader", "Win32_System_ProcessStatus", "Win32_System_Threading"]
 
 [lints]
 workspace = true

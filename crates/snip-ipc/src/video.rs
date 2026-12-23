@@ -160,6 +160,13 @@ pub fn clip_path_allowed(path: &Path, recordings_folder: &Path) -> bool {
     path_is_inside(path, recordings_folder, "mp4")
 }
 
+/// True when the helper may write a job's clip at `path`: nothing is there, or only the
+/// empty file Core makes to take the name as it sends the job. A file that holds anything is
+/// not this recording's: it would be replaced, and a discard would then delete it.
+pub fn clip_name_is_free(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).map_or(true, |m| m.is_file() && m.len() == 0)
+}
+
 /// The folder, inside Facet's data folder, of the recordings made while `[recording]
 /// auto_save` is off: they are copied to the clipboard instead of saved, and removed once
 /// they are a day old.
@@ -332,6 +339,15 @@ pub enum VideoRequest {
     },
     /// Core is quitting: stop and keep the file.
     Finish,
+    /// What Start would record now (the overlay's settled selection), sent to a helper
+    /// started ahead before the job: it makes its encoder for that size meanwhile. Only a
+    /// hint; the job decides.
+    Expect {
+        /// What would be recorded.
+        target: Target,
+        /// Frames per second: 30 or 60.
+        fps: u8,
+    },
 }
 
 /// The helper's answer.

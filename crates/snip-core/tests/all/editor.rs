@@ -274,9 +274,10 @@ fn editor_save_says_file_saved() {
         &e,
         &[on_picture(&e, 50.0, 50.0), on_picture(&e, 150.0, 90.0)],
     );
-    // More, Save: over the file, no dialog.
+    // More, Save: over the file, no dialog, written on a thread of its own.
     click(&e, ControlId::More);
     click(&e, ControlId::MoreSave);
+    assert!(pump_until(Duration::from_secs(10), || e.toast().is_some()));
     assert!(dir.join("shot.png").is_file());
     assert!(!e.is_modified());
     assert_eq!(e.toast().as_deref(), Some("File saved"));
@@ -287,6 +288,7 @@ fn editor_save_says_file_saved() {
     f.file_saved(blocked.join("shot.png"));
     click(&f, ControlId::More);
     click(&f, ControlId::MoreSave);
+    assert!(pump_until(Duration::from_secs(10), || f.toast().is_some()));
     assert_eq!(f.toast().as_deref(), Some("Couldn’t save that image"));
     let _ = std::fs::remove_dir_all(&dir);
 }

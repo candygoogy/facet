@@ -1243,6 +1243,12 @@ struct Window {
     /// matching `marks` present, so 1-8 kHz mouse moves coalesce until the compositor clock's
     /// next refresh instead of flooding `BeginDraw`/`Commit`.
     underlay_paced_at: Option<Instant>,
+    /// When a pass during a frame-driven drag last found this window, its frame signal
+    /// already taken, with nothing to show (no present, no commit): until the compositor
+    /// clock's next frame (or a refresh later), further moves with the pointer on another
+    /// monitor leave it to that frame instead of working out its frame again, so an idle
+    /// second monitor costs one look a refresh, not one a move.
+    idle_paced_at: Option<Instant>,
     /// Deadline until which an unfocused game output holds subsequent presents after a
     /// non-unveil `SyncInterval = 0` present so an immediate DXGI `frame_waitable` re-signal
     /// or early pointer move cannot present again inside the same nominal refresh. Kept across
@@ -1335,6 +1341,7 @@ impl Window {
         self.drawing_dirty.clear();
         self.underlay.forget();
         self.underlay_paced_at = None;
+        self.idle_paced_at = None;
         self.hint.forget();
         self.immediate_cooldown_until = None;
     }
@@ -3510,6 +3517,36 @@ impl Overlay {
         })
     }
 
+    /// What Start would record now, once the selection has settled (no drag and no handle
+    /// held), on the Record side or in combined capture mode: lets Core have the helper make
+    /// its encoder for this size before Start. `None` otherwise, and while the state is in
+    /// use. Reads only.
+    pub fn settled_record_selection(&self) -> Option<crate::record_flow::RecordSelection> {
+        let s = self.state.try_borrow().ok()?;
+        let session = s.session.as_ref()?;
+        let combined = matches!(
+            session.mode,
+            SessionMode::Snip {
+                unified_overlay: true,
+                ..
+            }
+        );
+        if !(session.is_recording() || combined) {
+            return None;
+        }
+        let sel = &session.selection;
+        if sel.dragging_anchor().is_some()
+            || sel.adjusting().is_some()
+            || sel.dragging_rect().is_some()
+            || sel.mode() == Mode::Freeform
+        {
+            return None;
+        }
+        let region = sel.region()?;
+        let monitors = s.layout.monitors().iter().map(|m| m.bounds).collect();
+        record::record_selection(region, sel.mode(), sel.picked_window(), monitors)
+    }
+
     /// Whether the last `OverlayResult::Record` came from the dedicated Record Start bar
     /// (`true`) or from combined capture mode (`false`).
     pub fn take_record_from_start_bar(&mut self) -> bool {
@@ -4541,6 +4578,7 @@ impl State {
                 took: None,
                 presented_at: None,
                 underlay_paced_at: None,
+                idle_paced_at: None,
                 immediate_cooldown_until: None,
                 deferred: None,
                 signal_seen: None,
@@ -11596,6 +11634,7 @@ impl State {
                 || (signalled.is_some() && w.pacer().frame_waitable() == signalled)
             {
                 w.underlay_paced_at = None;
+                w.idle_paced_at = None;
             }
             // The wait took this signal: the display can take a frame, whether or not this
             // window paints one now (the next input may paint it at once).

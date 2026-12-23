@@ -17,7 +17,7 @@ use snip_geometry::Rect;
 use snip_geometry::video::{even_size, uses_hardware_encoder};
 use snip_ipc::{
     JobError, RecState, RecordJob, Server, StopReason, Target, VideoProtocol, VideoReply,
-    VideoRequest, clip_path_allowed, validate, video_pipe_name,
+    VideoRequest, clip_name_is_free, clip_path_allowed, validate, video_pipe_name,
 };
 use snip_media::{
     Armed, GraphicsDevice, MediaDevice, MediaError, Recorder, RecorderHooks, Summary,
@@ -512,9 +512,9 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
     // made at the same time as the UI renderer's below; the encoder warms once the renderer
     // is there, so loading its DLLs does not hold up the helper's ready time.
     let (ui_ready, ui_ready_rx) = mpsc::channel::<()>();
-    let prewarm = match launch {
-        Launch::Record => spawn_prewarm_thread(Some(ui_ready_rx)),
-        Launch::Clip(_) => None,
+    let (prewarm, expect) = match launch {
+        Launch::Record => spawn_prewarm_thread(Some(ui_ready_rx)).unzip(),
+        Launch::Clip(_) => (None, None),
     };
     let renderer = match GraphicsDevice::new()
         .map_err(|e| e.to_string())
@@ -546,6 +546,7 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
         // The media device and the encoder warming since the start,
         // during the 3-4 s `ahead` window while Core waits for the user to click Start.
         app.prewarmed = prewarm;
+        app.expect = expect;
         app.warm_due = true;
     }
     // Deferred past `open_clip` so clip cold open does not contend with the leftover sweep.
@@ -557,16 +558,24 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
     0
 }
 
+/// The media device the pre-warm thread makes, handed over once made.
+type Prewarmed = Receiver<Result<Arc<MediaDevice>, MediaError>>;
+/// To the pre-warm thread: the size and rate the selection would record.
+type Expecting = Sender<(snip_geometry::Size, u8)>;
+
 /// A thread that makes the process's media device ([`media_device`]: the recorder's, kept
 /// afterwards for the clip player and the trim strip), hands it over at once (the receiver
 /// returned; `None` without a thread), then warms the encoder on the same device
 /// ([`warm_encoder`]) once `ui_ready` says the UI renderer is made (or is dropped; at most
 /// [`PREWARM_UI_WAIT`] later). A prepare that comes meanwhile waits for the warm-up only if
 /// its writer is for the same size and rate (bounded; otherwise it makes its own).
-fn spawn_prewarm_thread(
-    ui_ready: Option<Receiver<()>>,
-) -> Option<Receiver<Result<Arc<MediaDevice>, MediaError>>> {
+///
+/// The sender returned takes the size and rate Core says the selection would record
+/// ([`VideoRequest::Expect`]): the writer kept is made again for the latest one, one at a
+/// time, until the sender is dropped (at Start).
+fn spawn_prewarm_thread(ui_ready: Option<Receiver<()>>) -> Option<(Prewarmed, Expecting)> {
     let (tx, rx) = mpsc::channel();
+    let (expect_tx, expect_rx) = mpsc::channel::<(snip_geometry::Size, u8)>();
     let spawned = std::thread::Builder::new()
         .name("facet-rec-prewarm".into())
         .spawn(move || {
@@ -586,7 +595,11 @@ fn spawn_prewarm_thread(
                 let _ = ui.recv_timeout(PREWARM_UI_WAIT);
             }
             let t = Instant::now();
-            let expected = last_record_size();
+            // What Core said the selection records, if it said so already; else the last
+            // recording's size.
+            let expected = latest(&expect_rx, None)
+                .filter(|&(size, _)| uses_hardware_encoder(size))
+                .or_else(last_record_size);
             let warm = match expected {
                 Some((size, fps)) => warm_encoder_for(media.device(), size, fps),
                 None => warm_encoder(media.device()),
@@ -598,8 +611,40 @@ fn spawn_prewarm_thread(
                 error = warm.as_ref().err().map(ToString::to_string),
                 "recorder encoder warmed"
             );
+            let mut kept = expected;
+            while let Ok(first) = expect_rx.recv() {
+                let Some((size, fps)) = latest(&expect_rx, Some(first)) else {
+                    continue;
+                };
+                if kept == Some((size, fps)) {
+                    continue;
+                }
+                let t = Instant::now();
+                let warm = warm_encoder_for(media.device(), size, fps);
+                if warm.as_ref().is_ok_and(|h| *h) {
+                    kept = Some((size, fps));
+                }
+                info!(
+                    ms = t.elapsed().as_millis() as u64,
+                    w = size.w,
+                    h = size.h,
+                    fps,
+                    hardware = warm.as_ref().is_ok_and(|h| *h),
+                    error = warm.as_ref().err().map(ToString::to_string),
+                    "recorder encoder made again for the selection"
+                );
+            }
         });
-    spawned.ok().map(|_| rx)
+    spawned.ok().map(|_| (rx, expect_tx))
+}
+
+/// The newest of `first` and what `rx` holds now (older ones are passed over).
+fn latest<T>(rx: &Receiver<T>, first: Option<T>) -> Option<T> {
+    let mut newest = first;
+    while let Ok(t) = rx.try_recv() {
+        newest = Some(t);
+    }
+    newest
 }
 
 /// The file in Core's data folder that holds the last recording's size and rate, for the
@@ -741,7 +786,10 @@ struct App {
     /// The media device ([`media_device`]) being made at a recording launch, ahead of
     /// `Start`, so the prepare skips cold D3D11 + Media Foundation setup while keeping the
     /// recorder decoupled from the UI renderer.
-    prewarmed: Option<Receiver<Result<Arc<MediaDevice>, MediaError>>>,
+    prewarmed: Option<Prewarmed>,
+    /// To the pre-warm thread: the size and rate the selection would record
+    /// ([`VideoRequest::Expect`]). Dropped at Start, which ends the thread's listening.
+    expect: Option<Expecting>,
     quit: bool,
 }
 
@@ -799,6 +847,7 @@ impl App {
             framed: false,
             cold_start_logged: false,
             prewarmed: None,
+            expect: None,
             quit: false,
         }
     }
@@ -1066,12 +1115,31 @@ impl App {
                 VideoReply::Ok
             }
             VideoRequest::OpenClip { path } => self.open_clip(path),
+            VideoRequest::Expect { target, fps } => {
+                self.expect_size(&target, fps);
+                VideoReply::Ok
+            }
             VideoRequest::Finish => {
                 self.finish(reply);
                 return;
             }
         };
         let _ = reply.send(answer);
+    }
+
+    /// Core's word on what Start would record ([`VideoRequest::Expect`]): handed to the
+    /// pre-warm thread, which makes the writer kept again for its size. Ignored once a job
+    /// came, and by a helper with no pre-warm thread (started for a clip).
+    fn expect_size(&mut self, target: &Target, fps: u8) {
+        if self.job.is_some() || !matches!(fps, 30 | 60) {
+            return;
+        }
+        let size = snip_media::expected_video_size(target);
+        if let Some(tx) = &self.expect
+            && tx.send((size, fps)).is_err()
+        {
+            self.expect = None;
+        }
     }
 
     /// Whether the active job runs in quiet game mode (no recording chrome windows, no
@@ -1255,9 +1323,9 @@ impl App {
                 reason: job_refusal(e).into(),
             };
         }
-        // Core always names a free file; a job naming one that exists would replace it,
-        // and a discard would then delete it.
-        if job.out_path.exists() {
+        // Core names a file it just made, empty, or a free name; a job naming any other file
+        // would replace it, and a discard would then delete it.
+        if !clip_name_is_free(&job.out_path) {
             warn!("job refused: its file exists");
             return VideoReply::Refused {
                 reason: "The recording's file exists already".into(),
@@ -1569,6 +1637,8 @@ impl App {
         // (2026-12-11, 1080p60 recording beside a 1080p60 or 4K60 clip playing, 3 rounds)
         // it drops no frame either way and submits as fast as on a device of its own.
         let prewarmed = self.prewarmed.take();
+        // No writer is made again after this: the job's own is being made.
+        self.expect = None;
         let (tx, waker) = (self.tx.clone(), self.waker);
         let spawned = std::thread::Builder::new()
             .name("facet-video-prepare".into())

@@ -50,7 +50,7 @@ use snip_render::{
 };
 use snip_win::{RecycleError, WinError};
 use tracing::{info, warn};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ValidateRect};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -1561,21 +1561,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
         if msg == WM_DPICHANGED
             && let Some(cell) = ptr.as_ref()
         {
-            // SAFETY: for WM_DPICHANGED, lParam points to the suggested window rectangle.
-            let r = *(lp.0 as *const RECT);
+            let Some(change) = snip_win::message_data::dpi_change(wp, lp) else {
+                return LRESULT(0);
+            };
             if let Ok(mut s) = cell.try_borrow_mut() {
-                s.scale = ((u32::from((wp.0 & 0xffff) as u16) * 100 + 48) / 96).clamp(100, 500);
+                s.scale = change.scale;
             }
-            // With the state free, so the WM_GETMINMAXINFO and WM_SIZE this sends reach it.
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            if let Some(r) = change.place {
+                // With the state free, so the WM_GETMINMAXINFO and WM_SIZE this sends reach it.
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             if let Ok(mut s) = cell.try_borrow_mut() {
                 s.rescaled();
             }
@@ -2685,11 +2688,10 @@ impl State {
             },
             self.scale * 96 / 100,
         );
-        // SAFETY: for WM_GETMINMAXINFO, lParam points to a live MINMAXINFO.
-        if let Some(info) = unsafe { (lp.0 as *mut MINMAXINFO).as_mut() } {
+        snip_win::message_data::update::<MINMAXINFO>(lp, |info| {
             info.ptMinTrackSize.x = outer.right - outer.left;
             info.ptMinTrackSize.y = outer.bottom - outer.top;
-        }
+        });
     }
 
     fn track_leave(&mut self) {

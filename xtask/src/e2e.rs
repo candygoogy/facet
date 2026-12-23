@@ -1,4 +1,4 @@
-//! `cargo xtask e2e [--debug] [--unfocused] [--only zones] [--dir <folder>]`: builds `facet.exe`,
+//! `cargo xtask e2e [--debug] [--unfocused] [--only zones] [--dir <folder>] [--build-only]`: builds `facet.exe`,
 //! `facet-video.exe` (the recording helper, beside it), `facet-ui.exe` (the windows helper,
 //! beside it too), `pattern.exe` and the harness,
 //! optimised as `cargo xtask bench` and `cargo xtask smooth` build them (`--debug`: a debug
@@ -45,7 +45,7 @@ const SHIPPED_INVOCATIONS: &[&[&str]] = &[&["snip-core", "snip-video"], &["snip-
 /// The installer's release flags (`installer/build.ps1`): the C runtime linked in, local
 /// paths remapped, line-table debug info kept for the PDBs, deterministic link. Keep the two
 /// lists the same: `shipped_flags_match_the_installer` checks the fixed ones.
-pub fn shipped_rustflags(root: &Path, cargo_home: &Path) -> Vec<String> {
+pub fn shipped_rustflags(root: &Path, cargo_home: &Path, sysroot: &Path) -> Vec<String> {
     vec![
         "-C".to_owned(),
         "target-feature=+crt-static".to_owned(),
@@ -59,12 +59,34 @@ pub fn shipped_rustflags(root: &Path, cargo_home: &Path) -> Vec<String> {
         "link-arg=/Brepro".to_owned(),
         "-C".to_owned(),
         "link-arg=/PDBALTPATH:%_PDB%".to_owned(),
+        format!(
+            "--remap-path-prefix={}\\lib\\rustlib\\src\\rust=/rustc/src",
+            windows_path(sysroot)
+        ),
     ]
 }
 
 /// `p` with backslashes, as PowerShell's `Split-Path` hands it to the installer's remaps.
 fn windows_path(p: &Path) -> String {
     p.to_string_lossy().replace('/', "\\")
+}
+
+/// The toolchain's folder, as the installer finds it: `rustc --print sysroot`, run in the
+/// repository so that its `rust-toolchain.toml` counts.
+fn sysroot(root: &Path) -> Result<PathBuf, String> {
+    let out = Command::new("rustc")
+        .args(["--print", "sysroot"])
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("cannot run `rustc --print sysroot`: {e}"))?;
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !out.status.success() || path.is_empty() {
+        return Err(format!(
+            "`rustc --print sysroot` exited with {}",
+            out.status
+        ));
+    }
+    Ok(PathBuf::from(path))
 }
 
 /// Cargo's home, as the installer finds it: `CARGO_HOME`, else `%USERPROFILE%\.cargo`.
@@ -128,7 +150,7 @@ fn release_args(target_dir: &str, packages: &[&str], hooks: bool) -> Vec<String>
 pub fn build_shipped(cargo: &OsString, root: &Path, hooks: bool) -> Result<PathBuf, String> {
     let dir = root.join("target").join("crt-static");
     let dir_arg = dir.to_string_lossy().into_owned();
-    let flags = shipped_rustflags(root, &cargo_home());
+    let flags = shipped_rustflags(root, &cargo_home(), &sysroot(root)?);
     for packages in SHIPPED_INVOCATIONS {
         let args = release_args(&dir_arg, packages, hooks);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -176,7 +198,7 @@ pub fn verify_hooks(dir: &Path, hooks: bool) -> Result<(), String> {
 pub fn build(cargo: &OsString, root: &Path, release: bool) -> Result<Programs, String> {
     let target = if release {
         let dir = build_shipped(cargo, root, true)?;
-        let flags = shipped_rustflags(root, &cargo_home());
+        let flags = shipped_rustflags(root, &cargo_home(), &sysroot(root)?);
         let target_dir = root.join("target").join("crt-static");
         let args = release_args(&target_dir.to_string_lossy(), &["snip-e2e"], false);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -229,7 +251,7 @@ pub fn run_harness(
 }
 
 const USAGE: &str =
-    "usage: cargo xtask e2e [--debug] [--unfocused] [--only zones] [--dir <folder>]";
+    "usage: cargo xtask e2e [--debug] [--unfocused] [--only zones] [--dir <folder>] [--build-only]";
 
 /// What the command line asks for: the scratch folder, whether to build optimised, and
 /// the arguments handed to the harness (`--unfocused`, `--only zones`).
@@ -252,8 +274,21 @@ fn parse(args: &[String]) -> Result<(PathBuf, bool, Vec<OsString>), String> {
 
 /// `cargo xtask e2e [--debug] [--unfocused] [--only zones] [--dir <folder>]`.
 pub fn e2e(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), String> {
-    let (dir, release, extra) = parse(args)?;
+    // `--build-only`: build the programs and print their folder, for a run elsewhere (a
+    // virtual machine or a hosted runner) where the harness is started by hand.
+    let build_only = args.iter().any(|a| a == "--build-only");
+    let args: Vec<String> = args
+        .iter()
+        .filter(|a| *a != "--build-only")
+        .cloned()
+        .collect();
+    let (dir, release, extra) = parse(&args)?;
     let programs = build(cargo, root, release)?;
+    if build_only {
+        let folder = programs.snip.parent().unwrap_or(Path::new("."));
+        println!("{}", folder.display());
+        return Ok(());
+    }
     run_harness(&programs, "e2e", &dir, &extra)
 }
 
@@ -271,9 +306,19 @@ mod tests {
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../installer/build.ps1"),
         )
         .unwrap();
-        let flags = shipped_rustflags(Path::new("D:/w/facet"), Path::new("C:\\cargo"));
+        let flags = shipped_rustflags(
+            Path::new("D:/w/facet"),
+            Path::new("C:\\cargo"),
+            Path::new("C:/rust/1.x"),
+        );
         assert_eq!(flags[2], "--remap-path-prefix=D:\\w\\facet=/facet");
         assert_eq!(flags[3], "--remap-path-prefix=C:\\cargo=/cargo");
+        assert_eq!(
+            flags[12],
+            "--remap-path-prefix=C:\\rust\\1.x\\lib\\rustlib\\src\\rust=/rustc/src"
+        );
+        assert!(script.contains("\"--remap-path-prefix=$librarySource=/rustc/src\""));
+        assert!(script.contains("'\\lib\\rustlib\\src\\rust'"));
         // Every fixed flag is in the installer's list, quoted as PowerShell writes it.
         for f in flags.iter().filter(|f| !f.starts_with("--remap")) {
             assert!(
@@ -281,7 +326,7 @@ mod tests {
                 "{f} is not in build.ps1"
             );
         }
-        assert_eq!(flags.len(), 12);
+        assert_eq!(flags.len(), 13);
         for p in SHIPPED {
             assert!(
                 script.contains(&format!("Crate = '{p}'")),

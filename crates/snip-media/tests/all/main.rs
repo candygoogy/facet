@@ -6,6 +6,7 @@ mod convert;
 mod encoder;
 mod finish;
 mod gif;
+mod measure;
 mod player;
 mod recorder;
 mod source;
