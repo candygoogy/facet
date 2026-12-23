@@ -1501,7 +1501,8 @@ mod tests {
         };
         // A full-HD screen with three codes of different sizes, as a page shows them; then
         // a 4K screen with twelve, staggered.
-        let layouts: [(u32, u32, Vec<(usize, usize, usize)>); 2] = [
+        type Layout = (u32, u32, Vec<(usize, usize, usize)>);
+        let layouts: [Layout; 2] = [
             (
                 1920,
                 1080,
