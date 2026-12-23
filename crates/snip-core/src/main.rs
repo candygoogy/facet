@@ -117,6 +117,11 @@ fn main() -> ExitCode {
     };
     let command = match parse_command(&args) {
         Ok(c) => c,
+        // A link comes from outside: its text is never shown back.
+        Err(e) if args.first().is_some_and(|a| a == "--uri") => {
+            print_to_console(&format!("facet: {e}\n"));
+            return ExitCode::from(2);
+        }
         Err(e) => {
             message(&format!("{e}\n\n{USAGE}"));
             return ExitCode::from(2);
