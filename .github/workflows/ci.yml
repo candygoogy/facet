@@ -236,23 +236,61 @@ jobs:
         shell: pwsh
         run: .\installer\build.ps1 -SkipCheck -CiStage Package
 
-      - name: Smoke-test silent install and uninstall
+      # The runner's account has no lower level (User Account Control is off there), so Setup
+      # starts Core and the uninstaller cleans up, as on a PC where neither was started with
+      # "Run as administrator". Core runs with a settings file that says its first-run page
+      # is done, so it applies its choices to Windows at once.
+      - name: Test install, clean-up and uninstall with Facet running
         shell: pwsh
+        timeout-minutes: 10
         run: |
           $ErrorActionPreference = 'Stop'
           $setup = Get-Item 'target\ci-installer\facet-setup-*.exe' | Select-Object -First 1
           if (-not $setup) { throw 'Setup executable not found' }
-
-          $before = 'target\ci-installer\reg-before.txt'
-          $after = 'target\ci-installer\reg-after.txt'
-          cargo xtask regsnap $before
-          if ($LASTEXITCODE -ne 0) { throw "regsnap before failed ($LASTEXITCODE)" }
-
-          $install = Start-Process -FilePath $setup.FullName -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS' -PassThru
-          if (-not $install.WaitForExit(60000)) { throw 'Silent install timed out after 60 s' }
-          if ($install.ExitCode -ne 0) { throw "Silent install failed (exit code $($install.ExitCode))" }
-
           $appDir = Join-Path $env:LOCALAPPDATA 'Programs\Facet'
+          $facetExe = Join-Path $appDir 'facet.exe'
+          $settings = Join-Path $env:APPDATA 'Facet\settings.toml'
+          $data = Join-Path $env:LOCALAPPDATA 'Facet'
+          $foreign = Join-Path $env:APPDATA 'snip\notes.db'
+          foreach ($path in @((Split-Path $settings), $data, (Split-Path $foreign))) {
+            if (Test-Path -LiteralPath $path) { throw "$path is there before the test" }
+          }
+
+          function Save-Snapshot([string]$Name) {
+            cargo xtask regsnap "target\ci-installer\reg-$Name.txt"
+            if ($LASTEXITCODE -ne 0) { throw "regsnap $Name failed ($LASTEXITCODE)" }
+          }
+          # Whether the registry is as before the installation.
+          function Test-Restored([string]$Name) {
+            cargo xtask regdiff 'target\ci-installer\reg-before.txt' "target\ci-installer\reg-$Name.txt" | Out-Host
+            return $LASTEXITCODE -eq 0
+          }
+          function Invoke-Program([string]$File, [string[]]$Arguments, [int]$Seconds) {
+            $what = "$(Split-Path -Leaf $File) $Arguments"
+            $process = Start-Process -FilePath $File -ArgumentList $Arguments -PassThru
+            if (-not $process.WaitForExit($Seconds * 1000)) { throw "$what timed out after $Seconds s" }
+            if ($process.ExitCode -ne 0) { throw "$what failed (exit code $($process.ExitCode))" }
+          }
+          function Get-Core { Get-Process -Name facet -ErrorAction SilentlyContinue }
+          # Core runs and has written its sign-in entry, the last of the choices it applies.
+          function Wait-Applied {
+            $deadline = (Get-Date).AddSeconds(30)
+            while ((Get-Date) -lt $deadline) {
+              $run = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -ErrorAction SilentlyContinue
+              if ($run -and (Get-Core) -and ($run.PSObject.Properties.Value -contains "`"$facetExe`"")) { return }
+              Start-Sleep -Milliseconds 200
+            }
+            Get-ChildItem (Join-Path $data 'logs') -ErrorAction SilentlyContinue |
+              ForEach-Object { Get-Content -LiteralPath $_.FullName -Tail 40 } | Out-Host
+            throw 'Core did not start and apply its settings within 30 s'
+          }
+
+          Save-Snapshot 'before'
+          New-Item -ItemType Directory -Path (Split-Path $settings), (Split-Path $foreign) | Out-Null
+          Set-Content -LiteralPath $settings -Value "[general]`nfirst_run_done = true"
+          Set-Content -LiteralPath $foreign -Value 'another program''s file'
+
+          Invoke-Program $setup.FullName @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS') 60
           foreach ($file in @('facet.exe', 'facet-ui.exe', 'facet-video.exe', 'THIRD-PARTY.txt', 'LICENSE-MIT', 'LICENSE-APACHE', 'unins000.exe')) {
             $path = Join-Path $appDir $file
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
@@ -260,30 +298,52 @@ jobs:
             }
           }
 
-          $facetExe = Join-Path $appDir 'facet.exe'
-          $quit = Start-Process -FilePath $facetExe -ArgumentList 'quit' -PassThru
-          if (-not $quit.WaitForExit(15000)) { throw 'facet.exe quit timed out after 15 s' }
-          if ($quit.ExitCode -ne 0) { throw "facet.exe quit failed (exit code $($quit.ExitCode))" }
+          # Setup started Core. One more choice through its pipe, then the clean-up alone.
+          Wait-Applied
+          Invoke-Program $facetExe @('screenclip', 'on') 15
+          Save-Snapshot 'applied'
+          if (Test-Restored 'applied') { throw 'Core changed no Windows setting: the test proves nothing' }
+          Invoke-Program $facetExe @('uninstall-cleanup') 30
+          if (Get-Core) { throw 'Core still runs after uninstall-cleanup' }
+          Save-Snapshot 'cleaned'
+          if (-not (Test-Restored 'cleaned')) { throw 'uninstall-cleanup left Windows settings changed' }
 
-          $unins = Join-Path $appDir 'unins000.exe'
-          $uninstall = Start-Process -FilePath $unins -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -PassThru
-          if (-not $uninstall.WaitForExit(60000)) { throw 'Silent uninstall timed out after 60 s' }
-          if ($uninstall.ExitCode -ne 0) { throw "Silent uninstall failed (exit code $($uninstall.ExitCode))" }
+          # Again with the uninstaller: Core changes the settings, quits, and leaves files it
+          # would have deleted later.
+          Start-Process -FilePath $facetExe
+          Wait-Applied
+          Invoke-Program $facetExe @('quit') 15
+          $deadline = (Get-Date).AddSeconds(15)
+          while ((Get-Core) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 200 }
+          if (Get-Core) { throw 'Core still runs 15 s after quit' }
+          Save-Snapshot 'quit'
+          if (Test-Restored 'quit') { throw 'Core changed no Windows setting the second time' }
+          $temporary = @((Join-Path $data 'gif'), (Join-Path $data 'Recordings (temporary)'))
+          foreach ($folder in $temporary) {
+            New-Item -ItemType Directory -Path $folder -Force | Out-Null
+            Set-Content -LiteralPath (Join-Path $folder 'left.txt') -Value 'x'
+          }
 
+          Invoke-Program (Join-Path $appDir 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') 60
           $deadline = (Get-Date).AddSeconds(15)
           while ((Test-Path -LiteralPath $appDir) -and (Get-Date) -lt $deadline) {
             Start-Sleep -Milliseconds 200
           }
-          if (Test-Path -LiteralPath (Join-Path $appDir 'facet.exe')) {
+          if (Test-Path -LiteralPath $facetExe) {
             throw 'facet.exe still present after uninstall'
           }
+          foreach ($folder in $temporary) {
+            if (Test-Path -LiteralPath $folder) { throw "$folder is left after uninstall" }
+          }
+          foreach ($path in @($settings, $foreign)) {
+            if (-not (Test-Path -LiteralPath $path)) { throw "$path is gone after uninstall" }
+          }
+          Save-Snapshot 'after'
+          if (-not (Test-Restored 'after')) { throw 'The uninstaller left Windows settings changed' }
 
-          cargo xtask regsnap $after
-          if ($LASTEXITCODE -ne 0) { throw "regsnap after failed ($LASTEXITCODE)" }
-          cargo xtask regdiff $before $after
-          if ($LASTEXITCODE -ne 0) { throw "regdiff failed ($LASTEXITCODE)" }
-
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # Only from main: an installer in a pull request's run could be passed off as official.
+      - if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: facet-setup
           path: target/ci-installer/facet-setup-*.exe
