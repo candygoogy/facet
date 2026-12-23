@@ -129,7 +129,7 @@ pub use process::{Liveness, end_programs_at, liveness, open_to_wait, wait_for_ex
 pub use recycle::{RecycleError, recycle_file};
 pub use restart::{
     CrashLog, MAX_RESTARTS, RESTART_WINDOW_SECS, RestartGuard, catch_panic, install_crash_handlers,
-    install_crash_records, relaunch,
+    install_crash_records, relaunch, relaunch_id,
 };
 pub use save_failure::SaveFailure;
 pub use shell_surface::{

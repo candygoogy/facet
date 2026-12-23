@@ -59,23 +59,24 @@ fn hand_on_to(word: UiWindow, instance: &str) -> Result<(), WinError> {
     hand_on(
         word,
         || snip_win::forward_to_running(instance, &words),
-        || snip_win::allow_foreground(ASFW_ANY),
+        snip_win::allow_foreground,
         || spawn(word),
     )
 }
 
-/// `AllowSetForegroundWindow`'s "any process": the helper about to start has no process id
-/// yet.
-const ASFW_ANY: u32 = u32::MAX;
-
-/// Starts a helper whose window must come to the front: `grant` first hands on this
-/// program's right to the foreground (which a launch from the Start menu or a key, or the
-/// tray menu's click, gave it), then `start` starts the helper. A process started by one
-/// that only holds the right, without a window in front, doesn't inherit it; handed on
-/// first, the right lasts until the user's next input.
-fn in_front<T>(grant: impl FnOnce(), start: impl FnOnce() -> T) -> T {
-    grant();
-    start()
+/// Starts a helper whose window must come to the front: `start` starts it, then `grant`
+/// hands this program's right to the foreground (which a launch from the Start menu or a
+/// key, or the tray menu's click, gave it) to that process alone, before its window shows
+/// (tens of milliseconds later). A process started by one that only holds the right,
+/// without a window in front, doesn't inherit it; handed on, the right lasts until the
+/// user's next input. Never to any process: another program could take the front meanwhile.
+fn in_front(
+    grant: impl FnOnce(u32),
+    start: impl FnOnce() -> Result<u32, WinError>,
+) -> Result<(), WinError> {
+    let pid = start()?;
+    grant(pid);
+    Ok(())
 }
 
 /// The thread that hands words on ([`start_ui_queued`], and `warm` and `cool` of
@@ -112,13 +113,13 @@ fn ahead(word: UiWindow, instance: String) -> Result<(), WinError> {
 
 /// Hands `word` on: `forward` hands it to the running helper. `warm` starts one with
 /// `spawn` when none runs (or it is not reached); `cool` never starts one, since a helper
-/// that does not run holds no GPU; a window starts one too, after `grant` has handed on this
-/// program's right to the foreground ([`in_front`]).
+/// that does not run holds no GPU; a window starts one too, and `grant` then hands this
+/// program's right to the foreground to the new process ([`in_front`]).
 fn hand_on(
     word: UiWindow,
     forward: impl FnOnce() -> Result<bool, WinError>,
-    grant: impl FnOnce(),
-    spawn: impl FnOnce() -> Result<(), WinError>,
+    grant: impl FnOnce(u32),
+    spawn: impl FnOnce() -> Result<u32, WinError>,
 ) -> Result<(), WinError> {
     match word {
         UiWindow::Cool => {
@@ -126,7 +127,7 @@ fn hand_on(
             debug!(reached, "facet-ui: cool");
             Ok(())
         }
-        UiWindow::Warm => open(forward, spawn),
+        UiWindow::Warm => open(forward, || spawn().map(|_| ())),
         UiWindow::Home | UiWindow::Settings | UiWindow::FirstRun => {
             open(forward, || in_front(grant, spawn))
         }
@@ -147,10 +148,10 @@ fn open(
     spawn()
 }
 
-/// Starts `facet-ui.exe <word>`.
-fn spawn(window: UiWindow) -> Result<(), WinError> {
+/// Starts `facet-ui.exe <word>`; its process id.
+fn spawn(window: UiWindow) -> Result<u32, WinError> {
     let exe = helper_path().ok_or(WinError::new("facet-ui: find facet.exe's folder", E_FAIL.0))?;
-    snip_win::relaunch(&exe, &[window.word()])
+    snip_win::relaunch_id(&exe, &[window.word()])
 }
 
 /// The data folder `SNIP_DATA_DIR` names, which the helper inherits and names its single
@@ -187,10 +188,10 @@ mod tests {
                     forwarded.set(true);
                     Ok(runs)
                 },
-                || panic!("{word:?} hands on no right to the foreground"),
+                |_| panic!("{word:?} hands on no right to the foreground"),
                 || {
                     spawned.set(true);
-                    Ok(())
+                    Ok(7)
                 },
             );
             assert!(handed.is_ok());
@@ -203,7 +204,8 @@ mod tests {
     }
 
     /// A window (home, settings, first run) goes to the running helper as it is, or starts
-    /// one after handing on the right to the foreground; a start that fails is reported.
+    /// one and hands the right to the foreground to that process alone; a start that fails
+    /// is reported and hands on nothing.
     #[test]
     fn a_window_reaches_a_running_helper_or_starts_one_in_front() {
         for word in [UiWindow::Home, UiWindow::Settings, UiWindow::FirstRun] {
@@ -216,21 +218,29 @@ mod tests {
                         steps.borrow_mut().push("forward");
                         runs
                     },
-                    || steps.borrow_mut().push("grant"),
+                    |pid| {
+                        assert_eq!(pid, 42, "only the started helper gets the right");
+                        steps.borrow_mut().push("grant");
+                    },
                     || {
                         steps.borrow_mut().push("start");
-                        Ok(())
+                        Ok(42)
                     },
                 );
                 assert!(handed.is_ok());
                 let want: &[&str] = if starts {
-                    &["forward", "grant", "start"]
+                    &["forward", "start", "grant"]
                 } else {
                     &["forward"]
                 };
                 assert_eq!(*steps.borrow(), want, "{word:?}, running: {runs:?}");
             }
-            let failed_start = hand_on(word, || Ok(false), || {}, || Err(failed()));
+            let failed_start = hand_on(
+                word,
+                || Ok(false),
+                |_| panic!("nothing started, nothing handed on"),
+                || Err(failed()),
+            );
             assert!(failed_start.is_err(), "{word:?}");
         }
     }
