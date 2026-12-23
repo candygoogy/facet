@@ -40,11 +40,11 @@ use snip_render::window::{
 };
 use snip_render::{
     Appear, Appearing, BLEND, Backdrop, Bar, BarAnimations, BarToast, CLIP_ROW_DIP, Category,
-    ClipBarState, ClipLook, ControlId, ControlState, DIALOG, FLYOUT, ICON_FONT, Image, Motion, Painter,
-    Presence, Renderer, TIP, Target, UNFOLD, TextAlign, TextStyle, TimelineBar, TimelineView, ToastAnchor,
-    ToastKind, ToastMessage, ToastSide, ToastText, Tooltip, VolumeFlyout, bar_toast,
-    bar_toast_rect, bar_toast_replaced, clip_bar, decelerate, decelerate_inverse, format_elapsed,
-    format_exact, measure_toast_text, paint_bar_toast, paint_bar_toast_replacing,
+    ClipBarState, ClipLook, ControlId, ControlState, DIALOG, FLYOUT, ICON_FONT, Image, Motion,
+    Painter, Presence, Renderer, TIP, Target, TextAlign, TextStyle, TimelineBar, TimelineView,
+    ToastAnchor, ToastKind, ToastMessage, ToastSide, ToastText, Tooltip, UNFOLD, VolumeFlyout,
+    bar_toast, bar_toast_rect, bar_toast_replaced, clip_bar, decelerate, decelerate_inverse,
+    format_elapsed, format_exact, measure_toast_text, paint_bar_toast, paint_bar_toast_replacing,
     paint_tooltip_with, replace_progress, timeline_bar, toast_gone, toast_leaves, toast_moving,
     tooltip_above, tooltip_for, volume_flyout,
 };
@@ -4378,20 +4378,20 @@ mod tests {
         );
     }
 
-    /// The volume flyout halfway through closing: half faded, its slide still under a fifth
-    /// of the way back (the slide leaves on accelerate, the fade evenly).
+    /// The volume flyout halfway through its fade out: half faded, its slide on its way back
+    /// but under a fifth of it (the slide leaves on accelerate, the fade evenly over 83 ms).
     #[test]
     fn a_closing_flyout_fades_evenly_and_slides_on_accelerate() {
         let now = Instant::now();
         let mut p = settled_presence(FLYOUT, true, now);
         p.set(false, now);
         let mut m = Motion::SETTLED;
-        set_flyout_motion(&mut m, &p, now + snip_render::CLOSE / 2);
+        set_flyout_motion(&mut m, &p, now + snip_render::MOVING_FADE / 2);
         let (opacity, slide) = (m.flyout_reveal.unwrap(), m.flyout_slide.unwrap());
         assert!((opacity - 0.5).abs() < 0.01, "{opacity}");
-        assert!(1.0 - slide < 0.2, "{slide}");
+        assert!(slide < 1.0 && 1.0 - slide < 0.2, "{slide}");
         // Gone: nothing painted.
-        set_flyout_motion(&mut m, &p, now + snip_render::CLOSE);
+        set_flyout_motion(&mut m, &p, now + snip_render::MOVING_FADE);
         assert_eq!((m.flyout_reveal, m.flyout_slide), (Some(0.0), Some(0.0)));
     }
 
@@ -4435,7 +4435,7 @@ mod tests {
         f.set(true, t0);
         let out = t0 + Duration::from_millis(400);
         f.set(false, out);
-        let back = out + snip_render::CLOSE / 2;
+        let back = out + snip_render::MOVING_FADE / 2;
         let before = slide_at(&f, back).unwrap();
         f.set(true, back);
         let after = slide_at(&f, back).unwrap();
@@ -4490,7 +4490,9 @@ mod tests {
                     (after - before).abs() < 1e-3,
                     "{hz} Hz, reopened: {before} then {after}"
                 );
-                let px = |s: f32| ((1.0 - s) * dip_to_px(snip_render::FLYOUT_SLIDE_DIP, 250) as f32).round();
+                let px = |s: f32| {
+                    ((1.0 - s) * dip_to_px(snip_render::FLYOUT_SLIDE_DIP, 250) as f32).round()
+                };
                 assert_eq!(px(after), px(before), "{hz} Hz, reopened on the screen");
             }
         }
@@ -4962,6 +4964,18 @@ mod tests {
         // Accelerate: less than half the way back at half the time.
         assert!(out > 0.5 && out < 1.0, "{out}");
         assert_eq!(trim_progress(&p, at(467)), 0.0);
+        // Frame by frame at 60 and 240 Hz it folds back the whole way: no step larger than
+        // the curve's own last ones, none left out at the end.
+        for hz in [60u64, 240] {
+            let frame = Duration::from_nanos(1_000_000_000 / hz);
+            for n in 0..=hz as u32 / 5 {
+                let e = frame * n;
+                let t = (e.as_secs_f32() / 0.167).min(1.0);
+                let k = trim_progress(&p, at(300) + e);
+                let want = 1.0 - snip_render::accelerate(t);
+                assert!((k - want).abs() < 2e-3, "{hz} Hz {n}: {k}, not {want}");
+            }
+        }
         let mut off = Presence::new(UNFOLD, false);
         off.set(true, t0);
         assert_eq!(trim_progress(&off, t0), 1.0);

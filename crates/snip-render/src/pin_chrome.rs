@@ -748,9 +748,6 @@ pub(crate) fn through_colours(accent: [u8; 4]) -> ([u8; 4], [u8; 4]) {
     (fill, text_on_accent(fill))
 }
 
-/// The badge's own opacity: whole, on a click-through pin too (dimmed by its colour,
-/// [`through_colours`], never made see-through), so with the ring's floor it never shows
-/// under [`crate::pin_layer::RING_FLOOR`] ([`badge_opacity`]).
 /// Where a click-through turn takes the badge's opacity and its scale, each `(from, to)`
 /// from what shows (`alpha`, `scale`) to its rest (`target`, 1.0); `None` for one already
 /// there, which stays as it is.
@@ -763,6 +760,9 @@ pub(crate) fn badge_turn(
     (way(alpha, target), way(scale, 1.0))
 }
 
+/// The badge's own opacity: whole, on a click-through pin too (dimmed by its colour,
+/// [`through_colours`], never made see-through), so with the ring's floor it never shows
+/// under [`crate::pin_layer::RING_FLOOR`] ([`badge_opacity`]).
 const fn badge_fade(_through: bool) -> f32 {
     1.0
 }
@@ -1823,7 +1823,10 @@ impl PinChrome {
         if look.animate == on {
             return Ok(());
         }
-        self.look.set(ChromeLook { animate: on, ..look });
+        self.look.set(ChromeLook {
+            animate: on,
+            ..look
+        });
         if on {
             return Ok(());
         }
@@ -1908,12 +1911,18 @@ impl PinChrome {
     }
 
     /// The pin closes: the button, label and hint fade out with it, over
-    /// [`motion::FAST_MS`] evenly, as the frame does ([`PinLayer::fade_out`]); at
+    /// [`motion::MOVING_FADE_MS`] evenly, as the frame does ([`PinLayer::fade_out`]); at
     /// once with animations off.
     pub fn close(&self) -> Result<(), WinError> {
         let animate = self.look.get().animate;
         for f in [&self.button, &self.label, &self.hint] {
-            f.to(&self.device, 0.0, motion::FAST_MS, Ease::Linear, animate)?;
+            f.to(
+                &self.device,
+                0.0,
+                motion::MOVING_FADE_MS,
+                Ease::Linear,
+                animate,
+            )?;
         }
         Ok(())
     }

@@ -39,7 +39,8 @@ pub const FLYOUT_OPEN: Duration = Duration::from_millis(table::FAST_MS);
 pub const FLYOUT_SLIDE_DIP: f32 = 8.0;
 /// How long anything takes to close or leave: a menu fades out, a flyout or a bar fades out
 /// and slides back the way it came. The flyout close (167 ms) is the same length as the
-/// corner card's leaving. Opacity fades evenly over it ([`LEAVE_FADE`]); what
+/// corner card's leaving. What only fades does so evenly over it ([`LEAVE_FADE`]), what
+/// also moves is out in [`MOVING_FADE`]; what
 /// moves or shrinks goes on Fluent's [`accelerate`] curve ([`LEAVE_MOVE`]): on accelerate a
 /// fade hung at 88 % halfway and lost its last 44 % in three frames.
 pub const CLOSE: Duration = Duration::from_millis(table::FAST_MS);
@@ -47,13 +48,14 @@ pub const CLOSE: Duration = Duration::from_millis(table::FAST_MS);
 const LEAVE_FADE: Opening = (CLOSE, linear);
 /// How a slide, a reveal or a scale leaves: over [`CLOSE`] on [`accelerate`].
 const LEAVE_MOVE: Opening = (CLOSE, accelerate);
-/// How an opacity fades, either way, while its element also moves: the table's 83 ms,
-/// linear, as Windows 11 fades a flyout, a menu or a bar that slides.
-const MOVING_FADE: Opening = (Duration::from_millis(table::MOVING_FADE_MS), linear);
+/// How long an opacity takes, either way and evenly, while its element also moves: the
+/// table's 83 ms, as Windows 11 fades a flyout or a bar that slides.
+pub const MOVING_FADE: Duration = Duration::from_millis(table::MOVING_FADE_MS);
 /// Each part's leave (opacity, slide, reveal) for what moves as it leaves over [`CLOSE`]:
 /// its fade over [`MOVING_FADE`].
-const LEAVE: [Opening; 3] = [MOVING_FADE, LEAVE_MOVE, LEAVE_MOVE];
-/// The leave of what only fades: evenly over [`CLOSE`].
+const LEAVE: [Opening; 3] = [(MOVING_FADE, linear), LEAVE_MOVE, LEAVE_MOVE];
+/// The leave of what only fades (the mode menu, which stays where it is), and of the lens,
+/// whose opacity is its size: evenly over [`CLOSE`].
 const FADE_LEAVE: [Opening; 3] = [LEAVE_FADE, LEAVE_MOVE, LEAVE_MOVE];
 
 /// How far a tool flyout opened `elapsed` ago is ([`FLYOUT_OPEN`], eased), or `None` once
@@ -172,7 +174,7 @@ pub const MENU: Category = Category {
         (MENU_OPEN, snipping_reveal),
     ],
     close_to: [Some(0.0), None, None],
-    close: LEAVE,
+    close: FADE_LEAVE,
     land: 0.0,
 };
 
@@ -191,7 +193,7 @@ pub const FLYOUT: Category = Category {
         reveal: 1.0,
     },
     open: [
-        MOVING_FADE,
+        (MOVING_FADE, linear),
         (FLYOUT_OPEN, decelerate),
         (Duration::ZERO, linear),
     ],
@@ -306,7 +308,7 @@ pub const LENS: Category = Category {
         (Duration::ZERO, linear),
     ],
     close_to: [Some(0.0), None, None],
-    close: LEAVE,
+    close: FADE_LEAVE,
     land: 0.0,
 };
 
@@ -2009,13 +2011,29 @@ mod tests {
                     None => assert!(e >= Duration::from_millis(83), "{hz} Hz: gone early"),
                 }
             }
-            assert_eq!(p.at(out + Duration::from_millis(83)), None, "{hz} Hz: frames after");
-            // The loupe only fades: out evenly over 167 ms.
-            let mut l = Presence::new(LOUPE, true);
-            l.set(true, t0);
-            l.set(false, out);
-            let half = l.at(out + Duration::from_millis(83)).expect("still fading");
-            assert!((half.opacity - (1.0 - 83.0 / 167.0)).abs() < 1e-2, "{half:?}");
+            assert_eq!(
+                p.at(out + Duration::from_millis(83)),
+                None,
+                "{hz} Hz: frames after"
+            );
+            // What only fades out (the mode menu, the loupe, a tooltip), and the lens, whose
+            // opacity is its size: evenly over 167 ms.
+            for (name, c) in [
+                ("menu", MENU),
+                ("loupe", LOUPE),
+                ("tip", TIP),
+                ("lens", LENS),
+            ] {
+                let mut l = Presence::shown_at_once(c, true);
+                l.set(false, out);
+                for n in 0..=hz as u32 / 6 {
+                    let e = frame * n;
+                    let o = l.at(out + e).map_or(0.0, |a| a.opacity);
+                    let want = (1.0 - ms(e) / 167.0).max(0.0);
+                    assert!((o - want).abs() < 1e-3, "{name}, {hz} Hz {n}: {o}");
+                }
+                assert!(!l.running(out + Duration::from_millis(167)), "{name}");
+            }
         }
     }
 
@@ -2053,7 +2071,11 @@ mod tests {
                     None => assert!(e >= DIALOG_FADE, "{hz} Hz: gone at frame {n}"),
                 }
             }
-            assert_eq!(p.at(out + DIALOG_FADE), None, "{hz} Hz: no frames once faded");
+            assert_eq!(
+                p.at(out + DIALOG_FADE),
+                None,
+                "{hz} Hz: no frames once faded"
+            );
             // Turned back half-way through its showing, from what was shown.
             let mut q = Presence::new(DIALOG, true);
             q.set(true, t0);
@@ -2061,8 +2083,14 @@ mod tests {
             let before = q.at(turn).unwrap();
             q.set(false, turn);
             let after = q.at(turn).unwrap();
-            assert!((before.opacity - after.opacity).abs() < 1e-4, "{before:?} {after:?}");
-            assert!((before.slide - after.slide).abs() < 1e-4, "{before:?} {after:?}");
+            assert!(
+                (before.opacity - after.opacity).abs() < 1e-4,
+                "{before:?} {after:?}"
+            );
+            assert!(
+                (before.slide - after.slide).abs() < 1e-4,
+                "{before:?} {after:?}"
+            );
         }
     }
 
@@ -2129,7 +2157,12 @@ mod tests {
             assert!(!a.running(next), "{hz} Hz: still moving with effects off");
             let m = a.motion(next);
             assert_eq!(
-                (m.bar_entrance, m.flyout_reveal, m.menu_ghost.is_some(), m.blends.len()),
+                (
+                    m.bar_entrance,
+                    m.flyout_reveal,
+                    m.menu_ghost.is_some(),
+                    m.blends.len()
+                ),
                 (None, None, false, 0),
                 "{hz} Hz"
             );
@@ -2142,7 +2175,10 @@ mod tests {
             }
             // A chevron half-way down, and a flyout's switch turned under the pointer.
             let mut dips = Dips::new(true);
-            dips.update([(ControlId::ModeMenu, ControlState::Pressed)].into_iter(), t0);
+            dips.update(
+                [(ControlId::ModeMenu, ControlState::Pressed)].into_iter(),
+                t0,
+            );
             assert!(dips.running(mid), "{hz} Hz: a dip moving before");
             dips.set_enabled(false);
             dips.set_enabled(true);
@@ -2167,7 +2203,10 @@ mod tests {
             for n in 0..=(hz / 4.0) as u32 {
                 let ms = n as f32 * 1000.0 / hz;
                 let (v, want) = (record_morph_share(ms), point((ms / 220.0).min(1.0)));
-                assert!((v - want).abs() < 1e-4, "{hz} Hz frame {n}: {v}, not {want}");
+                assert!(
+                    (v - want).abs() < 1e-4,
+                    "{hz} Hz frame {n}: {v}, not {want}"
+                );
             }
             let frame = 1.0 / hz;
             let mut last = 0.0;
@@ -2176,7 +2215,10 @@ mod tests {
                 let elapsed = Duration::from_secs_f32(frame * n as f32);
                 let v = progress(elapsed, MORPH, true, glide);
                 let want = point((elapsed.as_secs_f32() / 0.25).min(1.0));
-                assert!((v - want).abs() < 1e-4, "{hz} Hz frame {n}: {v} against {want}");
+                assert!(
+                    (v - want).abs() < 1e-4,
+                    "{hz} Hz frame {n}: {v} against {want}"
+                );
                 assert!(v >= last, "{hz} Hz frame {n} went back: {v} < {last}");
                 if n == 1 {
                     assert!(v > 0.0, "{hz} Hz: no movement in the first frame");
@@ -2613,17 +2655,17 @@ mod tests {
                 }
             ))
         );
-        // It fades out evenly and slides back up over 167 ms, the slide on the accelerate
-        // curve: slow first.
-        let half = a.motion(now + CLOSE / 2).bar_ghost.map(|(_, e)| e);
+        // It fades out evenly over 83 ms while it slides back up on the accelerate curve,
+        // slow first; faded out, it is gone.
+        let half = a.motion(now + MOVING_FADE / 2).bar_ghost.map(|(_, e)| e);
         assert!(
-            half.is_some_and(|e| (e.opacity - 0.5).abs() < 0.01 && e.slide > 0.8),
+            half.is_some_and(|e| (e.opacity - 0.5).abs() < 0.01 && e.slide > 0.9 && e.slide < 1.0),
             "{half:?}"
         );
-        assert_eq!(a.motion(now + CLOSE).bar_ghost, None);
-        // Back to the capture bar halfway: it comes back from where it got to, while the
-        // picker's bar, in place by then (its entrance over: `None`), goes from there.
-        let back = now + CLOSE / 2;
+        assert_eq!(a.motion(now + MOVING_FADE).bar_ghost, None);
+        // Back to the capture bar halfway through its fade: it comes back from where it got
+        // to, while the picker's bar goes from where it is.
+        let back = now + MOVING_FADE / 2;
         let picker_then = a.motion(back).bar_entrance;
         a.update(&capture, None, back);
         let m = a.motion(back);
@@ -2647,9 +2689,9 @@ mod tests {
                 slide: 1.0
             })
         );
-        assert!(a.running(now + CLOSE - Duration::from_millis(1)));
-        assert!(a.bar_ghost(now + CLOSE).is_none());
-        assert!(!a.running(now + CLOSE));
+        assert!(a.running(now + MOVING_FADE - Duration::from_millis(1)));
+        assert!(a.bar_ghost(now + MOVING_FADE).is_none());
+        assert!(!a.running(now + MOVING_FADE));
         // Gone at once with Windows' "Animation effects" off.
         let mut off = BarAnimations::new(false);
         off.update(&b, None, now);
@@ -2735,29 +2777,38 @@ mod tests {
         assert_eq!(a.motion(later).menu_fade, None);
     }
 
-    /// Every leave fades evenly over [`CLOSE`] (half gone at half the
-    /// time) while what moves keeps the accelerate curve (under a fifth of its way then);
-    /// turned back halfway, it starts from there; with "Animation effects" off, gone at once.
+    /// Every leave fades evenly (half gone at half the time), over 83 ms where the element
+    /// slides back meanwhile and over [`CLOSE`] where it stays in place, while what moves
+    /// keeps the accelerate curve over [`CLOSE`] (under a fifth of its way halfway through
+    /// the fade); turned back halfway, it starts from there; with "Animation effects" off,
+    /// gone at once.
     #[test]
     fn every_leave_fades_evenly_while_its_slide_accelerates() {
         let now = Instant::now();
-        for (name, c) in [
-            ("menu", MENU),
-            ("flyout", FLYOUT),
-            ("bar", BAR),
-            ("loupe", LOUPE),
-            ("lens", LENS),
+        for (name, c, fade) in [
+            ("menu", MENU, CLOSE),
+            ("flyout", FLYOUT, MOVING_FADE),
+            ("bar", BAR, MOVING_FADE),
+            ("loupe", LOUPE, CLOSE),
+            ("lens", LENS, CLOSE),
         ] {
             let mut p = Presence::shown_at_once(c, true);
             p.set(false, now);
-            let half = now + CLOSE / 2;
+            let half = now + fade / 2;
             let a = p.at(half);
+            let slide = if c.close_to[1].is_some() {
+                1.0 - accelerate(fade.as_secs_f32() / 2.0 / CLOSE.as_secs_f32())
+            } else {
+                1.0
+            };
             assert!(
-                a.is_some_and(|a| (a.opacity - 0.5).abs() < 0.01 && 1.0 - a.slide < 0.2),
+                a.is_some_and(|a| (a.opacity - 0.5).abs() < 0.01
+                    && (a.slide - slide).abs() < 1e-3
+                    && 1.0 - a.slide < 0.2),
                 "{name}: {a:?}"
             );
-            assert!(p.running(now + CLOSE - Duration::from_millis(1)), "{name}");
-            assert_eq!(p.at(now + CLOSE), None, "{name}");
+            assert!(p.running(now + fade - Duration::from_millis(1)), "{name}");
+            assert_eq!(p.at(now + fade), None, "{name}");
             p.set(true, half);
             assert_eq!(p.at(half), a, "{name}: back from where it got to");
             let mut off = Presence::shown_at_once(c, false);
@@ -2999,7 +3050,7 @@ mod tests {
     }
 
     #[test]
-    fn a_flyout_fades_and_slides_open_over_167_ms_on_the_winui_curve() {
+    fn a_flyout_slides_open_over_167_ms_and_fades_over_83() {
         let now = Instant::now();
         let mut a = settled(&bar(), now);
         let f = a_flyout();
@@ -3007,13 +3058,15 @@ mod tests {
         let at =
             |a: &BarAnimations, ms: u64| a.motion(now + Duration::from_millis(ms)).flyout_reveal;
         assert_eq!(at(&a, 0), Some(0.0));
-        // cubic-bezier(0, 0, 0, 1): most of the way early, the rest eased out.
-        assert!(at(&a, 33).is_some_and(|t| t > 0.6), "{:?}", at(&a, 33));
-        assert!(at(&a, 150).is_some_and(|t| t < 1.0), "{:?}", at(&a, 150));
-        assert_eq!(at(&a, 167), None);
-        assert!(a.running(now + Duration::from_millis(166)));
-        assert!(!a.running(now + Duration::from_millis(167)));
-        // Closed, it is gone for input and fades out evenly over 167 ms while it slides
+        // The slide on cubic-bezier(0, 0, 0, 1), most of the way early and in place within
+        // the fade, which is even over 83 ms; then no more frames.
+        let slide = |ms: u64| a.motion(now + Duration::from_millis(ms)).flyout_slide;
+        assert!(slide(33).is_some_and(|s| s > 0.8), "{:?}", slide(33));
+        assert!(at(&a, 33).is_some_and(|t| (t - 33.0 / 83.0).abs() < 1e-3));
+        assert_eq!((slide(80), at(&a, 83)), (Some(1.0), None));
+        assert!(a.running(now + Duration::from_millis(82)));
+        assert!(!a.running(now + Duration::from_millis(83)));
+        // Closed, it is gone for input and fades out evenly over 83 ms while it slides
         // back on accelerate; opened again meanwhile, it comes back from there; once gone,
         // it opens from the start.
         let ghost = |a: &BarAnimations, ms: u64| {
@@ -3024,20 +3077,20 @@ mod tests {
         a.set_flyout(None, now + Duration::from_millis(300));
         assert_eq!(at(&a, 300), None);
         assert_eq!(ghost(&a, 300), Some((f.kind, Appear::IN)));
-        let half = ghost(&a, 383).map(|(_, t)| t);
+        let half = ghost(&a, 341).map(|(_, t)| t);
         assert!(
-            half.is_some_and(|t| (t.opacity - 0.5).abs() < 0.01 && t.slide > 0.8),
+            half.is_some_and(|t| (t.opacity - 0.5).abs() < 0.01 && t.slide > 0.9 && t.slide < 1.0),
             "{half:?}"
         );
         assert!(!a.flyout_open());
-        a.set_flyout(Some(&f), now + Duration::from_millis(383));
-        assert_eq!(at(&a, 383), half.map(|t| t.opacity));
-        let slide = a.motion(now + Duration::from_millis(383)).flyout_slide;
+        a.set_flyout(Some(&f), now + Duration::from_millis(341));
+        assert_eq!(at(&a, 341), half.map(|t| t.opacity));
+        let slide = a.motion(now + Duration::from_millis(341)).flyout_slide;
         assert_eq!(slide, half.map(|t| t.slide));
-        assert_eq!(ghost(&a, 383), None);
+        assert_eq!(ghost(&a, 341), None);
         a.set_flyout(None, now + Duration::from_millis(1000));
-        assert_eq!(ghost(&a, 1167), None);
-        assert!(!a.running(now + Duration::from_millis(1167)));
+        assert_eq!(ghost(&a, 1083), None);
+        assert!(!a.running(now + Duration::from_millis(1083)));
         a.set_flyout(Some(&f), now + Duration::from_millis(1200));
         assert_eq!(at(&a, 1200), Some(0.0));
         // Off with Windows' "Animation effects".

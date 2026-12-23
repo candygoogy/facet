@@ -10,10 +10,11 @@
 //! menu stays open when it turns). The row under the pointer lights at once (fill and
 //! hairline) and fades out over 83 ms on the decelerate curve; there is no gliding pill and
 //! no row stagger. Arrow keys move a double focus ring. Motion is the renderer's table:
-//! a command menu fades in and slides 8 DIPs from its button over 167 ms on the
-//! decelerate curve; a list is revealed from its chosen row outwards over 204 ms on Snipping
-//! Tool's reveal curve, without a fade, as the overlay's mode menu. Any menu fades out evenly
-//! over 167 ms, a picked row's too; only a row that starts a capture
+//! a command menu slides 8 DIPs from its button over 167 ms on the decelerate curve, fading
+//! in evenly over 83 ms, and leaves the same way back; a list is revealed from its chosen row
+//! outwards over 204 ms on Snipping Tool's reveal curve, without a fade, as the overlay's mode
+//! menu, and fades out where it is over 167 ms. A picked row's menu does too; only a row that
+//! starts a capture
 //! ([`MenuItem::closes_at_once`]) takes its menu away at once, as the tray's do. With
 //! Windows' "Animation effects" off, menus come and go at once.
 
@@ -38,8 +39,8 @@ use crate::widgets::dial::DelayDial;
 use crate::widgets::icon::glyph;
 use crate::widgets::keycaps::{CapSize, Keycaps};
 use crate::widgets::motion::{
-    Channel, Easing, FAST, HOVER_FADE, LIST, NORMAL, Transition, accelerate, chevron_dip,
-    decelerate, faded, list_reveal, mix, transition,
+    Channel, Easing, FAST, HOVER_FADE, LIST, MOVING_FADE, NORMAL, Transition, accelerate,
+    chevron_dip, decelerate, faded, list_reveal, mix, transition,
 };
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
@@ -424,8 +425,8 @@ fn step_enabled(disabled: &[bool], from: Option<usize>, forward: bool) -> Option
 /// How a surface opens.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) enum Opening {
-    /// A command menu: it fades in and slides [`m::SLIDE`] down from its button above it
-    /// over 167 ms.
+    /// A command menu: it slides [`m::SLIDE`] down from its button above it over 167 ms,
+    /// fading in over the first 83.
     Command,
     /// A list over its field: revealed from the chosen item's row outwards over 204 ms, on
     /// Snipping Tool's reveal curve, without a fade.
@@ -493,11 +494,12 @@ impl MenuMotion {
         reveal: Channel::at_rest(1.0),
     };
 
-    /// The menu opens or closes at `now`. A command menu fades in over [`FAST`] and slides
-    /// [`m::SLIDE`] from its button on the decelerate curve; a list is revealed from its
-    /// chosen row over [`LIST`] without a fade. Closing fades out evenly over [`FAST`], as the
-    /// renderer's flyouts leave: a command menu slides back towards its button on the
-    /// accelerate curve meanwhile, and a list stays where it is, over the band it shows.
+    /// The menu opens or closes at `now`. A command menu fades in evenly over [`MOVING_FADE`]
+    /// and slides [`m::SLIDE`] from its button over [`FAST`] on the decelerate curve; a list
+    /// is revealed from its chosen row over [`LIST`] without a fade. Closing is the renderer's
+    /// too: a command menu fades out evenly over [`MOVING_FADE`] as it slides back towards its
+    /// button on the accelerate curve; a list stays where it is, over the band it shows, and
+    /// so fades over [`FAST`].
     /// `at_once` (a pick that starts a capture, or "Animation effects" off) skips the motion.
     fn set(&mut self, open: bool, opening: Opening, at_once: bool, now: Instant) {
         if at_once {
@@ -509,10 +511,15 @@ impl MenuMotion {
         }
         self.open = open;
         if !open {
-            self.alpha.go(0.0, FAST, Easing::Linear, now);
             match opening {
-                Opening::Command => self.slide.go(1.0, FAST, accelerate(), now),
-                Opening::List { .. } => self.slide.hold(now),
+                Opening::Command => {
+                    self.alpha.go(0.0, MOVING_FADE, Easing::Linear, now);
+                    self.slide.go(1.0, FAST, accelerate(), now);
+                }
+                Opening::List { .. } => {
+                    self.alpha.go(0.0, FAST, Easing::Linear, now);
+                    self.slide.hold(now);
+                }
             }
             self.reveal.hold(now);
             return;
@@ -524,7 +531,7 @@ impl MenuMotion {
                     self.reveal = Channel::at_rest(1.0);
                     self.slide = Channel::at_rest(1.0);
                 }
-                self.alpha.go(1.0, FAST, decelerate(), now);
+                self.alpha.go(1.0, MOVING_FADE, Easing::Linear, now);
                 self.slide.go(0.0, FAST, decelerate(), now);
             }
             Opening::List { .. } => {
@@ -534,7 +541,7 @@ impl MenuMotion {
                     self.slide = Channel::at_rest(0.0);
                     self.reveal = Channel::at_rest(0.0);
                 }
-                self.alpha.go(1.0, FAST, decelerate(), now);
+                self.alpha.go(1.0, MOVING_FADE, Easing::Linear, now);
                 self.reveal.go(1.0, LIST, list_reveal(), now);
             }
         }
@@ -1815,8 +1822,9 @@ mod tests {
     }
 
     /// A command menu leaves as the renderer's flyouts do, frame by frame at 60 and 240 Hz:
-    /// opacity evenly over 167 ms, the 8 DIP slide back on the accelerate curve (under 20 %
-    /// of the way at half the leave, all of it at the end).
+    /// opacity evenly over 83 ms, the 8 DIP slide back on the accelerate curve over 167 (under
+    /// 20 % of the way once faded out, when it is gone); and it comes in fading evenly over 83
+    /// ms too. A list, which closes where it is, keeps its even 167 ms.
     #[test]
     fn a_command_menu_leaves_like_the_renderer_s_flyouts() {
         for hz in [60_u32, 240] {
@@ -1826,9 +1834,10 @@ mod tests {
             for n in 0..=hz / 6 {
                 let at = frame(start, hz, n);
                 let t = (at - start).as_secs_f32() / FAST.as_secs_f32();
+                let faded = ((at - start).as_secs_f32() / 0.083).min(1.0);
                 let pose = menu.pose(at);
                 assert!(
-                    (pose.alpha - (1.0 - t).max(0.0)).abs() < 1e-3,
+                    (pose.alpha - (1.0 - faded)).abs() < 1e-3,
                     "{hz} Hz {n}: {pose:?}"
                 );
                 assert!(
@@ -1836,12 +1845,30 @@ mod tests {
                     "{hz} Hz {n}: {pose:?}"
                 );
             }
-            let half = menu.pose(start + FAST / 2);
+            let half = menu.pose(start + MOVING_FADE / 2);
             assert!(
                 (half.alpha - 0.5).abs() < 1e-3 && half.slide < 0.2,
                 "{half:?}"
             );
-            assert!(menu.gone(start + FAST));
+            assert!(!menu.gone(start + MOVING_FADE - Duration::from_millis(1)));
+            assert!(menu.gone(start + MOVING_FADE));
+            let mut menu = MenuMotion::GONE;
+            menu.set(true, Opening::Command, false, start);
+            let mut list = MenuMotion::OPEN;
+            list.set(false, Opening::List { chosen: 0 }, false, start);
+            for n in 0..=hz / 5 {
+                let at = frame(start, hz, n);
+                let t = (at - start).as_secs_f32();
+                let (alpha, left) = (menu.pose(at).alpha, list.pose(at).alpha);
+                assert!(
+                    (alpha - (t / 0.083).min(1.0)).abs() < 1e-3,
+                    "{hz} Hz in {n}"
+                );
+                assert!(
+                    (left - (1.0 - t / 0.167).max(0.0)).abs() < 1e-3,
+                    "list {n}: {left}"
+                );
+            }
         }
     }
 

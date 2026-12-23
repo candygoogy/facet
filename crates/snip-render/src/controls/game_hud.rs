@@ -22,7 +22,8 @@ use super::paint::{
     shadow_layers, theme,
 };
 use super::toast::{
-    HEIGHT_DIP as TOAST_HEIGHT_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOTION, TOAST_ENTER_MOVE, TOAST_LEAVE, ToastKind,
+    HEIGHT_DIP as TOAST_HEIGHT_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOTION, TOAST_ENTER_MOVE,
+    TOAST_LEAVE, ToastKind,
 };
 use crate::easing::{decelerate, glide};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, measure_width};
@@ -1803,7 +1804,7 @@ mod tests {
         assert_eq!(clock.next_due(t0), None);
         assert!(!clock.is_gone(t0));
 
-        // Start -> Enter (250 ms move, 167 ms fade).
+        // Start -> Enter (its 250 ms, in place and faded in after 83).
         clock.start(t0);
         assert_eq!(clock.phase(t0), GameHudPhase::Enter);
         assert!(clock.needs_frame(t0));
@@ -1814,8 +1815,20 @@ mod tests {
         assert_eq!(f0.pill_rect, m.start_rect());
         assert_eq!(f0.start_content_alpha, 1.0);
 
-        let f_mid_enter = clock.snapshot(&m, t0 + ms(100)).unwrap();
-        assert!(f_mid_enter.opacity > 0.5 && f_mid_enter.opacity < 0.7);
+        let half = clock.snapshot(&m, t0 + ms(41)).unwrap();
+        assert!((half.opacity - 0.5).abs() < 0.01, "{half:?}");
+        let f_mid_enter = clock.snapshot(&m, t0 + ms(75)).unwrap();
+        assert!(f_mid_enter.opacity > 0.85 && f_mid_enter.opacity < 1.0);
+        // All there from the fade's end: no frames until the hold's end wakes it.
+        assert!(clock.needs_frame(t0 + ms(82)) && !clock.needs_frame(t0 + ms(83)));
+        assert_eq!(
+            clock.snapshot(&m, t0 + ms(83)),
+            clock.snapshot(&m, t0 + ENTER_DURATION)
+        );
+        assert_eq!(
+            clock.next_due(t0 + ms(83)),
+            Some(t0 + ENTER_DURATION + START_HOLD)
+        );
         // The drop lands like the bars': aimed 5 DIPs past, in place by 70 ms at 60 and
         // 240 Hz, never back up, and still there while the fade goes on.
         assert_eq!(f_mid_enter.offset_y, 0.0);
@@ -1984,10 +1997,28 @@ mod tests {
         let m = measure_game_hud(monitor_1080p(), 100, &shortcut);
         let t0 = Instant::now();
 
+        // Finished at any frame of the entrance (60 and 240 Hz): the morph starts from the
+        // place and opacity shown, never from where the unlanded slide would be.
+        for hz in [60u64, 240] {
+            for n in 0..=hz as u32 / 4 {
+                let mut c = GameHudClock::new(true, true);
+                c.start(t0);
+                let at = t0 + Duration::from_nanos(1_000_000_000 / hz) * n;
+                let before = c.snapshot(&m, at).unwrap();
+                c.finish(GameHudOutcome::Copied, at);
+                let after = c.snapshot(&m, at).unwrap();
+                assert!(
+                    (after.offset_y - before.offset_y).abs() < 1e-3
+                        && (after.opacity - before.opacity).abs() < 1e-3,
+                    "{hz} Hz frame {n}: {before:?} then {after:?}"
+                );
+            }
+        }
+
         // 1. Early finish(TooShort) mid-Enter -> morphs smoothly, holds 3000 ms.
         let mut c1 = GameHudClock::new(true, true);
         c1.start(t0);
-        let t_early = t0 + ms(80);
+        let t_early = t0 + ms(30);
         let before = c1.snapshot(&m, t_early).unwrap();
         c1.finish(GameHudOutcome::TooShort, t_early);
         assert_eq!(c1.phase(t_early), GameHudPhase::FinishMorph);

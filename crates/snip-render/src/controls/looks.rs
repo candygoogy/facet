@@ -645,7 +645,10 @@ impl FlyoutLooks {
     pub fn running(&self, now: Instant) -> bool {
         self.rows.running(now)
             || self.rings.running(now)
-            || self.switches.iter().any(|(_, s)| s.running(now, self.enabled))
+            || self
+                .switches
+                .iter()
+                .any(|(_, s)| s.running(now, self.enabled))
             || self.thumb.is_some_and(|b| b.running(now, self.enabled))
             || self.segment.is_some_and(|b| b.running(now, self.enabled))
             || self.dips.running(now)
@@ -772,7 +775,10 @@ mod tests {
                 let e = frame * n;
                 let k = |d: Duration| (e.as_secs_f32() / d.as_secs_f32()).min(1.0);
                 let l = s.look(t0 + e, true);
-                assert!((l.on - decelerate(k(KNOB_SLIDE))).abs() < 1e-4, "{hz} {n} {l:?}");
+                assert!(
+                    (l.on - decelerate(k(KNOB_SLIDE))).abs() < 1e-4,
+                    "{hz} {n} {l:?}"
+                );
                 assert!((l.fill - k(KNOB_MORPH)).abs() < 1e-4, "{hz} {n} {l:?}");
                 assert!((l.hover - decelerate(k(KNOB_MORPH))).abs() < 1e-4, "{l:?}");
                 assert!((l.press - decelerate(k(KNOB_MORPH))).abs() < 1e-4, "{l:?}");
@@ -783,7 +789,11 @@ mod tests {
             s.set(true, false, false, turn - frame * 3, true);
             let before = s.look(turn, true);
             s.set(false, false, false, turn, true);
-            assert_eq!(s.look(turn, true), before, "{hz} Hz: turned back, from what shows");
+            assert_eq!(
+                s.look(turn, true),
+                before,
+                "{hz} Hz: turned back, from what shows"
+            );
             let mut off = SwitchMotion::new(false);
             off.set(true, true, false, t0, false);
             let l = off.look(t0, false);
@@ -824,7 +834,10 @@ mod tests {
         let mut m = Motion::SETTLED;
         f.add_to(&mut m, t0 + ms(40));
         let knob = m.knobs.iter().find(|k| k.0 == ControlId::RedactEmails);
-        assert!(knob.is_some_and(|k| k.1.on > 0.3 && k.1.on < 1.0), "{knob:?}");
+        assert!(
+            knob.is_some_and(|k| k.1.on > 0.3 && k.1.on < 1.0),
+            "{knob:?}"
+        );
         f.add_to(&mut m, t0 + KNOB_SLIDE);
         assert!(m.knobs.is_empty());
     }

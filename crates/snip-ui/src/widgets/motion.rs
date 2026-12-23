@@ -522,6 +522,9 @@ pub const HOVER_FADE: Duration = Duration::from_millis(table::FASTER_MS);
 /// Fluent's "fast" (167 ms): a command menu opening, any menu closing, a switch's knob,
 /// keycaps dimming, a block folding in or out, a line of text fading in.
 pub const FAST: Duration = Duration::from_millis(table::FAST_MS);
+/// How long the opacity of something that also moves takes, evenly, either way: a command
+/// menu, the InfoBar, new keys dropping in.
+pub const MOVING_FADE: Duration = Duration::from_millis(table::MOVING_FADE_MS);
 /// A list revealed from its chosen row (204 ms), as the overlay's mode menu.
 pub const LIST: Duration = Duration::from_millis(table::LIST_MS);
 /// Fluent's "normal" (250 ms): something that moves or changes size.
@@ -627,6 +630,13 @@ pub fn open_at(t: f32) -> f32 {
 /// [`move_curve`] as a plain function, for GPUI's own `Animation`.
 pub fn move_at(t: f32) -> f32 {
     move_curve().sample(t)
+}
+
+/// Something that comes in over `span`, `t` (0 to 1, even) of it gone: how opaque it is, all
+/// there after [`MOVING_FADE`], and what is left of its way on [`decelerate`].
+pub fn drop_in(t: f32, span: Duration) -> (f32, f32) {
+    let faded = t * span.as_secs_f32() / MOVING_FADE.as_secs_f32();
+    (faded.clamp(0.0, 1.0), 1.0 - decelerate_at(t))
 }
 
 /// [`accelerate`] as a plain function, for GPUI's own `Animation`.
@@ -951,6 +961,30 @@ mod tests {
         match easing {
             Easing::CubicBezier { x1, y1, x2, y2 } => Some([x1, y1, x2, y2]),
             _ => None,
+        }
+    }
+
+    /// What drops in or rises in (new keys, the Welcome page's rows) fades in evenly over 83
+    /// ms while its travel keeps its own time and curve, frame by frame at 60 and 240 Hz.
+    #[test]
+    fn what_comes_in_moving_fades_in_over_83_ms() {
+        use crate::widgets::drill::{STAGGER_RISE, STAGGER_SPAN, stagger};
+        for hz in [60_u32, 240] {
+            for n in 0..=hz / 6 {
+                let s = n as f32 / hz as f32;
+                let faded = (s / 0.083).min(1.0);
+                let (opacity, left) = drop_in((s / 0.167).min(1.0), FAST);
+                assert!((opacity - faded).abs() < 1e-3, "{hz} Hz {n}: {opacity}");
+                let want = 1.0 - decelerate_at((s / 0.167).min(1.0));
+                assert!((left - want).abs() < 1e-3, "{hz} Hz {n}: {left}");
+                let (opacity, rise) = stagger(0, Duration::from_secs_f32(s));
+                assert!((opacity - faded).abs() < 1e-3, "{hz} Hz {n}: row {opacity}");
+                let want = 1.0 - open_at((s / STAGGER_SPAN.as_secs_f32()).min(1.0));
+                assert!(
+                    (rise - STAGGER_RISE * want).abs() < 1e-2,
+                    "{hz} Hz {n}: {rise}"
+                );
+            }
         }
     }
 

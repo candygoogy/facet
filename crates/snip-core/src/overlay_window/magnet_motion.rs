@@ -39,10 +39,7 @@ impl Flight {
     /// Its target is `to` from `now`: a `locked` axis (across, down) flies there from where
     /// it is and with the speed it has, one that is not is there at once.
     pub(super) fn aim(&mut self, to: Point, locked: (bool, bool), now: Instant) {
-        for (axis, to, locked) in [
-            (&mut self.x, to.x, locked.0),
-            (&mut self.y, to.y, locked.1),
-        ] {
+        for (axis, to, locked) in [(&mut self.x, to.x, locked.0), (&mut self.y, to.y, locked.1)] {
             if !locked {
                 *axis = resting(to, now);
             } else if axis.target() != on_axis(to) {

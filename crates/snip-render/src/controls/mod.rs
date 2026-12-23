@@ -85,7 +85,8 @@ pub(crate) use lens::prepare_lens;
 pub use lens::{LENS_SIDE_DIP, LENS_ZOOM, Lens, LensLook, LensMotion, LensView, LensZoom, lens};
 pub use looks::{
     BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_MORPH, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE,
-    SEGMENT_GLIDE, ScalarBlend, SwitchMotion, thumb_centre_dip, button_pace, row_pace, segment_glide,
+    SEGMENT_GLIDE, ScalarBlend, SwitchMotion, button_pace, row_pace, segment_glide,
+    thumb_centre_dip,
 };
 pub(crate) use magnifier::prepare_magnifier;
 pub use magnifier::{
@@ -100,9 +101,10 @@ pub use marks_motion::{
 pub use menu::{BarResponse, CaptionCommand, Menu, MenuKey, TextMenuItem, text_menu};
 pub use motion::{
     Appear, Appearing, BAR, BLEND, BarAnimations, Blend, CLOSE, COMMAND_MENU_OPEN, Category,
-    DIALOG, Entrance, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, HintOpacity, LENS, LOUPE, MARKS_EXIT_MS, MENU, UNFOLD,
-    MORPH, Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, RecordMorph, record_morph_share, StripMorph, TIP,
-    TOOLBAR_SLIDE_DIP, flyout_opening, quick_leave, same_flyout,
+    DIALOG, Entrance, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, HintOpacity, LENS, LOUPE,
+    MARKS_EXIT_MS, MENU, MORPH, MOVING_FADE, Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS,
+    RecordMorph, StripMorph, TIP, TOOLBAR_SLIDE_DIP, UNFOLD, flyout_opening, quick_leave,
+    record_morph_share, same_flyout,
 };
 pub use paint::bar_appearing;
 pub(crate) use paint::{
@@ -137,8 +139,8 @@ pub use tooltip::{
 };
 pub(crate) use tooltip::{hint_shadow_reach_px, paint_hint_at, paint_hint_with};
 pub use tray_menu::{
-    TRAY_MENU_GAP_DIP, TRAY_MENU_TITLE, TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView, pin_opacity_thumb_state,
-    TrayResponse, paint_tray_menu, place_tray_menu, tray_menu,
+    TRAY_MENU_GAP_DIP, TRAY_MENU_TITLE, TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView,
+    TrayResponse, paint_tray_menu, pin_opacity_thumb_state, place_tray_menu, tray_menu,
 };
 
 use snip_geometry::{Mode, Point, Rect, Size};

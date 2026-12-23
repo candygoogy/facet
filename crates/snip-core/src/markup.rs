@@ -2632,7 +2632,10 @@ mod tests {
             let alpha = |m: &Markup| m.caption_frame().map_or(0.0, |(_, a)| a);
             let t0 = std::time::Instant::now();
             m.step_caption(t0, true);
-            assert!((alpha(&m) - 0.25).abs() < 1e-4, "{hz} Hz: starts at a quarter");
+            assert!(
+                (alpha(&m) - 0.25).abs() < 1e-4,
+                "{hz} Hz: starts at a quarter"
+            );
             let mut last = alpha(&m);
             let mut n = 1;
             let turned = t0 + Duration::from_millis(20);
@@ -2649,7 +2652,10 @@ mod tests {
             m.step_caption(out, true);
             let at_turn = alpha(&m);
             let one = frame.as_secs_f32() / 0.083;
-            assert!(at_turn <= last + one + 1e-3, "{hz} Hz: {last} then {at_turn}");
+            assert!(
+                at_turn <= last + one + 1e-3,
+                "{hz} Hz: {last} then {at_turn}"
+            );
             m.step_caption(out + frame, true);
             let next = alpha(&m);
             assert!(next < at_turn, "{hz} Hz: stalls at {at_turn} (next {next})");

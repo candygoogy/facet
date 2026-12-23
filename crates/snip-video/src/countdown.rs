@@ -436,14 +436,15 @@ mod tests {
             ..clock(start)
         };
         let at = |ms: u64| leaving.at(cancelled + Duration::from_millis(ms));
-        // It fades out evenly and shrinks over 167 ms, the shrink slowly first
-        // (accelerate), its digit held.
+        // It fades out evenly over 83 ms as it shrinks, slowly first (accelerate), its digit
+        // held; faded out, it is gone.
         assert_eq!(at(0).map(|f| f.opacity), Some(1.0));
-        let half = at(83).unwrap();
+        let half = at(41).unwrap();
         assert!((half.opacity - 0.5).abs() < 0.01, "{half:?}");
         assert!(half.scale < 1.0 && half.scale > 0.992, "{half:?}");
         assert_eq!(half.number, 2);
-        assert_eq!(at(167), None);
+        assert!(at(82).is_some());
+        assert_eq!(at(83), None);
         // Gone at once when it does not show, or with Windows' "Animation effects" off.
         assert_eq!(leave_from(Some(clock(start)), false, cancelled), None);
         let still = Clock {
@@ -463,13 +464,14 @@ mod tests {
         let held = c.at(after(3_400)).unwrap();
         assert_eq!((held.number, held.dot, held.opacity), (0, 0.0, 1.0));
         assert_eq!(c.at(after(3_900)), Some(held));
-        // The recording starts at 4 s: the dot from then, gone 250 ms later.
+        // The recording starts at 4 s: the dot from then, gone 166 ms later.
         let zero = Clock {
             zero: Some((after(4_000), held)),
             ..c
         };
         assert_eq!(zero.at(after(4_083)).map(|f| f.dot), Some(1.0));
-        assert_eq!(zero.at(after(4_250)), None);
+        assert!(zero.at(after(4_165)).is_some());
+        assert_eq!(zero.at(after(4_166)), None);
     }
 
     /// The window as the helper's loop drives it, frame by frame at 60 Hz with the states
@@ -528,7 +530,7 @@ mod tests {
             "the disc leaving"
         );
         assert!(
-            gone_at.is_some_and(|ms| (3_250..3_300).contains(&ms)),
+            gone_at.is_some_and(|ms| (3_167..3_217).contains(&ms)),
             "{gone_at:?}"
         );
         assert!(!c.layer.shown());

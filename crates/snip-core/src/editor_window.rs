@@ -9556,7 +9556,10 @@ mod tests {
                 let f = s.shown_view_at(since + Duration::from_secs_f32(t)).0.factor;
                 let e = snip_render::cubic_bezier(0.55, 0.55, 0.0, 1.0, (t / 0.167).min(1.0));
                 let want = from * (to / from).powf(e);
-                assert!((f - want).abs() < 1e-3 * want, "{hz} Hz {n}: {f} for {want}");
+                assert!(
+                    (f - want).abs() < 1e-3 * want,
+                    "{hz} Hz {n}: {f} for {want}"
+                );
                 assert!(f > last || f == to, "{hz} Hz {n}: {last} then {f}");
                 last = f;
             }

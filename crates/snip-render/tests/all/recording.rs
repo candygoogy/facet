@@ -366,15 +366,17 @@ fn border_grows_the_zone_and_the_countdown_runs_three_seconds() {
         );
         assert_eq!(held.opacity, 1.0);
     }
-    // Then the dot comes in over 83 ms, and the disc leaves over the next 167 ms.
+    // Then the dot comes in over 83 ms, and the disc fades out as it shrinks over the next
+    // 83 ms, gone once faded.
     let zero = |ms| countdown_zero(&at(3_000), ms, true);
     assert_eq!(zero(0).unwrap().dot, 0.0);
     let dot = zero(83).unwrap();
     assert_eq!((dot.dot, dot.dot_scale, dot.opacity), (1.0, 1.0, 1.0));
-    let fading = zero(83 + 83).unwrap();
+    let fading = zero(83 + 41).unwrap();
     assert!((fading.opacity - 0.5).abs() < 0.01, "{fading:?}");
     assert!(fading.scale < 1.0 && fading.dot == 1.0);
-    assert!(zero(250).is_none());
+    assert!(zero(83 + 82).is_some());
+    assert!(zero(83 + 83).is_none());
     // Without Windows' animations: there at once, the arcs out one a second, the digits
     // swapped, gone at 0 without the dot.
     let still = countdown_frame(0, false);

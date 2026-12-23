@@ -2296,11 +2296,8 @@ fn animations_changed(s: &PinState, on: bool) {
         return;
     }
     let chrome = s.chrome.borrow();
-    let settled = (if on { Ok(()) } else { s.layer.settle() }).and_then(|()| {
-        chrome
-            .as_ref()
-            .map_or(Ok(()), |c| c.layer.set_animate(on))
-    });
+    let settled = (if on { Ok(()) } else { s.layer.settle() })
+        .and_then(|()| chrome.as_ref().map_or(Ok(()), |c| c.layer.set_animate(on)));
     if let Err(e) = settled.and_then(|()| s.layer.commit()) {
         s.failed("its animation setting", &e);
     }

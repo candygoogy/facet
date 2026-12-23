@@ -31,9 +31,9 @@ use snip_geometry::{Point, Rect};
 use snip_render::contrast::accent_for_theme as accent_color_for_theme;
 use snip_render::{
     BUTTON_BLEND, CLOSE, COMMAND_MENU_OPEN, ControlState, FLYOUT_SLIDE_DIP, Image, Looks,
-    Renderer, ScalarBlend, Surface, SwitchLook, SwitchMotion, pin_opacity_thumb_state,
-    TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView, TrayResponse, accelerate,
-    decelerate, paint_tray_menu, place_tray_menu, row_pace, tray_menu,
+    MOVING_FADE, Renderer, ScalarBlend, Surface, SwitchLook, SwitchMotion, TrayItem, TrayKey,
+    TrayMenu, TrayMenuContent, TrayMenuView, TrayResponse, accelerate, decelerate, paint_tray_menu,
+    pin_opacity_thumb_state, place_tray_menu, row_pace, tray_menu,
 };
 use snip_settings::Settings;
 use snip_win::{WinError, animations_enabled, is_dark_mode};
@@ -111,10 +111,9 @@ pub(crate) fn menu_content(settings: &Settings, paused: bool) -> TrayMenuContent
     }
 }
 
-/// The menu's frame in `phase` at `now`: it fades in and slides `slide` DIPs (positive:
-/// from below) into place over [`COMMAND_MENU_OPEN`] on [`decelerate`];
-/// it fades out evenly (linear) and slides back on [`accelerate`], both over [`CLOSE`]
-/// (leaves fade evenly). With Windows' "Animation
+/// The menu's frame in `phase` at `now`: it slides `slide` DIPs (positive: from below) into
+/// place over [`COMMAND_MENU_OPEN`] on [`decelerate`] and back over [`CLOSE`] on
+/// [`accelerate`], fading evenly over [`MOVING_FADE`] both ways. With Windows' "Animation
 /// effects" off (`animate` false) it is there, or gone, at once.
 fn menu_frame(phase: Phase, now: Instant, animate: bool, slide: f32) -> Frame {
     let progress = |start: Instant, span: Duration| {
@@ -140,7 +139,7 @@ fn menu_frame(phase: Phase, now: Instant, animate: bool, slide: f32) -> Frame {
             let t = progress(start, COMMAND_MENU_OPEN);
             let e = decelerate(t);
             Frame {
-                opacity: e,
+                opacity: progress(start, MOVING_FADE),
                 offset: slide * (1.0 - e),
                 done: t >= 1.0,
             }
@@ -152,10 +151,12 @@ fn menu_frame(phase: Phase, now: Instant, animate: bool, slide: f32) -> Frame {
         } => {
             let t = progress(start, CLOSE);
             let e = accelerate(t);
+            let fade = progress(start, MOVING_FADE);
             Frame {
-                opacity: from_opacity * (1.0 - t),
+                opacity: from_opacity * (1.0 - fade),
                 offset: from_offset + (slide - from_offset) * e,
-                done: t >= 1.0,
+                // Faded out, it is gone: the slide can no longer be seen.
+                done: t >= 1.0 || fade >= 1.0,
             }
         }
     }
@@ -382,9 +383,9 @@ impl Inner {
     /// The switch and the opacity slider's thumb at `now` ([`MenuParts::at`]); the knob's
     /// place is the switch's own slide.
     fn parts_at(&mut self, now: Instant) -> (SwitchLook, f32) {
-        let (mut look, thumb) =
-            self.parts
-                .at(&self.menu, self.switch.1 > 0.5, now, self.animate);
+        let (mut look, thumb) = self
+            .parts
+            .at(&self.menu, self.switch.1 > 0.5, now, self.animate);
         look.on = self.switch_at(now);
         (look, thumb)
     }
@@ -1344,9 +1345,13 @@ mod tests {
         };
         let f = menu_frame(enter, t0, true, 8.0);
         assert_eq!((f.opacity, f.offset, f.done), (0.0, 8.0, false));
-        // Decelerate over 167 ms: 80 % in place after about 60 ms.
+        // The slide on decelerate over 167 ms, 80 % in place after about 60; the fade even
+        // over 83.
         let early = menu_frame(enter, ms(60), true, 8.0);
-        assert!(early.opacity > 0.75 && early.offset < 2.0, "{early:?}");
+        assert!(
+            (early.opacity - 60.0 / 83.0).abs() < 1e-3 && early.offset < 2.0,
+            "{early:?}"
+        );
         let rest = menu_frame(enter, ms(167), true, 8.0);
         assert_eq!((rest.opacity, rest.offset, rest.done), (1.0, 0.0, true));
         let leave = Phase::Leaving {
@@ -1354,13 +1359,29 @@ mod tests {
             from_opacity: 1.0,
             from_offset: 0.0,
         };
-        // The opacity evenly (half gone halfway), the slide on accelerate (slow at first);
-        // gone at the end, back where it came from.
-        let half = menu_frame(leave, ms(83), true, 8.0);
-        assert!(
-            (half.opacity - 0.5).abs() < 0.02 && half.offset < 2.0,
-            "{half:?}"
-        );
+        // The opacity evenly over 83 ms, the slide on accelerate (slow at first), frame by
+        // frame at 60 and 240 Hz as the windows' command menus; faded out, it is gone.
+        for hz in [60_u32, 240] {
+            for n in 0..=hz / 6 {
+                let t = n as f32 / hz as f32;
+                let at = t0 + Duration::from_secs_f32(t);
+                let (i, o) = (
+                    menu_frame(enter, at, true, 8.0),
+                    menu_frame(leave, at, true, 8.0),
+                );
+                let faded = (t / 0.083).min(1.0);
+                assert!((i.opacity - faded).abs() < 1e-3, "{hz} Hz in {n}: {i:?}");
+                assert!(
+                    (o.opacity - (1.0 - faded)).abs() < 1e-3,
+                    "{hz} Hz out {n}: {o:?}"
+                );
+                assert!(
+                    (o.offset - 8.0 * accelerate(t / 0.167)).abs() < 1e-2,
+                    "{o:?}"
+                );
+                assert_eq!(o.done, t >= 0.083, "{hz} Hz out {n}: {o:?}");
+            }
+        }
         let gone = menu_frame(leave, ms(167), true, 8.0);
         assert_eq!((gone.opacity, gone.offset, gone.done), (0.0, 8.0, true));
         // Animation effects off: at once.
@@ -1401,8 +1422,14 @@ mod tests {
                     _ => menu.dragging = false,
                 }
                 let after = parts.at(&menu, true, at, true).1;
-                assert!((after - before).abs() < 1e-4, "{hz} Hz at {at_ms} ms: {before} then {after}");
-                assert!((before - last).abs() <= 1.0, "{hz} Hz: {last} then {before}");
+                assert!(
+                    (after - before).abs() < 1e-4,
+                    "{hz} Hz at {at_ms} ms: {before} then {after}"
+                );
+                assert!(
+                    (before - last).abs() <= 1.0,
+                    "{hz} Hz: {last} then {before}"
+                );
             }
             let settled = t0 + Duration::from_millis(40) + BUTTON_BLEND;
             assert_eq!(parts.at(&menu, true, settled, true).1, 7.0);

@@ -342,8 +342,8 @@ impl PinLayer {
     }
 
     /// The close: from `opacity` to nothing and from its size to [`CLOSE_SCALE`] about the
-    /// centre of a window of `window` pixels, over [`motion::FAST_MS`] ([`close_curves`]:
-    /// the opacity evenly, the shrink on accelerate), played by the compositor from the next
+    /// centre of a window of `window` pixels ([`close_curves`]: the opacity evenly over
+    /// [`motion::MOVING_FADE_MS`], the shrink over [`motion::FAST_MS`]), played by the compositor from the next
     /// commit. Nothing needs painting meanwhile. A pin hidden with the others leaves the same
     /// way.
     pub fn fade_out(&self, window: Size, opacity: f32) -> Result<(), WinError> {
@@ -358,13 +358,14 @@ impl PinLayer {
     }
 
     /// A hidden pin coming back: [`PinLayer::fade_out`] backwards, from nothing to
-    /// `opacity` and from [`CLOSE_SCALE`] to its size, over [`motion::FAST_MS`] on
-    /// decelerate (the appear curve), from the next commit.
+    /// `opacity`, evenly over [`motion::MOVING_FADE_MS`], and from [`CLOSE_SCALE`] to its
+    /// size over [`motion::FAST_MS`] on decelerate (the appear curve), from the next commit.
     pub fn fade_in(&self, window: Size, opacity: f32) -> Result<(), WinError> {
-        let unit = decelerate_curve(motion::FAST_MS as f64 / 1000.0);
+        let fade = linear_curve(motion::MOVING_FADE_MS as f64 / 1000.0);
+        let grow = decelerate_curve(motion::FAST_MS as f64 / 1000.0);
         self.play_whole(
             window,
-            (&unit, &unit),
+            (&fade, &grow),
             (0.0, opacity.clamp(0.0, 1.0)),
             (CLOSE_SCALE, 1.0),
         )
@@ -557,7 +558,6 @@ fn frame_set_opacity(frame: &Frame, opacity: f32) -> windows::core::Result<()> {
         .and_then(|()| set_opacity(&frame.ring.0, &frame.ring.1, ring))
 }
 
-/// The unit curve every opacity fade plays ([`motion::FASTER_MS`] on decelerate), made once.
 /// One opacity fade of the whole pin ([`PinLayer::fade_to`]): from the pin's and its
 /// frame's opacities to `to`, from `since`, on [`fade_curve`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -615,17 +615,19 @@ impl OpacityFade {
     }
 }
 
+/// The unit curve every opacity fade plays ([`motion::FASTER_MS`] on decelerate), made once.
 fn fade_curve() -> &'static CubicCurve {
     static CURVE: std::sync::OnceLock<CubicCurve> = std::sync::OnceLock::new();
     CURVE.get_or_init(|| decelerate_curve(motion::FASTER_MS as f64 / 1000.0))
 }
 
-/// The close's curves over [`motion::FAST_MS`], each 0 to 1: the opacity evenly, the
-/// shrink on accelerate (the rule of `controls/motion.rs`: an opacity leaves evenly, only
-/// what moves or shrinks leaves on accelerate).
+/// The close's curves, each 0 to 1: the opacity evenly over [`motion::MOVING_FADE_MS`], the
+/// shrink on accelerate over [`motion::FAST_MS`] (the rule of `controls/motion.rs`: an
+/// opacity leaves evenly, only what moves or shrinks leaves on accelerate).
 fn close_curves() -> (CubicCurve, CubicCurve) {
-    let seconds = motion::FAST_MS as f64 / 1000.0;
-    (linear_curve(seconds), accelerate_curve(seconds))
+    let fade = motion::MOVING_FADE_MS as f64 / 1000.0;
+    let shrink = motion::FAST_MS as f64 / 1000.0;
+    (linear_curve(fade), accelerate_curve(shrink))
 }
 
 /// `unit` (0 to 1) mapped onto `from` to `to` ([`CubicCurve::lerp`]) as a DirectComposition
@@ -717,13 +719,20 @@ mod tests {
             let frame_shown = first.frame_at(turn);
             assert!(shown < 1.0 && shown > 0.6, "{shown}");
             let second = OpacityFade::from_shown(Some(first), 0.6, 0.8, turn);
-            assert!((second.at(turn) - shown).abs() < 1e-5, "{hz} Hz: jumps to {}", second.at(turn));
+            assert!(
+                (second.at(turn) - shown).abs() < 1e-5,
+                "{hz} Hz: jumps to {}",
+                second.at(turn)
+            );
             let f = second.frame_at(turn);
             assert!((f.0 - frame_shown.0).abs() < 1e-5 && (f.1 - frame_shown.1).abs() < 1e-5);
             let mut last = second.at(turn);
             for n in 1..=hz as u32 / 8 {
                 let a = second.at(turn + frame * n);
-                assert!((a - last).abs() <= 0.21 && a <= 0.8 + 1e-6, "{hz} Hz {n}: {last} {a}");
+                assert!(
+                    (a - last).abs() <= 0.21 && a <= 0.8 + 1e-6,
+                    "{hz} Hz {n}: {last} {a}"
+                );
                 last = a;
             }
             let end = turn + std::time::Duration::from_millis(motion::FASTER_MS);
@@ -747,15 +756,22 @@ mod tests {
         near(frame_opacities(0.0), (0.0, RING_FLOOR));
     }
 
-    /// A closing or hidden pin fades evenly (half gone halfway) while it shrinks on
-    /// accelerate (barely begun halfway), both over the same 167 ms.
+    /// A closing or hidden pin fades evenly over 83 ms (half gone halfway) while it shrinks
+    /// on accelerate over 167 (barely begun by then), frame by frame at 60 and 240 Hz.
     #[test]
     fn a_closing_pin_fades_evenly_and_shrinks_on_accelerate() {
         let (fade, shrink) = close_curves();
-        let half = motion::FAST_MS as f64 / 2000.0;
-        assert_eq!(fade.duration, shrink.duration);
-        assert!((fade.at(half) - 0.5).abs() < 0.01, "{}", fade.at(half));
-        assert!(shrink.at(half) < 0.15, "{}", shrink.at(half));
+        assert_eq!((fade.duration, shrink.duration), (0.083, 0.167));
+        for hz in [60.0, 240.0] {
+            for n in 0..=(0.083 * hz) as u32 {
+                let t = f64::from(n) / hz;
+                assert!(
+                    (f64::from(fade.at(t)) - t / 0.083).abs() < 0.01,
+                    "{hz} Hz {n}"
+                );
+            }
+        }
+        assert!(shrink.at(0.083) < 0.2, "{}", shrink.at(0.083));
         assert_eq!(
             (fade.at(fade.duration), shrink.at(shrink.duration)),
             (1.0, 1.0)

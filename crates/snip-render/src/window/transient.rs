@@ -84,7 +84,9 @@ use windows::core::{BOOL, Interface, PCWSTR};
 
 use crate::easing::{accelerate, decelerate};
 use crate::renderer::{Renderer, Target};
-use crate::{Surface, TOAST_ENTER_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOVE, TOAST_LEAVE};
+use crate::{
+    MOVING_FADE, Surface, TOAST_ENTER_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOVE, TOAST_LEAVE,
+};
 
 /// How a transient window enters and leaves (Fluent motion). Offsets are vertical, in
 /// DIPs, positive downwards, from the window's place at rest.
@@ -97,26 +99,30 @@ pub struct Motion {
     pub enter_move: Duration,
     /// It fades in linearly over this.
     pub enter_fade: Duration,
-    /// Where it leaves to; it moves there on [`accelerate`] and fades out evenly over
-    /// `leave` (on accelerate a fade hangs, then snaps).
+    /// Where it leaves to; it moves there on [`accelerate`] over `leave`.
     pub leave_offset: f32,
     /// How long the leave takes.
     pub leave: Duration,
+    /// It fades out evenly over this (on accelerate a fade hangs, then snaps), and is gone
+    /// once it has.
+    pub leave_fade: Duration,
 }
 
 /// The corner card: it enters as the toast does, a [`TOAST_ENTER_DIP`] rise over
 /// [`TOAST_ENTER_MOVE`] with a [`TOAST_ENTER_FADE`] fade in (one entrance for the two; the card's
-/// own 16 DIP, 333 ms and 200 ms were outside the table); a fade and 8 DIP drop over 167 ms out.
+/// own 16 DIP, 333 ms and 200 ms were outside the table). It drops 8 DIPs over 167 ms as it
+/// leaves, so its fade out is [`MOVING_FADE`] too.
 pub const CARD_MOTION: Motion = Motion {
     enter_offset: TOAST_ENTER_DIP,
     enter_move: TOAST_ENTER_MOVE,
     enter_fade: TOAST_ENTER_FADE,
     leave_offset: 8.0,
     leave: Duration::from_millis(snip_geometry::design::motion::FAST_MS),
+    leave_fade: MOVING_FADE,
 };
 
-/// The "copied" toast: a 12 DIP drop over 250 ms with a 167 ms fade
-/// in; a fade out over 167 ms with no movement. The toast's own motion, as it moves beside
+/// The "copied" toast: a 12 DIP drop over 250 ms with an 83 ms fade
+/// in; a fade out over 167 ms, as it does not move then. The toast's own motion, as it moves beside
 /// a bar too ([`crate::toast_motion`]).
 pub const TOAST_MOTION: Motion = Motion {
     enter_offset: -TOAST_ENTER_DIP,
@@ -124,6 +130,7 @@ pub const TOAST_MOTION: Motion = Motion {
     enter_fade: TOAST_ENTER_FADE,
     leave_offset: 0.0,
     leave: TOAST_LEAVE,
+    leave_fade: TOAST_LEAVE,
 };
 
 /// Where a transient window is in its life.
@@ -230,10 +237,12 @@ pub fn frame(motion: &Motion, phase: Phase, now: Instant, animate: bool) -> Fram
         } => {
             let t = progress(start, now, motion.leave);
             let e = accelerate(t);
+            let fade = progress(start, now, motion.leave_fade);
             Frame {
-                opacity: from_opacity * (1.0 - t),
+                opacity: from_opacity * (1.0 - fade),
                 offset: from_offset + (motion.leave_offset - from_offset) * e,
-                done: t >= 1.0,
+                // Faded out, it is gone: what still moves can no longer be seen.
+                done: t >= 1.0 || fade >= 1.0,
             }
         }
     }
@@ -1060,19 +1069,40 @@ mod tests {
         let at = |d: Duration| frame(&M, phase, t0 + d, true);
         assert_eq!(at(Duration::ZERO).opacity, 1.0);
         assert_eq!(at(Duration::ZERO).offset, 0.0);
-        // The fade even, the drop on accelerate: slow at first.
-        let early = at(M.leave * 3 / 10);
-        assert!((early.opacity - 0.7).abs() < 0.01 && early.offset < M.leave_offset / 8.0);
-        let half = at(M.leave / 2);
+        // The fade even over 83 ms, the drop on accelerate over 167: slow at first.
+        let half = at(M.leave_fade / 2);
         assert!((half.opacity - 0.5).abs() < 0.01 && half.offset < M.leave_offset * 0.2);
+        let end = at(M.leave);
         assert_eq!(
-            at(M.leave),
-            Frame {
-                opacity: 0.0,
-                offset: M.leave_offset,
-                done: true
-            }
+            (end.opacity, end.offset, end.done),
+            (0.0, M.leave_offset, true)
         );
+    }
+
+    /// The card drops as it leaves, so it fades over 83 ms and is gone then; the toast
+    /// leaves without moving, so it keeps 167 ms. Frame by frame at 60 and 240 Hz.
+    #[test]
+    fn the_card_fades_out_as_it_drops_and_the_toast_where_it_is() {
+        let t0 = Instant::now();
+        let phase = Phase::Leaving {
+            start: t0,
+            from_opacity: 1.0,
+            from_offset: 0.0,
+        };
+        for (motion, span) in [(CARD_MOTION, 0.083_f32), (TOAST_MOTION, 0.167)] {
+            for hz in [60_u32, 240] {
+                let mut last = -1.0_f32;
+                for n in 0..=hz / 5 {
+                    let t = n as f32 / hz as f32;
+                    let f = frame(&motion, phase, t0 + Duration::from_secs_f32(t), true);
+                    let want = (1.0 - t / span).max(0.0);
+                    assert!((f.opacity - want).abs() < 1e-3, "{hz} Hz {n}: {f:?}");
+                    assert_eq!(f.done, t >= span, "{hz} Hz {n}: {f:?}");
+                    assert!(f.offset >= last && f.offset <= motion.leave_offset, "{f:?}");
+                    last = f.offset;
+                }
+            }
+        }
     }
 
     #[test]
@@ -1159,9 +1189,9 @@ mod tests {
     fn card_entrance_rises_and_fades_in_steadily_to_rest() {
         // 240 Hz at 150 %: one placement per display frame, no repaint involved.
         let p = entrance_placements(&CARD_MOTION, 240, 1000, 150);
-        // In place early, at rest once the fade's 167 ms are over: 41 frames and the one at
+        // In place early, at rest once the fade's 83 ms are over: 20 frames and the one at
         // rest, from 12 DIPs (18 pixels) down.
-        assert_eq!(p.len(), 42);
+        assert_eq!(p.len(), 21);
         assert_eq!(p[0], Placement { alpha: 0, y: 1018 });
         assert_eq!(
             *p.last().unwrap_or(&p[0]),
@@ -1174,15 +1204,15 @@ mod tests {
             // Never back: it only rises and only grows more opaque.
             assert!(w[1].y <= w[0].y && w[1].alpha >= w[0].alpha, "{w:?}");
         }
-        // The fade (167 ms) changes the alpha on every one of its 40 frames.
-        assert!(p[..40].windows(2).all(|w| w[1].alpha > w[0].alpha));
+        // The fade (83 ms) changes the alpha on every one of its 20 frames.
+        assert!(p[..20].windows(2).all(|w| w[1].alpha > w[0].alpha));
     }
 
     #[test]
     fn toast_entrance_drops_in_to_rest() {
         let p = entrance_placements(&TOAST_MOTION, 60, 40, 100);
-        // The fade's 167 ms at 60 Hz: 11 frames and the one at rest.
-        assert_eq!(p.len(), 12);
+        // The fade's 83 ms at 60 Hz: 5 frames and the one at rest.
+        assert_eq!(p.len(), 6);
         assert_eq!(p[0], Placement { alpha: 0, y: 28 });
         assert_eq!(*p.last().unwrap_or(&p[0]), Placement { alpha: 255, y: 40 });
         assert!(p.windows(2).all(|w| w[1].y >= w[0].y));
