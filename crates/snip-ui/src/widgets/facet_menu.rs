@@ -1845,6 +1845,52 @@ mod tests {
         }
     }
 
+    /// "Animation effects" turned off while a list unrolls: it is open at once, whole, and
+    /// asks for no more frames; turned on again, nothing replays.
+    #[gpui::test]
+    fn a_menu_lands_at_once_when_animation_effects_go_off(cx: &mut gpui::TestAppContext) {
+        use gpui::Modifiers;
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (_host, cx) = cx.add_window_view(|_, _| RevealHost);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        };
+        draw(cx);
+        let trigger = cx
+            .debug_bounds("reveal-combo")
+            .unwrap_or_else(|| panic!("reveal-combo rendered"));
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        draw(cx);
+        cx.executor().advance_clock(Duration::from_millis(17));
+        draw(cx);
+        let band = |cx: &mut gpui::VisualTestContext| {
+            f32::from(
+                cx.debug_bounds("reveal-combo-list")
+                    .unwrap_or_else(|| panic!("list shown"))
+                    .size
+                    .height,
+            )
+        };
+        let unrolling = band(cx);
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        draw(cx);
+        let whole = band(cx);
+        assert!(whole > unrolling, "whole at once: {unrolling} -> {whole}");
+        // The frames asked for while it moved run, then it is drawn at rest and asks for none.
+        let _ = cx.update(|window, cx| window.simulate_next_frame(cx));
+        draw(cx);
+        assert_eq!(band(cx), whole);
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+        cx.update(|_, cx| cx.set_reduce_motion(false));
+        draw(cx);
+        assert_eq!(band(cx), whole, "nothing replays");
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+    }
+
     struct RevealHost;
 
     impl gpui::Render for RevealHost {

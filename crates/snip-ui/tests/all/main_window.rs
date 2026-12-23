@@ -844,3 +844,61 @@ fn the_turn_between_home_and_settings_follows_the_page_rule(cx: &mut TestAppCont
         },
     );
 }
+
+/// Windows' "Animation effects" turned off while Home and Settings move (a turn, Settings
+/// rising in, a page change): everything goes to its end at once and nothing keeps
+/// redrawing; turned on again, nothing replays.
+#[gpui::test]
+fn animation_effects_turned_off_mid_motion_land_at_once(cx: &mut TestAppContext) {
+    let (main, cx, _core) = open(cx, "effects-live", Open::Home);
+    // Home's start-up asks for two frames in a row (Settings made ahead, a frame after the
+    // first): let them run, so the frames counted below are only the motion's.
+    for _ in 0..2 {
+        let _ = cx.update(|window, cx| window.simulate_next_frame(cx));
+        draw(cx);
+    }
+    show(cx, &main, View::Settings);
+    draw(cx);
+    let settings = cx.update(|_, cx| main.read(cx).settings_view().unwrap());
+    cx.executor().advance_clock(Duration::from_millis(20));
+    draw(cx);
+    cx.update(|_, cx| settings.update(cx, |s, cx| s.show_page(Page::Shortcuts, cx)));
+    draw(cx);
+    cx.executor().advance_clock(Duration::from_millis(10));
+    draw(cx);
+    let at_rest = |cx: &mut VisualTestContext| {
+        let now = now_of(cx);
+        cx.update(|_, cx| {
+            !main.read(cx).turning()
+                && !settings.read(cx).rising()
+                && main.read(cx).view_strengths(now) == (1.0, 0.0)
+                && settings.read(cx).page_strengths(now) == (1.0, 0.0)
+        })
+    };
+    assert!(!at_rest(cx), "moving");
+    // What the app does when it reads the setting again (`apply_system_reduce_motion`).
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    draw(cx);
+    assert!(at_rest(cx), "everything at its end at once");
+    assert_eq!(idle_frames(cx), 0);
+    // Turned on again from Windows' settings, seconds later: GPUI's own one-shot fades
+    // (the status line's) keep their start time and would only run out their rest if it
+    // came back within their span.
+    cx.executor().advance_clock(Duration::from_secs(1));
+    draw(cx);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    draw(cx);
+    assert!(at_rest(cx), "nothing replays");
+    assert_eq!(idle_frames(cx), 0);
+
+    // Back to Home, turned off half-way.
+    show(cx, &main, View::Home);
+    draw(cx);
+    cx.executor().advance_clock(Duration::from_millis(30));
+    draw(cx);
+    assert!(cx.update(|_, cx| main.read(cx).turning()));
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    draw(cx);
+    assert!(!cx.update(|_, cx| main.read(cx).turning()));
+    assert_eq!(idle_frames(cx), 0);
+}
