@@ -24,7 +24,9 @@ function asset(path) { return path; }
 // the full file gets ready behind the copy and takes over at the same moment. If it fails,
 // the copy plays on.
 let fullSize, fullFailed, resumeAt = 0;
-let next, aimed, target, tries, aimedAt, closeSince, lead, steady;
+let next, stage, aimed, target, tries, since, giveUpAt;
+// How far ahead the full file waits, in seconds.
+let lead = 1.2;
 
 // The place in the demo from 0 to 1. While a file is on its way, the place to start it from.
 function position() {
@@ -34,6 +36,7 @@ function position() {
 function moveTo(place) {
   resumeAt = video.readyState ? 0 : place;
   if (video.readyState) video.currentTime = place * video.duration;
+  stage = 'load';
 }
 
 function source(full) {
@@ -72,6 +75,11 @@ function dropNext() {
   release(element);
 }
 
+function stopTrying() {
+  fullFailed = true;
+  dropNext();
+}
+
 function prepareNext() {
   next = document.createElement('video');
   for (const {name, value} of video.attributes) if (name !== 'src') next.setAttribute(name, value);
@@ -80,95 +88,119 @@ function prepareNext() {
   next.muted = true;
   next.preload = 'auto';
   aimed = NaN;
-  lead = .15;
-  aimedAt = closeSince = 0;
-  steady = 0;
+  stage = 'load';
   const element = next;
   element.onerror = () => {
-    if (next !== element) return;
-    fullFailed = true;
-    dropNext();
+    if (next === element) stopTrying();
   };
   element.src = source(true);
   video.after(element);
   requestAnimationFrame(() => matchNext(element));
 }
 
-function aim(time, tried = 0) {
-  target = time;
-  tries = tried;
-  aimedAt = performance.now();
-  closeSince = 0;
-  steady = 0;
-  next.currentTime = time;
+function playNext() {
+  const element = next;
+  element.play().catch(error => {
+    if (error.name !== 'AbortError' && next === element) stopTrying();
+  });
 }
 
-function hasNext(time) {
-  // WebKit can leave the ranges out.
-  if (!next.buffered.length) return next.readyState === 4;
-  const end = Math.min(time + .5, next.duration - .05);
-  for (let i = 0; i < next.buffered.length; i++) {
-    if (next.buffered.start(i) <= time && next.buffered.end(i) >= end) return true;
-  }
-  return false;
-}
-
-// Change over once the two have stayed together this long, in milliseconds.
-function hold(time) {
-  steady ||= performance.now();
-  if (performance.now() - steady > time) swapNext();
-}
-
-// Bring the hidden full file to the frame on screen, then exchange the two.
+// Bring the hidden full file to the moment on screen, then exchange the two. It waits as a
+// still a little ahead and starts when the one on screen gets there. If it was not ready in
+// time, it stays until the loop comes round to that frame. Some players stop for a while at
+// each seek and each change of speed, so it does those as seldom as it can.
 function matchNext(element) {
   if (next !== element) return;
   requestAnimationFrame(() => matchNext(element));
   if (!next.readyState || video.seeking) return;
-  if (video.paused) {
-    if (!next.paused) next.pause();
-    next.playbackRate = 1;
-    aimedAt = 0;
-    const time = video.currentTime;
-    if (aimed !== time) {
-      aimed = time;
-      aim(time);
-    } else if (next.seeking || next.readyState < 2) steady = 0;
-    // Some players land a few frames beside the time they were given.
-    else if (Math.abs(next.currentTime - time) > .01 && tries < 4) aim(Math.max(0, target + time - next.currentTime), tries + 1);
-    // Give the frame time to be drawn behind the one on screen.
-    else hold(50);
-    return;
-  }
+  if (video.paused) return matchStill();
   aimed = NaN;
-  if (next.paused) {
-    next.play().catch(error => {
-      if (error.name === 'AbortError' || next !== element) return;
-      fullFailed = true;
-      dropNext();
-    });
-  }
-  if (next.seeking || next.readyState < 3) return;
-  // The next jump allows for the time the last one took.
-  if (aimedAt) lead = Math.min(2, (performance.now() - aimedAt) / 1000 + .05);
-  aimedAt = 0;
-  // How far it is behind, across the loop.
-  const length = next.duration;
-  const gap = (video.currentTime - next.currentTime + length * 1.5) % length - length / 2;
-  if (Math.abs(gap) > .5) {
-    const ahead = (video.currentTime + lead) % length;
-    if (hasNext(ahead)) aim(ahead);
+  const now = performance.now(), length = next.duration;
+  if (stage === 'load') {
+    // Some players load no more than the first frame before they are started.
+    if (next.paused) playNext();
+    if (next.readyState < 3) return;
+    giveUpAt = now + length * 1000 + 8000;
+    next.pause();
+    if (next.playbackRate !== 1) next.playbackRate = 1;
+    next.currentTime = (video.currentTime + lead) % length;
+    since = now;
+    stage = 'seek';
     return;
   }
-  // Within a frame. A device that can't hold two videos that close gets more room each second.
-  closeSince ||= performance.now();
-  const room = .01 * Math.max(1, (performance.now() - closeSince) / 1000);
-  if (Math.abs(gap) > (steady ? room * 1.8 : room)) {
-    steady = 0;
-    next.playbackRate = Math.max(.5, Math.min(2, 1 + gap * 4 + Math.sign(gap) * .05));
-  } else {
-    next.playbackRate = 1;
-    hold(100);
+  // Too slow for a second video: the copy plays on alone.
+  if (now > giveUpAt) return stopTrying();
+  if (next.seeking || next.readyState < 2) return;
+  if (stage === 'seek') {
+    // Leave the next demo as much time as this one took, and some more.
+    lead = Math.max(.5, Math.min(2, (now - since) / 1000 * 1.5 + .2));
+    waitThere();
   }
+  // How far the one on screen is past a moment, across the loop.
+  const past = time => (video.currentTime - time + length * 1.5) % length - length / 2;
+  if (stage === 'start') {
+    if (Math.abs(next.currentTime - target) < .04) return;
+    // After a whole round, a small jump is better than no sharp picture.
+    if (Math.abs(past(next.currentTime)) < (now - since > 4000 ? 1 : .4)) {
+      stage = 'steer';
+      since = now;
+    } else {
+      next.pause();
+      waitThere();
+    }
+  }
+  if (stage === 'steer') {
+    // Close what is left with one change of speed, and one back.
+    const gap = past(next.currentTime), speed = next.playbackRate;
+    if (now - since > 1500 || Math.abs(gap) < .02 || gap * (speed - 1) < 0) {
+      if (speed === 1) return swapNext();
+      next.playbackRate = 1;
+      since = now;
+      stage = 'settle';
+    } else if (speed === 1) next.playbackRate = gap > 0 ? 1.5 : .5;
+    return;
+  }
+  if (stage === 'settle') {
+    if (now - since > 100) swapNext();
+    return;
+  }
+  const late = past(target);
+  if (late < 0) stage = 'wait';
+  if (stage === 'wait' && late > -.3) {
+    // A slow page draws too seldom to catch the moment from here.
+    stage = 'start';
+    setTimeout(() => {
+      if (next === element && stage === 'start') playNext();
+    }, late * -1000);
+  }
+}
+
+// Some players land a few frames beside the time they were given.
+function waitThere() {
+  target = next.currentTime;
+  stage = 'missed';
+}
+
+function matchStill() {
+  if (!next.paused) next.pause();
+  if (next.playbackRate !== 1) next.playbackRate = 1;
+  stage = 'load';
+  if (aimed !== video.currentTime) {
+    next.currentTime = aimed = video.currentTime;
+    tries = 0;
+  } else if (!next.seeking && next.readyState > 1) {
+    // WebKit can lose a seek made while the file is loading.
+    if (Math.abs(next.currentTime - aimed) > .15) {
+      if (++tries > 3) return stopTrying();
+      next.currentTime = aimed;
+    } else {
+      // Give the frame time to be drawn behind the one on screen.
+      since ||= performance.now();
+      if (performance.now() - since > 50) swapNext();
+      return;
+    }
+  }
+  since = 0;
 }
 
 function swapNext() {
@@ -205,6 +237,7 @@ function syncPlayback() {
   else {
     video.pause();
     next?.pause();
+    stage = 'load';
   }
 }
 

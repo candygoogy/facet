@@ -8,6 +8,16 @@ const { pathToFileURL } = require('node:url');
 const { chromium, firefox, webkit } = require('playwright');
 
 const {render, releaseData, benchmarkData} = require('../build.cjs');
+// Playwright's WebKit for Windows stops a looping video at its end. Play on, as Safari does.
+const keepLooping = page => page.addInitScript(() => {
+  const pause = HTMLMediaElement.prototype.pause, asked = new WeakSet();
+  HTMLMediaElement.prototype.pause = function () { asked.add(this); return pause.call(this); };
+  document.addEventListener('play', event => asked.delete(event.target), true);
+  document.addEventListener('pause', event => {
+    if (event.target.loop && event.target.currentSrc && !asked.has(event.target)) event.target.play().catch(() => {});
+  }, true);
+});
+
 const readme = readFileSync(join(__dirname, '..', '..', 'README.md'), 'utf8');
 const comparison = benchmarkData(readme);
 const root = join(__dirname, '..', 'dist');
@@ -443,6 +453,12 @@ for (const engine of [chromium, firefox, webkit]) {
           asked.push(url.replace(/.*\/|\.\w+$/g, ''));
           src.set.call(this, url);
         }});
+        // WebKit can lose a seek made while the file is loading. Lose the first one every time.
+        const time = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'currentTime'), lost = new WeakSet();
+        Object.defineProperty(HTMLMediaElement.prototype, 'currentTime', {...time, set(value) {
+          if (!this.classList.contains('next-size') || lost.has(this)) return time.set.call(this, value);
+          lost.add(this);
+        }});
       });
       await page.goto(file('index.html'));
     };
@@ -517,6 +533,7 @@ for (const engine of [chromium, firefox, webkit]) {
     t.after(() => browser.close());
     const page = await browser.newPage({viewport:{width:1440,height:900}});
     page.setDefaultTimeout(15000);
+    await keepLooping(page);
     await page.goto(file('index.html'));
     await page.evaluate(() => document.querySelector('#features').scrollIntoView({behavior:'instant'}));
     await page.waitForFunction(() => document.querySelector('video').currentTime > .2);
@@ -541,12 +558,68 @@ for (const engine of [chromium, firefox, webkit]) {
     assert.deepEqual({...seen, gap:0}, {gap:0, blank:0, paused:false, name:'zones', labels:['Pause demonstration']});
   });
 
+  test(engine.name() + ' changes to the full demo on a slow player, and plays on alone if that never starts', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    // A slow player, like WebKit on Linux: the hidden video takes `delay` ms to start, and
+    // again after each change of speed. Without a delay it never starts.
+    const open = async (demo, delay) => {
+      const page = await browser.newPage({viewport:{width:1440,height:900}});
+      page.setDefaultTimeout(18000);
+      await keepLooping(page);
+      await page.addInitScript(delay => {
+        const media = HTMLMediaElement.prototype, {play, pause} = media, starting = new WeakMap();
+        const stop = video => {
+          clearTimeout(starting.get(video));
+          starting.delete(video);
+        };
+        const start = video => {
+          stop(video);
+          if (delay) starting.set(video, setTimeout(() => { stop(video); play.call(video).catch(() => {}); }, delay));
+        };
+        media.play = function () {
+          if (!this.classList.contains('next-size')) return play.call(this);
+          if (this.paused && !starting.has(this)) start(this);
+          return Promise.resolve();
+        };
+        media.pause = function () {
+          stop(this);
+          return pause.call(this);
+        };
+        const rate = Object.getOwnPropertyDescriptor(media, 'playbackRate');
+        Object.defineProperty(media, 'playbackRate', {...rate, set(value) {
+          if (value === this.playbackRate) return;
+          rate.set.call(this, value);
+          if (this.paused && !starting.has(this)) return;
+          pause.call(this);
+          start(this);
+        }});
+      }, delay);
+      await page.goto(file('index.html'));
+      await page.locator('[data-demo=' + demo + ']').click();
+      await page.waitForFunction(() => document.querySelector('video').currentTime > .2);
+      await page.locator('.expand').click();
+      await page.waitForFunction(() => document.querySelector('.next-size'));
+      await page.waitForFunction(() => !document.querySelector('.next-size'));
+      const from = await page.evaluate(() => document.querySelector('video').currentTime);
+      await page.waitForFunction(from => document.querySelector('video').currentTime !== from, from);
+      return page.evaluate(() => {
+        const video = document.querySelector('video');
+        return [video.currentSrc.replace(/.*\/|\.\w+$/g, ''), video.paused, document.querySelector('.movie').getAttribute('aria-label')];
+      });
+    };
+    const [late, never] = await Promise.all([open('zones', 150), open('extractor', 0)]);
+    assert.deepEqual(late, ['zones', false, 'Pause demonstration']);
+    assert.deepEqual(never, ['extractor-720', false, 'Pause demonstration']);
+  });
+
   test(engine.name() + ' plays on when the full demo fails, and waits for Play when both do', async t => {
     const browser = await engine.launch();
     t.after(() => browser.close());
     // Inline this window needs the small file, enlarged the full one, and a wider window the full one inline.
     const page = await browser.newPage({viewport:{width:1440,height:900}, deviceScaleFactor:1.4});
     page.setDefaultTimeout(10000);
+    await keepLooping(page);
     // Files whose name matches `broken` are missing. `asked` lists every file the player opens.
     await page.addInitScript(() => {
       window.broken = /\/zones\./;
