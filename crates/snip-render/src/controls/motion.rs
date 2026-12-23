@@ -70,8 +70,22 @@ pub(crate) const TOOLBAR_FADE: Duration = Duration::from_millis(table::FASTER_MS
 /// How far a bar slides while it enters or leaves, in DIPs: the toolbar from the
 /// selection's side, the capture bar and the picker's bar from above.
 pub const TOOLBAR_SLIDE_DIP: f32 = 8.0;
-/// How far past its place a bar's slide aims as it enters, in DIPs ([`Category::land`]).
-const BAR_LAND_DIP: f32 = 5.0;
+/// How far past its place a bar's slide aims as it enters, in DIPs ([`Category::land`]):
+/// the table's landing, as every message that slides in.
+const BAR_LAND_DIP: f32 = table::LAND_DIP;
+
+/// What is left of a slide `way` DIPs long once `t` (0.0 to 1.0, eased) of it has gone,
+/// aimed [`table::LAND_DIP`] past its place and stopping there: 1.0 at the start, 0.0 in
+/// place, which it reaches at a steady pace rather than on the curve's long tail. The
+/// messages that drop in land with it (the toast beside a bar, the messages over a
+/// full-screen game), as the bars, the toast window and the corner card do.
+pub(crate) fn landed_left(t: f32, way: f32) -> f32 {
+    if way <= 0.0 {
+        return 0.0;
+    }
+    let t = t.clamp(0.0, 1.0);
+    (((way + table::LAND_DIP) * (1.0 - t) - table::LAND_DIP) / way).max(0.0)
+}
 
 /// Windows' popup entrance curve, `cubic-bezier(0.1, 0.9, 0.2, 1)`.
 pub(crate) fn popup_slide(t: f32) -> f32 {

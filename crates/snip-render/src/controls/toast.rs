@@ -30,6 +30,7 @@ use snip_win::WinError;
 
 use super::flyout::Behind;
 use super::magnifier::ColorFormat;
+use super::motion::landed_left;
 use super::paint::{SHADOW_REACH_DIP, acrylic_layers, panel};
 use super::preview::Surface;
 use crate::easing::decelerate;
@@ -216,7 +217,9 @@ pub struct ToastMessage<'a> {
 }
 
 /// The toast's motion (Fluent's "normal" and "fast" durations): it
-/// travels [`TOAST_ENTER_DIP`] in [`TOAST_ENTER_MOVE`] on [`decelerate`] while it fades in
+/// travels [`TOAST_ENTER_DIP`] in [`TOAST_ENTER_MOVE`] on [`decelerate`], aimed
+/// [`snip_geometry::design::motion::LAND_DIP`] past its place and stopping there (in place
+/// about 65 ms in, as the toast window lands), while it fades in
 /// linearly over [`TOAST_ENTER_FADE`]; after its hold it fades out evenly over
 /// [`TOAST_LEAVE`] without moving (on Fluent's accelerate the
 /// fade hung, then snapped).
@@ -458,6 +461,10 @@ const TOAST_ENTRANCE: Duration = if TOAST_ENTER_MOVE.as_nanos() > TOAST_ENTER_FA
     TOAST_ENTER_FADE
 };
 
+/// How long a toast's entrance moves: its fade, as its travel lands well within it
+/// ([`landed_left`]). Its hold still counts from [`TOAST_ENTRANCE`].
+const TOAST_ENTER_MOTION: Duration = TOAST_ENTER_FADE;
+
 /// How a toast shows `since` it appeared, holding `hold`: its opacity (0 to 1) and the
 /// share of its travel still to go (1 at the start, 0 at rest); `None` once it has gone.
 /// `dismissed`, from its start, is when something took its place early (a flyout or a
@@ -479,7 +486,7 @@ pub fn toast_motion(
         if t < TOAST_ENTRANCE {
             let fade = share(t, TOAST_ENTER_FADE);
             let travel = decelerate(share(t, TOAST_ENTER_MOVE));
-            (fade, 1.0 - travel)
+            (fade, landed_left(travel, TOAST_ENTER_DIP))
         } else {
             (1.0, 0.0)
         }
@@ -542,7 +549,7 @@ pub fn toast_moving(
 ) -> bool {
     let leaves = toast_leaves(hold, dismissed, true);
     animations
-        && ((since < TOAST_ENTRANCE && since < leaves)
+        && ((since < TOAST_ENTER_MOTION && since < leaves)
             || (since >= leaves && since < toast_gone(hold, dismissed, true)))
 }
 
@@ -1137,6 +1144,48 @@ mod tests {
     }
 
     #[test]
+    fn a_toast_beside_its_bar_lands_like_the_bars_without_a_late_tick() {
+        let message = ToastMessage {
+            kind: ToastKind::Done,
+            text: "Copied",
+        };
+        let anchor = ToastAnchor {
+            bar: BAR,
+            side: ToastSide::Below,
+        };
+        let text = ToastText::line(120.0);
+        for scale in [100, 150, 200] {
+            for hz in [60u64, 240] {
+                let frame = Duration::from_nanos(1_000_000_000 / hz);
+                let at = |n: u32| {
+                    bar_toast(anchor, message, text, MONITOR, scale, frame * n, None, true)
+                        .unwrap()
+                };
+                let offsets: Vec<i32> = (0..=hz as u32 / 4).map(|n| at(n).offset).collect();
+                let landed = offsets.iter().position(|&o| o == 0).unwrap();
+                assert!(
+                    frame * landed as u32 <= Duration::from_millis(75),
+                    "{scale} % {hz} Hz: in place only at frame {landed}: {offsets:?}"
+                );
+                assert!(offsets[landed..].iter().all(|&o| o == 0), "{offsets:?}");
+                let steps: Vec<usize> = (1..=landed)
+                    .filter(|&n| offsets[n] != offsets[n - 1])
+                    .collect();
+                let gaps: Vec<usize> = steps.windows(2).map(|w| w[1] - w[0]).collect();
+                assert!(
+                    gaps.iter().rev().take(2).all(|g| *g <= 3),
+                    "{scale} % {hz} Hz: a late tick: steps {steps:?}"
+                );
+            }
+        }
+        // Its frames stop with its fade; the hold is unchanged.
+        let hold = ToastKind::Done.hold();
+        assert!(toast_moving(ms(166), hold, None, true));
+        assert!(!toast_moving(ms(168), hold, None, true));
+        assert_eq!(toast_leaves(hold, None, true), TOAST_ENTRANCE + hold);
+    }
+
+    #[test]
     fn it_comes_out_of_its_bar_fading_in_holds_then_fades_out_without_moving() {
         let message = ToastMessage {
             kind: ToastKind::Note,
@@ -1153,10 +1202,11 @@ mod tests {
         let start = at(0).unwrap();
         assert_eq!((start.offset, start.opacity), (-18, 0));
         assert!(start.now().top < BAR.bottom);
-        // Fluent's decelerate: three quarters of the way at 75 ms, nine tenths at 125; in
-        // place at 250. The fade is linear over 167 ms.
-        assert!((-6..=-4).contains(&at(75).unwrap().offset));
-        assert!((-3..=-1).contains(&at(125).unwrap().offset));
+        // Fluent's decelerate aimed 5 DIPs past: half the way by 20 ms, in place by 70 ms
+        // and staying there. The fade is linear over 167 ms.
+        assert!((-12..=-6).contains(&at(20).unwrap().offset));
+        assert_eq!(at(70).unwrap().offset, 0);
+        assert_eq!(at(125).unwrap().offset, 0);
         assert_eq!(at(84).unwrap().opacity, 128);
         assert_eq!(at(167).unwrap().opacity, 255);
         assert_eq!((at(250).unwrap().offset, at(250).unwrap().now()), (0, rest));

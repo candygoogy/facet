@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use snip_geometry::design::{keycap, motion as table};
 use snip_geometry::{PointF, Rect, RectF, Size, dip_to_px};
 
+use super::motion::landed_left;
 use super::paint::{
     BAR_RADIUS_DIP, SHADOW_REACH_DIP, fade, glyph, keycap_style, keycap_width, paint_keycap,
     shadow_layers, theme,
@@ -39,7 +40,8 @@ pub const GAME_HUD_LIVE_OPACITY: f32 = 0.90;
 /// Start pill label.
 const START_LABEL: &str = "Recording";
 
-/// Gentle entrance drop-in travel from above, in DIPs.
+/// Gentle entrance drop-in travel from above, in DIPs, aimed the table's landing past its
+/// place and stopping there, as every message that slides in ([`landed_left`]).
 const ENTER_TRAVEL_DIP: f32 = 10.0;
 
 /// Horizontal optical rhythm of expanded `40 DIP` pills (Fluent Mini-Bar).
@@ -807,7 +809,7 @@ impl GameHudClock {
             let move_t = decelerate(share(elapsed, TOAST_ENTER_MOVE));
             return Some(GameHudFrame {
                 pill_rect: metrics.start_rect(),
-                offset_y: -metrics.enter_travel * (1.0 - move_t),
+                offset_y: -metrics.enter_travel * landed_left(move_t, ENTER_TRAVEL_DIP),
                 opacity: fade_t,
                 dot_alpha: 1.0,
                 status_icon_alpha: 0.0,
@@ -946,7 +948,7 @@ impl GameHudClock {
             let move_t = decelerate(share(elapsed, TOAST_ENTER_MOVE));
             return Some(GameHudFrame {
                 pill_rect: metrics.outcome_rect(outcome),
-                offset_y: -metrics.enter_travel * (1.0 - move_t),
+                offset_y: -metrics.enter_travel * landed_left(move_t, ENTER_TRAVEL_DIP),
                 opacity: fade_t,
                 dot_alpha: 0.0,
                 status_icon_alpha: 1.0,
@@ -1799,7 +1801,26 @@ mod tests {
 
         let f_mid_enter = clock.snapshot(&m, t0 + ms(100)).unwrap();
         assert!(f_mid_enter.opacity > 0.5 && f_mid_enter.opacity < 0.7);
-        assert!(f_mid_enter.offset_y < 0.0 && f_mid_enter.offset_y > -m.enter_travel);
+        // The drop lands like the bars': aimed 5 DIPs past, in place by 70 ms at 60 and
+        // 240 Hz, never back up, and still there while the fade goes on.
+        assert_eq!(f_mid_enter.offset_y, 0.0);
+        for hz in [60u64, 240] {
+            let frame = Duration::from_nanos(1_000_000_000 / hz);
+            let mut last = -m.enter_travel;
+            let mut landed = None;
+            for n in 0..=(hz as u32 / 6) {
+                let y = clock.snapshot(&m, t0 + frame * n).unwrap().offset_y;
+                assert!(y >= last && y <= 0.0, "{hz} Hz frame {n}: {last} then {y}");
+                if y == 0.0 && landed.is_none() {
+                    landed = Some(frame * n);
+                }
+                last = y;
+            }
+            assert!(
+                landed.is_some_and(|d| d <= ms(70)),
+                "{hz} Hz: in place at {landed:?}"
+            );
+        }
 
         // StartHold (250..1750 ms): 0 Hz static with exact wake-up timer.
         let t_hold = t0 + ms(250);
