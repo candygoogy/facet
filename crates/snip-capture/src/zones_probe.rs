@@ -7,7 +7,7 @@
 //! opens no window and sends no input.
 //!
 //! ```text
-//! $env:SNIP_ZONE_PROBE_OUT = "D:\Workspace\Agents\scratch\r1222\zones\probe-x.json"
+//! $env:SNIP_ZONE_PROBE_OUT = "<folder>\probe-x.json"
 //! cargo nextest run -p snip-capture -E 'test(zone_probe_front_browser)' --run-ignored only --no-capture
 //! ```
 //!
@@ -28,14 +28,13 @@ use super::*;
 use crate::uia::{Client, ProbePart};
 
 const OUT_ENV: &str = "SNIP_ZONE_PROBE_OUT";
-const DEFAULT_OUT: &str = r"D:\Workspace\Agents\scratch\r1222\zones\probe.json";
 /// Grid step in DIP.
 const STEP_DIP: i32 = 16;
 
 #[test]
 #[ignore = "desktop: reads the front browser window's UI Automation tree; run by hand"]
 fn zone_probe_front_browser() {
-    let out = std::env::var(OUT_ENV).unwrap_or_else(|_| DEFAULT_OUT.to_owned());
+    let out = std::env::var(OUT_ENV).expect("SNIP_ZONE_PROBE_OUT names the file to write");
     let json = snip_win::with_mta(run).expect("a visible Chromium window with one page");
     if let Some(dir) = std::path::Path::new(&out).parent() {
         std::fs::create_dir_all(dir).expect("output folder");
@@ -380,7 +379,7 @@ fn run() -> Option<String> {
     let raw = renderer
         .and_then(|r| client.probe_parts(r).ok())
         .unwrap_or_default();
-    let (base, role) = renderer.map_or((Vec::new(), Vec::new()), |r| client.probe_read_times(r, 7));
+    let (base, view) = renderer.map_or((Vec::new(), Vec::new()), |r| client.probe_read_times(r, 7));
     let mut out = String::with_capacity(1 << 20);
     let _ = write!(
         out,
@@ -391,11 +390,11 @@ fn run() -> Option<String> {
     rect_json(&mut out, renderer_rect, window);
     let _ = write!(
         out,
-        ",\"step_dip\":{STEP_DIP},\"moved\":[{moved_count},{moved_of}],\"read_micros\":{{\"base\":{:?},\"with_role\":{:?},\"base_median\":{},\"with_role_median\":{}}}",
+        ",\"step_dip\":{STEP_DIP},\"moved\":[{moved_count},{moved_of}],\"read_micros\":{{\"base\":{:?},\"with_control_view\":{:?},\"base_median\":{},\"with_control_view_median\":{}}}",
         base,
-        role,
+        view,
         median(&base),
-        median(&role)
+        median(&view)
     );
     out.push_str(",\"roles\":[");
     for (i, r) in crate::uia::PROBE_ROLES.iter().enumerate() {
@@ -419,7 +418,6 @@ fn run() -> Option<String> {
 
 const PID_ENV: &str = "SNIP_ZONE_PROBE_PID";
 const DELAY_ENV: &str = "SNIP_ZONE_PROBE_DELAY";
-const DEFAULT_APP_OUT: &str = r"D:\Workspace\Agents\scratch\r1222\zones\probe-app.json";
 
 /// The same probe on one app window, for the modelled app layouts in the scorecard: the
 /// whole window read at once, twice, with the raw parts, as numbers only. The window is
@@ -430,7 +428,7 @@ const DEFAULT_APP_OUT: &str = r"D:\Workspace\Agents\scratch\r1222\zones\probe-ap
 #[test]
 #[ignore = "desktop: reads one app window's UI Automation tree; run by hand"]
 fn zone_probe_front_app() {
-    let out = std::env::var(OUT_ENV).unwrap_or_else(|_| DEFAULT_APP_OUT.to_owned());
+    let out = std::env::var(OUT_ENV).expect("SNIP_ZONE_PROBE_OUT names the file to write");
     let json = snip_win::with_mta(run_app).expect("a visible app window");
     if let Some(dir) = std::path::Path::new(&out).parent() {
         std::fs::create_dir_all(dir).expect("output folder");

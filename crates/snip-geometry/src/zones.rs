@@ -491,6 +491,9 @@ struct Band {
 /// whatever their widths (the cells of a grid with unequal columns), at most half as tall
 /// as the page. Every wrapper of an item is the item too.
 fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
+    if raw.iter().all(|p| p.control != 50_030) {
+        return Vec::new();
+    }
     const NO: u32 = u32::MAX;
     /// Per part: the outermost wrapper it is one with, and what that hangs from ([`NO`] for
     /// none); indices fit in `u32`, as a walk reads far fewer parts.

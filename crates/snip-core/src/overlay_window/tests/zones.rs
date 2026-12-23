@@ -971,6 +971,15 @@ fn zone_breadcrumb_repeats_plain_names_and_says_page_only_in_a_browser() {
         text,
         "Google Chrome \u{203a} Page \u{203a} Section 640 \u{d7} 360"
     );
+    // The same word for a page a dialog covers.
+    let mut under = chain[..3].to_vec();
+    for z in under.iter_mut().filter(|z| z.control == 50_030) {
+        z.kind = ZoneKind::Covered;
+    }
+    assert_eq!(
+        breadcrumb(&under, 1, "Reply - Mail", (640, 360)).0,
+        breadcrumb(&chain[..3], 1, "Reply - Mail", (640, 360)).0
+    );
     let (text, _) = breadcrumb(&chain[..3], 1, "Reply - Mail", (640, 360));
     assert_eq!(
         text,

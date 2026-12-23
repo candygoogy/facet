@@ -181,6 +181,42 @@ fn a_button_in_front_of_the_toolbars_edge_lights_whole() {
     assert!(out.is_empty(), "\n{out}");
 }
 
+/// A command palette (no dialog role) over an Electron editor's title strip: its text box
+/// lights, in the app's window and, as a web page, through both readers.
+#[test]
+fn a_palette_over_a_title_strip_lights_its_text_box() {
+    let page = |y: i32| {
+        vec![
+            g(
+                [0, y, 1600, y + 36],
+                vec![leaf(BUTTON, [1462, y, 1600, y + 36])],
+            ),
+            g(
+                [0, y + 36, 1600, 1000],
+                vec![leaf(EDIT, [300, y + 71, 1600, 970])],
+            ),
+            grp(
+                [400, y + 6, 1000, y + 350],
+                vec![
+                    leaf(EDIT, [410, y + 12, 990, y + 34]),
+                    leaf(LIST_ITEM, [410, y + 40, 990, y + 62]),
+                ],
+            ),
+        ]
+    };
+    let screen = [0, 0, 1600, 1000];
+    let app = Layout {
+        size: [1600, 1000],
+        roots: vec![n(PANE, screen, vec![n(DOCUMENT, screen, page(0))])],
+        children: vec![screen],
+        ..electron()
+    };
+    let w = |y: i32| want([600, y + 22], &[[410, y + 12, 990, y + 34]], &[]);
+    let mut out = misses("app", &app, &[w(0)]);
+    out += &misses("page", &browser(page(80)), &[w(80)]);
+    assert!(out.is_empty(), "\n{out}");
+}
+
 /// A dialog in a layer over the whole page, after the page's sticky header: its close
 /// button, at the height of the header, lights.
 #[test]
