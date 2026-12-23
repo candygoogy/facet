@@ -132,6 +132,11 @@ pub mod keycap {
 pub mod motion {
     /// Fluent's "faster": a hover's fill fading out, a cross-fade of a line of text.
     pub const FASTER_MS: u64 = 83;
+    /// How long the fade of something that also moves takes, linear, either way (Windows 11:
+    /// a flyout, a menu, a bar, a toast fading while it slides, reveals or grows). What only
+    /// fades (a tooltip, a hint, a chip) keeps [`FAST_MS`]. One line to take back to
+    /// [`FAST_MS`].
+    pub const MOVING_FADE_MS: u64 = FASTER_MS;
     /// Fluent's "fast": a command menu (the tray, New's options, "…") opening, any menu
     /// closing, a switch's knob, keycaps dimming, a fold.
     pub const FAST_MS: u64 = 167;
@@ -212,6 +217,7 @@ mod tests {
         assert_eq!(motion::LEAVE, motion::ACCELERATE);
         assert_eq!(motion::POINT, [0.55, 0.55, 0.0, 1.0]);
         assert_eq!(motion::GLIDE, motion::POINT);
+        assert_eq!(motion::MOVING_FADE_MS, 83);
         for curve in [
             motion::DECELERATE,
             motion::ACCELERATE,

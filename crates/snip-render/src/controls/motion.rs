@@ -47,8 +47,14 @@ pub const CLOSE: Duration = Duration::from_millis(table::FAST_MS);
 const LEAVE_FADE: Opening = (CLOSE, linear);
 /// How a slide, a reveal or a scale leaves: over [`CLOSE`] on [`accelerate`].
 const LEAVE_MOVE: Opening = (CLOSE, accelerate);
-/// Each part's leave (opacity, slide, reveal) for everything that leaves over [`CLOSE`].
-const LEAVE: [Opening; 3] = [LEAVE_FADE, LEAVE_MOVE, LEAVE_MOVE];
+/// How an opacity fades, either way, while its element also moves: the table's 83 ms,
+/// linear, as Windows 11 fades a flyout, a menu or a bar that slides.
+const MOVING_FADE: Opening = (Duration::from_millis(table::MOVING_FADE_MS), linear);
+/// Each part's leave (opacity, slide, reveal) for what moves as it leaves over [`CLOSE`]:
+/// its fade over [`MOVING_FADE`].
+const LEAVE: [Opening; 3] = [MOVING_FADE, LEAVE_MOVE, LEAVE_MOVE];
+/// The leave of what only fades: evenly over [`CLOSE`].
+const FADE_LEAVE: [Opening; 3] = [LEAVE_FADE, LEAVE_MOVE, LEAVE_MOVE];
 
 /// How far a tool flyout opened `elapsed` ago is ([`FLYOUT_OPEN`], eased), or `None` once
 /// it is fully open. With Windows' "Animation effects" off (`enabled` false) it is open at
@@ -174,9 +180,9 @@ pub const MENU: Category = Category {
 const FLYOUT_LAND_DIP: f32 = 4.0;
 
 /// A flyout (tools, colours, "…", the text menu, the clip window's volume flyout and GIF
-/// panel): fades in and slides from its button's side over [`FLYOUT_OPEN`], its slide
+/// panel): fades in over 83 ms, linear, and slides from its button's side over [`FLYOUT_OPEN`], its slide
 /// aimed [`FLYOUT_LAND_DIP`] past its place and stopping there, so on whole pixels it is in
-/// place early in its fade without a late last step; fades out evenly and slides back over
+/// place early in its fade without a late last step; fades out over 83 ms and slides back over
 /// [`CLOSE`].
 pub const FLYOUT: Category = Category {
     start: Appear {
@@ -185,7 +191,7 @@ pub const FLYOUT: Category = Category {
         reveal: 1.0,
     },
     open: [
-        (FLYOUT_OPEN, decelerate),
+        MOVING_FADE,
         (FLYOUT_OPEN, decelerate),
         (Duration::ZERO, linear),
     ],
@@ -272,7 +278,7 @@ pub const LOUPE: Category = Category {
         (Duration::ZERO, linear),
     ],
     close_to: [Some(0.0), None, None],
-    close: LEAVE,
+    close: FADE_LEAVE,
     land: 0.0,
 };
 
@@ -1948,6 +1954,45 @@ mod tests {
     /// opacity linear over 83 ms each way; its scale settles from 1.05 over 250 ms and grows
     /// back over 167 ms, both on (0, 0, 0, 1); once faded out it asks for no more frames.
     /// Turned back half-way, every part goes on from what was shown.
+    #[test]
+    fn what_moves_fades_over_83_ms_and_what_only_fades_keeps_167() {
+        let ms = |d: Duration| d.as_secs_f32() * 1000.0;
+        for hz in [60u64, 240] {
+            let frame = Duration::from_nanos(1_000_000_000 / hz);
+            let t0 = Instant::now();
+            // A flyout: its fade linear over 83 ms both ways, its slide still over 167 ms.
+            let mut p = Presence::new(FLYOUT, true);
+            p.set(true, t0);
+            for n in 0..=(hz as u32 / 6 + 1) {
+                let e = frame * n;
+                let a = p.at(t0 + e).unwrap_or(Appear::IN);
+                let fade = (ms(e) / 83.0).min(1.0);
+                assert!((a.opacity - fade).abs() < 1e-3, "{hz} Hz in {n}: {a:?}");
+                if e < FLYOUT_OPEN {
+                    assert!(a.slide < 1.0 + FLYOUT.land, "{hz} Hz in {n}: {a:?}");
+                }
+            }
+            let out = t0 + Duration::from_secs(1);
+            p.set(false, out);
+            for n in 1..hz as u32 / 4 {
+                let e = frame * n;
+                match p.at(out + e) {
+                    Some(a) => {
+                        assert!((a.opacity - (1.0 - ms(e) / 83.0)).abs() < 1e-3, "{a:?}")
+                    }
+                    None => assert!(e >= Duration::from_millis(83), "{hz} Hz: gone early"),
+                }
+            }
+            assert_eq!(p.at(out + Duration::from_millis(83)), None, "{hz} Hz: frames after");
+            // The loupe only fades: out evenly over 167 ms.
+            let mut l = Presence::new(LOUPE, true);
+            l.set(true, t0);
+            l.set(false, out);
+            let half = l.at(out + Duration::from_millis(83)).expect("still fading");
+            assert!((half.opacity - (1.0 - 83.0 / 167.0)).abs() < 1e-2, "{half:?}");
+        }
+    }
+
     #[test]
     fn a_dialog_scales_and_fades_like_winui_s_content_dialog() {
         let ms = |d: Duration| d.as_secs_f32() * 1000.0;

@@ -229,7 +229,7 @@ pub const TOAST_ENTER_MOVE: Duration =
     Duration::from_millis(snip_geometry::design::motion::NORMAL_MS);
 /// See [`TOAST_ENTER_DIP`].
 pub const TOAST_ENTER_FADE: Duration =
-    Duration::from_millis(snip_geometry::design::motion::FAST_MS);
+    Duration::from_millis(snip_geometry::design::motion::MOVING_FADE_MS);
 /// See [`TOAST_ENTER_DIP`].
 pub const TOAST_LEAVE: Duration = Duration::from_millis(snip_geometry::design::motion::FAST_MS);
 /// Between a bar and its toast, in DIPs: the gap snip keeps between a toolbar and its
@@ -461,9 +461,9 @@ const TOAST_ENTRANCE: Duration = if TOAST_ENTER_MOVE.as_nanos() > TOAST_ENTER_FA
     TOAST_ENTER_FADE
 };
 
-/// How long a toast's entrance moves: its fade, as its travel lands well within it
+/// How long a toast's entrance moves: 167 ms, as its travel lands well within it
 /// ([`landed_left`]). Its hold still counts from [`TOAST_ENTRANCE`].
-const TOAST_ENTER_MOTION: Duration = TOAST_ENTER_FADE;
+const TOAST_ENTER_MOTION: Duration = Duration::from_millis(snip_geometry::design::motion::FAST_MS);
 
 /// How a toast shows `since` it appeared, holding `hold`: its opacity (0 to 1) and the
 /// share of its travel still to go (1 at the start, 0 at rest); `None` once it has gone.
