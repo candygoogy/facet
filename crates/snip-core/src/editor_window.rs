@@ -5867,15 +5867,11 @@ impl State {
         } else {
             self.pinned_scene = None;
         }
-        if now.flyout.is_none() {
-            if !self.flyout_motion.running(Instant::now()) {
-                self.flyout_scene = None;
-            }
-        } else if opened {
+        if opened {
             // Any flyout or menu opening takes the toast's place (the Windows way).
             self.dismiss_toast();
             self.prepare_flyout();
-        } else if self.scene_stale() {
+        } else if now.flyout.is_some() && self.scene_stale() {
             // What lies under it changed (a drawing restyled by its slider): its acrylic
             // is made again.
             self.make_flyout_scene();
@@ -5885,6 +5881,10 @@ impl State {
         }
         self.flyout_motion
             .update_flyout(self.markup.flyout.as_ref(), Instant::now());
+        // Only once it has begun to leave: one that had settled open was not moving before.
+        if now.flyout.is_none() && !self.flyout_motion.running(Instant::now()) {
+            self.flyout_scene = None;
+        }
         if let Some(last) = self.last.take() {
             if now.bar != last.bar {
                 for b in [&now.bar, &last.bar].into_iter().flatten() {
@@ -10111,22 +10111,30 @@ mod tests {
         }
     }
 
-    /// A flyout that closes fades out and slides back over 167 ms, gone for input at once;
-    /// at once with Windows' "Animation effects" off.
+    /// A flyout that closes fades out as it slides back, gone for input at once, over its
+    /// acrylic until it has, closed while it still opens or once it has settled (its
+    /// acrylic went before its fade began); at once with Windows' "Animation effects" off.
     #[test]
     fn a_closed_flyout_fades_out_before_its_acrylic_goes() {
         use std::time::Instant;
-        for on in [true, false] {
+        for (on, settled) in [(true, false), (true, true), (false, false)] {
             let e = animated_editor(on);
             click(&e, ControlId::Pen);
             click(&e, ControlId::Pen);
             assert_eq!(e.flyout(), Some(FlyoutKind::Pen));
             e.state.borrow_mut().paint_now().unwrap();
+            if settled {
+                std::thread::sleep(snip_render::FLYOUT_OPEN);
+                let mut s = e.state.borrow_mut();
+                s.paint_now().unwrap();
+                assert!(!s.flyout_motion.running(Instant::now()), "settled open");
+            }
             press_key(&e, VK_ESCAPE.0);
             assert_eq!(e.flyout(), None);
             let mut s = e.state.borrow_mut();
-            s.paint_now().unwrap();
+            // The frame's own time, however long it takes to paint.
             let now = Instant::now();
+            s.paint_now().unwrap();
             let ghost = s.flyout_motion.ghost(now).map(|(f, _)| f.kind);
             assert_eq!(ghost, on.then_some(FlyoutKind::Pen));
             assert_eq!(
@@ -10134,7 +10142,8 @@ mod tests {
                 on && s.acrylic,
                 "kept while it fades"
             );
-            assert!(s.flyout_motion.ghost(now + snip_render::CLOSE).is_none());
+            let gone = Instant::now() + snip_render::CLOSE;
+            assert!(s.flyout_motion.ghost(gone).is_none());
         }
     }
 
