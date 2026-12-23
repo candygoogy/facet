@@ -18,6 +18,8 @@ mod hdr_gpu;
 mod panels;
 mod patch;
 mod read;
+pub mod scroll_frames;
+pub mod scroll_move;
 pub mod scroll_report;
 mod staging;
 mod uia;
