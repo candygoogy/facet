@@ -1,4 +1,4 @@
-//! `cargo xtask e2e [--debug] [--unfocused] [--only zones] [--dir <folder>]`: builds `facet.exe`,
+//! `cargo xtask e2e [--debug] [--unfocused] [--only zones] [--dir <folder>] [--build-only]`: builds `facet.exe`,
 //! `facet-video.exe` (the recording helper, beside it), `facet-ui.exe` (the windows helper,
 //! beside it too), `pattern.exe` and the harness,
 //! optimised as `cargo xtask bench` and `cargo xtask smooth` build them (`--debug`: a debug
@@ -229,7 +229,7 @@ pub fn run_harness(
 }
 
 const USAGE: &str =
-    "usage: cargo xtask e2e [--debug] [--unfocused] [--only zones] [--dir <folder>]";
+    "usage: cargo xtask e2e [--debug] [--unfocused] [--only zones] [--dir <folder>] [--build-only]";
 
 /// What the command line asks for: the scratch folder, whether to build optimised, and
 /// the arguments handed to the harness (`--unfocused`, `--only zones`).
@@ -252,8 +252,21 @@ fn parse(args: &[String]) -> Result<(PathBuf, bool, Vec<OsString>), String> {
 
 /// `cargo xtask e2e [--debug] [--unfocused] [--only zones] [--dir <folder>]`.
 pub fn e2e(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), String> {
-    let (dir, release, extra) = parse(args)?;
+    // `--build-only`: build the programs and print their folder, for a run elsewhere (a
+    // virtual machine or a hosted runner) where the harness is started by hand.
+    let build_only = args.iter().any(|a| a == "--build-only");
+    let args: Vec<String> = args
+        .iter()
+        .filter(|a| *a != "--build-only")
+        .cloned()
+        .collect();
+    let (dir, release, extra) = parse(&args)?;
     let programs = build(cargo, root, release)?;
+    if build_only {
+        let folder = programs.snip.parent().unwrap_or(Path::new("."));
+        println!("{}", folder.display());
+        return Ok(());
+    }
     run_harness(&programs, "e2e", &dir, &extra)
 }
 

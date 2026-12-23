@@ -29,12 +29,15 @@
 //! their pass marks.
 //! `cargo xtask uselog [--since <date>] [--log <path>]` (`uselog.rs`) reads the installed
 //! Facet's own logs (read only) and prints how real opens went.
+//! `cargo xtask hidden` (`hidden.rs`) runs the desktop tests that only show windows on a
+//! desktop nobody sees: safe while the user works at the PC.
 //! `cargo xtask demo` (`demo.rs`) films the README's takes; it takes over the screen too
 //! (`cargo xtask demo --help`).
 
 mod bench;
 mod demo;
 mod e2e;
+mod hidden;
 mod rec_test;
 mod smooth;
 mod soak;
@@ -46,8 +49,8 @@ use std::time::Instant;
 
 use xtask::{bench_diff, boundaries, licences, paths, regsnap, shipped, uselog};
 
-const USAGE: &str = "usage: cargo xtask check | quick | licences | boundaries | paths | shipped | check-payload | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--only zones] [--dir <folder>] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] [--grant-foreground] [--scenario picker|pin] [--region full]
-                     [--out <file>] [--dir <folder>] | uselog [--since <date>] [--log <path>] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--split] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--countdown-runs N] [--out <file>] [--dir <folder>] [--help] 
+const USAGE: &str = "usage: cargo xtask check | quick | licences | boundaries | paths | shipped | check-payload | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--only zones] [--dir <folder>] [--build-only] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] [--grant-foreground] [--scenario picker|pin] [--region full]
+                     [--out <file>] [--dir <folder>] | uselog [--since <date>] [--log <path>] | hidden [nextest args] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--split] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--countdown-runs N] [--out <file>] [--dir <folder>] [--help] 
                      | soak --active|--passive --hours N [--interval-minutes M] 
                      [--with-recording] [--with-ui] [--with-editor] [--out <file>] [--help] 
                      | demo [--only <take,...>] [--out <folder>] [--dir <folder>] [--help]";
@@ -115,6 +118,9 @@ fn main() -> ExitCode {
         ["soak", rest @ ..] => {
             report(workspace_root().and_then(|root| soak::soak(&cargo(), &root, &to_strings(rest))))
         }
+        ["hidden", rest @ ..] => report(
+            workspace_root().and_then(|root| hidden::hidden(&cargo(), &root, &to_strings(rest))),
+        ),
         ["demo", rest @ ..] => {
             report(workspace_root().and_then(|root| demo::demo(&cargo(), &root, &to_strings(rest))))
         }
