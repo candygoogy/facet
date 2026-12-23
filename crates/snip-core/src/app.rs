@@ -2235,6 +2235,8 @@ pub struct App {
     captures_started: u64,
     last_ignored_trigger: Option<Instant>,
     delay_pending: bool,
+    /// Dropped, it ends the waiting delay's thread before its time ([`App::cancel_delay`]).
+    delay_cancel: Option<Sender<()>>,
     /// The session is locked: Facet hands Windows no notice and shows nothing of its own
     /// until the unlock ([`App::set_locked`]).
     locked: bool,
@@ -2541,6 +2543,7 @@ impl App {
             captures_started: 0,
             last_ignored_trigger: None,
             delay_pending: false,
+            delay_cancel: None,
             locked: false,
             held: Held::default(),
             settings_unreadable,
@@ -3119,15 +3122,19 @@ impl App {
                 Some(seconds) if !self.busy() => {
                     self.delay_pending = true;
                     let mb = self.mailbox.clone();
+                    let (cancel, cancelled) = mpsc::channel::<()>();
+                    self.delay_cancel = Some(cancel);
                     let spawned =
                         std::thread::Builder::new()
                             .name("snip-delay".into())
                             .spawn(move || {
-                                std::thread::sleep(Duration::from_secs(u64::from(seconds)));
-                                mb.send(Event::DelayOver(mode));
+                                let wait = Duration::from_secs(u64::from(seconds));
+                                if cancelled.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
+                                    mb.send(Event::DelayOver(mode));
+                                }
                             });
                     if spawned.is_err() {
-                        self.delay_pending = false;
+                        self.cancel_delay();
                         warn!("delay: cannot start the timer");
                     }
                 }
@@ -4301,6 +4308,20 @@ impl App {
                 if reason == CloseReason::SessionLocked {
                     self.set_locked(true);
                 }
+                // The user left: the capture would start at a moment nobody chose, over
+                // whatever is there after the return. A monitor change alone is no leaving.
+                if self.delay_pending
+                    && matches!(
+                        reason,
+                        CloseReason::SessionLocked
+                            | CloseReason::SessionDisconnected
+                            | CloseReason::Suspending
+                            | CloseReason::DisplayOff
+                    )
+                {
+                    info!(?reason, "delay: cancelled");
+                    self.cancel_delay();
+                }
                 self.drop_warm(DropReason::Changed);
                 if let Some(overlay) = self.overlay.as_mut() {
                     overlay.cancel(reason);
@@ -4328,8 +4349,10 @@ impl App {
                 self.apply_reloaded_settings(loaded.map(|(write_gen, s)| (write_gen, *s)));
             }
             Event::SettingsRetry => self.reload_settings(),
+            // Cancelled when its time was already up.
+            Event::DelayOver(_) if !self.delay_pending => {}
             Event::DelayOver(mode) => {
-                self.delay_pending = false;
+                self.cancel_delay();
                 self.trigger_at = Some(Instant::now());
                 self.hook_ms = None;
                 self.capture(Start::Overlay(mode));
@@ -4510,6 +4533,12 @@ impl App {
         self.hook_ms = None;
         self.capture(Start::Record(mode.map(mode_from_name)));
         Ok(())
+    }
+
+    /// No delayed capture waits any more.
+    fn cancel_delay(&mut self) {
+        self.delay_pending = false;
+        self.delay_cancel = None;
     }
 
     /// The session locked, or unlocked: what came meanwhile shows now, once. Windows shows
@@ -9356,6 +9385,38 @@ mod tests {
             !store.0.lock().unwrap().is_empty(),
             "Windows' settings follow"
         );
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The PC locked, disconnected, went to sleep or turned its display off during a delay:
+    /// no capture starts when the seconds are over. A monitor change cancels no delay.
+    #[test]
+    fn leaving_cancels_a_waiting_delay() {
+        let dir = app_test_path("delay-left");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = headless_app(&dir);
+        let delayed = || Command::Capture {
+            mode: None,
+            delay: Some(250),
+        };
+        for reason in [
+            CloseReason::SessionLocked,
+            CloseReason::SessionDisconnected,
+            CloseReason::Suspending,
+            CloseReason::DisplayOff,
+        ] {
+            app.on_command(delayed());
+            assert!(app.delay_pending);
+            app.handle_event(Event::CloseOverlay(reason));
+            assert!(!app.delay_pending, "{reason:?}");
+            // Its time was up just then.
+            app.handle_event(Event::DelayOver(None));
+            assert_eq!(app.captures_started(), 0, "{reason:?}");
+        }
+        app.on_command(delayed());
+        app.handle_event(Event::CloseOverlay(CloseReason::DisplayChanged));
+        assert!(app.delay_pending);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
