@@ -481,7 +481,11 @@ impl Element for SmoothScroll {
             let mut s = state.borrow_mut();
             let after = self.handle.offset().y.as_f32();
             let fresh_max = self.handle.max_offset().y.as_f32().max(0.0);
-            if s.external_change(after) {
+            // An offset taken over above was cut to the reach of the last layout, which may be
+            // another page's: at rest, the animator goes on from where the content is.
+            let astray =
+                !s.animator.is_active() && (s.animator.position() - after).abs() > EXTERNAL_EPSILON;
+            if s.external_change(after) || astray {
                 s.animator.snap_to(after, fresh_max, now);
                 s.last_written = Some(after);
             } else if s.animator.is_active() {
