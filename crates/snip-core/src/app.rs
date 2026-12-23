@@ -1696,6 +1696,18 @@ fn instant_game_record_target(
     Some((game_hwnd, monitor))
 }
 
+/// The mode an `ms-screenclip:` link that names a mode or a delay opens the overlay in: the
+/// one it names, else the remembered one, else the saved one, but never Full screen, which
+/// takes the picture with no selection. Windows' own keys send neither, so only links that
+/// any page or program can open come here, and they always wait for the user, as Snipping
+/// Tool's do.
+fn link_mode(named: Option<Mode>, remembered: Option<Mode>, saved: Mode) -> Mode {
+    match named.or(remembered).unwrap_or(saved) {
+        Mode::FullScreen => Mode::Rectangle,
+        m => m,
+    }
+}
+
 /// The region a capture of `start` takes at once, with no overlay; `None` when the overlay
 /// opens. Only plain PrtScn with `print_screen_full_screen` on takes the whole virtual screen
 /// of `layout` (gaps between monitors come out transparent); overlay keys always open the
@@ -3092,8 +3104,13 @@ impl App {
                 self.on_trigger(Trigger::Screenshot);
             }
             ClipKind::Screenshot if self.paused => self.drop_warm(DropReason::Unused),
+            // A link that names a mode or a delay is no key: it waits for a selection.
             ClipKind::Screenshot => self.on_command(Command::Capture {
-                mode: request.mode.map(mode_from_name),
+                mode: Some(link_mode(
+                    request.mode.map(mode_from_name),
+                    self.remembered.map(|(m, _)| m),
+                    mode_from_name(self.settings.screenshots.mode),
+                )),
                 delay: (request.delay_seconds > 0).then_some(request.delay_seconds),
             }),
             ClipKind::TextExtractor => self.on_trigger(Trigger::TextExtractor),
@@ -10645,6 +10662,22 @@ mod tests {
         assert!(later.is_closed());
         // The reading still holds its feed; on_read then sends nothing.
         assert!(due.borrow().is_none());
+    }
+
+    /// A link with a mode or a delay never takes a picture by itself: Full screen, named or
+    /// remembered, opens the overlay in Rectangle; every other mode is kept.
+    #[test]
+    fn a_link_with_a_mode_or_a_delay_never_takes_the_whole_screen_by_itself() {
+        use Mode::{Freeform, FullScreen, Rectangle, Window};
+        assert_eq!(link_mode(Some(FullScreen), None, Rectangle), Rectangle);
+        assert_eq!(link_mode(None, Some(FullScreen), Window), Rectangle);
+        assert_eq!(link_mode(None, None, FullScreen), Rectangle);
+        assert_eq!(
+            link_mode(Some(Window), Some(FullScreen), FullScreen),
+            Window
+        );
+        assert_eq!(link_mode(None, Some(Freeform), FullScreen), Freeform);
+        assert_eq!(link_mode(None, None, Window), Window);
     }
 
     /// Windows may open the `ms-screenclip:` link for a press the keyboard hook
