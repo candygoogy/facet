@@ -11,7 +11,7 @@
 //! - [`read`] reads only committed, readable memory of this process, so a made-up address
 //!   cannot end the program.
 //! - [`dpi_change`] takes `WM_DPICHANGED`'s rectangle only when it is readable and could be a
-//!   window's place on a screen.
+//!   window's place on a screen; the scale, which is in the message itself, counts either way.
 
 use std::mem::{align_of, size_of};
 
@@ -140,20 +140,35 @@ fn plausible(r: &RECT) -> bool {
     w > 0 && h > 0 && w <= MOST && h <= MOST
 }
 
-/// For a `WM_DPICHANGED`: the rectangle Windows suggests, or `None` when the message is not
-/// one Windows could have sent (no single DPI, the rectangle not readable memory of this
-/// process, of no size or on no screen), so nothing about the window should change.
-pub fn dpi_change(wp: WPARAM, lp: LPARAM) -> Option<RECT> {
+/// What a `WM_DPICHANGED` says.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DpiChange {
+    /// The window's new scale, percent, within what Windows offers (100 to 500).
+    pub scale: u32,
+    /// The place Windows suggests. `None` when it cannot be used (not readable memory of this
+    /// process, of no size, on no screen): the window then stays where it is.
+    pub place: Option<RECT>,
+}
+
+/// Reads a `WM_DPICHANGED`; `None` when it names no single DPI, so nothing about the window
+/// should change.
+pub fn dpi_change(wp: WPARAM, lp: LPARAM) -> Option<DpiChange> {
     let dpi = named_dpi(wp)?;
     let on_a_screen = |r: &RECT| {
         // SAFETY: `r` is a local RECT; the call only reads it.
         !unsafe { MonitorFromRect(r, MONITOR_DEFAULTTONULL) }.is_invalid()
     };
-    if let Some(r) = read::<RECT>(lp).filter(plausible).filter(on_a_screen) {
-        return Some(r);
+    let place = read::<RECT>(lp).filter(plausible).filter(on_a_screen);
+    if place.is_none() {
+        tracing::warn!(
+            dpi,
+            "WM_DPICHANGED without a usable rectangle: the window stays"
+        );
     }
-    tracing::warn!(dpi, "WM_DPICHANGED without a usable rectangle: ignored");
-    None
+    Some(DpiChange {
+        scale: ((dpi * 100 + 48) / 96).clamp(100, 500),
+        place,
+    })
 }
 
 #[cfg(test)]
@@ -314,7 +329,7 @@ mod tests {
     }
 
     #[test]
-    fn a_dpi_change_is_taken_only_with_a_rectangle_on_a_screen() {
+    fn a_dpi_change_moves_the_window_only_onto_a_screen_and_always_names_its_scale() {
         let r = |l, t, rr, b| RECT {
             left: l,
             top: t,
@@ -324,15 +339,16 @@ mod tests {
         let wp = WPARAM((144 << 16) | 144);
         // The primary screen always holds (0, 0).
         let on_screen = r(0, 0, 400, 300);
-        assert_eq!(dpi_change(wp, lp(&on_screen)), Some(on_screen));
+        let change = |place| Some(DpiChange { scale: 150, place });
+        assert_eq!(dpi_change(wp, lp(&on_screen)), change(Some(on_screen)));
         assert_eq!(dpi_change(WPARAM((96 << 16) | 144), lp(&on_screen)), None);
-        assert_eq!(dpi_change(wp, LPARAM(0)), None);
-        assert_eq!(dpi_change(wp, LPARAM(8)), None);
-        assert_eq!(dpi_change(wp, LPARAM(0x7fff_ffff_0000)), None);
+        assert_eq!(dpi_change(wp, LPARAM(0)), change(None));
+        assert_eq!(dpi_change(wp, LPARAM(8)), change(None));
+        assert_eq!(dpi_change(wp, LPARAM(0x7fff_ffff_0000)), change(None));
         let nowhere = r(-1_000_000, -1_000_000, -999_000, -999_000);
-        assert_eq!(dpi_change(wp, lp(&nowhere)), None);
+        assert_eq!(dpi_change(wp, lp(&nowhere)), change(None));
         let empty = r(0, 0, 0, 300);
-        assert_eq!(dpi_change(wp, lp(&empty)), None);
+        assert_eq!(dpi_change(wp, lp(&empty)), change(None));
     }
 
     #[test]

@@ -6,6 +6,8 @@
 //!    one rename each. Before anything reads the data folder (`ran_before` looks for its
 //!    `logs`, the journal is opened from it): a Core that found no folder would take the
 //!    upgrade for a fresh install and record snip's values as Windows' originals.
+//!    Only a folder that holds the old copy's own files ([`is_ours`]): any other program may
+//!    keep its data in a folder of that name.
 //! 2. [`reconcile`]: the journal entries recorded under snip's key or value names (the
 //!    startup entry, the `ms-screenclip:` handler) are put back to their recorded originals
 //!    and dropped, and snip's emptied keys removed. Before Core writes any Windows setting:
@@ -31,7 +33,8 @@ const MOVE_GAP: Duration = Duration::from_millis(200);
 /// What [`migrate_folder`] found and did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FolderMove {
-    /// No old folder (the usual case, after the first start): nothing to do.
+    /// No old folder (the usual case, after the first start), or one of that name that is
+    /// another program's ([`is_ours`]): nothing to do.
     Nothing,
     /// The old folder is the new one now.
     Moved,
@@ -55,8 +58,60 @@ impl FolderMove {
     }
 }
 
+/// Whether the folder `dir` of the old name is the copy named snip's: it holds that copy's
+/// settings file or its journal ([`holds_journal`]). The installer's uninstaller looks for
+/// the same (`OldSettingsDir` and `OldDataDir` in `installer/snip.iss`).
+pub fn is_ours(dir: &Path) -> bool {
+    holds_settings(dir) || holds_journal(dir)
+}
+
+/// Whether `dir` holds a settings file of Facet's: `settings.toml` that parses as one and
+/// sets at least one of its keys (a file without any parses too, as all defaults).
+fn holds_settings(dir: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(dir.join("settings.toml")) else {
+        return false;
+    };
+    let known = snip_settings::to_toml(&snip_settings::Settings::default());
+    let (Ok(_), Ok(file), Ok(known)) = (
+        snip_settings::parse(&text),
+        text.parse::<toml::Table>(),
+        known.parse::<toml::Table>(),
+    ) else {
+        return false;
+    };
+    known.iter().any(|(section, keys)| {
+        let (Some(keys), Some(set)) = (
+            keys.as_table(),
+            file.get(section).and_then(toml::Value::as_table),
+        ) else {
+            return false;
+        };
+        keys.keys().any(|k| set.contains_key(k))
+    })
+}
+
+/// Whether `dir` holds a journal of Facet's: `journal.toml` under its heading (also when
+/// the rest is damaged, so that its old values are never passed over in silence), or with
+/// an entry of an id Facet records.
+pub fn holds_journal(dir: &Path) -> bool {
+    let file = dir.join("journal.toml");
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return false;
+    };
+    JOURNAL_HEADINGS.iter().any(|h| text.starts_with(h))
+        || Journal::open(&file)
+            .is_ok_and(|j| targets().iter().any(|(id, ..)| j.recorded(id).is_some()))
+}
+
+/// How the journal file starts: as snip wrote it, and as Facet does.
+const JOURNAL_HEADINGS: [&str; 2] = [
+    "# Windows settings snip has changed",
+    "# Windows settings Facet has changed",
+];
+
 /// Moves the folder `old` (snip's) to `new` (Facet's), once. Idempotent: with `old` gone it
-/// only looks (one metadata call). With both present, `new` is used and nothing moves, unless
+/// only looks (one metadata call). An `old` that is another program's ([`is_ours`]) stays as
+/// it is. With both present, `new` is used and nothing moves, unless
 /// `new` is an empty folder (removed first, then the move goes ahead). Two programs moving
 /// at once is harmless: the one that finds `old` gone reports [`FolderMove::Nothing`].
 pub fn migrate_folder(old: &Path, new: &Path) -> FolderMove {
@@ -65,7 +120,7 @@ pub fn migrate_folder(old: &Path, new: &Path) -> FolderMove {
 
 fn migrate_folder_tries(old: &Path, new: &Path, tries: u32, gap: Duration) -> FolderMove {
     // The usual start: one metadata call.
-    if !old.is_dir() {
+    if !old.is_dir() || !is_ours(old) {
         return FolderMove::Nothing;
     }
     if new.exists() {
@@ -90,10 +145,11 @@ fn migrate_folder_tries(old: &Path, new: &Path, tries: u32, gap: Duration) -> Fo
     FolderMove::UseOld(reason)
 }
 
-/// The folder a running Core uses, without moving anything: `old` while it exists and
-/// `new` does not, else `new`. For the windows helper while Core holds the instance.
+/// The folder a running Core uses, without moving anything: `old` while it exists, is
+/// snip's ([`is_ours`]) and `new` does not exist, else `new`. For the windows helper while
+/// Core holds the instance.
 pub fn current<'a>(old: &'a Path, new: &'a Path) -> &'a Path {
-    if old.is_dir() && !new.exists() {
+    if old.is_dir() && !new.exists() && is_ours(old) {
         old
     } else {
         new
@@ -269,6 +325,59 @@ mod tests {
         assert_eq!(quick(&t.old(), &t.new_dir()), FolderMove::Nothing);
         assert_eq!(read(&t.new_dir()), before);
         assert!(!t.old().exists());
+    }
+
+    /// Any program may keep its data in a folder named snip, also with files of the same
+    /// names.
+    #[test]
+    fn another_program_s_folder_of_the_old_name_stays_untouched() {
+        for (file, text) in [
+            ("notes.db", "theirs"),
+            ("settings.toml", "[general]\nlanguage = 'en'\n"),
+            ("settings.toml", "not a settings file"),
+            ("journal.toml", "title = 'my days'\n"),
+            (
+                "journal.toml",
+                "[[change]]\nid = 'x'\nkey = 'k'\nvalue = 'v'\n",
+            ),
+        ] {
+            let t = TempDir::new("foreign");
+            std::fs::create_dir_all(t.old().join("logs")).unwrap();
+            std::fs::write(t.old().join(file), text).unwrap();
+            let moved = quick(&t.old(), &t.new_dir());
+            assert_eq!(moved, FolderMove::Nothing, "{file}: {text}");
+            assert_eq!(moved.folder(&t.old(), &t.new_dir()), t.new_dir());
+            assert_eq!(current(&t.old(), &t.new_dir()), t.new_dir());
+            assert_eq!(std::fs::read_to_string(t.old().join(file)).unwrap(), text);
+            assert!(!t.new_dir().exists());
+        }
+    }
+
+    #[test]
+    fn a_settings_folder_and_a_damaged_journal_of_ours_are_still_taken_over() {
+        for (file, text) in [
+            (
+                "settings.toml",
+                "[general]\nfirst_run_done = true\n".to_owned(),
+            ),
+            (
+                "settings.toml",
+                snip_settings::to_toml(&snip_settings::Settings::default()),
+            ),
+            (
+                "journal.toml",
+                "# Windows settings snip has changed, with their old values.\n[[cha".to_owned(),
+            ),
+        ] {
+            let t = TempDir::new("ours");
+            std::fs::create_dir_all(t.old()).unwrap();
+            std::fs::write(t.old().join(file), &text).unwrap();
+            assert_eq!(quick(&t.old(), &t.new_dir()), FolderMove::Moved, "{text}");
+            assert_eq!(
+                std::fs::read_to_string(t.new_dir().join(file)).unwrap(),
+                text
+            );
+        }
     }
 
     #[test]
