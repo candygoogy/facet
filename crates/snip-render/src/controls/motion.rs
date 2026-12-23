@@ -298,6 +298,10 @@ pub fn quick_leave(elapsed: Duration, enabled: bool) -> Option<f32> {
     (t < 1.0).then_some(1.0 - t)
 }
 
+/// How close to its target a part of an appearing element counts as there: a thousandth
+/// of an opacity, or of a slide (under a hundredth of a DIP).
+const STILL: f32 = 1e-3;
+
 /// Whether one element shows, and how far it is into its appearing or going.
 #[derive(Debug, Clone, Copy)]
 pub struct Presence {
@@ -365,8 +369,10 @@ impl Presence {
             for i in 0..3 {
                 let (length, curve) = self.category.open[i];
                 let f = self.from.get(i);
-                if (1.0 - f).abs() == 0.0 {
-                    done &= length.is_zero() || elapsed >= length;
+                if (1.0 - f).abs() < STILL {
+                    // Already there: nothing to wait for (a slide with no way to go kept
+                    // frames running for its 367 ms after everything else had settled).
+                    a.set(i, 1.0);
                     continue;
                 }
                 let t = progress(elapsed, length, true, curve);
@@ -389,8 +395,8 @@ impl Presence {
                 if let Some(to) = self.category.close_to[i] {
                     let (length, curve) = self.category.close[i];
                     let f = self.from.get(i);
-                    if (to - f).abs() == 0.0 {
-                        done &= length.is_zero() || elapsed >= length;
+                    if (to - f).abs() < STILL {
+                        a.set(i, to);
                         continue;
                     }
                     let t = progress(elapsed, length, true, curve);
@@ -1827,6 +1833,28 @@ mod tests {
 
     fn a_flyout() -> Flyout {
         text_menu(false, Point { x: 100, y: 100 }, monitor().bounds, 100)
+    }
+
+    /// A part already where it goes asks for no frames: a bar told to go and to come back
+    /// at the same moment is in place, and settles at once instead of running its 367 ms
+    /// slide over no distance. At 60 and 240 Hz, no frame of it is still running.
+    #[test]
+    fn a_part_with_no_way_to_go_asks_for_no_frames() {
+        for hz in [60u64, 240] {
+            let frame = Duration::from_nanos(1_000_000_000 / hz);
+            let t0 = Instant::now();
+            let mut p = Presence::shown_at_once(BAR, true);
+            p.set(false, t0);
+            p.set(true, t0);
+            for n in 0..30u32 {
+                let at = t0 + frame * n;
+                assert_eq!(p.at(at), None, "{hz} Hz frame {n}: still moving");
+            }
+            // A part with a way to go still runs its full span.
+            let mut q = Presence::new(FLYOUT, true);
+            q.set(true, t0);
+            assert!(q.running(t0 + frame), "{hz} Hz: a real opening runs");
+        }
     }
 
     #[track_caller]
