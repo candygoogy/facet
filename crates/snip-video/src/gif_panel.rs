@@ -395,13 +395,16 @@ pub fn copy_path(folder: &Path, clip: &Path) -> PathBuf {
     folder.join(gif_name(clip))
 }
 
-/// Removes all but the newest `keep` GIFs in `folder` (by their last change).
-pub fn keep_newest(folder: &Path, keep: usize) {
+/// Removes all but the newest `keep` GIFs in `folder` (by their last change). `written`, the
+/// one just made, always stays and is one of them: the clock may have been set back since
+/// the others were written.
+pub fn keep_newest(folder: &Path, keep: usize, written: &Path) {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return;
     };
     let mut gifs: Vec<(std::time::SystemTime, PathBuf)> = entries
         .flatten()
+        .filter(|e| Some(e.file_name().as_os_str()) != written.file_name())
         .filter(|e| {
             e.path()
                 .extension()
@@ -410,7 +413,7 @@ pub fn keep_newest(folder: &Path, keep: usize) {
         .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
         .collect();
     gifs.sort_by_key(|g| std::cmp::Reverse(g.0));
-    for (_, p) in gifs.into_iter().skip(keep) {
+    for (_, p) in gifs.into_iter().skip(keep.saturating_sub(1)) {
         let _ = std::fs::remove_file(p);
     }
 }
@@ -581,6 +584,31 @@ mod tests {
         assert!(p.work_ended(9).is_none());
     }
 
+    /// The clock was set back since the earlier copies, so the GIF just written looks the
+    /// oldest: it stays, with the newest two of the others.
+    #[test]
+    fn keep_newest_never_removes_the_gif_just_written() {
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ))
+        .join(format!("gif-keep-written-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        for (i, name) in ["a.gif", "b.gif", "c.gif"].iter().enumerate() {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            f.set_modified(ahead + std::time::Duration::from_secs(i as u64))
+                .unwrap();
+        }
+        let written = dir.join("Clip.gif");
+        std::fs::write(&written, b"GIF89a").unwrap();
+        keep_newest(&dir, COPIES_KEPT, &written);
+        let left = ["a.gif", "b.gif", "c.gif", "Clip.gif"].map(|n| dir.join(n).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(left, [false, true, true, true]);
+    }
+
     /// Of six GIFs, the newest three stay; other files are left alone.
     #[test]
     fn keep_newest_keeps_the_newest_gifs() {
@@ -604,7 +632,7 @@ mod tests {
         }
         let other = dir.join("notes.txt");
         assert!(std::fs::write(&other, b"x").is_ok());
-        keep_newest(&dir, COPIES_KEPT);
+        keep_newest(&dir, COPIES_KEPT, &dir.join("f.gif"));
         let left: Vec<bool> = names.iter().map(|n| dir.join(n).exists()).collect();
         let other_left = other.exists();
         let _ = std::fs::remove_dir_all(&dir);

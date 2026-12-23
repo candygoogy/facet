@@ -426,6 +426,8 @@ fn second_trigger_while_open_is_ignored() {
         copy_file: Box::new(|_| Ok(())),
         display_hold: Box::new(|_| {}),
         full_screen_check: snip_core::no_full_screen,
+        session_locked: || false,
+        session_notices: snip_win::register_session_notices,
     };
     let mut app = sb.start(options);
     app.on_trigger(Trigger::Screenshot);
@@ -866,10 +868,15 @@ fn first_run_follows_the_file_as_it_was_at_start() {
         assert_eq!(app.first_run_done(), row.done, "{name}");
         let page: &[UiWindow] = if row.done { &[] } else { &[UiWindow::FirstRun] };
         assert_eq!(launches.asked(), page, "{name}");
+        // No Windows setting is touched while the file cannot be read: what the user chose
+        // is not known.
+        let reads = row.file.is_none_or(|bytes| {
+            std::str::from_utf8(bytes).is_ok_and(|text| snip_settings::parse(text).is_ok())
+        });
         let journal = sb.journal();
         assert_eq!(
             journal.iter().any(|id| id == "print-screen"),
-            row.done,
+            row.done && reads,
             "{name}: {journal:?}"
         );
         assert_eq!(sb.file().as_deref(), row.after.or(row.file), "{name}");
@@ -956,6 +963,12 @@ impl FakeHelper {
         let server = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
             &snip_ipc::video_pipe_name(&core_pipe),
             move |r| {
+                // Core's question as it starts, not a job.
+                if r == snip_ipc::VideoRequest::Report {
+                    return snip_ipc::VideoReply::State {
+                        state: snip_ipc::RecState::Idle,
+                    };
+                }
                 seen.lock().unwrap().push(r);
                 snip_ipc::VideoReply::Ok
             },

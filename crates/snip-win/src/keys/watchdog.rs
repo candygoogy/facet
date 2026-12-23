@@ -22,9 +22,7 @@ use std::thread::JoinHandle;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::RemoteDesktop::{
-    NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory, WTSINFOEXW,
-    WTSQuerySessionInformationW, WTSRegisterSessionNotification, WTSSessionInfoEx,
-    WTSUnRegisterSessionNotification,
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -41,6 +39,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::hook::{HookShared, KeyboardHook, SELFTEST_TAG, send_tagged_key};
 use super::machine::{DUMMY_VK, is_modifier};
+use crate::session::session_is_locked;
 use crate::system::{create_window, run_message_loop, wide};
 use crate::{desktop_is_interactive, full_screen_game_monitor, lock};
 
@@ -502,49 +501,9 @@ pub(crate) fn foreground_is_elevated() -> bool {
     read.is_err() || elevation.TokenIsElevated != 0
 }
 
-/// Whether this session is locked, as Windows reports it now. False when it cannot tell.
-fn session_is_locked() -> bool {
-    let mut buffer = windows::core::PWSTR::null();
-    let mut bytes = 0u32;
-    // SAFETY: the out-pointers are live locals; on success Windows allocates `buffer`,
-    // freed below with WTSFreeMemory and not used after.
-    let asked = unsafe {
-        WTSQuerySessionInformationW(
-            None,
-            WTS_CURRENT_SESSION,
-            WTSSessionInfoEx,
-            &mut buffer,
-            &mut bytes,
-        )
-    };
-    if asked.is_err() || buffer.is_null() {
-        return false;
-    }
-    let locked = if (bytes as usize) >= size_of::<WTSINFOEXW>() {
-        // SAFETY: Windows filled at least a WTSINFOEXW at `buffer` for WTSSessionInfoEx, and
-        // the allocation is suitably aligned for it.
-        let info = unsafe { &*(buffer.0 as *const WTSINFOEXW) };
-        // SAFETY: level 1 is the only level, and its union member is WTSInfoExLevel1, read
-        // only after the level is checked.
-        info.Level == 1 && locked_from_flags(unsafe { info.Data.WTSInfoExLevel1.SessionFlags })
-    } else {
-        false
-    };
-    // SAFETY: `buffer` came from WTSQuerySessionInformationW and is freed once.
-    unsafe { WTSFreeMemory(buffer.0.cast()) };
-    locked
-}
-
-/// `SessionFlags` of WTSINFOEX_LEVEL1_W: locked is WTS_SESSIONSTATE_LOCK; unlocked and
-/// unknown are not.
-fn locked_from_flags(flags: i32) -> bool {
-    flags as u32 == WTS_SESSIONSTATE_LOCK
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::System::RemoteDesktop::WTS_SESSIONSTATE_UNLOCK;
 
     /// Started on the lock screen with no session notices, nothing would clear the flag at
     /// unlock: it is left clear, and the gate's live lock check keeps the key back meanwhile.
@@ -580,16 +539,6 @@ mod tests {
         assert!(notices);
         assert!(!was_locked);
         assert!(selftest_timer_wanted(was_locked, notices));
-    }
-
-    /// A snip started on the lock screen must know it is locked, or its self-test key wakes
-    /// the display every 30 s (2026-11-26). Windows reports the state in `SessionFlags`.
-    #[test]
-    fn session_flags_tell_locked_from_unlocked() {
-        assert!(locked_from_flags(WTS_SESSIONSTATE_LOCK as i32));
-        assert!(!locked_from_flags(WTS_SESSIONSTATE_UNLOCK as i32));
-        // Unknown (WTS_SESSIONSTATE_UNKNOWN, -1): treated as unlocked, as before.
-        assert!(!locked_from_flags(-1));
     }
 
     /// Runs `test` through self-test times 30 s apart, each `(events, input)` as the hook and

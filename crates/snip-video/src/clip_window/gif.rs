@@ -1226,7 +1226,7 @@ pub(super) fn finish_copy(
     if cancelled() {
         return GifEnd::Cancelled;
     }
-    keep_newest(folder, COPIES_KEPT);
+    keep_newest(folder, COPIES_KEPT, &to);
     if cancelled() {
         return GifEnd::Cancelled;
     }

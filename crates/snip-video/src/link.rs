@@ -4,7 +4,8 @@
 //!
 //! [`report`] never blocks: one thread sends the latest state. A send that fails (no Core
 //! now, Core restarting after a crash) is tried again every [`RETRY`] while the state is
-//! the latest, so a Core that comes back learns where the recording is.
+//! the latest, so a Core that comes back hears a change it missed. A state an earlier Core
+//! took is not sent again: Core asks for it as it starts (`VideoRequest::Report`).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
@@ -79,15 +80,21 @@ pub fn settings_path() -> Option<PathBuf> {
     folders().settings_path(data_dir_override())
 }
 
-/// The settings as Core has them; the defaults when the file is missing or unreadable.
+/// The settings as Core has them; the defaults when the file is missing or unreadable, and
+/// for a value that is wrong.
 pub fn settings() -> snip_settings::Settings {
     let text = settings_path().and_then(|p| std::fs::read_to_string(p).ok());
     settings_or_default(text.as_deref())
 }
 
 fn settings_or_default(text: Option<&str>) -> snip_settings::Settings {
-    match text.map(snip_settings::parse) {
-        Some(Ok(s)) => s,
+    match text.map(snip_settings::read) {
+        Some(Ok(r)) => {
+            if !r.wrong.is_empty() {
+                warn!(keys = ?r.wrong, kind = "invalid", "settings: wrong values, using their defaults");
+            }
+            r.settings
+        }
         Some(Err(e)) => {
             let kind = match e {
                 snip_settings::SettingsError::Syntax { .. } => "syntax",
