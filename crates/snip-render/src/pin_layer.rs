@@ -411,6 +411,9 @@ impl PinLayer {
         opacity: (f32, f32),
         scale: (f32, f32),
     ) -> windows::core::Result<()> {
+        // This fade takes the place of a step's ([`PinLayer::fade_to`]): [`PinLayer::settle`]
+        // must not bring a pin that goes back at that step's end.
+        self.fade.set(None);
         let (unit, scale_unit) = units;
         let fade = unit.lerp(opacity.0, opacity.1);
         // The frame's whole goes from or to 1: its parts keep their own opacities under it.
@@ -776,5 +779,26 @@ mod tests {
             (fade.at(fade.duration), shrink.at(shrink.duration)),
             (1.0, 1.0)
         );
+    }
+
+    /// A pin that closes, is hidden or comes back is not put at the end of an opacity step
+    /// taken before when "Animation effects" go off meanwhile ([`PinLayer::settle`]): it
+    /// would show again for the rest of its close.
+    #[test]
+    fn effects_off_leaves_a_closing_pin_to_its_close() {
+        let renderer = Renderer::new(crate::Backend::Software).unwrap();
+        let hwnd = crate::pin_chrome::tests::hidden_window();
+        let layer = renderer.for_pin_window(hwnd).unwrap();
+        let size = Size { w: 100, h: 100 };
+        for close in [true, false] {
+            layer.fade_to(0.5).unwrap();
+            assert!(layer.fade.get().is_some(), "the step settles");
+            if close {
+                layer.fade_out(size, 0.5).unwrap();
+            } else {
+                layer.fade_in(size, 0.5).unwrap();
+            }
+            assert!(layer.fade.get().is_none(), "close: {close}");
+        }
     }
 }

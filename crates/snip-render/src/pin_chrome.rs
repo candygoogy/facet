@@ -2480,7 +2480,7 @@ impl PinChrome {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A click-through turn never lands the badge again from 1.35 times its size: at rest
@@ -2497,7 +2497,7 @@ mod tests {
     }
 
     /// A hidden window for the compositor's tests, never shown; destroyed with the thread.
-    fn hidden_window() -> isize {
+    pub(crate) fn hidden_window() -> isize {
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
         };
