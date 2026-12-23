@@ -25,15 +25,12 @@ enum Look {
 }
 
 fn look(overlay: &mut Overlay) -> Look {
-    // A frame tells the bar's animations what shows.
+    // A frame tells the bar's animations what shows; looked at as it starts, so however
+    // long it takes, nothing has run its course meanwhile.
+    let now = Instant::now();
     overlay.state.borrow_mut().redraw();
     let state = overlay.state.borrow();
-    let m = state
-        .session
-        .as_ref()
-        .unwrap()
-        .motion
-        .motion(Instant::now());
+    let m = state.session.as_ref().unwrap().motion.motion(now);
     match (m.bar_away, m.bar_entrance) {
         (true, _) => Look::Away,
         (false, Some(_)) => Look::Entering,
