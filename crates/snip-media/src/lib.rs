@@ -26,8 +26,8 @@ mod verify;
 
 pub use convert::hdr_to_sdr;
 pub use device::{
-    GraphicsDevice, MediaDevice, MediaError, SourceFrame, media_device, warm_encoder,
-    warm_encoder_for,
+    GraphicsDevice, MediaDevice, MediaError, SourceFrame, give_back_idle_media_memory,
+    media_device, warm_encoder, warm_encoder_for,
 };
 pub use encoder::{
     AUDIO_CHANNELS, AUDIO_RATE, EncoderKind, FRAME_TIMING, FrameTiming, VideoWriter,
