@@ -247,9 +247,12 @@ fn zone_pages() {
     std::fs::write(dir.join("times.txt"), times).unwrap();
 }
 
+/// A recording's name, its text, and points with the rectangle each should light.
+type Recorded = (&'static str, &'static str, &'static [([i32; 2], [i32; 4])]);
+
 /// Recorded public pages, pruned to the parts the walk reads (numbers only), with what a
 /// person would capture at points the earlier rules got wrong, in page DIP.
-const RECORDED: [(&str, &str, &[([i32; 2], [i32; 4])]); 5] = [
+const RECORDED: [Recorded; 5] = [
     // A consent wall over a news page: the wall, not the page behind it.
     (
         "news-consent-wall",
