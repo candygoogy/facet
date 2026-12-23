@@ -18,6 +18,7 @@ mod hdr_gpu;
 mod panels;
 mod patch;
 mod read;
+mod staging;
 mod uia;
 mod warm;
 mod windows;

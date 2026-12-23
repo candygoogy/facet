@@ -10,6 +10,7 @@
 //! one replaces it when it arrives ([`Frozen::take_clean`], [`Frozen::settle`]).
 
 use std::fmt;
+use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
@@ -61,6 +62,7 @@ use windows::core::{IInspectable, Interface};
 use crate::clean::{self, CleanParts, CleanSlot, Job, Notify};
 use crate::hdr::HalfToSrgb8;
 use crate::patch::{CleanFit, PointerAt, box_of, copy_parts, outside_agrees, ring_around};
+use crate::staging;
 use crate::warm::{WarmDuplication, WarmSet};
 use crate::{CaptureError, Method};
 
@@ -1892,9 +1894,11 @@ pub fn warm_hdr(device: &ID3D11Device) -> bool {
     crate::hdr_gpu::warm(device)
 }
 
-/// Releases cached GPU HDR conversion buffers when idle so zero VRAM stays resident.
+/// Releases cached GPU HDR conversion buffers and kept staging textures when idle, so none
+/// stays resident at rest.
 pub fn trim_idle() {
     crate::hdr_gpu::trim_idle();
+    crate::staging::trim_idle();
 }
 
 /// The monitor's SDR white level in nits ("SDR content brightness"), or 80 when it cannot be
@@ -2162,9 +2166,25 @@ impl Gpu<'_> {
         if w == 0 || h == 0 {
             return Ok(None);
         }
-        let staging = self.texture(w, h, format, Use::Staging, None)?;
+        let row = w as usize * bytes_per_pixel(format) as usize;
+        // A large part goes into a kept texture of its size or larger (its top-left corner),
+        // which goes back once its read is done ([`crate::staging`]).
+        let (staging, lease) = if row.saturating_mul(h as usize) >= staging::KEEP_MIN {
+            let need = staging::Shape::new(self.device, format, w, h);
+            let (shape, texture) = match staging::take(&need) {
+                Some(kept) => kept,
+                None => (need, self.texture(w, h, format, Use::Staging, None)?),
+            };
+            (texture.clone(), staging::Lease::keep(shape, texture))
+        } else {
+            (
+                self.texture(w, h, format, Use::Staging, None)?,
+                staging::Lease::none(),
+            )
+        };
         // SAFETY: both textures are on our device with the same format; `area` lies inside
-        // `src` (callers derive it from its size) and fits the staging texture.
+        // `src` (callers derive it from its size) and fits the staging texture, which is at
+        // least `w` x `h`.
         unsafe {
             self.context
                 .CopySubresourceRegion(&staging, 0, 0, 0, 0, src, 0, Some(area))
@@ -2173,7 +2193,8 @@ impl Gpu<'_> {
             context: self.context.clone(),
             texture: staging,
             rows: h as usize,
-            row: w as usize * bytes_per_pixel(format) as usize,
+            row,
+            lease: Rc::new(lease),
         }))
     }
 }
@@ -2186,6 +2207,8 @@ pub(crate) struct Staged {
     rows: usize,
     /// Bytes of one row of pixels.
     row: usize,
+    /// Shared with every map of it: the texture is kept for a later read once all let go.
+    lease: Rc<staging::Lease>,
 }
 
 impl Staged {
@@ -2227,6 +2250,7 @@ impl Staged {
         let m = Mapped {
             context: self.context.clone(),
             texture: self.texture.clone(),
+            _lease: Rc::clone(&self.lease),
             rows: MappedRows {
                 data: mapped.pData.cast::<u8>().cast_const(),
                 len: if usable {
@@ -2251,6 +2275,9 @@ impl Staged {
 pub(crate) struct Mapped {
     context: ID3D11DeviceContext,
     texture: ID3D11Texture2D,
+    /// Dropped after the unmap ([`Drop`] runs before the fields drop), so a kept texture goes
+    /// back only once nothing reads it.
+    _lease: Rc<staging::Lease>,
     rows: MappedRows,
 }
 
