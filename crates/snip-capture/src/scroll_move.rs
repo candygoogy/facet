@@ -3,7 +3,10 @@
 //! 1. [`Route::Percent`]: UI Automation's `SetScrollPercent`. Exact, no input, no pointer.
 //!    UI Automation can wait two seconds inside the call before it reaches the provider
 //!    (seen with Edge and with a WPF scroll viewer on a desktop that is not shown, r1222), so
-//!    this route is taken only when a call that moves nothing ([`probe`]) returns at once.
+//!    the run's first move is made with it on a thread of its own and timed
+//!    ([`timed_percent`]), and the route is kept only when that call returned at once. A
+//!    call that "moves nothing" is no test: Chromium takes `SetScrollPercent(-1, -1)`, which
+//!    should leave both axes alone, as "to the top" (seen with Edge 159).
 //! 2. [`Route::WheelMessage`]: `WM_MOUSEWHEEL` posted to the part's own window. No real
 //!    input: the pointer is neither read nor moved and the focus stays where it is. The
 //!    distance of one notch belongs to the app and the user's wheel setting, so the first
@@ -19,13 +22,10 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Point, Rect};
+
+use crate::scroll_report::{READ_DEADLINE, ScrollReader};
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HWND, LPARAM, POINT, WPARAM};
-use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
-};
-use windows::Win32::UI::Accessibility::{
-    CUIAutomation8, IUIAutomation, IUIAutomationScrollPattern, UIA_ScrollPatternId,
-};
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
 };
@@ -35,9 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 /// One wheel notch (`WHEEL_DELTA`).
 const NOTCH: i32 = 120;
-/// `UIA_ScrollPatternNoScroll`: leave that axis where it is.
-const NO_SCROLL: f64 = -1.0;
-/// A `SetScrollPercent` that moves nothing must return within this for the percent route.
+/// The run's first `SetScrollPercent` must return within this for the percent route.
 pub const PERCENT_FAST: Duration = Duration::from_millis(150);
 /// The most notches one step sends.
 const MAX_NOTCHES: i32 = 40;
@@ -78,34 +76,62 @@ pub enum MoveError {
 /// What the session does for one move.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Plan {
+    /// The run's first move: `SetScrollPercent` to this physical position on a thread of
+    /// its own, timed ([`timed_percent`]). The caller does not wait for it.
+    Trial(f64),
     /// Call `SetScrollPercent` with the percent of this physical position.
     Percent(f64),
     /// Send this many notches: above zero scrolls down.
     Wheel(i32),
 }
 
+/// What is known of the percent route in this run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Percent {
+    /// Not tried yet: the first move tries it.
+    Untried,
+    /// The first move is under way and its call has not returned.
+    Trying,
+    /// How long the first move's call took.
+    Took(Duration),
+}
+
 /// What the routes may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Routes {
-    /// How long a `SetScrollPercent` that moves nothing took; `None` while it has not
-    /// returned.
-    pub percent_probe: Option<Duration>,
+    /// The percent route, as far as this run knows it.
+    pub percent: Percent,
     /// The part's window takes posted wheel messages.
     pub wheel_message: bool,
     /// Real wheel input is allowed.
     pub wheel_input: bool,
 }
 
-/// The first route that can be used, in the order exact, no input, input.
-pub fn choose(routes: Routes) -> Option<Route> {
-    if routes.percent_probe.is_some_and(|d| d <= PERCENT_FAST) {
-        Some(Route::Percent)
-    } else if routes.wheel_message {
-        Some(Route::WheelMessage)
-    } else if routes.wheel_input {
-        Some(Route::WheelInput)
-    } else {
-        None
+/// How the next move is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Choice {
+    /// With `SetScrollPercent` on its own thread, timed: it decides the route.
+    Trial,
+    /// On this route from here on.
+    Route(Route),
+}
+
+/// The first way that can be used, in the order exact, no input, input. The percent route
+/// is tried once and kept only when its call returned within [`PERCENT_FAST`]; while that
+/// call has not returned it counts as slow.
+pub fn choose(routes: Routes) -> Option<Choice> {
+    match routes.percent {
+        Percent::Untried => Some(Choice::Trial),
+        Percent::Took(d) if d <= PERCENT_FAST => Some(Choice::Route(Route::Percent)),
+        Percent::Trying | Percent::Took(_) => {
+            if routes.wheel_message {
+                Some(Choice::Route(Route::WheelMessage))
+            } else if routes.wheel_input {
+                Some(Choice::Route(Route::WheelInput))
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -298,84 +324,85 @@ impl Wheel for InputWheel {
     }
 }
 
-/// Times a `SetScrollPercent` that moves nothing on the scrolled part under `point`, on a
-/// thread of its own: the answer arrives when the call returns, which can take two seconds.
-/// The call leaves both axes where they are, so a late return changes nothing. Nothing
-/// arrives when no part there scrolls.
-pub fn probe(point: Point) -> Receiver<Duration> {
+/// Moves the scrolled part under `point` to `position` (physical pixels from the top of
+/// its content) with `SetScrollPercent`, on a thread of its own, and tells how long the call
+/// took when it returns, which can be two seconds later. Nothing arrives when no part there
+/// scrolls or the call fails: the percent route is then not taken.
+pub fn timed_percent(point: Point, position: f64) -> Receiver<Duration> {
     let (tx, rx) = channel();
     // Without a thread there is no answer, and the percent route is not taken.
     let _ = std::thread::Builder::new()
-        .name("snip-scroll-probe".into())
+        .name("snip-scroll-trial".into())
         .spawn(move || {
             // SAFETY: COM for this new thread, left again below when it was entered.
             let entered = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-            if let Some(took) = time_no_scroll(point) {
+            if let Some(took) = time_percent(point, position) {
                 let _ = tx.send(took);
             }
             if entered {
                 // SAFETY: pairs with the successful CoInitializeEx above; every COM object
-                // of this thread was dropped inside `time_no_scroll`.
+                // of this thread was dropped inside `time_percent`.
                 unsafe { CoUninitialize() };
             }
         });
     rx
 }
 
-/// How long `SetScrollPercent(no scroll, no scroll)` takes on the innermost vertically
-/// scrollable part under `point`.
-fn time_no_scroll(point: Point) -> Option<Duration> {
-    // SAFETY: plain COM calls on this thread, which is in COM's multithreaded apartment.
-    unsafe {
-        let uia: IUIAutomation =
-            CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER).ok()?;
-        let walker = uia.ControlViewWalker().ok()?;
-        let mut element = uia.ElementFromPoint(POINT {
-            x: point.x,
-            y: point.y,
-        });
-        for _ in 0..64 {
-            let e = element.ok()?;
-            if let Ok(scroll) =
-                e.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
-                && scroll
-                    .CurrentVerticallyScrollable()
-                    .is_ok_and(|b| b.as_bool())
-            {
-                let start = Instant::now();
-                scroll.SetScrollPercent(NO_SCROLL, NO_SCROLL).ok()?;
-                return Some(start.elapsed());
-            }
-            element = walker.GetParentElement(&e);
-        }
-        None
-    }
+/// How long `SetScrollPercent` to `position` takes on the innermost vertically scrollable
+/// part under `point`.
+fn time_percent(point: Point, position: f64) -> Option<Duration> {
+    let reader = ScrollReader::new().ok()?;
+    let owner = reader.owner_at(point)?;
+    let report = reader.read(&owner, Instant::now() + READ_DEADLINE).ok()?;
+    let percent = report.percent_for(position)?;
+    let start = Instant::now();
+    reader.scroll_to(&owner, percent).ok()?;
+    Some(start.elapsed())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn routes(probe_ms: Option<u64>, message: bool, input: bool) -> Routes {
+    fn routes(percent: Percent, message: bool, input: bool) -> Routes {
         Routes {
-            percent_probe: probe_ms.map(Duration::from_millis),
+            percent,
             wheel_message: message,
             wheel_input: input,
         }
     }
 
+    fn took(ms: u64) -> Percent {
+        Percent::Took(Duration::from_millis(ms))
+    }
+
     #[test]
-    fn the_percent_route_is_taken_only_when_its_probe_came_back_fast() {
-        assert_eq!(choose(routes(Some(3), true, true)), Some(Route::Percent));
+    fn the_percent_route_is_tried_once_and_kept_only_when_its_call_came_back_fast() {
+        use Choice::Route as On;
+        // Nothing known yet: the first move tries it, whatever else there is.
+        assert_eq!(
+            choose(routes(Percent::Untried, true, true)),
+            Some(Choice::Trial)
+        );
+        assert_eq!(
+            choose(routes(took(3), true, true)),
+            Some(On(Route::Percent))
+        );
         // Two seconds inside UI Automation, or no answer yet: wheel messages instead.
         assert_eq!(
-            choose(routes(Some(2010), true, true)),
-            Some(Route::WheelMessage)
+            choose(routes(took(2010), true, true)),
+            Some(On(Route::WheelMessage))
         );
-        assert_eq!(choose(routes(None, true, false)), Some(Route::WheelMessage));
+        assert_eq!(
+            choose(routes(Percent::Trying, true, false)),
+            Some(On(Route::WheelMessage))
+        );
         // Real input comes last and only when allowed.
-        assert_eq!(choose(routes(None, false, true)), Some(Route::WheelInput));
-        assert_eq!(choose(routes(Some(2010), false, false)), None);
+        assert_eq!(
+            choose(routes(Percent::Trying, false, true)),
+            Some(On(Route::WheelInput))
+        );
+        assert_eq!(choose(routes(took(2010), false, false)), None);
     }
 
     #[test]

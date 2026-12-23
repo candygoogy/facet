@@ -34,6 +34,10 @@ struct Fake {
     /// A move under way: when it starts, where from, where to, how long it glides.
     moving: Option<(Instant, f64, f64, Duration)>,
     routes: Routes,
+    /// How long the first move's call takes: the page moves when it returns.
+    percent_takes: Duration,
+    /// When the first move's call returns.
+    trial_done: Option<Instant>,
     per_notch: f64,
     deny: bool,
     plans: Vec<(Duration, Plan)>,
@@ -56,10 +60,12 @@ impl Fake {
             position: 0.0,
             moving: None,
             routes: Routes {
-                percent_probe: Some(Duration::from_millis(percent_ms)),
+                percent: Percent::Untried,
                 wheel_message: true,
                 wheel_input: false,
             },
+            percent_takes: Duration::from_millis(percent_ms),
+            trial_done: None,
             per_notch: 133.0,
             deny: false,
             plans: Vec::new(),
@@ -148,17 +154,31 @@ impl Page for Fake {
     }
 
     fn routes(&mut self) -> Routes {
+        if self.trial_done.is_some_and(|t| self.now.get() >= t) {
+            self.routes.percent = Percent::Took(self.percent_takes);
+        }
         self.routes
     }
 
     fn scroll(&mut self, report: &ScrollReport, plan: Plan) -> Result<(), MoveError> {
-        if self.deny {
+        if self.deny && matches!(plan, Plan::Wheel(_)) {
             return Err(MoveError::Denied);
         }
         let now = self.now.get();
         self.plans.push((now.duration_since(self.start), plan));
         let from = report.position().unwrap_or(self.position);
         self.moving = Some(match plan {
+            // Exact, once UI Automation lets the call through.
+            Plan::Trial(target) => {
+                self.routes.percent = Percent::Trying;
+                self.trial_done = Some(now + self.percent_takes);
+                (
+                    now + self.percent_takes,
+                    from,
+                    target.clamp(0.0, self.extent()),
+                    Duration::ZERO,
+                )
+            }
             // Exact, at once (a moment for the provider).
             Plan::Percent(target) => (
                 now + Duration::from_millis(15),
@@ -269,7 +289,13 @@ fn an_automatic_run_with_exact_moves_gives_the_whole_page() {
         picture.bgra == page.expected(2000),
         "rows differ from the page"
     );
-    assert!(page.plans.iter().all(|p| matches!(p.1, Plan::Percent(_))));
+    // The first move tries the exact route; it came back at once, so it stays.
+    assert!(matches!(page.plans[0].1, Plan::Trial(_)));
+    assert!(
+        page.plans[1..]
+            .iter()
+            .all(|p| matches!(p.1, Plan::Percent(_)))
+    );
     assert_eq!(ran.modes, [Mode::Auto]);
     // The preview rail's place at the end: the picture began at the page's top, the view
     // is at the bottom, and the page is as tall as it is.
@@ -297,9 +323,13 @@ fn a_slow_percent_route_falls_back_to_wheel_steps_and_still_gives_the_whole_page
         picture.bgra == page.expected(2000),
         "rows differ from the page"
     );
-    assert_eq!(page.plans[0].1, Plan::Wheel(1));
+    // The first move tried the exact route and landed two seconds later; from then on
+    // one notch, then whole notches.
+    assert!(matches!(page.plans[0].1, Plan::Trial(_)));
+    assert!(page.plans[1].0 >= Duration::from_millis(2010));
+    assert_eq!(page.plans[1].1, Plan::Wheel(1));
     assert!(
-        page.plans
+        page.plans[1..]
             .iter()
             .all(|p| matches!(p.1, Plan::Wheel(n) if n >= 1))
     );
@@ -404,20 +434,24 @@ fn cancel_throws_the_picture_away() {
     assert_eq!(ran.outcome.says, None);
 }
 
-/// A window that takes no messages from Facet (it runs as administrator): the run says so,
-/// goes on by hand, and Done with nothing joined keeps the one frame it has.
+/// A window that takes no messages from Facet (it runs as administrator), where the exact
+/// route is slow: the first move lands, the wheel is refused, the run says so and goes on
+/// by hand, and Done keeps what was joined.
 #[test]
 fn a_part_facet_may_not_move_goes_on_by_hand() {
     let now = clock();
     let mut page = Fake::new(2000, &now, 2010);
     page.deny = true;
-    let ran = go(&mut page, &[(3000, Control::Done)], true, 30_000);
+    let ran = go(&mut page, &[(6000, Control::Done)], true, 30_000);
     assert_eq!(ran.events, [ADMIN]);
     assert_eq!(ran.modes, [Mode::Auto, Mode::Hand]);
     assert_eq!(ran.outcome.end, End::Done);
-    let picture = ran.outcome.picture.expect("the first frame");
-    assert_eq!(picture.size.h as usize, H);
-    assert!(picture.bgra == page.expected(H));
+    assert_eq!(page.plans.len(), 1, "only the first move reached the page");
+    let picture = ran.outcome.picture.expect("the joined part");
+    let height = page.position as usize + H;
+    assert!(height > H);
+    assert_eq!(picture.size.h as usize, height);
+    assert!(picture.bgra == page.expected(height));
 }
 
 #[test]

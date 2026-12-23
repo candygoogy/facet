@@ -94,12 +94,16 @@ workspace = true
 # Threading, ToolHelp and Wdk: `tests/crash.rs` finds the facet.exe processes it started and
 # reads their command lines. Shell and FileSystem: `tests/all/icon.rs` counts the icons in
 # facet.exe and reads its version resource. WindowsProgramming: the editor's measuring test
-# counts the thread's cycles (`QueryThreadCycleTime`).
+# counts the thread's cycles (`QueryThreadCycleTime`). Xps (`PrintWindow`) and
+# StationsAndDesktops: the scrolling capture's tests on the hidden desktop read their own
+# windows back and check which desktop they are on.
 features = [
     "Wdk_System_Threading",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Xps",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Registry",
+    "Win32_System_StationsAndDesktops",
     "Win32_System_Threading",
     "Win32_System_WindowsProgramming",
     "Win32_UI_Shell",

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use snip_capture::scroll_frames::MonitorFrames;
 use snip_capture::scroll_move::{
-    MessageWheel, MoveError, Mover, Plan, Routes, Wheel, choose, probe,
+    Choice, MessageWheel, MoveError, Mover, Percent, Plan, Routes, Wheel, choose, timed_percent,
 };
 use snip_capture::scroll_report::{ReportError, ScrollOwner, ScrollReader, ScrollReport};
 use snip_geometry::{Bitmap, Monitor, Point, Rect, Size};
@@ -43,6 +43,9 @@ const MIN_SIDE: u32 = 64;
 const NEAR_LIMIT_SHARE: f64 = 0.9;
 /// Reads tried in a row before the app counts as too slow.
 const READ_TRIES: u8 = 2;
+/// How long the part under the pick is looked for before the run is refused, and how often.
+const PART_WAIT: Duration = Duration::from_secs(2);
+const PART_GAP: Duration = Duration::from_millis(100);
 /// How wide a scroll bar is at 100% (`SM_CXVSCROLL`), left out of the frames.
 const SCROLL_BAR_DIP: f32 = 17.0;
 
@@ -377,9 +380,16 @@ pub(crate) fn run(
             Command::ScrollTo(target) => {
                 let moved = last.as_ref().ok_or(MoveError::NoRoute).and_then(|sample| {
                     if mover.is_none() {
-                        mover = choose(page.routes()).map(Mover::new);
-                        if let Some(m) = &mover {
-                            info!(route = ?m.route(), "scroll: route chosen");
+                        match choose(page.routes()).ok_or(MoveError::NoRoute)? {
+                            // The first move, timed: it tells whether the exact route is
+                            // fast here. The flow waits for it to land like any move.
+                            Choice::Trial => {
+                                return page.scroll(&sample.report, Plan::Trial(target));
+                            }
+                            Choice::Route(route) => {
+                                info!(?route, "scroll: route chosen");
+                                mover = Some(Mover::new(route));
+                            }
                         }
                     }
                     let m = mover.as_mut().ok_or(MoveError::NoRoute)?;
@@ -506,17 +516,40 @@ impl Clock for Real {
     }
 }
 
-/// The picked part on the real screen.
-struct LivePage {
-    reader: ScrollReader,
-    owner: ScrollOwner,
-    frames: MonitorFrames,
-    wheel: Option<MessageWheel>,
-    percent: Receiver<Duration>,
-    percent_took: Option<Duration>,
+/// Where the frames of the part come from.
+pub(crate) trait FrameSource {
+    /// The part as it shows now: packed four-byte pixels of the crop. `None` when no
+    /// picture could be taken.
+    fn frame(&mut self) -> Option<Vec<u8>>;
 }
 
-impl Page for LivePage {
+impl FrameSource for MonitorFrames {
+    fn frame(&mut self) -> Option<Vec<u8>> {
+        match MonitorFrames::frame(self) {
+            Ok(bitmap) => Some(bitmap.bgra),
+            Err(e) => {
+                warn!("scroll: no frame: {e}");
+                None
+            }
+        }
+    }
+}
+
+/// The picked part on the real screen.
+struct LivePage<F> {
+    reader: ScrollReader,
+    owner: ScrollOwner,
+    frames: F,
+    crop: Rect,
+    wheel: Option<MessageWheel>,
+    /// The picked point, where the first move's thread finds the part again.
+    point: Point,
+    percent: Percent,
+    /// The first move's call, while it has not returned.
+    trial: Option<Receiver<Duration>>,
+}
+
+impl<F: FrameSource> Page for LivePage<F> {
     fn read(&mut self) -> Result<ScrollReport, ReportError> {
         self.reader.read(
             &self.owner,
@@ -525,25 +558,20 @@ impl Page for LivePage {
     }
 
     fn frame(&mut self) -> Option<Vec<u8>> {
-        match self.frames.frame() {
-            Ok(bitmap) => Some(bitmap.bgra),
-            Err(e) => {
-                warn!("scroll: no frame: {e}");
-                None
-            }
-        }
+        self.frames.frame()
     }
 
     fn crop(&self) -> Rect {
-        self.frames.crop()
+        self.crop
     }
 
     fn routes(&mut self) -> Routes {
-        if self.percent_took.is_none() {
-            self.percent_took = self.percent.try_recv().ok();
+        if let Some(took) = self.trial.as_ref().and_then(|t| t.try_recv().ok()) {
+            self.percent = Percent::Took(took);
+            self.trial = None;
         }
         Routes {
-            percent_probe: self.percent_took,
+            percent: self.percent,
             wheel_message: self.wheel.is_some(),
             // Real wheel input stays off until it has been tried on a real screen.
             wheel_input: false,
@@ -552,6 +580,11 @@ impl Page for LivePage {
 
     fn scroll(&mut self, report: &ScrollReport, plan: Plan) -> Result<(), MoveError> {
         match plan {
+            Plan::Trial(target) => {
+                self.trial = Some(timed_percent(self.point, target));
+                self.percent = Percent::Trying;
+                Ok(())
+            }
             Plan::Percent(target) => {
                 let percent = report.percent_for(target).ok_or(MoveError::Gone)?;
                 self.reader
@@ -637,12 +670,37 @@ fn live(
     controls: &Receiver<Control>,
     sink: &dyn Fn(ScrollEvent),
 ) -> Outcome {
+    let Pick {
+        zone,
+        monitor,
+        device,
+    } = pick;
+    live_with(
+        zone,
+        monitor.scale_percent,
+        |crop| MonitorFrames::new(device, monitor, crop),
+        options,
+        controls,
+        sink,
+    )
+}
+
+/// [`live`] with the frames from `frames`, which is given the rectangle to capture: the
+/// monitor's capture in the product, the window's own picture on a desktop that is not
+/// shown.
+fn live_with<F: FrameSource>(
+    zone: Rect,
+    scale_percent: u32,
+    frames: impl FnOnce(Rect) -> Option<F>,
+    options: Options,
+    controls: &Receiver<Control>,
+    sink: &dyn Fn(ScrollEvent),
+) -> Outcome {
     let refused = Outcome {
         end: End::Early(Why::Changed),
         picture: None,
         says: Some(NOT_OFFERED),
     };
-    let zone = pick.zone;
     let point = Point {
         x: zone.left + (zone.width() / 2) as i32,
         y: zone.top + (zone.height() / 2) as i32,
@@ -650,23 +708,32 @@ fn live(
     let Ok(reader) = ScrollReader::new() else {
         return refused;
     };
-    let Some(owner) = reader.owner_at(point) else {
+    // A program nobody has asked through UI Automation before builds what it reports only
+    // when first asked (a browser its page): the part may show up a moment later.
+    let looking = Instant::now();
+    let found = loop {
+        let part = reader.owner_at(point).and_then(|owner| {
+            let first = reader
+                .read(
+                    &owner,
+                    Instant::now() + snip_capture::scroll_report::READ_DEADLINE,
+                )
+                .ok()?;
+            first.extent().map(|_| (owner, first))
+        });
+        if part.is_some() || looking.elapsed() >= PART_WAIT {
+            break part;
+        }
+        std::thread::sleep(PART_GAP);
+    };
+    let Some((owner, first)) = found else {
         info!("scroll: nothing under the pick reports its scroll position");
         return refused;
     };
-    let Ok(first) = reader.read(
-        &owner,
-        Instant::now() + snip_capture::scroll_report::READ_DEADLINE,
-    ) else {
+    let Some(crop) = crop_for(first.rect, zone, scale_percent) else {
         return refused;
     };
-    let Some(crop) = first
-        .extent()
-        .and_then(|_| crop_for(first.rect, zone, pick.monitor.scale_percent))
-    else {
-        return refused;
-    };
-    let Some(frames) = MonitorFrames::new(pick.device, pick.monitor, crop) else {
+    let Some(frames) = frames(crop) else {
         return refused;
     };
     // Before any window of Facet's own goes over the part.
@@ -675,9 +742,11 @@ fn live(
         reader,
         owner,
         frames,
+        crop,
         wheel,
-        percent: probe(point),
-        percent_took: None,
+        point,
+        percent: Percent::Untried,
+        trial: None,
     };
     info!(
         width = crop.width(),
@@ -695,5 +764,7 @@ fn live(
     outcome
 }
 
+#[cfg(test)]
+mod hidden;
 #[cfg(test)]
 mod tests;
