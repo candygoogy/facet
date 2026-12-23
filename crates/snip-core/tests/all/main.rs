@@ -8,6 +8,7 @@ mod command_props;
 mod editor;
 mod icon;
 mod imports;
+mod long_run;
 mod overlay;
 mod pin;
 mod settings_apply;
