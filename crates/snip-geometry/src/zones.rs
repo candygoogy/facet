@@ -155,22 +155,7 @@ impl ZoneScale {
     /// [`NEAR_LEVEL_DIP`] and [`NEAR_LEVEL_PERCENT`] of `outer`'s shorter side, or by
     /// [`NEAR_RECT_PX`] whatever their size.
     pub fn near(&self, outer: &Rect, inner: &Rect) -> bool {
-        let most = self.near_px.max(NEAR_RECT_PX);
-        let d = outer.left.abs_diff(inner.left);
-        if d > most {
-            return false;
-        }
-        let d = d.max(outer.top.abs_diff(inner.top));
-        if d > most {
-            return false;
-        }
-        let d = d
-            .max(outer.right.abs_diff(inner.right))
-            .max(outer.bottom.abs_diff(inner.bottom));
-        // Only levels already within the DIP tolerance pay for the share of the side.
-        let side = u64::from(outer.width().min(outer.height()));
-        d <= NEAR_RECT_PX
-            || (d <= most && u64::from(d) <= side * u64::from(NEAR_LEVEL_PERCENT) / 100)
+        near_within(self.near_px, outer, inner)
     }
 
     /// True when `z` may be the default level: its shorter side at least
@@ -454,6 +439,25 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
         }
     }
     out
+}
+
+/// [`ZoneScale::near`] with its tolerance `near_px` ([`NEAR_LEVEL_DIP`] at the scale).
+fn near_within(near_px: u32, outer: &Rect, inner: &Rect) -> bool {
+    let most = near_px.max(NEAR_RECT_PX);
+    let d = outer.left.abs_diff(inner.left);
+    if d > most {
+        return false;
+    }
+    let d = d.max(outer.top.abs_diff(inner.top));
+    if d > most {
+        return false;
+    }
+    let d = d
+        .max(outer.right.abs_diff(inner.right))
+        .max(outer.bottom.abs_diff(inner.bottom));
+    // Only levels already within the DIP tolerance pay for the share of the side.
+    let side = u64::from(outer.width().min(outer.height()));
+    d <= NEAR_RECT_PX || (d <= most && u64::from(d) <= side * u64::from(NEAR_LEVEL_PERCENT) / 100)
 }
 
 /// Raw bounds within ±2²⁸ pixels, so sums of a few edges and tolerances can't overflow:
@@ -863,10 +867,12 @@ pub struct ZoneTree {
     nodes: Vec<Node>,
     /// The node of each zone in the order zones were placed, for [`ZoneTree::zones`].
     placed: Vec<u32>,
-    /// The level rules of the tree's scale: how far outside a child the pointer still
-    /// picks it when no child holds the pointer ([`MIN_LEVEL_SIDE_DIP`]), and which covered
-    /// pieces a chain carries.
-    scale: ZoneScale,
+    /// How far outside a child the pointer still picks it when no child holds the pointer,
+    /// and the floor for a covered piece of a chain: [`MIN_LEVEL_SIDE_DIP`] at the scale.
+    bridge_px: u32,
+    /// [`NEAR_LEVEL_DIP`] at the scale: a covered piece one with the level before it is
+    /// passed over. Two numbers rather than the [`ZoneScale`], to keep the tree small.
+    near_px: u32,
     /// Only a mixed-DPI window has alternate placements. The primary
     /// tree retains every candidate at the lowest intersecting scale.
     alternate: Vec<(Vec<Rect>, ZoneTree)>,
@@ -981,7 +987,8 @@ impl ZoneTree {
                 end: 1,
             }],
             placed: vec![0],
-            scale,
+            bridge_px: scale.min_side_px,
+            near_px: scale.near_px,
             alternate: Vec::new(),
             native: None,
         }
@@ -1202,7 +1209,8 @@ impl ZoneTree {
             children,
             nodes,
             placed,
-            scale,
+            bridge_px: scale.min_side_px,
+            near_px: scale.near_px,
             alternate: Vec::new(),
             native: None,
         }
@@ -1350,7 +1358,7 @@ impl ZoneTree {
                 }
                 let q = nearest_inside(&self.nodes[c].zone.rect, p);
                 let d = p.x.abs_diff(q.x).max(p.y.abs_diff(q.y));
-                if d <= self.scale.min_side_px && near.is_none_or(|(best, _, _)| d < best) {
+                if d <= self.bridge_px && near.is_none_or(|(best, _, _)| d < best) {
                     near = Some((d, c, q));
                 }
             }
@@ -1383,7 +1391,8 @@ impl ZoneTree {
     fn piece(&self, c: usize, last: &Zone) -> Option<Zone> {
         let z = self.nodes[c].zone;
         let rect = z.rect.intersect(&last.rect)?;
-        (self.scale.large_enough(&rect) && !self.scale.near(&last.rect, &rect)).then_some(Zone {
+        let large = rect.width() >= self.bridge_px && rect.height() >= self.bridge_px;
+        (large && !near_within(self.near_px, &last.rect, &rect)).then_some(Zone {
             rect,
             depth: last.depth.saturating_add(1),
             ..z
