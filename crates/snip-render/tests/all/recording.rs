@@ -310,6 +310,15 @@ fn the_start_bar_and_the_record_bar_coincide() {
     assert!(slot_glide_share(125, true) > 0.5);
     assert_eq!(slot_glide_share(250, true), 1.0);
     assert_eq!(slot_glide_share(0, false), 1.0);
+    // On Windows 11's point-to-point curve, frame by frame at 60 and 240 Hz.
+    for hz in [60_u64, 240] {
+        for n in 0..=hz / 4 {
+            let ms = n * 1000 / hz;
+            let want = snip_render::cubic_bezier(0.55, 0.55, 0.0, 1.0, ms as f32 / 250.0);
+            let share = slot_glide_share(ms, true);
+            assert!((share - want).abs() < 1e-4, "{hz} Hz {n}: {share}");
+        }
+    }
 }
 
 #[test]

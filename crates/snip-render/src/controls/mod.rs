@@ -101,7 +101,7 @@ pub use menu::{BarResponse, CaptionCommand, Menu, MenuKey, TextMenuItem, text_me
 pub use motion::{
     Appear, Appearing, BAR, BLEND, BarAnimations, Blend, CLOSE, COMMAND_MENU_OPEN, Category,
     DIALOG, Entrance, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, HintOpacity, LENS, LOUPE, MARKS_EXIT_MS, MENU, UNFOLD,
-    MORPH, Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, RecordMorph, StripMorph, TIP,
+    MORPH, Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, RecordMorph, record_morph_share, StripMorph, TIP,
     TOOLBAR_SLIDE_DIP, flyout_opening, quick_leave, same_flyout,
 };
 pub use paint::bar_appearing;

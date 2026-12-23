@@ -182,8 +182,7 @@ pub mod motion {
     /// Fluent's accelerate curve (`cubic-bezier(0.7, 0, 1, 0.5)`), for what leaves or
     /// closes.
     pub const ACCELERATE: [f32; 4] = [0.7, 0.0, 1.0, 0.5];
-    /// Gentle start, soft landing (`cubic-bezier(0.2, 0, 0.1, 1)`): folds, pages, gliding
-    /// selection and bar morphs.
+    /// Gentle start, soft landing (`cubic-bezier(0.2, 0, 0.1, 1)`): folds and pages.
     pub const OPEN: [f32; 4] = [0.2, 0.0, 0.1, 1.0];
     /// Even ease in and out (`cubic-bezier(0.33, 0, 0.67, 1)`): heights or positions closing
     /// or moving with layout.
@@ -194,9 +193,9 @@ pub mod motion {
     /// Windows 11's point-to-point curve (`cubic-bezier(0.55, 0.55, 0, 1)`): under way at
     /// once, then settling softly, for something that moves from one place to another.
     pub const POINT: [f32; 4] = [0.55, 0.55, 0.0, 1.0];
-    /// Purpose alias: what glides in place (a bar changing shape, a segment's or a switch
-    /// row's thumb, the navigation's pill, a slot sliding over), over the same durations as
-    /// before. One line to take back to [`OPEN`].
+    /// Purpose alias: what is on the screen and moves or changes size in place (a bar or a
+    /// message changing shape, a segment's thumb, the navigation's pill, the record bar's
+    /// slot, the editor's zoom, the delay dial), over the durations each has.
     pub const GLIDE: [f32; 4] = POINT;
     /// Purpose alias for [`DECELERATE`]: menus and toasts appearing.
     pub const APPEAR: [f32; 4] = DECELERATE;

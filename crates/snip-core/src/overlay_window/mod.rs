@@ -2560,9 +2560,8 @@ impl Exit {
             return (None, false);
         };
         let elapsed = now.saturating_duration_since(m.since).as_secs_f32() * 1000.0;
-        let raw = (elapsed / snip_render::RECORD_MORPH_MS as f32).clamp(0.0, 1.0);
-        let t = snip_render::decelerate(raw);
-        let moving = raw < 1.0;
+        let t = snip_render::record_morph_share(elapsed);
+        let moving = elapsed < snip_render::RECORD_MORPH_MS as f32;
         (
             Some(snip_render::RecordMorph {
                 from: std::sync::Arc::clone(&m.from),

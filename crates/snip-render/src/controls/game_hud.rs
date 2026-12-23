@@ -24,7 +24,7 @@ use super::paint::{
 use super::toast::{
     HEIGHT_DIP as TOAST_HEIGHT_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOTION, TOAST_ENTER_MOVE, TOAST_LEAVE, ToastKind,
 };
-use crate::easing::{decelerate, open};
+use crate::easing::{decelerate, glide};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, measure_width};
 
 /// Distance from the recorded monitor's top and right edges, in DIPs (matches `Toast`).
@@ -556,7 +556,7 @@ impl GameHudClock {
     ///   [`GameHudPhase::Gone`] if already hidden or `!animate`).
     /// - Any visible outcome called from [`GameHudPhase::HiddenLive`] (or [`GameHudPhase::Idle`])
     ///   enters cleanly like `Toast`.
-    /// - Any visible outcome called while visible morphs smoothly (`250 ms` on `open()`) from
+    /// - Any visible outcome called while visible morphs smoothly (`250 ms` on `glide()`) from
     ///   its current rect/opacity into the outcome pill, cross-fading the dot into the `Toast`
     ///   status icon over `83 ms` and fading the outcome text in cleanly.
     pub fn finish(&mut self, outcome: GameHudOutcome, now: Instant) {
@@ -855,7 +855,7 @@ impl GameHudClock {
         if self.keep_dot {
             if after_hold < COLLAPSE_DURATION {
                 let t = share(after_hold, COLLAPSE_DURATION);
-                let e = open(t);
+                let e = glide(t);
                 let w = lerp(metrics.start_width, metrics.badge_size, e);
                 let h = lerp(metrics.pill_height, metrics.badge_size, e);
                 let content_alpha = (1.0 - share(after_hold, FASTER_DURATION)).clamp(0.0, 1.0);
@@ -1004,7 +1004,7 @@ impl GameHudClock {
 
         if elapsed < MORPH_DURATION {
             let t = share(elapsed, MORPH_DURATION);
-            let e = open(t);
+            let e = glide(t);
             let (from_w, from_h, from_icon_x) = from.shape.resolve(metrics);
             let to_w = metrics.outcome_width(outcome);
             let to_h = metrics.pill_height;
@@ -1097,7 +1097,7 @@ impl GameHudClock {
                 let after_hold = after_enter - START_HOLD;
                 if self.keep_dot {
                     if after_hold < COLLAPSE_DURATION {
-                        let e = open(share(after_hold, COLLAPSE_DURATION));
+                        let e = glide(share(after_hold, COLLAPSE_DURATION));
                         let content_alpha =
                             (1.0 - share(after_hold, FASTER_DURATION)).clamp(0.0, 1.0);
                         Some(CapturedState {
@@ -1202,7 +1202,7 @@ impl GameHudClock {
                     return None;
                 }
                 if elapsed < MORPH_DURATION {
-                    let e = open(share(elapsed, MORPH_DURATION));
+                    let e = glide(share(elapsed, MORPH_DURATION));
                     let icon_t = share(elapsed, FASTER_DURATION);
                     Some(CapturedState {
                         shape: ShapeSource::Outcome(outcome),

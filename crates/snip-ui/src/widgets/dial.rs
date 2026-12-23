@@ -246,7 +246,7 @@ impl RenderOnce for DelayDial {
             Some(id) => transition(
                 ElementId::from((id, "dial-sweep")),
                 target,
-                Transition::new(SWEEP).easing(crate::widgets::motion::decelerate()),
+                crate::widgets::motion::glide(SWEEP),
                 window,
                 cx,
             )

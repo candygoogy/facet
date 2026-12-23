@@ -575,8 +575,8 @@ pub fn move_curve() -> Easing {
     Easing::CubicBezier { x1, y1, x2, y2 }
 }
 
-/// How a value moves to a new target over `span`, as the renderer moves things: on
-/// [`decelerate`], so it is well under way in the first frames and lands exactly at the end.
+/// How a value moves to a new target over `span`, as the renderer glides things: on
+/// [`point`], so it is under way in the first frames and lands exactly at the end.
 /// A new target while it moves continues from where the value got to.
 pub fn glide(span: Duration) -> Transition {
     Transition::new(span).easing(point())
@@ -613,7 +613,7 @@ pub fn decelerate_at(t: f32) -> f32 {
     decelerate().sample(t)
 }
 
-/// A value that settles to a new place in the page over `span` on [`open`] (a thumb, a
+/// A value that settles to a new place in the page over `span` on [`point`] (a thumb, a
 /// segment's width): under way at once, with a soft landing.
 pub fn settle(span: Duration) -> Transition {
     Transition::new(span).easing(point())

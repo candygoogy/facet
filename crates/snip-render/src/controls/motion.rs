@@ -901,8 +901,14 @@ impl Dips {
 }
 
 /// How long the standing mark-up toolbar takes to morph into the counting record bar during
-/// combined capture mode's recording hand-off (Fluent ease-out).
+/// combined capture mode's recording hand-off, on [`glide`].
 pub const RECORD_MORPH_MS: u64 = 220;
+
+/// How far that morph is `elapsed_ms` after it began, on [`glide`]: 1.0 once there.
+pub fn record_morph_share(elapsed_ms: f32) -> f32 {
+    glide((elapsed_ms / RECORD_MORPH_MS as f32).clamp(0.0, 1.0))
+}
+
 /// How long the selection outline, brackets and pills take to fade out into the arriving
 /// accent recording border during a recording hand-off.
 pub const MARKS_EXIT_MS: u64 = 167;
@@ -917,7 +923,7 @@ pub struct RecordMorph {
     pub to: Arc<Bar>,
     /// The record bar's initial counting-down state (`00:00`, sound and mic switches).
     pub state: RecordBarState,
-    /// Eased progress (`decelerate`), 0.0 at `from` to 1.0 at `to`.
+    /// Eased progress ([`glide`]), 0.0 at `from` to 1.0 at `to`.
     pub t: f32,
 }
 
@@ -929,7 +935,7 @@ impl RecordMorph {
 }
 
 /// A standing overlay strip (Quick mark-up toolbar <-> Start bar) morphing in place over
-/// [`MORPH`] (250 ms on [`open`]), synchronized with the top capture bar's Photo/Video relay.
+/// [`MORPH`] (250 ms on [`glide`]), synchronized with the top capture bar's Photo/Video relay.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StripMorph {
     /// The strip as it stood before the Photo/Video switch.
@@ -1037,7 +1043,7 @@ pub struct Motion {
     /// record bar during a recording hand-off (`view.exiting`).
     pub record_morph: Option<RecordMorph>,
     /// Standing overlay toolbar morphing in place between Quick mark-up and Start bar when
-    /// switching Photo <-> Video ([`MORPH`], 250 ms on [`open`]).
+    /// switching Photo <-> Video ([`MORPH`], 250 ms on [`glide`]).
     pub toolbar_morph: Option<StripMorph>,
     /// Opacity (`0.0..=1.0`) of the selection's frame/brackets fading out into the arriving
     /// accent recording border during a recording hand-off (`view.exiting`).
@@ -1355,7 +1361,7 @@ pub struct BarAnimations {
     /// it began to change ([`MORPH`]).
     morph: Option<(Arc<Bar>, Instant)>,
     /// The standing toolbar's layout before it last changed between Quick mark-up and Start
-    /// bar, and when it began to morph ([`MORPH`], 250 ms on [`open`]).
+    /// bar, and when it began to morph ([`MORPH`], 250 ms on [`glide`]).
     strip_morph: Option<(Arc<Bar>, Instant)>,
     /// The glyphs that cross-fade when they change ([`fades_glyph`]).
     glyphs: Vec<Glyph>,
@@ -1564,7 +1570,7 @@ impl BarAnimations {
 
     /// The Quick markup or Start toolbar shown at `now`, if any: it eases in each time it
     /// appears and fades out when it goes; switching between Quick mark-up and Start bar
-    /// while standing morphs the pill in place over [`MORPH`] (250 ms on [`open`]),
+    /// while standing morphs the pill in place over [`MORPH`] (250 ms on [`glide`]),
     /// synchronized with the top capture bar's Photo/Video switch.
     pub fn set_toolbar(&mut self, toolbar: Option<&Bar>, now: Instant) {
         if let (Some(old), Some(new)) = (self.toolbar.shown.as_ref(), toolbar)
@@ -2151,6 +2157,12 @@ mod tests {
         let point = |t: f32| cubic_bezier(0.55, 0.55, 0.0, 1.0, t);
         assert_eq!(MORPH, Duration::from_millis(250));
         for hz in [60.0_f32, 240.0] {
+            // The markup toolbar into the record bar, over its own 220 ms.
+            for n in 0..=(hz / 4.0) as u32 {
+                let ms = n as f32 * 1000.0 / hz;
+                let (v, want) = (record_morph_share(ms), point((ms / 220.0).min(1.0)));
+                assert!((v - want).abs() < 1e-4, "{hz} Hz frame {n}: {v}, not {want}");
+            }
             let frame = 1.0 / hz;
             let mut last = 0.0;
             let mut n = 1;

@@ -53,7 +53,7 @@ use crate::controls::paint::{
     ShadowDip, glyph, label_rect, paint_label_panel, paint_passing_label, shadow_layers,
 };
 use crate::controls::{Tooltip, hint_beside, hint_text_width, on_accent, paint_tooltip_with};
-use crate::easing::{CubicCurve, CubicPiece, decelerate, linear_curve, open_curve};
+use crate::easing::{CubicCurve, CubicPiece, decelerate, glide_curve, linear_curve, open_curve};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle};
 use crate::pin_layer::{PinLayer, compositor_animation};
 use crate::renderer::{Renderer, SurfaceLayer, win};
@@ -1588,12 +1588,12 @@ impl PinChrome {
 
     /// The badge and the button change size at the small-pin threshold (`was` to `small`):
     /// each shows its new look at once, scaled from the old one's size to its own over
-    /// [`MORPH_MS`] on decelerate, so neither jumps; at once with animations off, or for the
+    /// [`MORPH_MS`] on the glide curve, so neither jumps; at once with animations off, or for the
     /// same size (a new pin).
     fn morph(&self, was: bool, small: bool) -> Result<(), WinError> {
         let animate = self.look.get().animate && was != small;
         let diameter = |s: bool| if s { SMALL_BADGE_DIP.0 } else { BADGE_DIP.0 };
-        let curve = decelerate_curve(MORPH_MS as f64 / 1000.0);
+        let curve = glide_curve(MORPH_MS as f64 / 1000.0);
         let (pin, scale) = (self.pin.get(), self.scale.get());
         let origin = self.around().origin;
         let (ox, oy) = (origin.x as f32, origin.y as f32);

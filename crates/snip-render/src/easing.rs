@@ -39,8 +39,7 @@ pub fn accelerate(t: f32) -> f32 {
     cubic_bezier(x1, y1, x2, y2, t)
 }
 
-/// Gentle start, soft landing (`cubic-bezier(0.2, 0, 0.1, 1)`): for folds, pages, gliding
-/// selection and bar morphs.
+/// Gentle start, soft landing (`cubic-bezier(0.2, 0, 0.1, 1)`): for folds and pages.
 pub fn open(t: f32) -> f32 {
     let [x1, y1, x2, y2] = snip_geometry::design::motion::OPEN;
     cubic_bezier(x1, y1, x2, y2, t)
@@ -220,6 +219,15 @@ pub fn open_curve(seconds: f64) -> CubicCurve {
     let [x1, y1, x2, y2] = snip_geometry::design::motion::OPEN;
     bezier_curve(
         [f64::from(x1), f64::from(y1), f64::from(x2), f64::from(y2)],
+        seconds,
+        DIM_PIECES,
+    )
+}
+
+/// [`glide`] played over `seconds`, as cubic pieces in time for the compositor to animate.
+pub(crate) fn glide_curve(seconds: f64) -> CubicCurve {
+    bezier_curve(
+        snip_geometry::design::motion::GLIDE.map(f64::from),
         seconds,
         DIM_PIECES,
     )
@@ -505,6 +513,21 @@ mod tests {
                 prev = v;
             }
         }
+    }
+
+    /// What the compositor plays for a glide is [`glide`], frame by frame at 60 and 240 Hz.
+    #[test]
+    fn the_glide_curve_matches_glide() {
+        let seconds = 0.167;
+        let curve = glide_curve(seconds);
+        for hz in [60.0, 240.0] {
+            for n in 0..=(seconds * hz) as u32 {
+                let t = f64::from(n) / hz;
+                let (v, want) = (curve.at(t), glide((t / seconds) as f32));
+                assert!((v - want).abs() < 0.01, "{hz} Hz {n}: {v} against {want}");
+            }
+        }
+        assert_eq!((curve.duration, curve.end), (seconds, 1.0));
     }
 
     #[test]

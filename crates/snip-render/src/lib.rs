@@ -67,7 +67,7 @@ pub use controls::{
     HintOpacity, KeyMatch, KeyTip, KeyTips, LENS, LENS_SIDE_DIP, LENS_ZOOM, LOUPE, Lens, LensLook,
     LensMotion, LensView, LensZoom, LightFade, LineOpacity, MAGNIFIER_CELLS, MAGNIFIER_FLIP,
     MARKS_EXIT_MS, MARKS_FADE, MARKS_GROW, MENU, MORPH, UNFOLD, Magnifier, MagnifierGlide, MagnifierView,
-    MarksGhost, Menu, MenuKey, Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, Readout,
+    MarksGhost, Menu, MenuKey, Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, Readout, record_morph_share,
     RecordAction, RecordMorph, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations,
     SelectionMotion, Slider, Spring, StripMorph, TEXT_LAYER_REACH_PX, TIP, TextMenuItem, TextTools,
     ToolbarKind, Tooltip, WordLines, WordRange, ZOOM_SLIDER_END, ZoneLineView, access_keys,
