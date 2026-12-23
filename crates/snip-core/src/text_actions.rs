@@ -19,9 +19,9 @@ use snip_geometry::{Bitmap, ClosedPath, Point, PointF, Rect, RectF};
 use snip_ocr::{Done, Job, OcrError, QrHit};
 use snip_render::{Chip, ControlId, ToastKind, WordLines, qr_chip};
 use snip_text::{
-    ALL_REDACTIONS_REMOVED, NO_TEXT, NO_TEXT_OR_QR, NOTHING_TO_REDACT, QrKind, Recognised,
+    ALL_REDACTIONS_REMOVED, NO_TEXT, NO_TEXT_OR_QR, NOTHING_TO_REDACT, Recognised,
     SELECTION_REDACTED, SELECTION_UNREDACTED, Sensitive, WordIndex, find_sensitive, line_rects,
-    qr_copy_text, qr_kind, qr_label, quick_redact_summary,
+    qr_target, quick_redact_summary,
 };
 use snip_win::WinError;
 use windows::Win32::Foundation::E_FAIL;
@@ -495,14 +495,12 @@ fn placed(r: RectF, origin: PointF) -> RectF {
     }
 }
 
-/// Whether a redaction of `doc` covers all of `r`.
+/// Whether a black box, Blur or Pixelate of `doc` covers all of `r`.
 fn covered(doc: &Document, r: RectF) -> bool {
     doc.objects().any(|(_, o)| {
-        matches!(o, Object::Redaction(x)
-            if x.rect.left <= r.left
-                && x.rect.top <= r.top
-                && x.rect.right >= r.right
-                && x.rect.bottom >= r.bottom)
+        hiding_rect(o).is_some_and(|x| {
+            x.left <= r.left && x.top <= r.top && x.right >= r.right && x.bottom >= r.bottom
+        })
     })
 }
 
@@ -552,26 +550,46 @@ fn keep_inside(words: &mut Recognised, path: &ClosedPath) {
     });
 }
 
-/// The rectangles of `doc`'s redactions (in the drawing's coordinates) in the pixels of a
-/// picture whose top-left is at `origin` there: the words under them copy as `[REDACTED]`.
+/// The rectangle of `o` when it hides what is under it: a black box, a Blur or a Pixelate.
+/// What the user hides with any of them stays hidden in every text that leaves.
+fn hiding_rect(o: &Object) -> Option<RectF> {
+    match o {
+        Object::Redaction(r) => Some(r.rect),
+        Object::Blur(b) => Some(b.rect),
+        _ => None,
+    }
+}
+
+/// The rectangles of `doc`'s hiding objects (black boxes, Blur and Pixelate, in the
+/// drawing's coordinates) in the pixels of a picture whose top-left is at `origin` there:
+/// the words under them, wholly or partly, copy as `[REDACTED]`, and the QR codes under
+/// them neither open nor copy ([`qr_hidden`]). An undone or moved one gives them back.
 pub(crate) fn redacted_rects(doc: &Document, origin: Point) -> Vec<RectF> {
     let (x, y) = (origin.x as f32, origin.y as f32);
     doc.objects()
-        .filter_map(|(_, o)| match o {
-            Object::Redaction(r) => Some(RectF {
-                left: r.rect.left - x,
-                top: r.rect.top - y,
-                right: r.rect.right - x,
-                bottom: r.rect.bottom - y,
-            }),
-            _ => None,
+        .filter_map(|(_, o)| hiding_rect(o))
+        .map(|r| RectF {
+            left: r.left - x,
+            top: r.top - y,
+            right: r.right - x,
+            bottom: r.bottom - y,
         })
         .collect()
 }
 
+/// Whether QR code `hit` lies wholly or partly under one of the `hidden` rectangles
+/// ([`redacted_rects`], the read picture's pixels): its chip does not show, and its
+/// buttons do nothing.
+pub(crate) fn qr_hidden(hit: &QrHit, hidden: &[RectF]) -> bool {
+    let c = RectF::from(hit.rect);
+    hidden
+        .iter()
+        .any(|r| r.left < c.right && c.left < r.right && r.top < c.bottom && c.top < r.bottom)
+}
+
 /// The chip of QR code `hit`, number `index`, shown at `code` (a window's pixels) and kept
-/// inside `bounds` at `scale_percent`. An email's or a phone number's label leaves out its
-/// scheme.
+/// inside `bounds` at `scale_percent`. Its label comes from the parsed address
+/// ([`snip_text::qr_target`]): a link's whole host, an email's address, a phone's number.
 pub(crate) fn chip_of(
     hit: &QrHit,
     code: Rect,
@@ -579,12 +597,8 @@ pub(crate) fn chip_of(
     scale_percent: u32,
     index: u8,
 ) -> Chip {
-    let kind = qr_kind(&hit.text);
-    let label = match kind {
-        QrKind::Email | QrKind::Phone => qr_label(&qr_copy_text(&hit.text, kind)),
-        QrKind::Link | QrKind::Text => qr_label(&hit.text),
-    };
-    qr_chip(code, bounds, scale_percent, label, kind, index)
+    let t = qr_target(&hit.text);
+    qr_chip(code, bounds, scale_percent, t.label, t.kind, index)
 }
 
 /// What a click on a QR chip's button does.
@@ -598,23 +612,30 @@ pub(crate) enum QrClick {
 }
 
 /// What a click on chip button `id` of the codes `qr` does; `None` for no such code, or a
-/// primary button on a code that is no address. Only an `http(s)` link with a host, a
-/// `mailto:` or a `tel:` address is ever handed to Windows (Global Constraints): the chip
-/// has no such button for anything else, and this checks again right before the call.
-pub(crate) fn qr_click(qr: &[QrHit], id: ControlId) -> Option<QrClick> {
+/// primary button on a code that is no address. Only the address [`snip_text::qr_target`]
+/// rebuilt from an `http(s)` link, a `mailto:` or a `tel:` code is ever handed to Windows
+/// (Global Constraints), never the code's own text: the chip has no such button for
+/// anything else, and this checks again right before the call.
+/// A code under a hiding object of the drawing (`hidden`, [`redacted_rects`]) does
+/// neither.
+pub(crate) fn qr_click(qr: &[QrHit], id: ControlId, hidden: &[RectF]) -> Option<QrClick> {
     let (ControlId::QrCopy(index) | ControlId::QrPrimary(index)) = id else {
         return None;
     };
-    let text = &qr.get(usize::from(index))?.text;
-    let kind = qr_kind(text);
-    if let ControlId::QrCopy(_) = id {
-        return Some(QrClick::Copy(qr_copy_text(text, kind)));
-    }
-    if kind == QrKind::Text {
-        tracing::warn!("text: a QR code that is no address was not opened");
+    let hit = qr.get(usize::from(index))?;
+    if qr_hidden(hit, hidden) {
+        tracing::info!("text: a QR code under a hiding object was not opened or copied");
         return None;
     }
-    Some(QrClick::Open(text.clone()))
+    let t = qr_target(&hit.text);
+    if let ControlId::QrCopy(_) = id {
+        return Some(QrClick::Copy(t.copy));
+    }
+    let Some(address) = t.open else {
+        tracing::warn!("text: a QR code that is no address was not opened");
+        return None;
+    };
+    Some(QrClick::Open(address))
 }
 
 #[cfg(test)]
@@ -1025,6 +1046,98 @@ mod tests {
         assert_eq!(
             t.copy_all(&redacted_rects(&d, origin)).as_deref(),
             Some("Mail [REDACTED]\r\n[REDACTED]\r\n[REDACTED]")
+        );
+    }
+
+    /// What the user hid with Blur or Pixelate is hidden in every text that leaves, as
+    /// under a black box: Copy all text, a copied selection and Quick redact. A word
+    /// partly covered counts as hidden; an undone blur gives the words back.
+    #[test]
+    fn words_under_a_blur_or_pixelate_are_hidden() {
+        let t = ready(contacts());
+        for look in [snip_draw::BlurLook::Blur, snip_draw::BlurLook::Pixelate] {
+            let mut d = doc();
+            d.add(Object::Blur(snip_draw::Blur {
+                rect: r(-20.0, -20.0, 420.0, 420.0),
+                look,
+                strength: 10,
+            }));
+            let copied = t
+                .copy_all(&redacted_rects(&d, Point { x: 0, y: 0 }))
+                .unwrap_or_default();
+            assert!(
+                !copied.contains("anna@example.com") && !copied.contains("3475550142"),
+                "{look:?}: {copied:?}"
+            );
+            assert!(copied.contains("[REDACTED]"), "{copied:?}");
+            // Already hidden: Quick redact adds no black box over it.
+            let before = d.objects().count();
+            assert_eq!(
+                t.quick_redact(&mut d, PointF { x: 0.0, y: 0.0 }, RedactOptions::default()),
+                NOTHING_TO_REDACT
+            );
+            assert_eq!(d.objects().count(), before);
+            d.undo();
+            let back = t
+                .copy_all(&redacted_rects(&d, Point { x: 0, y: 0 }))
+                .unwrap_or_default();
+            assert!(back.contains("anna@example.com"), "{back:?}");
+        }
+    }
+
+    /// A QR code under a Blur, a Pixelate or a black box, even partly, neither opens nor
+    /// copies; moved off it, it does both again.
+    #[test]
+    fn a_qr_code_under_a_hiding_object_does_nothing() {
+        let qr = [QrHit {
+            text: "https://example.com/menu".into(),
+            rect: Rect {
+                left: 100,
+                top: 100,
+                right: 200,
+                bottom: 200,
+            },
+        }];
+        let partly = [r(180.0, 0.0, 400.0, 400.0)];
+        assert_eq!(qr_click(&qr, ControlId::QrPrimary(0), &partly), None);
+        assert_eq!(qr_click(&qr, ControlId::QrCopy(0), &partly), None);
+        let beside = [r(201.0, 0.0, 400.0, 400.0)];
+        assert_eq!(
+            qr_click(&qr, ControlId::QrPrimary(0), &beside),
+            Some(QrClick::Open("https://example.com/menu".into()))
+        );
+    }
+
+    /// A chip's primary button hands Windows the address rebuilt from the parsed code,
+    /// never the code's own text, and nothing for a code that is no clean address.
+    #[test]
+    fn a_click_opens_the_rebuilt_address_only() {
+        let hit = |text: &str| QrHit {
+            text: text.into(),
+            rect: Rect {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10,
+            },
+        };
+        let qr = [
+            hit("tel:+39 090 555-0142"),
+            hit("mailto:anna@example.com?bcc=x@evil.example"),
+            hit("tel:555\" --a=1 --b=\"x"),
+            hit("https://good.example@evil.example/"),
+        ];
+        let open = |i: u8| qr_click(&qr, ControlId::QrPrimary(i), &[]);
+        assert_eq!(open(0), Some(QrClick::Open("tel:+390905550142".into())));
+        assert_eq!(
+            open(1),
+            Some(QrClick::Open("mailto:anna@example.com".into()))
+        );
+        assert_eq!(open(2), None);
+        assert_eq!(open(3), None);
+        assert_eq!(
+            qr_click(&qr, ControlId::QrCopy(2), &[]),
+            Some(QrClick::Copy(qr[2].text.clone()))
         );
     }
 

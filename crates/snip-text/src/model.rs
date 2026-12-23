@@ -74,16 +74,57 @@ pub(crate) fn distance_sq(r: &RectF, p: PointF) -> f32 {
     dx * dx + dy * dy
 }
 
-/// True when the word's centre is under one of the `redacted` rectangles.
+/// The least part of a word's area a hiding rectangle must cover for the word to count as
+/// hidden when its centre is not under it: a word partly covered is hidden, a word a box
+/// only grazes (a neighbour's padding) is not.
+const HIDDEN_PART: f32 = 1.0 / 8.0;
+
+/// True when the word is hidden by one of the `redacted` rectangles (black boxes, blurs):
+/// its centre is under one, or one covers at least [`HIDDEN_PART`] of it.
 pub(crate) fn is_redacted(w: &Word, redacted: &[RectF]) -> bool {
     let c = centre(&w.rect);
-    redacted.iter().any(|r| contains(r, c))
+    let area = (w.rect.right - w.rect.left).max(0.0) * (w.rect.bottom - w.rect.top).max(0.0);
+    redacted.iter().any(|r| {
+        if contains(r, c) {
+            return true;
+        }
+        let x = (r.right.min(w.rect.right) - r.left.max(w.rect.left)).max(0.0);
+        let y = (r.bottom.min(w.rect.bottom) - r.top.max(w.rect.top)).max(0.0);
+        x * y > 0.0 && x * y >= HIDDEN_PART * area
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_util::line;
+
+    /// A word under a box's centre, or partly covered, is hidden; one a box only grazes
+    /// is not.
+    #[test]
+    fn a_word_partly_covered_is_hidden() {
+        let w = &line(&["word"]).words[0];
+        let (l, t, r, b) = (w.rect.left, w.rect.top, w.rect.right, w.rect.bottom);
+        let rect = |left, top, right, bottom| RectF {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        assert!(is_redacted(w, &[rect(l, t, r, b)]));
+        let third = l + (r - l) / 3.0;
+        assert!(
+            is_redacted(w, &[rect(l - 5.0, t - 5.0, third, b + 5.0)]),
+            "a third of it"
+        );
+        let graze = l + (r - l) / 20.0;
+        assert!(
+            !is_redacted(w, &[rect(l - 5.0, t - 5.0, graze, b + 5.0)]),
+            "a twentieth"
+        );
+        assert!(!is_redacted(w, &[rect(r, t, r + 10.0, b)]), "touching");
+        assert!(!is_redacted(w, &[]));
+    }
 
     #[test]
     fn counts_and_emptiness() {

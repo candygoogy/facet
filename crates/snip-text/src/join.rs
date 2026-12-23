@@ -7,7 +7,8 @@ use snip_geometry::RectF;
 const MARKER: &str = "[REDACTED]";
 
 /// All the text: words joined by one space, lines by `"\r\n"`. A run of words on one line
-/// whose centres lie under a `redacted` rectangle becomes one `"[REDACTED]"`.
+/// hidden by a `redacted` rectangle (a black box or a blur over its centre, or over part of
+/// it) becomes one `"[REDACTED]"`.
 pub fn all_text(r: &Recognised, redacted: &[RectF]) -> String {
     let cap: usize = r
         .lines

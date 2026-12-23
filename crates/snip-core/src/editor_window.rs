@@ -109,7 +109,7 @@ use crate::picker::{BarKey, bar_again, bar_key, copy_format, show_colour};
 use crate::scan_state::{self, AfterScan, QuickRedact, ScanState, remove_redactions_at};
 use crate::text_actions::{
     DRAG_TO_SELECT, QrClick, TextActions, TextSink, TextState, chip_of, message_text, qr_click,
-    redaction_kind, remove_all_redactions, status_kind,
+    qr_hidden, redacted_rects, redaction_kind, remove_all_redactions, status_kind,
 };
 use crate::tool_memory::ToolMemory;
 use crate::vblank_guard;
@@ -878,6 +878,14 @@ struct State {
     scan_glow: Option<(Instant, Option<Instant>)>,
 }
 
+/// The number of the QR code chip `c` is for.
+fn chip_index(c: &Chip) -> usize {
+    match c.copy.id {
+        ControlId::QrCopy(i) => usize::from(i),
+        _ => usize::MAX,
+    }
+}
+
 /// Scan text on the editor's picture. The words themselves are the
 /// window's [`TextActions`]'.
 #[derive(Default)]
@@ -893,6 +901,9 @@ struct Scan {
     chips_overflow: bool,
     /// Reused across pans and zoom steps. Codes first, then the words.
     obstacles: Vec<Rect>,
+    /// The codes that have a chip (none under a hiding object), in window pixels, in the
+    /// chips' order.
+    shown_codes: Vec<Rect>,
     /// The view the chips were placed for ([`State::chips_key`]).
     chips_for: Option<u64>,
     /// The chip button the main button went down on; it acts on release over it.
@@ -3612,7 +3623,8 @@ impl State {
     /// hands the code's text to Windows. The editor stays open: it is a normal window, and
     /// the program that opens comes in front of it.
     fn click_chip(&mut self, id: ControlId) {
-        match qr_click(self.text.qr(), id) {
+        let hidden = self.hidden_rects();
+        match qr_click(self.text.qr(), id, &hidden) {
             Some(QrClick::Copy(text)) => {
                 if (self.copy_text)(&text) {
                     self.confirm_copy(id);
@@ -3625,7 +3637,18 @@ impl State {
         }
     }
 
-    /// What the chips' places depend on: the view, the canvas and the scale.
+    /// The drawing's hiding objects in the read picture's pixels ([`redacted_rects`]);
+    /// none before a scan.
+    fn hidden_rects(&self) -> Vec<RectF> {
+        self.scan
+            .shared
+            .origin
+            .map(|origin| redacted_rects(&self.markup.doc, origin))
+            .unwrap_or_default()
+    }
+
+    /// What the chips' places depend on: the view, the canvas, the scale and which codes
+    /// the drawing hides.
     fn chips_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3638,6 +3661,10 @@ impl State {
             .hash(&mut h);
         // Hover and selection change the highlights, never the positions of words.
         (self.canvas(), self.scale).hash(&mut h);
+        let hidden = self.hidden_rects();
+        for hit in self.text.qr() {
+            qr_hidden(hit, &hidden).hash(&mut h);
+        }
         h.finish()
     }
 
@@ -3677,23 +3704,46 @@ impl State {
                     .flat_map(|line| line.words.iter().map(|word| view.to_target(word.rect))),
             );
         }
+        let hidden = self.hidden_rects();
         let scan = &mut self.scan;
         scan.obstacles = obstacles;
         let (codes, words) = scan.obstacles.split_at(hits.len());
-        if scan
-            .chips
-            .first()
-            .is_none_or(|chip| chip.scale_percent != self.scale)
+        // The codes under a hiding object of the drawing get no chip: what the user hid
+        // shows in none. Rebuilt when that changes ([`State::chips_key`]).
+        let shown: Vec<bool> = hits.iter().map(|hit| !qr_hidden(hit, &hidden)).collect();
+        let kept = |i: usize| shown.get(i).copied().unwrap_or(false);
+        if scan.chips.len() != shown.iter().filter(|s| **s).count()
+            || scan
+                .chips
+                .first()
+                .is_some_and(|chip| chip.scale_percent != self.scale)
+            || scan.chips.iter().any(|c| !kept(chip_index(c)))
         {
             scan.chips = (0..u8::MAX)
                 .zip(hits)
+                .filter(|(index, _)| kept(usize::from(*index)))
                 .map(|(index, hit)| {
                     chip_of(hit, codes[usize::from(index)], canvas, self.scale, index)
                 })
                 .collect();
         }
-        let clear =
-            Chip::place_in_editor(&mut scan.chips, codes, picture, canvas, notice, zoom, words);
+        scan.shown_codes.clear();
+        scan.shown_codes.extend(
+            codes
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| kept(*i))
+                .map(|(_, c)| *c),
+        );
+        let clear = Chip::place_in_editor(
+            &mut scan.chips,
+            &scan.shown_codes,
+            picture,
+            canvas,
+            notice,
+            zoom,
+            words,
+        );
         scan.chips_overflow = clear < scan.chips.len();
         if let Some(id) = self.scan.chip_press {
             self.chip_look(id, ControlState::Pressed);
@@ -7082,7 +7132,6 @@ mod tests {
     }
 
     use super::*;
-    use crate::text_actions::redacted_rects;
     use crate::win_input::hold_keys_for_tests;
     use snip_ocr::QrHit;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
