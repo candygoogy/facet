@@ -19,7 +19,7 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -38,7 +38,7 @@ use crate::widgets::dial::DelayDial;
 use crate::widgets::icon::glyph;
 use crate::widgets::keycaps::{CapSize, Keycaps};
 use crate::widgets::motion::{
-    Easing, FAST, HOVER_FADE, LIST, NORMAL, Presence, Transition, chevron_dip, decelerate, faded,
+    Channel, Easing, FAST, HOVER_FADE, LIST, NORMAL, Transition, chevron_dip, decelerate, faded,
     list_reveal, mix, transition,
 };
 use crate::widgets::scrollbar::ScrollBar;
@@ -213,6 +213,9 @@ pub(crate) struct PopupSlot {
     pub(crate) trigger_pressed: bool,
     /// Cached measured text width for quiet selects: `(label, armed, scale_bits, text_width)`.
     quiet_width: Option<(SharedString, bool, u32, f32)>,
+    /// The surface's last frame (tests).
+    #[cfg(test)]
+    last_pose: Option<MenuPose>,
 }
 
 impl PopupSlot {
@@ -231,6 +234,8 @@ impl PopupSlot {
             trigger_hovered: false,
             trigger_pressed: false,
             quiet_width: None,
+            #[cfg(test)]
+            last_pose: None,
         }
     }
 
@@ -448,6 +453,112 @@ fn reveal_band(
     let top = row_top * (1.0 - shown);
     let bottom = (row_top + row_h) + (total - row_top - row_h).max(0.0) * shown;
     Some((top, bottom.max(top)))
+}
+
+/// A menu's motion, each part on its own (opacity, the command menu's slide, the list's
+/// reveal from its row), so that a menu closed or opened again half-way goes on from what is
+/// on the screen in every part: no jump, and no row the reveal had not uncovered yet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MenuMotion {
+    open: bool,
+    /// Opacity, 0 to 1.
+    alpha: Channel,
+    /// The command menu's slide: 1 is [`m::SLIDE`] up towards its button, 0 in place.
+    slide: Channel,
+    /// The list's reveal from its chosen row: 0 the row alone, 1 the whole list.
+    reveal: Channel,
+}
+
+/// One frame of a [`MenuMotion`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct MenuPose {
+    alpha: f32,
+    slide: f32,
+    reveal: f32,
+}
+
+impl MenuMotion {
+    /// Not on the screen.
+    const GONE: MenuMotion = MenuMotion {
+        open: false,
+        alpha: Channel::at_rest(0.0),
+        slide: Channel::at_rest(1.0),
+        reveal: Channel::at_rest(0.0),
+    };
+    /// Open and at rest.
+    const OPEN: MenuMotion = MenuMotion {
+        open: true,
+        alpha: Channel::at_rest(1.0),
+        slide: Channel::at_rest(0.0),
+        reveal: Channel::at_rest(1.0),
+    };
+
+    /// The menu opens or closes at `now`. A command menu fades in over [`FAST`] and slides
+    /// [`m::SLIDE`] from its button on the decelerate curve; a list is revealed from its
+    /// chosen row over [`LIST`] without a fade. Closing fades out evenly over [`FAST`] while
+    /// the slide and the reveal stay where they are. `at_once` (a pick that starts a capture,
+    /// or "Animation effects" off) skips the motion.
+    fn set(&mut self, open: bool, opening: Opening, at_once: bool, now: Instant) {
+        if at_once {
+            *self = if open { Self::OPEN } else { Self::GONE };
+            return;
+        }
+        if open == self.open {
+            return;
+        }
+        self.open = open;
+        if !open {
+            self.alpha.go(0.0, FAST, Easing::Linear, now);
+            self.slide.hold(now);
+            self.reveal.hold(now);
+            return;
+        }
+        let fresh = !self.alpha.running(now) && self.alpha.value(now) <= 0.0;
+        match opening {
+            Opening::Command => {
+                if fresh {
+                    self.reveal = Channel::at_rest(1.0);
+                    self.slide = Channel::at_rest(1.0);
+                }
+                self.alpha.go(1.0, FAST, decelerate(), now);
+                self.slide.go(0.0, FAST, decelerate(), now);
+            }
+            Opening::List { .. } => {
+                if fresh {
+                    // A list shows at full strength from its first frame: only its band grows.
+                    self.alpha = Channel::at_rest(1.0);
+                    self.slide = Channel::at_rest(0.0);
+                    self.reveal = Channel::at_rest(0.0);
+                }
+                self.alpha.go(1.0, FAST, decelerate(), now);
+                self.reveal.go(1.0, LIST, list_reveal(), now);
+            }
+        }
+    }
+
+    fn pose(&self, now: Instant) -> MenuPose {
+        MenuPose {
+            alpha: self.alpha.value(now).clamp(0.0, 1.0),
+            slide: self.slide.value(now).clamp(0.0, 1.0),
+            reveal: self.reveal.value(now).clamp(0.0, 1.0),
+        }
+    }
+
+    fn running(&self, now: Instant) -> bool {
+        self.alpha.running(now) || self.slide.running(now) || self.reveal.running(now)
+    }
+
+    /// Lands every part at once ("Animation effects" turned off while it moves).
+    fn settle(&mut self) {
+        self.alpha.settle();
+        self.slide.settle();
+        self.reveal.settle();
+    }
+
+    /// Closed and faded away.
+    fn gone(&self, now: Instant) -> bool {
+        !self.open && !self.alpha.running(now) && self.alpha.target() <= 0.0
+    }
 }
 
 /// How a picked row leaves its menu.
@@ -734,28 +845,36 @@ pub(crate) fn render_surface(
     let snap = slot.read(cx);
     let open = snap.open;
     let was_shown = snap.shown;
-    let motion = if snap.instant {
-        Transition::new(Duration::ZERO)
-    } else if !open {
-        // Leaving fades evenly (the same for every leave): no hang, then no snap.
-        Transition::new(FAST).easing(Easing::Linear)
-    } else {
-        match opening {
-            Opening::Command => Transition::new(FAST).easing(decelerate()),
-            Opening::List { .. } => Transition::new(LIST).easing(list_reveal()),
-        }
-    };
-    let presence = Presence::new(ElementId::from((id.clone(), "presence")), open)
-        .transition(motion)
-        .sample(window, cx);
-    if !presence.should_render() {
+    let at_once = snap.instant || cx.reduce_motion();
+    let now = cx.background_executor().now();
+    let motion =
+        window.use_keyed_state(ElementId::from((id.clone(), "menu-motion")), cx, |_, _| {
+            MenuMotion::GONE
+        });
+    let mut state = *motion.read(cx);
+    let before = state;
+    state.set(open, opening, at_once, now);
+    if cx.reduce_motion() {
+        state.settle();
+    }
+    if state != before {
+        motion.update(cx, |m, _| *m = state);
+    }
+    if state.gone(now) {
         if was_shown && !open {
             slot.update(cx, |s, _| s.shown = false);
         }
         return None;
     }
-    let shown = presence.progress.clamp(0.0, 1.0);
+    if state.running(now) {
+        window.request_animation_frame();
+    }
+    let pose = state.pose(now);
+    #[cfg(test)]
+    slot.update(cx, |s, _| s.last_pose = Some(pose));
     let leaving = !open;
+    // The shadow grows with the surface, so no dark slab shows while it fades or unrolls.
+    let strength = pose.alpha * pose.reveal;
 
     let snap = slot.read(cx);
     let hovered_ix = snap.hovered_ix;
@@ -832,8 +951,7 @@ pub(crate) fn render_surface(
         .py(px(metrics.pad_y()))
         .rounded(px(surface_radius))
         .bg(p.fly)
-        // The shadow grows with the surface, so no dark slab shows while it fades.
-        .shadow(fly_shadows(&p, shown * shown * shown))
+        .shadow(fly_shadows(&p, strength * strength * strength))
         .font_family(FONT_TEXT)
         .when(tnum, |this| this.tnum())
         .when(scrollable, |this| {
@@ -922,21 +1040,21 @@ pub(crate) fn render_surface(
     };
 
     let surface = match opening {
-        _ if leaving => div().opacity(shown).child(body),
         Opening::Command => div()
             .relative()
-            .top(px(-m::SLIDE * (1.0 - shown)))
-            .opacity(shown)
+            .top(px(-m::SLIDE * pose.slide))
+            .opacity(pose.alpha)
             .child(body),
         Opening::List { chosen } => {
             let row_top = item_tops.get(chosen).copied().unwrap_or(0.0) + metrics.pad_y();
-            match reveal_band(shown, row_top, content_h, metrics) {
+            match reveal_band(pose.reveal, row_top, content_h, metrics) {
                 // Fully open: nothing clips the surface, so its shadows show.
-                None => div().child(body),
+                None => div().opacity(pose.alpha).child(body),
                 Some((top, bottom)) => div()
                     .relative()
                     .top(px(top))
                     .h(px(bottom - top))
+                    .opacity(pose.alpha)
                     .overflow_hidden()
                     .rounded(px(surface_radius))
                     .child(div().relative().top(px(-top)).child(body)),
@@ -1618,6 +1736,148 @@ mod tests {
             cx.debug_bounds("scroll-combo-list").is_some(),
             "scrollbar click must not trigger on_mouse_down_out to close the dropdown"
         );
+    }
+
+    /// Frame `n` at `hz` after `start`.
+    fn frame(start: Instant, hz: u32, n: u32) -> Instant {
+        start + Duration::from_secs_f64(f64::from(n) / f64::from(hz))
+    }
+
+    fn assert_same(a: MenuPose, b: MenuPose, what: &str) {
+        assert!(
+            (a.alpha - b.alpha).abs() < 1e-3,
+            "{what}: alpha {a:?} -> {b:?}"
+        );
+        assert!(
+            (a.slide - b.slide).abs() * m::SLIDE < 0.01,
+            "{what}: slide {a:?} -> {b:?}"
+        );
+        assert!(
+            (a.reveal - b.reveal).abs() < 1e-3,
+            "{what}: reveal {a:?} -> {b:?}"
+        );
+    }
+
+    /// A menu closed half-way through opening, and opened again half-way through closing,
+    /// goes on from what is on the screen in every part, at 60 and 240 Hz: no jump at the
+    /// turn, a closing list never uncovers a row, and the slide stays where it was.
+    #[test]
+    fn a_menu_turned_half_way_goes_on_from_where_it_is() {
+        for opening in [Opening::Command, Opening::List { chosen: 2 }] {
+            for hz in [60_u32, 240] {
+                for turn_at in [1_u32, 4, 10, 20].map(|f| f * hz / 240) {
+                    let start = Instant::now();
+                    let mut menu = MenuMotion::GONE;
+                    menu.set(true, opening, false, start);
+                    let at_turn = frame(start, hz, turn_at.max(1));
+                    let before = menu.pose(at_turn);
+                    menu.set(false, opening, false, at_turn);
+                    assert_same(before, menu.pose(at_turn), "closing");
+                    let mut last = before;
+                    for n in 1..=hz / 4 {
+                        let pose = menu.pose(frame(at_turn, hz, n));
+                        assert!(pose.alpha <= last.alpha, "{opening:?} fades: {pose:?}");
+                        assert!(
+                            pose.reveal <= last.reveal + 1e-6,
+                            "no row uncovered: {pose:?}"
+                        );
+                        assert_eq!(pose.slide, before.slide, "the slide stays");
+                        last = pose;
+                    }
+                    assert!(menu.gone(frame(at_turn, hz, hz / 4)), "{opening:?} gone");
+
+                    // Opened again half-way through its leave.
+                    let mut menu = MenuMotion::GONE;
+                    menu.set(true, opening, false, start);
+                    menu.set(false, opening, false, at_turn);
+                    let again = frame(at_turn, hz, (hz / 24).max(1));
+                    let before = menu.pose(again);
+                    menu.set(true, opening, false, again);
+                    assert_same(before, menu.pose(again), "opening again");
+                    let end = frame(again, hz, hz / 4);
+                    assert_eq!(
+                        menu.pose(end),
+                        MenuMotion::OPEN.pose(end),
+                        "{opening:?} lands"
+                    );
+                    assert!(!menu.running(end));
+                }
+            }
+        }
+    }
+
+    struct RevealHost;
+
+    impl gpui::Render for RevealHost {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl IntoElement {
+            div().p(px(200.0)).size_full().child(
+                FacetSelect::new("reveal-combo", "Reveal combo")
+                    .selected(Some(2))
+                    .items(
+                        ["One", "Two", "Three", "Four", "Five"]
+                            .into_iter()
+                            .map(MenuItem::new)
+                            .collect(),
+                    )
+                    .test_selector("reveal-combo"),
+            )
+        }
+    }
+
+    /// A list closed while it is still being revealed fades out over the band it had
+    /// uncovered: the rows the reveal had not reached yet never show.
+    #[gpui::test]
+    fn a_list_closed_mid_reveal_uncovers_no_row(cx: &mut gpui::TestAppContext) {
+        use gpui::Modifiers;
+        cx.update(|cx| cx.set_reduce_motion(false));
+        let (_host, cx) = cx.add_window_view(|_, _| RevealHost);
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        };
+        draw(cx);
+        let trigger = cx
+            .debug_bounds("reveal-combo")
+            .unwrap_or_else(|| panic!("reveal-combo rendered"));
+        cx.simulate_click(trigger.center(), Modifiers::default());
+        draw(cx);
+        cx.executor().advance_clock(Duration::from_millis(17));
+        draw(cx);
+        let band = |cx: &mut gpui::VisualTestContext| {
+            f32::from(
+                cx.debug_bounds("reveal-combo-list")
+                    .unwrap_or_else(|| panic!("list shown"))
+                    .size
+                    .height,
+            )
+        };
+        let opening = band(cx);
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        let closing = band(cx);
+        assert!(
+            (closing - opening).abs() < 0.01,
+            "the band stays as it was: {opening} -> {closing}"
+        );
+        cx.executor().advance_clock(Duration::from_millis(83));
+        draw(cx);
+        let later = band(cx);
+        assert!(
+            (later - opening).abs() < 0.01,
+            "half-way through the fade: {opening} -> {later}"
+        );
+        cx.executor().advance_clock(Duration::from_millis(100));
+        let _ = cx.update(|window, cx| window.simulate_next_frame(cx));
+        draw(cx);
+        assert!(cx.debug_bounds("reveal-combo-list").is_none(), "gone");
+        assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
     }
 
     struct SelectStateHost {
