@@ -24,7 +24,8 @@ const PAD: f32 = 8.0;
 const GLYPH_INSET: f32 = 12.0;
 const GLYPH: f32 = 16.0;
 const GLYPH_GAP: f32 = 8.0;
-/// The label: its widest, and the space before the buttons.
+/// The label: its widest (a link's scheme and host are never cut: the chip grows for them),
+/// and the space before the buttons.
 const LABEL_MAX: f32 = 240.0;
 const LABEL_GAP: f32 = 12.0;
 /// The primary button's padding each side (WinUI's ButtonPadding, 11 rounded to the grid).
@@ -321,10 +322,18 @@ pub fn qr_chip(
 ) -> Chip {
     let px = |dip: f32| dip_to_px(dip, scale_percent);
     let buttons = qr_buttons(kind);
+    // A link's scheme and host always fit whole: only its path is cut.
+    let whole = match kind {
+        QrKind::Link => {
+            let (scheme, host, _) = link_parts(&label);
+            text_width(scheme) + text_width(host)
+        }
+        QrKind::Email | QrKind::Phone | QrKind::Text => 0.0,
+    };
     let label_w = if label.is_empty() {
         0
     } else {
-        px(GLYPH_GAP) + px(text_width(&label).min(LABEL_MAX))
+        px(GLYPH_GAP) + px(text_width(&label).min(LABEL_MAX).max(whole))
     };
     let lead = px(GLYPH_INSET) + px(GLYPH) + label_w + px(LABEL_GAP);
     let primary_w = buttons
@@ -798,6 +807,26 @@ mod tests {
             c.primary.as_ref().map(|b| b.rect),
             laid.primary.as_ref().map(|b| b.rect.translate(dx, dy))
         );
+    }
+
+    /// A link's host is never cut: the chip grows past the usual label width to hold it,
+    /// and only the path is cut.
+    #[test]
+    fn a_long_host_fits_whole_in_its_chip() {
+        let host = "accounts.example.com.signin.oauth.session-verify.id-1830.evil.example";
+        let label = format!("https://{host}/x");
+        let code = r(0, 0, 10, 10);
+        let wide = r(0, 0, 4000, 1000);
+        let c = qr_chip(code, wide, 100, label, QrKind::Link, 0);
+        let room = c.primary.as_ref().map_or(0, |b| b.rect.left)
+            - c.rect.left
+            - (GLYPH_INSET + GLYPH + GLYPH_GAP + LABEL_GAP) as i32;
+        let need = text_width("https://") + text_width(host);
+        assert!(
+            need > LABEL_MAX,
+            "the case needs a host wider than the usual label"
+        );
+        assert!(room as f32 >= need, "room {room}, host needs {need}");
     }
 
     #[test]
