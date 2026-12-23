@@ -581,6 +581,7 @@ impl State {
             w.stale = false;
             w.marks_waiting = false;
             w.underlay_paced_at = None;
+            w.idle_paced_at = None;
             w.fade = None;
             w.forget_frames();
             // The blurs' scratch bitmaps and the ink tessellations go back to the video
