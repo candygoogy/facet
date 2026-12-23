@@ -655,6 +655,53 @@ test('losing the GPU while the 3D is built keeps the still, and the 3D returns w
   await page.locator('.visual.ready').waitFor({state:'attached'});
 });
 
+for (const engine of [chromium, firefox, webkit]) {
+  test(engine.name() + ' releases the decoded 3D pictures and draws them again after losing the GPU', async t => {
+    const browser = await engine.launch(engine === chromium ? {channel:'chromium'} : {});
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:1000,height:700}});
+    await page.addInitScript(() => {
+      window.bitmaps = [];
+      const decode = createImageBitmap;
+      window.createImageBitmap = async (...args) => {
+        const bitmap = await decode(...args);
+        bitmaps.push(bitmap);
+        return bitmap;
+      };
+    });
+    await page.goto(file('index.html'));
+    if (!await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'))) return t.skip('no WebGL');
+    await page.evaluate(() => document.getElementById('select').scrollIntoView({behavior:'instant'}));
+    // The scene is on screen, and every bitmap it decoded is closed. A closed one has no width.
+    const drawn = count => page.waitForFunction(count => document.querySelector('.visual.ready') && document.querySelector('.stage a[aria-current]').hash === '#select'
+      && bitmaps.length === count && bitmaps.every(bitmap => bitmap.width === 0), count);
+    // Read the canvas right after a new drawing, in the same frame.
+    const picture = () => page.evaluate(() => new Promise(resolve => {
+      dispatchEvent(new Event('resize'));
+      requestAnimationFrame(() => {
+        const copy = document.createElement('canvas');
+        copy.width = copy.height = 64;
+        const ctx = copy.getContext('2d', {willReadFrequently:true});
+        ctx.drawImage(document.querySelector('.visual canvas'), 0, 0, 64, 64);
+        resolve([...ctx.getImageData(0, 0, 64, 64).data]);
+      });
+    }));
+    await drawn(2);
+    const before = await picture();
+    await page.evaluate(() => {
+      window.gpu = document.querySelector('.visual canvas').getContext('webgl2').getExtension('WEBGL_lose_context');
+      gpu.loseContext();
+    });
+    await page.locator('.visual:not(.ready)').waitFor({state:'attached'});
+    await page.evaluate(() => gpu.restoreContext());
+    await drawn(4);
+    const after = await picture();
+    const greens = before.filter((_, i) => i % 4 === 1 && before[i + 2] === 255);
+    assert.ok(Math.max(...greens) - Math.min(...greens) > 100, 'the picture is not empty');
+    assert.ok(before.every((value, i) => Math.abs(value - after[i]) <= 3), 'the same picture comes back');
+  });
+}
+
 test('the opening still fits the space it gets', async t => {
   const browser = await chromium.launch();
   t.after(() => browser.close());

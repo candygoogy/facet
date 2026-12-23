@@ -396,6 +396,8 @@
       }
       const tex = new T.Texture(source);
       tex.flipY = false;
+      // The graphics card has it now. If the context is lost, a new scene decodes it again.
+      tex.onUpdate = () => source.close?.();
       tex.needsUpdate = true;
       return tex;
     };
