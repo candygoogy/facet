@@ -47,8 +47,8 @@ use snip_render::{
     start_flatten_parts,
 };
 use snip_settings::{
-    FirstRun, ImageFormat, ModeName, Notification, RectangleZones, Screenshots, Settings, Shortcut,
-    ToolName,
+    FirstRun, ImageFormat, ModeName, Notification, Reading as SettingsRead, RectangleZones,
+    Screenshots, Settings, Shortcut, ToolName,
 };
 use snip_win::screenclip::{self, AlwaysStatus, ClipKind, ClipRequest};
 use snip_win::{
@@ -505,7 +505,7 @@ enum Event {
     TrayMenu(TrayCommand),
     /// Settings read and parsed off the UI thread after flushing pending Core writes
     /// (`None` when an off-thread reload aborted or failed to read/parse).
-    SettingsLoaded(Option<(u64, Box<Settings>)>),
+    SettingsLoaded(Option<(u64, Box<SettingsRead>)>),
     SettingsRetry,
     DelayOver(Option<Mode>),
     Saved {
@@ -621,9 +621,9 @@ pub(crate) struct SettingsReloader {
 
 impl SettingsReloader {
     /// Waits for pending Core writes (in steps of [`SETTINGS_FLUSH_WAIT`]), then reads and parses
-    /// `settings.toml` with retries on transient I/O errors. Returns `(write_gen, Settings)`
+    /// `settings.toml` with retries on transient I/O errors. Returns `(write_gen, SettingsRead)`
     /// so Core's UI thread can reject snapshots superseded by a later `write_setting`.
-    pub(crate) fn load(&self, stop: Option<&AtomicBool>) -> Option<(u64, Settings)> {
+    pub(crate) fn load(&self, stop: Option<&AtomicBool>) -> Option<(u64, SettingsRead)> {
         let mut gen_tries = 0u8;
         let mut io_retries = 0u8;
         loop {
@@ -638,15 +638,15 @@ impl SettingsReloader {
                 continue;
             }
             match std::fs::read_to_string(&self.path) {
-                Ok(text) => match snip_settings::parse(&text) {
-                    Ok(settings) => {
+                Ok(text) => match snip_settings::read(&text) {
+                    Ok(reading) => {
                         if self.write_gen.load(Ordering::Acquire) != write_gen
                             && gen_tries < SETTINGS_GEN_RETRIES
                         {
                             gen_tries += 1;
                             continue;
                         }
-                        return Some((write_gen, settings));
+                        return Some((write_gen, reading));
                     }
                     Err(e) => {
                         warn!(
@@ -684,7 +684,7 @@ pub struct AppHandle {
 impl AppHandle {
     /// Flushes pending Core writes and reads + parses the settings file on the caller's
     /// thread (off Core's UI thread).
-    pub(crate) fn reload_settings_off_thread(&self) -> Option<(u64, Settings)> {
+    pub(crate) fn reload_settings_off_thread(&self) -> Option<(u64, SettingsRead)> {
         self.reloader.load(None)
     }
     /// Runs `f` on the App at the UI thread's next turn and returns its result; `None` once
@@ -903,6 +903,15 @@ impl System {
         match done {
             Ok(()) => info!(on, "notification activator"),
             Err(why) => error!(on, "notification activator: {why}"),
+        }
+    }
+
+    /// The journal entries the copy named snip left are taken over ([`take_over_snips_journal`]).
+    fn take_over_snips(&mut self) {
+        if self.apply
+            && let Some(journal) = self.journal.as_mut()
+        {
+            take_over_snips_journal(journal, self.store.as_mut(), self.notify_shell);
         }
     }
 
@@ -2230,6 +2239,14 @@ pub struct App {
     /// until the unlock ([`App::set_locked`]).
     locked: bool,
     held: Held,
+    /// The settings file could not be read at the start, nor since: the defaults are in use
+    /// with automatic saving off, and no Windows setting is touched.
+    settings_unreadable: bool,
+    unreadable_told: bool,
+    /// Pause or Resume was chosen while it could not be read.
+    pause_chosen: bool,
+    /// The wrong values of the settings file the user was told of last.
+    wrong_told: Vec<String>,
     /// The capture on its way was finished because its overlay was closed, not by the user:
     /// where to say so, once the copy has answered or failed ([`App::closed_says`]).
     closed_copy: Option<Rect>,
@@ -2333,7 +2350,7 @@ impl App {
         let Options {
             keys,
             windows,
-            mut store,
+            store,
             system_changes,
             freeze,
             tray: tray_factory,
@@ -2377,12 +2394,18 @@ impl App {
             )
         };
 
-        let (settings, first_run_done) = settings_at_start(&settings_path, ran_before);
+        let AtStart {
+            settings,
+            first_run_done,
+            wrong,
+            unreadable,
+        } = settings_at_start(&settings_path, ran_before);
+        let settings_unreadable = unreadable.is_some();
         let journal_path = data_dir.join("journal.toml");
         // The recording helper is told the folders this run uses (the old snip ones while
         // they cannot move): it never looks for them itself.
         let helper_folders = crate::video_helper::folder_args(&data_dir, &settings_path);
-        let mut journal = match Journal::open(&journal_path) {
+        let journal = match Journal::open(&journal_path) {
             Ok(j) => Some(j),
             Err(e) => {
                 error!("journal: cannot open: {e}; Windows settings are left alone");
@@ -2396,16 +2419,17 @@ impl App {
         // under its names are put back to their originals and dropped, BEFORE
         // `apply_system` below writes anything; it then writes Facet's names, recording the
         // values there now, which are Windows' originals.
-        if let Some(journal) = journal.as_mut().filter(|_| system_changes) {
-            take_over_snips_journal(journal, store.as_mut(), windows);
-        }
-        let system = Rc::new(RefCell::new(System {
+        let mut system = System {
             journal,
             store,
             apply: system_changes,
             notify_shell: windows,
             exited: false,
-        }));
+        };
+        if !settings_unreadable {
+            system.take_over_snips();
+        }
+        let system = Rc::new(RefCell::new(system));
 
         // One renderer, one graphics device, for the overlay and every editor window (a second device cost ~25 MB and ~30 ms of the start).
         let (overlay, renderer) = if windows {
@@ -2519,6 +2543,10 @@ impl App {
             delay_pending: false,
             locked: false,
             held: Held::default(),
+            settings_unreadable,
+            unreadable_told: false,
+            pause_chosen: false,
+            wrong_told: Vec::new(),
             closed_copy: None,
             settings_retries: 0,
             trigger_at: None,
@@ -2611,6 +2639,14 @@ impl App {
         } {
             Ok(h) => app.display_notify = Some(h),
             Err(e) => warn!("display notices: cannot register ({e})"),
+        }
+        // After the lock state is known: on the lock screen these wait too.
+        app.tell_wrong(&wrong);
+        match unreadable {
+            Some(Unreadable::Broken) => app.tell_unreadable(),
+            // Tried again for a second before the user hears of it.
+            Some(Unreadable::Refused) => app.reload_settings(),
+            None => {}
         }
         // After the notices above: a lock from here on stops the recording found.
         app.recorder.ask();
@@ -7765,7 +7801,7 @@ impl App {
     /// of reverting Core's newer in-memory choice.
     /// [`App::apply_reloaded_settings`] for the pipe, whose `Ok` means applied: false, with
     /// nothing done, when Core wrote a setting after `loaded` was read (read it again).
-    pub(crate) fn apply_current_settings(&mut self, loaded: Option<(u64, Settings)>) -> bool {
+    pub(crate) fn apply_current_settings(&mut self, loaded: Option<(u64, SettingsRead)>) -> bool {
         if loaded.as_ref().is_some_and(|(write_gen, _)| {
             *write_gen != self.settings_write_gen.load(Ordering::Acquire)
         }) {
@@ -7775,7 +7811,7 @@ impl App {
         true
     }
 
-    pub(crate) fn apply_reloaded_settings(&mut self, loaded: Option<(u64, Settings)>) {
+    pub(crate) fn apply_reloaded_settings(&mut self, loaded: Option<(u64, SettingsRead)>) {
         self.settings_retries = 0;
         if let Some((write_gen, new)) = loaded {
             if write_gen != self.settings_write_gen.load(Ordering::Acquire) {
@@ -7798,7 +7834,10 @@ impl App {
                 self.retry_failed_keys();
                 return;
             }
-            self.apply(new);
+            self.apply_reading(new);
+        } else if self.settings_unreadable && !self.settings_path.exists() {
+            // The broken file was taken away: as with no file from the start.
+            self.apply_reading(SettingsRead::default());
         }
         self.retry_failed_keys();
     }
@@ -7807,7 +7846,7 @@ impl App {
         // Core's own choices still on their way would read back as undone.
         self.settings_writer.flush();
         let new = match std::fs::read_to_string(&self.settings_path) {
-            Ok(text) => snip_settings::parse(&text),
+            Ok(text) => snip_settings::read(&text),
             Err(e) => {
                 warn!("settings: cannot read the file ({e}); the last good settings stay");
                 if self.settings_retries < SETTINGS_RETRIES
@@ -7821,14 +7860,14 @@ impl App {
                             std::thread::sleep(SETTINGS_RETRY_GAP);
                             mb.send(Event::SettingsRetry);
                         });
+                } else {
+                    self.tell_unreadable();
                 }
                 return;
             }
         };
         match new {
-            Ok(new) => {
-                self.apply(new);
-            }
+            Ok(new) => self.apply_reading(new),
             Err(e) => warn!(
                 problem = settings_problem(&e),
                 "settings: the last good settings stay"
@@ -7843,10 +7882,62 @@ impl App {
     /// cannot be read or parsed is left alone here: the start already said so.
     fn reread_after_watch_start(&mut self) {
         if let Ok(text) = std::fs::read_to_string(&self.settings_path)
-            && let Ok(new) = snip_settings::parse(&text)
+            && let Ok(new) = snip_settings::read(&text)
         {
-            self.apply(new);
+            self.apply_reading(new);
         }
+    }
+
+    /// The settings file read again: applied ([`App::apply`]), a wrong value left as it is in
+    /// use and named to the user once. The first good file after one that could not be read
+    /// at the start also brings what waited for it ([`App::apply_now`]).
+    fn apply_reading(&mut self, reading: SettingsRead) {
+        self.tell_wrong(&reading.wrong);
+        if self.settings_unreadable {
+            let file = reading.settings.general.paused;
+            if self.pause_chosen {
+                // Chosen while the file could not be written.
+                self.write_paused();
+            } else {
+                self.set_paused(file);
+            }
+        }
+        let new = reading.keeping(&self.settings);
+        self.apply(new);
+    }
+
+    /// Tells the user which values of the settings file are wrong, once while the same ones
+    /// are.
+    fn tell_wrong(&mut self, wrong: &[String]) {
+        if self.wrong_told == wrong {
+            return;
+        }
+        self.wrong_told = wrong.to_vec();
+        let Some(first) = wrong.first() else {
+            return;
+        };
+        warn!(keys = ?wrong, "settings: wrong values; they are not used");
+        let line = match wrong.len() {
+            1 => format!("Check settings.toml: {first} has a wrong value"),
+            n => format!(
+                "Check settings.toml: {first} and {} more have wrong values",
+                n - 1
+            ),
+        };
+        // Leaked: a toast's text is static, and this one comes once per slip in the file.
+        self.settings_toast(Box::leak(line.into_boxed_str()));
+    }
+
+    /// Tells the user, once, that the settings file could not be read at the start.
+    fn tell_unreadable(&mut self) {
+        if self.settings_unreadable && !std::mem::replace(&mut self.unreadable_told, true) {
+            self.settings_toast(SETTINGS_UNREADABLE);
+        }
+    }
+
+    fn settings_toast(&mut self, line: &'static str) {
+        let area = self.toast_area();
+        self.show_toast(area, ToastSays::Say(snip_render::ToastKind::Problem, line));
     }
 
     /// Applies `new`, the settings file read again; only what changed is touched. Keys are
@@ -7880,7 +7971,12 @@ impl App {
     }
 
     fn apply_now(&mut self, new: Settings) {
-        if new == self.settings {
+        // The first good file since the start: Windows' settings follow it from now on.
+        let first_good = std::mem::take(&mut self.settings_unreadable);
+        if first_good {
+            info!("settings: the file can be read now");
+            self.system.borrow_mut().take_over_snips();
+        } else if new == self.settings {
             return;
         }
         let old = std::mem::replace(&mut self.settings, new);
@@ -7936,7 +8032,7 @@ impl App {
             || a.take_print_screen != b.take_print_screen
             || old.general.start_at_sign_in != self.settings.general.start_at_sign_in
             || old.screenshots.notification != self.settings.screenshots.notification;
-        if done_now || system_changed {
+        if done_now || system_changed || first_good {
             let always = self.apply_system();
             // The first-run page's offer, left at Yes, asks the user's step as the switch does.
             if always_changed || (done_now && self.settings.shortcuts.always_win_shift_s) {
@@ -8134,15 +8230,11 @@ impl App {
             return;
         }
         self.paused = paused;
+        self.pause_chosen |= self.settings_unreadable;
         info!(paused, "pause");
         // Remembered in the settings file (`[general] paused`), so it outlasts a restart.
         self.remember(|s| s.general.paused = paused);
-        self.write_setting(
-            "general",
-            "paused",
-            if paused { "true" } else { "false" },
-            move |s| s.general.paused == paused,
-        );
+        self.write_paused();
         if let Some(tray) = self.tray.as_mut() {
             tray.set_paused(paused);
         }
@@ -8160,12 +8252,24 @@ impl App {
         self.sync_clipboard_listener();
     }
 
+    /// Writes the pause into the settings file (`[general] paused`).
+    fn write_paused(&self) {
+        let paused = self.paused;
+        self.write_setting(
+            "general",
+            "paused",
+            if paused { "true" } else { "false" },
+            move |s| s.general.paused == paused,
+        );
+    }
+
     /// Makes the Windows settings match the settings file and the pause state. Returns where
     /// the "always" switch stands when its registration was touched. Pausing leaves that
     /// registration alone: a link that arrives while paused is dropped like a key. Nothing
-    /// until first run is done.
+    /// until first run is done, nor while the settings file could not be read since the start:
+    /// what the user chose is not known.
     fn apply_system(&mut self) -> Option<AlwaysStatus> {
-        if !self.first_run_done {
+        if !self.first_run_done || self.settings_unreadable {
             return None;
         }
         let mut system = self.system.borrow_mut();
@@ -8538,14 +8642,52 @@ fn freeze_now(
     result
 }
 
+/// What the user is told when the settings file could not be read at the start.
+const SETTINGS_UNREADABLE: &str =
+    "Facet can\u{2019}t read settings.toml, so automatic saving is off";
+
+/// What [`settings_at_start`] found.
+struct AtStart {
+    settings: Settings,
+    first_run_done: bool,
+    /// The keys with a wrong value ([`SettingsRead::wrong`]).
+    wrong: Vec<String>,
+    unreadable: Option<Unreadable>,
+}
+
+/// Why the settings file could not be read at the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unreadable {
+    /// It is no TOML.
+    Broken,
+    /// Windows did not give it (locked by another program, for example): it may in a moment.
+    Refused,
+}
+
+/// The settings in use while the file cannot be read: the defaults, but nothing is written
+/// to a folder by itself, as the user may have turned that off.
+fn unreadable_settings(why: Unreadable) -> AtStart {
+    let mut settings = with_first_run_done(Settings::default());
+    settings.screenshots.auto_save = false;
+    settings.recording.auto_save = false;
+    settings.recording.game_always_save = false;
+    AtStart {
+        settings,
+        first_run_done: true,
+        wrong: Vec::new(),
+        unreadable: Some(why),
+    }
+}
+
 /// The settings Core starts with, and whether first run is done, from the
 /// file at `path` as it is now, before anything writes it; `ran_before` tells whether an
-/// earlier run left its logs. A file that is missing, cannot be read or does not parse gives
-/// the defaults. Writes `[general] first_run_done`: false on a fresh install (so a key
-/// written before "Done", such as the overlay's mode, does not make the file look like an
-/// existing install), true once for an existing install whose file lacks it; never into a
-/// file that cannot be read or parsed.
-fn settings_at_start(path: &Path, ran_before: bool) -> (Settings, bool) {
+/// earlier run left its logs. A missing file gives the defaults, a wrong value its own
+/// default, a file that cannot be read [`unreadable_settings`]. Writes
+/// `[general] first_run_done`: false on a fresh install (so a key written before "Done",
+/// such as the overlay's mode, does not make the file look like an existing install), true
+/// once for an existing install whose file lacks it; never into a file that cannot be read
+/// or parsed.
+fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -8554,23 +8696,21 @@ fn settings_at_start(path: &Path, ran_before: bool) -> (Settings, bool) {
                 code = e.raw_os_error(),
                 "settings: cannot read file; using the defaults"
             );
-            return (with_first_run_done(Settings::default()), true);
+            return unreadable_settings(Unreadable::Refused);
         }
     };
-    let parsed = match text.as_deref().map(snip_settings::parse) {
-        None => Some(Settings::default()),
-        Some(Ok(s)) => Some(s),
+    let SettingsRead { settings, wrong } = match text.as_deref().map(snip_settings::read) {
+        None => SettingsRead::default(),
+        Some(Ok(r)) => r,
         Some(Err(e)) => {
             warn!(
                 problem = settings_problem(&e),
                 "settings: using the defaults"
             );
-            None
+            return unreadable_settings(Unreadable::Broken);
         }
     };
-    let readable = parsed.is_some();
-    let settings = parsed.unwrap_or_default();
-    match snip_settings::first_run(text.as_deref(), ran_before) {
+    let (settings, first_run_done) = match snip_settings::first_run(text.as_deref(), ran_before) {
         FirstRun::Done => (settings, true),
         FirstRun::NotDone => {
             info!("first run: not done yet; the keys wait for the first-run page");
@@ -8582,14 +8722,16 @@ fn settings_at_start(path: &Path, ran_before: bool) -> (Settings, bool) {
             (written.unwrap_or(settings), false)
         }
         FirstRun::ExistingInstall => {
-            let written = if readable {
-                info!("first run: an existing install; first run counts as done");
-                write_first_run(path, true)
-            } else {
-                None
-            };
+            info!("first run: an existing install; first run counts as done");
+            let written = write_first_run(path, true);
             (with_first_run_done(written.unwrap_or(settings)), true)
         }
+    };
+    AtStart {
+        settings,
+        first_run_done,
+        wrong,
+        unreadable: None,
     }
 }
 
@@ -9130,6 +9272,92 @@ mod tests {
             drop(app);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// One wrong value in the settings file costs only itself, at the start and later, and is
+    /// named to the user once.
+    #[test]
+    fn a_wrong_setting_is_named_once_and_no_other_is_lost() {
+        let dir = app_test_path("settings-wrong");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let file = |fps: &str, more: &str| {
+            format!(
+                "[general]\nfirst_run_done = true\npaused = true\n\
+                 [screenshots]\nauto_save = false\n{more}[recording]\nauto_save = false\nfps = {fps}\n"
+            )
+        };
+        std::fs::write(&path, file("50", "")).unwrap();
+        let mut app = headless_app(&dir);
+        assert!(app.is_paused());
+        assert!(!app.settings.screenshots.auto_save && !app.settings.recording.auto_save);
+        let said = ["Check settings.toml: recording.fps has a wrong value"];
+        assert_eq!(app.toasts_said, said);
+        // Read again with the same slip: applied, not said again.
+        std::fs::write(&path, file("50", "preview_seconds = 9\n")).unwrap();
+        app.on_settings_file_changed();
+        assert_eq!(app.settings.screenshots.preview_seconds, 9);
+        assert_eq!(app.toasts_said, said);
+        // A slip in a value in use changes nothing.
+        std::fs::write(&path, file("30", "")).unwrap();
+        app.on_settings_file_changed();
+        std::fs::write(&path, file("\"fast\"", "mode = 1\n")).unwrap();
+        app.on_settings_file_changed();
+        assert_eq!(app.settings.recording.fps, 30);
+        assert_eq!(app.toasts_said.len(), 2, "{:?}", app.toasts_said);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A settings file that cannot be read at the start: nothing is saved by itself, no
+    /// Windows setting is changed, the file stays as it is and the user hears of it; once it
+    /// can be read, everything in it counts.
+    #[test]
+    fn a_settings_file_that_cannot_be_read_saves_nothing_and_changes_no_windows_setting() {
+        #[derive(Clone, Default)]
+        struct Shared(Arc<Mutex<Vec<String>>>);
+        impl Store for Shared {
+            fn read(&self, _: &str, _: &str) -> Option<String> {
+                None
+            }
+            fn write(&mut self, _: &str, value: &str, _: Option<&str>) {
+                self.0.lock().unwrap().push(value.to_owned());
+            }
+        }
+        let dir = app_test_path("settings-broken");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let broken = "[screenshots\nauto_save = false\n";
+        std::fs::write(&path, broken).unwrap();
+        let store = Shared::default();
+        let options = Options::headless(Box::new(store.clone()));
+        let mut app = App::start_with(path.clone(), dir.join("data"), options).unwrap();
+        let s = &app.settings;
+        assert!(!s.screenshots.auto_save && !s.recording.auto_save);
+        assert!(!s.recording.game_always_save);
+        assert_eq!(s.shortcuts, Settings::default().shortcuts);
+        assert!(app.first_run_done && !app.is_paused());
+        app.reload_settings();
+        assert_eq!(app.toasts_said, [SETTINGS_UNREADABLE]);
+        app.settings_writer.flush();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        assert_eq!(*store.0.lock().unwrap(), [""; 0]);
+
+        std::fs::write(
+            &path,
+            "[general]\nfirst_run_done = true\npaused = true\nstart_at_sign_in = true\n",
+        )
+        .unwrap();
+        app.on_settings_file_changed();
+        assert!(app.is_paused() && app.settings.screenshots.auto_save);
+        assert!(
+            !store.0.lock().unwrap().is_empty(),
+            "Windows' settings follow"
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A program that does not start is reported through the failure callback, from the
@@ -12222,7 +12450,7 @@ enabled = false
             .unwrap()
             .expect("reloader must flush the queued write and read settings");
         assert_eq!(seen_gen, 1);
-        assert!(!loaded.screenshots.copied_toast);
+        assert!(!loaded.settings.screenshots.copied_toast);
 
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
@@ -12249,7 +12477,7 @@ enabled = false
         // A stale off-thread snapshot taken at write_gen 0 still says copied_toast = true.
         let mut stale = Settings::default();
         stale.screenshots.copied_toast = true;
-        app.apply_reloaded_settings(Some((0, stale)));
+        app.apply_reloaded_settings(Some((0, stale.into())));
         assert!(
             !app.settings.screenshots.copied_toast,
             "stale snapshot must not revert Core's newer in-memory setting"
@@ -12261,7 +12489,7 @@ enabled = false
         fresh.screenshots.copied_toast = false;
         fresh.screenshots.auto_copy_edits = !app.settings.screenshots.auto_copy_edits;
         let expected_auto_copy = fresh.screenshots.auto_copy_edits;
-        app.apply_reloaded_settings(Some((1, fresh)));
+        app.apply_reloaded_settings(Some((1, fresh.into())));
         assert_eq!(app.settings.screenshots.auto_copy_edits, expected_auto_copy);
 
         drop(app);
@@ -12285,14 +12513,14 @@ enabled = false
 
         let mut stale = Settings::default();
         stale.screenshots.copied_toast = true;
-        assert!(!app.apply_current_settings(Some((0, stale))));
+        assert!(!app.apply_current_settings(Some((0, stale.into()))));
         assert!(!app.settings.screenshots.copied_toast);
         assert!(!app.settings_reload_pending, "the pipe reads again itself");
 
         let mut fresh = Settings::default();
         fresh.screenshots.auto_copy_edits = !app.settings.screenshots.auto_copy_edits;
         let expected = fresh.screenshots.auto_copy_edits;
-        assert!(app.apply_current_settings(Some((1, fresh))));
+        assert!(app.apply_current_settings(Some((1, fresh.into()))));
         assert_eq!(app.settings.screenshots.auto_copy_edits, expected);
 
         drop(app);

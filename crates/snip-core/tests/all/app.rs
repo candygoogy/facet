@@ -867,10 +867,15 @@ fn first_run_follows_the_file_as_it_was_at_start() {
         assert_eq!(app.first_run_done(), row.done, "{name}");
         let page: &[UiWindow] = if row.done { &[] } else { &[UiWindow::FirstRun] };
         assert_eq!(launches.asked(), page, "{name}");
+        // No Windows setting is touched while the file cannot be read: what the user chose
+        // is not known.
+        let reads = row.file.is_none_or(|bytes| {
+            std::str::from_utf8(bytes).is_ok_and(|text| snip_settings::parse(text).is_ok())
+        });
         let journal = sb.journal();
         assert_eq!(
             journal.iter().any(|id| id == "print-screen"),
-            row.done,
+            row.done && reads,
             "{name}: {journal:?}"
         );
         assert_eq!(sb.file().as_deref(), row.after.or(row.file), "{name}");

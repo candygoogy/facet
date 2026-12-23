@@ -179,8 +179,8 @@ pub fn saves_holding(now: Instant) -> usize {
 /// (`[screenshots] preview_errors`, as Core's own error notifications follow it). A file
 /// that cannot be read or parsed says yes: the safe side.
 pub(crate) fn errors_notify(settings_text: Option<&str>) -> bool {
-    match settings_text.map(snip_settings::parse) {
-        Some(Ok(s)) => s.screenshots.preview_errors,
+    match settings_text.map(snip_settings::read) {
+        Some(Ok(r)) => r.settings.screenshots.preview_errors,
         _ => true,
     }
 }

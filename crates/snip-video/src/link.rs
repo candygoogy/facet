@@ -80,15 +80,21 @@ pub fn settings_path() -> Option<PathBuf> {
     folders().settings_path(data_dir_override())
 }
 
-/// The settings as Core has them; the defaults when the file is missing or unreadable.
+/// The settings as Core has them; the defaults when the file is missing or unreadable, and
+/// for a value that is wrong.
 pub fn settings() -> snip_settings::Settings {
     let text = settings_path().and_then(|p| std::fs::read_to_string(p).ok());
     settings_or_default(text.as_deref())
 }
 
 fn settings_or_default(text: Option<&str>) -> snip_settings::Settings {
-    match text.map(snip_settings::parse) {
-        Some(Ok(s)) => s,
+    match text.map(snip_settings::read) {
+        Some(Ok(r)) => {
+            if !r.wrong.is_empty() {
+                warn!(keys = ?r.wrong, kind = "invalid", "settings: wrong values, using their defaults");
+            }
+            r.settings
+        }
         Some(Err(e)) => {
             let kind = match e {
                 snip_settings::SettingsError::Syntax { .. } => "syntax",
