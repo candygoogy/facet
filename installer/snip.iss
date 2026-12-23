@@ -114,7 +114,6 @@ const
 
 var
   DeleteSettings: Boolean;
-  CleanupSkipped: Boolean;
   { The folder of the copy installed before this Setup ran, from its uninstall entry, without
     a trailing backslash; empty when there is none. }
   PreviousDir: String;
@@ -222,6 +221,19 @@ begin
   Result := '';
 end;
 
+{ A hand-elevated uninstaller stops before it changes anything: it may not run facet.exe
+  (HandElevated), and only facet.exe puts the Windows settings back. Uninstall then ends with
+  a non-zero exit code, which is all a silent one says. }
+function InitializeUninstall(): Boolean;
+begin
+  Result := not HandElevated();
+  if Result then
+    Exit;
+  Log('Started as administrator: nothing was changed');
+  if not UninstallSilent() then
+    MsgBox('Facet cannot be uninstalled with administrator rights, because it could not put back the Windows settings it changed. Nothing was changed.' + #13#10#13#10 + 'Uninstall it from Settings > Apps > Installed apps, or from a terminal that does not run as administrator.', mbError, MB_OK);
+end;
+
 { The uninstaller's one question, after Windows' confirmation: whether the settings, the
   journal and the logs go too. Off unless ticked; closing the window keeps them. }
 function AskDeleteSettings(): Boolean;
@@ -276,7 +288,7 @@ end;
 { Ends Facet's windows, its recording helper and Core and puts back every Windows setting
   Facet changed, before any file goes. True when it did; false keeps the journal, so the
   old values are not lost.
-  Never runs facet.exe as administrator: an elevated uninstaller skips it (CleanupSkipped). }
+  Not reached by a hand-elevated uninstaller (InitializeUninstall). }
 function RunCleanup(): Boolean;
 var
   Exe: String;
@@ -286,12 +298,6 @@ begin
   Result := True;
   if not FileExists(Exe) then
     Exit;
-  if IsAdmin() then
-  begin
-    CleanupSkipped := True;
-    Result := False;
-    Exit;
-  end;
   Result := Exec(Exe, 'uninstall-cleanup', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
 
@@ -322,12 +328,7 @@ begin
       if not RunCleanup() then
       begin
         if not UninstallSilent() then
-        begin
-          if CleanupSkipped then
-            MsgBox('Facet was uninstalled with administrator rights, so it did not put back the Windows settings it changed. Its record of them stays in ' + JournalDir() + '; install Facet again and uninstall it without administrator rights to put them back.', mbError, MB_OK)
-          else
-            MsgBox('Facet could not put back every Windows setting it changed. Its record of them stays in ' + JournalDir() + '; installing Facet again and uninstalling it tries again.', mbError, MB_OK);
-        end;
+          MsgBox('Facet could not put back every Windows setting it changed. Its record of them stays in ' + JournalDir() + '; installing Facet again and uninstalling it tries again.', mbError, MB_OK);
         { Only the settings files go: the record of the old values stays. }
         if DeleteSettings then
           DeleteSettingsFolders();
