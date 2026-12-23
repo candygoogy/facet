@@ -242,6 +242,11 @@ const LAYOUT_SETTLE: Duration = Duration::from_secs(1);
 /// The hidden window's timer that asks for the session's notices again
 /// ([`App::watch_the_session`]).
 const SESSION_TIMER: usize = 0x5353;
+/// The hidden window's timer that reads a settings file once more that could not be read
+/// ([`App::settings_failed`]).
+const SETTINGS_TIMER: usize = 0x5354;
+/// How long after the last read that failed that happens: an editor may have been writing.
+const SETTINGS_SECOND_LOOK: Duration = Duration::from_secs(1);
 /// The hidden window's timer that gives the renderer's memory back ([`idle_trim::DELAY`]
 /// after the last drawing).
 const IDLE_TRIM_TIMER: usize = 0x5352;
@@ -512,6 +517,8 @@ enum Event {
     /// Settings read and parsed off the UI thread after flushing pending Core writes
     /// (`None` when an off-thread reload aborted or failed to read/parse).
     SettingsLoaded(Option<(u64, Box<SettingsRead>)>),
+    /// The same from the second look at a file that could not be read ([`SETTINGS_TIMER`]).
+    SettingsRechecked(Option<(u64, Box<SettingsRead>)>),
     SettingsRetry,
     DelayOver(Option<Mode>),
     Saved {
@@ -2332,6 +2339,9 @@ pub struct App {
     /// The settings file could not be read at the start, nor since: the defaults are in use
     /// with automatic saving off, and no Windows setting is touched.
     settings_unreadable: bool,
+    /// The last read of the settings file failed.
+    settings_failing: bool,
+    /// The user was told so, until a good read.
     unreadable_told: bool,
     /// Pause or Resume was chosen while it could not be read.
     pause_chosen: bool,
@@ -2639,6 +2649,7 @@ impl App {
             session_notices_failed: 0,
             held: Held::default(),
             settings_unreadable,
+            settings_failing: false,
             unreadable_told: false,
             pause_chosen: false,
             wrong_told: Vec::new(),
@@ -3912,6 +3923,8 @@ impl App {
             self.on_idle_trim_timer();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SESSION_TIMER {
             self.watch_the_session();
+        } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SETTINGS_TIMER {
+            self.on_settings_timer();
         } else if !wake {
             // SAFETY: `msg` came from GetMessageW or PeekMessageW on this thread.
             unsafe {
@@ -4432,6 +4445,13 @@ impl App {
             }
             Event::SettingsLoaded(loaded) => {
                 self.settings_reload_pending = false;
+                self.apply_reloaded_settings(loaded.map(|(write_gen, s)| (write_gen, *s)));
+            }
+            Event::SettingsRechecked(loaded) => {
+                // Not when a good read came while this one was under way.
+                if loaded.is_none() && self.settings_failing && self.settings_path.exists() {
+                    self.tell_unreadable();
+                }
                 self.apply_reloaded_settings(loaded.map(|(write_gen, s)| (write_gen, *s)));
             }
             Event::SettingsRetry => self.reload_settings(),
@@ -7954,20 +7974,8 @@ impl App {
         if let Some((write_gen, new)) = loaded {
             if write_gen != self.settings_write_gen.load(Ordering::Acquire) {
                 if !self.settings_reload_pending {
-                    self.settings_reload_pending = true;
-                    let reloader = self.settings_reloader();
-                    let mb = self.mailbox.clone();
-                    let spawned = std::thread::Builder::new()
-                        .name("snip-settings-reload".into())
-                        .spawn(move || {
-                            let loaded = reloader
-                                .load(None)
-                                .map(|(write_gen, settings)| (write_gen, Box::new(settings)));
-                            mb.send(Event::SettingsLoaded(loaded));
-                        });
-                    if spawned.is_err() {
-                        self.settings_reload_pending = false;
-                    }
+                    self.settings_reload_pending =
+                        self.read_settings_off_thread(Event::SettingsLoaded);
                 }
                 self.retry_failed_keys();
                 return;
@@ -7976,8 +7984,58 @@ impl App {
         } else if self.settings_unreadable && !self.settings_path.exists() {
             // The broken file was taken away: as with no file from the start.
             self.apply_reading(SettingsRead::default());
+        } else {
+            self.settings_failed();
         }
         self.retry_failed_keys();
+    }
+
+    /// Reads the settings file on a thread of its own; it comes back as `event`. Whether the
+    /// thread started.
+    fn read_settings_off_thread(
+        &self,
+        event: fn(Option<(u64, Box<SettingsRead>)>) -> Event,
+    ) -> bool {
+        let reloader = self.settings_reloader();
+        let mb = self.mailbox.clone();
+        std::thread::Builder::new()
+            .name("snip-settings-reload".into())
+            .spawn(move || {
+                let loaded = reloader
+                    .load(None)
+                    .map(|(write_gen, settings)| (write_gen, Box::new(settings)));
+                mb.send(event(loaded));
+            })
+            .is_ok()
+    }
+
+    /// The settings file is there and could not be read. An editor may be writing it, so it
+    /// is read once more a second after the last such read, and the user hears of it only
+    /// if it still cannot be ([`App::tell_unreadable`]). Nothing more once they were told.
+    fn settings_failed(&mut self) {
+        if self.unreadable_told || !self.settings_path.exists() {
+            return;
+        }
+        self.settings_failing = true;
+        let ms = u32::try_from(SETTINGS_SECOND_LOOK.as_millis()).unwrap_or(u32::MAX);
+        // SAFETY: our own window, on this thread; without a callback the timer posts
+        // WM_TIMER to it (`dispatch_message`). Set again, it starts over.
+        if unsafe { SetTimer(Some(self.hwnd), SETTINGS_TIMER, ms, None) } == 0 {
+            warn!("settings: cannot set the timer to read the file again");
+        }
+    }
+
+    fn stop_settings_timer(&self) {
+        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
+        let _ = unsafe { KillTimer(Some(self.hwnd), SETTINGS_TIMER) };
+    }
+
+    /// [`SETTINGS_TIMER`] ran out: the second look, off this thread.
+    fn on_settings_timer(&mut self) {
+        self.stop_settings_timer();
+        if !self.read_settings_off_thread(Event::SettingsRechecked) {
+            warn!("settings: cannot start the thread that reads the file again");
+        }
     }
 
     fn reload_settings(&mut self) {
@@ -7998,18 +8056,23 @@ impl App {
                             std::thread::sleep(SETTINGS_RETRY_GAP);
                             mb.send(Event::SettingsRetry);
                         });
-                } else {
+                } else if self.settings_unreadable {
                     self.tell_unreadable();
+                } else {
+                    self.settings_failed();
                 }
                 return;
             }
         };
         match new {
             Ok(new) => self.apply_reading(new),
-            Err(e) => warn!(
-                problem = settings_problem(&e),
-                "settings: the last good settings stay"
-            ),
+            Err(e) => {
+                warn!(
+                    problem = settings_problem(&e),
+                    "settings: the last good settings stay"
+                );
+                self.settings_failed();
+            }
         }
     }
 
@@ -8030,6 +8093,10 @@ impl App {
     /// use and named to the user once. The first good file after one that could not be read
     /// at the start also brings what waited for it ([`App::apply_now`]).
     fn apply_reading(&mut self, reading: SettingsRead) {
+        self.unreadable_told = false;
+        if std::mem::take(&mut self.settings_failing) {
+            self.stop_settings_timer();
+        }
         self.tell_wrong(&reading.wrong);
         if self.settings_unreadable {
             let file = reading.settings.general.paused;
@@ -8066,10 +8133,14 @@ impl App {
         self.settings_toast(Box::leak(line.into_boxed_str()));
     }
 
-    /// Tells the user, once, that the settings file could not be read at the start.
+    /// Tells the user that the settings file cannot be read, once until it can be again.
     fn tell_unreadable(&mut self) {
-        if self.settings_unreadable && !std::mem::replace(&mut self.unreadable_told, true) {
-            self.settings_toast(SETTINGS_UNREADABLE);
+        if !std::mem::replace(&mut self.unreadable_told, true) {
+            self.settings_toast(if self.settings_unreadable {
+                SETTINGS_UNREADABLE
+            } else {
+                SETTINGS_STAY
+            });
         }
     }
 
@@ -8784,6 +8855,10 @@ fn freeze_now(
 const SETTINGS_UNREADABLE: &str =
     "Facet can\u{2019}t read settings.toml, so automatic saving is off";
 
+/// What the user is told when it stopped being readable while Core runs.
+const SETTINGS_STAY: &str =
+    "Facet can\u{2019}t read settings.toml, so your last settings stay in use";
+
 /// What [`settings_at_start`] found.
 struct AtStart {
     settings: Settings,
@@ -9465,6 +9540,63 @@ mod tests {
         app.on_settings_file_changed();
         assert_eq!(app.settings.recording.fps, 30);
         assert_eq!(app.toasts_said.len(), 2, "{:?}", app.toasts_said);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The settings file breaks while Core runs: the last good settings stay and the user
+    /// hears of it once, only if it still cannot be read at the second look, and again only
+    /// after a good read. A file caught half-written says nothing.
+    #[test]
+    fn a_settings_file_that_breaks_while_core_runs_is_told_once() {
+        let dir = app_test_path("settings-breaks");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let good = "[general]\nfirst_run_done = true\n[recording]\nfps = 30\n";
+        let write = |app: &mut App, text: &str| {
+            std::fs::write(&path, text).unwrap();
+            app.on_settings_file_changed();
+        };
+        // The second is over: whether a second look was due, and it is taken.
+        let second_look = |app: &mut App| {
+            // SAFETY: our own window, on this thread; it fails when no such timer is set.
+            let due = unsafe { KillTimer(Some(app.hwnd), SETTINGS_TIMER) }.is_ok();
+            if due {
+                app.on_settings_timer();
+                loop {
+                    let event = app.events.recv_timeout(Duration::from_secs(10)).unwrap();
+                    let looked = matches!(event, Event::SettingsRechecked(_));
+                    app.handle_event(event);
+                    if looked {
+                        break;
+                    }
+                }
+            }
+            due
+        };
+        std::fs::write(&path, good).unwrap();
+        let mut app = headless_app(&dir);
+
+        // Half-written, whole again before the second is over, or just at the second look.
+        write(&mut app, "[general]\nfirst_run_do");
+        write(&mut app, good);
+        assert!(!second_look(&mut app));
+        write(&mut app, "[general]\nfirst_run_do");
+        std::fs::write(&path, good).unwrap();
+        assert!(second_look(&mut app));
+        assert_eq!(app.toasts_said, [""; 0]);
+
+        for spell in 1..=2 {
+            write(&mut app, "[recording\nfps = 60\n");
+            assert_eq!(app.toasts_said.len(), spell - 1, "not at the first look");
+            assert!(second_look(&mut app));
+            write(&mut app, "[recording\nfps = 6\n");
+            assert!(!second_look(&mut app), "told: nothing more to look for");
+            assert_eq!(app.toasts_said, vec![SETTINGS_STAY; spell]);
+            assert_eq!(app.settings.recording.fps, 30);
+            write(&mut app, good);
+        }
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
