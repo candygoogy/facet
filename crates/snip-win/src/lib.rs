@@ -129,8 +129,8 @@ pub use pixels::sum_rows_u16;
 pub use process::{Liveness, end_programs_at, liveness, open_to_wait, wait_for_exit};
 pub use recycle::{RecycleError, recycle_file};
 pub use restart::{
-    CrashLog, MAX_RESTARTS, RESTART_WINDOW_SECS, RestartGuard, catch_panic, install_crash_handlers,
-    install_crash_records, relaunch, relaunch_id,
+    CrashLog, MAX_RESTARTS, RESTART_WINDOW_SECS, RestartGuard, Started, catch_panic,
+    install_crash_handlers, install_crash_records, relaunch, relaunch_ids,
 };
 pub use save_failure::SaveFailure;
 pub use shell_surface::{
@@ -144,10 +144,10 @@ pub use system::{
     HighContrastColors, MMCSS_TASK, NotificationState, ObservedHwnds, PriorityBoost,
     RestoreForegroundRequest, RestoreReply, RestoreReplySlot, RestoreRevoke, accent_color,
     accent_color_for_theme, accent_text_colors_for_theme, acrylic_allowed, allow_foreground,
-    animations_enabled, bring_to_front, desktop_is_interactive, display_target_for_monitor,
-    energy_saver_on, full_screen_app_hwnd, full_screen_game_monitor, high_contrast_colors,
-    invalidate_monitors_cache, invalidate_monitors_if_changed, is_dark_mode, is_full_screen_app,
-    monitor_bounds_of, monitors, mouse_hover_time, ocr_languages, open_address,
+    allow_foreground_once_ready, animations_enabled, bring_to_front, desktop_is_interactive,
+    display_target_for_monitor, energy_saver_on, full_screen_app_hwnd, full_screen_game_monitor,
+    high_contrast_colors, invalidate_monitors_cache, invalidate_monitors_if_changed, is_dark_mode,
+    is_full_screen_app, monitor_bounds_of, monitors, mouse_hover_time, ocr_languages, open_address,
     opt_out_of_power_throttling, print_to_console, process_created_unix_us, raise_priority,
     recordings_folder, recordings_path, restore_foreground_on_helper, scale_percent_of,
     screenshots_folder, set_dpi_awareness, show_in_folder, take_foreground,

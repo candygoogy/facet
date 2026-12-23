@@ -5,9 +5,12 @@
 //! which no program below this user's Medium integrity and no other account can take
 //! first. The first copy also holds the session name older versions used
 //! (`Local\snip-instance-<name>`), only as a sign for the installer and for those versions;
-//! a copy never takes it as proof that Facet runs. A message window counts only when its
-//! process is this user's, in this session, at this integrity level or above, so a
-//! lower program's window of the same class is passed over.
+//! a copy never takes it as proof that Facet runs. When a copy that is ending still has that
+//! name, the new one tries a few more times ([`Sign`]). A message window counts only when its
+//! process is this user's, in this session, and one a command may go to
+//! (`snip_names::process_takes_commands`): a normal copy also gets the arguments of a launch
+//! from an administrator terminal, and a sandboxed program's window of the same class is
+//! passed over.
 
 use std::cell::RefCell;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
@@ -24,8 +27,8 @@ use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Threading::{CreateMutexW, OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
 use windows::Win32::UI::WindowsAndMessaging::{
     AllowSetForegroundWindow, DefWindowProcW, FindWindowExW, GetWindowThreadProcessId,
-    HWND_MESSAGE, PostMessageW, PostQuitMessage, SMTO_ABORTIFHUNG, SMTO_BLOCK, SendMessageTimeoutW,
-    WM_CLOSE, WM_COPYDATA, WM_DESTROY,
+    HWND_MESSAGE, KillTimer, PostMessageW, PostQuitMessage, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SendMessageTimeoutW, SetTimer, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_TIMER,
 };
 use windows::core::PCWSTR;
 
@@ -55,10 +58,63 @@ pub struct InstanceGuard {
     window: isize,
     thread: Option<JoinHandle<()>>,
     slot: Arc<Mutex<Slot>>,
+    /// Freed after the message window's thread has ended, and with it the [`Sign`]: the next
+    /// copy, which waits for this one, then finds that name free too.
     _mutex: OwnedHandle,
-    /// The session name older versions claim, held as a sign only (`None` when another
-    /// program holds it, or when the private name could not be made).
-    _hint: Option<OwnedHandle>,
+}
+
+/// The session name older versions claim, held as a sign only. It lives on the message
+/// window's thread, which tries again on a timer while another copy still has the name.
+struct Sign {
+    name: Vec<u16>,
+    held: Option<OwnedHandle>,
+    /// The waits before the tries that are left.
+    waits: std::slice::Iter<'static, Duration>,
+}
+
+/// The waits before each further try for the [`Sign`]: a copy that is ending frees the name
+/// within a moment. After the last one it stays with whatever holds it, and nothing runs.
+const SIGN_WAITS: [Duration; 4] = [
+    Duration::from_millis(50),
+    Duration::from_millis(500),
+    Duration::from_secs(3),
+    Duration::from_secs(10),
+];
+/// The message window's timer for the next try.
+const SIGN_TIMER: usize = 1;
+
+impl Sign {
+    fn new(name: Vec<u16>, held: Option<OwnedHandle>) -> Sign {
+        Sign {
+            name,
+            held,
+            waits: SIGN_WAITS.iter(),
+        }
+    }
+
+    /// The wait before the next try; `None` once the name is held or the tries are used up.
+    fn next_wait(&mut self) -> Option<Duration> {
+        if self.held.is_some() {
+            return None;
+        }
+        self.waits.next().copied()
+    }
+
+    fn try_again(&mut self) {
+        if self.held.is_none() {
+            self.held = try_claim_mutex(&self.name).ok().flatten();
+        }
+    }
+}
+
+/// Sets the timer of the next try for this thread's [`Sign`], if one is due.
+fn schedule_sign(hwnd: HWND) {
+    let wait = SIGN.with_borrow_mut(|s| s.as_mut().and_then(Sign::next_wait));
+    if let Some(wait) = wait {
+        // SAFETY: this thread's own window; no callback, so WM_TIMER comes to its procedure.
+        // If it fails, the name is only not tried again.
+        unsafe { SetTimer(Some(hwnd), SIGN_TIMER, wait.as_millis() as u32, None) };
+    }
 }
 
 /// Arguments that arrived, and who gets them.
@@ -72,6 +128,9 @@ struct Slot {
 thread_local! {
     /// The slot of the message window that lives on this thread.
     static SLOT: RefCell<Option<Arc<Mutex<Slot>>>> = const { RefCell::new(None) };
+    /// The session name of the message window that lives on this thread; `None` when that name
+    /// is the claim itself.
+    static SIGN: RefCell<Option<Sign>> = const { RefCell::new(None) };
 }
 
 /// Claims the instance `name` for this user session, or, if another copy holds it, sends it
@@ -91,9 +150,9 @@ pub fn single_instance(name: &str, args: &[String]) -> Result<Launch, WinError> 
     let deadline = Instant::now() + FIND_TIMEOUT;
     loop {
         if let Some(mutex) = try_claim_mutex(names.claim())? {
-            let hint = match &names.private {
+            let sign = match &names.private {
                 Some(_) => match try_claim_mutex(&names.legacy) {
-                    Ok(Some(hint)) => Some(hint),
+                    Ok(Some(held)) => Some(Sign::new(names.legacy, Some(held))),
                     // A copy of an older version, which claims only the session name: it
                     // gets the arguments as before. Anything else holding that name is
                     // passed over.
@@ -103,12 +162,12 @@ pub fn single_instance(name: &str, args: &[String]) -> Result<Launch, WinError> 
                         {
                             return Ok(Launch::Forwarded);
                         }
-                        None
+                        Some(Sign::new(names.legacy, None))
                     }
                 },
                 None => None,
             };
-            return InstanceGuard::start(class, mutex, hint).map(Launch::First);
+            return InstanceGuard::start(class, mutex, sign).map(Launch::First);
         }
         if let Some(hwnd) = instance_window(&class) {
             match send_to_window(hwnd, &data, size) {
@@ -195,8 +254,9 @@ pub fn forward_to_running(name: &str, args: &[String]) -> Result<bool, WinError>
 const MAX_WINDOWS: usize = 64;
 
 /// The message window of the copy that holds the instance of class `class`, if it is there:
-/// the first of that class whose process is this user's, in this session, at this
-/// integrity level or above (`snip_names::process_is_trusted`). Others are passed over.
+/// the first of that class whose process may be handed a command
+/// (`snip_names::process_takes_commands`). Others are passed over. For handing on, waiting
+/// for and ending that copy only: nothing it says is taken in.
 fn instance_window(class: &[u16]) -> Option<HWND> {
     let mut after = None;
     for _ in 0..MAX_WINDOWS {
@@ -213,7 +273,7 @@ fn instance_window(class: &[u16]) -> Option<HWND> {
         let mut pid = 0u32;
         // SAFETY: `pid` is a live local; a window gone meanwhile leaves it 0.
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if snip_names::process_is_trusted(pid) {
+        if snip_names::process_takes_commands(pid) {
             return Some(hwnd);
         }
         tracing::warn!(
@@ -340,17 +400,13 @@ impl InstanceGuard {
         slot.handler = Some(Box::new(f));
     }
 
-    fn start(
-        class: Vec<u16>,
-        mutex: OwnedHandle,
-        hint: Option<OwnedHandle>,
-    ) -> Result<Self, WinError> {
+    fn start(class: Vec<u16>, mutex: OwnedHandle, sign: Option<Sign>) -> Result<Self, WinError> {
         let slot = Arc::new(Mutex::new(Slot::default()));
         let (tx, rx) = mpsc::channel();
         let thread_slot = Arc::clone(&slot);
         let thread = std::thread::Builder::new()
             .name("snip-instance".into())
-            .spawn(move || window_thread(&class, thread_slot, &tx))
+            .spawn(move || window_thread(&class, thread_slot, sign, &tx))
             .map_err(|_| WinError::failed("single instance: start the window thread"))?;
         match rx.recv() {
             Ok(Ok(window)) => Ok(InstanceGuard {
@@ -358,7 +414,6 @@ impl InstanceGuard {
                 thread: Some(thread),
                 slot,
                 _mutex: mutex,
-                _hint: hint,
             }),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -389,22 +444,37 @@ impl Drop for InstanceGuard {
     }
 }
 
-fn window_thread(class: &[u16], slot: Arc<Mutex<Slot>>, ready: &Sender<Result<isize, WinError>>) {
+fn window_thread(
+    class: &[u16],
+    slot: Arc<Mutex<Slot>>,
+    sign: Option<Sign>,
+    ready: &Sender<Result<isize, WinError>>,
+) {
     SLOT.with_borrow_mut(|s| *s = Some(slot));
+    SIGN.with_borrow_mut(|s| *s = sign);
     match create_window(class, Some(instance_proc), true) {
         Ok(hwnd) => {
             let _ = ready.send(Ok(hwnd.0 as isize));
+            schedule_sign(hwnd);
             run_message_loop();
         }
         Err(e) => {
             let _ = ready.send(Err(e));
         }
     }
+    SIGN.with_borrow_mut(Option::take);
 }
 
 unsafe extern "system" fn instance_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         WM_COPYDATA => LRESULT(isize::from(receive(lp))),
+        WM_TIMER if wp.0 == SIGN_TIMER => {
+            // SAFETY: this thread's own window and timer.
+            let _ = unsafe { KillTimer(Some(hwnd), SIGN_TIMER) };
+            SIGN.with_borrow_mut(|s| s.as_mut().map(Sign::try_again));
+            schedule_sign(hwnd);
+            LRESULT(0)
+        }
         WM_DESTROY => {
             // SAFETY: called on the thread that owns the window and its message loop.
             unsafe { PostQuitMessage(0) };
@@ -605,6 +675,49 @@ mod tests {
         );
     }
 
+    /// The session name is a sign for the installer: a copy that starts while an ending one
+    /// still has it takes it a moment later, and frees it before its own private name.
+    #[test]
+    fn a_new_copy_takes_the_session_name_once_the_ending_one_has_let_it_go() {
+        let name = format!("sign-test-{}", std::process::id());
+        let names = Names::of(&name);
+        assert!(names.private.is_some());
+        let ending = try_claim_mutex(&names.legacy)
+            .unwrap()
+            .expect("a fresh name");
+        let Launch::First(guard) = single_instance(&name, &[]).unwrap() else {
+            panic!("the test's instance is taken");
+        };
+        drop(ending);
+        let end = Instant::now() + Duration::from_secs(20);
+        while mutex_free(&names.legacy) {
+            assert!(Instant::now() < end, "the installer never sees this copy");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(guard);
+        assert!(mutex_free(&names.legacy));
+        assert!(wait_for_instance_free(&name, Duration::ZERO));
+    }
+
+    /// A few tries, then no more; none once the name is held.
+    #[test]
+    fn the_session_name_is_tried_for_a_few_times_only() {
+        let name = wide(&format!("Local\\sign-tries-{}", std::process::id()));
+        let other = try_claim_mutex(&name).unwrap();
+        let mut sign = Sign::new(name.clone(), None);
+        for wait in SIGN_WAITS {
+            assert_eq!(sign.next_wait(), Some(wait));
+            sign.try_again();
+            assert!(sign.held.is_none(), "another still has it");
+        }
+        assert_eq!(sign.next_wait(), None);
+        drop(other);
+        let mut sign = Sign::new(name, None);
+        sign.try_again();
+        assert!(sign.held.is_some());
+        assert_eq!(sign.next_wait(), None);
+    }
+
     /// What the Low integrity child of the two tests below is told to be.
     const CHILD_VAR: &str = "SNIP_TEST_LOW_IMPOSTOR";
 
@@ -622,7 +735,7 @@ mod tests {
         let thread = std::thread::spawn(move || {
             let slot = Arc::new(Mutex::new(Slot::default()));
             let (tx, _rx) = mpsc::channel();
-            window_thread(&names.class, slot, &tx);
+            window_thread(&names.class, slot, None, &tx);
         });
         std::thread::sleep(Duration::from_secs(20));
         drop(thread);

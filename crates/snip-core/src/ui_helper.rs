@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, PoisonError};
 
-use snip_win::WinError;
+use snip_win::{Started, WinError};
 use tracing::{debug, warn};
 use windows::Win32::Foundation::E_FAIL;
 
@@ -59,23 +59,25 @@ fn hand_on_to(word: UiWindow, instance: &str) -> Result<(), WinError> {
     hand_on(
         word,
         || snip_win::forward_to_running(instance, &words),
-        snip_win::allow_foreground,
+        |helper| snip_win::allow_foreground_once_ready(helper.pid, helper.thread),
         || spawn(word),
     )
 }
 
 /// Starts a helper whose window must come to the front: `start` starts it, then `grant`
 /// hands this program's right to the foreground (which a launch from the Start menu or a
-/// key, or the tray menu's click, gave it) to that process alone, before its window shows
-/// (tens of milliseconds later). A process started by one that only holds the right,
-/// without a window in front, doesn't inherit it; handed on, the right lasts until the
-/// user's next input. Never to any process: another program could take the front meanwhile.
+/// key, or the tray menu's click, gave it) to that process, before its window shows (tens of
+/// milliseconds later). A process started by one that only holds the right, without a window
+/// in front, doesn't inherit it; handed on, the right lasts until the user's next input. For
+/// the helper's first milliseconds Windows cannot tie the right to it, and any program could
+/// take the front; then it is the helper's alone
+/// ([`snip_win::allow_foreground_once_ready`]).
 fn in_front(
-    grant: impl FnOnce(u32),
-    start: impl FnOnce() -> Result<u32, WinError>,
+    grant: impl FnOnce(Started),
+    start: impl FnOnce() -> Result<Started, WinError>,
 ) -> Result<(), WinError> {
-    let pid = start()?;
-    grant(pid);
+    let helper = start()?;
+    grant(helper);
     Ok(())
 }
 
@@ -118,8 +120,8 @@ fn ahead(word: UiWindow, instance: String) -> Result<(), WinError> {
 fn hand_on(
     word: UiWindow,
     forward: impl FnOnce() -> Result<bool, WinError>,
-    grant: impl FnOnce(u32),
-    spawn: impl FnOnce() -> Result<u32, WinError>,
+    grant: impl FnOnce(Started),
+    spawn: impl FnOnce() -> Result<Started, WinError>,
 ) -> Result<(), WinError> {
     match word {
         UiWindow::Cool => {
@@ -148,10 +150,10 @@ fn open(
     spawn()
 }
 
-/// Starts `facet-ui.exe <word>`; its process id.
-fn spawn(window: UiWindow) -> Result<u32, WinError> {
+/// Starts `facet-ui.exe <word>`; its ids.
+fn spawn(window: UiWindow) -> Result<Started, WinError> {
     let exe = helper_path().ok_or(WinError::new("facet-ui: find facet.exe's folder", E_FAIL.0))?;
-    snip_win::relaunch_id(&exe, &[window.word()])
+    snip_win::relaunch_ids(&exe, &[window.word()])
 }
 
 /// The data folder `SNIP_DATA_DIR` names, which the helper inherits and names its single
@@ -167,6 +169,8 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    const HELPER: Started = Started { pid: 42, thread: 7 };
 
     fn failed() -> WinError {
         WinError::new("test", E_FAIL.0)
@@ -191,7 +195,7 @@ mod tests {
                 |_| panic!("{word:?} hands on no right to the foreground"),
                 || {
                     spawned.set(true);
-                    Ok(7)
+                    Ok(HELPER)
                 },
             );
             assert!(handed.is_ok());
@@ -218,13 +222,13 @@ mod tests {
                         steps.borrow_mut().push("forward");
                         runs
                     },
-                    |pid| {
-                        assert_eq!(pid, 42, "only the started helper gets the right");
+                    |helper| {
+                        assert_eq!(helper, HELPER, "only the started helper gets the right");
                         steps.borrow_mut().push("grant");
                     },
                     || {
                         steps.borrow_mut().push("start");
-                        Ok(42)
+                        Ok(HELPER)
                     },
                 );
                 assert!(handed.is_ok());
