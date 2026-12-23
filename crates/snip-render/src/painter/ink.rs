@@ -2,7 +2,8 @@
 //!
 //! A stroke is cut into chunks of [`CHUNK`] segments (each chunk starts on the last point of
 //! the one before). Each finished chunk is kept by the target, keyed by its points, width,
-//! kind and the flattening tolerance of the scale it is drawn at: tessellated once into a
+//! kind and the flattening tolerance of the scale it is drawn at, that scale rounded up to a
+//! power of two ([`tolerance_at`]), so zooming in small steps keeps them: tessellated once into a
 //! Direct2D geometry realization when its curve has no tight turn, else as its geometry,
 //! stroked plainly each time. Direct2D makes a realization of a tight turn slowly (0.1 to
 //! 0.6 ms each, measured 2026-11-29 on a graphics card: 2-10 ms for a scribbled chunk, 150 ms
@@ -259,7 +260,7 @@ impl<'a> Painter<'a> {
         summary: Option<&Summary>,
         live: Option<&snip_draw::InkPoints>,
     ) {
-        let tolerance = TOLERANCE / self.scale().max(1e-3);
+        let tolerance = tolerance_at(self.scale());
         let style = if highlighter {
             self.target.res.flat.clone()
         } else {
@@ -473,6 +474,17 @@ fn key(hash: u64, len: usize, width: f32, highlighter: bool, tolerance: f32) -> 
     ]
 }
 
+/// The flattening tolerance, in picture pixels, of chunks drawn at `scale` target pixels to
+/// a picture pixel: [`TOLERANCE`] on the target at `scale` rounded up to a power of two, so
+/// the curve is never further than that from its true line, and a zoom that stays within
+/// one power of two uses the chunks kept (Microsoft's advice for geometry realizations under
+/// a changing scale: make them again only after a 2x change). At a power of two (the
+/// overlay, a flattening, 100 %) it is exactly the target's tolerance there.
+pub(crate) fn tolerance_at(scale: f32) -> f32 {
+    let up = scale.max(1e-3).log2().ceil().exp2();
+    TOLERANCE / up
+}
+
 /// The smallest rectangle around `points`, grown by `by`.
 fn around(points: &[PointF], by: f32) -> RectF {
     let mut r = RectF {
@@ -537,5 +549,21 @@ mod tests {
         ] {
             assert_eq!(has_tight_turn(points, width), tight, "{name}");
         }
+    }
+
+    /// The tolerance is the target's own at a power of two (a flattening, the overlay), is
+    /// never coarser than it on the target, and is one value from just over one power of
+    /// two up to the next.
+    #[test]
+    fn the_tolerance_is_the_target_s_at_the_power_of_two_above_the_scale() {
+        assert_eq!(tolerance_at(1.0), TOLERANCE);
+        assert_eq!(tolerance_at(0.5), TOLERANCE * 2.0);
+        assert_eq!(tolerance_at(2.0), TOLERANCE / 2.0);
+        for k in 1..400 {
+            let scale = k as f32 * 0.01;
+            assert!(tolerance_at(scale) * scale <= TOLERANCE, "{scale}");
+        }
+        assert_eq!(tolerance_at(0.51), tolerance_at(0.99));
+        assert_eq!(tolerance_at(1.01), tolerance_at(1.99));
     }
 }

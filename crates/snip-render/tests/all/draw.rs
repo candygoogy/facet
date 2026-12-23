@@ -293,6 +293,35 @@ fn a_long_stroke_repaints_from_kept_chunks_and_a_clip_draws_only_its_own() {
     );
 }
 
+/// Zooming within one power of two (the wheel's steps, a zoom gliding) repaints a drawing
+/// from the chunks it keeps; only a zoom past one makes them again, finer going in. Counted,
+/// not timed: made again at each zoom step, 200 strokes cost about 30 ms a step.
+#[test]
+fn zooming_within_a_power_of_two_keeps_the_ink_chunks() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 1000, h: 600 };
+    let d = doc(size, vec![long_stroke()]);
+    let mut t = r.offscreen(size).unwrap();
+    let chunks = 59_999_usize.div_ceil(snip_draw::INK_CHUNK);
+    let at = |t: &mut snip_render::Target, scale: f32| {
+        let mut pt = t.begin().unwrap();
+        pt.clear(WHITE);
+        let view = ViewTransform {
+            scale,
+            offset: PointF { x: 0.0, y: 0.0 },
+        };
+        paint_document(&mut pt, None, &d, None, None, view);
+        pt.finish().unwrap();
+        t.ink_chunk_counts().0
+    };
+    assert_eq!(at(&mut t, 0.55), chunks);
+    for scale in [0.6, 0.75, 0.9, 1.0] {
+        assert_eq!(at(&mut t, scale), chunks, "made again at {scale}");
+    }
+    assert_eq!(at(&mut t, 1.1), 2 * chunks, "finer past 100 %");
+    assert_eq!(at(&mut t, 1.8), 2 * chunks, "made again at 1.8");
+}
+
 #[test]
 fn a_drawn_stroke_s_points_are_read_once_however_often_it_is_painted() {
     // A frame's cost does not grow with the points drawn.

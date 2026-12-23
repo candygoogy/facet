@@ -117,6 +117,8 @@ use crate::vrr_pacer::VrrPacer;
 use crate::win_input::{MK_LBUTTON, client_point, copy_text_now, key_down, open_address_now};
 
 mod keys;
+#[cfg(test)]
+mod measure;
 mod scan_glow;
 mod unsaved;
 
@@ -805,6 +807,9 @@ struct State {
     /// everything).
     #[cfg(test)]
     presented: Option<Vec<Rect>>,
+    /// For tests that measure: each frame's paint and present time, in ms.
+    #[cfg(test)]
+    frame_ms: Vec<(f64, f64)>,
     backdrop: snip_render::Backdrop,
     /// A message's toast under the command row ([`bar_toast`]), as the overlay's beside its
     /// bars, while it shows.
@@ -1284,6 +1289,8 @@ impl Editor {
             scheduled: None,
             #[cfg(test)]
             presented: None,
+            #[cfg(test)]
+            frame_ms: Vec::new(),
             backdrop: snip_render::Backdrop::new(0.0),
             toast: None,
             copied: CopiedCheck::default(),
@@ -6112,7 +6119,11 @@ impl State {
         } else {
             self.zoom_glide = None;
         }
+        #[cfg(test)]
+        let paint_t = Instant::now();
         let painted = self.paint_into(&mut target, parts);
+        #[cfg(test)]
+        let paint_ms = paint_t.elapsed().as_secs_f64() * 1000.0;
         (self.zoom, self.pan) = landed;
         #[cfg(test)]
         {
@@ -6126,6 +6137,11 @@ impl State {
             (None, true) => target.present_immediate(),
             (None, false) => target.present(),
         });
+        #[cfg(test)]
+        self.frame_ms.push((
+            paint_ms,
+            paint_t.elapsed().as_secs_f64() * 1000.0 - paint_ms,
+        ));
         let present_ts = if immediate || self.pacer.is_vrr_active() {
             self.pacer_now()
         } else {
