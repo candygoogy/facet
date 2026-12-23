@@ -391,8 +391,8 @@ impl Inner {
     }
 
     /// Whether a row, the switch or the thumb still moves at `now`.
-    fn parts_moving(&self, now: Instant) -> bool {
-        self.looks.running(now) || self.parts.running(now, self.animate)
+    fn moving(&self, now: Instant) -> bool {
+        self.switch_moving(now) || self.looks.running(now) || self.parts.running(now, self.animate)
     }
 
     /// The knob goes to where `paused` puts it, from where it is.
@@ -636,7 +636,7 @@ impl TrayMenuWindow {
         };
         if let Ok(mut inner) = window.shared.inner.try_borrow_mut() {
             // On error, dropping `window` hides the window and destroys it.
-            paint(&mut inner)?;
+            paint(&mut inner, Instant::now())?;
         }
         if let Some(a) = &window.shared.a11y {
             a.describe(hwnd, &Described::Menu, None);
@@ -739,7 +739,7 @@ impl TrayMenuWindow {
             return None;
         }
         let inner = self.shared.inner.try_borrow().ok()?;
-        needs_frame(&inner).then(transient::request_frame)
+        needs_frame(&inner, Instant::now()).then(transient::request_frame)
     }
 
     /// Makes the next frame when `signalled` is the frame clock's handle from
@@ -763,10 +763,11 @@ impl TrayMenuWindow {
             let Ok(mut inner) = self.shared.inner.try_borrow_mut() else {
                 return;
             };
-            if !needs_frame(&inner) {
+            let now = Instant::now();
+            if !needs_frame(&inner, now) {
                 return;
             }
-            tick(&mut inner, hwnd)
+            tick(&mut inner, hwnd, now)
         };
         if ended {
             finish(&self.shared);
@@ -780,9 +781,8 @@ impl Drop for TrayMenuWindow {
     }
 }
 
-fn needs_frame(inner: &Inner) -> bool {
-    let now = Instant::now();
-    inner.phase.moving() || inner.stale || inner.switch_moving(now) || inner.parts_moving(now)
+fn needs_frame(inner: &Inner, now: Instant) -> bool {
+    inner.phase.moving() || inner.stale || inner.moving(now)
 }
 
 /// The radius of the opacity slider's thumb's accent centre for `menu`'s state, in DIPs.
@@ -825,8 +825,7 @@ impl MenuParts {
 
 /// One frame: fades and moves the window while it enters or leaves, and paints when
 /// something changed. True when the menu has ended (its leave is over, or painting failed).
-fn tick(inner: &mut Inner, hwnd: HWND) -> bool {
-    let now = Instant::now();
+fn tick(inner: &mut Inner, hwnd: HWND, now: Instant) -> bool {
     if inner.phase.moving() {
         let f = menu_frame(inner.phase, now, inner.animate, inner.slide);
         inner.opacity = f.opacity;
@@ -842,16 +841,12 @@ fn tick(inner: &mut Inner, hwnd: HWND) -> bool {
             }
         }
     }
-    if inner.switch_moving(now) || inner.parts_moving(now) {
-        inner.stale = true;
-    }
-    inner.stale && paint(inner).is_err()
+    (inner.stale || inner.moving(now)) && paint(inner, now).is_err()
 }
 
-/// Paints the menu and shows it. A failure marks the window broken, so it is not kept.
-fn paint(inner: &mut Inner) -> Result<(), WinError> {
-    inner.stale = false;
-    let now = Instant::now();
+/// Paints the menu as it is at `now` and shows it. A failure marks the window broken, so it
+/// is not kept.
+fn paint(inner: &mut Inner, now: Instant) -> Result<(), WinError> {
     let switch = inner.switch_at(now);
     let line = inner.switch_over(now, LINE_FADE);
     for &(item, _) in &inner.menu.rows {
@@ -859,6 +854,9 @@ fn paint(inner: &mut Inner) -> Result<(), WinError> {
     }
     let fades: Vec<(TrayItem, ControlState, f32)> = inner.looks.blending(now).collect();
     let (knob, thumb) = inner.parts_at(now);
+    // Painted moving, it is painted once more: the last frame of a motion falls short of
+    // where it lands.
+    inner.stale = inner.moving(now);
     let Inner {
         host,
         menu,
@@ -1389,8 +1387,6 @@ mod tests {
         assert!(menu_frame(leave, t0, false, 8.0).done);
     }
 
-    /// A pin's menu, shown at rest, in a window that is made hidden and never shown, with
-    /// Animation effects off (each motion ends at its next frame).
     /// The pin menu's opacity slider answers as every slider: pressed while hovered at
     /// 20 ms and let go at 40, its thumb's accent centre (6, 7 and 5 DIPs at rest) moves on
     /// from what shows at each change, frame by frame at 60 and 240 Hz (it jumped to each
@@ -1441,6 +1437,8 @@ mod tests {
         }
     }
 
+    /// A pin's menu, shown at rest, in a window that is made hidden and never shown, with
+    /// Animation effects off (each motion ends at its next frame).
     fn hidden_menu(renderer: &Renderer, slot: &HostSlot) -> TrayMenuWindow {
         let content = TrayMenuContent {
             pin_opacity: Some(100),
@@ -1524,5 +1522,52 @@ mod tests {
         assert!(new.under.borrow().is_none(), "gone at its last frame");
         assert!(new.is_open() && new.frame_waits().is_none());
         assert!(slot.borrow().is_some());
+    }
+
+    /// The switch, a row the pointer left and the opacity slider's thumb end at a frame that
+    /// shows them settled, not a step short of it until the menu's next change.
+    #[test]
+    fn the_tray_menu_s_switch_rows_and_thumb_come_to_rest() {
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let slot = HostSlot::default();
+        snip_render::assert_last_frame_is_settled(
+            "the tray menu",
+            Duration::from_millis(600),
+            // The knob and its line off, the thumb hovered, no row still blending.
+            &(0.0, 0.0, 7.0, 0),
+            || {
+                let menu = hidden_menu(&renderer, &slot);
+                let now = {
+                    let mut inner = menu.shared.inner.borrow_mut();
+                    let inner = &mut *inner;
+                    inner.animate = true;
+                    inner.looks = Looks::new(true, row_pace);
+                    let left = inner.menu.rows[0].0;
+                    assert_ne!(left, TrayItem::PinOpacity);
+                    inner.menu.highlight = Some(left);
+                    paint(inner, Instant::now()).unwrap();
+                    inner.menu.highlight = Some(TrayItem::PinOpacity);
+                    inner.slide_switch(true);
+                    inner.switch.2
+                };
+                ((menu, (1.0, 1.0, 0.0, usize::MAX)), now)
+            },
+            |(menu, drawn), now| {
+                let hwnd = menu.shared.hwnd.get().unwrap();
+                let mut inner = menu.shared.inner.borrow_mut();
+                if !needs_frame(&inner, now) {
+                    return None;
+                }
+                assert!(!tick(&mut inner, hwnd, now));
+                let thumb = inner.parts_at(now).1;
+                *drawn = (
+                    inner.switch_at(now),
+                    inner.switch_over(now, LINE_FADE),
+                    thumb,
+                    inner.looks.blending(now).count(),
+                );
+                Some(*drawn)
+            },
+        );
     }
 }
