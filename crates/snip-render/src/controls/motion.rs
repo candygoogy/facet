@@ -1978,10 +1978,8 @@ mod tests {
         text_menu(false, Point { x: 100, y: 100 }, monitor().bounds, 100)
     }
 
-    /// A content dialog follows WinUI's ContentDialog frame by frame at 60 and 240 Hz:
-    /// opacity linear over 83 ms each way; its scale settles from 1.05 over 250 ms and grows
-    /// back over 167 ms, both on (0, 0, 0, 1); once faded out it asks for no more frames.
-    /// Turned back half-way, every part goes on from what was shown.
+    /// What moves as it comes or goes fades evenly over 83 ms while its slide keeps its own
+    /// time; what only fades takes 167 ms; frame by frame at 60 and 240 Hz.
     #[test]
     fn what_moves_fades_over_83_ms_and_what_only_fades_keeps_167() {
         let ms = |d: Duration| d.as_secs_f32() * 1000.0;
@@ -2037,6 +2035,10 @@ mod tests {
         }
     }
 
+    /// A content dialog follows WinUI's ContentDialog frame by frame at 60 and 240 Hz:
+    /// opacity linear over 83 ms each way; its scale settles from 1.05 over 250 ms and grows
+    /// back over 167 ms, both on (0, 0, 0, 1); once faded out it asks for no more frames.
+    /// Turned back half-way, every part goes on from what was shown.
     #[test]
     fn a_dialog_scales_and_fades_like_winui_s_content_dialog() {
         let ms = |d: Duration| d.as_secs_f32() * 1000.0;
