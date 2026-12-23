@@ -7,8 +7,10 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use gpui::{Modifiers, TestAppContext, VisualTestContext, px, size};
+use snip_geometry::design::motion as table;
 use snip_ipc::Request;
 use snip_settings::Settings;
 use snip_ui::client::{SettingsStore, Tell};
@@ -17,6 +19,7 @@ use snip_ui::first_run::{
 };
 use snip_ui::settings::setting_selector;
 use snip_ui::widgets::drill;
+use snip_ui::widgets::motion::open_at;
 
 /// What Core leaves on a fresh install before the page opens.
 const FRESH: &str = "[general]\nfirst_run_done = false\n";
@@ -72,6 +75,47 @@ fn draw(cx: &mut VisualTestContext) {
         window.refresh();
         window.draw(cx).clear(cx);
     });
+}
+
+/// The rows' entrance against the motion table: each rises the page's 8 DIPs over 180 ms on
+/// the open curve, 14 ms after the one before, the sixth and all after it together, and the
+/// last is in place at the table's normal 250 ms.
+#[test]
+fn the_rows_rise_in_one_after_the_other_by_the_motion_table() {
+    let ms = Duration::from_millis;
+    assert_eq!(drill::stagger_end(), ms(table::NORMAL_MS));
+    assert_eq!(drill::STAGGER_RISE, table::PAGE_RISE_DIP);
+    assert_eq!(
+        (drill::STAGGER_STEP, drill::STAGGER_MAX, drill::STAGGER_SPAN),
+        (ms(14), 6, ms(180))
+    );
+    let at = |ix, t| drill::stagger(ix, ms(t));
+    let waiting = (0.0, drill::STAGGER_RISE);
+    assert_eq!(at(0, 0), waiting);
+    assert_eq!(at(1, 13), waiting, "the second waits 14 ms");
+    assert_eq!(at(5, 69), waiting, "the sixth waits 70 ms");
+    assert!(at(1, 35).0 > 0.0 && at(1, 35).1 < drill::STAGGER_RISE);
+    for ix in 0..8 {
+        let delay = 14 * (ix as u64).min(5);
+        // The curve of the table, at a quarter, half and three quarters of its time.
+        for t in [45, 90, 135] {
+            let e = open_at(t as f32 / 180.0);
+            let (opacity, rise) = at(ix, delay + t);
+            assert!(
+                (opacity - e).abs() < 1e-3
+                    && (rise - table::PAGE_RISE_DIP * (1.0 - e)).abs() < 1e-3,
+                "row {ix} at {t} ms: {opacity}, {rise}"
+            );
+        }
+        let (opacity, rise) = at(ix, delay + 180);
+        assert!(
+            (opacity - 1.0).abs() < 1e-3 && rise.abs() < 1e-3,
+            "row {ix} is in place: {opacity}, {rise}"
+        );
+    }
+    for t in [0, 90, 180, 240] {
+        assert_eq!(at(5, t), at(20, t), "the rest come with the sixth");
+    }
 }
 
 /// From its first frame the page rises into place (its rows one after the other) while the

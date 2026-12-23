@@ -2138,6 +2138,48 @@ enum PinFlat {
     },
 }
 
+/// A flattening for a pin on its way back from the graphics card ([`App::pin_flattens`]).
+struct PinWork {
+    what: PinFlat,
+    work: Flattening,
+    /// The bands back at the last look ([`Flattening::arrived`]).
+    arrived: usize,
+    /// When the card last gave something back: a band, or at first the start.
+    since: Instant,
+}
+
+impl PinWork {
+    fn new(what: PinFlat, work: Flattening) -> PinWork {
+        PinWork {
+            what,
+            work,
+            arrived: 0,
+            since: Instant::now(),
+        }
+    }
+
+    /// Whether the card has given nothing back for [`READ_LIMIT`] at `now`. A picture made in
+    /// bands may take longer than that in all: each band that comes starts the time again.
+    fn stuck(&mut self, now: Instant) -> bool {
+        let arrived = self.work.arrived();
+        if arrived != self.arrived {
+            self.arrived = arrived;
+            self.since = now;
+        }
+        now.saturating_duration_since(self.since) >= READ_LIMIT
+    }
+
+    /// The picture if it is back, without waiting, unless the card is stuck: then waiting,
+    /// for a picture made in bands only for its next one.
+    fn take(&mut self, now: Instant) -> Result<Option<Bitmap>, WinError> {
+        if self.stuck(now) {
+            self.work.wait_next()
+        } else {
+            self.work.poll()
+        }
+    }
+}
+
 /// The picture [`App::fit_large_pin`] scales down.
 enum LargePin {
     /// Flattened with its drawing.
@@ -2390,8 +2432,8 @@ pub struct App {
     /// woke the loop for may be done, so the loop looks again instead of waiting.
     woken: bool,
     /// Pictures pinned from an editor, on their way back from the graphics card for the
-    /// pin's PNG ([`App::poll_pin_flattens`]), with when each started.
-    pin_flattens: Vec<(PinFlat, Flattening, Instant)>,
+    /// pin's PNG ([`App::poll_pin_flattens`]).
+    pin_flattens: Vec<PinWork>,
     /// Pins' "Save as" on the saving thread: each job's number ([`PIN_SAVE`] and a count)
     /// and where its pin was, for the toast should it fail.
     pin_saves: Vec<(u64, Rect)>,
@@ -7716,7 +7758,7 @@ impl App {
             Ok(mut work) => {
                 work.wake_with(self.mailbox.waker());
                 self.pin_flattens
-                    .push((PinFlat::Large { editor, centre }, work, Instant::now()));
+                    .push(PinWork::new(PinFlat::Large { editor, centre }, work));
                 self.poll_pin_flattens();
             }
             Err(e) => error!("editor: cannot pin the picture: {e}"),
@@ -7870,8 +7912,7 @@ impl App {
             None,
         ) {
             Ok(work) => {
-                self.pin_flattens
-                    .push((PinFlat::Png(id), work, Instant::now()));
+                self.pin_flattens.push(PinWork::new(PinFlat::Png(id), work));
                 self.poll_pin_flattens();
             }
             Err(e) => warn!("pin: no PNG for its menu: {e}"),
@@ -7879,17 +7920,17 @@ impl App {
     }
 
     /// Takes the editors' pinned pictures that are back from the graphics card, without
-    /// waiting (past [`READ_LIMIT`], waiting), and encodes each as its pin's PNG.
+    /// waiting (waiting once the card is stuck: [`PinWork::take`]), and encodes each as its
+    /// pin's PNG.
     fn poll_pin_flattens(&mut self) {
+        self.poll_pin_flattens_at(Instant::now());
+    }
+
+    fn poll_pin_flattens_at(&mut self, now: Instant) {
         let mut i = 0;
-        while let Some((what, work, started)) = self.pin_flattens.get_mut(i) {
-            let what = *what;
-            let taken = if started.elapsed() >= READ_LIMIT {
-                work.wait()
-            } else {
-                work.poll()
-            };
-            match (taken, what) {
+        while let Some(pin) = self.pin_flattens.get_mut(i) {
+            let what = pin.what;
+            match (pin.take(now), what) {
                 (Ok(None), _) => i += 1,
                 (Ok(Some(bitmap)), PinFlat::Png(id)) => {
                     self.pin_flattens.swap_remove(i);
@@ -10670,6 +10711,100 @@ mod tests {
             fit_bitmap_side_of(&Bitmap::new(size(40, 30))).size,
             size(40, 30)
         );
+    }
+
+    /// A flattening of a very tall picture (ten bands) on its way for a pin, in a headless
+    /// Core, with the time it began by the test's clock.
+    fn app_with_tall_pin(dir: &Path) -> (App, Instant) {
+        let size = snip_geometry::Size { w: 16, h: 40_960 };
+        let picture = Bitmap::new(size);
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let image = renderer.image(&picture).unwrap();
+        let mut doc = Document::new(size);
+        doc.add(snip_draw::Object::Redaction(snip_draw::Redaction {
+            rect: snip_geometry::RectF {
+                left: 2.0,
+                top: 100.0,
+                right: 12.0,
+                bottom: 200.0,
+            },
+        }));
+        let whole = Region::Rect(Rect {
+            left: 0,
+            top: 0,
+            right: 16,
+            bottom: 40_960,
+        });
+        let at = Point { x: 0, y: 0 };
+        let work =
+            snip_render::start_flatten_image(&renderer, &picture, &image, &doc, at, &whole, None)
+                .unwrap();
+        let mut app = headless_app(dir);
+        let pin = PinWork::new(PinFlat::Png(PinId(1)), work);
+        let start = pin.since;
+        app.pin_flattens.push(pin);
+        (app, start)
+    }
+
+    /// A very tall picture on a slow card, each band 900 ms after the one before: longer in
+    /// all than [`READ_LIMIT`], but the card is working, so Core's thread is never held for
+    /// the bands still to come. (A look that does not wait takes the two bands already
+    /// painted at most.)
+    #[test]
+    fn a_slow_card_s_bands_never_hold_core_for_the_rest_of_a_tall_pin() {
+        let dir = app_test_path("tall-pin-slow");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut app, mut now) = app_with_tall_pin(&dir);
+        let mut before = 0;
+        let mut looks = 0;
+        while let Some(pin) = app.pin_flattens.first() {
+            let arrived = pin.work.arrived();
+            assert!(arrived <= before + 2, "from {before} to {arrived} bands");
+            if arrived != before {
+                now += Duration::from_millis(900);
+                before = arrived;
+            }
+            looks += 1;
+            assert!(looks < 60_000, "never came");
+            std::thread::sleep(Duration::from_micros(500));
+            app.poll_pin_flattens_at(now);
+        }
+        assert!(before >= 8, "the picture came after band {before} of 10");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A card that stops half-way is given up [`READ_LIMIT`] after the last band it gave, not
+    /// sooner and not later.
+    #[test]
+    fn a_card_that_hangs_half_way_through_a_tall_pin_is_given_up_after_the_limit() {
+        let dir = app_test_path("tall-pin-hangs");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut app, start) = app_with_tall_pin(&dir);
+        let last = start + Duration::from_millis(900);
+        for _ in 0..60_000 {
+            if app.pin_flattens[0].work.arrived() > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(500));
+            app.poll_pin_flattens_at(last);
+        }
+        assert!(app.pin_flattens[0].work.arrived() > 0, "no band came");
+        app.pin_flattens[0].work.hang_for_tests();
+        app.poll_pin_flattens_at(last);
+        app.poll_pin_flattens_at(last + READ_LIMIT - Duration::from_millis(1));
+        assert_eq!(app.pin_flattens.len(), 1, "given up too soon");
+        // The band given last may still be on the copy thread, which is not the card's fault.
+        for _ in 0..60_000 {
+            app.poll_pin_flattens_at(last + READ_LIMIT);
+            if app.pin_flattens.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(500));
+        }
+        assert!(app.pin_flattens.is_empty(), "never given up");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A clipboard picture is pinned centred on the work area at 100 %, or zoomed out to
