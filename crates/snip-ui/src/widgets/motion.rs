@@ -964,6 +964,13 @@ mod tests {
         assert!(decelerate_at(0.25) > 0.55);
         assert!(decelerate_at(0.5) > decelerate_at(0.25));
         assert_eq!(decelerate_at(1.0), 1.0);
+        // The scrollbar's and the navigation pill's timings come from the table, with the
+        // values they had as literals.
+        use crate::widgets::{nav, scrollbar};
+        assert_eq!(scrollbar::EXPAND_DURATION, Duration::from_millis(167));
+        assert_eq!(scrollbar::FADE_DURATION, Duration::from_millis(83));
+        assert_eq!(nav::PILL_LEAD, Duration::from_millis(200));
+        assert_eq!(nav::PILL_TRAIL, Duration::from_millis(300));
     }
 
     struct MotionHost {

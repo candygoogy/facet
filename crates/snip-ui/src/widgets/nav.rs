@@ -31,9 +31,10 @@ pub const PILL_RADIUS: f32 = 2.0;
 /// The gliding selection card's travel duration (250 ms).
 const PILL: Duration = REVEAL;
 /// The stretching accent pill's leading end (200 ms).
-pub const PILL_LEAD: Duration = Duration::from_millis(200);
+pub const PILL_LEAD: Duration = Duration::from_millis(snip_geometry::design::motion::PILL_LEAD_MS);
 /// The stretching accent pill's trailing end (300 ms).
-pub const PILL_TRAIL: Duration = Duration::from_millis(300);
+pub const PILL_TRAIL: Duration =
+    Duration::from_millis(snip_geometry::design::motion::PILL_TRAIL_MS);
 
 /// Vertical offset of item `index` (from 0) inside the navigation list.
 pub fn item_top(index: usize) -> f32 {
