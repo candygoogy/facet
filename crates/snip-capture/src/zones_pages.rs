@@ -24,9 +24,10 @@ pub(super) struct Part {
 /// The recording `text` as a document node for [`edge`], and its parts, read as the page
 /// reader's walk reads it ([`crate::uia`]): offscreen parts and tooltips left out with
 /// their subtrees, at most [`crate::uia::MAX_ELEMENTS`] parts and
-/// [`crate::uia::MAX_VISITS`] visits. With `peek`, an offscreen part one of whose first
-/// [`crate::uia::PEEK`] children is on screen stays as a wrapper without bounds or type
-/// (a body one viewport tall whose content overflows it), each child looked at a visit.
+/// [`crate::uia::MAX_VISITS`] visits. With `peek`, an offscreen child of a Document or of
+/// another such wrapper, one of whose first [`crate::uia::PEEK`] children is on screen with
+/// bounds, stays as a wrapper without bounds or type (a body one viewport tall whose content
+/// overflows it), each child looked at a visit.
 pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
     use crate::uia::{MAX_ELEMENTS, MAX_VISITS, PEEK};
     let rows: Vec<Vec<i64>> = text
@@ -41,6 +42,7 @@ pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
         }
     }
     let offscreen = |i: usize| rows[i][2] & 1 != 0;
+    let mut wrapper = vec![false; rows.len()];
     let mut nodes: Vec<(i32, N)> = Vec::new();
     let mut parts = Vec::new();
     // Recorded index to kept index: what the walk leaves out goes with its subtree.
@@ -70,12 +72,15 @@ pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
         if i > 0 && offscreen(i) {
             let limit = PEEK.min(MAX_VISITS - visits);
             let mut looked = 0;
+            let up = parent as usize;
             let shows = peek
+                && (up == 0 || wrapper[up] || rows[up][1] == 50_030)
                 && kids[i].iter().take(limit).any(|&k| {
                     looked += 1;
-                    !offscreen(k)
+                    on_screen(&rows[k])
                 });
             visits += looked;
+            wrapper[i] = shows;
             if !shows {
                 kept.push(None);
                 continue;
@@ -143,6 +148,11 @@ pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
     doc.control = DOCUMENT;
     doc.rect = RENDERER;
     (doc, parts)
+}
+
+/// A recorded part on screen with bounds.
+fn on_screen(row: &[i64]) -> bool {
+    row[2] & 1 == 0 && row[4] < row[6] && row[5] < row[7]
 }
 
 pub(super) fn layout_of(name: &'static str, text: &str) -> Layout {
@@ -534,15 +544,18 @@ fn zone_pages_lose_no_control() {
         .collect();
     names.sort();
     let (mut out, mut checked) = (String::new(), 0);
-    let (mut lost, mut replay) = (0, 0);
+    let (mut lost, mut replay, mut visits) = (0, 0, 0);
     let (mut painted, mut painted_bare) = (0, 0);
     for path in names {
         let text = std::fs::read_to_string(&path).unwrap();
         let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
         let name: &'static str = Box::leak(stem.clone().into_boxed_str());
-        if let Err(e) = replay_matches_walk(&text) {
-            replay += 1;
-            let _ = writeln!(out, "{stem}: the replay differs from the walk: {e}");
+        match replay_matches_walk(&text) {
+            Ok(n) => visits += n,
+            Err(e) => {
+                replay += 1;
+                let _ = writeln!(out, "{stem}: the replay differs from the walk: {e}");
+            }
         }
         let layout = layout_of(name, &text);
         for scale in [100, 150, 200] {
@@ -586,7 +599,7 @@ fn zone_pages_lose_no_control() {
     }
     let _ = writeln!(
         out,
-        "states checked {checked}: lost {lost}, painted but lost {painted} (without the rule {painted_bare}), replays differing {replay}"
+        "states checked {checked}: lost {lost}, painted but lost {painted} (without the rule {painted_bare}), replays differing {replay}, visits {visits}"
     );
     std::fs::write(dir.join("lost.txt"), &out).unwrap();
     assert_eq!((lost, replay), (0, 0), "\n{out}");
@@ -594,8 +607,8 @@ fn zone_pages_lose_no_control() {
 
 /// Whether [`document_of`] keeps what the page reader's walk keeps from the recording
 /// `text`, read through a cache that answers as Edge did: the same parts in the same order
-/// with the same parents and types.
-fn replay_matches_walk(text: &str) -> Result<(), String> {
+/// with the same parents and types. Gives the walk's visits.
+fn replay_matches_walk(text: &str) -> Result<usize, String> {
     let rows: Vec<Vec<i64>> = text
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -608,18 +621,21 @@ fn replay_matches_walk(text: &str) -> Result<(), String> {
         }
     }
     let offscreen = |i: usize| rows[i][2] & 1 != 0;
+    let visits = std::cell::Cell::new(0usize);
     let walked = crate::uia::walk(
         &0usize,
         None,
         |&i| Some(kids[i].iter().map(|&k| Some(k))),
         |&i| {
+            visits.set(visits.get() + 1);
             (!offscreen(i) && rows[i][1] != 50_022).then_some((rows[i][1] as u16, Rect::default()))
         },
         |&i, limit, looked| {
             offscreen(i)
                 && kids[i].iter().take(limit).any(|&k| {
                     *looked += 1;
-                    !offscreen(k)
+                    visits.set(visits.get() + 1);
+                    on_screen(&rows[k])
                 })
         },
         || false,
@@ -633,7 +649,7 @@ fn replay_matches_walk(text: &str) -> Result<(), String> {
     let (_, parts) = document_of(text, true);
     let replayed: Vec<(i32, u16)> = parts[1..].iter().map(|p| (p.parent, p.control)).collect();
     match walked.iter().zip(&replayed).position(|(a, b)| a != b) {
-        None if walked.len() == replayed.len() => Ok(()),
+        None if walked.len() == replayed.len() => Ok(visits.get()),
         at => Err(format!(
             "walk {} parts, replay {}, first difference at {at:?}",
             walked.len(),
@@ -645,6 +661,75 @@ fn replay_matches_walk(text: &str) -> Result<(), String> {
 #[test]
 fn the_replay_keeps_what_the_walk_keeps_in_the_recorded_pages() {
     for (name, text, _) in RECORDED {
-        assert_eq!(replay_matches_walk(text), Ok(()), "{name}");
+        if let Err(e) = replay_matches_walk(text) {
+            panic!("{name}: {e}");
+        }
+    }
+}
+
+/// A table of `rows` rows of 8 cells, 30 DIP a row, scrolled until row `first` is at the
+/// page's top: as the page reader's walk reads it, a row in view lights.
+#[test]
+fn a_long_table_scrolled_far_down_keeps_its_zones() {
+    let area = to_rect(RENDERER, 100);
+    let window = to_rect([0, 0, 1600, 1000], 100);
+    for (rows, first) in [(300, 250), (1000, 950), (3000, 2900)] {
+        let mut parts = vec![
+            (None, DOCUMENT, RENDERER),
+            (
+                Some(0),
+                50_036,
+                [100, 80 - 30 * first, 1500, 80 + 30 * (rows - first)],
+            ),
+        ];
+        for i in 0..rows {
+            let top = 80 + 30 * (i - first);
+            parts.push((Some(1), DATA_ITEM, [100, top, 1500, top + 30]));
+            let row = parts.len() - 1;
+            for c in 0..8 {
+                let left = 100 + 175 * c;
+                parts.push((Some(row), DATA_ITEM, [left, top, left + 175, top + 30]));
+            }
+        }
+        let mut kids: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
+        for (i, p) in parts.iter().enumerate() {
+            if let Some(q) = p.0 {
+                kids[q].push(i);
+            }
+        }
+        let shows = |i: usize| to_rect(parts[i].2, 100).intersect(&area).is_some();
+        // The walk starts above the Document, as at the renderer's window.
+        let top = parts.len();
+        let mut read = crate::uia::walk(
+            &top,
+            None,
+            |&i| {
+                let own = if i == top { &[0][..] } else { &kids[i][..] };
+                Some(own.iter().map(|&k| Some(k)))
+            },
+            |&i| shows(i).then(|| (parts[i].1, to_rect(parts[i].2, 100))),
+            |&i, limit, looked| {
+                !shows(i)
+                    && kids[i].iter().take(limit).any(|&k| {
+                        *looked += 1;
+                        shows(k)
+                    })
+            },
+            || false,
+        )
+        .map_err(|_| "the walk failed")
+        .unwrap();
+        assert!(!read.truncated, "{rows} rows at {first}: cut short");
+        let zones = parts_from_raw(&mut read.parts, area, &[], 100, true);
+        let (tree, _) = page_tree(window, area, window, Vec::new(), zones, 100.into())
+            .map_err(|_| "no page tree")
+            .unwrap();
+        let want = to_rect([100, 80 + 30 * 14, 1500, 80 + 30 * 15], 100);
+        // The row or its cell, whichever the wheel starts at.
+        let got = pick_at(&tree, to_point([700, 515], 100), 100).0;
+        assert!(
+            got.is_some_and(|r| (r.top, r.bottom) == (want.top, want.bottom)),
+            "{rows} rows at {first}: {got:?}"
+        );
     }
 }
