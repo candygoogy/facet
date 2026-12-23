@@ -20,6 +20,8 @@ use snip_stitch::Step;
 pub(crate) struct Policy {
     /// The automatic step in physical pixels: a third of the clear height.
     pub step: f64,
+    /// Available pixels before accounting for the actual sticky layout.
+    clear_height: f64,
     /// Quiet time after the last position change before a capture counts.
     pub quiet: Duration,
     /// The gap between captures while settling.
@@ -38,6 +40,7 @@ impl Policy {
     /// The trial's values, with `clear_height` the frame height in physical pixels.
     pub(crate) fn new(clear_height: u32) -> Policy {
         Policy {
+            clear_height: f64::from(clear_height),
             step: (f64::from(clear_height) / 3.0).floor().max(1.0),
             quiet: Duration::from_millis(250),
             capture_gap: Duration::from_millis(50),
@@ -190,8 +193,6 @@ pub(crate) struct ScrollFlow {
     last_position: Option<f64>,
     /// Matching captures in a row since the last change.
     still: u8,
-    /// Expected position after an automatic move, to tell the user's own moves apart.
-    expected: Option<f64>,
     /// Greatest accepted position.
     frontier: Option<f64>,
     /// Position of the last push, so a hand run pushes only what moved.
@@ -212,7 +213,6 @@ impl ScrollFlow {
             changed_at: now,
             last_position: None,
             still: 0,
-            expected: None,
             frontier: None,
             pushed_at: None,
             last_seen: None,
@@ -241,7 +241,6 @@ impl ScrollFlow {
                     self.phase = Phase::Auto;
                     self.wait = Wait::Settle;
                     self.retry = Retry::None;
-                    self.expected = self.last_position;
                     self.still = 0;
                 }
             }
@@ -256,7 +255,6 @@ impl ScrollFlow {
         if self.phase == Phase::Auto {
             self.phase = Phase::Hand;
             self.wait = Wait::Settle;
-            self.expected = None;
             self.still = 0;
         }
     }
@@ -278,6 +276,7 @@ impl ScrollFlow {
     }
 
     fn seen(&mut self, now: Instant, seen: Seen) -> Command {
+        let had_position = self.last_position.is_some();
         let moved = self
             .last_position
             .is_none_or(|p| (p - seen.position).abs() >= 0.5);
@@ -300,10 +299,10 @@ impl ScrollFlow {
             self.still = 0;
         }
         let settled = seen.stable
-            && self.still + 1 >= self.policy.still_captures
+            && self.still.saturating_add(1) >= self.policy.still_captures
             && now.duration_since(self.changed_at) >= self.policy.quiet;
         match self.phase {
-            Phase::Auto => self.seen_auto(now, seen, moved, settled),
+            Phase::Auto => self.seen_auto(now, seen, had_position && moved, settled),
             Phase::Hand | Phase::Lost => {
                 let fresh = self
                     .pushed_at
@@ -326,10 +325,26 @@ impl ScrollFlow {
                 sent,
                 repeated,
             } => {
-                if (seen.position - from).abs() >= 0.5 {
-                    self.wait = Wait::Settle;
-                    self.expected = Some(target.min(seen.extent));
-                    return Command::Wait(self.policy.capture_gap);
+                let delta = seen.position - from;
+                if delta.abs() >= 0.5 {
+                    // A wheel message can animate through several reports and
+                    // land on either side of the target. Keep the command in
+                    // flight until a settled capture, never assume its offset.
+                    if delta.is_sign_positive() != (target > from) {
+                        self.enter_hand();
+                        return Command::Wait(self.policy.capture_gap);
+                    }
+                    if !settled {
+                        return self.wait_for_settle(now);
+                    }
+                    // Two rows are the minimum for a vertical detail check.
+                    // The stitcher still has to prove the actual clear overlap.
+                    if delta.abs().round() + 2. > self.policy.clear_height {
+                        return self.end(End::Early(Why::Lost));
+                    }
+                    self.pending_since = None;
+                    self.wait = Wait::Push;
+                    return Command::Push;
                 }
                 if now.duration_since(sent) < self.policy.move_max {
                     return Command::Wait(self.policy.capture_gap);
@@ -350,25 +365,15 @@ impl ScrollFlow {
                 self.end(End::Early(Why::Stuck))
             }
             Wait::Settle | Wait::Pending { .. } | Wait::Bottom { .. } => {
-                // A move nobody asked for is the user's.
-                if moved
-                    && self
-                        .expected
-                        .is_some_and(|e| (e - seen.position).abs() > 1.5)
-                {
+                // No command is outstanding here, including during an
+                // in-place retry or the two bottom confirmations.
+                if moved {
                     self.enter_hand();
                     return Command::Wait(self.policy.capture_gap);
                 }
                 if !settled {
-                    if now.duration_since(self.changed_at)
-                        > self.policy.settle_max + self.policy.quiet
-                        && !seen.stable
-                    {
-                        return self.end(End::Early(Why::Unsettled));
-                    }
-                    return Command::Wait(self.policy.capture_gap);
+                    return self.wait_for_settle(now);
                 }
-                self.expected = Some(seen.position);
                 match self.wait {
                     Wait::Bottom { left } => {
                         if left <= 1 {
@@ -397,6 +402,13 @@ impl ScrollFlow {
             }
             Wait::Push => Command::Wait(self.policy.capture_gap),
         }
+    }
+
+    fn wait_for_settle(&mut self, now: Instant) -> Command {
+        if now.duration_since(self.changed_at) > self.policy.settle_max + self.policy.quiet {
+            return self.end(End::Early(Why::Unsettled));
+        }
+        Command::Wait(self.policy.capture_gap)
     }
 
     fn pushed(&mut self, now: Instant, step: Step, pending: bool) -> Command {
@@ -483,7 +495,6 @@ impl ScrollFlow {
             sent: now,
             repeated: false,
         };
-        self.expected = Some(target);
         Command::ScrollTo(target)
     }
 }
@@ -663,15 +674,16 @@ mod tests {
 
     #[test]
     fn a_move_nobody_asked_for_is_the_users() {
-        let mut page = Page::new(3000.0);
+        let mut page = Page::new(300.0);
         let mut flow = ScrollFlow::new(policy(), true, page.now);
         let mut jumped = false;
         let mut moves = 0;
         let end = page.run(&mut flow, 10_000, |p, f| {
-            if !jumped && p.pushes.len() == 1 && p.target.is_none() && p.moves.len() == 1 {
-                // The page landed somewhere else than Facet asked.
+            if !jumped && p.pushes.len() == 2 && p.target.is_none() && p.moves.len() == 1 {
+                // The automatic move finished. While confirming the bottom
+                // the user moved the page back, with no command outstanding.
                 jumped = true;
-                p.position = 1234.0;
+                p.position = 250.0;
             }
             if jumped && f.phase() == Phase::Hand && moves == 0 {
                 moves = p.moves.len();
@@ -809,5 +821,69 @@ mod tests {
             flow.on(start + Duration::from_millis(50), Input::Seen(grown)),
             Command::End(End::Early(Why::Changed))
         );
+    }
+
+    fn sample(position: f64) -> Seen {
+        Seen {
+            position,
+            extent: 5000.,
+            stable: true,
+            still: true,
+        }
+    }
+
+    #[test]
+    fn animated_landings_use_the_measured_position_until_overlap_runs_out() {
+        for delta in [
+            1., 133., 266., 300., 399., 450., 798., 898., 899., 900., 1234.,
+        ] {
+            let start = Instant::now();
+            let mut f = ScrollFlow::new(policy(), true, start);
+            f.last_position = Some(0.);
+            f.frontier = Some(0.);
+            assert_eq!(f.send_move(start, 0., 300.), Command::ScrollTo(300.));
+            for (i, p) in [delta / 4., delta / 2., delta].into_iter().enumerate() {
+                let cmd = f.on(
+                    start + Duration::from_millis(i as u64 * 50),
+                    Input::Seen(sample(p)),
+                );
+                assert!(matches!(cmd, Command::Wait(_)));
+                assert_eq!(f.phase(), Phase::Auto, "during animation to {delta}");
+            }
+            let mut cmd = Command::Capture;
+            for k in 3..=7 {
+                cmd = f.on(
+                    start + Duration::from_millis(k * 50),
+                    Input::Seen(sample(delta)),
+                );
+            }
+            if delta >= 899. {
+                assert_eq!(cmd, Command::End(End::Early(Why::Lost)));
+            } else {
+                assert_eq!(cmd, Command::Push);
+                assert_eq!(
+                    f.on(
+                        start + Duration::from_millis(350),
+                        Input::Pushed {
+                            step: Step::Accepted(delta as usize),
+                            pending: false
+                        }
+                    ),
+                    Command::ScrollTo(delta + 300.)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn opposite_motion_is_hand_even_during_an_automatic_return() {
+        for (target, actual) in [(600., 167.), (0., 433.)] {
+            let now = Instant::now();
+            let mut f = ScrollFlow::new(policy(), true, now);
+            f.last_position = Some(300.);
+            f.send_move(now, 300., target);
+            f.on(now, Input::Seen(sample(actual)));
+            assert_eq!(f.phase(), Phase::Hand);
+        }
     }
 }
