@@ -20,5 +20,5 @@ pub use names::{Kind, LocalTime, file_name, unique_path};
 pub use save::{
     SaveOutcome, SaveStage, auto_save, encode_for_file, format_of, save_as_dialog,
     save_as_dialog_in, save_encoded, save_encoded_replacing, save_gif_dialog, save_video_dialog,
-    write_unique,
+    sweep_leftovers, write_unique,
 };

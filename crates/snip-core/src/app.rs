@@ -1148,6 +1148,7 @@ impl SaveWorker {
         let thread = std::thread::Builder::new()
             .name("snip-save".into())
             .spawn(move || {
+                let mut swept = false;
                 for job in rx {
                     let started = Instant::now();
                     let outcome = save(&job, |pin, png, thumb| {
@@ -1157,6 +1158,12 @@ impl SaveWorker {
                     });
                     done.change(|n| n.saturating_sub(1));
                     log_save(&job, &outcome, started);
+                    if let (SaveTarget::Auto { folder, .. }, SaveOutcome::Saved(_), false) =
+                        (&job.target, &outcome, swept)
+                    {
+                        swept = true;
+                        sweep_leftover_saves(folder.clone());
+                    }
                     post(Event::Saved {
                         capture: job.capture,
                         outcome,
@@ -1192,6 +1199,28 @@ impl Drop for SaveWorker {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// Removes, on a thread of its own, the temporaries that a killed or crashed Facet left in
+/// the screenshots folder. After a run's first automatic save: the start pays nothing, and
+/// the folder is there.
+fn sweep_leftover_saves(folder: PathBuf) {
+    let spawned = std::thread::Builder::new()
+        .name("snip-sweep".into())
+        .spawn(move || {
+            // Only a process known to have ended: one that cannot be opened may still run.
+            let ended = |pid| snip_win::liveness(pid) == snip_win::Liveness::Ended;
+            let removed = snip_output::sweep_leftovers(&folder, &ended);
+            if removed > 0 {
+                info!(
+                    removed,
+                    "saves: temporaries left by an ended process removed"
+                );
+            }
+        });
+    if let Err(e) = spawned {
+        warn!("saves: cannot start the sweep of leftovers: {e}");
     }
 }
 
@@ -9583,6 +9612,45 @@ mod tests {
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
         assert!(saved);
+    }
+
+    /// What a killed Facet left of a save goes from the screenshots folder after the first
+    /// automatic save, not at the start.
+    #[test]
+    fn the_first_automatic_save_sweeps_what_a_killed_save_left() {
+        let dir = app_test_path("save-sweep");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Process ids are multiples of four, so this one is never in use.
+        let leftover = dir.join("~Screenshot.png.4294967293-0.facet-tmp");
+        let file = std::fs::File::create(&leftover).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(7 * 60 * 60))
+            .unwrap();
+        drop(file);
+        let mut app = headless_app(&dir);
+        assert!(leftover.exists());
+        let sent = app.send_save(SaveJob {
+            capture: 100,
+            picture: SavePicture::Encode(
+                Arc::new(Bitmap::new(snip_geometry::Size { w: 8, h: 8 })),
+                ImageFormat::Png,
+            ),
+            target: SaveTarget::Auto {
+                folder: dir.clone(),
+                name: "Screenshot.png".to_owned(),
+            },
+            pin: None,
+        });
+        assert!(sent);
+        // The sweep has a thread of its own that nothing waits for.
+        let started = Instant::now();
+        while leftover.exists() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
+        let left = leftover.exists();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!left);
     }
 
     /// Pause and the first run's end are kept for the next start while another value of the
