@@ -74,7 +74,7 @@ use snip_win::{
     take_foreground_on_helper,
 };
 use tracing::{debug, info, warn};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient, ValidateRect};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -1871,8 +1871,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             && let Some(cell) = ptr.as_ref()
         {
             snip_win::invalidate_monitors_cache();
-            // SAFETY: for WM_DPICHANGED, lParam points to the suggested window rectangle.
-            let r = *(lp.0 as *const RECT);
+            let Some(r) = snip_win::message_data::dpi_change(wp, lp) else {
+                return LRESULT(0);
+            };
             let Ok(mut state) = cell.try_borrow_mut() else {
                 return DefWindowProcW(hwnd, msg, wp, lp);
             };
@@ -5049,10 +5050,10 @@ impl State {
             bottom: self.px(MIN_CLIENT_HEIGHT_DIP).max(flyouts),
         };
         let outer = frame_outer_for(client, self.scale * 96 / 100);
-        // SAFETY: for WM_GETMINMAXINFO, lParam points to the window's MINMAXINFO.
-        let info = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
-        info.ptMinTrackSize.x = outer.right - outer.left;
-        info.ptMinTrackSize.y = outer.bottom - outer.top;
+        snip_win::message_data::update::<MINMAXINFO>(lp, |info| {
+            info.ptMinTrackSize.x = outer.right - outer.left;
+            info.ptMinTrackSize.y = outer.bottom - outer.top;
+        });
     }
 
     /// Windows' "Transparency effects" or energy saver may have changed: flyouts follow.
@@ -7101,6 +7102,7 @@ mod tests {
     use crate::text_actions::redacted_rects;
     use crate::win_input::hold_keys_for_tests;
     use snip_ocr::QrHit;
+    use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
     use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
 

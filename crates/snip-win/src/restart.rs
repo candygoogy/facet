@@ -514,6 +514,12 @@ impl CrashLog {
 /// Starts `exe` with `args`, detached: nothing is inherited but the environment, and this
 /// process does not wait for it.
 pub fn relaunch(exe: &Path, args: &[&str]) -> Result<(), WinError> {
+    relaunch_id(exe, args).map(|_| ())
+}
+
+/// [`relaunch`], giving the new process's id: a right to the foreground can then be handed
+/// to that process alone.
+pub fn relaunch_id(exe: &Path, args: &[&str]) -> Result<u32, WinError> {
     let app: Vec<u16> = exe.as_os_str().encode_wide().chain([0]).collect();
     let mut line = String::new();
     line.push('"');
@@ -552,7 +558,7 @@ pub fn relaunch(exe: &Path, args: &[&str]) -> Result<(), WinError> {
         let _ = CloseHandle(info.hThread);
         let _ = CloseHandle(info.hProcess);
     }
-    Ok(())
+    Ok(info.dwProcessId)
 }
 
 /// Appends `arg` as one command-line argument, quoted the way `CommandLineToArgvW` reads it

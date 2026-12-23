@@ -297,9 +297,14 @@ pub(crate) fn temp_owner(file_name: &str) -> Option<u32> {
     pid.parse().ok()
 }
 
+/// How long a temporary has gone unwritten before the sweep takes it for a leftover. Its
+/// process id is this PC's: on a folder another PC uses too (a share), a process of that
+/// PC with the same id may be writing it, and a file being written is never this old.
+const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
 /// Removes from `folder` the temporaries left by a process of Facet's known to have ended
-/// (`ended` tells; killed or crashed during a remux, a trim or an export). Returns how many
-/// went.
+/// (`ended` tells; killed or crashed during a remux, a trim or an export) and last written
+/// more than [`LEFTOVER_AGE`] ago. Returns how many went.
 pub fn sweep_leftovers(folder: &Path, ended: &dyn Fn(u32) -> bool) -> usize {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return 0;
@@ -311,7 +316,11 @@ pub fn sweep_leftovers(folder: &Path, ended: &dyn Fn(u32) -> bool) -> usize {
             continue;
         };
         let is_file = entry.file_type().is_ok_and(|t| t.is_file());
-        if is_file && ended(pid) && std::fs::remove_file(entry.path()).is_ok() {
+        let old = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= LEFTOVER_AGE));
+        if is_file && old && ended(pid) && std::fs::remove_file(entry.path()).is_ok() {
             removed += 1;
         }
     }
@@ -370,7 +379,8 @@ not toml = = ="
             .unwrap_or_default()
     }
 
-    /// Only Facet's temporaries of processes that no longer run go.
+    /// Only Facet's temporaries of processes that no longer run go, and only once they
+    /// have not been written for hours: one of another PC on a shared folder is in use.
     #[test]
     fn leftovers_of_ended_processes_are_swept() {
         assert_eq!(
@@ -388,19 +398,36 @@ not toml = = ="
         .join(format!("sweep-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(std::fs::create_dir_all(&dir).is_ok());
+        let long_ago = std::time::SystemTime::now() - LEFTOVER_AGE * 2;
         for name in [
             "clip.mp4",
             "~clip.mp4.11-0.facet-tmp",
             "~clip (trimmed).mp4.11-1.facet-trim",
             "~clip.mp4.22-0.facet-tmp",
+            "~clip.mp4.33-0.facet-tmp",
         ] {
-            assert!(std::fs::write(dir.join(name), b"x").is_ok());
+            let file = std::fs::File::create(dir.join(name));
+            assert!(
+                file.as_ref()
+                    .is_ok_and(|mut f| std::io::Write::write_all(&mut f, b"x").is_ok())
+            );
+            // 33's is being written: on another PC sharing the folder, say.
+            if !name.contains(".33-") {
+                assert!(file.is_ok_and(|f| f.set_modified(long_ago).is_ok()));
+            }
         }
-        // Process 22 still runs (or cannot be told).
+        // Process 22 still runs (or cannot be told); 33 has ended here.
         assert_eq!(sweep_leftovers(&dir, &|pid| pid != 22), 2);
         let mut left = files(&dir);
         left.sort();
-        assert_eq!(left, ["clip.mp4", "~clip.mp4.22-0.facet-tmp"]);
+        assert_eq!(
+            left,
+            [
+                "clip.mp4",
+                "~clip.mp4.22-0.facet-tmp",
+                "~clip.mp4.33-0.facet-tmp"
+            ]
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

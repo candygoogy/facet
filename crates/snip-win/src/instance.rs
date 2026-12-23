@@ -1,5 +1,13 @@
 //! One running copy per user session. A later launch hands its arguments to the first copy
 //! through a hidden message window and `WM_COPYDATA`, then exits.
+//!
+//! The copy is claimed with a mutex in Facet's private namespace (`snip_names::private`),
+//! which no program below this user's Medium integrity and no other account can take
+//! first. The first copy also holds the session name older versions used
+//! (`Local\snip-instance-<name>`), only as a sign for the installer and for those versions;
+//! a copy never takes it as proof that Facet runs. A message window counts only when its
+//! process is this user's, in this session, at this integrity level or above, so a
+//! lower program's window of the same class is passed over.
 
 use std::cell::RefCell;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
@@ -48,6 +56,9 @@ pub struct InstanceGuard {
     thread: Option<JoinHandle<()>>,
     slot: Arc<Mutex<Slot>>,
     _mutex: OwnedHandle,
+    /// The session name older versions claim, held as a sign only (`None` when another
+    /// program holds it, or when the private name could not be made).
+    _hint: Option<OwnedHandle>,
 }
 
 /// Arguments that arrived, and who gets them.
@@ -70,9 +81,8 @@ thread_local! {
 /// that races an exiting copy promotes cleanly to [`Launch::First`] instead of failing once
 /// the old window closes.
 pub fn single_instance(name: &str, args: &[String]) -> Result<Launch, WinError> {
-    let safe = safe_name(name);
-    let mutex_name = wide(&format!("Local\\snip-instance-{safe}"));
-    let class = wide(&format!("snip-instance-{safe}"));
+    let names = Names::of(name);
+    let class = names.class.clone();
     let data = encode(args);
     let size = u32::try_from(data.len())
         .ok()
@@ -80,8 +90,25 @@ pub fn single_instance(name: &str, args: &[String]) -> Result<Launch, WinError> 
         .ok_or(WinError::failed("single instance: arguments too long"))?;
     let deadline = Instant::now() + FIND_TIMEOUT;
     loop {
-        if let Some(mutex) = try_claim_mutex(&mutex_name)? {
-            return InstanceGuard::start(class, mutex).map(Launch::First);
+        if let Some(mutex) = try_claim_mutex(names.claim())? {
+            let hint = match &names.private {
+                Some(_) => match try_claim_mutex(&names.legacy) {
+                    Ok(Some(hint)) => Some(hint),
+                    // A copy of an older version, which claims only the session name: it
+                    // gets the arguments as before. Anything else holding that name is
+                    // passed over.
+                    _ => {
+                        if let Some(hwnd) = instance_window(&class)
+                            && send_to_window(hwnd, &data, size).is_ok()
+                        {
+                            return Ok(Launch::Forwarded);
+                        }
+                        None
+                    }
+                },
+                None => None,
+            };
+            return InstanceGuard::start(class, mutex, hint).map(Launch::First);
         }
         if let Some(hwnd) = instance_window(&class) {
             match send_to_window(hwnd, &data, size) {
@@ -101,6 +128,33 @@ pub fn single_instance(name: &str, args: &[String]) -> Result<Launch, WinError> 
             ));
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The names of one instance.
+struct Names {
+    /// The mutex in the private namespace; `None` when it cannot be made (then `legacy`
+    /// is the claim, as before).
+    private: Option<Vec<u16>>,
+    /// The session name: `Local\snip-instance-<name>`.
+    legacy: Vec<u16>,
+    /// The message window's class and title.
+    class: Vec<u16>,
+}
+
+impl Names {
+    fn of(name: &str) -> Names {
+        let safe = safe_name(name);
+        Names {
+            private: snip_names::private(&format!("snip-instance-{safe}")).map(|n| wide(&n)),
+            legacy: wide(&format!("Local\\snip-instance-{safe}")),
+            class: wide(&format!("snip-instance-{safe}")),
+        }
+    }
+
+    /// The name whose owner is the first copy.
+    fn claim(&self) -> &[u16] {
+        self.private.as_deref().unwrap_or(&self.legacy)
     }
 }
 
@@ -130,25 +184,45 @@ pub fn forward_to_running(name: &str, args: &[String]) -> Result<bool, WinError>
     if wait_for_instance_free(name, Duration::ZERO) {
         return Ok(false);
     }
-    let class = wide(&format!("snip-instance-{}", safe_name(name)));
+    let class = Names::of(name).class;
     if instance_window(&class).is_none() {
         return Ok(false);
     }
     forward(&class, args, Duration::ZERO).map(|()| true)
 }
 
-/// The message window of the copy that holds the instance of class `class`, if it is there.
+/// How many message windows of one class are looked at before giving up.
+const MAX_WINDOWS: usize = 64;
+
+/// The message window of the copy that holds the instance of class `class`, if it is there:
+/// the first of that class whose process is this user's, in this session, at this
+/// integrity level or above (`snip_names::process_is_trusted`). Others are passed over.
 fn instance_window(class: &[u16]) -> Option<HWND> {
-    // SAFETY: `class` is NUL-terminated and outlives the call.
-    unsafe {
-        FindWindowExW(
-            Some(HWND_MESSAGE),
-            None,
-            PCWSTR(class.as_ptr()),
-            PCWSTR(class.as_ptr()),
-        )
+    let mut after = None;
+    for _ in 0..MAX_WINDOWS {
+        // SAFETY: `class` is NUL-terminated and outlives the call.
+        let hwnd = unsafe {
+            FindWindowExW(
+                Some(HWND_MESSAGE),
+                after,
+                PCWSTR(class.as_ptr()),
+                PCWSTR(class.as_ptr()),
+            )
+        }
+        .ok()?;
+        let mut pid = 0u32;
+        // SAFETY: `pid` is a live local; a window gone meanwhile leaves it 0.
+        unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if snip_names::process_is_trusted(pid) {
+            return Some(hwnd);
+        }
+        tracing::warn!(
+            pid,
+            "single instance: a window of another program passed over"
+        );
+        after = Some(hwnd);
     }
-    .ok()
+    None
 }
 
 /// `name` with no backslash, which a kernel object name may not hold past its namespace.
@@ -166,30 +240,43 @@ const FREE_POLL: Duration = Duration::from_millis(20);
 /// A copy restarted after a crash calls it before [`single_instance`]: the copy that
 /// crashed started it and is ending, but may not have ended yet, and its arguments would
 /// otherwise go to that copy.
+///
+/// With the private name, the session name counts only while a copy of this user's holds
+/// its window (an older version's copy, which claims only that name).
 pub fn wait_for_instance_free(name: &str, timeout: Duration) -> bool {
-    let mutex_name = wide(&format!("Local\\snip-instance-{}", safe_name(name)));
+    let names = Names::of(name);
     let end = Instant::now() + timeout;
     loop {
-        // SAFETY: `mutex_name` is NUL-terminated and outlives the call.
-        match unsafe {
-            OpenMutexW(
-                SYNCHRONIZATION_SYNCHRONIZE,
-                false,
-                PCWSTR(mutex_name.as_ptr()),
-            )
-        } {
-            Ok(h) => {
-                // SAFETY: `h` was just opened and is not used afterwards.
-                let _ = unsafe { CloseHandle(h) };
-            }
-            Err(e) if e.code() == ERROR_FILE_NOT_FOUND.to_hresult() => return true,
-            // Held, by a copy this one may not open: still taken.
-            Err(_) => {}
+        let free = mutex_free(names.claim())
+            && (names.private.is_none()
+                || mutex_free(&names.legacy)
+                || instance_window(&names.class).is_none());
+        if free {
+            return true;
         }
         if Instant::now() >= end {
             return false;
         }
         std::thread::sleep(FREE_POLL);
+    }
+}
+
+/// Whether no mutex of the name `mutex_name` exists.
+fn mutex_free(mutex_name: &[u16]) -> bool {
+    // SAFETY: `mutex_name` is NUL-terminated and outlives the call.
+    match unsafe {
+        OpenMutexW(
+            SYNCHRONIZATION_SYNCHRONIZE,
+            false,
+            PCWSTR(mutex_name.as_ptr()),
+        )
+    } {
+        Ok(h) => {
+            // SAFETY: `h` was just opened and is not used afterwards.
+            let _ = unsafe { CloseHandle(h) };
+            false
+        }
+        Err(e) => e.code() == ERROR_FILE_NOT_FOUND.to_hresult(),
     }
 }
 
@@ -204,7 +291,7 @@ const TERMINATED_WAIT: Duration = Duration::from_secs(2);
 /// its program file has one of the names in `images` (`facet.exe`, and `snip.exe` for the
 /// copy installed under the working name), never when it is this process itself.
 pub fn end_instance(name: &str, images: &[&str], wait: Duration) -> bool {
-    let class = wide(&format!("snip-instance-{}", safe_name(name)));
+    let class = Names::of(name).class;
     let end = Instant::now() + wait;
     loop {
         if wait_for_instance_free(name, Duration::ZERO) {
@@ -253,7 +340,11 @@ impl InstanceGuard {
         slot.handler = Some(Box::new(f));
     }
 
-    fn start(class: Vec<u16>, mutex: OwnedHandle) -> Result<Self, WinError> {
+    fn start(
+        class: Vec<u16>,
+        mutex: OwnedHandle,
+        hint: Option<OwnedHandle>,
+    ) -> Result<Self, WinError> {
         let slot = Arc::new(Mutex::new(Slot::default()));
         let (tx, rx) = mpsc::channel();
         let thread_slot = Arc::clone(&slot);
@@ -267,6 +358,7 @@ impl InstanceGuard {
                 thread: Some(thread),
                 slot,
                 _mutex: mutex,
+                _hint: hint,
             }),
             Ok(Err(e)) => {
                 let _ = thread.join();
@@ -496,9 +588,8 @@ mod tests {
     #[test]
     fn second_launch_claims_instance_when_first_exits_during_wait() {
         let name = format!("shutdown-race-test-{}", std::process::id());
-        let safe = safe_name(&name);
-        let mutex_name = wide(&format!("Local\\snip-instance-{safe}"));
-        let held = try_claim_mutex(&mutex_name)
+        let names = Names::of(&name);
+        let held = try_claim_mutex(names.claim())
             .unwrap()
             .expect("fresh test mutex should be unclaimed");
         let releaser = std::thread::spawn(move || {
@@ -511,6 +602,109 @@ mod tests {
         assert!(
             matches!(launch, Launch::First(_)),
             "second launch should promote to First once exiting copy drops the mutex"
+        );
+    }
+
+    /// What the Low integrity child of the two tests below is told to be.
+    const CHILD_VAR: &str = "SNIP_TEST_LOW_IMPOSTOR";
+
+    /// Not a test of its own: run by the two tests below as their Low integrity child (a
+    /// sandboxed program of the same user). It takes the instance's session name and makes
+    /// a message window of its class, as an impostor would, and keeps them for 20 s.
+    #[test]
+    #[ignore = "the Low integrity child of the impostor tests"]
+    fn low_integrity_impostor_child() {
+        let Some(name) = std::env::var_os(CHILD_VAR) else {
+            return;
+        };
+        let names = Names::of(&name.to_string_lossy());
+        let _held = try_claim_mutex(&names.legacy);
+        let thread = std::thread::spawn(move || {
+            let slot = Arc::new(Mutex::new(Slot::default()));
+            let (tx, _rx) = mpsc::channel();
+            window_thread(&names.class, slot, &tx);
+        });
+        std::thread::sleep(Duration::from_secs(20));
+        drop(thread);
+    }
+
+    /// Starts this test program again at Low integrity as [`low_integrity_impostor_child`]
+    /// for instance `name`, and waits until its window is there.
+    fn start_impostor(name: &str) -> snip_names::LowChild {
+        let exe = std::env::current_exe().unwrap();
+        let child = snip_names::LowChild::start(
+            &exe,
+            &[
+                "--exact",
+                "instance::tests::low_integrity_impostor_child",
+                "--ignored",
+            ],
+            CHILD_VAR,
+            name,
+        )
+        .expect("a Low integrity child starts");
+        let class = Names::of(name).class;
+        let end = Instant::now() + Duration::from_secs(20);
+        loop {
+            // SAFETY: `class` is NUL-terminated and outlives the call.
+            let any = unsafe {
+                FindWindowExW(
+                    Some(HWND_MESSAGE),
+                    None,
+                    PCWSTR(class.as_ptr()),
+                    PCWSTR(class.as_ptr()),
+                )
+            };
+            if let Ok(hwnd) = any {
+                let mut pid = 0u32;
+                // SAFETY: `pid` is a live local.
+                unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+                if pid == child.pid {
+                    return child;
+                }
+            }
+            assert!(Instant::now() < end, "the impostor's window never came");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A Low integrity program that made the instance's window (and took its old session
+    /// name) before Facet started is not taken for the running copy: the launch becomes the
+    /// first copy and keeps its arguments.
+    #[test]
+    fn a_low_integrity_impostor_is_not_taken_for_the_running_copy() {
+        let name = format!("impostor-first-{}", std::process::id());
+        let _impostor = start_impostor(&name);
+        let launch = single_instance(&name, &["capture".to_owned()]).unwrap();
+        assert!(
+            matches!(launch, Launch::First(_)),
+            "the launch was handed over"
+        );
+    }
+
+    /// With the real copy running, a Low integrity program's window of the same class is
+    /// passed over: the words reach the real copy.
+    #[test]
+    fn a_low_integrity_window_does_not_take_the_running_copy_s_words() {
+        let name = format!("impostor-beside-{}", std::process::id());
+        let Launch::First(guard) = single_instance(&name, &[]).unwrap() else {
+            panic!("the test's instance is taken");
+        };
+        let (tx, rx) = mpsc::channel();
+        guard.on_args(move |args| {
+            let _ = tx.send(args);
+        });
+        let _impostor = start_impostor(&name);
+        let words = vec!["settings".to_owned()];
+        for _ in 0..3 {
+            assert!(forward_to_running(&name, &words).unwrap());
+            assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), words);
+        }
+        assert!(!wait_for_instance_free(&name, Duration::ZERO));
+        drop(guard);
+        assert!(
+            wait_for_instance_free(&name, Duration::from_secs(2)),
+            "the impostor's window does not keep the instance taken"
         );
     }
 }

@@ -44,7 +44,7 @@ pub use app::{
 };
 pub use command::{
     Command, LINK_ECHO, Switch, USAGE, UiWindow, link_is_echo, mode_from_name, name_from_mode,
-    parse_command,
+    parse_command, window_may_carry,
 };
 pub use editor::{MAX_ZOOM, MIN_ZOOM, ZOOM_STEP, Zoom, window_size};
 pub use editor_window::{Editor, EditorOptions, EditorRequest, PinSource};

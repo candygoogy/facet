@@ -17,7 +17,7 @@ use snip_geometry::Rect;
 use snip_geometry::video::{even_size, uses_hardware_encoder};
 use snip_ipc::{
     JobError, RecState, RecordJob, Server, StopReason, Target, VideoProtocol, VideoReply,
-    VideoRequest, clip_path_allowed, validate, video_pipe_name,
+    VideoRequest, clip_name_is_free, clip_path_allowed, validate, video_pipe_name,
 };
 use snip_media::{
     Armed, GraphicsDevice, MediaDevice, MediaError, Recorder, RecorderHooks, Summary,
@@ -1323,9 +1323,9 @@ impl App {
                 reason: job_refusal(e).into(),
             };
         }
-        // Core always names a free file; a job naming one that exists would replace it,
-        // and a discard would then delete it.
-        if job.out_path.exists() {
+        // Core names a file it just made, empty, or a free name; a job naming any other file
+        // would replace it, and a discard would then delete it.
+        if !clip_name_is_free(&job.out_path) {
             warn!("job refused: its file exists");
             return VideoReply::Refused {
                 reason: "The recording's file exists already".into(),
