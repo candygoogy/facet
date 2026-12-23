@@ -2018,7 +2018,7 @@ fn every_layout_lights_the_right_zone_and_only_a_sparse_or_drawn_window_gets_a_p
     for layout in layouts() {
         let want = match layout.name {
             "terminal" => "sparse",
-            "canvas" | "form" | "electron-form" => "targets",
+            "canvas" | "form" => "targets",
             _ => "-",
         };
         for scale in [100, 150] {
@@ -2042,3 +2042,6 @@ fn every_layout_lights_the_right_zone_and_only_a_sparse_or_drawn_window_gets_a_p
 
 #[path = "zones_pages.rs"]
 mod pages;
+
+#[path = "zones_review.rs"]
+mod review;

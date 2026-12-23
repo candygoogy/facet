@@ -326,10 +326,17 @@ struct PanelNative {
 
 impl PanelNative {
     fn from_tree(tree: &ZoneTree) -> Option<Self> {
+        let window = tree.window();
         let original = if sparse_interior(tree, true) {
+            // A picture or text box as large as the window, merged into its zone, is what
+            // the window shows: nothing to cut up. A page that size with nothing in it yet
+            // is a web view still bringing up its accessibility, which the picture covers.
+            if window.shows_content() && window.control != 50_030 {
+                return None;
+            }
             None
         } else {
-            native_targets(tree.window().rect, tree.zones().skip(1))?;
+            native_targets(window.rect, window.shows_content(), tree.zones().skip(1))?;
             // Keep the worker's immutable tree only for the new fallback.
             // A flat list cannot encode every native parent and stacking rule.
             Some(Arc::new(tree.clone()))
@@ -690,13 +697,19 @@ fn view_of(kind: WindowKind) -> View {
 // wherever they sit: along one edge as before, or anywhere when they leave at least a third
 // of the window free in one piece for the drawing. A client-sized Image, Edit or Document
 // (a picture viewer, an editor, a page) holds the window's own content, so it opens no pass
-// for targets away from the edges. This never triggers another provider read.
-fn native_targets(window: Rect, zones: impl Iterator<Item = Zone> + Clone) -> Option<Rect> {
+// for targets away from the edges, also once merged into the window's own zone
+// (`shows_content`). This never triggers another provider read.
+fn native_targets(
+    window: Rect,
+    shows_content: bool,
+    zones: impl Iterator<Item = Zone> + Clone,
+) -> Option<Rect> {
     edge_controls(window, zones.clone()).or_else(|| {
-        let content = zones.clone().any(|z| {
-            matches!(z.control, 50_004 | 50_006 | 50_030)
-                && (fills_client(window, z.rect) || page_surface(window, &z))
-        });
+        let content = shows_content
+            || zones.clone().any(|z| {
+                matches!(z.control, 50_004 | 50_006 | 50_030)
+                    && (fills_client(window, z.rect) || page_surface(window, &z))
+            });
         if content {
             None
         } else {
@@ -3121,7 +3134,12 @@ fn parts_worker_with<E: PartsEnv>(
             && !job.ahead
             && tree.as_ref().is_some_and(|tree| {
                 !sparse_interior(tree, true)
-                    && native_targets(job.window, tree.zones().skip(1)).is_some()
+                    && native_targets(
+                        job.window,
+                        tree.window().shows_content(),
+                        tree.zones().skip(1),
+                    )
+                    .is_some()
             });
         // A root-only reply may still be followed by toolbar children.
         // Leave the decision to the cache that sees both workers.
@@ -7363,20 +7381,23 @@ mod tests {
                 child_zone(rect(-300, y, -180, y + 60)),
             ];
             assert_eq!(
-                native_targets(w, row.into_iter()),
+                native_targets(w, false, row.into_iter()),
                 Some(rect(-600, y, -180, y + 60))
             );
         }
         let middle = part(50_004, rect(-410, 140, -270, 200), 2);
-        assert_eq!(native_targets(w, [rail, b, a].into_iter()), Some(rail.rect));
+        assert_eq!(
+            native_targets(w, false, [rail, b, a].into_iter()),
+            Some(rail.rect)
+        );
         // Beside the stack and in the middle, or along both sides: a free third remains.
         assert_eq!(
-            native_targets(w, [a, b, middle].into_iter()),
+            native_targets(w, false, [a, b, middle].into_iter()),
             Some(rect(-410, 0, -20, 250))
         );
         let left = child_zone(rect(-780, 190, -650, 250));
         assert_eq!(
-            native_targets(w, [a, left].into_iter()),
+            native_targets(w, false, [a, left].into_iter()),
             Some(rect(-780, 0, -20, 250))
         );
         // A picture viewer: floating buttons over its client-sized Image open no pass.
@@ -7384,12 +7405,12 @@ mod tests {
             part(50_000, rect(-480, -20, -320, 40), 2),
             part(50_000, rect(-480, 60, -320, 120), 2),
         ];
-        assert!(native_targets(w, float.into_iter()).is_some());
+        assert!(native_targets(w, false, float.into_iter()).is_some());
         let image = part(50_006, rect(-800, -60, 0, 500), 1);
         let viewer = [image, float[0], float[1]];
-        assert!(native_targets(w, viewer.into_iter()).is_none());
+        assert!(native_targets(w, false, viewer.into_iter()).is_none());
         // One target inside a wrapper is not two, and a grid of panels leaves no third.
-        assert!(native_targets(w, [a, rail].into_iter()).is_none());
+        assert!(native_targets(w, false, [a, rail].into_iter()).is_none());
         let quarter = |l, t| child_zone(rect(l, t, l + 390, t + 290));
         let panels = [
             quarter(-800, -95),
@@ -7397,7 +7418,7 @@ mod tests {
             quarter(-800, 205),
             quarter(-400, 205),
         ];
-        assert!(native_targets(w, panels.into_iter()).is_none());
+        assert!(native_targets(w, false, panels.into_iter()).is_none());
     }
 
     #[test]
