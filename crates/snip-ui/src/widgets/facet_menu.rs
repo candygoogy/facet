@@ -38,8 +38,8 @@ use crate::widgets::dial::DelayDial;
 use crate::widgets::icon::glyph;
 use crate::widgets::keycaps::{CapSize, Keycaps};
 use crate::widgets::motion::{
-    Channel, Easing, FAST, HOVER_FADE, LIST, NORMAL, Transition, chevron_dip, decelerate, faded,
-    list_reveal, mix, transition,
+    Channel, Easing, FAST, HOVER_FADE, LIST, NORMAL, Transition, accelerate, chevron_dip,
+    decelerate, faded, list_reveal, mix, transition,
 };
 use crate::widgets::scrollbar::ScrollBar;
 use crate::widgets::smooth_scroll::SmoothScroll;
@@ -495,9 +495,10 @@ impl MenuMotion {
 
     /// The menu opens or closes at `now`. A command menu fades in over [`FAST`] and slides
     /// [`m::SLIDE`] from its button on the decelerate curve; a list is revealed from its
-    /// chosen row over [`LIST`] without a fade. Closing fades out evenly over [`FAST`] while
-    /// the slide and the reveal stay where they are. `at_once` (a pick that starts a capture,
-    /// or "Animation effects" off) skips the motion.
+    /// chosen row over [`LIST`] without a fade. Closing fades out evenly over [`FAST`], as the
+    /// renderer's flyouts leave: a command menu slides back towards its button on the
+    /// accelerate curve meanwhile, and a list stays where it is, over the band it shows.
+    /// `at_once` (a pick that starts a capture, or "Animation effects" off) skips the motion.
     fn set(&mut self, open: bool, opening: Opening, at_once: bool, now: Instant) {
         if at_once {
             *self = if open { Self::OPEN } else { Self::GONE };
@@ -509,7 +510,10 @@ impl MenuMotion {
         self.open = open;
         if !open {
             self.alpha.go(0.0, FAST, Easing::Linear, now);
-            self.slide.hold(now);
+            match opening {
+                Opening::Command => self.slide.go(1.0, FAST, accelerate(), now),
+                Opening::List { .. } => self.slide.hold(now),
+            }
             self.reveal.hold(now);
             return;
         }
@@ -1760,7 +1764,8 @@ mod tests {
 
     /// A menu closed half-way through opening, and opened again half-way through closing,
     /// goes on from what is on the screen in every part, at 60 and 240 Hz: no jump at the
-    /// turn, a closing list never uncovers a row, and the slide stays where it was.
+    /// turn, a closing list never uncovers a row and stays in place, and a command menu
+    /// slides back towards its button.
     #[test]
     fn a_menu_turned_half_way_goes_on_from_where_it_is() {
         for opening in [Opening::Command, Opening::List { chosen: 2 }] {
@@ -1781,7 +1786,10 @@ mod tests {
                             pose.reveal <= last.reveal + 1e-6,
                             "no row uncovered: {pose:?}"
                         );
-                        assert_eq!(pose.slide, before.slide, "the slide stays");
+                        match opening {
+                            Opening::Command => assert!(pose.slide >= last.slide, "back: {pose:?}"),
+                            Opening::List { .. } => assert_eq!(pose.slide, before.slide, "stays"),
+                        }
                         last = pose;
                     }
                     assert!(menu.gone(frame(at_turn, hz, hz / 4)), "{opening:?} gone");
@@ -1803,6 +1811,37 @@ mod tests {
                     assert!(!menu.running(end));
                 }
             }
+        }
+    }
+
+    /// A command menu leaves as the renderer's flyouts do, frame by frame at 60 and 240 Hz:
+    /// opacity evenly over 167 ms, the 8 DIP slide back on the accelerate curve (under 20 %
+    /// of the way at half the leave, all of it at the end).
+    #[test]
+    fn a_command_menu_leaves_like_the_renderer_s_flyouts() {
+        for hz in [60_u32, 240] {
+            let start = Instant::now();
+            let mut menu = MenuMotion::OPEN;
+            menu.set(false, Opening::Command, false, start);
+            for n in 0..=hz / 6 {
+                let at = frame(start, hz, n);
+                let t = (at - start).as_secs_f32() / FAST.as_secs_f32();
+                let pose = menu.pose(at);
+                assert!(
+                    (pose.alpha - (1.0 - t).max(0.0)).abs() < 1e-3,
+                    "{hz} Hz {n}: {pose:?}"
+                );
+                assert!(
+                    (pose.slide - accelerate().sample(t)).abs() < 1e-3,
+                    "{hz} Hz {n}: {pose:?}"
+                );
+            }
+            let half = menu.pose(start + FAST / 2);
+            assert!(
+                (half.alpha - 0.5).abs() < 1e-3 && half.slide < 0.2,
+                "{half:?}"
+            );
+            assert!(menu.gone(start + FAST));
         }
     }
 
