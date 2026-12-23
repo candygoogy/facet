@@ -57,6 +57,7 @@ mod instance;
 mod journal;
 mod keys;
 pub mod legacy;
+pub mod message_data;
 mod mica;
 mod mouse_trail;
 pub mod notification;

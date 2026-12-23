@@ -8637,24 +8637,19 @@ fn keep_display_on(on: bool) {
 }
 
 /// The session display's state a `PBT_POWERSETTINGCHANGE` notice's `lp` carries; `None`
-/// for any other power setting, or no setting.
-///
-/// # Safety
-///
-/// `lp` is 0 or points to a `POWERBROADCAST_SETTING` followed by its `DataLength` bytes.
-unsafe fn session_display_state(lp: LPARAM) -> Option<u32> {
-    let setting = lp.0 as *const POWERBROADCAST_SETTING;
-    if setting.is_null() {
+/// for any other power setting, or no setting. Read only from memory that is there, so a
+/// made-up notice cannot end the program.
+fn session_display_state(lp: LPARAM) -> Option<u32> {
+    let setting = snip_win::message_data::read::<POWERBROADCAST_SETTING>(lp)?;
+    if setting.PowerSetting != GUID_SESSION_DISPLAY_STATUS
+        || (setting.DataLength as usize) < size_of::<u32>()
+    {
         return None;
     }
-    // SAFETY: the caller's promise; read through the raw pointer, without a reference.
-    let (guid, length) = unsafe { ((*setting).PowerSetting, (*setting).DataLength) };
-    if guid != GUID_SESSION_DISPLAY_STATUS || (length as usize) < size_of::<u32>() {
-        return None;
-    }
-    // SAFETY: the setting's data, at least the four bytes of its DWORD, at `Data`; the
-    // struct's one-byte array does not align it.
-    Some(unsafe { (&raw const (*setting).Data).cast::<u32>().read_unaligned() })
+    // The setting's DWORD starts at `Data`, the struct's one-byte array.
+    let data =
+        lp.0.checked_add(std::mem::offset_of!(POWERBROADCAST_SETTING, Data) as isize)?;
+    snip_win::message_data::read::<u32>(LPARAM(data))
 }
 
 /// The longest the session's end waits for the settings file's writer; a write takes
@@ -8713,10 +8708,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 snip_win::invalidate_monitors_cache();
             }
             let display = if msg == WM_POWERBROADCAST && wp.0 == PBT_POWERSETTINGCHANGE as usize {
-                // SAFETY: for PBT_POWERSETTINGCHANGE, lParam points to a
-                // POWERBROADCAST_SETTING with its data, live while the message is handled
-                // (WM_POWERBROADCAST's documentation); 0 is checked.
-                unsafe { session_display_state(lp) }
+                session_display_state(lp)
             } else {
                 None
             };
