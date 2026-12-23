@@ -310,11 +310,22 @@ static WORKER: Workers<Work> = Workers::new("snip-ocr");
 
 /// Reads `job`'s words with `recognise` and, when the job asks for them, its QR codes on a
 /// second thread at the same time (a 4K picture costs ~110 ms of QR reading, which would
-/// otherwise add to recognition's time). The codes are read even when the words cannot be.
+/// otherwise add to recognition's time). The codes are read even when the words cannot be,
+/// but the words wait for them at most [`QR_GRACE`].
 fn work_shared(
+    job: Job,
+    opaque: bool,
+    recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>,
+) -> Done {
+    work_with(job, opaque, recognise, read_qr)
+}
+
+/// [`work_shared`], reading the codes with `read`.
+fn work_with(
     mut job: Job,
     mut opaque: bool,
     recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>,
+    read: fn(&Bitmap) -> Vec<QrHit>,
 ) -> Done {
     // The overlay hands off its entire readback. Whiten it once after dequeue, before
     // sharing with QR. A retained editor image still uses the copy-on-write path below.
@@ -339,33 +350,82 @@ fn work_shared(
         Cow::Borrowed(_) => Arc::clone(&job.picture),
         Cow::Owned(owned) => Arc::new(owned),
     };
-    let picture: &Bitmap = &shared;
-    let (text, qr) = std::thread::scope(|s| {
-        let qr_thread = job
-            .qr
-            .then(|| {
-                std::thread::Builder::new()
-                    .name("snip-ocr-qr".into())
-                    .spawn_scoped(s, || read_qr(picture))
-                    .ok()
-            })
-            .flatten();
-        let text = recognise(&shared);
-        let qr = match qr_thread {
-            Some(t) => t.join().unwrap_or_else(|_| {
-                tracing::warn!(token = job.token, "scan: QR worker failed");
+    let qr_read = job.qr.then(|| start_qr(&shared, read));
+    let text = recognise(&shared);
+    let qr = match qr_read {
+        Some(QrRead::Thread(answer)) => {
+            // The words never wait long for the codes: past the grace the read is left to
+            // finish on its own (bounded by `qr::MAX_FINDERS`) and its codes are dropped.
+            answer.recv_timeout(QR_GRACE).unwrap_or_else(|e| {
+                tracing::warn!(
+                    token = job.token,
+                    ?e,
+                    "scan: QR read not done; words go without it"
+                );
                 Vec::new()
-            }),
-            // No second thread: read here, after the words, rather than not at all.
-            None if job.qr => read_qr(picture),
-            None => Vec::new(),
-        };
-        (text, qr)
-    });
+            })
+        }
+        // No second thread: read here, after the words, rather than not at all.
+        Some(QrRead::Here) => read(&shared),
+        Some(QrRead::Busy) | None => Vec::new(),
+    };
     Done {
         token: job.token,
         text,
         qr,
+    }
+}
+
+/// How long after the words are read their delivery may wait for the QR codes. A 4K
+/// picture's codes take ~110 ms, read while the words are, so they are almost always in
+/// before the words.
+pub(crate) const QR_GRACE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// How many QR reads left behind past [`QR_GRACE`] may still be running before no new
+/// one starts: each holds a core until it ends.
+const QR_LEFT_BEHIND: usize = 2;
+
+/// QR reads running on their own thread now.
+static QR_RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+/// How a job's QR codes are being read.
+enum QrRead {
+    /// On their own thread, which answers here.
+    Thread(std::sync::mpsc::Receiver<Vec<QrHit>>),
+    /// No thread could start: read after the words.
+    Here,
+    /// Too many reads left behind still run: not read this time.
+    Busy,
+}
+
+/// Starts reading `picture`'s QR codes with `read` on a thread of their own, while the
+/// words are read.
+fn start_qr(picture: &Arc<Bitmap>, read: fn(&Bitmap) -> Vec<QrHit>) -> QrRead {
+    if QR_RUNNING.load(Ordering::Acquire) > QR_LEFT_BEHIND {
+        tracing::warn!("scan: earlier QR reads still run; codes not read this time");
+        return QrRead::Busy;
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    let picture = Arc::clone(picture);
+    QR_RUNNING.fetch_add(1, Ordering::AcqRel);
+    let spawned = std::thread::Builder::new()
+        .name("snip-ocr-qr".into())
+        .spawn(move || {
+            struct Running;
+            impl Drop for Running {
+                fn drop(&mut self) {
+                    QR_RUNNING.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            let _running = Running;
+            let _ = tx.send(read(&picture));
+        });
+    match spawned {
+        Ok(_) => QrRead::Thread(rx),
+        Err(_) => {
+            QR_RUNNING.fetch_sub(1, Ordering::AcqRel);
+            QrRead::Here
+        }
     }
 }
 
@@ -479,6 +539,46 @@ mod tests {
         assert_eq!(done.text, Err(OcrError::NoLanguage));
         let texts: Vec<&str> = done.qr.iter().map(|h| h.text.as_str()).collect();
         assert_eq!(texts, ["https://example.com/no-language"]);
+    }
+
+    /// Lets [`stuck_read`] end.
+    static RELEASE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// A QR read that does not end until the test lets it.
+    fn stuck_read(_: &Bitmap) -> Vec<QrHit> {
+        while !RELEASE.load(Ordering::Acquire) {
+            std::thread::park_timeout(std::time::Duration::from_millis(20));
+        }
+        Vec::new()
+    }
+
+    /// The words are delivered when they are read, not when a QR read that does not end
+    /// ends: they wait for it at most the grace.
+    #[test]
+    fn words_do_not_wait_for_a_qr_read_that_does_not_end() {
+        let job = Job {
+            token: 9,
+            picture: Arc::new(code_picture("https://example.com/stuck")),
+            crop: None,
+            qr: true,
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(work_with(
+                job,
+                false,
+                |_| Ok(Recognised::default()),
+                stuck_read,
+            ));
+        });
+        // Far past the grace, far short of never.
+        let done = rx.recv_timeout(QR_GRACE * 10);
+        RELEASE.store(true, Ordering::Release);
+        let done = done.expect("the words waited for the codes");
+        assert_eq!(
+            (done.token, done.text, done.qr),
+            (9, Ok(Recognised::default()), Vec::new())
+        );
     }
 
     #[test]
