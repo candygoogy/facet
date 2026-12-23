@@ -1243,6 +1243,12 @@ struct Window {
     /// matching `marks` present, so 1-8 kHz mouse moves coalesce until the compositor clock's
     /// next refresh instead of flooding `BeginDraw`/`Commit`.
     underlay_paced_at: Option<Instant>,
+    /// When a pass during a frame-driven drag last found this window, its frame signal
+    /// already taken, with nothing to show (no present, no commit): until the compositor
+    /// clock's next frame (or a refresh later), further moves with the pointer on another
+    /// monitor leave it to that frame instead of working out its frame again, so an idle
+    /// second monitor costs one look a refresh, not one a move.
+    idle_paced_at: Option<Instant>,
     /// Deadline until which an unfocused game output holds subsequent presents after a
     /// non-unveil `SyncInterval = 0` present so an immediate DXGI `frame_waitable` re-signal
     /// or early pointer move cannot present again inside the same nominal refresh. Kept across
@@ -1335,6 +1341,7 @@ impl Window {
         self.drawing_dirty.clear();
         self.underlay.forget();
         self.underlay_paced_at = None;
+        self.idle_paced_at = None;
         self.hint.forget();
         self.immediate_cooldown_until = None;
     }
@@ -4571,6 +4578,7 @@ impl State {
                 took: None,
                 presented_at: None,
                 underlay_paced_at: None,
+                idle_paced_at: None,
                 immediate_cooldown_until: None,
                 deferred: None,
                 signal_seen: None,
@@ -11626,6 +11634,7 @@ impl State {
                 || (signalled.is_some() && w.pacer().frame_waitable() == signalled)
             {
                 w.underlay_paced_at = None;
+                w.idle_paced_at = None;
             }
             // The wait took this signal: the display can take a frame, whether or not this
             // window paints one now (the next input may paint it at once).
