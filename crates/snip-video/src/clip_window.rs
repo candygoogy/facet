@@ -437,6 +437,11 @@ impl SlideFlyout {
         self.presence.shown()
     }
 
+    /// Windows' "Animation effects" turned `on` or off ([`Presence::set_enabled`]).
+    pub(super) fn set_enabled(&mut self, on: bool) {
+        self.presence.set_enabled(on);
+    }
+
     /// Whether it still moves at `now`.
     pub(super) fn running(&self, now: Instant) -> bool {
         self.presence.running(now)
@@ -2440,6 +2445,26 @@ impl State {
         self.tip = None;
     }
 
+    /// Windows' "Animation effects" is `on` (read again when a setting changed): turned
+    /// off, everything that moves is where it was going at once and nothing asks for
+    /// frames; turned on, nothing replays.
+    fn animations_changed(&mut self, on: bool) {
+        if on == self.animate {
+            return;
+        }
+        self.animate = on;
+        self.anims.set_enabled(on);
+        self.bar_swap.set_enabled(on);
+        self.busy_presence.set_enabled(on);
+        self.flyout_presence.set_enabled(on);
+        self.flyout_anims.set_enabled(on);
+        self.tip_presence.set_enabled(on);
+        self.trim_presence.set_enabled(on);
+        self.gif.set_enabled(on);
+        self.delete_ask.set_enabled(on);
+        self.whole = true;
+    }
+
     fn theme_changed(&mut self) {
         self.dark = snip_win::is_dark_mode();
         self.accent = snip_render::contrast::accent_for_theme(self.dark);
@@ -2473,6 +2498,9 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                if msg == WM_SETTINGCHANGE {
+                    self.animations_changed(snip_win::animations_enabled());
+                }
                 let contrast = snip_render::contrast::heard(msg, &mut self.contrast_seen);
                 if contrast || snip_win::is_theme_change(msg, lp.0) {
                     self.theme_changed();

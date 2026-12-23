@@ -312,6 +312,12 @@ impl<K: Copy + PartialEq, S: Copy + PartialEq> Looks<K, S> {
         };
     }
 
+    /// Windows' "Animation effects" turned `on` or off: turned off, each look is its
+    /// current one at once.
+    pub fn set_enabled(&mut self, on: bool) {
+        self.enabled = on;
+    }
+
     /// Forgets every look but those `keep` keeps.
     pub fn retain(&mut self, mut keep: impl FnMut(&K) -> bool) {
         self.items.retain(|i| keep(&i.key));
@@ -380,6 +386,10 @@ impl Inks {
         }
     }
 
+    pub(crate) fn set_enabled(&mut self, on: bool) {
+        self.looks.set_enabled(on);
+    }
+
     /// The ink bars still blending at `now`: each button with its old ink and how far.
     pub(crate) fn fades(&self, now: Instant) -> Vec<(ControlId, [u8; 4], f32)> {
         self.looks.blending(now).collect()
@@ -409,6 +419,14 @@ impl BarLooks {
             inks: Inks::new(enabled),
             dips: Dips::new(enabled),
         }
+    }
+
+    /// Windows' "Animation effects" turned `on` or off: turned off, each button shows its
+    /// current look at once.
+    pub fn set_enabled(&mut self, on: bool) {
+        self.looks.set_enabled(on);
+        self.inks.set_enabled(on);
+        self.dips.set_enabled(on);
     }
 
     /// `bar` as it is at `now`: what changed starts to blend.
@@ -484,6 +502,15 @@ impl FlyoutLooks {
             segment: None,
             dips: Dips::new(enabled),
         }
+    }
+
+    /// Windows' "Animation effects" turned `on` or off: turned off, every row, ring,
+    /// switch, thumb and chevron is where it goes at once.
+    pub fn set_enabled(&mut self, on: bool) {
+        self.enabled = on;
+        self.rows.set_enabled(on);
+        self.rings.set_enabled(on);
+        self.dips.set_enabled(on);
     }
 
     /// The flyout open at `now`, if any: what changed in it starts to blend.

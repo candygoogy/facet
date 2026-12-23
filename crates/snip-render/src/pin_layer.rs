@@ -268,6 +268,15 @@ impl PinLayer {
             .map_err(win("render: PinLayer::set_opacity"))
     }
 
+    /// Windows' "Animation effects" turned off while an opacity fade plays: the pin is at
+    /// the opacity chosen from the next commit.
+    pub fn settle(&self) -> Result<(), WinError> {
+        if self.fade.get().is_some() {
+            self.set_opacity(self.opacity.get())?;
+        }
+        Ok(())
+    }
+
     /// The whole pin goes to `to` opacity over [`motion::FASTER_MS`] on decelerate, its
     /// frame with it ([`PinLayer::set_opacity`]), played by the compositor from the next
     /// commit: from what it shows, so a step taken while the last one fades goes on from

@@ -398,6 +398,15 @@ impl Presence {
         self.shown
     }
 
+    /// Windows' "Animation effects" turned `on` or off while it lives: turned off, it is
+    /// where it was going at once (in place, or gone); turned on, nothing replays.
+    pub fn set_enabled(&mut self, on: bool) {
+        self.enabled = on;
+        if !on {
+            self.since = None;
+        }
+    }
+
     /// It begins to appear (`true`) or to go, at `now`, from how it looks then: turning
     /// back halfway starts from where it got to.
     pub fn set(&mut self, shown: bool, now: Instant) {
@@ -543,6 +552,15 @@ impl<T: Clone + PartialEq> Appearing<T> {
     /// Whether something shows (or is on its way in).
     pub fn showing(&self) -> bool {
         self.shown.is_some()
+    }
+
+    /// Windows' "Animation effects" turned `on` or off ([`Presence::set_enabled`]): turned
+    /// off, what shows is in place and what goes is gone at once.
+    pub fn set_enabled(&mut self, on: bool) {
+        self.live.set_enabled(on);
+        if !on {
+            self.ghost = None;
+        }
     }
 
     /// What showed goes at `now`: it fades out from how it looks.
@@ -768,6 +786,11 @@ impl Dips {
             dips: Vec::new(),
             enabled,
         }
+    }
+
+    /// Windows' "Animation effects" turned `on` or off: each chevron is where it goes.
+    pub(crate) fn set_enabled(&mut self, on: bool) {
+        self.enabled = on;
     }
 
     fn at(&self, d: &Dip, now: Instant) -> f32 {
@@ -1321,9 +1344,39 @@ pub struct BarAnimations {
 }
 
 impl BarAnimations {
-    /// Whether it animates: Windows' "Animation effects" as given to [`BarAnimations::new`].
+    /// Whether it animates: Windows' "Animation effects" as given to [`BarAnimations::new`]
+    /// or [`BarAnimations::set_enabled`].
     pub fn enabled(&self) -> bool {
         self.enabled
+    }
+
+    /// Windows' "Animation effects" turned `on` or off while the bar lives: turned off,
+    /// everything that moves is where it was going at once (what goes is gone) and nothing
+    /// asks for frames; turned on, nothing replays.
+    pub fn set_enabled(&mut self, on: bool) {
+        if on == self.enabled {
+            return;
+        }
+        self.enabled = on;
+        self.bar.set_enabled(on);
+        self.menu.set_enabled(on);
+        self.flyout.set_enabled(on);
+        self.toolbar.set_enabled(on);
+        self.tip.set_enabled(on);
+        self.key_tips.set_enabled(on);
+        self.words.set_enabled(on);
+        self.chips.set_enabled(on);
+        self.dips.set_enabled(on);
+        self.copies.set_enabled(on);
+        self.chip_copies.set_enabled(on);
+        self.inks.set_enabled(on);
+        if !on {
+            self.morph = None;
+            self.strip_morph = None;
+            self.flashed = None;
+            self.hint_hidden = None;
+            self.hint_opacity = self.hint_shown.map(HintOpacity::full);
+        }
     }
 
     /// The animations of a bar; `enabled` is Windows' "Animation effects" setting. The bar
@@ -1977,6 +2030,40 @@ mod tests {
                     "{scale} % {hz} Hz: steps at {steps:?}"
                 );
             }
+        }
+    }
+
+    /// "Animation effects" turned off while a bar enters, its flyout opens, its menu fades
+    /// out and a button blends: everything is at its end on the next frame and nothing
+    /// asks for frames, at 60 and 240 Hz; turned on again, nothing replays.
+    #[test]
+    fn animation_effects_turned_off_mid_motion_land_at_once() {
+        for hz in [60u64, 240] {
+            let frame = Duration::from_nanos(1_000_000_000 / hz);
+            let t0 = Instant::now();
+            let mut a = BarAnimations::new(true);
+            let mut b = bar();
+            b.menu.open = true;
+            a.update(&b, None, t0);
+            a.set_flyout(Some(&a_flyout()), t0);
+            b.menu.open = false;
+            if let Some(c) = b.controls.first_mut() {
+                c.state = ControlState::Hovered;
+            }
+            let mid = t0 + frame * 2;
+            a.update(&b, None, mid);
+            assert!(a.running(mid + frame), "{hz} Hz: moving before");
+            a.set_enabled(false);
+            let next = mid + frame;
+            assert!(!a.running(next), "{hz} Hz: still moving with effects off");
+            let m = a.motion(next);
+            assert_eq!(
+                (m.bar_entrance, m.flyout_reveal, m.menu_ghost.is_some(), m.blends.len()),
+                (None, None, false, 0),
+                "{hz} Hz"
+            );
+            a.set_enabled(true);
+            assert!(!a.running(next + frame), "{hz} Hz: replays when turned on");
         }
     }
 

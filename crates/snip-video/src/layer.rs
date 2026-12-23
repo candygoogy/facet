@@ -44,7 +44,11 @@ pub fn note_theme_change(msg: u32, lparam: isize) {
         seen.set(g);
         heard
     });
-    if contrast || snip_win::is_theme_change(msg, lparam) {
+    // Any setting change too: "Animation effects" may have been turned on or off.
+    if contrast
+        || snip_win::is_theme_change(msg, lparam)
+        || msg == windows::Win32::UI::WindowsAndMessaging::WM_SETTINGCHANGE
+    {
         THEME_CHANGED.with(|c| c.set(true));
     }
 }

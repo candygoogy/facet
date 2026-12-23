@@ -988,6 +988,14 @@ impl App {
     /// countdown, the border and the record bar take it on their next frame. Clip windows
     /// follow it themselves.
     fn theme_changed(&mut self) {
+        let animate = snip_win::animations_enabled();
+        if animate != self.look.animate {
+            info!(animate, "animation effects changed");
+            self.look.animate = animate;
+            if let Some(b) = &mut self.bar {
+                b.set_animate(animate);
+            }
+        }
         let dark = snip_win::is_dark_mode();
         let accent = snip_render::contrast::accent_for_theme(dark);
         if dark == self.look.dark && accent == self.look.accent {

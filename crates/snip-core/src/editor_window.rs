@@ -2260,6 +2260,7 @@ impl State {
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
                 if msg == WM_SETTINGCHANGE {
                     self.hover_time_ms = snip_win::mouse_hover_time().as_millis() as u32;
+                    self.animations_changed(snip_win::animations_enabled());
                 }
                 let contrast = snip_render::contrast::heard(msg, &mut self.contrast_seen);
                 if contrast || snip_win::is_theme_change(msg, lp.0) {
@@ -5069,6 +5070,37 @@ impl State {
             self.make_picker_scene();
             self.whole = true;
         }
+    }
+
+    /// Windows' "Animation effects" is `on` (read again when a setting changed): turned
+    /// off, everything that moves is where it was going at once and nothing asks for
+    /// frames; turned on, nothing replays.
+    fn animations_changed(&mut self, on: bool) {
+        if on == self.animations {
+            return;
+        }
+        self.animations = on;
+        self.crop_motion.set_enabled(on);
+        self.chip_copies.set_enabled(on);
+        self.flyout_motion.set_enabled(on);
+        self.row_looks.set_enabled(on);
+        self.flyout_looks.set_enabled(on);
+        self.tip_motion.set_enabled(on);
+        self.zoom_chip_motion.set_enabled(on);
+        self.words_motion.set_enabled(on);
+        self.chips_motion.set_enabled(on);
+        self.row_motion.set_enabled(on);
+        self.question_motion.set_enabled(on);
+        self.question_looks.set_enabled(on);
+        if let Some(p) = &mut self.picker {
+            p.motion.set_enabled(on);
+        }
+        if !on {
+            self.zoom_glide = None;
+            self.picker_leaving = None;
+        }
+        self.whole = true;
+        self.schedule();
     }
 
     fn theme_changed(&mut self) {

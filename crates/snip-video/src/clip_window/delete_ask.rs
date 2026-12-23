@@ -35,6 +35,13 @@ pub(super) struct DeleteAsk {
 }
 
 impl DeleteAsk {
+    /// Windows' "Animation effects" turned `on` or off: turned off, the question is where
+    /// it goes at once.
+    pub(super) fn set_enabled(&mut self, on: bool) {
+        self.shown.set_enabled(on);
+        self.anims.set_enabled(on);
+    }
+
     pub(super) fn new(animate: bool) -> DeleteAsk {
         DeleteAsk {
             bar: None,

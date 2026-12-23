@@ -2278,10 +2278,31 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
         Rc::increment_strong_count(raw);
         Rc::from_raw(raw)
     };
+    if msg == WM_SETTINGCHANGE {
+        animations_changed(&s, snip_win::animations_enabled());
+    }
     match handle(hwnd, &s, msg, wp, lp) {
         Some(r) => r,
         // SAFETY: as above.
         None => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// Windows' "Animation effects" is `on` (read again when a setting changed): turned off,
+/// the pin's fades and its badge's landing are at their end from the next commit; turned
+/// on, nothing replays.
+fn animations_changed(s: &PinState, on: bool) {
+    if s.animate.replace(on) == on {
+        return;
+    }
+    let chrome = s.chrome.borrow();
+    let settled = (if on { Ok(()) } else { s.layer.settle() }).and_then(|()| {
+        chrome
+            .as_ref()
+            .map_or(Ok(()), |c| c.layer.set_animate(on))
+    });
+    if let Err(e) = settled.and_then(|()| s.layer.commit()) {
+        s.failed("its animation setting", &e);
     }
 }
 

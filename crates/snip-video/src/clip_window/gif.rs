@@ -136,6 +136,23 @@ pub(super) struct GifUi {
 }
 
 impl GifUi {
+    /// Windows' "Animation effects" turned `on` or off: turned off, the panel, its dialog
+    /// and their texts are where they go at once, nothing fading out.
+    pub(super) fn set_enabled(&mut self, on: bool) {
+        self.shown.set_enabled(on);
+        self.dialog_shown.set_enabled(on);
+        self.panel_anims.set_enabled(on);
+        self.dialog_anims.set_enabled(on);
+        self.size.set_enabled(on);
+        self.work.set_enabled(on);
+        self.dims.set_enabled(on);
+        if !on {
+            self.dims_ghost = None;
+            self.work_ghost = None;
+            self.size_ghost = None;
+        }
+    }
+
     pub(super) fn new(animate: bool) -> GifUi {
         GifUi {
             panel: None,

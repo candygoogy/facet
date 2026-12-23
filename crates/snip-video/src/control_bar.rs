@@ -798,6 +798,21 @@ impl ControlBar {
         }
     }
 
+    /// Windows' "Animation effects" turned `on` or off during the recording: turned off,
+    /// the bar, its buttons and its tooltip are where they go at once and nothing asks for
+    /// frames; turned on, nothing replays.
+    pub fn set_animate(&mut self, on: bool) {
+        if on == self.animate {
+            return;
+        }
+        self.animate = on;
+        self.anims.set_enabled(on);
+        self.presence.set_enabled(on);
+        self.tip_presence.set_enabled(on);
+        self.here.set_enabled(on);
+        self.changed = true;
+    }
+
     /// Windows' theme or accent changed: the bar and its material take `dark` and `accent`
     /// on the next frame, its tooltip at once.
     pub fn set_theme(&mut self, dark: bool, accent: [u8; 4]) {

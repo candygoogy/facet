@@ -1814,6 +1814,47 @@ impl PinChrome {
         run(Some(animation)).map_err(win("render: pin badge"))
     }
 
+    /// Windows' "Animation effects" turned `on` or off while the pin shows: turned off,
+    /// every fade and the badge's landing are at their end from the next commit and later
+    /// changes are at once; turned on, nothing replays. The compositor plays them, so no
+    /// frame was asked for either way.
+    pub fn set_animate(&self, on: bool) -> Result<(), WinError> {
+        let look = self.look.get();
+        if look.animate == on {
+            return Ok(());
+        }
+        self.look.set(ChromeLook { animate: on, ..look });
+        if on {
+            return Ok(());
+        }
+        for f in [
+            &self.rest_fade,
+            &self.up_fade,
+            &self.glow_fade,
+            &self.lift_fade,
+            &self.badge,
+            &self.button,
+            &self.hot,
+            &self.pressed,
+            &self.label,
+            &self.hint,
+        ] {
+            if f.left().is_some() {
+                f.set_now(f.target.get())?;
+            }
+        }
+        if self.badge_scale_curve.replace(None).is_some() {
+            // SAFETY: plain values into a live transform.
+            unsafe {
+                self.badge_scale
+                    .SetScaleX2(1.0)
+                    .and_then(|()| self.badge_scale.SetScaleY2(1.0))
+            }
+            .map_err(win("render: pin badge"))?;
+        }
+        Ok(())
+    }
+
     /// Which of the badge's four looks shows ([`PinChrome::paint_rings`]): the large or
     /// the small (`small`), each with the Pin glyph or, on a click-through pin, its own.
     fn badge_look(&self, small: bool) -> usize {
