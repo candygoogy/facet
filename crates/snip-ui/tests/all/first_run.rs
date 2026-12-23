@@ -79,7 +79,8 @@ fn draw(cx: &mut VisualTestContext) {
 
 /// The rows' entrance against the motion table: each rises the page's 8 DIPs over 180 ms on
 /// the open curve, 14 ms after the one before, the sixth and all after it together, and the
-/// last is in place at the table's normal 250 ms.
+/// last is in place at the table's normal 250 ms. Moving, each fades in evenly over the
+/// table's 83 ms.
 #[test]
 fn the_rows_rise_in_one_after_the_other_by_the_motion_table() {
     let ms = Duration::from_millis;
@@ -100,9 +101,10 @@ fn the_rows_rise_in_one_after_the_other_by_the_motion_table() {
         // The curve of the table, at a quarter, half and three quarters of its time.
         for t in [45, 90, 135] {
             let e = open_at(t as f32 / 180.0);
+            let faded = (t as f32 / table::MOVING_FADE_MS as f32).min(1.0);
             let (opacity, rise) = at(ix, delay + t);
             assert!(
-                (opacity - e).abs() < 1e-3
+                (opacity - faded).abs() < 1e-3
                     && (rise - table::PAGE_RISE_DIP * (1.0 - e)).abs() < 1e-3,
                 "row {ix} at {t} ms: {opacity}, {rise}"
             );
