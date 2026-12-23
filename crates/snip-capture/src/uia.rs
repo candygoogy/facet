@@ -815,6 +815,47 @@ mod tests {
     }
 
     #[test]
+    fn an_offscreen_body_with_content_on_screen_is_kept_as_structure() {
+        // A page whose body is one viewport tall, scrolled: Chromium calls the body
+        // offscreen while its content shows. The body stays as a wrapper without bounds,
+        // its offscreen children go, and peeking spends visits.
+        let kids = |&id: &i32| match id {
+            0 => Some(vec![Some(1)].into_iter()),
+            1 => Some(vec![Some(2), Some(3)].into_iter()),
+            3 => Some(vec![Some(4)].into_iter()),
+            _ => Some(Vec::new().into_iter()),
+        };
+        let offscreen = |id: i32| matches!(id, 1 | 2);
+        let read = |&id: &i32| (!offscreen(id)).then_some((50_026, rect(0, 0, 100, 100)));
+        let shown = |&id: &i32, looked: &mut usize| {
+            offscreen(id)
+                && kids(&id).is_some_and(|k| {
+                    k.take(PEEK).any(|k| {
+                        *looked += 1;
+                        k.is_some_and(|k| !offscreen(k))
+                    })
+                })
+        };
+        let snapshot = walk(&0, None, kids, read, shown, || false).unwrap();
+        let parts: Vec<_> = snapshot
+            .parts
+            .iter()
+            .map(|p| (p.parent, p.control, p.rect.is_empty()))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                (None, 0, true),
+                (Some(0), 50_026, false),
+                (Some(1), 50_026, false)
+            ]
+        );
+        // Without the peek the whole page is gone.
+        let none = walk(&0, None, kids, read, |_, _| false, || false).unwrap();
+        assert!(none.parts.is_empty());
+    }
+
+    #[test]
     fn exact_cap_is_complete_but_failed_fetches_still_spend_visits() {
         for (len, failed) in [(MAX_ELEMENTS, false), (100_000, true)] {
             let count = Cell::new(0);

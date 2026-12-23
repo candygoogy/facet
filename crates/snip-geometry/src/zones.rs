@@ -367,7 +367,10 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
                 up = raw[a].parent.filter(|&q| q < a);
             }
             out.truncate(parent_clip.page_start.min(out.len()));
-            for slot in at_out.iter_mut().filter(|k| k.is_some_and(|k| k >= out.len())) {
+            for slot in at_out
+                .iter_mut()
+                .filter(|k| k.is_some_and(|k| k >= out.len()))
+            {
                 *slot = None;
             }
             for (a, z) in keep.into_iter().rev() {
@@ -478,10 +481,13 @@ fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
                 None => {}
             }
             place.solid = Some(i);
-            if place.outer == i && place.in_page && !place.hidden && i != doc {
-                if let Some(list) = place.list {
-                    cands.push((list, r.width(), i));
-                }
+            if place.outer == i
+                && place.in_page
+                && !place.hidden
+                && i != doc
+                && let Some(list) = place.list
+            {
+                cands.push((list, r.width(), i));
             }
         }
         places.push(place);
@@ -501,9 +507,8 @@ fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
     let mut run = 0;
     let mut members = Vec::new();
     for k in 1..=cands.len() {
-        let ends = k == cands.len()
-            || cands[k].0 != cands[k - 1].0
-            || cands[k].1 - cands[k - 1].1 > tol;
+        let ends =
+            k == cands.len() || cands[k].0 != cands[k - 1].0 || cands[k].1 - cands[k - 1].1 > tol;
         if !ends {
             continue;
         }
@@ -511,7 +516,9 @@ fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
         members.extend(cands[run..k].iter().map(|&(.., i)| i));
         let beside = members.iter().any(|&a| {
             members.iter().any(|&b| {
-                a != b && raw[a].rect.top < raw[b].rect.bottom && raw[b].rect.top < raw[a].rect.bottom
+                a != b
+                    && raw[a].rect.top < raw[b].rect.bottom
+                    && raw[b].rect.top < raw[a].rect.bottom
             })
         });
         if beside {
@@ -2672,7 +2679,12 @@ mod tests {
             let parts = clip_parts_to_ancestors(doc, &raw, ZoneScale::new(scale));
             assert_eq!(
                 rects(&parts),
-                [doc, r(0, 0, 1585, 98), r(408, 98, 1505, 920), r(408, 98, 1176, 136)],
+                [
+                    doc,
+                    r(0, 0, 1585, 98),
+                    r(408, 98, 1505, 920),
+                    r(408, 98, 1176, 136)
+                ],
                 "{scale}"
             );
         }
@@ -2702,7 +2714,11 @@ mod tests {
                 let parts = clip_parts_to_ancestors(doc, &raw, ZoneScale::new(scale));
                 let lit = rects(&parts);
                 assert_eq!(lit.contains(&story), !hidden, "{scale} {wall:?}");
-                assert_eq!(lit.contains(&r(200, 220, 400, 260)), !hidden, "{scale} {wall:?}");
+                assert_eq!(
+                    lit.contains(&r(200, 220, 400, 260)),
+                    !hidden,
+                    "{scale} {wall:?}"
+                );
                 assert!(lit.contains(&r(900, 620, 1060, 660)), "{scale} {wall:?}");
                 assert_eq!(lit[0], doc);
             }
@@ -2728,7 +2744,11 @@ mod tests {
                     raw_part(dialog, Some(1), control),
                     raw_part(close, Some(3), 50_000),
                     raw_part(web_rect(left, 200, right, 400), Some(3), 50_026),
-                    raw_part(web_rect(left + 20, 220, right - 20, 300), Some(5), LAYOUT_GROUP),
+                    raw_part(
+                        web_rect(left + 20, 220, right - 20, 300),
+                        Some(5),
+                        LAYOUT_GROUP,
+                    ),
                 ];
                 let parts = clip_parts_to_ancestors(doc, &raw, ZoneScale::new(100));
                 let visible = web_rect(left, top.max(80), right, 480);
@@ -2788,12 +2808,14 @@ mod tests {
             ];
             let list = clip_parts_to_ancestors(doc, &raw, ZoneScale::new(100))[4].rect;
             assert_eq!(list, web_rect(400, 133, 1000, 1000), "top {top}");
-            let tab = lit_in_page(doc, &raw, Point { x: 550, y: 125 });
-            assert_eq!(
-                tab,
-                Some((web_rect(400, 80, 700, 133), 50_019)),
-                "top {top}"
-            );
+            for scale in SCALES {
+                let tab = lit_at(doc, &raw, Point { x: 550, y: 125 }, scale);
+                assert_eq!(
+                    tab,
+                    Some((sc(web_rect(400, 80, 700, 133), scale), 50_019)),
+                    "top {top} at {scale}"
+                );
+            }
         }
     }
 
@@ -2892,10 +2914,42 @@ mod tests {
 
     /// The default at `p` in the parts of `raw` under the page `doc`.
     fn lit_in_page(doc: Rect, raw: &[RawPart], p: Point) -> Option<(Rect, u16)> {
-        let tree = ZoneTree::new(doc, clip_parts_to_ancestors(doc, raw, ZoneScale::new(100)));
-        let mut chain = tree.chain(p);
+        lit_at(doc, raw, p, 100)
+    }
+
+    /// The scales every finding of the reviews is checked at.
+    const SCALES: [u32; 3] = [100, 150, 200];
+
+    /// A rectangle given in DIP, in physical pixels at `scale`.
+    fn sc(r: Rect, scale: u32) -> Rect {
+        let f = |v: i32| v * scale as i32 / 100;
+        web_rect(f(r.left), f(r.top), f(r.right), f(r.bottom))
+    }
+
+    /// [`lit_in_page`] for a page laid out in DIP, read at `scale`: the default as it
+    /// lights, in physical pixels.
+    fn lit_at(doc: Rect, raw: &[RawPart], p: Point, scale: u32) -> Option<(Rect, u16)> {
+        let raw: Vec<RawPart> = raw
+            .iter()
+            .map(|r| RawPart {
+                rect: if r.rect.is_empty() {
+                    r.rect
+                } else {
+                    sc(r.rect, scale)
+                },
+                ..*r
+            })
+            .collect();
+        let doc = sc(doc, scale);
+        let z = ZoneScale::new(scale);
+        let tree = ZoneTree::at_scale(doc, clip_parts_to_ancestors(doc, &raw, z), z);
+        let f = |v: i32| v * scale as i32 / 100;
+        let mut chain = tree.chain(Point {
+            x: f(p.x),
+            y: f(p.y),
+        });
         ZoneLevel::default()
-            .build(&mut chain, ZoneScale::new(100))
+            .build(&mut chain, z)
             .map(|z| (z.rect, z.control))
     }
 
@@ -2907,11 +2961,7 @@ mod tests {
             let callout = web_rect(400, bottom - 150, 1200, bottom - 50);
             let raw = [
                 raw_part(doc, None, 50_030),
-                raw_part(
-                    web_rect(400, bottom - 3000, 1200, bottom),
-                    Some(0),
-                    50_026,
-                ),
+                raw_part(web_rect(400, bottom - 3000, 1200, bottom), Some(0), 50_026),
                 raw_part(callout, Some(1), LAYOUT_GROUP),
                 raw_part(
                     web_rect(420, bottom - 130, 1180, bottom - 70),
@@ -2949,26 +2999,28 @@ mod tests {
             }
             let article = raw.len();
             raw.extend([
-                raw_part(
-                    web_rect(400, -2100, 1200, 800),
-                    Some(article - 1),
-                    50_026,
-                ),
+                raw_part(web_rect(400, -2100, 1200, 800), Some(article - 1), 50_026),
                 raw_part(callout, Some(article), LAYOUT_GROUP),
                 raw_part(web_rect(420, 620, 1180, 680), Some(article + 1), 50_020),
             ]);
-            assert_eq!(lit_in_page(doc, &raw, at), Some((callout, LAYOUT_GROUP)));
+            for scale in SCALES {
+                let want = Some((sc(callout, scale), LAYOUT_GROUP));
+                assert_eq!(lit_at(doc, &raw, at, scale), want, "{scale}");
+            }
             // Related stories below: a heading and an article with the same edges.
             let related = raw.len();
             raw.extend([
                 raw_part(web_rect(400, 800, 1200, 1300), Some(0), LAYOUT_GROUP),
                 raw_part(web_rect(400, 860, 1200, 1300), Some(related), 50_026),
             ]);
-            assert_eq!(
-                lit_in_page(doc, &raw, at),
-                Some((callout, LAYOUT_GROUP)),
-                "wrapped {wrapped}"
-            );
+            for scale in SCALES {
+                let want = Some((sc(callout, scale), LAYOUT_GROUP));
+                assert_eq!(
+                    lit_at(doc, &raw, at, scale),
+                    want,
+                    "wrapped {wrapped} at {scale}"
+                );
+            }
         }
     }
 
@@ -3009,7 +3061,257 @@ mod tests {
             raw_part(web_rect(470, 820, 990, 1080), Some(7), LAYOUT_GROUP),
         ];
         let at = Point { x: 700, y: 180 };
-        assert_eq!(lit_in_page(doc, &raw, at), Some((tall, ITEM_GROUP)));
+        for scale in SCALES {
+            assert_eq!(
+                lit_at(doc, &raw, at, scale),
+                Some((sc(tall, scale), ITEM_GROUP)),
+                "{scale}"
+            );
+        }
+    }
+
+    // The findings of the review of 31448aab ("Recheck of 31448aab", 1 to 5, and the
+    // earlier C and E), each at 100, 150 and 200 %. A and B are in the tests above.
+
+    #[test]
+    fn review_1_a_detail_sheet_over_the_feed_keeps_its_close_button() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let tab = web_rect(400, 80, 700, 133);
+        // The close button at the sheet's right, or at its left over the tab behind it;
+        // the sheet a plain layer or a dialog.
+        for close in [web_rect(940, 90, 980, 122), web_rect(420, 90, 460, 122)] {
+            for control in [LAYOUT_GROUP, 50_032] {
+                let raw = [
+                    raw_part(doc, None, 50_030),
+                    raw_part(web_rect(400, 80, 1000, 1000), Some(0), LAYOUT_GROUP),
+                    raw_part(web_rect(400, 80, 1000, 133), Some(1), LAYOUT_GROUP),
+                    raw_part(tab, Some(2), 50_019),
+                    raw_part(web_rect(400, 80, 1000, 600), Some(1), control),
+                    raw_part(close, Some(4), 50_000),
+                    raw_part(web_rect(414, 180, 986, 550), Some(4), 50_026),
+                ];
+                let at = Point {
+                    x: close.left + 10,
+                    y: 105,
+                };
+                for scale in SCALES {
+                    assert_eq!(
+                        lit_at(doc, &raw, at, scale),
+                        Some((sc(close, scale), 50_000)),
+                        "{close:?} {control} at {scale}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn review_2_a_single_tall_post_does_not_win_through_the_tabs() {
+        // The only post in the walk, taller than the page, scrolled under the tabs.
+        let doc = web_rect(0, 80, 1600, 1000);
+        let tab = web_rect(400, 80, 700, 133);
+        let text = web_rect(470, 150, 990, 1100);
+        let raw = [
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(400, 80, 1000, 1000), Some(0), LAYOUT_GROUP),
+            raw_part(web_rect(400, 80, 1000, 133), Some(1), LAYOUT_GROUP),
+            raw_part(tab, Some(2), 50_019),
+            raw_part(web_rect(400, 110, 1000, 9000), Some(1), LAYOUT_GROUP),
+            raw_part(web_rect(400, 110, 1000, 1150), Some(4), 50_026),
+            raw_part(web_rect(470, 122, 570, 142), Some(5), 50_005),
+            raw_part(text, Some(5), LAYOUT_GROUP),
+        ];
+        for scale in SCALES {
+            assert_eq!(
+                lit_at(doc, &raw, Point { x: 550, y: 125 }, scale),
+                Some((sc(tab, scale), 50_019)),
+                "{scale}"
+            );
+            // With no other post in view there is no list to call it an item of: its text
+            // lights, cut below the tabs, the post one wheel step up (as in 0.5.0).
+            let body = web_rect(470, 150, 990, 1000);
+            assert_eq!(
+                lit_at(doc, &raw, Point { x: 700, y: 600 }, scale).map(|(r, _)| r),
+                Some(sc(body, scale)),
+                "{scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_3_a_tall_post_lights_whole_whatever_wraps_or_separates_the_cells() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let tall = web_rect(400, 100, 1000, 800);
+        // The other cell with an extra empty or same-size wrapper; a separator of 3 DIP
+        // under the tall post, with the post's bottom one DIP lower.
+        for (extra, sep, nudge) in [(true, 2, 0), (false, 3, 0), (false, 3, 1)] {
+            let tall = web_rect(tall.left, tall.top, tall.right, tall.bottom + nudge);
+            let cell = web_rect(400, 100, 1000, tall.bottom + sep);
+            let next = tall.bottom + sep;
+            let mut raw = vec![
+                raw_part(doc, None, 50_030),
+                raw_part(web_rect(400, 100, 1000, 3000), Some(0), LAYOUT_GROUP),
+                raw_part(cell, Some(1), LAYOUT_GROUP),
+                raw_part(Rect::default(), Some(2), LAYOUT_GROUP),
+                raw_part(tall, Some(3), 50_026),
+                raw_part(web_rect(470, 140, 990, 220), Some(4), LAYOUT_GROUP),
+                raw_part(web_rect(400, next, 1000, next + 302), Some(1), LAYOUT_GROUP),
+            ];
+            let mut up = raw.len() - 1;
+            if extra {
+                raw.push(raw_part(Rect::default(), Some(up), LAYOUT_GROUP));
+                raw.push(raw_part(
+                    web_rect(400, next, 1000, next + 302),
+                    Some(up + 1),
+                    LAYOUT_GROUP,
+                ));
+                up += 2;
+            }
+            raw.push(raw_part(
+                web_rect(400, next, 1000, next + 300),
+                Some(up),
+                50_026,
+            ));
+            let post = raw.len() - 1;
+            raw.push(raw_part(
+                web_rect(470, next + 40, 990, next + 120),
+                Some(post),
+                LAYOUT_GROUP,
+            ));
+            for scale in SCALES {
+                let lit = lit_at(doc, &raw, Point { x: 700, y: 180 }, scale);
+                assert_eq!(
+                    lit.map(|(_, control)| control),
+                    Some(ITEM_GROUP),
+                    "extra {extra} separator {sep} nudge {nudge} at {scale}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn review_4_a_story_with_a_preview_of_the_next_keeps_its_callout_lit() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let callout = web_rect(400, 600, 1200, 700);
+        // The story and the next story's preview straight under the page, or each in a
+        // wrapper of its own size, with no heading between.
+        for wrapped in [false, true] {
+            let mut raw = vec![raw_part(doc, None, 50_030)];
+            let mut story_up = 0;
+            if wrapped {
+                raw.push(raw_part(
+                    web_rect(400, -2100, 1200, 800),
+                    Some(0),
+                    LAYOUT_GROUP,
+                ));
+                story_up = raw.len() - 1;
+            }
+            raw.push(raw_part(
+                web_rect(400, -2100, 1200, 800),
+                Some(story_up),
+                50_026,
+            ));
+            let story = raw.len() - 1;
+            raw.push(raw_part(callout, Some(story), LAYOUT_GROUP));
+            raw.push(raw_part(
+                web_rect(420, 620, 1180, 680),
+                Some(story + 1),
+                50_020,
+            ));
+            let mut next_up = 0;
+            if wrapped {
+                raw.push(raw_part(
+                    web_rect(400, 800, 1200, 1300),
+                    Some(0),
+                    LAYOUT_GROUP,
+                ));
+                next_up = raw.len() - 1;
+            }
+            raw.push(raw_part(
+                web_rect(400, 800, 1200, 1300),
+                Some(next_up),
+                50_026,
+            ));
+            for scale in SCALES {
+                assert_eq!(
+                    lit_at(doc, &raw, Point { x: 800, y: 650 }, scale),
+                    Some((sc(callout, scale), LAYOUT_GROUP)),
+                    "wrapped {wrapped} at {scale}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn review_5_an_ad_of_another_width_and_a_pixel_of_jitter_keep_the_post_whole() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let tall = web_rect(400, 100, 1000, 800);
+        let raw = [
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(400, -500, 1100, 3000), Some(0), LAYOUT_GROUP),
+            raw_part(tall, Some(1), 50_026),
+            raw_part(web_rect(470, 140, 990, 220), Some(2), LAYOUT_GROUP),
+            raw_part(web_rect(400, 800, 1090, 1000), Some(1), 50_026),
+            raw_part(web_rect(420, 820, 1070, 980), Some(4), LAYOUT_GROUP),
+            raw_part(web_rect(401, 1000, 1000, 1300), Some(1), 50_026),
+            raw_part(web_rect(470, 1020, 990, 1280), Some(6), LAYOUT_GROUP),
+        ];
+        for scale in SCALES {
+            assert_eq!(
+                lit_at(doc, &raw, Point { x: 700, y: 180 }, scale),
+                Some((sc(tall, scale), ITEM_GROUP)),
+                "{scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_c_thousands_of_nested_equal_posts_take_one_pass() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let mut raw = vec![raw_part(doc, None, 50_030)];
+        for k in 0..3999 {
+            raw.push(raw_part(web_rect(400, 100, 1000, 700), Some(k), 50_026));
+        }
+        for scale in SCALES {
+            let start = std::time::Instant::now();
+            let parts = clip_parts_to_ancestors(sc(doc, scale), &raw, ZoneScale::new(scale));
+            assert_eq!(parts.len(), raw.len());
+            // Quadratic work on 4000 parts takes seconds; one pass, a few milliseconds.
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(1),
+                "{scale}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_e_skipped_posts_are_no_neighbours_of_a_story() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let callout = web_rect(400, 300, 1000, 400);
+        // A skipped post, or a skipped wrapper holding an unskipped one, beside a story.
+        for nested in [false, true] {
+            let mut raw = vec![
+                raw_part(doc, None, 50_030),
+                raw_part(web_rect(400, 100, 1000, 700), Some(0), 50_026),
+                raw_part(callout, Some(1), LAYOUT_GROUP),
+                raw_part(web_rect(420, 320, 980, 380), Some(2), 50_020),
+            ];
+            let mut skipped = raw_part(web_rect(400, 700, 1000, 1300), Some(0), 50_026);
+            skipped.skip = true;
+            raw.push(skipped);
+            if nested {
+                let up = raw.len() - 1;
+                raw[up].control = LAYOUT_GROUP;
+                raw.push(raw_part(web_rect(400, 700, 1000, 1300), Some(up), 50_026));
+            }
+            for scale in SCALES {
+                assert_eq!(
+                    lit_at(doc, &raw, Point { x: 700, y: 350 }, scale),
+                    Some((sc(callout, scale), LAYOUT_GROUP)),
+                    "nested {nested} at {scale}"
+                );
+            }
+        }
     }
 
     #[test]
