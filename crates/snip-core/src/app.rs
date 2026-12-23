@@ -3362,6 +3362,13 @@ impl App {
                 push_unique(h);
             }
         }
+        // A scrolling capture's bar and border, while they enter or leave.
+        for handles in self.scroll.iter().flat_map(scroll::Running::frame_waits) {
+            active = true;
+            for h in handles {
+                push_unique(h);
+            }
+        }
         for h in self.editors.iter().filter_map(Editor::frame_waits) {
             active = true;
             push_unique(h);
@@ -3466,6 +3473,7 @@ impl App {
                 self.tray_menu = None;
             }
         }
+        self.scroll_on_frame(signalled);
         if let Some((_, menu)) = &self.pin_menu {
             menu.on_frame(signalled);
             if !menu.is_open() {
@@ -4137,7 +4145,7 @@ impl App {
     fn sync_key_routing(&mut self) {
         // During a recording's countdown or a pending game foreground acquisition, the hook
         // takes Esc only so Esc never reaches the game before ownership arrives.
-        let escape_only = self.scroll.is_some()
+        let escape_only = self.scroll_active()
             || self.recorder.counting_down()
             || self
                 .overlay
@@ -4159,6 +4167,10 @@ impl App {
         // The pin setting can change without reinstalling the hook.
         if wanted && let Some(r) = &self.keys.routing {
             r.set_pins(self.settings.screenshots.pins);
+        }
+        // A scrolling capture takes plain Enter (Done) along with Esc.
+        if let Some(r) = &self.keys.routing {
+            r.set_enter_too(self.scroll_active());
         }
         #[cfg(test)]
         let routing: Option<&dyn RouteKeys> = self
@@ -4189,11 +4201,19 @@ impl App {
             Event::Trigger(t, hooked) => self.on_trigger_from(t, hooked),
             // Esc throws a scrolling capture away (the hook routes Esc while it runs).
             Event::OverlayKey(key)
-                if self.scroll.is_some()
+                if self.scroll_active()
                     && key.vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 =>
             {
                 info!("scroll: Esc");
                 self.tell_scroll(crate::scroll_session::Control::Cancel);
+            }
+            // Enter keeps it.
+            Event::OverlayKey(key)
+                if self.scroll_active()
+                    && key.vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0 =>
+            {
+                info!("scroll: Enter");
+                self.tell_scroll(crate::scroll_session::Control::Done);
             }
             // Esc during the countdown throws the recording away (the hook routes the keys
             // while it runs).
@@ -4332,13 +4352,18 @@ impl App {
     /// A capture is under way: the overlay is open or a delayed capture waits. A command
     /// line's capture works while paused; a key's does not (see `on_trigger`).
     fn busy(&self) -> bool {
-        self.delay_pending || self.overlay.as_ref().is_some_and(Overlay::is_open)
+        self.delay_pending
+            || self.overlay.as_ref().is_some_and(Overlay::is_open)
+            // A scrolling capture owns the screen's frames and the page until it ends.
+            || self.scroll_active()
     }
 
     /// A capture holds the keys and the windows: the overlay is open, or a recording runs
     ///. New settings wait for its end ([`App::apply`]).
     fn capture_in_progress(&self) -> bool {
-        self.overlay.as_ref().is_some_and(Overlay::is_open) || self.recorder.active()
+        self.overlay.as_ref().is_some_and(Overlay::is_open)
+            || self.recorder.active()
+            || self.scroll_active()
     }
 
     // ---------- Screen recording ----------

@@ -15,7 +15,7 @@ use snip_capture::scroll_move::{
 };
 use snip_capture::scroll_report::{ReportError, ScrollOwner, ScrollReader, ScrollReport};
 use snip_geometry::{Bitmap, Monitor, Point, Rect, Size};
-use snip_stitch::{Step, Stitcher};
+use snip_stitch::{Guide, Step, Stitcher};
 use tracing::{info, warn};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -34,13 +34,15 @@ pub(crate) const HAND_LOST: &str = "Lost the place. Scroll back up a little to c
 pub(crate) const ADMIN: &str = "This window runs as administrator. Scroll it yourself";
 pub(crate) const NO_ROUTE: &str = "Facet can\u{2019}t scroll this part. Scroll it yourself";
 pub(crate) const NOTHING: &str = "Nothing was captured";
+pub(crate) const TOO_SLOW: &str = "The app took too long to answer. Kept the part before it";
+pub(crate) const TOO_SLOW_NOTHING: &str = "The app took too long to answer";
 
 /// The smallest part worth scrolling, a side in physical pixels.
 const MIN_SIDE: u32 = 64;
 /// From this share of the maximum height on, the user is told once.
 const NEAR_LIMIT_SHARE: f64 = 0.9;
-/// Reads retried in a row before the part counts as gone.
-const READ_TRIES: u8 = 3;
+/// Reads tried in a row before the app counts as too slow.
+const READ_TRIES: u8 = 2;
 /// How wide a scroll bar is at 100% (`SM_CXVSCROLL`), left out of the frames.
 const SCROLL_BAR_DIP: f32 = 17.0;
 
@@ -65,32 +67,18 @@ pub(crate) trait Clock {
     fn now(&self) -> Instant;
     /// Waits up to `d` for something from the bar.
     fn wait(&mut self, d: Duration, controls: &Receiver<Control>) -> Option<Control>;
-    /// Lets `d` pass, whatever the bar says meanwhile.
-    fn pause(&mut self, d: Duration);
 }
 
 /// What the bar and the input watch tell a running session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Control {
     /// The bar's Auto button.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "sent by the bar, which is not built yet")
-    )]
     ToggleAuto,
     /// Done or Enter: keep what there is.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "sent by the bar, which is not built yet")
-    )]
     Done,
     /// Esc or the cross: throw it away.
     Cancel,
     /// The user's own wheel, keys or scroll bar.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "sent by the input watch, which is not built yet")
-    )]
     UserScrolled,
 }
 
@@ -119,6 +107,12 @@ pub(crate) enum ScrollEvent {
         height: u32,
         /// Who moves the page.
         mode: Mode,
+        /// Where on the page the picture begins, physical pixels from its top.
+        from: u32,
+        /// The top of what the part shows now, on the page.
+        top: u32,
+        /// The whole page's height.
+        total: u32,
     },
     /// A one-line message while the run goes on.
     Say(&'static str),
@@ -166,56 +160,22 @@ struct Sample {
     extent: f64,
 }
 
-/// The media boxes of `report` inside `crop`, relative to it: `(left, top, right, bottom)`.
-fn media_boxes(report: &ScrollReport, crop: Rect) -> Vec<(usize, usize, usize, usize)> {
-    report
-        .parts
-        .iter()
-        .filter(|p| p.media)
-        .filter_map(|p| p.rect.intersect(&crop))
-        .map(|r| {
-            (
-                (r.left - crop.left) as usize,
-                (r.top - crop.top) as usize,
-                (r.right - crop.left) as usize,
-                (r.bottom - crop.top) as usize,
-            )
-        })
-        .collect()
+/// The last capture the stitcher took.
+struct Joined {
+    position: f64,
+    /// Its offset from the first frame, as the stitcher gave it.
+    offset: usize,
+    frame: Vec<u8>,
+    guide: Guide,
 }
 
-/// Two frames show the same thing outside `boxes` (images and videos, which may change).
-fn same_content(a: &[u8], b: &[u8], width: usize, boxes: &[(usize, usize, usize, usize)]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    if boxes.is_empty() {
-        return a == b;
-    }
-    let stride = width * 4;
-    for (y, (ra, rb)) in a
-        .chunks_exact(stride)
-        .zip(b.chunks_exact(stride))
-        .enumerate()
-    {
-        if ra == rb {
-            continue;
-        }
-        let mut spans: Vec<(usize, usize)> = boxes
-            .iter()
-            .filter(|m| (m.1..m.3).contains(&y))
-            .map(|m| (m.0 * 4, (m.2 * 4).min(stride)))
-            .collect();
-        spans.sort_unstable();
-        let mut from = 0;
-        for (left, right) in spans.into_iter().chain(Some((stride, stride))) {
-            if from < left && ra[from..left] != rb[from..left] {
-                return false;
-            }
-            from = from.max(right);
-        }
-    }
-    true
+/// Why no capture could be taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fail {
+    /// The app did not answer a report in time, twice.
+    Slow,
+    /// The part is gone, stopped scrolling or gave no picture.
+    Gone,
 }
 
 /// The rows as one picture. Each row is freed as soon as it is copied, so the rows and the
@@ -263,10 +223,14 @@ pub(crate) fn run(
     let mut last: Option<Sample> = None;
     // The first settled frame: the picture of a page that never moved.
     let mut first: Option<Vec<u8>> = None;
+    let mut taken: Option<Joined> = None;
+    let mut slow = false;
     let mut joined = 0u32;
     let mut told_near = false;
     let mut told_lost = false;
-    let mut shown = (0u32, Mode::Auto);
+    let mut shown = (0u32, Mode::Auto, 0u32, 0u32);
+    // Where on the page the first frame was taken.
+    let mut origin: Option<f64> = None;
     let mut input = Input::Tick;
     let end = loop {
         let mut command = flow.on(clock.now(), input);
@@ -282,11 +246,23 @@ pub(crate) fn run(
             Phase::Lost => Mode::Waiting,
             Phase::Ended(_) => shown.1,
         };
-        if (joined, mode) != shown {
-            shown = (joined, mode);
+        // Where the view is on the page, for the preview rail: told again when it has
+        // moved by a four-hundredth of the page.
+        let (top, total) = last.as_ref().map_or((0, 0), |l| {
+            (
+                l.position.round() as u32,
+                (l.extent.round() as u32).saturating_add(height),
+            )
+        });
+        let notch = top / (total / 400).max(1);
+        if (joined, mode, notch, total) != shown {
+            shown = (joined, mode, notch, total);
             emit(ScrollEvent::Progress {
                 height: joined,
                 mode,
+                from: origin.map_or(top, |o| o.round() as u32),
+                top,
+                total,
             });
         }
         if mode == Mode::Waiting {
@@ -304,20 +280,43 @@ pub(crate) fn run(
                 None => Input::Tick,
             },
             Command::Capture => {
-                let Some(sample) = capture(page) else {
-                    break End::Early(Why::Changed);
+                let (sample, stable) = match capture(page) {
+                    Ok(captured) => captured,
+                    Err(fail) => {
+                        slow = fail == Fail::Slow;
+                        break End::Early(Why::Changed);
+                    }
                 };
-                let boxes = media_boxes(&sample.0.report, crop);
-                let still = last.as_ref().is_some_and(|l| {
-                    same_content(&l.frame, &sample.0.frame, width as usize, &boxes)
+                // The stitcher's own test: the same picture outside what may move.
+                let mut still = last.as_ref().is_some_and(|l| {
+                    sample
+                        .report
+                        .guide(crop)
+                        .is_some_and(|guide| stitcher.same_content(&l.frame, &sample.frame, &guide))
                 });
+                // A provider can report its new position before the window has painted it:
+                // a frame that still shows the last joined picture is not this position's.
+                if taken.as_ref().is_some_and(|t| {
+                    (t.position - sample.position).abs() >= 0.5
+                        && stitcher.same_content(&t.frame, &sample.frame, &t.guide)
+                }) {
+                    still = false;
+                }
+                // The faster pace is for plain text only: a whole, steady report with no
+                // picture in it and nothing still loading.
+                flow.set_plain_text(
+                    stable
+                        && !sample.report.truncated
+                        && !sample.report.parts.iter().any(|part| part.media)
+                        && stitcher.pending_media().is_empty(),
+                );
                 let seen = Seen {
-                    position: sample.0.position,
-                    extent: sample.0.extent,
-                    stable: sample.1,
+                    position: sample.position,
+                    extent: sample.extent,
+                    stable,
                     still,
                 };
-                last = Some(sample.0);
+                last = Some(sample);
                 Input::Seen(seen)
             }
             Command::Push => {
@@ -327,9 +326,17 @@ pub(crate) fn run(
                 if let Some(m) = mover.as_mut() {
                     m.landed(sample.position, sample.extent - sample.position < 0.5);
                 }
-                let step = match sample.report.guide(crop) {
-                    Some(guide) => stitcher.push(&sample.frame, Some(guide)),
-                    None => Step::Invalid,
+                let guide = sample.report.guide(crop);
+                // The stitcher takes a frame at an unchanged position only to fill in
+                // pictures that were loading: with none, the frame it already has stands.
+                let again = taken.as_ref().filter(|t| {
+                    (t.position - sample.position).abs() < 0.5
+                        && stitcher.pending_media().is_empty()
+                });
+                let step = match (again, &guide) {
+                    (Some(t), _) => Step::Accepted(t.offset),
+                    (None, Some(guide)) => stitcher.push(&sample.frame, Some(guide.clone())),
+                    (None, None) => Step::Invalid,
                 };
                 match step {
                     Step::Accepted(offset) => {
@@ -339,6 +346,17 @@ pub(crate) fn run(
                         joined = joined.max(reach);
                         if first.is_none() {
                             first = Some(sample.frame.clone());
+                            origin = Some(sample.position);
+                        }
+                        if again.is_none()
+                            && let Some(guide) = guide
+                        {
+                            taken = Some(Joined {
+                                position: sample.position,
+                                offset,
+                                frame: sample.frame.clone(),
+                                guide,
+                            });
                         }
                     }
                     Step::Limit => joined = options.max_height,
@@ -366,11 +384,7 @@ pub(crate) fn run(
                     }
                     let m = mover.as_mut().ok_or(MoveError::NoRoute)?;
                     let plan = m.plan(sample.position, target, f64::from(height))?;
-                    page.scroll(&sample.report, plan)?;
-                    if !m.route().exact() {
-                        glide(page, clock, sample.position);
-                    }
-                    Ok(())
+                    page.scroll(&sample.report, plan)
                 });
                 match moved {
                     Ok(()) => Input::Tick,
@@ -392,6 +406,19 @@ pub(crate) fn run(
         return none(end, None);
     }
     let rows = stitcher.finish();
+    if slow {
+        // Only what was joined and checked is kept; with nothing joined, nothing is.
+        let picture = picture(rows, width);
+        return Outcome {
+            end,
+            says: Some(if picture.is_some() {
+                TOO_SLOW
+            } else {
+                TOO_SLOW_NOTHING
+            }),
+            picture,
+        };
+    }
     let picture = if rows.is_empty() {
         // Nothing was joined: the first settled frame alone is still a true picture.
         first.map(|bgra| Bitmap {
@@ -424,15 +451,16 @@ fn control_input(control: Control) -> Input {
     }
 }
 
-/// A frame between two reads, and whether the two reads agree. `None` when the part is
-/// gone, stopped scrolling or gives no picture.
-fn capture(page: &mut dyn Page) -> Option<(Sample, bool)> {
+/// A frame between two reads, and whether the two reads agree.
+fn capture(page: &mut dyn Page) -> Result<(Sample, bool), Fail> {
     let before = read(page)?;
-    let frame = page.frame()?;
+    let frame = page.frame().ok_or(Fail::Gone)?;
     let after = read(page)?;
-    let (position, extent) = (before.position()?, before.extent()?);
+    let (Some(position), Some(extent)) = (before.position(), before.extent()) else {
+        return Err(Fail::Gone);
+    };
     let stable = before.same_as(&after);
-    Some((
+    Ok((
         Sample {
             report: before,
             frame,
@@ -443,44 +471,18 @@ fn capture(page: &mut dyn Page) -> Option<(Sample, bool)> {
     ))
 }
 
-/// How often the position is read while a wheel step glides.
-const GLIDE_GAP: Duration = Duration::from_millis(20);
-/// A wheel step has come to rest when the position stood this long.
-const GLIDE_REST: Duration = Duration::from_millis(60);
-/// The longest a wheel step is watched.
-const GLIDE_MAX: Duration = Duration::from_millis(1500);
-
-/// Waits out a wheel step's glide: apps animate a wheel turn, and the flow takes a
-/// position that keeps changing after its own move for the user's hand. Returns once the
-/// position has left `from` and then stood for [`GLIDE_REST`], or after [`GLIDE_MAX`].
-fn glide(page: &mut dyn Page, clock: &mut dyn Clock, from: f64) {
-    let start = clock.now();
-    let mut at = from;
-    let mut since = start;
-    while clock.now().duration_since(start) < GLIDE_MAX {
-        clock.pause(GLIDE_GAP);
-        let Some(now_at) = page.read().ok().and_then(|r| r.position()) else {
-            return;
-        };
-        if (now_at - at).abs() >= 0.5 {
-            at = now_at;
-            since = clock.now();
-        } else if (at - from).abs() >= 0.5 && clock.now().duration_since(since) >= GLIDE_REST {
-            return;
-        }
-    }
-}
-
-/// One report; a read that timed out is tried again.
-fn read(page: &mut dyn Page) -> Option<ScrollReport> {
+/// One report; a read the app did not answer in time is tried once more.
+fn read(page: &mut dyn Page) -> Result<ScrollReport, Fail> {
+    let mut fail = Fail::Gone;
     for _ in 0..READ_TRIES {
         match page.read() {
-            Ok(report) => return Some(report),
-            Err(ReportError::TimedOut | ReportError::Unavailable) => {}
-            Err(ReportError::Gone | ReportError::NotScrollable) => return None,
+            Ok(report) => return Ok(report),
+            Err(ReportError::TimedOut) => fail = Fail::Slow,
+            Err(ReportError::Unavailable) => fail = Fail::Gone,
+            Err(ReportError::Gone | ReportError::NotScrollable) => return Err(Fail::Gone),
         }
     }
-    None
+    Err(fail)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -501,10 +503,6 @@ impl Clock for Real {
             // The bar is gone: nobody can end the run any more.
             Err(RecvTimeoutError::Disconnected) => Some(Control::Cancel),
         }
-    }
-
-    fn pause(&mut self, d: Duration) {
-        std::thread::sleep(d);
     }
 }
 
@@ -586,6 +584,14 @@ impl Session {
     /// Tells the run what the bar or the input watch saw.
     pub(crate) fn tell(&self, control: Control) {
         let _ = self.controls.send(control);
+    }
+
+    /// [`Session::tell`] as something the bar can keep.
+    pub(crate) fn teller(&self) -> impl Fn(Control) + 'static {
+        let controls = self.controls.clone();
+        move |control| {
+            let _ = controls.send(control);
+        }
     }
 }
 

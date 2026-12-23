@@ -40,6 +40,12 @@ struct Fake {
     /// The user's own scrolling: when, and by how much.
     user: Vec<(Instant, f64)>,
     start: Instant,
+    /// The window paints a new position this long after the report shows it.
+    paint_lag: Duration,
+    /// When the position last changed, and what it was before.
+    changed: Option<(Instant, f64)>,
+    /// From here on no report is answered in time.
+    silent_from: Option<Instant>,
 }
 
 impl Fake {
@@ -59,6 +65,9 @@ impl Fake {
             plans: Vec::new(),
             user: Vec::new(),
             start: now.get(),
+            paint_lag: Duration::ZERO,
+            changed: None,
+            silent_from: None,
         }
     }
 
@@ -72,6 +81,7 @@ impl Fake {
 
     fn settle(&mut self) {
         let now = self.now.get();
+        let before = self.position;
         while self.user.first().is_some_and(|u| u.0 <= now) {
             let (_, by) = self.user.remove(0);
             self.position = (self.position + by).clamp(0.0, self.extent());
@@ -88,6 +98,9 @@ impl Fake {
                 self.position = (from + (to - from) * share).round();
             }
         }
+        if self.position != before {
+            self.changed = Some((now, before));
+        }
     }
 
     fn expected(&self, height: usize) -> Vec<u8> {
@@ -98,6 +111,9 @@ impl Fake {
 impl Page for Fake {
     fn read(&mut self) -> Result<ScrollReport, ReportError> {
         self.pass(3);
+        if self.silent_from.is_some_and(|t| self.now.get() >= t) {
+            return Err(ReportError::TimedOut);
+        }
         self.settle();
         let total = self.rows.len() as f64;
         Ok(ScrollReport {
@@ -113,7 +129,12 @@ impl Page for Fake {
     fn frame(&mut self) -> Option<Vec<u8>> {
         self.pass(8);
         self.settle();
-        let top = self.position as usize;
+        // Until the window has painted the new position it still shows the old one.
+        let painted = match self.changed {
+            Some((at, old)) if self.now.get() < at + self.paint_lag => old,
+            _ => self.position,
+        };
+        let top = painted as usize;
         Some(self.rows[top..top + H].concat())
     }
 
@@ -175,13 +196,12 @@ impl Clock for Fixed {
         }
         None
     }
-
-    fn pause(&mut self, d: Duration) {
-        self.now.set(self.now.get() + d);
-    }
 }
 
 struct Ran {
+    /// The last place told for the preview rail: where the picture begins, the view's top
+    /// and the page's height.
+    place: (u32, u32, u32),
     outcome: Outcome,
     events: Vec<String>,
     modes: Vec<Mode>,
@@ -199,6 +219,7 @@ fn go(page: &mut Fake, script: &[(u64, Control)], auto: bool, max_height: u32) -
     };
     let (_tx, rx) = channel();
     let (mut events, mut modes) = (Vec::new(), Vec::new());
+    let mut place = (0, 0, 0);
     let outcome = run(
         page,
         &mut clock,
@@ -206,7 +227,14 @@ fn go(page: &mut Fake, script: &[(u64, Control)], auto: bool, max_height: u32) -
         Options { auto, max_height },
         &mut |e| match e {
             ScrollEvent::Say(line) => events.push(line.to_string()),
-            ScrollEvent::Progress { mode, .. } => {
+            ScrollEvent::Progress {
+                mode,
+                from,
+                top,
+                total,
+                ..
+            } => {
+                place = (from, top, total);
                 if modes.last() != Some(&mode) {
                     modes.push(mode);
                 }
@@ -215,6 +243,7 @@ fn go(page: &mut Fake, script: &[(u64, Control)], auto: bool, max_height: u32) -
         },
     );
     Ran {
+        place,
         outcome,
         events,
         modes,
@@ -242,6 +271,9 @@ fn an_automatic_run_with_exact_moves_gives_the_whole_page() {
     );
     assert!(page.plans.iter().all(|p| matches!(p.1, Plan::Percent(_))));
     assert_eq!(ran.modes, [Mode::Auto]);
+    // The preview rail's place at the end: the picture began at the page's top, the view
+    // is at the bottom, and the page is as tall as it is.
+    assert_eq!(ran.place, (0, 2000 - H as u32, 2000));
     // Thirds of a 300 px frame: a step and its settle stay well under a second.
     let steps = page.plans.len() as u32;
     assert!(
@@ -331,10 +363,17 @@ fn the_auto_button_resumes_facets_scrolling_after_the_user_took_over() {
             .any(|p| (Duration::from_millis(1500)..Duration::from_millis(3500)).contains(&p.0)),
         "Facet moved the page while the user had it"
     );
-    assert!(page.plans.iter().any(|p| p.0 >= Duration::from_millis(3500)));
+    assert!(
+        page.plans
+            .iter()
+            .any(|p| p.0 >= Duration::from_millis(3500))
+    );
     let picture = ran.outcome.picture.expect("a picture");
     assert_eq!(picture.size.h, 2400);
-    assert!(picture.bgra == page.expected(2400), "rows differ from the page");
+    assert!(
+        picture.bgra == page.expected(2400),
+        "rows differ from the page"
+    );
 }
 
 /// The run stops at the maximum height, keeps exactly that much and says so; shortly before
@@ -428,17 +467,48 @@ fn the_crop_is_the_part_inside_the_zone_without_its_scroll_bar() {
     assert_eq!(crop_for(part, drawn.translate(2000, 0), 100), None);
 }
 
+/// A window that paints a new position a moment after its report shows it: the frame that
+/// still shows the old picture is never joined, and the picture is the page all the same.
 #[test]
-fn frames_that_differ_only_inside_a_media_box_count_as_the_same() {
-    let a = vec![7u8; 8 * 4 * 6];
-    let mut b = a.clone();
-    // Row 2, columns 3 and 4 change: inside the box.
-    b[(2 * 8 + 3) * 4] = 9;
-    b[(2 * 8 + 4) * 4 + 1] = 9;
-    let boxes = [(3usize, 1usize, 5usize, 4usize)];
-    assert!(same_content(&a, &b, 8, &boxes));
-    assert!(!same_content(&a, &b, 8, &[]));
-    // One pixel left of the box differs: not the same.
-    b[(2 * 8 + 2) * 4] = 9;
-    assert!(!same_content(&a, &b, 8, &boxes));
+fn a_page_that_paints_after_its_report_is_not_joined_early() {
+    let now = clock();
+    let mut page = Fake::new(2000, &now, 3);
+    page.paint_lag = Duration::from_millis(180);
+    let ran = go(&mut page, &[], true, 30_000);
+    assert_eq!(ran.outcome.end, End::Bottom);
+    let picture = ran.outcome.picture.expect("a picture");
+    assert_eq!(picture.size.h, 2000);
+    assert!(
+        picture.bgra == page.expected(2000),
+        "rows differ from the page"
+    );
+}
+
+/// An app that stops answering reports in time (tried twice): the run ends with the part
+/// joined so far and says so.
+#[test]
+fn an_app_that_answers_too_slowly_ends_the_run_with_the_joined_part() {
+    let now = clock();
+    let mut page = Fake::new(3000, &now, 3);
+    page.silent_from = Some(now.get() + Duration::from_millis(2500));
+    let ran = go(&mut page, &[], true, 30_000);
+    assert_eq!(ran.outcome.says, Some(TOO_SLOW));
+    let picture = ran.outcome.picture.expect("the joined part");
+    let height = picture.size.h as usize;
+    assert!(height > H && height < 3000, "{height}");
+    assert!(
+        picture.bgra == page.expected(height),
+        "rows differ from the page"
+    );
+}
+
+/// The same before anything was joined: nothing is kept.
+#[test]
+fn an_app_that_never_answers_in_time_keeps_nothing() {
+    let now = clock();
+    let mut page = Fake::new(3000, &now, 3);
+    page.silent_from = Some(now.get());
+    let ran = go(&mut page, &[], true, 30_000);
+    assert_eq!(ran.outcome.says, Some(TOO_SLOW_NOTHING));
+    assert!(ran.outcome.picture.is_none());
 }
