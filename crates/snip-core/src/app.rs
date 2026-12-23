@@ -65,7 +65,7 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
-    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, EXECUTION_STATE, HPOWERNOTIFY, POWERBROADCAST_SETTING,
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, EXECUTION_STATE, HPOWERNOTIFY,
     RegisterPowerSettingNotification, SetThreadExecutionState, UnregisterPowerSettingNotification,
 };
 use windows::Win32::System::RemoteDesktop::{
@@ -80,12 +80,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetForegroundWindow, GetMessageW, KillTimer, MSG, MWMO_INPUTAVAILABLE,
-    MsgWaitForMultipleObjectsEx, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW,
-    PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SetTimer, SetWindowTextW,
-    TranslateMessage, WM_APP, WM_CLIPBOARDUPDATE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT,
-    WM_MOUSEMOVE, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
-    WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
+    MsgWaitForMultipleObjectsEx, PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SetTimer, SetWindowTextW, TranslateMessage,
+    WM_APP, WM_CLIPBOARDUPDATE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT, WM_MOUSEMOVE,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WTS_SESSION_UNLOCK,
 };
 use windows::core::{PCWSTR, w};
 
@@ -365,6 +364,9 @@ pub struct Options {
     /// ([`snip_win::full_screen_game_monitor`] in the product; [`no_full_screen`] in tests,
     /// so what the user has in front never changes what a test sees).
     pub full_screen_check: fn() -> FullScreenCheck,
+    /// Reads whether the session is locked, at the start ([`snip_win::session_is_locked`] in
+    /// the product; never in tests, which may run while it is).
+    pub session_locked: fn() -> bool,
 }
 
 /// Nothing full-screen in front: the desktop, as [`Options::headless`] sees it.
@@ -420,6 +422,7 @@ impl Options {
             copy_file: Box::new(|path| snip_output::copy_files(&[path.to_path_buf()])),
             display_hold: Box::new(keep_display_on),
             full_screen_check: snip_win::full_screen_game_monitor,
+            session_locked: snip_win::session_is_locked,
         }
     }
 
@@ -462,6 +465,7 @@ impl Options {
             }),
             display_hold: Box::new(|on| info!(on, "display: not held in this run")),
             full_screen_check: no_full_screen,
+            session_locked: || false,
         }
     }
 }
@@ -492,6 +496,8 @@ enum Event {
     /// turned off (named for the log): a recording under way stops and keeps its file, a
     /// countdown is discarded.
     StopRecording(&'static str),
+    /// The session unlocked.
+    Unlocked,
     Args(Vec<String>),
     /// A click or a menu choice of the tray icon.
     Tray(TrayCommand),
@@ -1867,6 +1873,17 @@ struct Waiting {
     staged: Option<(u64, StagedToast)>,
 }
 
+/// What came while the session was locked and shows at the unlock: the newest of each kind,
+/// so nothing piles up. A capture's own toast and card wait in [`Waiting`].
+#[derive(Default)]
+struct Held {
+    toast: Option<(Rect, ToastSays)>,
+    /// A recording's notice, as [`App::show_clip_notice`] takes it.
+    clip: Option<(u64, ClipNotice, bool)>,
+    /// A notice Windows refused.
+    refused: Option<Notice>,
+}
+
 /// Whether the "copied" toast shows: only when the picture is on the clipboard, and
 /// `copied_toast` is on.
 fn toast_wanted(copy_failed: bool, screenshots: &Screenshots) -> bool {
@@ -2193,6 +2210,10 @@ pub struct App {
     captures_started: u64,
     last_ignored_trigger: Option<Instant>,
     delay_pending: bool,
+    /// The session is locked: Facet hands Windows no notice and shows nothing of its own
+    /// until the unlock ([`App::set_locked`]).
+    locked: bool,
+    held: Held,
     settings_retries: u8,
     trigger_at: Option<Instant>,
     /// For a trigger from the keyboard hook: the milliseconds from the hook's callback to
@@ -2307,6 +2328,7 @@ impl App {
             copy_file,
             display_hold,
             full_screen_check,
+            session_locked,
         } = options;
         let _ = std::fs::create_dir_all(&data_dir);
         crate::record_flow::sweep_temporary_soon(&data_dir);
@@ -2476,6 +2498,8 @@ impl App {
             captures_started: 0,
             last_ignored_trigger: None,
             delay_pending: false,
+            locked: false,
+            held: Held::default(),
             settings_retries: 0,
             trigger_at: None,
             hook_ms: None,
@@ -2546,8 +2570,13 @@ impl App {
         // SAFETY: our own window, on this thread; unregistered before it is destroyed.
         let registered =
             unsafe { WTSRegisterSessionNotification(app.hwnd, NOTIFY_FOR_THIS_SESSION) };
-        if let Err(e) = registered {
-            warn!("session notices: cannot register ({e}); the overlay's own check remains");
+        match registered {
+            // Read after registering: a lock between the two comes as a notice. Without
+            // notices nothing would tell of the unlock.
+            Ok(()) => app.set_locked(session_locked()),
+            Err(e) => {
+                warn!("session notices: cannot register ({e}); the overlay's own check remains");
+            }
         }
         // The display turning off (WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE) stops a
         // recording. Windows also sends the state at once; on, it changes nothing.
@@ -3498,6 +3527,9 @@ impl App {
     /// show over it: `transient::Host::place` raises each to the top of the topmost
     /// windows, above the overlay's (raised once, when it opened), without the focus.
     fn next_waiting(&self) -> Option<Show> {
+        if self.locked {
+            return None;
+        }
         let busy = self
             .overlay
             .as_ref()
@@ -4210,6 +4242,9 @@ impl App {
                 info!(?reason, "test: the session's notice is ignored");
             }
             Event::CloseOverlay(reason) => {
+                if reason == CloseReason::SessionLocked {
+                    self.set_locked(true);
+                }
                 self.drop_warm(DropReason::Changed);
                 if let Some(overlay) = self.overlay.as_mut() {
                     overlay.cancel(reason);
@@ -4219,6 +4254,7 @@ impl App {
                 }
             }
             Event::StopRecording(why) => self.stop_recording_for(why),
+            Event::Unlocked => self.set_locked(false),
             Event::Args(args) => match parse_command(&args) {
                 Ok(c) if crate::command::window_may_carry(&c) => self.on_command(c),
                 Ok(c) => warn!(?c, "command line: only taken over the pipe; dropped"),
@@ -4418,6 +4454,36 @@ impl App {
         self.hook_ms = None;
         self.capture(Start::Record(mode.map(mode_from_name)));
         Ok(())
+    }
+
+    /// The session locked, or unlocked: what came meanwhile shows now, once. Windows shows
+    /// notifications on the lock screen, their pictures too, so none goes there before.
+    fn set_locked(&mut self, locked: bool) {
+        if self.locked == locked {
+            return;
+        }
+        info!(locked, "session");
+        self.locked = locked;
+        if let Some(n) = self.notifier.as_mut() {
+            n.hold(locked);
+        }
+        if locked {
+            return;
+        }
+        let Held {
+            toast,
+            clip,
+            refused,
+        } = std::mem::take(&mut self.held);
+        if let Some(n) = refused {
+            self.on_notification_refused(n);
+        }
+        if let Some((id, clip, auto_save)) = clip {
+            self.show_clip_notice(id, clip, auto_save);
+        }
+        if let Some((area, says)) = toast {
+            self.show_toast(area, says);
+        }
     }
 
     /// Windows locked, disconnected, put to sleep or turned off the display (`why`): a
@@ -4673,6 +4739,10 @@ impl App {
     /// corner card shows it.
     /// `auto_save` off says the clip was copied rather than saved.
     fn show_clip_notice(&mut self, id: u64, clip: ClipNotice, auto_save: bool) {
+        if self.locked {
+            self.held.clip = Some((id, clip, auto_save));
+            return;
+        }
         if !self.uses_notification() {
             self.show_clip_card(id, clip, auto_save);
             return;
@@ -6375,6 +6445,10 @@ impl App {
     /// is still the latest capture and may have a card. The capture comes back as the last
     /// one from the notice and the kept picture's file if it was already let go.
     fn on_notification_refused(&mut self, n: Notice) {
+        if self.locked {
+            self.held.refused = Some(n);
+            return;
+        }
         if let Some(clip) = n.clip {
             info!(
                 capture = n.capture,
@@ -6512,6 +6586,10 @@ impl App {
     /// (no second entrance; [`Toast::show`]); a capture that opens the overlay drops it at
     /// once before this (`capture`, `clear_for_menu_capture`).
     fn show_toast(&mut self, area: Rect, says: ToastSays) {
+        if self.locked {
+            self.held.toast = Some((area, says));
+            return;
+        }
         #[cfg(test)]
         if let ToastSays::Say(_, line) = says {
             self.toasts_said.push(line);
@@ -8704,12 +8782,15 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             };
             let close = windows_close_reason(msg, wp.0, display).map(Event::CloseOverlay);
             let stop = recording_stop_reason(msg, wp.0, display).map(Event::StopRecording);
-            if close.is_some() || stop.is_some() {
+            let unlocked = (msg == WM_WTSSESSION_CHANGE && wp.0 == WTS_SESSION_UNLOCK as usize)
+                .then_some(Event::Unlocked);
+            if close.is_some() || stop.is_some() || unlocked.is_some() {
                 MAILBOX.with(|cell| {
                     if let Ok(slot) = cell.try_borrow()
                         && let Some(mailbox) = slot.as_ref()
                     {
-                        close.into_iter().chain(stop).for_each(|e| mailbox.send(e));
+                        let events = close.into_iter().chain(stop).chain(unlocked);
+                        events.for_each(|e| mailbox.send(e));
                     }
                 });
             }
@@ -8911,6 +8992,77 @@ mod tests {
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got, [Ok(VideoRequest::Report), Ok(VideoRequest::Stop)]);
+    }
+
+    /// While the session is locked no notice of a capture or a recording goes to Windows,
+    /// which would show it on the lock screen; at the unlock the newest comes, once.
+    #[test]
+    fn a_locked_session_gets_its_notices_at_the_unlock() {
+        use snip_ipc::{RecState, StopReason};
+        struct Spy(Arc<Mutex<Vec<u64>>>);
+        impl Notifier for Spy {
+            fn available(&self) -> bool {
+                true
+            }
+            fn show(&mut self, notice: Notice) {
+                self.0.lock().unwrap().push(notice.capture);
+            }
+            fn withdraw(&mut self, _capture: u64) {}
+        }
+        // Locked by a notice, or already when Core starts.
+        for at_start in [false, true] {
+            let dir = app_test_path("lock-notices");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("settings.toml");
+            std::fs::write(
+                &path,
+                "[general]\nfirst_run_done = true\n[screenshots]\nnotification = \"windows\"\n",
+            )
+            .unwrap();
+            let shown = Arc::new(Mutex::new(Vec::new()));
+            let spy = Spy(Arc::clone(&shown));
+            let mut options = Options::headless(Box::new(Values::default()));
+            options.notifier = Box::new(move |_, _, _, _| Some(Box::new(spy)));
+            if at_start {
+                options.session_locked = || true;
+            }
+            let mut app = App::start_with(path, dir.join("data"), options).unwrap();
+            if !at_start {
+                app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
+            }
+            // A capture's notice, and those of two clips.
+            let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 2, h: 2 }));
+            app.last = Some(LastCapture::new(7, picture, false, true, true));
+            app.show_preview();
+            for clip in ["a.mp4", "b.mp4"] {
+                app.on_recording_state(RecState::Finished {
+                    path: dir.join(clip),
+                    duration_ms: 30_000,
+                    stopped: StopReason::User,
+                    without_sound: false,
+                    thumbnail: None,
+                    opened: false,
+                });
+            }
+            app.show_toast(
+                Rect::default(),
+                ToastSays::Say(snip_render::ToastKind::Note, "x"),
+            );
+            app.show_waiting();
+            assert_eq!(*shown.lock().unwrap(), [0u64; 0], "at start: {at_start}");
+            assert!(app.toasts_said.is_empty());
+            let newest = app.clips.back().unwrap().0;
+
+            app.handle_event(Event::Unlocked);
+            app.show_waiting();
+            app.handle_event(Event::Unlocked);
+            app.show_waiting();
+            assert_eq!(*shown.lock().unwrap(), [newest, 7]);
+            assert_eq!(app.toasts_said, ["x"]);
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// A program that does not start is reported through the failure callback, from the
@@ -9930,6 +10082,7 @@ mod tests {
             copy_file: Box::new(|_| Ok(())),
             display_hold: Box::new(|_| {}),
             full_screen_check: no_full_screen,
+            session_locked: || false,
         }
     }
 
@@ -10359,9 +10512,7 @@ mod tests {
         use windows::Win32::System::SystemServices::{
             GUID_ACDC_POWER_SOURCE, GUID_SESSION_DISPLAY_STATUS,
         };
-        use windows::Win32::UI::WindowsAndMessaging::{
-            PBT_APMRESUMESUSPEND, PBT_POWERSETTINGCHANGE, SendMessageW, WTS_SESSION_UNLOCK,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::{PBT_APMRESUMESUSPEND, SendMessageW};
         /// A POWERBROADCAST_SETTING with its one DWORD of data.
         #[repr(C)]
         struct Setting {

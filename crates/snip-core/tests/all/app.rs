@@ -426,6 +426,7 @@ fn second_trigger_while_open_is_ignored() {
         copy_file: Box::new(|_| Ok(())),
         display_hold: Box::new(|_| {}),
         full_screen_check: snip_core::no_full_screen,
+        session_locked: || false,
     };
     let mut app = sb.start(options);
     app.on_trigger(Trigger::Screenshot);
