@@ -34,14 +34,26 @@ In Git Bash, from the repository root:
 FACET_SIGN_KEY=<path to facet-release.key> packaging/sign-release.sh X.Y.Z <new empty folder>
 ```
 
-It checks that `vX.Y.Z` is still a draft and downloads its files into the folder. The draft has no `SHA256SUMS.txt` on the first run, so the script writes it from the downloaded files (`sha256sum`); if the draft has one, it checks the files against it with `sha256sum -c`. It signs `SHA256SUMS.txt` with the trusted comment `facet vX.Y.Z` (minisign asks for the key's password; the script never sees it), verifies the signature with `packaging/keys/release.pub`, and uploads `SHA256SUMS.txt.minisig` to the draft, with `SHA256SUMS.txt` when it wrote it.
+Only what was built here is signed. In this order, the script:
+
+1. checks that `vX.Y.Z` is still a draft and downloads its files into the folder;
+2. compares them with the build in `target\installer`: the draft must hold `facet-setup-X.Y.Z.exe`, byte for byte the one built in step 1, and no other file than `SHA256SUMS.txt` and its signature from an earlier run. A `SHA256SUMS.txt` that is there must list exactly that installer. Otherwise it names each file that differs, signs nothing and uploads nothing;
+3. writes `SHA256SUMS.txt` from the installer built here and signs it with the trusted comment `facet vX.Y.Z` (minisign takes the key's password; the script never sees it);
+4. verifies the signature with `packaging/keys/release.pub`;
+5. uploads `SHA256SUMS.txt.minisig` to the draft, with `SHA256SUMS.txt` when the draft had none.
+
+So keep the build from step 1 until the release is signed. If the script refuses, find out where the other file came from before going on; don't replace the build with the download.
+
 
 - `MINISIGN` names minisign's exe if it isn't on PATH.
 - If the main key is lost, sign with the backup key (`facet-release-backup.key`) and add `FACET_RELEASE_KEYS=packaging/keys/release-backup.pub`.
+- `FACET_BUILT` names the folder of the build if it isn't `target/installer` of this checkout.
 - `FACET_REPO` names another repository (default `candygoogy/facet`).
 - `--dry-run` works on the files already in the folder, without GitHub, and uploads nothing.
 
-If the draft's files change after signing, sign again into a new empty folder.
+If you build again, replace the draft's installer, delete its `SHA256SUMS.txt`, and sign again into a new empty folder.
+
+`packaging/test-sign-release.sh` tests the script with a stand-in for `gh` and a key made for the test; run it after changing the script.
 
 ## 4. Publish
 
