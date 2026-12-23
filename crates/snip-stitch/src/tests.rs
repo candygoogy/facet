@@ -392,3 +392,239 @@ fn a_shorter_overlap_cannot_hide_a_contradicted_row() {
     }
     assert_eq!(s.finish().concat(), data[..24 * 16]);
 }
+
+#[test]
+fn a_stationary_edge_is_replaced_by_the_next_exposure_not_cropped() {
+    let data = page(5, 48);
+    for edge in [false, true] {
+        let Some(mut st) = Stitcher::new(5, 24, 64) else {
+            unreachable!()
+        };
+        for y in [0, 8, 16, 24] {
+            let mut f = data[y * 20..(y + 24) * 20].to_vec();
+            if edge {
+                f[23 * 20..].copy_from_slice(&data[47 * 20..]);
+            }
+            let mut g = reading(y);
+            g.parts.push(Part {
+                id: 1,
+                x: 0..5,
+                y: 20 - y as i32..24 - y as i32,
+                media: false,
+            });
+            assert_eq!(st.push(&f, Some(g)), Step::Accepted(y));
+        }
+        assert_eq!(st.finish().concat(), data);
+    }
+}
+
+#[test]
+fn an_edge_that_stops_being_stationary_cannot_cover_a_conflict() {
+    let data = page(5, 48);
+    let Some(mut st) = Stitcher::new(5, 24, 64) else {
+        unreachable!()
+    };
+    for y in [0, 8, 16] {
+        let mut f = data[y * 20..(y + 24) * 20].to_vec();
+        if y != 16 {
+            f[23 * 20..].copy_from_slice(&data[47 * 20..]);
+        }
+        let mut g = reading(y);
+        g.parts.push(Part {
+            id: 1,
+            x: 0..5,
+            y: 20 - y as i32..24 - y as i32,
+            media: false,
+        });
+        st.push(&f, Some(g));
+    }
+    let rows = st.finish();
+    assert_eq!(rows.concat(), data[..rows.len() * 20]);
+}
+
+#[test]
+fn an_unstuck_report_requires_the_exact_header_pixels() {
+    let mut data = page(5, 48);
+    data.copy_within(3 * 20..8 * 20, 33 * 20);
+    for sticky in [false, true] {
+        let Some(mut st) = Stitcher::new(5, 24, 64) else {
+            unreachable!()
+        };
+        for y in [0, 8, 16, 24] {
+            let mut g = reading(y);
+            g.parts.push(Part {
+                id: 1,
+                x: 0..5,
+                y: 3 - y as i32..8 - y as i32,
+                media: false,
+            });
+            let mut f = data[y * 20..(y + 24) * 20].to_vec();
+            if sticky && y > 0 {
+                f[20..80].copy_from_slice(&data[4 * 20..7 * 20]);
+            }
+            assert_eq!(st.push(&f, Some(g)), Step::Accepted(y));
+        }
+        assert_eq!(st.finish().concat(), data);
+    }
+}
+
+#[test]
+fn a_side_border_may_round_outward_but_must_be_stationary() {
+    for change in [false, true] {
+        let mut data = page(8, 48);
+        for row in data.as_chunks_mut::<32>().0 {
+            row[..12].fill(0);
+        }
+        let Some(mut st) = Stitcher::new(8, 24, 64) else {
+            unreachable!()
+        };
+        for y in [0, 8, 16, 24] {
+            let mut g = reading(y);
+            g.parts.push(Part {
+                id: 1,
+                x: 0..2,
+                y: 0..10,
+                media: false,
+            });
+            g.parts.push(Part {
+                id: 2,
+                x: 3..8,
+                y: 20 - y as i32..24 - y as i32,
+                media: false,
+            });
+            let mut f = data[y * 32..(y + 24) * 32].to_vec();
+            for r in 0..10 {
+                f[r * 32..r * 32 + 12].fill(30 + r as u8);
+            }
+            if y == 0 {
+                data[..24 * 32].copy_from_slice(&f);
+            }
+            if y == 8 && change {
+                f[8] ^= 1;
+            }
+            let step = st.push(&f, Some(g));
+            if y == 8 && change {
+                assert_eq!(step, Step::Lost);
+                break;
+            }
+            assert_eq!(step, Step::Accepted(y));
+        }
+        if !change {
+            assert_eq!(st.finish().concat(), data);
+        }
+    }
+}
+
+#[test]
+fn motion_must_stay_inside_the_reported_media_or_discarded_header() {
+    let a = page(8, 24);
+    let Some(mut st) = Stitcher::new(8, 24, 64) else {
+        unreachable!()
+    };
+    let mut g = reading(0);
+    g.parts = vec![
+        Part {
+            id: 1,
+            x: 0..8,
+            y: 0..5,
+            media: false,
+        },
+        Part {
+            id: 2,
+            x: 2..6,
+            y: 10..22,
+            media: true,
+        },
+    ];
+    let mut b = a.clone();
+    b[4] ^= 1;
+    assert!(!st.same_content(&a, &b, &g));
+    st.push(&a, Some(g.clone()));
+    g.position = 8.;
+    g.parts[1].y = 2..14;
+    b[9 * 32 + 12] ^= 1;
+    assert!(st.same_content(&a, &b, &g));
+    b[14 * 32 + 12] ^= 1;
+    assert!(!st.same_content(&a, &b, &g));
+    b[14 * 32 + 12] ^= 1;
+    g.parts[0].id = 3;
+    assert!(!st.same_content(&a, &b, &g));
+}
+
+#[test]
+fn dropping_a_panel_must_not_repeat_an_icon_below_the_overlap() {
+    // At 16 the old icon still contradicts row 19. At 24 it is gone
+    // and only the missing panel tells us not to append a second icon.
+    for (last, kept) in [(16, 19), (24, 32)] {
+        let mut data = page(8, 48);
+        for row in data.as_chunks_mut::<32>().0 {
+            row[..8].fill(0);
+        }
+        let Some(mut st) = Stitcher::new(8, 24, 64) else {
+            unreachable!()
+        };
+        for y in [0, 8, last] {
+            let mut g = reading(y);
+            if y != last {
+                g.parts.push(Part {
+                    id: 1,
+                    x: 0..2,
+                    y: 0..24,
+                    media: false,
+                });
+            }
+            g.parts.push(Part {
+                id: 2,
+                x: 3..8,
+                y: 20 - y as i32..28 - y as i32,
+                media: false,
+            });
+            let mut f = data[y * 32..(y + 24) * 32].to_vec();
+            f[19 * 32] = 9;
+            let step = st.push(&f, Some(g));
+            assert_eq!(
+                step,
+                if y == last {
+                    Step::Lost
+                } else {
+                    Step::Accepted(y)
+                }
+            );
+        }
+        data[19 * 32] = 9;
+        assert_eq!(st.finish().concat(), data[..kept * 32]);
+    }
+}
+
+#[test]
+fn unreported_bands_can_pin_late_and_release() {
+    let data = page(8, 72);
+    for top in [false, true] {
+        let Some(mut st) = Stitcher::new(8, 24, 80) else {
+            unreachable!()
+        };
+        for y in (0..=48).step_by(8) {
+            let mut f = data[y * 32..(y + 24) * 32].to_vec();
+            if top && (16..40).contains(&y) {
+                f[..96].copy_from_slice(&data[8 * 32..11 * 32]);
+            } else if !top {
+                f[21 * 32..].copy_from_slice(&data[69 * 32..]);
+            }
+            assert_eq!(st.push(&f, Some(reading(y))), Step::Accepted(y));
+        }
+        assert_eq!(st.finish().concat(), data);
+    }
+}
+
+#[test]
+fn a_single_top_row_can_be_a_conflict_not_a_bar() {
+    let data = page(8, 40);
+    let Some(mut st) = Stitcher::new(8, 24, 64) else {
+        unreachable!()
+    };
+    st.push(&data[..24 * 32], Some(reading(0)));
+    let mut f = data[8 * 32..32 * 32].to_vec();
+    f[..32].copy_from_slice(&data[..32]);
+    assert_eq!(st.push(&f, Some(reading(8))), Step::Lost);
+    assert!(st.finish().is_empty());
+}

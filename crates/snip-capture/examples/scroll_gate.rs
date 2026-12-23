@@ -4,6 +4,8 @@
 //! the page's reference mode (no sticky or fixed parts, title = true position) gives the
 //! picture to compare with.
 //!
+//! GATE_DUMP saves frames and guides. GATE_RECORD saves just the live pass
+//! for offline comparisons, without claiming a reference-image verdict.
 //! Run it only under `hidden.exe`: it refuses to start when its desktop is the input desktop.
 //! `scroll_gate <page.html> <out-dir> --scale <s> [--point <fx>,<fy>] [--edge <msedge.exe>]`
 #![allow(missing_docs, clippy::too_many_lines)]
@@ -106,8 +108,21 @@ fn run() -> R<()> {
     let mut log = String::new();
     let run = {
         let edge = Edge::start(&a, false, &mut log)?;
+        let recording = std::env::var_os("GATE_RECORD").is_some();
         let r = auto_pass(&a, &edge, &reader, &mut log);
         edge.close();
+        if recording {
+            std::fs::write(a.out.join("log.txt"), &log).map_err(|e| e.to_string())?;
+            let captured = r?;
+            if !captured.rows.is_empty() {
+                write_png(&a.out.join("live.png"), captured.width, &captured.rows)?;
+            }
+            return if captured.outcome == "end" {
+                Ok(())
+            } else {
+                Err(captured.outcome)
+            };
+        }
         if r.is_err() {
             let _ = std::fs::write(a.out.join("log.txt"), &log);
         }
@@ -258,10 +273,9 @@ impl Edge {
         let name = a.out.file_name().and_then(|n| n.to_str()).unwrap_or("case");
         let profile = Path::new(r"D:\Workspace\Agents\scratch\r1222\scrolling\profiles")
             .join(format!("{name}-{}", if reference { "ref" } else { "run" }));
-        if profile.exists() {
-            std::fs::remove_dir_all(&profile).map_err(|e| format!("profile: {e}"))?;
-        }
-        std::fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(profile.parent().ok_or("profile root")?)
+            .map_err(|e| e.to_string())?;
+        std::fs::create_dir(&profile).map_err(|e| format!("fresh profile: {e}"))?;
         let page = std::fs::canonicalize(&a.page).map_err(|e| e.to_string())?;
         let url = format!(
             "file:///{}{}",
@@ -592,14 +606,15 @@ struct Settled {
 }
 
 impl Session<'_> {
-    /// One report; a read past the time limit is retried twice (counted in `timeouts`).
+    /// Keep the 750 ms budget. A dense table can exceed 250 ms on every
+    /// try, so give the retry the remaining 500 ms.
     fn read(&mut self) -> R<ScrollReport> {
         let mut last = String::new();
-        for _ in 0..3 {
+        for ms in [250, 500] {
             let t = Instant::now();
             let r = self
                 .reader
-                .read(&self.owner, Instant::now() + Duration::from_millis(250));
+                .read(&self.owner, Instant::now() + Duration::from_millis(ms));
             self.read_ms.push(t.elapsed().as_secs_f64() * 1000.0);
             match r {
                 Ok(r) => return Ok(r),
@@ -649,7 +664,7 @@ impl Session<'_> {
 
     /// Policy step 2: equal reads on both sides of the capture, three matching captures
     /// 50 ms apart outside media, at least 250 ms after the last position change.
-    fn settle(&mut self, moved: Instant, trace: &mut String) -> R<Option<Settled>> {
+    fn settle(&mut self, st: &Stitcher, moved: Instant, trace: &mut String) -> R<Option<Settled>> {
         let mut last_change = moved;
         let mut prev_pos = None;
         let mut frames: Vec<Vec<u8>> = Vec::new();
@@ -680,10 +695,10 @@ impl Session<'_> {
             if !before.same_as(&after) {
                 frames.clear();
             } else {
-                let masks = media_rows(&after, self.crop);
+                let guide = after.guide(self.crop).ok_or("guide")?;
                 if frames
                     .last()
-                    .is_some_and(|f| !equal_outside(f, &frame, self.crop.width() as usize, &masks))
+                    .is_some_and(|f| !st.same_content(f, &frame, &guide))
                 {
                     frames.clear();
                 }
@@ -704,22 +719,6 @@ impl Session<'_> {
             std::thread::sleep(CAPTURE_GAP);
         }
     }
-}
-
-/// Media boxes in frame coordinates: (rows, columns).
-fn media_rows(r: &ScrollReport, crop: Rect) -> Vec<(i32, i32, i32, i32)> {
-    r.parts
-        .iter()
-        .filter(|p| p.media)
-        .map(|p| {
-            (
-                p.rect.top - crop.top,
-                p.rect.bottom - crop.top,
-                p.rect.left - crop.left,
-                p.rect.right - crop.left,
-            )
-        })
-        .collect()
 }
 
 fn equal_outside(a: &[u8], b: &[u8], w: usize, masks: &[(i32, i32, i32, i32)]) -> bool {
@@ -784,9 +783,7 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
         "owner found after {} ms",
         t_owner.elapsed().as_millis()
     );
-    let first = reader
-        .read(&owner, Instant::now() + Duration::from_millis(250))
-        .map_err(|e| format!("first read: {e:?}"))?;
+    let first = read_retry(reader, &owner).map_err(|e| format!("first read: {e:?}"))?;
     let t = truth(edge.hwnd).unwrap_or_default();
     let strip = (t.sb).max((16.0 * a.scale).ceil() as i64) as i32;
     // GATE_TRIM=1: leave out the bottom row (an experiment: above 100% Edge draws a row there
@@ -821,15 +818,14 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
     let mover = Mover::spawn(point);
     let mut st = Stitcher::new(w, h, LIMIT).ok_or("stitcher")?;
     let mut trace = String::new();
-    let Some(mut cur) = s.settle(Instant::now(), &mut trace)? else {
+    let Some(mut cur) = s.settle(&st, Instant::now(), &mut trace)? else {
         let _ = writeln!(log, "RESULT refuse: the first frame never settled\n{trace}");
         return Err("unsettled".into());
     };
     let origin = cur.truth.sy;
     let first_extent = cur.report.extent();
     if std::env::var_os("GATE_DUMP").is_some() {
-        let rows: Vec<Box<[u8]>> = cur.frame.chunks_exact(w * 4).map(Box::from).collect();
-        write_png(&a.out.join("f000.png"), w, &rows)?;
+        record_frame(a, log, 0, crop, &cur)?;
         let _ = write!(log, "first settle:\n{trace}");
     }
     let step0 = st.push(&cur.frame, cur.report.guide(crop));
@@ -854,7 +850,7 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
             call
         );
         trace.clear();
-        let Some(mut next) = s.settle(moved, &mut trace)? else {
+        let Some(mut next) = s.settle(&st, moved, &mut trace)? else {
             outcome = format!("stop: unsettled after frame {frame_no}");
             let _ = write!(log, "{trace}");
             break;
@@ -877,20 +873,36 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
                 call
             );
             trace.clear();
-            match s.settle(moved, &mut trace)? {
+            match s.settle(&st, moved, &mut trace)? {
                 Some(n) => next = n,
                 None => break,
             }
+        }
+        // The provider can move before the window paints. Do not start a
+        // dispute about a new page row using pixels from the previous view.
+        let prior = prev_report.guide(crop).ok_or("guide")?;
+        while next.report.position() != Some(pos)
+            && st.same_content(&prev_settled_frame, &next.frame, &prior)
+        {
+            if moved.elapsed() >= SETTLE_MAX {
+                break;
+            }
+            let Some(repainted) = s.settle(&st, Instant::now(), &mut trace)? else {
+                break;
+            };
+            next = repainted;
+        }
+        if next.report.position() != Some(pos)
+            && st.same_content(&prev_settled_frame, &next.frame, &prior)
+        {
+            outcome = format!("stop: no new paint after frame {frame_no}");
+            break;
         }
         if next.waited > Duration::from_millis(1000) || frame_no < 3 {
             let _ = write!(log, "{trace}");
         }
         frame_no += 1;
         let _ = writeln!(log, "  call {:?} ms", mover.call_ms());
-        if std::env::var_os("GATE_DUMP").is_some() {
-            let rows: Vec<Box<[u8]>> = next.frame.chunks_exact(w * 4).map(Box::from).collect();
-            write_png(&a.out.join(format!("f{frame_no:03}.png")), w, &rows)?;
-        }
         let npos = next.report.position().unwrap_or(f64::NAN);
         let shift = pixel_shift(
             &prev_settled_frame,
@@ -937,10 +949,14 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
         );
         if result == Step::Lost {
             // Policy step 4: reread and resubmit a settled frame once.
-            if let Some(again) = s.settle(Instant::now(), &mut trace)? {
+            if let Some(again) = s.settle(&st, Instant::now(), &mut trace)? {
                 result = st.push(&again.frame, again.report.guide(crop));
+                next = again;
                 let _ = writeln!(log, "  resubmitted -> {result:?}");
             }
+        }
+        if std::env::var_os("GATE_DUMP").is_some() {
+            record_frame(a, log, frame_no, crop, &next)?;
         }
         match result {
             Step::Accepted(_) => {}
@@ -970,9 +986,16 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
         }
         // Policy step 4: wait for unresolved media before moving on.
         let waited = Instant::now();
-        while !st.pending_media().is_empty() && waited.elapsed() < PENDING_MAX {
+        // A box that runs below the viewport needs a move, not a wait.
+        while st.pending_media().iter().any(|&(id, _)| {
+            next.report
+                .parts
+                .iter()
+                .any(|p| p.id == id && p.rect.bottom <= crop.bottom)
+        }) && waited.elapsed() < PENDING_MAX
+        {
             std::thread::sleep(Duration::from_millis(150));
-            if let Some(again) = s.settle(Instant::now(), &mut trace)? {
+            if let Some(again) = s.settle(&st, Instant::now(), &mut trace)? {
                 let r = st.push(&again.frame, again.report.guide(crop));
                 let _ = writeln!(log, "  pending {:?} refresh -> {r:?}", st.pending_media());
             }
@@ -1012,17 +1035,43 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
     })
 }
 
-/// One report, retried twice past the time limit.
+/// Keep the exact report used for each saved frame. Replay can compare
+/// two crops of one exposure without a second, differently timed paint.
+fn record_frame(a: &Args, log: &mut String, n: usize, crop: Rect, sample: &Settled) -> R<()> {
+    let w = crop.width() as usize;
+    let guide = sample.report.guide(crop).ok_or("guide")?;
+    let tr = &sample.truth;
+    let _ = writeln!(
+        log,
+        "sample {n} sy={} ph={} height={} motion={:?}",
+        tr.sy, tr.placeholders, tr.height, tr.moving
+    );
+    let _ = write!(log, "guide {} {}", guide.position, guide.extent);
+    for p in &guide.parts {
+        let _ = write!(
+            log,
+            " {},{},{},{},{},{}",
+            p.id,
+            u8::from(p.media),
+            p.x.start,
+            p.y.start,
+            p.x.end,
+            p.y.end
+        );
+    }
+    log.push('\n');
+    let rows: Vec<_> = sample.frame.chunks_exact(w * 4).map(Box::from).collect();
+    write_png(&a.out.join(format!("f{n:03}.png")), w, &rows)
+}
+
+/// Same initial and retry budgets as a live report.
 fn read_retry(
     reader: &ScrollReader,
     owner: &ScrollOwner,
 ) -> Result<ScrollReport, snip_capture::scroll_report::ReportError> {
     let mut r = reader.read(owner, Instant::now() + Duration::from_millis(250));
-    for _ in 0..2 {
-        if r.is_ok() {
-            break;
-        }
-        r = reader.read(owner, Instant::now() + Duration::from_millis(250));
+    if r.is_err() {
+        r = reader.read(owner, Instant::now() + Duration::from_millis(500));
     }
     r
 }
@@ -1142,9 +1191,7 @@ fn reference_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String
         owner = reader.owner_at(point);
     }
     let owner = owner.ok_or("ref: no owner")?;
-    let first = reader
-        .read(&owner, Instant::now() + Duration::from_millis(250))
-        .map_err(|e| format!("ref read: {e:?}"))?;
+    let first = read_retry(reader, &owner).map_err(|e| format!("ref read: {e:?}"))?;
     let t = truth(edge.hwnd).ok_or("ref truth")?;
     let strip = (t.sb).max((16.0 * a.scale).ceil() as i64) as i32;
     let trim = i32::from(std::env::var_os("GATE_TRIM").is_some());
