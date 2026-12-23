@@ -323,6 +323,15 @@ impl Countdown {
         let _ = self.layer.place(window);
     }
 
+    /// Windows' "Animation effects" turned `on` or off, for what is still to come and what
+    /// moves now ([`Clock::at`]).
+    pub fn set_animate(&mut self, on: bool) {
+        self.animate = on;
+        if let Some(c) = &mut self.clock {
+            c.animate = on;
+        }
+    }
+
     /// Windows' theme or accent changed: the next frame paints it again.
     pub fn repaint(&mut self) {
         self.painted = None;
@@ -675,5 +684,26 @@ mod tests {
             assert!(window.intersect(&bar(top, scale)).is_none(), "{scale}%");
             assert!(window.top >= SCREEN.top, "{scale}%: on the screen");
         }
+    }
+
+    /// "Animation effects" turned off while a cancelled countdown leaves: it is gone at the
+    /// next frame.
+    #[test]
+    fn effects_off_ends_a_leaving_countdown_at_the_next_frame() {
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let mut c = Countdown::new(&renderer, SCREEN, SCREEN, 100, true).unwrap();
+        c.layer.show_window = |_| {};
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let accent = [215, 120, 0, 255];
+        c.start(t0);
+        c.frame(at(500), true, accent).unwrap();
+        c.cancel(at(510));
+        c.frame(at(520), true, accent).unwrap();
+        assert!(c.running(), "it leaves over 83 ms");
+        c.set_animate(false);
+        assert!(c.needs_frame(at(524)));
+        c.frame(at(524), true, accent).unwrap();
+        assert!(c.over() && !c.layer.shown());
     }
 }

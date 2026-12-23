@@ -266,6 +266,11 @@ impl Layer {
     pub fn shown(&self) -> bool {
         self.shown
     }
+
+    /// Whether its opacity on screen is full.
+    pub fn whole(&self) -> bool {
+        self.alpha == transient::alpha(1.0)
+    }
 }
 
 impl Drop for Layer {
@@ -377,6 +382,15 @@ impl Fade {
         }
     }
 
+    /// Windows' "Animation effects" turned `on` or off: turned off, it is where it goes at
+    /// once; turned on, nothing replays.
+    pub fn set_enabled(&mut self, on: bool) {
+        self.animate = on;
+        if !on {
+            self.since = None;
+        }
+    }
+
     /// Turns it in (`true`) or out at `now`, from where it is.
     pub fn set(&mut self, shown: bool, now: std::time::Instant) {
         if shown == self.shown {
@@ -444,11 +458,19 @@ impl Fading for snip_render::Presence {
 
 /// Whether a window that fades needs a frame at `now` for its `parts`: while one moves, and
 /// once more while it is still on screen (`on_screen`) though one is out, the frame that
-/// hides it. The rule of every window here that fades out: the fade's frames stop once it
-/// ends, so the last one may fall short of it, and with "Animation effects" off there is
-/// none at all; without that frame the window would stay on screen.
-pub fn fade_due(on_screen: bool, parts: &[&dyn Fading], now: std::time::Instant) -> bool {
-    parts.iter().any(|p| p.moving(now)) || on_screen && parts.iter().any(|p| !p.wanted())
+/// hides it, or not there whole yet (`whole`: what the last frame left on screen is at rest)
+/// though all are in, the frame that lands it. The rule of every window here that fades: the
+/// fade's frames stop once it ends, so the last one may fall short of it, and with
+/// "Animation effects" off there is none at all; without that frame the window would stay
+/// on screen, or a little see-through.
+pub fn fade_due(
+    on_screen: bool,
+    whole: bool,
+    parts: &[&dyn Fading],
+    now: std::time::Instant,
+) -> bool {
+    parts.iter().any(|p| p.moving(now))
+        || on_screen && (!whole || parts.iter().any(|p| !p.wanted()))
 }
 
 #[cfg(test)]
@@ -512,16 +534,22 @@ mod tests {
         for animate in [true, false] {
             let mut fade = Fade::shown_at_once(animate);
             let mut away = snip_render::Presence::shown_at_once(snip_render::BAR, animate);
-            assert!(!fade_due(true, &[&fade, &away], after));
+            assert!(!fade_due(true, true, &[&fade, &away], after));
             away.set(false, t0);
             // On screen once its fade ended between two frames (or never ran): one more.
-            assert!(fade_due(true, &[&fade, &away], after), "animate {animate}");
+            assert!(
+                fade_due(true, true, &[&fade, &away], after),
+                "animate {animate}"
+            );
             // That frame hid it: no more.
-            assert!(!fade_due(false, &[&fade, &away], after));
+            assert!(!fade_due(false, true, &[&fade, &away], after));
             away.set(true, t0);
             fade.set(false, t0);
-            assert!(fade_due(true, &[&fade, &away], after), "animate {animate}");
-            assert!(!fade_due(false, &[&fade, &away], after));
+            assert!(
+                fade_due(true, true, &[&fade, &away], after),
+                "animate {animate}"
+            );
+            assert!(!fade_due(false, true, &[&fade, &away], after));
         }
     }
 

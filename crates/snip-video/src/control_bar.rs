@@ -810,7 +810,8 @@ impl ControlBar {
         self.presence.set_enabled(on);
         self.tip_presence.set_enabled(on);
         self.here.set_enabled(on);
-        self.changed = true;
+        // What was painted moving is painted where it goes, at the next frame.
+        self.stale = true;
     }
 
     /// Windows' theme or accent changed: the bar and its material take `dark` and `accent`
@@ -1466,7 +1467,8 @@ impl ControlBar {
     }
 
     /// Whether it needs a frame at `now` (moving, fading, a hover blend, something to
-    /// repaint; one more to hide it or its tooltip once gone: [`fade_due`]); otherwise
+    /// repaint; one more to land it or its tooltip once in, or hide it once gone:
+    /// [`fade_due`]); otherwise
     /// [`ControlBar::next_due`] says when it wakes.
     pub fn needs_frame(&self, now: Instant) -> bool {
         if let Some(MorphReveal::Waiting { at, primed, .. }) = self.morph_reveal {
@@ -1477,9 +1479,11 @@ impl ControlBar {
         }
         // Made during the countdown, it waits hidden for its entrance without frames.
         let on = self.presence.shown() || self.presence.running(now);
-        let tip_on_screen = self.tip.as_ref().is_some_and(|(_, l)| l.shown());
-        fade_due(self.shown, &[&self.presence, &self.here], now)
-            || fade_due(tip_on_screen, &[&self.tip_presence], now)
+        let whole = self.placed.alpha == u8::MAX && self.placed.y == self.origin.y;
+        fade_due(self.shown, whole, &[&self.presence, &self.here], now)
+            || self.tip.as_ref().is_some_and(|(_, tip)| {
+                fade_due(tip.shown(), tip.whole(), &[&self.tip_presence], now)
+            })
             || self.tip_stale
             || on
                 && !self.away
@@ -1670,6 +1674,10 @@ impl ControlBar {
             if slot || mic {
                 let _ = self.paint(now, since_ms)?;
             }
+        }
+        if self.anims.running(now) {
+            // Once more after the last frame a button blends in: that one falls short of it.
+            self.stale = true;
         }
         self.meter_due = self
             .meter
@@ -2778,5 +2786,147 @@ mod tests {
         assert!(bar.needs_frame(hover_at));
         assert!(bar.tip_frame(&renderer, hover_at).is_ok());
         assert!(!bar.tip_stale);
+    }
+
+    /// A bar at rest on its hidden window, a second and a bit into the recording, and when.
+    fn resting_bar(renderer: &Renderer) -> (ControlBar, Instant) {
+        let mut bar = hidden_bar(renderer, ZONE, initial_state(), DARK);
+        let t0 = Instant::now();
+        bar.show(t0);
+        let mut ms = 0;
+        while ms <= 1_100 {
+            let t = t0 + Duration::from_millis(ms);
+            if bar.needs_frame(t) {
+                assert!(bar.frame(renderer, t, ms, 0.0).is_ok());
+            }
+            ms += 20;
+        }
+        assert!(!bar.needs_frame(t0 + Duration::from_millis(ms)));
+        (bar, t0 + Duration::from_millis(ms))
+    }
+
+    /// The pointer goes onto Stop.
+    fn hover_stop(bar: &mut ControlBar) {
+        let stop = bar.bar.controls.iter().find(|c| c.id == ControlId::RecStop);
+        let r = stop.map(|c| c.rect).unwrap_or_default();
+        assert!(bar.bar.hover(Some(Point {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        })));
+        bar.stale = true;
+    }
+
+    /// The bar's entrance, a button's blend and the tooltip's fade each end at a frame that
+    /// shows them settled, none a step short of it until the clock's next second.
+    #[test]
+    fn the_record_bar_its_buttons_and_its_tooltip_come_to_rest() {
+        let renderer = software_renderer();
+        // One frame at `now`: whether the bar painted, once it asked.
+        let frame = |bar: &mut ControlBar, now: Instant| {
+            bar.needs_frame(now).then(|| {
+                let due = bar.slot_due;
+                assert!(bar.frame(&renderer, now, 0, 0.0).is_ok());
+                bar.slot_due != due
+            })
+        };
+        snip_render::assert_last_frame_is_settled(
+            "the record bar's entrance",
+            Duration::from_millis(900),
+            &(u8::MAX, true),
+            || {
+                let mut bar = hidden_bar(&renderer, ZONE, initial_state(), DARK);
+                let t0 = Instant::now();
+                bar.show(t0);
+                (bar, t0)
+            },
+            |bar, now| {
+                frame(bar, now)?;
+                Some((bar.placed.alpha, bar.placed.y == bar.origin.y))
+            },
+        );
+        snip_render::assert_last_frame_is_settled(
+            "the record bar's Stop button",
+            Duration::from_millis(600),
+            &true,
+            || {
+                let (mut bar, now) = resting_bar(&renderer);
+                hover_stop(&mut bar);
+                ((bar, false), now)
+            },
+            |(bar, settled), now| {
+                if frame(bar, now)? {
+                    *settled = !bar.anims.running(now);
+                }
+                Some(*settled)
+            },
+        );
+        snip_render::assert_last_frame_is_settled(
+            "the record bar's tooltip",
+            Duration::from_millis(600),
+            &true,
+            || {
+                let (mut bar, now) = resting_bar(&renderer);
+                let window = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 80,
+                    bottom: 40,
+                };
+                let Ok(mut layer) = Layer::new(&renderer, w!("Facet test tooltip"), window) else {
+                    panic!("no tooltip layer");
+                };
+                layer.show_window = |_| {};
+                let tip = Tooltip {
+                    text: "".into(),
+                    rect: window,
+                    crumb: None,
+                };
+                bar.tip = Some((tip, layer));
+                bar.rest = now
+                    .checked_sub(bar.hover_time)
+                    .map(|t| (ControlId::RecStop, t));
+                (bar, now)
+            },
+            |bar, now| {
+                frame(bar, now)?;
+                Some(bar.tip.as_ref().is_some_and(|(_, l)| l.whole()))
+            },
+        );
+    }
+
+    /// "Animation effects" turned off while the bar comes in or a button blends: the next
+    /// frame shows it where it goes, not the clock's next second.
+    #[test]
+    fn effects_off_lands_the_record_bar_at_the_next_frame() {
+        let renderer = software_renderer();
+        for entrance in [true, false] {
+            let (mut bar, t) = if entrance {
+                let mut bar = hidden_bar(&renderer, ZONE, initial_state(), DARK);
+                let t = Instant::now();
+                bar.show(t);
+                (bar, t)
+            } else {
+                let (mut bar, t) = resting_bar(&renderer);
+                hover_stop(&mut bar);
+                (bar, t)
+            };
+            for ms in (0..=40).step_by(4) {
+                let now = t + Duration::from_millis(ms);
+                assert!(bar.frame(&renderer, now, 0, 0.0).is_ok());
+            }
+            let now = t + Duration::from_millis(44);
+            let still_moves = bar.placed.alpha < u8::MAX || bar.anims.running(now);
+            assert!(still_moves, "entrance: {entrance}");
+            bar.set_animate(false);
+            assert!(bar.needs_frame(now), "entrance: {entrance}");
+            let due = bar.slot_due;
+            assert!(bar.frame(&renderer, now, 0, 0.0).is_ok());
+            assert_ne!(bar.slot_due, due, "painted anew, entrance: {entrance}");
+            assert_eq!(
+                (bar.placed.alpha, bar.placed.y),
+                (u8::MAX, bar.origin.y),
+                "entrance: {entrance}"
+            );
+        }
     }
 }

@@ -992,6 +992,12 @@ impl App {
         if animate != self.look.animate {
             info!(animate, "animation effects changed");
             self.look.animate = animate;
+            if let Some(b) = &mut self.border {
+                b.set_animate(animate);
+            }
+            if let Some(c) = &mut self.countdown {
+                c.set_animate(animate);
+            }
             if let Some(b) = &mut self.bar {
                 b.set_animate(animate);
             }

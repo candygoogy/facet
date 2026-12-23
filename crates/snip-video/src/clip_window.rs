@@ -1034,6 +1034,8 @@ struct Moving {
     timeline: bool,
     mark: bool,
     image: bool,
+    strip: bool,
+    toast: bool,
 }
 
 /// An open clip window. Dropping it destroys the window and stops the player.
@@ -3369,11 +3371,12 @@ impl State {
             || self.moving.flyout
             || self.moving.timeline
             || self.moving.mark
-            || fade_due(
-                self.tip.as_ref().is_some_and(Layer::shown),
-                &[&self.tip_presence],
-                now,
-            )
+            || self.moving.strip
+            || self.moving.toast
+            || self
+                .tip
+                .as_ref()
+                .is_some_and(|tip| fade_due(tip.shown(), tip.whole(), &[&self.tip_presence], now))
             || self.tip_due(now)
             || self.tip_dirty
             || toast_moves
@@ -3441,6 +3444,7 @@ impl State {
         let timeline_moves = self.timeline_moving(now);
         let mark_moves = self.mark.running(now, self.animate);
         let image_moves = self.first_image.running(now, self.animate);
+        let strip_moves = self.strip_fading(now);
         if image_moves || self.moving.image {
             self.parts.push(self.layout.plate);
         }
@@ -3468,12 +3472,18 @@ impl State {
         if mark_moves || self.moving.mark {
             self.parts.push(self.mark_area());
         }
+        if strip_moves || self.moving.strip {
+            self.parts.push(self.timeline_area());
+        }
         self.moving = Moving {
             bar: bar_moves,
             flyout: flyout_moves,
             timeline: timeline_moves,
             mark: mark_moves,
             image: image_moves,
+            strip: strip_moves,
+            // [`State::toast_frame`]'s own.
+            toast: self.moving.toast,
         };
         if !self.busy_presence.shown() && !self.busy_presence.running(now) {
             self.busy_ghost = None;
@@ -3485,9 +3495,6 @@ impl State {
             if !self.flyout_presence.running(now) {
                 self.flyout = None;
             }
-        }
-        if self.strip_fading(now) {
-            self.parts.push(self.timeline_area());
         }
         self.gif_frame(now);
         self.delete_ask_frame(now);
@@ -3610,12 +3617,15 @@ impl State {
         )
     }
 
-    /// A toast that moves repaints its area; one that has gone, a last time.
+    /// A toast that moves repaints its area, and once more where it came to rest; one that
+    /// has gone, a last time.
     fn toast_frame(&mut self, now: Instant) {
+        let moved = std::mem::take(&mut self.moving.toast);
         let Some(t) = &self.toast else {
             return;
         };
         let (since, hold) = (now.saturating_duration_since(t.since), t.kind.hold());
+        let moves = toast_moving(since, hold, None, self.animate);
         let area = self.toast_shown(now).map(|t| t.area());
         match area {
             None => {
@@ -3638,9 +3648,10 @@ impl State {
                     {
                         t.replacing = None;
                     }
-                } else if toast_moving(since, hold, None, self.animate) {
+                } else if moves || moved {
                     self.parts.push(r);
                 }
+                self.moving.toast = moves;
             }
         }
     }
@@ -5284,5 +5295,47 @@ mod tests {
         let summary = trace.frame(due);
         assert!(summary.is_some());
         assert_eq!(trace.due(), None);
+    }
+
+    /// A toast that comes in over a clip is painted whole before its frames stop: it stays
+    /// so for as long as it holds. The window stays hidden.
+    #[test]
+    fn a_toast_over_a_clip_comes_to_rest_whole() {
+        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let clip = PathBuf::from("no-such-clip.mp4");
+        let Ok(window) = ClipWindow::make(Rc::new(renderer), clip, Arc::new(|| {})) else {
+            panic!("no clip window");
+        };
+        snip_render::assert_last_frame_is_settled(
+            "the clip window's toast",
+            Duration::from_secs(1),
+            &(255, 0),
+            || {
+                let mut s = window.state.borrow_mut();
+                // As if on screen, at rest.
+                (s.shown, s.animate, s.whole) = (true, true, false);
+                s.toast = None;
+                s.show_toast(ToastKind::Note, "Saved");
+                s.parts.clear();
+                let since = s.toast.as_ref().map(|t| t.since);
+                ((255, i32::MAX), since.unwrap_or_else(Instant::now))
+            },
+            |drawn, now| {
+                let mut s = window.state.borrow_mut();
+                if !s.needs_frame(now) {
+                    return None;
+                }
+                s.toast_frame(now);
+                if !s.parts.is_empty()
+                    && let Some(t) = s.toast_shown(now)
+                {
+                    *drawn = (t.opacity, t.offset);
+                }
+                s.parts.clear();
+                Some(*drawn)
+            },
+        );
     }
 }

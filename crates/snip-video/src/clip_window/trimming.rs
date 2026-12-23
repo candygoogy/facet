@@ -110,8 +110,6 @@ pub fn trimming_text(percent: u32) -> String {
 
 /// How long the strip's frames take to fade in ([`FAST_EASE`]).
 pub(super) const STRIP_FADE: Duration = FAST_EASE;
-/// About a frame: a fade is looked at once more after its end.
-const FRAME_SLACK: Duration = Duration::from_millis(20);
 
 /// How far trim mode's layout is from the clip's (0.0) to the strip's (1.0) at `now`: it
 /// moves as a flyout slides (167 ms decelerate in, 167 ms accelerate out; the flyouts'
@@ -782,8 +780,7 @@ impl State {
             && self.animate
             && self
                 .strip_since
-                // One frame past the end, so the last frame paints it whole.
-                .is_some_and(|t| now.saturating_duration_since(t) < STRIP_FADE + FRAME_SLACK)
+                .is_some_and(|t| now.saturating_duration_since(t) < STRIP_FADE)
     }
 
     /// Cancels any in-flight trim-strip decode; partial frames are cleared (all or none show).
