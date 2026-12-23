@@ -105,6 +105,8 @@ use crate::overlay_window::{
 use crate::pin::{PinEvent, PinId, PinManager, PinOptions, PinRequest};
 use crate::prefix_warm::{self, PrefixWarm};
 use crate::preview_window::Preview;
+mod scroll;
+
 use crate::record_flow::{
     ALREADY_RUNNING, Ending, RECORDING_OFF, RecordOptions, RecordRefusal, RecordSelection,
     Recorder, VideoEvent,
@@ -2257,6 +2259,8 @@ pub struct App {
     data_dir: PathBuf,
     /// The screen recording: the helper, and where the recording is.
     recorder: Recorder,
+    /// The scrolling capture under way, if any ([`scroll`]).
+    scroll: Option<scroll::Running>,
     /// The clips a click on their notification can still open, newest last.
     clips: std::collections::VecDeque<(u64, PathBuf)>,
     /// The recording's corner card showing (or asked for, in a run without windows): its
@@ -2501,6 +2505,7 @@ impl App {
             notifier,
             kept: KeptCaptures::default(),
             session,
+            scroll: None,
             recorder: {
                 let mb = video_mailbox;
                 Recorder::new(
@@ -4132,7 +4137,8 @@ impl App {
     fn sync_key_routing(&mut self) {
         // During a recording's countdown or a pending game foreground acquisition, the hook
         // takes Esc only so Esc never reaches the game before ownership arrives.
-        let escape_only = self.recorder.counting_down()
+        let escape_only = self.scroll.is_some()
+            || self.recorder.counting_down()
             || self
                 .overlay
                 .as_ref()
@@ -4181,6 +4187,14 @@ impl App {
     fn handle_event(&mut self, event: Event) {
         match event {
             Event::Trigger(t, hooked) => self.on_trigger_from(t, hooked),
+            // Esc throws a scrolling capture away (the hook routes Esc while it runs).
+            Event::OverlayKey(key)
+                if self.scroll.is_some()
+                    && key.vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 =>
+            {
+                info!("scroll: Esc");
+                self.tell_scroll(crate::scroll_session::Control::Cancel);
+            }
             // Esc during the countdown throws the recording away (the hook routes the keys
             // while it runs).
             Event::OverlayKey(key)
@@ -5299,6 +5313,7 @@ impl App {
         let delivered_now = !matches!(result, OverlayResult::Copy(..));
         match result {
             OverlayResult::Cancelled => {}
+            OverlayResult::Scroll(zone) => self.start_scroll(zone),
             OverlayResult::Record(selection) => {
                 // Before the recording's job is made from the settings.
                 if let Some(sound) = record_sound {

@@ -1,0 +1,444 @@
+//! The session's loop against a made-up page: a tall picture with a different pattern in
+//! every row, shown through a window that reports its position as a real part does. Time is
+//! a fake clock, so nothing here sleeps.
+
+use std::cell::Cell;
+use std::rc::Rc;
+
+use super::*;
+
+const W: usize = 48;
+const H: usize = 300;
+
+/// A page of `total` rows, each unlike every other.
+fn rows(total: usize) -> Vec<Vec<u8>> {
+    let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+    (0..total)
+        .map(|_| {
+            (0..W * 4)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 7;
+                    seed ^= seed << 17;
+                    (seed >> 24) as u8
+                })
+                .collect()
+        })
+        .collect()
+}
+
+struct Fake {
+    now: Rc<Cell<Instant>>,
+    rows: Vec<Vec<u8>>,
+    position: f64,
+    /// A move under way: when it starts, where from, where to, how long it glides.
+    moving: Option<(Instant, f64, f64, Duration)>,
+    routes: Routes,
+    per_notch: f64,
+    deny: bool,
+    plans: Vec<(Duration, Plan)>,
+    /// The user's own scrolling: when, and by how much.
+    user: Vec<(Instant, f64)>,
+    start: Instant,
+}
+
+impl Fake {
+    fn new(total: usize, now: &Rc<Cell<Instant>>, percent_ms: u64) -> Fake {
+        Fake {
+            now: Rc::clone(now),
+            rows: rows(total),
+            position: 0.0,
+            moving: None,
+            routes: Routes {
+                percent_probe: Some(Duration::from_millis(percent_ms)),
+                wheel_message: true,
+                wheel_input: false,
+            },
+            per_notch: 133.0,
+            deny: false,
+            plans: Vec::new(),
+            user: Vec::new(),
+            start: now.get(),
+        }
+    }
+
+    fn extent(&self) -> f64 {
+        (self.rows.len() - H) as f64
+    }
+
+    fn pass(&self, ms: u64) {
+        self.now.set(self.now.get() + Duration::from_millis(ms));
+    }
+
+    fn settle(&mut self) {
+        let now = self.now.get();
+        while self.user.first().is_some_and(|u| u.0 <= now) {
+            let (_, by) = self.user.remove(0);
+            self.position = (self.position + by).clamp(0.0, self.extent());
+        }
+        if let Some((at, from, to, glide)) = self.moving
+            && now >= at
+        {
+            let done = now.duration_since(at);
+            if done >= glide {
+                self.position = to;
+                self.moving = None;
+            } else {
+                let share = done.as_secs_f64() / glide.as_secs_f64();
+                self.position = (from + (to - from) * share).round();
+            }
+        }
+    }
+
+    fn expected(&self, height: usize) -> Vec<u8> {
+        self.rows[..height].concat()
+    }
+}
+
+impl Page for Fake {
+    fn read(&mut self) -> Result<ScrollReport, ReportError> {
+        self.pass(3);
+        self.settle();
+        let total = self.rows.len() as f64;
+        Ok(ScrollReport {
+            owner: 1,
+            rect: self.crop(),
+            percent: self.position / self.extent() * 100.0,
+            view: H as f64 / total * 100.0,
+            parts: Vec::new(),
+            truncated: false,
+        })
+    }
+
+    fn frame(&mut self) -> Option<Vec<u8>> {
+        self.pass(8);
+        self.settle();
+        let top = self.position as usize;
+        Some(self.rows[top..top + H].concat())
+    }
+
+    fn crop(&self) -> Rect {
+        Rect {
+            left: 100,
+            top: 200,
+            right: 100 + W as i32,
+            bottom: 200 + H as i32,
+        }
+    }
+
+    fn routes(&mut self) -> Routes {
+        self.routes
+    }
+
+    fn scroll(&mut self, report: &ScrollReport, plan: Plan) -> Result<(), MoveError> {
+        if self.deny {
+            return Err(MoveError::Denied);
+        }
+        let now = self.now.get();
+        self.plans.push((now.duration_since(self.start), plan));
+        let from = report.position().unwrap_or(self.position);
+        self.moving = Some(match plan {
+            // Exact, at once (a moment for the provider).
+            Plan::Percent(target) => (
+                now + Duration::from_millis(15),
+                from,
+                target.clamp(0.0, self.extent()),
+                Duration::ZERO,
+            ),
+            // Animated, by whole notches.
+            Plan::Wheel(n) => (
+                now + Duration::from_millis(15),
+                from,
+                (from + f64::from(n) * self.per_notch).clamp(0.0, self.extent()),
+                Duration::from_millis(200),
+            ),
+        });
+        Ok(())
+    }
+}
+
+/// The fake clock, and what the bar says when.
+struct Fixed {
+    now: Rc<Cell<Instant>>,
+    script: Vec<(Instant, Control)>,
+}
+
+impl Clock for Fixed {
+    fn now(&self) -> Instant {
+        self.now.get()
+    }
+
+    fn wait(&mut self, d: Duration, _: &Receiver<Control>) -> Option<Control> {
+        self.now.set(self.now.get() + d);
+        if self.script.first().is_some_and(|s| s.0 <= self.now.get()) {
+            return Some(self.script.remove(0).1);
+        }
+        None
+    }
+
+    fn pause(&mut self, d: Duration) {
+        self.now.set(self.now.get() + d);
+    }
+}
+
+struct Ran {
+    outcome: Outcome,
+    events: Vec<String>,
+    modes: Vec<Mode>,
+    took: Duration,
+}
+
+fn go(page: &mut Fake, script: &[(u64, Control)], auto: bool, max_height: u32) -> Ran {
+    let start = page.now.get();
+    let mut clock = Fixed {
+        now: Rc::clone(&page.now),
+        script: script
+            .iter()
+            .map(|(ms, c)| (start + Duration::from_millis(*ms), *c))
+            .collect(),
+    };
+    let (_tx, rx) = channel();
+    let (mut events, mut modes) = (Vec::new(), Vec::new());
+    let outcome = run(
+        page,
+        &mut clock,
+        &rx,
+        Options { auto, max_height },
+        &mut |e| match e {
+            ScrollEvent::Say(line) => events.push(line.to_string()),
+            ScrollEvent::Progress { mode, .. } => {
+                if modes.last() != Some(&mode) {
+                    modes.push(mode);
+                }
+            }
+            ScrollEvent::Started { .. } | ScrollEvent::Ended(_) => {}
+        },
+    );
+    Ran {
+        outcome,
+        events,
+        modes,
+        took: page.now.get().duration_since(start),
+    }
+}
+
+fn clock() -> Rc<Cell<Instant>> {
+    Rc::new(Cell::new(Instant::now()))
+}
+
+/// Facet scrolls to the bottom with exact moves: the picture is the page, row for row.
+#[test]
+fn an_automatic_run_with_exact_moves_gives_the_whole_page() {
+    let now = clock();
+    let mut page = Fake::new(2000, &now, 3);
+    let ran = go(&mut page, &[], true, 30_000);
+    assert_eq!(ran.outcome.end, End::Bottom);
+    assert_eq!(ran.outcome.says, None);
+    let picture = ran.outcome.picture.expect("a picture");
+    assert_eq!((picture.size.w, picture.size.h), (W as u32, 2000));
+    assert!(
+        picture.bgra == page.expected(2000),
+        "rows differ from the page"
+    );
+    assert!(page.plans.iter().all(|p| matches!(p.1, Plan::Percent(_))));
+    assert_eq!(ran.modes, [Mode::Auto]);
+    // Thirds of a 300 px frame: a step and its settle stay well under a second.
+    let steps = page.plans.len() as u32;
+    assert!(
+        ran.took / steps < Duration::from_millis(700),
+        "{:?} per step",
+        ran.took / steps
+    );
+}
+
+/// With the percent route slow (two seconds inside UI Automation), wheel messages move the
+/// page: one notch first, then whole notches, and the animated steps still join exactly.
+#[test]
+fn a_slow_percent_route_falls_back_to_wheel_steps_and_still_gives_the_whole_page() {
+    let now = clock();
+    let mut page = Fake::new(2000, &now, 2010);
+    let ran = go(&mut page, &[], true, 30_000);
+    assert_eq!(ran.outcome.end, End::Bottom);
+    let picture = ran.outcome.picture.expect("a picture");
+    assert_eq!(picture.size.h, 2000);
+    assert!(
+        picture.bgra == page.expected(2000),
+        "rows differ from the page"
+    );
+    assert_eq!(page.plans[0].1, Plan::Wheel(1));
+    assert!(
+        page.plans
+            .iter()
+            .all(|p| matches!(p.1, Plan::Wheel(n) if n >= 1))
+    );
+    assert_eq!(
+        ran.modes,
+        [Mode::Auto],
+        "an animated step is not the user's hand"
+    );
+}
+
+/// The user's own scroll stops Facet's moves at once; what the user scrolls past is joined,
+/// and Done keeps it.
+#[test]
+fn the_users_scroll_takes_over_and_done_keeps_what_was_joined() {
+    let now = clock();
+    let mut page = Fake::new(3000, &now, 3);
+    let start = now.get();
+    let at = |ms| start + Duration::from_millis(ms);
+    page.user = vec![(at(2000), 90.0), (at(3000), 120.0), (at(4000), 60.0)];
+    let ran = go(
+        &mut page,
+        &[(1500, Control::UserScrolled), (6000, Control::Done)],
+        true,
+        30_000,
+    );
+    assert_eq!(ran.outcome.end, End::Done);
+    assert_eq!(ran.modes, [Mode::Auto, Mode::Hand]);
+    assert!(
+        page.plans.iter().all(|p| p.0 < Duration::from_millis(1500)),
+        "Facet moved the page in hand mode"
+    );
+    let picture = ran.outcome.picture.expect("a picture");
+    let height = page.position as usize + H;
+    assert_eq!(picture.size.h as usize, height);
+    assert!(
+        picture.bgra == page.expected(height),
+        "rows differ from the page"
+    );
+}
+
+/// Only the bar's Auto button hands the page back to Facet: it then scrolls on from where
+/// the user left it, to the bottom, and the picture is still the page.
+#[test]
+fn the_auto_button_resumes_facets_scrolling_after_the_user_took_over() {
+    let now = clock();
+    let mut page = Fake::new(2400, &now, 3);
+    let start = now.get();
+    page.user = vec![(start + Duration::from_millis(2000), 70.0)];
+    let ran = go(
+        &mut page,
+        &[(1500, Control::UserScrolled), (3500, Control::ToggleAuto)],
+        true,
+        30_000,
+    );
+    assert_eq!(ran.outcome.end, End::Bottom);
+    assert_eq!(ran.modes, [Mode::Auto, Mode::Hand, Mode::Auto]);
+    assert!(
+        !page
+            .plans
+            .iter()
+            .any(|p| (Duration::from_millis(1500)..Duration::from_millis(3500)).contains(&p.0)),
+        "Facet moved the page while the user had it"
+    );
+    assert!(page.plans.iter().any(|p| p.0 >= Duration::from_millis(3500)));
+    let picture = ran.outcome.picture.expect("a picture");
+    assert_eq!(picture.size.h, 2400);
+    assert!(picture.bgra == page.expected(2400), "rows differ from the page");
+}
+
+/// The run stops at the maximum height, keeps exactly that much and says so; shortly before
+/// it, it says that too.
+#[test]
+fn the_maximum_height_ends_the_run_with_exactly_that_many_rows() {
+    let now = clock();
+    let mut page = Fake::new(3000, &now, 3);
+    let ran = go(&mut page, &[], true, 1000);
+    assert_eq!(ran.outcome.end, End::Limit);
+    assert_eq!(ran.outcome.says, Some(AT_LIMIT));
+    let picture = ran.outcome.picture.expect("a picture");
+    assert_eq!(picture.size.h, 1000);
+    assert!(
+        picture.bgra == page.expected(1000),
+        "rows differ from the page"
+    );
+    assert_eq!(ran.events, [NEAR_LIMIT]);
+}
+
+#[test]
+fn cancel_throws_the_picture_away() {
+    let now = clock();
+    let mut page = Fake::new(2000, &now, 3);
+    let ran = go(&mut page, &[(900, Control::Cancel)], true, 30_000);
+    assert_eq!(ran.outcome.end, End::Cancelled);
+    assert!(ran.outcome.picture.is_none());
+    assert_eq!(ran.outcome.says, None);
+}
+
+/// A window that takes no messages from Facet (it runs as administrator): the run says so,
+/// goes on by hand, and Done with nothing joined keeps the one frame it has.
+#[test]
+fn a_part_facet_may_not_move_goes_on_by_hand() {
+    let now = clock();
+    let mut page = Fake::new(2000, &now, 2010);
+    page.deny = true;
+    let ran = go(&mut page, &[(3000, Control::Done)], true, 30_000);
+    assert_eq!(ran.events, [ADMIN]);
+    assert_eq!(ran.modes, [Mode::Auto, Mode::Hand]);
+    assert_eq!(ran.outcome.end, End::Done);
+    let picture = ran.outcome.picture.expect("the first frame");
+    assert_eq!(picture.size.h as usize, H);
+    assert!(picture.bgra == page.expected(H));
+}
+
+#[test]
+fn the_crop_is_the_part_inside_the_zone_without_its_scroll_bar() {
+    let part = Rect {
+        left: 0,
+        top: 100,
+        right: 1264,
+        bottom: 992,
+    };
+    let window = Rect {
+        left: -8,
+        top: 0,
+        right: 1272,
+        bottom: 1000,
+    };
+    // The whole window picked: the part, less 17 px of scroll bar at 100%.
+    assert_eq!(
+        crop_for(part, window, 100),
+        Some(Rect {
+            right: 1247,
+            ..part
+        })
+    );
+    // 26 px at 150%.
+    assert_eq!(crop_for(part, window, 150).map(|r| r.right), Some(1238));
+    // A rectangle drawn inside the part is kept as drawn.
+    let drawn = Rect {
+        left: 200,
+        top: 300,
+        right: 900,
+        bottom: 800,
+    };
+    assert_eq!(crop_for(part, drawn, 100), Some(drawn));
+    // Too small to scroll, or beside the part.
+    assert_eq!(
+        crop_for(
+            part,
+            Rect {
+                bottom: 340,
+                ..drawn
+            },
+            100
+        ),
+        None
+    );
+    assert_eq!(crop_for(part, drawn.translate(2000, 0), 100), None);
+}
+
+#[test]
+fn frames_that_differ_only_inside_a_media_box_count_as_the_same() {
+    let a = vec![7u8; 8 * 4 * 6];
+    let mut b = a.clone();
+    // Row 2, columns 3 and 4 change: inside the box.
+    b[(2 * 8 + 3) * 4] = 9;
+    b[(2 * 8 + 4) * 4 + 1] = 9;
+    let boxes = [(3usize, 1usize, 5usize, 4usize)];
+    assert!(same_content(&a, &b, 8, &boxes));
+    assert!(!same_content(&a, &b, 8, &[]));
+    // One pixel left of the box differs: not the same.
+    b[(2 * 8 + 2) * 4] = 9;
+    assert!(!same_content(&a, &b, 8, &boxes));
+}

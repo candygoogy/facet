@@ -25,6 +25,7 @@ mod scan_state;
 // The scrolling capture's decisions; the session that runs them is not wired yet.
 #[allow(dead_code)]
 mod scroll_flow;
+mod scroll_session;
 mod sound;
 mod text_actions;
 mod tool_memory;

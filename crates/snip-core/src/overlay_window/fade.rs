@@ -1051,6 +1051,8 @@ pub(super) fn fades_out(
         && how == Closing::User
         && match result {
             OverlayResult::SaveAs(..) => false,
+            // The windows must be gone before the first frame of the page is taken.
+            OverlayResult::Scroll(..) => false,
             OverlayResult::Record(..) => record_fades,
             _ => true,
         }
