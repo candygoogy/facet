@@ -4483,10 +4483,15 @@ mod tests {
                 let before = slide_at(&f, back);
                 f.set(true, back);
                 let after = slide_at(&f, back);
+                // A slide within a thousandth of its place is in place at once ([`Presence`]
+                // asks for no frames for less than a hundredth of a DIP): nothing on the
+                // whole pixels it is drawn at, 250 % included.
                 assert!(
-                    (after - before).abs() < 1e-4,
+                    (after - before).abs() < 1e-3,
                     "{hz} Hz, reopened: {before} then {after}"
                 );
+                let px = |s: f32| ((1.0 - s) * dip_to_px(snip_render::FLYOUT_SLIDE_DIP, 250) as f32).round();
+                assert_eq!(px(after), px(before), "{hz} Hz, reopened on the screen");
             }
         }
     }

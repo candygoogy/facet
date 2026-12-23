@@ -61,6 +61,19 @@ impl SwitchMotion {
         }
     }
 
+    /// Every part where it was going, at once: nothing left to play, even if effects come
+    /// back on.
+    pub fn settle(&mut self) {
+        for b in [
+            &mut self.travel,
+            &mut self.fill,
+            &mut self.grow,
+            &mut self.stretch,
+        ] {
+            b.settle();
+        }
+    }
+
     /// The switch is `on`, under the pointer (`hovered`) and `pressed` from `now`: what
     /// changed moves there from what shows, eased when `animate`.
     pub fn set(&mut self, on: bool, hovered: bool, pressed: bool, now: Instant, animate: bool) {
@@ -187,6 +200,11 @@ impl ScalarBlend {
             duration,
             curve,
         }
+    }
+
+    /// Where it was going, at once: nothing left to play, even if effects come back on.
+    pub fn settle(&mut self) {
+        self.snap(self.target);
     }
 
     /// Takes `value` at once.
@@ -316,6 +334,13 @@ impl<K: Copy + PartialEq, S: Copy + PartialEq> Looks<K, S> {
     /// current one at once.
     pub fn set_enabled(&mut self, on: bool) {
         self.enabled = on;
+        if !on {
+            // Settled where each was going, so turning effects back on replays nothing.
+            for i in &mut self.items {
+                i.from = i.to;
+                i.length = Duration::ZERO;
+            }
+        }
     }
 
     /// Forgets every look but those `keep` keeps.
@@ -511,6 +536,14 @@ impl FlyoutLooks {
         self.rows.set_enabled(on);
         self.rings.set_enabled(on);
         self.dips.set_enabled(on);
+        if !on {
+            for (_, s) in &mut self.switches {
+                s.settle();
+            }
+            for b in [&mut self.thumb, &mut self.segment].into_iter().flatten() {
+                b.settle();
+            }
+        }
     }
 
     /// The flyout open at `now`, if any: what changed in it starts to blend.

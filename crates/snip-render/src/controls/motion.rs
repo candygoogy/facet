@@ -202,8 +202,16 @@ pub const FLYOUT: Category = Category {
 
 /// A layout that opens out and folds back in place (the clip window's trim mode): its
 /// slide is how far it has opened, over [`FLYOUT_OPEN`] on [`decelerate`], and back over
-/// [`CLOSE`]. It changes size rather than place, so it eases all the way.
+/// [`CLOSE`] on [`accelerate`]. It changes size rather than place, so it eases all the way,
+/// and it never fades: a fade out would end it with the layout still open, which then
+/// snapped shut.
 pub const UNFOLD: Category = Category {
+    start: Appear {
+        opacity: 1.0,
+        slide: 0.0,
+        reveal: 1.0,
+    },
+    close_to: [None, Some(0.0), None],
     land: 0.0,
     ..FLYOUT
 };
@@ -797,6 +805,12 @@ impl Dips {
     /// Windows' "Animation effects" turned `on` or off: each chevron is where it goes.
     pub(crate) fn set_enabled(&mut self, on: bool) {
         self.enabled = on;
+        if !on {
+            for d in &mut self.dips {
+                d.from = d.to;
+            }
+            self.dips.retain(|d| d.to > 0.0);
+        }
     }
 
     fn at(&self, d: &Dip, now: Instant) -> f32 {
@@ -2108,13 +2122,27 @@ mod tests {
                 "{hz} Hz"
             );
             a.set_enabled(true);
-            assert!(!a.running(next + frame), "{hz} Hz: replays when turned on");
+            for n in 1..=hz as u32 / 4 {
+                assert!(
+                    !a.running(next + frame * n),
+                    "{hz} Hz: replays when turned on, frame {n}"
+                );
+            }
+            // A chevron half-way down, and a flyout's switch turned under the pointer.
+            let mut dips = Dips::new(true);
+            dips.update([(ControlId::ModeMenu, ControlState::Pressed)].into_iter(), t0);
+            assert!(dips.running(mid), "{hz} Hz: a dip moving before");
+            dips.set_enabled(false);
+            dips.set_enabled(true);
+            assert!(!dips.running(mid), "{hz} Hz: the dip replays");
+            let mut switch = crate::SwitchMotion::new(false);
+            switch.set(true, true, false, t0, true);
+            assert!(switch.running(mid, true), "{hz} Hz: a switch moving before");
+            switch.settle();
+            assert!(!switch.running(mid, true), "{hz} Hz: the switch replays");
         }
     }
 
-    /// A part already where it goes asks for no frames: a bar told to go and to come back
-    /// at the same moment is in place, and settles at once instead of running its 367 ms
-    /// slide over no distance. At 60 and 240 Hz, no frame of it is still running.
     #[test]
     fn a_bar_changing_shape_glides_on_windows_point_to_point_curve() {
         // Windows 11's point-to-point curve, cubic-bezier(0.55, 0.55, 0, 1), over the same
@@ -2153,6 +2181,9 @@ mod tests {
         assert_eq!(progress(Duration::ZERO, MORPH, false, glide), 1.0);
     }
 
+    /// A part already where it goes asks for no frames: a bar told to go and to come back
+    /// at the same moment is in place, and settles at once instead of running its 367 ms
+    /// slide over no distance. At 60 and 240 Hz, no frame of it is still running.
     #[test]
     fn a_part_with_no_way_to_go_asks_for_no_frames() {
         for hz in [60u64, 240] {
