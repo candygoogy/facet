@@ -66,7 +66,8 @@ impl Guide {
     }
 }
 
-/// Outcome of offering a frame. Only accepted frames can change the picture.
+/// A lost or invalid frame can shorten the safe prefix. Always use
+/// [`Stitcher::finish`] to obtain the result, even after reaching the limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
     /// Accepted at this offset from the first frame, including a refresh in place.
@@ -75,7 +76,7 @@ pub enum Step {
     Lost,
     /// Size, guidance or layout changed. Start a new run.
     Invalid,
-    /// Storage limit reached.
+    /// Storage limit reached. The last frame may have been partly consumed.
     Limit,
 }
 
@@ -139,6 +140,13 @@ impl Stitcher {
         })
     }
 
+    /// Pending media IDs and their top rows relative to the first frame.
+    /// Wait for a complete but blank box, or move just far enough to reveal
+    /// its bottom. A nonempty list means the tail is still provisional.
+    pub fn pending_media(&self) -> &[(u64, usize)] {
+        &self.pending
+    }
+
     /// Consume the run. Withhold an unjoined capture and any unresolved media
     /// at the tail. Without bounds, withhold the last viewport unless the
     /// caller supplied an identical settled frame. Each pixel has four bytes.
@@ -168,7 +176,7 @@ impl Stitcher {
         if self.rows.is_empty() {
             self.rows.extend(pixels.chunks_exact(stride).map(Box::from));
             self.anchor = guide;
-            self.track_media(0, 0);
+            self.track_media(0);
             return Step::Accepted(0);
         }
         if self.rows.len() == self.limit {
@@ -178,6 +186,16 @@ impl Stitcher {
         let (steps, reported) = match (&self.anchor, &guide) {
             (Some(old), Some(new)) => {
                 if (old.extent - new.extent).abs() > 0.5 {
+                    // Growth can reveal an image that was an unreported
+                    // placeholder. Its new position cannot locate the old
+                    // pixels, so withhold the last unverified viewport.
+                    if new
+                        .parts
+                        .iter()
+                        .any(|p| p.media && !old.parts.iter().any(|q| q.media && q.id == p.id))
+                    {
+                        self.dispute(last);
+                    }
                     return Step::Invalid;
                 }
                 let shift = (new.position - old.position).round();
@@ -233,7 +251,7 @@ impl Stitcher {
         }
         let Some((d, band)) = found else {
             if let Some(y) = conflict {
-                self.disputed = Some(self.disputed.map_or(y, |old| old.min(y)));
+                self.dispute(y);
             }
             return Step::Lost;
         };
@@ -247,6 +265,28 @@ impl Stitcher {
             return Step::Lost;
         }
         let off = last + d;
+        // The overlap test deliberately ignores moving media. If the top
+        // has already disappeared, only an earlier exposure can supply it.
+        // The first pair can also reveal a previously unknown footer.
+        if let (Some(old), Some(new)) = (&self.anchor, &guide) {
+            let missing = new.parts.iter().filter(|p| {
+                p.media
+                    && p.y.start < band.top as i32
+                    && !self.span(p).is_empty()
+                    && !old.parts.iter().any(|q| {
+                        q.media
+                            && q.id == p.id
+                            && q.x == p.x
+                            && q.y.end <= band.bottom as i32
+                            && q.y.start.checked_sub(d as i32) == Some(p.y.start)
+                            && q.y.end.checked_sub(d as i32) == Some(p.y.end)
+                    })
+            });
+            if let Some(top) = missing.map(|p| p.y.start).min() {
+                self.dispute(off.saturating_add_signed(top as isize));
+                return Step::Lost;
+            }
+        }
         // A later short overlap can look perfect just because the disputed
         // row has scrolled out of it. Require that row to be checked again.
         if let Some(y) = self.disputed
@@ -297,8 +337,8 @@ impl Stitcher {
         }
         self.anchor = guide;
         self.disputed = None;
-        self.track_media(off, band.top);
         self.previous = band;
+        self.track_media(off);
         self.joined |= d > 0;
         if end == self.limit {
             Step::Limit
@@ -307,11 +347,15 @@ impl Stitcher {
         }
     }
 
-    fn track_media(&mut self, off: usize, top: usize) {
+    fn dispute(&mut self, y: usize) {
+        self.disputed = Some(self.disputed.map_or(y, |old| old.min(y)));
+    }
+
+    fn track_media(&mut self, off: usize) {
         self.pending.clear();
         let Some(g) = &self.anchor else { return };
         for p in &g.parts {
-            if !p.media || p.y.start < top as i32 {
+            if !p.media || p.y.start < self.previous.top as i32 {
                 continue;
             }
             let y = off + p.y.start as usize;
@@ -322,7 +366,7 @@ impl Stitcher {
             }
             // A featureless centre can be a loading placeholder. Do not let it
             // scroll out of reach, even when the frame pair agrees perfectly.
-            if end > self.rows.len() || self.blank(y..end, x) {
+            if end > off + self.previous.bottom || end > self.rows.len() || self.blank(y..end, x) {
                 self.pending.push((p.id, y));
             }
         }
@@ -387,7 +431,7 @@ impl Stitcher {
             changed = true;
         }
         if changed {
-            self.track_media(self.rows.len() - self.height, self.previous.top);
+            self.track_media(self.rows.len() - self.height);
             Step::Accepted(off)
         } else {
             Step::Lost

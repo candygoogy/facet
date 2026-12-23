@@ -108,6 +108,39 @@ fn flat_frames_and_malformed_inputs_give_no_picture() {
 }
 
 #[test]
+fn hostile_dimensions_and_part_coordinates_never_index_outside_a_frame() {
+    let max = i32::MAX as usize;
+    assert!(Stitcher::new(max, max, max).is_none());
+    assert!(Stitcher::new(1, 1, usize::MAX).is_none());
+    let data = page(4, 30);
+    for media in [true, false] {
+        for bounds in [
+            i32::MIN..i32::MAX,
+            i32::MIN..i32::MIN + 1,
+            i32::MAX - 1..i32::MAX,
+            -1..1,
+            0..1,
+        ] {
+            let Some(mut s) = Stitcher::new(4, 12, 30) else {
+                unreachable!()
+            };
+            for y in [0, 5, 2, 6, 12, 18] {
+                let mut g = reading(y);
+                g.parts.push(Part {
+                    id: u64::MAX,
+                    x: i32::MIN..i32::MAX,
+                    y: bounds.clone(),
+                    media,
+                });
+                s.push(&data[y * 16..(y + 12) * 16], Some(g));
+            }
+            let rows = s.finish();
+            assert_eq!(rows.concat(), data[..rows.len() * 16]);
+        }
+    }
+}
+
+#[test]
 fn partial_video_is_replaced_as_a_unit_or_withheld() {
     let data = page(4, 60);
     for finish_early in [false, true] {
@@ -131,6 +164,11 @@ fn partial_video_is_replaced_as_a_unit_or_withheld() {
                 }
             }
             assert_eq!(s.push(&frame, Some(g)), Step::Accepted(y));
+            if y == 8 {
+                assert_eq!(s.pending_media(), &[(1, 26)]);
+            } else {
+                assert!(s.pending_media().is_empty());
+            }
             if finish_early && y == 8 {
                 break;
             }
@@ -138,6 +176,90 @@ fn partial_video_is_replaced_as_a_unit_or_withheld() {
         let count = if finish_early { 26 } else { 40 };
         assert_eq!(s.finish().concat(), data[..count * 16]);
     }
+}
+
+#[test]
+fn newly_reported_clipped_media_cannot_hide_a_placeholder() {
+    let data = page(4, 64);
+    let Some(mut s) = Stitcher::new(4, 20, 64) else {
+        unreachable!()
+    };
+    for y in [0, 8, 16, 24, 32, 40] {
+        let mut g = reading(y);
+        let mut frame = data[y * 16..(y + 20) * 16].to_vec();
+        if y < 24 {
+            for r in 21..(y + 20).min(30) {
+                frame[(r - y) * 16..(r - y) * 16 + 8].fill(42);
+            }
+        } else if y == 24 {
+            g.parts.push(Part {
+                id: 1,
+                x: 0..2,
+                y: -3..6,
+                media: true,
+            });
+        }
+        s.push(&frame, Some(g));
+    }
+    assert_eq!(s.finish().len(), 21);
+}
+
+#[test]
+fn newly_reported_clipped_or_displaced_media_invalidates_the_tail_on_growth() {
+    let data = page(4, 64);
+    let Some(mut s) = Stitcher::new(4, 20, 64) else {
+        unreachable!()
+    };
+    s.push(&data[..320], Some(reading(0)));
+    let mut dirty = data[128..448].to_vec();
+    dirty[16 * 16..18 * 16].fill(42);
+    s.push(&dirty, Some(reading(8)));
+    let mut g = reading(16);
+    g.extent += 10.;
+    g.parts.push(Part {
+        id: 1,
+        x: 0..4,
+        y: 8..10,
+        media: true,
+    });
+    assert_eq!(s.push(&data[256..576], Some(g)), Step::Invalid);
+    let rows = s.finish();
+    assert!(rows.len() <= 24);
+    assert_eq!(rows.concat(), data[..rows.len() * 16]);
+}
+
+#[test]
+fn newly_reported_clipped_video_between_two_bars_cannot_be_spliced() {
+    let data = page(4, 64);
+    let Some(mut s) = Stitcher::new(4, 20, 64) else {
+        unreachable!()
+    };
+    for y in [0, 8, 18, 28] {
+        let mut frame = data[y * 16..(y + 20) * 16].to_vec();
+        let mut g = reading(y);
+        for (id, rows) in [(1, 0..3), (2, 16..20)] {
+            g.parts.push(Part {
+                id,
+                x: 0..4,
+                y: rows.clone(),
+                media: false,
+            });
+            frame[rows.start as usize * 16..rows.end as usize * 16].fill(7);
+        }
+        if y == 8 || y == 18 {
+            g.parts.push(Part {
+                id: 3,
+                x: 0..2,
+                y: 20 - y as i32..27 - y as i32,
+                media: true,
+            });
+            for r in 20.max(y + 3)..27.min(y + 16) {
+                frame[(r - y) * 16..(r - y) * 16 + 8].fill(y as u8);
+            }
+        }
+        s.push(&frame, Some(g));
+    }
+    assert_eq!(s.finish().len(), 20);
 }
 
 #[test]
