@@ -4,7 +4,7 @@ function control(button, symbol, label) {
   button.title = label;
 }
 
-const video = one('video');
+let video = one('video');
 const reel = one('.reel');
 const movie = one('.movie');
 const seek = one('.transport input');
@@ -20,10 +20,11 @@ let currentDemo = demos[0];
 
 function asset(path) { return path; }
 
-// Where the player is small, a 1280 px copy of the demo looks the same. The full file takes
-// over at the same moment when the player is enlarged or the window grows. If it fails, the
-// copy plays on.
+// Where the player is small, a 1280 px copy of the demo looks the same. When it needs more,
+// the full file gets ready behind the copy and takes over at the same moment. If it fails,
+// the copy plays on.
 let fullSize, fullFailed, resumeAt = 0;
+let next, aimed, target, tries, aimedAt, closeSince, lead, steady;
 
 // The place in the demo from 0 to 1. While a file is on its way, the place to start it from.
 function position() {
@@ -35,32 +36,159 @@ function moveTo(place) {
   if (video.readyState) video.currentTime = place * video.duration;
 }
 
+function source(full) {
+  return asset('media/' + currentDemo.dataset.demo + (full ? '.' : '-720.') + format);
+}
+
 function openDemo(full, place) {
+  dropNext();
   fullSize = full;
   resumeAt = place;
   video.dataset.loaded = currentDemo.dataset.demo;
   video.preload = 'metadata';
-  video.src = asset('media/' + currentDemo.dataset.demo + (full ? '.' : '-720.') + format);
+  video.src = source(full);
 }
 
 function loadDemo() {
   const loaded = video.dataset.loaded === currentDemo.dataset.demo;
-  const full = !fullFailed && (theater.open || video.clientWidth * devicePixelRatio > 1280);
-  if (loaded && (fullSize || !full)) return;
-  if (loaded) coverVideo(true);
-  openDemo(full, loaded ? position() : 0);
+  const full = !fullFailed && video.clientWidth * devicePixelRatio > 1280;
+  if (!loaded) return openDemo(full, 0);
+  if (fullSize) return;
+  if (!full) dropNext();
+  else if (!video.readyState) openDemo(true, position());
+  else if (!next) prepareNext();
+}
+
+function release(element) {
+  element.removeAttribute('src');
+  element.load();
+  element.remove();
+}
+
+function dropNext() {
+  if (!next) return;
+  const element = next;
+  next = null;
+  release(element);
+}
+
+function prepareNext() {
+  next = document.createElement('video');
+  for (const {name, value} of video.attributes) if (name !== 'src') next.setAttribute(name, value);
+  next.className = 'next-size';
+  next.setAttribute('aria-hidden', 'true');
+  next.muted = true;
+  next.preload = 'auto';
+  aimed = NaN;
+  lead = .15;
+  aimedAt = closeSince = 0;
+  steady = 0;
+  const element = next;
+  element.onerror = () => {
+    if (next !== element) return;
+    fullFailed = true;
+    dropNext();
+  };
+  element.src = source(true);
+  video.after(element);
+  requestAnimationFrame(() => matchNext(element));
+}
+
+function aim(time, tried = 0) {
+  target = time;
+  tries = tried;
+  aimedAt = performance.now();
+  closeSince = 0;
+  steady = 0;
+  next.currentTime = time;
+}
+
+function hasNext(time) {
+  // WebKit can leave the ranges out.
+  if (!next.buffered.length) return next.readyState === 4;
+  const end = Math.min(time + .5, next.duration - .05);
+  for (let i = 0; i < next.buffered.length; i++) {
+    if (next.buffered.start(i) <= time && next.buffered.end(i) >= end) return true;
+  }
+  return false;
+}
+
+// Change over once the two have stayed together this long, in milliseconds.
+function hold(time) {
+  steady ||= performance.now();
+  if (performance.now() - steady > time) swapNext();
+}
+
+// Bring the hidden full file to the frame on screen, then exchange the two.
+function matchNext(element) {
+  if (next !== element) return;
+  requestAnimationFrame(() => matchNext(element));
+  if (!next.readyState || video.seeking) return;
+  if (video.paused) {
+    if (!next.paused) next.pause();
+    next.playbackRate = 1;
+    aimedAt = 0;
+    const time = video.currentTime;
+    if (aimed !== time) {
+      aimed = time;
+      aim(time);
+    } else if (next.seeking || next.readyState < 2) steady = 0;
+    // Some players land a few frames beside the time they were given.
+    else if (Math.abs(next.currentTime - time) > .01 && tries < 4) aim(Math.max(0, target + time - next.currentTime), tries + 1);
+    // Give the frame time to be drawn behind the one on screen.
+    else hold(50);
+    return;
+  }
+  aimed = NaN;
+  if (next.paused) {
+    next.play().catch(error => {
+      if (error.name === 'AbortError' || next !== element) return;
+      fullFailed = true;
+      dropNext();
+    });
+  }
+  if (next.seeking || next.readyState < 3) return;
+  // The next jump allows for the time the last one took.
+  if (aimedAt) lead = Math.min(2, (performance.now() - aimedAt) / 1000 + .05);
+  aimedAt = 0;
+  // How far it is behind, across the loop.
+  const length = next.duration;
+  const gap = (video.currentTime - next.currentTime + length * 1.5) % length - length / 2;
+  if (Math.abs(gap) > .5) {
+    const ahead = (video.currentTime + lead) % length;
+    if (hasNext(ahead)) aim(ahead);
+    return;
+  }
+  // Within a frame. A device that can't hold two videos that close gets more room each second.
+  closeSince ||= performance.now();
+  const room = .01 * Math.max(1, (performance.now() - closeSince) / 1000);
+  if (Math.abs(gap) > (steady ? room * 1.8 : room)) {
+    steady = 0;
+    next.playbackRate = Math.max(.5, Math.min(2, 1 + gap * 4 + Math.sign(gap) * .05));
+  } else {
+    next.playbackRate = 1;
+    hold(100);
+  }
+}
+
+function swapNext() {
+  const old = video;
+  video = next;
+  next = null;
+  fullSize = true;
+  video.removeAttribute('class');
+  video.removeAttribute('aria-hidden');
+  watch(video);
+  release(old);
+  progress();
+  if (!video.paused) video.onplaying();
 }
 
 function resizeDemo() {
   if (video.dataset.loaded) loadDemo();
   syncPlayback();
 }
-new ResizeObserver(resizeDemo).observe(video);
-
-video.onloadedmetadata = () => {
-  if (resumeAt) video.currentTime = resumeAt * video.duration;
-  resumeAt = 0;
-};
+new ResizeObserver(resizeDemo).observe(one('.footage'));
 
 function startVideo() {
   loadDemo();
@@ -74,7 +202,10 @@ function startVideo() {
 
 function syncPlayback() {
   if (autoPlay && (visible || theater.open) && !document.hidden) startVideo();
-  else video.pause();
+  else {
+    video.pause();
+    next?.pause();
+  }
 }
 
 function stamp(seconds) {
@@ -116,23 +247,14 @@ seek.oninput = () => {
   seek.style.setProperty('--played', seek.value / 10 + '%');
   if (video.dataset.loaded) moveTo(seek.value / seek.max);
 };
-video.ontimeupdate = video.ondurationchange = progress;
 let frame;
 function followPlayback() {
   progress();
   if (!video.paused && !reduced.matches) frame = requestAnimationFrame(followPlayback);
 }
-video.onplaying = () => {
-  cancelAnimationFrame(frame);
-  followPlayback();
-};
-video.onclick = movie.onclick = () => {
+movie.onclick = () => {
   autoPlay = video.paused;
   syncPlayback();
-};
-video.onplay = () => control(movie, 'pause', 'Pause demonstration');
-video.onpause = () => {
-  if (video.paused) control(movie, 'play', 'Play demonstration');
 };
 
 // Keep one snapshot over the decoder. If interrupted, start from the
@@ -144,8 +266,8 @@ function clearCover() {
   cover = fade = null;
 }
 
-function coverVideo(sameDemo) {
-  if ((reduced.matches && !sameDemo) || video.readyState < 2 || (cover && !fade)) return;
+function coverVideo() {
+  if (reduced.matches || video.readyState < 2 || (cover && !fade)) return;
   const snapshot = document.createElement('canvas');
   snapshot.className = 'frame';
   snapshot.width = Math.min(video.videoWidth, video.clientWidth * devicePixelRatio);
@@ -164,7 +286,6 @@ function coverVideo(sameDemo) {
 
 function revealDemo() {
   if (!cover || fade) return;
-  if (reduced.matches) return clearCover();
   fade = cover.animate([{opacity:1},{opacity:0}], {
     duration:340, easing:'cubic-bezier(.36,0,.2,1)', fill:'forwards'
   });
@@ -184,10 +305,7 @@ function showPoster() {
   poster.decode().then(done, done);
 }
 
-video.onloadeddata = video.onseeked = () => requestAnimationFrame(() => {
-  if (video.readyState >= 2 && !video.seeking) revealDemo();
-});
-video.onerror = () => {
+function failDemo() {
   if (fullSize) {
     fullFailed = true;
     openDemo(false, position());
@@ -195,6 +313,7 @@ video.onerror = () => {
     return;
   }
   // Nothing to play: back to the poster, as before the first Play. The next one asks again.
+  dropNext();
   autoPlay = fullFailed = false;
   delete video.dataset.loaded;
   video.removeAttribute('src');
@@ -205,7 +324,37 @@ video.onerror = () => {
   clock.textContent = '';
   seek.removeAttribute('aria-valuetext');
   showPoster();
-};
+}
+
+// The element on screen changes when the full file takes over. Events that the old one
+// still had waiting must not reach the controls.
+function watch(element) {
+  const handle = (type, action) => {
+    element['on' + type] = () => { if (element === video) action(); };
+  };
+  handle('loadedmetadata', () => {
+    if (resumeAt) video.currentTime = resumeAt * video.duration;
+    resumeAt = 0;
+  });
+  handle('timeupdate', progress);
+  handle('durationchange', progress);
+  handle('playing', () => {
+    cancelAnimationFrame(frame);
+    followPlayback();
+  });
+  handle('play', () => control(movie, 'pause', 'Pause demonstration'));
+  handle('pause', () => {
+    if (video.paused) control(movie, 'play', 'Play demonstration');
+  });
+  handle('click', movie.onclick);
+  handle('error', failDemo);
+  const shown = () => requestAnimationFrame(() => {
+    if (video.readyState >= 2 && !video.seeking) revealDemo();
+  });
+  handle('loadeddata', shown);
+  handle('seeked', shown);
+}
+watch(video);
 
 for (const button of demos) {
   button.onclick = () => {
@@ -240,7 +389,7 @@ theater.onclose = () => {
   player.append(reel);
   expand.setAttribute('aria-label', 'Enlarge demonstration');
   expand.focus({preventScroll:true});
-  syncPlayback();
+  resizeDemo();
 };
 new IntersectionObserver(entries => {
   // Reflow can move the player out and back in during one observer batch.

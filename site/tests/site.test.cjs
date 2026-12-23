@@ -374,64 +374,124 @@ for (const engine of [chromium, firefox, webkit]) {
     assert.deepEqual(errors, []);
   });
 
-  test(engine.name() + ' plays the small demo inline and the full one enlarged, from the same moment', async t => {
+  test(engine.name() + ' plays the small demo until the full one can take over at the same moment', async t => {
     const browser = await engine.launch();
     t.after(() => browser.close());
     // Reduced motion keeps the demo paused, so its moment is exact.
-    const page = await browser.newPage({viewport:{width:390,height:844}, deviceScaleFactor:3, reducedMotion:'reduce'});
-    await page.goto(file('index.html'));
-    const shows = (name, time) => page.waitForFunction(([name, time]) => {
-      const video = document.querySelector('video');
-      return new RegExp('/' + name + '\\.(mp4|webm)$').test(video.currentSrc) && video.paused
-        && video.readyState >= 2 && !video.seeking && Math.abs(video.currentTime - time) < .1
+    let page;
+    const open = async options => {
+      page = await browser.newPage({...options, reducedMotion:'reduce'});
+      page.setDefaultTimeout(15000);
+      await page.addInitScript(() => {
+        window.asked = [];
+        const src = Object.getOwnPropertyDescriptor(HTMLMediaElement.prototype, 'src');
+        Object.defineProperty(HTMLMediaElement.prototype, 'src', {...src, set(url) {
+          asked.push(url.replace(/.*\/|\.\w+$/g, ''));
+          src.set.call(this, url);
+        }});
+      });
+      await page.goto(file('index.html'));
+    };
+    await open({viewport:{width:390,height:844}, deviceScaleFactor:3});
+    const shows = (name, time, within = .15) => page.waitForFunction(([name, time, within]) => {
+      const videos = document.querySelectorAll('video'), video = videos[0];
+      return videos.length === 1 && new RegExp('/' + name + '\\.(mp4|webm)$').test(video.currentSrc) && video.paused
+        && video.readyState >= 2 && !video.seeking && Math.abs(video.currentTime - time) < within
+        && document.querySelector('.movie').getAttribute('aria-label') === 'Play demonstration'
         && !document.querySelector('.frame');
-    }, [name, time]);
+    }, [name, time, within]);
+    const asked = () => page.evaluate(() => asked.splice(0));
+    const at = time => page.evaluate(time => { document.querySelector('video').currentTime = time; }, time);
     await page.locator('.movie').click();
     await page.waitForFunction(() => document.querySelector('video').currentTime > .3);
     await page.locator('.movie').click();
-    await page.evaluate(() => { document.querySelector('video').currentTime = 2; });
+    await at(2);
     await shows('zones-720', 2);
+    // An upright phone has no more pixels for the enlarged player than the small file.
     await page.locator('.expand').click();
-    await shows('zones', 2);
-    // Closing keeps the full file already there. The next demo is small again, until it needs more.
-    await page.locator('.expand').click();
-    await shows('zones', 2);
+    await page.waitForTimeout(300);
+    await shows('zones-720', 2);
+    assert.deepEqual(await asked(), ['zones-720']);
+    await page.close();
+
+    // A laptop's enlarged player needs the full file. Closing keeps it. The next demo is small again.
+    await open({viewport:{width:1440, height:900}});
+    await page.locator('.movie').click();
+    await page.waitForFunction(() => document.querySelector('video').currentTime > .3);
+    await page.locator('.movie').click();
+    await asked();
     await page.locator('[data-demo=pin]').click();
     await shows('pin-720', 0);
-    await page.setViewportSize({width:1440, height:900});
-    await shows('pin', 0);
+    await at(2);
+    await shows('pin-720', 2);
+    await page.locator('.expand').click();
+    await shows('pin', 2);
+    await page.locator('.expand').click();
+    await shows('pin', 2);
+    assert.deepEqual(await asked(), ['pin-720', 'pin']);
 
-    // Commands given while the full file is on its way decide where it starts.
-    await page.setViewportSize({width:390, height:844});
-    for (const [demo, action, time] of [['markup', 'seek', 8.2], ['record', 'replay', 0], ['extractor', 'seek at the first duration', 4.36]]) {
+    // While the full file gets ready, the controls work on the one on screen.
+    for (const [demo, action, time, name] of [['markup', 'seek', 8.2, 'markup'], ['record', 'replay', 0, 'record'], ['extractor', 'close', 3, 'extractor-720']]) {
       await page.locator('[data-demo=' + demo + ']').click();
       await shows(demo + '-720', 0);
-      await page.evaluate(() => { document.querySelector('video').currentTime = 3; });
+      await at(3);
       await shows(demo + '-720', 3);
-      await page.evaluate(action => document.querySelector('video').addEventListener(action === 'seek at the first duration' ? 'durationchange' : 'emptied', function command() {
-        const video = document.querySelector('video');
-        if (action === 'seek at the first duration' && !video.readyState) return;
-        video.removeEventListener('durationchange', command);
-        const seek = document.querySelector('.transport input');
-        if (action === 'replay') {
-          document.querySelector('.replay').click();
-          document.querySelector('.movie').click();
+      const playing = await page.evaluate(action => {
+        const first = document.querySelector('video'), click = name => document.querySelector(name).click();
+        click('.expand');
+        if (action === 'close') click('.expand');
+        else if (action === 'replay') {
+          click('.replay');
+          click('.movie');
         } else {
+          const seek = document.querySelector('.transport input');
           seek.value = 800;
           seek.dispatchEvent(new Event('input'));
         }
-        video.removeEventListener('emptied', command);
-      }), action);
-      await page.locator('.expand').click();
-      await shows(demo, time);
-      await page.locator('.expand').click();
+        return first === document.querySelector('video') && first.readyState > 0;
+      }, action);
+      assert.ok(playing, demo + ' stayed on screen');
+      if (action === 'close') await page.waitForTimeout(300);
+      // Replay runs for a moment before the pause.
+      await shows(name, time, action === 'replay' ? 1.5 : .15);
+      if (action !== 'close') await page.locator('.expand').click();
     }
+  });
+
+  test(engine.name() + ' keeps the demo moving while the full one gets ready', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:1440,height:900}});
+    page.setDefaultTimeout(15000);
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.querySelector('#features').scrollIntoView({behavior:'instant'}));
+    await page.waitForFunction(() => document.querySelector('video').currentTime > .2);
+    // Compare the two files' own clocks in the last frame before they change places.
+    const seen = await page.evaluate(() => new Promise((resolve, reject) => {
+      const old = document.querySelector('video'), labels = new Set();
+      let gap, blank = 0;
+      document.querySelector('.expand').click();
+      const began = performance.now();
+      const look = () => {
+        const video = document.querySelector('video'), waiting = document.querySelector('.next-size');
+        labels.add(document.querySelector('.movie').getAttribute('aria-label'));
+        if (video.readyState < 2 || document.querySelector('.frame')) blank++;
+        if (video !== old) return resolve({gap, blank, paused:video.paused, name:video.currentSrc.replace(/.*\/|\.\w+$/g, ''), labels:[...labels]});
+        if (waiting?.duration) gap = Math.abs((video.currentTime - waiting.currentTime + waiting.duration * 1.5) % waiting.duration - waiting.duration / 2);
+        if (performance.now() - began > 12000) return reject(Error('no change, gap ' + gap));
+        requestAnimationFrame(look);
+      };
+      look();
+    }));
+    assert.ok(seen.gap < .1, 'gap ' + seen.gap);
+    assert.deepEqual({...seen, gap:0}, {gap:0, blank:0, paused:false, name:'zones', labels:['Pause demonstration']});
   });
 
   test(engine.name() + ' plays on when the full demo fails, and waits for Play when both do', async t => {
     const browser = await engine.launch();
     t.after(() => browser.close());
-    const page = await browser.newPage({viewport:{width:390,height:844}, deviceScaleFactor:3});
+    // Inline this window needs the small file, enlarged the full one, and a wider window the full one inline.
+    const page = await browser.newPage({viewport:{width:1440,height:900}, deviceScaleFactor:1.4});
     page.setDefaultTimeout(10000);
     // Files whose name matches `broken` are missing. `asked` lists every file the player opens.
     await page.addInitScript(() => {
@@ -453,23 +513,24 @@ for (const engine of [chromium, firefox, webkit]) {
     await page.evaluate(() => document.querySelector('#features').scrollIntoView({behavior:'instant'}));
     await plays('zones-720', 1);
     await page.locator('.expand').click();
-    await page.waitForFunction(() => asked.length === 3);
+    await page.waitForFunction(() => asked.length === 2 && !document.querySelector('.next-size'));
     await plays('zones-720', 1);
-    assert.deepEqual(await asked(), ['zones-720', 'zones', 'zones-720']);
+    assert.deepEqual(await asked(), ['zones-720', 'zones']);
     // Enlarging again asks for the full file once more.
     await page.locator('.expand').click();
     await breakFiles('never');
+    await page.evaluate(() => { document.querySelector('video').currentTime = 0; });
     await page.locator('.expand').click();
     await plays('zones', 1);
 
     // In a large window, both files of the next demo are missing.
     await page.locator('.expand').click();
-    await page.setViewportSize({width:1440, height:900});
+    await page.setViewportSize({width:1920, height:900});
     await breakFiles('pin');
     await page.locator('[data-demo=pin]').click();
     await page.waitForFunction(() => asked.length === 2 && !document.querySelector('video').dataset.loaded && !document.querySelector('.frame'));
     assert.deepEqual(await asked(), ['pin', 'pin-720']);
-    for (const width of [1430, 1420]) {
+    for (const width of [1910, 1900]) {
       await page.setViewportSize({width, height:900});
       await page.waitForTimeout(100);
     }
