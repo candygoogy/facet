@@ -742,6 +742,8 @@ struct State {
     /// sets it ([`State::frame_now`]).
     #[cfg(test)]
     frame_clock: Option<Instant>,
+    /// The frame being made: the one time all of it is worked out at ([`State::frame_now`]).
+    frame_time: Option<Instant>,
     /// `collect_changes()` was deferred during a `driven()` drag so 1-8 kHz input does not
     /// re-hash `shown_now()` until the swap chain's next frame signal.
     schedule_pending: bool,
@@ -1260,6 +1262,7 @@ impl Editor {
             pacer_clock: None,
             #[cfg(test)]
             frame_clock: None,
+            frame_time: None,
             schedule_pending: false,
             frame_in_hand: false,
             wheeled: false,
@@ -5116,6 +5119,9 @@ impl State {
         if !on {
             self.zoom_glide = None;
             self.picker_leaving = None;
+            if self.picker.is_none() {
+                self.picker_scene = None;
+            }
         }
         self.whole = true;
         self.schedule();
@@ -5208,7 +5214,7 @@ impl State {
             self.parts.push(t.area());
         }
         self.toast = Some(ShownToast {
-            since: Instant::now(),
+            since: self.frame_now(),
             kind,
             text,
             measured: (measured, self.scale),
@@ -5234,10 +5240,11 @@ impl State {
     /// A flyout or a menu opened: the toast showing gives way, the Windows way, fading out
     /// at once over Fluent's fast 167 ms without moving ([`bar_toast`]).
     fn dismiss_toast(&mut self) {
+        let now = self.frame_now();
         if let Some(t) = &mut self.toast
             && t.dismissed.is_none()
         {
-            t.dismissed = Some(Instant::now());
+            t.dismissed = Some(now);
             self.toast_frame();
         }
     }
@@ -5450,7 +5457,7 @@ impl State {
         };
         let (text, at) = t.measured;
         let text = text.rescaled(at, self.scale);
-        let since = t.since.elapsed();
+        let since = self.frame_now().saturating_duration_since(t.since);
         let dismissed = t.dismissed.map(|d| d.saturating_duration_since(t.since));
         bar_toast(
             anchor,
@@ -5469,7 +5476,8 @@ impl State {
     /// frame without it, one that holds for its timer.
     fn toast_frame(&mut self) {
         let Some(t) = &self.toast else { return };
-        let (since, hold) = (t.since.elapsed(), t.kind.hold());
+        let since = self.frame_now().saturating_duration_since(t.since);
+        let hold = t.kind.hold();
         let dismissed = t.dismissed.map(|d| d.saturating_duration_since(t.since));
         let Some(shown) = self.toast_shown() else {
             self.toast = None;
@@ -5642,15 +5650,17 @@ impl State {
         Instant::now()
     }
 
-    /// Now, for a frame's motion (what fades, and whether the next frame is needed): the real
-    /// clock, or in a test the time it set, so a fade's tests don't depend on how fast the
-    /// machine paints.
+    /// Now, for a frame's motion (what fades, and whether the next frame is needed). One time
+    /// for the whole of a frame: were it read again to decide whether another is needed, a
+    /// motion ending between the two would stop at a frame that fell short of its end.
+    /// Outside a frame the real clock, or in a test the time it set, so a fade's tests don't
+    /// depend on how fast the machine paints.
     fn frame_now(&self) -> Instant {
         #[cfg(test)]
         if let Some(now) = self.frame_clock {
             return now;
         }
-        Instant::now()
+        self.frame_time.unwrap_or_else(Instant::now)
     }
 
     /// Collects what changed since the last frame and paints it now if the display can
@@ -5879,10 +5889,11 @@ impl State {
                 self.parts.push(grow(f.rect, reach));
             }
         }
+        let time = self.frame_now();
         self.flyout_motion
-            .update_flyout(self.markup.flyout.as_ref(), Instant::now());
+            .update_flyout(self.markup.flyout.as_ref(), time);
         // Only once it has begun to leave: one that had settled open was not moving before.
-        if now.flyout.is_none() && !self.flyout_motion.running(Instant::now()) {
+        if now.flyout.is_none() && !self.flyout_motion.running(time) {
             self.flyout_scene = None;
         }
         if let Some(last) = self.last.take() {
@@ -6127,6 +6138,7 @@ impl State {
             .is_some_and(|p| p.iter().all(|r| r.intersect(&bounds).is_none()));
         self.frame_in_hand = skipped_present && had_signal;
         let now = self.frame_now();
+        self.frame_time = Some(now);
         let tracing = self.trace.is_some();
         let paint_start_qpc = tracing.then(vblank_guard::qpc_now);
         let trace_kind = tracing.then(|| self.trace_kind_at(now));
@@ -6428,6 +6440,7 @@ impl State {
             }
         }
         self.was_animating = self.deferred;
+        self.frame_time = None;
         presented
     }
 
@@ -6440,7 +6453,7 @@ impl State {
     /// open (or with none).
     fn flyout_appear(&self) -> Option<snip_render::Appear> {
         self.markup.flyout.as_ref()?;
-        self.flyout_motion.live(Instant::now())
+        self.flyout_motion.live(self.frame_now())
     }
 
     /// The area under the open flyout its acrylic reads: the flyout grown by the blur's
@@ -6601,7 +6614,7 @@ impl State {
             Some(p) => p.iter().filter_map(|r| r.intersect(&client)).collect(),
             None => vec![client],
         };
-        let now = Instant::now();
+        let now = self.frame_now();
         let frame = CanvasFrame {
             now,
             objects: paint_list(
@@ -6953,7 +6966,7 @@ impl State {
         }
         // A flyout that closed fades out and slides back, over its acrylic while no other
         // flyout has taken it.
-        if let Some((g, t)) = self.flyout_motion.ghost(Instant::now())
+        if let Some((g, t)) = self.flyout_motion.ghost(self.frame_now())
             && area.intersect(&grow(g.rect, reach)).is_some()
         {
             let scene = self
@@ -6983,7 +6996,7 @@ impl State {
                 Some(a) => Motion::flyout_appearing(a),
                 None => Motion::SETTLED,
             };
-            self.flyout_looks.add_to(&mut motion, Instant::now());
+            self.flyout_looks.add_to(&mut motion, self.frame_now());
             let scene = self
                 .flyout_scene
                 .as_ref()
@@ -7009,7 +7022,7 @@ impl State {
         {
             paint_magnifier(p, m, cells, self.dark, &self.backdrop);
         }
-        let now = Instant::now();
+        let now = self.frame_now();
         if let Some((t, a)) = self.tip_motion.ghost(now)
             && area.intersect(&grow(t.rect, reach)).is_some()
         {
@@ -8184,8 +8197,8 @@ mod tests {
             assert!(s.glow_at(started + snip_render::SCAN_GLOW_DELAY).is_some());
             started
         };
-        // Answered late (as if 300 ms had passed): the glow fades out over the words.
-        e.state.borrow_mut().scan_glow = Some((started - Duration::from_millis(300), None));
+        // Answered late, 300 ms on by the frames' clock: the glow fades out over the words.
+        e.state.borrow_mut().frame_clock = Some(started + Duration::from_millis(300));
         answer(&job, reply, hello_world(), Vec::new());
         let s = e.state.borrow();
         let (_, fading) = s.scan_glow.expect("fading out");
@@ -8195,6 +8208,7 @@ mod tests {
         drop(s);
         // A quick scan: answered at once, nothing glows.
         let e = animated_editor_with_text(true);
+        e.state.borrow_mut().frame_clock = Some(started);
         let (job, reply) = scan(&e);
         answer(&job, reply, hello_world(), Vec::new());
         assert!(e.state.borrow().scan_glow.is_none());
@@ -10051,6 +10065,17 @@ mod tests {
             assert!(leaving.bar_ghost(now + snip_render::CLOSE).is_none());
             assert!(s.picker_scene.is_some() || !s.acrylic, "over its acrylic");
         }
+        // "Animation effects" off meanwhile: it is gone at once, its acrylic with it.
+        {
+            let gone = animated_editor_with_text(true);
+            click(&gone, ColorPick);
+            gone.state.borrow_mut().paint_now().unwrap();
+            click(&gone, Back);
+            let mut s = gone.state.borrow_mut();
+            assert!(s.picker_leaving.is_some() && s.picker_scene.is_some());
+            s.animations_changed(false);
+            assert!(s.picker_leaving.is_none() && s.picker_scene.is_none());
+        }
         // Opened again while it fades: it comes back from there, not from nothing.
         let reopened = Instant::now();
         click(&e, ColorPick);
@@ -11877,5 +11902,82 @@ mod tests {
             "genuine due cooldown wake must still present"
         );
         send(&e, WM_LBUTTONUP, 0, p5);
+    }
+
+    /// An opening flyout and a toast coming in end at a frame that shows them whole: all of
+    /// a frame, what it paints and whether another follows, is worked out at one time. The
+    /// frames' clock runs an hour ahead here, so anything of a frame that read the real one
+    /// would never move.
+    #[test]
+    fn an_opening_flyout_and_a_toast_come_to_rest_whole() {
+        const HOUR: Duration = Duration::from_secs(3_600);
+        let e = animated_editor(true);
+        let clock = std::cell::Cell::new(Instant::now() + HOUR);
+        let picture = || {
+            let s = e.state.borrow();
+            let size = s.target.as_ref().unwrap().size();
+            let mut whole = s.renderer.offscreen(size).unwrap();
+            s.paint_into(&mut whole, None).unwrap();
+            whole.read_back().unwrap()
+        };
+        for toast in [false, true] {
+            snip_render::assert_last_frame_is_settled(
+                if toast {
+                    "the editor's toast"
+                } else {
+                    "the editor's flyout"
+                },
+                Duration::from_secs(1),
+                &(1.0, 1.0),
+                || {
+                    // Each run its own ten seconds, the one before long over.
+                    clock.set(clock.get() + Duration::from_secs(10));
+                    e.state.borrow_mut().frame_clock = Some(clock.get());
+                    if toast {
+                        let mut s = e.state.borrow_mut();
+                        s.toast = None;
+                        s.show_toast(ToastKind::Note, "There was no text detected".into());
+                    } else {
+                        if e.flyout().is_some() {
+                            press_key(&e, VK_ESCAPE.0);
+                            e.state.borrow_mut().paint_now().unwrap();
+                            clock.set(clock.get() + Duration::from_secs(1));
+                            e.state.borrow_mut().frame_clock = Some(clock.get());
+                            e.state.borrow_mut().paint_now().unwrap();
+                        }
+                        click(&e, ControlId::Pen);
+                        if e.flyout().is_none() {
+                            click(&e, ControlId::Pen);
+                        }
+                        assert_eq!(e.flyout(), Some(FlyoutKind::Pen));
+                    }
+                    (true, clock.get())
+                },
+                |first, now| {
+                    let mut s = e.state.borrow_mut();
+                    s.frame_clock = Some(now);
+                    if !std::mem::take(first) && !s.deferred {
+                        return None;
+                    }
+                    s.paint_now().unwrap();
+                    Some(if toast {
+                        let t = s.toast_shown().unwrap();
+                        assert!(t.opacity < 255 || t.offset == 0);
+                        (f32::from(t.opacity) / 255.0, 1.0)
+                    } else {
+                        s.flyout_appear()
+                            .map_or((1.0, 1.0), |a| (a.opacity, a.slide))
+                    })
+                },
+            );
+            // And so it paints: as with "Animation effects" off.
+            let last = picture();
+            e.state.borrow_mut().animations_changed(false);
+            assert!(picture() == last, "toast: {toast}");
+            e.state.borrow_mut().animations_changed(true);
+            if !toast {
+                press_key(&e, VK_ESCAPE.0);
+            }
+        }
     }
 }
