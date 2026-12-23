@@ -600,7 +600,7 @@
   const stage = story.querySelector('.stage');
   const header = document.querySelector('header');
   const posters = ['shortcut','desk-board','desk-board','desk-map','map-selected','map-copied'];
-  const widths = {shortcut:1612, 'desk-map':1590, 'map-selected':1690, 'map-copied':1690};
+  const widths = {shortcut:1612, 'desk-board':1088, 'desk-map':1590, 'map-selected':1690, 'map-copied':1690};
   const fills = [];
   let positions, raises, dip, glide, lastFine = -Infinity;
   let scene, pending = false, lost = false, frame, lastTime, active = -1;
@@ -622,9 +622,9 @@
       if (!scene) {
         if (still.dataset.pose !== posters[index]) {
           // Phones and 1x screens take the 1200 px copy. The desk board is smaller than that.
-          const name = posters[index];
-          if (name === 'desk-board') still.removeAttribute('srcset');
-          else still.srcset = 'media/' + name + '-1200.webp 1200w, media/' + name + '.webp ' + widths[name] + 'w';
+          // Always name the new picture in srcset first: without one, WebKit loads the old src again.
+          const name = posters[index], small = widths[name] > 1200 ? 'media/' + name + '-1200.webp 1200w, ' : '';
+          still.srcset = small + 'media/' + name + '.webp ' + widths[name] + 'w';
           still.src = 'media/' + name + '.webp';
         }
         still.dataset.pose = posters[index];

@@ -211,6 +211,11 @@ for (const engine of [chromium, firefox, webkit]) {
     const page = await browser.newPage({viewport:{width:1440,height:900}});
     // Exercise the same motion controller without a software 3D render on CI.
     await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+    const pictures = [];
+    page.on('request', request => {
+      const name = /(shortcut|desk-board|desk-map|map-\w+)(-1200)?\.webp$/.exec(request.url());
+      if (name) pictures.push(name[0]);
+    });
     await page.goto(file('index.html'));
     await page.mouse.move(700,400);
     const land = id => page.waitForFunction(id => {
@@ -229,6 +234,9 @@ for (const engine of [chromium, firefox, webkit]) {
       }
     }
     await page.waitForSelector('.visual.copied');
+    // One picture for each pose, and never the full opening again on the way to the next.
+    // Firefox reports no image requests for local files.
+    if (engine !== firefox) assert.deepEqual([...new Set(pictures)], ['shortcut-1200.webp','desk-board.webp','desk-map-1200.webp','map-selected-1200.webp','map-copied-1200.webp']);
     await page.mouse.wheel(0,120);
     await page.waitForFunction(() => document.querySelector('#features').getBoundingClientRect().top < innerHeight - 1);
     await page.evaluate(() => document.getElementById('copied').scrollIntoView({behavior:'instant'}));
