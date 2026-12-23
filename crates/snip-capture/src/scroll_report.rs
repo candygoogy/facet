@@ -327,17 +327,30 @@ impl ScrollReader {
         })
     }
 
-    /// Asks the part to scroll to `percent` (0 to 100) vertically, leaving it horizontally.
-    /// Moves no pointer and takes no focus; the provider moves its content itself.
+    /// Asks the part to scroll to `percent` (0 to 100) vertically, leaving it where it is
+    /// sideways. Moves no pointer and takes no focus; the provider moves its content itself.
+    ///
+    /// The sideways axis is given its own position back, not "no scroll" (-1): Chromium
+    /// takes -1 as 0 and throws a page that is scrolled sideways back to its left edge
+    /// (seen with Edge 159, r1222).
     pub fn scroll_to(&self, owner: &ScrollOwner, percent: f64) -> Result<(), ReportError> {
-        // SAFETY: plain COM call on the thread that made the client.
+        // SAFETY: plain COM calls on the thread that made the client.
         unsafe {
+            let sideways = sideways_for(owner.scroll.CurrentHorizontalScrollPercent().ok());
             owner
                 .scroll
-                .SetScrollPercent(NO_SCROLL, percent.clamp(0.0, 100.0))
+                .SetScrollPercent(sideways, percent.clamp(0.0, 100.0))
         }
         .map_err(|_| ReportError::Unavailable)
     }
+}
+
+/// What a vertical move passes for the sideways axis: the part's own sideways percent
+/// (`read`, 0 to 100) so that it stays put; "no scroll" when the part does not scroll
+/// sideways (it then reports -1) or did not say.
+fn sideways_for(read: Option<f64>) -> f64 {
+    read.filter(|h| (0.0..=100.0).contains(h))
+        .unwrap_or(NO_SCROLL)
 }
 
 /// The client area, on screen, of the window under `point` when `pid` owns it.
@@ -631,6 +644,18 @@ mod tests {
         let mut cut = a.clone();
         cut.truncated = true;
         assert!(!a.same_as(&cut));
+    }
+
+    /// A vertical move hands the sideways axis its own percent back; only a part that does
+    /// not scroll sideways (-1), or gave nothing usable, gets "no scroll".
+    #[test]
+    fn a_vertical_move_keeps_the_sideways_position() {
+        assert_eq!(sideways_for(Some(22.844)), 22.844);
+        assert_eq!(sideways_for(Some(0.0)), 0.0);
+        assert_eq!(sideways_for(Some(100.0)), 100.0);
+        assert_eq!(sideways_for(Some(-1.0)), NO_SCROLL);
+        assert_eq!(sideways_for(Some(f64::NAN)), NO_SCROLL);
+        assert_eq!(sideways_for(None), NO_SCROLL);
     }
 
     #[test]
