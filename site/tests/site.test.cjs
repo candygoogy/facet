@@ -3,11 +3,14 @@ const { createHash } = require('node:crypto');
 const { readFileSync, readdirSync, statSync } = require('node:fs');
 const { brotliDecompressSync } = require('node:zlib');
 const { join } = require('node:path');
-const { test } = require('node:test');
+const { test: run } = require('node:test');
 const { pathToFileURL } = require('node:url');
 const { chromium, firefox, webkit } = require('playwright');
 
 const {render, releaseData, benchmarkData} = require('../build.cjs');
+// A frozen page never answers page.evaluate, so every test has a limit of its own.
+const test = (name, body) => run(name, {timeout:90000}, body);
+
 // Playwright's WebKit for Windows stops a looping video at its end. Play on, as Safari does.
 const keepLooping = page => page.addInitScript(() => {
   const pause = HTMLMediaElement.prototype.pause, asked = new WeakSet();
