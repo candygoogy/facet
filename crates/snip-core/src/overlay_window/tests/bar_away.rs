@@ -41,6 +41,14 @@ fn look(overlay: &mut Overlay) -> Look {
     }
 }
 
+/// The button comes up at `p` a few frames into the drag, as a hand's does: the bar has
+/// begun to fade out by then (one told to come back before any of it was seen to go is
+/// still in place, and has nothing to enter from).
+fn release_after_frames(overlay: &Overlay, p: Point) {
+    std::thread::sleep(Duration::from_millis(20));
+    overlay.state.borrow_mut().on_up(p);
+}
+
 #[test]
 fn a_click_never_moves_the_bar() {
     let mut overlay = bar_overlay();
@@ -68,7 +76,7 @@ fn with_quick_markup_on_it_comes_back_on_release_with_the_toolbar() {
     );
     // Released: the bar enters again together with
     // Quick markup's toolbar.
-    overlay.state.borrow_mut().on_up(at(700, 500));
+    release_after_frames(&overlay, at(700, 500));
     assert!(!away(&overlay));
     assert_eq!(look(&mut overlay), Look::Entering);
     assert!(
@@ -90,7 +98,10 @@ fn with_quick_markup_on_it_comes_back_on_release_with_the_toolbar() {
 fn resizing_or_moving_the_selection_sends_it_away_until_the_release() {
     // Quick markup on: with it off the release copies and the overlay closes.
     let mut overlay = bar_overlay();
-    pointer_drag(&overlay, at(300, 300), at(700, 500));
+    overlay.state.borrow_mut().on_down(at(300, 300));
+    overlay.state.borrow_mut().on_move(at(700, 500), true);
+    assert_eq!(look(&mut overlay), Look::Away);
+    release_after_frames(&overlay, at(700, 500));
     assert!(!away(&overlay));
     assert_eq!(look(&mut overlay), Look::Entering);
     settle_frames(&mut overlay);
@@ -99,7 +110,7 @@ fn resizing_or_moving_the_selection_sends_it_away_until_the_release() {
     overlay.state.borrow_mut().on_move(at(800, 400), true);
     assert!(away(&overlay));
     assert_eq!(look(&mut overlay), Look::Away);
-    overlay.state.borrow_mut().on_up(at(800, 400));
+    release_after_frames(&overlay, at(800, 400));
     assert!(!away(&overlay));
     assert_eq!(look(&mut overlay), Look::Entering);
     settle_frames(&mut overlay);
@@ -108,7 +119,7 @@ fn resizing_or_moving_the_selection_sends_it_away_until_the_release() {
     overlay.state.borrow_mut().on_move(at(450, 350), true);
     assert!(away(&overlay));
     assert_eq!(look(&mut overlay), Look::Away);
-    overlay.state.borrow_mut().on_up(at(450, 350));
+    release_after_frames(&overlay, at(450, 350));
     assert!(!away(&overlay));
     assert_eq!(look(&mut overlay), Look::Entering);
 }
