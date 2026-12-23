@@ -246,8 +246,12 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
     let mut at_out: Vec<Option<usize>> = Vec::with_capacity(raw.len());
     let item = items_of(raw, scale);
     // Per part: a dialog, or something holding one.
-    let mut dialog = vec![false; raw.len()];
-    for i in (0..raw.len()).rev() {
+    let mut dialog = Vec::new();
+    let last = raw.iter().rposition(|p| p.control == 50_032);
+    if last.is_some() {
+        dialog.resize(raw.len(), false);
+    }
+    for i in (0..last.map_or(0, |l| l + 1)).rev() {
         dialog[i] |= raw[i].control == 50_032;
         if dialog[i]
             && let Some(p) = raw[i].parent.filter(|&p| p < i)
@@ -319,7 +323,7 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
                 && rect.top + itol < band.bottom
                 && rect.left + itol >= band.left
                 && rect.right <= band.right + itol + band.slack as i32
-                && !dialog[i]
+                && !dialog.get(i).is_some_and(|&d| d)
             {
                 // Under an outer band too (a table header under the page header): one
                 // covered stretch over both, so nothing between them is lost either.
@@ -584,6 +588,7 @@ fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
                 && !place.hidden
                 && !doc
                 && place.list != NO
+                && scale.group_kept(&r)
             {
                 cands.push((place.list, r.width(), i as u32));
             }
@@ -600,10 +605,7 @@ fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
     let mut item = vec![false; raw.len()];
     cands.retain(|&(.., i)| {
         let (r, page) = (rect(i), page(i));
-        holds[i as usize]
-            && scale.group_kept(&r)
-            && r.height() <= page.height()
-            && area(&r) <= area(&page) / 2
+        holds[i as usize] && r.height() <= page.height() && area(&r) <= area(&page) / 2
     });
     cands.sort_unstable();
     let tol = scale.near_px.max(NEAR_RECT_PX);
@@ -651,12 +653,19 @@ fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
         }
         run = k;
     }
-    // One row of a list: as tall as each other, at the same top, side by side.
-    let mut rows: Vec<(u32, i32, u32)> = cands
-        .iter()
-        .map(|&(list, _, i)| (list, rect(i).top, i))
-        .filter(|&(.., i)| rect(i).height() <= page(i).height() / 2)
-        .collect();
+    // One row of a list: as tall as each other, at the same top, side by side. Only a list
+    // with something still undecided has more to give.
+    let mut rows: Vec<(u32, i32, u32)> = Vec::new();
+    for list in cands.chunk_by(|a, b| a.0 == b.0) {
+        if list.len() < 2 || list.iter().all(|&(.., i)| item[i as usize]) {
+            continue;
+        }
+        rows.extend(
+            list.iter()
+                .map(|&(list, _, i)| (list, rect(i).top, i))
+                .filter(|&(.., i)| rect(i).height() <= page(i).height() / 2),
+        );
+    }
     rows.sort_unstable();
     let mut run = 0;
     for k in 1..=rows.len() {
@@ -1284,9 +1293,10 @@ impl ZoneTree {
     /// its nearest pixel inside a child picks, so crossing one never lights the whole
     /// parent for a frame between neighbours.
     ///
-    /// What an overlap rule put underneath comes last: when the walk passed over a covered
-    /// child holding `p` for one on top, the deepest such one and its covered levels at `p`
-    /// follow the last level, each cut to the level before it so the chain stays nested.
+    /// What an overlap rule put underneath is in the chain too: when the walk passed over a
+    /// covered child holding `p` for one on top, the deepest such one and its covered levels
+    /// at `p` each go before the outermost level they wholly hold, else last, cut to the
+    /// level before them so the chain stays nested.
     /// A point on such a zone is not in a gap: where it gives a level, the walk stops there
     /// instead of bridging to a neighbour, so a control under an overlap is never cut down
     /// to the sliver beside the neighbour.
@@ -1315,7 +1325,8 @@ impl ZoneTree {
         if !self.nodes[at].zone.rect.contains(p) {
             return p;
         }
-        // The deepest covered child holding `p` the walk passed over.
+        // The deepest covered child holding `p` the walk passed over, and the level it was
+        // passed over for.
         let mut under = None;
         loop {
             let node = &self.nodes[at];
@@ -1335,7 +1346,7 @@ impl ZoneTree {
             }
             match (hit, covered) {
                 (Some(c), skipped) => {
-                    under = skipped.or(under);
+                    under = skipped.map(|k| (k, out.len())).or(under);
                     at = c;
                     continue;
                 }
@@ -1347,7 +1358,7 @@ impl ZoneTree {
             }
             // A point on something covered is not in a gap: no bridge when what the walk
             // passed over gives a level here.
-            if under.is_some_and(|c| self.under_piece(c, p, &node.zone).is_some()) {
+            if under.is_some_and(|(c, _)| self.under_piece(c, p, &node.zone).is_some()) {
                 break;
             }
             // Topmost first; a strictly nearer child replaces it.
@@ -1371,17 +1382,35 @@ impl ZoneTree {
                 None => break,
             }
         }
-        // Each piece a level of its own: one under the floor or one with the level before
-        // it is passed over for its children.
-        while let Some(c) = under {
-            let last = out[out.len() - 1];
-            if self.nodes[c].zone.rect.intersect(&last.rect).is_none() {
+        // Each goes before the outermost level it wholly holds, else last, cut to the level
+        // before it; one under the floor or one with a level beside it is passed over for
+        // its children.
+        let mut moved = false;
+        while let Some((c, from)) = under {
+            let r = self.nodes[c].zone.rect;
+            let to = (from..out.len())
+                .find(|&i| holds(&r, &out[i].rect))
+                .unwrap_or(out.len());
+            let last = out[to - 1];
+            if r.intersect(&last.rect).is_none() {
                 break;
             }
-            if let Some(piece) = self.piece(c, &last) {
-                out.push(piece);
+            let next = out.get(to).map(|z| z.rect);
+            let piece = self
+                .piece(c, &last)
+                .filter(|z| next.is_none_or(|n| !near_within(self.near_px, &z.rect, &n)));
+            let mut from = to;
+            if let Some(piece) = piece {
+                moved |= next.is_some();
+                out.insert(to, piece);
+                from += 1;
             }
-            under = self.covered_child_at(c, p);
+            under = self.covered_child_at(c, p).map(|k| (k, from));
+        }
+        if moved {
+            for (depth, z) in out.iter_mut().enumerate() {
+                z.depth = u16::try_from(depth).unwrap_or(u16::MAX);
+            }
         }
         p
     }
@@ -1491,6 +1520,8 @@ impl ZoneLevel {
             .iter()
             .rposition(|z| scale.worth_default(z))
             .unwrap_or(0);
+        // What lies underneath may sit between a zone and the one holding it.
+        let real = |z: &Zone| z.kind != ZoneKind::Covered;
         // Inside a post, a link or a button, a layout wrapper (its text, its columns) is no
         // target of its own: the smallest control under the pointer lights, else the
         // whole post, link or button.
@@ -1499,7 +1530,7 @@ impl ZoneLevel {
             .is_some_and(|z| z.control == LAYOUT_GROUP)
             && let Some(holder) = chain[..self.default]
                 .iter()
-                .rposition(|z| matches!(z.control, 50_000 | 50_005 | ITEM_GROUP))
+                .rposition(|z| real(z) && matches!(z.control, 50_000 | 50_005 | ITEM_GROUP))
         {
             self.default = (holder + 1..self.default)
                 .rev()
@@ -1508,9 +1539,12 @@ impl ZoneLevel {
         }
         // A row-wide link or button is often just the padded hit target of
         // the item. Keep its full row lit, but allow a distinct small action.
-        if self.default > 0 {
+        if let Some(up) = chain[..self.default.min(chain.len())]
+            .iter()
+            .rposition(real)
+        {
             let inner = chain[self.default];
-            let outer = chain[self.default - 1];
+            let outer = chain[up];
             let row_action = matches!(outer.control, 50_007 | 50_011 | 50_019 | 50_024 | 50_029)
                 && (matches!(inner.control, 50_000 | 50_005 | 50_025) || is_group(inner.control))
                 && holds(&outer.rect, &inner.rect)
@@ -1521,7 +1555,7 @@ impl ZoneLevel {
             let card_image = inner.control == 50_006
                 && is_group(outer.control)
                 && area(&inner.rect) <= area(&outer.rect) / 2
-                && chain[..self.default - 1]
+                && chain[..up]
                     .iter()
                     .any(|z| z.control == 50_030 && area(&outer.rect) <= area(&z.rect) / 2);
             // Empty space in a full-width row picks the combined app bar.
@@ -1540,7 +1574,7 @@ impl ZoneLevel {
                 && inner.rect.top.abs_diff(outer.rect.top) <= tol
                 && inner.rect.bottom.abs_diff(outer.rect.bottom) <= tol;
             if row_action || card_image || bare_row || table_cell {
-                self.default -= 1;
+                self.default = up;
             }
         }
         self.pick(chain)
@@ -3267,6 +3301,29 @@ mod tests {
             let (lit, chain) = chain_at(doc, &raw, Point { x: 110, y: 115 }, scale);
             assert_eq!(lit.map(|(r, _)| r), Some(sc(header, scale)), "{scale}");
             assert!(chain.contains(&sc(link, scale)), "{scale} {chain:?}");
+        }
+    }
+
+    #[test]
+    fn a_hidden_row_comes_before_the_button_on_top_of_it() {
+        // A row scrolled under a page header, wider and taller than the header's button
+        // above it: from the button, one step out gives the row, the button stays lit.
+        let doc = web_rect(0, 80, 1600, 1000);
+        let header = web_rect(0, 80, 1600, 140);
+        let row = web_rect(300, 84, 1200, 136);
+        let button = web_rect(700, 90, 760, 130);
+        let raw = [
+            raw_part(doc, None, 50_030),
+            raw_part(header, Some(0), LAYOUT_GROUP),
+            raw_part(button, Some(1), 50_000),
+            raw_part(web_rect(0, -2000, 1600, 9000), Some(0), LAYOUT_GROUP),
+            raw_part(row, Some(3), 50_029),
+        ];
+        for scale in SCALES {
+            let (lit, chain) = chain_at(doc, &raw, Point { x: 730, y: 110 }, scale);
+            assert_eq!(lit.map(|(r, _)| r), Some(sc(button, scale)), "{scale}");
+            let want = [doc, header, row, button].map(|r| sc(r, scale));
+            assert_eq!(chain, want, "{scale}");
         }
     }
 

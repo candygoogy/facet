@@ -380,12 +380,20 @@ fn lost_controls(raw: &[RawPart], clip: Rect, scale: u32) -> (Vec<String>, Vec<S
         let _ = ZoneLevel::default().build(&mut chain, z);
         chain
     };
-    let reaches = |tree: &ZoneTree, v: Rect, p: Point| {
-        levels(tree, p).iter().any(|l| {
-            let r = l.rect;
-            let within =
-                v.left <= r.left && v.top <= r.top && r.right <= v.right && r.bottom <= v.bottom;
-            r.contains(p) && (within || z.near(&r, &v))
+    // The control itself, or what a rule left of it: its type, and its own edges but for
+    // those the level before it cuts, or a band above it. Something else lying inside it
+    // (a header's button over a hidden row) does not count.
+    let reaches = |tree: &ZoneTree, v: Rect, control: u16, p: Point| {
+        levels(tree, p).windows(2).any(|w| {
+            let (o, r) = (w[0].rect, w[1].rect);
+            // A wrapper with exactly its edges, or cut only at the top, merged into it.
+            let same = (r.left, r.right, r.bottom) == (v.left, v.right, v.bottom);
+            let piece = (same || w[1].control == control)
+                && (r.left == v.left || r.left == o.left && r.left > v.left)
+                && (r.right == v.right || r.right == o.right && r.right < v.right)
+                && (r.bottom == v.bottom || r.bottom == o.bottom && r.bottom < v.bottom)
+                && r.top >= v.top;
+            r.contains(p) && (piece || z.near(&r, &v))
         })
     };
     let show = |tree: &ZoneTree, p: Point| {
@@ -431,13 +439,13 @@ fn lost_controls(raw: &[RawPart], clip: Rect, scale: u32) -> (Vec<String>, Vec<S
             x: v.left + (v.right - v.left) / 2,
             y: v.top + (v.bottom - v.top) / 2,
         };
-        if !reaches(&bare, v, p) || reaches(&ruled, v, p) {
+        if !reaches(&bare, v, part.control, p) || reaches(&ruled, v, part.control, p) {
             continue;
         }
         let elsewhere = (v.top..v.bottom)
             .step_by(4)
             .flat_map(|y| (v.left..v.right).step_by(4).map(move |x| Point { x, y }))
-            .any(|q| reaches(&ruled, v, q));
+            .any(|q| reaches(&ruled, v, part.control, q));
         let line = format!(
             "part {i} control {} {v:?}\n    with the rules: {}\n    without: {}",
             part.control,

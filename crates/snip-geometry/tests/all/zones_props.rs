@@ -125,9 +125,9 @@ fn check_levels(input: &[Zone], scale: u32) -> Result<(), TestCaseError> {
         .rposition(|z| rules.worth_default(z))
         .unwrap_or(0);
     if levels[expect].control == LAYOUT_GROUP
-        && let Some(holder) = levels[..expect]
-            .iter()
-            .rposition(|z| matches!(z.control, 50000 | 50005 | ITEM_GROUP))
+        && let Some(holder) = levels[..expect].iter().rposition(|z| {
+            z.kind != ZoneKind::Covered && matches!(z.control, 50000 | 50005 | ITEM_GROUP)
+        })
     {
         expect = (holder + 1..expect)
             .rev()
@@ -138,9 +138,14 @@ fn check_levels(input: &[Zone], scale: u32) -> Result<(), TestCaseError> {
         return Err(TestCaseError::fail("the pick is not a level"));
     };
     // Inset actions, card illustrations, app bar rows and table cells can yield to their
-    // parent.
+    // parent, the nearest level around them that is not underneath.
     if default != expect {
-        prop_assert_eq!(default + 1, expect);
+        prop_assert!(default < expect && levels[default].kind != ZoneKind::Covered);
+        prop_assert!(
+            levels[default + 1..expect]
+                .iter()
+                .all(|z| z.kind == ZoneKind::Covered)
+        );
         let (outer, inner) = (levels[default], levels[expect]);
         let (row, action) = (outer.rect, inner.rect);
         let page = levels[..default].iter().any(|z| z.control == 50030);
@@ -292,14 +297,16 @@ proptest! {
                 let (o, i) = (pair[0].rect, pair[1].rect);
                 prop_assert!(o.left <= i.left && o.top <= i.top && o.right >= i.right && o.bottom >= i.bottom);
             }
-            // A covered level after the walk's last level is a piece of a covered zone.
+            // A covered level the walk passed over is a piece of a covered zone, and can sit
+            // between two others, which moves the depth of those after it.
             for z in &chain {
                 let piece = |t: &Zone| {
                     t.kind == ZoneKind::Covered
                         && t.control == z.control
                         && t.rect.intersect(&z.rect) == Some(z.rect)
                 };
-                prop_assert!(all.contains(z) || (z.kind == ZoneKind::Covered && all.iter().any(piece)));
+                let whole = |t: &Zone| Zone { depth: z.depth, ..*t } == *z;
+                prop_assert!(all.iter().any(whole) || (z.kind == ZoneKind::Covered && all.iter().any(piece)));
             }
             let last = chain[chain.len() - 1].rect;
             prop_assert!(last.contains(p) || last.contains(end));
