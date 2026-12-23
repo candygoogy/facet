@@ -461,9 +461,9 @@ const TOAST_ENTRANCE: Duration = if TOAST_ENTER_MOVE.as_nanos() > TOAST_ENTER_FA
     TOAST_ENTER_FADE
 };
 
-/// How long a toast's entrance moves: 167 ms, as its travel lands well within it
+/// How long a toast's entrance moves: its fade, as its travel lands within it
 /// ([`landed_left`]). Its hold still counts from [`TOAST_ENTRANCE`].
-const TOAST_ENTER_MOTION: Duration = Duration::from_millis(snip_geometry::design::motion::FAST_MS);
+pub(super) const TOAST_ENTER_MOTION: Duration = TOAST_ENTER_FADE;
 
 /// How a toast shows `since` it appeared, holding `hold`: its opacity (0 to 1) and the
 /// share of its travel still to go (1 at the start, 0 at rest); `None` once it has gone.

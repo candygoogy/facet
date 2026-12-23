@@ -22,7 +22,7 @@ use super::paint::{
     shadow_layers, theme,
 };
 use super::toast::{
-    HEIGHT_DIP as TOAST_HEIGHT_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOVE, TOAST_LEAVE, ToastKind,
+    HEIGHT_DIP as TOAST_HEIGHT_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOTION, TOAST_ENTER_MOVE, TOAST_LEAVE, ToastKind,
 };
 use crate::easing::{decelerate, open};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, measure_width};
@@ -693,10 +693,12 @@ impl GameHudClock {
     pub fn needs_frame(&self, now: Instant) -> bool {
         let phase = self.phase(now);
         match phase {
-            GameHudPhase::Enter
-            | GameHudPhase::Collapse
+            // In place and faded in before the entrance's time is over: nothing moves on.
+            GameHudPhase::Enter | GameHudPhase::FinishEnter => {
+                self.entering(now) || self.pause_animating(now)
+            }
+            GameHudPhase::Collapse
             | GameHudPhase::StartLeave
-            | GameHudPhase::FinishEnter
             | GameHudPhase::FinishMorph
             | GameHudPhase::Leave => true,
             GameHudPhase::StartHold | GameHudPhase::Live => self.pause_animating(now),
@@ -704,6 +706,16 @@ impl GameHudClock {
             | GameHudPhase::HiddenLive
             | GameHudPhase::FinishHold
             | GameHudPhase::Gone => false,
+        }
+    }
+
+    /// Whether a message coming in still fades or drops at `now` ([`TOAST_ENTER_MOTION`]).
+    fn entering(&self, now: Instant) -> bool {
+        match self.state {
+            ClockState::Started { since } | ClockState::FinishEnter { since, .. } => {
+                now.saturating_duration_since(since) < TOAST_ENTER_MOTION
+            }
+            _ => false,
         }
     }
 
@@ -1065,7 +1077,7 @@ impl GameHudClock {
                     return Some(CapturedState {
                         shape: ShapeSource::Start,
                         opacity: fade_t,
-                        offset_share: 1.0 - move_t,
+                        offset_share: landed_left(move_t, ENTER_TRAVEL_DIP),
                         start_content_alpha: 1.0,
                         paused_blend,
                     });
@@ -1147,7 +1159,10 @@ impl GameHudClock {
                 let (opacity, offset_share) = if elapsed < ENTER_DURATION {
                     (
                         share(elapsed, TOAST_ENTER_FADE),
-                        1.0 - decelerate(share(elapsed, TOAST_ENTER_MOVE)),
+                        landed_left(
+                            decelerate(share(elapsed, TOAST_ENTER_MOVE)),
+                            ENTER_TRAVEL_DIP,
+                        ),
                     )
                 } else if elapsed < ENTER_DURATION + hold {
                     (1.0, 0.0)
