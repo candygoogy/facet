@@ -13,10 +13,14 @@
 //!
 //! The front browser window is the topmost visible, unminimised Chromium window (Edge or
 //! Chrome) with one visible page; keep it visible on screen while the probe runs.
+//!
+//! `zone_probe_front_app` does the same for one app window with the whole-window reader
+//! (see its comment); `run-app-probe.ps1` in the job's scratch folder runs it after a
+//! countdown on the window in front.
 
 use std::fmt::Write as _;
 
-use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsIconic};
+use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetForegroundWindow, IsIconic};
 
 use snip_geometry::ZoneLevel;
 
@@ -161,7 +165,13 @@ fn page_reader(client: &Client, hwnd: HWND, window: Rect, clip: Rect) -> (Reader
     (page, browser)
 }
 
-fn window_reader(client: &Client, hwnd: HWND, window: Rect, clip: Rect) -> Reader {
+fn window_reader(
+    client: &Client,
+    hwnd: HWND,
+    window: Rect,
+    clip: Rect,
+    kind: WindowKind,
+) -> Reader {
     let start = Instant::now();
     let placement = Placement::live(window);
     let scale = placement.scale;
@@ -170,7 +180,7 @@ fn window_reader(client: &Client, hwnd: HWND, window: Rect, clip: Rect) -> Reade
     let mut truncated = false;
     let mut parts = 0;
     let snap = snapshot_window_parts(
-        WindowKind::Chromium,
+        kind,
         window,
         clip,
         placement,
@@ -360,7 +370,7 @@ fn run() -> Option<String> {
         .unwrap_or(window);
     let scale = Placement::live(window).scale;
     let (page, browser) = page_reader(&client, hwnd, window, clip);
-    let whole = window_reader(&client, hwnd, window, clip);
+    let whole = window_reader(&client, hwnd, window, clip, WindowKind::Chromium);
     // The same page read again a moment later: zones that moved meanwhile with no input.
     std::thread::sleep(Duration::from_millis(400));
     let (again, _) = page_reader(&client, hwnd, window, clip);
@@ -403,6 +413,112 @@ fn run() -> Option<String> {
         }
         reader_json(&mut out, reader, window, scale);
     }
+    out.push_str("]}");
+    Some(out)
+}
+
+const PID_ENV: &str = "SNIP_ZONE_PROBE_PID";
+const DELAY_ENV: &str = "SNIP_ZONE_PROBE_DELAY";
+const DEFAULT_APP_OUT: &str = r"D:\Workspace\Agents\scratch\r1222\zones\probe-app.json";
+
+/// The same probe on one app window, for the modelled app layouts in the scorecard: the
+/// whole window read at once, twice, with the raw parts, as numbers only. The window is
+/// the first visible, unminimised top-level window of the process `SNIP_ZONE_PROBE_PID`
+/// names, or else the foreground window `SNIP_ZONE_PROBE_DELAY` seconds (default 5) after
+/// the start, so there is time to bring the app to the front. Facet's own windows and
+/// the taskbar are refused.
+#[test]
+#[ignore = "desktop: reads one app window's UI Automation tree; run by hand"]
+fn zone_probe_front_app() {
+    let out = std::env::var(OUT_ENV).unwrap_or_else(|_| DEFAULT_APP_OUT.to_owned());
+    let json = snip_win::with_mta(run_app).expect("a visible app window");
+    if let Some(dir) = std::path::Path::new(&out).parent() {
+        std::fs::create_dir_all(dir).expect("output folder");
+    }
+    std::fs::write(&out, json).expect("write the probe output");
+    println!("zone probe written to {out}");
+}
+
+/// The window `zone_probe_front_app` reads.
+fn front_app() -> Option<(HWND, Rect)> {
+    let pid_of = |h: HWND| {
+        let mut pid = 0u32;
+        // SAFETY: `pid` is a valid out pointer for this read-only query.
+        unsafe { GetWindowThreadProcessId(h, Some(&raw mut pid)) };
+        pid
+    };
+    // SAFETY: read-only queries on a window handle.
+    let shown = |h: HWND| unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
+    let hwnd = match std::env::var(PID_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<u32>().ok())
+    {
+        Some(pid) => {
+            let mut list: Vec<HWND> = Vec::new();
+            // SAFETY: the callback only pushes to the vector passed by pointer.
+            unsafe { EnumWindows(Some(collect_top), LPARAM(&raw mut list as isize)) }.ok()?;
+            list.into_iter()
+                .find(|&h| pid_of(h) == pid && shown(h) && top_level_bounds(h).is_some())?
+        }
+        None => {
+            let secs = std::env::var(DELAY_ENV)
+                .ok()
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(5);
+            std::thread::sleep(Duration::from_secs(secs));
+            // SAFETY: a read-only query.
+            unsafe { GetForegroundWindow() }
+        }
+    };
+    if hwnd.is_invalid()
+        || !shown(hwnd)
+        || pid_of(hwnd) == std::process::id()
+        || window_kind(hwnd) == WindowKind::Taskbar
+    {
+        return None;
+    }
+    Some((hwnd, top_level_bounds(hwnd)?))
+}
+
+fn run_app() -> Option<String> {
+    let client = Client::new().ok()?;
+    let (hwnd, window) = front_app()?;
+    let clip = virtual_screen_bounds()
+        .and_then(|vs| window.intersect(&vs))
+        .unwrap_or(window);
+    let scale = Placement::live(window).scale;
+    let kind = window_kind(hwnd);
+    let whole = window_reader(&client, hwnd, window, clip, kind);
+    // The same window read again a moment later: zones that moved meanwhile with no input.
+    std::thread::sleep(Duration::from_millis(400));
+    let again = window_reader(&client, hwnd, window, clip, kind);
+    let (moved_count, moved_of) = moved(whole.tree.as_ref(), again.tree.as_ref());
+    let raw = client.probe_parts(hwnd).unwrap_or_default();
+    let mut out = String::with_capacity(1 << 20);
+    let kind = match kind {
+        WindowKind::Chromium => 0,
+        WindowKind::Taskbar => 1,
+        WindowKind::Other => 2,
+    };
+    let _ = write!(
+        out,
+        "{{\"version\":1,\"scale\":{scale},\"window\":[{},{}],\"kind\":{kind},\"step_dip\":{STEP_DIP},\"moved\":[{moved_count},{moved_of}],\"read_micros\":[{},{}]",
+        window.width(),
+        window.height(),
+        whole.micros,
+        again.micros
+    );
+    out.push_str(",\"roles\":[");
+    for (i, r) in crate::uia::PROBE_ROLES.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "\"{r}\"");
+    }
+    out.push_str("],\"raw_columns\":[\"parent\",\"control\",\"rect\",\"offscreen\",\"is_control\",\"focusable\",\"landmark\",\"role\"],\"raw\":");
+    probe_json(&mut out, &raw, window);
+    out.push_str(",\"zone_columns\":[\"rect\",\"kind\",\"control\",\"depth\"],\"point_columns\":[\"x\",\"y\",\"chain\",\"levels\",\"default\",\"pick\"],\"readers\":[");
+    reader_json(&mut out, &whole, window, scale);
     out.push_str("]}");
     Some(out)
 }

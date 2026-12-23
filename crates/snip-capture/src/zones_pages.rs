@@ -7,6 +7,8 @@
 
 use std::path::Path;
 
+use snip_geometry::ZoneLevel;
+
 use super::*;
 
 /// One recorded part.
@@ -131,6 +133,10 @@ pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
 
 pub(super) fn layout_of(name: &'static str, text: &str) -> Layout {
     let peek = std::env::var_os("SNIP_ZONE_WALK").is_some_and(|v| v == "peek");
+    layout_with(name, text, peek)
+}
+
+fn layout_with(name: &'static str, text: &str, peek: bool) -> Layout {
     let (doc, _) = document_of(text, peek);
     Layout {
         name,
@@ -239,4 +245,91 @@ fn zone_pages() {
         }
     }
     std::fs::write(dir.join("times.txt"), times).unwrap();
+}
+
+/// Recorded public pages, pruned to the parts the walk reads (numbers only), with what a
+/// person would capture at points the earlier rules got wrong, in page DIP.
+const RECORDED: [(&str, &str, &[([i32; 2], [i32; 4])]); 5] = [
+    // A consent wall over a news page: the wall, not the page behind it.
+    (
+        "news-consent-wall",
+        include_str!("zones_pages/news-consent-wall.tree"),
+        &[
+            ([1150, 430], [0, 0, 1600, 920]),
+            ([70, 530], [0, 0, 1600, 920]),
+            ([730, 230], [0, 0, 1600, 920]),
+            ([910, 570], [0, 0, 1600, 920]),
+        ],
+    ),
+    // Documentation scrolled under its sticky header, which stops short of the scrollbar.
+    (
+        "docs-sticky-header",
+        include_str!("zones_pages/docs-sticky-header.tree"),
+        &[
+            ([650, 870], [408, 862, 1176, 892]),
+            ([150, 30], [98, 21, 181, 45]),
+            ([930, 90], [0, 0, 1585, 98]),
+            ([730, 690], [424, 659, 1176, 774]),
+        ],
+    ),
+    // An encyclopedia page scrolled: its body, one viewport tall, is offscreen.
+    (
+        "wiki-scrolled-body",
+        include_str!("zones_pages/wiki-scrolled-body.tree"),
+        &[
+            ([730, 50], [291, 10, 1214, 63]),
+            ([410, 910], [266, 784, 1214, 920]),
+            ([10, 190], [0, 0, 1600, 920]),
+        ],
+    ),
+    // A chat's table: rows, not cells.
+    (
+        "chat-table-rows",
+        include_str!("zones_pages/chat-table-rows.tree"),
+        &[
+            ([230, 110], [25, 109, 332, 135]),
+            ([1010, 810], [344, 803, 1262, 842]),
+            ([1430, 150], [17, 40, 1583, 920]),
+        ],
+    ),
+    // A consent dialog over a video page: its buttons and the dialog, not the page.
+    (
+        "video-consent-dialog",
+        include_str!("zones_pages/video-consent-dialog.tree"),
+        &[
+            ([810, 870], [755, 834, 845, 874]),
+            ([330, 750], [0, 0, 1600, 920]),
+            ([450, 330], [450, 0, 1150, 920]),
+        ],
+    ),
+];
+
+#[test]
+fn recorded_pages_light_what_a_person_would_capture_at_every_scale() {
+    let mut misses = String::new();
+    for (name, text, checks) in RECORDED {
+        let layout = layout_with(name, text, true);
+        for scale in [100, 150, 200] {
+            let raw = raw_of(&layout, scale);
+            // As the app does: the whole window when the page reader finds no page.
+            let tree = page_tree_of(&layout, &raw, scale)
+                .unwrap_or_else(|| window_tree(&layout, &raw, scale));
+            for &(at, want) in checks {
+                let p = to_point([at[0], at[1] + RENDERER[1]], scale);
+                let mut chain = tree.chain(p);
+                let got = ZoneLevel::default()
+                    .build(&mut chain, ZoneScale::new(scale))
+                    .map(|z| page_dip(z.rect, scale));
+                // Rounding at 150 and 200 % moves an edge by up to 2 DIP.
+                let near = got.is_some_and(|g| g.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2));
+                if !near {
+                    let _ = writeln!(
+                        misses,
+                        "{name} {scale}% at {at:?}: want {want:?} got {got:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(misses.is_empty(), "\n{misses}");
 }

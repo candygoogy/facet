@@ -1369,6 +1369,360 @@ fn form() -> Layout {
     }
 }
 
+// --- Modelled app layouts ---------------------------------------------------------------
+//
+// Modelled, not recorded: each follows the public control types of its kind of app (UI
+// Automation control types, ARIA roles of an Electron app), never one app's own tree.
+// A probe of the real apps is `zone_probe_front_app` in `zones_probe.rs`.
+
+const DATA_ITEM: u16 = 50_029;
+const SLIDER: u16 = 50_015;
+const TABLE: u16 = 50_036;
+const WINDOW: u16 = 50_032;
+const NATIVE_GROUP: u16 = 50_026;
+
+/// Modelled: a code editor in Electron, split in two editor groups, each with its tabs, an
+/// activity bar, the file tree and a status bar with its items.
+fn split_editor() -> Layout {
+    let files: Vec<N> = (0..12)
+        .map(|i| leaf(TREE_ITEM, [48, 70 + 24 * i, 300, 92 + 24 * i]))
+        .collect();
+    let editor = |l: i32, r: i32| {
+        g(
+            [l, 36, r, 870],
+            vec![
+                n(
+                    TABS,
+                    [l, 36, r, 71],
+                    vec![
+                        leaf(TAB, [l, 36, l + 160, 71]),
+                        leaf(TAB, [l + 160, 36, l + 320, 71]),
+                    ],
+                ),
+                leaf(EDIT, [l, 71, r, 870]),
+            ],
+        )
+    };
+    let document = n(
+        DOCUMENT,
+        [0, 0, 1400, 900],
+        vec![
+            g([0, 0, 1400, 36], vec![leaf(BUTTON, [1262, 0, 1400, 36])]),
+            n(
+                TOOLBAR,
+                [0, 36, 48, 870],
+                (0..5)
+                    .map(|i| leaf(BUTTON, [0, 36 + 48 * i, 48, 84 + 48 * i]))
+                    .collect(),
+            ),
+            grp([48, 36, 300, 870], vec![n(TREE, [48, 66, 300, 870], files)]),
+            editor(300, 850),
+            editor(850, 1400),
+            n(
+                STATUS,
+                [0, 870, 1400, 900],
+                vec![
+                    leaf(BUTTON, [0, 870, 120, 900]),
+                    leaf(BUTTON, [1200, 870, 1300, 900]),
+                ],
+            ),
+        ],
+    );
+    Layout {
+        name: "split-editor",
+        size: [1400, 900],
+        kind: Kind::Electron,
+        roots: vec![n(PANE, [0, 0, 1400, 900], vec![document])],
+        children: vec![[0, 0, 1400, 900]],
+        checks: vec![
+            ([500, 400], [300, 71, 850, 870]),
+            ([1100, 400], [850, 71, 1400, 870]),
+            ([1100, 50], [1010, 36, 1170, 71]),
+            ([900, 50], [850, 36, 1010, 71]),
+            ([150, 105], [48, 94, 300, 116]),
+            ([24, 60], [0, 36, 48, 84]),
+            ([60, 885], [0, 870, 120, 900]),
+        ],
+        stable: vec![vec![[400, 200], [700, 500], [800, 800]]],
+        picture: None,
+    }
+}
+
+/// Modelled: an office app's ribbon, its tabs above groups of large and small buttons,
+/// over the document.
+fn ribbon() -> Layout {
+    let group = |l: i32, r: i32| {
+        n(
+            NATIVE_GROUP,
+            [l, 80, r, 180],
+            vec![
+                leaf(BUTTON, [l + 4, 84, l + 64, 160]),
+                leaf(BUTTON, [l + 70, 84, r - 4, 108]),
+                leaf(BUTTON, [l + 70, 110, r - 4, 134]),
+            ],
+        )
+    };
+    Layout {
+        name: "ribbon",
+        size: [1400, 900],
+        kind: Kind::Native,
+        roots: vec![
+            n(
+                TITLE_BAR,
+                [0, 0, 1400, 40],
+                vec![leaf(BUTTON, [1262, 0, 1400, 40])],
+            ),
+            n(
+                TABS,
+                [0, 40, 1400, 80],
+                (0..6)
+                    .map(|i| leaf(TAB, [10 + 90 * i, 44, 96 + 90 * i, 78]))
+                    .collect(),
+            ),
+            n(
+                TOOLBAR,
+                [0, 80, 1400, 180],
+                vec![group(0, 200), group(204, 404), group(408, 608)],
+            ),
+            n(
+                PANE,
+                [0, 180, 1400, 870],
+                vec![leaf(DOCUMENT, [250, 200, 1150, 870])],
+            ),
+            n(
+                STATUS,
+                [0, 870, 1400, 900],
+                vec![leaf(TEXT, [10, 874, 200, 896])],
+            ),
+        ],
+        children: Vec::new(),
+        checks: vec![
+            ([34, 120], [4, 84, 64, 160]),
+            ([130, 96], [70, 84, 196, 108]),
+            ([130, 170], [0, 80, 200, 180]),
+            ([140, 60], [100, 44, 186, 78]),
+            ([700, 500], [250, 200, 1150, 870]),
+        ],
+        stable: Vec::new(),
+        picture: None,
+    }
+}
+
+/// Modelled: a property grid, rows of a name and an editable value under category rows.
+fn property_grid() -> Layout {
+    let rows: Vec<N> = (0..16)
+        .map(|i| {
+            let y = 120 + 26 * i;
+            n(
+                DATA_ITEM,
+                [900, y, 1200, y + 26],
+                vec![
+                    leaf(TEXT, [904, y + 5, 1040, y + 21]),
+                    leaf(EDIT, [1050, y + 1, 1196, y + 25]),
+                ],
+            )
+        })
+        .collect();
+    Layout {
+        name: "property-grid",
+        size: [1200, 800],
+        kind: Kind::Native,
+        roots: vec![
+            n(
+                TITLE_BAR,
+                [0, 0, 1200, 40],
+                vec![leaf(BUTTON, [1062, 0, 1200, 40])],
+            ),
+            leaf(PANE, [0, 40, 896, 800]),
+            n(
+                PANE,
+                [900, 40, 1200, 800],
+                vec![
+                    leaf(COMBO, [904, 46, 1196, 76]),
+                    n(
+                        TOOLBAR,
+                        [900, 80, 1200, 116],
+                        vec![leaf(BUTTON, [904, 84, 936, 112])],
+                    ),
+                    n(TABLE, [900, 116, 1200, 700], rows),
+                    leaf(TEXT, [904, 704, 1196, 796]),
+                ],
+            ),
+        ],
+        children: Vec::new(),
+        checks: vec![
+            ([960, 160], [900, 146, 1200, 172]),
+            ([1100, 160], [1050, 147, 1196, 171]),
+            ([1050, 60], [904, 46, 1196, 76]),
+            ([400, 400], [0, 40, 896, 800]),
+        ],
+        stable: vec![vec![[906, 135], [1000, 135], [960, 122]]],
+        picture: None,
+    }
+}
+
+/// Modelled: a media player, the video over the window and its control bar: the seek
+/// slider and the buttons.
+fn media_player() -> Layout {
+    Layout {
+        name: "media-player",
+        size: [1280, 800],
+        kind: Kind::Native,
+        roots: vec![
+            n(
+                TITLE_BAR,
+                [0, 0, 1280, 40],
+                vec![leaf(BUTTON, [1142, 0, 1280, 40])],
+            ),
+            leaf(PANE, [0, 40, 1280, 680]),
+            n(
+                PANE,
+                [0, 680, 1280, 800],
+                vec![
+                    leaf(SLIDER, [20, 690, 1260, 720]),
+                    leaf(BUTTON, [600, 730, 680, 790]),
+                    leaf(BUTTON, [520, 740, 560, 780]),
+                    leaf(BUTTON, [720, 740, 760, 780]),
+                    leaf(TEXT, [20, 724, 120, 744]),
+                ],
+            ),
+        ],
+        children: Vec::new(),
+        checks: vec![
+            ([640, 300], [0, 40, 1280, 680]),
+            ([400, 705], [20, 690, 1260, 720]),
+            ([640, 760], [600, 730, 680, 790]),
+            ([1000, 770], [0, 680, 1280, 800]),
+        ],
+        stable: Vec::new(),
+        picture: None,
+    }
+}
+
+/// Modelled: a launcher, its search box above a grid of pinned apps.
+fn launcher() -> Layout {
+    let tiles: Vec<N> = (0..18)
+        .map(|i| {
+            let (c, r) = (i % 6, i / 6);
+            let (l, t) = (40 + 100 * c, 140 + 100 * r);
+            n(
+                LIST_ITEM,
+                [l, t, l + 96, t + 96],
+                vec![
+                    leaf(IMAGE, [l + 32, t + 12, l + 64, t + 44]),
+                    leaf(TEXT, [l + 4, t + 56, l + 92, t + 76]),
+                ],
+            )
+        })
+        .collect();
+    Layout {
+        name: "launcher",
+        size: [680, 560],
+        kind: Kind::Native,
+        roots: vec![
+            leaf(EDIT, [20, 20, 660, 60]),
+            leaf(TEXT, [40, 100, 200, 124]),
+            n(LIST, [36, 136, 644, 440], tiles),
+            n(
+                PANE,
+                [0, 480, 680, 560],
+                vec![leaf(BUTTON, [600, 496, 648, 544])],
+            ),
+        ],
+        children: Vec::new(),
+        checks: vec![
+            ([132, 150], [40, 140, 136, 236]),
+            ([350, 330], [340, 240, 436, 336]),
+            ([300, 40], [20, 20, 660, 60]),
+            ([624, 520], [600, 496, 648, 544]),
+        ],
+        stable: vec![vec![[44, 144], [130, 230], [132, 150]]],
+        picture: None,
+    }
+}
+
+/// Modelled: a dialog over the window's own content (a list of rows), the way WinUI and
+/// UWP show one in the window's tree, emitted after the content it covers.
+fn dialog_over() -> Layout {
+    let rows: Vec<N> = (0..20)
+        .map(|i| {
+            let y = 100 + 32 * i;
+            n(
+                LIST_ITEM,
+                [0, y, 1100, y + 32],
+                vec![leaf(TEXT, [20, y + 6, 400, y + 26])],
+            )
+        })
+        .collect();
+    Layout {
+        name: "dialog-over",
+        size: [1100, 760],
+        kind: Kind::Native,
+        roots: vec![
+            n(
+                TITLE_BAR,
+                [0, 0, 1100, 40],
+                vec![leaf(BUTTON, [962, 0, 1100, 40])],
+            ),
+            n(
+                TOOLBAR,
+                [0, 40, 1100, 96],
+                vec![leaf(BUTTON, [12, 48, 120, 88])],
+            ),
+            n(LIST, [0, 96, 1100, 760], rows),
+            n(
+                WINDOW,
+                [350, 250, 750, 470],
+                vec![
+                    leaf(TEXT, [374, 270, 726, 300]),
+                    leaf(TEXT, [374, 310, 726, 380]),
+                    leaf(BUTTON, [470, 420, 600, 452]),
+                    leaf(BUTTON, [610, 420, 730, 452]),
+                ],
+            ),
+        ],
+        children: Vec::new(),
+        checks: vec![
+            ([550, 400], [350, 250, 750, 470]),
+            ([530, 436], [470, 420, 600, 452]),
+            // The message text: the dialog first, the text one notch in.
+            ([550, 340], [350, 250, 750, 470]),
+            ([700, 210], [0, 196, 1100, 228]),
+            ([900, 300], [0, 292, 1100, 324]),
+        ],
+        stable: vec![vec![[355, 400], [745, 330], [550, 465]]],
+        picture: None,
+    }
+}
+
+/// Review finding D: the centred form inside an Electron app's window-sized Document. The
+/// Document merges into the window, so the picture guard sees the two fields alone and
+/// offers the pass beside native targets, as for the native form. Pinned as it is: the
+/// fields still light, the pass is extra work only.
+fn electron_form() -> Layout {
+    let document = n(
+        DOCUMENT,
+        [0, 0, 1200, 800],
+        vec![
+            leaf(EDIT, [520, 300, 680, 360]),
+            leaf(EDIT, [520, 400, 680, 460]),
+        ],
+    );
+    Layout {
+        name: "electron-form",
+        size: [1200, 800],
+        kind: Kind::Electron,
+        roots: vec![n(PANE, [0, 0, 1200, 800], vec![document])],
+        children: vec![[0, 0, 1200, 800]],
+        checks: vec![
+            ([600, 330], [520, 300, 680, 360]),
+            ([600, 430], [520, 400, 680, 460]),
+        ],
+        stable: Vec::new(),
+        picture: Some(|_| 40),
+    }
+}
+
 fn layouts() -> Vec<Layout> {
     vec![
         x_scrolled(),
@@ -1383,6 +1737,13 @@ fn layouts() -> Vec<Layout> {
         canvas(),
         viewer(),
         form(),
+        split_editor(),
+        ribbon(),
+        property_grid(),
+        media_player(),
+        launcher(),
+        dialog_over(),
+        electron_form(),
     ]
 }
 
@@ -1657,7 +2018,7 @@ fn every_layout_lights_the_right_zone_and_only_a_sparse_or_drawn_window_gets_a_p
     for layout in layouts() {
         let want = match layout.name {
             "terminal" => "sparse",
-            "canvas" | "form" => "targets",
+            "canvas" | "form" | "electron-form" => "targets",
             _ => "-",
         };
         for scale in [100, 150] {
