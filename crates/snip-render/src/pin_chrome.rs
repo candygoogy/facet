@@ -748,14 +748,13 @@ pub(crate) fn through_colours(accent: [u8; 4]) -> ([u8; 4], [u8; 4]) {
     (fill, text_on_accent(fill))
 }
 
+/// Where one part goes from and to; `None` for one already there.
+type Way = Option<(f32, f32)>;
+
 /// Where a click-through turn takes the badge's opacity and its scale, each `(from, to)`
 /// from what shows (`alpha`, `scale`) to its rest (`target`, 1.0); `None` for one already
 /// there, which stays as it is.
-pub(crate) fn badge_turn(
-    alpha: f32,
-    scale: f32,
-    target: f32,
-) -> (Option<(f32, f32)>, Option<(f32, f32)>) {
+pub(crate) fn badge_turn(alpha: f32, scale: f32, target: f32) -> (Way, Way) {
     let way = |from: f32, to: f32| ((from - to).abs() > 1e-3).then_some((from, to));
     (way(alpha, target), way(scale, 1.0))
 }
