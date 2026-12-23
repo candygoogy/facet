@@ -1897,7 +1897,7 @@ pub(super) fn set_opacity(hwnd: HWND, s: &PinState, percent: u8, fade: bool) {
     let to = f32::from(percent) / 100.0;
     let shown = if fade && s.animate.get() {
         boost_motion(hwnd, s, BOOST_MS, false);
-        s.layer.fade_to(f32::from(before) / 100.0, to)
+        s.layer.fade_to(to)
     } else {
         s.layer.set_opacity(to)
     };
