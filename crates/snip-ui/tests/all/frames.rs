@@ -26,7 +26,7 @@ use gpui::{
 use snip_ipc::{Always, IpcError, Reply, Request, Server};
 use snip_ui::client::{CoreClient, CoreLink, SettingsStore, Tell};
 use snip_ui::main_window::{MainWindow, View};
-use snip_ui::{Open, Page};
+use snip_ui::{Open, Page, home};
 
 /// One refresh of the user's 240 Hz screen.
 const FRAME: Duration = Duration::from_nanos(4_166_667);
@@ -369,5 +369,96 @@ fn open_times() {
     }
     for ((name, _), mut t) in opens.iter().zip(times) {
         report(&format!("open_{name}"), &mut t);
+    }
+}
+
+/// Refreshes `n` times with nothing happening: how many frames were asked for.
+fn idle_frames(cx: &mut VisualTestContext, n: usize) -> usize {
+    let mut out = Vec::new();
+    for _ in 0..n {
+        tick(cx, false, &mut out);
+    }
+    out.len()
+}
+
+/// Settings turning from page to page (every page, there and back), Home's delay menu
+/// opening and closing, and first run's entrance: each frame's time, and how many frames are
+/// asked for during a second at rest after each has settled (none expected).
+#[test]
+#[ignore = "a measurement: run it in a release build, see the file's head"]
+fn page_menu_and_first_run_frames() {
+    let pages = [
+        Page::General,
+        Page::Shortcuts,
+        Page::Screenshots,
+        Page::Recording,
+        Page::Text,
+        Page::About,
+    ];
+    let (mut turns, mut menu, mut first_run) = (Vec::new(), Vec::new(), Vec::new());
+    let mut at_rest = Vec::new();
+    for _ in 0..REPEATS {
+        with_app(|cx| {
+            let (main, cx, _core) = open(cx, Open::Settings(Some(Page::General)));
+            settle(cx, &mut Vec::new());
+            at_rest.push(("settings", idle_frames(cx, 240)));
+            let settings = cx.update(|_, cx| main.read(cx).settings_view().unwrap());
+            for page in pages.iter().skip(1).chain(pages.iter().rev().skip(1)) {
+                cx.update(|_, cx| settings.update(cx, |s, cx| s.show_page(*page, cx)));
+                tick(cx, true, &mut turns);
+                settle(cx, &mut turns);
+            }
+            at_rest.push(("settings_after_turns", idle_frames(cx, 240)));
+        });
+        with_app(|cx| {
+            cx.update(snip_ui::init_keyboard);
+            let (main, cx, _core) = open(cx, Open::Home);
+            settle(cx, &mut Vec::new());
+            at_rest.push(("home", idle_frames(cx, 240)));
+            for _ in 0..3 {
+                // The delay list's field, at the command bar's right end beside the gear:
+                // by place, as GPUI records no selectors in a release build.
+                let bar = home::HOME_HEIGHT - home::STAGE_H - 1.0 - home::BAR_H / 2.0;
+                cx.simulate_click(point(px(560.0), px(bar)), Modifiers::default());
+                let before = menu.iter().filter(|f: &&Frame| f.1).count();
+                tick(cx, true, &mut menu);
+                settle(cx, &mut menu);
+                assert!(
+                    menu.iter().filter(|f| f.1).count() > before,
+                    "the list opens over several frames"
+                );
+                at_rest.push(("menu_open", idle_frames(cx, 240)));
+                cx.simulate_keystrokes("escape");
+                tick(cx, true, &mut menu);
+                settle(cx, &mut menu);
+            }
+            let home = cx.update(|_, cx| main.read(cx).view() == View::Home);
+            assert!(home, "the clicks met the list, not the gear");
+            at_rest.push(("home_after_menus", idle_frames(cx, 240)));
+        });
+        with_app(|cx| {
+            let path = settings_file();
+            let store = SettingsStore::open(Some(path), Box::new(Quiet));
+            let (_, cx) = cx.add_window_view(|window, cx| {
+                snip_ui::first_run::FirstRunPage::new(store, window, cx)
+            });
+            cx.update(|_, cx| cx.set_reduce_motion(false));
+            cx.simulate_resize(gpui::size(px(520.0), px(1000.0)));
+            cx.run_until_parked();
+            let start = Instant::now();
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+            first_run.push((start.elapsed(), false));
+            settle(cx, &mut first_run);
+            at_rest.push(("first_run", idle_frames(cx, 240)));
+        });
+    }
+    report_frames("settings_page_turns", &turns);
+    report_frames("home_menu", &menu);
+    report_frames("first_run_entrance", &first_run);
+    for (name, n) in at_rest {
+        println!("at_rest {name}: {n} frames asked in 240 refreshes");
     }
 }
