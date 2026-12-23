@@ -103,8 +103,8 @@ pub fn paint_content_dialog(
     content: &DialogContent,
     look: &ClipLook<'_>,
 ) {
-    // Its opacity, and its scale's progress on the slide's curve (they part while it
-    // closes: the opacity leaves evenly, the scale accelerates).
+    // Its opacity, and how far its scale has settled ([`crate::DIALOG`]: WinUI's
+    // ContentDialog, each on its own curve and span).
     let (t, grow) = look
         .motion
         .flyout_parts()

@@ -183,6 +183,42 @@ pub const CLIP_FLYOUT: Category = Category {
     ..FLYOUT
 };
 
+/// How long a content dialog's scale takes to settle as it shows: WinUI's ContentDialog,
+/// `ControlNormalAnimationDuration` on `ControlFastOutSlowInKeySpline`.
+pub const DIALOG_SCALE_IN: Duration = Duration::from_millis(table::NORMAL_MS);
+/// How long its scale takes to grow back as it hides: `ControlFastAnimationDuration`, on
+/// the same curve.
+pub const DIALOG_SCALE_OUT: Duration = Duration::from_millis(table::FAST_MS);
+/// How long its opacity (the smoke with it) takes either way, linear:
+/// `ControlFasterAnimationDuration`.
+pub const DIALOG_FADE: Duration = Duration::from_millis(table::FASTER_MS);
+
+/// A content dialog (the editor's unsaved question, the clip window's delete and GIF
+/// prompts), as WinUI's ContentDialog template plays it: it fades in over [`DIALOG_FADE`],
+/// linear, its smoke with it, while it settles from 1.05 times its size over
+/// [`DIALOG_SCALE_IN`] on [`decelerate`]; it fades out over [`DIALOG_FADE`] while it grows
+/// back towards 1.05 over [`DIALOG_SCALE_OUT`], gone for input at once. Its slide is how
+/// far its scale has settled. Once faded out it is gone, whatever its scale.
+pub const DIALOG: Category = Category {
+    start: Appear {
+        opacity: 0.0,
+        slide: 0.0,
+        reveal: 1.0,
+    },
+    open: [
+        (DIALOG_FADE, linear),
+        (DIALOG_SCALE_IN, decelerate),
+        (Duration::ZERO, linear),
+    ],
+    close_to: [Some(0.0), Some(0.0), None],
+    close: [
+        (DIALOG_FADE, linear),
+        (DIALOG_SCALE_OUT, decelerate),
+        (DIALOG_SCALE_OUT, decelerate),
+    ],
+    land: 0.0,
+};
+
 /// A bar (the capture bar, the Quick markup toolbar, the colour picker's bar, the crop
 /// bar): Windows' popup entrance, fading in over 83 ms and sliding on its 367 ms curve, aimed
 /// 5 DIPs past its place so it lands on whole pixels at a steady pace, within the fade; it
@@ -404,7 +440,8 @@ impl Presence {
                     a.set(i, f + (to - f) * t);
                 }
             }
-            done
+            // Faded out, it is gone: what else still moves can no longer be seen.
+            done || (self.category.close_to[0] == Some(0.0) && a.opacity <= 0.0)
         };
         (!done).then_some(a)
     }
@@ -1833,6 +1870,57 @@ mod tests {
 
     fn a_flyout() -> Flyout {
         text_menu(false, Point { x: 100, y: 100 }, monitor().bounds, 100)
+    }
+
+    /// A content dialog follows WinUI's ContentDialog frame by frame at 60 and 240 Hz:
+    /// opacity linear over 83 ms each way; its scale settles from 1.05 over 250 ms and grows
+    /// back over 167 ms, both on (0, 0, 0, 1); once faded out it asks for no more frames.
+    /// Turned back half-way, every part goes on from what was shown.
+    #[test]
+    fn a_dialog_scales_and_fades_like_winui_s_content_dialog() {
+        let ms = |d: Duration| d.as_secs_f32() * 1000.0;
+        for hz in [60u64, 240] {
+            let frame = Duration::from_nanos(1_000_000_000 / hz);
+            let t0 = Instant::now();
+            let mut p = Presence::new(DIALOG, true);
+            p.set(true, t0);
+            for n in 0..=(hz as u32 / 4 + 1) {
+                let e = frame * n;
+                let a = p.at(t0 + e).unwrap_or(Appear::IN);
+                let fade = (ms(e) / 83.0).min(1.0);
+                let scale = if e >= DIALOG_SCALE_IN {
+                    1.0
+                } else {
+                    decelerate(ms(e) / 250.0)
+                };
+                assert!((a.opacity - fade).abs() < 1e-3, "{hz} Hz in {n}: {a:?}");
+                assert!((a.slide - scale).abs() < 1e-3, "{hz} Hz in {n}: {a:?}");
+            }
+            assert_eq!(p.at(t0 + DIALOG_SCALE_IN), None, "{hz} Hz: shown");
+            let out = t0 + Duration::from_secs(1);
+            p.set(false, out);
+            for n in 1..hz as u32 / 8 {
+                let e = frame * n;
+                match p.at(out + e) {
+                    Some(a) => {
+                        assert!((a.opacity - (1.0 - ms(e) / 83.0)).abs() < 1e-3, "{a:?}");
+                        let grow = decelerate(ms(e) / 167.0);
+                        assert!((a.slide - (1.0 - grow)).abs() < 1e-3, "{hz} Hz out {n}");
+                    }
+                    None => assert!(e >= DIALOG_FADE, "{hz} Hz: gone at frame {n}"),
+                }
+            }
+            assert_eq!(p.at(out + DIALOG_FADE), None, "{hz} Hz: no frames once faded");
+            // Turned back half-way through its showing, from what was shown.
+            let mut q = Presence::new(DIALOG, true);
+            q.set(true, t0);
+            let turn = t0 + frame * (hz as u32 / 24).max(1);
+            let before = q.at(turn).unwrap();
+            q.set(false, turn);
+            let after = q.at(turn).unwrap();
+            assert!((before.opacity - after.opacity).abs() < 1e-4, "{before:?} {after:?}");
+            assert!((before.slide - after.slide).abs() < 1e-4, "{before:?} {after:?}");
+        }
     }
 
     /// A part already where it goes asks for no frames: a bar told to go and to come back

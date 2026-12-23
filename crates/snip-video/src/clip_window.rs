@@ -40,7 +40,7 @@ use snip_render::window::{
 };
 use snip_render::{
     Appear, Appearing, BLEND, Backdrop, Bar, BarAnimations, BarToast, CLIP_ROW_DIP, Category,
-    CLIP_FLYOUT, ClipBarState, ClipLook, ControlId, ControlState, FLYOUT, ICON_FONT, Image, Motion, Painter,
+    CLIP_FLYOUT, ClipBarState, ClipLook, ControlId, ControlState, DIALOG, FLYOUT, ICON_FONT, Image, Motion, Painter,
     Presence, Renderer, TIP, Target, TextAlign, TextStyle, TimelineBar, TimelineView, ToastAnchor,
     ToastKind, ToastMessage, ToastSide, ToastText, Tooltip, VolumeFlyout, bar_toast,
     bar_toast_rect, bar_toast_replaced, clip_bar, decelerate, decelerate_inverse, format_elapsed,

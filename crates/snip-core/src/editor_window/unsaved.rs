@@ -1,6 +1,6 @@
 //! The unsaved-changes question ("Do you want to save your work?" with Save, Don't save and
 //! Cancel): a Fluent content dialog painted in the window's own swap chain over a smoke
-//! layer, with the flyouts' motion ([`snip_render::FLYOUT`]). It is a state of the window,
+//! layer, with WinUI's ContentDialog motion ([`snip_render::DIALOG`]). It is a state of the window,
 //! not a modal call: the window keeps painting while it asks, and the question takes the
 //! mouse and the keys until it is answered. Esc is Cancel and Enter is Save (or the
 //! focused button). Only when the swap chain is lost does Windows' task dialog ask instead.
@@ -105,7 +105,7 @@ impl State {
                     // Save as's own dialog opens next: the question goes at once, so the
                     // frame under that dialog no longer shows it.
                     self.question_motion =
-                        snip_render::Appearing::new(snip_render::FLYOUT, self.animations, same);
+                        snip_render::Appearing::new(snip_render::DIALOG, self.animations, same);
                     self.paint_logged(false);
                 }
                 if self.save_over_file(Saving::Wait) {

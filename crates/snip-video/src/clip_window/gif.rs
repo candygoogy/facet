@@ -142,7 +142,7 @@ impl GifUi {
             bar: None,
             dialog: None,
             shown: SlideFlyout::new(animate),
-            dialog_shown: Presence::new(FLYOUT, animate),
+            dialog_shown: Presence::new(DIALOG, animate),
             panel_anims: BarAnimations::new(animate),
             dialog_anims: BarAnimations::new(animate),
             radio_dots: [ScalarBlend::new(6.0, STATE_BLEND); 2],
@@ -1264,7 +1264,7 @@ mod tests {
     }
 
     /// Continue on the too-long dialog: the panel opens at once under the leaving dialog,
-    /// as a flyout replaced by another does, rather than after its 167 ms fade.
+    /// as a flyout replaced by another does, rather than after its 83 ms fade.
     /// At the next frame the dialog still fades out and the panel shows.
     #[test]
     fn the_panel_shows_in_the_frame_after_the_dialog_begins_to_leave() {

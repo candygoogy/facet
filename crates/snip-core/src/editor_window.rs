@@ -872,7 +872,7 @@ struct State {
     toast_scenes: usize,
     /// The unsaved-changes question while it asks ([`State::ask_unsaved`]).
     question: Option<unsaved::Question>,
-    /// The question showing, opening, or answered and fading out ([`snip_render::FLYOUT`]).
+    /// The question showing, opening, or answered and fading out ([`snip_render::DIALOG`]).
     question_motion: Appearing<Bar>,
     /// Its buttons blending into their hover and press looks.
     question_looks: BarLooks,
@@ -1331,7 +1331,7 @@ impl Editor {
             #[cfg(test)]
             toast_scenes: 0,
             question: None,
-            question_motion: Appearing::new(snip_render::FLYOUT, animations, unsaved::same),
+            question_motion: Appearing::new(snip_render::DIALOG, animations, unsaved::same),
             question_looks: BarLooks::new(animations),
             question_backdrop: snip_render::Backdrop::new(0.0),
             scan_glow: None,

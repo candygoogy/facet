@@ -1,7 +1,7 @@
 //! Delete's question in the clip window, when the Recycle Bin cannot take the clip (turned
 //! off for its drive, or the clip too big for it): "Delete this video permanently?", the
 //! shared content dialog ([`CLIP_DELETE_FOR_GOOD`]) over the window, which its smoke
-//! darkens. It opens and closes as a flyout does (the `FLYOUT` category); Delete is its
+//! darkens. It opens and closes as WinUI's ContentDialog does (the `DIALOG` category); Delete is its
 //! accent button and its default (Enter), Esc is Cancel, Tab and Shift+Tab move between
 //! the buttons.
 //!
@@ -38,7 +38,7 @@ impl DeleteAsk {
     pub(super) fn new(animate: bool) -> DeleteAsk {
         DeleteAsk {
             bar: None,
-            shown: Presence::new(FLYOUT, animate),
+            shown: Presence::new(DIALOG, animate),
             anims: BarAnimations::new(animate),
             backdrop: Backdrop::new(0.0),
             pressed: None,
