@@ -122,22 +122,35 @@ impl ScrollReport {
     /// The stitcher's guide for frames cropped to `crop` (physical screen pixels): parts
     /// relative to the crop's top left, those outside it left out.
     ///
-    /// Parts taller than the crop are left out too: they are page-wide wrappers (a feed, a
-    /// table, the page itself). They can be no header, footer or side column, their moves say
-    /// nothing the smaller parts don't, and one that spans a sticky column horizontally hides
-    /// that column from the stitcher (r1222 part 1: a timeline's sticky menu).
+    /// Ignore tall wrappers spanning several columns. Keep a narrow, viewport-sized
+    /// panel when rounding or a one-row crop puts an edge just outside the image.
+    /// Without its bounds only individual labels survive, leaving icons between
+    /// them to be copied again on every move.
     pub fn guide(&self, crop: Rect) -> Option<Guide> {
         let extent = self.extent()?;
         let position = self.position()?;
         let parts = self
             .parts
             .iter()
-            .filter(|p| p.rect.intersect(&crop).is_some() && p.rect.height() <= crop.height())
-            .map(|p| Part {
-                id: p.id,
-                x: (p.rect.left - crop.left)..(p.rect.right - crop.left),
-                y: (p.rect.top - crop.top)..(p.rect.bottom - crop.top),
-                media: p.media,
+            .filter_map(|p| {
+                let visible = p.rect.intersect(&crop)?;
+                let bounds = if p.rect.height() <= crop.height() {
+                    p.rect
+                } else if !p.media
+                    && p.rect.width() < crop.width() / 2
+                    && p.rect.top.abs_diff(crop.top) <= 1
+                    && p.rect.bottom.abs_diff(crop.bottom) <= 1
+                {
+                    visible
+                } else {
+                    return None;
+                };
+                Some(Part {
+                    id: p.id,
+                    x: (p.rect.left - crop.left)..(p.rect.right - crop.left),
+                    y: (bounds.top - crop.top)..(bounds.bottom - crop.top),
+                    media: p.media,
+                })
             })
             .collect();
         Some(Guide {
@@ -574,6 +587,23 @@ mod tests {
             (p.id, p.x.clone(), p.y.clone(), p.media),
             (7, 20..300, -50..60, true)
         );
+    }
+
+    #[test]
+    fn one_pixel_of_rounding_keeps_a_side_panel_but_never_clips_media() {
+        let crop = rect(100, 200, 1360, 1100);
+        let mut r = report(10., 25.);
+        for (top, bottom) in [(199, 1100), (200, 1101), (199, 1101)] {
+            r.parts[1].rect = rect(120, top, 400, bottom);
+            let g = r.guide(crop).expect("guide");
+            assert_eq!(g.parts.len(), 2);
+            assert_eq!(g.parts[1].y, 0..900);
+        }
+        r.parts[1].media = true;
+        assert_eq!(r.guide(crop).expect("guide").parts.len(), 1);
+        r.parts[1].media = false;
+        r.parts[1].rect = rect(120, 198, 400, 1100);
+        assert_eq!(r.guide(crop).expect("guide").parts.len(), 1);
     }
 
     #[test]

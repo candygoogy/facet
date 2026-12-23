@@ -87,6 +87,7 @@ struct Band {
     bottom: usize,
     sides: Vec<(Range<usize>, usize)>,
     media: Vec<(Range<usize>, Range<i32>)>,
+    edge: bool,
 }
 
 /// An incremental stitcher. Keeps the output itself as its matching history.
@@ -101,6 +102,7 @@ pub struct Stitcher {
     still: bool,
     disputed: Option<usize>,
     previous: Band,
+    provisional_edge: Option<usize>,
 }
 
 impl Band {
@@ -110,6 +112,7 @@ impl Band {
             bottom: height,
             sides: Vec::new(),
             media: Vec::new(),
+            edge: false,
         }
     }
 }
@@ -137,6 +140,7 @@ impl Stitcher {
             still: false,
             disputed: None,
             previous: Band::plain(height),
+            provisional_edge: None,
         })
     }
 
@@ -156,6 +160,9 @@ impl Stitcher {
         }
         if self.anchor.is_none() && !self.still {
             self.rows.truncate(self.rows.len() - self.height);
+        }
+        if let Some(y) = self.provisional_edge {
+            self.rows.truncate(y);
         }
         if let Some(y) = self.disputed {
             self.rows.truncate(y);
@@ -234,7 +241,7 @@ impl Stitcher {
         let mut found = None;
         let mut conflict = None;
         for d in steps {
-            let band = if let (Some(a), Some(b)) = (&self.anchor, &guide) {
+            let mut band = if let (Some(a), Some(b)) = (&self.anchor, &guide) {
                 let Some(plan) = self.layout(a, b, d) else {
                     continue;
                 };
@@ -242,7 +249,12 @@ impl Stitcher {
             } else {
                 Band::plain(self.height)
             };
-            match self.compare(last, pixels, &band, d) {
+            let mut check = self.compare(last, pixels, &band, d);
+            if reported == Some(d) && check.is_err() {
+                self.verify_edges(last, pixels, &mut band, d);
+                check = self.compare(last, pixels, &band, d);
+            }
+            match check {
                 Ok(true) if found.is_some() => return Step::Lost,
                 Ok(true) => found = Some((d, band)),
                 Err(y) if reported == Some(d) => conflict = Some(y),
@@ -305,6 +317,18 @@ impl Stitcher {
             return Step::Lost;
         }
         let end = (off + self.height).min(self.limit);
+        // Losing a viewport-height panel can leave only its labels in
+        // the report. An unlabelled icon below the overlap would then be
+        // appended a second time without contradicting any matched pixel.
+        if self.previous.sides.iter().any(|(x, bottom)| {
+            *bottom == self.height
+                && !band
+                    .sides
+                    .iter()
+                    .any(|(now, b)| now == x && *b == self.height)
+        }) {
+            return Step::Lost;
+        }
         let cut = last + band.bottom;
         for (x, bottom) in &band.sides {
             if *bottom > band.bottom - d
@@ -313,12 +337,20 @@ impl Stitcher {
                 return Step::Lost;
             }
         }
+        if d > 0 {
+            // A single repeated last row can be coincidence. Require the
+            // same edge on a second real move before publishing the repair.
+            if self.provisional_edge.is_some() && !band.edge {
+                return Step::Lost;
+            }
+            self.provisional_edge = (band.edge && !self.previous.edge).then_some(cut);
+        }
         self.rows.truncate(cut);
         for y in cut..end {
             let at = (y - off) * stride;
             let mut row = Box::<[u8]>::from(&pixels[at..at + stride]);
             for (x, bottom) in &band.sides {
-                if y - off < *bottom {
+                if y - off < *bottom && (!band.edge || y - off < band.bottom) {
                     row[x.clone()].copy_from_slice(&self.rows[cut - 1][x.clone()]);
                 }
             }
@@ -345,6 +377,91 @@ impl Stitcher {
         } else {
             Step::Accepted(off)
         }
+    }
+
+    // Try only the exact reported displacement, and only after the regular
+    // comparison failed. Overlays can explain disagreement in the overlap.
+    // They never supply pixels for the newly appended page content.
+    fn verify_edges(&self, last: usize, pixels: &[u8], band: &mut Band, d: usize) {
+        let stride = self.width * 4;
+        let h = self.height;
+        let row = |r: usize| &pixels[r * stride..(r + 1) * stride];
+        let tail = &self.rows[last + h - 1];
+        if band.bottom == h
+            && tail.as_ref() == row(h - 1)
+            && tail.chunks_exact(4).any(|p| p != &tail[..4])
+            && tail
+                .chunks_exact(4)
+                .zip(row(h - d - 1).chunks_exact(4))
+                .all(|(a, b)| a != b)
+        {
+            // Recover the obscured row from this frame. Keep the current
+            // last row at the end until the next frame replaces it.
+            band.bottom -= 1;
+            band.edge = true;
+        }
+    }
+
+    /// Compare bracketed samples taken at one unchanged report. A pinned
+    /// header can reflect a playing video through translucent paint. Only
+    /// ignore that motion where the layout would keep the earlier rows.
+    /// This does not accept a join: push still verifies the entire overlap.
+    pub fn same_content(&self, a: &[u8], b: &[u8], g: &Guide) -> bool {
+        let stride = self.width * 4;
+        if a.len() != stride * self.height || b.len() != a.len() {
+            return false;
+        }
+        if a == b {
+            return true;
+        }
+        let mut masks = Vec::new();
+        for p in &g.parts {
+            if p.media {
+                masks.push(p);
+            }
+        }
+        if let Some(old) = &self.anchor {
+            let shift = (g.position - old.position).round();
+            if (0.0..self.height as f64).contains(&shift)
+                && let Some(band) = self.layout(old, g, shift as usize)
+            {
+                masks.extend(g.parts.iter().filter(|p| {
+                    !p.media
+                        && p.y.start <= 0
+                        && p.y.end <= band.top as i32
+                        && old
+                            .parts
+                            .iter()
+                            .any(|q| q.id == p.id && q.x == p.x && q.y == p.y)
+                }));
+            }
+        }
+        let mut spans = Vec::new();
+        for (y, (left, right)) in a
+            .chunks_exact(stride)
+            .zip(b.chunks_exact(stride))
+            .enumerate()
+        {
+            if left == right {
+                continue;
+            }
+            let mut start = 0;
+            spans.clear();
+            spans.extend(
+                masks
+                    .iter()
+                    .filter(|p| p.y.contains(&(y as i32)))
+                    .map(|p| self.span(p)),
+            );
+            spans.sort_unstable_by_key(|s| s.start);
+            for span in spans.iter().cloned().chain(std::iter::once(stride..stride)) {
+                if start < span.start && left[start..span.start] != right[start..span.start] {
+                    return false;
+                }
+                start = start.max(span.end);
+            }
+        }
+        true
     }
 
     fn dispute(&mut self, y: usize) {
@@ -446,6 +563,7 @@ impl Stitcher {
     fn layout(&self, old: &Guide, new: &Guide, d: usize) -> Option<Band> {
         let mut band = Band::plain(self.height);
         if d == 0 {
+            band.edge = self.previous.edge;
             band.top = self.previous.top;
             band.bottom = self.previous.bottom;
             band.sides.clone_from(&self.previous.sides);

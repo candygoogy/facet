@@ -392,3 +392,129 @@ fn a_shorter_overlap_cannot_hide_a_contradicted_row() {
     }
     assert_eq!(s.finish().concat(), data[..24 * 16]);
 }
+
+#[test]
+fn a_stationary_edge_is_replaced_by_the_next_exposure_not_cropped() {
+    let data = page(5, 48);
+    for edge in [false, true] {
+        let Some(mut st) = Stitcher::new(5, 24, 64) else {
+            unreachable!()
+        };
+        for y in [0, 8, 16, 24] {
+            let mut f = data[y * 20..(y + 24) * 20].to_vec();
+            if edge {
+                f[23 * 20..].copy_from_slice(&data[47 * 20..]);
+            }
+            let mut g = reading(y);
+            g.parts.push(Part {
+                id: 1,
+                x: 0..5,
+                y: 20 - y as i32..24 - y as i32,
+                media: false,
+            });
+            assert_eq!(st.push(&f, Some(g)), Step::Accepted(y));
+        }
+        assert_eq!(st.finish().concat(), data);
+    }
+}
+
+#[test]
+fn an_edge_that_stops_being_stationary_cannot_cover_a_conflict() {
+    let data = page(5, 48);
+    let Some(mut st) = Stitcher::new(5, 24, 64) else {
+        unreachable!()
+    };
+    for y in [0, 8, 16] {
+        let mut f = data[y * 20..(y + 24) * 20].to_vec();
+        if y != 16 {
+            f[23 * 20..].copy_from_slice(&data[47 * 20..]);
+        }
+        let mut g = reading(y);
+        g.parts.push(Part {
+            id: 1,
+            x: 0..5,
+            y: 20 - y as i32..24 - y as i32,
+            media: false,
+        });
+        st.push(&f, Some(g));
+    }
+    let rows = st.finish();
+    assert_eq!(rows.concat(), data[..rows.len() * 20]);
+}
+
+#[test]
+fn motion_must_stay_inside_the_reported_media_or_discarded_header() {
+    let a = page(8, 24);
+    let Some(mut st) = Stitcher::new(8, 24, 64) else {
+        unreachable!()
+    };
+    let mut g = reading(0);
+    g.parts = vec![
+        Part {
+            id: 1,
+            x: 0..8,
+            y: 0..5,
+            media: false,
+        },
+        Part {
+            id: 2,
+            x: 2..6,
+            y: 10..22,
+            media: true,
+        },
+    ];
+    let mut b = a.clone();
+    b[4] ^= 1;
+    assert!(!st.same_content(&a, &b, &g));
+    st.push(&a, Some(g.clone()));
+    g.position = 8.;
+    g.parts[1].y = 2..14;
+    b[9 * 32 + 12] ^= 1;
+    assert!(st.same_content(&a, &b, &g));
+    b[14 * 32 + 12] ^= 1;
+    assert!(!st.same_content(&a, &b, &g));
+    b[14 * 32 + 12] ^= 1;
+    g.parts[0].id = 3;
+    assert!(!st.same_content(&a, &b, &g));
+}
+
+#[test]
+fn dropping_a_panel_must_not_repeat_an_icon_below_the_overlap() {
+    let mut data = page(8, 40);
+    for row in data.chunks_exact_mut(32) {
+        row[..8].fill(0);
+    }
+    let Some(mut st) = Stitcher::new(8, 24, 64) else {
+        unreachable!()
+    };
+    for y in [0, 8, 16] {
+        let mut g = reading(y);
+        if y != 16 {
+            g.parts.push(Part {
+                id: 1,
+                x: 0..2,
+                y: 0..24,
+                media: false,
+            });
+        }
+        g.parts.push(Part {
+            id: 2,
+            x: 3..8,
+            y: 20 - y as i32..24 - y as i32,
+            media: false,
+        });
+        let mut f = data[y * 32..(y + 24) * 32].to_vec();
+        f[19 * 32] = 9;
+        let step = st.push(&f, Some(g));
+        assert_eq!(
+            step,
+            if y == 16 {
+                Step::Lost
+            } else {
+                Step::Accepted(y)
+            }
+        );
+    }
+    data[19 * 32] = 9;
+    assert_eq!(st.finish().concat(), data[..32 * 32]);
+}
