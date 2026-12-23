@@ -11,6 +11,7 @@ gif = "0.14"
 snip-capture = { path = "../snip-capture" }
 snip-geometry = { path = "../snip-geometry" }
 snip-ipc = { path = "../snip-ipc" }
+snip-names = { path = "../snip-names" }
 snip-win = { path = "../snip-win" }
 png.workspace = true
 tracing.workspace = true

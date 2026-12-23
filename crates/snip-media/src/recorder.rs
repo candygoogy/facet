@@ -1586,7 +1586,7 @@ fn remux_if_room(
 ) -> Remux {
     let folder = path.parent().unwrap_or(Path::new(""));
     // One remux of the file at a time (a clip window may open it meanwhile).
-    let _lock = match crate::remux::RemuxLock::take(path, cancelled) {
+    let _lock = match crate::remux::RemuxLock::take(path, crate::remux::LOCK_WAIT, cancelled) {
         Ok(l) => l,
         Err(MediaError::Cancelled) => return Remux::Cancelled,
         Err(e) => {
