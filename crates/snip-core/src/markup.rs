@@ -2617,6 +2617,54 @@ mod tests {
         assert!(m.caption_frame().is_none());
     }
 
+    /// The caption's frame fades linearly over 83 ms from what shows, both ways: ended
+    /// half-way in, it fades out from there on the next frame (it stalled until a falling
+    /// curve came down to it); begun again half-way out, it comes back from there (it
+    /// dropped to a quarter). Frame by frame at 60 and 240 Hz.
+    #[test]
+    fn the_caption_frame_turns_back_from_what_shows() {
+        use std::time::Duration;
+        for hz in [60u64, 240] {
+            let frame = Duration::from_nanos(1_000_000_000 / hz);
+            let (sel, mut m) = with_tool(ControlId::AddText);
+            drag(&mut m, &sel, at(160, 180), at(320, 280));
+            m.label_char(b'A' as u16);
+            let alpha = |m: &Markup| m.caption_frame().map_or(0.0, |(_, a)| a);
+            let t0 = std::time::Instant::now();
+            m.step_caption(t0, true);
+            assert!((alpha(&m) - 0.25).abs() < 1e-4, "{hz} Hz: starts at a quarter");
+            let mut last = alpha(&m);
+            let mut n = 1;
+            let turned = t0 + Duration::from_millis(20);
+            while t0 + frame * n < turned {
+                m.step_caption(t0 + frame * n, true);
+                let a = alpha(&m);
+                let want = 0.25 + (frame * n).as_secs_f32() / 0.083;
+                assert!((a - want).abs() < 1e-3, "{hz} Hz in {n}: {a} not {want}");
+                last = a;
+                n += 1;
+            }
+            m.finish_label(true);
+            let out = t0 + frame * n;
+            m.step_caption(out, true);
+            let at_turn = alpha(&m);
+            let one = frame.as_secs_f32() / 0.083;
+            assert!(at_turn <= last + one + 1e-3, "{hz} Hz: {last} then {at_turn}");
+            m.step_caption(out + frame, true);
+            let next = alpha(&m);
+            assert!(next < at_turn, "{hz} Hz: stalls at {at_turn} (next {next})");
+            // Begun again while it fades out: from where it is, not from a quarter.
+            drag(&mut m, &sel, at(350, 300), at(470, 380));
+            m.label_char(b'B' as u16);
+            assert!(m.draft.is_some());
+            m.step_caption(out + frame, true);
+            let back = alpha(&m);
+            assert!((back - next).abs() < 1e-4, "{hz} Hz: {next} then {back}");
+            m.step_caption(out + frame * 2, true);
+            assert!(alpha(&m) > back, "{hz} Hz: comes back in");
+        }
+    }
+
     fn region_for_test(sel: &Selection) -> Rect {
         let Some(Region::Rect(r)) = sel.region() else {
             panic!()
