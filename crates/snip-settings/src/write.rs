@@ -169,14 +169,7 @@ fn edited(
 ) -> Result<(String, Settings), WriteError> {
     let mut text = original.to_owned();
     for edit in edits {
-        text = match edit {
-            Edit::Set {
-                section,
-                key,
-                value,
-            } => set_value(&text, section, key, value),
-            Edit::Remove { section, key } => remove_value(&text, section, key),
-        };
+        text = with_edit(&text, edit);
     }
     match read(&text) {
         Ok(r) if edits.iter().all(|e| e.reads_back(&r.wrong)) && ok(&r.settings) => {
@@ -184,6 +177,125 @@ fn edited(
         }
         _ => Err(WriteError::WouldNotRead),
     }
+}
+
+/// `text` with `edit` made. The line edit does for a file laid out as Facet writes it. One
+/// written by hand may give a section another way (`recording.fps = 60`,
+/// `recording = { fps = 60 }`): when the line edit changes anything but the
+/// one value, or not that, the edit is made where the parser found the section.
+fn with_edit(text: &str, edit: &Edit) -> String {
+    let lines = match edit {
+        Edit::Set {
+            section,
+            key,
+            value,
+        } => set_value(text, section, key, value),
+        Edit::Remove { section, key } => remove_value(text, section, key),
+    };
+    // Text that is no TOML, or a value that is none: refused by the caller's own read.
+    let Some(wanted) = wanted(text, edit) else {
+        return lines;
+    };
+    let good = |t: &str| table_of(t).is_some_and(|t| t == wanted);
+    if good(&lines) {
+        return lines;
+    }
+    in_place(text, edit).filter(|t| good(t)).unwrap_or(lines)
+}
+
+/// What `text` says, an empty section counting as none.
+fn table_of(text: &str) -> Option<Table> {
+    let mut table: Table = text.parse().ok()?;
+    table.retain(|_, v| !v.as_table().is_some_and(Table::is_empty));
+    Some(table)
+}
+
+/// What `text` says once `edit` is made: that value changed and nothing else.
+fn wanted(text: &str, edit: &Edit) -> Option<Table> {
+    let mut table = table_of(text)?;
+    match edit {
+        Edit::Set {
+            section,
+            key,
+            value,
+        } => {
+            let value = format!("v = {value}").parse::<Table>().ok()?.remove("v")?;
+            table
+                .entry(*section)
+                .or_insert_with(|| Table::new().into())
+                .as_table_mut()?
+                .insert((*key).to_owned(), value);
+        }
+        Edit::Remove { section, key } => {
+            if let Some(s) = table.get_mut(*section).and_then(|s| s.as_table_mut()) {
+                s.remove(*key);
+                if s.is_empty() {
+                    table.remove(*section);
+                }
+            }
+        }
+    }
+    Some(table)
+}
+
+/// `edit` made in `text` at the places the parser gives, for a section that is there; the
+/// rest of the text, comments too, stays as it was.
+fn in_place(text: &str, edit: &Edit) -> Option<String> {
+    let (Edit::Set { section, key, .. } | Edit::Remove { section, key }) = edit;
+    let document = DeTable::parse(text).ok()?;
+    let (name, table) = document
+        .get_ref()
+        .iter()
+        .find(|(k, _)| k.get_ref() == section)?;
+    let entries = table.get_ref().as_table()?;
+    let found = entries
+        .iter()
+        .find(|(k, _)| k.get_ref() == key)
+        .map(|(k, v)| (k.span(), v.span()));
+    let inline = text.get(table.span())?.starts_with('{');
+    let line_start = |at: usize| Some(text.get(..at)?.rfind('\n').map_or(0, |n| n + 1));
+    let line_end = |at: usize| {
+        Some(
+            text.get(at..)?
+                .find('\n')
+                .map_or(text.len(), |n| at + n + 1),
+        )
+    };
+    let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
+
+    let (place, new) = match (edit, found) {
+        (Edit::Set { value, .. }, Some((_, old))) => (old, value.clone()),
+        (Edit::Set { value, .. }, None) if inline => {
+            let first = table.span().start + 1;
+            let comma = if entries.is_empty() { " " } else { "," };
+            (first..first, format!(" {key} = {value}{comma}"))
+        }
+        (Edit::Set { value, .. }, None) => {
+            // Above the first of the section's dotted keys.
+            let start = line_start(name.span().start)?;
+            (start..start, format!("{section}.{key} = {value}{newline}"))
+        }
+        (Edit::Remove { .. }, None) => return Some(text.to_owned()),
+        (Edit::Remove { .. }, Some((k, v))) if inline => {
+            // With the comma after it, or the one before the last.
+            let after = text.get(v.end..)?.trim_start();
+            let place = match after.strip_prefix(',') {
+                Some(rest) => k.start..text.len() - rest.trim_start().len(),
+                None => {
+                    let before = text.get(..k.start)?;
+                    let kept = before.trim_end().strip_suffix(',').unwrap_or(before);
+                    kept.len()..v.end
+                }
+            };
+            (place, String::new())
+        }
+        (Edit::Remove { .. }, Some((k, v))) => {
+            (line_start(k.start)?..line_end(v.end)?, String::new())
+        }
+    };
+    let mut out = text.to_owned();
+    out.replace_range(place, &new);
+    Some(out)
 }
 
 /// Writes `text` to a new file at `path` and flushes it to the disk before returning, so the
@@ -436,6 +548,9 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&file).expect("read"),
             "[recording]\nfps = 50 # mine\n\n[general]\npaused = true\n"
+        );
+    }
+
     /// A section the user wrote with dotted keys, as an inline table or under a quoted name
     /// takes a changed, a new and a removed value; comments, keys Facet doesn't know and the
     /// line endings stay.
@@ -495,9 +610,6 @@ mod tests {
                 assert_eq!(text, want, "{edit:?} on {before:?}");
             }
         }
-    }
-
-        );
     }
 
     #[test]
