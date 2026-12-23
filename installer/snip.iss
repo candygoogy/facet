@@ -60,7 +60,8 @@ WizardStyle=modern dynamic
 Compression=lzma2
 SolidCompression=yes
 OutputBaseFilename=facet-setup-{#AppVersion}
-; A running Core is asked to quit in PrepareToInstall; Restart Manager closes anything else
+; A running Core is asked to quit in PrepareToInstall (left to Restart Manager in a Setup
+; started with "Run as administrator", see HandElevated); Restart Manager closes anything else
 ; that holds a file of [Files] or [InstallDelete] (an open window of an old snip-ui.exe, say;
 ; facet-video.exe, whose recording then ends as a fragmented clip that still plays).
 ; Core is started again by [Run], not by Restart Manager.
@@ -92,11 +93,11 @@ Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\Facet"; Filename: "{app}\facet-ui.exe"; Parameters: "home"; WorkingDir: "{app}"; AppUserModelID: "{#AppUserModelID}"; AppUserModelToastActivatorCLSID: "{#ToastActivatorCLSID}"
 
 [Run]
-; Core starts at once, with the credentials of the user who started Setup. Never as
-; administrator: runasoriginaluser has no effect when Setup itself was started with "Run as
-; administrator" (Inno Setup's [Run] documentation), so such a Setup leaves the start to the
-; Start menu entry.
-Filename: "{app}\facet.exe"; Flags: nowait runasoriginaluser; Check: not IsAdmin
+; Core starts at once, with the credentials of the user who started Setup. Never with more
+; rights than the user's other programs: runasoriginaluser has no effect when Setup itself was
+; started with "Run as administrator" (Inno Setup's [Run] documentation), so such a Setup
+; leaves the start to the Start menu entry.
+Filename: "{app}\facet.exe"; Flags: nowait runasoriginaluser; Check: not HandElevated
 
 [Code]
 const
@@ -105,6 +106,11 @@ const
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}_is1';
   { The program folder's name under the working name. }
   LegacyFolderName = 'snip';
+  { Windows' GetTokenInformation: the right to ask, what is asked, and the answer for an
+    account whose programs all run with the same rights. }
+  TOKEN_QUERY = $0008;
+  TokenElevationType = 18;
+  TokenElevationTypeDefault = 1;
 
 var
   DeleteSettings: Boolean;
@@ -112,6 +118,37 @@ var
   { The folder of the copy installed before this Setup ran, from its uninstall entry, without
     a trailing backslash; empty when there is none. }
   PreviousDir: String;
+
+function GetCurrentProcess(): THandle;
+external 'GetCurrentProcess@kernel32.dll stdcall';
+function OpenProcessToken(Process: THandle; Access: DWORD; var Token: THandle): BOOL;
+external 'OpenProcessToken@advapi32.dll stdcall';
+function GetTokenInformation(Token: THandle; InfoClass: Integer; var Info: DWORD; Size: DWORD; var Needed: DWORD): BOOL;
+external 'GetTokenInformation@advapi32.dll stdcall';
+function CloseHandle(Handle: THandle): BOOL;
+external 'CloseHandle@kernel32.dll stdcall';
+
+{ True when Setup or the uninstaller was started with "Run as administrator" (or from an
+  administrator terminal) by an account whose programs otherwise run with fewer rights.
+  Nothing from the user's own folders is started then: it would run with the higher rights.
+  False without administrator rights, and for an account that has no lower level (User
+  Account Control off, the built-in Administrator, a build server), where everything goes on
+  as usual. When Windows does not say which it is, administrator rights count as raised. }
+function HandElevated(): Boolean;
+var
+  Token: THandle;
+  Kind, Needed: DWORD;
+begin
+  Result := IsAdmin();
+  if not Result then
+    Exit;
+  if not OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, Token) then
+    Exit;
+  Kind := 0;
+  if GetTokenInformation(Token, TokenElevationType, Kind, 4, Needed) then
+    Result := Kind <> TokenElevationTypeDefault;
+  CloseHandle(Token);
+end;
 
 function InitializeSetup(): Boolean;
 begin
@@ -155,11 +192,17 @@ end;
 
 { Asks a running Core to quit, through the copy installed before (an old snip.exe) and this
   install's facet.exe, and waits up to 5 s for it to end, so its files can be replaced or
-  deleted. Either exe reaches the same Core: the single instance kept its name. }
+  deleted. Either exe reaches the same Core: the single instance kept its name.
+  A hand-elevated Setup starts neither (HandElevated): Restart Manager closes Core then. }
 procedure QuitCore();
 var
   Waited: Integer;
 begin
+  if HandElevated() then
+  begin
+    Log('Started as administrator: a running Core is left to Restart Manager');
+    Exit;
+  end;
   if PreviousDir <> '' then
     AskCoreToQuit(AddBackslash(PreviousDir) + 'snip.exe');
   AskCoreToQuit(ExpandConstant('{app}\facet.exe'));
