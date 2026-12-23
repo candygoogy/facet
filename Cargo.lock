@@ -5022,6 +5022,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "snip-stitch"
+version = "0.5.0"
+
+[[package]]
 name = "snip-text"
 version = "0.5.0"
 dependencies = [
