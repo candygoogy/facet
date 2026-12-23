@@ -3510,6 +3510,36 @@ impl Overlay {
         })
     }
 
+    /// What Start would record now, once the selection has settled (no drag and no handle
+    /// held), on the Record side or in combined capture mode: lets Core have the helper make
+    /// its encoder for this size before Start. `None` otherwise, and while the state is in
+    /// use. Reads only.
+    pub fn settled_record_selection(&self) -> Option<crate::record_flow::RecordSelection> {
+        let s = self.state.try_borrow().ok()?;
+        let session = s.session.as_ref()?;
+        let combined = matches!(
+            session.mode,
+            SessionMode::Snip {
+                unified_overlay: true,
+                ..
+            }
+        );
+        if !(session.is_recording() || combined) {
+            return None;
+        }
+        let sel = &session.selection;
+        if sel.dragging_anchor().is_some()
+            || sel.adjusting().is_some()
+            || sel.dragging_rect().is_some()
+            || sel.mode() == Mode::Freeform
+        {
+            return None;
+        }
+        let region = sel.region()?;
+        let monitors = s.layout.monitors().iter().map(|m| m.bounds).collect();
+        record::record_selection(region, sel.mode(), sel.picked_window(), monitors)
+    }
+
     /// Whether the last `OverlayResult::Record` came from the dedicated Record Start bar
     /// (`true`) or from combined capture mode (`false`).
     pub fn take_record_from_start_bar(&mut self) -> bool {

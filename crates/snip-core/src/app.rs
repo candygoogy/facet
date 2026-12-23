@@ -4416,6 +4416,14 @@ impl App {
         });
         let offered = self.settings.recording_offered();
         self.recorder.sync_ahead(open, record_ready, offered);
+        if open && record_ready && offered {
+            let settled = self
+                .overlay
+                .as_ref()
+                .and_then(crate::overlay_window::Overlay::settled_record_selection);
+            self.recorder
+                .expect(settled.as_ref(), self.settings.recording.fps);
+        }
     }
 
     fn say_already_running(&mut self) {

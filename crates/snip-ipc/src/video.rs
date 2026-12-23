@@ -332,6 +332,15 @@ pub enum VideoRequest {
     },
     /// Core is quitting: stop and keep the file.
     Finish,
+    /// What Start would record now (the overlay's settled selection), sent to a helper
+    /// started ahead before the job: it makes its encoder for that size meanwhile. Only a
+    /// hint; the job decides.
+    Expect {
+        /// What would be recorded.
+        target: Target,
+        /// Frames per second: 30 or 60.
+        fps: u8,
+    },
 }
 
 /// The helper's answer.
