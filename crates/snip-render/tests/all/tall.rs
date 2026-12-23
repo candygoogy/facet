@@ -287,6 +287,15 @@ fn drawing_across_the_edges(size: Size, on_cut: bool) -> Document {
 /// enough for one target), both cut to the rows the small one has all the blurs' input for
 /// (they read at most ~100 rows round them); the largest difference.
 fn banded_against_one_pass(doc: &Document) -> (u8, usize) {
+    let (banded, one) = banded_and_one_pass(doc);
+    worst(&banded, &one)
+}
+
+/// The first row of the pictures of [`banded_and_one_pass`].
+const FIRST_ROW: i32 = 12_288 - 250;
+
+/// The two pictures [`banded_against_one_pass`] compares: in bands, and in one pass.
+fn banded_and_one_pass(doc: &Document) -> (Bitmap, Bitmap) {
     let r = Renderer::new(Backend::Software).unwrap();
     let long = striped(20_000, false);
     let image = r.image(&long).unwrap();
@@ -306,19 +315,31 @@ fn banded_against_one_pass(doc: &Document) -> (u8, usize) {
     assert_eq!(part(&flat, plain), part(&long, plain));
     let near = rect(0, 12_288 - 400, 64, 16_384 + 400);
     let few = part(&long, near);
-    let out = rect(0, near.top + 150, 64, near.bottom - 150);
+    let out = rect(0, FIRST_ROW, 64, near.bottom - 150);
     let at = Point { x: 0, y: near.top };
     let one = flatten(&r, &few, doc, at, &Region::Rect(out)).unwrap();
-    worst(&part(&flat, out), &one)
+    (part(&flat, out), one)
 }
 
 #[test]
 fn a_tall_picture_flattens_with_its_drawing_as_one_pass_over_the_same_rows_does() {
     let doc = drawing_across_the_edges(Size { w: 64, h: 20_000 }, false);
-    // Exact but at a blurred box's feathered edge (see
-    // `flatten::tests::a_flattening_in_bands_gives_the_pixels_of_one_pass`).
-    let (diff, at) = banded_against_one_pass(&doc);
-    assert!(diff <= 3, "{diff} at pixel {at}");
+    let (banded, one) = banded_and_one_pass(&doc);
+    // Inside the blur's and the pixelation's boxes, hidden the same to a level.
+    let [first, second] = BAND_EDGES.map(|e| e as i32 - FIRST_ROW);
+    for box_ in [
+        rect(4, first - 37, 30, first + 61),
+        rect(30, second - 50, 60, second + 45),
+    ] {
+        let (diff, at) = worst(&part(&banded, box_), &part(&one, box_));
+        assert!(diff <= 1, "{diff} at pixel {at} inside a box");
+    }
+    // A few levels at the blurred box's feathered edge, whose opacity gradient Direct2D works
+    // out a level or so otherwise at another place on the target (see
+    // `flatten::tests::a_flattening_in_bands_gives_the_pixels_of_one_pass`): the further
+    // the blur is from the picture there, the more it shows.
+    let (diff, at) = worst(&banded, &one);
+    assert!(diff <= 4, "{diff} at pixel {at}");
 }
 
 #[test]

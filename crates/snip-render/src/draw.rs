@@ -1507,11 +1507,12 @@ mod tests {
         let _id1 = doc.add(blur_obj(20.0, 20.0, 120.0, 100.0, BlurLook::Blur));
         let id2 = doc.add(blur_obj(480.0, 340.0, 580.0, 420.0, BlurLook::Blur));
 
-        // Frame 1: two disjoint blurs over plain backing. Each blur allocates only its own
-        // output scratch bitmap (2 total), with zero union scratch bitmap.
+        // Frame 1: two disjoint blurs over plain backing. Each blur keeps its own output
+        // bitmap; the small one its block means pass through is shared (3 total), with zero
+        // union scratch bitmap.
         let frame1 = render_doc(&r, &mut target, &bg_img, &doc, None, None);
         assert_eq!(target.res.scratch.made(), 2);
-        assert_eq!(target.res.scratch.created(), 2);
+        assert_eq!(target.res.scratch.created(), 3);
 
         // Frame 2: dragging blur #2 (unstamped `in_progress`, `hidden = Some(id2)`).
         // Blur #1 must stay cached (`made` rises by 1, not 2), and pixels must match a fresh

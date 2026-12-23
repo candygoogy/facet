@@ -9,9 +9,12 @@
 //! own coverage (alpha) and made opaque, so nothing from past the crop (or past the
 //! picture's edge) comes in and the edges do not darken:
 //!
-//! - Blur: Direct2D's Gaussian blur, standard deviation [`blur_sigma`], of the picture
-//!   around the box too (the box grown by [`blur_reach`], three standard deviations), so a
-//!   colour at the edge does not smear across it. Inside the box it
+//! - Blur: the picture is first averaged in blocks of [`blur_block`] pixels (Pixelate's own
+//!   side at that strength) on a grid fixed to the picture, as Pixelate averages them; the
+//!   block means are blurred (Direct2D's Gaussian, [`blur_block_sigma`] blocks) and blown up
+//!   again smoothly (bicubic), so no block shows and what is saved never holds more than one
+//!   value a block, whatever the strength. The blocks read the picture around the box too
+//!   (the box grown by [`blur_reach`]). Moving the box moves no block. Inside the box it
 //!   is fully blurred; in a band [`blur_feather`] wide outside it the blurred picture fades
 //!   into the sharp one (an alpha ramp from 1 at the box to 0 at the band's outer edge, on
 //!   smoothstep, round at the corners), so the edge melts into the picture. The band shows
@@ -25,19 +28,24 @@
 //! Intermediate results are 16-bit floating point, so a corner block cut down to one pixel
 //! keeps its colour through the division.
 
-use snip_draw::{Blur, BlurLook, blur_feather, blur_reach, blur_sigma, pixel_block};
+use snip_draw::{
+    Blur, BlurLook, blur_block, blur_block_sigma, blur_feather, blur_margin_blocks, blur_reach,
+    pixel_block,
+};
 use snip_geometry::{Point, Rect, RectF, Size};
 use snip_win::WinError;
 use windows::Win32::Foundation::E_UNEXPECTED;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_HARD,
-    D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F, D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED,
-    D2D1_COMPOSITE_MODE_SOURCE_COPY, D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_GRADIENT_STOP,
-    D2D1_PIXEL_FORMAT,
+    D2D_RECT_F, D2D_SIZE_U, D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_CUBIC,
+    D2D1_ALPHA_MODE_PREMULTIPLIED, D2D1_BORDER_MODE_HARD, D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F,
+    D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED, D2D1_COMPOSITE_MODE_SOURCE_COPY,
+    D2D1_COMPOSITE_MODE_SOURCE_OVER, D2D1_GRADIENT_STOP, D2D1_PIXEL_FORMAT,
 };
 use windows::Win32::Graphics::Direct2D::D2D1_ELLIPSE;
 use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1ColorMatrix, CLSID_D2D1ConvolveMatrix, CLSID_D2D1Crop, CLSID_D2D1GaussianBlur,
+    CLSID_D2D12DAffineTransform, D2D1_2DAFFINETRANSFORM_PROP_BORDER_MODE,
+    D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE, D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
     D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_BRUSH_PROPERTIES, D2D1_BUFFER_PRECISION_16BPC_FLOAT, D2D1_COLORMATRIX_PROP_ALPHA_MODE,
     D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
@@ -49,11 +57,11 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_INTERPOLATION_MODE, D2D1_INTERPOLATION_MODE_LINEAR,
     D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_PROPERTY_PRECISION, D2D1_PROPERTY_TYPE, D2D1_PROPERTY_TYPE_BOOL, D2D1_PROPERTY_TYPE_ENUM,
-    D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_MATRIX_5X4, D2D1_PROPERTY_TYPE_UINT32,
-    D2D1_PROPERTY_TYPE_UNKNOWN, D2D1_PROPERTY_TYPE_VECTOR2, D2D1_PROPERTY_TYPE_VECTOR4,
-    D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Brush,
-    ID2D1DeviceContext, ID2D1Effect, ID2D1Image, ID2D1LinearGradientBrush,
-    ID2D1RadialGradientBrush, ID2D1RectangleGeometry, ID2D1RenderTarget,
+    D2D1_PROPERTY_TYPE_FLOAT, D2D1_PROPERTY_TYPE_MATRIX_3X2, D2D1_PROPERTY_TYPE_MATRIX_5X4,
+    D2D1_PROPERTY_TYPE_UINT32, D2D1_PROPERTY_TYPE_UNKNOWN, D2D1_PROPERTY_TYPE_VECTOR2,
+    D2D1_PROPERTY_TYPE_VECTOR4, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, ID2D1Bitmap1,
+    ID2D1BitmapBrush1, ID2D1Brush, ID2D1DeviceContext, ID2D1Effect, ID2D1Image,
+    ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1RectangleGeometry, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
@@ -81,12 +89,6 @@ const STEP: u32 = 256;
 const GROW: (u32, u32) = (3, 2);
 /// Direct2D's largest bitmap side on feature level 10 and up.
 const MAX_SIDE: u32 = 16_384;
-/// A blur's input is aligned to this many picture pixels, so the screen (which paints
-/// parts) and the copy (which paints the whole) blur the same pixels the same way.
-const ALIGN: i32 = 16;
-/// Picture pixels a blurred pixel reads beyond three standard deviations (Direct2D's
-/// kernel radius), for its scaling at large radii.
-const SLACK: i32 = 32;
 /// How many stops approximate smoothstep in the feather band's gradients.
 const FEATHER_STOPS: u16 = 9;
 
@@ -166,6 +168,8 @@ impl Scratch {
 struct Effects {
     crop: ID2D1Effect,
     blur: ID2D1Effect,
+    /// Blows a blur's block means up to the blocks' size.
+    enlarge: ID2D1Effect,
     across: ID2D1Effect,
     down: ID2D1Effect,
     opaque: ID2D1Effect,
@@ -239,19 +243,9 @@ pub(crate) fn input_area(b: &Blur, rect: Rect, out: Rect) -> Option<Rect> {
     let out = out.intersect(&paint_rect(b)?)?;
     let wanted = match b.look {
         BlurLook::Blur => {
-            let reach = (3.0 * blur_sigma(b.strength)).ceil() as i32 + SLACK;
-            let grown = Rect {
-                left: out.left - reach,
-                top: out.top - reach,
-                right: out.right + reach,
-                bottom: out.bottom + reach,
-            };
-            Rect {
-                left: grown.left.div_euclid(ALIGN) * ALIGN,
-                top: grown.top.div_euclid(ALIGN) * ALIGN,
-                right: (grown.right + ALIGN - 1).div_euclid(ALIGN) * ALIGN,
-                bottom: (grown.bottom + ALIGN - 1).div_euclid(ALIGN) * ALIGN,
-            }
+            let n = blur_block_side(b);
+            let margin = n * blur_margin_blocks(b.strength) as i32;
+            grid(PICTURE_GRID, grow(out, margin), n)
         }
         BlurLook::Pixelate => grid(rect, out, block(b)),
     };
@@ -261,6 +255,20 @@ pub(crate) fn input_area(b: &Blur, rect: Rect, out: Rect) -> Option<Rect> {
 fn block(b: &Blur) -> i32 {
     i32::try_from(pixel_block(b.strength)).unwrap_or(1).max(1)
 }
+
+/// The side of the blocks blur `b` averages first ([`blur_block`]).
+fn blur_block_side(b: &Blur) -> i32 {
+    i32::try_from(blur_block(b.strength)).unwrap_or(1).max(1)
+}
+
+/// What a blur's blocks are aligned to: the picture's top left, so moving a box moves no
+/// block and two boxes over one place average the same blocks.
+const PICTURE_GRID: Rect = Rect {
+    left: 0,
+    top: 0,
+    right: 0,
+    bottom: 0,
+};
 
 /// The whole blocks of side `n` (aligned to `rect`'s top left) that `out` touches.
 fn grid(rect: Rect, out: Rect, n: i32) -> Rect {
@@ -290,13 +298,13 @@ pub(crate) fn paint_obscured(
     let input = input_area(b, rect, out)?;
     let fx = p.effects()?;
     let made = match b.look {
-        BlurLook::Blur => blurred(p, &fx, under, at, b, input, out).map(|o| {
+        BlurLook::Blur => blurred(p, &fx, under, at, b, rect, input, out).map(|o| {
             o.map(|mut o| {
                 o.feather = Some((rect, blur_feather(b.strength)));
                 o
             })
         }),
-        BlurLook::Pixelate => pixelated(p, &fx, under, at, block(b), rect, input, out),
+        BlurLook::Pixelate => pixelated(p, &fx, under, at, block(b), rect, input, out, false),
     };
     // SAFETY: plain call on a live effect; the scratch bitmap is not held past the frame.
     unsafe { fx.crop.SetInput(0, None::<&ID2D1Image>, false) };
@@ -329,34 +337,61 @@ fn crop(fx: &Effects, under: &ID2D1Image, at: Point, input: Rect) -> windows::co
     )
 }
 
+/// Blur `b` (its box `rect`) for the pixels `out`: the blocks of `input` (whole blocks of
+/// the picture's grid) averaged as [`pixelated`] averages them, those means blurred, then
+/// blown up to the blocks' size with bicubic sampling into `out`. Only the block means reach
+/// the result.
+#[allow(clippy::too_many_arguments, reason = "one blur's full description")]
 fn blurred(
     p: &mut Painter<'_>,
     fx: &Effects,
     under: &ID2D1Image,
     at: Point,
     b: &Blur,
+    rect: Rect,
     input: Rect,
     out: Rect,
 ) -> windows::core::Result<Option<Obscured>> {
-    crop(fx, under, at, input)?;
+    let n = blur_block_side(b);
+    // Aligned to the picture's grid; its size (the box's) picks the way the means are made,
+    // the same for every part of the box repainted.
+    let anchor = rect.translate(-rect.left.rem_euclid(n), -rect.top.rem_euclid(n));
+    let Some(means) = pixelated(p, fx, under, at, n, anchor, input, input, true)? else {
+        return Ok(None);
+    };
     set_float(
         &fx.blur,
         D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION.0,
-        blur_sigma(b.strength),
+        blur_block_sigma(b.strength),
     )?;
-    // SAFETY: plain calls on live effects of one device.
+    set(
+        &fx.enlarge,
+        D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX.0,
+        D2D1_PROPERTY_TYPE_MATRIX_3X2,
+        &floats6(&[n as f32, 0.0, 0.0, n as f32, 0.0, 0.0]),
+    )?;
+    // One block mean a pixel, weighted by how much of the block there is: past the picture
+    // there is nothing, and the division by coverage, last, takes that out.
+    // SAFETY: plain calls on live effects of one device; the means bitmap is detached below.
     let image = unsafe {
-        fx.blur.SetInput(0, &fx.crop.GetOutput()?, false);
-        fx.opaque.SetInput(0, &fx.blur.GetOutput()?, false);
+        fx.blur.SetInput(0, &means.bitmap, false);
+        fx.enlarge.SetInput(0, &fx.blur.GetOutput()?, false);
+        fx.opaque.SetInput(0, &fx.enlarge.GetOutput()?, false);
         fx.opaque.GetOutput()?
     };
     let used = out.size();
-    let Some(bitmap) = p.scratch(used) else {
+    let bitmap = p.scratch(used);
+    let drawn = bitmap.as_ref().is_some_and(|bitmap| {
+        p.paint_bitmap(bitmap, out_origin(out), |ctx| {
+            draw_image(ctx, &image, out_origin(means.dest), out_origin(out));
+        })
+    });
+    // SAFETY: detach the means so the effect graph does not keep the scratch bitmap.
+    unsafe { fx.blur.SetInput(0, None::<&ID2D1Image>, false) };
+    p.give_back(means.bitmap);
+    let Some(bitmap) = bitmap else {
         return Ok(None);
     };
-    let drawn = p.paint_bitmap(&bitmap, out_origin(out), |ctx| {
-        draw_image(ctx, &image, at, out_origin(out));
-    });
     if !drawn {
         p.give_back(bitmap);
         return Ok(None);
@@ -371,6 +406,9 @@ fn blurred(
     }))
 }
 
+/// The mean of each block of side `n` (aligned to `rect`'s top left) that `out` touches, one
+/// pixel a block: of the block's pixels in `input`, opaque; or, `weighted`, scaled by how
+/// much of the block those are (premultiplied by that coverage), nothing where there are none.
 #[allow(clippy::too_many_arguments, reason = "one blur's full description")]
 fn pixelated(
     p: &mut Painter<'_>,
@@ -381,6 +419,7 @@ fn pixelated(
     rect: Rect,
     input: Rect,
     out: Rect,
+    weighted: bool,
 ) -> windows::core::Result<Option<Obscured>> {
     crop(fx, under, at, input)?;
     let g = grid(rect, out, n);
@@ -449,8 +488,7 @@ fn pixelated(
         let image = unsafe {
             fx.across.SetInput(0, &fx.crop.GetOutput()?, false);
             fx.down.SetInput(0, &fx.across.GetOutput()?, false);
-            fx.opaque.SetInput(0, &fx.down.GetOutput()?, false);
-            fx.opaque.GetOutput()?
+            block_means(fx, weighted)?
         };
         let means_at = Point {
             x: g.left - 1,
@@ -574,8 +612,7 @@ fn pixelated(
     // SAFETY: plain calls on live effects of one device; `horiz` is detached right after.
     let opaque_out = unsafe {
         fx.down.SetInput(0, &horiz, false);
-        fx.opaque.SetInput(0, &fx.down.GetOutput()?, false);
-        fx.opaque.GetOutput()?
+        block_means(fx, weighted)?
     };
     let drawn_v = p.paint_bitmap(&small, Point { x: 0, y: 0 }, |ctx| {
         // SAFETY: live device context between BeginDraw and EndDraw; disjoint 1-pixel rows.
@@ -614,6 +651,18 @@ fn pixelated(
         blocks: true,
         feather: None,
     }))
+}
+
+/// The output of `fx.down`, divided by its coverage unless `weighted` ([`pixelated`]).
+fn block_means(fx: &Effects, weighted: bool) -> windows::core::Result<ID2D1Image> {
+    // SAFETY: plain calls on live effects of one device.
+    unsafe {
+        if weighted {
+            return fx.down.GetOutput();
+        }
+        fx.opaque.SetInput(0, &fx.down.GetOutput()?, false);
+        fx.opaque.GetOutput()
+    }
 }
 
 fn out_origin(r: Rect) -> Point {
@@ -936,9 +985,16 @@ impl Painter<'_> {
             ctx.SetTarget(bitmap);
         }
         self.set_transform([1.0, 0.0, 0.0, 1.0, -origin.x as f32, -origin.y as f32]);
+        // SAFETY: a plain query on a live bitmap.
+        let size = unsafe { bitmap.GetPixelSize() };
+        let outer = self.offscreen_size.replace(Size {
+            w: size.width,
+            h: size.height,
+        });
         // SAFETY: `bitmap` is the active target between BeginDraw and EndDraw.
         unsafe { ctx.Clear(None) };
         paint(self);
+        self.offscreen_size = outer;
         // SAFETY: as above: the old target, clips and transform come back.
         unsafe { ctx.SetTarget(&before) };
         self.set_transform([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
@@ -1182,11 +1238,19 @@ fn make_effects(ctx: &ID2D1DeviceContext) -> windows::core::Result<Effects> {
     let fx = Effects {
         crop: effect(ctx, &CLSID_D2D1Crop)?,
         blur: effect(ctx, &CLSID_D2D1GaussianBlur)?,
+        enlarge: effect(ctx, &CLSID_D2D12DAffineTransform)?,
         across: effect(ctx, &CLSID_D2D1ConvolveMatrix)?,
         down: effect(ctx, &CLSID_D2D1ConvolveMatrix)?,
         opaque: effect(ctx, &CLSID_D2D1ColorMatrix)?,
     };
-    for e in [&fx.crop, &fx.blur, &fx.across, &fx.down, &fx.opaque] {
+    for e in [
+        &fx.crop,
+        &fx.blur,
+        &fx.enlarge,
+        &fx.across,
+        &fx.down,
+        &fx.opaque,
+    ] {
         set_enum(
             e,
             D2D1_PROPERTY_PRECISION.0,
@@ -1203,6 +1267,16 @@ fn make_effects(ctx: &ID2D1DeviceContext) -> windows::core::Result<Effects> {
         &fx.blur,
         D2D1_GAUSSIANBLUR_PROP_BORDER_MODE.0,
         D2D1_BORDER_MODE_SOFT.0,
+    )?;
+    set_enum(
+        &fx.enlarge,
+        D2D1_2DAFFINETRANSFORM_PROP_BORDER_MODE.0,
+        D2D1_BORDER_MODE_SOFT.0,
+    )?;
+    set_enum(
+        &fx.enlarge,
+        D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE.0,
+        D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_CUBIC.0,
     )?;
     for e in [&fx.across, &fx.down] {
         set_enum(
@@ -1251,6 +1325,14 @@ fn floats2(values: &[f32; 2]) -> [u8; 8] {
 
 fn floats4(values: &[f32; 4]) -> [u8; 16] {
     let mut out = [0u8; 16];
+    for (dst, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
+        *dst = v.to_ne_bytes();
+    }
+    out
+}
+
+fn floats6(values: &[f32; 6]) -> [u8; 24] {
+    let mut out = [0u8; 24];
     for (dst, v) in out.as_chunks_mut::<4>().0.iter_mut().zip(values) {
         *dst = v.to_ne_bytes();
     }
@@ -1343,7 +1425,7 @@ mod tests {
     }
 
     #[test]
-    fn blur_reads_three_deviations_and_more() {
+    fn blur_reads_whole_blocks_of_the_picture_round_each_pixel() {
         let s = Blur {
             rect: RectF {
                 left: -500.0,
@@ -1354,21 +1436,32 @@ mod tests {
             ..b(BlurLook::Blur, 1)
         };
         let rect = r(-500, -500, 500, 500);
+        // Strength 1: blocks of 9 on the picture's grid, four blocks round each pixel.
         let a = input_area(&s, rect, r(0, 0, 10, 10)).unwrap_or_default();
-        assert!(a.left <= -5 - SLACK && a.right >= 15 + SLACK, "{a:?}");
-        assert_eq!(a.left % ALIGN, 0);
-        assert_eq!(a.right % ALIGN, 0);
+        assert_eq!(a, r(-36, -36, 54, 54));
+        // Moved, the box reads the same blocks: they belong to the picture.
+        let moved = Blur {
+            rect: RectF {
+                left: -497.0,
+                top: -499.0,
+                right: 503.0,
+                bottom: 501.0,
+            },
+            ..s
+        };
+        let a2 = input_area(&moved, r(-497, -499, 503, 501), r(0, 0, 10, 10));
+        assert_eq!(a2, Some(a));
     }
 
     #[test]
     fn a_blur_paints_its_band_and_reads_round_its_box() {
-        // Strength 4: sigma 6.4, a band of 7, a reach of 20.
+        // Strength 4: a band of 7, a reach of 97.
         let s = b(BlurLook::Blur, 4);
         let rect = r(10, 20, 100, 60);
         assert_eq!(paint_rect(&s), Some(r(3, 13, 107, 67)));
         // The whole of it reads no further than the reach round the box.
         let a = input_area(&s, rect, r(-1000, -1000, 1000, 1000)).unwrap_or_default();
-        assert_eq!(a, r(-10, 0, 120, 80));
+        assert_eq!(a, r(-72, -72, 180, 144));
         // A pixelation paints and reads its box only.
         let px = b(BlurLook::Pixelate, 4);
         assert_eq!(paint_rect(&px), Some(rect));

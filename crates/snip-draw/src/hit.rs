@@ -382,7 +382,7 @@ mod tests {
 
     #[test]
     fn a_blur_paints_its_feather_band_but_is_hit_on_its_box() {
-        // Strength 4: sigma 6.4, a 7-pixel band, a reach of 20.
+        // Strength 4: a 7-pixel band, a reach of 97.
         let area = rect(100.0, 100.0, 200.0, 150.0);
         let b = Object::Blur(Blur {
             rect: area,

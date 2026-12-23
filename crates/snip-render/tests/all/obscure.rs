@@ -6,7 +6,7 @@
 
 use crate::common::{monitor, p, paint_offscreen, rect};
 use snip_draw::{
-    Blur, BlurLook, Color, Document, Object, Shape, ShapeKind, blur_feather, blur_reach,
+    Blur, BlurLook, Color, Document, Object, Shape, ShapeKind, blur_block, blur_feather,
     blur_sigma, pixel_block,
 };
 use snip_geometry::{
@@ -248,81 +248,136 @@ fn outside_the_rect_and_its_band_is_untouched() {
     }
 }
 
-/// The Gaussian blur of `base` at `x`, `y` with standard deviation `sigma`, reading only
-/// the pixels inside `reads` (weights renormalised), a plain Gaussian of the
-/// grown input: f64 on the CPU, three deviations each way.
-fn gaussian_at(base: &Bitmap, reads: Rect, sigma: f64, x: i32, y: i32) -> [f64; 3] {
-    let radius = (3.0 * sigma).ceil() as i32;
-    let mut sum = [0.0; 3];
-    let mut weight = 0.0;
-    for dy in -radius..=radius {
-        for dx in -radius..=radius {
-            let (sx, sy) = (x + dx, y + dy);
-            if !reads.contains(Point { x: sx, y: sy }) {
-                continue;
-            }
-            let w = (-(f64::from(dx * dx + dy * dy)) / (2.0 * sigma * sigma)).exp();
-            let px = base.pixel(sx as u32, sy as u32).unwrap();
-            for c in 0..3 {
-                sum[c] += w * f64::from(px[c]);
-            }
-            weight += w;
+/// `base` with the pixels of every block of side `n` (aligned to the picture's top left)
+/// turned half a turn inside their block: the same block means, a different picture.
+fn turned_in_blocks(base: &Bitmap, n: u32) -> Bitmap {
+    let size = base.size;
+    let mut out = Bitmap::new(size);
+    for y in 0..size.h {
+        for x in 0..size.w {
+            let (bx, by) = (x / n * n, y / n * n);
+            let (sx, sy) = (bx + n - 1 - (x - bx), by + n - 1 - (y - by));
+            let px = base.pixel(sx, sy).unwrap();
+            let at = ((y * size.w + x) * 4) as usize;
+            out.bgra[at..at + 4].copy_from_slice(&px);
         }
     }
-    sum.map(|v| v / weight)
+    out
+}
+
+/// The largest difference of any colour channel between `a` and `b` inside `r`.
+fn worst_inside(a: &Bitmap, b: &Bitmap, r: Rect) -> u8 {
+    let mut worst = 0;
+    for y in r.top as u32..r.bottom as u32 {
+        for x in r.left as u32..r.right as u32 {
+            let (p, q) = (a.pixel(x, y).unwrap(), b.pixel(x, y).unwrap());
+            for c in 0..3 {
+                worst = worst.max(p[c].abs_diff(q[c]));
+            }
+        }
+    }
+    worst
 }
 
 #[test]
-fn inside_the_box_is_the_gaussian_of_the_picture_round_it() {
-    // The blur reads the picture around its box (grown by three
-    // deviations, kept to the picture), so inside it equals the plain Gaussian of that.
+fn a_blur_keeps_nothing_of_the_picture_but_its_block_means() {
+    // Two pictures whose blocks have the same means but whose pixels differ everywhere:
+    // inside the box the blur shows the same, so nothing finer than a block (Pixelate's at
+    // that strength) can be read back from it.
     let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 140, h: 110 };
+    for strength in [1u8, snip_draw::BLUR_DEFAULT_STRENGTH, 10] {
+        let n = blur_block(strength);
+        assert!(n >= pixel_block(strength));
+        // Whole blocks only, so no block is cut by the picture's edge.
+        let size = Size {
+            w: n * 12,
+            h: n * 9,
+        };
+        let a = varied(size);
+        let b = turned_in_blocks(&a, n);
+        assert_ne!(a.bgra, b.bgra);
+        let rect = rect(
+            n as i32 * 3 + 5,
+            n as i32 * 2 + 3,
+            n as i32 * 9 - 4,
+            n as i32 * 7 - 2,
+        );
+        let d = doc(
+            size,
+            vec![blur(RectF::from(rect), BlurLook::Blur, strength)],
+        );
+        let (fa, fb) = (flat(&r, &a, &d), flat(&r, &b, &d));
+        // Sums of the same values in another order, kept in 16-bit floats: a level at most.
+        let worst = worst_inside(&fa, &fb, rect);
+        assert!(worst <= 1, "strength {strength}: off by {worst}");
+    }
+}
+
+#[test]
+fn a_blur_over_the_picture_s_edge_mixes_in_nothing_from_past_it() {
+    // One colour everywhere stays that colour: the blocks past the picture's edge are empty,
+    // not black, and those the edge cuts count for what they hold.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 205, h: 131 };
+    let mut base = Bitmap::new(size);
+    for px in base.bgra.as_chunks_mut::<4>().0 {
+        *px = [200, 180, 220, 255];
+    }
+    for strength in [1u8, 3, 6, 10] {
+        for (x0, y0) in [(0.0, 0.0), (6.0, 9.0), (-40.0, -70.0)] {
+            let box_ = rf(x0, y0, 205.0 - x0, 131.0 - y0);
+            let f = flat(
+                &r,
+                &base,
+                &doc(size, vec![blur(box_, BlurLook::Blur, strength)]),
+            );
+            let worst = worst_inside(&f, &base, rect(0, 0, 205, 131));
+            assert!(
+                worst <= 2,
+                "strength {strength}, box from {x0},{y0}: off by {worst}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_blur_moved_shows_the_same_where_it_still_covers() {
+    // The blocks belong to the picture, not to the box: a box moved by a few pixels averages
+    // the same blocks, so nothing new shows through its moving edge or middle.
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 320, h: 240 };
     let base = varied(size);
-    let strength = 4u8;
-    let rect = rect(12, 30, 96, 80);
-    let d = doc(
-        size,
-        vec![blur(RectF::from(rect), BlurLook::Blur, strength)],
-    );
-    let f = flat(&r, &base, &d);
-    let reach = blur_reach(strength) as i32;
-    let picture = Rect {
-        left: 0,
-        top: 0,
-        right: size.w as i32,
-        bottom: size.h as i32,
+    let strength = snip_draw::BLUR_DEFAULT_STRENGTH;
+    let at = |dx: f32, dy: f32| {
+        doc(
+            size,
+            vec![blur(
+                rf(60.0 + dx, 50.0 + dy, 260.0 + dx, 190.0 + dy),
+                BlurLook::Blur,
+                strength,
+            )],
+        )
     };
-    let reads = Rect {
-        left: rect.left - reach,
-        top: rect.top - reach,
-        right: rect.right + reach,
-        bottom: rect.bottom + reach,
+    let still = flat(&r, &base, &at(0.0, 0.0));
+    for (dx, dy) in [(5.0, 0.0), (0.0, 7.0), (-11.0, 3.0)] {
+        let moved = flat(&r, &base, &at(dx, dy));
+        let both = rect(
+            60 + (dx as i32).max(0),
+            50 + (dy as i32).max(0),
+            260 + (dx as i32).min(0),
+            190 + (dy as i32).min(0),
+        );
+        let worst = worst_inside(&still, &moved, both);
+        assert!(worst <= 1, "moved by {dx},{dy}: off by {worst}");
     }
-    .intersect(&picture)
-    .unwrap();
-    let sigma = f64::from(blur_sigma(strength));
-    let mut worst = 0.0f64;
-    for y in (rect.top..rect.bottom).step_by(3) {
-        for x in (rect.left..rect.right).step_by(3) {
-            let want = gaussian_at(&base, reads, sigma, x, y);
-            let got = f.pixel(x as u32, y as u32).unwrap();
-            for c in 0..3 {
-                worst = worst.max((f64::from(got[c]) - want[c]).abs());
-            }
-        }
-    }
-    // Direct2D's balanced Gaussian (the faster one, kept for speed) comes within 2.1 of the
-    // exact one here; its quality mode within 1.4. Both are rounded to 8 bits.
-    assert!(worst <= 2.5, "off by {worst} from the Gaussian");
 }
 
 #[test]
-fn a_red_line_at_the_edge_tints_the_middle_no_more_than_the_gaussian() {
-    // Replaces the old "nothing bleeds in": a colour at the box's edge is read as a
-    // Gaussian reads it, it does not smear across the box.
+fn a_red_line_at_the_edge_tints_the_box_no_more_than_its_block() {
+    // Replaces "no more than the Gaussian": a colour at the box's edge reaches into it only
+    // through the mean of its block, and the middle, blocks away, not at all.
     let r = Renderer::new(Backend::Software).unwrap();
-    let size = Size { w: 200, h: 160 };
+    let size = Size { w: 320, h: 160 };
     let mut base = Bitmap::new(size);
     for y in 0..size.h {
         for x in 0..size.w {
@@ -336,30 +391,28 @@ fn a_red_line_at_the_edge_tints_the_middle_no_more_than_the_gaussian() {
             base.bgra[at..at + 4].copy_from_slice(&px);
         }
     }
-    for strength in [4u8, 10] {
+    for strength in [1u8, 4, 10] {
         let d = doc(
             size,
-            vec![blur(rf(40.0, 40.0, 160.0, 120.0), BlurLook::Blur, strength)],
+            vec![blur(rf(40.0, 40.0, 280.0, 120.0), BlurLook::Blur, strength)],
         );
         let f = flat(&r, &base, &d);
-        let sigma = f64::from(blur_sigma(strength));
+        let n = f64::from(blur_block(strength));
+        // The line's share of the block that holds it (the line sits in one block or two).
+        let share = 4.0 / n;
         for y in [60u32, 80, 100] {
-            // The middle of the box, 60 px from the line: no red at all.
-            let px = f.pixel(100, y).unwrap();
+            // The middle of the box, over 100 px from the line: no red at all.
+            let px = f.pixel(160, y).unwrap();
             assert!(
                 px[0] >= 254 && px[1] >= 254,
-                "strength {strength} at 100,{y}: {px:?}"
+                "strength {strength} at 160,{y}: {px:?}"
             );
-            // Near the edge it is no redder than the Gaussian of the line.
-            for x in [41u32, 44, 50] {
-                let d0 = f64::from(x) + 0.5 - 40.0;
-                let share = (-(d0 * d0) / (2.0 * sigma * sigma)).exp() * 4.0
-                    / (sigma * (2.0 * std::f64::consts::PI).sqrt());
+            for x in [41u32, 44, 50, 70] {
                 let px = f.pixel(x, y).unwrap();
                 let lost = 255.0 - f64::from(px[0]);
                 assert!(
                     lost <= 255.0 * share * 1.15 + 6.0,
-                    "strength {strength} at {x},{y}: {px:?}, Gaussian share {share}"
+                    "strength {strength} at {x},{y}: {px:?}, the line's share {share}"
                 );
             }
         }
@@ -406,10 +459,9 @@ fn the_default_blur_leaves_no_trace_of_text() {
         vec![blur(RectF::from(rect), BlurLook::Blur, strength)],
     );
     let f = flat(&r, &base, &d);
-    // Between two neighbours, the exact Gaussian of any picture differs by at most
-    // 255 / (sigma * sqrt(2 pi)) (10.6 levels at the default sigma, 9.6); Direct2D's
-    // balanced Gaussian adds up to 2.5 to each of the two
-    // (`inside_the_box_is_the_gaussian_of_the_picture_round_it`).
+    // Between two neighbours, a Gaussian of any picture as wide as the strength's own
+    // (`blur_sigma`) differs by at most 255 / (sigma * sqrt(2 pi)): 10.6 levels at the
+    // default sigma, 9.6. A blur of block means is softer still; 5 levels for rounding.
     let sigma = f64::from(blur_sigma(strength));
     let limit = 255.0 / (sigma * (2.0 * std::f64::consts::PI).sqrt()) + 5.0;
     let mut worst = (0.0f64, 0, 0);
@@ -983,6 +1035,84 @@ fn large_pixelate_tiled_repaint_from_blank_recomputes_and_matches_flatten() {
                     "strength {strength} tiled vs flatten at ({x},{y}): got {got:?}, want {want:?}"
                 );
             }
+        }
+    }
+}
+
+/// Text in four sizes, dark on light or light on dark: made up, for the blur pictures.
+fn text_picture(dark: bool) -> (Bitmap, Vec<Object>) {
+    let size = Size { w: 560, h: 220 };
+    let (paper, ink) = if dark {
+        (
+            [0x1e, 0x1e, 0x1e, 255],
+            Color {
+                r: 0xe8,
+                g: 0xe8,
+                b: 0xe8,
+                a: 255,
+            },
+        )
+    } else {
+        (
+            [255, 255, 255, 255],
+            Color {
+                r: 0x1a,
+                g: 0x1a,
+                b: 0x1a,
+                a: 255,
+            },
+        )
+    };
+    let mut base = Bitmap::new(size);
+    for px in base.bgra.as_chunks_mut::<4>().0 {
+        *px = paper;
+    }
+    let lines = [
+        (11u16, "Account 4821 7730 0192  Sort 60-14-07  Ref QX-58213"),
+        (14, "Invoice 2026-1188   Total due 1,375.90   Paid 0.00"),
+        (18, "jane.doe@example.com   +1 555 0142 3861"),
+        (26, "PIN 739205   Code 41 86 27"),
+    ];
+    let mut y = 14.0;
+    let objects = lines
+        .iter()
+        .map(|&(px, text)| {
+            let o = Object::Text(snip_draw::TextBox {
+                rect: rf(16.0, y, 548.0, y + f32::from(px) * 1.6),
+                text: text.into(),
+                style: snip_draw::LetterStyle {
+                    size: px,
+                    color: ink,
+                    ..Default::default()
+                },
+                plain: true,
+                ..Default::default()
+            });
+            y += f32::from(px) * 1.6 + 16.0;
+            o
+        })
+        .collect();
+    (base, objects)
+}
+
+#[test]
+#[ignore = "pictures: writes the blur's look at strengths 1, 3, 6 and 10 to SNIP_BLUR_PICTURES"]
+fn blur_pictures() {
+    let Some(dir) = std::env::var_os("SNIP_BLUR_PICTURES") else {
+        return;
+    };
+    let dir = std::path::PathBuf::from(dir);
+    let r = Renderer::new(Backend::Software).unwrap();
+    for dark in [false, true] {
+        let (base, text) = text_picture(dark);
+        for strength in [1u8, 3, 6, 10] {
+            // The box covers the text but its right end, so the sharp text and the band show.
+            let mut objects = text.clone();
+            objects.push(blur(rf(10.0, 8.0, 430.0, 212.0), BlurLook::Blur, strength));
+            let f = flat(&r, &base, &doc(base.size, objects));
+            let theme = if dark { "dark" } else { "light" };
+            snip_render::write_picture(&dir.join(format!("blur-{theme}-{strength:02}.png")), &f)
+                .unwrap();
         }
     }
 }

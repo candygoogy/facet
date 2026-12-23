@@ -280,10 +280,35 @@ pub fn blur_feather(strength: u8) -> f32 {
     blur_sigma(strength).max(4.0).ceil()
 }
 
-/// How far past its box a blur reads the picture, in whole picture pixels: three standard
-/// deviations, rounded up, so a colour at the edge does not smear across it.
+/// The least smoothing, in blocks, a blur gives its block means, so that no block shows.
+const BLOCK_SMOOTH_MIN: f32 = 0.5;
+
+/// The side of the blocks a blur averages before it blurs, in picture pixels: Pixelate's own
+/// at that strength ([`pixel_block`]), so a blurred area never keeps more of the picture
+/// than a pixelated one does (one value a block).
+pub fn blur_block(strength: u8) -> u32 {
+    pixel_block(strength)
+}
+
+/// The standard deviation of the blur over a blur's block means, in blocks: what brings the
+/// whole (the block's own averaging counting as `side / sqrt(12)`) to [`blur_sigma`], and at
+/// least [`BLOCK_SMOOTH_MIN`].
+pub fn blur_block_sigma(strength: u8) -> f32 {
+    let n = blur_block(strength) as f32;
+    let s = blur_sigma(strength);
+    ((s * s - n * n / 12.0).max(0.0).sqrt() / n).max(BLOCK_SMOOTH_MIN)
+}
+
+/// How many blocks around a pixel of a blur its value is made from: three deviations of the
+/// blur over the blocks, and two for their smooth enlargement (bicubic).
+pub fn blur_margin_blocks(strength: u8) -> u32 {
+    (3.0 * blur_block_sigma(strength)).ceil() as u32 + 2
+}
+
+/// How far past its box a blur reads the picture, in whole picture pixels: its band, then
+/// the blocks its outermost pixels are made from ([`blur_margin_blocks`]) and one more block.
 pub fn blur_reach(strength: u8) -> f32 {
-    (3.0 * blur_sigma(strength)).ceil()
+    blur_feather(strength) + (blur_block(strength) * (blur_margin_blocks(strength) + 1)) as f32
 }
 
 fn clamp_strength(s: u8) -> u8 {
@@ -324,7 +349,16 @@ mod tests {
         assert_eq!(blur_feather(1), 4.0);
         assert_eq!(blur_feather(4), 7.0);
         assert_eq!(blur_feather(10), 16.0);
-        assert_eq!(blur_reach(4), 20.0);
+        // Strength 4: blocks of 18, smoothed by half a block (the least), four blocks round
+        // each pixel; the reach is the band of 7 and five blocks.
+        assert_eq!(blur_block(4), 18);
+        assert_eq!(blur_block_sigma(4), 0.5);
+        assert_eq!(blur_margin_blocks(4), 4);
+        assert_eq!(blur_reach(4), 97.0);
+        // The blocks are never smaller than Pixelate's.
+        for s in 1..=10 {
+            assert!(blur_block(s) >= pixel_block(s));
+        }
         // Out of range counts as the nearest end.
         assert_eq!(pixel_block(0), 9);
         assert_eq!(blur_sigma(200), 16.0);
