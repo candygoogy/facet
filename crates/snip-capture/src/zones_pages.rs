@@ -17,6 +17,8 @@ pub(super) struct Part {
     pub parent: i32,
     pub control: u16,
     pub flags: u32,
+    /// Its row in the recording.
+    pub row: usize,
 }
 
 /// The recording `text` as a document node for [`edge`], and its parts, read as the page
@@ -122,6 +124,7 @@ pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
             parent: parent_kept.map_or(-1, |p| p as i32),
             control,
             flags,
+            row: i,
         });
     }
     // Children back into their parents, last first so each parent is complete when moved.
@@ -263,7 +266,7 @@ type Recorded = (&'static str, &'static str, &'static [([i32; 2], [i32; 4])]);
 
 /// Recorded public pages, pruned to the parts the walk reads (numbers only), with what a
 /// person would capture at points the earlier rules got wrong, in page DIP.
-const RECORDED: [Recorded; 5] = [
+const RECORDED: [Recorded; 6] = [
     // A consent wall over a news page: the wall, not the page behind it.
     (
         "news-consent-wall",
@@ -284,6 +287,17 @@ const RECORDED: [Recorded; 5] = [
             ([150, 30], [98, 21, 181, 45]),
             ([930, 90], [0, 0, 1585, 98]),
             ([730, 690], [424, 659, 1176, 774]),
+        ],
+    ),
+    // A forum's topic list scrolled under its sticky search field, with an empty dialog in
+    // the list.
+    (
+        "forum-sticky-search",
+        include_str!("zones_pages/forum-sticky-search.tree"),
+        &[
+            ([750, 30], [558, 8, 1031, 44]),
+            ([610, 14], [558, 8, 1031, 44]),
+            ([140, 30], [69, 7, 207, 45]),
         ],
     ),
     // An encyclopedia page scrolled: its body, one viewport tall, is offscreen.
@@ -348,117 +362,134 @@ fn recorded_pages_light_what_a_person_would_capture_at_every_scale() {
     assert!(misses.is_empty(), "\n{misses}");
 }
 
-/// The controls of `raw` (in the page or window `clip`, at `scale`) the page's overlap rules
-/// take off their own chain: on screen by their ancestors alone, and at the centre of what
-/// shows of them a level of the chain the wheel walks is them (or what they are one level
-/// with) in the tree without the rules (no Document). Each is `lost` when no point of what
-/// shows of it (a grid of 4 × 4 px cells) reaches it in the tree with the rules, and
-/// `aside` when one does but not the centre; each line with both chains at the centre.
-fn lost_controls(raw: &[RawPart], clip: Rect, scale: u32) -> (Vec<String>, Vec<String>) {
+/// Whether a level of the chain the wheel walks at `p` is `v` whole (or one level with it).
+fn reaches(tree: &ZoneTree, v: Rect, p: Point, scale: u32) -> bool {
     let z = ZoneScale::new(scale);
-    let plain: Vec<RawPart> = raw
+    let mut chain = tree.chain(p);
+    let _ = ZoneLevel::default().build(&mut chain, z);
+    chain
         .iter()
-        .map(|p| RawPart {
-            control: if p.control == DOCUMENT {
-                50_033
-            } else {
-                p.control
-            },
-            ..*p
-        })
-        .collect();
-    let tree = |raw: &[RawPart]| {
-        ZoneTree::at_scale(
-            clip,
-            snip_geometry::clip_parts_to_ancestors(clip, raw, z),
-            z,
-        )
-    };
-    let (ruled, bare) = (tree(raw), tree(&plain));
-    let levels = |tree: &ZoneTree, p: Point| {
-        let mut chain = tree.chain(p);
-        let _ = ZoneLevel::default().build(&mut chain, z);
-        chain
-    };
-    // The control itself, or what a rule left of it: its type, and its own edges but for
-    // those the level before it cuts, or a band above it. Something else lying inside it
-    // (a header's button over a hidden row) does not count.
-    let reaches = |tree: &ZoneTree, v: Rect, control: u16, p: Point| {
-        levels(tree, p).windows(2).any(|w| {
-            let (o, r) = (w[0].rect, w[1].rect);
-            // A wrapper with exactly its edges, or cut only at the top, merged into it.
-            let same = (r.left, r.right, r.bottom) == (v.left, v.right, v.bottom);
-            let piece = (same || w[1].control == control)
-                && (r.left == v.left || r.left == o.left && r.left > v.left)
-                && (r.right == v.right || r.right == o.right && r.right < v.right)
-                && (r.bottom == v.bottom || r.bottom == o.bottom && r.bottom < v.bottom)
-                && r.top >= v.top;
-            r.contains(p) && (piece || z.near(&r, &v))
-        })
-    };
-    let show = |tree: &ZoneTree, p: Point| {
-        levels(tree, p)
-            .iter()
-            .map(|l| {
-                let r = l.rect;
-                format!(
-                    "{:?}{} [{} {} {} {}]",
-                    l.kind, l.control, r.left, r.top, r.right, r.bottom
-                )
-            })
-            .collect::<Vec<_>>()
-            .join(" > ")
-    };
-    // What each part's children are clipped to, by its ancestors alone.
+        .any(|l| l.rect == v || z.near(&l.rect, &v) && l.rect.contains(p))
+}
+
+fn is_target(control: u16) -> bool {
+    matches!(
+        control,
+        50_000 | 50_002
+            ..=50_005 | 50_007 | 50_011 | 50_013 | 50_019 | 50_024 | 50_029 | 50_031 | 50_035
+    )
+}
+
+/// What its ancestors alone leave of each part of `raw` in `clip`; `None` for nothing.
+fn shown_parts(raw: &[RawPart], clip: Rect) -> Vec<Option<Rect>> {
     let mut clips: Vec<Option<Rect>> = Vec::with_capacity(raw.len());
-    let (mut lost, mut aside) = (Vec::new(), Vec::new());
     for (i, part) in raw.iter().enumerate() {
         let up = match part.parent {
             None => Some(clip),
             Some(q) if q < i => clips[q],
             Some(_) => None,
         };
-        let shown = up.filter(|_| !part.skip).and_then(|u| {
+        clips.push(up.filter(|_| !part.skip).and_then(|u| {
             if part.rect.is_empty() {
                 Some(u)
             } else {
                 part.rect.intersect(&u)
             }
-        });
-        clips.push(shown);
-        let control = matches!(
-            part.control,
-            50_000 | 50_002
-                ..=50_005 | 50_007 | 50_011 | 50_013 | 50_019 | 50_024 | 50_029 | 50_031 | 50_035
-        );
-        let Some(v) = shown.filter(|v| control && !part.rect.is_empty() && z.large_enough(v))
+        }));
+    }
+    clips
+}
+
+/// The trees of `raw` in `clip` as the readers build them, with the sticky header rule and
+/// without it, and the parts of the first.
+fn ruled_and_bare(raw: &[RawPart], clip: Rect, scale: u32) -> (ZoneTree, ZoneTree, Vec<Zone>) {
+    let z = ZoneScale::new(scale);
+    let mut ruled = snip_geometry::clip_parts_to_ancestors(clip, raw, z);
+    let mut bare = snip_geometry::clip_parts_without_bands(clip, raw, z);
+    crate::uia::filter_web_groups(&mut ruled, scale);
+    crate::uia::filter_web_groups(&mut bare, scale);
+    (
+        ZoneTree::at_scale(clip, ruled.iter().copied(), z),
+        ZoneTree::at_scale(clip, bare, z),
+        ruled,
+    )
+}
+
+/// The controls of `raw` the sticky header rule takes off the chain: reached whole without
+/// the rule at the centre of what shows of them, and not with it. One partly behind a
+/// header shows from the header down; only those wholly behind it are left out.
+fn lost_controls(raw: &[RawPart], clip: Rect, scale: u32) -> Vec<String> {
+    let z = ZoneScale::new(scale);
+    let (ruled, bare, parts) = ruled_and_bare(raw, clip, scale);
+    let mut lost = Vec::new();
+    for (i, (part, shown)) in raw.iter().zip(shown_parts(raw, clip)).enumerate() {
+        let Some(v) =
+            shown.filter(|v| is_target(part.control) && !part.rect.is_empty() && z.large_enough(v))
         else {
             continue;
         };
-        let p = Point {
-            x: v.left + (v.right - v.left) / 2,
-            y: v.top + (v.bottom - v.top) / 2,
-        };
-        if !reaches(&bare, v, part.control, p) || reaches(&ruled, v, part.control, p) {
+        let own = parts
+            .iter()
+            .find(|p| p.rect == v && p.control == part.control);
+        if own.is_some_and(|p| p.kind == ZoneKind::Covered) {
             continue;
         }
-        let elsewhere = (v.top..v.bottom)
-            .step_by(4)
-            .flat_map(|y| (v.left..v.right).step_by(4).map(move |x| Point { x, y }))
-            .any(|q| reaches(&ruled, v, part.control, q));
-        let line = format!(
-            "part {i} control {} {v:?}\n    with the rules: {}\n    without: {}",
-            part.control,
-            show(&ruled, p),
-            show(&bare, p)
-        );
-        if elsewhere {
-            aside.push(line);
-        } else {
-            lost.push(line);
+        let top = own.map_or(v.top, |p| p.from.max(v.top));
+        let p = Point {
+            x: v.left + (v.right - v.left) / 2,
+            y: top + (v.bottom - top) / 2,
+        };
+        if reaches(&bare, v, p, scale) && !reaches(&ruled, v, p, scale) {
+            lost.push(format!(
+                "part {i} control {} {v:?} at {p:?}\n    with: {:?}\n    without: {:?}",
+                part.control,
+                ruled.chain(p),
+                bare.chain(p)
+            ));
         }
     }
-    (lost, aside)
+    lost
+}
+
+/// The controls Chromium paints on top somewhere on the 20 DIP grid of `hits` (recorded
+/// parts by grid point, in the rows of the recording) that no such point reaches whole, with
+/// the sticky header rule and without it. This asks nothing of the trees, so a tree that
+/// lets the wrong thing win cannot excuse another.
+fn painted_but_lost(
+    raw: &[RawPart],
+    rows: &[usize],
+    hits: &[Vec<i64>],
+    clip: Rect,
+    scale: u32,
+) -> [Vec<usize>; 2] {
+    let z = ZoneScale::new(scale);
+    let (ruled, bare, _) = ruled_and_bare(raw, clip, scale);
+    let shown = shown_parts(raw, clip);
+    // Per control: whether it was reached with and without the rule.
+    let mut seen: std::collections::BTreeMap<usize, [bool; 2]> = Default::default();
+    for (gy, row) in hits.iter().enumerate() {
+        for (gx, &hit) in row.iter().enumerate() {
+            let at = [10 + gx as i32 * 20, 10 + gy as i32 * 20 + RENDERER[1]];
+            let p = to_point(at, scale);
+            let mut k = usize::try_from(hit)
+                .ok()
+                .and_then(|h| rows.binary_search(&h).ok());
+            while let Some(i) = k.filter(|&i| !is_target(raw[i].control)) {
+                k = raw[i].parent;
+            }
+            let Some(i) = k else { continue };
+            let Some(v) = shown[i].filter(|v| z.large_enough(v) && v.contains(p)) else {
+                continue;
+            };
+            let got = seen.entry(i).or_default();
+            got[0] |= reaches(&ruled, v, p, scale);
+            got[1] |= reaches(&bare, v, p, scale);
+        }
+    }
+    [0, 1].map(|w| {
+        let missing = seen.iter().filter(|(_, got)| !got[w]);
+        missing.map(|(&i, _)| i).collect()
+    })
 }
 
 /// Both readers' raw parts of `layout` at `scale`, each with what it is clipped to.
@@ -471,13 +502,13 @@ fn reader_raws(layout: &Layout, scale: u32) -> [(&'static str, Vec<RawPart>, Rec
 }
 
 #[test]
-fn no_overlap_rule_takes_a_control_on_screen_off_its_chain_in_the_recorded_pages() {
+fn no_sticky_header_takes_a_control_off_its_chain_in_the_recorded_pages() {
     let mut out = String::new();
     for (name, text, _) in RECORDED {
         let layout = layout_with(name, text, true);
         for scale in [100, 150, 200] {
             for (reader, raw, clip) in reader_raws(&layout, scale) {
-                for miss in lost_controls(&raw, clip, scale).0 {
+                for miss in lost_controls(&raw, clip, scale) {
                     let _ = writeln!(out, "{name} {scale}% {reader}: {miss}");
                 }
             }
@@ -486,8 +517,9 @@ fn no_overlap_rule_takes_a_control_on_screen_off_its_chain_in_the_recorded_pages
     assert!(out.is_empty(), "\n{out}");
 }
 
-/// [`no_overlap_rule_takes_a_control_on_screen_off_its_chain_in_the_recorded_pages`] over
-/// every recording `*.tree` in `SNIP_ZONE_PAGES`; the misses into `lost.txt` there.
+/// [`no_sticky_header_takes_a_control_off_its_chain_in_the_recorded_pages`] over every
+/// recording `*.tree` in `SNIP_ZONE_PAGES`, and where its `*.hit` is there, the controls
+/// Chromium paints that no point reaches; the misses into `lost.txt` there.
 #[test]
 #[ignore = "offline measurement: reads recorded pages from SNIP_ZONE_PAGES"]
 fn zone_pages_lose_no_control() {
@@ -502,7 +534,8 @@ fn zone_pages_lose_no_control() {
         .collect();
     names.sort();
     let (mut out, mut checked) = (String::new(), 0);
-    let (mut lost, mut aside, mut replay) = (0, 0, 0);
+    let (mut lost, mut replay) = (0, 0);
+    let (mut painted, mut painted_bare) = (0, 0);
     for path in names {
         let text = std::fs::read_to_string(&path).unwrap();
         let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
@@ -515,21 +548,45 @@ fn zone_pages_lose_no_control() {
         for scale in [100, 150, 200] {
             for (reader, raw, clip) in reader_raws(&layout, scale) {
                 checked += 1;
-                let (gone, off) = lost_controls(&raw, clip, scale);
+                let gone = lost_controls(&raw, clip, scale);
                 lost += gone.len();
-                aside += off.len();
                 for miss in gone {
                     let _ = writeln!(out, "{stem} {scale}% {reader} lost: {miss}");
                 }
-                for miss in off {
-                    let _ = writeln!(out, "{stem} {scale}% {reader} away from its centre: {miss}");
+                if reader != "page" {
+                    continue;
+                }
+                let Ok(hits) = std::fs::read_to_string(path.with_extension("hit")) else {
+                    continue;
+                };
+                let hits: Vec<Vec<i64>> = hits
+                    .lines()
+                    .map(|l| l.split_whitespace().map(|s| s.parse().unwrap()).collect())
+                    .collect();
+                let rows: Vec<usize> = document_of(&text, true).1.iter().map(|p| p.row).collect();
+                assert_eq!(rows.len(), raw.len(), "{stem}");
+                let [with, without] = painted_but_lost(&raw, &rows, &hits, clip, scale);
+                painted += with.len();
+                painted_bare += without.len();
+                for i in with {
+                    let by = if without.contains(&i) {
+                        ""
+                    } else {
+                        " by the rule"
+                    };
+                    let (r, control) = (page_dip(raw[i].rect, scale), raw[i].control);
+                    let _ = writeln!(
+                        out,
+                        "{stem} {scale}% painted but lost{by}: row {} control {control} {r:?}",
+                        rows[i]
+                    );
                 }
             }
         }
     }
     let _ = writeln!(
         out,
-        "states checked {checked}: lost {lost}, reachable only away from the centre {aside}, replays differing {replay}"
+        "states checked {checked}: lost {lost}, painted but lost {painted} (without the rule {painted_bare}), replays differing {replay}"
     );
     std::fs::write(dir.join("lost.txt"), &out).unwrap();
     assert_eq!((lost, replay), (0, 0), "\n{out}");

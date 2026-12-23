@@ -187,6 +187,7 @@ fn child_zones_of(layout: &Layout, scale: u32) -> Vec<Zone> {
             kind: ZoneKind::Child,
             depth: 1,
             raw_depth: 0,
+            from: i32::MIN,
             control: 0,
         })
         .collect()

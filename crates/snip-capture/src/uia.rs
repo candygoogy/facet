@@ -483,7 +483,7 @@ fn web_group(elem: &IUIAutomationElement) -> u16 {
 /// groups (48 DIP each way) inside documents. Filter after clipping so the
 /// wrapper still clips its contents and its buttons and labels stay reachable.
 /// Outside a document, a layout wrapper or a post is a plain Group again.
-fn filter_web_groups(parts: &mut Vec<Zone>, scale: u32) {
+pub(crate) fn filter_web_groups(parts: &mut Vec<Zone>, scale: u32) {
     let min_side = (48 * scale).div_ceil(100);
     let mut document = None;
     parts.retain_mut(|z| {
@@ -1001,6 +1001,7 @@ mod tests {
             rect: rect(0, 0, width, height),
             depth,
             raw_depth: 0,
+            from: i32::MIN,
             control,
             kind: ZoneKind::Part,
         };
@@ -1020,6 +1021,7 @@ mod tests {
             rect: rect(0, 0, width, height),
             depth,
             raw_depth: 0,
+            from: i32::MIN,
             control,
             kind: ZoneKind::Part,
         };
@@ -1064,6 +1066,7 @@ mod tests {
             kind: ZoneKind::Child,
             depth: 1,
             raw_depth: 0,
+            from: i32::MIN,
             control: 0,
         };
         let frame = rect(-1910, 316, -174, 1263);

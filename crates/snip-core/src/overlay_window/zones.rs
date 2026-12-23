@@ -2264,6 +2264,7 @@ impl State {
                     kind: ZoneKind::Window,
                     depth: 0,
                     raw_depth: 0,
+                    from: i32::MIN,
                     control: 0,
                 });
                 p

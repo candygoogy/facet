@@ -98,14 +98,14 @@ fn column(layer: N) -> Layout {
     )])
 }
 
-/// Finding 1: a sheet over the toolbar keeps its close button reachable; a dialog's is
-/// the default, also inside a wrapper that runs past the page.
+/// Finding 1: the close button of a sheet or a dialog over the toolbar lights, also inside
+/// a wrapper that runs past the page.
 #[test]
-fn a_close_button_over_a_sticky_toolbar_stays_reachable_and_a_dialogs_lights() {
+fn a_close_button_over_a_sticky_toolbar_lights() {
     let mut out = String::new();
     for top in [60, 80] {
         let layer = g([600, top, 1000, 480], vec![leaf(BUTTON, CLOSE)]);
-        let w = want([950, 105], &[CLOSE, TOOLBAR_ROW], &[CLOSE]);
+        let w = want([950, 105], &[CLOSE], &[CLOSE]);
         out += &misses(&format!("plain{top}"), &column(layer), &[w]);
     }
     for bottom in [600, 1020] {
@@ -117,17 +117,18 @@ fn a_close_button_over_a_sticky_toolbar_stays_reachable_and_a_dialogs_lights() {
     assert!(out.is_empty(), "\n{out}");
 }
 
-/// Finding 2: content under a sticky header never takes its controls out of the chain;
-/// with clear scroll evidence and a header short of the scrollbar, the header's button
-/// lights.
+/// Finding 2: a sticky header's tab or button lights over content scrolled behind it, also
+/// when the header stops short of the scrollbar. The link half behind it lights whole from
+/// the half that shows.
 #[test]
-fn a_sticky_tab_or_button_stays_in_the_chain_over_content_under_it() {
+fn a_sticky_tab_or_button_lights_over_content_behind_it() {
     let mut out = String::new();
     let link = [470, 122, 570, 142];
     for bottom in [9000, 900] {
         let row = g([400, 110, 1000, bottom], vec![leaf(LINK, link)]);
-        let w = want([550, 125], &[TAB_RECT, link], &[TAB_RECT]);
-        out += &misses(&format!("under{bottom}"), &column(row), &[w]);
+        let tab = want([550, 125], &[TAB_RECT], &[]);
+        let half = want([550, 138], &[link], &[]);
+        out += &misses(&format!("under{bottom}"), &column(row), &[tab, half]);
     }
     let button = [400, 100, 560, 140];
     for width in [1585, 1600] {
@@ -135,6 +136,67 @@ fn a_sticky_tab_or_button_stays_in_the_chain_over_content_under_it() {
         let flow = g([0, 95, width, 2000], vec![leaf(LINK, [390, 110, 570, 150])]);
         let w = want([510, 125], &[button], &[button]);
         out += &misses(&format!("body{width}"), &browser(vec![head, flow]), &[w]);
+    }
+    assert!(out.is_empty(), "\n{out}");
+}
+
+/// Second look, blocker 1: a dialog somewhere in the scrolled content (an empty placeholder,
+/// or one further down) leaves the sticky tab lit.
+#[test]
+fn a_dialog_elsewhere_in_the_feed_leaves_the_sticky_tab_lit() {
+    let mut out = String::new();
+    for dialog in [[0, 0, 0, 0], [460, 600, 970, 950]] {
+        let kids = vec![leaf(LINK, [470, 122, 570, 142]), n(WINDOW, dialog, vec![])];
+        let feed = g([400, 110, 1000, 9000], kids);
+        let w = want([550, 125], &[TAB_RECT], &[]);
+        out += &misses(&format!("dialog {dialog:?}"), &column(feed), &[w]);
+    }
+    assert!(out.is_empty(), "\n{out}");
+}
+
+/// Second look, blocker 2: a button in front of the toolbar, across its lower edge or
+/// within it, lights whole, in a sheet, in a menu or on its own.
+#[test]
+fn a_button_in_front_of_the_toolbars_edge_lights_whole() {
+    let mut out = String::new();
+    for height in [20, 22, 32] {
+        let button = [900, 133 - height / 2, 980, 133 + height / 2];
+        let sheet = g([600, 80, 1000, 480], vec![leaf(BUTTON, button)]);
+        let w = want([940, 133], &[button], &[]);
+        out += &misses(&format!("split{height}"), &column(sheet), &[w]);
+    }
+    let button = [900, 90, 980, 122];
+    let row = leaf(50_011, [700, 135, 1000, 168]);
+    let menu = n(
+        50_009,
+        [700, 80, 1000, 390],
+        vec![leaf(BUTTON, button), row],
+    );
+    let w = || want([940, 106], &[button], &[]);
+    out += &misses("menu", &column(menu), &[w()]);
+    out += &misses("sibling", &column(leaf(BUTTON, button)), &[w()]);
+    let hero = g([0, 80, 1600, 150], vec![leaf(BUTTON, [80, 90, 155, 130])]);
+    let page = browser(vec![hero, leaf(BUTTON, button)]);
+    out += &misses("button-over-hero", &page, &[w()]);
+    assert!(out.is_empty(), "\n{out}");
+}
+
+/// A dialog in a layer over the whole page, after the page's sticky header: its close
+/// button, at the height of the header, lights.
+#[test]
+fn a_dialog_in_a_page_wide_layer_lights_over_the_sticky_header() {
+    let mut out = String::new();
+    let head = || {
+        g(
+            [0, 80, 1600, 160],
+            vec![leaf(BUTTON, [1100, 90, 1300, 150])],
+        )
+    };
+    let close = [1090, 100, 1130, 140];
+    for dialog in [[450, 80, 1150, 1000], RENDERER] {
+        let layer = g(RENDERER, vec![n(WINDOW, dialog, vec![leaf(BUTTON, close)])]);
+        let w = want([1110, 120], &[close], &[]);
+        out += &misses(&format!("{dialog:?}"), &browser(vec![head(), layer]), &[w]);
     }
     assert!(out.is_empty(), "\n{out}");
 }

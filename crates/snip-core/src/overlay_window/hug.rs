@@ -76,6 +76,7 @@ impl Overlay {
                             kind: ZoneKind::Part,
                             depth: 1,
                             raw_depth: 0,
+                            from: i32::MIN,
                             control: 0,
                         });
                         look.trees
