@@ -107,6 +107,35 @@ impl Flattening {
         self.take(true)
     }
 
+    /// [`Flattening::poll`], waiting for the graphics card when it is not done yet, but only
+    /// for the next band of a picture made in bands: a card that has gone reports it here,
+    /// and one that is only slow holds the caller for one band, not for the rest of them.
+    pub fn wait_next(&mut self) -> Result<Option<Bitmap>, WinError> {
+        let Some(bands) = &mut self.bands else {
+            return self.take(true);
+        };
+        if let Err(e) = bands.wait_for_one() {
+            self.bands = None;
+            return Err(e);
+        }
+        self.take(false)
+    }
+
+    /// How many bands the graphics card has given back so far, for a picture made in bands
+    /// (0 for any other): while this grows, the card is working.
+    pub fn arrived(&self) -> usize {
+        self.bands.as_ref().map_or(0, |b| b.arrived)
+    }
+
+    /// From now on the graphics card gives no band back, for tests: as one that hangs, whose
+    /// Map says so once Windows has reset it.
+    #[cfg(feature = "test-support")]
+    pub fn hang_for_tests(&mut self) {
+        if let Some(bands) = &mut self.bands {
+            bands.hangs = true;
+        }
+    }
+
     /// Has `wake` called (on the copy thread) once a large picture has been copied out of
     /// the graphics card's memory there ([`ReadBack::wake_with`]), so a window that waits
     /// for messages takes it at once.
@@ -453,10 +482,15 @@ struct Bands {
     spare: Vec<ReadBack>,
     /// The picture's pixels; lent to the copy thread while it copies a band.
     flat: Option<Vec<u8>>,
+    /// Bands the graphics card has given back.
+    arrived: usize,
     /// Bands copied into `flat`.
     done: usize,
     /// Called on the copy thread when a band is copied.
     wake: Option<Wake>,
+    /// See [`Flattening::hang_for_tests`].
+    #[cfg(feature = "test-support")]
+    hangs: bool,
 }
 
 /// A band's pixels being copied into the picture on the copy thread.
@@ -515,8 +549,11 @@ impl Bands {
             spare: Vec::new(),
             // Demand-zero pages: each is touched first by the copy that writes it.
             flat: Some(vec![0; size.w as usize * size.h as usize * 4]),
+            arrived: 0,
             done: 0,
             wake: None,
+            #[cfg(feature = "test-support")]
+            hangs: false,
         };
         work.paint_next()?;
         Ok(work)
@@ -596,6 +633,15 @@ impl Bands {
         }
     }
 
+    /// Waits for the graphics card to give the oldest painted band back; not while the copy
+    /// thread still copies the one before, which the card is not to blame for.
+    fn wait_for_one(&mut self) -> Result<(), WinError> {
+        if self.copying.is_none() {
+            self.copy_front(true)?;
+        }
+        Ok(())
+    }
+
     /// Hands the oldest painted band to the copy thread once its pixels are back (`wait`:
     /// waiting for the card); whether it did.
     fn copy_front(&mut self, wait: bool) -> Result<bool, WinError> {
@@ -603,9 +649,18 @@ impl Bands {
             return Ok(false);
         };
         let part = *part;
+        #[cfg(feature = "test-support")]
+        if self.hangs {
+            return if wait {
+                Err(crate::renderer::lost())
+            } else {
+                Ok(false)
+            };
+        }
         let Some(rows) = rb.map_rows(wait)? else {
             return Ok(false);
         };
+        self.arrived += 1;
         let Some((_, rb)) = self.flying.pop_front() else {
             return Ok(false);
         };

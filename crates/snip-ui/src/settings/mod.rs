@@ -957,6 +957,14 @@ impl SettingsWindow {
     fn choose(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix != self.page_ix {
             let now = cx.background_executor().now();
+            // Each page opens at its top; one turned back to while it still shows, going,
+            // comes back as far down as it is on the screen.
+            let top = self
+                .turn
+                .as_ref()
+                .and_then(|(t, scroll)| Some((t.sample(now)?.going?.0, *scroll)))
+                .filter(|(going, _)| *going == ix)
+                .map_or(px(0.0), |(_, scroll)| scroll);
             self.turn = (self.drawn && !cx.reduce_motion()).then(|| {
                 let prev = self.turn.as_ref().map(|(t, _)| t);
                 let turn = Turn::start(prev, self.page_ix, ix, self.rise_at(now), now);
@@ -970,8 +978,7 @@ impl SettingsWindow {
             });
             self.page_ix = ix;
             self.page_switches += 1;
-            // Each page opens at its top.
-            self.page_scroll.set_offset(gpui::point(px(0.0), px(0.0)));
+            self.page_scroll.set_offset(gpui::point(px(0.0), top));
             // A shortcut being recorded belongs to the page left (an open menu goes with it).
             self.model.update(cx, |m, cx| m.stop_recording(cx));
         }
