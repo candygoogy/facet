@@ -171,7 +171,9 @@ function fontCharacters(file) {
 
 test('the subset font covers every character the pages and scripts show', () => {
   const font = fontCharacters(join(root, 'assets', readdirSync(join(root, 'assets')).find(name => name.endsWith('.woff2'))));
-  assert.ok(font.size > 95 && font.size < 200, 'font characters ' + font.size);
+  assert.ok(font.size > 95 && font.size < 240, 'font characters ' + font.size);
+  // A browser can translate the pages. Without these letters it mixes a second font into words.
+  assert.deepEqual([...'ÄÖÜäöüßÀÂÇÈÉÊËÎÏÔÙÛàâçèéêëîïôùûÿŒœÁÍÑÓÚáíñóú¿¡ÃÕãõÅÆØåæøªº'].filter(ch => !font.has(ch.codePointAt(0))), []);
   const scripts = readdirSync(join(root, 'assets')).filter(name => name.endsWith('.js')).map(name => read('assets/' + name));
   const pages = ['index.html', 'how-we-tested.html'].map(name => read(name)
     .replace(/<(script|style|svg)\b[\s\S]*?<\/\1>/g, '').replace(/<[^>]+>/g, '')
@@ -183,7 +185,7 @@ test('the subset font covers every character the pages and scripts show', () => 
       return known[name];
     }));
   const missing = new Set([...[...pages, ...scripts].join('')].filter(ch => !/[ \r\n\t]/.test(ch) && !font.has(ch.codePointAt(0))));
-  // The font keeps ASCII and its punctuation and symbols. For other letters, subset the Manrope
+  // The font has ASCII, Latin-1 letters, punctuation and symbols. For other letters, subset the Manrope
   // variable font again (pyftsubset --flavor=woff2 --layout-features='*') with them included.
   assert.deepEqual([...missing], []);
 });
