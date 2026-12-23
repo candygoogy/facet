@@ -2779,6 +2779,7 @@ fn new_bitmap(
     options: D2D1_BITMAP_OPTIONS,
     alpha: D2D1_ALPHA_MODE,
 ) -> Result<ID2D1Bitmap1, WinError> {
+    tiles::within_one_bitmap(size.w, size.h).map_err(win("render: CreateBitmap"))?;
     let props = props(options, alpha);
     // SAFETY: no source data; `props` is a live local.
     unsafe {

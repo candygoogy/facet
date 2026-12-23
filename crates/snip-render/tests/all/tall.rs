@@ -394,3 +394,156 @@ fn a_tall_picture_flattening_comes_over_several_turns_with_the_same_pixels() {
         drop(work);
     }
 }
+
+/// Both renderers: the graphics card's (the software one again where there is none) and
+/// Windows' software one.
+const BOTH: [Backend; 2] = [Backend::Hardware, Backend::Software];
+
+/// Where the pieces of a blur too long for one bitmap meet.
+const PIECE_EDGES: [i32; 4] = [4096, 8192, 12_288, 16_384];
+
+#[test]
+fn no_target_larger_than_a_graphics_card_holds_on_any_renderer() {
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        assert!(r.offscreen(Size { w: 64, h: 16_384 }).is_ok());
+        assert!(r.offscreen(Size { w: 64, h: 16_385 }).is_err());
+        assert!(r.offscreen(Size { w: 16_385, h: 64 }).is_err());
+    }
+}
+
+#[test]
+fn a_blur_longer_than_one_bitmap_flattens_as_a_short_part_of_it_does() {
+    // 19,000 rows, over what one bitmap holds, on both renderers. Round every edge between
+    // its pieces (and between the flattening's bands) the rows are those of the same drawing
+    // over only the rows round there, made in one bitmap: hidden alike, no seam.
+    let long = striped(20_000, false);
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        let image = r.image(&long).unwrap();
+        for (look, strength) in [
+            (BlurLook::Blur, 6),
+            (BlurLook::Blur, 10),
+            (BlurLook::Pixelate, 6),
+        ] {
+            let mut d = Document::new(long.size);
+            d.add(blur(look, strength, 12.0, 100.0, 50.0, 19_100.0));
+            let at = Point { x: 0, y: 0 };
+            let whole = Region::Rect(rect(0, 0, 64, 20_000));
+            let flat = flatten_image(&r, &long, &image, &d, at, &whole).unwrap();
+            for edge in PIECE_EDGES {
+                let near = rect(0, edge - 600, 64, edge + 600);
+                let out = rect(0, edge - 200, 64, edge + 200);
+                let few = part(&long, near);
+                let from = Point { x: 0, y: near.top };
+                let one = flatten(&r, &few, &d, from, &Region::Rect(out)).unwrap();
+                let (diff, i) = worst(&part(&flat, out), &one);
+                assert!(
+                    diff <= 3,
+                    "{backend:?} {look:?} {strength} at {edge}: {diff} at pixel {i}"
+                );
+            }
+        }
+    }
+}
+
+/// One frame of a drawing over `picture` at `zoom`, as the editor paints it.
+fn frame(r: &Renderer, picture: &Bitmap, d: &Document, zoom: f32, offset: f32) -> Bitmap {
+    let image = r.image(picture).unwrap();
+    let h = (picture.size.h as f32 * zoom) as u32 + 2;
+    let mut t = r.offscreen(Size { w: 64, h }).unwrap();
+    let mut p = t.begin().unwrap();
+    let backing = snip_render::Backing {
+        image: &image,
+        origin: Point { x: 0, y: 0 },
+    };
+    let view = snip_render::ViewTransform {
+        scale: zoom,
+        offset: PointF { x: 0.0, y: offset },
+    };
+    snip_render::paint_document(&mut p, Some(&backing), d, None, None, view);
+    p.finish().unwrap();
+    t.read_back().unwrap()
+}
+
+#[test]
+fn nothing_shows_through_between_the_pieces_of_a_long_blur_at_any_zoom() {
+    // White, with a black mark 12 rows high on each edge between pieces: hidden it is a grey
+    // smear, and any row showing through between two pieces would be far darker.
+    let size = Size { w: 640, h: 20_000 };
+    let mut picture = Bitmap::new(size);
+    picture.bgra.fill(255);
+    for edge in PIECE_EDGES {
+        let row = size.w as usize * 4;
+        for y in edge as usize - 6..edge as usize + 6 {
+            for px in picture.bgra[y * row..(y + 1) * row].as_chunks_mut::<4>().0 {
+                *px = [0, 0, 0, 255];
+            }
+        }
+    }
+    let plain = Document::new(size);
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        for (look, strength) in [(BlurLook::Blur, 10), (BlurLook::Pixelate, 10)] {
+            let mut d = Document::new(size);
+            d.add(blur(look, strength, -50.0, 100.0, 700.0, 19_100.0));
+            for (zoom, offset) in [(0.1, 0.0), (0.1, 0.37), (0.1313, 0.0), (0.37, 0.21)] {
+                let f = frame(&r, &picture, &d, zoom, offset);
+                let bare = frame(&r, &picture, &plain, zoom, offset);
+                let darkest = |b: &Bitmap, edge: i32| {
+                    let y = (edge as f32 * zoom + offset) as u32;
+                    (y - 3..=y + 3)
+                        .map(|y| b.pixel(32, y).unwrap()[0])
+                        .min()
+                        .unwrap()
+                };
+                for edge in PIECE_EDGES {
+                    assert!(darkest(&bare, edge) < 100, "the mark shows without a blur");
+                    let got = darkest(&f, edge);
+                    assert!(
+                        got > 150,
+                        "{backend:?} {look:?} at {zoom} + {offset}, row {edge}: {got}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn two_blurs_over_marks_far_apart_paint_in_one_frame() {
+    let picture = striped(20_000, false);
+    let line = |y: f32| {
+        Object::Shape(Shape {
+            kind: ShapeKind::Arrow,
+            a: PointF { x: 6.0, y },
+            b: PointF {
+                x: 58.0,
+                y: y + 60.0,
+            },
+            outline: RED,
+            width: 5.0,
+            fill: None,
+            angle: 0.0,
+        })
+    };
+    let mut d = Document::new(picture.size);
+    let mut marks = Document::new(picture.size);
+    for y in [500.0, 19_000.0] {
+        d.add(line(y));
+        marks.add(line(y));
+    }
+    for y in [480.0, 18_980.0] {
+        d.add(blur(BlurLook::Blur, 5, 8.0, y, 56.0, y + 120.0));
+    }
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        let (f, bare) = (
+            frame(&r, &picture, &d, 0.1, 0.0),
+            frame(&r, &picture, &marks, 0.1, 0.0),
+        );
+        for y in [53, 1903] {
+            assert_ne!(f.pixel(3, y), bare.pixel(3, y), "{backend:?}, row {y}");
+        }
+    }
+}

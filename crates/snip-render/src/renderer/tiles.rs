@@ -53,6 +53,15 @@ pub(crate) struct Span {
     pub(crate) held: (u32, u32),
 }
 
+/// Refuses a bitmap with a side over [`MAX_SIDE`], as a graphics card does: the software
+/// renderer takes larger ones, so a test on it would not see one asked for.
+pub(crate) fn within_one_bitmap(w: u32, h: u32) -> windows::core::Result<()> {
+    if w > MAX_SIDE || h > MAX_SIDE {
+        return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+    }
+    Ok(())
+}
+
 /// Whether a picture of `size` must be held in tiles.
 pub(crate) fn needs_tiles(size: Size) -> bool {
     size.w > MAX_SIDE || size.h > MAX_SIDE

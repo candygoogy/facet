@@ -69,6 +69,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::GUID;
 
 use super::{Painter, rect};
+use crate::renderer::tiles::{MAX_SIDE, within_one_bitmap};
 use crate::renderer::win;
 
 /// How many scratch bitmaps a target keeps for the next frame.
@@ -87,8 +88,6 @@ const STEP: u32 = 256;
 /// (numerator, denominator): a blur dragged larger makes a few bitmaps, not one per
 /// [`STEP`].
 const GROW: (u32, u32) = (3, 2);
-/// Direct2D's largest bitmap side on feature level 10 and up.
-const MAX_SIDE: u32 = 16_384;
 /// How many stops approximate smoothstep in the feather band's gradients.
 const FEATHER_STOPS: u16 = 9;
 
@@ -188,9 +187,61 @@ pub(crate) struct Obscured {
     /// A blur's box and feather band width: outside the box, within the band, the result
     /// fades out.
     feather: Option<(Rect, f32)>,
+    /// For one piece of a blur too long for one bitmap ([`pieces`]): what this piece draws.
+    /// It holds more past each cut, and is drawn clipped (aliased) to this, so each target
+    /// pixel comes from exactly one piece at any zoom.
+    cut: Option<Rect>,
+}
+
+/// The side of the pieces a blur too long for one bitmap is worked out in, in picture
+/// pixels, on a grid fixed to the picture: every painting that shows a piece works out all
+/// of it, so neighbouring bands of a flattening get the same pixels.
+const PIECE: i32 = 4096;
+/// Picture pixels a piece holds past each cut: more than a target pixel reaches at 10 %, the
+/// editor's least zoom.
+const PIECE_OVERLAP: i32 = 64;
+
+/// Whether bitmaps for the pixels `input` ([`input_area`]) stay within one bitmap's largest
+/// side: its whole blocks reach up to a block further each way, and one pixel round them.
+pub(crate) fn fits_one_bitmap(input: Rect) -> bool {
+    const ROOM: u32 = 128;
+    input.width() + ROOM <= MAX_SIDE && input.height() + ROOM <= MAX_SIDE
+}
+
+/// The pieces of a blur painting `paints` that `need` shows, each as the part it draws and
+/// the part it works out (whatever of it shows).
+pub(crate) fn pieces(paints: Rect, need: Rect) -> Vec<(Rect, Rect)> {
+    let Some(seen) = paints.intersect(&need) else {
+        return Vec::new();
+    };
+    let cells = |a: i32, b: i32| a.div_euclid(PIECE)..=(b - 1).div_euclid(PIECE);
+    let mut out = Vec::new();
+    for row in cells(seen.top, seen.bottom) {
+        for col in cells(seen.left, seen.right) {
+            let cell = Rect {
+                left: col * PIECE,
+                top: row * PIECE,
+                right: (col + 1) * PIECE,
+                bottom: (row + 1) * PIECE,
+            };
+            if let (Some(core), Some(held)) = (
+                cell.intersect(&paints),
+                grow(cell, PIECE_OVERLAP).intersect(&paints),
+            ) {
+                out.push((core, held));
+            }
+        }
+    }
+    out
 }
 
 impl Obscured {
+    /// This result as the piece drawing `cut` ([`pieces`]).
+    pub(crate) fn cut_to(mut self, cut: Option<Rect>) -> Obscured {
+        self.cut = cut;
+        self
+    }
+
     /// Gives the bitmap back to the target, for the next blur.
     pub(crate) fn release(self, p: &mut Painter<'_>) {
         p.give_back(self.bitmap);
@@ -403,6 +454,7 @@ fn blurred(
         shown: out,
         blocks: false,
         feather: None,
+        cut: None,
     }))
 }
 
@@ -552,6 +604,7 @@ fn pixelated(
             shown: out,
             blocks: true,
             feather: None,
+            cut: None,
         }));
     }
 
@@ -650,6 +703,7 @@ fn pixelated(
         shown: out,
         blocks: true,
         feather: None,
+        cut: None,
     }))
 }
 
@@ -696,6 +750,14 @@ fn draw_image(ctx: &ID2D1DeviceContext, image: &ID2D1Image, at: Point, origin: P
 impl Painter<'_> {
     /// Draws a blur's result, clipped to what it shows.
     pub(crate) fn draw_obscured(&mut self, o: &Obscured) {
+        match o.cut {
+            Some(cut) => self.clip(RectF::from(cut), |p| p.draw_whole(o)),
+            None => self.draw_whole(o),
+        }
+    }
+
+    /// [`Painter::draw_obscured`], a piece without its cuts.
+    fn draw_whole(&mut self, o: &Obscured) {
         let m = self.transform;
         let one_to_one = (m[0] - 1.0).abs() < 1e-6 && (m[3] - 1.0).abs() < 1e-6;
         let mode: D2D1_INTERPOLATION_MODE = if o.blocks || one_to_one {
@@ -1220,6 +1282,7 @@ fn create_target_bitmap(
     size: D2D_SIZE_U,
     format: DXGI_FORMAT,
 ) -> windows::core::Result<ID2D1Bitmap1> {
+    within_one_bitmap(size.width, size.height)?;
     let props = D2D1_BITMAP_PROPERTIES1 {
         pixelFormat: D2D1_PIXEL_FORMAT {
             format,
@@ -1398,6 +1461,25 @@ mod tests {
             look,
             strength,
         }
+    }
+
+    #[test]
+    fn pieces_cover_a_long_blur_once_and_fit_one_bitmap() {
+        let paints = r(3, -120, 9000, 20_050);
+        let all = pieces(paints, r(-50, -500, 9999, 30_000));
+        // Every pixel in one piece's cut, and each works out more past it.
+        let area = |r: &Rect| u64::from(r.width()) * u64::from(r.height());
+        assert_eq!(all.iter().map(|(c, _)| area(c)).sum::<u64>(), area(&paints));
+        for (i, (cut, held)) in all.iter().enumerate() {
+            assert_eq!(cut.intersect(held), Some(*cut));
+            assert!(fits_one_bitmap(grow(*held, 400)));
+            assert!(all[..i].iter().all(|(c, _)| c.intersect(cut).is_none()));
+        }
+        // Another part shown gives the same pieces, whole.
+        let part = pieces(paints, r(10, 5000, 20, 5010));
+        assert_eq!(part.len(), 1);
+        assert!(all.contains(&part[0]));
+        assert!(!fits_one_bitmap(paints));
     }
 
     #[test]

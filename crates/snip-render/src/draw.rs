@@ -22,8 +22,8 @@ use windows::core::Interface;
 
 use crate::controls::paint::{fade, paint_passing_label, theme};
 use crate::painter::{
-    Obscured, Painter, TextAlign, TextStyle, annotation_advance, input_area, paint_obscured,
-    paint_rect, pixel_rect,
+    Obscured, Painter, TextAlign, TextStyle, annotation_advance, fits_one_bitmap, input_area,
+    paint_obscured, paint_rect, pieces, pixel_rect,
 };
 use crate::renderer::{Image, win};
 
@@ -233,12 +233,14 @@ fn bounds_of(p: &mut Painter<'_>, d: Drawn<'_>) -> RectF {
     }
 }
 
-/// One blur that shows: its place among the objects, the pixels of it made, and the pixels
-/// under it they are made from.
+/// One blur that shows, or one piece of a blur too long for one bitmap: its place among the
+/// objects, the pixels of it made, and the pixels under it they are made from.
 struct Shown {
     index: usize,
     out: Rect,
     input: Rect,
+    /// For a piece, the part of the blur it draws ([`pieces`]).
+    cut: Option<Rect>,
 }
 
 /// Paints `objects` back to front in the painter's coordinates (picture pixels), skipping
@@ -317,7 +319,7 @@ pub(crate) fn paint_objects(
                     x: b.origin.x + at.x,
                     y: b.origin.y + at.y,
                 };
-                results[j] = paint_obscured(p, &img, at, blur, s.out);
+                results[j] = paint_obscured(p, &img, at, blur, s.out).map(|r| r.cut_to(s.cut));
             }
         } else if let Some(b) = backing {
             let mut backing_img: Option<ID2D1Image> = None;
@@ -341,7 +343,7 @@ pub(crate) fn paint_objects(
                         }
                     },
                 };
-                results[j] = paint_obscured(p, img, b.origin, blur, s.out);
+                results[j] = paint_obscured(p, img, b.origin, blur, s.out).map(|r| r.cut_to(s.cut));
             }
         }
         if results.iter().any(Option::is_none) {
@@ -350,7 +352,9 @@ pub(crate) fn paint_objects(
     }
     let mut next = shown.iter().enumerate().peekable();
     for (i, &d) in objects.iter().enumerate() {
-        if let Some((j, _)) = next.next_if(|(_, s)| s.index == i) {
+        let mut blurred = false;
+        while let Some((j, _)) = next.next_if(|(_, s)| s.index == i) {
+            blurred = true;
             if let Some(r) = results[j].take() {
                 p.draw_obscured(&r);
                 if !from_cache[j] {
@@ -360,7 +364,8 @@ pub(crate) fn paint_objects(
                     }
                 }
             }
-        } else if !matches!(d.object, Object::Blur(_)) && reaches(p, d) {
+        }
+        if !blurred && !matches!(d.object, Object::Blur(_)) && reaches(p, d) {
             paint_in_picture(p, d);
         }
     }
@@ -404,7 +409,14 @@ fn blur_keys(
                 stamped = false;
             }
         }
-        keys.push(stamped.then(|| h.finish()));
+        keys.push(stamped.then(|| match s.cut {
+            None => h.finish(),
+            Some(cut) => {
+                let mut piece = h.clone();
+                (cut.left, cut.top).hash(&mut piece);
+                piece.finish()
+            }
+        }));
         start = s.index + 1;
     }
     keys
@@ -435,8 +447,29 @@ fn shown_blurs(p: &Painter<'_>, objects: &[Drawn<'_>]) -> Vec<Shown> {
         let Some(input) = input_area(b, rect, out) else {
             continue;
         };
-        need = need.union(&input);
-        shown.push(Shown { index, out, input });
+        if fits_one_bitmap(input) {
+            need = need.union(&input);
+            shown.push(Shown {
+                index,
+                out,
+                input,
+                cut: None,
+            });
+            continue;
+        }
+        // Too long for one bitmap: in pieces, those that show (last first, as the blurs).
+        let seen = need;
+        for (cut, out) in pieces(paints, seen).into_iter().rev() {
+            if let Some(input) = input_area(b, rect, out) {
+                need = need.union(&input);
+                shown.push(Shown {
+                    index,
+                    out,
+                    input,
+                    cut: Some(cut),
+                });
+            }
+        }
     }
     shown.reverse();
     shown
@@ -453,20 +486,45 @@ fn under_pass(
     shown: &[Shown],
     results: &mut [Option<Obscured>],
 ) {
-    let mut area: Option<Rect> = None;
-    let mut last_missing: Option<usize> = None;
+    // As few passes as fit one bitmap: blurs far apart, and the pieces of a long one, may
+    // need more than one. In order, so each pass finds the earlier blurs made.
+    let mut group: Option<(Rect, usize)> = None;
     for (j, s) in shown.iter().enumerate() {
-        if results[j].is_none() {
-            area = Some(match area {
-                Some(a) => a.union(&s.input),
-                None => s.input,
-            });
-            last_missing = Some(j);
+        if results[j].is_some() {
+            continue;
+        }
+        let joined = group.map_or(s.input, |(area, _)| area.union(&s.input));
+        if let Some((area, last)) = group
+            && !fits_one_pass(joined)
+        {
+            under_pass_of(p, backing, objects, shown, results, area, last);
+            group = Some((s.input, j));
+        } else {
+            group = Some((joined, j));
         }
     }
-    let (Some(area), Some(last_j)) = (area, last_missing) else {
-        return;
-    };
+    if let Some((area, last)) = group {
+        under_pass_of(p, backing, objects, shown, results, area, last);
+    }
+}
+
+/// Whether one pass may draw all of `area`: it fits one bitmap, of at most 160 MB unless one
+/// blur alone needs more.
+fn fits_one_pass(area: Rect) -> bool {
+    const PIXELS: u64 = 40 << 20;
+    fits_one_bitmap(area) && u64::from(area.width()) * u64::from(area.height()) <= PIXELS
+}
+
+/// One pass of [`under_pass`]: `area` under the missing blurs of `shown` up to `last_j`.
+fn under_pass_of(
+    p: &mut Painter<'_>,
+    backing: Option<&Backing<'_>>,
+    objects: &[Drawn<'_>],
+    shown: &[Shown],
+    results: &mut [Option<Obscured>],
+    area: Rect,
+    last_j: usize,
+) {
     let Some(bitmap) = p.scratch(area.size()) else {
         return;
     };
@@ -504,24 +562,29 @@ fn under_pass(
         let mut next = shown.iter().enumerate().peekable();
         let area_f = RectF::from(area);
         for (i, &d) in objects.iter().enumerate().take(last_obj + 1) {
-            if let Some((j, s)) = next.next_if(|(_, s)| s.index == i) {
-                if let Some(existing) = results[j].as_ref() {
-                    if j < last_j && s.out.intersect(&area).is_some() {
-                        p.draw_obscured(existing);
+            let from = next.peek().map_or(shown.len(), |&(j, _)| j);
+            let mut to = from;
+            while next.next_if(|(_, s)| s.index == i).is_some() {
+                to += 1;
+            }
+            if let Object::Blur(b) = d.object {
+                // All its pieces before any is drawn: none reads another's result.
+                for (j, s) in shown.iter().enumerate().take(to).skip(from) {
+                    if j <= last_j && results[j].is_none() {
+                        results[j] =
+                            paint_obscured(p, &under, at, b, s.out).map(|r| r.cut_to(s.cut));
                     }
-                    continue;
                 }
-                let Object::Blur(b) = d.object else {
-                    continue;
-                };
-                let made = paint_obscured(p, &under, at, b, s.out);
-                if j < last_j
-                    && let Some(r) = &made
-                {
-                    p.draw_obscured(r);
+                if i < last_obj {
+                    for (s, r) in shown.iter().zip(results.iter()).take(to).skip(from) {
+                        if let Some(r) = r
+                            && s.out.intersect(&area).is_some()
+                        {
+                            p.draw_obscured(r);
+                        }
+                    }
                 }
-                results[j] = made;
-            } else if !matches!(d.object, Object::Blur(_)) && touches(bounds_of(p, d), area_f) {
+            } else if touches(bounds_of(p, d), area_f) {
                 paint_in_picture(p, d);
             }
         }
