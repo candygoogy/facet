@@ -6,8 +6,10 @@
 //! first. The first copy also holds the session name older versions used
 //! (`Local\snip-instance-<name>`), only as a sign for the installer and for those versions;
 //! a copy never takes it as proof that Facet runs. A message window counts only when its
-//! process is this user's, in this session, at this integrity level or above, so a
-//! lower program's window of the same class is passed over.
+//! process is this user's, in this session, and one a command may go to
+//! (`snip_names::process_takes_commands`): a normal copy also gets the arguments of a launch
+//! from an administrator terminal, and a sandboxed program's window of the same class is
+//! passed over.
 
 use std::cell::RefCell;
 use std::os::windows::io::{FromRawHandle, OwnedHandle};
@@ -195,8 +197,9 @@ pub fn forward_to_running(name: &str, args: &[String]) -> Result<bool, WinError>
 const MAX_WINDOWS: usize = 64;
 
 /// The message window of the copy that holds the instance of class `class`, if it is there:
-/// the first of that class whose process is this user's, in this session, at this
-/// integrity level or above (`snip_names::process_is_trusted`). Others are passed over.
+/// the first of that class whose process may be handed a command
+/// (`snip_names::process_takes_commands`). Others are passed over. For handing on, waiting
+/// for and ending that copy only: nothing it says is taken in.
 fn instance_window(class: &[u16]) -> Option<HWND> {
     let mut after = None;
     for _ in 0..MAX_WINDOWS {
@@ -213,7 +216,7 @@ fn instance_window(class: &[u16]) -> Option<HWND> {
         let mut pid = 0u32;
         // SAFETY: `pid` is a live local; a window gone meanwhile leaves it 0.
         unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-        if snip_names::process_is_trusted(pid) {
+        if snip_names::process_takes_commands(pid) {
             return Some(hwnd);
         }
         tracing::warn!(

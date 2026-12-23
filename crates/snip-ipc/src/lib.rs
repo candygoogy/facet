@@ -17,7 +17,7 @@ pub use frame::{
 pub use message::{Always, Reply, Request};
 pub use pipe::{
     MAX_CONNECTIONS, REQUEST_TIME, Server, data_dir_instance, own_session_and_user, pipe_name,
-    send, send_as, send_as_with, send_with, session_pipe_name, ui_instance,
+    send, send_as, send_as_with, send_command, send_with, session_pipe_name, ui_instance,
 };
 pub use video::{
     ALREADY_RUNNING, HELPER_DATA_ARG, HELPER_FORWARDED_EXIT, HELPER_SETTINGS_ARG, JobError,

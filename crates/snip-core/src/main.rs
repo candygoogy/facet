@@ -278,9 +278,10 @@ fn main() -> ExitCode {
 }
 
 /// Sends a later launch's `request` to the running Core over its pipe, and returns how the
-/// launch ends. `None` when no Core listens there that this launch trusts (none runs, one
-/// is still starting, or this launch runs elevated and Core does not): the launch then goes
-/// on as before, starting Core or handing it the command line.
+/// launch ends. `None` when no Core listens there that this launch trusts (none runs, or one
+/// is still starting): the launch then goes on as before, starting Core or handing it the
+/// command line. A launch from an administrator terminal reaches a Core that runs normally,
+/// and hears only whether it took the request ([`snip_ipc::send_command`]).
 ///
 /// Core gets this launch's right to bring a window to the front first, as the command
 /// line's forwarding gives it: a capture's overlay must take the focus.
@@ -291,8 +292,12 @@ fn send_to_core(request: &snip_ipc::Request, command: Command) -> Option<ExitCod
         // SAFETY: plain call; it fails harmlessly when this launch holds no such right.
         let _ = unsafe { AllowSetForegroundWindow(pid) };
     };
-    match snip_ipc::send_with(&name, request, PIPE_TIMEOUT_MS, allow_front) {
+    match snip_ipc::send_command(&name, request, PIPE_TIMEOUT_MS, allow_front) {
         Err(IpcError::NoServer) => None,
+        Ok(Reply::Refused { reason }) if reason.is_empty() => {
+            print_to_console("facet: Facet did not do that\n");
+            Some(ExitCode::FAILURE)
+        }
         Ok(Reply::Refused { reason }) => {
             print_to_console(&format!("facet: {reason}\n"));
             Some(ExitCode::FAILURE)
@@ -453,7 +458,7 @@ fn quit_core(instance: &str) -> bool {
     let start = Instant::now();
     let answered = core_pipe_name().is_ok_and(|name| {
         let ms = u32::try_from(QUIT_WAIT.as_millis()).unwrap_or(PIPE_TIMEOUT_MS);
-        snip_ipc::send(&name, &Request::Quit, ms).is_ok()
+        snip_ipc::send_command(&name, &Request::Quit, ms, |_| {}).is_ok()
     });
     if !answered {
         // No pipe yet (Core still starting) or none at all (an older copy): the
