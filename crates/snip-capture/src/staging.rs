@@ -18,7 +18,7 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11Texture2D};
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
@@ -108,11 +108,44 @@ pub(crate) fn put_back(shape: Shape, texture: ID3D11Texture2D) {
     }
 }
 
-/// Lets go of every kept texture: Core's idle trim, and an editor or a recording, which
-/// keep the idle trim away for as long as they last ([`crate::release_kept_staging`]).
+/// Lets go of every kept texture, as [`trim_idle`], and has their devices free them now:
+/// Direct3D frees a texture only at its device's next flush, and nothing may be drawn for a
+/// long time. Call on the thread that owns the devices' contexts ([`Gpu::owns_context`]).
+///
+/// [`Gpu::owns_context`]: crate::freeze::Gpu::owns_context
+pub(crate) fn release_now() {
+    let gone = std::mem::take(&mut *KEPT_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner));
+    let mut contexts: Vec<(usize, ID3D11DeviceContext)> = Vec::new();
+    for Kept(shape, texture) in gone {
+        if contexts.iter().all(|c| c.0 != shape.device) {
+            // SAFETY: plain getters on a live texture and its device.
+            let context = unsafe { texture.GetDevice().and_then(|d| d.GetImmediateContext()) };
+            contexts.extend(context.ok().map(|c| (shape.device, c)));
+        }
+    }
+    for (_, context) in contexts {
+        // SAFETY: the context's own thread; it only submits what is queued.
+        unsafe { context.Flush() };
+    }
+}
+
+/// Lets go of every kept texture, for Core's idle trim, whose renderer flushes the device
+/// after it.
 pub(crate) fn trim_idle() {
     let gone = std::mem::take(&mut *KEPT_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner));
     drop(gone);
+}
+
+/// How many kept textures belong to `device`, for tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn kept_on(device: &ID3D11Device) -> usize {
+    let address = device.as_raw() as usize;
+    KEPT_TEXTURES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .filter(|k| k.0.device == address)
+        .count()
 }
 
 /// A staging texture lent to a [`crate::freeze::Staged`] and its maps: put back for a later read once
@@ -157,17 +190,6 @@ mod tests {
     /// The idle trim empties every device's kept textures: the tests that count them take
     /// turns.
     static SERIAL: Mutex<()> = Mutex::new(());
-
-    /// How many kept textures belong to `device` (other tests may keep their own).
-    fn kept_on(device: &ID3D11Device) -> usize {
-        let address = device.as_raw() as usize;
-        KEPT_TEXTURES
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|k| k.0.device == address)
-            .count()
-    }
 
     fn area(left: u32, top: u32, right: u32, bottom: u32) -> D3D11_BOX {
         D3D11_BOX {

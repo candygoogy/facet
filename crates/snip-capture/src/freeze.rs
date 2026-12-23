@@ -1901,10 +1901,11 @@ pub fn trim_idle() {
     crate::staging::trim_idle();
 }
 
-/// Lets go of the staging textures kept for the next read back, as [`trim_idle`] does: for
-/// work that keeps Core's idle trim away for long (an editor, a recording) and reads none.
+/// Lets go of the staging textures kept for the next read back, as [`trim_idle`] does, and
+/// has the device free them: for work that keeps Core's idle trim away for long (an editor,
+/// a recording) and reads none. Call on the renderer's thread.
 pub fn release_kept_staging() {
-    crate::staging::trim_idle();
+    crate::staging::release_now();
 }
 
 /// The monitor's SDR white level in nits ("SDR content brightness"), or 80 when it cannot be

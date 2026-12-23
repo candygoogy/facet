@@ -245,6 +245,9 @@ const LAYOUT_SETTLE: Duration = Duration::from_secs(1);
 /// The hidden window's timer that gives the renderer's memory back ([`idle_trim::DELAY`]
 /// after the last drawing).
 const IDLE_TRIM_TIMER: usize = 0x5352;
+/// The hidden window's timer that lets go of the last captures' staging textures while an
+/// editor or a recording keeps [`IDLE_TRIM_TIMER`] away ([`App::staging_trim`]).
+const STAGING_TRIM_TIMER: usize = 0x5353;
 
 /// How the screen is frozen: `snip_capture::freeze_quick_with_defer` in the product, with
 /// the Desktop Duplication sessions made ahead when there are any (a freeze that does not
@@ -2217,6 +2220,9 @@ pub struct App {
     warm_fs_check: Option<(Instant, isize, FullScreenCheck)>,
     /// When the renderer gives back the memory it keeps between drawings.
     idle_trim: IdleTrim,
+    /// When the staging textures the last captures left go while an editor is open or a
+    /// recording runs, which may be for hours: the idle trim's rule, without those two.
+    staging_trim: IdleTrim,
     /// When the Win+Shift prefix warms the overlay's first frame.
     prefix_warm: PrefixWarm,
     /// The open editor windows, each on its own picture ("Mark up").
@@ -2486,6 +2492,7 @@ impl App {
             warm: Warm::default(),
             warm_fs_check: None,
             idle_trim: IdleTrim::default(),
+            staging_trim: IdleTrim::default(),
             prefix_warm: PrefixWarm::default(),
             editors: Vec::new(),
             pins,
@@ -3729,6 +3736,8 @@ impl App {
             self.on_tool_timer();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == IDLE_TRIM_TIMER {
             self.on_idle_trim_timer();
+        } else if ours && msg.message == WM_TIMER && msg.wParam.0 == STAGING_TRIM_TIMER {
+            self.on_staging_trim_timer();
         } else if !wake {
             // SAFETY: `msg` came from GetMessageW or PeekMessageW on this thread.
             unsafe {
@@ -3797,6 +3806,17 @@ impl App {
     /// Whether a window that draws with the renderer is open, or a capture or recording is
     /// under way ([`IdleTrim::on_turn`]).
     fn renderer_in_use(&self) -> bool {
+        self.capture_in_use() || self.long_use()
+    }
+
+    /// Whether an editor is open or a recording runs: they keep the idle trim away for as
+    /// long as they last, and read nothing back through the kept staging textures.
+    fn long_use(&self) -> bool {
+        !self.editors.is_empty() || self.recorder.active()
+    }
+
+    /// Whether a capture is under way or what it brings up still shows.
+    fn capture_in_use(&self) -> bool {
         // The overlay covers its lens; `reading`, the stage and `waiting` cover a picture
         // read back from the renderer's device and its copy, before the toast and card show.
         self.delay_pending
@@ -3809,38 +3829,61 @@ impl App {
                 .overlay
                 .as_ref()
                 .is_some_and(|o| o.is_open() || o.is_fading())
-            || !self.editors.is_empty()
             || self.preview.as_ref().is_some_and(Preview::is_open)
             || self.toast.as_ref().is_some_and(Toast::is_open)
             || self.tray_menu.as_ref().is_some_and(TrayMenuWindow::is_open)
             || self.pin_menu.as_ref().is_some_and(|m| m.1.is_open())
-            || self.recorder.active()
     }
 
-    /// Sets or kills [`IDLE_TRIM_TIMER`] as [`IdleTrim::on_turn`] says. Only a few fields
-    /// are read here, after every message.
+    /// Sets or kills [`IDLE_TRIM_TIMER`] and [`STAGING_TRIM_TIMER`] as [`IdleTrim::on_turn`]
+    /// says. Only a few fields are read here, after every message.
     fn schedule_idle_trim(&mut self) {
         let in_use = self.renderer_in_use();
         self.prefix_warm.on_turn(in_use, Instant::now);
         if self.renderer.is_none() {
             return;
         }
-        match self.idle_trim.on_turn(in_use) {
+        let idle = self.idle_trim.on_turn(in_use);
+        self.set_trim_timer(IDLE_TRIM_TIMER, idle);
+        let staging_in_use = self.staging_in_use();
+        let staging = self.staging_trim.on_turn(staging_in_use);
+        self.set_trim_timer(STAGING_TRIM_TIMER, staging);
+    }
+
+    /// Whether the kept staging textures are not [`App::staging_trim`]'s to let go of: a
+    /// capture may take them, or the idle trim does it.
+    fn staging_in_use(&self) -> bool {
+        self.capture_in_use() || !self.long_use()
+    }
+
+    /// Does to the trim timer `id` what its [`IdleTrim`] said.
+    fn set_trim_timer(&self, id: usize, timer: idle_trim::Timer) {
+        match timer {
             // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to
             // it. If it fails, the memory is only kept until the next idle turn's timer.
             idle_trim::Timer::Set => unsafe {
                 SetTimer(
                     Some(self.hwnd),
-                    IDLE_TRIM_TIMER,
+                    id,
                     idle_trim::DELAY.as_millis() as u32,
                     None,
                 );
             },
             // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
             idle_trim::Timer::Kill => unsafe {
-                let _ = KillTimer(Some(self.hwnd), IDLE_TRIM_TIMER);
+                let _ = KillTimer(Some(self.hwnd), id);
             },
             idle_trim::Timer::Keep => {}
+        }
+    }
+
+    /// [`STAGING_TRIM_TIMER`] ran out: no capture for [`idle_trim::DELAY`], so the staging
+    /// textures go although an editor or a recording goes on. Captures in a row keep them.
+    fn on_staging_trim_timer(&mut self) {
+        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
+        let _ = unsafe { KillTimer(Some(self.hwnd), STAGING_TRIM_TIMER) };
+        if self.staging_trim.on_timer(self.staging_in_use()) {
+            snip_capture::release_kept_staging();
         }
     }
 
@@ -3896,6 +3939,9 @@ impl App {
         }
         self.device_generation = generation;
         info!(generation, "graphics device made again: the windows follow");
+        // The kept staging textures are the old device's, which they hold alive: no later
+        // read can take them.
+        snip_capture::release_kept_staging();
         // The pins' pictures were on the old device: each is made again from its PNG.
         self.pin_menu = None;
         if self.pins.count() > 0
@@ -3994,7 +4040,8 @@ impl App {
         };
         let editor = Editor::open_with(picture, file, options)?;
         self.editors.push(editor);
-        // An open editor keeps the idle trim away; it reads nothing back through them.
+        // An open editor keeps the idle trim away; it reads nothing back through them. Those
+        // of later captures go with [`App::staging_trim`].
         snip_capture::release_kept_staging();
         Ok(())
     }
@@ -10487,6 +10534,68 @@ mod tests {
         );
         app.on_idle_trim_timer();
         assert!(picture.upgrade().is_none());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reads a 1024 x 512 picture back on `renderer`'s device, as a capture does.
+    fn read_a_capture_back(renderer: &Renderer) {
+        let layout = Layout::new(vec![monitor(1, 0, 1024, 512)]).unwrap();
+        let picture = Bitmap::new(snip_geometry::Size { w: 1024, h: 512 });
+        let frozen =
+            snip_capture::Frozen::from_pictures(&renderer.device(), &layout, &[picture]).unwrap();
+        let region = Region::Rect(layout.monitors()[0].bounds);
+        let mut readback = snip_capture::start_read(&frozen, &region).unwrap();
+        while readback.poll().unwrap().is_none() {
+            std::thread::yield_now();
+        }
+    }
+
+    /// An open editor keeps the idle trim away, for hours perhaps: the staging textures of
+    /// a capture taken meanwhile go once no other capture follows, and those of a lost
+    /// device at once.
+    #[test]
+    fn the_staging_textures_go_after_a_capture_while_an_editor_is_open() {
+        let dir = app_test_path("staging-trim");
+        let mut app = headless_app(&dir);
+        let renderer = Rc::new(Renderer::new(snip_render::Backend::Software).unwrap());
+        app.renderer = Some(Rc::clone(&renderer));
+        app.device_generation = renderer.generation();
+        let editor = Editor::open_with(
+            Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: false,
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        app.editors.push(editor);
+
+        let device = renderer.device();
+        app.delay_pending = true;
+        app.schedule_idle_trim();
+        read_a_capture_back(&renderer);
+        assert_eq!(snip_capture::kept_staging(&device), 1);
+        app.on_staging_trim_timer();
+        assert_eq!(
+            snip_capture::kept_staging(&device),
+            1,
+            "a capture is under way"
+        );
+        app.delay_pending = false;
+        app.schedule_idle_trim();
+        app.on_idle_trim_timer();
+        app.on_staging_trim_timer();
+        assert_eq!(snip_capture::kept_staging(&device), 0, "after the capture");
+
+        read_a_capture_back(&renderer);
+        assert_eq!(snip_capture::kept_staging(&device), 1);
+        renderer.simulate_device_lost();
+        assert!(renderer.recover_if_lost().unwrap());
+        app.follow_device();
+        assert_eq!(snip_capture::kept_staging(&device), 0, "the lost device's");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

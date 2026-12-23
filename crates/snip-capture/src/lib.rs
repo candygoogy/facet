@@ -38,6 +38,8 @@ pub use read::{
     LumaGrid, LumaReadback, Picture, Readback, Tap, is_all_black, read_region, start_luma_read,
     start_read,
 };
+#[cfg(feature = "test-support")]
+pub use staging::kept_on as kept_staging;
 pub use uia::{DEADLINE as PARTS_DEADLINE, MAX_ELEMENTS as MAX_PARTS, MIN_PART_PX};
 pub use warm::WarmDuplication;
 pub use windows::{
