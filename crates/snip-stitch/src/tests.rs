@@ -553,43 +553,47 @@ fn motion_must_stay_inside_the_reported_media_or_discarded_header() {
 
 #[test]
 fn dropping_a_panel_must_not_repeat_an_icon_below_the_overlap() {
-    let mut data = page(8, 40);
-    for row in data.chunks_exact_mut(32) {
-        row[..8].fill(0);
-    }
-    let Some(mut st) = Stitcher::new(8, 24, 64) else {
-        unreachable!()
-    };
-    for y in [0, 8, 16] {
-        let mut g = reading(y);
-        if y != 16 {
+    // At 16 the old icon still contradicts row 19. At 24 it is gone
+    // and only the missing panel tells us not to append a second icon.
+    for (last, kept) in [(16, 19), (24, 32)] {
+        let mut data = page(8, 48);
+        for row in data.chunks_exact_mut(32) {
+            row[..8].fill(0);
+        }
+        let Some(mut st) = Stitcher::new(8, 24, 64) else {
+            unreachable!()
+        };
+        for y in [0, 8, last] {
+            let mut g = reading(y);
+            if y != last {
+                g.parts.push(Part {
+                    id: 1,
+                    x: 0..2,
+                    y: 0..24,
+                    media: false,
+                });
+            }
             g.parts.push(Part {
-                id: 1,
-                x: 0..2,
-                y: 0..24,
+                id: 2,
+                x: 3..8,
+                y: 20 - y as i32..28 - y as i32,
                 media: false,
             });
+            let mut f = data[y * 32..(y + 24) * 32].to_vec();
+            f[19 * 32] = 9;
+            let step = st.push(&f, Some(g));
+            assert_eq!(
+                step,
+                if y == last {
+                    Step::Lost
+                } else {
+                    Step::Accepted(y)
+                }
+            );
         }
-        g.parts.push(Part {
-            id: 2,
-            x: 3..8,
-            y: 20 - y as i32..24 - y as i32,
-            media: false,
-        });
-        let mut f = data[y * 32..(y + 24) * 32].to_vec();
-        f[19 * 32] = 9;
-        let step = st.push(&f, Some(g));
-        assert_eq!(
-            step,
-            if y == 16 {
-                Step::Lost
-            } else {
-                Step::Accepted(y)
-            }
-        );
+        data[19 * 32] = 9;
+        assert_eq!(st.finish().concat(), data[..kept * 32]);
     }
-    data[19 * 32] = 9;
-    assert_eq!(st.finish().concat(), data[..32 * 32]);
 }
 
 #[test]
