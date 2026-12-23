@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -942,6 +942,8 @@ thread_local! {
     static MAILBOX: RefCell<Option<Mailbox>> = const { RefCell::new(None) };
     /// The settings writer of the App on this thread, for the hidden window's end of session.
     static SETTINGS_FLUSH: RefCell<Option<snip_settings::Flusher>> = const { RefCell::new(None) };
+    /// The saves under way of the App on this thread, for the hidden window's end of session.
+    static SAVES: RefCell<Option<Arc<UnderWay>>> = const { RefCell::new(None) };
     /// Where the picture of the capture whose block is on the clipboard goes for its PNG
     /// ([`ClipFeed::handed`]), for the hidden window's end of session.
     static DUE_PICTURE: RefCell<std::rc::Weak<DuePicture>> = const { RefCell::new(std::rc::Weak::new()) };
@@ -1100,8 +1102,36 @@ impl SavePicture {
     }
 }
 
+/// How many saves are queued or being written.
+#[derive(Default)]
+struct UnderWay {
+    count: Mutex<usize>,
+    none_left: Condvar,
+}
+
+impl UnderWay {
+    fn change(&self, by: impl FnOnce(usize) -> usize) {
+        let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        *count = by(*count);
+        if *count == 0 {
+            self.none_left.notify_all();
+        }
+    }
+
+    /// Waits until none is left, at most `limit`. How many are.
+    fn wait(&self, limit: Duration) -> usize {
+        let count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        let (count, _) = self
+            .none_left
+            .wait_timeout_while(count, limit, |count| *count > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        *count
+    }
+}
+
 /// The worker thread that encodes and saves, one picture after the other.
 struct SaveWorker {
+    under_way: Arc<UnderWay>,
     jobs: Option<Sender<SaveJob>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -1113,6 +1143,8 @@ impl SaveWorker {
 
     fn start_with(post: impl Fn(Event) + Send + 'static) -> Option<SaveWorker> {
         let (tx, rx) = mpsc::channel::<SaveJob>();
+        let under_way = Arc::new(UnderWay::default());
+        let done = Arc::clone(&under_way);
         let thread = std::thread::Builder::new()
             .name("snip-save".into())
             .spawn(move || {
@@ -1123,6 +1155,7 @@ impl SaveWorker {
                             app.pin_png_made(pin, png, thumb);
                         })));
                     });
+                    done.change(|n| n.saturating_sub(1));
                     log_save(&job, &outcome, started);
                     post(Event::Saved {
                         capture: job.capture,
@@ -1132,9 +1165,23 @@ impl SaveWorker {
             })
             .ok()?;
         Some(SaveWorker {
+            under_way,
             jobs: Some(tx),
             thread: Some(thread),
         })
+    }
+
+    /// Whether the thread took `job`.
+    fn queue(&self, job: SaveJob) -> bool {
+        self.under_way.change(|n| n + 1);
+        let sent = self
+            .jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(job).is_ok());
+        if !sent {
+            self.under_way.change(|n| n.saturating_sub(1));
+        }
+        sent
     }
 }
 
@@ -3815,6 +3862,7 @@ impl App {
         self.tray = None;
         // Saves already asked for finish first.
         self.saver = None;
+        SAVES.set(None);
         self.system.borrow_mut().exit();
         SYSTEM.set(None);
         MAILBOX.set(None);
@@ -6419,20 +6467,12 @@ impl App {
                 SavePicture::notification(kept, format)
             }
         };
-        if self.saver.is_none() {
-            self.saver = SaveWorker::start(self.mailbox.clone());
-        }
-        let job = SaveJob {
+        let sent = self.send_save(SaveJob {
             capture,
             picture,
             target,
             pin: None,
-        };
-        let sent = self
-            .saver
-            .as_ref()
-            .and_then(|s| s.jobs.as_ref())
-            .is_some_and(|jobs| jobs.send(job).is_ok());
+        });
         match self.last.as_mut().filter(|l| l.id == capture) {
             Some(last) if sent => last.saving = true,
             Some(last) => {
@@ -6443,6 +6483,15 @@ impl App {
             None if !sent => warn!(capture, stage = "queue", "capture: not saved"),
             None => {}
         }
+    }
+
+    /// Hands `job` to the saving thread, started for the first one. Whether it took it.
+    fn send_save(&mut self, job: SaveJob) -> bool {
+        if self.saver.is_none() {
+            self.saver = SaveWorker::start(self.mailbox.clone());
+            SAVES.set(self.saver.as_ref().map(|s| Arc::clone(&s.under_way)));
+        }
+        self.saver.as_ref().is_some_and(|s| s.queue(job))
     }
 
     fn on_saved(&mut self, capture: u64, outcome: SaveOutcome) {
@@ -7159,16 +7208,9 @@ impl App {
             FilePlan::AutoInto(folder) => {
                 let format = self.settings.screenshots.format;
                 let name = file_name(Kind::Screenshot, local_now(), extension(format));
-                if self.saver.is_none() {
-                    self.saver = SaveWorker::start(self.mailbox.clone());
-                }
                 let job = pinned_save_job(id, Arc::clone(&bitmap), folder, name, format, pin);
                 let shares = job.pin.is_some();
-                let sent = self
-                    .saver
-                    .as_ref()
-                    .and_then(|s| s.jobs.as_ref())
-                    .is_some_and(|jobs| jobs.send(job).is_ok());
+                let sent = self.send_save(job);
                 png_from_save = sent && shares;
                 if !sent {
                     warn!("capture: pinned, not saved: the saving thread cannot start");
@@ -7538,23 +7580,15 @@ impl App {
     /// A pin's own save goes through the same worker as captures. A failure shows
     /// the toast at `area` ([`App::on_pin_saved`]).
     fn save_pin_job(&mut self, picture: SavePicture, path: PathBuf, area: Rect) {
-        if self.saver.is_none() {
-            self.saver = SaveWorker::start(self.mailbox.clone());
-        }
         let capture = PIN_SAVE | self.next_pin_save;
         self.next_pin_save += 1;
         self.pin_saves.push((capture, area));
-        let job = SaveJob {
+        let sent = self.send_save(SaveJob {
             capture,
             picture,
             target: SaveTarget::Exact(path),
             pin: None,
-        };
-        let sent = self
-            .saver
-            .as_ref()
-            .and_then(|s| s.jobs.as_ref())
-            .is_some_and(|jobs| jobs.send(job).is_ok());
+        });
         if !sent {
             self.on_pin_saved(
                 capture,
@@ -8998,6 +9032,25 @@ fn flush_settings_for_session_end() -> bool {
     })
 }
 
+/// How long everything done at the session's end may take together. Windows gives a program
+/// five seconds to answer WM_ENDSESSION.
+const SESSION_END_LIMIT: Duration = Duration::from_secs(4);
+
+/// The session ends (WM_ENDSESSION): waits for the pictures still being saved, at most
+/// `limit`. Whether all were.
+fn finish_saves_for_session_end(limit: Duration) -> bool {
+    SAVES.with(|cell| {
+        let Ok(slot) = cell.try_borrow() else {
+            return false;
+        };
+        let left = slot.as_ref().map_or(0, |saves| saves.wait(limit));
+        if left > 0 {
+            warn!(left, "session end: a picture may not be saved in time");
+        }
+        left == 0
+    })
+}
+
 unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
         // Handled by the loop; inside a modal loop the events wait in the channel.
@@ -9094,6 +9147,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_ENDSESSION => {
             if wp.0 != 0 {
+                let started = Instant::now();
                 // The session ends and the process may be ended without notice after this
                 // returns: render the clipboard now, without the picture of a capture still
                 // being read back (this thread, which would send it, waits for the render).
@@ -9107,6 +9161,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 });
                 flush_settings_for_session_end();
+                finish_saves_for_session_end(SESSION_END_LIMIT.saturating_sub(started.elapsed()));
             }
             LRESULT(0)
         }
@@ -9501,6 +9556,33 @@ mod tests {
         assert!(timer_left.is_err(), "nothing asks again once they come");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows signs out while a picture is being saved: WM_ENDSESSION is answered once the
+    /// file is there.
+    #[test]
+    fn the_session_end_waits_for_a_save_under_way() {
+        let dir = app_test_path("session-end-save");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = headless_app(&dir);
+        let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 3000, h: 2000 }));
+        let last = dir.join("2.png");
+        for n in 0..3 {
+            let sent = app.send_save(SaveJob {
+                capture: 100 + n,
+                picture: SavePicture::Encode(Arc::clone(&picture), ImageFormat::Png),
+                target: SaveTarget::Exact(dir.join(format!("{n}.png"))),
+                pin: None,
+            });
+            assert!(sent);
+        }
+        // SAFETY: called as Windows calls it for the window, on its thread.
+        unsafe { core_proc(app.hwnd, WM_ENDSESSION, WPARAM(1), LPARAM(0)) };
+        let saved = last.exists();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(saved);
     }
 
     /// Pause and the first run's end are kept for the next start while another value of the
