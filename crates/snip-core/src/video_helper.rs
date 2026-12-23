@@ -39,10 +39,14 @@ const SEND_TIMEOUT_MS: u32 = 2000;
 /// (`record_flow::FINISH_WAIT`), since the helper answers only once the file is closed.
 const FINISH_TIMEOUT_MS: u32 = 3000;
 
+/// How long the exchange for `Report` may take: a Start asked for meanwhile waits behind it.
+const REPORT_TIMEOUT_MS: u32 = 500;
+
 /// How long the exchange for `r` may take.
 fn send_timeout_ms(r: &VideoRequest) -> u32 {
     match r {
         VideoRequest::Finish => FINISH_TIMEOUT_MS,
+        VideoRequest::Report => REPORT_TIMEOUT_MS,
         _ => SEND_TIMEOUT_MS,
     }
 }
@@ -235,7 +239,7 @@ static WORKER: Mutex<Option<Sender<Job>>> = Mutex::new(None);
 /// Sends `r` to the helper of Core's pipe `core_pipe` on a worker thread, never the caller's,
 /// and hands the answer to `reply` there, with the id of the helper's process that was
 /// reached. While nobody listens yet, it tries again for up to a second: a helper just
-/// started makes its pipe in that time.
+/// started makes its pipe in that time. A `Report` only asks a helper already there.
 pub fn send_to_helper(
     core_pipe: &str,
     r: VideoRequest,
@@ -298,7 +302,7 @@ fn deliver(job: Job) {
             }
         });
         match sent {
-            Err(IpcError::NoServer) => {
+            Err(IpcError::NoServer) if !matches!(job.request, VideoRequest::Report) => {
                 let remaining = until.saturating_duration_since(Instant::now());
                 if remaining.is_zero() {
                     break Err(IpcError::NoServer);

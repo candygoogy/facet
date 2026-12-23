@@ -21,7 +21,7 @@
 //!
 //! An open overlay never outlives what it was opened for: it closes as cancelled, as Esc
 //! closes it, when the session locks or is disconnected, the PC goes to sleep or the display
-//! changes (notices to Core's hidden window, [`overlay_close_reason`]), and when its own
+//! changes (notices to Core's hidden window, [`windows_close_reason`]), and when its own
 //! watch timer finds another window in front of it (`overlay_window::watch_step`).
 
 use std::cell::{Cell, RefCell};
@@ -2563,6 +2563,8 @@ impl App {
             Ok(h) => app.display_notify = Some(h),
             Err(e) => warn!("display notices: cannot register ({e})"),
         }
+        // After the notices above: a lock from here on stops the recording found.
+        app.recorder.ask();
         // SAFETY: our own window, on this thread; the title is a static string.
         let _ = unsafe { SetWindowTextW(app.hwnd, READY_TITLE) };
         if !app.first_run_done && first_run_page {
@@ -4422,7 +4424,7 @@ impl App {
     /// recording under way stops as its Stop button stops it, keeping its file; the helper
     /// discards a countdown.
     fn stop_recording_for(&mut self, why: &'static str) {
-        if !self.recorder.active() {
+        if !self.recorder.may_record() {
             return;
         }
         info!(
@@ -4492,6 +4494,7 @@ impl App {
                 reply,
                 server,
             } => self.recorder.on_reply(child, start, clip, reply, server),
+            VideoEvent::Found { reply, server } => self.recorder.on_found(reply, server),
         };
         if was_active
             && !self.recorder.active()
@@ -8596,25 +8599,6 @@ fn create_core_window() -> Result<HWND, WinError> {
     Ok(hwnd)
 }
 
-/// Why an open overlay closes on the hidden window's message `msg` with `wparam`: the
-/// session locks or is disconnected, the PC is going to sleep, or the display changes
-///. `None` for every other notice, unlock and resume included.
-fn overlay_close_reason(msg: u32, wparam: usize) -> Option<CloseReason> {
-    let event = u32::try_from(wparam).ok();
-    match msg {
-        WM_WTSSESSION_CHANGE => match event? {
-            WTS_SESSION_LOCK => Some(CloseReason::SessionLocked),
-            WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => {
-                Some(CloseReason::SessionDisconnected)
-            }
-            _ => None,
-        },
-        WM_POWERBROADCAST if event? == PBT_APMSUSPEND => Some(CloseReason::Suspending),
-        WM_DISPLAYCHANGE => Some(CloseReason::DisplayChanged),
-        _ => None,
-    }
-}
-
 /// Why a recording under way stops on the hidden window's message `msg` with `wparam`,
 /// `display` being the session display's state a `PBT_POWERSETTINGCHANGE` carries: the
 /// session locks or is disconnected, the PC is going to sleep, or the display turns off
@@ -8627,17 +8611,19 @@ fn recording_stop_reason(msg: u32, wparam: usize, display: Option<u32>) -> Optio
     }
 }
 
-/// [`overlay_close_reason`], and the display turning off: `display` is the session
-/// display's state a `PBT_POWERSETTINGCHANGE` carries (the overlay closes
-/// as on a lock).
+/// Why an open overlay closes on the hidden window's message `msg` with `wparam`: the user
+/// left ([`snip_win::away_reason`]; `display` is the session display's state a
+/// `PBT_POWERSETTINGCHANGE` carries), or the display changes. `None` for every other notice,
+/// unlock and resume included.
 fn windows_close_reason(msg: u32, wparam: usize, display: Option<u32>) -> Option<CloseReason> {
-    /// `PowerMonitorOff` of `MONITOR_DISPLAY_STATE` (1 is on, 2 dimmed).
-    const DISPLAY_OFF: u32 = 0;
-    overlay_close_reason(msg, wparam).or_else(|| {
-        (msg == WM_POWERBROADCAST
-            && wparam == PBT_POWERSETTINGCHANGE as usize
-            && display == Some(DISPLAY_OFF))
-        .then_some(CloseReason::DisplayOff)
+    if msg == WM_DISPLAYCHANGE {
+        return Some(CloseReason::DisplayChanged);
+    }
+    snip_win::away_reason(msg, wparam, display).map(|away| match away {
+        snip_win::Away::Locked => CloseReason::SessionLocked,
+        snip_win::Away::Disconnected => CloseReason::SessionDisconnected,
+        snip_win::Away::Suspending => CloseReason::Suspending,
+        snip_win::Away::DisplayOff => CloseReason::DisplayOff,
     })
 }
 
@@ -8654,22 +8640,6 @@ fn keep_display_on(on: bool) {
     if unsafe { SetThreadExecutionState(EXECUTION_STATE(flags)) }.0 == 0 {
         warn!(on, "display: SetThreadExecutionState failed");
     }
-}
-
-/// The session display's state a `PBT_POWERSETTINGCHANGE` notice's `lp` carries; `None`
-/// for any other power setting, or no setting. Read only from memory that is there, so a
-/// made-up notice cannot end the program.
-fn session_display_state(lp: LPARAM) -> Option<u32> {
-    let setting = snip_win::message_data::read::<POWERBROADCAST_SETTING>(lp)?;
-    if setting.PowerSetting != GUID_SESSION_DISPLAY_STATUS
-        || (setting.DataLength as usize) < size_of::<u32>()
-    {
-        return None;
-    }
-    // The setting's DWORD starts at `Data`, the struct's one-byte array.
-    let data =
-        lp.0.checked_add(std::mem::offset_of!(POWERBROADCAST_SETTING, Data) as isize)?;
-    snip_win::message_data::read::<u32>(LPARAM(data))
 }
 
 /// The longest the session's end waits for the settings file's writer; a write takes
@@ -8728,7 +8698,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 snip_win::invalidate_monitors_cache();
             }
             let display = if msg == WM_POWERBROADCAST && wp.0 == PBT_POWERSETTINGCHANGE as usize {
-                session_display_state(lp)
+                snip_win::session_display_state(lp)
             } else {
                 None
             };
@@ -8889,6 +8859,59 @@ fn log_rejected_notification(args: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PBT_APMSUSPEND, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
+    };
+
+    /// [`windows_close_reason`] of a message that says nothing about the display's state.
+    fn overlay_close_reason(msg: u32, wparam: usize) -> Option<CloseReason> {
+        windows_close_reason(msg, wparam, None)
+    }
+
+    /// Core started again during a recording (its restart after a crash): it finds the
+    /// recording by itself and stops it when the session locks.
+    #[test]
+    fn a_core_started_during_a_recording_stops_it_at_the_lock() {
+        use snip_ipc::{MicState, RecState, VideoReply, VideoRequest};
+        let dir = app_test_path("restarted");
+        let _ = std::fs::remove_dir_all(&dir);
+        let core_pipe = format!(r"\\.\pipe\snip-core-unit-{}-restarted", std::process::id());
+        // The helper the earlier Core left recording.
+        let (tx, asked) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let _helper = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
+            &snip_ipc::video_pipe_name(&core_pipe),
+            move |r| {
+                let _ = tx.lock().unwrap().send(r);
+                VideoReply::State {
+                    state: RecState::Recording {
+                        elapsed_ms: 60_000,
+                        mic: MicState::On,
+                    },
+                }
+            },
+        )
+        .unwrap();
+        let mut options = Options::headless(Box::new(Values::default()));
+        options.core_pipe = core_pipe;
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !app.recording() && Instant::now() < end {
+            assert!(app.pump());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.recording(),
+            "the new Core never learned of the recording"
+        );
+        app.handle_event(Event::StopRecording("the session locked"));
+        let wait = Duration::from_secs(5);
+        let got = [asked.recv_timeout(wait), asked.recv_timeout(wait)];
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, [Ok(VideoRequest::Report), Ok(VideoRequest::Stop)]);
+    }
 
     /// A program that does not start is reported through the failure callback, from the
     /// thread it was started on, so the editor can still say its folder failed.
@@ -11541,6 +11564,12 @@ enabled = false
         let _server = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
             &snip_ipc::video_pipe_name(&core_pipe),
             move |r| {
+                // Core's question as it starts, not a job.
+                if r == snip_ipc::VideoRequest::Report {
+                    return snip_ipc::VideoReply::State {
+                        state: snip_ipc::RecState::Idle,
+                    };
+                }
                 let _ = req_tx.lock().unwrap().send(r);
                 snip_ipc::VideoReply::Ok
             },

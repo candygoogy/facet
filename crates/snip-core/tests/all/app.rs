@@ -956,6 +956,12 @@ impl FakeHelper {
         let server = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
             &snip_ipc::video_pipe_name(&core_pipe),
             move |r| {
+                // Core's question as it starts, not a job.
+                if r == snip_ipc::VideoRequest::Report {
+                    return snip_ipc::VideoReply::State {
+                        state: snip_ipc::RecState::Idle,
+                    };
+                }
                 seen.lock().unwrap().push(r);
                 snip_ipc::VideoReply::Ok
             },

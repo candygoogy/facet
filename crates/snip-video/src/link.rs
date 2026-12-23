@@ -4,7 +4,8 @@
 //!
 //! [`report`] never blocks: one thread sends the latest state. A send that fails (no Core
 //! now, Core restarting after a crash) is tried again every [`RETRY`] while the state is
-//! the latest, so a Core that comes back learns where the recording is.
+//! the latest, so a Core that comes back hears a change it missed. A state an earlier Core
+//! took is not sent again: Core asks for it as it starts (`VideoRequest::Report`).
 
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};

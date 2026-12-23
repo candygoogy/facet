@@ -320,6 +320,9 @@ enum Event {
     WorkerDone,
     /// A second launch's arguments.
     Args(Vec<String>),
+    /// The session locked or was disconnected, the PC is going to sleep or the display
+    /// turned off.
+    Away(snip_win::Away),
 }
 
 /// A request from Core, where its answer goes, and until when the asker waits for it.
@@ -548,6 +551,7 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
         app.prewarmed = prewarm;
         app.expect = expect;
         app.warm_due = true;
+        app.watch_due = true;
     }
     // Deferred past `open_clip` so clip cold open does not contend with the leftover sweep.
     sweep_leftovers();
@@ -747,6 +751,9 @@ struct App {
     count_start: Option<Instant>,
     /// A recording helper's first turn has yet to warm the countdown ([`App::warm_ahead`]).
     warm_due: bool,
+    /// The notices of the user leaving are to be listened to ([`App::watch_session`]).
+    watch_due: bool,
+    away_watch: Option<snip_win::AwayWatch>,
     /// The slow turns logged for this countdown ([`App::trace_turn`]).
     slow_turns: u8,
     /// The last frame's time in the countdown's, the border's and the record bar's frame,
@@ -822,6 +829,8 @@ impl App {
             away: false,
             count_start: None,
             warm_due: false,
+            watch_due: false,
+            away_watch: None,
             slow_turns: 0,
             frame_parts: [0.0; 3],
             ticks: 0,
@@ -896,6 +905,7 @@ impl App {
             self.frame_parts = [0.0; 3];
             self.drain();
             self.warm_ahead();
+            self.watch_session();
             let drained = Instant::now();
             self.turn();
             let turned = Instant::now();
@@ -948,6 +958,31 @@ impl App {
             ok = r.is_ok(),
             "countdown: warmed ahead"
         );
+    }
+
+    /// Listens for the user leaving the PC, from a recording helper's first turn or, in one
+    /// started for a clip, from its first recording. Core stops the recording then too; the
+    /// helper does it by itself so that it also ends while Core is gone or restarting.
+    fn watch_session(&mut self) {
+        if !std::mem::take(&mut self.watch_due) || self.away_watch.is_some() {
+            return;
+        }
+        let t = Instant::now();
+        let (tx, waker) = (self.tx.clone(), self.waker);
+        match snip_win::AwayWatch::start(move |away| {
+            if tx.send(Event::Away(away)).is_ok() {
+                waker.wake();
+            }
+        }) {
+            Ok(w) => {
+                info!(
+                    ms = t.elapsed().as_secs_f64() * 1000.0,
+                    "listening for a lock"
+                );
+                self.away_watch = Some(w);
+            }
+            Err(e) => warn!("cannot listen for a lock ({e}); Core stops the recording"),
+        }
     }
 
     /// Logs a loop turn of the countdown's first [`SLOW_TURN_WINDOW`] that took over
@@ -1083,6 +1118,13 @@ impl App {
                     }
                     _ => info!("another launch"),
                 },
+                // As the Stop button; a countdown is discarded. Refused, and nothing to do,
+                // with no recording or once Core's own Stop came first.
+                Event::Away(why) => {
+                    if self.apply(Cmd::Stop).is_ok() {
+                        info!(?why, "the recording stops, as the user left the PC");
+                    }
+                }
             }
         }
         if self.workers == 0
@@ -1119,6 +1161,9 @@ impl App {
                 self.expect_size(&target, fps);
                 VideoReply::Ok
             }
+            VideoRequest::Report => VideoReply::State {
+                state: self.session.state().clone(),
+            },
             VideoRequest::Finish => {
                 self.finish(reply);
                 return;
@@ -1677,6 +1722,7 @@ impl App {
         if counting {
             self.start_count(framing);
         }
+        self.watch_due = true;
         follow_up
     }
 
@@ -2509,6 +2555,68 @@ mod tests {
         });
         assert_eq!(events.matches("facet-video ready").count(), 2);
         assert!(!events.contains("private-sentinel"));
+    }
+
+    /// A lock, sleep, disconnect or display-off ends the recording in the helper itself, with
+    /// no Core to ask for it (Core gone or restarting); a Core that comes back is told where
+    /// the recording is.
+    #[test]
+    fn the_helper_stops_by_itself_when_the_user_leaves() {
+        use snip_win::Away;
+        let zone = snip_ipc::PixelRect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 480,
+        };
+        let job = RecordJob {
+            target: Target::Zone {
+                monitor: zone,
+                rect: zone,
+            },
+            fps: 60,
+            system_sound: false,
+            microphone: true,
+            pointer: true,
+            countdown: true,
+            out_path: PathBuf::from("D:/none/clip.mp4"),
+            thumbnail_path: PathBuf::from("D:/none/clip.png"),
+            review: false,
+            from_start_bar: true,
+            bar_reveal_delay_ms: 0,
+            quiet_game: false,
+        };
+        for away in [
+            Away::Locked,
+            Away::Disconnected,
+            Away::Suspending,
+            Away::DisplayOff,
+        ] {
+            let Ok(renderer) = Renderer::new(Backend::Software) else {
+                return;
+            };
+            let (tx, rx) = mpsc::channel();
+            let waker = Waker(0);
+            let mut app = App::new(Rc::new(renderer), tx, rx, waker, Instant::now());
+            // Nobody records yet: nothing happens.
+            assert!(app.tx.send(Event::Away(away)).is_ok());
+            app.drain();
+            assert_eq!(app.session.state(), &RecState::Idle);
+            // The session alone counts down: no window, no recorder.
+            assert!(app.session.on(Cmd::Start(job.clone())).is_ok());
+            let (reply, answer) = mpsc::channel();
+            app.request(VideoRequest::Report, reply);
+            assert_eq!(
+                answer.try_recv().ok(),
+                Some(VideoReply::State {
+                    state: app.session.state().clone()
+                })
+            );
+            assert!(matches!(app.session.state(), RecState::Countdown { .. }));
+            assert!(app.tx.send(Event::Away(away)).is_ok());
+            app.drain();
+            assert_eq!(app.session.state(), &RecState::Discarded, "{away:?}");
+        }
     }
 
     /// With only still clip windows open the loop sleeps until it is woken or something is
