@@ -18,6 +18,7 @@ test-support = []
 
 [dependencies]
 snip-geometry = { path = "../snip-geometry" }
+snip-names = { path = "../snip-names" }
 snip-settings = { path = "../snip-settings" }
 serde.workspace = true
 thiserror.workspace = true
