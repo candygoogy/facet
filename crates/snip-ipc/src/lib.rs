@@ -7,6 +7,7 @@
 mod frame;
 mod message;
 mod pipe;
+mod published;
 pub mod video;
 
 pub use frame::{

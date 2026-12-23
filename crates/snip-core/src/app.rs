@@ -3054,6 +3054,15 @@ impl App {
         }
     }
 
+    /// Tells the user that Core's pipe still cannot listen ([`crate::ipc_server::NO_PIPE`]).
+    pub(crate) fn tell_no_pipe(&mut self) {
+        let area = self.toast_area();
+        self.show_toast(
+            area,
+            ToastSays::Say(snip_render::ToastKind::Problem, crate::ipc_server::NO_PIPE),
+        );
+    }
+
     /// Starts the windows helper's `window` ([`Options::ui`]); a failure is logged.
     fn open_ui(&self, window: UiWindow) {
         if let Err(e) = (self.ui)(window) {
