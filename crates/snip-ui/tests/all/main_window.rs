@@ -387,97 +387,58 @@ fn close(a: Pose, b: Pose) -> bool {
     (a.opacity - b.opacity).abs() < 1e-3 && (a.offset_y - b.offset_y).abs() < 1e-3
 }
 
-/// The drill's poses, timings, and interruption continuity: zero layout-inset scale squeezing,
-/// finite-velocity launch on `open_at` (250 ms), brisk 90 ms accelerate dissolve, tight 14 ms
-/// cascade landing at 250 ms, and C0-continuous mid-flight reversal.
+/// The turn's poses and timings: the two views cross-fade evenly over 83 ms while the one
+/// that comes rises 8 DIPs over 200 ms on the open curve, and the title bar's morph goes on
+/// from where it is when turned back.
 #[test]
-fn the_drill_follows_fluent_timings() {
+fn the_turn_follows_the_page_rule_timings() {
     let ms = Duration::from_millis;
-    let start = drill::entering(Drill::In, ms(0));
-    assert!(close(start, pose(0.0, 0.0)), "{start:?}");
-    // First 240 Hz frame (4 ms): finite initial slope avoids a violent 15-35 % jump.
-    let frame1 = drill::entering(Drill::In, ms(4));
+    let t0 = std::time::Instant::now();
+    let turn = drill::Turn::start(None, View::Home, View::Settings, 0.0, t0);
+    let at = |d| turn.sample(t0 + d).unwrap();
+    let first = at(ms(0));
+    assert!(close(first.coming, pose(0.0, drill::RISE)), "{first:?}");
+    assert_eq!(first.going, Some((View::Home, Pose::REST)));
+    let half = at(Duration::from_micros(41_500));
+    assert!((half.coming.opacity - 0.5).abs() < 1e-3, "{half:?}");
+    assert!((half.going.unwrap().1.opacity - 0.5).abs() < 1e-3);
+    let faded = at(drill::CROSS_FADE);
     assert!(
-        frame1.opacity > 0.0 && frame1.opacity < 0.05,
-        "smooth launch at 4 ms: {frame1:?}"
+        faded.going.is_none() && faded.coming.opacity == 1.0,
+        "{faded:?}"
     );
-    let early = drill::entering(Drill::In, ms(62));
-    assert!(
-        early.opacity > 0.5,
-        "open curve past half at 62 ms: {early:?}"
-    );
-    assert_eq!(
-        early.offset_y, 0.0,
-        "Settings shell stays flush with TitleBar"
-    );
-    assert!(close(drill::entering(Drill::In, ms(250)), Pose::REST));
+    assert!(faded.coming.offset_y > 0.0, "still rising: {faded:?}");
+    assert_eq!(drill::RISE, 8.0);
+    assert_eq!(drill::RISE_SPAN, ms(200));
+    assert_eq!(turn.sample(t0 + drill::RISE_SPAN), None, "over at 200 ms");
 
-    let going = drill::leaving(Drill::In, ms(45)).unwrap();
-    assert!(going.opacity > 0.5, "accelerate at halfway: {going:?}");
-    assert_eq!(drill::leaving(Drill::In, ms(90)), None, "gone at 90 ms");
-
-    let back = drill::entering(Drill::Out, ms(0));
-    assert!(close(back, pose(0.0, drill::SLIDE_Y)), "{back:?}");
-    assert!(close(drill::entering(Drill::Out, ms(250)), Pose::REST));
-    let away = drill::leaving(Drill::Out, ms(45)).unwrap();
-    assert!(away.opacity > 0.5 && away.offset_y == 0.0, "{away:?}");
-
-    // Stagger: 14 ms step, 6 items, 180 ms span -> lands at 250 ms (ENTER).
-    assert_eq!(drill::stagger_end(), drill::ENTER);
-    let at = |ix, t| drill::stagger(ix, ms(t));
-    assert_eq!(at(0, 0).0, 0.0);
-    assert_eq!(
-        at(1, 13),
-        (0.0, drill::STAGGER_RISE),
-        "the second waits 14 ms"
-    );
-    assert!(at(1, 35).0 > 0.0 && at(1, 35).1 < drill::STAGGER_RISE);
-    assert_eq!(at(5, 69).0, 0.0, "the sixth waits 70 ms");
-    for t in [0, 90, 180, 240] {
-        assert_eq!(at(5, t), at(20, t), "the rest come with the sixth");
-    }
-    for ix in [0, 5, 20] {
-        let (opacity, rise) = drill::stagger(ix, drill::stagger_end());
-        assert!((opacity - 1.0).abs() < 1e-3 && rise.abs() < 1e-3, "settled");
-    }
-
-    // Mid-flight interruption continuity: reversing from partial opacity / title progress
-    // starts at the exact live value without jumping to 0 or 1.
-    let mid_in = drill::entering_from(Drill::Out, 0.34, ms(0));
-    assert!((mid_in.opacity - 0.34).abs() < 1e-4, "{mid_in:?}");
-    let mid_out = drill::leaving_from(Drill::Out, 0.62, ms(0)).unwrap();
-    assert!((mid_out.opacity - 0.62).abs() < 1e-4, "{mid_out:?}");
     let mid_title = drill::title_progress(Drill::Out, 0.62, ms(0));
     assert!((mid_title - 0.62).abs() < 1e-4, "{mid_title}");
     let t_span = drill::title_span(Drill::Out, 0.80);
-    assert!(
-        t_span > drill::enter_span(0.60),
-        "title_span ({t_span:?}) outlasts shorter enter_span"
-    );
     assert_eq!(drill::title_progress(Drill::Out, 0.80, t_span), 0.0);
     assert_eq!(drill::title_progress(Drill::Out, 0.62, ms(250)), 0.0);
 }
 
-/// Going in, Settings' navigation and rows rise into place, on each drill in, and the views
-/// move only for the turn; with Windows' animation effects off
-/// everything is there at once.
+/// Going in, Settings' navigation and page rise into place together, on each drill in, and
+/// the views move only for the turn; with Windows' animation effects off everything is there
+/// at once.
 #[gpui::test]
-fn the_drill_in_staggers_once_and_reduced_motion_jumps(cx: &mut TestAppContext) {
+fn the_drill_in_rises_once_and_reduced_motion_jumps(cx: &mut TestAppContext) {
     let (main, cx, _core) = open(cx, "drill", Open::Home);
     show(cx, &main, View::Settings);
     let settings = cx.update(|_, cx| main.read(cx).settings_view().unwrap());
-    let staggering = |cx: &mut VisualTestContext| cx.update(|_, cx| settings.read(cx).staggering());
-    assert!(staggering(cx), "the rows rise in");
+    let rising = |cx: &mut VisualTestContext| cx.update(|_, cx| settings.read(cx).rising());
+    assert!(rising(cx), "Settings rises in");
     cx.executor().advance_clock(Duration::from_millis(150));
     draw(cx);
     assert!(
         cx.update(|_, cx| main.read(cx).turning()),
         "Settings still settles"
     );
-    assert!(staggering(cx));
+    assert!(rising(cx));
     settle(cx);
     assert!(
-        !cx.update(|_, cx| main.read(cx).turning()) && !staggering(cx),
+        !cx.update(|_, cx| main.read(cx).turning()) && !rising(cx),
         "over"
     );
 
@@ -492,7 +453,13 @@ fn the_drill_in_staggers_once_and_reduced_motion_jumps(cx: &mut TestAppContext) 
             m.go(Open::Settings(Some(Page::Shortcuts)), window, cx)
         });
     });
-    assert!(staggering(cx), "each drill in");
+    assert!(rising(cx), "each drill in");
+    let now = cx.update(|_, cx| cx.background_executor().now());
+    assert_eq!(
+        cx.update(|_, cx| settings.read(cx).page_strengths(now)),
+        (1.0, 0.0),
+        "a page chosen on the way in comes with Settings, not with a page change"
+    );
     settle(cx);
     show(cx, &main, View::Home);
     settle(cx);
@@ -500,7 +467,7 @@ fn the_drill_in_staggers_once_and_reduced_motion_jumps(cx: &mut TestAppContext) 
     cx.update(|_, cx| cx.set_reduce_motion(true));
     show(cx, &main, View::Settings);
     assert!(!cx.update(|_, cx| main.read(cx).turning()), "nothing runs");
-    assert!(!staggering(cx), "no stagger");
+    assert!(!rising(cx), "no rise");
     draw(cx);
     assert!(present(cx, page_selector(Page::Shortcuts)), "there at once");
 }
@@ -729,4 +696,151 @@ fn settings_is_made_once_homes_first_frame_is_shown(cx: &mut TestAppContext) {
     settle(cx);
     assert_eq!(view(cx, &main), View::Settings);
     assert!(present(cx, nav_selector(Page::General)));
+}
+
+/// Frame `n` at `hz`.
+fn frames(hz: u32, n: u32) -> Duration {
+    Duration::from_secs_f64(f64::from(n) / f64::from(hz))
+}
+
+/// Frames asked for once at rest: the frames asked for while it moved run first, then the
+/// window is drawn as it is now.
+fn idle_frames(cx: &mut VisualTestContext) -> usize {
+    let _ = cx.update(|window, cx| window.simulate_next_frame(cx));
+    draw(cx);
+    cx.update(|window, cx| window.simulate_next_frame(cx))
+}
+
+/// The test clock's time.
+fn now_of(cx: &mut VisualTestContext) -> std::time::Instant {
+    cx.update(|_, cx| cx.background_executor().now())
+}
+
+/// One rule for a page change in Settings and for the turn between Home and Settings, at 60
+/// and 240 Hz: the two start together and cross-fade, complementary and linear, over 83 ms
+/// (no moment where both are faint, no page lingering after), turning back half-way goes on
+/// from the strengths on the screen (the page that was coming never brightens again as it
+/// goes), and with `pages` (more than two to go to) a third page keeps one page going and
+/// nothing redraws once it is over.
+fn turns_follow_one_rule(
+    cx: &mut VisualTestContext,
+    pages: bool,
+    strengths: &dyn Fn(&mut VisualTestContext) -> (f32, f32),
+    go: &dyn Fn(&mut VisualTestContext, usize),
+) {
+    for hz in [60_u32, 240] {
+        settle(cx);
+        go(cx, 1);
+        draw(cx);
+        assert_eq!(strengths(cx), (0.0, 1.0), "{hz} Hz: they start together");
+        for n in 1..=hz / 12 {
+            cx.executor().advance_clock(frames(hz, 1));
+            draw(cx);
+            let (coming, going) = strengths(cx);
+            let t = frames(hz, n).as_secs_f32() / 0.083;
+            assert!(
+                (coming - t.min(1.0)).abs() < 0.02 && (coming + going - 1.0).abs() < 0.01,
+                "{hz} Hz frame {n}: linear and complementary: {coming} + {going}"
+            );
+        }
+        settle(cx);
+        assert_eq!(strengths(cx), (1.0, 0.0), "{hz} Hz: over");
+
+        // Back half-way: the page that was coming goes from where it was.
+        go(cx, 2);
+        draw(cx);
+        cx.executor().advance_clock(frames(hz, hz / 24));
+        draw(cx);
+        let (coming, going) = strengths(cx);
+        go(cx, 1);
+        draw(cx);
+        let (back, leaving) = strengths(cx);
+        assert!(
+            (back - going).abs() < 0.01 && (leaving - coming).abs() < 0.01,
+            "{hz} Hz: turned back from {coming}/{going} to {back}/{leaving}"
+        );
+        cx.executor().advance_clock(frames(hz, 1));
+        draw(cx);
+        assert!(
+            strengths(cx).1 < leaving,
+            "{hz} Hz: the page going never brightens"
+        );
+
+        if !pages {
+            settle(cx);
+            go(cx, 0);
+            settle(cx);
+            continue;
+        }
+        // A third page half-way: one page goes, the stronger, never brighter.
+        settle(cx);
+        go(cx, 2);
+        draw(cx);
+        cx.executor().advance_clock(frames(hz, hz / 30));
+        draw(cx);
+        let (coming, going) = strengths(cx);
+        go(cx, 3);
+        draw(cx);
+        let (third, leaving) = strengths(cx);
+        assert!(
+            (leaving - coming.max(going)).abs() < 0.01 && (third + leaving - 1.0).abs() < 0.01,
+            "{hz} Hz: third page from {coming}/{going} to {third}/{leaving}"
+        );
+        settle(cx);
+        go(cx, 0);
+        settle(cx);
+        assert_eq!(
+            idle_frames(cx),
+            0,
+            "{hz} Hz: nothing redraws once it is over"
+        );
+    }
+}
+
+/// Settings' page change follows the turn rule.
+#[gpui::test]
+fn a_page_change_cross_fades_on_the_turn_rule(cx: &mut TestAppContext) {
+    let (main, cx, _core) = open(cx, "page-turn", Open::Settings(None));
+    let settings = cx.update(|_, cx| main.read(cx).settings_view().unwrap());
+    let pages = [
+        Page::General,
+        Page::Shortcuts,
+        Page::Screenshots,
+        Page::Recording,
+    ];
+    let s2 = settings.clone();
+    turns_follow_one_rule(
+        cx,
+        true,
+        &move |cx| {
+            let now = now_of(cx);
+            cx.update(|_, cx| s2.read(cx).page_strengths(now))
+        },
+        &move |cx, ix| {
+            cx.update(|_, cx| settings.update(cx, |s, cx| s.show_page(pages[ix], cx)));
+        },
+    );
+}
+
+/// The turn between Home and Settings follows the same rule.
+#[gpui::test]
+fn the_turn_between_home_and_settings_follows_the_page_rule(cx: &mut TestAppContext) {
+    let (main, cx, _core) = open(cx, "view-turn", Open::Home);
+    let m2 = main.clone();
+    turns_follow_one_rule(
+        cx,
+        false,
+        &move |cx| {
+            let now = now_of(cx);
+            cx.update(|_, cx| m2.read(cx).view_strengths(now))
+        },
+        &move |cx, ix| {
+            let to = if ix % 2 == 1 {
+                View::Settings
+            } else {
+                View::Home
+            };
+            show(cx, &main, to);
+        },
+    );
 }

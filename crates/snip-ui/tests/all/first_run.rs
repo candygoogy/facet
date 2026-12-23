@@ -74,7 +74,7 @@ fn draw(cx: &mut VisualTestContext) {
     });
 }
 
-/// From its first frame the page rises into place (Settings' drill-in stagger) while the
+/// From its first frame the page rises into place (its rows one after the other) while the
 /// footer stays put; once it has settled, nothing asks for another frame.
 #[gpui::test]
 fn the_page_rises_into_place_then_rests(cx: &mut TestAppContext) {

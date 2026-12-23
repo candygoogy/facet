@@ -3,20 +3,23 @@
 //! above Settings' navigation, Esc and Alt+Left turn it back to Home. Each view is made the
 //! first time it shows and kept after, so Settings keeps its page and its state.
 //!
-//! A turn is a crisp, zero-reflow WinUI 3 drill-in (to Settings) or drill-out (back to Home)
-//! ([`crate::widgets::drill`]):
+//! A turn follows the one rule of a view giving way to another ([`crate::widgets::drill`]),
+//! the same as a page change in Settings:
 //! - The Win32 frame resizes in a single `SWP_NOCOPYBITS` step at the start of the turn so the
 //!   entire 250 ms drill choreography runs at a locked 240 fps on a stable swap chain and Mica
 //!   Alt backdrop (zero per-frame `SetWindowPos`, `ResizeBuffers`, or double-render churn).
 //! - Neither view ever fakes scale by squeezing layout insets: during a turn each view holds its
 //!   settled target dimensions so Settings cards never re-wrap and Home's stage never shifts
 //!   while dissolving.
-//! - The outgoing view dissolves over [`VIEW_OUT`] (`90 ms`, accelerate) while the incoming
-//!   view settles over [`VIEW_IN`] (`250 ms`, [`open_at`]) alongside Settings' tight row
-//!   cascade and a unified, continuous 32-DIP [`TitleBar`] morph (gliding the Facet icon as
-//!   Back enters/exits and cross-fading `"Facet"` <-> `"Settings"`).
-//! - Mid-flight interruptions (pressing Back, Esc or Alt+Left before a turn finishes) reverse
-//!   smoothly from the live opacity and title-bar progress without snapping or losing user sizes.
+//! - The two views start together and cross-fade over [`VIEW_FADE`] (83 ms, linear and
+//!   complementary) while the view that comes rises 8 DIPs into place over 200 ms (Home as a
+//!   whole; Settings' navigation and page, so its layer stays flush with the title bar),
+//!   alongside a unified, continuous 32-DIP [`TitleBar`] morph (gliding the Facet icon as
+//!   Back enters/exits and cross-fading `"Facet"` <-> `"Settings"`). The view that comes takes
+//!   the pointer and the keys at once.
+//! - Mid-flight interruptions (pressing Back, Esc or Alt+Left before a turn finishes) go on
+//!   from the strengths, places and title-bar progress on the screen, without snapping or
+//!   losing user sizes.
 //! - Each view keeps the size the user gave it while the window lives; a maximised window
 //!   stays as it is. With Windows' animation effects off, the turn and resize are immediate.
 
@@ -36,15 +39,13 @@ use crate::client::{CoreLink, SettingsStore};
 use crate::home::Home;
 use crate::settings::{BACK, BACK_SELECTOR, SettingsWindow};
 use crate::theme::palette;
-use crate::widgets::drill::{self, Drill, Pose};
+use crate::widgets::drill::{self, Drill, Pose, Turn as ViewTurn};
 use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
 use crate::widgets::tooltip::tip_trail;
 use crate::{Open, Page};
 
-/// How long the view that comes takes to settle in (`250 ms`).
-pub const VIEW_IN: Duration = drill::ENTER;
-/// How long the view left takes to dissolve (`90 ms`).
-pub const VIEW_OUT: Duration = drill::LEAVE;
+/// How long the two views cross-fade (`83 ms`).
+pub const VIEW_FADE: Duration = drill::CROSS_FADE;
 
 /// The window's title while it shows Settings (Narrator reads it).
 pub const SETTINGS_TITLE: &str = "Facet Settings";
@@ -103,30 +104,38 @@ pub fn min_size() -> Size<Pixels> {
 /// Sampled frame state of an active turn: `(entering_pose, leaving_view_and_pose, title_progress, fade_more_ghost)`.
 type TurnSample = (Pose, Option<(View, Pose)>, f32, bool);
 
-/// A turn under way: the view left dissolving, the one shown settling in, and the title bar
-/// morphing between them.
+/// A turn under way: the view left fading under the one shown, which rises into place, and
+/// the title bar morphing between them.
 struct Turn {
-    /// The view left.
-    from: View,
+    views: ViewTurn<View>,
     drill: Drill,
     since: Instant,
-    enter_from: f32,
-    leave_from: f32,
     title_from: f32,
     had_home_more: bool,
+}
+
+/// The pose a view takes in the window for `pose`: Settings rises inside itself (its
+/// navigation and page), so its layer stays flush with the title bar.
+fn window_pose(view: View, pose: Pose) -> Pose {
+    match view {
+        View::Home => pose,
+        View::Settings => Pose {
+            offset_y: 0.0,
+            ..pose
+        },
+    }
 }
 
 impl Turn {
     fn sample(&self, now: Instant) -> Option<TurnSample> {
         let elapsed = now.saturating_duration_since(self.since);
-        let span =
-            drill::enter_span(self.enter_from).max(drill::title_span(self.drill, self.title_from));
-        if elapsed >= span {
+        let views = self.views.sample(now);
+        if views.is_none() && elapsed >= drill::title_span(self.drill, self.title_from) {
             return None;
         }
-        let enter = drill::entering_from(self.drill, self.enter_from, elapsed);
-        let leave =
-            drill::leaving_from(self.drill, self.leave_from, elapsed).map(|p| (self.from, p));
+        let (enter, leave) = views.map_or((Pose::REST, None), |v| (v.coming, v.going));
+        let enter = window_pose(self.views.to, enter);
+        let leave = leave.map(|(view, pose)| (view, window_pose(view, pose)));
         let title_t = drill::title_progress(self.drill, self.title_from, elapsed);
         Some((enter, leave, title_t, self.had_home_more))
     }
@@ -229,6 +238,15 @@ impl MainWindow {
     /// A turn is under way: the views and title bar are still settling.
     pub fn turning(&self) -> bool {
         self.turn.is_some()
+    }
+
+    /// The strengths of the turn's views at `now`: the view coming and the view going (`1`
+    /// and `0` at rest).
+    pub fn view_strengths(&self, now: Instant) -> (f32, f32) {
+        match self.turn.as_ref().and_then(|t| t.sample(now)) {
+            Some((enter, leave, _, _)) => (enter.opacity, leave.map_or(0.0, |(_, p)| p.opacity)),
+            None => (1.0, 0.0),
+        }
     }
 
     /// Number of window resize steps issued across view turns so far.
@@ -377,27 +395,17 @@ impl MainWindow {
         let now = cx.background_executor().now();
         let motion = !cx.reduce_motion();
         let had_home_more = self.home.is_some();
-        let active_turn = self
-            .turn
-            .as_ref()
-            .filter(|_| motion)
-            .and_then(|t| t.sample(now));
+        let prev = self.turn.as_ref().filter(|_| motion);
+        let active_turn = prev.and_then(|t| t.sample(now));
         let was_turning = active_turn.is_some();
-        let (enter_from, leave_from, title_from) = match active_turn {
-            Some((prev_enter, prev_leave, prev_title, _)) => (
-                prev_leave.map_or(0.0, |(_, p)| p.opacity),
-                prev_enter.opacity,
-                prev_title,
-            ),
-            None => (
-                0.0,
-                1.0,
-                match from {
-                    View::Home => 0.0,
-                    View::Settings => 1.0,
-                },
-            ),
+        let title_from = match active_turn {
+            Some((_, _, prev_title, _)) => prev_title,
+            None => match from {
+                View::Home => 0.0,
+                View::Settings => 1.0,
+            },
         };
+        let views = ViewTurn::start(prev.map(|t| &t.views), from, view, 0.0, now);
         match from {
             View::Home => {
                 if let Some(home) = &self.home {
@@ -425,34 +433,25 @@ impl MainWindow {
             View::Settings => {
                 let made = self.settings.is_some();
                 let settings = self.settings(window, cx);
-                let stagger_start = motion.then(|| {
-                    if enter_from > 0.05 {
-                        now.checked_sub(drill::ENTER.mul_f32(enter_from * 0.6))
-                            .unwrap_or(now)
-                    } else {
-                        now
-                    }
-                });
+                let rise = motion.then(|| views.rise_start());
                 settings.update(cx, |s, cx| {
                     if made {
                         s.entered(window, cx);
                     }
                     s.focus_nav(window, cx);
-                    s.drill_in(stagger_start, cx);
+                    s.drill_in(rise, cx);
                 });
             }
         }
         self.view = view;
         self.turns += 1;
         self.turn = motion.then_some(Turn {
-            from,
+            views,
             drill: match view {
                 View::Settings => Drill::In,
                 View::Home => Drill::Out,
             },
             since: now,
-            enter_from,
-            leave_from,
             title_from,
             had_home_more,
         });
