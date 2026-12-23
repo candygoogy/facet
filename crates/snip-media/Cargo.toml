@@ -50,7 +50,7 @@ features = [
 proptest.workspace = true
 # D3DCompile, only for the test that checks the embedded shader bytecode against its source:
 # the product never compiles HLSL, so facet-video does not load d3dcompiler_47.dll.
-windows = { workspace = true, features = ["Win32_Graphics_Direct3D_Fxc"] }
+windows = { workspace = true, features = ["Win32_Graphics_Direct3D_Fxc", "Win32_System_ProcessStatus"] }
 
 [lints]
 workspace = true
