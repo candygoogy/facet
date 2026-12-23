@@ -353,6 +353,15 @@ begin
   end;
 end;
 
+{ What Facet keeps for a while only and would have deleted itself: recordings not saved
+  (snip-ipc's video.rs, TEMPORARY_RECORDINGS) and copied GIFs (snip-video's gif_panel.rs,
+  COPY_FOLDER) in the data folder Dir. }
+procedure DeleteTemporaryFiles(const Dir: String);
+begin
+  DelTree(Dir + '\Recordings (temporary)', True, True, True);
+  DelTree(Dir + '\gif', True, True, True);
+end;
+
 { The data folders, as DeleteSettingsFolders. }
 procedure DeleteDataFolders();
 var
@@ -362,8 +371,7 @@ begin
   Old := OldDataDir();
   if Old <> '' then
   begin
-    DelTree(Old + '\gif', True, True, True);
-    DelTree(Old + '\Recordings (temporary)', True, True, True);
+    DeleteTemporaryFiles(Old);
     DelTree(Old + '\logs', True, True, True);
     DelTree(Old + '\notifications', True, True, True);
     DeleteFile(Old + '\restarts.txt');
@@ -390,10 +398,16 @@ begin
         DeleteSettings := False;
       end;
     usPostUninstall:
-      if DeleteSettings then
       begin
-        DeleteSettingsFolders();
-        DeleteDataFolders();
+        { At every uninstall, also with the settings kept. }
+        DeleteTemporaryFiles(ExpandConstant('{localappdata}\Facet'));
+        if OldDataDir() <> '' then
+          DeleteTemporaryFiles(OldDataDir());
+        if DeleteSettings then
+        begin
+          DeleteSettingsFolders();
+          DeleteDataFolders();
+        end;
       end;
   end;
 end;
