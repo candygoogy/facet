@@ -68,11 +68,11 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, CreateWindowExW, DispatchMessageW,
-    GetClipCursor, GetCursorInfo, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, IsWindow, IsWindowVisible,
-    MSG, PostMessageW, RegisterClassW, SM_CMONITORS, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETCLIENTAREAANIMATION, SPI_GETHIGHCONTRAST,
-    SPI_GETMOUSEHOVERTIME, SPI_SETWORKAREA, SW_RESTORE, SW_SHOWNORMAL,
+    GUITHREADINFO, GetClipCursor, GetCursorInfo, GetForegroundWindow, GetGUIThreadInfo,
+    GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic,
+    IsWindow, IsWindowVisible, MSG, PostMessageW, RegisterClassW, SM_CMONITORS, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETCLIENTAREAANIMATION,
+    SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME, SPI_SETWORKAREA, SW_RESTORE, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, ShowWindow, SystemParametersInfoW,
     TranslateMessage, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE, WNDCLASSW, WNDPROC,
     WS_EX_TOOLWINDOW, WS_OVERLAPPED,
@@ -2866,6 +2866,65 @@ pub fn allow_foreground(pid: u32) {
     let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow(pid) };
 }
 
+/// How long [`allow_foreground_once_ready`] waits for the new process's first thread to use
+/// windows. It takes milliseconds; past this the first grant stands.
+const READY_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+/// How often it looks.
+const READY_POLL: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// [`allow_foreground`] for a process just started, whose first thread is `thread`. Windows
+/// gives the right to one of the process's threads that use windows. A new process has none
+/// for its first milliseconds, and a grant then lets every process take the front, until the
+/// user's next input or the next grant. So the right is granted at once, while this program
+/// is sure to hold it, and again as soon as that thread is there, which leaves it to that
+/// process alone. Only those milliseconds stay open to others.
+///
+/// Waits up to [`READY_WAIT`] without asking the new process anything: call it off the UI
+/// thread.
+pub fn allow_foreground_once_ready(pid: u32, thread: u32) {
+    grant_once_ready(
+        || allow_foreground(pid),
+        || uses_windows(thread),
+        READY_WAIT,
+        READY_POLL,
+    );
+}
+
+/// `grant`, then, once `ready` within `wait` (asked every `poll`), `grant` again.
+fn grant_once_ready(
+    grant: impl Fn(),
+    ready: impl Fn() -> bool,
+    wait: std::time::Duration,
+    poll: std::time::Duration,
+) {
+    // Looked at first: a thread there before the grant makes the first one enough.
+    let was_ready = ready();
+    grant();
+    if was_ready {
+        return;
+    }
+    let started = std::time::Instant::now();
+    while !ready() {
+        if started.elapsed() >= wait {
+            return;
+        }
+        std::thread::sleep(poll);
+    }
+    grant();
+}
+
+/// Whether `thread` (of any process) uses windows: it has an input queue, which it gets with
+/// its first call into Windows' window system.
+fn uses_windows(thread: u32) -> bool {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // 0 would ask about the thread in front.
+    // SAFETY: `info` is a live local with its size set.
+    thread != 0 && unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok()
+}
+
 /// Restores `hwnd` if it is minimised, then brings it to the foreground with the keyboard
 /// focus ([`take_foreground`]). For a program that a second launch of itself asked to show
 /// a window it already has: that launch hands over its right to the foreground first
@@ -3089,6 +3148,66 @@ pub(crate) fn run_message_loop() {
 
 #[cfg(test)]
 mod tests {
+
+    /// A thread that has made no call into the window system cannot hold the right to the
+    /// foreground; one that has can.
+    #[test]
+    fn a_thread_uses_windows_from_its_first_call_into_the_window_system() {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{PM_NOREMOVE, PeekMessageW};
+        assert!(!uses_windows(0), "never the thread in front");
+        let (id_tx, id) = std::sync::mpsc::channel();
+        let (go, wait) = std::sync::mpsc::channel::<()>();
+        let (called_tx, called) = std::sync::mpsc::channel();
+        let thread = std::thread::spawn(move || {
+            // SAFETY: plain call.
+            id_tx.send(unsafe { GetCurrentThreadId() }).unwrap();
+            wait.recv().unwrap();
+            let mut msg = MSG::default();
+            // SAFETY: `msg` is a live local; it gives this thread its message queue.
+            let _ = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE) };
+            called_tx.send(()).unwrap();
+            // Kept until it has been looked at.
+            let _ = wait.recv();
+        });
+        let id = id.recv().unwrap();
+        assert!(!uses_windows(id), "before its first call");
+        go.send(()).unwrap();
+        called.recv().unwrap();
+        assert!(uses_windows(id), "after it");
+        drop(go);
+        thread.join().unwrap();
+    }
+
+    /// The right is granted at once and again when the new process can hold it; one that
+    /// could from the start gets it once, and one that never can keeps the first grant.
+    #[test]
+    fn the_right_to_the_foreground_is_granted_again_once_the_process_can_hold_it() {
+        use std::cell::Cell;
+        use std::time::Duration;
+        let run = |ready_at: u32, wait: Duration| {
+            let (looks, grants) = (Cell::new(0u32), Cell::new(Vec::new()));
+            grant_once_ready(
+                || {
+                    let mut all = grants.take();
+                    all.push(looks.get());
+                    grants.set(all);
+                },
+                || {
+                    looks.set(looks.get() + 1);
+                    looks.get() >= ready_at
+                },
+                wait,
+                Duration::ZERO,
+            );
+            grants.take()
+        };
+        // Each grant, by how many looks came before it.
+        let long = Duration::from_secs(60);
+        assert_eq!(run(1, long), [1]);
+        assert_eq!(run(4, long), [1, 4]);
+        assert_eq!(run(u32::MAX, Duration::ZERO), [1]);
+    }
 
     #[test]
     fn suppressed_pointer_is_not_hidden() {

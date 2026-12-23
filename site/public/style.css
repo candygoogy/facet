@@ -277,6 +277,8 @@ kbd {font:inherit;font-weight:660;color:var(--ink);white-space:nowrap}
 .reel {position:absolute;inset:0}
 .footage {position:relative;isolation:isolate;width:100%;height:100%;border-radius:clamp(10px,1vw,20px);overflow:hidden;background:#10152c;box-shadow:0 14px 32px -17px #13182b55}
 video {display:block;width:100%;height:100%;object-fit:contain;cursor:pointer}
+/* The full-size file gets ready behind the copy on screen. */
+.next-size {position:absolute;inset:0;z-index:-1}
 .frame {position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
 dialog .footage {background:none;box-shadow:none}
 .transport {

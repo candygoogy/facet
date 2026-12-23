@@ -8,7 +8,9 @@
 //! the client's user, from the client's own token (impersonated at the identification level
 //! the client connects with), once the request has arrived and before it is decoded. The
 //! client checks the server's process: same user, same session, and an integrity level no
-//! lower than its own. The first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+//! lower than its own. Only a command ([`send_command`]) also goes to a server at Medium from a
+//! launch above it (an administrator terminal), and nothing but whether it was taken comes
+//! back from there. The first instance is created with `FILE_FLAG_FIRST_PIPE_INSTANCE`,
 //! so a server never shares a name another program created first, and the listener always
 //! keeps one instance open, so the name stays Core's while it listens.
 //!
@@ -199,6 +201,12 @@ impl Identity {
     /// one could be a sandboxed program that made the name first). Anything that cannot be
     /// checked counts as not.
     fn trusted_server(&self, pipe: HANDLE) -> Option<u32> {
+        self.server_at(pipe, self.integrity).map(|(pid, _)| pid)
+    }
+
+    /// The process id and the integrity level of the server at the other end of `pipe`, when
+    /// it runs as this identity's user, in its session, at `lowest` or above.
+    fn server_at(&self, pipe: HANDLE, lowest: u32) -> Option<(u32, u32)> {
         let (mut pid, mut session) = (0u32, 0u32);
         // SAFETY: `pipe` is a live client end; `pid` and `session` are live locals.
         unsafe {
@@ -218,7 +226,7 @@ impl Identity {
             return None;
         }
         let integrity = token_integrity(raw(&token)).ok()?;
-        (integrity >= self.integrity).then_some(pid)
+        (integrity >= lowest).then_some((pid, integrity))
     }
 
     /// Whether the client at the other end of `pipe` is in this identity's session.
@@ -676,6 +684,43 @@ pub fn send_with(
     send_with_as::<CoreProtocol>(name, r, timeout_ms, before)
 }
 
+/// [`send_with`] for a command of `facet.exe`'s command line: it also reaches a Core that runs
+/// normally from a launch above it (an administrator terminal, a Setup started from one).
+/// From such a Core only whether it took the command comes back: [`Reply::Ok`], or
+/// [`Reply::Refused`] with no reason. Never for anything that reads what Core says.
+pub fn send_command(
+    name: &str,
+    r: &Request,
+    timeout_ms: u32,
+    before: impl FnOnce(u32),
+) -> Result<Reply, IpcError> {
+    send_command_from(Identity::current()?, name, r, timeout_ms, before)
+}
+
+fn send_command_from(
+    me: &Identity,
+    name: &str,
+    r: &Request,
+    timeout_ms: u32,
+    before: impl FnOnce(u32),
+) -> Result<Reply, IpcError> {
+    let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+    let lowest = snip_names::command_level(me.integrity);
+    let (conn, server, level) = connect(me, name, deadline, lowest)?;
+    before(server);
+    let reply = exchange::<CoreProtocol>(&conn, r, deadline)?;
+    Ok(if level >= me.integrity {
+        reply
+    } else {
+        match reply {
+            Reply::Refused { .. } => Reply::Refused {
+                reason: String::new(),
+            },
+            Reply::Ok | Reply::Status { .. } => Reply::Ok,
+        }
+    })
+}
+
 fn send_with_as<P: Protocol>(
     name: &str,
     r: &P::Request,
@@ -684,12 +729,21 @@ fn send_with_as<P: Protocol>(
 ) -> Result<P::Reply, IpcError> {
     let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
     let me = Identity::current()?;
-    let (conn, server) = connect(me, name, deadline)?;
+    let (conn, server, _) = connect(me, name, deadline, me.integrity)?;
     before(server);
+    exchange::<P>(&conn, r, deadline)
+}
+
+/// Sends `r` on the connection `conn` and reads its reply, until `deadline`.
+fn exchange<P: Protocol>(
+    conn: &Conn,
+    r: &P::Request,
+    deadline: Instant,
+) -> Result<P::Reply, IpcError> {
     let encoded = encode_message_small(r);
     conn.write_all(encoded.as_slice(), deadline, None)?;
     let mut reader = Reader {
-        conn: &conn,
+        conn,
         deadline,
         stop: None,
         timed_out: false,
@@ -710,14 +764,20 @@ fn send_with_as<P: Protocol>(
 
 /// Connects to the trusted server of the pipe `name`: the one on `name` itself, or, when what
 /// is there is not this user's (or cannot be opened), the one on the name its server
-/// published ([`crate::published`]). Its process id with the connection.
-fn connect(me: &Identity, name: &str, deadline: Instant) -> Result<(Conn, u32), IpcError> {
+/// published ([`crate::published`]). Trusted: this user's, in this session, at the integrity
+/// level `lowest` or above. Its process id and level with the connection.
+fn connect(
+    me: &Identity,
+    name: &str,
+    deadline: Instant,
+    lowest: u32,
+) -> Result<(Conn, u32, u32), IpcError> {
     let mut stranger = false;
     match open(&HSTRING::from(name), deadline, Some(name)) {
         Ok(h) => {
             let conn = Conn::new(h)?;
-            if let Some(pid) = me.trusted_server(conn.h()) {
-                return Ok((conn, pid));
+            if let Some((pid, level)) = me.server_at(conn.h(), lowest) {
+                return Ok((conn, pid, level));
             }
             stranger = true;
         }
@@ -733,11 +793,11 @@ fn connect(me: &Identity, name: &str, deadline: Instant) -> Result<(Conn, u32), 
         return Err(IpcError::NoServer);
     };
     let conn = Conn::new(open(&HSTRING::from(instead.as_str()), deadline, None)?)?;
-    let Some(pid) = me.trusted_server(conn.h()) else {
+    let Some((pid, level)) = me.server_at(conn.h(), lowest) else {
         warn!("pipe: the published server is not this user's; nothing sent");
         return Err(IpcError::NoServer);
     };
-    Ok((conn, pid))
+    Ok((conn, pid, level))
 }
 
 /// Opens the client end of `name`, waiting until `deadline` while every instance is busy.
@@ -1587,6 +1647,39 @@ mod tests {
         assert_eq!(send(&name, &Request::Status, 2000), Ok(status()));
     }
 
+    /// A launch above the server's level (an administrator terminal, and Core as it normally
+    /// runs) has its command taken, and learns only whether it was; anything else it sends
+    /// finds no server there.
+    #[test]
+    fn a_command_from_a_higher_level_is_taken_and_only_its_outcome_comes_back() {
+        let name = format!(r"\\.\pipe\snip-command-test-{}", std::process::id());
+        let _server = Server::listen(&name, |r| match r {
+            Request::Quit => Reply::Refused {
+                reason: "the server's words".into(),
+            },
+            _ => status(),
+        })
+        .unwrap();
+        let mut higher = Identity::query_current().unwrap();
+        higher.integrity += 0x1000;
+        let command = |me: &Identity, r| send_command_from(me, &name, &r, 2000, |_| {});
+        assert_eq!(command(&higher, Request::Status), Ok(Reply::Ok));
+        assert_eq!(
+            command(&higher, Request::Quit),
+            Ok(Reply::Refused {
+                reason: String::new()
+            })
+        );
+        let deadline = Instant::now() + Duration::from_secs(2);
+        assert!(matches!(
+            connect(&higher, &name, deadline, higher.integrity),
+            Err(IpcError::NoServer)
+        ));
+        // At the server's own level the whole reply comes back.
+        let same = Identity::current().unwrap();
+        assert_eq!(command(same, Request::Status), Ok(status()));
+    }
+
     /// What the Low integrity child of the test below is told to squat.
     const CHILD_VAR: &str = "SNIP_TEST_LOW_SQUATTER";
 
@@ -1652,5 +1745,6 @@ mod tests {
         drop(server);
         // Nothing trusted is left: what holds the name gets nothing.
         assert!(send(&name, &Request::Status, 500).is_err());
+        assert!(send_command(&name, &Request::Status, 500, |_| {}).is_err());
     }
 }

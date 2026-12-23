@@ -1620,12 +1620,12 @@ fn should_warm_duplication(full_screen_app: bool) -> bool {
     !full_screen_app
 }
 
-/// Env switch (`SNIP_FS_PREFIX_WARM=1`) for screen A/B testing of off-screen marks warm-up
-/// (`Overlay::prefix_warm`) on `Win+Shift` over a full-screen app. Off by default so holding
-/// `Win+Shift` over a game submits zero GPU work.
+/// Env switch (`SNIP_FS_PREFIX_WARM=1`, builds with test hooks only) for screen A/B testing
+/// of off-screen marks warm-up (`Overlay::prefix_warm`) on `Win+Shift` over a full-screen
+/// app. Off by default so holding `Win+Shift` over a game submits zero GPU work.
 fn full_screen_prefix_warm_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var_os("SNIP_FS_PREFIX_WARM").is_some_and(|v| v == "1"))
+    *ENABLED.get_or_init(|| snip_win::test_var_os!("SNIP_FS_PREFIX_WARM").is_some_and(|v| v == "1"))
 }
 
 /// Whether `on_prefix(true)` may run off-screen marks warm-up (`Overlay::prefix_warm`):

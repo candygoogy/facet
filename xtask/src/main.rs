@@ -49,7 +49,7 @@ use std::time::Instant;
 
 use xtask::{bench_diff, boundaries, licences, paths, regsnap, shipped, uselog};
 
-const USAGE: &str = "usage: cargo xtask check | quick | licences | boundaries | paths | shipped | check-payload | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--only zones] [--dir <folder>] [--build-only] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] [--grant-foreground] [--scenario picker|pin] [--region full]
+const USAGE: &str = "usage: cargo xtask check | quick | licences | boundaries | paths | shipped | check-payload [<folder>] | bench-diff <base> <new> [--fail-pct <N>] | regsnap <file> | regdiff <before> <after> | e2e [--debug] [--unfocused] [--only zones] [--dir <folder>] [--build-only] \n                     | bench [--runs N] [--idle-minutes M] [--tool snip|snipping-tool] \n                     [--unfocused] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] [--grant-foreground] [--scenario picker|pin] [--region full]
                      [--out <file>] [--dir <folder>] | uselog [--since <date>] [--log <path>] | hidden [nextest args] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--split] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--countdown-runs N] [--out <file>] [--dir <folder>] [--help] 
                      | soak --active|--passive --hours N [--interval-minutes M] 
                      [--with-recording] [--with-ui] [--with-editor] [--out <file>] [--help] 
@@ -89,6 +89,7 @@ fn main() -> ExitCode {
         ["check-payload"] => report(
             workspace_root().and_then(|root| scan_shipped(&root.join("target/ci-installer/files"))),
         ),
+        ["check-payload", dir] => report(scan_shipped(Path::new(dir))),
         ["bench-diff", rest @ ..] => report(bench_diff::run(&to_strings(rest))),
         ["e2e", rest @ ..] => report(workspace_root().and_then(|root| {
             e2e::e2e(
@@ -394,17 +395,22 @@ fn check_hooks(cargo: &OsString, root: &Path) -> Result<(), String> {
 }
 
 /// Builds the shipped programs as the installer does (no `test-hooks`) and fails when one
-/// of them holds the hooks' marker or a developer or test variable's name
-/// ([`shipped::snip_names`]).
+/// of them holds the hooks' marker, a developer or test variable's name
+/// ([`shipped::snip_names`]) or a path of the PC they were built on
+/// ([`shipped::drive_paths`]).
 fn check_shipped(cargo: &OsString, root: &Path) -> Result<(), String> {
     let dir = e2e::build_shipped(cargo, root, false)?;
     scan_shipped(&dir)
 }
 
+/// How many paths of one program are printed; the rest is only counted.
+const PATHS_SHOWN: usize = 10;
+
 /// CI downloads the two independent builds. Apply the same guard to the
 /// staged payload that a local release applies to its freshly built binaries.
 fn scan_shipped(dir: &Path) -> Result<(), String> {
     let mut found = 0;
+    let mut paths = 0;
     for program in shipped::PROGRAMS {
         let path = dir.join(program);
         let bytes =
@@ -415,10 +421,21 @@ fn scan_shipped(dir: &Path) -> Result<(), String> {
             eprintln!("  {program}: {name}");
         }
         found += names.len();
+        let local = shipped::drive_paths(&bytes);
+        for path in local.iter().take(PATHS_SHOWN) {
+            eprintln!("  {program}: {path}");
+        }
+        paths += local.len();
+    }
+    if paths > 0 {
+        return Err(format!(
+            "{paths} path(s) of the PC that built them in the shipped programs: remap the \
+             folder (installer/build.ps1 and `shipped_rustflags`)"
+        ));
     }
     if found == 0 {
         println!(
-            "xtask: no developer or test variable in {}",
+            "xtask: no developer or test variable and no local path in {}",
             shipped::PROGRAMS.join(", ")
         );
         return Ok(());
