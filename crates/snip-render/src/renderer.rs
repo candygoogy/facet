@@ -96,7 +96,7 @@ pub(crate) fn win(context: &'static str) -> impl FnOnce(windows::core::Error) ->
 }
 
 /// The error of every call made on a lost device.
-fn lost() -> WinError {
+pub(crate) fn lost() -> WinError {
     WinError::new("render: graphics device lost", DXGI_ERROR_DEVICE_REMOVED.0)
 }
 
