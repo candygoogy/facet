@@ -10,7 +10,8 @@
 ; Upgrading the copy installed under the working name snip (same AppId; the rename plan,
 ; section 3): Setup asks the old Core to quit, installs into the new folder, and removes the
 ; old program files, the old folder and the old Start menu entry. Facet itself moves the data
-; folders (%APPDATA%\snip, %LOCALAPPDATA%\snip) and takes over the old journal when it starts.
+; folders (%APPDATA%\snip, %LOCALAPPDATA%\snip) and takes over the old journal when it starts,
+; only when they hold its own files: another program may use the same name.
 
 #ifndef AppVersion
   #error AppVersion is not defined: build with installer\build.ps1
@@ -301,21 +302,75 @@ begin
   Result := Exec(Exe, 'uninstall-cleanup', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
 
+{ True when the file Name holds Text. }
+function FileHolds(const Name, Text: String): Boolean;
+var
+  Content: AnsiString;
+begin
+  Result := FileExists(Name) and LoadStringFromFile(Name, Content)
+    and (Pos(Text, String(Content)) > 0);
+end;
+
+{ The folders of the working name, which other programs may use too: Facet's only with its
+  own files in them, the settings file with a key of Facet's and the journal under its
+  heading (snip-win's legacy.rs looks for the same before Facet takes a folder over). }
+function OldSettingsDir(): String;
+begin
+  Result := ExpandConstant('{userappdata}\snip');
+  if not FileHolds(Result + '\settings.toml', 'first_run_done') then
+    Result := '';
+end;
+
+function OldDataDir(): String;
+begin
+  Result := ExpandConstant('{localappdata}\snip');
+  if not FileHolds(Result + '\journal.toml', '# Windows settings snip has changed')
+    and not FileHolds(Result + '\journal.toml', '# Windows settings Facet has changed') then
+    Result := '';
+end;
+
 { The folder that holds Core's record of the old values: Facet's, or the working name's when
   Facet has not moved that one yet. }
 function JournalDir(): String;
 begin
   Result := ExpandConstant('{localappdata}\Facet');
-  if not FileExists(Result + '\journal.toml')
-    and FileExists(ExpandConstant('{localappdata}\snip\journal.toml')) then
-    Result := ExpandConstant('{localappdata}\snip');
+  if not FileExists(Result + '\journal.toml') and (OldDataDir() <> '') then
+    Result := OldDataDir();
 end;
 
-{ The settings folders, under the app's name and under the working name. }
+{ The settings folders, under the app's name and under the working name: of the latter only
+  Facet's file, and the folder once that left it empty. }
 procedure DeleteSettingsFolders();
+var
+  Old: String;
 begin
   DelTree(ExpandConstant('{userappdata}\Facet'), True, True, True);
-  DelTree(ExpandConstant('{userappdata}\snip'), True, True, True);
+  Old := OldSettingsDir();
+  if Old <> '' then
+  begin
+    DeleteFile(Old + '\settings.toml');
+    RemoveDir(Old);
+  end;
+end;
+
+{ The data folders, as DeleteSettingsFolders. }
+procedure DeleteDataFolders();
+var
+  Old: String;
+begin
+  DelTree(ExpandConstant('{localappdata}\Facet'), True, True, True);
+  Old := OldDataDir();
+  if Old <> '' then
+  begin
+    DelTree(Old + '\gif', True, True, True);
+    DelTree(Old + '\Recordings (temporary)', True, True, True);
+    DelTree(Old + '\logs', True, True, True);
+    DelTree(Old + '\notifications', True, True, True);
+    DeleteFile(Old + '\restarts.txt');
+    DeleteFile(Old + '\recorder-size.txt');
+    DeleteFile(Old + '\journal.toml');
+    RemoveDir(Old);
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -338,8 +393,7 @@ begin
       if DeleteSettings then
       begin
         DeleteSettingsFolders();
-        DelTree(ExpandConstant('{localappdata}\Facet'), True, True, True);
-        DelTree(ExpandConstant('{localappdata}\snip'), True, True, True);
+        DeleteDataFolders();
       end;
   end;
 end;

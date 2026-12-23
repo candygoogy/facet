@@ -645,13 +645,13 @@ impl Folders {
     }
 
     /// The folders whose journal `uninstall-cleanup` puts back: Facet's data folder, then
-    /// the copy named snip's.
+    /// the copy named snip's (never another program's of that name).
     fn journal_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = vec![self.data_dir.clone()];
         dirs.extend(
             self.legacy
                 .iter()
-                .filter(|(_, new)| *new == self.data_dir)
+                .filter(|(old, new)| *new == self.data_dir && legacy::holds_journal(old))
                 .map(|(old, _)| old.clone()),
         );
         dirs
