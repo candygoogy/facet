@@ -242,7 +242,7 @@ fn v013_video_requests_decode_to_expected_values() {
         }
     }"#;
 
-    let cases: [(&str, VideoRequest); 9] = [
+    let cases: [(&str, VideoRequest); 10] = [
         (
             v013_start_zone,
             VideoRequest::Start {
@@ -323,6 +323,26 @@ fn v013_video_requests_decode_to_expected_values() {
             },
         ),
         (r#"{"type":"Finish"}"#, VideoRequest::Finish),
+        (
+            r#"{"type":"Expect","target":{"type":"Zone","monitor":{"left":0,"top":0,"right":3840,"bottom":2160},"rect":{"left":100,"top":200,"right":2664,"bottom":1756}},"fps":60}"#,
+            VideoRequest::Expect {
+                target: Target::Zone {
+                    monitor: PixelRect {
+                        left: 0,
+                        top: 0,
+                        right: 3840,
+                        bottom: 2160,
+                    },
+                    rect: PixelRect {
+                        left: 100,
+                        top: 200,
+                        right: 2664,
+                        bottom: 1756,
+                    },
+                },
+                fps: 60,
+            },
+        ),
     ];
 
     for (raw, expected) in cases {

@@ -312,6 +312,9 @@ pub(crate) struct Recorder {
     /// The last start ran in quiet full-screen game mode (no interactive chrome or
     /// interactive stop notification over the game).
     quiet_game: bool,
+    /// What the helper started ahead was last told to expect ([`Recorder::expect`]), so a
+    /// selection is told once.
+    expected: Option<(Target, u8)>,
 }
 
 impl Recorder {
@@ -344,6 +347,7 @@ impl Recorder {
             copying: false,
             copy_saved: false,
             quiet_game: false,
+            expected: None,
         }
     }
 
@@ -396,6 +400,7 @@ impl Recorder {
     pub(crate) fn sync_ahead(&mut self, open: bool, record_side: bool, offered: bool) {
         if !open {
             self.ahead_tried = false;
+            self.expected = None;
             if self.ahead.take().is_some() && !self.active() {
                 info!("record: the helper started ahead got no job; told to end");
                 self.send(VideoRequest::Finish);
@@ -410,6 +415,26 @@ impl Recorder {
             return;
         }
         self.launch_ahead(AHEAD_DELAY);
+    }
+
+    /// Tells the helper started ahead what Start would record now (`selection`, settled, at
+    /// `fps`), once per change, so it makes its encoder for that size while the user moves
+    /// to Start: a writer made for another size is made again at Start (~0.2 s, the wait
+    /// with the countdown off). Only to a helper started ahead that has no job yet.
+    pub(crate) fn expect(&mut self, selection: Option<&RecordSelection>, fps: u8) {
+        if self.ahead.is_none() || self.active() || self.child.is_none() {
+            return;
+        }
+        let Some(target) = selection.and_then(|s| target_for(s).ok()) else {
+            return;
+        };
+        let wanted = (target, fps);
+        if self.expected.as_ref() == Some(&wanted) {
+            return;
+        }
+        let (target, fps) = wanted.clone();
+        self.expected = Some(wanted);
+        self.send(VideoRequest::Expect { target, fps });
     }
 
     /// Delays speculative work during the overlay's opening frames. A real request
@@ -811,6 +836,7 @@ impl Recorder {
         }
         self.child = None;
         self.ahead = None;
+        self.expected = None;
         if code == u32::from(HELPER_FORWARDED_EXIT) {
             info!("record: facet-video.exe handed its arguments to the helper already running");
             self.adopt_wanted = true;
@@ -1616,6 +1642,43 @@ mod tests {
         assert_eq!(a.starts(), 1);
         // Closing the overlay after Start leaves the recording's helper alone.
         a.recorder.sync_ahead(false, false, true);
+        assert!(a.requests.recv_timeout(Duration::from_millis(300)).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The helper started ahead is told each settled selection once (so it makes its
+    /// encoder for that size before Start), nothing before it runs, and nothing after Start.
+    #[test]
+    fn the_helper_started_ahead_is_told_each_selection_once_until_start() {
+        let mut a = Ahead::new("ahead-expect");
+        let first = zone(r(0, 0, 2565, 1557));
+        // No helper yet: nothing to tell.
+        a.recorder.expect(Some(&first), 60);
+        a.recorder.sync_ahead(true, true, true);
+        a.take_launch();
+        a.recorder.expect(None, 60);
+        a.recorder.expect(Some(&first), 60);
+        a.recorder.expect(Some(&first), 60);
+        let told = |r: VideoRequest| match r {
+            VideoRequest::Expect { target, fps } => (target, fps),
+            other => panic!("not an Expect: {other:?}"),
+        };
+        let (target, fps) = told(a.next_request());
+        assert_eq!(fps, 60);
+        assert_eq!(target, target_for(&first).unwrap());
+        // A zone too small to record is not told.
+        a.recorder.expect(Some(&zone(r(0, 0, 10, 10))), 60);
+        let second = zone(r(0, 0, 1214, 1064));
+        a.recorder.expect(Some(&second), 60);
+        assert_eq!(told(a.next_request()).0, target_for(&second).unwrap());
+
+        let dir = record_path("ahead-expect");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = Settings::default();
+        settings.recording.folder = dir.join("videos").to_string_lossy().into_owned();
+        a.start_zone(&settings, &dir.join("data"));
+        assert!(matches!(a.next_request(), VideoRequest::Start { .. }));
+        a.recorder.expect(Some(&first), 60);
         assert!(a.requests.recv_timeout(Duration::from_millis(300)).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }

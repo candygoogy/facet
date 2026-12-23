@@ -216,6 +216,17 @@ pub(crate) fn zone_placement(
     })
 }
 
+/// The video size a recording of `target` is made at: a zone's, made even, or for a window
+/// its bounds made even (a guess: the window's capture gives its size only once made). What
+/// a writer made ahead of the job is made for ([`crate::warm_encoder_for`]).
+pub fn expected_video_size(target: &Target) -> Size {
+    let rect: Rect = match target {
+        Target::Zone { rect, .. } => (*rect).into(),
+        Target::Window { bounds, .. } => (*bounds).into(),
+    };
+    even_size(rect.size())
+}
+
 /// Best-effort WGC `MinUpdateInterval` for a target recording rate `fps`.
 ///
 /// Half of one target frame period (`1 / (2 * fps)`, clamped to at least 1 ms):
@@ -522,7 +533,7 @@ impl Source {
                     return Err(MediaError::Unsupported("the zone is not on its monitor"));
                 }
                 let handle = monitor_at(monitor).ok_or(MediaError::DisplayLost)?;
-                let video = even_size(rect.size());
+                let video = expected_video_size(target);
                 let crop = Rect {
                     left: rect.left - monitor.left,
                     top: rect.top - monitor.top,
@@ -1146,6 +1157,34 @@ mod tests {
 
     fn sz(w: u32, h: u32) -> Size {
         Size { w, h }
+    }
+
+    /// The size a writer is made for ahead of the job is the size the zone records at.
+    #[test]
+    fn a_zone_s_expected_video_size_is_its_size_made_even() {
+        let rect = Rect {
+            left: 101,
+            top: 200,
+            right: 101 + 2565,
+            bottom: 200 + 1557,
+        };
+        let zone = Target::Zone {
+            monitor: Rect {
+                left: 0,
+                top: 0,
+                right: 3840,
+                bottom: 2160,
+            }
+            .into(),
+            rect: rect.into(),
+        };
+        assert_eq!(expected_video_size(&zone), sz(2564, 1556));
+        assert_eq!(expected_video_size(&zone), even_size(rect.size()));
+        let window = Target::Window {
+            hwnd: 1,
+            bounds: rect.into(),
+        };
+        assert_eq!(expected_video_size(&window), sz(2564, 1556));
     }
 
     fn r(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
