@@ -443,6 +443,79 @@ fn an_edge_that_stops_being_stationary_cannot_cover_a_conflict() {
 }
 
 #[test]
+fn an_unstuck_report_requires_the_exact_header_pixels() {
+    let mut data = page(5, 48);
+    data.copy_within(3 * 20..8 * 20, 33 * 20);
+    for sticky in [false, true] {
+        let Some(mut st) = Stitcher::new(5, 24, 64) else {
+            unreachable!()
+        };
+        for y in [0, 8, 16, 24] {
+            let mut g = reading(y);
+            g.parts.push(Part {
+                id: 1,
+                x: 0..5,
+                y: 3 - y as i32..8 - y as i32,
+                media: false,
+            });
+            let mut f = data[y * 20..(y + 24) * 20].to_vec();
+            if sticky && y > 0 {
+                f[20..80].copy_from_slice(&data[4 * 20..7 * 20]);
+            }
+            assert_eq!(st.push(&f, Some(g)), Step::Accepted(y));
+        }
+        assert_eq!(st.finish().concat(), data);
+    }
+}
+
+#[test]
+fn a_side_border_may_round_outward_but_must_be_stationary() {
+    for change in [false, true] {
+        let mut data = page(8, 48);
+        for row in data.chunks_exact_mut(32) {
+            row[..12].fill(0);
+        }
+        let Some(mut st) = Stitcher::new(8, 24, 64) else {
+            unreachable!()
+        };
+        for y in [0, 8, 16, 24] {
+            let mut g = reading(y);
+            g.parts.push(Part {
+                id: 1,
+                x: 0..2,
+                y: 0..10,
+                media: false,
+            });
+            g.parts.push(Part {
+                id: 2,
+                x: 3..8,
+                y: 20 - y as i32..24 - y as i32,
+                media: false,
+            });
+            let mut f = data[y * 32..(y + 24) * 32].to_vec();
+            for r in 0..10 {
+                f[r * 32..r * 32 + 12].fill(30 + r as u8);
+            }
+            if y == 0 {
+                data[..24 * 32].copy_from_slice(&f);
+            }
+            if y == 8 && change {
+                f[8] ^= 1;
+            }
+            let step = st.push(&f, Some(g));
+            if y == 8 && change {
+                assert_eq!(step, Step::Lost);
+                break;
+            }
+            assert_eq!(step, Step::Accepted(y));
+        }
+        if !change {
+            assert_eq!(st.finish().concat(), data);
+        }
+    }
+}
+
+#[test]
 fn motion_must_stay_inside_the_reported_media_or_discarded_header() {
     let a = page(8, 24);
     let Some(mut st) = Stitcher::new(8, 24, 64) else {
