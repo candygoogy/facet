@@ -74,7 +74,7 @@ fn draw(cx: &mut VisualTestContext) {
     });
 }
 
-/// From its first frame the page rises into place (Settings' drill-in stagger) while the
+/// From its first frame the page rises into place (its rows one after the other) while the
 /// footer stays put; once it has settled, nothing asks for another frame.
 #[gpui::test]
 fn the_page_rises_into_place_then_rests(cx: &mut TestAppContext) {
@@ -101,6 +101,40 @@ fn the_page_rises_into_place_then_rests(cx: &mut TestAppContext) {
         0,
         "no animation once the entrance is over"
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Windows' "Animation effects" turned off while the page rises in: it is in place at once
+/// and asks for no more frames; turned on again, nothing replays.
+#[gpui::test]
+fn animation_effects_turned_off_mid_entrance_land_at_once(cx: &mut TestAppContext) {
+    let core = Told::default();
+    let (dir, path) = scratch("effects-live", FRESH);
+    let cx = open(cx, &path, &core);
+    let row = leak(setting_selector("general.start_at_sign_in"));
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(40));
+    draw(cx);
+    let rising = cx.debug_bounds(row).expect("Start at sign-in").top();
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    draw(cx);
+    let landed = cx.debug_bounds(row).expect("Start at sign-in").top();
+    assert!(
+        rising > landed,
+        "in place at once: {rising:?} -> {landed:?}"
+    );
+    // The frames asked for while it moved run, then it is drawn at rest and asks for none.
+    let _ = cx.update(|window, cx| window.simulate_next_frame(cx));
+    draw(cx);
+    assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    cx.executor().advance_clock(drill::stagger_end());
+    draw(cx);
+    assert_eq!(
+        cx.debug_bounds(row).expect("Start at sign-in").top(),
+        landed
+    );
+    assert_eq!(cx.update(|window, cx| window.simulate_next_frame(cx)), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -13,14 +13,18 @@ use windows::Win32::Foundation::{COLORREF, SIZE};
 use windows::Win32::Graphics::Gdi::{
     ANTIALIASED_QUALITY, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CLIP_DEFAULT_PRECIS,
     CreateCompatibleDC, CreateDIBSection, CreateFontW, DEFAULT_CHARSET, DIB_RGB_COLORS, DeleteDC,
-    DeleteObject, GdiFlush, GetTextExtentPoint32W, HBITMAP, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS,
-    SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
+    DeleteObject, GdiFlush, GetTextExtentPoint32W, GetTextFaceW, HBITMAP, HDC, HGDIOBJ,
+    OUT_DEFAULT_PRECIS, SelectObject, SetBkMode, SetTextColor, TRANSPARENT, TextOutW,
 };
 
 /// The font of every text on the backdrop (Windows 11's UI font).
 const FONT: &str = "Segoe UI Variable Text";
 /// Its display cut, for the headline and the big number.
 const FONT_DISPLAY: &str = "Segoe UI Variable Display";
+/// Windows 11's icon font, which its caption buttons are drawn from.
+const FONT_ICONS: &str = "Segoe Fluent Icons";
+/// Windows 11's caption glyphs (Segoe Fluent Icons): minimise, maximise, close.
+const CAPTION_GLYPHS: [char; 3] = ['\u{E921}', '\u{E922}', '\u{E8BB}'];
 
 /// The paragraph of the notes window: what the Text extractor take reads.
 pub const PARAGRAPH: [&str; 3] = [
@@ -329,6 +333,52 @@ impl Canvas {
         }
     }
 
+    /// The glyph `g` of [`FONT_ICONS`] in an em box `size` pixels square whose top-left is
+    /// `x`, `y`, colour `c` (its caption glyphs fill that box, as Windows 11 draws them at
+    /// 10 DIPs). False, with nothing drawn, where the font is not installed.
+    fn icon(&mut self, g: char, x: i32, y: i32, size: f64, c: Rgb) -> bool {
+        let face: Vec<u16> = FONT_ICONS.encode_utf16().chain([0]).collect();
+        let mut buf = [0_u16; 2];
+        let text: &[u16] = g.encode_utf16(&mut buf);
+        let to = |v: f64| (v * 255.0).round() as u32;
+        // SAFETY: `face`, `text` and `got` outlive the calls; the font is selected out before
+        // it is deleted.
+        unsafe {
+            let font = CreateFontW(
+                -(size.round() as i32),
+                0,
+                0,
+                0,
+                400,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                0,
+                windows::core::PCWSTR(face.as_ptr()),
+            );
+            let old = SelectObject(self.dc, font.into());
+            // GDI puts another face in when the one asked for is missing.
+            let mut got = [0_u16; 64];
+            let _ = GetTextFaceW(self.dc, Some(&mut got));
+            let len = got.iter().position(|&u| u == 0).unwrap_or(got.len());
+            let found = String::from_utf16_lossy(&got[..len]).eq_ignore_ascii_case(FONT_ICONS);
+            if found {
+                SetTextColor(
+                    self.dc,
+                    COLORREF(to(c.0) | (to(c.1) << 8) | (to(c.2) << 16)),
+                );
+                let _ = TextOutW(self.dc, x - self.area.left, y - self.area.top, text);
+            }
+            SelectObject(self.dc, old);
+            let _ = DeleteObject(font.into());
+            found
+        }
+    }
+
     /// Makes every pixel opaque (GDI's text clears the alpha byte of what it touches).
     fn opaque(&mut self) {
         for p in self.pixels().as_chunks_mut::<4>().0 {
@@ -447,30 +497,56 @@ fn window(c: &mut Canvas, l: &DemoLayout, r: Rect, title: &str) -> f64 {
         FONT,
         hex(0x45475a),
     );
-    // Minimise, maximise, close: thin strokes, as Windows 11 draws them.
+    // Minimise, maximise, close: Windows 11's own glyphs, 10 DIPs (thin strokes, the
+    // maximise's corners rounded). Drawn the same way where its icon font is missing.
     let (gy, g) = (f.1 + l.dip(20.0), l.dip(5.0));
+    let xs = [f.2 - l.dip(126.0), f.2 - l.dip(80.0), f.2 - l.dip(34.0)];
+    let ink = hex(0x4a4c5e);
+    let size = 2.0 * g;
+    let drawn = xs.iter().zip(CAPTION_GLYPHS).all(|(&x, glyph)| {
+        c.icon(
+            glyph,
+            (x - g).round() as i32,
+            (gy - g).round() as i32,
+            size,
+            ink,
+        )
+    });
+    if !drawn {
+        caption_strokes(c, l, xs, gy, g, ink);
+    }
+    bar
+}
+
+/// The caption glyphs as strokes, `g` from their centres at `xs` and `gy`, for a system
+/// without Segoe Fluent Icons: a line, a square with rounded corners, a cross.
+fn caption_strokes(c: &mut Canvas, l: &DemoLayout, xs: [f64; 3], gy: f64, g: f64, ink: Rgb) {
     let stroke = l.k().max(1.0);
     let line = |c: &mut Canvas, a: (f64, f64), b: (f64, f64)| {
         let seg = RectF(a.0.min(b.0), a.1.min(b.1), a.0.max(b.0), a.1.max(b.1));
         c.shade(seg.grown(stroke + 1.0), |x, y| {
             let d = segment_distance(a, b, x, y);
             let cover = (stroke / 2.0 + 0.5 - d).clamp(0.0, 1.0);
-            (cover > 0.0).then_some((hex(0x4a4c5e), cover))
+            (cover > 0.0).then_some((ink, cover))
         });
     };
-    let xs = [f.2 - l.dip(126.0), f.2 - l.dip(80.0), f.2 - l.dip(34.0)];
     line(c, (xs[0] - g, gy), (xs[0] + g, gy));
-    for (a, b) in [
-        ((xs[1] - g, gy - g), (xs[1] + g, gy - g)),
-        ((xs[1] + g, gy - g), (xs[1] + g, gy + g)),
-        ((xs[1] + g, gy + g), (xs[1] - g, gy + g)),
-        ((xs[1] - g, gy + g), (xs[1] - g, gy - g)),
-        ((xs[2] - g, gy - g), (xs[2] + g, gy + g)),
-        ((xs[2] - g, gy + g), (xs[2] + g, gy - g)),
-    ] {
-        line(c, a, b);
-    }
-    bar
+    // The square's centre line, its outer corners rounded by 1.5 DIPs as Windows 11's.
+    let inset = stroke / 2.0;
+    let square = RectF(
+        xs[1] - g + inset,
+        gy - g + inset,
+        xs[1] + g - inset,
+        gy + g - inset,
+    );
+    let radius = (l.dip(1.5) - inset).max(0.0);
+    c.shade(square.grown(stroke + 1.0), |x, y| {
+        let d = rounded_distance(&square, radius, x, y).abs();
+        let cover = (stroke / 2.0 + 0.5 - d).clamp(0.0, 1.0);
+        (cover > 0.0).then_some((ink, cover))
+    });
+    line(c, (xs[2] - g, gy - g), (xs[2] + g, gy + g));
+    line(c, (xs[2] - g, gy + g), (xs[2] + g, gy - g));
 }
 
 fn segment_distance(a: (f64, f64), b: (f64, f64), x: f64, y: f64) -> f64 {
@@ -846,6 +922,70 @@ mod tests {
         for r in [l.headline, l.chart, l.paragraph] {
             assert!(r.left > l.notes.left && r.right < l.notes.right);
             assert!(r.top > l.notes.top && r.bottom < l.notes.bottom, "{r:?}");
+        }
+    }
+
+    /// The demo windows' caption glyphs are Windows 11's, at 100 and 150 %: minimise,
+    /// maximise and close all drawn, and the maximise square's outer corners softer than the
+    /// middle of its edges (rounded, not Windows 10's sharp square). Each window's caption is
+    /// written to `target/demo-caption-<scale>.png` to look at.
+    #[test]
+    fn the_demo_windows_wear_windows_11_caption_glyphs() {
+        for scale in [100_u32, 150] {
+            let m = Rect {
+                left: 0,
+                top: 0,
+                right: 1920 * scale as i32 / 100,
+                bottom: 1080 * scale as i32 / 100,
+            };
+            let l = DemoLayout::new(m, scale);
+            let px = picture(m, &l, 0.0);
+            let w = m.right as usize;
+            // How dark the pixel at x, y is, 0 to 255.
+            let ink = |x: f64, y: f64| {
+                let i = ((y.floor() as usize) * w + x.floor() as usize) * 4;
+                255 - i32::from(px[i..i + 3].iter().copied().min().unwrap_or(255))
+            };
+            for r in [l.notes, l.photo] {
+                let f = RectF::of(r);
+                let (gy, g) = (f.1 + l.dip(20.0), l.dip(5.0));
+                let xs = [f.2 - l.dip(126.0), f.2 - l.dip(80.0), f.2 - l.dip(34.0)];
+                for x in xs {
+                    let mut dark = 0;
+                    for y in (gy - g) as i32..(gy + g) as i32 {
+                        for xx in (x - g) as i32..(x + g) as i32 {
+                            if ink(f64::from(xx) + 0.5, f64::from(y) + 0.5) > 80 {
+                                dark += 1;
+                            }
+                        }
+                    }
+                    assert!(dark >= 6, "a glyph at {x} ({scale} %): {dark}");
+                }
+                // The square's top-left corner pixel against the middle of its top and left
+                // edges, one pixel in from the box.
+                let (left, top) = ((xs[1] - g).round(), (gy - g).round());
+                let corner = ink(left + 0.5, top + 0.5);
+                let edge = ink(xs[1], top + 0.5).min(ink(left + 0.5, gy));
+                assert!(
+                    corner < edge,
+                    "rounded corner at {scale} %: corner {corner}, edges {edge}"
+                );
+                let out = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+                let _ = std::fs::create_dir_all(&out);
+                let (x0, y0) = ((f.2 - l.dip(150.0)) as usize, r.top as usize);
+                let (cw, ch) = (l.dip(150.0) as usize, l.dip(40.0) as usize);
+                let crop: Vec<u8> = (y0..y0 + ch)
+                    .flat_map(|y| px[(y * w + x0) * 4..(y * w + x0 + cw) * 4].to_vec())
+                    .collect();
+                if r == l.notes {
+                    write_png(
+                        &out.join(format!("demo-caption-{scale}.png")),
+                        cw as u32,
+                        ch as u32,
+                        &crop,
+                    );
+                }
+            }
         }
     }
 

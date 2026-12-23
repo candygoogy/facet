@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 use crate::theme::palette;
 use crate::widgets::DebugSelector;
 use crate::widgets::icon::glyph;
-use crate::widgets::motion::Easing;
+use crate::widgets::motion::{FAST, HOVER_FADE, decelerate_at};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     App, Bounds, DispatchPhase, ElementId, InteractiveElement as _, IntoElement, MouseButton,
@@ -54,13 +54,13 @@ pub const ARROW_STEP: f32 = 48.0;
 /// Hover delay before expanding (`ScrollBarExpandBeginTime`).
 pub const EXPAND_DELAY: Duration = Duration::from_millis(400);
 /// Duration of thumb expand/contract (`ScrollBarExpandDuration` / `ScrollBarContractDuration`).
-pub const EXPAND_DURATION: Duration = Duration::from_millis(167);
+pub const EXPAND_DURATION: Duration = FAST;
 /// Delay after pointer leaves before contracting (`ScrollBarContractBeginTime`).
 pub const CONTRACT_DELAY: Duration = Duration::from_millis(500);
 /// Delay after scrolling stops (or pointer leaves) before hiding (`ScrollBarContractDelay`).
 pub const HIDE_DELAY: Duration = Duration::from_millis(2_000);
 /// Opacity fade duration (`ScrollBarOpacityChangeDuration`).
-pub const FADE_DURATION: Duration = Duration::from_millis(83);
+pub const FADE_DURATION: Duration = HOVER_FADE;
 
 /// Initial hold delay before an arrow button starts repeating.
 const ARROW_REPEAT_DELAY: Duration = Duration::from_millis(400);
@@ -80,15 +80,9 @@ const ARROW_UP: &str = "\u{EDDB}";
 /// Segoe Fluent Icons `CaretDownSolid8` (`VerticalIncrementTemplate`).
 const ARROW_DOWN: &str = "\u{EDDC}";
 
-/// WinUI 3 `ControlFastOutSlowInKeySpline` (`0, 0, 0, 1`).
+/// WinUI 3 `ControlFastOutSlowInKeySpline` (`0, 0, 0, 1`): the table's decelerate curve.
 fn fast_out_slow_in(t: f32) -> f32 {
-    Easing::CubicBezier {
-        x1: 0.0,
-        y1: 0.0,
-        x2: 0.0,
-        y2: 1.0,
-    }
-    .sample(t.clamp(0.0, 1.0))
+    decelerate_at(t.clamp(0.0, 1.0))
 }
 
 fn lerp(a: f32, b: f32, t: f32) -> f32 {

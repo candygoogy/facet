@@ -44,6 +44,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+use snip_geometry::design::motion::LAND_DIP;
 use snip_geometry::{Point, Rect, Size, dip_to_px};
 use snip_win::{WinError, on_top};
 use tracing::warn;
@@ -89,7 +90,8 @@ use crate::{Surface, TOAST_ENTER_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOVE, TOAST_
 /// DIPs, positive downwards, from the window's place at rest.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Motion {
-    /// Where it enters from; it moves to its place on [`decelerate`] over `enter_move`.
+    /// Where it enters from; it moves to its place on [`decelerate`] over `enter_move`,
+    /// aimed [`LAND_DIP`] past it and stopping there.
     pub enter_offset: f32,
     /// How long the entrance's move takes.
     pub enter_move: Duration,
@@ -211,10 +213,14 @@ pub fn frame(motion: &Motion, phase: Phase, now: Instant, animate: bool) -> Fram
         } => {
             let fade = progress(start, now, motion.enter_fade);
             let travel = progress(start, now, motion.enter_move);
+            // Aimed [`LAND_DIP`] past its place, it stops there: in place sooner, on steps
+            // no further apart than the ones before (as the bars land).
+            let way = from_offset.abs();
+            let left = ((way + LAND_DIP) * (1.0 - decelerate(travel)) - LAND_DIP).max(0.0);
             Frame {
                 opacity: from_opacity + (1.0 - from_opacity) * fade,
-                offset: from_offset * (1.0 - decelerate(travel)),
-                done: fade >= 1.0 && travel >= 1.0,
+                offset: left.copysign(from_offset),
+                done: fade >= 1.0 && (travel >= 1.0 || left == 0.0),
             }
         }
         Phase::Leaving {
@@ -970,6 +976,46 @@ mod tests {
         Duration::from_millis(n)
     }
 
+    /// The toast and the card land like the bars: the whole-pixel steps of their entrance,
+    /// at 60 and 240 Hz and at 100, 150 and 200 %, go one way and come at most three
+    /// refreshes apart (12.5 ms at 240 Hz: at 100 % its 12 pixels take 15 frames) until the
+    /// window is in place, early, so no lone last pixel ticks in long after the one before
+    /// (it came 10 to 12 refreshes after the one before it on the curve's tail).
+    #[test]
+    fn toast_and_card_entrances_land_without_a_late_tick() {
+        for motion in [CARD_MOTION, TOAST_MOTION] {
+            for hz in [60_u32, 240] {
+                for scale in [100_u32, 150, 200] {
+                    let t0 = Instant::now();
+                    let phase = Phase::enter(&motion, t0);
+                    let refresh = Duration::from_secs_f64(1.0 / f64::from(hz));
+                    let ys: Vec<i32> = (0..=hz / 2)
+                        .map(|n| {
+                            Placement::of(&frame(&motion, phase, t0 + refresh * n, true), 0, scale)
+                                .y
+                        })
+                        .collect();
+                    let what = format!("{motion:?} at {hz} Hz, {scale} %: {ys:?}");
+                    assert!(
+                        ys.windows(2)
+                            .all(|w| (w[1] - w[0]).signum() != motion.enter_offset.signum() as i32),
+                        "one way: {what}"
+                    );
+                    let landed = ys.iter().position(|&y| y == 0).unwrap_or(ys.len());
+                    assert!(
+                        refresh * landed as u32 <= Duration::from_millis(75),
+                        "in place early: {what}"
+                    );
+                    let steps: Vec<usize> = (1..=landed).filter(|&n| ys[n] != ys[n - 1]).collect();
+                    assert!(
+                        steps.windows(2).all(|w| w[1] - w[0] <= 3),
+                        "steps at most three refreshes apart: {what}"
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn entrance_fades_in_then_settles_once_the_rise_is_over() {
         let t0 = Instant::now();
@@ -988,10 +1034,12 @@ mod tests {
         assert_eq!(at(M.enter_fade).opacity, 1.0);
         // Decelerate: most of the way after a third of the time.
         assert!(at(M.enter_move / 3).offset < M.enter_offset * 0.25);
-        let late = at(M.enter_move * 9 / 10);
-        assert!(late.offset > 0.0 && !late.done);
+        // Aimed past its place, it is there well before the curve's end, and done once the
+        // fade is over too.
+        let landed = at(ms(70));
+        assert!(landed.offset == 0.0 && !landed.done, "{landed:?}");
         assert_eq!(
-            at(M.enter_move),
+            at(M.enter_fade),
             Frame {
                 opacity: 1.0,
                 offset: 0.0,
@@ -1111,8 +1159,9 @@ mod tests {
     fn card_entrance_rises_and_fades_in_steadily_to_rest() {
         // 240 Hz at 150 %: one placement per display frame, no repaint involved.
         let p = entrance_placements(&CARD_MOTION, 240, 1000, 150);
-        // 250 ms: 60 frames and the one at rest, from 12 DIPs (18 pixels) down.
-        assert_eq!(p.len(), 61);
+        // In place early, at rest once the fade's 167 ms are over: 41 frames and the one at
+        // rest, from 12 DIPs (18 pixels) down.
+        assert_eq!(p.len(), 42);
         assert_eq!(p[0], Placement { alpha: 0, y: 1018 });
         assert_eq!(
             *p.last().unwrap_or(&p[0]),
@@ -1132,8 +1181,8 @@ mod tests {
     #[test]
     fn toast_entrance_drops_in_to_rest() {
         let p = entrance_placements(&TOAST_MOTION, 60, 40, 100);
-        // 250 ms at 60 Hz: 15 frames and the one at rest.
-        assert_eq!(p.len(), 16);
+        // The fade's 167 ms at 60 Hz: 11 frames and the one at rest.
+        assert_eq!(p.len(), 12);
         assert_eq!(p[0], Placement { alpha: 0, y: 28 });
         assert_eq!(*p.last().unwrap_or(&p[0]), Placement { alpha: 255, y: 40 });
         assert!(p.windows(2).all(|w| w[1].y >= w[0].y));
