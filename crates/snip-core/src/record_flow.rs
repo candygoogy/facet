@@ -1034,6 +1034,7 @@ impl Recorder {
             Ok(Err(e)) => warn!(?e, "record: the helper did not finish as Core ends"),
             Err(_) => warn!("record: the helper took too long to finish as Core ends"),
         }
+        self.give_back_name();
         self.phase = Phase::Idle;
         self.quiet_game = false;
         self.copy_saved = false;
@@ -1566,7 +1567,7 @@ mod tests {
             })
         };
         type End = Box<dyn Fn(&mut Recorder)>;
-        let ends: [(&str, End); 5] = [
+        let ends: [(&str, End); 6] = [
             (
                 "discarded",
                 Box::new(|r| drop(r.on_state(RecState::Discarded))),
@@ -1598,6 +1599,7 @@ mod tests {
                     drop(r.on_exit(child, 0xc000_0005));
                 }),
             ),
+            ("Facet quits", Box::new(Recorder::finish_for_quit)),
         ];
         for (what, end) in &ends {
             for written in [false, true] {

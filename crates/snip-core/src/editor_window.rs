@@ -4654,7 +4654,7 @@ impl State {
                     let _ = gate.recv();
                 }
                 let started = Instant::now();
-                let outcome = snip_output::auto_save(&b, &folder, &name, format);
+                let outcome = write_over(&b, &folder, &name, format);
                 info!(
                     ms = started.elapsed().as_secs_f64() * 1000.0,
                     "editor: encoded and written in the background"
@@ -4691,7 +4691,7 @@ impl State {
             return self.save_to(path, format, Saving::Wait);
         }
         self.finish_saves();
-        let outcome = snip_output::auto_save(&b, &folder, &name, format);
+        let outcome = write_over(&b, &folder, &name, format);
         self.saved(drawing, outcome)
     }
 
@@ -7091,6 +7091,13 @@ fn merge_into(parts: &[Rect], out: &mut Vec<Rect>) {
     }
 }
 
+/// Writes `b` as `folder\name`, over the file that is there: every save of the editor goes to
+/// the file it has open or to one the user chose in Save as.
+fn write_over(b: &Bitmap, folder: &Path, name: &str, format: ImageFormat) -> SaveOutcome {
+    let bytes = snip_output::encode_for_file(b, format);
+    snip_output::save_encoded_replacing(&bytes, folder, name, format)
+}
+
 #[cfg(test)]
 mod tests {
     /// `status` as the toast says it: without its full stop.
@@ -7479,6 +7486,30 @@ mod tests {
             "the file has the older drawing"
         );
         drop(e);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Save puts the drawing in the open file itself, waiting or in the background: what was
+    /// hidden is in no file left beside it.
+    #[test]
+    fn saving_writes_over_the_open_file_and_leaves_no_other() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-save-over-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("picture.png");
+        for how in [Saving::Wait, Saving::Background] {
+            std::fs::write(&file, b"as taken").unwrap();
+            let e = plain_editor(Some(file.clone()), false);
+            e.mark_modified_for_tests();
+            assert!(e.state.borrow_mut().save_over_file(how));
+            assert!(e.state.borrow_mut().finish_saves());
+            assert!(!e.is_modified());
+            assert_ne!(std::fs::read(&file).unwrap(), b"as taken");
+            let files = std::fs::read_dir(&dir).unwrap().count();
+            assert_eq!(files, 1, "only the open file");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
