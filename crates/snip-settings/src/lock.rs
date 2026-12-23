@@ -32,7 +32,7 @@ impl Drop for Held {
 /// Takes the lock of the settings file at `path`, waiting at most `WAIT`. `None` (logged)
 /// if the mutex cannot be made or the wait runs out: the caller writes without it.
 pub(crate) fn take(path: &Path) -> Option<Held> {
-    let name = HSTRING::from(name(path));
+    let name = HSTRING::from(private_name(path));
     // SAFETY: plain call with a valid name; the handle is closed below or by `Held`.
     let handle = match unsafe { CreateMutexW(None, false, &name) } {
         Ok(h) => h,
@@ -58,7 +58,16 @@ pub(crate) fn take(path: &Path) -> Option<Held> {
     None
 }
 
-/// The mutex's name for `path`: in the session's namespace and named after the file (the
+/// The mutex's name for `path` in Facet's private namespace, which no lower program and no
+/// other account can take first (`snip_names::private`); the session name ([`name`]) when
+/// that namespace cannot be made.
+fn private_name(path: &Path) -> String {
+    let session = name(path);
+    let short = session.strip_prefix(r"Local\").unwrap_or(&session);
+    snip_names::private(short).unwrap_or(session)
+}
+
+/// The mutex's session name for `path`: in the session's namespace and named after the file (the
 /// file is the user's own, so the lock is too), as a hash, since a name holds no `\`.
 fn name(path: &Path) -> String {
     // FNV-1a: the same in every build, unlike `DefaultHasher`, so Core and `snip-ui` agree.
@@ -97,5 +106,14 @@ mod tests {
             name(Path::new(r"C:\Users\v\AppData\Roaming\Facet\settings.toml"))
         );
         assert!(a.starts_with(r"Local\Facet-settings-") && !a[6..].contains('\\'));
+    }
+
+    /// The lock is not the session name a lower program could hold first.
+    #[test]
+    fn the_lock_lives_in_the_private_namespace() {
+        let path = Path::new(r"C:\Users\u\AppData\Roaming\Facet\settings.toml");
+        let private = private_name(path);
+        assert!(private.starts_with(r"Facet\Facet-settings-"), "{private}");
+        assert!(!private.starts_with("Local"));
     }
 }

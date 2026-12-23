@@ -25,10 +25,10 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, Context, Div,
-    ElementId, Entity, FocusHandle, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Pixels, Render, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, Window, div, px,
+    AnyElement, App, AppContext as _, BoxShadow, Context, Div, ElementId, Entity, FocusHandle,
+    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
+    div, px,
 };
 use snip_ipc::{Always, Reply, Request};
 use snip_settings::{Settings, Shortcut};
@@ -41,7 +41,7 @@ use crate::home::{pause_shortcuts, reach};
 use crate::theme::{TypeRamp as _, palette};
 use crate::widgets::card::{CARD_GAP, SettingsCard};
 use crate::widgets::controls::{PushButton, Toggle};
-use crate::widgets::drill::{self, staggered};
+use crate::widgets::drill::{self, Pose, Turn, lowered};
 use crate::widgets::icon::Tile;
 use crate::widgets::info_bar::{Problem, settings_not_written};
 use crate::widgets::motion::{Fold, Transition, kept, transition};
@@ -63,15 +63,6 @@ pub const NAV_WIDTH: f32 = 220.0;
 const SELECT_WIDTH: f32 = 200.0;
 /// Maximum content width of a settings page so switches stay near their labels on wide monitors.
 const PAGE_MAX_W: f32 = 1000.0;
-/// How long a page takes to settle in when another is chosen, after [`PAGE_IN_DELAY`].
-const PAGE_IN: Duration = Duration::from_millis(200);
-/// How long the new page waits before it comes in: the page left is then at ~14 %, so the
-/// two never show their text at once.
-const PAGE_IN_DELAY: Duration = Duration::from_millis(40);
-/// How far a page rises as it comes in, in DIPs.
-const PAGE_RISE: f32 = 10.0;
-/// How long the page left takes to fade out under the new one.
-const PAGE_OUT: Duration = Duration::from_millis(90);
 /// The page's padding left and right, and the cards' room for their focus rings.
 const PAGE_PAD_X: f32 = 36.0;
 
@@ -146,43 +137,16 @@ fn page_title(page: Page) -> &'static str {
     }
 }
 
-/// `part` of a page (its title, its body) settling in after the `switched`th page change:
-/// once the page left is nearly gone ([`PAGE_IN_DELAY`]), [`PAGE_RISE`] up into place on
-/// [`open`](crate::widgets::motion::open) over [`PAGE_IN`], opaque within its first 60 %.
-/// The first page is simply there, as is a page Settings was entered at (changes up to the
-/// `quiet`th): the drill in brings that one in.
-fn page_in(part: Div, key: &'static str, switched: usize, quiet: usize) -> AnyElement {
-    if switched <= quiet {
+/// `part` of a page (its title, its body) at `pose`: lowered and faded while it comes in,
+/// untouched at rest.
+fn posed(part: Div, pose: Pose) -> AnyElement {
+    if pose == Pose::REST {
         return part.into_any_element();
     }
-    part.with_animation(
-        (key, switched),
-        Animation::new(PAGE_IN_DELAY + PAGE_IN).with_easing(page_in_at),
-        |this, t| {
-            this.opacity((t / 0.6).min(1.0))
-                .top(px(PAGE_RISE * (1.0 - t)))
-        },
-    )
-    .into_any_element()
-}
-
-/// How far a page coming in is at `t` of [`PAGE_IN_DELAY`] and [`PAGE_IN`] together: still
-/// for the delay, then on [`open`](crate::widgets::motion::open).
-fn page_in_at(t: f32) -> f32 {
-    let total = (PAGE_IN_DELAY + PAGE_IN).as_secs_f32();
-    let x = ((t * total - PAGE_IN_DELAY.as_secs_f32()) / PAGE_IN.as_secs_f32()).clamp(0.0, 1.0);
-    crate::widgets::motion::open_at(x)
-}
-
-/// The page left when another was chosen: it fades out over [`PAGE_OUT`] (decelerate: most of it at once) under
-/// the new one coming in, so the layer is never empty between them.
-struct LeavingPage {
-    /// Its position in [`shown_pages`].
-    ix: usize,
-    /// How far it was scrolled.
-    scroll_y: Pixels,
-    /// When it was left.
-    since: Instant,
+    part.relative()
+        .top(px(pose.offset_y))
+        .when(pose.opacity < 1.0, |this| this.opacity(pose.opacity))
+        .into_any_element()
 }
 
 /// A page's title above its cards.
@@ -796,11 +760,13 @@ pub struct SettingsWindow {
     model: Entity<Model>,
     /// The position of the page shown, in [`shown_pages`].
     page_ix: usize,
-    /// How many times another page was chosen: the page comes in with a short entrance
-    /// each time, never at the window's opening (it must not wait).
+    /// How many times another page was chosen (the scrollbar starts again with each page).
     page_switches: usize,
-    /// The page left, while it fades out.
-    leaving: Option<LeavingPage>,
+    /// A page change under way, and how far the page going was scrolled.
+    turn: Option<(Turn<usize>, Pixels)>,
+    /// Settings has been drawn: a page chosen before (at the window's opening) is simply
+    /// there.
+    drawn: bool,
     /// The page's scroll, to draw the line under the title while it is scrolled.
     page_scroll: ScrollHandle,
     /// The navigation's items, for the keyboard (the arrows move between them).
@@ -811,12 +777,9 @@ pub struct SettingsWindow {
     /// `MainWindow` sets this to `false` because `MainWindow` hosts the fixed TitleBar above
     /// the drill-in content box.
     own_title_bar: bool,
-    /// The drill in under way: when it began, and the page change it showed (its page's
-    /// rows rise in only while that page shows).
-    drilled: Option<(Instant, usize)>,
-    /// Page changes up to this one came while Settings was not shown: their page comes in
-    /// with the drill in, not with a page entrance of its own.
-    quiet_switches: usize,
+    /// The rise of the navigation and the page as Settings comes in: how far below their
+    /// place they began, and when (`None`: held there, at rest once it is 0).
+    rise: (f32, Option<Instant>),
     _subscriptions: Vec<Subscription>,
 }
 
@@ -879,13 +842,13 @@ impl SettingsWindow {
             model,
             page_ix: page_index(page),
             page_switches: 0,
-            leaving: None,
+            turn: None,
+            drawn: false,
             page_scroll: ScrollHandle::new(),
             nav_focus: shown_pages().map(|_| cx.focus_handle()).collect(),
             back: None,
             own_title_bar: true,
-            drilled: None,
-            quiet_switches: 0,
+            rise: (0.0, None),
             _subscriptions: vec![observe, activation],
         }
     }
@@ -930,19 +893,39 @@ impl SettingsWindow {
         self.focus_nav(window, cx);
     }
 
-    /// The window turned to this view: its page shows without a page entrance of its own
-    /// (none fades out under it), and with `since` (animations on), the navigation and the
-    /// page's rows rise into place one after the other as Settings drills in.
-    pub(crate) fn drill_in(&mut self, since: Option<Instant>, cx: &mut Context<Self>) {
-        self.quiet_switches = self.page_switches;
-        self.leaving = None;
-        self.drilled = since.map(|at| (at, self.page_switches));
+    /// The window turned to this view: its page shows without a page change of its own
+    /// (none fades out under it), and with `rise` (animations on: how far below their place
+    /// they begin, and when), the navigation and the page rise into place together.
+    pub(crate) fn drill_in(&mut self, rise: Option<(f32, Instant)>, cx: &mut Context<Self>) {
+        self.turn = None;
+        self.rise = rise.map_or((0.0, None), |(from, at)| (from, Some(at)));
         cx.notify();
     }
 
-    /// The drill in's rows are still rising into place.
-    pub fn staggering(&self) -> bool {
-        self.drilled.is_some()
+    /// How far below their place the navigation and the page are at `now` as Settings
+    /// comes in.
+    fn rise_at(&self, now: Instant) -> f32 {
+        match self.rise {
+            (from, Some(at)) => drill::rise(from, now.saturating_duration_since(at)),
+            (held, None) => held,
+        }
+    }
+
+    /// The strengths of a page change at `now`: the page coming and the page going (`1` and
+    /// `0` at rest).
+    pub fn page_strengths(&self, now: Instant) -> (f32, f32) {
+        match self.turn.as_ref().and_then(|(t, _)| t.sample(now)) {
+            Some(pose) => (
+                pose.coming.opacity,
+                pose.going.map_or(0.0, |(_, p)| p.opacity),
+            ),
+            None => (1.0, 0.0),
+        }
+    }
+
+    /// The navigation and the page are still rising into place as Settings comes in.
+    pub fn rising(&self) -> bool {
+        self.rise.1.is_some()
     }
 
     /// Puts the keyboard focus on the navigation's item of the page shown.
@@ -952,8 +935,11 @@ impl SettingsWindow {
         }
     }
 
-    /// The window turns away from this view: a shortcut being recorded stops.
+    /// The window turns away from this view: a shortcut being recorded stops, and the
+    /// navigation and the page stay where they are while Settings fades away.
     pub(crate) fn left(&mut self, cx: &mut Context<Self>) {
+        let now = cx.background_executor().now();
+        self.rise = (self.rise_at(now), None);
         self.model.update(cx, |m, cx| m.stop_recording(cx));
     }
 
@@ -970,10 +956,17 @@ impl SettingsWindow {
     /// Shows the page at `ix` in the list.
     fn choose(&mut self, ix: usize, cx: &mut Context<Self>) {
         if ix != self.page_ix {
-            self.leaving = (!cx.reduce_motion()).then(|| LeavingPage {
-                ix: self.page_ix,
-                scroll_y: self.page_scroll.offset().y,
-                since: cx.background_executor().now(),
+            let now = cx.background_executor().now();
+            self.turn = (self.drawn && !cx.reduce_motion()).then(|| {
+                let prev = self.turn.as_ref().map(|(t, _)| t);
+                let turn = Turn::start(prev, self.page_ix, ix, self.rise_at(now), now);
+                // The page going keeps its scroll: the one shown now, or the one it had
+                // when it began to go.
+                let scroll = match &self.turn {
+                    Some((_, scroll)) if turn.from != self.page_ix => *scroll,
+                    _ => self.page_scroll.offset().y,
+                };
+                (turn, scroll)
             });
             self.page_ix = ix;
             self.page_switches += 1;
@@ -1018,24 +1011,24 @@ impl SettingsWindow {
         }
     }
 
-    /// The page left, `opacity` strong, where it was: drawn under the new page and deaf to
-    /// the pointer.
-    fn leaving_page(&self, leaving: &LeavingPage, opacity: f32, cx: &App) -> AnyElement {
-        let page = shown_pages().nth(leaving.ix).unwrap_or(Page::General);
+    /// The page at `ix` going, at `pose`, scrolled by `scroll_y` as it was: drawn under the
+    /// new page and deaf to the pointer.
+    fn leaving_page(&self, ix: usize, scroll_y: Pixels, pose: Pose, cx: &App) -> AnyElement {
+        let page = shown_pages().nth(ix).unwrap_or(Page::General);
         div()
             .flex()
             .flex_col()
-            .id(("settings-page-leaving", leaving.ix))
+            .id(("settings-page-leaving", ix))
             .absolute()
             .inset_0()
             .overflow_hidden()
-            .opacity(opacity)
-            .child(title_block(page, cx))
+            .opacity(pose.opacity)
+            .child(lowered(title_block(page, cx), pose.offset_y))
             .child(
                 div().flex_1().min_h_0().w_full().overflow_hidden().child(
                     cards_column(self.body(page, cx))
                         .relative()
-                        .top(leaving.scroll_y),
+                        .top(scroll_y + px(pose.offset_y)),
                 ),
             )
             .child(div().absolute().inset_0().occlude())
@@ -1043,8 +1036,9 @@ impl SettingsWindow {
     }
 
     /// Fixed 220-DIP navigation pane on the Mica: gliding [`NavSelection`] card behind items
-    /// and 200/300 ms stretching [`NavPill`] along the chosen item's left edge.
-    fn nav(&self, since: Option<Duration>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    /// and 200/300 ms stretching [`NavPill`] along the chosen item's left edge, `rise` DIPs
+    /// below its place as Settings comes in.
+    fn nav(&self, rise: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let items: Vec<AnyElement> = shown_pages()
             .enumerate()
             .map(|(ix, page)| {
@@ -1057,41 +1051,11 @@ impl SettingsWindow {
                 .selected(ix == self.page_ix)
                 .prefixed_selector("settings-nav-", page.word())
                 .on_click(cx.listener(move |this, _, _, cx| this.choose(ix, cx)));
-                staggered(item, ix + 1, since)
+                item.into_any_element()
             })
             .collect();
-        // The gliding selection fill and accent pill rise with their item during drill-in.
-        let selection = match since {
-            None => NavSelection::new(self.page_ix)
-                .test_selector(NAV_SELECTION_SELECTOR)
-                .into_any_element(),
-            Some(since) => {
-                let (opacity, rise) = drill::stagger(self.page_ix + 1, since);
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .top(px(rise))
-                    .opacity(opacity)
-                    .child(NavSelection::new(self.page_ix).test_selector(NAV_SELECTION_SELECTOR))
-                    .into_any_element()
-            }
-        };
-        let pill = match since {
-            None => NavPill::new(self.page_ix)
-                .test_selector(NAV_PILL_SELECTOR)
-                .into_any_element(),
-            Some(since) => {
-                let (opacity, rise) = drill::stagger(self.page_ix + 1, since);
-                div()
-                    .absolute()
-                    .left_0()
-                    .top(px(rise))
-                    .opacity(opacity)
-                    .child(NavPill::new(self.page_ix).test_selector(NAV_PILL_SELECTOR))
-                    .into_any_element()
-            }
-        };
+        let selection = NavSelection::new(self.page_ix).test_selector(NAV_SELECTION_SELECTOR);
+        let pill = NavPill::new(self.page_ix).test_selector(NAV_PILL_SELECTOR);
         div()
             .flex()
             .flex_col()
@@ -1109,6 +1073,7 @@ impl SettingsWindow {
                     .flex()
                     .flex_col()
                     .gap(px(NAV_ITEM_GAP))
+                    .when(rise > 1e-3, |this| this.top(px(rise)))
                     .child(selection)
                     .children(items)
                     .child(pill),
@@ -1131,40 +1096,48 @@ impl Render for SettingsWindow {
             let model = self.model.clone();
             cx.defer(move |cx| model.update(cx, |m, cx| m.load_languages(cx)));
         }
-        // The drill in's stagger, while it runs; the page's rows take part only while the
-        // page it showed is still the one shown.
+        // Settings coming in (its navigation and page rise together) and a page change (the
+        // page going fades under the page coming, which rises in), while they run.
         let now = cx.background_executor().now();
         let reduced = cx.reduce_motion();
-        let since = (!reduced)
-            .then(|| {
-                self.drilled.and_then(|(at, _)| {
-                    let since = now.saturating_duration_since(at);
-                    (since < drill::stagger_end()).then_some(since)
-                })
-            })
-            .flatten();
-        if since.is_some() {
+        if reduced {
+            self.rise = (0.0, None);
+            self.turn = None;
+        }
+        let rise = self.rise_at(now);
+        match self.rise {
+            (_, Some(at)) if now.saturating_duration_since(at) < drill::RISE_SPAN => {
+                window.request_animation_frame();
+            }
+            (_, Some(_)) => self.rise = (0.0, None),
+            _ => {}
+        }
+        let turn = self
+            .turn
+            .as_ref()
+            .and_then(|(t, scroll)| t.sample(now).map(|pose| (pose, *scroll)));
+        if turn.is_some() {
             window.request_animation_frame();
         } else {
-            self.drilled = None;
+            self.turn = None;
         }
-        let rows_since = since.filter(|_| {
-            self.drilled
-                .is_some_and(|(_, switched)| switched == self.page_switches)
-        });
-        let body: Vec<AnyElement> = self
-            .body(page, cx)
-            .into_iter()
-            .enumerate()
-            .map(|(ix, card)| staggered(card, ix + 1, rows_since))
-            .collect();
+        self.drawn = true;
+        // The page coming: on its turn's pose while one runs, else where Settings' rise has it.
+        let page_pose = turn.map_or(
+            Pose {
+                opacity: 1.0,
+                offset_y: rise,
+            },
+            |(pose, _)| pose.coming,
+        );
+        let body: Vec<AnyElement> = self.body(page, cx);
         let setup_due = self.model.read(cx).setup_done == Some(false);
         let problem = self.model.read(cx).problem;
         let showing = problem.is_some();
         // The bar keeps its words while it folds away.
         let problem = kept(&ElementId::from("settings-problem"), problem, window, cx);
         let p = palette(cx);
-        let nav = self.nav(since, cx);
+        let nav = self.nav(rise, cx);
         let content = SmoothScroll::new(
             ("settings-page-scroll", self.page_ix),
             &self.page_scroll,
@@ -1189,7 +1162,6 @@ impl Render for SettingsWindow {
             window,
             cx,
         );
-        let switched = self.page_switches;
         let page_area = div()
             .relative()
             .flex_1()
@@ -1216,29 +1188,11 @@ impl Render for SettingsWindow {
                         .child(div().h(px(1.0)).bg(p.divider.opacity(edge))),
                 )
             });
-        // A new page settles in: once the page left has nearly faded (90 ms), its title and
-        // body rise 10 DIPs as they fade in, together (40 ms in, 200 ms).
-        let quiet = self.quiet_switches;
-        let page_area = page_in(page_area, "page-in", switched, quiet);
-        let out = (!reduced)
-            .then(|| {
-                self.leaving.as_ref().and_then(|l| {
-                    let t = now.saturating_duration_since(l.since).as_secs_f32()
-                        / PAGE_OUT.as_secs_f32();
-                    (t < 1.0).then(|| 1.0 - crate::widgets::motion::decelerate_at(t))
-                })
-            })
-            .flatten();
-        let leaving = match (out, &self.leaving) {
-            (Some(opacity), Some(l)) => {
-                window.request_animation_frame();
-                Some(self.leaving_page(l, opacity, cx))
-            }
-            _ => {
-                self.leaving = None;
-                None
-            }
-        };
+        let page_area = posed(page_area, page_pose);
+        let leaving = turn.and_then(|(pose, scroll)| {
+            pose.going
+                .map(|(ix, going)| self.leaving_page(ix, scroll, going, cx))
+        });
         // Plane 2: elevated content layer (`LayerOnMicaBaseAltFillColorDefault`) lifting cleanly
         // off the transparent Mica Alt title bar + sidebar with an 8 px top-left corner and a
         // subtle 1 px top specular highlight (omitted in High Contrast).
@@ -1282,15 +1236,9 @@ impl Render for SettingsWindow {
                         .into_any_element(),
                 ),
             ))
-            .child(staggered(
-                page_in(
-                    title_block(page, cx).debug_selector(move || page_selector(page)),
-                    "page-title-in",
-                    switched,
-                    quiet,
-                ),
-                0,
-                rows_since,
+            .child(posed(
+                title_block(page, cx).debug_selector(move || page_selector(page)),
+                page_pose,
             ))
             .child(page_area)
             .child(Fold::new(

@@ -4942,6 +4942,7 @@ dependencies = [
  "serde",
  "serde_json",
  "snip-geometry",
+ "snip-names",
  "snip-settings",
  "tracing",
  "windows 0.62.2",
@@ -4957,10 +4958,19 @@ dependencies = [
  "snip-capture",
  "snip-geometry",
  "snip-ipc",
+ "snip-names",
  "snip-win",
  "tracing",
  "windows 0.62.2",
  "windows-core 0.62.2",
+]
+
+[[package]]
+name = "snip-names"
+version = "0.5.0"
+dependencies = [
+ "tracing",
+ "windows 0.62.2",
 ]
 
 [[package]]
@@ -5015,6 +5025,7 @@ version = "0.5.0"
 dependencies = [
  "proptest",
  "serde",
+ "snip-names",
  "thiserror 2.0.21",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
@@ -5079,6 +5090,7 @@ dependencies = [
  "proptest",
  "serde",
  "snip-geometry",
+ "snip-names",
  "snip-settings",
  "snip-win",
  "thiserror 2.0.21",

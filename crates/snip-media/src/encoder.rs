@@ -1267,7 +1267,12 @@ impl VideoWriter {
                 }
                 Err(e) => {
                     tracing::warn!("hardware encoder unavailable ({e}); using the software one");
-                    let _ = std::fs::remove_file(path);
+                    // Emptied, not removed: the name stays this recording's, and the software
+                    // writer writes the file again.
+                    let _ = std::fs::OpenOptions::new()
+                        .write(true)
+                        .truncate(true)
+                        .open(path);
                 }
             }
         } else {

@@ -156,6 +156,22 @@ pub mod motion {
     /// DropDownButton and ComboBox chevron): down over [`FASTER_MS`], back over [`FAST_MS`],
     /// on [`DECELERATE`] both ways. The same on the bars, the flyouts and the windows.
     pub const CHEVRON_DIP: f32 = 2.0;
+    /// How far past its place something that slides in aims, in DIPs, stopping in place as
+    /// it gets there (the bars, the toast and the corner card): it lands sooner, on a step
+    /// of whole pixels no further apart than the ones before, instead of a lone last pixel
+    /// late on the curve's tail.
+    pub const LAND_DIP: f32 = 5.0;
+    /// How far a page or view that comes in rises into place, in DIPs (a page change in
+    /// Settings, the turn between Home and Settings), the same as a menu's slide.
+    pub const PAGE_RISE_DIP: f32 = 8.0;
+    /// How long that rise takes, on [`OPEN`]; the two views cross-fade meanwhile over
+    /// [`FASTER_MS`].
+    pub const PAGE_RISE_MS: u64 = 200;
+    /// The navigation's accent pill: its leading end moves over this as it goes to another
+    /// item...
+    pub const PILL_LEAD_MS: u64 = 200;
+    /// ...and its trailing end over this, so it stretches the way it goes.
+    pub const PILL_TRAIL_MS: u64 = 300;
     /// Fluent's decelerate curve (`cubic-bezier(0, 0, 0, 1)`), for what enters or opens.
     pub const DECELERATE: [f32; 4] = [0.0, 0.0, 0.0, 1.0];
     /// Fluent's accelerate curve (`cubic-bezier(0.7, 0, 1, 0.5)`), for what leaves or

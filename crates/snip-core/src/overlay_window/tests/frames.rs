@@ -2326,3 +2326,49 @@ fn selection_line_failure_while_marks_busy_keeps_last_visual_state_until_fallbac
     overlay.state.borrow_mut().finish_cancelled();
     end_fades(&mut overlay);
 }
+
+/// Speed: during a drag on one monitor, the other one, idle with its frame signal taken, is
+/// looked at once a refresh (at the compositor clock's frame), not at every move of a fast
+/// mouse; and that frame catches it up.
+#[test]
+fn an_idle_second_monitor_is_looked_at_once_a_refresh_during_a_drag() {
+    let layout = Layout::new(vec![
+        Monitor {
+            id: MonitorId(1),
+            bounds: rect(0, 0, 1280, 720),
+            scale_percent: 100,
+            hdr: false,
+        },
+        Monitor {
+            id: MonitorId(2),
+            bounds: rect(1280, 0, 2560, 720),
+            scale_percent: 150,
+            hdr: false,
+        },
+    ])
+    .unwrap();
+    let (mut overlay, layout) = hidden_overlay_on(layout, false);
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    settle_frames(&mut overlay);
+    for w in &mut overlay.state.borrow_mut().windows {
+        w.vblank.set_rate(Some(60.0), 10_000_000);
+    }
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    turn(&mut overlay);
+    overlay.state.borrow_mut().on_move(at(300, 300), true);
+    turn(&mut overlay);
+    // The second monitor took its signal and had nothing to show.
+    overlay.state.borrow_mut().windows[1].signal_taken = true;
+    let looked = |o: &Overlay| o.state.borrow().windows[1].marks.shown_key;
+    overlay.state.borrow_mut().on_move(at(310, 310), true);
+    let first = looked(&overlay);
+    for x in (320..=400).step_by(10) {
+        overlay.state.borrow_mut().on_move(at(x, x), true);
+    }
+    assert_eq!(looked(&overlay), first, "looked at again at a move");
+    // The compositor's next frame looks at it with the selection as it is now.
+    turn(&mut overlay);
+    assert_ne!(looked(&overlay), first);
+    overlay.state.borrow_mut().on_up(at(400, 400));
+    settle_frames(&mut overlay);
+}

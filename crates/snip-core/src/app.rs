@@ -1197,9 +1197,11 @@ fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> Save
         }
         SavePicture::PinPng(png) => (Arc::clone(png), ImageFormat::Png),
     };
-    let path = match &job.target {
-        SaveTarget::Auto { folder, name } => unique_path(folder, name, Path::exists),
-        SaveTarget::Exact(path) => path.clone(),
+    // Save as replaces the file the user chose (its dialog asked); an automatic save never
+    // replaces one, also one that appears after its name was picked.
+    let (path, replace) = match &job.target {
+        SaveTarget::Auto { folder, name } => (unique_path(folder, name, Path::exists), false),
+        SaveTarget::Exact(path) => (path.clone(), true),
     };
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
         return SaveOutcome::NeedsOtherFolder {
@@ -1209,7 +1211,12 @@ fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> Save
             kind: SaveFailure::Other,
         };
     };
-    snip_output::save_encoded(&bytes, folder, &name.to_string_lossy(), format)
+    let name = name.to_string_lossy();
+    if replace {
+        snip_output::save_encoded_replacing(&bytes, folder, &name, format)
+    } else {
+        snip_output::save_encoded(&bytes, folder, &name, format)
+    }
 }
 
 /// The auto-save of pinned capture `capture`, into `folder` as `name`: a PNG save makes
@@ -1691,6 +1698,18 @@ fn instant_game_record_target(
     let game_hwnd = check.verified_full_screen_game()?;
     let monitor = check.monitor?;
     Some((game_hwnd, monitor))
+}
+
+/// The mode an `ms-screenclip:` link that names a mode or a delay opens the overlay in: the
+/// one it names, else the remembered one, else the saved one, but never Full screen, which
+/// takes the picture with no selection. Windows' own keys send neither, so only links that
+/// any page or program can open come here, and they always wait for the user, as Snipping
+/// Tool's do.
+fn link_mode(named: Option<Mode>, remembered: Option<Mode>, saved: Mode) -> Mode {
+    match named.or(remembered).unwrap_or(saved) {
+        Mode::FullScreen => Mode::Rectangle,
+        m => m,
+    }
 }
 
 /// The region a capture of `start` takes at once, with no overlay; `None` when the overlay
@@ -3070,6 +3089,15 @@ impl App {
         }
     }
 
+    /// Tells the user that Core's pipe still cannot listen ([`crate::ipc_server::NO_PIPE`]).
+    pub(crate) fn tell_no_pipe(&mut self) {
+        let area = self.toast_area();
+        self.show_toast(
+            area,
+            ToastSays::Say(snip_render::ToastKind::Problem, crate::ipc_server::NO_PIPE),
+        );
+    }
+
     /// Starts the windows helper's `window` ([`Options::ui`]); a failure is logged.
     fn open_ui(&self, window: UiWindow) {
         if let Err(e) = (self.ui)(window) {
@@ -3092,8 +3120,13 @@ impl App {
                 self.on_trigger(Trigger::Screenshot);
             }
             ClipKind::Screenshot if self.paused => self.drop_warm(DropReason::Unused),
+            // A link that names a mode or a delay is no key: it waits for a selection.
             ClipKind::Screenshot => self.on_command(Command::Capture {
-                mode: request.mode.map(mode_from_name),
+                mode: Some(link_mode(
+                    request.mode.map(mode_from_name),
+                    self.remembered.map(|(m, _)| m),
+                    mode_from_name(self.settings.screenshots.mode),
+                )),
                 delay: (request.delay_seconds > 0).then_some(request.delay_seconds),
             }),
             ClipKind::TextExtractor => self.on_trigger(Trigger::TextExtractor),
@@ -3979,6 +4012,8 @@ impl App {
         };
         let editor = Editor::open_with(picture, file, options)?;
         self.editors.push(editor);
+        // An open editor keeps the idle trim away; it reads nothing back through them.
+        snip_capture::release_kept_staging();
         Ok(())
     }
 
@@ -4201,7 +4236,8 @@ impl App {
             }
             Event::StopRecording(why) => self.stop_recording_for(why),
             Event::Args(args) => match parse_command(&args) {
-                Ok(c) => self.on_command(c),
+                Ok(c) if crate::command::window_may_carry(&c) => self.on_command(c),
+                Ok(c) => warn!(?c, "command line: only taken over the pipe; dropped"),
                 Err(e) => warn!("command line: {e}"),
             },
             Event::Tray(command) => self.on_tray(command),
@@ -4361,7 +4397,8 @@ impl App {
         );
         self.sync_display_hold();
         match started {
-            Ok(()) => {}
+            // A recording keeps the idle trim away; it reads nothing back through them.
+            Ok(()) => snip_capture::release_kept_staging(),
             Err(RecordRefusal::AlreadyRunning) => self.say_already_running(),
             Err(RecordRefusal::NoFolder) => self.show_endings(vec![Ending::Message {
                 title: crate::record_flow::STOPPED_TITLE,
@@ -7169,13 +7206,13 @@ impl App {
         let started = Instant::now();
         let folder = snip_ipc::temporary_recordings_folder(&self.data_dir);
         let name = snip_output::file_name(snip_output::Kind::Screenshot, local_now(), "png");
-        let path = snip_output::unique_path(&folder, &name, Path::exists);
-        let written =
-            std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, png.as_slice()));
-        if let Err(e) = written {
-            warn!("pin: cannot write its picture to drag it out: {e}");
-            return;
-        }
+        let path = match snip_output::write_unique(&folder, &name, png.as_slice()) {
+            Ok(path) => path,
+            Err(e) => {
+                warn!("pin: cannot write its picture to drag it out: {e}");
+                return;
+            }
+        };
         let thumb = self.pins.thumb(id);
         let offset = match (thumb.as_deref(), self.pins.rect(id)) {
             (Some(t), Some(r)) => (
@@ -8638,24 +8675,19 @@ fn keep_display_on(on: bool) {
 }
 
 /// The session display's state a `PBT_POWERSETTINGCHANGE` notice's `lp` carries; `None`
-/// for any other power setting, or no setting.
-///
-/// # Safety
-///
-/// `lp` is 0 or points to a `POWERBROADCAST_SETTING` followed by its `DataLength` bytes.
-unsafe fn session_display_state(lp: LPARAM) -> Option<u32> {
-    let setting = lp.0 as *const POWERBROADCAST_SETTING;
-    if setting.is_null() {
+/// for any other power setting, or no setting. Read only from memory that is there, so a
+/// made-up notice cannot end the program.
+fn session_display_state(lp: LPARAM) -> Option<u32> {
+    let setting = snip_win::message_data::read::<POWERBROADCAST_SETTING>(lp)?;
+    if setting.PowerSetting != GUID_SESSION_DISPLAY_STATUS
+        || (setting.DataLength as usize) < size_of::<u32>()
+    {
         return None;
     }
-    // SAFETY: the caller's promise; read through the raw pointer, without a reference.
-    let (guid, length) = unsafe { ((*setting).PowerSetting, (*setting).DataLength) };
-    if guid != GUID_SESSION_DISPLAY_STATUS || (length as usize) < size_of::<u32>() {
-        return None;
-    }
-    // SAFETY: the setting's data, at least the four bytes of its DWORD, at `Data`; the
-    // struct's one-byte array does not align it.
-    Some(unsafe { (&raw const (*setting).Data).cast::<u32>().read_unaligned() })
+    // The setting's DWORD starts at `Data`, the struct's one-byte array.
+    let data =
+        lp.0.checked_add(std::mem::offset_of!(POWERBROADCAST_SETTING, Data) as isize)?;
+    snip_win::message_data::read::<u32>(LPARAM(data))
 }
 
 /// The longest the session's end waits for the settings file's writer; a write takes
@@ -8714,10 +8746,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 snip_win::invalidate_monitors_cache();
             }
             let display = if msg == WM_POWERBROADCAST && wp.0 == PBT_POWERSETTINGCHANGE as usize {
-                // SAFETY: for PBT_POWERSETTINGCHANGE, lParam points to a
-                // POWERBROADCAST_SETTING with its data, live while the message is handled
-                // (WM_POWERBROADCAST's documentation); 0 is checked.
-                unsafe { session_display_state(lp) }
+                session_display_state(lp)
             } else {
                 None
             };
@@ -10657,6 +10686,22 @@ mod tests {
         assert!(due.borrow().is_none());
     }
 
+    /// A link with a mode or a delay never takes a picture by itself: Full screen, named or
+    /// remembered, opens the overlay in Rectangle; every other mode is kept.
+    #[test]
+    fn a_link_with_a_mode_or_a_delay_never_takes_the_whole_screen_by_itself() {
+        use Mode::{Freeform, FullScreen, Rectangle, Window};
+        assert_eq!(link_mode(Some(FullScreen), None, Rectangle), Rectangle);
+        assert_eq!(link_mode(None, Some(FullScreen), Window), Rectangle);
+        assert_eq!(link_mode(None, None, FullScreen), Rectangle);
+        assert_eq!(
+            link_mode(Some(Window), Some(FullScreen), FullScreen),
+            Window
+        );
+        assert_eq!(link_mode(None, Some(Freeform), FullScreen), Freeform);
+        assert_eq!(link_mode(None, None, Window), Window);
+    }
+
     /// Windows may open the `ms-screenclip:` link for a press the keyboard hook
     /// already took. That press starts one capture; a link later on is a press of its
     /// own. Headless: a capture taken up is counted and goes no further.
@@ -10912,8 +10957,14 @@ mod tests {
         );
         assert_eq!(std::fs::read(&first).unwrap(), before, "the first is kept");
         assert_ne!(std::fs::read(&second).unwrap(), before);
-        // A recording's file: the helper makes it at the name Core gives.
+        // A recording's file: Core takes the name with an empty file, and the helper writes
+        // there.
         let clip = crate::record_flow::clip_path(&dir, when);
+        assert_eq!(
+            std::fs::metadata(&clip).unwrap().len(),
+            0,
+            "the name is taken"
+        );
         std::fs::write(&clip, b"first clip").unwrap();
         let next = crate::record_flow::clip_path(&dir, when);
         assert_eq!(
@@ -10921,6 +10972,12 @@ mod tests {
             "Screen Recording 2026-10-25 023000 (2).mp4"
         );
         assert_eq!(std::fs::read(&clip).unwrap(), b"first clip");
+        // A name taken and not written yet is held too: the next recording passes it by.
+        let third = crate::record_flow::clip_path(&dir, when);
+        assert_eq!(
+            third.file_name().unwrap(),
+            "Screen Recording 2026-10-25 023000 (3).mp4"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

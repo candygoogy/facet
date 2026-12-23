@@ -65,8 +65,14 @@ use crate::renderer::win;
 
 /// How many scratch bitmaps a target keeps for the next frame.
 const KEEP: usize = 4;
-/// How many blur results a target keeps for the next frames.
-const KEEP_RESULTS: usize = 4;
+/// How many blur results a target keeps for the next frames, at most: enough for a busy
+/// drawing's blurs, so a frame that repaints much of it (a zoom, a scroll, an undo, a
+/// stroke repainted whole) makes only the blurs that changed.
+const KEEP_RESULTS: usize = 256;
+/// The pixels of the kept results' bitmaps a target keeps at most (64 MB at four bytes a
+/// pixel): the least recently used go past it. Kept only while the target lives, and
+/// dropped by [`crate::Target::trim`].
+const KEEP_RESULT_PIXELS: u64 = 16 * 1024 * 1024;
 /// Scratch bitmaps are made in steps of this many pixels, so one serves sizes near it.
 const STEP: u32 = 256;
 /// A side larger than every kept bitmap's is made this much larger than the largest
@@ -1068,19 +1074,28 @@ impl Painter<'_> {
     }
 
     /// Keeps `result`, the blur `key` over `under`, for the next frames, in place of an
-    /// older result of the same key; the least recently used goes past [`KEEP_RESULTS`]
-    /// (its bitmap back to the scratch bitmaps).
+    /// older result of the same key; the least recently used go past [`KEEP_RESULTS`] or
+    /// [`KEEP_RESULT_PIXELS`] (their bitmaps back to the scratch bitmaps).
     pub(crate) fn keep_blur(&mut self, key: u64, under: Option<ID2D1Bitmap1>, result: Obscured) {
         let results = &mut self.target.res.scratch.results;
-        let mut gone: [Option<Kept>; 2] = [None, None];
+        let mut gone: [Option<Kept>; 1] = [None];
         if let Some(i) = results.iter().position(|k| k.key == key) {
             gone[0] = Some(results.remove(i));
         }
         results.push(Kept { key, under, result });
-        if results.len() > KEEP_RESULTS {
-            gone[1] = Some(results.remove(0));
+        let area = |k: &Kept| {
+            // SAFETY: a plain query on a live bitmap.
+            let s = unsafe { k.result.bitmap.GetPixelSize() };
+            u64::from(s.width) * u64::from(s.height)
+        };
+        let mut held: u64 = results.iter().map(area).sum();
+        let mut old = Vec::new();
+        while results.len() > 1 && (results.len() > KEEP_RESULTS || held > KEEP_RESULT_PIXELS) {
+            let k = results.remove(0);
+            held -= area(&k);
+            old.push(k);
         }
-        for k in gone.into_iter().flatten() {
+        for k in gone.into_iter().flatten().chain(old) {
             k.result.release(self);
         }
     }

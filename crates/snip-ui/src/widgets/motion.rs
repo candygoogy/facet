@@ -425,6 +425,87 @@ impl Presence {
     }
 }
 
+/// One animated value that keeps its own curve, as each part of the renderer's `Presence`:
+/// sent to a new target, it moves there from what is on the screen over the full span, on
+/// the curve given with that target, so a turn half-way never jumps and never re-eases the
+/// time already run on another curve. Held, it stays where it is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Channel {
+    from: f32,
+    target: f32,
+    /// When it set off; `None` at rest on `target`.
+    since: Option<Instant>,
+    span: Duration,
+    easing: Easing,
+}
+
+impl Channel {
+    /// At rest on `value`.
+    pub(crate) const fn at_rest(value: f32) -> Channel {
+        Channel {
+            from: value,
+            target: value,
+            since: None,
+            span: Duration::ZERO,
+            easing: Easing::Linear,
+        }
+    }
+
+    /// Where it is at `now`.
+    pub(crate) fn value(&self, now: Instant) -> f32 {
+        let Some(since) = self.since else {
+            return self.target;
+        };
+        let elapsed = now.saturating_duration_since(since);
+        if self.span.is_zero() || elapsed >= self.span {
+            return self.target;
+        }
+        let t = elapsed.as_secs_f32() / self.span.as_secs_f32();
+        self.from + (self.target - self.from) * self.easing.sample(t)
+    }
+
+    /// Where it is going.
+    pub(crate) fn target(&self) -> f32 {
+        self.target
+    }
+
+    /// It still moves at `now`.
+    pub(crate) fn running(&self, now: Instant) -> bool {
+        self.since
+            .is_some_and(|since| now.saturating_duration_since(since) < self.span)
+    }
+
+    /// Sets off at `now` towards `target`, from where it is, over `span` on `easing`;
+    /// nothing if it already goes there.
+    pub(crate) fn go(&mut self, target: f32, span: Duration, easing: Easing, now: Instant) {
+        if target == self.target {
+            return;
+        }
+        let from = self.value(now);
+        if span.is_zero() || (from - target).abs() <= f32::EPSILON {
+            *self = Channel::at_rest(target);
+            return;
+        }
+        *self = Channel {
+            from,
+            target,
+            since: Some(now),
+            span,
+            easing,
+        };
+    }
+
+    /// Stops where it is at `now`.
+    pub(crate) fn hold(&mut self, now: Instant) {
+        *self = Channel::at_rest(self.value(now));
+    }
+
+    /// Lands on its target at once.
+    pub(crate) fn settle(&mut self) {
+        *self = Channel::at_rest(self.target);
+    }
+}
+
 const fn stable_presence(present: bool) -> PresenceSample {
     PresenceSample {
         phase: if present {
@@ -883,6 +964,13 @@ mod tests {
         assert!(decelerate_at(0.25) > 0.55);
         assert!(decelerate_at(0.5) > decelerate_at(0.25));
         assert_eq!(decelerate_at(1.0), 1.0);
+        // The scrollbar's and the navigation pill's timings come from the table, with the
+        // values they had as literals.
+        use crate::widgets::{nav, scrollbar};
+        assert_eq!(scrollbar::EXPAND_DURATION, Duration::from_millis(167));
+        assert_eq!(scrollbar::FADE_DURATION, Duration::from_millis(83));
+        assert_eq!(nav::PILL_LEAD, Duration::from_millis(200));
+        assert_eq!(nav::PILL_TRAIL, Duration::from_millis(300));
     }
 
     struct MotionHost {

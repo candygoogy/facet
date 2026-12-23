@@ -18,6 +18,7 @@ mod hdr_gpu;
 mod panels;
 mod patch;
 mod read;
+mod staging;
 mod uia;
 mod warm;
 mod windows;
@@ -28,7 +29,8 @@ pub use zone_progress::{WindowProgress, ZoneReport};
 pub use clean::forget_monitors;
 pub use freeze::{
     CleanPicture, DuplicationPointer, FreezeNote, FreezeTiming, Frozen, freeze, freeze_quick,
-    freeze_quick_with_defer, freeze_with, ms, sdr_white_level, trim_idle, warm_hdr,
+    freeze_quick_with_defer, freeze_with, ms, release_kept_staging, sdr_white_level, trim_idle,
+    warm_hdr,
 };
 pub use hdr::scrgb_to_srgb8;
 pub use patch::CleanFit;

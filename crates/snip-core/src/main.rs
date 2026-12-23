@@ -42,7 +42,7 @@ use snip_core::logging::CrashLog;
 use snip_core::{
     App, Command, Options, Switch, USAGE, cleanup, core_pipe_name, helper_path, keep_ipc, logging,
     parse_command, ran_before, request_for, start_ui, system_store, test_registry,
-    video_helper_path, warm_capture_sound,
+    video_helper_path, warm_capture_sound, window_may_carry,
 };
 use snip_ipc::{IpcError, Reply, Request, data_dir_instance};
 use snip_win::legacy::{self, FolderMove};
@@ -117,6 +117,11 @@ fn main() -> ExitCode {
     };
     let command = match parse_command(&args) {
         Ok(c) => c,
+        // A link comes from outside: its text is never shown back.
+        Err(e) if args.first().is_some_and(|a| a == "--uri") => {
+            print_to_console(&format!("facet: {e}\n"));
+            return ExitCode::from(2);
+        }
         Err(e) => {
             message(&format!("{e}\n\n{USAGE}"));
             return ExitCode::from(2);
@@ -148,8 +153,17 @@ fn main() -> ExitCode {
     if command == Command::UninstallCleanup {
         return uninstall_cleanup(&folders.journal_dirs(), &instance);
     }
-    if let Some(code) = request_for(command).and_then(|r| send_to_core(&r, command)) {
-        return code;
+    if let Some(request) = request_for(command) {
+        if let Some(code) = send_to_core(&request, command) {
+            return code;
+        }
+        // Quit, pause and the switch go only over the pipe (`window_may_carry`): a Core
+        // still starting gets its pipe a moment after its instance.
+        if !window_may_carry(&command)
+            && let Some(code) = wait_for_pipe(&request, command, &instance)
+        {
+            return code;
+        }
     }
     if restarted {
         // The copy that crashed started this one and is ending; until it has, the instance
@@ -294,6 +308,27 @@ fn send_to_core(request: &snip_ipc::Request, command: Command) -> Option<ExitCod
             Some(ExitCode::FAILURE)
         }
     }
+}
+
+/// How often [`wait_for_pipe`] asks again.
+const PIPE_POLL: Duration = Duration::from_millis(100);
+
+/// Sends `request` to a Core that holds the instance but does not listen yet (it is
+/// starting), asking again until it answers or [`PIPE_TIMEOUT_MS`] has passed. `None` once
+/// no Core holds the instance: this launch then starts Core, which runs the command itself.
+fn wait_for_pipe(request: &Request, command: Command, instance: &str) -> Option<ExitCode> {
+    let end = Instant::now() + Duration::from_millis(u64::from(PIPE_TIMEOUT_MS));
+    while !wait_for_instance_free(instance, Duration::ZERO) {
+        if Instant::now() >= end {
+            print_to_console("Facet did not answer\n");
+            return Some(ExitCode::FAILURE);
+        }
+        std::thread::sleep(PIPE_POLL);
+        if let Some(code) = send_to_core(request, command) {
+            return Some(code);
+        }
+    }
+    None
 }
 
 /// `uninstall-cleanup`: first ends the windows helper beside this program (it could start
