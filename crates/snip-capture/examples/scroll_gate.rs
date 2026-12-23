@@ -606,14 +606,15 @@ struct Settled {
 }
 
 impl Session<'_> {
-    /// One report; a read past the time limit is retried twice (counted in `timeouts`).
+    /// Keep the 750 ms budget. A dense table can exceed 250 ms on every
+    /// try, so give the retry the remaining 500 ms.
     fn read(&mut self) -> R<ScrollReport> {
         let mut last = String::new();
-        for _ in 0..3 {
+        for ms in [250, 500] {
             let t = Instant::now();
             let r = self
                 .reader
-                .read(&self.owner, Instant::now() + Duration::from_millis(250));
+                .read(&self.owner, Instant::now() + Duration::from_millis(ms));
             self.read_ms.push(t.elapsed().as_secs_f64() * 1000.0);
             match r {
                 Ok(r) => return Ok(r),
