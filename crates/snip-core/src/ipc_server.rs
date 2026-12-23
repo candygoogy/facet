@@ -26,7 +26,7 @@ const LISTEN_RETRY: Duration = Duration::from_secs(3);
 const TRIES_BEFORE_TELLING: u32 = 5;
 /// What the user is told when Core still cannot listen: its windows and its helper cannot
 /// reach it until then.
-pub(crate) const NO_PIPE: &str = "Facet's windows cannot reach it. Restart Facet";
+pub(crate) const NO_PIPE: &str = "Facet’s windows cannot reach it. Restart Facet";
 
 /// The pipe of this session's Core ([`session_pipe_name`]), for the data folder that
 /// `SNIP_DATA_DIR` names, if any: a test copy's pipe is its own, and a test's `snip quit`

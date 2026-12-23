@@ -44,7 +44,6 @@ Only what was built here is signed. In this order, the script:
 
 So keep the build from step 1 until the release is signed. If the script refuses, find out where the other file came from before going on; don't replace the build with the download.
 
-
 - `MINISIGN` names minisign's exe if it isn't on PATH.
 - If the main key is lost, sign with the backup key (`facet-release-backup.key`) and add `FACET_RELEASE_KEYS=packaging/keys/release-backup.pub`.
 - `FACET_BUILT` names the folder of the build if it isn't `target/installer` of this checkout.
