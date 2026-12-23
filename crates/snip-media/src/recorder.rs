@@ -1764,7 +1764,14 @@ fn frame_thread(
             );
             (made, Some(primed))
         });
-        let writer = made?.0;
+        let writer = match made {
+            Ok(w) => w.0,
+            Err(e) => {
+                // The name Core took for this recording, empty or partly written: it goes.
+                remove_clip(&job.out_path);
+                return Err(e);
+            }
+        };
         let kind = writer.kind();
         let first = Arc::clone(&ctx.first);
         let out = match WriterOut::new(writer, &g, first, job.thumbnail_path.clone()) {

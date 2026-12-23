@@ -590,6 +590,7 @@ impl Recorder {
         };
         if let Err(e) = snip_ipc::validate(&job, &folder, data_dir) {
             warn!(?e, "record: the job does not pass its checks");
+            let_go_of_clip(&job.out_path);
             return Err(match e {
                 snip_ipc::JobError::ZoneTooSmall => RecordRefusal::ZoneTooSmall,
                 // The clip's own path: the recordings folder is not one Facet can use.
@@ -611,6 +612,7 @@ impl Recorder {
         if self.child.is_none() && !still_starting {
             self.launch(&["record"]).map_err(|e| {
                 error!("record: cannot start facet-video.exe: {e}");
+                let_go_of_clip(&job.out_path);
                 RecordRefusal::NoHelper
             })?;
             info!("record: facet-video.exe started");
@@ -1021,10 +1023,22 @@ impl Recorder {
 }
 
 /// The file of a recording begun at `when`, in `folder`: its time's name, numbered when a
-/// file of that name exists (a second recording in the same second, or the clock set back).
+/// file of that name exists (a second recording in the same second, the clock set back, or
+/// a file another program put there). The name is taken at once with an empty file, so the
+/// helper only ever writes a file Facet made; when it cannot be made the helper reports the
+/// folder's problem as before.
 pub(crate) fn clip_path(folder: &Path, when: LocalTime) -> PathBuf {
     let name = file_name(Kind::Recording, when, "mp4");
-    unique_path(folder, &name, Path::exists)
+    snip_output::write_unique(folder, &name, &[])
+        .unwrap_or_else(|_| unique_path(folder, &name, Path::exists))
+}
+
+/// Gives back the name [`clip_path`] took for a recording that is not sent: the file goes if
+/// it is still the empty one made for it.
+fn let_go_of_clip(path: &Path) {
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// How long a clip of the temporary recordings folder (auto-save off) is kept: Core

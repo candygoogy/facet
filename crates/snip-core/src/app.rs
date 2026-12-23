@@ -10935,8 +10935,14 @@ mod tests {
         );
         assert_eq!(std::fs::read(&first).unwrap(), before, "the first is kept");
         assert_ne!(std::fs::read(&second).unwrap(), before);
-        // A recording's file: the helper makes it at the name Core gives.
+        // A recording's file: Core takes the name with an empty file, and the helper writes
+        // there.
         let clip = crate::record_flow::clip_path(&dir, when);
+        assert_eq!(
+            std::fs::metadata(&clip).unwrap().len(),
+            0,
+            "the name is taken"
+        );
         std::fs::write(&clip, b"first clip").unwrap();
         let next = crate::record_flow::clip_path(&dir, when);
         assert_eq!(
@@ -10944,6 +10950,12 @@ mod tests {
             "Screen Recording 2026-10-25 023000 (2).mp4"
         );
         assert_eq!(std::fs::read(&clip).unwrap(), b"first clip");
+        // A name taken and not written yet is held too: the next recording passes it by.
+        let third = crate::record_flow::clip_path(&dir, when);
+        assert_eq!(
+            third.file_name().unwrap(),
+            "Screen Recording 2026-10-25 023000 (3).mp4"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
