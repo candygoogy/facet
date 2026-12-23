@@ -156,8 +156,14 @@ pub const MENU: Category = Category {
     land: 0.0,
 };
 
-/// A flyout (tools, colours, "…", the text menu): fades in and slides from its button's
-/// side over [`FLYOUT_OPEN`]; fades out evenly and slides back over [`CLOSE`].
+/// How far past its place a flyout's opening slide aims, in DIPs: half its slide.
+const FLYOUT_LAND_DIP: f32 = 4.0;
+
+/// A flyout (tools, colours, "…", the text menu, the clip window's volume flyout and GIF
+/// panel): fades in and slides from its button's side over [`FLYOUT_OPEN`], its slide
+/// aimed [`FLYOUT_LAND_DIP`] past its place and stopping there, so on whole pixels it is in
+/// place early in its fade without a late last step; fades out evenly and slides back over
+/// [`CLOSE`].
 pub const FLYOUT: Category = Category {
     start: Appear {
         opacity: 0.0,
@@ -171,15 +177,14 @@ pub const FLYOUT: Category = Category {
     ],
     close_to: [Some(0.0), Some(0.0), None],
     close: LEAVE,
-    land: 0.0,
+    land: FLYOUT_LAND_DIP / FLYOUT_SLIDE_DIP,
 };
 
-/// A flyout of the clip window (the volume flyout, the GIF panel): a [`FLYOUT`] whose
-/// opening slide aims half its length (4 DIPs) past its place and stops there, as the bars
-/// land, so it is in place on whole pixels early in its fade. The landing is part of how
-/// it looks, so one closed or opened again half-way goes on from what was shown.
-pub const CLIP_FLYOUT: Category = Category {
-    land: 0.5,
+/// A layout that opens out and folds back in place (the clip window's trim mode): its
+/// slide is how far it has opened, over [`FLYOUT_OPEN`] on [`decelerate`], and back over
+/// [`CLOSE`]. It changes size rather than place, so it eases all the way.
+pub const UNFOLD: Category = Category {
+    land: 0.0,
     ..FLYOUT
 };
 
@@ -1920,6 +1925,44 @@ mod tests {
             let after = q.at(turn).unwrap();
             assert!((before.opacity - after.opacity).abs() < 1e-4, "{before:?} {after:?}");
             assert!((before.slide - after.slide).abs() < 1e-4, "{before:?} {after:?}");
+        }
+    }
+
+    /// Every flyout lands one way: drawn on whole pixels ([`super::super::flyout_offset`]),
+    /// at 240 Hz the refreshes at which it shows somewhere new come at most two apart at the
+    /// end, and it is in place within 12 refreshes (eased all the way in, the last came 9
+    /// after the one before at 150 %); at 60 Hz it is in place by the third frame.
+    #[test]
+    fn a_flyout_lands_on_whole_pixels_without_a_late_last_step() {
+        use super::super::flyout_offset;
+        for scale in [100, 125, 150, 200, 250] {
+            let f = Flyout {
+                scale_percent: scale,
+                ..a_flyout()
+            };
+            for (hz, within) in [(240u64, 12u32), (60, 3)] {
+                let frame = Duration::from_nanos(1_000_000_000 / hz);
+                let t0 = Instant::now();
+                let mut a = Appearing::new(FLYOUT, true, same_flyout);
+                a.update(Some(&f), t0);
+                let mut shown = None;
+                let mut steps = Vec::new();
+                for n in 0..60u32 {
+                    let slide = a.live(t0 + frame * n).map_or(1.0, |x| x.slide);
+                    let dy = flyout_offset(&f, slide);
+                    assert_eq!(dy, dy.round(), "{scale} % {hz} Hz: {dy} is not whole");
+                    if shown != Some(dy) {
+                        steps.push(n);
+                        shown = Some(dy);
+                    }
+                }
+                let gaps: Vec<u32> = steps.windows(2).map(|w| w[1] - w[0]).collect();
+                assert!(
+                    steps.last().is_some_and(|n| *n <= within)
+                        && (hz == 60 || gaps.iter().rev().take(2).all(|g| *g <= 2)),
+                    "{scale} % {hz} Hz: steps at {steps:?}"
+                );
+            }
         }
     }
 

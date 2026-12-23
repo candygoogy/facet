@@ -40,8 +40,8 @@ use snip_render::window::{
 };
 use snip_render::{
     Appear, Appearing, BLEND, Backdrop, Bar, BarAnimations, BarToast, CLIP_ROW_DIP, Category,
-    CLIP_FLYOUT, ClipBarState, ClipLook, ControlId, ControlState, DIALOG, FLYOUT, ICON_FONT, Image, Motion, Painter,
-    Presence, Renderer, TIP, Target, TextAlign, TextStyle, TimelineBar, TimelineView, ToastAnchor,
+    ClipBarState, ClipLook, ControlId, ControlState, DIALOG, FLYOUT, ICON_FONT, Image, Motion, Painter,
+    Presence, Renderer, TIP, Target, UNFOLD, TextAlign, TextStyle, TimelineBar, TimelineView, ToastAnchor,
     ToastKind, ToastMessage, ToastSide, ToastText, Tooltip, VolumeFlyout, bar_toast,
     bar_toast_rect, bar_toast_replaced, clip_bar, decelerate, decelerate_inverse, format_elapsed,
     format_exact, measure_toast_text, paint_bar_toast, paint_bar_toast_replacing,
@@ -411,13 +411,9 @@ fn set_flyout_motion(m: &mut Motion, p: &Presence, now: Instant) {
 }
 
 /// A flyout that slides on whole pixels as it opens (the volume flyout, the GIF panel): a
-/// [`CLIP_FLYOUT`] presence, whose opening slide aims 4 DIPs past its place and stops
-/// there, at a steady pace, as the overlay's bars land (`snip_render::BAR`). Eased all the
-/// way in, its last 1-pixel steps came 5 to 9 refreshes apart at 240 Hz, a tick into place
-/// 105 to 125 ms in on a flyout by then opaque; aimed past, they come at most 2 apart and
-/// it is in place about 35 ms in, early in its fade. Its opacity and its leave are the
-/// flyout's. The landing lives in the presence, so a flyout closed half-way leaves from
-/// the slide it showed.
+/// [`FLYOUT`] presence, whose opening slide lands as every flyout's does (4 DIPs past its
+/// place, stopping there), in place about 35 ms in, early in its fade. The landing lives in
+/// the presence, so a flyout closed half-way leaves from the slide it showed.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SlideFlyout {
     presence: Presence,
@@ -427,7 +423,7 @@ impl SlideFlyout {
     /// Not shown. `animate` is Windows' "Animation effects" setting.
     pub(super) fn new(animate: bool) -> SlideFlyout {
         SlideFlyout {
-            presence: Presence::new(CLIP_FLYOUT, animate),
+            presence: Presence::new(FLYOUT, animate),
         }
     }
 
@@ -1686,7 +1682,7 @@ impl State {
             strip_cancel: None,
             strip_opening: false,
             strip_since: None,
-            trim_presence: Presence::new(FLYOUT, animate),
+            trim_presence: Presence::new(UNFOLD, animate),
             layout_k: 0.0,
             leaving: None,
             apply_queued: false,
@@ -4920,7 +4916,7 @@ mod tests {
     fn trim_mode_comes_and_goes_with_the_flyouts_motion() {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let mut p = Presence::new(FLYOUT, true);
+        let mut p = Presence::new(UNFOLD, true);
         assert_eq!(trim_progress(&p, t0), 0.0);
         p.set(true, t0);
         assert_eq!(trim_progress(&p, t0), 0.0);
@@ -4933,7 +4929,7 @@ mod tests {
         // Accelerate: less than half the way back at half the time.
         assert!(out > 0.5 && out < 1.0, "{out}");
         assert_eq!(trim_progress(&p, at(467)), 0.0);
-        let mut off = Presence::new(FLYOUT, false);
+        let mut off = Presence::new(UNFOLD, false);
         off.set(true, t0);
         assert_eq!(trim_progress(&off, t0), 1.0);
         off.set(false, t0);
