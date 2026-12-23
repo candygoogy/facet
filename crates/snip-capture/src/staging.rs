@@ -108,7 +108,8 @@ pub(crate) fn put_back(shape: Shape, texture: ID3D11Texture2D) {
     }
 }
 
-/// Lets go of every kept texture (Core's idle trim).
+/// Lets go of every kept texture: Core's idle trim, and an editor or a recording, which
+/// keep the idle trim away for as long as they last ([`crate::release_kept_staging`]).
 pub(crate) fn trim_idle() {
     let gone = std::mem::take(&mut *KEPT_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner));
     drop(gone);

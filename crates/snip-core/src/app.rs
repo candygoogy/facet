@@ -3961,6 +3961,8 @@ impl App {
         };
         let editor = Editor::open_with(picture, file, options)?;
         self.editors.push(editor);
+        // An open editor keeps the idle trim away; it reads nothing back through them.
+        snip_capture::release_kept_staging();
         Ok(())
     }
 
@@ -4343,7 +4345,8 @@ impl App {
         );
         self.sync_display_hold();
         match started {
-            Ok(()) => {}
+            // A recording keeps the idle trim away; it reads nothing back through them.
+            Ok(()) => snip_capture::release_kept_staging(),
             Err(RecordRefusal::AlreadyRunning) => self.say_already_running(),
             Err(RecordRefusal::NoFolder) => self.show_endings(vec![Ending::Message {
                 title: crate::record_flow::STOPPED_TITLE,
