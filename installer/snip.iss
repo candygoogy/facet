@@ -10,7 +10,8 @@
 ; Upgrading the copy installed under the working name snip (same AppId; the rename plan,
 ; section 3): Setup asks the old Core to quit, installs into the new folder, and removes the
 ; old program files, the old folder and the old Start menu entry. Facet itself moves the data
-; folders (%APPDATA%\snip, %LOCALAPPDATA%\snip) and takes over the old journal when it starts.
+; folders (%APPDATA%\snip, %LOCALAPPDATA%\snip) and takes over the old journal when it starts,
+; only when they hold its own files: another program may use the same name.
 
 #ifndef AppVersion
   #error AppVersion is not defined: build with installer\build.ps1
@@ -60,7 +61,8 @@ WizardStyle=modern dynamic
 Compression=lzma2
 SolidCompression=yes
 OutputBaseFilename=facet-setup-{#AppVersion}
-; A running Core is asked to quit in PrepareToInstall; Restart Manager closes anything else
+; A running Core is asked to quit in PrepareToInstall (left to Restart Manager in a Setup
+; started with "Run as administrator", see HandElevated); Restart Manager closes anything else
 ; that holds a file of [Files] or [InstallDelete] (an open window of an old snip-ui.exe, say;
 ; facet-video.exe, whose recording then ends as a fragmented clip that still plays).
 ; Core is started again by [Run], not by Restart Manager.
@@ -92,11 +94,11 @@ Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 Name: "{autoprograms}\Facet"; Filename: "{app}\facet-ui.exe"; Parameters: "home"; WorkingDir: "{app}"; AppUserModelID: "{#AppUserModelID}"; AppUserModelToastActivatorCLSID: "{#ToastActivatorCLSID}"
 
 [Run]
-; Core starts at once, with the credentials of the user who started Setup. Never as
-; administrator: runasoriginaluser has no effect when Setup itself was started with "Run as
-; administrator" (Inno Setup's [Run] documentation), so such a Setup leaves the start to the
-; Start menu entry.
-Filename: "{app}\facet.exe"; Flags: nowait runasoriginaluser; Check: not IsAdmin
+; Core starts at once, with the credentials of the user who started Setup. Never with more
+; rights than the user's other programs: runasoriginaluser has no effect when Setup itself was
+; started with "Run as administrator" (Inno Setup's [Run] documentation), so such a Setup
+; leaves the start to the Start menu entry.
+Filename: "{app}\facet.exe"; Flags: nowait runasoriginaluser; Check: not HandElevated
 
 [Code]
 const
@@ -105,13 +107,48 @@ const
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}_is1';
   { The program folder's name under the working name. }
   LegacyFolderName = 'snip';
+  { Windows' GetTokenInformation: the right to ask, what is asked, and the answer for an
+    account whose programs all run with the same rights. }
+  TOKEN_QUERY = $0008;
+  TokenElevationType = 18;
+  TokenElevationTypeDefault = 1;
 
 var
   DeleteSettings: Boolean;
-  CleanupSkipped: Boolean;
   { The folder of the copy installed before this Setup ran, from its uninstall entry, without
     a trailing backslash; empty when there is none. }
   PreviousDir: String;
+
+function GetCurrentProcess(): THandle;
+external 'GetCurrentProcess@kernel32.dll stdcall';
+function OpenProcessToken(Process: THandle; Access: DWORD; var Token: THandle): BOOL;
+external 'OpenProcessToken@advapi32.dll stdcall';
+function GetTokenInformation(Token: THandle; InfoClass: Integer; var Info: DWORD; Size: DWORD; var Needed: DWORD): BOOL;
+external 'GetTokenInformation@advapi32.dll stdcall';
+function CloseHandle(Handle: THandle): BOOL;
+external 'CloseHandle@kernel32.dll stdcall';
+
+{ True when Setup or the uninstaller was started with "Run as administrator" (or from an
+  administrator terminal) by an account whose programs otherwise run with fewer rights.
+  Nothing from the user's own folders is started then: it would run with the higher rights.
+  False without administrator rights, and for an account that has no lower level (User
+  Account Control off, the built-in Administrator, a build server), where everything goes on
+  as usual. When Windows does not say which it is, administrator rights count as raised. }
+function HandElevated(): Boolean;
+var
+  Token: THandle;
+  Kind, Needed: DWORD;
+begin
+  Result := IsAdmin();
+  if not Result then
+    Exit;
+  if not OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, Token) then
+    Exit;
+  Kind := 0;
+  if GetTokenInformation(Token, TokenElevationType, Kind, 4, Needed) then
+    Result := Kind <> TokenElevationTypeDefault;
+  CloseHandle(Token);
+end;
 
 function InitializeSetup(): Boolean;
 begin
@@ -155,11 +192,17 @@ end;
 
 { Asks a running Core to quit, through the copy installed before (an old snip.exe) and this
   install's facet.exe, and waits up to 5 s for it to end, so its files can be replaced or
-  deleted. Either exe reaches the same Core: the single instance kept its name. }
+  deleted. Either exe reaches the same Core: the single instance kept its name.
+  A hand-elevated Setup starts neither (HandElevated): Restart Manager closes Core then. }
 procedure QuitCore();
 var
   Waited: Integer;
 begin
+  if HandElevated() then
+  begin
+    Log('Started as administrator: a running Core is left to Restart Manager');
+    Exit;
+  end;
   if PreviousDir <> '' then
     AskCoreToQuit(AddBackslash(PreviousDir) + 'snip.exe');
   AskCoreToQuit(ExpandConstant('{app}\facet.exe'));
@@ -177,6 +220,19 @@ function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   QuitCore();
   Result := '';
+end;
+
+{ A hand-elevated uninstaller stops before it changes anything: it may not run facet.exe
+  (HandElevated), and only facet.exe puts the Windows settings back. Uninstall then ends with
+  a non-zero exit code, which is all a silent one says. }
+function InitializeUninstall(): Boolean;
+begin
+  Result := not HandElevated();
+  if Result then
+    Exit;
+  Log('Started as administrator: nothing was changed');
+  if not UninstallSilent() then
+    MsgBox('Facet cannot be uninstalled with administrator rights, because it could not put back the Windows settings it changed. Nothing was changed.' + #13#10#13#10 + 'Uninstall it from Settings > Apps > Installed apps, or from a terminal that does not run as administrator.', mbError, MB_OK);
 end;
 
 { The uninstaller's one question, after Windows' confirmation: whether the settings, the
@@ -233,7 +289,7 @@ end;
 { Ends Facet's windows, its recording helper and Core and puts back every Windows setting
   Facet changed, before any file goes. True when it did; false keeps the journal, so the
   old values are not lost.
-  Never runs facet.exe as administrator: an elevated uninstaller skips it (CleanupSkipped). }
+  Not reached by a hand-elevated uninstaller (InitializeUninstall). }
 function RunCleanup(): Boolean;
 var
   Exe: String;
@@ -243,13 +299,34 @@ begin
   Result := True;
   if not FileExists(Exe) then
     Exit;
-  if IsAdmin() then
-  begin
-    CleanupSkipped := True;
-    Result := False;
-    Exit;
-  end;
   Result := Exec(Exe, 'uninstall-cleanup', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+{ True when the file Name holds Text. }
+function FileHolds(const Name, Text: String): Boolean;
+var
+  Content: AnsiString;
+begin
+  Result := FileExists(Name) and LoadStringFromFile(Name, Content)
+    and (Pos(Text, String(Content)) > 0);
+end;
+
+{ The folders of the working name, which other programs may use too: Facet's only with its
+  own files in them, the settings file with a key of Facet's and the journal under its
+  heading (snip-win's legacy.rs looks for the same before Facet takes a folder over). }
+function OldSettingsDir(): String;
+begin
+  Result := ExpandConstant('{userappdata}\snip');
+  if not FileHolds(Result + '\settings.toml', 'first_run_done') then
+    Result := '';
+end;
+
+function OldDataDir(): String;
+begin
+  Result := ExpandConstant('{localappdata}\snip');
+  if not FileHolds(Result + '\journal.toml', '# Windows settings snip has changed')
+    and not FileHolds(Result + '\journal.toml', '# Windows settings Facet has changed') then
+    Result := '';
 end;
 
 { The folder that holds Core's record of the old values: Facet's, or the working name's when
@@ -257,16 +334,51 @@ end;
 function JournalDir(): String;
 begin
   Result := ExpandConstant('{localappdata}\Facet');
-  if not FileExists(Result + '\journal.toml')
-    and FileExists(ExpandConstant('{localappdata}\snip\journal.toml')) then
-    Result := ExpandConstant('{localappdata}\snip');
+  if not FileExists(Result + '\journal.toml') and (OldDataDir() <> '') then
+    Result := OldDataDir();
 end;
 
-{ The settings folders, under the app's name and under the working name. }
+{ The settings folders, under the app's name and under the working name: of the latter only
+  Facet's file, and the folder once that left it empty. }
 procedure DeleteSettingsFolders();
+var
+  Old: String;
 begin
   DelTree(ExpandConstant('{userappdata}\Facet'), True, True, True);
-  DelTree(ExpandConstant('{userappdata}\snip'), True, True, True);
+  Old := OldSettingsDir();
+  if Old <> '' then
+  begin
+    DeleteFile(Old + '\settings.toml');
+    RemoveDir(Old);
+  end;
+end;
+
+{ What Facet keeps for a while only and would have deleted itself: recordings not saved
+  (snip-ipc's video.rs, TEMPORARY_RECORDINGS) and copied GIFs (snip-video's gif_panel.rs,
+  COPY_FOLDER) in the data folder Dir. }
+procedure DeleteTemporaryFiles(const Dir: String);
+begin
+  DelTree(Dir + '\Recordings (temporary)', True, True, True);
+  DelTree(Dir + '\gif', True, True, True);
+end;
+
+{ The data folders, as DeleteSettingsFolders. }
+procedure DeleteDataFolders();
+var
+  Old: String;
+begin
+  DelTree(ExpandConstant('{localappdata}\Facet'), True, True, True);
+  Old := OldDataDir();
+  if Old <> '' then
+  begin
+    DeleteTemporaryFiles(Old);
+    DelTree(Old + '\logs', True, True, True);
+    DelTree(Old + '\notifications', True, True, True);
+    DeleteFile(Old + '\restarts.txt');
+    DeleteFile(Old + '\recorder-size.txt');
+    DeleteFile(Old + '\journal.toml');
+    RemoveDir(Old);
+  end;
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
@@ -279,23 +391,23 @@ begin
       if not RunCleanup() then
       begin
         if not UninstallSilent() then
-        begin
-          if CleanupSkipped then
-            MsgBox('Facet was uninstalled with administrator rights, so it did not put back the Windows settings it changed. Its record of them stays in ' + JournalDir() + '; install Facet again and uninstall it without administrator rights to put them back.', mbError, MB_OK)
-          else
-            MsgBox('Facet could not put back every Windows setting it changed. Its record of them stays in ' + JournalDir() + '; installing Facet again and uninstalling it tries again.', mbError, MB_OK);
-        end;
+          MsgBox('Facet could not put back every Windows setting it changed. Its record of them stays in ' + JournalDir() + '; installing Facet again and uninstalling it tries again.', mbError, MB_OK);
         { Only the settings files go: the record of the old values stays. }
         if DeleteSettings then
           DeleteSettingsFolders();
         DeleteSettings := False;
       end;
     usPostUninstall:
-      if DeleteSettings then
       begin
-        DeleteSettingsFolders();
-        DelTree(ExpandConstant('{localappdata}\Facet'), True, True, True);
-        DelTree(ExpandConstant('{localappdata}\snip'), True, True, True);
+        { At every uninstall, also with the settings kept. }
+        DeleteTemporaryFiles(ExpandConstant('{localappdata}\Facet'));
+        if OldDataDir() <> '' then
+          DeleteTemporaryFiles(OldDataDir());
+        if DeleteSettings then
+        begin
+          DeleteSettingsFolders();
+          DeleteDataFolders();
+        end;
       end;
   end;
 end;
