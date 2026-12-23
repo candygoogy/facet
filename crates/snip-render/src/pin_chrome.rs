@@ -1815,8 +1815,8 @@ impl PinChrome {
     }
 
     /// Windows' "Animation effects" turned `on` or off while the pin shows: turned off,
-    /// every fade and the badge's landing are at their end from the next commit and later
-    /// changes are at once; turned on, nothing replays. The compositor plays them, so no
+    /// every fade, the badge's landing and the badge's and button's change of size are at
+    /// their end from the next commit and later changes are at once; turned on, nothing replays. The compositor plays them, so no
     /// frame was asked for either way.
     pub fn set_animate(&self, on: bool) -> Result<(), WinError> {
         let look = self.look.get();
@@ -1842,6 +1842,12 @@ impl PinChrome {
             if f.left().is_some() {
                 f.set_now(f.target.get())?;
             }
+        }
+        // The size changing at the small-pin threshold ([`PinChrome::morph`]) rests at 1.
+        for scale in [&self.size_scale, &self.button_scale] {
+            // SAFETY: plain values into a live transform.
+            unsafe { scale.SetScaleX2(1.0).and_then(|()| scale.SetScaleY2(1.0)) }
+                .map_err(win("render: pin chrome size"))?;
         }
         if self.badge_scale_curve.replace(None).is_some() {
             // SAFETY: plain values into a live transform.
