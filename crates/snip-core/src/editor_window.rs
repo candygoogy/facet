@@ -1878,25 +1878,27 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPAR
             && let Some(cell) = ptr.as_ref()
         {
             snip_win::invalidate_monitors_cache();
-            let Some(r) = snip_win::message_data::dpi_change(wp, lp) else {
+            let Some(change) = snip_win::message_data::dpi_change(wp, lp) else {
                 return LRESULT(0);
             };
             let Ok(mut state) = cell.try_borrow_mut() else {
                 return DefWindowProcW(hwnd, msg, wp, lp);
             };
-            state.dpi_changing(wp);
+            state.dpi_changing(change.scale);
             drop(state);
-            // With the state free, so the WM_GETMINMAXINFO and WM_SIZE this sends reach
-            // it: the least size at the new scale holds, and the size is recorded.
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                r.left,
-                r.top,
-                r.right - r.left,
-                r.bottom - r.top,
-                SWP_NOZORDER | SWP_NOACTIVATE,
-            );
+            if let Some(r) = change.place {
+                // With the state free, so the WM_GETMINMAXINFO and WM_SIZE this sends reach
+                // it: the least size at the new scale holds, and the size is recorded.
+                let _ = SetWindowPos(
+                    hwnd,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOZORDER | SWP_NOACTIVATE,
+                );
+            }
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.dpi_changed();
             }
@@ -5042,9 +5044,8 @@ impl State {
     /// WM_DPICHANGED, before the window takes its suggested rectangle (the window
     /// procedure applies it with the state free): the new scale, and the command row at
     /// it, so the least size asked for then is the new scale's.
-    fn dpi_changing(&mut self, wp: WPARAM) {
-        let dpi = (wp.0 & 0xffff) as u32;
-        self.scale = ((dpi * 100 + 48) / 96).clamp(100, 500);
+    fn dpi_changing(&mut self, scale: u32) {
+        self.scale = scale;
         self.markup.set_row(self.scale, self.client.w as i32);
     }
 
@@ -7129,7 +7130,7 @@ mod tests {
     use snip_ocr::QrHit;
     use windows::Win32::Foundation::RECT;
     use windows::Win32::UI::HiDpi::GetDpiForWindow;
-    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, SendMessageW};
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
         Rect {
@@ -9372,6 +9373,44 @@ mod tests {
             "{:?}",
             s.client
         );
+    }
+
+    /// A new scale whose suggested place cannot be used: the window is laid out at that
+    /// scale where it is, at the size it has.
+    #[test]
+    fn a_dpi_change_without_a_usable_place_still_changes_the_scale() {
+        let e = editor_with_text(pattern(400, 300));
+        let hwnd = e.state.borrow().hwnd;
+        let place = || {
+            let mut r = RECT::default();
+            // SAFETY: a plain query on our window; `r` is a live local.
+            unsafe { GetWindowRect(hwnd, &mut r) }.unwrap();
+            r
+        };
+        let before = place();
+        // SAFETY: a plain query on our window.
+        let now = unsafe { GetDpiForWindow(hwnd) };
+        let dpi = if now == 192 { 144 } else { 192 };
+        let nowhere = RECT {
+            left: -1_000_000,
+            top: -1_000_000,
+            right: -999_000,
+            bottom: -999_000,
+        };
+        // SAFETY: our own window, on its thread; `nowhere` lives through the call.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_DPICHANGED,
+                Some(WPARAM((dpi | (dpi << 16)) as usize)),
+                Some(LPARAM(std::ptr::from_ref(&nowhere) as isize)),
+            );
+        }
+        assert_eq!(place(), before);
+        let s = e.state.borrow();
+        assert_eq!(s.scale, dpi * 100 / 96);
+        let row = s.markup.shown_toolbar().unwrap();
+        assert_eq!(row.scale_percent, s.scale);
     }
 
     /// [`editor_with_text`] at 150 %, 600 x 400 DIPs, with Windows' "Animation effects" as
