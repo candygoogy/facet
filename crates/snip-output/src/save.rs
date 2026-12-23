@@ -186,12 +186,26 @@ fn move_to_free_name(temp: &Path, folder: &Path, name: &str) -> std::io::Result<
 /// replacing a file at `to`.
 fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
-    let from = windows::core::HSTRING::from(from.as_os_str());
-    let to = windows::core::HSTRING::from(to.as_os_str());
+    let from = windows::core::HSTRING::from(long_form(from).as_os_str());
+    let to = windows::core::HSTRING::from(long_form(to).as_os_str());
     // SAFETY: both strings are NUL-terminated and live through the call. Without
     // MOVEFILE_REPLACE_EXISTING the move fails when `to` exists.
     unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }
         .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
+}
+
+/// `path` as Windows takes one longer than `MAX_PATH` (`\\?\...`), which the standard
+/// library does by itself and a plain call does not; a short one as it is.
+fn long_form(path: &Path) -> PathBuf {
+    /// Below `MAX_PATH` with room for a name's own number.
+    const SHORT: usize = 240;
+    if path.as_os_str().len() < SHORT {
+        return path.to_path_buf();
+    }
+    match (path.parent().map(std::fs::canonicalize), path.file_name()) {
+        (Some(Ok(folder)), Some(name)) => folder.join(name),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// Writes `bytes` to a new file `folder\name`, or, when a file has that name, to the next
@@ -491,6 +505,20 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(left.len(), 2, "no temporary left");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder deeper than Windows' old 260-character limit takes automatic saves, and
+    /// still never replaces a file.
+    #[test]
+    fn an_automatic_save_works_in_a_very_deep_folder() {
+        let top = fresh_dir("deep");
+        let deep = (0..6).fold(top.clone(), |d, _| d.join("d".repeat(50)));
+        for name in ["a.png", "a (2).png"] {
+            let outcome = save_encoded(b"ours", &deep, "a.png", ImageFormat::Png);
+            assert_eq!(outcome, SaveOutcome::Saved(deep.join(name)));
+            assert_eq!(std::fs::read(deep.join(name)).unwrap(), b"ours");
+        }
+        let _ = std::fs::remove_dir_all(&top);
     }
 
     #[test]

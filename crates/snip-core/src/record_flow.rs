@@ -299,6 +299,9 @@ pub(crate) struct Recorder {
     /// The job sent, until the helper reports a state for it: should the helper end before
     /// then (one ending as the job reached it), a new one is started and given it, once.
     unreported: Option<RecordJob>,
+    /// The clip's name taken with an empty file ([`clip_path`]) for the job sent, until its
+    /// clip is reported: given back when the recording ends without one.
+    taken: Option<PathBuf>,
     /// The job was given to a new helper already.
     resent: bool,
     /// The temporary recordings folder of the data folder of the last start: a clip
@@ -342,6 +345,7 @@ impl Recorder {
             ahead: None,
             ahead_tried: false,
             unreported: None,
+            taken: None,
             resent: false,
             temporary: None,
             copying: false,
@@ -643,6 +647,7 @@ impl Recorder {
         self.mic_told = false;
         self.thumbnail = Some(job.thumbnail_path.clone());
         self.unreported = Some(job.clone());
+        self.taken = Some(job.out_path.clone());
         self.resent = false;
         self.send(VideoRequest::Start { job });
         // Let the helper start while we check the temporary folder and launch
@@ -745,6 +750,7 @@ impl Recorder {
                 opened,
             } => {
                 info!(duration_ms, ?stopped, without_sound, "record: clip saved");
+                self.taken = None;
                 // Only the file Core named is read for the notification's picture.
                 let asked = self.thumbnail.take();
                 let thumbnail = thumbnail.filter(|t| {
@@ -799,6 +805,7 @@ impl Recorder {
             }
             RecState::TooShort => {
                 info!("record: too short to keep");
+                self.give_back_name();
                 let quiet_game = std::mem::take(&mut self.quiet_game);
                 self.copy_saved = false;
                 self.phase = Phase::Idle;
@@ -810,12 +817,14 @@ impl Recorder {
             }
             RecState::Discarded => {
                 info!("record: discarded");
+                self.give_back_name();
                 self.phase = Phase::Idle;
                 self.quiet_game = false;
                 self.copy_saved = false;
             }
             RecState::Failed { reason } => {
                 warn!(?reason, "record: no clip came out");
+                self.give_back_name();
                 self.phase = Phase::Idle;
                 self.quiet_game = false;
                 self.copy_saved = false;
@@ -854,6 +863,7 @@ impl Recorder {
             info!(code, "record: facet-video.exe ended");
             return Vec::new();
         }
+        self.give_back_name();
         if code == DLL_NOT_FOUND_EXIT && self.phase == Phase::Starting {
             error!("record: facet-video.exe cannot start: a DLL it needs is missing");
             self.phase = Phase::Idle;
@@ -962,6 +972,7 @@ impl Recorder {
         if !start || child != self.serial || self.phase != Phase::Starting {
             return Vec::new();
         }
+        self.give_back_name();
         self.phase = Phase::Idle;
         self.quiet_game = false;
         self.copy_saved = false;
@@ -969,6 +980,13 @@ impl Recorder {
             title: STOPPED_TITLE,
             line: FAILED,
         }]
+    }
+
+    /// The recording ended without a clip: the empty file that held its name goes.
+    fn give_back_name(&mut self) {
+        if let Some(path) = self.taken.take() {
+            let_go_of_clip(&path);
+        }
     }
 
     /// Watches the helper last reached on the pipe as Core's own, while Core has none.
@@ -1033,8 +1051,8 @@ pub(crate) fn clip_path(folder: &Path, when: LocalTime) -> PathBuf {
         .unwrap_or_else(|_| unique_path(folder, &name, Path::exists))
 }
 
-/// Gives back the name [`clip_path`] took for a recording that is not sent: the file goes if
-/// it is still the empty one made for it.
+/// Gives back the name [`clip_path`] took for a recording that made no clip: the file goes
+/// if it is still the empty one made for it.
 fn let_go_of_clip(path: &Path) {
     if std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && m.len() == 0) {
         let _ = std::fs::remove_file(path);
@@ -1530,6 +1548,78 @@ mod tests {
                 line: WITHOUT_SOUND,
             }]
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The name Core takes with an empty file is one the helper records to (its own check),
+    /// and it is given back however the recording ends without a clip; a file that holds
+    /// something stays, and is one the helper refuses.
+    #[test]
+    fn the_name_taken_for_a_recording_is_accepted_and_given_back_without_a_clip() {
+        let dir = record_path("name-taken");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = Settings::default();
+        settings.recording.auto_save = false;
+        let refused = || {
+            Ok(VideoReply::Refused {
+                reason: ALREADY_RUNNING.into(),
+            })
+        };
+        type End = Box<dyn Fn(&mut Recorder)>;
+        let ends: [(&str, End); 5] = [
+            (
+                "discarded",
+                Box::new(|r| drop(r.on_state(RecState::Discarded))),
+            ),
+            (
+                "too short",
+                Box::new(|r| drop(r.on_state(RecState::TooShort))),
+            ),
+            (
+                "failed",
+                Box::new(|r| {
+                    drop(r.on_state(RecState::Failed {
+                        reason: StopReason::EncoderFailed,
+                    }));
+                }),
+            ),
+            (
+                "refused",
+                Box::new(move |r| {
+                    let child = r.serial;
+                    drop(r.on_reply(child, true, false, refused(), None));
+                }),
+            ),
+            (
+                "helper crashed",
+                Box::new(|r| {
+                    r.unreported = None;
+                    let child = r.serial;
+                    drop(r.on_exit(child, 0xc000_0005));
+                }),
+            ),
+        ];
+        for (what, end) in &ends {
+            for written in [false, true] {
+                let mut a = Ahead::new("name-taken");
+                a.start_zone(&settings, &dir.join("data"));
+                let VideoRequest::Start { job } = a.next_request() else {
+                    panic!("no job sent");
+                };
+                assert!(job.out_path.exists(), "{what}: the name is taken");
+                assert!(
+                    snip_ipc::clip_name_is_free(&job.out_path),
+                    "{what}: the helper records to it"
+                );
+                if written {
+                    std::fs::write(&job.out_path, b"a clip").unwrap();
+                    assert!(!snip_ipc::clip_name_is_free(&job.out_path));
+                }
+                end(&mut a.recorder);
+                assert!(!a.recorder.active(), "{what}");
+                assert_eq!(job.out_path.exists(), written, "{what}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

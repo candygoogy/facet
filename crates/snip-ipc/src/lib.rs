@@ -22,6 +22,6 @@ pub use pipe::{
 pub use video::{
     ALREADY_RUNNING, HELPER_DATA_ARG, HELPER_FORWARDED_EXIT, HELPER_SETTINGS_ARG, JobError,
     MicState, PixelRect, RecState, RecordJob, StopReason, TEMPORARY_RECORDINGS, Target, VideoReply,
-    VideoRequest, clip_path_allowed, is_temporary_clip, temporary_recordings_folder, validate,
-    video_pipe_name,
+    VideoRequest, clip_name_is_free, clip_path_allowed, is_temporary_clip,
+    temporary_recordings_folder, validate, video_pipe_name,
 };
