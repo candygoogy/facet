@@ -66,10 +66,13 @@ pub enum SaveOutcome {
 
 /// Saves `b` as `folder\name` in `format`, creating `folder` if it is missing.
 ///
-/// `name` is the whole file name with its extension. An existing file of that name is
-/// replaced, as Save as does after its own question; for automatic saving pick the name with
-/// [`unique_path`](crate::unique_path) first. The file is written under a temporary name in
-/// the same folder and renamed once complete, so a half-written picture never carries the
+/// `name` is the whole file name with its extension, picked with
+/// [`unique_path`](crate::unique_path). An existing file is never replaced: should one
+/// appear under the name meanwhile (another program saving in the same second, a sync
+/// client, another PC on a shared folder), the next free number is taken, and
+/// [`SaveOutcome::Saved`] gives the name used. Save as, which asked the user, replaces with
+/// [`save_encoded_replacing`]. The file is written under a temporary name in the same
+/// folder and moved to its name once complete, so a half-written picture never carries the
 /// real name. Every failure (folder not creatable or not writable, disk full, encoding)
 /// gives [`SaveOutcome::NeedsOtherFolder`] with its kind ([`SaveFailure::of`] for a file
 /// error, `Other` for encoding), and no temporary file is left behind.
@@ -88,8 +91,22 @@ pub fn encode_for_file(b: &Bitmap, format: ImageFormat) -> Vec<u8> {
 
 /// [`auto_save`] of a picture already encoded by [`encode_for_file`] as `format`, so the
 /// same bytes can serve elsewhere (a pin's PNG) without a second encode.
+/// Never replaces a file ([`auto_save`]).
 pub fn save_encoded(bytes: &[u8], folder: &Path, name: &str, format: ImageFormat) -> SaveOutcome {
-    match save(bytes, folder, name, format) {
+    match save(bytes, folder, name, format, false) {
+        Ok(path) => SaveOutcome::Saved(path),
+        Err(outcome) => outcome,
+    }
+}
+
+/// [`save_encoded`] for Save as: the file the user chose is replaced (the dialog asked).
+pub fn save_encoded_replacing(
+    bytes: &[u8],
+    folder: &Path,
+    name: &str,
+    format: ImageFormat,
+) -> SaveOutcome {
+    match save(bytes, folder, name, format, true) {
         Ok(path) => SaveOutcome::Saved(path),
         Err(outcome) => outcome,
     }
@@ -100,6 +117,7 @@ fn save(
     folder: &Path,
     name: &str,
     format: ImageFormat,
+    replace: bool,
 ) -> Result<PathBuf, SaveOutcome> {
     std::fs::create_dir_all(folder).map_err(|e| {
         let reason = format!("cannot create the folder {}: {e}", folder.display());
@@ -118,11 +136,18 @@ fn save(
             reason: format!("the picture could not be encoded as {format:?}"),
         });
     }
-    let target = folder.join(name);
+    let mut target = folder.join(name);
     let temp = temporary_path(folder, name);
     let written = write_new(&temp, bytes)
         .map_err(|e| (SaveStage::Write, e))
-        .and_then(|()| std::fs::rename(&temp, &target).map_err(|e| (SaveStage::Replace, e)));
+        .and_then(|()| {
+            if replace {
+                std::fs::rename(&temp, &target)
+            } else {
+                move_to_free_name(&temp, folder, name).map(|placed| target = placed)
+            }
+            .map_err(|e| (SaveStage::Replace, e))
+        });
     if let Err((stage, e)) = written {
         let _ = std::fs::remove_file(&temp);
         let reason = format!("cannot write {}: {e}", target.display());
@@ -134,6 +159,64 @@ fn save(
         });
     }
     Ok(target)
+}
+
+/// How many taken names a save passes over before it gives up.
+const MAX_TRIES: usize = 1000;
+
+/// Moves `temp` to `folder\name`, or, when a file has that name, to the next free numbered
+/// name ([`unique_path`](crate::unique_path)), never over a file. The name it got.
+fn move_to_free_name(temp: &Path, folder: &Path, name: &str) -> std::io::Result<PathBuf> {
+    let mut tried: Vec<PathBuf> = Vec::new();
+    loop {
+        let to = crate::unique_path(folder, name, |p| {
+            tried.iter().any(|t| t == p) || (!tried.is_empty() && p.exists())
+        });
+        match move_new(temp, &to) {
+            Ok(()) => return Ok(to),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tried.len() < MAX_TRIES => {
+                tried.push(to);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Renames `from` to `to` in the same folder, failing (`AlreadyExists`) rather than
+/// replacing a file at `to`.
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use windows::Win32::Storage::FileSystem::{MOVE_FILE_FLAGS, MoveFileExW};
+    let from = windows::core::HSTRING::from(from.as_os_str());
+    let to = windows::core::HSTRING::from(to.as_os_str());
+    // SAFETY: both strings are NUL-terminated and live through the call. Without
+    // MOVEFILE_REPLACE_EXISTING the move fails when `to` exists.
+    unsafe { MoveFileExW(&from, &to, MOVE_FILE_FLAGS(0)) }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
+}
+
+/// Writes `bytes` to a new file `folder\name`, or, when a file has that name, to the next
+/// free numbered name, never over a file: for a file Facet makes for a moment (a pin
+/// dragged out). The name it got.
+pub fn write_unique(folder: &Path, name: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(folder)?;
+    let mut tried: Vec<PathBuf> = Vec::new();
+    loop {
+        let to = crate::unique_path(folder, name, |p| tried.iter().any(|t| t == p) || p.exists());
+        match std::fs::File::create_new(&to) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&to);
+                    return Err(e);
+                }
+                return Ok(to);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tried.len() < MAX_TRIES => {
+                tried.push(to);
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// A name in `folder` that no other save of this process uses at the same time.
@@ -385,6 +468,40 @@ mod tests {
         assert!(cancelled(ERROR_CANCELLED.to_hresult()));
         assert!(!cancelled(E_FAIL));
         assert!(!cancelled(E_ACCESSDENIED));
+    }
+
+    /// A file that appeared under the chosen name after it was picked (another program
+    /// saving in the same second) is never replaced: the save takes the next number. Save
+    /// as, which asked the user, still replaces.
+    #[test]
+    fn an_automatic_save_never_replaces_a_file_that_appeared_meanwhile() {
+        let dir = fresh_dir("appeared");
+        let name = "Screenshot 2026-12-23 101500.png";
+        let theirs = b"another program's picture".to_vec();
+        std::fs::write(dir.join(name), &theirs).unwrap();
+        let outcome = save_encoded(b"ours", &dir, name, ImageFormat::Png);
+        let numbered = dir.join("Screenshot 2026-12-23 101500 (2).png");
+        assert_eq!(outcome, SaveOutcome::Saved(numbered.clone()));
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), theirs);
+        assert_eq!(std::fs::read(&numbered).unwrap(), b"ours");
+
+        let replaced = save_encoded_replacing(b"chosen", &dir, name, ImageFormat::Png);
+        assert_eq!(replaced, SaveOutcome::Saved(dir.join(name)));
+        assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"chosen");
+        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
+        assert_eq!(left.len(), 2, "no temporary left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_file_written_for_a_moment_takes_a_free_name() {
+        let dir = fresh_dir("unique");
+        std::fs::write(dir.join("a.png"), b"theirs").unwrap();
+        let path = write_unique(&dir, "a.png", b"ours").unwrap();
+        assert_eq!(path, dir.join("a (2).png"));
+        assert_eq!(std::fs::read(dir.join("a.png")).unwrap(), b"theirs");
+        assert_eq!(std::fs::read(path).unwrap(), b"ours");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

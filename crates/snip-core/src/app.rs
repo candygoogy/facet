@@ -1193,9 +1193,11 @@ fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> Save
         }
         SavePicture::PinPng(png) => (Arc::clone(png), ImageFormat::Png),
     };
-    let path = match &job.target {
-        SaveTarget::Auto { folder, name } => unique_path(folder, name, Path::exists),
-        SaveTarget::Exact(path) => path.clone(),
+    // Save as replaces the file the user chose (its dialog asked); an automatic save never
+    // replaces one, also one that appears after its name was picked.
+    let (path, replace) = match &job.target {
+        SaveTarget::Auto { folder, name } => (unique_path(folder, name, Path::exists), false),
+        SaveTarget::Exact(path) => (path.clone(), true),
     };
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
         return SaveOutcome::NeedsOtherFolder {
@@ -1205,7 +1207,12 @@ fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> Save
             kind: SaveFailure::Other,
         };
     };
-    snip_output::save_encoded(&bytes, folder, &name.to_string_lossy(), format)
+    let name = name.to_string_lossy();
+    if replace {
+        snip_output::save_encoded_replacing(&bytes, folder, &name, format)
+    } else {
+        snip_output::save_encoded(&bytes, folder, &name, format)
+    }
 }
 
 /// The auto-save of pinned capture `capture`, into `folder` as `name`: a PNG save makes
@@ -7160,13 +7167,13 @@ impl App {
         let started = Instant::now();
         let folder = snip_ipc::temporary_recordings_folder(&self.data_dir);
         let name = snip_output::file_name(snip_output::Kind::Screenshot, local_now(), "png");
-        let path = snip_output::unique_path(&folder, &name, Path::exists);
-        let written =
-            std::fs::create_dir_all(&folder).and_then(|()| std::fs::write(&path, png.as_slice()));
-        if let Err(e) = written {
-            warn!("pin: cannot write its picture to drag it out: {e}");
-            return;
-        }
+        let path = match snip_output::write_unique(&folder, &name, png.as_slice()) {
+            Ok(path) => path,
+            Err(e) => {
+                warn!("pin: cannot write its picture to drag it out: {e}");
+                return;
+            }
+        };
         let thumb = self.pins.thumb(id);
         let offset = match (thumb.as_deref(), self.pins.rect(id)) {
             (Some(t), Some(r)) => (
