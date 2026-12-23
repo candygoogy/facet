@@ -28,6 +28,7 @@ mod frames;
 mod keyboard;
 mod loupe;
 mod markup;
+mod measure;
 mod messages;
 mod misclick;
 mod narrator;
