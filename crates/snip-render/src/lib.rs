@@ -127,7 +127,8 @@ pub use draw::{
 pub use drr::{ClockBoost, disable_vblank_virtualization};
 pub use easing::{
     CubicCurve, CubicPiece, accelerate, accelerate_curve, cubic_bezier, decelerate,
-    decelerate_inverse, move_curve, open, open_curve, open_inverse, snipping_dim,
+    decelerate_inverse, glide, glide_inverse, move_curve, open, open_curve, open_inverse,
+    snipping_dim,
     snipping_dim_curve, snipping_reveal,
 };
 pub use flatten::{

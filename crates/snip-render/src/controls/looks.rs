@@ -15,7 +15,7 @@ use snip_geometry::design::motion as table;
 
 use super::motion::{Blend, Dips, Motion, item_state, progress, shown_state};
 use super::{Bar, ControlId, ControlState, Flyout, FlyoutKind};
-use crate::easing::{decelerate, decelerate_inverse, open};
+use crate::easing::{decelerate, decelerate_inverse, glide};
 
 /// How long a button takes to blend into a new look, both ways: WinUI's button brush
 /// transition (`ControlFasterAnimationDuration`), as the bars' buttons.
@@ -126,12 +126,12 @@ pub fn row_pace(from: ControlState, to: ControlState) -> Duration {
 pub const SEGMENT_GLIDE: Duration = Duration::from_millis(table::NORMAL_MS);
 
 /// A segmented control's thumb at segment `index` (0, 1, 2…), still: each new choice glides
-/// it there over [`SEGMENT_GLIDE`] on [`open`]. One design for every row of segments on a
+/// it there over [`SEGMENT_GLIDE`] on [`glide`]. One design for every row of segments on a
 /// track (the GIF panel's widths, the blur flyout's looks, the shapes): one raised thumb
 /// gliding, hover and press on the buttons' pace ([`button_pace`]), the labels in one
 /// weight.
 pub const fn segment_glide(index: f32) -> ScalarBlend {
-    ScalarBlend::with_curve(index, SEGMENT_GLIDE, open)
+    ScalarBlend::with_curve(index, SEGMENT_GLIDE, glide)
 }
 
 /// The raised thumb's rectangle across the segments `rects` at continuous index `pos`
@@ -634,7 +634,7 @@ mod tests {
     }
 
     #[test]
-    fn a_segment_thumb_glides_between_segments_on_the_open_curve() {
+    fn a_segment_thumb_glides_between_segments_on_the_glide_curve() {
         let r = |left, right| Rect {
             left,
             top: 10,

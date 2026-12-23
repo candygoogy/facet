@@ -186,6 +186,13 @@ pub mod motion {
     /// Snipping Tool's list revealed from its chosen row (`cubic-bezier(0, 0.48, 0, 0.86)`):
     /// the overlay's mode menu and the windows' drop-down lists, over [`LIST_MS`].
     pub const LIST_REVEAL: [f32; 4] = [0.0, 0.48, 0.0, 0.86];
+    /// Windows 11's point-to-point curve (`cubic-bezier(0.55, 0.55, 0, 1)`): under way at
+    /// once, then settling softly, for something that moves from one place to another.
+    pub const POINT: [f32; 4] = [0.55, 0.55, 0.0, 1.0];
+    /// Purpose alias: what glides in place (a bar changing shape, a segment's or a switch
+    /// row's thumb, the navigation's pill, a slot sliding over), over the same durations as
+    /// before. One line to take back to [`OPEN`].
+    pub const GLIDE: [f32; 4] = POINT;
     /// Purpose alias for [`DECELERATE`]: menus and toasts appearing.
     pub const APPEAR: [f32; 4] = DECELERATE;
     /// Purpose alias for [`ACCELERATE`]: slides and reveals leaving.
@@ -203,11 +210,14 @@ mod tests {
         assert_eq!(motion::MOVE, [0.33, 0.0, 0.67, 1.0]);
         assert_eq!(motion::APPEAR, motion::DECELERATE);
         assert_eq!(motion::LEAVE, motion::ACCELERATE);
+        assert_eq!(motion::POINT, [0.55, 0.55, 0.0, 1.0]);
+        assert_eq!(motion::GLIDE, motion::POINT);
         for curve in [
             motion::DECELERATE,
             motion::ACCELERATE,
             motion::OPEN,
             motion::MOVE,
+            motion::POINT,
             motion::APPEAR,
             motion::LEAVE,
         ] {

@@ -1095,7 +1095,7 @@ pub(crate) fn paint_record_morph(
 }
 
 /// Paints a standing overlay toolbar morphing in place between Quick mark-up and the Start
-/// bar (`morph.t`: 0.0 at `morph.from` to 1.0 at `to`) on [`crate::MORPH`] (250 ms `open()`):
+/// bar (`morph.t`: 0.0 at `morph.from` to 1.0 at `to`) on [`crate::MORPH`] (250 ms `glide()`):
 /// interpolates a single acrylic pill using `morphing_panel` (one cached blur and split-half
 /// shadow over `from.rect.union(&to.rect)`), keeping both bars centred inside the morphing
 /// pill while cross-fading outgoing and incoming controls cleanly.

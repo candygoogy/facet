@@ -25,7 +25,7 @@ use snip_geometry::{Rect, RectF};
 
 use super::looks::Inks;
 use crate::easing::{
-    accelerate, cubic_bezier, decelerate, decelerate_inverse, open, open_inverse, snipping_reveal,
+    accelerate, cubic_bezier, decelerate, decelerate_inverse, glide, glide_inverse, snipping_reveal,
 };
 
 /// How long the mode menu takes to be revealed from its top ([`snipping_reveal`]).
@@ -1191,7 +1191,7 @@ fn same_strip(a: &Bar, b: &Bar) -> bool {
 
 /// How long the capture bar takes to change between its Photo and Video layouts: its panel
 /// closes up or widens, the buttons that stay glide to their places and the switch's raised
-/// pill glides to the side chosen, over the motion table's 250 ms on [`open`], as the
+/// pill glides to the side chosen, over the motion table's 250 ms on [`glide`], as the
 /// thumb of the windows' segmented control slides. The buttons that come and go blend in or
 /// out over [`STATE_BLEND`] meanwhile.
 pub const MORPH: Duration = Duration::from_millis(table::NORMAL_MS);
@@ -1420,8 +1420,8 @@ impl BarAnimations {
             Some((from, since)) if !relaid(from, new) => {
                 let elapsed = now.saturating_duration_since(*since);
                 if elapsed < MORPH {
-                    let reached = progress(elapsed, MORPH, true, open);
-                    let back = MORPH.mul_f32(open_inverse(1.0 - reached));
+                    let reached = progress(elapsed, MORPH, true, glide);
+                    let back = MORPH.mul_f32(glide_inverse(1.0 - reached));
                     now.checked_sub(back).unwrap_or(now)
                 } else {
                     now
@@ -1436,7 +1436,7 @@ impl BarAnimations {
     fn morph(&self, now: Instant) -> Option<Morph> {
         let (from, since) = self.morph.as_ref()?;
         let elapsed = now.saturating_duration_since(*since);
-        let t = progress(elapsed, MORPH, self.enabled, open);
+        let t = progress(elapsed, MORPH, self.enabled, glide);
         (t < 1.0).then(|| Morph {
             from: Arc::clone(from),
             t,
@@ -1448,7 +1448,7 @@ impl BarAnimations {
     fn strip_morph(&self, now: Instant) -> Option<StripMorph> {
         let (from, since) = self.strip_morph.as_ref()?;
         let elapsed = now.saturating_duration_since(*since);
-        let t = progress(elapsed, MORPH, self.enabled, open);
+        let t = progress(elapsed, MORPH, self.enabled, glide);
         (t < 1.0).then(|| StripMorph {
             from: Arc::clone(from),
             t,
@@ -1556,8 +1556,8 @@ impl BarAnimations {
                     Some((prev_from, since)) if same_strip(prev_from, new) => {
                         let elapsed = now.saturating_duration_since(*since);
                         if elapsed < MORPH {
-                            let reached = progress(elapsed, MORPH, true, open);
-                            let back = MORPH.mul_f32(open_inverse(1.0 - reached));
+                            let reached = progress(elapsed, MORPH, true, glide);
+                            let back = MORPH.mul_f32(glide_inverse(1.0 - reached));
                             now.checked_sub(back).unwrap_or(now)
                         } else {
                             now
@@ -2071,6 +2071,44 @@ mod tests {
     /// at the same moment is in place, and settles at once instead of running its 367 ms
     /// slide over no distance. At 60 and 240 Hz, no frame of it is still running.
     #[test]
+    fn a_bar_changing_shape_glides_on_windows_point_to_point_curve() {
+        // Windows 11's point-to-point curve, cubic-bezier(0.55, 0.55, 0, 1), over the same
+        // 250 ms: frame by frame at 60 and 240 Hz, under way in the first frame, never
+        // backwards, in place exactly at the end and not before.
+        let point = |t: f32| cubic_bezier(0.55, 0.55, 0.0, 1.0, t);
+        assert_eq!(MORPH, Duration::from_millis(250));
+        for hz in [60.0_f32, 240.0] {
+            let frame = 1.0 / hz;
+            let mut last = 0.0;
+            let mut n = 1;
+            loop {
+                let elapsed = Duration::from_secs_f32(frame * n as f32);
+                let v = progress(elapsed, MORPH, true, glide);
+                let want = point((elapsed.as_secs_f32() / 0.25).min(1.0));
+                assert!((v - want).abs() < 1e-4, "{hz} Hz frame {n}: {v} against {want}");
+                assert!(v >= last, "{hz} Hz frame {n} went back: {v} < {last}");
+                if n == 1 {
+                    assert!(v > 0.0, "{hz} Hz: no movement in the first frame");
+                }
+                if elapsed + Duration::from_millis(1) < MORPH {
+                    assert!(v < 1.0, "{hz} Hz: in place early at frame {n}");
+                } else if elapsed >= MORPH {
+                    assert_eq!(v, 1.0, "{hz} Hz: not in place at the end");
+                    break;
+                }
+                last = v;
+                n += 1;
+            }
+            // A turn mid-way goes back from where it got to, on the same curve.
+            let reached = progress(MORPH / 2, MORPH, true, glide);
+            let back = MORPH.mul_f32(glide_inverse(1.0 - reached));
+            assert!((progress(back, MORPH, true, glide) - (1.0 - reached)).abs() < 1e-3);
+        }
+        // Without "Animation effects": in place at once.
+        assert_eq!(progress(Duration::ZERO, MORPH, false, glide), 1.0);
+    }
+
+    #[test]
     fn a_part_with_no_way_to_go_asks_for_no_frames() {
         for hz in [60u64, 240] {
             let frame = Duration::from_nanos(1_000_000_000 / hz);
@@ -2261,7 +2299,7 @@ mod tests {
         assert!(same_strip(&start, &start.translate(10, 0)));
         assert!(same_strip(&toolbar, &toolbar));
         // Switching Photo <-> Video on a standing selection morphs the pill in place over
-        // MORPH (250 ms on open()), synchronized with the top capture bar's relay, with no
+        // MORPH (250 ms on glide()), synchronized with the top capture bar's relay, with no
         // ghost or entrance slide, and reverses mid-flight without a jump.
         let now = Instant::now();
         let photo_bar =
@@ -2280,14 +2318,14 @@ mod tests {
         assert_eq!(morph.t, 0.0);
         assert!(a.running(now + Duration::from_millis(100)));
 
-        // Mid-flight progress matches capture bar's open() curve identically and reverses cleanly.
+        // Mid-flight progress matches the capture bar's glide() curve identically and reverses cleanly.
         let mid_t = now + Duration::from_millis(100);
         let m_mid = a.motion(mid_t);
         let bar_mid = m_mid.bar_morph.expect("top capture bar morph");
         let mid = m_mid.toolbar_morph.expect("mid-flight strip morph");
         assert_eq!(
             mid.t, bar_mid.t,
-            "standing pill and capture bar must share the exact 250 ms open() curve"
+            "standing pill and capture bar must share the exact 250 ms glide() curve"
         );
         let panel_before = mid.panel(&start);
         a.set_toolbar(Some(&toolbar), mid_t);

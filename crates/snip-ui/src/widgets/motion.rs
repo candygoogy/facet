@@ -579,7 +579,14 @@ pub fn move_curve() -> Easing {
 /// [`decelerate`], so it is well under way in the first frames and lands exactly at the end.
 /// A new target while it moves continues from where the value got to.
 pub fn glide(span: Duration) -> Transition {
-    Transition::new(span).easing(decelerate())
+    Transition::new(span).easing(point())
+}
+
+/// What glides in place (the table's `GLIDE`, Windows 11's point-to-point curve
+/// `cubic-bezier(0.55, 0.55, 0, 1)`): under way at once, then a soft landing.
+pub fn point() -> Easing {
+    let [x1, y1, x2, y2] = table::GLIDE;
+    Easing::CubicBezier { x1, y1, x2, y2 }
 }
 
 /// Fluent's decelerate curve, for what enters or opens.
@@ -609,7 +616,7 @@ pub fn decelerate_at(t: f32) -> f32 {
 /// A value that settles to a new place in the page over `span` on [`open`] (a thumb, a
 /// segment's width): under way at once, with a soft landing.
 pub fn settle(span: Duration) -> Transition {
-    Transition::new(span).easing(open())
+    Transition::new(span).easing(point())
 }
 
 /// [`open`] as a plain function, for GPUI's own `Animation`.
@@ -952,6 +959,7 @@ mod tests {
         assert_eq!(FOLD_CLOSE, Duration::from_millis(table::FOLD_CLOSE_MS));
         assert_eq!(bezier_points(open()), Some(table::OPEN));
         assert_eq!(bezier_points(move_curve()), Some(table::MOVE));
+        assert_eq!(bezier_points(point()), Some(table::GLIDE));
         assert_eq!(open_at(0.0), 0.0);
         assert_eq!(open_at(1.0), 1.0);
         assert_eq!(move_at(0.0), 0.0);

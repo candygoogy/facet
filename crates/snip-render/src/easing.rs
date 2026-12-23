@@ -52,6 +52,19 @@ pub fn open_inverse(v: f32) -> f32 {
     cubic_bezier(y1, x1, y2, x2, v)
 }
 
+/// What glides in place (the table's `GLIDE`, Windows 11's point-to-point curve
+/// `cubic-bezier(0.55, 0.55, 0, 1)`): a bar changing shape, a segment's thumb.
+pub fn glide(t: f32) -> f32 {
+    let [x1, y1, x2, y2] = snip_geometry::design::motion::GLIDE;
+    cubic_bezier(x1, y1, x2, y2, t)
+}
+
+/// The inverse of [`glide`]: the time at which it reaches `v`.
+pub fn glide_inverse(v: f32) -> f32 {
+    let [x1, y1, x2, y2] = snip_geometry::design::motion::GLIDE;
+    cubic_bezier(y1, x1, y2, x2, v)
+}
+
 /// Even ease in and out (`cubic-bezier(0.33, 0, 0.67, 1)`): for heights or positions closing
 /// or moving with layout.
 pub fn move_curve(t: f32) -> f32 {
