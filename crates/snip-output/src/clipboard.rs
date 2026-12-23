@@ -40,8 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::w;
 
 use crate::encode::{
-    UNPREMUL_RECIP, decodable, decode_png, encode_png_fast, encode_png_fast_atomic, is_valid,
-    premultiply, unpremultiply,
+    UNPREMUL_RECIP, decode_pasted_png, decode_png, encode_png_fast, encode_png_fast_atomic,
+    is_valid, pastable, premultiply, unpremultiply,
 };
 
 /// Why a copy failed.
@@ -339,7 +339,7 @@ fn read_picture<B: AsRef<[u8]>>(
             }
         };
         let picture = if format == "png" {
-            decode_png(bytes.as_ref())
+            decode_pasted_png(bytes.as_ref())
         } else {
             decode_dib(bytes.as_ref())
         };
@@ -1924,7 +1924,7 @@ fn decode_dib(b: &[u8]) -> Option<Bitmap> {
     let compression = read_u32(b, 16)?;
     let colours = read_u32(b, 32)? as usize;
     let h = height.unsigned_abs();
-    if bits != 32 || !decodable(w, h) {
+    if bits != 32 || !pastable(w, h) {
         return None;
     }
     let stride = (w as usize).checked_mul(4)?;
@@ -2008,7 +2008,7 @@ fn decode_dib24(b: &[u8]) -> Option<Bitmap> {
     let w = u32::try_from(read_u32(b, 4)? as i32).ok()?;
     let height = read_u32(b, 8)? as i32;
     let h = height.unsigned_abs();
-    if !decodable(w, h) {
+    if !pastable(w, h) {
         return None;
     }
     let colours = read_u32(b, 32)? as usize;
@@ -2474,6 +2474,106 @@ mod tests {
             read_picture(absent, absent, || Ok(Some(vec![0]))).err(),
             Some(PasteFailure::Invalid)
         );
+    }
+
+    /// A valid 8-bit grey PNG of `w` by `h` black pixels, a few hundred kilobytes long
+    /// however large it claims to be: its pixel data, all zeros, as one fixed-Huffman
+    /// deflate block of a literal 0 and back-references of 258 bytes.
+    fn zero_png(w: u32, h: u32) -> Vec<u8> {
+        fn chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+            out.extend_from_slice(&u32::try_from(body.len()).unwrap().to_be_bytes());
+            let mut crc = flate2::Crc::new();
+            crc.update(kind);
+            crc.update(body);
+            out.extend_from_slice(kind);
+            out.extend_from_slice(body);
+            out.extend_from_slice(&crc.sum().to_be_bytes());
+        }
+        struct Bits(Vec<u8>, u32, u8);
+        impl Bits {
+            /// `n` bits of `v`, least significant first.
+            fn put(&mut self, v: u32, n: u8) {
+                for i in 0..n {
+                    if self.2 == 0 {
+                        self.0.push(0);
+                    }
+                    let last = self.0.len() - 1;
+                    self.0[last] |= u8::from((v >> i) & 1 == 1) << self.2;
+                    self.2 = (self.2 + 1) % 8;
+                }
+                self.1 += u32::from(n);
+            }
+            /// A Huffman code of `n` bits, most significant first.
+            fn code(&mut self, v: u32, n: u8) {
+                for i in (0..n).rev() {
+                    self.put((v >> i) & 1, 1);
+                }
+            }
+        }
+        let total = u64::from(h) * (u64::from(w) + 1);
+        let mut z = Bits(vec![0x78, 0x01], 0, 0);
+        z.put(1, 1); // the final block
+        z.put(1, 2); // fixed Huffman codes
+        z.code(0b0011_0000, 8); // literal 0
+        let mut left = total - 1;
+        while left > 0 {
+            let run = left.min(258);
+            if run == 258 {
+                z.code(0b1100_0101, 8); // length 258
+            } else if run >= 3 {
+                // Lengths 3 to 10 have codes 257 to 264 (7 bits from 0000001) and no extra bits;
+                // above that, plain literals keep this short.
+                if run <= 10 {
+                    z.code(u32::try_from(run).unwrap() - 2, 7);
+                } else {
+                    for _ in 0..run {
+                        z.code(0b0011_0000, 8);
+                    }
+                    left -= run;
+                    continue;
+                }
+            } else {
+                for _ in 0..run {
+                    z.code(0b0011_0000, 8);
+                }
+                left -= run;
+                continue;
+            }
+            z.code(0, 5); // distance 1
+            left -= run;
+        }
+        z.code(0, 7); // end of block
+        let mut data = z.0;
+        // Adler-32 of `total` zeros: a stays 1, b grows by 1 a byte.
+        let b = u32::try_from(total % 65_521).unwrap();
+        data.extend_from_slice(&((b << 16) | 1).to_be_bytes());
+        let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&w.to_be_bytes());
+        ihdr.extend_from_slice(&h.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 0, 0, 0, 0]);
+        chunk(&mut out, b"IHDR", &ihdr);
+        chunk(&mut out, b"IDAT", &data);
+        chunk(&mut out, b"IEND", &[]);
+        out
+    }
+
+    /// A small PNG that decodes to a picture far larger than any of Facet's own is refused
+    /// from its header, before anything is allocated for it; pictures as large as Facet's
+    /// own tallest still paste.
+    #[test]
+    fn a_small_png_claiming_a_huge_picture_is_not_pasted() {
+        let small = zero_png(64, 48);
+        let (b, format) = read_picture(|| Ok(Some(small)), || Ok(None), || Ok(None)).unwrap();
+        assert_eq!((b.size.w, b.size.h, format), (64, 48, "png"));
+        let huge = zero_png(16_384, 16_384);
+        assert!(huge.len() < 2 << 20, "{} bytes", huge.len());
+        assert_eq!(
+            read_picture(|| Ok(Some(huge)), || Ok(None), || Ok(None)).err(),
+            Some(PasteFailure::Invalid)
+        );
+        assert!(pastable(3_840, 30_000) && pastable(5_120, 30_000));
+        assert!(!pastable(16_384, 16_384) && !pastable(7_680, 30_000));
     }
 
     #[test]
