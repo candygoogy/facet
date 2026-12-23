@@ -1884,6 +1884,22 @@ struct Held {
     refused: Option<Notice>,
 }
 
+/// What a capture says that was finished because something other than the user closed its
+/// overlay (a monitor came or went, the session locked).
+const CLOSED_COPIED: &str = "Capture closed and copied to clipboard";
+const CLOSED_COPIED_SAVED: &str = "Capture closed, copied and saved";
+const CLOSED_NOT_COPIED: &str = "Capture closed, but it couldn\u{2019}t be copied";
+
+/// The toast of such a capture, once its copy has answered.
+fn closed_says(copy_failed: bool, saved: bool) -> ToastSays {
+    use snip_render::ToastKind;
+    match (copy_failed, saved) {
+        (true, _) => ToastSays::Say(ToastKind::Problem, CLOSED_NOT_COPIED),
+        (false, true) => ToastSays::Say(ToastKind::Done, CLOSED_COPIED_SAVED),
+        (false, false) => ToastSays::Say(ToastKind::Done, CLOSED_COPIED),
+    }
+}
+
 /// Whether the "copied" toast shows: only when the picture is on the clipboard, and
 /// `copied_toast` is on.
 fn toast_wanted(copy_failed: bool, screenshots: &Screenshots) -> bool {
@@ -2214,6 +2230,9 @@ pub struct App {
     /// until the unlock ([`App::set_locked`]).
     locked: bool,
     held: Held,
+    /// The capture on its way was finished because its overlay was closed, not by the user:
+    /// where to say so, once the copy has answered or failed ([`App::closed_says`]).
+    closed_copy: Option<Rect>,
     settings_retries: u8,
     trigger_at: Option<Instant>,
     /// For a trigger from the keyboard hook: the milliseconds from the hook's callback to
@@ -2500,6 +2519,7 @@ impl App {
             delay_pending: false,
             locked: false,
             held: Held::default(),
+            closed_copy: None,
             settings_retries: 0,
             trigger_at: None,
             hook_ms: None,
@@ -5409,6 +5429,12 @@ impl App {
                 return;
             }
             OverlayResult::Copy(region, drawing) => {
+                let closed = self.overlay.as_mut().is_some_and(Overlay::take_closed_copy);
+                if closed {
+                    // An earlier capture's own end is not this one's.
+                    self.poll_reading(true);
+                }
+                self.closed_copy = closed.then(|| region_bounds(&region));
                 self.deliver(region, drawing, false, source, true, skip_hidden_scan);
                 // The GPU may still be busy or have failed. Never wait for it to start fading.
                 if let Some(o) = &mut self.overlay {
@@ -5757,6 +5783,7 @@ impl App {
                 Ok(r) => (Coming::Read(r), drawing),
                 Err(e) => {
                     error!("capture: cannot read the selection back: {e}");
+                    self.closed_copy_failed();
                     return;
                 }
             },
@@ -5882,6 +5909,7 @@ impl App {
                     // can report success, even if it arrives after this failure.
                     error!("capture: no PNG or save after readback failure");
                 }
+                self.closed_copy_failed();
                 self.stage = self.stage.read_failed(handed);
                 self.waiting.timing = None;
             }
@@ -6230,7 +6258,11 @@ impl App {
         if sound_wanted(copy_failed, &self.settings.screenshots) {
             crate::sound::play_capture_sound();
         }
-        if !toast_wanted(copy_failed, &self.settings.screenshots) {
+        if let Some(area) = self.closed_copy.take() {
+            // Said whatever `copied_toast` is: the user did not press Copy.
+            let saved = matches!(self.waiting.toast, Some((_, ToastSays::CopiedAndSaved)));
+            self.waiting.toast = Some((area, closed_says(copy_failed, saved)));
+        } else if !toast_wanted(copy_failed, &self.settings.screenshots) {
             self.waiting.toast = None;
         }
         if let Some(last) = self.last.as_mut().filter(|l| l.id == capture) {
@@ -6244,6 +6276,13 @@ impl App {
         {
             // Its block went ahead of the picture, which is not in yet (`on_read` takes it).
             feed.answer = Some((copy_failed, at));
+        }
+    }
+
+    /// The picture of a capture finished as its overlay closed cannot be read: said, once.
+    fn closed_copy_failed(&mut self) {
+        if let Some(area) = self.closed_copy.take() {
+            self.show_toast(area, closed_says(true, false));
         }
     }
 
@@ -9060,6 +9099,34 @@ mod tests {
             app.show_waiting();
             assert_eq!(*shown.lock().unwrap(), [newest, 7]);
             assert_eq!(app.toasts_said, ["x"]);
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A capture finished because its overlay was closed says so, never "copied" when it was
+    /// not, whatever `copied_toast` is, and after the unlock when the session is locked.
+    #[test]
+    fn a_capture_closed_from_outside_says_what_became_of_it() {
+        for (failed, says) in [(false, CLOSED_COPIED), (true, CLOSED_NOT_COPIED)] {
+            let dir = app_test_path("closed-copy");
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut app = headless_app(&dir);
+            app.settings.screenshots.copied_toast = false;
+            app.set_locked(true);
+            app.closed_copy = Some(Rect::default());
+            app.stage = Stage::Copying(4);
+            let result = if failed {
+                Err(snip_output::ClipError::Busy)
+            } else {
+                Ok(())
+            };
+            app.on_copied(4, result, Instant::now(), Default::default());
+            app.show_waiting();
+            assert!(app.toasts_said.is_empty(), "locked");
+            app.set_locked(false);
+            app.show_waiting();
+            assert_eq!(app.toasts_said, [says]);
             drop(app);
             let _ = std::fs::remove_dir_all(&dir);
         }

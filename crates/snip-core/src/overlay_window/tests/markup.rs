@@ -313,6 +313,59 @@ fn esc_during_a_stroke_drops_it_and_the_overlay_stays() {
     settle_frames(&mut overlay);
 }
 
+/// Closed by something other than the user, a capture with something drawn on it goes out as
+/// Copy sends it, a caption being typed too; with nothing drawn, or when the user closed it
+/// or brought another window in front, it is cancelled as before.
+#[test]
+fn a_drawing_is_copied_when_something_else_closes_the_overlay() {
+    let copied = |overlay: &mut Overlay| {
+        assert!(!overlay.is_open(), "the screen goes at once");
+        let result = overlay.take_result().map(|(r, _)| r);
+        let closed = overlay.take_closed_copy();
+        match result {
+            Some(OverlayResult::Copy(Region::Rect(r), Some(d))) => {
+                assert!(closed && r == rect(200, 200, 801, 601));
+                d.objects().count()
+            }
+            Some(OverlayResult::Cancelled) => {
+                assert!(!closed);
+                0
+            }
+            other => panic!("{other:?}"),
+        }
+    };
+    for (reason, objects) in [
+        (CloseReason::DisplayChanged, 1),
+        (CloseReason::SessionLocked, 1),
+        (CloseReason::SessionDisconnected, 1),
+        (CloseReason::Suspending, 1),
+        (CloseReason::DisplayOff, 1),
+        (CloseReason::DesktopSwitched, 1),
+        (CloseReason::ForegroundChanged, 0),
+    ] {
+        let (mut overlay, _) = overlay_with_the_pen();
+        pointer_drag(&overlay, at(300, 300), at(500, 300));
+        settle_frames(&mut overlay);
+        overlay.cancel(reason);
+        assert_eq!(copied(&mut overlay), objects, "{reason:?}");
+        settle_frames(&mut overlay);
+    }
+    // Nothing drawn.
+    let (mut overlay, layout) = overlay_with_the_pen();
+    overlay.cancel(CloseReason::DisplayChanged);
+    assert_eq!(copied(&mut overlay), 0);
+    settle_frames(&mut overlay);
+    // The user's own Close.
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    settle_frames(&mut overlay);
+    pointer_drag(&overlay, at(200, 200), at(800, 600));
+    settle_frames(&mut overlay);
+    pointer_drag(&overlay, at(300, 300), at(500, 300));
+    overlay.state.borrow_mut().cancel_by(Cancel::CloseButton);
+    assert_eq!(copied(&mut overlay), 0);
+    settle_frames(&mut overlay);
+}
+
 #[test]
 fn the_style_last_used_is_kept_for_the_next_capture() {
     let (mut overlay, layout) = overlay_with_the_pen();
