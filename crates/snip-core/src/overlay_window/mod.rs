@@ -1612,8 +1612,7 @@ enum SnapTrigger {
 }
 // The magnetic edges' fades, pulse and flight: the motion table's ([`magnet_motion`]).
 use magnet_motion::{
-    DRAG_FADE_IN_S, DRAG_FADE_OUT_S, HOVER_FADE_IN_S, HOVER_FADE_OUT_S, SNAP_PULSE_MS,
-    glide_step,
+    DRAG_FADE_IN_S, DRAG_FADE_OUT_S, Flight, HOVER_FADE_IN_S, HOVER_FADE_OUT_S, SNAP_PULSE_MS,
 };
 /// Acquire reach when hovering before a drag to catch start corners/edges, in DIPs.
 const START_SNAP_REACH_DIP: f32 = 5.0;
@@ -1638,8 +1637,8 @@ const DETENT_COOLDOWN: Duration = Duration::from_millis(200);
 struct HoverVisual {
     /// Smoothly gliding viewfinder position in virtual-desktop subpixels.
     pos: PointF,
-    /// How fast it flies, pixels per second ([`glide_step`]).
-    vel: PointF,
+    /// Its flight to the corner of `ghost`: where `pos` comes from.
+    flight: Flight,
     /// Last stepped timestamp for frame-rate-independent smoothing.
     last_step: Instant,
     /// Viewfinder visibility (`0.0` hidden .. `1.0` fully closed-in and opaque).
@@ -1845,6 +1844,7 @@ impl MagneticState {
                     vis.presence = 1.0;
                 }
             } else if vis.releasing {
+                vis.pos = vis.flight.at(now);
                 vis.presence = (vis.presence - dt / HOVER_FADE_OUT_S).max(0.0);
                 if vis.presence <= 0.002 {
                     self.hover_visual = None;
@@ -1852,30 +1852,9 @@ impl MagneticState {
                     moving = true;
                 }
             } else {
-                let target_x = vis.ghost.corner.x as f32;
-                let target_y = vis.ghost.corner.y as f32;
-                // Fly locked axes between neighboring targets on the window line's spring;
-                // keep any unlocked axis tracking the pointer 1:1 with zero lag.
-                if vis.ghost.x.is_some() {
-                    (vis.pos.x, vis.vel.x) = glide_step(vis.pos.x, vis.vel.x, target_x, dt);
-                } else {
-                    (vis.pos.x, vis.vel.x) = (target_x, 0.0);
-                }
-                if vis.ghost.y.is_some() {
-                    (vis.pos.y, vis.vel.y) = glide_step(vis.pos.y, vis.vel.y, target_y, dt);
-                } else {
-                    (vis.pos.y, vis.vel.y) = (target_y, 0.0);
-                }
+                vis.pos = vis.flight.at(now);
                 vis.presence = (vis.presence + dt / HOVER_FADE_IN_S).min(1.0);
-                let dx = target_x - vis.pos.x;
-                let dy = target_y - vis.pos.y;
-                let settled = dx * dx + dy * dy <= 0.15 * 0.15 && vis.presence >= 0.998;
-                if settled {
-                    vis.pos = PointF {
-                        x: target_x,
-                        y: target_y,
-                    };
-                    vis.vel = PointF { x: 0.0, y: 0.0 };
+                if vis.flight.landed(now) && vis.presence >= 0.998 {
                     vis.presence = 1.0;
                 } else {
                     moving = true;
@@ -10814,6 +10793,10 @@ impl State {
             match &mut s.magnetic.hover_visual {
                 Some(vis) => {
                     vis.ghost = g;
+                    // A locked axis flies to its new target, an unlocked one stays on the
+                    // pointer 1:1 with zero lag.
+                    vis.flight
+                        .aim(g.corner, (g.x.is_some(), g.y.is_some()), now);
                     vis.releasing = false;
                     changed = true;
                 }
@@ -10823,7 +10806,7 @@ impl State {
                             x: snapped_pt.x as f32,
                             y: snapped_pt.y as f32,
                         },
-                        vel: PointF { x: 0.0, y: 0.0 },
+                        flight: Flight::new(snapped_pt, now),
                         last_step: now,
                         presence: if s.animations { 0.0 } else { 1.0 },
                         ghost: g,
