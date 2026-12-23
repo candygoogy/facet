@@ -6,6 +6,9 @@
 //!
 //! GATE_DUMP saves frames and guides. GATE_RECORD saves just the live pass
 //! for offline comparisons, without claiming a reference-image verdict.
+//! GATE_PLAIN opts a known text fixture into the shorter settle and half step.
+//! GATE_NOTCHES posts a fixed wheel distance to this test window instead of
+//! setting a percent. GATE_READS compares cache filters with test-support.
 //! Run it only under `hidden.exe`: it refuses to start when its desktop is the input desktop.
 //! `scroll_gate <page.html> <out-dir> --scale <s> [--point <fx>,<fy>] [--edge <msedge.exe>]`
 #![allow(missing_docs, clippy::too_many_lines)]
@@ -14,7 +17,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use snip_capture::scroll_report::{ScrollOwner, ScrollReader, ScrollReport};
+use snip_capture::scroll_report::{ReportError, ScrollOwner, ScrollReader, ScrollReport};
 use snip_geometry::{Point, Rect};
 use snip_stitch::{Step, Stitcher};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, RECT, WPARAM};
@@ -46,8 +49,10 @@ const LIMIT: usize = 30_000;
 /// Policy: three matching captures 50 ms apart, 250 ms after the last move, up to 2 s.
 const CAPTURE_GAP: Duration = Duration::from_millis(50);
 const QUIET: Duration = Duration::from_millis(250);
+const PLAIN_QUIET: Duration = Duration::from_millis(150);
 const SETTLE_MAX: Duration = Duration::from_secs(2);
 const PENDING_MAX: Duration = Duration::from_secs(2);
+const SLOW_PAGE: &str = "the app took too long to report the page";
 
 type R<T> = Result<T, String>;
 
@@ -595,6 +600,7 @@ struct Session<'a> {
     t0: Instant,
     read_ms: Vec<f64>,
     timeouts: usize,
+    plain: bool,
 }
 
 struct Settled {
@@ -606,21 +612,23 @@ struct Settled {
 }
 
 impl Session<'_> {
-    /// Keep the 750 ms budget. A dense table can exceed 250 ms on every
-    /// try, so give the retry the remaining 500 ms.
+    /// Retry a slow report once. The reader caps each attempt at 250 ms.
     fn read(&mut self) -> R<ScrollReport> {
         let mut last = String::new();
-        for ms in [250, 500] {
+        for _ in 0..2 {
             let t = Instant::now();
             let r = self
                 .reader
-                .read(&self.owner, Instant::now() + Duration::from_millis(ms));
+                .read(&self.owner, Instant::now() + Duration::from_millis(250));
             self.read_ms.push(t.elapsed().as_secs_f64() * 1000.0);
             match r {
                 Ok(r) => return Ok(r),
                 Err(e) => {
                     self.timeouts += 1;
-                    last = format!("read: {e:?}");
+                    last = match e {
+                        ReportError::TimedOut => SLOW_PAGE.into(),
+                        _ => format!("read: {e:?}"),
+                    };
                 }
             }
         }
@@ -663,7 +671,7 @@ impl Session<'_> {
     }
 
     /// Policy step 2: equal reads on both sides of the capture, three matching captures
-    /// 50 ms apart outside media, at least 250 ms after the last position change.
+    /// 50 ms apart outside media plus the quiet interval for this page.
     fn settle(&mut self, st: &Stitcher, moved: Instant, trace: &mut String) -> R<Option<Settled>> {
         let mut last_change = moved;
         let mut prev_pos = None;
@@ -703,7 +711,15 @@ impl Session<'_> {
                     frames.clear();
                 }
                 frames.push(frame);
-                if frames.len() >= 3 && last_change.elapsed() >= QUIET {
+                let quiet = if self.plain
+                    && st.pending_media().is_empty()
+                    && !after.parts.iter().any(|p| p.media)
+                {
+                    PLAIN_QUIET
+                } else {
+                    QUIET
+                };
+                if frames.len() >= 3 && last_change.elapsed() >= quiet {
                     let frame = frames.pop().unwrap_or_default();
                     return Ok(Some(Settled {
                         report: after,
@@ -783,6 +799,34 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
         "owner found after {} ms",
         t_owner.elapsed().as_millis()
     );
+    #[cfg(feature = "test-support")]
+    if std::env::var_os("GATE_READS").is_some() {
+        let baseline = ScrollReader::unfiltered().map_err(|e| e.to_string())?;
+        for i in 0..8 {
+            let pair = if i % 2 == 0 {
+                [("raw", &baseline), ("visible", reader)]
+            } else {
+                [("visible", reader), ("raw", &baseline)]
+            };
+            let mut last = None;
+            for (method, r) in pair {
+                let t = Instant::now();
+                let result = r.read(&owner, t + Duration::from_millis(250));
+                let ms = t.elapsed().as_secs_f64() * 1000.;
+                let _ = writeln!(
+                    log,
+                    "timing {i} {method} {ms:.3} {:?}",
+                    result.as_ref().map(|r| r.parts.len())
+                );
+                if let Ok(report) = result {
+                    if let Some(prev) = last {
+                        let _ = writeln!(log, "paired {i} identical={}", report.same_as(&prev));
+                    }
+                    last = Some(report);
+                }
+            }
+        }
+    }
     let first = read_retry(reader, &owner).map_err(|e| format!("first read: {e:?}"))?;
     let t = truth(edge.hwnd).unwrap_or_default();
     let strip = (t.sb).max((16.0 * a.scale).ceil() as i64) as i32;
@@ -813,23 +857,95 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
         t0: Instant::now(),
         read_ms: Vec::new(),
         timeouts: 0,
+        plain: std::env::var_os("GATE_PLAIN").is_some(),
     };
     let (w, h) = (crop.width() as usize, crop.height() as usize);
     let mover = Mover::spawn(point);
     let mut st = Stitcher::new(w, h, LIMIT).ok_or("stitcher")?;
     let mut trace = String::new();
-    let Some(mut cur) = s.settle(&st, Instant::now(), &mut trace)? else {
+    let Some(cur) = s.settle(&st, Instant::now(), &mut trace)? else {
         let _ = writeln!(log, "RESULT refuse: the first frame never settled\n{trace}");
         return Err("unsettled".into());
     };
     let origin = cur.truth.sy;
-    let first_extent = cur.report.extent();
     if std::env::var_os("GATE_DUMP").is_some() {
         record_frame(a, log, 0, crop, &cur)?;
         let _ = write!(log, "first settle:\n{trace}");
     }
     let step0 = st.push(&cur.frame, cur.report.guide(crop));
     let _ = writeln!(log, "frame 0 sy={} -> {step0:?}", cur.truth.sy);
+    let outcome = match collect_steps(a, &mut s, &mover, &mut st, cur, log) {
+        Ok(outcome) => outcome,
+        Err(e) if e == SLOW_PAGE => format!("stop: {e}"),
+        Err(e) => return Err(e),
+    };
+    let mut ms = s.read_ms.clone();
+    ms.sort_by(f64::total_cmp);
+    let _ = writeln!(
+        log,
+        "report read: n={} failed={} median={:.2} ms p95={:.2} ms max={:.2} ms; run {:.1} s",
+        ms.len(),
+        s.timeouts,
+        ms.get(ms.len() / 2).copied().unwrap_or(0.0),
+        ms.get(ms.len() * 95 / 100).copied().unwrap_or(0.0),
+        ms.last().copied().unwrap_or(0.0),
+        s.t0.elapsed().as_secs_f64()
+    );
+    let rows = st.finish();
+    let _ = writeln!(log, "RESULT {outcome}: {} rows", rows.len());
+    Ok(RunOut {
+        rows,
+        width: w,
+        origin,
+        outcome,
+    })
+}
+
+// Test-only route to our own isolated page. A posted message reaches this
+// window alone. It never uses the pointer or the system input stream.
+fn issue(s: &Session<'_>, mover: &Mover, target: f64) -> R<Instant> {
+    let Some(n) = std::env::var_os("GATE_NOTCHES") else {
+        return mover.go(target);
+    };
+    let n = n
+        .to_str()
+        .and_then(|v| v.parse::<i32>().ok())
+        .filter(|v| (1..=4).contains(v))
+        .ok_or("notches")?;
+    let hwnd = s.edge.hwnd;
+    let mut pid = 0;
+    // SAFETY: the PID is written into a local and the message has no pointers.
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
+        if pid != s.edge.pid || pid != s.owner.pid || truth(hwnd).is_none() {
+            return Err("wrong test window".into());
+        }
+        let x = (s.crop.left + s.crop.right) / 2;
+        let y = (s.crop.top + s.crop.bottom) / 2;
+        let t = Instant::now();
+        PostMessageW(
+            Some(hwnd),
+            windows::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL,
+            WPARAM(((-120 * n) as u16 as usize) << 16),
+            LPARAM(((y << 16) | (x & 0xffff)) as isize),
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(t)
+    }
+}
+
+fn collect_steps(
+    a: &Args,
+    s: &mut Session<'_>,
+    mover: &Mover,
+    st: &mut Stitcher,
+    mut cur: Settled,
+    log: &mut String,
+) -> R<String> {
+    let crop = s.crop;
+    let (w, h) = (crop.width() as usize, crop.height() as usize);
+    let first_extent = cur.report.extent();
+    let mut trace = String::new();
     let mut outcome = String::from("end");
     let mut frame_no = 0;
     let mut prev_report = cur.report.clone();
@@ -839,10 +955,12 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
             break;
         }
         let pos = cur.report.position().ok_or("no position")?;
-        let step = (h as f64 / 3.0).floor();
+        let plain =
+            s.plain && st.pending_media().is_empty() && !cur.report.parts.iter().any(|p| p.media);
+        let step = (h as f64 / if plain { 2. } else { 3. }).floor();
         let target = cur.report.percent_for(pos + step).ok_or("percent")?;
-        let sent = mover.go(target)?;
-        let (moved, call) = s.wait_for_move(&mover, sent, pos)?;
+        let sent = issue(s, mover, target)?;
+        let (moved, call) = s.wait_for_move(mover, sent, pos)?;
         let _ = writeln!(
             log,
             "  move seen after {} ms, call {:?} ms",
@@ -850,7 +968,7 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
             call
         );
         trace.clear();
-        let Some(mut next) = s.settle(&st, moved, &mut trace)? else {
+        let Some(mut next) = s.settle(st, moved, &mut trace)? else {
             outcome = format!("stop: unsettled after frame {frame_no}");
             let _ = write!(log, "{trace}");
             break;
@@ -864,8 +982,8 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
                 "  no movement after {} ms: command repeated",
                 next.waited.as_millis()
             );
-            let sent = mover.go(target)?;
-            let (moved, call) = s.wait_for_move(&mover, sent, pos)?;
+            let sent = issue(s, mover, target)?;
+            let (moved, call) = s.wait_for_move(mover, sent, pos)?;
             let _ = writeln!(
                 log,
                 "  repeat: move seen after {} ms, call {:?} ms",
@@ -873,7 +991,7 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
                 call
             );
             trace.clear();
-            match s.settle(&st, moved, &mut trace)? {
+            match s.settle(st, moved, &mut trace)? {
                 Some(n) => next = n,
                 None => break,
             }
@@ -887,7 +1005,7 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
             if moved.elapsed() >= SETTLE_MAX {
                 break;
             }
-            let Some(repainted) = s.settle(&st, Instant::now(), &mut trace)? else {
+            let Some(repainted) = s.settle(st, Instant::now(), &mut trace)? else {
                 break;
             };
             next = repainted;
@@ -949,7 +1067,7 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
         );
         if result == Step::Lost {
             // Policy step 4: reread and resubmit a settled frame once.
-            if let Some(again) = s.settle(&st, Instant::now(), &mut trace)? {
+            if let Some(again) = s.settle(st, Instant::now(), &mut trace)? {
                 result = st.push(&again.frame, again.report.guide(crop));
                 next = again;
                 let _ = writeln!(log, "  resubmitted -> {result:?}");
@@ -995,7 +1113,7 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
         }) && waited.elapsed() < PENDING_MAX
         {
             std::thread::sleep(Duration::from_millis(150));
-            if let Some(again) = s.settle(&st, Instant::now(), &mut trace)? {
+            if let Some(again) = s.settle(st, Instant::now(), &mut trace)? {
                 let r = st.push(&again.frame, again.report.guide(crop));
                 let _ = writeln!(log, "  pending {:?} refresh -> {r:?}", st.pending_media());
             }
@@ -1013,26 +1131,7 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
             outcome = "stop: end not confirmed".into();
         }
     }
-    let mut ms = s.read_ms.clone();
-    ms.sort_by(f64::total_cmp);
-    let _ = writeln!(
-        log,
-        "report read: n={} failed={} median={:.2} ms p95={:.2} ms max={:.2} ms; run {:.1} s",
-        ms.len(),
-        s.timeouts,
-        ms.get(ms.len() / 2).copied().unwrap_or(0.0),
-        ms.get(ms.len() * 95 / 100).copied().unwrap_or(0.0),
-        ms.last().copied().unwrap_or(0.0),
-        s.t0.elapsed().as_secs_f64()
-    );
-    let rows = st.finish();
-    let _ = writeln!(log, "RESULT {outcome}: {} rows", rows.len());
-    Ok(RunOut {
-        rows,
-        width: w,
-        origin,
-        outcome,
-    })
+    Ok(outcome)
 }
 
 /// Keep the exact report used for each saved frame. Replay can compare
@@ -1071,7 +1170,7 @@ fn read_retry(
 ) -> Result<ScrollReport, snip_capture::scroll_report::ReportError> {
     let mut r = reader.read(owner, Instant::now() + Duration::from_millis(250));
     if r.is_err() {
-        r = reader.read(owner, Instant::now() + Duration::from_millis(500));
+        r = reader.read(owner, Instant::now() + Duration::from_millis(250));
     }
     r
 }

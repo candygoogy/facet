@@ -197,6 +197,16 @@ pub struct ScrollReader {
 impl ScrollReader {
     /// Makes the client with its time-outs at [`READ_DEADLINE`] where Windows offers them.
     pub fn new() -> windows::core::Result<ScrollReader> {
+        Self::with_filter(true)
+    }
+
+    /// The original cache, for paired measurements in the hidden desktop gate.
+    #[cfg(feature = "test-support")]
+    pub fn unfiltered() -> windows::core::Result<ScrollReader> {
+        Self::with_filter(false)
+    }
+
+    fn with_filter(visible_only: bool) -> windows::core::Result<ScrollReader> {
         let ms = READ_DEADLINE.as_millis() as u32;
         // SAFETY: plain COM calls on this thread, which is in COM's multithreaded apartment.
         unsafe {
@@ -218,9 +228,14 @@ impl ScrollReader {
                 cache.AddProperty(id)?;
             }
             cache.SetTreeScope(TreeScope_Subtree)?;
-            // The raw view: the control view leaves out containers (a sticky bar reports only
-            // its text) and canvases, and the stitcher needs both (r1222 part 1).
-            cache.SetTreeFilter(&uia.RawViewCondition()?)?;
+            // Filter before caching every cell in a long table. Control view
+            // also drops visible containers and canvases, so do not use it.
+            let view = if visible_only {
+                uia.CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())?
+            } else {
+                uia.RawViewCondition()?
+            };
+            cache.SetTreeFilter(&view)?;
             cache.SetAutomationElementMode(AutomationElementMode_None)?;
             Ok(ScrollReader { uia, cache })
         }
