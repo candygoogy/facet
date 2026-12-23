@@ -537,6 +537,8 @@ pub struct ControlBar {
     away: bool,
     here: Presence,
     stale: bool,
+    /// A button blended at the last frame: it is painted once more, where its blend ends.
+    blended: bool,
     /// When the time slot next looks different: during a cross-fade, the moment it was
     /// painted, so the next frame of the compositor's clock paints it again.
     slot_due: Instant,
@@ -673,6 +675,7 @@ impl ControlBar {
             away: false,
             here: Presence::shown_at_once(BAR, look.animate),
             stale: true,
+            blended: false,
             slot_due: now,
             meter: MicMeter::default(),
             meter_due: None,
@@ -1488,6 +1491,7 @@ impl ControlBar {
             || on
                 && !self.away
                 && (self.stale
+                    || self.blended
                     || self.anims.running(now)
                     || !self.swap.still()
                     || self.reshape_wanted()
@@ -1664,7 +1668,7 @@ impl ControlBar {
             self.stale = false;
             self.anims.update(&self.bar, None, now);
             let _ = self.paint(now, since_ms)?;
-        } else if self.anims.running(now) || self.handover.is_some() {
+        } else if self.anims.running(now) || self.blended || self.handover.is_some() {
             let _ = self.paint(now, since_ms)?;
         } else {
             let slot = now >= self.slot_due;
@@ -1675,10 +1679,7 @@ impl ControlBar {
                 let _ = self.paint(now, since_ms)?;
             }
         }
-        if self.anims.running(now) {
-            // Once more after the last frame a button blends in: that one falls short of it.
-            self.stale = true;
-        }
+        self.blended = self.anims.running(now);
         self.meter_due = self
             .meter
             .repaint_ms(now, self.animate)
@@ -2816,19 +2817,19 @@ mod tests {
         bar.stale = true;
     }
 
-    /// The bar's entrance, a button's blend and the tooltip's fade each end at a frame that
-    /// shows them settled, none a step short of it until the clock's next second.
+    /// One frame at `now`, if the bar asks for one: whether it painted.
+    fn asked_frame(bar: &mut ControlBar, renderer: &Renderer, now: Instant) -> Option<bool> {
+        bar.needs_frame(now).then(|| {
+            let due = bar.slot_due;
+            assert!(bar.frame(renderer, now, 0, 0.0).is_ok());
+            bar.slot_due != due
+        })
+    }
+
+    /// The bar's entrance ends at a frame that shows it whole and in place.
     #[test]
-    fn the_record_bar_its_buttons_and_its_tooltip_come_to_rest() {
+    fn the_record_bar_comes_to_rest_whole() {
         let renderer = software_renderer();
-        // One frame at `now`: whether the bar painted, once it asked.
-        let frame = |bar: &mut ControlBar, now: Instant| {
-            bar.needs_frame(now).then(|| {
-                let due = bar.slot_due;
-                assert!(bar.frame(&renderer, now, 0, 0.0).is_ok());
-                bar.slot_due != due
-            })
-        };
         snip_render::assert_last_frame_is_settled(
             "the record bar's entrance",
             Duration::from_millis(900),
@@ -2840,10 +2841,17 @@ mod tests {
                 (bar, t0)
             },
             |bar, now| {
-                frame(bar, now)?;
+                asked_frame(bar, &renderer, now)?;
                 Some((bar.placed.alpha, bar.placed.y == bar.origin.y))
             },
         );
+    }
+
+    /// A button's blend ends at a frame that paints it done, not a step short of it until
+    /// the clock's next second.
+    #[test]
+    fn a_record_bar_button_is_painted_where_its_blend_ends() {
+        let renderer = software_renderer();
         snip_render::assert_last_frame_is_settled(
             "the record bar's Stop button",
             Duration::from_millis(600),
@@ -2854,12 +2862,18 @@ mod tests {
                 ((bar, false), now)
             },
             |(bar, settled), now| {
-                if frame(bar, now)? {
+                if asked_frame(bar, &renderer, now)? {
                     *settled = !bar.anims.running(now);
                 }
                 Some(*settled)
             },
         );
+    }
+
+    /// The tooltip's fade in ends at a frame that shows it whole.
+    #[test]
+    fn the_record_bar_s_tooltip_comes_to_rest_whole() {
+        let renderer = software_renderer();
         snip_render::assert_last_frame_is_settled(
             "the record bar's tooltip",
             Duration::from_millis(600),
@@ -2888,7 +2902,7 @@ mod tests {
                 (bar, now)
             },
             |bar, now| {
-                frame(bar, now)?;
+                asked_frame(bar, &renderer, now)?;
                 Some(bar.tip.as_ref().is_some_and(|(_, l)| l.whole()))
             },
         );
