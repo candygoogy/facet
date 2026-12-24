@@ -2,11 +2,12 @@
 //! of its folder, so an editor's several writes give one re-read. What happens to the other
 //! files there, such as the writer's own temporary, is not reported.
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::{
@@ -19,28 +20,26 @@ use windows::core::PCWSTR;
 /// The quiet time after the last notification before the change is reported.
 const SETTLE: Duration = Duration::from_millis(100);
 
-/// The settings file as last seen: when it was written and its length, `None` without one.
+/// The settings file as last seen: what it holds, or why that could not be read.
 struct Seen {
     file: PathBuf,
-    stamp: Option<(SystemTime, u64)>,
+    holds: Result<Vec<u8>, ErrorKind>,
 }
 
 impl Seen {
     fn new(file: &Path) -> Seen {
-        let mut seen = Seen {
+        Seen {
             file: file.to_path_buf(),
-            stamp: None,
-        };
-        seen.changed();
-        seen
+            holds: std::fs::read(file).map_err(|e| e.kind()),
+        }
     }
 
-    /// Whether the file is another than at the last look.
+    /// Whether the file holds something else than at the last look; one that is there and
+    /// cannot be read may.
     fn changed(&mut self) -> bool {
-        let now = std::fs::metadata(&self.file)
-            .ok()
-            .and_then(|m| Some((m.modified().ok()?, m.len())));
-        std::mem::replace(&mut self.stamp, now) != now
+        let now = std::fs::read(&self.file).map_err(|e| e.kind());
+        let before = std::mem::replace(&mut self.holds, now);
+        before != self.holds || !matches!(self.holds, Ok(_) | Err(ErrorKind::NotFound))
     }
 }
 
@@ -181,6 +180,7 @@ impl Offset for windows::Win32::Foundation::WAIT_EVENT {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
 
     /// Only the settings file's own changes count, each once: not the writer's temporary
     /// beside it, which comes and goes with a write the file does not take.
@@ -197,6 +197,24 @@ mod tests {
         std::fs::write(&tmp, "ab").expect("temporary");
         assert!(!seen.changed());
         std::fs::rename(&tmp, &file).expect("replaced");
+        assert!(seen.changed() && !seen.changed());
+        // As long as the old one, and as old: a copy put back does that.
+        let written = std::fs::metadata(&file).and_then(|m| m.modified());
+        std::fs::write(&tmp, "cd").expect("temporary");
+        let opened = std::fs::File::options().write(true).open(&tmp);
+        opened
+            .and_then(|f| f.set_modified(written?))
+            .expect("the old time");
+        std::fs::rename(&tmp, &file).expect("replaced");
+        assert!(seen.changed() && !seen.changed());
+        // One that cannot be read may say anything, and so may the next that can.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .expect("held");
+        assert!(seen.changed() && seen.changed());
+        drop(held);
         assert!(seen.changed() && !seen.changed());
         std::fs::remove_file(&file).expect("removed");
         assert!(seen.changed() && !seen.changed());
