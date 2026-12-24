@@ -611,7 +611,10 @@ pub(crate) fn run(
                 {
                     m.landed(sample.position, sample.extent - sample.position < 0.5);
                 }
-                let guide = sample.report.guide(crop);
+                let mut guide = sample.report.guide(crop);
+                if let (Some(t), Some(new)) = (&taken, &mut guide) {
+                    rows::keep_identities((&t.guide, &t.frame), (new, &sample.frame), crop.width());
+                }
                 // A picture that shows whole but blank may still be loading: it gets its
                 // time, by hand too, and is then taken as it is.
                 let now = run_time(clock, hidden);
@@ -1386,6 +1389,7 @@ fn live_with<F: FrameSource>(
 }
 
 mod places;
+mod rows;
 
 #[cfg(test)]
 mod hidden;

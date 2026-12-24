@@ -48,6 +48,11 @@ struct Rolled {
     scrolls: Vec<(Instant, usize, usize)>,
     notch: usize,
     hand: Hand,
+    /// A list that builds a row again, under a new identity, each time it comes into view:
+    /// how often it has, and whether it is in view, by its place in `on_page`.
+    rebuilds: Option<Vec<(u64, bool)>>,
+    /// What the page shows from a moment on, when it changes.
+    then: Option<(Instant, Vec<u8>)>,
 }
 
 fn put(rows: &mut [u8], f: &Floating) {
@@ -128,6 +133,8 @@ impl Rolled {
             scrolls,
             notch: 48 + seed % 25,
             hand,
+            rebuilds: None,
+            then: None,
         }
     }
 
@@ -179,9 +186,16 @@ impl Page for Rolled {
                 control: 0,
             }
         };
-        let own = self.on_page.iter().map(|p| {
+        for (row, p) in self.rebuilds.iter_mut().flatten().zip(&self.on_page) {
+            let shows = p.y.start < at + VH && at < p.y.end;
+            row.0 += u64::from(shows && !row.1);
+            row.1 = shows;
+        }
+        let own = self.on_page.iter().enumerate().map(|(i, p)| {
             let (top, bottom) = (p.y.start as i32, p.y.end as i32);
-            part(p.id, &p.x, top - at as i32, bottom - at as i32, p.media)
+            let built = self.rebuilds.as_ref().map_or(0, |rows| rows[i].0);
+            let id = p.id + 1000 * built;
+            part(id, &p.x, top - at as i32, bottom - at as i32, p.media)
         });
         let over = self.floating.iter().filter(|f| f.shows.contains(&at));
         let over = over.map(|f| part(f.id, &f.x, f.y.start as i32, f.y.end as i32, true));
@@ -200,6 +214,9 @@ impl Page for Rolled {
 
     fn frame(&mut self) -> Option<Vec<u8>> {
         self.pass(8);
+        if let Some((_, body)) = self.then.take_if(|t| t.0 <= self.now.get()) {
+            self.body = body;
+        }
         let (at, stop) = self.place();
         let mut frame = self.body[at * VW * 4..][..VH * VW * 4].to_vec();
         for p in self.on_page.iter().filter(|p| !p.media && p.repaints) {
@@ -374,6 +391,167 @@ fn a_floating_picture_whose_place_goes_under_a_bar_never_stays() {
         height == 20 + VH || rows[62 * VW * 4..70 * VW * 4] == own,
         "{height} rows with a stale picture"
     );
+}
+
+/// A list of eight rows of 30, each with a text and an avatar; `rows` says which stand in it.
+/// With `text` or `avatars` alike, every row has the same.
+fn list(rows: [u32; 8], text: bool, avatars: bool) -> Vec<u8> {
+    let mut body = Vec::new();
+    for row in rows {
+        for (y, x) in (0..30u32).flat_map(|y| (0..VW as u32).map(move |x| (y, x))) {
+            let avatar = (4..24).contains(&x) && (5..25).contains(&y);
+            let alike = if avatar { avatars } else { text };
+            let of = if alike { 7 } else { row };
+            body.extend(((of * 4000 + y * 50 + x) * 37).to_le_bytes());
+        }
+    }
+    body
+}
+
+/// The user flicks past a whole view of a list, turns back a little and goes on to its end.
+/// The list drops the rows that leave the view and builds them again under new identities;
+/// with `then` it shows something else by the time the user is back.
+fn flick_and_turn_back(body: &[u8], then: Option<Vec<u8>>) -> (usize, Vec<u8>) {
+    let hand = Hand {
+        auto: false,
+        glide: 0,
+    };
+    let mut page = Rolled::new(0, hand);
+    page.floating.clear();
+    (page.total, page.limit) = (240, 1000);
+    page.body = body.to_vec();
+    // The third row's avatar is cut off where the first view ends.
+    page.on_page = (0..8)
+        .map(|i| OnPage {
+            id: 20 + i,
+            x: 4..24,
+            y: i as usize * 30 + 5..i as usize * 30 + 25,
+            media: true,
+            repaints: false,
+        })
+        .collect();
+    page.rebuilds = Some(vec![(0, false); 8]);
+    let ms = Duration::from_millis;
+    let stops = [0, 130, 40, 90, 140, 160];
+    page.scrolls = (1..stops.len())
+        .map(|i| (page.start + ms(REST * i as u64), stops[i - 1], stops[i]))
+        .collect();
+    page.then = then.map(|body| (page.start + ms(REST + REST / 2), body));
+    let mut clock = Fixed {
+        now: Rc::clone(&page.now),
+        script: vec![(page.start + ms(REST * 7), Control::Done)],
+    };
+    let (_tx, rx) = channel();
+    let options = Options {
+        auto: false,
+        max_height: 1000,
+    };
+    let mut lost = 0;
+    let outcome = run(&mut page, &mut clock, &rx, options, &mut |e| {
+        lost += usize::from(matches!(e, ScrollEvent::Say(line) if line == HAND_LOST));
+    });
+    (lost, outcome.picture.expect("a picture").bgra)
+}
+
+#[test]
+fn turning_back_finds_the_place_on_a_list_that_builds_its_rows_again() {
+    for (text, avatars) in [(false, false), (false, true), (true, false), (true, true)] {
+        let body = list([0, 1, 2, 3, 4, 5, 6, 7], text, avatars);
+        let (lost, rows) = flick_and_turn_back(&body, None);
+        assert_eq!(lost, 1, "the flick lost the place once");
+        assert_eq!(
+            rows.len() / (VW * 4),
+            240,
+            "alike: text {text}, avatars {avatars}"
+        );
+        assert!(rows == body, "alike: text {text}, avatars {avatars}");
+    }
+}
+
+/// While the user was away the list got a new row on top, or lost one: every row that comes
+/// back stands where another one stood. Whatever is joined is one of the two lists.
+#[test]
+fn a_list_that_changed_meanwhile_is_never_joined_to_what_it_was() {
+    for (text, avatars) in [(false, false), (false, true), (true, false), (true, true)] {
+        let body = list([0, 1, 2, 3, 4, 5, 6, 7], text, avatars);
+        for now in [
+            [9, 0, 1, 2, 3, 4, 5, 6],
+            [0, 2, 3, 4, 5, 6, 7, 8],
+            [0, 1, 3, 4, 5, 6, 7, 8],
+        ] {
+            let then = list(now, text, avatars);
+            let (_, rows) = flick_and_turn_back(&body, Some(then.clone()));
+            assert!(
+                rows == body[..rows.len()] || rows == then[..rows.len()],
+                "{now:?}, alike: text {text}, avatars {avatars}"
+            );
+        }
+    }
+}
+
+/// Which identity a part of the next view gets, `by` rows further down the page.
+#[test]
+fn a_part_keeps_its_identity_by_its_place_on_the_page() {
+    let part = |id, x: Range<i32>, y: Range<i32>| Part {
+        id,
+        x,
+        y,
+        media: true,
+    };
+    let old = Guide {
+        position: 100.0,
+        extent: 1000.0,
+        parts: vec![
+            part(1, 0..10, 0..20),
+            part(2, 0..10, 40..60),
+            part(3, 20..30, 0..8),
+        ],
+    };
+    let page: Vec<u8> = (0..VW * 300)
+        .flat_map(|i| (i as u32 * 37).to_le_bytes())
+        .collect();
+    let frame = |at: usize| page[at * VW * 4..][..VH * VW * 4].to_vec();
+    let ids = |by: usize, parts, shows: usize| {
+        let mut new = Guide {
+            position: 100.0 + by as f64,
+            extent: 1000.0,
+            parts,
+        };
+        let (was, now) = (frame(0), frame(shows));
+        rows::keep_identities((&old, &was), (&mut new, &now), VW as u32);
+        new.parts.iter().map(|p| p.id).collect::<Vec<_>>()
+    };
+    let at = |id, y: Range<i32>| part(id, 0..10, y);
+    assert_eq!(ids(30, vec![at(9, 10..30)], 30), [2], "built again");
+    assert_eq!(
+        ids(30, vec![at(9, 10..30)], 31),
+        [9],
+        "shows something else"
+    );
+    assert_eq!(ids(30, vec![at(9, 10..31)], 30), [9], "another box");
+    assert_eq!(
+        ids(30, vec![at(9, 40..60)], 30),
+        [9],
+        "at its place in the view"
+    );
+    let two = vec![at(8, 10..30), at(9, 10..30)];
+    assert_eq!(ids(30, two, 30), [8, 9], "either could be it");
+    assert_eq!(
+        ids(30, vec![at(1, 10..30)], 30),
+        [1],
+        "it is there and moved"
+    );
+    assert_eq!(
+        ids(30, vec![part(3, 20..30, -4..4)], 30),
+        [3],
+        "a bar that slides"
+    );
+    let bar = vec![part(3, 20..30, 0..8)];
+    assert_eq!(ids(90, bar, 90), [3], "a bar that stays, a view further on");
+    // Row 1 has left the view, and its element now stands for a row further down.
+    let ids = ids(30, vec![at(2, 10..30), at(1, 60..80)], 30);
+    assert_eq!(ids[0], 2);
+    assert!(![1, 2, 3].contains(&ids[1]), "a row of its own");
 }
 
 /// What each report says of a picture that shows at rows 50 to 60 of a view of 80, joined at
