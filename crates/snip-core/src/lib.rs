@@ -22,8 +22,6 @@ mod prefix_warm;
 mod preview_window;
 mod record_flow;
 mod scan_state;
-// The scrolling capture's decisions; the session that runs them is not wired yet.
-#[allow(dead_code)]
 mod scroll_bar_window;
 mod scroll_border_window;
 mod scroll_flow;

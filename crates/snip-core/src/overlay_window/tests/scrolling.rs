@@ -61,4 +61,25 @@ fn picking_another_mode_ends_scrolling() {
         matches!(result, OverlayResult::Copy(Region::Rect(r), None) if r == rect(30, 100, 230, 190)),
         "{result:?}"
     );
+    // A plain capture's mode is what the next one starts with.
+    assert_eq!(overlay.last_choices(), Some((Mode::Rectangle, false)));
+}
+
+/// Scrolling is picked for one capture: what the next capture starts with stays as it was
+/// (here: nothing remembered yet, though this one began in Window mode), not the rectangle
+/// a scrolling part is picked as.
+#[test]
+fn picking_scrolling_does_not_change_the_remembered_mode() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
+    show_grey(&mut overlay, &layout, Mode::Window, false);
+    overlay
+        .state
+        .borrow_mut()
+        .activate(ControlId::ModeScrolling);
+    overlay.state.borrow_mut().on_down(at(30, 100));
+    overlay.state.borrow_mut().on_move(at(130, 140), true);
+    overlay.state.borrow_mut().on_up(at(229, 189));
+    let (result, _) = overlay.take_result().expect("a result");
+    assert!(matches!(result, OverlayResult::Scroll(_)), "{result:?}");
+    assert_eq!(overlay.last_choices(), None);
 }

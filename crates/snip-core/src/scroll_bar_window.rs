@@ -7,7 +7,8 @@
 //! It enters and leaves with the bars' popup motion ([`BAR`]: a fade and an 8 DIP slide from
 //! the part's side), by moving and fading the window on the compositor's clock, never
 //! repainting for it. It is painted whole whenever what it shows changes (the height, who
-//! scrolls, a hover).
+//! scrolls), and its buttons look as the record bar's do: a hover blends in and out
+//! ([`BarAnimations`]) and a button shows pressed while the mouse button is down on it.
 //!
 //! While it shows it also hears the mouse wheel (raw input, wherever the focus is): a turn
 //! of the user's own wheel with the pointer over the part is the user taking over. Facet's
@@ -26,9 +27,9 @@ use snip_geometry::{Point, Rect, dip_to_px};
 use snip_render::contrast::accent_for_theme;
 use snip_render::window::transient::{self, Frame, Host, Placement};
 use snip_render::{
-    BAR, Backdrop, Bar, BarResponse, ControlId, Motion, Presence, Renderer, SCROLL_BAR_NAME,
-    ScrollBarState, ScrollBarView, ScrollWho, Surface, TIP, TOOLBAR_SLIDE_DIP, Tooltip,
-    paint_scroll_bar, paint_tooltip_with, scroll_bar, tooltip_for,
+    BAR, Backdrop, Bar, BarAnimations, BarResponse, ControlId, ControlState, Presence, Renderer,
+    SCROLL_BAR_NAME, ScrollBarState, ScrollBarView, ScrollWho, Surface, TIP, TOOLBAR_SLIDE_DIP,
+    Tooltip, paint_scroll_bar, paint_tooltip_with, scroll_bar, tooltip_for,
 };
 use snip_win::announce::{self, Description, Urgency};
 use snip_win::{WinError, animations_enabled, is_dark_mode};
@@ -245,8 +246,14 @@ struct Inner {
     tracking: bool,
     /// Where the pointer is over the bar, in its coordinates.
     pointer: Option<Point>,
-    /// The button the left button went down on.
+    /// The button the left button went down on: it shows pressed.
     pressed: Option<ControlId>,
+    /// Whether that button was switched on, to give it back on release.
+    pressed_checked: bool,
+    /// The buttons' blends from one look to the next.
+    anims: BarAnimations,
+    /// A blend ran at the last frame: one more paint shows its end.
+    blending: bool,
     /// Entering, shown or leaving.
     presence: Presence,
     /// The window's top-left at rest, on the virtual desktop.
@@ -309,6 +316,10 @@ impl ScrollBar {
             .at(now)
             .map_or((1.0, 1.0), |a| (a.opacity, a.slide));
         let placed = placement(opacity, slide, above, rect.top, scale);
+        let mut anims = BarAnimations::new(animations_enabled());
+        anims.bar_at_once(&bar);
+        // The looks the first change blends from.
+        anims.update(&bar, None, now);
         let mut host = Host::new(renderer, CLASS, NAME, Some(wndproc), rect, false)?;
         // On error, dropping `host` destroys the window.
         let surface = host.place(rect.translate(0, placed.y - rect.top), opacity, NAME, dark)?;
@@ -326,6 +337,9 @@ impl ScrollBar {
                 tracking: false,
                 pointer: None,
                 pressed: None,
+                pressed_checked: false,
+                anims,
+                blending: false,
                 presence,
                 origin: Point {
                     x: rect.left,
@@ -356,7 +370,7 @@ impl ScrollBar {
             if let Some(target) = inner.host.target_mut() {
                 let _ = target.frame_ready();
             }
-            paint(&mut inner)?;
+            paint(&mut inner, now)?;
         }
         transient::show(hwnd);
         if announce::clients_listening() {
@@ -392,9 +406,7 @@ impl ScrollBar {
             announce::announce(self.hwnd, text, Urgency::Polite);
         }
         relay(&mut inner);
-        if let Err(e) = paint(&mut inner) {
-            warn!("scroll bar: cannot paint: {e}");
-        }
+        changed(&mut inner, Instant::now());
     }
 
     /// Starts its leave; the window hides itself at the end ([`ScrollBar::is_open`]).
@@ -402,7 +414,7 @@ impl ScrollBar {
         if let Ok(mut inner) = self.shared.inner.try_borrow_mut() {
             let now = Instant::now();
             inner.presence.set(false, now);
-            inner.pressed = None;
+            release(&mut inner);
             rest_on(&mut inner, self.hwnd, None, now);
             // The run is over: the wheel is nobody's business any more, and the next
             // capture's overlay registers its own.
@@ -440,8 +452,11 @@ impl ScrollBar {
         if !needs_frame(&inner, now) {
             return;
         }
-        if std::mem::take(&mut inner.stale)
-            && let Err(e) = paint(&mut inner)
+        // While a button blends every frame is painted, and one more for its end.
+        let blending = inner.anims.running(now);
+        let was_blending = std::mem::replace(&mut inner.blending, blending);
+        if (std::mem::take(&mut inner.stale) || blending || was_blending)
+            && let Err(e) = paint(&mut inner, now)
         {
             warn!("scroll bar: cannot paint: {e}");
         }
@@ -466,10 +481,13 @@ impl ScrollBar {
     }
 }
 
-/// Whether the bar moves, has just left, or owes a paint, its own or its tooltip's.
+/// Whether the bar moves, has just left, blends a button, or owes a paint, its own or its
+/// tooltip's.
 fn needs_frame(inner: &Inner, now: Instant) -> bool {
     !inner.gone
         && (inner.stale
+            || inner.blending
+            || inner.anims.running(now)
             || inner.presence.at(now).is_some()
             || !inner.presence.shown()
             || inner.tip_due
@@ -611,15 +629,66 @@ impl Drop for ScrollBar {
     }
 }
 
-/// Lays the bar out again for the state it shows, with the pointer where it was.
+/// Lays the bar out again for the state it shows, with the pointer where it was and the
+/// pressed button still pressed.
 fn relay(inner: &mut Inner) {
     let (bar, _) = layout(inner.zone, inner.area, inner.scale, &inner.state);
     inner.bar = bar;
     let at = inner.pointer;
     inner.bar.hover(at);
+    if let Some(id) = inner.pressed {
+        inner.pressed_checked = press_look(&mut inner.bar, id);
+    }
 }
 
-fn paint(inner: &mut Inner) -> Result<(), WinError> {
+/// Shows the button `id` pressed, as the record bar does while the mouse button is down on
+/// one. Whether it was switched on: [`release_look`] gives that back.
+fn press_look(bar: &mut Bar, id: ControlId) -> bool {
+    let Some(c) = bar
+        .controls
+        .iter_mut()
+        .find(|c| c.id == id && c.state != ControlState::Disabled)
+    else {
+        return false;
+    };
+    let checked = c.state == ControlState::Checked;
+    c.state = ControlState::Pressed;
+    checked
+}
+
+/// The pressed button `id` is let go: switched on again if it was (`checked`), else plain
+/// or under the pointer `at`.
+fn release_look(bar: &mut Bar, id: ControlId, checked: bool, at: Option<Point>) {
+    if let Some(c) = bar.controls.iter_mut().find(|c| c.id == id)
+        && c.state == ControlState::Pressed
+    {
+        c.state = if checked {
+            ControlState::Checked
+        } else {
+            ControlState::Normal
+        };
+    }
+    bar.hover(at);
+}
+
+/// Lets go of the pressed button, if one is.
+fn release(inner: &mut Inner) -> Option<ControlId> {
+    let id = inner.pressed.take()?;
+    let at = inner.pointer;
+    release_look(&mut inner.bar, id, inner.pressed_checked, at);
+    changed(inner, Instant::now());
+    Some(id)
+}
+
+/// The bar looks different now (a hover, a press, another state): its buttons blend into
+/// the new look over the next frames.
+fn changed(inner: &mut Inner, now: Instant) {
+    inner.anims.update(&inner.bar, None, now);
+    inner.stale = true;
+}
+
+fn paint(inner: &mut Inner, now: Instant) -> Result<(), WinError> {
+    let motion = inner.anims.motion(now);
     let Inner {
         host,
         bar,
@@ -638,7 +707,7 @@ fn paint(inner: &mut Inner) -> Result<(), WinError> {
         accent: accent_for_theme(*dark),
         surface: *surface,
         focus: None,
-        motion: &Motion::SETTLED,
+        motion: &motion,
     };
     let mut p = target.begin()?;
     // Clear: Windows' material shows through wherever the bar paints nothing.
@@ -713,7 +782,9 @@ fn handle(
     match msg {
         // Not used up: Windows cleans the report up in its default handling.
         WM_INPUT => {
-            let user = wheel_turned(lp) && pointer_over(inner.zone);
+            // A turn with the pointer on the bar itself moves nothing in the page.
+            let bar = inner.bar.rect.translate(inner.origin.x, inner.origin.y);
+            let user = wheel_turned(lp) && pointer_over(inner.zone) && !pointer_over(bar);
             (false, user.then_some(BarAction::UserScrolled))
         }
         WM_MOUSEMOVE => {
@@ -731,11 +802,10 @@ fn handle(
             let p = client_point(lp);
             inner.pointer = Some(p);
             let over = tip_target(&inner.bar, p);
-            rest_on(&mut inner, hwnd, over, Instant::now());
-            if inner.bar.hover(Some(p))
-                && let Err(e) = paint(&mut inner)
-            {
-                warn!("scroll bar: cannot paint: {e}");
+            let now = Instant::now();
+            rest_on(&mut inner, hwnd, over, now);
+            if inner.bar.hover(Some(p)) {
+                changed(&mut inner, now);
             }
             (true, None)
         }
@@ -749,17 +819,20 @@ fn handle(
         WM_MOUSELEAVE => {
             inner.tracking = false;
             inner.pointer = None;
-            inner.pressed = None;
-            rest_on(&mut inner, hwnd, None, Instant::now());
-            if inner.bar.hover(None)
-                && let Err(e) = paint(&mut inner)
-            {
-                warn!("scroll bar: cannot paint: {e}");
+            let now = Instant::now();
+            rest_on(&mut inner, hwnd, None, now);
+            if release(&mut inner).is_none() && inner.bar.hover(None) {
+                changed(&mut inner, now);
             }
             (true, None)
         }
         WM_LBUTTONDOWN => {
+            release(&mut inner);
             inner.pressed = button_at(&inner.bar, client_point(lp));
+            if let Some(id) = inner.pressed {
+                inner.pressed_checked = press_look(&mut inner.bar, id);
+                changed(&mut inner, Instant::now());
+            }
             // A press takes the tooltip away, as on every bar; Narrator keeps the button.
             inner.tip_due = false;
             inner.tip_presence.set(false, Instant::now());
@@ -769,7 +842,7 @@ fn handle(
         }
         WM_LBUTTONUP => {
             let p = client_point(lp);
-            let pressed = inner.pressed.take();
+            let pressed = release(&mut inner);
             let action = match inner.bar.click(p) {
                 BarResponse::Activated(id) if pressed == Some(id) => action_of(id),
                 _ => None,
@@ -783,7 +856,8 @@ fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snip_render::ScrollWho;
+    use snip_render::{Motion, ScrollWho};
+    use std::time::Duration;
 
     fn state(height: u32, who: ScrollWho) -> ScrollBarState {
         ScrollBarState {
@@ -937,5 +1011,77 @@ mod tests {
         assert_eq!((start.alpha, start.y), (0, 208 + slide));
         let rest = placement(1.0, 1.0, true, 908, 150);
         assert_eq!((rest.alpha, rest.y), (255, 908));
+    }
+
+    /// As on the record bar: a button shows pressed while the mouse button is down on it
+    /// and goes back to what it was (the Auto switch to switched on), and a change of look
+    /// blends instead of jumping.
+    #[test]
+    fn a_button_shows_pressed_and_its_look_blends() {
+        let zone = Rect {
+            left: 400,
+            top: 300,
+            right: 1400,
+            bottom: 900,
+        };
+        let area = Rect {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        let (mut bar, _) = layout(zone, area, 100, &state(1200, ScrollWho::Facet));
+        let look = |bar: &Bar, id| bar.controls.iter().find(|c| c.id == id).map(|c| c.state);
+        // Facet scrolls: the Auto switch is on. Pressed, then on again.
+        let auto = look(&bar, ControlId::ScrollAuto);
+        assert_eq!(auto, Some(ControlState::Checked));
+        let was_on = press_look(&mut bar, ControlId::ScrollAuto);
+        assert!(was_on);
+        assert_eq!(
+            look(&bar, ControlId::ScrollAuto),
+            Some(ControlState::Pressed)
+        );
+        release_look(&mut bar, ControlId::ScrollAuto, was_on, None);
+        assert_eq!(look(&bar, ControlId::ScrollAuto), auto);
+        // Done is a plain button: pressed, then under the pointer that is still on it.
+        let centre = bar
+            .controls
+            .iter()
+            .find(|c| c.id == ControlId::ScrollDone)
+            .map(|c| Point {
+                x: (c.rect.left + c.rect.right) / 2,
+                y: (c.rect.top + c.rect.bottom) / 2,
+            });
+        let was_on = press_look(&mut bar, ControlId::ScrollDone);
+        assert!(!was_on);
+        assert_eq!(
+            look(&bar, ControlId::ScrollDone),
+            Some(ControlState::Pressed)
+        );
+        release_look(&mut bar, ControlId::ScrollDone, was_on, centre);
+        assert_eq!(
+            look(&bar, ControlId::ScrollDone),
+            Some(ControlState::Hovered)
+        );
+        // From hovered to plain the button blends for a moment, then rests.
+        let start = Instant::now();
+        let mut anims = BarAnimations::new(true);
+        anims.bar_at_once(&bar);
+        anims.update(&bar, None, start);
+        assert!(!anims.running(start));
+        bar.hover(None);
+        anims.update(&bar, None, start);
+        let soon = start + Duration::from_millis(20);
+        assert!(anims.running(soon));
+        assert_ne!(anims.motion(soon), Motion::SETTLED);
+        let later = start + Duration::from_secs(2);
+        assert!(!anims.running(later));
+        // With Windows' animations off nothing blends.
+        let mut still = BarAnimations::new(false);
+        still.bar_at_once(&bar);
+        still.update(&bar, None, start);
+        bar.hover(centre);
+        still.update(&bar, None, start);
+        assert!(!still.running(soon));
     }
 }

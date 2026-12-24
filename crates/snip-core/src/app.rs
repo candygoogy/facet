@@ -4066,6 +4066,9 @@ impl App {
             || self.tray_menu.as_ref().is_some_and(TrayMenuWindow::is_open)
             || self.pin_menu.as_ref().is_some_and(|m| m.1.is_open())
             || self.recorder.active()
+            // A scrolling capture: its bar and border draw with the renderer, and its
+            // frames come from a device on the renderer's graphics card.
+            || self.scroll.is_some()
     }
 
     /// Sets or kills [`IDLE_TRIM_TIMER`] as [`IdleTrim::on_turn`] says. Only a few fields

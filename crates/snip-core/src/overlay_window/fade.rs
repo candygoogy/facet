@@ -450,7 +450,12 @@ impl State {
         // own.
         match &session.mode {
             SessionMode::Snip { quick_markup, .. } => {
-                self.last_choices = Some((session.bar.mode, *quick_markup));
+                // Scrolling is picked for one capture. Its part is picked as a rectangle,
+                // but that is not a mode the user chose: what the next capture starts
+                // with stays as it was.
+                if !session.bar.scrolling() {
+                    self.last_choices = Some((session.bar.mode, *quick_markup));
+                }
             }
             SessionMode::Record { .. }
             | SessionMode::Extractor {
