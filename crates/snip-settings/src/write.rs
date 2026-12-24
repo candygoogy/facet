@@ -64,7 +64,7 @@ pub enum WriteError {
     /// The file is no TOML, so nobody can tell what an edit would change; it stays as it is.
     #[error("the settings file is not valid TOML")]
     Broken,
-    /// Another program kept writing the file; its text stays.
+    /// Another program kept writing the file, or gave the key another value; its text stays.
     #[error("the settings file keeps being changed by another program")]
     Changed,
     /// The edited text would not read back (or `ok` refused it), or the one value could not
@@ -82,7 +82,8 @@ pub enum WriteError {
 /// A program that writes the file without the lock (an editor, a test harness) while the
 /// copy is flushed keeps its write: the file is read again before the rename, and one that
 /// changed is not replaced. A write that fails is tried [`TRIES`] times on what the file
-/// then says, and is over when this returns. Returns the settings as written.
+/// then says, unless one of the keys got another value there meanwhile, and is over when this
+/// returns. Returns the settings as written.
 pub fn write_values(
     path: &Path,
     edits: &[Edit],
@@ -100,9 +101,9 @@ fn write_values_with(
     mut flushed: impl FnMut(),
 ) -> Result<Settings, WriteError> {
     let _lock = crate::lock::take(path);
-    let mut tries = 1;
+    let (mut tries, mut first) = (1, None);
     loop {
-        match write_once(path, edits, &ok, &mut flushed) {
+        match write_once(path, edits, &ok, &mut first, &mut flushed) {
             Err(e) if tries < TRIES && !matches!(e, WriteError::WouldNotRead) => {
                 tries += 1;
                 std::thread::sleep(PAUSE);
@@ -116,6 +117,7 @@ fn write_once(
     path: &Path,
     edits: &[Edit],
     ok: &impl Fn(&Settings) -> bool,
+    first: &mut Option<Vec<Option<Value>>>,
     flushed: &mut impl FnMut(),
 ) -> Result<Settings, WriteError> {
     let before = read_text(path)?;
@@ -124,6 +126,19 @@ fn write_once(
     // with identical bytes.
     if before.1 && text == before.0 {
         return Ok(settings);
+    }
+    // What the edited keys said at the first try: a newer value is not replaced.
+    let table = table_of(&before.0).unwrap_or_default();
+    let says: Vec<Option<Value>> = edits
+        .iter()
+        .map(
+            |(Edit::Set { section, key, .. } | Edit::Remove { section, key })| {
+                table.get(*section)?.get(key).cloned()
+            },
+        )
+        .collect();
+    if *first.get_or_insert_with(|| says.clone()) != says {
+        return Err(WriteError::Changed);
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(WriteError::Io)?;
@@ -218,7 +233,7 @@ fn table_of(text: &str) -> Option<Table> {
 }
 
 /// What `text` says once `edit` is made: that value changed and nothing else.
-fn wanted(text: &str, edit: &Edit) -> Option<Table> {
+pub(crate) fn wanted(text: &str, edit: &Edit) -> Option<Table> {
     let mut table = table_of(text)?;
     match edit {
         Edit::Set {
@@ -684,6 +699,36 @@ mod tests {
         assert_eq!(after, format!("{outside}last_tool = \"pen\"\n"));
         assert_eq!(got.screenshots.mode, ModeName::Window);
         assert_eq!(files(&dir), ["settings.toml"], "no temporary file left");
+    }
+
+    /// A key that another program gives a value of its own during the call keeps it: the
+    /// older choice is refused.
+    #[test]
+    fn a_key_changed_during_the_call_keeps_the_newer_value() {
+        let dir = scratch("overtaken");
+        let file = dir.join("settings.toml");
+        let outside = "[recording]\nmicrophone = false\n";
+        for before in ["[recording]\n", "[recording]\nmicrophone = true\n"] {
+            std::fs::write(&file, before).expect("seed");
+            let edits = [
+                set("recording", "microphone", "true"),
+                set("recording", "fps", "30"),
+            ];
+            let mut once = Some(());
+            let r = write_values_with(
+                &file,
+                &edits,
+                |_| true,
+                || {
+                    if once.take().is_some() {
+                        std::fs::write(&file, outside).expect("outside write");
+                    }
+                },
+            );
+            let after = std::fs::read_to_string(&file).expect("read back");
+            assert_eq!(after, outside, "{r:?}");
+            assert!(matches!(r, Err(WriteError::Changed)));
+        }
     }
 
     /// A file that is no TOML, and one whose only `[general]` stands inside a note, are
