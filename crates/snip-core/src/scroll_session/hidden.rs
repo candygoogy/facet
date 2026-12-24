@@ -1356,16 +1356,34 @@ fn the_shield_takes_the_pointers_place_and_hands_a_wheel_turn_on() {
     // sends it to the window under the pointer.
     let turn = WPARAM((((-120i16) as u16 as u32) << 16) as usize);
     let place = LPARAM((((at.y as u16 as u32) << 16) | (at.x as u16 as u32)) as isize);
+    let sent = Instant::now();
     // SAFETY: posts to the test's own window.
     unsafe {
-        let _ = PostMessageW(Some(shield.hwnd()), WM_MOUSEWHEEL, turn, place);
+        PostMessageW(Some(shield.hwnd()), WM_MOUSEWHEEL, turn, place)
+            .expect("the turn to the shield");
     }
-    run(1200);
+    // Waited for, not looked at after a fixed time: on a busy PC the page was once seen to
+    // move only 1.5 s after it had the turn. A turn that is lost still fails below.
+    while truth(edge.hwnd).is_some_and(|t| t.sy <= before)
+        && sent.elapsed() < Duration::from_secs(10)
+    {
+        run(20);
+    }
+    let took = sent.elapsed().as_millis();
     let after = truth(edge.hwnd).expect("the page's own word").sy;
     println!(
-        "shield: told {} time(s); the page went from {before} to {after} px",
+        "shield: told {} time(s); the page went from {before} to {after} px, seen after {took} ms",
         told.get()
     );
+    let (at, to, posted) = crate::scroll_shield_window::tests::HANDED_ON
+        .get()
+        .expect("the shield got the turn and handed it on");
+    println!(
+        "shield: handed on after {} ms, taken: {posted}",
+        at.duration_since(sent).as_millis()
+    );
+    assert_eq!(to, page, "the turn goes to the page's window");
+    assert!(posted, "Windows took the turn for the page");
     assert_eq!(told.get(), 1, "the run is told once");
     assert_eq!(under(), page, "taken down, the place is the page's again");
     assert!(after > before, "the user's turn did not reach the page");
