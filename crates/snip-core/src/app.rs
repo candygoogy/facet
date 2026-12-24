@@ -242,9 +242,6 @@ const LAYOUT_SETTLE: Duration = Duration::from_secs(1);
 /// The hidden window's timer that asks for the session's notices again
 /// ([`App::watch_the_session`]).
 const SESSION_TIMER: usize = 0x5353;
-/// How many looks may leave open whether the session is locked before that counts as
-/// unlocked: with the waits of [`snip_win::session_notice_retry`], 31 seconds.
-const UNKNOWN_LOOKS: u32 = 5;
 /// The hidden window's timer that reads a settings file once more that could not be read
 /// ([`App::settings_failed`]).
 const SETTINGS_TIMER: usize = 0x5354;
@@ -375,7 +372,7 @@ pub struct Options {
     /// ([`snip_win::full_screen_game_monitor`] in the product; [`no_full_screen`] in tests,
     /// so what the user has in front never changes what a test sees).
     pub full_screen_check: fn() -> FullScreenCheck,
-    /// Reads whether the session is locked, at the start ([`snip_win::session_lock`] in the
+    /// Reads whether the session is locked ([`snip_win::session_lock`] in the
     /// product; never in tests, which may run while it is); `None` when Windows cannot tell.
     pub session_locked: fn() -> Option<bool>,
     /// Asks Windows for the lock and unlock notices of a window
@@ -550,8 +547,8 @@ enum Event {
     /// A click on a Windows notification, with the arguments of the part clicked; from a
     /// COM thread.
     Notification(String),
-    /// Windows refused the notification of this notice; from the notifier's thread.
-    NotificationRefused(Notice),
+    /// This notice did not go to Windows ([`crate::notify::RefusedSink`]).
+    NotificationReturned(Notice),
     /// Windows asked to end the session while editors have unsaved edits: each is asked.
     AskUnsaved,
     /// A text recognition the overlay started has finished ([`Mailbox::text_sink`]).
@@ -2040,8 +2037,6 @@ struct Held {
     toast: Option<(Rect, ToastSays)>,
     /// A recording's notice, as [`App::show_clip_notice`] takes it.
     clip: Option<(u64, ClipNotice, bool)>,
-    /// A notice Windows refused.
-    refused: Option<Notice>,
 }
 
 /// What a capture says that was finished because something other than the user closed its
@@ -2431,6 +2426,8 @@ pub struct App {
     /// The next number of a recording's notice: a sequence of its own, so a clip never
     /// makes the last capture's notice older than the latest ([`CLIP_IDS`]).
     next_clip: u64,
+    /// The newest one's that was told of.
+    newest_clip: u64,
     captures_started: u64,
     last_ignored_trigger: Option<Instant>,
     delay_pending: bool,
@@ -2444,11 +2441,12 @@ pub struct App {
     session_notices: fn(HWND) -> Result<(), WinError>,
     /// The session's notices come: registered.
     session_notices_come: bool,
-    /// How many times in a row Core asked without learning whether the session is locked.
-    session_unknown: u32,
-    /// The session is locked: Facet hands Windows no notice and shows nothing of its own
-    /// until the unlock ([`App::set_locked`]).
-    locked: bool,
+    /// How many times Windows refused them.
+    session_refused: u32,
+    /// Whether the session is locked: Facet then shows nothing until the unlock
+    /// ([`App::set_locked`]). `None` while Windows does not say: only Facet's own windows
+    /// show then, which the lock screen never does.
+    locked: Option<bool>,
     held: Held,
     /// The settings file could not be read at the start, nor since: the defaults are in use
     /// with automatic saving off, and no Windows setting is touched.
@@ -2612,7 +2610,7 @@ impl App {
                 &data_dir,
                 &session,
                 Arc::new(move |args: String| mb.send(Event::Notification(args))),
-                Box::new(move |n| refused.send(Event::NotificationRefused(n))),
+                Box::new(move |n| refused.send(Event::NotificationReturned(n))),
             )
         };
 
@@ -2765,17 +2763,17 @@ impl App {
             last: None,
             next_capture: 1,
             next_clip: CLIP_IDS,
+            newest_clip: 0,
             captures_started: 0,
             last_ignored_trigger: None,
             delay_pending: false,
             delay_cancel: None,
             delay_id: 0,
-            // Until [`App::watch_the_session`] knows better.
-            locked: true,
+            locked: None,
             session_locked,
             session_notices,
             session_notices_come: false,
-            session_unknown: 0,
+            session_refused: 0,
             held: Held::default(),
             settings_unreadable,
             settings_failing: false,
@@ -3820,7 +3818,7 @@ impl App {
     /// show over it: `transient::Host::place` raises each to the top of the topmost
     /// windows, above the overlay's (raised once, when it opened), without the focus.
     fn next_waiting(&self) -> Option<Show> {
-        if self.locked {
+        if self.locked == Some(true) {
             return None;
         }
         let busy = self
@@ -3841,7 +3839,11 @@ impl App {
     fn show_waiting(&mut self) {
         let at = self.waiting.timing.as_ref().map(|d| ms_since(d.confirmed));
         let started = Instant::now();
-        let next = self.next_waiting();
+        let mut next = self.next_waiting();
+        if next.is_some() && self.locked.is_none() {
+            self.ask_whether_locked();
+            next = self.next_waiting();
+        }
         if next.is_some()
             && self.overlay.as_ref().is_some_and(Overlay::is_fading)
             && let Some(d) = self.waiting.timing.as_mut()
@@ -4541,7 +4543,7 @@ impl App {
             }
             Event::CloseOverlay(reason) => {
                 if reason == CloseReason::SessionLocked {
-                    self.lock_heard(true);
+                    self.set_locked(true);
                 }
                 // The user left: the capture would start at a moment nobody chose, over
                 // whatever is there after the return. A monitor change alone is no leaving.
@@ -4566,7 +4568,7 @@ impl App {
                 }
             }
             Event::StopRecording(why) => self.stop_recording_for(why),
-            Event::Unlocked => self.lock_heard(false),
+            Event::Unlocked => self.set_locked(false),
             Event::Args(args) => match parse_command(&args) {
                 Ok(c) if crate::command::window_may_carry(&c) => self.on_command(c),
                 Ok(c) => warn!(?c, "command line: only taken over the pipe; dropped"),
@@ -4606,7 +4608,7 @@ impl App {
             Event::Preview { capture, action } => self.on_preview(capture, action),
             Event::ClipCard { id, action } => self.on_clip_card(id, action),
             Event::Notification(args) => self.on_notification(&args),
-            Event::NotificationRefused(n) => self.on_notification_refused(n),
+            Event::NotificationReturned(n) => self.on_notification_returned(n),
             Event::TextDone(done) => {
                 if let Some(o) = self.overlay.as_mut() {
                     o.text_done(done);
@@ -4783,50 +4785,46 @@ impl App {
 
     /// Asks Windows for the lock and unlock notices. While it refuses (its session service
     /// may start after Facet does at a sign-in), [`SESSION_TIMER`] asks again, less and less
-    /// often. Once they come, the state is read: after registering, so a lock between the
-    /// two comes as a notice, and not before, as nothing would tell of the unlock.
-    ///
-    /// Until the state is known it counts as locked for what the lock screen would show, for
-    /// [`UNKNOWN_LOOKS`] looks (half a minute): then as unlocked, unless Windows says it is
-    /// locked, so a PC where Windows never answers still gets its notices.
+    /// often. Whether the session is locked is asked each time, and counts at once: after
+    /// registering, so a lock between the two comes as a notice.
     fn watch_the_session(&mut self) {
         self.stop_session_timer();
         if !self.session_notices_come {
             match (self.session_notices)(self.hwnd) {
                 Ok(()) => self.session_notices_come = true,
-                Err(e) => warn!("session notices: cannot register ({e}); asked again later"),
-            }
-        }
-        let now = (self.session_locked)();
-        let Some(locked) = now.filter(|_| self.session_notices_come) else {
-            self.session_unknown = self.session_unknown.saturating_add(1);
-            let waited_enough = self.session_unknown > UNKNOWN_LOOKS;
-            // With the notices, the next lock or unlock tells.
-            if !(waited_enough && self.session_notices_come) {
-                let wait = snip_win::session_notice_retry(self.session_unknown);
-                let ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
-                // SAFETY: our own window, on this thread; without a callback the timer posts
-                // WM_TIMER to it (`dispatch_message`).
-                if unsafe { SetTimer(Some(self.hwnd), SESSION_TIMER, ms, None) } == 0 {
-                    warn!("session notices: cannot set the timer to ask again");
+                Err(e) => {
+                    warn!("session notices: cannot register ({e}); asked again later");
+                    self.session_refused = self.session_refused.saturating_add(1);
+                    let wait = snip_win::session_notice_retry(self.session_refused);
+                    let ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+                    // SAFETY: our own window, on this thread; without a callback the timer
+                    // posts WM_TIMER to it (`dispatch_message`).
+                    if unsafe { SetTimer(Some(self.hwnd), SESSION_TIMER, ms, None) } == 0 {
+                        warn!("session notices: cannot set the timer to ask again");
+                    }
                 }
             }
-            if self.session_unknown == UNKNOWN_LOOKS + 1 {
-                warn!("session: whether it is locked stays unknown; notices show");
+        }
+        self.ask_whether_locked();
+    }
+
+    /// Asks Windows whether the session is locked. A lock no notice told of yet does what
+    /// its notice does. A known lock stays while Windows does not say.
+    fn ask_whether_locked(&mut self) {
+        let Some(locked) = (self.session_locked)() else {
+            if self.locked != Some(true) {
+                self.locked = None;
             }
-            self.set_locked(!waited_enough || now == Some(true));
             return;
         };
-        let looks = std::mem::take(&mut self.session_unknown);
-        if looks > 0 {
-            info!(looks, locked, "session: known now");
-            if locked {
-                // The lock nobody told of does what its notice would have done.
-                self.mailbox
-                    .send(Event::CloseOverlay(CloseReason::SessionLocked));
-                self.mailbox
-                    .send(Event::StopRecording(CloseReason::SessionLocked.describe()));
-            }
+        if let Some(gate) = self.notifier.as_ref().and_then(|n| n.gate()) {
+            gate.heard(locked);
+        }
+        if locked && self.locked != Some(true) {
+            self.mailbox
+                .send(Event::CloseOverlay(CloseReason::SessionLocked));
+            self.mailbox
+                .send(Event::StopRecording(CloseReason::SessionLocked.describe()));
         }
         self.set_locked(locked);
     }
@@ -4836,46 +4834,23 @@ impl App {
         let _ = unsafe { KillTimer(Some(self.hwnd), SESSION_TIMER) };
     }
 
-    /// Windows' notice that the session locked or unlocked: the state is known.
-    fn lock_heard(&mut self, locked: bool) {
-        if std::mem::take(&mut self.session_unknown) > 0 && self.session_notices_come {
-            self.stop_session_timer();
-        }
-        self.set_locked(locked);
-    }
-
     /// No delayed capture waits any more.
     fn cancel_delay(&mut self) {
         self.delay_pending = false;
         self.delay_cancel = None;
     }
 
-    /// The session locked, or unlocked: what came meanwhile shows now, once. Windows shows
-    /// notifications on the lock screen, their pictures too, so none goes there before.
+    /// The session is locked, or not: at the unlock, what came meanwhile shows, once.
     fn set_locked(&mut self, locked: bool) {
-        if self.locked == locked {
-            // The notifier may have heard of a lock that never got here.
-            if let Some(n) = self.notifier.as_mut() {
-                n.hold(locked);
-            }
+        let before = self.locked.replace(locked);
+        if before == Some(locked) {
             return;
         }
         info!(locked, "session");
-        self.locked = locked;
-        if locked {
-            if let Some(n) = self.notifier.as_mut() {
-                n.hold(true);
-            }
+        if before != Some(true) {
             return;
         }
-        let Held {
-            toast,
-            clip,
-            refused,
-        } = std::mem::take(&mut self.held);
-        if let Some(n) = refused {
-            self.on_notification_refused(n);
-        }
+        let Held { toast, clip } = std::mem::take(&mut self.held);
         if let Some((id, clip, auto_save)) = clip {
             self.show_clip_notice(id, clip, auto_save);
         }
@@ -4884,10 +4859,6 @@ impl App {
         }
         if self.waiting.card {
             self.show_waiting();
-        }
-        // Last: a notice that waited in the notifier sees the newer ones and gives way.
-        if let Some(n) = self.notifier.as_mut() {
-            n.hold(false);
         }
     }
 
@@ -4955,7 +4926,6 @@ impl App {
 
     fn on_video_event(&mut self, event: VideoEvent) {
         let was_active = self.recorder.active();
-        let found = matches!(event, VideoEvent::Found { .. });
         let endings = match event {
             VideoEvent::Exited { child, code } => self.recorder.on_exit(child, code),
             VideoEvent::Launched { child, result } => self.recorder.on_launched(child, result),
@@ -4974,10 +4944,6 @@ impl App {
         {
             o.cancel_record_hold();
         }
-        // A recording found while the session is locked: its Stop came before this Core.
-        if found && self.locked && self.session_unknown == 0 {
-            self.stop_recording_for(CloseReason::SessionLocked.describe());
-        }
         self.sync_display_hold();
         self.show_endings(endings);
         self.sync_key_routing();
@@ -4991,13 +4957,20 @@ impl App {
     /// A clip made with auto-save off goes on the clipboard first only when not opened for
     /// review; its notice says so, or, when no notice says it (a warning, the preview off),
     /// a toast does. What comes after such a copy shows once the clipboard has answered,
-    /// which this thread does not wait for.
+    /// which this thread does not wait for. Their notice's number is given now, so that it
+    /// tells which recording ended last, however long the copy takes.
     fn show_endings(&mut self, endings: Vec<Ending>) {
-        self.show_endings_after(None, endings);
+        if endings.is_empty() {
+            return;
+        }
+        let id = self.next_clip;
+        self.next_clip += 1;
+        self.show_endings_after(id, None, endings);
     }
 
-    /// [`App::show_endings`], the clip `copied` before them (or not), if it was to be.
-    fn show_endings_after(&mut self, copied: Option<bool>, endings: Vec<Ending>) {
+    /// [`App::show_endings`], their notice numbered `id`, and the clip `copied` before them
+    /// (or not), if it was to be.
+    fn show_endings_after(&mut self, id: u64, copied: Option<bool>, endings: Vec<Ending>) {
         // Until a notice has said it.
         let mut untold = copied.is_some();
         let mut endings = endings.into_iter();
@@ -5010,7 +4983,7 @@ impl App {
                     let rest = endings.collect();
                     self.copy_clip(&path, move |app, ok| {
                         info!(ok, "record: the clip copied (auto-save off)");
-                        app.show_endings_after(Some(ok), rest);
+                        app.show_endings_after(id, Some(ok), rest);
                     });
                     return;
                 }
@@ -5090,8 +5063,6 @@ impl App {
                     if !preview_wanted(&note(warning), screenshots) {
                         continue;
                     }
-                    let id = self.next_clip;
-                    self.next_clip += 1;
                     self.clips.push_back((id, path.clone()));
                     while self.clips.len() > crate::notify::KEPT {
                         if let Some((gone, _)) = self.clips.pop_front()
@@ -5128,8 +5099,6 @@ impl App {
                         info!("record: message not shown (preview_errors off)");
                         continue;
                     }
-                    let id = self.next_clip;
-                    self.next_clip += 1;
                     self.show_clip_notice(id, ClipNotice::Message { title, line }, true);
                 }
             }
@@ -5172,10 +5141,16 @@ impl App {
     /// corner card shows it.
     /// `auto_save` off says the clip was copied rather than saved.
     fn show_clip_notice(&mut self, id: u64, clip: ClipNotice, auto_save: bool) {
-        if self.locked {
-            self.held.clip = Some((id, clip, auto_save));
+        if self.locked.is_none() {
+            self.ask_whether_locked();
+        }
+        if self.locked == Some(true) {
+            if self.held.clip.as_ref().is_none_or(|held| held.0 < id) {
+                self.held.clip = Some((id, clip, auto_save));
+            }
             return;
         }
+        self.newest_clip = self.newest_clip.max(id);
         if !self.uses_notification() {
             self.show_clip_card(id, clip, auto_save);
             return;
@@ -5197,7 +5172,10 @@ impl App {
     /// priority notifications button, before it opens Windows' page. Shown whatever the
     /// preview style is; false when this run can't show notifications.
     pub(crate) fn send_first_notification(&mut self) -> bool {
-        let Some(notifier) = self.notifier.as_mut().filter(|n| n.available()) else {
+        self.ask_whether_locked();
+        let unlocked = self.locked == Some(false);
+        let notifier = self.notifier.as_mut();
+        let Some(notifier) = notifier.filter(|n| unlocked && n.available()) else {
             info!("first notification: notifications are unavailable");
             return false;
         };
@@ -6786,9 +6764,11 @@ impl App {
     }
 
     /// Whether a capture's news goes to a Windows notification rather than the corner card:
-    /// `[screenshots] notification = "windows"` and a notifier that works.
+    /// `[screenshots] notification = "windows"`, a notifier that works, and a session known
+    /// to be unlocked, as Windows shows notifications on the lock screen.
     fn uses_notification(&self) -> bool {
         self.settings.screenshots.notification == Notification::Windows
+            && self.locked == Some(false)
             && self.notifier.as_ref().is_some_and(|n| n.available())
     }
 
@@ -6888,41 +6868,38 @@ impl App {
         true
     }
 
-    /// Windows refused the notification of `n`'s capture (the worker hands it back; the
-    /// notifier is unavailable from now on): that capture's corner card shows instead, if it
-    /// is still the latest capture and may have a card. The capture comes back as the last
-    /// one from the notice and the kept picture's file if it was already let go.
-    fn on_notification_refused(&mut self, n: Notice) {
-        if self.locked {
-            self.held.refused = Some(n);
+    /// `n` did not go to Windows: refused (the notifier is unavailable from now on), or the
+    /// session locked meanwhile, or may have. It shows as any notice does now, on the corner
+    /// card or at the unlock, unless a newer one of its kind has been told of. The capture
+    /// comes back as the last one from the notice and the kept picture's file if it was
+    /// already let go.
+    fn on_notification_returned(&mut self, n: Notice) {
+        if n.capture == FIRST_NOTIFICATION_ID {
+            info!("first notification: not shown");
             return;
         }
+        self.ask_whether_locked();
         if let Some(clip) = n.clip {
-            info!(
-                capture = n.capture,
-                "notification: a recording's refused; the corner card shows"
-            );
-            self.show_clip_card(n.capture, clip, n.auto_save);
+            if n.capture >= self.newest_clip {
+                self.show_clip_notice(n.capture, clip, n.auto_save);
+            }
             return;
         }
         let latest = self.next_capture.saturating_sub(1);
-        let Some(kept) = self.kept.get(n.capture) else {
-            return;
-        };
-        if n.capture != latest || !kept.corner_card {
+        let Some(kept) = self.kept.get(n.capture).filter(|k| k.id == latest) else {
             info!(
                 capture = n.capture,
-                "notification: refused for a capture that has no card now"
+                "notification: returned for a capture that is not the latest"
             );
             return;
-        }
+        };
         if self.last.as_ref().is_some_and(|l| l.id != n.capture) {
             return;
         }
-        let saved = kept.saved.clone();
+        let (saved, card) = (kept.saved.clone(), kept.corner_card);
         let last = self.last.get_or_insert_with(|| {
-            let mut l =
-                LastCapture::new(n.capture, Arc::clone(&n.picture), false, n.auto_save, true);
+            let picture = Arc::clone(&n.picture);
+            let mut l = LastCapture::new(n.capture, picture, false, n.auto_save, card);
             l.saved = saved;
             l
         });
@@ -6936,10 +6913,6 @@ impl App {
             | PreviewNote::ClipSaved { .. }
             | PreviewNote::ClipMessage { .. } => {}
         }
-        info!(
-            capture = n.capture,
-            "notification: refused; the corner card shows"
-        );
         self.show_preview();
     }
 
@@ -7034,7 +7007,7 @@ impl App {
     /// (no second entrance; [`Toast::show`]); a capture that opens the overlay drops it at
     /// once before this (`capture`, `clear_for_menu_capture`).
     fn show_toast(&mut self, area: Rect, says: ToastSays) {
-        if self.locked {
+        if self.locked == Some(true) {
             self.held.toast = Some((area, says));
             return;
         }
@@ -9784,6 +9757,166 @@ mod tests {
         }
     }
 
+    /// Two clips end while the session is locked, the first one's copy answering last: the
+    /// newer one is told of at the unlock.
+    #[test]
+    fn a_late_copy_never_hides_a_newer_clip_s_notice() {
+        let dir = app_test_path("lock-order");
+        let _ = std::fs::remove_dir_all(&dir);
+        let waiting: Rc<RefCell<Option<CopyDone>>> = Rc::default();
+        let slow = Rc::clone(&waiting);
+        let mut options = Options::headless(Box::new(Values::default()));
+        options.copy_file = Box::new(move |_, done| {
+            slow.replace(Some(done));
+        });
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        app.settings.screenshots.preview = true;
+        app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
+        let saved = |name: &str| Ending::Saved {
+            path: dir.join(name),
+            thumbnail: None,
+            warning: None,
+            quiet_game: false,
+        };
+        app.show_endings(vec![
+            Ending::Copy {
+                path: dir.join("a.mp4"),
+                temporary: true,
+            },
+            saved("a.mp4"),
+        ]);
+        app.show_endings(vec![saved("b.mp4")]);
+        waiting.take().expect("the copy was asked for")(Ok(()));
+        app.run_pending();
+        app.handle_event(Event::Unlocked);
+        let (id, _) = app.clip_card().expect("a card");
+        let shown = app.clips.iter().find(|c| c.0 == id).map(|c| c.1.clone());
+        assert_eq!(shown, Some(dir.join("b.mp4")));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows does not say whether the session is locked: nothing goes to Windows, and
+    /// Facet's own card tells of a clip at once.
+    #[test]
+    fn an_unknown_lock_state_shows_facet_s_own_card() {
+        struct Never;
+        impl Notifier for Never {
+            fn available(&self) -> bool {
+                true
+            }
+            fn show(&mut self, _: Notice) {
+                panic!("a notice went to Windows");
+            }
+            fn withdraw(&mut self, _: u64) {}
+        }
+        let dir = app_test_path("lock-unknown");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut options = Options::headless(Box::new(Values::default()));
+        options.notifier = Box::new(move |_, _, _, _| Some(Box::new(Never)));
+        options.session_locked = || None;
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        app.settings.screenshots.preview = true;
+        app.settings.screenshots.notification = Notification::Windows;
+        app.show_endings(vec![Ending::Saved {
+            path: dir.join("a.mp4"),
+            thumbnail: None,
+            warning: None,
+            quiet_game: false,
+        }]);
+        assert!(app.clip_card().is_some());
+        app.shutdown();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Notices that came back from the notifier: the newest of each kind shows, at the
+    /// unlock when the session is locked, and on Facet's own card when Windows does not say.
+    #[test]
+    fn notices_that_came_back_show_the_newest_of_each_kind() {
+        thread_local!(static LOCK: Cell<Option<bool>> = const { Cell::new(Some(false)) });
+        struct Spy(Arc<Mutex<Vec<u64>>>);
+        impl Notifier for Spy {
+            fn available(&self) -> bool {
+                true
+            }
+            fn show(&mut self, notice: Notice) {
+                self.0.lock().unwrap().push(notice.capture);
+            }
+            fn withdraw(&mut self, _: u64) {}
+        }
+        let dir = app_test_path("came-back");
+        let _ = std::fs::remove_dir_all(&dir);
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let took = || std::mem::take(&mut *shown.lock().unwrap());
+        let spy = Spy(Arc::clone(&shown));
+        let mut options = Options::headless(Box::new(Values::default()));
+        options.notifier = Box::new(move |_, _, _, _| Some(Box::new(spy)));
+        options.session_locked = || LOCK.get();
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        app.settings.screenshots.preview = true;
+        app.settings.screenshots.notification = Notification::Windows;
+        let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 2, h: 2 }));
+        app.next_capture = 9;
+        for id in [7, 8] {
+            app.last = Some(LastCapture::new(
+                id,
+                Arc::clone(&picture),
+                false,
+                true,
+                true,
+            ));
+            assert!(app.show_card());
+        }
+        app.last = None;
+        for name in ["a.mp4", "b.mp4"] {
+            app.show_endings(vec![Ending::Saved {
+                path: dir.join(name),
+                thumbnail: None,
+                warning: None,
+                quiet_game: false,
+            }]);
+        }
+        let ids = took();
+        // The newest first, so that the order of coming back decides nothing.
+        let all = |app: &mut App| {
+            for &capture in ids.iter().rev() {
+                let clip = (capture >= CLIP_IDS).then_some(ClipNotice::Message {
+                    title: "t",
+                    line: "l",
+                });
+                app.on_notification_returned(Notice {
+                    capture,
+                    note: PreviewNote::None,
+                    auto_save: true,
+                    picture: Arc::clone(&picture),
+                    copied_at: None,
+                    clip,
+                });
+            }
+            app.show_waiting();
+        };
+        LOCK.set(Some(true));
+        all(&mut app);
+        assert_eq!(took(), [0u64; 0]);
+        app.handle_event(Event::Unlocked);
+        let mut newest = took();
+        newest.sort_unstable();
+        assert_eq!(newest, [ids[1], ids[3]]);
+        LOCK.set(None);
+        app.run_pending();
+        app.set_locked(false);
+        all(&mut app);
+        assert_eq!(took(), [0u64; 0]);
+        assert_eq!(app.clip_card().map(|c| c.0), Some(ids[3]));
+        app.shutdown();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A choice the settings file does not take is said once, and stays in use; what the
     /// file says after a later edit counts.
     #[test]
@@ -9861,7 +9994,7 @@ mod tests {
             }]);
             app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
             app.run_pending();
-            assert!(app.locked && app.toasts_said.is_empty());
+            assert!(app.locked == Some(true) && app.toasts_said.is_empty());
             app.handle_event(Event::Unlocked);
 
             let done = waiting.take().expect("the copy was asked for");
@@ -10204,14 +10337,18 @@ mod tests {
     }
 
     /// Windows refuses the lock notices twice, as it may right after a sign-in: Core asks
-    /// again, and once they come it knows that the session was locked meanwhile.
+    /// again until they come. A lock it learns of meanwhile does at once what its notice
+    /// would do, and is not forgotten when Windows stops saying.
     #[test]
-    fn the_lock_notices_are_asked_for_until_they_come() {
-        thread_local!(static ASKED: Cell<u32> = const { Cell::new(0) });
+    fn a_lock_counts_at_once_also_before_its_notices_come() {
+        thread_local! {
+            static ASKED: Cell<u32> = const { Cell::new(0) };
+            static LOCK: Cell<Option<bool>> = const { Cell::new(None) };
+        }
         let dir = app_test_path("session-notices");
         let _ = std::fs::remove_dir_all(&dir);
         let mut options = Options::headless(Box::new(Values::default()));
-        options.session_locked = || Some(true);
+        options.session_locked = || LOCK.get();
         options.session_notices = |_| {
             ASKED.set(ASKED.get() + 1);
             if ASKED.get() < 3 {
@@ -10221,18 +10358,27 @@ mod tests {
         };
         let mut app =
             App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        app.run_pending();
         let timer = MSG {
             hwnd: app.hwnd,
             message: WM_TIMER,
             wParam: WPARAM(SESSION_TIMER),
             ..MSG::default()
         };
-        // Not known yet: no notice may go where the lock screen shows it.
-        assert!(app.locked);
+        assert_eq!(app.locked, None);
+        LOCK.set(Some(true));
         app.dispatch_message(&timer);
-        assert_eq!((ASKED.get(), app.locked), (2, true));
+        assert_eq!((ASKED.get(), app.locked), (2, Some(true)));
+        let events: Vec<Event> = app.events.try_iter().collect();
+        let locked = CloseReason::SessionLocked;
+        assert!(matches!(
+            events.as_slice(),
+            [Event::CloseOverlay(r), Event::StopRecording(why)]
+                if *r == locked && *why == locked.describe()
+        ));
+        LOCK.set(None);
         app.dispatch_message(&timer);
-        assert_eq!((ASKED.get(), app.locked), (3, true));
+        assert_eq!((ASKED.get(), app.locked), (3, Some(true)));
         // SAFETY: our own window, on this thread; it fails when no such timer is set.
         let timer_left = unsafe { KillTimer(Some(app.hwnd), SESSION_TIMER) };
         assert!(timer_left.is_err(), "nothing asks again once they come");
@@ -10240,45 +10386,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Windows never tells whether the session is locked: notices wait for half a minute,
-    /// then they come, and nothing goes on asking.
-    #[test]
-    fn an_unknown_lock_state_holds_the_notices_for_half_a_minute_at_most() {
-        let waits: Duration = (1..=UNKNOWN_LOOKS)
-            .map(snip_win::session_notice_retry)
-            .sum();
-        assert_eq!(waits, Duration::from_secs(31));
-        let dir = app_test_path("session-unknown");
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut options = Options::headless(Box::new(Values::default()));
-        options.session_locked = || None;
-        options.session_notices = |_| Ok(());
-        let mut app =
-            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
-        let timer = MSG {
-            hwnd: app.hwnd,
-            message: WM_TIMER,
-            wParam: WPARAM(SESSION_TIMER),
-            ..MSG::default()
-        };
-        for look in 1..=UNKNOWN_LOOKS {
-            assert!(app.locked, "after look {look}");
-            app.dispatch_message(&timer);
-        }
-        assert!(!app.locked);
-        // SAFETY: our own window, on this thread; it fails when no such timer is set.
-        let timer_left = unsafe { KillTimer(Some(app.hwnd), SESSION_TIMER) };
-        assert!(
-            timer_left.is_err(),
-            "nothing asks again: a lock or unlock tells"
-        );
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Windows' message of a lock shuts the way of a notice already with the notifier, while
-    /// Core still has other work before it handles the lock; its handling of the unlock
-    /// opens it.
+    /// Windows' message of a lock reaches the notifier while Core still has other work
+    /// before it handles the lock.
     #[test]
     fn a_lock_shuts_the_notifier_as_its_message_arrives() {
         struct Gated(Arc<crate::notify::Gate>);
@@ -10288,9 +10397,6 @@ mod tests {
             }
             fn show(&mut self, _: Notice) {}
             fn withdraw(&mut self, _: u64) {}
-            fn hold(&mut self, locked: bool) {
-                self.0.hold(locked);
-            }
             fn gate(&self) -> Option<Arc<crate::notify::Gate>> {
                 Some(Arc::clone(&self.0))
             }
@@ -10310,18 +10416,14 @@ mod tests {
             unsafe { core_proc(hwnd, WM_WTSSESSION_CHANGE, WPARAM(what as usize), LPARAM(0)) };
         };
         session(WTS_SESSION_LOCK);
-        assert!(gate.is_shut() && !app.locked, "ahead of Core");
-        app.run_pending();
-        assert!(gate.is_shut() && app.locked);
-        session(WTS_SESSION_UNLOCK);
         assert!(gate.is_shut());
+        assert_eq!(app.locked, Some(false), "ahead of Core");
         app.run_pending();
-        assert!(!gate.is_shut() && !app.locked);
-        // A lock that Core itself never got to handle: the unlock opens it all the same.
-        gate.heard(true);
+        assert_eq!(app.locked, Some(true));
         session(WTS_SESSION_UNLOCK);
         app.run_pending();
         assert!(!gate.is_shut());
+        assert_eq!(app.locked, Some(false));
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12127,14 +12229,14 @@ mod tests {
                 .keep(Kept::new(id, Arc::clone(&picture), None, true));
         }
         // The capture was already forgotten (its notification handed over, its save over).
-        app.on_notification_refused(notice(2));
+        app.on_notification_returned(notice(2));
         let last = app.last.as_ref().expect("the capture is back for its card");
         assert_eq!((last.id, last.note()), (2, notice(2).note));
         assert!(last.auto_save && app.waiting.card);
 
         app.last = None;
         app.waiting.card = false;
-        app.on_notification_refused(notice(1));
+        app.on_notification_returned(notice(1));
         assert!(
             app.last.is_none() && !app.waiting.card,
             "an older capture's"

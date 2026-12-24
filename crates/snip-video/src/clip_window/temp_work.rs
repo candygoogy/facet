@@ -8,7 +8,8 @@
 //!   on to the end after its window closes, and the helper stays for it. It is cut only when
 //!   it has written nothing for [`SAVE_STALL`] with its window closed. One that fails then
 //!   says so in a Windows notification ([`say_not_saved`]), after the unlock when the
-//!   session is locked, or in the log when none can be shown.
+//!   session is locked, or in the log when none can be shown or Windows does not say
+//!   whether it is.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -188,22 +189,16 @@ pub(crate) fn errors_notify(settings_text: Option<&str>) -> bool {
 
 /// How often a notice that waits looks whether the session is still locked.
 const LOCK_LOOK: Duration = Duration::from_secs(2);
-/// How many looks may leave that open before it counts as unlocked: half a minute, as in
-/// Core.
-const UNKNOWN_LOOKS: u32 = 15;
 
 /// Waits while the session is locked, as Windows shows notifications on the lock screen.
-/// `lock` asks Windows ([`snip_win::session_lock`]), `pause` waits between two looks.
-fn wait_for_unlock(lock: impl Fn() -> Option<bool>, mut pause: impl FnMut(Duration)) {
-    let mut unknown = 0;
+/// Whether it is known to be unlocked: only then may a notice go to Windows. `lock` asks
+/// Windows ([`snip_win::session_lock`]), `pause` waits between two looks.
+fn unlocked(lock: impl Fn() -> Option<bool>, mut pause: impl FnMut(Duration)) -> bool {
     loop {
         match lock() {
-            Some(false) => return,
-            Some(true) => unknown = 0,
-            None if unknown == UNKNOWN_LOOKS => return,
-            None => unknown += 1,
+            Some(true) => pause(LOCK_LOOK),
+            known => return known.is_some(),
         }
-        pause(LOCK_LOOK);
     }
 }
 
@@ -232,7 +227,6 @@ pub(crate) fn say_not_saved(to: &Path) {
     let spawned = std::thread::Builder::new()
         .name("facet-clip-not-saved".into())
         .spawn(move || {
-            wait_for_unlock(snip_win::session_lock, std::thread::sleep);
             let xml = toast_xml(&ToastText {
                 launch: "",
                 title: super::SAVE_FAILED,
@@ -240,9 +234,16 @@ pub(crate) fn say_not_saved(to: &Path) {
                 image: None,
                 buttons: &[],
             });
-            match Toasts::start().and_then(|t| t.show(&xml, &tag)) {
-                Ok(()) => info!("clip: told by a notification that a Save as failed"),
-                Err(_) => warn!("clip: save failed, notification unavailable"),
+            // The lock is asked for last, right before the notice goes to Windows.
+            match Toasts::start() {
+                Ok(t) if !unlocked(snip_win::session_lock, std::thread::sleep) => {
+                    drop(t);
+                    warn!("clip: save failed, the session may be locked");
+                }
+                Ok(t) if t.show(&xml, &tag).is_ok() => {
+                    info!("clip: told by a notification that a Save as failed");
+                }
+                _ => warn!("clip: save failed, notification unavailable"),
             }
             NOTICES.fetch_sub(1, Ordering::SeqCst);
         });
@@ -358,8 +359,8 @@ pub fn sweep_leftovers(folder: &Path, ended: &dyn Fn(u32) -> bool) -> usize {
 mod tests {
     use super::*;
 
-    /// A failed save's notice waits for the unlock, and half a minute at most while Windows
-    /// does not tell whether the session is locked.
+    /// A failed save's notice waits for the unlock, and does not go to Windows while Windows
+    /// does not say whether the session is locked.
     #[test]
     fn a_save_failure_waits_for_the_unlock() {
         let waited = |answers: &[Option<bool>], then: Option<bool>| {
@@ -369,14 +370,13 @@ mod tests {
                 let n = looks.replace(looks.get() + 1);
                 answers.get(n).copied().unwrap_or(then)
             };
-            wait_for_unlock(lock, |d| waited += d);
-            waited
+            (unlocked(lock, |d| waited += d), waited)
         };
-        assert_eq!(waited(&[], Some(false)), Duration::ZERO);
-        assert_eq!(waited(&[Some(true); 100], Some(false)), LOCK_LOOK * 100);
-        assert_eq!(waited(&[], None), Duration::from_secs(30));
-        // A lock in between: the half minute starts again.
-        assert_eq!(waited(&[None, Some(true)], None), Duration::from_secs(34));
+        assert_eq!(waited(&[], Some(false)), (true, Duration::ZERO));
+        let long = (true, LOCK_LOOK * 100);
+        assert_eq!(waited(&[Some(true); 100], Some(false)), long);
+        assert_eq!(waited(&[], None), (false, Duration::ZERO));
+        assert_eq!(waited(&[Some(true)], None), (false, LOCK_LOOK));
     }
 
     #[test]

@@ -13,7 +13,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Size};
@@ -199,6 +199,39 @@ pub struct Notice {
     /// A recording's notice: then `capture` is its number, and `note` and `picture` are not
     /// used.
     pub clip: Option<ClipNotice>,
+}
+
+/// The picture of `n`'s notification as a PNG, empty for none. The notice of a failure has
+/// none: what failed may be the very drawing that covers a part of the capture.
+fn notice_png(n: &Notice) -> Vec<u8> {
+    match &n.clip {
+        None if matches!(
+            n.note,
+            PreviewNote::CopyFailed | PreviewNote::SaveFailed { .. }
+        ) =>
+        {
+            Vec::new()
+        }
+        None => hero_png(&hero_picture(&n.picture)),
+        // The helper's thumbnail, framed as a capture's picture is, with a play badge.
+        Some(ClipNotice::Saved {
+            thumbnail: Some(t), ..
+        }) => std::fs::read(t)
+            .ok()
+            .and_then(|b| snip_output::encode::decode_png(&b))
+            .map(|b| {
+                let mut hero = hero_picture(&b);
+                let badge = Instant::now();
+                draw_play_badge(&mut hero);
+                debug!(
+                    us = badge.elapsed().as_micros() as u64,
+                    "notification: play badge drawn"
+                );
+                hero_png(&hero)
+            })
+            .unwrap_or_default(),
+        Some(_) => Vec::new(),
+    }
 }
 
 /// The toast XML for `n`, from the run `session`, with the picture file `image` (none when
@@ -494,17 +527,16 @@ pub trait Notifier {
     /// still on screen leave it, so none covers the overlay (the picture keeps them); they
     /// stay in the notification centre. Returns at once.
     fn hide_banners(&mut self, _why: &'static str) {}
-    /// The session locked (`true`) or unlocked: a notice on its way to Windows waits for the
-    /// unlock, since Windows shows notifications on the lock screen. Returns at once.
-    fn hold(&mut self, _locked: bool) {}
-    /// Where its notices wait, for the window that hears of a lock first ([`Gate::heard`]).
+    /// What its notices pass on their way to Windows, for the window that hears of a lock
+    /// first ([`Gate::heard`]).
     fn gate(&self) -> Option<Arc<Gate>> {
         None
     }
 }
 
-/// Hands back, from the notifier's thread, a notice Windows refused to show, so its capture
-/// gets the corner card.
+/// Hands back, from the notifier's thread, a notice that did not go to Windows: Windows
+/// refused it (the notifier is unavailable from then on), or the session locked since the
+/// notice was given, or may have. Core decides what becomes of it.
 pub type RefusedSink = Box<dyn Fn(Notice) + Send>;
 
 /// Makes the [`Notifier`] at Core's start, for the data folder and the run's session name;
@@ -527,7 +559,8 @@ pub fn windows_notifier() -> NotifierFactory {
 }
 
 enum Job {
-    Show(Notice),
+    /// With the gate's lock count as the notice was given ([`Gate::locks`]).
+    Show(Notice, u64),
     Withdraw(u64),
     /// The banners on screen leave it; the log's word for why.
     HideBanners(&'static str),
@@ -546,132 +579,68 @@ struct WindowsNotifier {
     gate: Arc<Gate>,
 }
 
-/// Where the worker's notice waits while the session is locked, or may be.
+/// The last look before a notice goes to Windows, which shows notifications on the lock
+/// screen: only a session known to be unlocked, and not locked since the notice was given,
+/// lets it through. Nothing waits here.
 #[derive(Default)]
-pub struct Gate {
-    state: Mutex<GateState>,
-    changed: Condvar,
-}
+pub struct Gate(Mutex<GateState>);
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 struct GateState {
-    /// Shut: the session is locked, or nobody knows yet.
-    held: bool,
-    /// Windows' last word was a lock.
     locked: bool,
-    /// Core ends: what still waits is not shown.
+    /// How many locks were heard of.
+    locks: u64,
+    /// Core ends: nothing more is shown.
     ending: bool,
 }
 
-/// How often a notice looks again while Windows says the session is locked and no message
-/// has told Core so.
-const LOCK_LOOK: Duration = Duration::from_secs(1);
+/// What becomes of a notice at the [`Gate`].
+#[derive(Debug, PartialEq, Eq)]
+enum Pass {
+    Go,
+    /// Back to Core ([`RefusedSink`]).
+    Back,
+    Ended,
+}
 
 impl Gate {
-    fn change(&self, f: impl FnOnce(&mut GateState)) {
-        f(&mut self.state.lock().unwrap_or_else(PoisonError::into_inner));
-        self.changed.notify_all();
+    fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Windows' message that the session locked, or unlocked, as it arrives: a lock shuts
-    /// the gate at once, ahead of Core's own handling, which opens it ([`Notifier::hold`]).
+    /// The session locked or unlocked: Windows' message as it arrives, ahead of Core's own
+    /// handling, or its answer to Core.
     pub fn heard(&self, locked: bool) {
-        self.change(|s| {
-            s.locked = locked;
-            s.held |= locked;
-        });
+        let mut s = self.state();
+        s.locks += u64::from(locked && !s.locked);
+        s.locked = locked;
     }
 
-    /// Core's own word. It opens nothing while a newer lock waits to be handled.
-    pub(crate) fn hold(&self, held: bool) {
-        self.change(|s| s.held = held || s.locked);
+    /// Whether Windows' last word was a lock (tests).
+    #[cfg(test)]
+    pub(crate) fn is_shut(&self) -> bool {
+        self.state().locked
+    }
+
+    fn locks(&self) -> u64 {
+        self.state().locks
     }
 
     fn end(&self) {
-        self.change(|s| s.ending = true);
+        self.state().ending = true;
     }
 
-    /// Whether it is shut (tests).
-    #[cfg(test)]
-    pub(crate) fn is_shut(&self) -> bool {
-        self.state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .held
-    }
-
-    /// Waits until a notice may go to Windows; `locked_now` asks Windows itself, as the
-    /// message of a lock may still be on its way. Whether it had to wait; `None` when Core
-    /// ends first.
-    fn pass(&self, locked_now: impl Fn() -> bool) -> Option<bool> {
-        let mut waited = false;
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            while state.held && !state.ending {
-                waited = true;
-                state = self
-                    .changed
-                    .wait(state)
-                    .unwrap_or_else(PoisonError::into_inner);
-            }
-            if state.ending {
-                return None;
-            }
-            // Never asked with the lock held: `heard` runs on Core's window thread.
-            drop(state);
-            if !locked_now() {
-                return Some(waited);
-            }
-            waited = true;
-            state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            if !state.held && !state.ending {
-                state = self
-                    .changed
-                    .wait_timeout(state, LOCK_LOOK)
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-            }
-        }
-    }
-}
-
-/// The worker's jobs, those already taken out of the channel first.
-struct Inbox<'a> {
-    waiting: VecDeque<Job>,
-    channel: &'a Receiver<Job>,
-}
-
-impl Inbox<'_> {
-    /// The next job, waiting for one; `None` once the notifier has gone.
-    fn next(&mut self) -> Option<Job> {
-        self.waiting
-            .pop_front()
-            .or_else(|| self.channel.recv().ok())
-    }
-
-    /// Of the notices waiting only the newest capture's and the newest recording's stay:
-    /// several came during a lock. Whether one of `n`'s kind is there, so that `n`, older
-    /// than all of them, is not shown either.
-    fn only_newest(&mut self, n: &Notice) -> bool {
-        self.waiting.extend(self.channel.try_iter());
-        let (mut capture, mut clip) = (false, false);
-        let mut kept = VecDeque::with_capacity(self.waiting.len());
-        while let Some(job) = self.waiting.pop_back() {
-            if let Job::Show(n) = &job {
-                let seen = match n.clip {
-                    Some(_) => &mut clip,
-                    None => &mut capture,
-                };
-                if std::mem::replace(seen, true) {
-                    continue;
-                }
-            }
-            kept.push_front(job);
-        }
-        self.waiting = kept;
-        match n.clip {
-            Some(_) => clip,
-            None => capture,
+    /// Whether a notice given at the lock count `locks` may go. `lock_now` asks Windows, as
+    /// the message of a lock may still be on its way, and a lock heard of meanwhile counts.
+    fn pass(&self, locks: u64, lock_now: impl FnOnce() -> Option<bool>) -> Pass {
+        let unlocked = lock_now() == Some(false);
+        let s = self.state();
+        if s.ending {
+            Pass::Ended
+        } else if unlocked && !s.locked && s.locks == locks {
+            Pass::Go
+        } else {
+            Pass::Back
         }
     }
 }
@@ -728,7 +697,8 @@ impl Notifier for WindowsNotifier {
     }
 
     fn show(&mut self, notice: Notice) {
-        self.send(Job::Show(notice));
+        let locks = self.gate.locks();
+        self.send(Job::Show(notice, locks));
     }
 
     fn withdraw(&mut self, capture: u64) {
@@ -737,10 +707,6 @@ impl Notifier for WindowsNotifier {
 
     fn hide_banners(&mut self, why: &'static str) {
         self.send(Job::HideBanners(why));
-    }
-
-    fn hold(&mut self, locked: bool) {
-        self.gate.hold(locked);
     }
 
     fn gate(&self) -> Option<Arc<Gate>> {
@@ -789,15 +755,11 @@ impl Worker {
         info!(ms = ms_since(started), "notification: ready");
         // Dropped before the notifier: COM objects of this thread.
         let mut banners = Banners::new();
-        let mut inbox = Inbox {
-            waiting: VecDeque::new(),
-            channel: inbox,
-        };
-        while let Some(job) = inbox.next() {
+        while let Ok(job) = inbox.recv() {
             match job {
-                Job::Show(notice) => {
+                Job::Show(notice, locks) => {
                     let capture = notice.capture;
-                    if let Some(shown) = self.show(&toasts, &mut inbox, notice) {
+                    if let Some(shown) = self.show(&toasts, notice, locks) {
                         banners.shown(capture, Instant::now(), shown);
                     }
                 }
@@ -826,30 +788,10 @@ impl Worker {
 
     /// Shows `n`'s notification; the notification shown, for its banner to be taken off
     /// the screen later ([`Banners`]).
-    fn show(&self, toasts: &Toasts, inbox: &mut Inbox, n: Notice) -> Option<Shown> {
+    fn show(&self, toasts: &Toasts, n: Notice, locks: u64) -> Option<Shown> {
         let capture = n.capture;
         let started = Instant::now();
-        let png = match &n.clip {
-            None => hero_png(&hero_picture(&n.picture)),
-            // The helper's thumbnail, framed as a capture's picture is, with a play badge.
-            Some(ClipNotice::Saved {
-                thumbnail: Some(t), ..
-            }) => std::fs::read(t)
-                .ok()
-                .and_then(|b| snip_output::encode::decode_png(&b))
-                .map(|b| {
-                    let mut hero = hero_picture(&b);
-                    let badge = Instant::now();
-                    draw_play_badge(&mut hero);
-                    debug!(
-                        us = badge.elapsed().as_micros() as u64,
-                        "notification: play badge drawn"
-                    );
-                    hero_png(&hero)
-                })
-                .unwrap_or_default(),
-            Some(_) => Vec::new(),
-        };
+        let png = notice_png(&n);
         let path = picture_path(&self.data_dir, &self.session, n.capture);
         let written = !png.is_empty()
             && path
@@ -872,9 +814,13 @@ impl Worker {
             state = user_notification_state();
         }
         let waited_ms = ms_since(started) - built_ms;
-        if self.gate.pass(snip_win::session_is_locked)? && inbox.only_newest(&n) {
-            info!(capture, "notification: a newer one came during the lock");
+        let pass = self.gate.pass(locks, snip_win::session_lock);
+        if pass != Pass::Go {
+            info!(capture, ?pass, "notification: not shown");
             let _ = std::fs::remove_file(&path);
+            if pass == Pass::Back {
+                (self.on_refused)(n);
+            }
             return None;
         }
         let shown = Instant::now();
@@ -1552,127 +1498,50 @@ mod tests {
 
     use snip_win::SaveFailure;
 
-    /// A notice already with the notifier's thread at the lock waits there for the unlock,
-    /// and is dropped when Core ends first.
+    /// Only a session known to be unlocked lets a notice through, and no lock since the
+    /// notice was given, not even one heard of while Windows is asked.
     #[test]
-    fn a_notice_on_its_way_waits_for_the_unlock() {
-        for shown in [true, false] {
-            let gate = Arc::new(Gate::default());
-            assert_eq!(gate.pass(|| false), Some(false));
-            gate.hold(true);
-            let (tx, rx) = mpsc::channel();
-            let theirs = Arc::clone(&gate);
-            let waiting = std::thread::spawn(move || tx.send(theirs.pass(|| false)));
-            assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
-            if shown {
-                gate.hold(false);
-            } else {
-                gate.end();
-            }
-            let passed = rx.recv_timeout(Duration::from_secs(5));
-            assert_eq!(passed, Ok(shown.then_some(true)));
-            let _ = waiting.join();
-        }
-    }
-
-    /// The gate is shut from the lock's message on, and Core's handling of an earlier unlock
-    /// does not open it again. A lock nobody told of yet holds a notice too.
-    #[test]
-    fn a_lock_shuts_the_gate_before_core_hears_of_it() {
+    fn a_notice_passes_only_while_the_session_is_known_to_be_unlocked() {
         let gate = Gate::default();
-        gate.heard(true);
-        assert!(gate.is_shut());
-        // Unlocked, locked again, and only now is the unlock handled.
-        gate.heard(false);
-        assert!(
-            gate.is_shut(),
-            "Core opens it, once it has handled the unlock"
-        );
-        gate.heard(true);
-        gate.hold(false);
-        assert!(gate.is_shut());
-        gate.heard(false);
-        gate.hold(false);
-        assert!(!gate.is_shut());
-    }
-
-    /// A notice waits at the gate from the moment Windows says the session is locked, and
-    /// goes on at the unlock; when Core ends, it goes nowhere.
-    #[test]
-    fn a_notice_waits_at_the_gate_until_the_unlock_or_the_end() {
-        for ends in [false, true] {
-            let gate = Arc::new(Gate::default());
-            let (asked, first) = mpsc::channel();
-            let (tx, passed) = mpsc::channel();
-            let worker = Arc::clone(&gate);
-            // Not joined: a wait that never ends fails the test, it does not hang it.
-            std::thread::spawn(move || {
-                let questions = std::cell::Cell::new(0);
-                let went = worker.pass(|| {
-                    questions.set(questions.get() + 1);
-                    let locked = questions.get() == 1;
-                    if locked {
-                        // The lock's message comes just as the notice asks.
-                        worker.heard(true);
-                        let _ = asked.send(());
-                    }
-                    locked
-                });
-                let _ = tx.send((went, questions.get()));
-            });
-            let limit = Duration::from_secs(10);
-            first.recv_timeout(limit).expect("the notice asks");
-            assert!(passed.try_recv().is_err(), "it waits");
-            if ends {
-                gate.end();
-            } else {
+        assert_eq!(gate.pass(0, || Some(false)), Pass::Go);
+        assert_eq!(gate.pass(0, || Some(true)), Pass::Back);
+        assert_eq!(gate.pass(0, || None), Pass::Back);
+        let locks = |unlocks: bool| {
+            gate.heard(true);
+            if unlocks {
                 gate.heard(false);
-                gate.hold(false);
             }
-            let expected = if ends { (None, 1) } else { (Some(true), 2) };
-            assert_eq!(passed.recv_timeout(limit), Ok(expected));
-        }
+            Some(false)
+        };
+        assert_eq!(gate.pass(0, || locks(false)), Pass::Back);
+        assert_eq!(gate.pass(1, || Some(false)), Pass::Back, "still locked");
+        gate.heard(false);
+        assert_eq!(gate.pass(1, || Some(false)), Pass::Go);
+        assert_eq!(gate.pass(1, || locks(true)), Pass::Back);
+        gate.end();
+        assert_eq!(gate.pass(2, || Some(false)), Pass::Ended);
     }
 
-    /// Of what queued up during a lock, the newest capture's and the newest recording's
-    /// notices come, once each; everything else in the queue stays in its order.
+    /// A failure's notification has no picture, whatever its capture holds.
     #[test]
-    fn only_the_newest_notices_come_after_a_lock() {
-        let notice = |capture, clip: bool| Notice {
-            capture,
-            note: PreviewNote::None,
-            auto_save: true,
-            picture: Arc::new(Bitmap::new(Size { w: 1, h: 1 })),
-            copied_at: None,
-            clip: clip.then_some(ClipNotice::Message {
-                title: "t",
-                line: "l",
-            }),
+    fn a_failure_s_notification_has_no_picture() {
+        let has = |note| {
+            !notice_png(&Notice {
+                capture: 1,
+                note,
+                auto_save: true,
+                picture: Arc::new(Bitmap::new(Size { w: 4, h: 4 })),
+                copied_at: None,
+                clip: None,
+            })
+            .is_empty()
         };
-        let (tx, channel) = mpsc::channel();
-        let mut inbox = Inbox {
-            waiting: VecDeque::from([Job::Show(notice(2, false))]),
-            channel: &channel,
-        };
-        for job in [
-            Job::Withdraw(9),
-            Job::Show(notice(3, false)),
-            Job::Show(notice(4, true)),
-        ] {
-            tx.send(job).unwrap();
-        }
-        drop(tx);
-        assert!(inbox.only_newest(&notice(1, false)));
-        let mut left = Vec::new();
-        while let Some(job) = inbox.next() {
-            left.push(match job {
-                Job::Show(n) => ("show", n.capture),
-                Job::Withdraw(capture) => ("withdraw", capture),
-                _ => unreachable!(),
-            });
-        }
-        assert_eq!(left, [("withdraw", 9), ("show", 3), ("show", 4)]);
-        assert!(!inbox.only_newest(&notice(5, false)), "nothing newer");
+        assert!(has(PreviewNote::None));
+        assert!(!has(PreviewNote::CopyFailed));
+        assert!(!has(PreviewNote::SaveFailed {
+            reason: "full".to_owned(),
+            kind: SaveFailure::DiskFull,
+        }));
     }
 
     #[test]
