@@ -218,8 +218,8 @@ fn is_bar(control: u16) -> bool {
 /// Inside a Document, at `scale`:
 /// - **What a dialog covering the page hides.** A dialog (a Window) over the whole visible
 ///   page, also short of its scrollbar, is a modal layer (a consent wall): what came
-///   before it in the page and lies under it, its own ancestors aside, stays as a [`ZoneKind::Covered`] zone,
-///   which the wheel reaches from a point on it.
+///   before it in the page and lies under it, its own ancestors aside, stays as a
+///   [`ZoneKind::Covered`] zone, which the wheel reaches from a point on it.
 /// - **Items of a repeating list** ([`ITEM_GROUP`]): see [`items_of`].
 pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScale) -> Vec<Zone> {
     if root_clip.is_empty() || raw.is_empty() {

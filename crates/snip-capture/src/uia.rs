@@ -320,8 +320,8 @@ impl Client {
 /// The parts under `root`'s cached subtree in pre-order with their parents, at most
 /// [`MAX_ELEMENTS`]; offscreen parts and tooltips are left out with their subtrees.
 ///
-/// An offscreen Group (`offscreen_type` gives an offscreen part's type) one of whose first [`PEEK`] children is `on_screen`
-/// stays as a wrapper without bounds: Chromium calls a `body` one viewport tall offscreen
+/// An offscreen Group (`offscreen_type` gives an offscreen part's type) one of whose first
+/// [`PEEK`] children is `on_screen` stays as a wrapper without bounds: Chromium calls a `body` one viewport tall offscreen
 /// once the page scrolls past it, while the content that overflows it is in view. Any other
 /// type keeps what offscreen means for it: a hidden toolbar's buttons can still report the
 /// bounds they had. Only the children of `root`, a Document or such a wrapper get that
