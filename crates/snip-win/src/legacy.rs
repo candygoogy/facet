@@ -66,8 +66,9 @@ pub fn is_ours(dir: &Path) -> bool {
 }
 
 /// Whether `dir` holds a settings file of Facet's: `settings.toml` in which at least one of
-/// Facet's keys has a value Facet takes, and no more of them have a wrong one. One value an
-/// older version wrote and this one refuses costs nobody the rest of their settings.
+/// Facet's keys has a value Facet takes, and at least as many do as keys or whole sections
+/// are wrong. One value an older version wrote and this one refuses costs nobody the rest of
+/// their settings.
 fn holds_settings(dir: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(dir.join("settings.toml")) else {
         return false;
@@ -80,20 +81,20 @@ fn holds_settings(dir: &Path) -> bool {
     ) else {
         return false;
     };
-    let set: usize = known
+    let good: usize = known
         .iter()
         .filter_map(|(section, keys)| {
             let set = file.get(section)?.as_table()?;
+            let taken = |key: &str| !reading.wrong.contains(&format!("{section}.{key}"));
             Some(
                 keys.as_table()?
                     .keys()
-                    .filter(|k| set.contains_key(*k))
+                    .filter(|k| set.contains_key(*k) && taken(k))
                     .count(),
             )
         })
         .sum();
-    let wrong = reading.wrong.len();
-    set > wrong && set - wrong >= wrong
+    good > 0 && good >= reading.wrong.len()
 }
 
 /// Whether `dir` holds a journal of Facet's: `journal.toml` under its heading (also when
@@ -370,6 +371,11 @@ mod tests {
             (
                 "settings.toml",
                 "[general]\nfirst_run_done = true\n".to_owned(),
+            ),
+            // A whole section that is wrong, and one good key.
+            (
+                "settings.toml",
+                "recording = 1\n[screenshots]\nauto_save = false\n".to_owned(),
             ),
             // One value of an older version that is wrong now.
             (
