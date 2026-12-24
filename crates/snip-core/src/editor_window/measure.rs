@@ -626,14 +626,25 @@ fn drive_visible(e: &Editor, msg: u32, wp: usize, l: LPARAM) {
 fn trace_editor_on_screen() {
     use crate::pin::{PinManager, PinOptions};
 
-    struct Cleanup(std::path::PathBuf, std::path::PathBuf);
+    struct Cleanup {
+        png: std::path::PathBuf,
+        jpg: std::path::PathBuf,
+        clear_clipboard: bool,
+    }
     impl Drop for Cleanup {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(&self.0);
-            let _ = std::fs::remove_file(&self.1);
-            let _ = snip_output::copy_text("");
+            let _ = std::fs::remove_file(&self.png);
+            let _ = std::fs::remove_file(&self.jpg);
+            if self.clear_clipboard {
+                let _ = snip_output::copy_text("");
+            }
         }
     }
+
+    // `SNIP_TRACE_NO_CLIPBOARD=1` lets this trace run on the hidden desktop (`hidden.exe`),
+    // which shares the user's real clipboard and must never modify it.
+    let no_clipboard = std::env::var_os("SNIP_TRACE_NO_CLIPBOARD")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
     snip_win::set_dpi_awareness().unwrap();
     let trace_dir = std::env::var_os("SNIP_TRACE_DIR")
@@ -647,7 +658,11 @@ fn trace_editor_on_screen() {
     std::fs::create_dir_all(&trace_dir).unwrap();
     let png_path = trace_dir.join("tall-trace.png");
     let jpg_path = trace_dir.join("tall-trace.jpg");
-    let _cleanup = Cleanup(png_path.clone(), jpg_path.clone());
+    let _cleanup = Cleanup {
+        png: png_path.clone(),
+        jpg: jpg_path.clone(),
+        clear_clipboard: !no_clipboard,
+    };
     let _ = std::fs::remove_file(&png_path);
     let _ = std::fs::remove_file(&jpg_path);
 
@@ -712,7 +727,7 @@ fn trace_editor_on_screen() {
             Some(png_path.clone()),
             EditorOptions {
                 show: true,
-                auto_copy: true,
+                auto_copy: !no_clipboard,
                 ..EditorOptions::default()
             },
         )
@@ -760,18 +775,49 @@ fn trace_editor_on_screen() {
         }
         drive_visible(&e, WM_LBUTTONUP, 0, lp(*blur_path.last().unwrap()));
 
-        // Wait for auto-copy while pumping frames so band-by-band flattening progresses.
-        let copy_deadline = Instant::now() + std::time::Duration::from_secs(10);
-        let mut copied = false;
-        while Instant::now() < copy_deadline {
-            pump_messages();
-            if snip_output::read_image().is_some_and(|b| b.size == Size { w: 3840, h: 30_000 }) {
-                copied = true;
-                break;
+        if no_clipboard {
+            // Hidden-desktop mode: exercise band-by-band flattening without touching the clipboard.
+            let src = e.pin_source().expect("editor pin_source");
+            let renderer = Renderer::new(Backend::Hardware).unwrap();
+            let mut work = snip_render::start_flatten_image(
+                &renderer,
+                &src.picture,
+                &src.image,
+                &src.drawing,
+                Point { x: 0, y: 0 },
+                &Region::Rect(src.part),
+                None,
+            )
+            .unwrap();
+            let mut flat = None;
+            let deadline = Instant::now() + std::time::Duration::from_secs(10);
+            while Instant::now() < deadline {
+                pump_messages();
+                if let Some(b) = work.poll().unwrap() {
+                    flat = Some(b);
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
             }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+            assert!(
+                flat.is_some_and(|b| b.size == Size { w: 3840, h: 30_000 }),
+                "tall picture band-by-band flattening did not finish"
+            );
+        } else {
+            // Wait for auto-copy while pumping frames so band-by-band flattening progresses.
+            let copy_deadline = Instant::now() + std::time::Duration::from_secs(10);
+            let mut copied = false;
+            while Instant::now() < copy_deadline {
+                pump_messages();
+                if snip_output::read_image().is_some_and(|b| b.size == Size { w: 3840, h: 30_000 })
+                {
+                    copied = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(copied, "tall picture auto-copy did not land on clipboard");
         }
-        assert!(copied, "tall picture auto-copy did not land on clipboard");
 
         // Trigger background PNG save and immediately pan while it writes.
         assert!(e.state.borrow_mut().save_to(
