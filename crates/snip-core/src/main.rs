@@ -269,10 +269,14 @@ fn main() -> ExitCode {
     app.run();
     QUITTING.store(true, Ordering::Release);
     info!("Core ended");
+    let ended = Instant::now();
     // The App first: a request still waiting for it is then answered as Core closing, and
     // the server's connections end.
     drop(app);
+    let app_ms = ended.elapsed().as_millis() as u64;
     drop(server);
+    let all_ms = ended.elapsed().as_millis() as u64;
+    info!(app_ms, all_ms, "Core let go");
     drop(guard);
     ExitCode::SUCCESS
 }

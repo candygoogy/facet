@@ -2492,9 +2492,11 @@ pub struct App {
     /// The settings file could not be read at the start, nor since: the defaults are in use
     /// with automatic saving off, and no Windows setting is touched.
     settings_unreadable: bool,
-    /// What the settings file said when it was last read: only a change of it counts.
-    /// `None` until it could be read.
-    settings_read: Option<SettingsRead>,
+    /// It could be read, at the start or since.
+    settings_read: bool,
+    /// The `last_tool` it named when it was last read, and the one Core gave to be written
+    /// since.
+    tool_said: (Option<ToolName>, Option<ToolName>),
     /// The last read of the settings file failed.
     settings_failing: bool,
     /// The user was told so, until a good read.
@@ -2670,7 +2672,8 @@ impl App {
         let AtStart {
             settings,
             first_run_done,
-            read,
+            last_tool,
+            wrong,
             unreadable,
         } = settings_at_start(&settings_path, ran_before);
         let settings_unreadable = unreadable.is_some();
@@ -2829,7 +2832,8 @@ impl App {
             session_refused: 0,
             held: Held::default(),
             settings_unreadable,
-            settings_read: read,
+            settings_read: !settings_unreadable,
+            tool_said: (last_tool, None),
             settings_failing: false,
             unreadable_told: false,
             not_saved_told: false,
@@ -2923,9 +2927,7 @@ impl App {
             Err(e) => warn!("display notices: cannot register ({e})"),
         }
         // After the lock state is known: on the lock screen these wait too.
-        if let Some(read) = app.settings_read.clone() {
-            app.tell_wrong(&read.wrong);
-        }
+        app.tell_wrong(&wrong);
         match unreadable {
             Some(Unreadable::Broken) => app.tell_unreadable(),
             // Tried again for a second before the user hears of it.
@@ -3907,7 +3909,7 @@ impl App {
         let started = Instant::now();
         let mut next = self.next_waiting();
         if next.is_some() && self.locked.is_none() {
-            self.ask_whether_locked();
+            self.ask_whether_locked(false);
             next = self.next_waiting();
         }
         if next.is_some()
@@ -4380,6 +4382,7 @@ impl App {
             return;
         }
         self.remember(|s| s.screenshots.last_tool = last);
+        self.tool_said.1 = Some(last);
         let value = format!("\"{}\"", last.as_str());
         self.write_setting("screenshots", "last_tool", &value, move |s| {
             s.screenshots.last_tool == last
@@ -4901,15 +4904,10 @@ impl App {
     /// registering, so a lock between the two comes as a notice.
     fn watch_the_session(&mut self) {
         self.stop_session_timer();
-        if !self.session_notices_come {
+        let came = self.session_notices_come;
+        if !came {
             match (self.session_notices)(self.hwnd) {
-                Ok(()) => {
-                    self.session_notices_come = true;
-                    // An unlock before now had no notice.
-                    if (self.session_locked)().is_none() {
-                        self.set_locked(None);
-                    }
-                }
+                Ok(()) => self.session_notices_come = true,
                 Err(e) => {
                     warn!("session notices: cannot register ({e}); asked again later");
                     self.session_refused = self.session_refused.saturating_add(1);
@@ -4923,15 +4921,16 @@ impl App {
                 }
             }
         }
-        self.ask_whether_locked();
+        // They come from now on: an unlock before had none.
+        self.ask_whether_locked(!came && self.session_notices_come);
     }
 
     /// Asks Windows whether the session is locked. A lock no notice told of yet does what
-    /// its notice does. A known lock stays while Windows does not say.
-    fn ask_whether_locked(&mut self) {
+    /// its notice does. A known lock stays while Windows does not say, unless `forget`.
+    fn ask_whether_locked(&mut self, forget: bool) {
         let Some(locked) = (self.session_locked)() else {
-            if self.locked != Some(true) {
-                self.locked = None;
+            if forget || self.locked != Some(true) {
+                self.set_locked(None);
             }
             return;
         };
@@ -5264,7 +5263,7 @@ impl App {
     /// `auto_save` off says the clip was copied rather than saved.
     fn show_clip_notice(&mut self, id: u64, clip: ClipNotice, auto_save: bool) {
         if self.locked.is_none() {
-            self.ask_whether_locked();
+            self.ask_whether_locked(false);
         }
         if self.locked == Some(true) {
             if self.held.clip.as_ref().is_none_or(|held| held.0 < id) {
@@ -5297,7 +5296,7 @@ impl App {
     /// priority notifications button, before it opens Windows' page. Shown whatever the
     /// preview style is; false when this run can't show notifications.
     pub(crate) fn send_first_notification(&mut self) -> bool {
-        self.ask_whether_locked();
+        self.ask_whether_locked(false);
         let unlocked = self.locked == Some(false);
         let notifier = self.notifier.as_mut();
         let Some(notifier) = notifier.filter(|n| unlocked && n.available()) else {
@@ -7027,7 +7026,7 @@ impl App {
             info!("first notification: not shown");
             return;
         }
-        self.ask_whether_locked();
+        self.ask_whether_locked(false);
         if let Some(clip) = n.clip {
             if n.capture >= self.newest_clip {
                 self.show_clip_notice(n.capture, clip, n.auto_save);
@@ -8330,8 +8329,7 @@ impl App {
             SettingsFound::Missing if self.settings_unreadable => {
                 self.apply_reading(SettingsRead::default());
             }
-            // What is in use stays, also once Core's next choice makes the file again.
-            SettingsFound::Missing => self.settings_read = Some(SettingsRead::default()),
+            SettingsFound::Missing => {}
             SettingsFound::Failed => self.settings_failed(),
         }
         self.retry_failed_keys();
@@ -8439,9 +8437,9 @@ impl App {
     }
 
     /// The settings file read again: applied ([`App::apply`]), a wrong value left as it is in
-    /// use and named to the user once, and so is one that says what it said before
-    /// ([`SettingsRead::following`]). The first good file after one that could not be read
-    /// at the start also brings what waited for it ([`App::apply_now`]).
+    /// use and named to the user once, a choice the file did not take kept
+    /// ([`snip_settings::Writer::keeping`]). The first good file after one that could not be
+    /// read at the start also brings what waited for it ([`App::apply_now`]).
     fn apply_reading(&mut self, reading: SettingsRead) {
         self.unreadable_told = false;
         self.not_saved_told = false;
@@ -8449,24 +8447,23 @@ impl App {
             self.stop_settings_timer();
         }
         self.tell_wrong(&reading.wrong);
-        let written = self.settings_writer.take_written();
-        if let Some(read) = &mut self.settings_read {
-            written.iter().for_each(|edit| read.wrote(edit));
+        let chosen = std::mem::take(&mut self.pause_chosen);
+        if !self.settings_read && !chosen {
+            // Not written back: the file is not known to be readable yet.
+            self.set_paused(reading.settings.general.paused);
+            self.pause_chosen = false;
         }
-        let first = self.settings_read.is_none();
-        let paused = reading.settings.general.paused;
-        let current = self.deferred.as_ref().unwrap_or(&self.settings);
-        let last_tool = current.screenshots.last_tool;
-        let new = reading.following(self.settings_read.as_ref(), current);
-        self.settings_read = Some(reading);
-        if first && self.pause_chosen {
+        self.settings_read = true;
+        if chosen {
             // Chosen while the file could not be written.
             self.write_paused();
-        } else if first {
-            self.set_paused(paused);
         }
+        let said = reading.last_tool();
+        let (before, wrote) = std::mem::replace(&mut self.tool_said, (said, None));
+        let edited = said.is_some() && said != before && said != wrote;
+        let new = self.settings_writer.keeping(reading, &self.settings);
         let tool = new.screenshots.last_tool;
-        if tool != last_tool {
+        if edited || tool != self.settings.screenshots.last_tool {
             // Edited in the file: an older choice still to be written is not.
             self.tools.set_last(tool);
             self.stop_tool_timer();
@@ -8819,13 +8816,12 @@ impl App {
             return;
         }
         self.paused = paused;
-        let readable = self.settings_read.is_some();
-        self.pause_chosen |= !readable;
+        self.pause_chosen |= !self.settings_read;
         info!(paused, "pause");
         // Remembered in the settings file (`[general] paused`), so it outlasts a restart.
         self.remember(|s| s.general.paused = paused);
         // Not while it cannot be read: its first good reading writes it.
-        if readable {
+        if self.settings_read {
             self.write_paused();
         }
         if let Some(tray) = self.tray.as_mut() {
@@ -9251,8 +9247,10 @@ const SETTINGS_NOT_SAVED: &str =
 struct AtStart {
     settings: Settings,
     first_run_done: bool,
-    /// What the file said, nothing without one; `None` when it could not be read.
-    read: Option<SettingsRead>,
+    /// The one the file names, if it does.
+    last_tool: Option<ToolName>,
+    /// The keys with a wrong value ([`SettingsRead::wrong`]).
+    wrong: Vec<String>,
     unreadable: Option<Unreadable>,
 }
 
@@ -9275,7 +9273,8 @@ fn unreadable_settings(why: Unreadable) -> AtStart {
     AtStart {
         settings,
         first_run_done: true,
-        read: None,
+        last_tool: None,
+        wrong: Vec::new(),
         unreadable: Some(why),
     }
 }
@@ -9300,7 +9299,7 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
             return unreadable_settings(Unreadable::Refused);
         }
     };
-    let read = match text.as_deref().map(snip_settings::read) {
+    let reading = match text.as_deref().map(snip_settings::read) {
         None => SettingsRead::default(),
         Some(Ok(r)) => r,
         Some(Err(e)) => {
@@ -9311,7 +9310,10 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
             return unreadable_settings(Unreadable::Broken);
         }
     };
-    let settings = read.settings.clone();
+    let last_tool = reading.last_tool();
+    let SettingsRead {
+        settings, wrong, ..
+    } = reading;
     let (settings, first_run_done) = match snip_settings::first_run(text.as_deref(), ran_before) {
         FirstRun::Done => (settings, true),
         FirstRun::NotDone => {
@@ -9332,7 +9334,8 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
     AtStart {
         settings,
         first_run_done,
-        read: Some(read),
+        last_tool,
+        wrong,
         unreadable: None,
     }
 }
@@ -10188,7 +10191,86 @@ mod tests {
             app.on_settings_file_changed();
         }
         assert!(app.settings.recording.microphone, "a later edit");
+
+        // Nobody could read what the file said at the refusal: the next good read counts.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        app.remember_record_sound((app.settings.recording.system_sound, false));
+        app.settings_writer.flush();
+        drop(held);
+        assert!(!app.settings.recording.microphone);
+        app.on_settings_file_changed();
+        assert!(app.settings.recording.microphone, "nothing to compare with");
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `facet.exe screenclip on` and `off` take effect at once, in the settings and in what
+    /// Windows is told, and stay with the next read of the same file.
+    #[test]
+    fn screenclip_on_and_off_take_effect_without_a_restart() {
+        let dir = app_test_path("screenclip-switch");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[general]\nfirst_run_done = true\n").unwrap();
+        let mut app = headless_app(&dir);
+        app.settings.shortcuts.always_win_shift_s = false;
+        for (switch, on) in [(Switch::On, true), (Switch::Off, false), (Switch::On, true)] {
+            app.on_command(Command::Screenclip(switch));
+            for _ in 0..2 {
+                let read = snip_settings::read(&std::fs::read_to_string(&path).unwrap());
+                let saved = read.unwrap().settings.shortcuts.always_win_shift_s;
+                let used = app.settings.shortcuts.always_win_shift_s;
+                let told = screenclip::is_registered(app.system.borrow().store.as_ref());
+                assert_eq!((saved, used, told), (on, on, on), "{switch:?}");
+                app.on_settings_file_changed();
+            }
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A choice that was saved goes with the file: one made again without the key gives the
+    /// default, whichever of the write and the removal was looked at in between.
+    #[test]
+    fn a_saved_choice_goes_with_the_file() {
+        let dir = app_test_path("saved-choice-gone");
+        let path = dir.join("settings.toml");
+        for (saw_the_write, saw_no_file) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let first_run = "[general]\nfirst_run_done = true\n";
+            std::fs::write(
+                &path,
+                format!("{first_run}[recording]\nsystem_sound = true\n"),
+            )
+            .unwrap();
+            let mut app = headless_app(&dir);
+            app.remember_record_sound((false, app.settings.recording.microphone));
+            app.settings_writer.flush();
+            if saw_the_write {
+                app.on_settings_file_changed();
+            }
+            assert!(!app.settings.recording.system_sound);
+            std::fs::remove_file(&path).unwrap();
+            if saw_no_file {
+                app.on_settings_file_changed();
+                assert!(!app.settings.recording.system_sound, "it stays in use");
+            }
+            std::fs::write(&path, first_run).unwrap();
+            app.on_settings_file_changed();
+            assert!(
+                app.settings.recording.system_sound,
+                "saw the write {saw_the_write}, saw no file {saw_no_file}"
+            );
+            drop(app);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10216,6 +10298,73 @@ mod tests {
         app.shutdown();
         drop(app);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), file("blur"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `last_tool` that comes into the file counts over an older choice that still waits,
+    /// also when it names the tool in use, the default. An edit of another key does not.
+    #[test]
+    fn a_last_tool_that_comes_into_the_file_counts_also_as_the_default() {
+        use snip_settings::ToolName;
+        let dir = app_test_path("tool-default");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let first_run = "[general]\nfirst_run_done = true\n";
+        std::fs::write(&path, first_run).unwrap();
+        let mut app = headless_app(&dir);
+        app.tools.chose(snip_draw::Tool::Pen);
+        app.schedule_tool_write();
+        std::fs::write(&path, format!("{first_run}[recording]\nfps = 30\n")).unwrap();
+        app.on_settings_file_changed();
+        assert!(app.tool_due.is_some(), "another key");
+        assert_eq!(app.tools.last_name(), ToolName::Pen);
+        let select = format!("{first_run}[screenshots]\nlast_tool = \"select\"\n");
+        std::fs::write(&path, &select).unwrap();
+        app.on_settings_file_changed();
+        assert_eq!(app.tools.last_name(), ToolName::Select);
+        assert!(app.tool_due.is_none());
+
+        // Core's own write of a choice is no edit: the next choice still waits.
+        app.tools.chose(snip_draw::Tool::Pen);
+        app.write_last_tool();
+        app.tools.chose(snip_draw::Tool::Blur);
+        app.schedule_tool_write();
+        app.on_settings_file_changed();
+        assert_eq!(app.tools.last_name(), ToolName::Blur);
+        app.shutdown();
+        drop(app);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved, select.replace("select", "blur"));
+
+        // The tool it named as Core started is no news either.
+        let mut app = headless_app(&dir);
+        app.tools.chose(snip_draw::Tool::Pen);
+        app.schedule_tool_write();
+        std::fs::write(&path, format!("{saved}sound = false\n")).unwrap();
+        app.on_settings_file_changed();
+        assert_eq!(app.tools.last_name(), ToolName::Pen);
+        assert!(app.tool_due.is_some());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Pause that the first good file brings is taken over, and that file stays as it is.
+    #[test]
+    fn a_pause_the_file_brings_is_not_written_back() {
+        let dir = app_test_path("pause-brought");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[general\n").unwrap();
+        let mut app = headless_app(&dir);
+        std::fs::write(&path, "[general]\npaused=true\n").unwrap();
+        app.on_settings_file_changed();
+        assert!(app.is_paused());
+        assert_eq!(app.settings_write_gen.load(Ordering::Acquire), 0);
+        app.on_command(Command::Resume);
+        assert_eq!(app.settings_write_gen.load(Ordering::Acquire), 1, "chosen");
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10872,6 +11021,45 @@ mod tests {
         let timer_left = unsafe { KillTimer(Some(app.hwnd), SESSION_TIMER) };
         assert!(timer_left.is_err(), "nothing asks again once they come");
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows is asked once as its lock notices come, and that answer counts for all: an
+    /// unlock and a lock are both seen, also when it says nothing right after.
+    #[test]
+    fn one_answer_counts_as_the_lock_notices_come() {
+        thread_local! {
+            static ANSWERS: RefCell<Vec<Option<bool>>> = const { RefCell::new(Vec::new()) };
+            static COME: Cell<bool> = const { Cell::new(false) };
+        }
+        let dir = app_test_path("session-one-answer");
+        for (before, answer) in [(Some(true), false), (None, true)] {
+            let _ = std::fs::remove_dir_all(&dir);
+            COME.set(false);
+            let mut options = Options::headless(Box::new(Values::default()));
+            options.session_locked = || ANSWERS.with_borrow_mut(|a| a.pop().flatten());
+            options.session_notices = |_| {
+                if COME.get() {
+                    return Ok(());
+                }
+                Err(WinError::new("no session service yet", 1722))
+            };
+            let mut app =
+                App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+            app.run_pending();
+            app.locked = before;
+            COME.set(true);
+            ANSWERS.set(vec![Some(answer)]);
+            app.watch_the_session();
+            assert_eq!(app.locked, Some(answer));
+            let events: Vec<Event> = app.events.try_iter().collect();
+            let told = matches!(
+                events.as_slice(),
+                [Event::CloseOverlay(_), Event::StopRecording(_)]
+            );
+            assert_eq!((told, events.is_empty()), (answer, !answer));
+            drop(app);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

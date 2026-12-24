@@ -9,7 +9,7 @@
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use toml::de::DeTable;
 use toml::{Table, Value};
@@ -44,14 +44,22 @@ pub enum Edit {
     },
 }
 
+/// A setting's section and key.
+pub(crate) type Key = (&'static str, &'static str);
+
 impl Edit {
+    pub(crate) fn key(&self) -> Key {
+        match self {
+            Edit::Set { section, key, .. } | Edit::Remove { section, key } => (section, key),
+        }
+    }
+
     /// Whether the value written is good, `wrong` naming the file's wrong ones
     /// ([`crate::Reading::wrong`]).
     fn reads_back(&self, wrong: &[String]) -> bool {
-        let (Edit::Set { section, key, .. } | Edit::Remove { section, key }) = self;
         !wrong
             .iter()
-            .any(|w| w == section || w.split_once('.') == Some((*section, *key)))
+            .any(|w| w == self.key().0 || w.split_once('.') == Some(self.key()))
     }
 }
 
@@ -82,30 +90,35 @@ pub enum WriteError {
 /// A program that writes the file without the lock (an editor, a test harness) while the
 /// copy is flushed keeps its write: the file is read again before the rename, and one that
 /// changed is not replaced. A write that fails is tried [`TRIES`] times on what the file
-/// then says, unless one of the keys got another value there meanwhile, and is over when this
-/// returns. Returns the settings as written.
+/// then says, unless one of the keys got another value there meanwhile or, when it could not
+/// be read at first, somebody wrote it since; it is over when this returns. Returns the
+/// settings as written.
 pub fn write_values(
     path: &Path,
     edits: &[Edit],
     ok: impl Fn(&Settings) -> bool,
 ) -> Result<Settings, WriteError> {
-    write_values_with(path, edits, ok, || ())
+    write_values_with(path, edits, ok, &mut None, || ())
 }
 
-/// [`write_values`], calling `flushed` each time the temporary copy is on disk, right
-/// before the file is read again (where a test writes it from outside).
-fn write_values_with(
+/// [`write_values`], calling `between` each time before the file is read again: with the
+/// temporary copy on disk, and before another try (where a test writes it from outside). `said` gets what the
+/// edited keys said when the file could first be read, unless it is given.
+pub(crate) fn write_values_with(
     path: &Path,
     edits: &[Edit],
     ok: impl Fn(&Settings) -> bool,
-    mut flushed: impl FnMut(),
+    said: &mut Option<Vec<Option<Value>>>,
+    mut between: impl FnMut(),
 ) -> Result<Settings, WriteError> {
     let _lock = crate::lock::take(path);
-    let (mut tries, mut first) = (1, None);
+    let began = modified(path);
+    let mut tries = 1;
     loop {
-        match write_once(path, edits, &ok, &mut first, &mut flushed) {
+        match write_once(path, edits, &ok, began, said, &mut between) {
             Err(e) if tries < TRIES && !matches!(e, WriteError::WouldNotRead) => {
                 tries += 1;
+                between();
                 std::thread::sleep(PAUSE);
             }
             done => return done,
@@ -117,34 +130,38 @@ fn write_once(
     path: &Path,
     edits: &[Edit],
     ok: &impl Fn(&Settings) -> bool,
-    first: &mut Option<Vec<Option<Value>>>,
-    flushed: &mut impl FnMut(),
+    began: Option<SystemTime>,
+    said: &mut Option<Vec<Option<Value>>>,
+    between: &mut impl FnMut(),
 ) -> Result<Settings, WriteError> {
     let before = read_text(path)?;
+    let table = table_of(&before.0).ok_or(WriteError::Broken)?;
+    // Nobody knows what the keys said before somebody wrote it.
+    if said.is_none() && modified(path) != began {
+        return Err(WriteError::Changed);
+    }
+    // A `nan`, which equals nothing, counts as none.
+    let says = |edit: &Edit| {
+        let value = table.get(edit.key().0)?.get(edit.key().1)?;
+        Some(value.clone()).filter(|v| v == value)
+    };
+    let says: Vec<Option<Value>> = edits.iter().map(says).collect();
+    let newer = *said.get_or_insert_with(|| says.clone()) != says;
     let (text, settings) = edited(&before.0, edits, ok)?;
     // Skip temp-file creation, fsync, and atomic rename when the file already exists on disk
     // with identical bytes.
     if before.1 && text == before.0 {
         return Ok(settings);
     }
-    // What the edited keys said at the first try: a newer value is not replaced.
-    let table = table_of(&before.0).unwrap_or_default();
-    let says: Vec<Option<Value>> = edits
-        .iter()
-        .map(
-            |(Edit::Set { section, key, .. } | Edit::Remove { section, key })| {
-                table.get(*section)?.get(key).cloned()
-            },
-        )
-        .collect();
-    if *first.get_or_insert_with(|| says.clone()) != says {
+    // A newer value than at the first try is not replaced.
+    if newer {
         return Err(WriteError::Changed);
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(WriteError::Io)?;
     }
     let tmp = Temporary::beside(path, &text).map_err(WriteError::Io)?;
-    flushed();
+    between();
     // The fsync can take hundreds of milliseconds on a busy disk, long enough for a whole
     // write by a program that does not take the lock to land in between.
     if read_text(path)? != before {
@@ -152,6 +169,10 @@ fn write_once(
     }
     tmp.replace(path).map_err(WriteError::Io)?;
     Ok(settings)
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    std::fs::metadata(path).ok()?.modified().ok()
 }
 
 /// The settings file's text, and whether it exists (a missing file reads as empty).
@@ -163,17 +184,14 @@ fn read_text(path: &Path) -> Result<(String, bool), WriteError> {
     }
 }
 
-/// `original` with `edits` made, and the settings it reads back as; an error when it is no
-/// TOML, an edit cannot be made alone, the result does not read back or `ok` refuses it. A
-/// wrong value elsewhere in the file stays as it is and holds nothing back.
+/// `original` with `edits` made, and the settings it reads back as; an error when an
+/// edit cannot be made alone, the result does not read back or `ok` refuses it. A wrong value
+/// elsewhere in the file stays as it is and holds nothing back.
 fn edited(
     original: &str,
     edits: &[Edit],
     ok: &impl Fn(&Settings) -> bool,
 ) -> Result<(String, Settings), WriteError> {
-    if table_of(original).is_none() {
-        return Err(WriteError::Broken);
-    }
     let mut text = original.to_owned();
     for edit in edits {
         text = with_edit(&text, edit).ok_or(WriteError::WouldNotRead)?;
@@ -233,7 +251,7 @@ fn table_of(text: &str) -> Option<Table> {
 }
 
 /// What `text` says once `edit` is made: that value changed and nothing else.
-pub(crate) fn wanted(text: &str, edit: &Edit) -> Option<Table> {
+fn wanted(text: &str, edit: &Edit) -> Option<Table> {
     let mut table = table_of(text)?;
     match edit {
         Edit::Set {
@@ -689,6 +707,7 @@ mod tests {
             &file,
             &[set("screenshots", "last_tool", "\"pen\"")],
             |_| true,
+            &mut None,
             || {
                 if once.take().is_some() {
                     std::fs::write(&file, outside).expect("outside write");
@@ -720,6 +739,7 @@ mod tests {
                 &file,
                 &edits,
                 |_| true,
+                &mut None,
                 || {
                     if once.take().is_some() {
                         std::fs::write(&file, outside).expect("outside write");
@@ -729,6 +749,64 @@ mod tests {
             let after = std::fs::read_to_string(&file).expect("read back");
             assert_eq!(after, outside, "{r:?}");
             assert!(matches!(r, Err(WriteError::Changed)));
+        }
+    }
+
+    /// A value that equals nothing, not even itself, is replaced like any other.
+    #[test]
+    fn a_nan_does_not_look_like_a_newer_value() {
+        let file = scratch("nan").join("settings.toml");
+        std::fs::write(&file, "[recording]\nfps = nan\n").expect("seed");
+        write_values(&file, &[set("recording", "fps", "30")], |_| true).expect("written");
+        let after = std::fs::read_to_string(&file).expect("read back");
+        assert_eq!(after, "[recording]\nfps = 30\n");
+    }
+
+    /// A file that cannot be read as the call begins and is written meanwhile is somebody's
+    /// newer version: the choice is refused. One that only gets free is written.
+    #[test]
+    fn a_file_repaired_during_the_call_keeps_its_value() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch("repaired");
+        let file = dir.join("settings.toml");
+        let before = "[recording]\nmicrophone = true\n";
+        let repaired = "[recording]\nmicrophone = false # later\n";
+        for (locked, written) in [(false, true), (true, true), (true, false)] {
+            std::fs::write(&file, if locked { before } else { "[recording" }).expect("seed");
+            // Written a while ago, whatever the clock's steps.
+            let old = SystemTime::now() - Duration::from_secs(60);
+            let seed = std::fs::File::options().write(true).open(&file);
+            seed.and_then(|f| f.set_modified(old)).expect("older");
+            let mut held = locked.then(|| {
+                let alone = std::fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&file);
+                alone.expect("held")
+            });
+            let mut once = Some(());
+            let r = write_values_with(
+                &file,
+                &[
+                    set("recording", "microphone", "true"),
+                    set("recording", "fps", "30"),
+                ],
+                |_| true,
+                &mut None,
+                || {
+                    drop(held.take());
+                    if once.take().is_some() && written {
+                        std::fs::write(&file, repaired).expect("outside write");
+                    }
+                },
+            );
+            let after = std::fs::read_to_string(&file).expect("read back");
+            if written {
+                assert_eq!(after, repaired, "{r:?}");
+                assert!(matches!(r, Err(WriteError::Changed)));
+            } else {
+                assert_eq!(after, format!("{before}fps = 30\n"), "{r:?}");
+            }
         }
     }
 
@@ -765,6 +843,7 @@ mod tests {
             &file,
             &edit,
             |_| true,
+            &mut None,
             || {
                 pass += 1;
                 std::fs::write(&file, format!("own = {pass}\n")).expect("outside write");
@@ -780,6 +859,7 @@ mod tests {
             &file,
             &edit,
             |_| true,
+            &mut None,
             || std::fs::write(&file, half).expect("outside write"),
         );
         assert_eq!(std::fs::read(&file).expect("read back"), half, "{r:?}");
