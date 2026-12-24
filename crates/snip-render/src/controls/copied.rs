@@ -138,6 +138,17 @@ impl CopyFades {
         }
     }
 
+    /// Windows' "Animation effects" turned `on` or off: turned off, each glyph is the one
+    /// it goes to at once.
+    pub fn set_enabled(&mut self, on: bool) {
+        self.enabled = on;
+        if !on {
+            for s in &mut self.seen {
+                s.since = None;
+            }
+        }
+    }
+
     /// Starts the fade of each copy button of `controls` that turned since the last update
     /// (one seen for the first time shows as it is); forgets those no longer there.
     pub fn update<'c>(&mut self, controls: impl IntoIterator<Item = &'c Control>, now: Instant) {

@@ -1,22 +1,26 @@
 //! One UI Automation snapshot of a window: the bounds of its parts, for zones.
 //!
 //! Only `BoundingRectangle`, `ControlType` and `IsOffscreen` are read, in one cross-process
-//! call (`ElementFromHandleBuildCache` with `TreeScope_Subtree`); never names or values.
+//! call (`ElementFromHandleBuildCache` with `TreeScope_Subtree`); never names or values. The
+//! group view of browsers also reads `IsControlElement`, to tell a plain layout wrapper
+//! from other Groups.
 //! Walking the cached tree preserves exact parent-child links so every part is clipped to
 //! every ancestor's bounding rectangle.
 
 use std::cell::Cell;
 use std::time::{Duration, Instant};
 
-use snip_geometry::{RawPart, Rect, Zone, clip_parts_to_ancestors};
+use snip_geometry::{
+    LAYOUT_GROUP, RawPart, Rect, Zone, ZoneScale, clip_parts_to_ancestors, is_group,
+};
 use windows::Win32::Foundation::{E_ACCESSDENIED, HWND};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::UI::Accessibility::{
     AutomationElementMode_None, CUIAutomation8, IUIAutomation, IUIAutomation2,
     IUIAutomationCacheRequest, IUIAutomationElement, TreeScope_Subtree,
     UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_E_ELEMENTNOTAVAILABLE,
-    UIA_E_TIMEOUT, UIA_GroupControlTypeId, UIA_IsOffscreenPropertyId, UIA_ToolBarControlTypeId,
-    UIA_ToolTipControlTypeId,
+    UIA_E_TIMEOUT, UIA_GroupControlTypeId, UIA_IsControlElementPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_ToolBarControlTypeId, UIA_ToolTipControlTypeId,
 };
 use windows::core::Interface;
 
@@ -28,7 +32,8 @@ pub const DEADLINE: Duration = Duration::from_millis(150);
 pub const MAX_ELEMENTS: i32 = 4000;
 
 // Allow skipped siblings without letting a mostly offscreen list run unbounded.
-const MAX_VISITS: usize = 2 * MAX_ELEMENTS as usize;
+pub(crate) const MAX_VISITS: usize = 2 * MAX_ELEMENTS as usize;
+/// The clock is read at the first step of the walk after this many more visits.
 const CLOCK_BATCH: usize = 64;
 
 pub(crate) struct Snapshot<T> {
@@ -43,7 +48,11 @@ pub const MIN_PART_PX: u32 = snip_geometry::MIN_ZONE_SIDE_PX;
 /// Which parts a snapshot needs. A browser upgrade already has the page.
 pub(crate) enum View {
     Controls,
+    /// The control view plus Groups and ToolBars (the taskbar's app strip).
     Groups,
+    /// [`View::Groups`] plus the property that tells a layout `div` from a Group in a web
+    /// page: Chromium windows and their pages only.
+    Pages,
     Browser(Rect),
 }
 
@@ -88,6 +97,7 @@ pub(crate) struct Client {
     timeout_ms: TimeoutCache,
     cache: IUIAutomationCacheRequest,
     group_cache: IUIAutomationCacheRequest,
+    page_cache: IUIAutomationCacheRequest,
 }
 
 /// Remaining budget until `deadline` as a non-zero UIA timeout in milliseconds,
@@ -147,6 +157,11 @@ impl Client {
             // hidden favourites bar is a non-control ToolBar: fetched, it hides
             // the stale bounds of its contents (see `clip_parts_to_ancestors`).
             let group_cache = cache.Clone()?;
+            // A page's plain `div`s are Groups outside the control view (`web_group`). A
+            // cache request fetches its properties for every element it caches, so only
+            // Chromium reads ask for it.
+            let page_cache = cache.Clone()?;
+            page_cache.AddProperty(UIA_IsControlElementPropertyId)?;
             let group = uia.CreatePropertyCondition(
                 UIA_ControlTypePropertyId,
                 &UIA_GroupControlTypeId.0.into(),
@@ -156,7 +171,9 @@ impl Client {
                 &UIA_ToolBarControlTypeId.0.into(),
             )?;
             let extra = uia.CreateOrCondition(&group, &toolbar)?;
-            group_cache.SetTreeFilter(&uia.CreateOrCondition(&view, &extra)?)?;
+            let group_view = uia.CreateOrCondition(&view, &extra)?;
+            group_cache.SetTreeFilter(&group_view)?;
+            page_cache.SetTreeFilter(&group_view)?;
             Ok(Client {
                 reads: None,
                 uia,
@@ -164,6 +181,7 @@ impl Client {
                 timeout_ms,
                 cache,
                 group_cache,
+                page_cache,
             })
         }
     }
@@ -194,23 +212,18 @@ impl Client {
         deadline: Instant,
     ) -> Result<Snapshot<Zone>, ReadError> {
         let include_groups = !matches!(view, View::Controls);
-        let cache = if include_groups {
-            &self.group_cache
-        } else {
-            &self.cache
+        let cache = match view {
+            View::Controls => &self.cache,
+            View::Groups => &self.group_cache,
+            View::Pages | View::Browser(_) => &self.page_cache,
         };
         let page = match view {
             View::Browser(bounds) => Some(bounds),
             _ => None,
         };
         let mut raw = self.raw_parts_until(hwnd, cache, page, deadline)?;
-        correct_host_bounds(&mut raw.parts, clip, children, scale);
-        let mut parts = clip_parts_to_ancestors(clip, &raw.parts);
-        if include_groups {
-            filter_web_groups(&mut parts, scale);
-        }
         Ok(Snapshot {
-            parts,
+            parts: parts_from_raw(&mut raw.parts, clip, children, scale, include_groups),
             truncated: raw.truncated,
         })
     }
@@ -273,9 +286,17 @@ impl Client {
                         ReadError::Unavailable
                     }
                 })?;
-            walk(&root, page, cached_children, cached_part, || {
-                Instant::now() >= deadline
-            })
+            let groups = std::ptr::eq(cache, &self.page_cache);
+            walk(
+                &root,
+                page,
+                cached_children,
+                |e| cached_part(e, groups),
+                // Only a page has a body Chromium calls offscreen.
+                |e| groups.then(|| offscreen_type(e)).flatten(),
+                on_screen,
+                || Instant::now() >= deadline,
+            )
         })();
         if let Some(r) = stats {
             let end = Instant::now();
@@ -298,11 +319,23 @@ impl Client {
 
 /// The parts under `root`'s cached subtree in pre-order with their parents, at most
 /// [`MAX_ELEMENTS`]; offscreen parts and tooltips are left out with their subtrees.
-fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
+///
+/// An offscreen Group (`offscreen_type` gives an offscreen part's type) one of whose first
+/// [`PEEK`] children is `on_screen` stays as a wrapper without bounds: Chromium calls a `body` one viewport tall offscreen
+/// once the page scrolls past it, while the content that overflows it is in view. Any other
+/// type keeps what offscreen means for it: a hidden toolbar's buttons can still report the
+/// bounds they had. Only the children of `root`, a Document or such a wrapper get that
+/// look, each child looked at spends a visit, and one walk looks at [`PEEKS`] of them at
+/// most: a long list's rows above the view must not spend the budget before the walk
+/// reaches the screen. The clock is read at the first step after each [`CLOCK_BATCH`]
+/// visits, so a look in between puts it off by at most [`PEEK`].
+pub(crate) fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
     root: &T,
     page: Option<Rect>,
     children: impl Fn(&T) -> Option<I>,
     read: impl Fn(&T) -> Option<(u16, Rect)>,
+    offscreen_type: impl Fn(&T) -> Option<u16>,
+    on_screen: impl Fn(&T) -> bool,
     mut expired: impl FnMut() -> bool,
 ) -> Result<Snapshot<RawPart>, ReadError> {
     if expired() {
@@ -311,10 +344,12 @@ fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
     let mut raw = Vec::new();
     let mut stack = Vec::new();
     if let Some(cursor) = children(root) {
-        stack.push((cursor, None));
+        stack.push((cursor, None, true));
     }
     let mut visits = 0usize;
-    while let Some((cursor, parent)) = stack.last_mut() {
+    let mut peeks = PEEKS;
+    let mut next_check = CLOCK_BATCH;
+    while let Some((cursor, parent, peek)) = stack.last_mut() {
         if cursor.len() == 0 {
             stack.pop();
             continue;
@@ -322,16 +357,35 @@ fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
         if raw.len() >= MAX_ELEMENTS as usize || visits >= MAX_VISITS {
             break;
         }
-        if visits != 0 && visits.is_multiple_of(CLOCK_BATCH) && expired() {
-            return Err(ReadError::TimedOut);
+        if visits >= next_check {
+            if expired() {
+                return Err(ReadError::TimedOut);
+            }
+            next_check = (visits / CLOCK_BATCH + 1) * CLOCK_BATCH;
         }
         visits += 1;
         // Failed GetElement calls and rejected elements both spend a visit.
         let Some(elem) = cursor.next().flatten() else {
             continue;
         };
-        let parent = *parent;
-        let Some((control, rect)) = read(&elem) else {
+        let (parent, peek) = (*parent, *peek);
+        let mut wrapper = false;
+        let Some((control, rect)) = read(&elem).or_else(|| {
+            if !peek || peeks == 0 || offscreen_type(&elem) != Some(50_026) {
+                return None;
+            }
+            let limit = PEEK.min(peeks).min(MAX_VISITS - visits);
+            let mut looked = 0;
+            wrapper = children(&elem).is_some_and(|kids| {
+                kids.take(limit).any(|kid| {
+                    looked += 1;
+                    kid.is_some_and(|k| on_screen(&k))
+                })
+            });
+            visits += looked;
+            peeks -= looked;
+            wrapper.then_some((0, Rect::default()))
+        }) else {
             continue;
         };
         let idx = raw.len();
@@ -349,7 +403,7 @@ fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
             (parent.is_some() || control != 50_033) && rect.intersect(&p) == Some(rect)
         });
         if !inside_page && let Some(cursor) = children(&elem) {
-            stack.push((cursor, Some(idx)));
+            stack.push((cursor, Some(idx), wrapper || control == 50_030));
         }
     }
     if expired() {
@@ -361,7 +415,36 @@ fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
     })
 }
 
-fn cached_part(elem: &IUIAutomationElement) -> Option<(u16, Rect)> {
+/// How many children of an offscreen Group [`walk`] looks at for one on screen.
+pub(crate) const PEEK: usize = 16;
+
+/// How many such children one walk looks at in all. The page's own wrappers come first and
+/// are few: over the 100 recorded pages a walk never looks at more than 35. This leaves
+/// room for more than three times that, and costs a long list of offscreen Groups at most
+/// 128 of the walk's [`MAX_VISITS`].
+pub(crate) const PEEKS: usize = 128;
+
+/// The control type of `elem` when its provider calls it offscreen.
+fn offscreen_type(elem: &IUIAutomationElement) -> Option<u16> {
+    // SAFETY: cached reads stay in this process on the same MTA thread.
+    if !unsafe { elem.CachedIsOffscreen() }.is_ok_and(|b| b.as_bool()) {
+        return None;
+    }
+    // SAFETY: as above.
+    let control = unsafe { elem.CachedControlType() }.ok()?;
+    u16::try_from(control.0).ok()
+}
+
+/// Whether `elem` is on screen with bounds.
+fn on_screen(elem: &IUIAutomationElement) -> bool {
+    // SAFETY: cached reads stay in this process on the same MTA thread.
+    unsafe { elem.CachedIsOffscreen() }.is_ok_and(|b| !b.as_bool())
+        // SAFETY: as above.
+        && unsafe { elem.CachedBoundingRectangle() }
+            .is_ok_and(|r| r.left < r.right && r.top < r.bottom)
+}
+
+fn cached_part(elem: &IUIAutomationElement, groups: bool) -> Option<(u16, Rect)> {
     // Each cached read is a call of a few hundred nanoseconds: read what leaves a
     // part out first, and its rectangle only once it stays.
     // SAFETY: cached reads stay in this process on the same MTA thread.
@@ -377,34 +460,75 @@ fn cached_part(elem: &IUIAutomationElement) -> Option<(u16, Rect)> {
         return None;
     }
     // Only the type, for the breadcrumb's word: 0 (a plain "Part") when unread.
-    let control = control.map_or(0, |c| u16::try_from(c.0).unwrap_or(0));
+    let control = match control {
+        Ok(c) if groups && c == UIA_GroupControlTypeId => web_group(elem),
+        c => c.map_or(0, |c| u16::try_from(c.0).unwrap_or(0)),
+    };
+    // Bounds within ±2²⁸ pixels: a provider gives anything for an element scrolled far
+    // out, and the rules add edges and tolerances.
+    const FAR: i32 = 1 << 28;
     // SAFETY: as above.
     let rect = match unsafe { elem.CachedBoundingRectangle() } {
         Ok(r) => Rect {
-            left: r.left,
-            top: r.top,
-            right: r.right,
-            bottom: r.bottom,
+            left: r.left.clamp(-FAR, FAR),
+            top: r.top.clamp(-FAR, FAR),
+            right: r.right.clamp(-FAR, FAR),
+            bottom: r.bottom.clamp(-FAR, FAR),
         },
         Err(_) => Rect::default(),
     };
     Some((control, rect))
 }
 
+/// What a snapshot makes of the raw parts it read: host bounds corrected, every part
+/// clipped to its ancestors and `clip`, and with `include_groups` the web groups filtered.
+pub(crate) fn parts_from_raw(
+    raw: &mut [RawPart],
+    clip: Rect,
+    children: &[Zone],
+    scale: u32,
+    include_groups: bool,
+) -> Vec<Zone> {
+    correct_host_bounds(raw, clip, children, scale);
+    let mut parts = clip_parts_to_ancestors(clip, raw, ZoneScale::new(scale));
+    if include_groups {
+        filter_web_groups(&mut parts, scale);
+    }
+    parts
+}
+
+/// Which Group `elem` is: [`LAYOUT_GROUP`] outside the control view, else a plain Group.
+/// Only for the group view, which caches `IsControlElement`.
+fn web_group(elem: &IUIAutomationElement) -> u16 {
+    // SAFETY: cached reads stay in this process on the same MTA thread.
+    if unsafe { elem.CachedIsControlElement() }.is_ok_and(|b| !b.as_bool()) {
+        return LAYOUT_GROUP;
+    }
+    50_026
+}
+
 /// A div around a single line can span the whole card. Keep only substantial
-/// groups (48 DIP each way) inside documents. Filter after clipping so the
+/// groups ([`ZoneScale::group_kept`]) inside documents. Filter after clipping so the
 /// wrapper still clips its contents and its buttons and labels stay reachable.
-fn filter_web_groups(parts: &mut Vec<Zone>, scale: u32) {
-    let min_side = (48 * scale).div_ceil(100);
+/// Outside a document, a layout wrapper or a list item is a plain Group again.
+pub(crate) fn filter_web_groups(parts: &mut Vec<Zone>, scale: u32) {
+    let scale = ZoneScale::new(scale);
     let mut document = None;
-    parts.retain(|z| {
+    parts.retain_mut(|z| {
         if document.is_some_and(|depth| z.depth <= depth) {
             document = None;
         }
         if z.control == 50_030 && document.is_none() {
             document = Some(z.depth);
         }
-        document.is_none() || z.control != 50_026 || z.rect.width().min(z.rect.height()) >= min_side
+        if !is_group(z.control) {
+            return true;
+        }
+        if document.is_none() {
+            z.control = 50_026;
+            return true;
+        }
+        scale.group_kept(&z.rect)
     });
 }
 
@@ -437,6 +561,158 @@ pub(crate) fn correct_host_bounds(raw: &mut [RawPart], frame: Rect, children: &[
     }
 }
 
+/// ARIA roles the zone probe tells apart, by number (index + 1). The probe writes only the
+/// number: 0 for no role, 255 for one outside this list.
+#[cfg(test)]
+pub(crate) const PROBE_ROLES: [&str; 24] = [
+    "article",
+    "group",
+    "generic",
+    "region",
+    "main",
+    "navigation",
+    "banner",
+    "complementary",
+    "contentinfo",
+    "feed",
+    "figure",
+    "link",
+    "button",
+    "img",
+    "image",
+    "video",
+    "list",
+    "listitem",
+    "heading",
+    "paragraph",
+    "presentation",
+    "none",
+    "tablist",
+    "tab",
+];
+
+/// One element of [`Client::probe_parts`]: numbers only, never a name or value.
+#[cfg(test)]
+pub(crate) struct ProbePart {
+    pub parent: Option<usize>,
+    pub control: u16,
+    pub rect: Rect,
+    pub offscreen: bool,
+    pub is_control: bool,
+    pub focusable: bool,
+    pub landmark: i32,
+    /// Index + 1 in [`PROBE_ROLES`], 0 for none, 255 for another role.
+    pub role: u8,
+}
+
+#[cfg(test)]
+impl Client {
+    /// The whole cached subtree of `hwnd` with the group view the browser reads use, plus
+    /// the property that tells a Group from a layout wrapper, for the zone probe. No cap
+    /// on offscreen parts, a 2 s time-out.
+    pub(crate) fn probe_parts(&self, hwnd: HWND) -> windows::core::Result<Vec<ProbePart>> {
+        use windows::Win32::UI::Accessibility::{
+            UIA_AriaRolePropertyId, UIA_IsKeyboardFocusablePropertyId, UIA_LandmarkTypePropertyId,
+        };
+        self.set_timeout_ms(2_000);
+        // SAFETY: plain COM calls on the MTA thread that made the client; cached reads only.
+        unsafe {
+            let cache = self.page_cache.Clone()?;
+            cache.AddProperty(UIA_IsKeyboardFocusablePropertyId)?;
+            cache.AddProperty(UIA_AriaRolePropertyId)?;
+            cache.AddProperty(UIA_LandmarkTypePropertyId)?;
+            let root = self.uia.ElementFromHandleBuildCache(hwnd, &cache)?;
+            let mut out = Vec::new();
+            let mut stack = Vec::new();
+            if let Some(c) = cached_children(&root) {
+                stack.push((c, None));
+            }
+            while let Some((cursor, parent)) = stack.last_mut() {
+                let Some(next) = cursor.next() else {
+                    stack.pop();
+                    continue;
+                };
+                let parent = *parent;
+                let Some(elem) = next else { continue };
+                if out.len() >= 50_000 {
+                    break;
+                }
+                let control = elem
+                    .CachedControlType()
+                    .map_or(0, |c| u16::try_from(c.0).unwrap_or(0));
+                let rect = elem
+                    .CachedBoundingRectangle()
+                    .map_or(Rect::default(), |r| Rect {
+                        left: r.left,
+                        top: r.top,
+                        right: r.right,
+                        bottom: r.bottom,
+                    });
+                let flag =
+                    |b: windows::core::Result<windows::core::BOOL>| b.is_ok_and(|b| b.as_bool());
+                let role = match elem.CachedAriaRole() {
+                    Ok(s) if s.is_empty() => 0,
+                    Ok(s) => {
+                        let s = s.to_string().to_ascii_lowercase();
+                        PROBE_ROLES
+                            .iter()
+                            .position(|r| *r == s)
+                            .map_or(255, |i| i as u8 + 1)
+                    }
+                    Err(_) => 0,
+                };
+                let landmark = elem
+                    .GetCachedPropertyValue(UIA_LandmarkTypePropertyId)
+                    .ok()
+                    .and_then(|v| i32::try_from(&v).ok())
+                    .unwrap_or(0);
+                let idx = out.len();
+                out.push(ProbePart {
+                    parent,
+                    control,
+                    rect,
+                    offscreen: flag(elem.CachedIsOffscreen()),
+                    is_control: flag(elem.CachedIsControlElement()),
+                    focusable: flag(elem.CachedIsKeyboardFocusable()),
+                    landmark,
+                    role,
+                });
+                if let Some(c) = cached_children(&elem) {
+                    stack.push((c, Some(idx)));
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    /// How long one read of `hwnd` takes with the browser group view, without and with
+    /// the control-element property, in `rounds` interleaved pairs, in microseconds, for
+    /// the zone probe.
+    pub(crate) fn probe_read_times(&self, hwnd: HWND, rounds: usize) -> (Vec<u128>, Vec<u128>) {
+        self.set_timeout_ms(2_000);
+        let with_control_view = &self.page_cache;
+        let time = |cache: &IUIAutomationCacheRequest| {
+            let start = Instant::now();
+            // SAFETY: as above; the element is dropped at once.
+            let ok = unsafe { self.uia.ElementFromHandleBuildCache(hwnd, cache) }.is_ok();
+            ok.then(|| start.elapsed().as_micros())
+        };
+        let (mut base, mut view) = (Vec::new(), Vec::new());
+        for i in 0..rounds {
+            // Alternate which goes first so neither always reads a warm provider.
+            let (a, b) = if i % 2 == 0 {
+                (time(&self.group_cache), time(with_control_view))
+            } else {
+                let b = time(with_control_view);
+                (time(&self.group_cache), b)
+            };
+            base.extend(a);
+            view.extend(b);
+        }
+        (base, view)
+    }
+}
+
 /// One array per active depth. Fetch each sibling only when DFS reaches it.
 fn cached_children(
     elem: &IUIAutomationElement,
@@ -455,7 +731,7 @@ fn cached_children(
 mod tests {
     use super::*;
     use crate::fixtures::rect;
-    use snip_geometry::ZoneKind;
+    use snip_geometry::{ITEM_GROUP, ZoneKind};
 
     #[test]
     fn remaining_timeout_ms_uses_remaining_budget_and_rejects_expired_deadline() {
@@ -545,7 +821,7 @@ mod tests {
                 })
             };
             let read = |&i: &i32| (visible || i % 100 == 0).then_some((i as u16, Rect::default()));
-            let snapshot = walk(&0, None, children, read, || false).unwrap();
+            let snapshot = walk(&0, None, children, read, |_| None, |_| false, || false).unwrap();
             assert!(
                 snapshot
                     .parts
@@ -559,12 +835,104 @@ mod tests {
             assert_eq!(fetched.get(), if visible { 4000 } else { 8000 });
             fetched.set(0);
             let mut checks = 0;
-            let late = walk(&0, None, children, read, || {
-                checks += 1;
-                checks == 2
-            });
+            let late = walk(
+                &0,
+                None,
+                children,
+                read,
+                |_| None,
+                |_| false,
+                || {
+                    checks += 1;
+                    checks == 2
+                },
+            );
             assert!(matches!(late, Err(ReadError::TimedOut)));
             assert_eq!(fetched.get(), CLOCK_BATCH);
+        }
+    }
+
+    #[test]
+    fn an_offscreen_body_with_content_on_screen_is_kept_as_structure() {
+        // A page whose body is one viewport tall, scrolled: Chromium calls the body
+        // offscreen while its content shows. The body stays as a wrapper without bounds,
+        // its offscreen children go, and peeking spends visits.
+        let kids = |&id: &i32| match id {
+            0 => Some(vec![Some(1)].into_iter()),
+            1 => Some(vec![Some(2), Some(3)].into_iter()),
+            3 => Some(vec![Some(4)].into_iter()),
+            _ => Some(Vec::new().into_iter()),
+        };
+        let offscreen = |id: i32| matches!(id, 1 | 2);
+        let read = |&id: &i32| (!offscreen(id)).then_some((50_026, rect(0, 0, 100, 100)));
+        let hidden = |&id: &i32| offscreen(id).then_some(50_026);
+        let on_screen = |&id: &i32| !offscreen(id);
+        let snapshot = walk(&0, None, kids, read, hidden, on_screen, || false).unwrap();
+        let parts: Vec<_> = snapshot
+            .parts
+            .iter()
+            .map(|p| (p.parent, p.control, p.rect.is_empty()))
+            .collect();
+        assert_eq!(
+            parts,
+            [
+                (None, 0, true),
+                (Some(0), 50_026, false),
+                (Some(1), 50_026, false)
+            ]
+        );
+        // Deeper down, under an ordinary Group, nothing is looked at.
+        let deep = |&id: &i32| match id {
+            0 => Some(vec![Some(5)].into_iter()),
+            5 => Some(vec![Some(1)].into_iter()),
+            _ => kids(&id),
+        };
+        let deep = walk(&0, None, deep, read, hidden, on_screen, || false).unwrap();
+        assert_eq!(deep.parts.len(), 1);
+        // Without the peek the whole page is gone.
+        let none = walk(&0, None, kids, read, |_| None, |_| false, || false).unwrap();
+        assert!(none.parts.is_empty());
+    }
+
+    #[test]
+    fn looks_into_offscreen_groups_spend_visits_and_stop_at_their_allowance() {
+        // Every child of the root is an offscreen Group with `k` offscreen children: the
+        // walk looks at PEEKS of those in all, then passes the rest over at a visit each.
+        for k in [1, 15, 16, 40] {
+            for groups in [1_000, 100_000] {
+                let reads = Cell::new(0usize);
+                let looked = Cell::new(0usize);
+                let checks = Cell::new(0usize);
+                let result = walk(
+                    &0usize,
+                    None,
+                    |&i: &usize| Some((0..if i == 0 { groups } else { k }).map(|n| Some(n + 1))),
+                    |_| {
+                        reads.set(reads.get() + 1);
+                        None
+                    },
+                    |_| Some(50_026),
+                    |_| {
+                        looked.set(looked.get() + 1);
+                        false
+                    },
+                    || {
+                        checks.set(checks.get() + 1);
+                        false
+                    },
+                )
+                .unwrap();
+                let visits = reads.get() + looked.get();
+                assert_eq!(looked.get(), PEEKS, "{groups} of {k}");
+                assert_eq!(visits, (groups + PEEKS).min(MAX_VISITS), "{groups} of {k}");
+                assert_eq!(result.truncated, groups + PEEKS > MAX_VISITS);
+                // One look can put a check off, never leave one out.
+                assert!(
+                    checks.get() >= visits / (CLOCK_BATCH + PEEK),
+                    "{groups} of {k}: {} checks for {visits} visits",
+                    checks.get()
+                );
+            }
         }
     }
 
@@ -584,6 +952,8 @@ mod tests {
                     })
                 },
                 |_| Some((1, Rect::default())),
+                |_| None,
+                |_| false,
                 || false,
             )
             .unwrap();
@@ -629,10 +999,21 @@ mod tests {
                 _ => (50_026, page),
             })
         };
-        let full = walk(&0, None, children, read, || false).unwrap().parts;
+        let full = walk(&0, None, children, read, |_| None, |_| false, || false)
+            .unwrap()
+            .parts;
         assert_eq!(full.len(), MAX_ELEMENTS as usize);
         assert_eq!(full.last().unwrap().control, 50_026);
-        let browser = walk(&0, Some(page), children, read, || false).unwrap();
+        let browser = walk(
+            &0,
+            Some(page),
+            children,
+            read,
+            |_| None,
+            |_| false,
+            || false,
+        )
+        .unwrap();
         assert!(!browser.truncated);
         let browser = browser.parts;
         assert_eq!(browser.len(), 4);
@@ -675,6 +1056,30 @@ mod tests {
     }
 
     #[test]
+    fn posts_and_layout_wrappers_stay_marked_only_inside_a_document() {
+        let part = |depth, control, width, height| Zone {
+            rect: rect(0, 0, width, height),
+            depth,
+            raw_depth: 0,
+            control,
+            kind: ZoneKind::Part,
+        };
+        let bar = part(1, LAYOUT_GROUP, 1600, 120);
+        let document = part(1, 50_030, 1600, 900);
+        let wrapper = part(2, LAYOUT_GROUP, 1600, 900);
+        let post = part(3, ITEM_GROUP, 600, 300);
+        let line = part(4, LAYOUT_GROUP, 500, 20);
+        let after = part(1, ITEM_GROUP, 300, 300);
+        let mut parts = vec![bar, document, wrapper, post, line, after];
+        filter_web_groups(&mut parts, 100);
+        let plain = |z: Zone| Zone {
+            control: 50_026,
+            ..z
+        };
+        assert_eq!(parts, [plain(bar), document, wrapper, post, plain(after)]);
+    }
+
+    #[test]
     fn corrects_only_a_root_pane_with_a_matching_physical_surface() {
         let host = rect(-1900, 317, -184, 1253);
         let logical = Rect {
@@ -705,7 +1110,10 @@ mod tests {
         let frame = rect(-1910, 316, -174, 1263);
         let mut raw = [pane, content];
         correct_host_bounds(&mut raw, frame, &[child], 150);
-        assert_eq!(clip_parts_to_ancestors(frame, &raw)[1].rect, body);
+        assert_eq!(
+            clip_parts_to_ancestors(frame, &raw, ZoneScale::new(150))[1].rect,
+            body
+        );
         for (root, scale) in [
             (pane, 125),
             (

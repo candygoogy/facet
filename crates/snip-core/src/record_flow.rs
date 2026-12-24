@@ -198,6 +198,11 @@ pub(crate) enum VideoEvent {
         /// The process id of the helper that was reached.
         server: Option<u32>,
     },
+    /// The answer to [`Recorder::ask`], from the helper of process `server`.
+    Found {
+        reply: Result<VideoReply, IpcError>,
+        server: Option<u32>,
+    },
 }
 
 /// What shows once a recording has ended (or could not start).
@@ -288,6 +293,12 @@ pub(crate) struct Recorder {
     /// Core has no helper of its own to watch and takes the one that answers: at start (a
     /// helper may outlive an earlier Core) and after a launch that only forwarded.
     adopt_wanted: bool,
+    /// Asked where the recording of an earlier Core is ([`Recorder::ask`]), until the answer
+    /// or anything newer: a report, a job of this Core's.
+    asked: bool,
+    /// A helper from before [`VideoRequest::Report`] runs: it may be recording, and cannot
+    /// say so. Until it reports or ends, a lock and a quit tell it to stop all the same.
+    unsure: bool,
     /// While a launch is pending, new work waits for its pipe instead of starting another.
     launching: Option<PendingLaunch>,
     /// The helper running was started ahead and has had no job or clip yet (since then):
@@ -304,8 +315,7 @@ pub(crate) struct Recorder {
     taken: Option<PathBuf>,
     /// The job was given to a new helper already.
     resent: bool,
-    /// The temporary recordings folder of the data folder of the last start: a clip
-    /// finished in it was made with auto-save off and goes on the clipboard.
+    /// The temporary recordings folder of the data folder: a clip finished in it was made with auto-save off and goes on the clipboard.
     temporary: Option<PathBuf>,
     /// The last start had auto-save off: its file was going to the temporary folder.
     copying: bool,
@@ -327,6 +337,12 @@ impl Recorder {
         helper_folders: Vec<String>,
         sink: Arc<dyn Fn(VideoEvent) + Send + Sync>,
     ) -> Recorder {
+        // Where a clip an earlier Core started with auto-save off is finished.
+        let temporary = helper_folders
+            .iter()
+            .position(|a| a == snip_ipc::HELPER_DATA_ARG)
+            .and_then(|i| helper_folders.get(i + 1))
+            .map(|data| snip_ipc::temporary_recordings_folder(Path::new(data)));
         Recorder {
             launcher: Arc::from(launcher),
             core_pipe,
@@ -341,18 +357,86 @@ impl Recorder {
             thumbnail: None,
             server: None,
             adopt_wanted: true,
+            asked: false,
+            unsure: false,
             launching: None,
             ahead: None,
             ahead_tried: false,
             unreported: None,
             taken: None,
             resent: false,
-            temporary: None,
+            temporary,
             copying: false,
             copy_saved: false,
             quiet_game: false,
             expected: None,
         }
+    }
+
+    /// At Core's start: asks a helper that is already running where its recording is, so
+    /// one an earlier Core left recording (it crashed and starts again) is this Core's from
+    /// now on. The answer comes as [`VideoEvent::Found`]; with no helper, nothing happens.
+    pub(crate) fn ask(&mut self) {
+        if self.core_pipe.is_empty() {
+            return;
+        }
+        self.asked = true;
+        let sink = Arc::clone(&self.sink);
+        send_to_helper(
+            &self.core_pipe,
+            VideoRequest::Report,
+            move |reply, server| {
+                sink(VideoEvent::Found { reply, server });
+            },
+        );
+    }
+
+    /// The answer to [`Recorder::ask`]. A recording under way is taken as this Core's own:
+    /// its state, and the helper to watch. Not when something newer came first.
+    pub(crate) fn on_found(
+        &mut self,
+        reply: Result<VideoReply, IpcError>,
+        server: Option<u32>,
+    ) -> Vec<Ending> {
+        if !std::mem::take(&mut self.asked) || self.active() {
+            return Vec::new();
+        }
+        let mut shown = Vec::new();
+        match reply {
+            Err(IpcError::NoServer) => return shown,
+            Ok(VideoReply::State { state }) => {
+                let live = matches!(
+                    state,
+                    RecState::Countdown { .. }
+                        | RecState::Recording { .. }
+                        | RecState::Paused { .. }
+                        | RecState::Finishing
+                );
+                if !live {
+                    return shown;
+                }
+                info!("record: a recording of an earlier run is under way; taken over");
+                shown = self.on_state(state);
+            }
+            // A helper that does not know the request closes the connection.
+            other => {
+                info!(
+                    refused = other.is_ok(),
+                    "record: a helper runs that cannot say whether it records"
+                );
+                self.unsure = true;
+            }
+        }
+        if server.is_some() {
+            self.server = server;
+            self.adopt();
+        }
+        shown
+    }
+
+    /// A recording is under way, or may be ([`Recorder::unsure`]): what must end it, does.
+    pub(crate) fn may_record(&self) -> bool {
+        self.active() || self.unsure
     }
 
     /// Starts `facet-video.exe <command>` on this thread and watches its exit as the
@@ -640,6 +724,7 @@ impl Recorder {
             "record: job sent"
         );
         self.phase = Phase::Starting;
+        self.asked = false;
         self.temporary = Some(temporary);
         self.copying = !save_to_folder;
         self.copy_saved = options.quiet_game && !r.auto_save && r.game_always_save;
@@ -717,8 +802,10 @@ impl Recorder {
     /// as it comes.
     pub(crate) fn on_state(&mut self, state: RecState) -> Vec<Ending> {
         let mut shown = Vec::new();
+        self.asked = false;
         if state != RecState::Idle {
             self.unreported = None;
+            self.unsure = false;
         }
         match state {
             RecState::Idle => {
@@ -848,6 +935,7 @@ impl Recorder {
         self.child = None;
         self.ahead = None;
         self.expected = None;
+        self.unsure = false;
         if code == u32::from(HELPER_FORWARDED_EXIT) {
             info!("record: facet-video.exe handed its arguments to the helper already running");
             self.adopt_wanted = true;
@@ -1018,7 +1106,7 @@ impl Recorder {
     /// Core is quitting: a recording under way is told to finish (the file is kept), and
     /// its answer is waited for, at most [`FINISH_WAIT`].
     pub(crate) fn finish_for_quit(&mut self) {
-        if !self.active() {
+        if !self.may_record() {
             // A helper started ahead ends at once rather than when its idle time runs out.
             if self.ahead.take().is_some() {
                 self.send(VideoRequest::Finish);
@@ -1036,6 +1124,7 @@ impl Recorder {
         }
         self.give_back_name();
         self.phase = Phase::Idle;
+        self.unsure = false;
         self.quiet_game = false;
         self.copy_saved = false;
     }
@@ -1453,6 +1542,81 @@ mod tests {
         };
         assert_eq!(r.on_state(failed), no_media);
         assert!(!r.active());
+    }
+
+    /// A Core that starts takes over the recording a helper is making for an earlier Core,
+    /// unless something newer came before the answer; a helper too old to answer is told to
+    /// stop at a lock all the same, until it is known to be done.
+    #[test]
+    fn a_new_core_takes_over_the_recording_under_way() {
+        let recording = || {
+            Ok(VideoReply::State {
+                state: RecState::Recording {
+                    elapsed_ms: 60_000,
+                    mic: MicState::On,
+                },
+            })
+        };
+        // This test's own process stands in for the helper.
+        let pid = Some(std::process::id());
+        let asked = || {
+            let mut r = quiet_recorder();
+            r.asked = true;
+            r
+        };
+        let mut r = asked();
+        assert!(r.on_found(recording(), pid).is_empty());
+        assert!(r.active() && r.child.is_some(), "taken over and watched");
+
+        // Its end was reported before the answer was handled.
+        let mut r = asked();
+        let _ = r.on_state(RecState::Discarded);
+        let _ = r.on_found(recording(), pid);
+        assert!(!r.may_record());
+
+        // No helper, or one with only a clip window open.
+        let mut r = asked();
+        let _ = r.on_found(Err(IpcError::NoServer), None);
+        assert!(!r.may_record());
+        let mut r = asked();
+        let idle = Ok(VideoReply::State {
+            state: RecState::Idle,
+        });
+        let _ = r.on_found(idle, pid);
+        assert!(!r.may_record());
+
+        // A helper from before the request closes the connection without an answer.
+        let mut r = asked();
+        let _ = r.on_found(Err(IpcError::Truncated), pid);
+        assert!(r.may_record() && !r.active());
+        let _ = r.on_state(finished(StopReason::User, false, false));
+        assert!(!r.may_record());
+    }
+
+    /// Core started again during a recording made with auto-save off: the clip lies in the
+    /// temporary folder, so it goes on the clipboard, as its notice says.
+    #[test]
+    fn a_new_core_knows_a_temporary_clip() {
+        let data = record_path("restart-temp").join("data");
+        let clip = snip_ipc::temporary_recordings_folder(&data).join("clip.mp4");
+        let mut r = Recorder::new(
+            Box::new(|_| Err(snip_win::WinError::new("none", 1))),
+            "pipe".into(),
+            crate::video_helper::folder_args(&data, Path::new("settings.toml")),
+            Arc::new(|_| {}),
+        );
+        let shown = r.on_state(RecState::Finished {
+            path: clip.clone(),
+            duration_ms: 4000,
+            stopped: StopReason::User,
+            without_sound: false,
+            thumbnail: None,
+            opened: false,
+        });
+        assert!(shown.contains(&Ending::Copy {
+            path: clip,
+            temporary: true,
+        }));
     }
 
     fn quiet_recorder() -> Recorder {

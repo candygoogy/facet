@@ -21,7 +21,7 @@
 //!
 //! An open overlay never outlives what it was opened for: it closes as cancelled, as Esc
 //! closes it, when the session locks or is disconnected, the PC goes to sleep or the display
-//! changes (notices to Core's hidden window, [`overlay_close_reason`]), and when its own
+//! changes (notices to Core's hidden window, [`windows_close_reason`]), and when its own
 //! watch timer finds another window in front of it (`overlay_window::watch_step`).
 
 use std::cell::{Cell, RefCell};
@@ -29,7 +29,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -47,8 +47,8 @@ use snip_render::{
     start_flatten_parts,
 };
 use snip_settings::{
-    FirstRun, ImageFormat, ModeName, Notification, RectangleZones, Screenshots, Settings, Shortcut,
-    ToolName,
+    FirstRun, ImageFormat, ModeName, Notification, Reading as SettingsRead, RectangleZones,
+    Screenshots, Settings, Shortcut, ToolName,
 };
 use snip_win::screenclip::{self, AlwaysStatus, ClipKind, ClipRequest};
 use snip_win::{
@@ -65,12 +65,10 @@ use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{
-    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, EXECUTION_STATE, HPOWERNOTIFY, POWERBROADCAST_SETTING,
+    ES_CONTINUOUS, ES_DISPLAY_REQUIRED, EXECUTION_STATE, HPOWERNOTIFY,
     RegisterPowerSettingNotification, SetThreadExecutionState, UnregisterPowerSettingNotification,
 };
-use windows::Win32::System::RemoteDesktop::{
-    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
-};
+use windows::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification;
 use windows::Win32::System::Shutdown::{ShutdownBlockReasonCreate, ShutdownBlockReasonDestroy};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
@@ -80,12 +78,11 @@ use windows::Win32::System::Threading::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetForegroundWindow, GetMessageW, KillTimer, MSG, MWMO_INPUTAVAILABLE,
-    MsgWaitForMultipleObjectsEx, PBT_APMSUSPEND, PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW,
-    PostMessageW, PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SetTimer, SetWindowTextW,
-    TranslateMessage, WM_APP, WM_CLIPBOARDUPDATE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT,
-    WM_MOUSEMOVE, WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_SETCURSOR, WM_SETTINGCHANGE,
-    WM_TIMER, WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
-    WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
+    MsgWaitForMultipleObjectsEx, PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW, PostMessageW,
+    PostQuitMessage, QS_ALLINPUT, RegisterClassExW, SetTimer, SetWindowTextW, TranslateMessage,
+    WM_APP, WM_CLIPBOARDUPDATE, WM_DISPLAYCHANGE, WM_ENDSESSION, WM_INPUT, WM_MOUSEMOVE,
+    WM_POWERBROADCAST, WM_QUERYENDSESSION, WM_QUIT, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WTS_SESSION_UNLOCK,
 };
 use windows::core::{PCWSTR, w};
 
@@ -244,12 +241,20 @@ const TOOL_WRITE_DELAY: Duration = Duration::from_secs(2);
 const LAYOUT_TIMER: usize = 0x5350;
 /// How long after the last display change that happens: the changes come in bursts.
 const LAYOUT_SETTLE: Duration = Duration::from_secs(1);
+/// The hidden window's timer that asks for the session's notices again
+/// ([`App::watch_the_session`]).
+const SESSION_TIMER: usize = 0x5353;
+/// The hidden window's timer that reads a settings file once more that could not be read
+/// ([`App::settings_failed`]).
+const SETTINGS_TIMER: usize = 0x5354;
+/// How long after the last read that failed that happens: an editor may have been writing.
+const SETTINGS_SECOND_LOOK: Duration = Duration::from_secs(1);
 /// The hidden window's timer that gives the renderer's memory back ([`idle_trim::DELAY`]
 /// after the last drawing).
 const IDLE_TRIM_TIMER: usize = 0x5352;
 /// The hidden window's timer that lets go of the last captures' staging textures while an
 /// editor or a recording keeps [`IDLE_TRIM_TIMER`] away ([`App::staging_trim`]).
-const STAGING_TRIM_TIMER: usize = 0x5353;
+const STAGING_TRIM_TIMER: usize = 0x5355;
 
 /// How the screen is frozen: `snip_capture::freeze_quick_with_defer` in the product, with
 /// the Desktop Duplication sessions made ahead when there are any (a freeze that does not
@@ -370,6 +375,12 @@ pub struct Options {
     /// ([`snip_win::full_screen_game_monitor`] in the product; [`no_full_screen`] in tests,
     /// so what the user has in front never changes what a test sees).
     pub full_screen_check: fn() -> FullScreenCheck,
+    /// Reads whether the session is locked, at the start ([`snip_win::session_is_locked`] in
+    /// the product; never in tests, which may run while it is).
+    pub session_locked: fn() -> bool,
+    /// Asks Windows for the lock and unlock notices of a window
+    /// ([`snip_win::register_session_notices`]); it can fail early after a sign-in.
+    pub session_notices: fn(HWND) -> Result<(), WinError>,
 }
 
 /// Nothing full-screen in front: the desktop, as [`Options::headless`] sees it.
@@ -425,6 +436,8 @@ impl Options {
             copy_file: Box::new(|path| snip_output::copy_files(&[path.to_path_buf()])),
             display_hold: Box::new(keep_display_on),
             full_screen_check: snip_win::full_screen_game_monitor,
+            session_locked: snip_win::session_is_locked,
+            session_notices: snip_win::register_session_notices,
         }
     }
 
@@ -467,6 +480,8 @@ impl Options {
             }),
             display_hold: Box::new(|on| info!(on, "display: not held in this run")),
             full_screen_check: no_full_screen,
+            session_locked: || false,
+            session_notices: snip_win::register_session_notices,
         }
     }
 }
@@ -497,6 +512,8 @@ enum Event {
     /// turned off (named for the log): a recording under way stops and keeps its file, a
     /// countdown is discarded.
     StopRecording(&'static str),
+    /// The session unlocked.
+    Unlocked,
     Args(Vec<String>),
     /// A click or a menu choice of the tray icon.
     Tray(TrayCommand),
@@ -504,7 +521,9 @@ enum Event {
     TrayMenu(TrayCommand),
     /// Settings read and parsed off the UI thread after flushing pending Core writes
     /// (`None` when an off-thread reload aborted or failed to read/parse).
-    SettingsLoaded(Option<(u64, Box<Settings>)>),
+    SettingsLoaded(Option<(u64, Box<SettingsRead>)>),
+    /// The same from the second look at a file that could not be read ([`SETTINGS_TIMER`]).
+    SettingsRechecked(Option<(u64, Box<SettingsRead>)>),
     SettingsRetry,
     DelayOver(Option<Mode>),
     Saved {
@@ -620,9 +639,9 @@ pub(crate) struct SettingsReloader {
 
 impl SettingsReloader {
     /// Waits for pending Core writes (in steps of [`SETTINGS_FLUSH_WAIT`]), then reads and parses
-    /// `settings.toml` with retries on transient I/O errors. Returns `(write_gen, Settings)`
+    /// `settings.toml` with retries on transient I/O errors. Returns `(write_gen, SettingsRead)`
     /// so Core's UI thread can reject snapshots superseded by a later `write_setting`.
-    pub(crate) fn load(&self, stop: Option<&AtomicBool>) -> Option<(u64, Settings)> {
+    pub(crate) fn load(&self, stop: Option<&AtomicBool>) -> Option<(u64, SettingsRead)> {
         let mut gen_tries = 0u8;
         let mut io_retries = 0u8;
         loop {
@@ -637,15 +656,15 @@ impl SettingsReloader {
                 continue;
             }
             match std::fs::read_to_string(&self.path) {
-                Ok(text) => match snip_settings::parse(&text) {
-                    Ok(settings) => {
+                Ok(text) => match snip_settings::read(&text) {
+                    Ok(reading) => {
                         if self.write_gen.load(Ordering::Acquire) != write_gen
                             && gen_tries < SETTINGS_GEN_RETRIES
                         {
                             gen_tries += 1;
                             continue;
                         }
-                        return Some((write_gen, settings));
+                        return Some((write_gen, reading));
                     }
                     Err(e) => {
                         warn!(
@@ -683,7 +702,7 @@ pub struct AppHandle {
 impl AppHandle {
     /// Flushes pending Core writes and reads + parses the settings file on the caller's
     /// thread (off Core's UI thread).
-    pub(crate) fn reload_settings_off_thread(&self) -> Option<(u64, Settings)> {
+    pub(crate) fn reload_settings_off_thread(&self) -> Option<(u64, SettingsRead)> {
         self.reloader.load(None)
     }
     /// Runs `f` on the App at the UI thread's next turn and returns its result; `None` once
@@ -905,6 +924,15 @@ impl System {
         }
     }
 
+    /// The journal entries the copy named snip left are taken over ([`take_over_snips_journal`]).
+    fn take_over_snips(&mut self) {
+        if self.apply
+            && let Some(journal) = self.journal.as_mut()
+        {
+            take_over_snips_journal(journal, self.store.as_mut(), self.notify_shell);
+        }
+    }
+
     /// The work on exit and at the end of the session: the clipboard's delayed formats are
     /// rendered. No Windows setting is restored (while Core is not running, PrtScn
     /// stays as Core set it until the next start, and the startup entry is what starts Core
@@ -926,6 +954,8 @@ thread_local! {
     static MAILBOX: RefCell<Option<Mailbox>> = const { RefCell::new(None) };
     /// The settings writer of the App on this thread, for the hidden window's end of session.
     static SETTINGS_FLUSH: RefCell<Option<snip_settings::Flusher>> = const { RefCell::new(None) };
+    /// The saves under way of the App on this thread, for the hidden window's end of session.
+    static SAVES: RefCell<Option<Arc<UnderWay>>> = const { RefCell::new(None) };
     /// Where the picture of the capture whose block is on the clipboard goes for its PNG
     /// ([`ClipFeed::handed`]), for the hidden window's end of session.
     static DUE_PICTURE: RefCell<std::rc::Weak<DuePicture>> = const { RefCell::new(std::rc::Weak::new()) };
@@ -1084,8 +1114,36 @@ impl SavePicture {
     }
 }
 
+/// How many saves are queued or being written.
+#[derive(Default)]
+struct UnderWay {
+    count: Mutex<usize>,
+    none_left: Condvar,
+}
+
+impl UnderWay {
+    fn change(&self, by: impl FnOnce(usize) -> usize) {
+        let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        *count = by(*count);
+        if *count == 0 {
+            self.none_left.notify_all();
+        }
+    }
+
+    /// Waits until none is left, at most `limit`. How many are.
+    fn wait(&self, limit: Duration) -> usize {
+        let count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
+        let (count, _) = self
+            .none_left
+            .wait_timeout_while(count, limit, |count| *count > 0)
+            .unwrap_or_else(PoisonError::into_inner);
+        *count
+    }
+}
+
 /// The worker thread that encodes and saves, one picture after the other.
 struct SaveWorker {
+    under_way: Arc<UnderWay>,
     jobs: Option<Sender<SaveJob>>,
     thread: Option<JoinHandle<()>>,
 }
@@ -1097,9 +1155,12 @@ impl SaveWorker {
 
     fn start_with(post: impl Fn(Event) + Send + 'static) -> Option<SaveWorker> {
         let (tx, rx) = mpsc::channel::<SaveJob>();
+        let under_way = Arc::new(UnderWay::default());
+        let done = Arc::clone(&under_way);
         let thread = std::thread::Builder::new()
             .name("snip-save".into())
             .spawn(move || {
+                let mut swept = false;
                 for job in rx {
                     let started = Instant::now();
                     let outcome = save(&job, |pin, png, thumb| {
@@ -1107,7 +1168,14 @@ impl SaveWorker {
                             app.pin_png_made(pin, png, thumb);
                         })));
                     });
+                    done.change(|n| n.saturating_sub(1));
                     log_save(&job, &outcome, started);
+                    if let (SaveTarget::Auto { folder, .. }, SaveOutcome::Saved(_), false) =
+                        (&job.target, &outcome, swept)
+                    {
+                        swept = true;
+                        sweep_leftover_saves(folder.clone());
+                    }
                     post(Event::Saved {
                         capture: job.capture,
                         outcome,
@@ -1116,9 +1184,23 @@ impl SaveWorker {
             })
             .ok()?;
         Some(SaveWorker {
+            under_way,
             jobs: Some(tx),
             thread: Some(thread),
         })
+    }
+
+    /// Whether the thread took `job`.
+    fn queue(&self, job: SaveJob) -> bool {
+        self.under_way.change(|n| n + 1);
+        let sent = self
+            .jobs
+            .as_ref()
+            .is_some_and(|jobs| jobs.send(job).is_ok());
+        if !sent {
+            self.under_way.change(|n| n.saturating_sub(1));
+        }
+        sent
     }
 }
 
@@ -1129,6 +1211,28 @@ impl Drop for SaveWorker {
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+    }
+}
+
+/// Removes, on a thread of its own, the temporaries that a killed or crashed Facet left in
+/// the screenshots folder. After a run's first automatic save: the start pays nothing, and
+/// the folder is there.
+fn sweep_leftover_saves(folder: PathBuf) {
+    let spawned = std::thread::Builder::new()
+        .name("snip-sweep".into())
+        .spawn(move || {
+            // Only a process known to have ended: one that cannot be opened may still run.
+            let ended = |pid| snip_win::liveness(pid) == snip_win::Liveness::Ended;
+            let removed = snip_output::sweep_leftovers(&folder, &ended);
+            if removed > 0 {
+                info!(
+                    removed,
+                    "saves: temporaries left by an ended process removed"
+                );
+            }
+        });
+    if let Err(e) = spawned {
+        warn!("saves: cannot start the sweep of leftovers: {e}");
     }
 }
 
@@ -1872,6 +1976,33 @@ struct Waiting {
     staged: Option<(u64, StagedToast)>,
 }
 
+/// What came while the session was locked and shows at the unlock: the newest of each kind,
+/// so nothing piles up. A capture's own toast and card wait in [`Waiting`].
+#[derive(Default)]
+struct Held {
+    toast: Option<(Rect, ToastSays)>,
+    /// A recording's notice, as [`App::show_clip_notice`] takes it.
+    clip: Option<(u64, ClipNotice, bool)>,
+    /// A notice Windows refused.
+    refused: Option<Notice>,
+}
+
+/// What a capture says that was finished because something other than the user closed its
+/// overlay (a monitor came or went, the session locked).
+const CLOSED_COPIED: &str = "Capture closed and copied to clipboard";
+const CLOSED_COPIED_SAVED: &str = "Capture closed, copied and saved";
+const CLOSED_NOT_COPIED: &str = "Capture closed, but it couldn\u{2019}t be copied";
+
+/// The toast of such a capture, once its copy has answered.
+fn closed_says(copy_failed: bool, saved: bool) -> ToastSays {
+    use snip_render::ToastKind;
+    match (copy_failed, saved) {
+        (true, _) => ToastSays::Say(ToastKind::Problem, CLOSED_NOT_COPIED),
+        (false, true) => ToastSays::Say(ToastKind::Done, CLOSED_COPIED_SAVED),
+        (false, false) => ToastSays::Say(ToastKind::Done, CLOSED_COPIED),
+    }
+}
+
 /// Whether the "copied" toast shows: only when the picture is on the clipboard, and
 /// `copied_toast` is on.
 fn toast_wanted(copy_failed: bool, screenshots: &Screenshots) -> bool {
@@ -2240,6 +2371,32 @@ pub struct App {
     captures_started: u64,
     last_ignored_trigger: Option<Instant>,
     delay_pending: bool,
+    /// Dropped, it ends the waiting delay's thread before its time ([`App::cancel_delay`]).
+    delay_cancel: Option<Sender<()>>,
+    /// See [`Options::session_locked`].
+    session_locked: fn() -> bool,
+    /// See [`Options::session_notices`].
+    session_notices: fn(HWND) -> Result<(), WinError>,
+    /// How many times in a row Windows refused the session's notices.
+    session_notices_failed: u32,
+    /// The session is locked: Facet hands Windows no notice and shows nothing of its own
+    /// until the unlock ([`App::set_locked`]).
+    locked: bool,
+    held: Held,
+    /// The settings file could not be read at the start, nor since: the defaults are in use
+    /// with automatic saving off, and no Windows setting is touched.
+    settings_unreadable: bool,
+    /// The last read of the settings file failed.
+    settings_failing: bool,
+    /// The user was told so, until a good read.
+    unreadable_told: bool,
+    /// Pause or Resume was chosen while it could not be read.
+    pause_chosen: bool,
+    /// The wrong values of the settings file the user was told of last.
+    wrong_told: Vec<String>,
+    /// The capture on its way was finished because its overlay was closed, not by the user:
+    /// where to say so, once the copy has answered or failed ([`App::closed_says`]).
+    closed_copy: Option<Rect>,
     settings_retries: u8,
     trigger_at: Option<Instant>,
     /// For a trigger from the keyboard hook: the milliseconds from the hook's callback to
@@ -2343,7 +2500,7 @@ impl App {
         let Options {
             keys,
             windows,
-            mut store,
+            store,
             system_changes,
             freeze,
             tray: tray_factory,
@@ -2357,6 +2514,8 @@ impl App {
             copy_file,
             display_hold,
             full_screen_check,
+            session_locked,
+            session_notices,
         } = options;
         let _ = std::fs::create_dir_all(&data_dir);
         crate::record_flow::sweep_temporary_soon(&data_dir);
@@ -2386,12 +2545,18 @@ impl App {
             )
         };
 
-        let (settings, first_run_done) = settings_at_start(&settings_path, ran_before);
+        let AtStart {
+            settings,
+            first_run_done,
+            wrong,
+            unreadable,
+        } = settings_at_start(&settings_path, ran_before);
+        let settings_unreadable = unreadable.is_some();
         let journal_path = data_dir.join("journal.toml");
         // The recording helper is told the folders this run uses (the old snip ones while
         // they cannot move): it never looks for them itself.
         let helper_folders = crate::video_helper::folder_args(&data_dir, &settings_path);
-        let mut journal = match Journal::open(&journal_path) {
+        let journal = match Journal::open(&journal_path) {
             Ok(j) => Some(j),
             Err(e) => {
                 error!("journal: cannot open: {e}; Windows settings are left alone");
@@ -2405,16 +2570,17 @@ impl App {
         // under its names are put back to their originals and dropped, BEFORE
         // `apply_system` below writes anything; it then writes Facet's names, recording the
         // values there now, which are Windows' originals.
-        if let Some(journal) = journal.as_mut().filter(|_| system_changes) {
-            take_over_snips_journal(journal, store.as_mut(), windows);
-        }
-        let system = Rc::new(RefCell::new(System {
+        let mut system = System {
             journal,
             store,
             apply: system_changes,
             notify_shell: windows,
             exited: false,
-        }));
+        };
+        if !settings_unreadable {
+            system.take_over_snips();
+        }
+        let system = Rc::new(RefCell::new(system));
 
         // One renderer, one graphics device, for the overlay and every editor window (a second device cost ~25 MB and ~30 ms of the start).
         let (overlay, renderer) = if windows {
@@ -2526,6 +2692,18 @@ impl App {
             captures_started: 0,
             last_ignored_trigger: None,
             delay_pending: false,
+            delay_cancel: None,
+            locked: false,
+            session_locked,
+            session_notices,
+            session_notices_failed: 0,
+            held: Held::default(),
+            settings_unreadable,
+            settings_failing: false,
+            unreadable_told: false,
+            pause_chosen: false,
+            wrong_told: Vec::new(),
+            closed_copy: None,
             settings_retries: 0,
             trigger_at: None,
             hook_ms: None,
@@ -2594,12 +2772,8 @@ impl App {
         SETTINGS_FLUSH.set(Some(app.settings_writer.flusher()));
         // Lock, unlock and disconnect notices for the hidden window (WM_WTSSESSION_CHANGE);
         // power and display broadcasts reach it anyway.
-        // SAFETY: our own window, on this thread; unregistered before it is destroyed.
-        let registered =
-            unsafe { WTSRegisterSessionNotification(app.hwnd, NOTIFY_FOR_THIS_SESSION) };
-        if let Err(e) = registered {
-            warn!("session notices: cannot register ({e}); the overlay's own check remains");
-        }
+        // Unregistered before the window is destroyed.
+        app.watch_the_session();
         // The display turning off (WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE) stops a
         // recording. Windows also sends the state at once; on, it changes nothing.
         // SAFETY: our own window, on this thread; the GUID is a static the call only reads.
@@ -2614,6 +2788,16 @@ impl App {
             Ok(h) => app.display_notify = Some(h),
             Err(e) => warn!("display notices: cannot register ({e})"),
         }
+        // After the lock state is known: on the lock screen these wait too.
+        app.tell_wrong(&wrong);
+        match unreadable {
+            Some(Unreadable::Broken) => app.tell_unreadable(),
+            // Tried again for a second before the user hears of it.
+            Some(Unreadable::Refused) => app.reload_settings(),
+            None => {}
+        }
+        // After the notices above: a lock from here on stops the recording found.
+        app.recorder.ask();
         // SAFETY: our own window, on this thread; the title is a static string.
         let _ = unsafe { SetWindowTextW(app.hwnd, READY_TITLE) };
         if !app.first_run_done && first_run_page {
@@ -3083,15 +3267,19 @@ impl App {
                 Some(seconds) if !self.busy() => {
                     self.delay_pending = true;
                     let mb = self.mailbox.clone();
+                    let (cancel, cancelled) = mpsc::channel::<()>();
+                    self.delay_cancel = Some(cancel);
                     let spawned =
                         std::thread::Builder::new()
                             .name("snip-delay".into())
                             .spawn(move || {
-                                std::thread::sleep(Duration::from_secs(u64::from(seconds)));
-                                mb.send(Event::DelayOver(mode));
+                                let wait = Duration::from_secs(u64::from(seconds));
+                                if cancelled.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
+                                    mb.send(Event::DelayOver(mode));
+                                }
                             });
                     if spawned.is_err() {
-                        self.delay_pending = false;
+                        self.cancel_delay();
                         warn!("delay: cannot start the timer");
                     }
                 }
@@ -3547,6 +3735,9 @@ impl App {
     /// show over it: `transient::Host::place` raises each to the top of the topmost
     /// windows, above the overlay's (raised once, when it opened), without the focus.
     fn next_waiting(&self) -> Option<Show> {
+        if self.locked {
+            return None;
+        }
         let busy = self
             .overlay
             .as_ref()
@@ -3762,6 +3953,7 @@ impl App {
         self.tray = None;
         // Saves already asked for finish first.
         self.saver = None;
+        SAVES.set(None);
         self.system.borrow_mut().exit();
         SYSTEM.set(None);
         MAILBOX.set(None);
@@ -3782,6 +3974,10 @@ impl App {
             self.on_idle_trim_timer();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == STAGING_TRIM_TIMER {
             self.on_staging_trim_timer();
+        } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SESSION_TIMER {
+            self.watch_the_session();
+        } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SETTINGS_TIMER {
+            self.on_settings_timer();
         } else if !wake {
             // SAFETY: `msg` came from GetMessageW or PeekMessageW on this thread.
             unsafe {
@@ -4299,6 +4495,23 @@ impl App {
                 info!(?reason, "test: the session's notice is ignored");
             }
             Event::CloseOverlay(reason) => {
+                if reason == CloseReason::SessionLocked {
+                    self.set_locked(true);
+                }
+                // The user left: the capture would start at a moment nobody chose, over
+                // whatever is there after the return. A monitor change alone is no leaving.
+                if self.delay_pending
+                    && matches!(
+                        reason,
+                        CloseReason::SessionLocked
+                            | CloseReason::SessionDisconnected
+                            | CloseReason::Suspending
+                            | CloseReason::DisplayOff
+                    )
+                {
+                    info!(?reason, "delay: cancelled");
+                    self.cancel_delay();
+                }
                 self.drop_warm(DropReason::Changed);
                 if let Some(overlay) = self.overlay.as_mut() {
                     overlay.cancel(reason);
@@ -4308,6 +4521,7 @@ impl App {
                 }
             }
             Event::StopRecording(why) => self.stop_recording_for(why),
+            Event::Unlocked => self.set_locked(false),
             Event::Args(args) => match parse_command(&args) {
                 Ok(c) if crate::command::window_may_carry(&c) => self.on_command(c),
                 Ok(c) => warn!(?c, "command line: only taken over the pipe; dropped"),
@@ -4324,9 +4538,18 @@ impl App {
                 self.settings_reload_pending = false;
                 self.apply_reloaded_settings(loaded.map(|(write_gen, s)| (write_gen, *s)));
             }
+            Event::SettingsRechecked(loaded) => {
+                // Not when a good read came while this one was under way.
+                if loaded.is_none() && self.settings_failing && self.settings_path.exists() {
+                    self.tell_unreadable();
+                }
+                self.apply_reloaded_settings(loaded.map(|(write_gen, s)| (write_gen, *s)));
+            }
             Event::SettingsRetry => self.reload_settings(),
+            // Cancelled when its time was already up.
+            Event::DelayOver(_) if !self.delay_pending => {}
             Event::DelayOver(mode) => {
-                self.delay_pending = false;
+                self.cancel_delay();
                 self.trigger_at = Some(Instant::now());
                 self.hook_ms = None;
                 self.capture(Start::Overlay(mode));
@@ -4509,11 +4732,84 @@ impl App {
         Ok(())
     }
 
+    /// Asks Windows for the lock and unlock notices. While it refuses (its session service
+    /// may start after Facet does at a sign-in), [`SESSION_TIMER`] asks again, less and less
+    /// often. Once they come, the state is read: after registering, so a lock between the
+    /// two comes as a notice, and not before, as nothing would tell of the unlock.
+    fn watch_the_session(&mut self) {
+        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
+        let _ = unsafe { KillTimer(Some(self.hwnd), SESSION_TIMER) };
+        if let Err(e) = (self.session_notices)(self.hwnd) {
+            self.session_notices_failed = self.session_notices_failed.saturating_add(1);
+            let wait = snip_win::session_notice_retry(self.session_notices_failed);
+            let ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+            // SAFETY: our own window, on this thread; without a callback the timer posts
+            // WM_TIMER to it (`dispatch_message`).
+            if unsafe { SetTimer(Some(self.hwnd), SESSION_TIMER, ms, None) } == 0 {
+                warn!("session notices: cannot set the timer to ask again");
+            }
+            warn!(
+                ms,
+                "session notices: cannot register ({e}); asked again later"
+            );
+            return;
+        }
+        let failed = std::mem::take(&mut self.session_notices_failed);
+        let locked = (self.session_locked)();
+        if failed > 0 {
+            info!(failed, locked, "session notices: registered");
+            if locked {
+                // The lock nobody told of does what its notice would have done.
+                self.mailbox
+                    .send(Event::CloseOverlay(CloseReason::SessionLocked));
+                self.mailbox
+                    .send(Event::StopRecording(CloseReason::SessionLocked.describe()));
+            }
+        }
+        self.set_locked(locked);
+    }
+
+    /// No delayed capture waits any more.
+    fn cancel_delay(&mut self) {
+        self.delay_pending = false;
+        self.delay_cancel = None;
+    }
+
+    /// The session locked, or unlocked: what came meanwhile shows now, once. Windows shows
+    /// notifications on the lock screen, their pictures too, so none goes there before.
+    fn set_locked(&mut self, locked: bool) {
+        if self.locked == locked {
+            return;
+        }
+        info!(locked, "session");
+        self.locked = locked;
+        if let Some(n) = self.notifier.as_mut() {
+            n.hold(locked);
+        }
+        if locked {
+            return;
+        }
+        let Held {
+            toast,
+            clip,
+            refused,
+        } = std::mem::take(&mut self.held);
+        if let Some(n) = refused {
+            self.on_notification_refused(n);
+        }
+        if let Some((id, clip, auto_save)) = clip {
+            self.show_clip_notice(id, clip, auto_save);
+        }
+        if let Some((area, says)) = toast {
+            self.show_toast(area, says);
+        }
+    }
+
     /// Windows locked, disconnected, put to sleep or turned off the display (`why`): a
     /// recording under way stops as its Stop button stops it, keeping its file; the helper
     /// discards a countdown.
     fn stop_recording_for(&mut self, why: &'static str) {
-        if !self.recorder.active() {
+        if !self.recorder.may_record() {
             return;
         }
         info!(
@@ -4583,6 +4879,7 @@ impl App {
                 reply,
                 server,
             } => self.recorder.on_reply(child, start, clip, reply, server),
+            VideoEvent::Found { reply, server } => self.recorder.on_found(reply, server),
         };
         if was_active
             && !self.recorder.active()
@@ -4761,6 +5058,10 @@ impl App {
     /// corner card shows it.
     /// `auto_save` off says the clip was copied rather than saved.
     fn show_clip_notice(&mut self, id: u64, clip: ClipNotice, auto_save: bool) {
+        if self.locked {
+            self.held.clip = Some((id, clip, auto_save));
+            return;
+        }
         if !self.uses_notification() {
             self.show_clip_card(id, clip, auto_save);
             return;
@@ -5427,6 +5728,12 @@ impl App {
                 return;
             }
             OverlayResult::Copy(region, drawing) => {
+                let closed = self.overlay.as_mut().is_some_and(Overlay::take_closed_copy);
+                if closed {
+                    // An earlier capture's own end is not this one's.
+                    self.poll_reading(true);
+                }
+                self.closed_copy = closed.then(|| region_bounds(&region));
                 self.deliver(region, drawing, false, source, true, skip_hidden_scan);
                 // The GPU may still be busy or have failed. Never wait for it to start fading.
                 if let Some(o) = &mut self.overlay {
@@ -5775,6 +6082,7 @@ impl App {
                 Ok(r) => (Coming::Read(r), drawing),
                 Err(e) => {
                     error!("capture: cannot read the selection back: {e}");
+                    self.closed_copy_failed();
                     return;
                 }
             },
@@ -5900,6 +6208,7 @@ impl App {
                     // can report success, even if it arrives after this failure.
                     error!("capture: no PNG or save after readback failure");
                 }
+                self.closed_copy_failed();
                 self.stage = self.stage.read_failed(handed);
                 self.waiting.timing = None;
             }
@@ -6248,7 +6557,11 @@ impl App {
         if sound_wanted(copy_failed, &self.settings.screenshots) {
             crate::sound::play_capture_sound();
         }
-        if !toast_wanted(copy_failed, &self.settings.screenshots) {
+        if let Some(area) = self.closed_copy.take() {
+            // Said whatever `copied_toast` is: the user did not press Copy.
+            let saved = matches!(self.waiting.toast, Some((_, ToastSays::CopiedAndSaved)));
+            self.waiting.toast = Some((area, closed_says(copy_failed, saved)));
+        } else if !toast_wanted(copy_failed, &self.settings.screenshots) {
             self.waiting.toast = None;
         }
         if let Some(last) = self.last.as_mut().filter(|l| l.id == capture) {
@@ -6262,6 +6575,13 @@ impl App {
         {
             // Its block went ahead of the picture, which is not in yet (`on_read` takes it).
             feed.answer = Some((copy_failed, at));
+        }
+    }
+
+    /// The picture of a capture finished as its overlay closed cannot be read: said, once.
+    fn closed_copy_failed(&mut self) {
+        if let Some(area) = self.closed_copy.take() {
+            self.show_toast(area, closed_says(true, false));
         }
     }
 
@@ -6287,20 +6607,12 @@ impl App {
                 SavePicture::notification(kept, format)
             }
         };
-        if self.saver.is_none() {
-            self.saver = SaveWorker::start(self.mailbox.clone());
-        }
-        let job = SaveJob {
+        let sent = self.send_save(SaveJob {
             capture,
             picture,
             target,
             pin: None,
-        };
-        let sent = self
-            .saver
-            .as_ref()
-            .and_then(|s| s.jobs.as_ref())
-            .is_some_and(|jobs| jobs.send(job).is_ok());
+        });
         match self.last.as_mut().filter(|l| l.id == capture) {
             Some(last) if sent => last.saving = true,
             Some(last) => {
@@ -6311,6 +6623,15 @@ impl App {
             None if !sent => warn!(capture, stage = "queue", "capture: not saved"),
             None => {}
         }
+    }
+
+    /// Hands `job` to the saving thread, started for the first one. Whether it took it.
+    fn send_save(&mut self, job: SaveJob) -> bool {
+        if self.saver.is_none() {
+            self.saver = SaveWorker::start(self.mailbox.clone());
+            SAVES.set(self.saver.as_ref().map(|s| Arc::clone(&s.under_way)));
+        }
+        self.saver.as_ref().is_some_and(|s| s.queue(job))
     }
 
     fn on_saved(&mut self, capture: u64, outcome: SaveOutcome) {
@@ -6463,6 +6784,10 @@ impl App {
     /// is still the latest capture and may have a card. The capture comes back as the last
     /// one from the notice and the kept picture's file if it was already let go.
     fn on_notification_refused(&mut self, n: Notice) {
+        if self.locked {
+            self.held.refused = Some(n);
+            return;
+        }
         if let Some(clip) = n.clip {
             info!(
                 capture = n.capture,
@@ -6600,6 +6925,10 @@ impl App {
     /// (no second entrance; [`Toast::show`]); a capture that opens the overlay drops it at
     /// once before this (`capture`, `clear_for_menu_capture`).
     fn show_toast(&mut self, area: Rect, says: ToastSays) {
+        if self.locked {
+            self.held.toast = Some((area, says));
+            return;
+        }
         #[cfg(test)]
         if let ToastSays::Say(_, line) = says {
             self.toasts_said.push(line);
@@ -7019,16 +7348,9 @@ impl App {
             FilePlan::AutoInto(folder) => {
                 let format = self.settings.screenshots.format;
                 let name = file_name(Kind::Screenshot, local_now(), extension(format));
-                if self.saver.is_none() {
-                    self.saver = SaveWorker::start(self.mailbox.clone());
-                }
                 let job = pinned_save_job(id, Arc::clone(&bitmap), folder, name, format, pin);
                 let shares = job.pin.is_some();
-                let sent = self
-                    .saver
-                    .as_ref()
-                    .and_then(|s| s.jobs.as_ref())
-                    .is_some_and(|jobs| jobs.send(job).is_ok());
+                let sent = self.send_save(job);
                 png_from_save = sent && shares;
                 if !sent {
                     warn!("capture: pinned, not saved: the saving thread cannot start");
@@ -7398,23 +7720,15 @@ impl App {
     /// A pin's own save goes through the same worker as captures. A failure shows
     /// the toast at `area` ([`App::on_pin_saved`]).
     fn save_pin_job(&mut self, picture: SavePicture, path: PathBuf, area: Rect) {
-        if self.saver.is_none() {
-            self.saver = SaveWorker::start(self.mailbox.clone());
-        }
         let capture = PIN_SAVE | self.next_pin_save;
         self.next_pin_save += 1;
         self.pin_saves.push((capture, area));
-        let job = SaveJob {
+        let sent = self.send_save(SaveJob {
             capture,
             picture,
             target: SaveTarget::Exact(path),
             pin: None,
-        };
-        let sent = self
-            .saver
-            .as_ref()
-            .and_then(|s| s.jobs.as_ref())
-            .is_some_and(|jobs| jobs.send(job).is_ok());
+        });
         if !sent {
             self.on_pin_saved(
                 capture,
@@ -7735,7 +8049,7 @@ impl App {
     /// of reverting Core's newer in-memory choice.
     /// [`App::apply_reloaded_settings`] for the pipe, whose `Ok` means applied: false, with
     /// nothing done, when Core wrote a setting after `loaded` was read (read it again).
-    pub(crate) fn apply_current_settings(&mut self, loaded: Option<(u64, Settings)>) -> bool {
+    pub(crate) fn apply_current_settings(&mut self, loaded: Option<(u64, SettingsRead)>) -> bool {
         if loaded.as_ref().is_some_and(|(write_gen, _)| {
             *write_gen != self.settings_write_gen.load(Ordering::Acquire)
         }) {
@@ -7745,39 +8059,80 @@ impl App {
         true
     }
 
-    pub(crate) fn apply_reloaded_settings(&mut self, loaded: Option<(u64, Settings)>) {
+    pub(crate) fn apply_reloaded_settings(&mut self, loaded: Option<(u64, SettingsRead)>) {
         self.settings_retries = 0;
         if let Some((write_gen, new)) = loaded {
             if write_gen != self.settings_write_gen.load(Ordering::Acquire) {
                 if !self.settings_reload_pending {
-                    self.settings_reload_pending = true;
-                    let reloader = self.settings_reloader();
-                    let mb = self.mailbox.clone();
-                    let spawned = std::thread::Builder::new()
-                        .name("snip-settings-reload".into())
-                        .spawn(move || {
-                            let loaded = reloader
-                                .load(None)
-                                .map(|(write_gen, settings)| (write_gen, Box::new(settings)));
-                            mb.send(Event::SettingsLoaded(loaded));
-                        });
-                    if spawned.is_err() {
-                        self.settings_reload_pending = false;
-                    }
+                    self.settings_reload_pending =
+                        self.read_settings_off_thread(Event::SettingsLoaded);
                 }
                 self.retry_failed_keys();
                 return;
             }
-            self.apply(new);
+            self.apply_reading(new);
+        } else if self.settings_unreadable && !self.settings_path.exists() {
+            // The broken file was taken away: as with no file from the start.
+            self.apply_reading(SettingsRead::default());
+        } else {
+            self.settings_failed();
         }
         self.retry_failed_keys();
+    }
+
+    /// Reads the settings file on a thread of its own; it comes back as `event`. Whether the
+    /// thread started.
+    fn read_settings_off_thread(
+        &self,
+        event: fn(Option<(u64, Box<SettingsRead>)>) -> Event,
+    ) -> bool {
+        let reloader = self.settings_reloader();
+        let mb = self.mailbox.clone();
+        std::thread::Builder::new()
+            .name("snip-settings-reload".into())
+            .spawn(move || {
+                let loaded = reloader
+                    .load(None)
+                    .map(|(write_gen, settings)| (write_gen, Box::new(settings)));
+                mb.send(event(loaded));
+            })
+            .is_ok()
+    }
+
+    /// The settings file is there and could not be read. An editor may be writing it, so it
+    /// is read once more a second after the last such read, and the user hears of it only
+    /// if it still cannot be ([`App::tell_unreadable`]). Nothing more once they were told.
+    fn settings_failed(&mut self) {
+        if self.unreadable_told || !self.settings_path.exists() {
+            return;
+        }
+        self.settings_failing = true;
+        let ms = u32::try_from(SETTINGS_SECOND_LOOK.as_millis()).unwrap_or(u32::MAX);
+        // SAFETY: our own window, on this thread; without a callback the timer posts
+        // WM_TIMER to it (`dispatch_message`). Set again, it starts over.
+        if unsafe { SetTimer(Some(self.hwnd), SETTINGS_TIMER, ms, None) } == 0 {
+            warn!("settings: cannot set the timer to read the file again");
+        }
+    }
+
+    fn stop_settings_timer(&self) {
+        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
+        let _ = unsafe { KillTimer(Some(self.hwnd), SETTINGS_TIMER) };
+    }
+
+    /// [`SETTINGS_TIMER`] ran out: the second look, off this thread.
+    fn on_settings_timer(&mut self) {
+        self.stop_settings_timer();
+        if !self.read_settings_off_thread(Event::SettingsRechecked) {
+            warn!("settings: cannot start the thread that reads the file again");
+        }
     }
 
     fn reload_settings(&mut self) {
         // Core's own choices still on their way would read back as undone.
         self.settings_writer.flush();
         let new = match std::fs::read_to_string(&self.settings_path) {
-            Ok(text) => snip_settings::parse(&text),
+            Ok(text) => snip_settings::read(&text),
             Err(e) => {
                 warn!("settings: cannot read the file ({e}); the last good settings stay");
                 if self.settings_retries < SETTINGS_RETRIES
@@ -7791,18 +8146,23 @@ impl App {
                             std::thread::sleep(SETTINGS_RETRY_GAP);
                             mb.send(Event::SettingsRetry);
                         });
+                } else if self.settings_unreadable {
+                    self.tell_unreadable();
+                } else {
+                    self.settings_failed();
                 }
                 return;
             }
         };
         match new {
-            Ok(new) => {
-                self.apply(new);
+            Ok(new) => self.apply_reading(new),
+            Err(e) => {
+                warn!(
+                    problem = settings_problem(&e),
+                    "settings: the last good settings stay"
+                );
+                self.settings_failed();
             }
-            Err(e) => warn!(
-                problem = settings_problem(&e),
-                "settings: the last good settings stay"
-            ),
         }
     }
 
@@ -7813,10 +8173,70 @@ impl App {
     /// cannot be read or parsed is left alone here: the start already said so.
     fn reread_after_watch_start(&mut self) {
         if let Ok(text) = std::fs::read_to_string(&self.settings_path)
-            && let Ok(new) = snip_settings::parse(&text)
+            && let Ok(new) = snip_settings::read(&text)
         {
-            self.apply(new);
+            self.apply_reading(new);
         }
+    }
+
+    /// The settings file read again: applied ([`App::apply`]), a wrong value left as it is in
+    /// use and named to the user once. The first good file after one that could not be read
+    /// at the start also brings what waited for it ([`App::apply_now`]).
+    fn apply_reading(&mut self, reading: SettingsRead) {
+        self.unreadable_told = false;
+        if std::mem::take(&mut self.settings_failing) {
+            self.stop_settings_timer();
+        }
+        self.tell_wrong(&reading.wrong);
+        if self.settings_unreadable {
+            let file = reading.settings.general.paused;
+            if self.pause_chosen {
+                // Chosen while the file could not be written.
+                self.write_paused();
+            } else {
+                self.set_paused(file);
+            }
+        }
+        let new = reading.keeping(&self.settings);
+        self.apply(new);
+    }
+
+    /// Tells the user which values of the settings file are wrong, once while the same ones
+    /// are.
+    fn tell_wrong(&mut self, wrong: &[String]) {
+        if self.wrong_told == wrong {
+            return;
+        }
+        self.wrong_told = wrong.to_vec();
+        let Some(first) = wrong.first() else {
+            return;
+        };
+        warn!(keys = ?wrong, "settings: wrong values; they are not used");
+        let line = match wrong.len() {
+            1 => format!("Check settings.toml: {first} has a wrong value"),
+            n => format!(
+                "Check settings.toml: {first} and {} more have wrong values",
+                n - 1
+            ),
+        };
+        // Leaked: a toast's text is static, and this one comes once per slip in the file.
+        self.settings_toast(Box::leak(line.into_boxed_str()));
+    }
+
+    /// Tells the user that the settings file cannot be read, once until it can be again.
+    fn tell_unreadable(&mut self) {
+        if !std::mem::replace(&mut self.unreadable_told, true) {
+            self.settings_toast(if self.settings_unreadable {
+                SETTINGS_UNREADABLE
+            } else {
+                SETTINGS_STAY
+            });
+        }
+    }
+
+    fn settings_toast(&mut self, line: &'static str) {
+        let area = self.toast_area();
+        self.show_toast(area, ToastSays::Say(snip_render::ToastKind::Problem, line));
     }
 
     /// Applies `new`, the settings file read again; only what changed is touched. Keys are
@@ -7850,7 +8270,12 @@ impl App {
     }
 
     fn apply_now(&mut self, new: Settings) {
-        if new == self.settings {
+        // The first good file since the start: Windows' settings follow it from now on.
+        let first_good = std::mem::take(&mut self.settings_unreadable);
+        if first_good {
+            info!("settings: the file can be read now");
+            self.system.borrow_mut().take_over_snips();
+        } else if new == self.settings {
             return;
         }
         let old = std::mem::replace(&mut self.settings, new);
@@ -7906,7 +8331,7 @@ impl App {
             || a.take_print_screen != b.take_print_screen
             || old.general.start_at_sign_in != self.settings.general.start_at_sign_in
             || old.screenshots.notification != self.settings.screenshots.notification;
-        if done_now || system_changed {
+        if done_now || system_changed || first_good {
             let always = self.apply_system();
             // The first-run page's offer, left at Yes, asks the user's step as the switch does.
             if always_changed || (done_now && self.settings.shortcuts.always_win_shift_s) {
@@ -8104,15 +8529,11 @@ impl App {
             return;
         }
         self.paused = paused;
+        self.pause_chosen |= self.settings_unreadable;
         info!(paused, "pause");
         // Remembered in the settings file (`[general] paused`), so it outlasts a restart.
         self.remember(|s| s.general.paused = paused);
-        self.write_setting(
-            "general",
-            "paused",
-            if paused { "true" } else { "false" },
-            move |s| s.general.paused == paused,
-        );
+        self.write_paused();
         if let Some(tray) = self.tray.as_mut() {
             tray.set_paused(paused);
         }
@@ -8130,12 +8551,24 @@ impl App {
         self.sync_clipboard_listener();
     }
 
+    /// Writes the pause into the settings file (`[general] paused`).
+    fn write_paused(&self) {
+        let paused = self.paused;
+        self.write_setting(
+            "general",
+            "paused",
+            if paused { "true" } else { "false" },
+            move |s| s.general.paused == paused,
+        );
+    }
+
     /// Makes the Windows settings match the settings file and the pause state. Returns where
     /// the "always" switch stands when its registration was touched. Pausing leaves that
     /// registration alone: a link that arrives while paused is dropped like a key. Nothing
-    /// until first run is done.
+    /// until first run is done, nor while the settings file could not be read since the start:
+    /// what the user chose is not known.
     fn apply_system(&mut self) -> Option<AlwaysStatus> {
-        if !self.first_run_done {
+        if !self.first_run_done || self.settings_unreadable {
             return None;
         }
         let mut system = self.system.borrow_mut();
@@ -8508,14 +8941,56 @@ fn freeze_now(
     result
 }
 
+/// What the user is told when the settings file could not be read at the start.
+const SETTINGS_UNREADABLE: &str =
+    "Facet can\u{2019}t read settings.toml, so automatic saving is off";
+
+/// What the user is told when it stopped being readable while Core runs.
+const SETTINGS_STAY: &str =
+    "Facet can\u{2019}t read settings.toml, so your last settings stay in use";
+
+/// What [`settings_at_start`] found.
+struct AtStart {
+    settings: Settings,
+    first_run_done: bool,
+    /// The keys with a wrong value ([`SettingsRead::wrong`]).
+    wrong: Vec<String>,
+    unreadable: Option<Unreadable>,
+}
+
+/// Why the settings file could not be read at the start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Unreadable {
+    /// It is no TOML.
+    Broken,
+    /// Windows did not give it (locked by another program, for example): it may in a moment.
+    Refused,
+}
+
+/// The settings in use while the file cannot be read: the defaults, but nothing is written
+/// to a folder by itself, as the user may have turned that off.
+fn unreadable_settings(why: Unreadable) -> AtStart {
+    let mut settings = with_first_run_done(Settings::default());
+    settings.screenshots.auto_save = false;
+    settings.recording.auto_save = false;
+    settings.recording.game_always_save = false;
+    AtStart {
+        settings,
+        first_run_done: true,
+        wrong: Vec::new(),
+        unreadable: Some(why),
+    }
+}
+
 /// The settings Core starts with, and whether first run is done, from the
 /// file at `path` as it is now, before anything writes it; `ran_before` tells whether an
-/// earlier run left its logs. A file that is missing, cannot be read or does not parse gives
-/// the defaults. Writes `[general] first_run_done`: false on a fresh install (so a key
-/// written before "Done", such as the overlay's mode, does not make the file look like an
-/// existing install), true once for an existing install whose file lacks it; never into a
-/// file that cannot be read or parsed.
-fn settings_at_start(path: &Path, ran_before: bool) -> (Settings, bool) {
+/// earlier run left its logs. A missing file gives the defaults, a wrong value its own
+/// default, a file that cannot be read [`unreadable_settings`]. Writes
+/// `[general] first_run_done`: false on a fresh install (so a key written before "Done",
+/// such as the overlay's mode, does not make the file look like an existing install), true
+/// once for an existing install whose file lacks it; never into a file that cannot be read
+/// or parsed.
+fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => Some(text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -8524,23 +8999,21 @@ fn settings_at_start(path: &Path, ran_before: bool) -> (Settings, bool) {
                 code = e.raw_os_error(),
                 "settings: cannot read file; using the defaults"
             );
-            return (with_first_run_done(Settings::default()), true);
+            return unreadable_settings(Unreadable::Refused);
         }
     };
-    let parsed = match text.as_deref().map(snip_settings::parse) {
-        None => Some(Settings::default()),
-        Some(Ok(s)) => Some(s),
+    let SettingsRead { settings, wrong } = match text.as_deref().map(snip_settings::read) {
+        None => SettingsRead::default(),
+        Some(Ok(r)) => r,
         Some(Err(e)) => {
             warn!(
                 problem = settings_problem(&e),
                 "settings: using the defaults"
             );
-            None
+            return unreadable_settings(Unreadable::Broken);
         }
     };
-    let readable = parsed.is_some();
-    let settings = parsed.unwrap_or_default();
-    match snip_settings::first_run(text.as_deref(), ran_before) {
+    let (settings, first_run_done) = match snip_settings::first_run(text.as_deref(), ran_before) {
         FirstRun::Done => (settings, true),
         FirstRun::NotDone => {
             info!("first run: not done yet; the keys wait for the first-run page");
@@ -8552,14 +9025,16 @@ fn settings_at_start(path: &Path, ran_before: bool) -> (Settings, bool) {
             (written.unwrap_or(settings), false)
         }
         FirstRun::ExistingInstall => {
-            let written = if readable {
-                info!("first run: an existing install; first run counts as done");
-                write_first_run(path, true)
-            } else {
-                None
-            };
+            info!("first run: an existing install; first run counts as done");
+            let written = write_first_run(path, true);
             (with_first_run_done(written.unwrap_or(settings)), true)
         }
+    };
+    AtStart {
+        settings,
+        first_run_done,
+        wrong,
+        unreadable: None,
     }
 }
 
@@ -8686,25 +9161,6 @@ fn create_core_window() -> Result<HWND, WinError> {
     Ok(hwnd)
 }
 
-/// Why an open overlay closes on the hidden window's message `msg` with `wparam`: the
-/// session locks or is disconnected, the PC is going to sleep, or the display changes
-///. `None` for every other notice, unlock and resume included.
-fn overlay_close_reason(msg: u32, wparam: usize) -> Option<CloseReason> {
-    let event = u32::try_from(wparam).ok();
-    match msg {
-        WM_WTSSESSION_CHANGE => match event? {
-            WTS_SESSION_LOCK => Some(CloseReason::SessionLocked),
-            WTS_CONSOLE_DISCONNECT | WTS_REMOTE_DISCONNECT => {
-                Some(CloseReason::SessionDisconnected)
-            }
-            _ => None,
-        },
-        WM_POWERBROADCAST if event? == PBT_APMSUSPEND => Some(CloseReason::Suspending),
-        WM_DISPLAYCHANGE => Some(CloseReason::DisplayChanged),
-        _ => None,
-    }
-}
-
 /// Why a recording under way stops on the hidden window's message `msg` with `wparam`,
 /// `display` being the session display's state a `PBT_POWERSETTINGCHANGE` carries: the
 /// session locks or is disconnected, the PC is going to sleep, or the display turns off
@@ -8717,17 +9173,19 @@ fn recording_stop_reason(msg: u32, wparam: usize, display: Option<u32>) -> Optio
     }
 }
 
-/// [`overlay_close_reason`], and the display turning off: `display` is the session
-/// display's state a `PBT_POWERSETTINGCHANGE` carries (the overlay closes
-/// as on a lock).
+/// Why an open overlay closes on the hidden window's message `msg` with `wparam`: the user
+/// left ([`snip_win::away_reason`]; `display` is the session display's state a
+/// `PBT_POWERSETTINGCHANGE` carries), or the display changes. `None` for every other notice,
+/// unlock and resume included.
 fn windows_close_reason(msg: u32, wparam: usize, display: Option<u32>) -> Option<CloseReason> {
-    /// `PowerMonitorOff` of `MONITOR_DISPLAY_STATE` (1 is on, 2 dimmed).
-    const DISPLAY_OFF: u32 = 0;
-    overlay_close_reason(msg, wparam).or_else(|| {
-        (msg == WM_POWERBROADCAST
-            && wparam == PBT_POWERSETTINGCHANGE as usize
-            && display == Some(DISPLAY_OFF))
-        .then_some(CloseReason::DisplayOff)
+    if msg == WM_DISPLAYCHANGE {
+        return Some(CloseReason::DisplayChanged);
+    }
+    snip_win::away_reason(msg, wparam, display).map(|away| match away {
+        snip_win::Away::Locked => CloseReason::SessionLocked,
+        snip_win::Away::Disconnected => CloseReason::SessionDisconnected,
+        snip_win::Away::Suspending => CloseReason::Suspending,
+        snip_win::Away::DisplayOff => CloseReason::DisplayOff,
     })
 }
 
@@ -8744,22 +9202,6 @@ fn keep_display_on(on: bool) {
     if unsafe { SetThreadExecutionState(EXECUTION_STATE(flags)) }.0 == 0 {
         warn!(on, "display: SetThreadExecutionState failed");
     }
-}
-
-/// The session display's state a `PBT_POWERSETTINGCHANGE` notice's `lp` carries; `None`
-/// for any other power setting, or no setting. Read only from memory that is there, so a
-/// made-up notice cannot end the program.
-fn session_display_state(lp: LPARAM) -> Option<u32> {
-    let setting = snip_win::message_data::read::<POWERBROADCAST_SETTING>(lp)?;
-    if setting.PowerSetting != GUID_SESSION_DISPLAY_STATUS
-        || (setting.DataLength as usize) < size_of::<u32>()
-    {
-        return None;
-    }
-    // The setting's DWORD starts at `Data`, the struct's one-byte array.
-    let data =
-        lp.0.checked_add(std::mem::offset_of!(POWERBROADCAST_SETTING, Data) as isize)?;
-    snip_win::message_data::read::<u32>(LPARAM(data))
 }
 
 /// The longest the session's end waits for the settings file's writer; a write takes
@@ -8781,6 +9223,25 @@ fn flush_settings_for_session_end() -> bool {
             warn!("session end: a setting may not be written in time");
         }
         all
+    })
+}
+
+/// How long everything done at the session's end may take together. Windows gives a program
+/// five seconds to answer WM_ENDSESSION.
+const SESSION_END_LIMIT: Duration = Duration::from_secs(4);
+
+/// The session ends (WM_ENDSESSION): waits for the pictures still being saved, at most
+/// `limit`. Whether all were.
+fn finish_saves_for_session_end(limit: Duration) -> bool {
+    SAVES.with(|cell| {
+        let Ok(slot) = cell.try_borrow() else {
+            return false;
+        };
+        let left = slot.as_ref().map_or(0, |saves| saves.wait(limit));
+        if left > 0 {
+            warn!(left, "session end: a picture may not be saved in time");
+        }
+        left == 0
     })
 }
 
@@ -8818,18 +9279,21 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                 snip_win::invalidate_monitors_cache();
             }
             let display = if msg == WM_POWERBROADCAST && wp.0 == PBT_POWERSETTINGCHANGE as usize {
-                session_display_state(lp)
+                snip_win::session_display_state(lp)
             } else {
                 None
             };
             let close = windows_close_reason(msg, wp.0, display).map(Event::CloseOverlay);
             let stop = recording_stop_reason(msg, wp.0, display).map(Event::StopRecording);
-            if close.is_some() || stop.is_some() {
+            let unlocked = (msg == WM_WTSSESSION_CHANGE && wp.0 == WTS_SESSION_UNLOCK as usize)
+                .then_some(Event::Unlocked);
+            if close.is_some() || stop.is_some() || unlocked.is_some() {
                 MAILBOX.with(|cell| {
                     if let Ok(slot) = cell.try_borrow()
                         && let Some(mailbox) = slot.as_ref()
                     {
-                        close.into_iter().chain(stop).for_each(|e| mailbox.send(e));
+                        let events = close.into_iter().chain(stop).chain(unlocked);
+                        events.for_each(|e| mailbox.send(e));
                     }
                 });
             }
@@ -8877,6 +9341,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_ENDSESSION => {
             if wp.0 != 0 {
+                let started = Instant::now();
                 // The session ends and the process may be ended without notice after this
                 // returns: render the clipboard now, without the picture of a capture still
                 // being read back (this thread, which would send it, waits for the render).
@@ -8890,6 +9355,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 });
                 flush_settings_for_session_end();
+                finish_saves_for_session_end(SESSION_END_LIMIT.saturating_sub(started.elapsed()));
             }
             LRESULT(0)
         }
@@ -8979,6 +9445,455 @@ fn log_rejected_notification(args: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        PBT_APMSUSPEND, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
+    };
+
+    /// [`windows_close_reason`] of a message that says nothing about the display's state.
+    fn overlay_close_reason(msg: u32, wparam: usize) -> Option<CloseReason> {
+        windows_close_reason(msg, wparam, None)
+    }
+
+    /// Core started again during a recording (its restart after a crash): it finds the
+    /// recording by itself and stops it when the session locks.
+    #[test]
+    fn a_core_started_during_a_recording_stops_it_at_the_lock() {
+        use snip_ipc::{MicState, RecState, VideoReply, VideoRequest};
+        let dir = app_test_path("restarted");
+        let _ = std::fs::remove_dir_all(&dir);
+        let core_pipe = format!(r"\\.\pipe\snip-core-unit-{}-restarted", std::process::id());
+        // The helper the earlier Core left recording.
+        let (tx, asked) = mpsc::channel();
+        let tx = Mutex::new(tx);
+        let _helper = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
+            &snip_ipc::video_pipe_name(&core_pipe),
+            move |r| {
+                let _ = tx.lock().unwrap().send(r);
+                VideoReply::State {
+                    state: RecState::Recording {
+                        elapsed_ms: 60_000,
+                        mic: MicState::On,
+                    },
+                }
+            },
+        )
+        .unwrap();
+        let mut options = Options::headless(Box::new(Values::default()));
+        options.core_pipe = core_pipe;
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let end = Instant::now() + Duration::from_secs(5);
+        while !app.recording() && Instant::now() < end {
+            assert!(app.pump());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            app.recording(),
+            "the new Core never learned of the recording"
+        );
+        app.handle_event(Event::StopRecording("the session locked"));
+        let wait = Duration::from_secs(5);
+        let got = [asked.recv_timeout(wait), asked.recv_timeout(wait)];
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, [Ok(VideoRequest::Report), Ok(VideoRequest::Stop)]);
+    }
+
+    /// While the session is locked no notice of a capture or a recording goes to Windows,
+    /// which would show it on the lock screen; at the unlock the newest comes, once.
+    #[test]
+    fn a_locked_session_gets_its_notices_at_the_unlock() {
+        use snip_ipc::{RecState, StopReason};
+        struct Spy(Arc<Mutex<Vec<u64>>>);
+        impl Notifier for Spy {
+            fn available(&self) -> bool {
+                true
+            }
+            fn show(&mut self, notice: Notice) {
+                self.0.lock().unwrap().push(notice.capture);
+            }
+            fn withdraw(&mut self, _capture: u64) {}
+        }
+        // Locked by a notice, or already when Core starts.
+        for at_start in [false, true] {
+            let dir = app_test_path("lock-notices");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("settings.toml");
+            std::fs::write(
+                &path,
+                "[general]\nfirst_run_done = true\n[screenshots]\nnotification = \"windows\"\n",
+            )
+            .unwrap();
+            let shown = Arc::new(Mutex::new(Vec::new()));
+            let spy = Spy(Arc::clone(&shown));
+            let mut options = Options::headless(Box::new(Values::default()));
+            options.notifier = Box::new(move |_, _, _, _| Some(Box::new(spy)));
+            if at_start {
+                options.session_locked = || true;
+            }
+            let mut app = App::start_with(path, dir.join("data"), options).unwrap();
+            if !at_start {
+                app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
+            }
+            // A capture's notice, and those of two clips.
+            let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 2, h: 2 }));
+            app.last = Some(LastCapture::new(7, picture, false, true, true));
+            app.show_preview();
+            for clip in ["a.mp4", "b.mp4"] {
+                app.on_recording_state(RecState::Finished {
+                    path: dir.join(clip),
+                    duration_ms: 30_000,
+                    stopped: StopReason::User,
+                    without_sound: false,
+                    thumbnail: None,
+                    opened: false,
+                });
+            }
+            app.show_toast(
+                Rect::default(),
+                ToastSays::Say(snip_render::ToastKind::Note, "x"),
+            );
+            app.show_waiting();
+            assert_eq!(*shown.lock().unwrap(), [0u64; 0], "at start: {at_start}");
+            assert!(app.toasts_said.is_empty());
+            let newest = app.clips.back().unwrap().0;
+
+            app.handle_event(Event::Unlocked);
+            app.show_waiting();
+            app.handle_event(Event::Unlocked);
+            app.show_waiting();
+            assert_eq!(*shown.lock().unwrap(), [newest, 7]);
+            assert_eq!(app.toasts_said, ["x"]);
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// A capture finished because its overlay was closed says so, never "copied" when it was
+    /// not, whatever `copied_toast` is, and after the unlock when the session is locked.
+    #[test]
+    fn a_capture_closed_from_outside_says_what_became_of_it() {
+        for (failed, says) in [(false, CLOSED_COPIED), (true, CLOSED_NOT_COPIED)] {
+            let dir = app_test_path("closed-copy");
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut app = headless_app(&dir);
+            app.settings.screenshots.copied_toast = false;
+            app.set_locked(true);
+            app.closed_copy = Some(Rect::default());
+            app.stage = Stage::Copying(4);
+            let result = if failed {
+                Err(snip_output::ClipError::Busy)
+            } else {
+                Ok(())
+            };
+            app.on_copied(4, result, Instant::now(), Default::default());
+            app.show_waiting();
+            assert!(app.toasts_said.is_empty(), "locked");
+            app.set_locked(false);
+            app.show_waiting();
+            assert_eq!(app.toasts_said, [says]);
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// One wrong value in the settings file costs only itself, at the start and later, and is
+    /// named to the user once.
+    #[test]
+    fn a_wrong_setting_is_named_once_and_no_other_is_lost() {
+        let dir = app_test_path("settings-wrong");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let file = |fps: &str, more: &str| {
+            format!(
+                "[general]\nfirst_run_done = true\npaused = true\n\
+                 [screenshots]\nauto_save = false\n{more}[recording]\nauto_save = false\nfps = {fps}\n"
+            )
+        };
+        std::fs::write(&path, file("50", "")).unwrap();
+        let mut app = headless_app(&dir);
+        assert!(app.is_paused());
+        assert!(!app.settings.screenshots.auto_save && !app.settings.recording.auto_save);
+        let said = ["Check settings.toml: recording.fps has a wrong value"];
+        assert_eq!(app.toasts_said, said);
+        // Read again with the same slip: applied, not said again.
+        std::fs::write(&path, file("50", "preview_seconds = 9\n")).unwrap();
+        app.on_settings_file_changed();
+        assert_eq!(app.settings.screenshots.preview_seconds, 9);
+        assert_eq!(app.toasts_said, said);
+        // A slip in a value in use changes nothing.
+        std::fs::write(&path, file("30", "")).unwrap();
+        app.on_settings_file_changed();
+        std::fs::write(&path, file("\"fast\"", "mode = 1\n")).unwrap();
+        app.on_settings_file_changed();
+        assert_eq!(app.settings.recording.fps, 30);
+        assert_eq!(app.toasts_said.len(), 2, "{:?}", app.toasts_said);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The settings file breaks while Core runs: the last good settings stay and the user
+    /// hears of it once, only if it still cannot be read at the second look, and again only
+    /// after a good read. A file caught half-written says nothing.
+    #[test]
+    fn a_settings_file_that_breaks_while_core_runs_is_told_once() {
+        let dir = app_test_path("settings-breaks");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let good = "[general]\nfirst_run_done = true\n[recording]\nfps = 30\n";
+        let write = |app: &mut App, text: &str| {
+            std::fs::write(&path, text).unwrap();
+            app.on_settings_file_changed();
+        };
+        // The second is over: whether a second look was due, and it is taken.
+        let second_look = |app: &mut App| {
+            // SAFETY: our own window, on this thread; it fails when no such timer is set.
+            let due = unsafe { KillTimer(Some(app.hwnd), SETTINGS_TIMER) }.is_ok();
+            if due {
+                app.on_settings_timer();
+                loop {
+                    let event = app.events.recv_timeout(Duration::from_secs(10)).unwrap();
+                    let looked = matches!(event, Event::SettingsRechecked(_));
+                    app.handle_event(event);
+                    if looked {
+                        break;
+                    }
+                }
+            }
+            due
+        };
+        std::fs::write(&path, good).unwrap();
+        let mut app = headless_app(&dir);
+
+        // Half-written, whole again before the second is over, or just at the second look.
+        write(&mut app, "[general]\nfirst_run_do");
+        write(&mut app, good);
+        assert!(!second_look(&mut app));
+        write(&mut app, "[general]\nfirst_run_do");
+        std::fs::write(&path, good).unwrap();
+        assert!(second_look(&mut app));
+        assert_eq!(app.toasts_said, [""; 0]);
+
+        for spell in 1..=2 {
+            write(&mut app, "[recording\nfps = 60\n");
+            assert_eq!(app.toasts_said.len(), spell - 1, "not at the first look");
+            assert!(second_look(&mut app));
+            write(&mut app, "[recording\nfps = 6\n");
+            assert!(!second_look(&mut app), "told: nothing more to look for");
+            assert_eq!(app.toasts_said, vec![SETTINGS_STAY; spell]);
+            assert_eq!(app.settings.recording.fps, 30);
+            write(&mut app, good);
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A settings file that cannot be read at the start: nothing is saved by itself, no
+    /// Windows setting is changed, the file stays as it is and the user hears of it; once it
+    /// can be read, everything in it counts.
+    #[test]
+    fn a_settings_file_that_cannot_be_read_saves_nothing_and_changes_no_windows_setting() {
+        #[derive(Clone, Default)]
+        struct Shared(Arc<Mutex<Vec<String>>>);
+        impl Store for Shared {
+            fn read(&self, _: &str, _: &str) -> Option<String> {
+                None
+            }
+            fn write(&mut self, _: &str, value: &str, _: Option<&str>) {
+                self.0.lock().unwrap().push(value.to_owned());
+            }
+        }
+        let dir = app_test_path("settings-broken");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let broken = "[screenshots\nauto_save = false\n";
+        std::fs::write(&path, broken).unwrap();
+        let store = Shared::default();
+        let options = Options::headless(Box::new(store.clone()));
+        let mut app = App::start_with(path.clone(), dir.join("data"), options).unwrap();
+        let s = &app.settings;
+        assert!(!s.screenshots.auto_save && !s.recording.auto_save);
+        assert!(!s.recording.game_always_save);
+        assert_eq!(s.shortcuts, Settings::default().shortcuts);
+        assert!(app.first_run_done && !app.is_paused());
+        app.reload_settings();
+        assert_eq!(app.toasts_said, [SETTINGS_UNREADABLE]);
+        app.settings_writer.flush();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
+        assert_eq!(*store.0.lock().unwrap(), [""; 0]);
+
+        std::fs::write(
+            &path,
+            "[general]\nfirst_run_done = true\npaused = true\nstart_at_sign_in = true\n",
+        )
+        .unwrap();
+        app.on_settings_file_changed();
+        assert!(app.is_paused() && app.settings.screenshots.auto_save);
+        assert!(
+            !store.0.lock().unwrap().is_empty(),
+            "Windows' settings follow"
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The PC locked, disconnected, went to sleep or turned its display off during a delay:
+    /// no capture starts when the seconds are over. A monitor change cancels no delay.
+    #[test]
+    fn leaving_cancels_a_waiting_delay() {
+        let dir = app_test_path("delay-left");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = headless_app(&dir);
+        let delayed = || Command::Capture {
+            mode: None,
+            delay: Some(250),
+        };
+        for reason in [
+            CloseReason::SessionLocked,
+            CloseReason::SessionDisconnected,
+            CloseReason::Suspending,
+            CloseReason::DisplayOff,
+        ] {
+            app.on_command(delayed());
+            assert!(app.delay_pending);
+            app.handle_event(Event::CloseOverlay(reason));
+            assert!(!app.delay_pending, "{reason:?}");
+            // Its time was up just then.
+            app.handle_event(Event::DelayOver(None));
+            assert_eq!(app.captures_started(), 0, "{reason:?}");
+        }
+        app.on_command(delayed());
+        app.handle_event(Event::CloseOverlay(CloseReason::DisplayChanged));
+        assert!(app.delay_pending);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows refuses the lock notices twice, as it may right after a sign-in: Core asks
+    /// again, and once they come it knows that the session was locked meanwhile.
+    #[test]
+    fn the_lock_notices_are_asked_for_until_they_come() {
+        thread_local!(static ASKED: Cell<u32> = const { Cell::new(0) });
+        let dir = app_test_path("session-notices");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut options = Options::headless(Box::new(Values::default()));
+        options.session_locked = || true;
+        options.session_notices = |_| {
+            ASKED.set(ASKED.get() + 1);
+            if ASKED.get() < 3 {
+                return Err(WinError::new("no session service yet", 1722));
+            }
+            Ok(())
+        };
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let timer = MSG {
+            hwnd: app.hwnd,
+            message: WM_TIMER,
+            wParam: WPARAM(SESSION_TIMER),
+            ..MSG::default()
+        };
+        assert!(!app.locked);
+        app.dispatch_message(&timer);
+        assert_eq!((ASKED.get(), app.locked), (2, false));
+        app.dispatch_message(&timer);
+        assert_eq!((ASKED.get(), app.locked), (3, true));
+        // SAFETY: our own window, on this thread; it fails when no such timer is set.
+        let timer_left = unsafe { KillTimer(Some(app.hwnd), SESSION_TIMER) };
+        assert!(timer_left.is_err(), "nothing asks again once they come");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows signs out while a picture is being saved: WM_ENDSESSION is answered once the
+    /// file is there.
+    #[test]
+    fn the_session_end_waits_for_a_save_under_way() {
+        let dir = app_test_path("session-end-save");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = headless_app(&dir);
+        let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 3000, h: 2000 }));
+        let last = dir.join("2.png");
+        for n in 0..3 {
+            let sent = app.send_save(SaveJob {
+                capture: 100 + n,
+                picture: SavePicture::Encode(Arc::clone(&picture), ImageFormat::Png),
+                target: SaveTarget::Exact(dir.join(format!("{n}.png"))),
+                pin: None,
+            });
+            assert!(sent);
+        }
+        // SAFETY: called as Windows calls it for the window, on its thread.
+        unsafe { core_proc(app.hwnd, WM_ENDSESSION, WPARAM(1), LPARAM(0)) };
+        let saved = last.exists();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(saved);
+    }
+
+    /// What a killed Facet left of a save goes from the screenshots folder after the first
+    /// automatic save, not at the start.
+    #[test]
+    fn the_first_automatic_save_sweeps_what_a_killed_save_left() {
+        let dir = app_test_path("save-sweep");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Process ids are multiples of four, so this one is never in use.
+        let leftover = dir.join("~Screenshot.png.4294967293-0.facet-tmp");
+        let file = std::fs::File::create(&leftover).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(7 * 60 * 60))
+            .unwrap();
+        drop(file);
+        let mut app = headless_app(&dir);
+        assert!(leftover.exists());
+        let sent = app.send_save(SaveJob {
+            capture: 100,
+            picture: SavePicture::Encode(
+                Arc::new(Bitmap::new(snip_geometry::Size { w: 8, h: 8 })),
+                ImageFormat::Png,
+            ),
+            target: SaveTarget::Auto {
+                folder: dir.clone(),
+                name: "Screenshot.png".to_owned(),
+            },
+            pin: None,
+        });
+        assert!(sent);
+        // The sweep has a thread of its own that nothing waits for.
+        let started = Instant::now();
+        while leftover.exists() && started.elapsed() < Duration::from_secs(10) {
+            std::thread::yield_now();
+        }
+        let left = leftover.exists();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!left);
+    }
+
+    /// Pause and the first run's end are kept for the next start while another value of the
+    /// file is wrong, and that value stays as the user wrote it.
+    #[test]
+    fn pause_is_kept_while_another_setting_is_wrong() {
+        let dir = app_test_path("settings-wrong-pause");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[recording]\nfps = 50 # mine\n").unwrap();
+        let mut app = headless_app(&dir);
+        app.set_paused(true);
+        drop(app);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("fps = 50 # mine"), "{text}");
+        let app = headless_app(&dir);
+        assert!(app.is_paused() && app.settings.general.first_run_done);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A program that does not start is reported through the failure callback, from the
     /// thread it was started on, so the editor can still say its folder failed.
@@ -10091,6 +11006,8 @@ mod tests {
             copy_file: Box::new(|_| Ok(())),
             display_hold: Box::new(|_| {}),
             full_screen_check: no_full_screen,
+            session_locked: || false,
+            session_notices: snip_win::register_session_notices,
         }
     }
 
@@ -10520,9 +11437,7 @@ mod tests {
         use windows::Win32::System::SystemServices::{
             GUID_ACDC_POWER_SOURCE, GUID_SESSION_DISPLAY_STATUS,
         };
-        use windows::Win32::UI::WindowsAndMessaging::{
-            PBT_APMRESUMESUSPEND, PBT_POWERSETTINGCHANGE, SendMessageW, WTS_SESSION_UNLOCK,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::{PBT_APMRESUMESUSPEND, SendMessageW};
         /// A POWERBROADCAST_SETTING with its one DWORD of data.
         #[repr(C)]
         struct Setting {
@@ -11787,6 +12702,12 @@ enabled = false
         let _server = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
             &snip_ipc::video_pipe_name(&core_pipe),
             move |r| {
+                // Core's question as it starts, not a job.
+                if r == snip_ipc::VideoRequest::Report {
+                    return snip_ipc::VideoReply::State {
+                        state: snip_ipc::RecState::Idle,
+                    };
+                }
                 let _ = req_tx.lock().unwrap().send(r);
                 snip_ipc::VideoReply::Ok
             },
@@ -12221,7 +13142,7 @@ enabled = false
             .unwrap()
             .expect("reloader must flush the queued write and read settings");
         assert_eq!(seen_gen, 1);
-        assert!(!loaded.screenshots.copied_toast);
+        assert!(!loaded.settings.screenshots.copied_toast);
 
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
@@ -12248,7 +13169,7 @@ enabled = false
         // A stale off-thread snapshot taken at write_gen 0 still says copied_toast = true.
         let mut stale = Settings::default();
         stale.screenshots.copied_toast = true;
-        app.apply_reloaded_settings(Some((0, stale)));
+        app.apply_reloaded_settings(Some((0, stale.into())));
         assert!(
             !app.settings.screenshots.copied_toast,
             "stale snapshot must not revert Core's newer in-memory setting"
@@ -12260,7 +13181,7 @@ enabled = false
         fresh.screenshots.copied_toast = false;
         fresh.screenshots.auto_copy_edits = !app.settings.screenshots.auto_copy_edits;
         let expected_auto_copy = fresh.screenshots.auto_copy_edits;
-        app.apply_reloaded_settings(Some((1, fresh)));
+        app.apply_reloaded_settings(Some((1, fresh.into())));
         assert_eq!(app.settings.screenshots.auto_copy_edits, expected_auto_copy);
 
         drop(app);
@@ -12284,14 +13205,14 @@ enabled = false
 
         let mut stale = Settings::default();
         stale.screenshots.copied_toast = true;
-        assert!(!app.apply_current_settings(Some((0, stale))));
+        assert!(!app.apply_current_settings(Some((0, stale.into()))));
         assert!(!app.settings.screenshots.copied_toast);
         assert!(!app.settings_reload_pending, "the pipe reads again itself");
 
         let mut fresh = Settings::default();
         fresh.screenshots.auto_copy_edits = !app.settings.screenshots.auto_copy_edits;
         let expected = fresh.screenshots.auto_copy_edits;
-        assert!(app.apply_current_settings(Some((1, fresh))));
+        assert!(app.apply_current_settings(Some((1, fresh.into()))));
         assert_eq!(app.settings.screenshots.auto_copy_edits, expected);
 
         drop(app);

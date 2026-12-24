@@ -536,16 +536,16 @@ fn a_flyout_opens_on_the_display_s_frames() {
     assert!(e.frame_waits().is_some(), "a frame waits for the display");
     let start = std::time::Instant::now();
     let mut frames = 0;
-    while e.flyout_opening() && start.elapsed() < Duration::from_secs(2) {
+    // The tool's button can still blend once the flyout is in place: frames go on until
+    // both have settled, and then none waits.
+    while e.frame_waits().is_some() && start.elapsed() < Duration::from_secs(2) {
+        frames += usize::from(e.flyout_opening());
         e.on_frame(None);
-        frames += 1;
         std::thread::sleep(Duration::from_millis(8));
     }
     assert!(!e.flyout_opening());
     assert!(frames > 2, "{frames} frames");
-    // Settled: the last frame is painted and nothing more waits.
-    e.on_frame(None);
-    assert!(e.frame_waits().is_none());
+    assert!(e.frame_waits().is_none(), "frames stop once all is settled");
 }
 
 #[test]

@@ -10,8 +10,8 @@
 //! (10 DIPs up, accelerate, fading evenly) and the next rises 10 DIPs into place over 167 ms
 //! (decelerate) while it fades in over 83 ms, so two digits never show together; the "1"
 //! and the hint leave the same way before 0. At 0 the dot comes in over 83 ms (fading
-//! evenly, growing from 0.6 on decelerate), then the disc leaves over 167 ms as everything
-//! does ([`super::CLOSE`]: fading evenly, shrinking to 0.96 on accelerate). A cancel leaves
+//! evenly, growing from 0.6 on decelerate), then the disc leaves as everything that
+//! moves does (fading evenly over 83 ms, shrinking to 0.96 on accelerate over [`super::CLOSE`]). A cancel leaves
 //! the same way from how it looked. With Windows' "Animation effects" off nothing fades or
 //! moves: the arcs go out one a second, the digits swap, and the disc is gone at 0 without
 //! the dot.
@@ -21,7 +21,7 @@ use std::f32::consts::FRAC_PI_2;
 use snip_geometry::design::{keycap, motion as table};
 use snip_geometry::{Point, PointF, Rect, RectF, dip_to_px};
 
-use super::motion::{CLOSE, TOOLBAR_FADE, TOOLBAR_SLIDE, popup_slide};
+use super::motion::{CLOSE, MOVING_FADE, TOOLBAR_FADE, TOOLBAR_SLIDE, popup_slide};
 use super::paint::{
     fade, keycap_width, label_style, paint_keycap, paint_label_panel, shadow_layers, theme,
 };
@@ -80,6 +80,8 @@ const DIGIT_IN_MS: f32 = table::FAST_MS as f32;
 /// A digit's fade in, its leaving (before its second ends), the dot's coming in.
 const QUICK_MS: f32 = table::FASTER_MS as f32;
 const LEAVE_MS: u64 = CLOSE.as_millis() as u64;
+/// The disc's fade out while it shrinks.
+const FADE_OUT_MS: u64 = MOVING_FADE.as_millis() as u64;
 const SMALL: f32 = 0.96;
 
 /// The countdown at one moment ([`countdown_frame`], [`countdown_zero`]).
@@ -180,7 +182,7 @@ pub fn countdown_frame(elapsed_ms: u64, animate: bool) -> CountdownFrame {
 
 /// The countdown `since_ms` after the recording started (at 0, or later when the recorder
 /// was late), from `from` (how it looked then, [`countdown_frame`]): the dot comes in over
-/// 83 ms, then the disc leaves over 167 ms, fading evenly and shrinking to 0.96. `None` once
+/// 83 ms, then the disc leaves, fading evenly over 83 ms as it shrinks to 0.96. `None` once
 /// gone, and at once with Windows' "Animation effects" off.
 pub fn countdown_zero(
     from: &CountdownFrame,
@@ -206,21 +208,22 @@ pub fn countdown_zero(
 }
 
 /// The countdown leaving `out_ms` after it began to from `from` (a Stop or a Discard during
-/// it, or after the dot at 0): the disc fades out evenly and shrinks to 0.96 (accelerate)
-/// over 167 ms, from how it looked, what it showed held. `None` once gone, and at once
+/// it, or after the dot at 0): the disc fades out evenly over 83 ms as it shrinks to 0.96
+/// (accelerate, over 167 ms), from how it looked, what it showed held. `None` once gone,
+/// that is once faded out, and at once
 /// with Windows' "Animation effects" off (`animate` false).
 pub fn countdown_leave(
     from: &CountdownFrame,
     out_ms: u64,
     animate: bool,
 ) -> Option<CountdownFrame> {
-    if !animate || out_ms >= LEAVE_MS {
+    if !animate || out_ms >= FADE_OUT_MS {
         return None;
     }
     let t = out_ms as f32 / LEAVE_MS as f32;
     let k = accelerate(t);
     Some(CountdownFrame {
-        opacity: from.opacity * (1.0 - t),
+        opacity: from.opacity * (1.0 - out_ms as f32 / FADE_OUT_MS as f32),
         scale: from.scale + (SMALL - from.scale) * k,
         ..*from
     })

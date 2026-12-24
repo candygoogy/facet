@@ -13,7 +13,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Size};
@@ -494,6 +494,9 @@ pub trait Notifier {
     /// still on screen leave it, so none covers the overlay (the picture keeps them); they
     /// stay in the notification centre. Returns at once.
     fn hide_banners(&mut self, _why: &'static str) {}
+    /// The session locked (`true`) or unlocked: a notice on its way to Windows waits for the
+    /// unlock, since Windows shows notifications on the lock screen. Returns at once.
+    fn hold(&mut self, _locked: bool) {}
 }
 
 /// Hands back, from the notifier's thread, a notice Windows refused to show, so its capture
@@ -536,6 +539,44 @@ struct WindowsNotifier {
     jobs: Option<Sender<Job>>,
     ended: Receiver<()>,
     available: Arc<AtomicBool>,
+    gate: Arc<Gate>,
+}
+
+/// Where the worker's notice waits while the session is locked.
+#[derive(Default)]
+struct Gate {
+    state: Mutex<GateState>,
+    changed: Condvar,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+enum GateState {
+    #[default]
+    Open,
+    /// The session is locked.
+    Held,
+    /// Core ends: what still waits is not shown.
+    Ending,
+}
+
+impl Gate {
+    fn set(&self, to: GateState) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if *state != GateState::Ending {
+            *state = to;
+        }
+        self.changed.notify_all();
+    }
+
+    /// Waits while the session is locked; whether the notice may go to Windows now.
+    fn pass(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let state = self
+            .changed
+            .wait_while(state, |s| *s == GateState::Held)
+            .unwrap_or_else(PoisonError::into_inner);
+        *state != GateState::Ending
+    }
 }
 
 impl WindowsNotifier {
@@ -548,7 +589,9 @@ impl WindowsNotifier {
         let (jobs, inbox) = mpsc::channel();
         let (end_tx, ended) = mpsc::channel();
         let available = Arc::new(AtomicBool::new(true));
+        let gate = Arc::new(Gate::default());
         let worker = Worker {
+            gate: Arc::clone(&gate),
             data_dir: data_dir.to_path_buf(),
             session: session.to_owned(),
             available: Arc::clone(&available),
@@ -565,6 +608,7 @@ impl WindowsNotifier {
                 jobs: Some(jobs),
                 ended,
                 available,
+                gate,
             }),
             Err(e) => {
                 warn!("notification: cannot start its thread ({e}); the corner card shows");
@@ -597,18 +641,28 @@ impl Notifier for WindowsNotifier {
     fn hide_banners(&mut self, why: &'static str) {
         self.send(Job::HideBanners(why));
     }
+
+    fn hold(&mut self, locked: bool) {
+        self.gate.set(if locked {
+            GateState::Held
+        } else {
+            GateState::Open
+        });
+    }
 }
 
 impl Drop for WindowsNotifier {
     fn drop(&mut self) {
         // The worker clears this run's notifications once its inbox closes; a Windows call
         // that hangs does not hold Core's exit past the wait.
+        self.gate.set(GateState::Ending);
         self.jobs = None;
         let _ = self.ended.recv_timeout(EXIT_WAIT);
     }
 }
 
 struct Worker {
+    gate: Arc<Gate>,
     data_dir: PathBuf,
     session: String,
     available: Arc<AtomicBool>,
@@ -717,6 +771,9 @@ impl Worker {
             state = user_notification_state();
         }
         let waited_ms = ms_since(started) - built_ms;
+        if !self.gate.pass() {
+            return None;
+        }
         let shown = Instant::now();
         match toasts.show_kept(&xml, &n.capture.to_string()) {
             Ok(kept) => {
@@ -1391,6 +1448,24 @@ mod tests {
     use super::*;
 
     use snip_win::SaveFailure;
+
+    /// A notice already with the notifier's thread at the lock waits there for the unlock,
+    /// and is dropped when Core ends first.
+    #[test]
+    fn a_notice_on_its_way_waits_for_the_unlock() {
+        for (then, shown) in [(GateState::Open, true), (GateState::Ending, false)] {
+            let gate = Arc::new(Gate::default());
+            assert!(gate.pass());
+            gate.set(GateState::Held);
+            let (tx, rx) = mpsc::channel();
+            let theirs = Arc::clone(&gate);
+            let waiting = std::thread::spawn(move || tx.send(theirs.pass()));
+            assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
+            gate.set(then);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(shown));
+            let _ = waiting.join();
+        }
+    }
 
     #[test]
     fn a_capture_takes_off_only_banners_still_on_screen_and_each_once() {

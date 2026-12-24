@@ -153,17 +153,33 @@ impl Border {
         }
     }
 
+    /// Windows' "Animation effects" turned `on` or off: turned off, its fades and its blend
+    /// to half or full are at their end from the next frame; turned on, nothing replays.
+    pub fn set_animate(&mut self, on: bool) {
+        if on == self.animate {
+            return;
+        }
+        self.animate = on;
+        self.fade.set_enabled(on);
+        self.here.set_enabled(on);
+        if !on {
+            self.played = None;
+        }
+    }
+
     /// Windows' accent changed: the next frame paints the border again, in the accent its
     /// owner passes.
     pub fn repaint(&mut self) {
         self.stale = true;
     }
 
-    /// Whether it needs a frame at `now` (one more to hide it once faded out: [`fade_due`]).
+    /// Whether it needs a frame at `now` (one more to land it once faded in, or hide it once
+    /// faded out: [`fade_due`]).
     pub fn needs_frame(&self, now: Instant) -> bool {
+        let (shown, whole) = (self.layer.shown(), self.layer.whole());
         self.stale
             || self.moved
-            || fade_due(self.layer.shown(), &[&self.fade, &self.here], now)
+            || fade_due(shown, whole, &[&self.fade, &self.here], now)
             || self.played != Some(self.paused)
     }
 
@@ -232,6 +248,12 @@ mod tests {
         top: 0,
         right: 1920,
         bottom: 1080,
+    };
+    const SMALL: Rect = Rect {
+        left: 100,
+        top: 200,
+        right: 260,
+        bottom: 320,
     };
 
     /// The frame that first shows the border asks for one more paint at the next frame
@@ -445,5 +467,66 @@ mod tests {
             border.layer.rect(),
             border_place(last_zone, MONITOR, 100).window
         );
+    }
+
+    /// The border fades in to its full opacity: its frames do not stop a step short of it.
+    #[test]
+    fn the_border_comes_to_rest_whole() {
+        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
+            panic!("no software renderer");
+        };
+        snip_render::assert_last_frame_is_settled(
+            "the recording border",
+            std::time::Duration::from_millis(500),
+            &true,
+            || {
+                let Ok(mut border) = Border::new(&renderer, SMALL, MONITOR, 100, true) else {
+                    panic!("no border");
+                };
+                border.layer.show_window = |_| {};
+                let t0 = Instant::now();
+                border.show(t0);
+                (border, t0)
+            },
+            |border, now| {
+                if !border.needs_frame(now) {
+                    return None;
+                }
+                assert!(border.frame(now, [215, 120, 0, 255]).is_ok());
+                Some(border.layer.whole())
+            },
+        );
+    }
+
+    /// "Animation effects" turned off while the border fades: the next frame lands it, in
+    /// or out, and is the last.
+    #[test]
+    fn effects_off_lands_a_fading_border_at_the_next_frame() {
+        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let accent = [215, 120, 0, 255];
+        for leaves in [false, true] {
+            let Ok(mut border) = Border::new(&renderer, SMALL, MONITOR, 100, true) else {
+                panic!("no border");
+            };
+            border.layer.show_window = |_| {};
+            let t0 = Instant::now();
+            let at = |ms| t0 + std::time::Duration::from_millis(ms);
+            border.show(t0);
+            for ms in [10, 20, 30] {
+                assert!(border.frame(at(ms), accent).is_ok());
+            }
+            if leaves {
+                border.leave(at(40));
+            }
+            assert!(!border.layer.whole());
+            border.set_animate(false);
+            assert!(border.needs_frame(at(50)), "leaves: {leaves}");
+            assert!(border.frame(at(50), accent).is_ok());
+            assert_eq!(border.layer.shown(), !leaves);
+            assert!(leaves || border.layer.whole());
+            assert!(!border.needs_frame(at(54)), "leaves: {leaves}");
+        }
     }
 }

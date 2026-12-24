@@ -514,11 +514,11 @@ fn read_with_stamp(path: Option<&Path>) -> (Option<Settings>, Option<FileStamp>)
     (settings, kept)
 }
 
-/// The settings in the file at `path`: the defaults when it does not exist, `None` when it
-/// cannot be read or does not parse.
+/// The settings in the file at `path`: the defaults when it does not exist or for a value
+/// that is wrong, `None` when it cannot be read or is no TOML.
 fn read(path: &Path) -> Option<Settings> {
     match std::fs::read_to_string(path) {
-        Ok(text) => snip_settings::parse(&text).ok(),
+        Ok(text) => snip_settings::read(&text).ok().map(|r| r.settings),
         Err(e) if e.kind() == ErrorKind::NotFound => Some(Settings::default()),
         Err(_) => None,
     }

@@ -12,6 +12,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::time::Instant;
 
 use snip_geometry::{Size, design::motion};
 use snip_win::WinError;
@@ -90,6 +91,9 @@ pub struct PinLayer {
     offset: Cell<(f32, f32)>,
     /// The opacity set last ([`PinLayer::set_opacity`]), for a frame that comes later.
     opacity: Cell<f32>,
+    /// The fade the compositor plays, while one was sent ([`PinLayer::fade_to`]): the next
+    /// starts from what it shows.
+    fade: Cell<Option<OpacityFade>>,
     /// The frame's visuals in the chrome's window, in the pin's coordinates
     /// ([`PinLayer::set_frame`]).
     frame: RefCell<Option<Frame>>,
@@ -141,6 +145,7 @@ impl Renderer {
                 size: Cell::new(Size::default()),
                 offset: Cell::new((0.0, 0.0)),
                 opacity: Cell::new(1.0),
+                fade: Cell::new(None),
                 frame: RefCell::new(None),
                 targets: Targets::new(target),
             })
@@ -259,6 +264,7 @@ impl PinLayer {
     /// out on a see-through pin, its ring at no less than [`RING_FLOOR`] ([`frame_opacities`]).
     pub fn set_opacity(&self, opacity: f32) -> Result<(), WinError> {
         self.opacity.set(opacity);
+        self.fade.set(None);
         set_opacity(&self.root, &self.effect, opacity)
             .and_then(|()| match self.frame.borrow().as_ref() {
                 Some(frame) => frame_set_opacity(frame, opacity),
@@ -267,11 +273,24 @@ impl PinLayer {
             .map_err(win("render: PinLayer::set_opacity"))
     }
 
-    /// The whole pin goes from `from` to `to` opacity over [`motion::FASTER_MS`] on
-    /// decelerate, its frame with it ([`PinLayer::set_opacity`]), played by the compositor
-    /// from the next commit.
-    pub fn fade_to(&self, from: f32, to: f32) -> Result<(), WinError> {
+    /// Windows' "Animation effects" turned off while an opacity fade plays: the pin is at
+    /// the opacity chosen from the next commit.
+    pub fn settle(&self) -> Result<(), WinError> {
+        if self.fade.get().is_some() {
+            self.set_opacity(self.opacity.get())?;
+        }
+        Ok(())
+    }
+
+    /// The whole pin goes to `to` opacity over [`motion::FASTER_MS`] on decelerate, its
+    /// frame with it ([`PinLayer::set_opacity`]), played by the compositor from the next
+    /// commit: from what it shows, so a step taken while the last one fades goes on from
+    /// there instead of jumping to that step's end first.
+    pub fn fade_to(&self, to: f32) -> Result<(), WinError> {
+        let fade = OpacityFade::from_shown(self.fade.get(), self.opacity.get(), to, Instant::now());
         self.opacity.set(to);
+        self.fade.set(Some(fade));
+        let (from, (sa, ra)) = (fade.from, fade.frame_from);
         let unit = fade_curve();
         let play = |visual: &IDCompositionVisual,
                     effect: &IDCompositionEffectGroup,
@@ -288,7 +307,7 @@ impl PinLayer {
         let run = || -> windows::core::Result<()> {
             play(&self.root, &self.effect, from, to)?;
             if let Some(frame) = self.frame.borrow().as_ref() {
-                let ((sa, ra), (sb, rb)) = (frame_opacities(from), frame_opacities(to));
+                let (sb, rb) = frame_opacities(to);
                 play(&frame.shadow.0, &frame.shadow.1, sa, sb)?;
                 play(&frame.ring.0, &frame.ring.1, ra, rb)?;
             }
@@ -330,8 +349,8 @@ impl PinLayer {
     }
 
     /// The close: from `opacity` to nothing and from its size to [`CLOSE_SCALE`] about the
-    /// centre of a window of `window` pixels, over [`motion::FAST_MS`] ([`close_curves`]:
-    /// the opacity evenly, the shrink on accelerate), played by the compositor from the next
+    /// centre of a window of `window` pixels ([`close_curves`]: the opacity evenly over
+    /// [`motion::MOVING_FADE_MS`], the shrink over [`motion::FAST_MS`]), played by the compositor from the next
     /// commit. Nothing needs painting meanwhile. A pin hidden with the others leaves the same
     /// way.
     pub fn fade_out(&self, window: Size, opacity: f32) -> Result<(), WinError> {
@@ -346,13 +365,14 @@ impl PinLayer {
     }
 
     /// A hidden pin coming back: [`PinLayer::fade_out`] backwards, from nothing to
-    /// `opacity` and from [`CLOSE_SCALE`] to its size, over [`motion::FAST_MS`] on
-    /// decelerate (the appear curve), from the next commit.
+    /// `opacity`, evenly over [`motion::MOVING_FADE_MS`], and from [`CLOSE_SCALE`] to its
+    /// size over [`motion::FAST_MS`] on decelerate (the appear curve), from the next commit.
     pub fn fade_in(&self, window: Size, opacity: f32) -> Result<(), WinError> {
-        let unit = decelerate_curve(motion::FAST_MS as f64 / 1000.0);
+        let fade = linear_curve(motion::MOVING_FADE_MS as f64 / 1000.0);
+        let grow = decelerate_curve(motion::FAST_MS as f64 / 1000.0);
         self.play_whole(
             window,
-            (&unit, &unit),
+            (&fade, &grow),
             (0.0, opacity.clamp(0.0, 1.0)),
             (CLOSE_SCALE, 1.0),
         )
@@ -398,6 +418,9 @@ impl PinLayer {
         opacity: (f32, f32),
         scale: (f32, f32),
     ) -> windows::core::Result<()> {
+        // This fade takes the place of a step's ([`PinLayer::fade_to`]): [`PinLayer::settle`]
+        // must not bring a pin that goes back at that step's end.
+        self.fade.set(None);
         let (unit, scale_unit) = units;
         let fade = unit.lerp(opacity.0, opacity.1);
         // The frame's whole goes from or to 1: its parts keep their own opacities under it.
@@ -545,18 +568,76 @@ fn frame_set_opacity(frame: &Frame, opacity: f32) -> windows::core::Result<()> {
         .and_then(|()| set_opacity(&frame.ring.0, &frame.ring.1, ring))
 }
 
+/// One opacity fade of the whole pin ([`PinLayer::fade_to`]): from the pin's and its
+/// frame's opacities to `to`, from `since`, on [`fade_curve`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct OpacityFade {
+    from: f32,
+    /// The frame's shadow and ring opacities at the start ([`frame_opacities`] of where
+    /// the fade before had taken them, which `from`'s own may differ from).
+    frame_from: (f32, f32),
+    to: f32,
+    since: Instant,
+}
+
+impl OpacityFade {
+    /// A fade to `to` at `now`, from what `last` (if one was sent) shows then, else from
+    /// `rest`, the opacity the pin is held at.
+    pub(crate) fn from_shown(
+        last: Option<OpacityFade>,
+        rest: f32,
+        to: f32,
+        now: Instant,
+    ) -> OpacityFade {
+        let (from, frame_from) = match last {
+            Some(f) => (f.at(now), f.frame_at(now)),
+            None => (rest, frame_opacities(rest)),
+        };
+        OpacityFade {
+            from,
+            frame_from,
+            to,
+            since: now,
+        }
+    }
+
+    fn progress(&self, now: Instant) -> f32 {
+        let curve = fade_curve();
+        let t = now.saturating_duration_since(self.since).as_secs_f64();
+        if t >= curve.duration {
+            1.0
+        } else {
+            curve.at(t)
+        }
+    }
+
+    /// The pin's opacity at `now`.
+    pub(crate) fn at(&self, now: Instant) -> f32 {
+        self.from + (self.to - self.from) * self.progress(now)
+    }
+
+    /// The frame's shadow and ring opacities at `now`.
+    pub(crate) fn frame_at(&self, now: Instant) -> (f32, f32) {
+        let k = self.progress(now);
+        let (sb, rb) = frame_opacities(self.to);
+        let (sa, ra) = self.frame_from;
+        (sa + (sb - sa) * k, ra + (rb - ra) * k)
+    }
+}
+
 /// The unit curve every opacity fade plays ([`motion::FASTER_MS`] on decelerate), made once.
 fn fade_curve() -> &'static CubicCurve {
     static CURVE: std::sync::OnceLock<CubicCurve> = std::sync::OnceLock::new();
     CURVE.get_or_init(|| decelerate_curve(motion::FASTER_MS as f64 / 1000.0))
 }
 
-/// The close's curves over [`motion::FAST_MS`], each 0 to 1: the opacity evenly, the
-/// shrink on accelerate (the rule of `controls/motion.rs`: an opacity leaves evenly, only
-/// what moves or shrinks leaves on accelerate).
+/// The close's curves, each 0 to 1: the opacity evenly over [`motion::MOVING_FADE_MS`], the
+/// shrink on accelerate over [`motion::FAST_MS`] (the rule of `controls/motion.rs`: an
+/// opacity leaves evenly, only what moves or shrinks leaves on accelerate).
 fn close_curves() -> (CubicCurve, CubicCurve) {
-    let seconds = motion::FAST_MS as f64 / 1000.0;
-    (linear_curve(seconds), accelerate_curve(seconds))
+    let fade = motion::MOVING_FADE_MS as f64 / 1000.0;
+    let shrink = motion::FAST_MS as f64 / 1000.0;
+    (linear_curve(fade), accelerate_curve(shrink))
 }
 
 /// `unit` (0 to 1) mapped onto `from` to `to` ([`CubicCurve::lerp`]) as a DirectComposition
@@ -633,6 +714,43 @@ pub(crate) fn compositor_animation(
 mod tests {
     use super::*;
 
+    /// Opacity steps taken faster than they fade go on from what shows, the pin and its
+    /// frame alike, frame by frame at 60 and 240 Hz: 100 % to 60 %, then 80 % 20 ms later,
+    /// starts from where the first fade had got, not from 60 %; each settles on the value
+    /// chosen.
+    #[test]
+    fn a_pin_s_opacity_steps_go_on_from_what_shows() {
+        let t0 = Instant::now();
+        for hz in [60u64, 240] {
+            let frame = std::time::Duration::from_nanos(1_000_000_000 / hz);
+            let first = OpacityFade::from_shown(None, 1.0, 0.6, t0);
+            let turn = t0 + std::time::Duration::from_millis(20);
+            let shown = first.at(turn);
+            let frame_shown = first.frame_at(turn);
+            assert!(shown < 1.0 && shown > 0.6, "{shown}");
+            let second = OpacityFade::from_shown(Some(first), 0.6, 0.8, turn);
+            assert!(
+                (second.at(turn) - shown).abs() < 1e-5,
+                "{hz} Hz: jumps to {}",
+                second.at(turn)
+            );
+            let f = second.frame_at(turn);
+            assert!((f.0 - frame_shown.0).abs() < 1e-5 && (f.1 - frame_shown.1).abs() < 1e-5);
+            let mut last = second.at(turn);
+            for n in 1..=hz as u32 / 8 {
+                let a = second.at(turn + frame * n);
+                assert!(
+                    (a - last).abs() <= 0.21 && a <= 0.8 + 1e-6,
+                    "{hz} Hz {n}: {last} {a}"
+                );
+                last = a;
+            }
+            let end = turn + std::time::Duration::from_millis(motion::FASTER_MS);
+            assert_eq!(second.at(end), 0.8);
+            assert_eq!(second.frame_at(end), frame_opacities(0.8));
+        }
+    }
+
     /// A see-through pin keeps its ring clearly shown; its shadow fades out between 100 %
     /// and 60 % (board: `(opacity - 60 %) / 40 %`) and stays gone below.
     #[test]
@@ -648,18 +766,46 @@ mod tests {
         near(frame_opacities(0.0), (0.0, RING_FLOOR));
     }
 
-    /// A closing or hidden pin fades evenly (half gone halfway) while it shrinks on
-    /// accelerate (barely begun halfway), both over the same 167 ms.
+    /// A closing or hidden pin fades evenly over 83 ms (half gone halfway) while it shrinks
+    /// on accelerate over 167 (barely begun by then), frame by frame at 60 and 240 Hz.
     #[test]
     fn a_closing_pin_fades_evenly_and_shrinks_on_accelerate() {
         let (fade, shrink) = close_curves();
-        let half = motion::FAST_MS as f64 / 2000.0;
-        assert_eq!(fade.duration, shrink.duration);
-        assert!((fade.at(half) - 0.5).abs() < 0.01, "{}", fade.at(half));
-        assert!(shrink.at(half) < 0.15, "{}", shrink.at(half));
+        assert_eq!((fade.duration, shrink.duration), (0.083, 0.167));
+        for hz in [60.0, 240.0] {
+            for n in 0..=(0.083 * hz) as u32 {
+                let t = f64::from(n) / hz;
+                assert!(
+                    (f64::from(fade.at(t)) - t / 0.083).abs() < 0.01,
+                    "{hz} Hz {n}"
+                );
+            }
+        }
+        assert!(shrink.at(0.083) < 0.2, "{}", shrink.at(0.083));
         assert_eq!(
             (fade.at(fade.duration), shrink.at(shrink.duration)),
             (1.0, 1.0)
         );
+    }
+
+    /// A pin that closes, is hidden or comes back is not put at the end of an opacity step
+    /// taken before when "Animation effects" go off meanwhile ([`PinLayer::settle`]): it
+    /// would show again for the rest of its close.
+    #[test]
+    fn effects_off_leaves_a_closing_pin_to_its_close() {
+        let renderer = Renderer::new(crate::Backend::Software).unwrap();
+        let hwnd = crate::pin_chrome::tests::hidden_window();
+        let layer = renderer.for_pin_window(hwnd).unwrap();
+        let size = Size { w: 100, h: 100 };
+        for close in [true, false] {
+            layer.fade_to(0.5).unwrap();
+            assert!(layer.fade.get().is_some(), "the step settles");
+            if close {
+                layer.fade_out(size, 0.5).unwrap();
+            } else {
+                layer.fade_in(size, 0.5).unwrap();
+            }
+            assert!(layer.fade.get().is_none(), "close: {close}");
+        }
     }
 }

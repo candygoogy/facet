@@ -77,6 +77,7 @@ mod restart;
 pub mod run_log;
 mod save_failure;
 pub mod screenclip;
+mod session;
 mod shell_surface;
 mod sound;
 mod system;
@@ -141,6 +142,10 @@ pub use restart::{
     install_crash_handlers, install_crash_records, relaunch, relaunch_ids,
 };
 pub use save_failure::SaveFailure;
+pub use session::{
+    Away, AwayWatch, away_reason, register_session_notices, session_display_state,
+    session_is_locked, session_notice_retry,
+};
 pub use shell_surface::{
     ClientAreaAnimationGuard, ShellSurface, send_escape_to_shell, shell_surface_of,
     shortcut_modifiers_held, suppress_client_area_animation,

@@ -91,6 +91,7 @@ mod keyboard;
 mod line;
 mod logging;
 mod loupe;
+mod magnet_motion;
 mod misclick;
 mod narrator;
 mod nudge;
@@ -228,6 +229,12 @@ pub enum CloseReason {
 }
 
 impl CloseReason {
+    /// Something other than the user closed the overlay: what they drew is finished as Copy
+    /// finishes it. Not when another window came in front, which the user brought there.
+    pub(crate) fn finishes_drawing(self) -> bool {
+        self != CloseReason::ForegroundChanged
+    }
+
     /// For the log.
     pub fn describe(self) -> &'static str {
         match self {
@@ -385,7 +392,7 @@ const RESTORE_ALLOW_NONE_WINDOW: Duration = Duration::from_millis(80);
 /// confirmation is a compile error rather than a silent bypass.
 mod fg_tokens {
     use super::{
-        Activation, BoundForeground, CaptureSource, FOREGROUND_HELPER_MAX_ATTEMPTS,
+        Activation, BoundForeground, CaptureSource, CloseReason, FOREGROUND_HELPER_MAX_ATTEMPTS,
         ForegroundPending, ForegroundPurpose, Frozen, OverlayResult, Rect, State,
         WorkerSlotsStatus,
     };
@@ -476,6 +483,16 @@ mod fg_tokens {
     }
 
     impl State {
+        /// For a drawing finished because something other than the user closed the overlay
+        /// ([`State::copy_drawing`]). The guard below keeps a key or click meant for
+        /// another program from confirming a capture; here none confirms it. `None` for a
+        /// reason that does not finish it.
+        pub(in super::super) fn closed_commit_token(reason: CloseReason) -> Option<CommitToken> {
+            reason
+                .finishes_drawing()
+                .then_some(CommitToken { _priv: () })
+        }
+
         /// Single foreground guard for committing a capture result (`Copy`, `SaveAs`, `Pin`,
         /// `Record`, `ColorCopied`, `TextCopied`).
         ///
@@ -1609,8 +1626,10 @@ enum SnapTrigger {
     /// Mouse button released: ignores speed, still respects Ctrl and arrow-nudge bypasses.
     Release,
 }
-/// Duration of the brief luminous lock-in pulse when a magnetic snap edge newly lands.
-const SNAP_PULSE_MS: f32 = 120.0;
+// The magnetic edges' fades, pulse and flight: the motion table's ([`magnet_motion`]).
+use magnet_motion::{
+    DRAG_FADE_IN_S, DRAG_FADE_OUT_S, Flight, HOVER_FADE_IN_S, HOVER_FADE_OUT_S, SNAP_PULSE_MS,
+};
 /// Acquire reach when hovering before a drag to catch start corners/edges, in DIPs.
 const START_SNAP_REACH_DIP: f32 = 5.0;
 /// Sticky release reach once locked onto a start corner/edge while hovering, in DIPs.
@@ -1628,23 +1647,14 @@ const HOVER_SNAP_SPEED_DIP_PER_S: f32 = 450.0;
 const DETENT_REARM_DIP: f32 = 12.0;
 /// Minimum interval between one-shot corner detents so closely packed corners never ping-pong.
 const DETENT_COOLDOWN: Duration = Duration::from_millis(200);
-/// Exponential smoothing time constant while gliding the viewfinder target between nearby
-/// corners/edges, in seconds (~50 ms to settle at 240 Hz).
-const HOVER_GLIDE_TAU_S: f32 = 0.016;
-/// Duration of the pre-drag L-corner viewfinder's smooth close-in fade, in seconds.
-const HOVER_FADE_IN_S: f32 = 0.085;
-/// Duration of the pre-drag L-corner viewfinder's smooth dissolve out, in seconds.
-const HOVER_FADE_OUT_S: f32 = 0.105;
-/// Duration of a dragged edge's luminous snap glow fade-in, in seconds.
-const DRAG_FADE_IN_S: f32 = 0.065;
-/// Duration of a dragged edge's luminous snap glow dissolve-out, in seconds.
-const DRAG_FADE_OUT_S: f32 = 0.090;
 
 /// Smooth 240 Hz animation state for the pre-drag magnetic corner viewfinder (native
 /// hardware cursor stays untouched and 0-latency at all times).
 struct HoverVisual {
     /// Smoothly gliding viewfinder position in virtual-desktop subpixels.
     pos: PointF,
+    /// Its flight to the corner of `ghost`: where `pos` comes from.
+    flight: Flight,
     /// Last stepped timestamp for frame-rate-independent smoothing.
     last_step: Instant,
     /// Viewfinder visibility (`0.0` hidden .. `1.0` fully closed-in and opaque).
@@ -1850,6 +1860,7 @@ impl MagneticState {
                     vis.presence = 1.0;
                 }
             } else if vis.releasing {
+                vis.pos = vis.flight.at(now);
                 vis.presence = (vis.presence - dt / HOVER_FADE_OUT_S).max(0.0);
                 if vis.presence <= 0.002 {
                     self.hover_visual = None;
@@ -1857,30 +1868,9 @@ impl MagneticState {
                     moving = true;
                 }
             } else {
-                let target_x = vis.ghost.corner.x as f32;
-                let target_y = vis.ghost.corner.y as f32;
-                let k = 1.0 - (-dt / HOVER_GLIDE_TAU_S).exp();
-                // Glide locked axes smoothly between neighboring targets; keep any unlocked
-                // axis tracking the pointer 1:1 with zero lag.
-                if vis.ghost.x.is_some() {
-                    vis.pos.x += (target_x - vis.pos.x) * k;
-                } else {
-                    vis.pos.x = target_x;
-                }
-                if vis.ghost.y.is_some() {
-                    vis.pos.y += (target_y - vis.pos.y) * k;
-                } else {
-                    vis.pos.y = target_y;
-                }
+                vis.pos = vis.flight.at(now);
                 vis.presence = (vis.presence + dt / HOVER_FADE_IN_S).min(1.0);
-                let dx = target_x - vis.pos.x;
-                let dy = target_y - vis.pos.y;
-                let settled = dx * dx + dy * dy <= 0.15 * 0.15 && vis.presence >= 0.998;
-                if settled {
-                    vis.pos = PointF {
-                        x: target_x,
-                        y: target_y,
-                    };
+                if vis.flight.landed(now) && vis.presence >= 0.998 {
                     vis.presence = 1.0;
                 } else {
                     moving = true;
@@ -2586,9 +2576,8 @@ impl Exit {
             return (None, false);
         };
         let elapsed = now.saturating_duration_since(m.since).as_secs_f32() * 1000.0;
-        let raw = (elapsed / snip_render::RECORD_MORPH_MS as f32).clamp(0.0, 1.0);
-        let t = snip_render::decelerate(raw);
-        let moving = raw < 1.0;
+        let t = snip_render::record_morph_share(elapsed);
+        let moving = elapsed < snip_render::RECORD_MORPH_MS as f32;
         (
             Some(snip_render::RecordMorph {
                 from: std::sync::Arc::clone(&m.from),
@@ -2986,6 +2975,9 @@ struct State {
     /// What last closed the overlay without a capture, also when something outside did
     /// ([`State::cancel_by`], [`State::cancel`]); for the tests.
     cancelled_by: Option<&'static str>,
+    /// The result is a capture the overlay finished as something else closed it
+    /// ([`State::copy_drawing`]).
+    closed_copy: bool,
     /// The last session was on the Record side ([`record::REMEMBER_RECORD_SIDE`]).
     video_last: bool,
     /// The format of the value last copied by hand from the picker's bar, HEX until then:
@@ -3228,6 +3220,7 @@ impl Overlay {
             record_countdown_override: None,
             key_from_hook: false,
             cancelled_by: None,
+            closed_copy: false,
             video_last: false,
             picker_copy_format: PickerCopyFormat::Last,
             picker_last_copied: ColorFormat::Hex,
@@ -3827,6 +3820,12 @@ impl Overlay {
     /// Like [`Self::take_result`], keeping any readback the exit already started.
     pub(crate) fn take_delivery(&mut self) -> Option<(OverlayResult, CaptureSource)> {
         self.state.borrow_mut().result.take()
+    }
+
+    /// Whether the `Copy` just taken was finished because something other than the user
+    /// closed the overlay ([`CloseReason::finishes_drawing`]); once.
+    pub(crate) fn take_closed_copy(&mut self) -> bool {
+        std::mem::take(&mut self.state.borrow_mut().closed_copy)
     }
 
     /// True when the most recently closed overlay session's background monitor scan finished
@@ -6083,9 +6082,14 @@ impl State {
     }
 
     /// Closes the overlay as cancelled for `reason`, if it is open, and logs why. The
-    /// windows hide at once, also when they are fading out.
+    /// windows hide at once, also when they are fading out. A capture with something drawn
+    /// on it is not lost: it is copied ([`State::copy_drawing`]).
     fn cancel(&mut self, reason: CloseReason) {
         self.pending_game_pointer = None;
+        if self.copy_drawing(reason) {
+            self.end_exit(false);
+            return;
+        }
         if reason == CloseReason::ForegroundChanged {
             self.revoke_all_restore();
         }
@@ -6101,6 +6105,33 @@ impl State {
             self.close_cancelled(Closing::Forced(reason));
         }
         self.end_exit(false);
+    }
+
+    /// The overlay closes for `reason`, which is not the user's: a selection with something
+    /// drawn on it (a caption being typed too) goes out as Copy sends it, the windows hidden
+    /// at once. False, and nothing done, without one.
+    fn copy_drawing(&mut self, reason: CloseReason) -> bool {
+        let Some(token) = Self::closed_commit_token(reason) else {
+            return false;
+        };
+        let Some(s) = self.session.as_mut().filter(|s| s.is_snip()) else {
+            return false;
+        };
+        let Some(region) = s.selection.region().cloned() else {
+            return false;
+        };
+        let Some(drawing) = capture_drawing(s) else {
+            return false;
+        };
+        info!(
+            reason = reason.describe(),
+            "overlay closed; what was drawn is copied"
+        );
+        s.zone_log.outcome = Some(reason.describe());
+        self.closed_copy = true;
+        let result = OverlayResult::Copy(region, Some(drawing));
+        self.close_with_result(result, Closing::Forced(reason), token);
+        true
     }
 
     /// Closes the overlay as cancelled by `why`, if it is open, and logs it: as the user
@@ -10821,6 +10852,10 @@ impl State {
             match &mut s.magnetic.hover_visual {
                 Some(vis) => {
                     vis.ghost = g;
+                    // A locked axis flies to its new target, an unlocked one stays on the
+                    // pointer 1:1 with zero lag.
+                    vis.flight
+                        .aim(g.corner, (g.x.is_some(), g.y.is_some()), now);
                     vis.releasing = false;
                     changed = true;
                 }
@@ -10830,6 +10865,7 @@ impl State {
                             x: snapped_pt.x as f32,
                             y: snapped_pt.y as f32,
                         },
+                        flight: Flight::new(snapped_pt, now),
                         last_step: now,
                         presence: if s.animations { 0.0 } else { 1.0 },
                         ghost: g,

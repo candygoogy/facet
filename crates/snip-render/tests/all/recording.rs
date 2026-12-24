@@ -310,6 +310,15 @@ fn the_start_bar_and_the_record_bar_coincide() {
     assert!(slot_glide_share(125, true) > 0.5);
     assert_eq!(slot_glide_share(250, true), 1.0);
     assert_eq!(slot_glide_share(0, false), 1.0);
+    // On Windows 11's point-to-point curve, frame by frame at 60 and 240 Hz.
+    for hz in [60_u64, 240] {
+        for n in 0..=hz / 4 {
+            let ms = n * 1000 / hz;
+            let want = snip_render::cubic_bezier(0.55, 0.55, 0.0, 1.0, ms as f32 / 250.0);
+            let share = slot_glide_share(ms, true);
+            assert!((share - want).abs() < 1e-4, "{hz} Hz {n}: {share}");
+        }
+    }
 }
 
 #[test]
@@ -357,15 +366,17 @@ fn border_grows_the_zone_and_the_countdown_runs_three_seconds() {
         );
         assert_eq!(held.opacity, 1.0);
     }
-    // Then the dot comes in over 83 ms, and the disc leaves over the next 167 ms.
+    // Then the dot comes in over 83 ms, and the disc fades out as it shrinks over the next
+    // 83 ms, gone once faded.
     let zero = |ms| countdown_zero(&at(3_000), ms, true);
     assert_eq!(zero(0).unwrap().dot, 0.0);
     let dot = zero(83).unwrap();
     assert_eq!((dot.dot, dot.dot_scale, dot.opacity), (1.0, 1.0, 1.0));
-    let fading = zero(83 + 83).unwrap();
+    let fading = zero(83 + 41).unwrap();
     assert!((fading.opacity - 0.5).abs() < 0.01, "{fading:?}");
     assert!(fading.scale < 1.0 && fading.dot == 1.0);
-    assert!(zero(250).is_none());
+    assert!(zero(83 + 82).is_some());
+    assert!(zero(83 + 83).is_none());
     // Without Windows' animations: there at once, the arcs out one a second, the digits
     // swapped, gone at 0 without the dot.
     let still = countdown_frame(0, false);
