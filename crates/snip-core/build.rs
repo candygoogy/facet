@@ -109,9 +109,11 @@ fn version_info(file_name: &str) -> String {
          BEGIN\n\
          BLOCK \"040904B0\"\n\
          BEGIN\n\
+         VALUE \"CompanyName\", \"candygoogy\"\n\
          VALUE \"FileDescription\", \"Facet\"\n\
          VALUE \"FileVersion\", \"{version}\"\n\
          VALUE \"InternalName\", \"{internal}\"\n\
+         VALUE \"LegalCopyright\", \"Copyright (c) 2026 candygoogy\"\n\
          VALUE \"OriginalFilename\", \"{file_name}\"\n\
          VALUE \"ProductName\", \"Facet\"\n\
          VALUE \"ProductVersion\", \"{version}\"\n\
