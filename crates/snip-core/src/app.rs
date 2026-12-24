@@ -523,7 +523,8 @@ enum Event {
     /// The same from the second look at a file that could not be read ([`SETTINGS_TIMER`]).
     SettingsRechecked(Option<(u64, Box<SettingsRead>)>),
     SettingsRetry,
-    DelayOver(Option<Mode>),
+    /// With the delay's number: one cancelled as its time was up starts nothing.
+    DelayOver(Option<Mode>, u64),
     Saved {
         capture: u64,
         outcome: SaveOutcome,
@@ -2362,6 +2363,8 @@ pub struct App {
     delay_pending: bool,
     /// Dropped, it ends the waiting delay's thread before its time ([`App::cancel_delay`]).
     delay_cancel: Option<Sender<()>>,
+    /// The number of the delay started last.
+    delay_id: u64,
     /// See [`Options::session_locked`].
     session_locked: fn() -> Option<bool>,
     /// See [`Options::session_notices`].
@@ -2681,6 +2684,7 @@ impl App {
             last_ignored_trigger: None,
             delay_pending: false,
             delay_cancel: None,
+            delay_id: 0,
             // Until [`App::watch_the_session`] knows better.
             locked: true,
             session_locked,
@@ -3256,6 +3260,8 @@ impl App {
             Command::Capture { mode, delay } => match delay {
                 Some(seconds) if !self.busy() => {
                     self.delay_pending = true;
+                    self.delay_id += 1;
+                    let id = self.delay_id;
                     let mb = self.mailbox.clone();
                     let (cancel, cancelled) = mpsc::channel::<()>();
                     self.delay_cancel = Some(cancel);
@@ -3265,7 +3271,7 @@ impl App {
                             .spawn(move || {
                                 let wait = Duration::from_secs(u64::from(seconds));
                                 if cancelled.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
-                                    mb.send(Event::DelayOver(mode));
+                                    mb.send(Event::DelayOver(mode, id));
                                 }
                             });
                     if spawned.is_err() {
@@ -4498,8 +4504,8 @@ impl App {
             }
             Event::SettingsRetry => self.reload_settings(),
             // Cancelled when its time was already up.
-            Event::DelayOver(_) if !self.delay_pending => {}
-            Event::DelayOver(mode) => {
+            Event::DelayOver(_, id) if !self.delay_pending || id != self.delay_id => {}
+            Event::DelayOver(mode, _) => {
                 self.cancel_delay();
                 self.trigger_at = Some(Instant::now());
                 self.hook_ms = None;
@@ -9817,12 +9823,34 @@ mod tests {
             app.handle_event(Event::CloseOverlay(reason));
             assert!(!app.delay_pending, "{reason:?}");
             // Its time was up just then.
-            app.handle_event(Event::DelayOver(None));
+            app.handle_event(Event::DelayOver(None, app.delay_id));
             assert_eq!(app.captures_started(), 0, "{reason:?}");
         }
         app.on_command(delayed());
         app.handle_event(Event::CloseOverlay(CloseReason::DisplayChanged));
         assert!(app.delay_pending);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A delay cancelled just as its time was up does not start the capture of the next one.
+    #[test]
+    fn a_cancelled_delay_never_starts_the_next_ones_capture() {
+        let dir = app_test_path("delay-next");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = headless_app(&dir);
+        let delayed = |seconds| Command::Capture {
+            mode: None,
+            delay: Some(seconds),
+        };
+        app.on_command(delayed(0));
+        // Its time is up, and the event waits behind the lock.
+        let over = app.events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(over, Event::DelayOver(..)));
+        app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
+        app.on_command(delayed(250));
+        app.handle_event(over);
+        assert!(app.delay_pending && app.captures_started() == 0);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
