@@ -316,6 +316,9 @@ pub(crate) struct Recorder {
     taken: Option<PathBuf>,
     /// The job was given to a new helper already.
     resent: bool,
+    /// The clip told of last: a report of it once more, its answer having come too late for
+    /// the helper, changes nothing.
+    told: Option<PathBuf>,
     /// The temporary recordings folder of the data folder: a clip finished in it was made with auto-save off and goes on the clipboard.
     temporary: Option<PathBuf>,
     /// The last start had auto-save off: its file was going to the temporary folder.
@@ -366,6 +369,7 @@ impl Recorder {
             unreported: None,
             taken: None,
             resent: false,
+            told: None,
             temporary,
             copying: false,
             copy_saved: false,
@@ -808,6 +812,13 @@ impl Recorder {
     /// as it comes.
     pub(crate) fn on_state(&mut self, state: RecState) -> Vec<Ending> {
         let mut shown = Vec::new();
+        if let RecState::Finished { path, .. } = &state {
+            if self.told.as_ref() == Some(path) {
+                info!("record: that clip was told of already");
+                return shown;
+            }
+            self.told = Some(path.clone());
+        }
         self.asked = false;
         if state != RecState::Idle {
             self.unreported = None;
@@ -1628,6 +1639,23 @@ mod tests {
         assert!(!r.may_record());
     }
 
+    /// The helper tells of a clip once more (its first report was not answered in time):
+    /// nothing shows again, and a recording begun since goes on.
+    #[test]
+    fn a_clip_told_of_twice_counts_once() {
+        let mut r = quiet_recorder();
+        assert!(
+            !r.on_state(finished(StopReason::User, false, false))
+                .is_empty()
+        );
+        let _ = r.on_state(RecState::Countdown { seconds_left: 3 });
+        assert!(
+            r.on_state(finished(StopReason::User, false, false))
+                .is_empty()
+        );
+        assert!(r.active());
+    }
+
     /// Core started again during a recording made with auto-save off: the clip lies in the
     /// temporary folder, so it goes on the clipboard, as its notice says.
     #[test]
@@ -1679,10 +1707,13 @@ mod tests {
     /// ask, a window that could not open) shows its notice at once.
     #[test]
     fn a_clip_opened_for_review_shows_no_notice() {
-        let mut r = quiet_recorder();
-        assert_eq!(r.on_state(finished(StopReason::User, false, true)), []);
+        // Each is a recording of its own.
         assert_eq!(
-            r.on_state(finished(StopReason::User, true, true)),
+            quiet_recorder().on_state(finished(StopReason::User, false, true)),
+            []
+        );
+        assert_eq!(
+            quiet_recorder().on_state(finished(StopReason::User, true, true)),
             [Ending::Message {
                 title: WITHOUT_SOUND_TITLE,
                 line: WITHOUT_SOUND,
@@ -1697,11 +1728,11 @@ mod tests {
             }]
         };
         assert_eq!(
-            r.on_state(finished(StopReason::User, false, false)),
+            quiet_recorder().on_state(finished(StopReason::User, false, false)),
             notice(None)
         );
         assert_eq!(
-            r.on_state(finished(StopReason::DiskFull, false, false)),
+            quiet_recorder().on_state(finished(StopReason::DiskFull, false, false)),
             notice(Some(ClipWarning::new(STOPPED_TITLE, DISK_FULL)))
         );
     }
@@ -1733,6 +1764,8 @@ mod tests {
             }),
             []
         );
+        // Another recording, as far as this report goes.
+        a.recorder.told = None;
         // Without sound, warn about audio without claiming the clip was copied or saved.
         assert_eq!(
             a.recorder.on_state(RecState::Finished {
