@@ -682,7 +682,11 @@ struct LivePage<F> {
     owner: ScrollOwner,
     frames: F,
     crop: Rect,
-    wheel: Option<MessageWheel>,
+    /// Where wheel messages can go, best first ([`wheel_points`]), and the one in use.
+    wheels: Vec<MessageWheel>,
+    wheel_at: usize,
+    /// Where the part stood when the last notches were sent.
+    wheel_from: Option<f64>,
     /// The window that shows the part, to see what lies over it.
     window: Option<PartWindow>,
     percent: Percent,
@@ -728,7 +732,7 @@ impl<F: FrameSource> Page for LivePage<F> {
         }
         Routes {
             percent: self.percent,
-            wheel_message: self.wheel.is_some(),
+            wheel_message: !self.wheels.is_empty(),
             // Real wheel input stays off until it has been tried on a real screen.
             wheel_input: false,
         }
@@ -742,13 +746,50 @@ impl<F: FrameSource> Page for LivePage<F> {
                     .scroll_to(&self.owner, percent)
                     .map_err(|_| MoveError::Gone)
             }
-            Plan::Wheel(notches) => self.wheel.as_mut().ok_or(MoveError::NoRoute)?.send(notches),
+            Plan::Wheel(notches) => {
+                // The part still stands where the last notches were sent from: they went
+                // to something else under that place (a scrolling box inside the page).
+                // The next place, then.
+                let from = report.position();
+                if notches != 0
+                    && from.is_some()
+                    && from == self.wheel_from
+                    && self.wheels.len() > 1
+                {
+                    self.wheel_at = (self.wheel_at + 1) % self.wheels.len();
+                    info!(
+                        place = self.wheel_at,
+                        "scroll: the notches moved nothing; another place"
+                    );
+                }
+                self.wheel_from = from;
+                self.wheels
+                    .get_mut(self.wheel_at)
+                    .ok_or(MoveError::NoRoute)?
+                    .send(notches)
+            }
         }
     }
 
     fn covered(&mut self) -> bool {
         self.window.is_some_and(|w| w.covered(self.crop))
     }
+}
+
+/// Where a wheel message for the part is aimed, best first. A wheel turn goes to what
+/// scrolls under its place: in the middle of a page that can be a scrolling box of its own
+/// (a code box, a chat pane), which would move instead of the page. So first the part's own
+/// scroll bar, the strip at its right edge, where nothing else scrolls; then the middle of
+/// the pick, for a part that shows no scroll bar there.
+pub(crate) fn wheel_points(part: Rect, middle: Point, scale_percent: u32) -> [Point; 2] {
+    let bar = snip_geometry::dip_to_px(SCROLL_BAR_DIP, scale_percent);
+    [
+        Point {
+            x: part.right - (bar / 2).max(1),
+            y: middle.y.clamp(part.top, (part.bottom - 1).max(part.top)),
+        },
+        middle,
+    ]
 }
 
 /// The rectangle to capture: the scrolled part cut to the picked `zone`, without the
@@ -921,7 +962,10 @@ fn live_with<F: FrameSource>(
         return refused;
     };
     // Before any window of Facet's own goes over the part.
-    let wheel = MessageWheel::at(point, owner.pid);
+    let wheels: Vec<MessageWheel> = wheel_points(first.rect, point, scale_percent)
+        .into_iter()
+        .filter_map(|at| MessageWheel::at(at, owner.pid))
+        .collect();
     let window = PartWindow::at(point, owner.pid);
     // The exact route is timed from here, with a request that moves nothing: by the first
     // move the run knows whether it is fast.
@@ -931,7 +975,9 @@ fn live_with<F: FrameSource>(
         owner,
         frames,
         crop,
-        wheel,
+        wheels,
+        wheel_at: 0,
+        wheel_from: None,
         window,
         percent: Percent::Trying,
         timing,
@@ -939,7 +985,7 @@ fn live_with<F: FrameSource>(
     info!(
         width = crop.width(),
         height = crop.height(),
-        wheel_window = page.wheel.is_some(),
+        wheel_places = page.wheels.len(),
         "scroll: started"
     );
     sink(ScrollEvent::Started { crop });

@@ -940,6 +940,32 @@ fn a_part_that_can_no_longer_be_read_says_so_and_keeps_the_joined_part() {
     assert!(height > H && height < 3000, "{height}");
 }
 
+/// Wheel messages are aimed at the part's own scroll bar first (nothing else scrolls
+/// there), then at the middle of the pick. In the middle of a page a scrolling box of its
+/// own took the notches and the page stood still (seen with Edge, r1222).
+#[test]
+fn wheel_messages_go_to_the_parts_scroll_bar_first() {
+    let part = Rect {
+        left: 8,
+        top: 76,
+        right: 1272,
+        bottom: 892,
+    };
+    let middle = Point { x: 640, y: 446 };
+    assert_eq!(
+        wheel_points(part, middle, 100),
+        [Point { x: 1264, y: 446 }, middle]
+    );
+    // 26 px of scroll bar at 150%.
+    assert_eq!(
+        wheel_points(part, middle, 150)[0],
+        Point { x: 1259, y: 446 }
+    );
+    // A pick whose middle lies above the part: the first place stays on the part.
+    let above = Point { x: 640, y: 10 };
+    assert_eq!(wheel_points(part, above, 100)[0], Point { x: 1264, y: 76 });
+}
+
 /// A page on which something never stands still, from the first frame on: nothing is
 /// captured, and the line says why.
 #[test]
