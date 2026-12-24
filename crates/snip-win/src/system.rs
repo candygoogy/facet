@@ -87,6 +87,10 @@ const DEFAULT_ACCENT: [u8; 4] = [0xD4, 0x78, 0x00, 0xFF];
 /// Makes the process per-monitor DPI aware (version 2), so every coordinate is in physical
 /// pixels. Succeeds as well when the process already has that awareness.
 pub fn set_dpi_awareness() -> Result<(), WinError> {
+    // One call at a time: while another thread's sets it (tests start many at once), Windows
+    // refuses this one before it says that the process has it.
+    static SETTING: Mutex<()> = Mutex::new(());
+    let _one = crate::lock(&SETTING);
     // SAFETY: the argument is a constant context Windows defines.
     match unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } {
         Ok(()) => Ok(()),
@@ -2567,6 +2571,8 @@ impl Drop for WorkerExitGuard {
             state.running = None;
         } else {
             state.retired_workers = state.retired_workers.saturating_sub(1);
+            #[cfg(any(test, feature = "test-support"))]
+            self.shared.cond.notify_all();
         }
     }
 }
@@ -2808,6 +2814,16 @@ impl TestForegroundHelper {
     /// Number of retired workers still blocked in an old job.
     pub fn retired_workers(&self) -> usize {
         crate::lock(&self.pool.shared.state).retired_workers
+    }
+
+    /// Waits until the last retired worker has left its old job, however long that takes.
+    pub fn wait_for_retired(&self) {
+        let shared = &self.pool.shared;
+        let state = crate::lock(&shared.state);
+        let _left = shared
+            .cond
+            .wait_while(state, |s| s.retired_workers != 0)
+            .unwrap_or_else(|e| e.into_inner());
     }
 }
 

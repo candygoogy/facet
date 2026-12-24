@@ -1261,6 +1261,10 @@ impl Renderer {
             surface: None,
             signals_taken: 0,
             #[cfg(any(test, feature = "test-support"))]
+            signals_held_back: false,
+            #[cfg(any(test, feature = "test-support"))]
+            signal_waited_for: false,
+            #[cfg(any(test, feature = "test-support"))]
             immediate_presents: 0,
             #[cfg(any(test, feature = "test-support"))]
             synced_presents: 0,
@@ -2987,6 +2991,12 @@ pub struct Target {
     pub(crate) pending: Option<WinError>,
     /// How many frame signals [`Target::frame_ready`] has taken.
     signals_taken: u64,
+    /// A test holds the signals back: [`Target::frame_ready`] finds none.
+    #[cfg(any(test, feature = "test-support"))]
+    signals_held_back: bool,
+    /// A test waited for a signal, which the next [`Target::frame_ready`] takes.
+    #[cfg(any(test, feature = "test-support"))]
+    signal_waited_for: bool,
     /// How many `SyncInterval = 0` swap-chain presents completed on this target.
     #[cfg(any(test, feature = "test-support"))]
     immediate_presents: u64,
@@ -3449,6 +3459,16 @@ impl Target {
             return false;
         };
         let mut ready = false;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            if self.signals_held_back {
+                return false;
+            }
+            if std::mem::take(&mut self.signal_waited_for) {
+                ready = true;
+                self.signals_taken += 1;
+            }
+        }
         // The object counts the frames the display took; frames painted without waiting
         // (such as immediate presents under VRR) can stack multiple credits on retirement.
         // Drain up to 64 rounds (breaks immediately on the first WAIT_TIMEOUT, so fixed-rate
@@ -3468,6 +3488,27 @@ impl Target {
     /// a caller that compares it before and after a call knows whether that call took one.
     pub fn signals_taken(&self) -> u64 {
         self.signals_taken
+    }
+
+    /// With `on`, [`Target::frame_ready`] finds no signal whatever the display does, so a test
+    /// of a swap chain without one does not depend on when the last frame retires.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_signals_back(&mut self, on: bool) {
+        self.signals_held_back = on;
+    }
+
+    /// Waits until the display has taken a frame, however long that takes, and leaves the
+    /// signal for the next [`Target::frame_ready`] to take. False for a target not paced.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn wait_for_signal(&mut self) -> bool {
+        let Some(h) = self.frame_waitable() else {
+            return false;
+        };
+        // SAFETY: a live handle owned by this target.
+        self.signal_waited_for |=
+            unsafe { WaitForSingleObject(h, windows::Win32::System::Threading::INFINITE) }
+                == WAIT_OBJECT_0;
+        self.signal_waited_for
     }
 
     /// How many `SyncInterval = 0` swap-chain presents completed on this target.

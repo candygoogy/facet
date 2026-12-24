@@ -846,13 +846,18 @@ fn the_key_opened_picker_s_magnifier_fades_in() {
 }
 
 /// [`picker_by_key`] (Copy on click, HEX, no animations) over a first picture that may
-/// hold the pointer: its pointer-free picture, all white, comes `after` the overlay opens.
-fn picker_by_key_before_the_clean_picture(after: Duration) -> Overlay {
+/// hold the pointer: its pointer-free picture, all white, comes `after` the overlay opens,
+/// or with `None` as the overlay begins to wait for it (never, if it does not).
+fn picker_by_key_before_the_clean_picture(after: Option<Duration>) -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     let mut frozen = pattern_frozen(&mut overlay, &layout);
     let mut white = snip_geometry::Bitmap::new(layout.monitors()[0].bounds.size());
     white.bgra.fill(0xff);
-    frozen.clean_later(0, Some(white), after).unwrap();
+    match after {
+        Some(after) => frozen.clean_later(0, Some(white), after),
+        None => frozen.clean_when_waited_for(0, white),
+    }
+    .unwrap();
     overlay.set_picker_options(true, PickerCopyFormat::Hex);
     overlay.state.borrow_mut().pointer_now = || Some(Point { x: 300, y: 200 });
     overlay.show_picker(frozen, Activation::Focused).unwrap();
@@ -866,7 +871,7 @@ fn picker_by_key_before_the_clean_picture(after: Duration) -> Overlay {
 /// the pointer-free picture is in waits for it and copies its colour, never the pointer's.
 #[test]
 fn the_key_opened_picker_copies_from_the_pointer_free_picture() {
-    let mut overlay = picker_by_key_before_the_clean_picture(Duration::from_millis(100));
+    let mut overlay = picker_by_key_before_the_clean_picture(None);
     click_at(&mut overlay, at(300, 200));
     assert!(!overlay.is_open());
     match overlay.take_result().map(|(r, _)| r) {
@@ -882,7 +887,7 @@ fn the_key_opened_picker_copies_from_the_pointer_free_picture() {
 /// pointer, showing its pixels, without waiting for the mouse to move.
 #[test]
 fn the_key_opened_picker_s_magnifier_stays_when_the_clean_picture_comes() {
-    let mut overlay = picker_by_key_before_the_clean_picture(Duration::from_millis(30));
+    let mut overlay = picker_by_key_before_the_clean_picture(Some(Duration::from_millis(30)));
     let clean_in = |o: &Overlay| {
         let state = o.state.borrow();
         let frozen = state.session.as_ref().and_then(|s| s.frozen.as_ref());
@@ -907,7 +912,7 @@ fn the_key_opened_picker_s_magnifier_stays_when_the_clean_picture_comes() {
 /// around it, never waiting for the whole desktop's.
 #[test]
 fn a_move_before_the_desktop_s_pixels_are_in_reads_around_its_point() {
-    let mut overlay = picker_by_key_before_the_clean_picture(Duration::from_secs(1));
+    let mut overlay = picker_by_key_before_the_clean_picture(None);
     overlay.state.borrow_mut().pointer_now = || Some(Point { x: 500, y: 400 });
     overlay.state.borrow_mut().on_move(at(500, 400), false);
     {
