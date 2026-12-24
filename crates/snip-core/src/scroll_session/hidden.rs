@@ -36,8 +36,8 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumWindows, FindWindowW, GetClassNameW, GetClientRect, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsWindowVisible, MSG, PM_REMOVE,
-    PW_RENDERFULLCONTENT, PeekMessageW, PostMessageW, SWP_NOACTIVATE, SetWindowPos,
-    TranslateMessage, WM_CLOSE,
+    PW_RENDERFULLCONTENT, PeekMessageW, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SetWindowPos, TranslateMessage, WM_CLOSE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -622,6 +622,12 @@ fn a_real_page_scrolls_into_one_picture() {
                 ScrollEvent::Progress {
                     height, mode, top, ..
                 } => {
+                    if setting("SCROLL_DUMP", "0") == "1" {
+                        println!(
+                            "{:>6} ms . {height} px joined, {mode:?}, view at {top}",
+                            began.elapsed().as_millis()
+                        );
+                    }
                     let mut h = heights.borrow_mut();
                     if h.last().is_none_or(|l| l.1 != height) {
                         println!(
@@ -1130,7 +1136,11 @@ fn page_windows() -> Vec<HWND> {
 /// first and over its scroll bar. The run picks the first window's part as far as `right`
 /// (screen pixels), or all of it. What the run ended with and said, and how far each page
 /// was scrolled by it: the picked one, the other one.
-fn with_a_second_window(name: &str, right: Option<i32>) -> (Outcome, Vec<&'static str>, i64, i64) {
+fn with_a_second_window(
+    name: &str,
+    right: Option<i32>,
+    stays: bool,
+) -> (Outcome, Vec<&'static str>, i64, i64) {
     safe_desktop().expect("a hidden desktop");
     // SAFETY: plain calls at the start of the test, on its own thread.
     unsafe {
@@ -1194,6 +1204,52 @@ fn with_a_second_window(name: &str, right: Option<i32>) -> (Outcome, Vec<&'stati
     });
     let hwnd = edge.hwnd.0 as isize;
     let began = Instant::now();
+    // Which of the two windows is in front, told whenever it changes: the call through UI
+    // Automation that times the exact route brings the picked window to the front when it
+    // returns, two seconds in (seen here, r1222). With `stays` the second window is put
+    // back in front each time, as a window that stays there (always on top) would be.
+    let (first, second) = (hwnd, other.0 as isize);
+    let watching = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let watch = {
+        let watching = Arc::clone(&watching);
+        std::thread::spawn(move || {
+            let mut in_front = None;
+            while watching.load(std::sync::atomic::Ordering::Relaxed) {
+                let front = page_windows()
+                    .into_iter()
+                    .map(|h| h.0 as isize)
+                    .find(|h| *h == first || *h == second);
+                if front != in_front {
+                    in_front = front;
+                    println!(
+                        "{:>6} ms in front: the {} window",
+                        began.elapsed().as_millis(),
+                        if front == Some(second) {
+                            "second"
+                        } else {
+                            "picked"
+                        }
+                    );
+                }
+                if stays && front != Some(second) {
+                    // SAFETY: moves a window of the test's own browser to the front,
+                    // without the focus.
+                    unsafe {
+                        let _ = SetWindowPos(
+                            HWND(second as *mut _),
+                            Some(HWND_TOP),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+                        );
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        })
+    };
     let said: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
     let outcome = guarded(|| {
         live_with(
@@ -1220,6 +1276,8 @@ fn with_a_second_window(name: &str, right: Option<i32>) -> (Outcome, Vec<&'stati
             },
         )
     });
+    watching.store(false, std::sync::atomic::Ordering::Relaxed);
+    let _ = watch.join();
     let after = (at(edge.hwnd), at(other));
     println!(
         "{name}: end {:?}, says {:?}; the picked page went {} to {}, the other {} to {}",
@@ -1240,19 +1298,19 @@ fn with_a_second_window(name: &str, right: Option<i32>) -> (Outcome, Vec<&'stati
 #[test]
 #[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
 fn a_second_window_of_the_same_program_is_never_scrolled() {
-    let (outcome, _, picked, other) = with_a_second_window("e2e-second-beside", Some(1080));
+    let (outcome, _, picked, other) = with_a_second_window("e2e-second-beside", Some(1080), false);
     assert_eq!(other, 0, "a window the user did not pick was scrolled");
     assert!(picked > 1000, "the picked page was scrolled {picked} px");
     assert!(outcome.picture.is_some());
 }
 
-/// The second look's S5. The same two windows, and the pick reaches under the second one:
-/// it is a cover like any other program's window. The run looks at nothing, says what it
-/// waits for, ends with its line, and scrolls neither page.
+/// The second look's S5. The same two windows, the pick reaches under the second one, and
+/// the second one stays in front: it is a cover like any other program's window. The run
+/// looks at nothing, says what it waits for, ends with its line, and scrolls neither page.
 #[test]
 #[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
 fn a_second_window_of_the_same_program_over_the_part_is_a_cover() {
-    let (outcome, said, picked, other) = with_a_second_window("e2e-second-over", None);
+    let (outcome, said, picked, other) = with_a_second_window("e2e-second-over", None, true);
     assert_eq!((picked, other), (0, 0), "a page was scrolled under a cover");
     assert_eq!(said, [COVER_WAITING]);
     assert_eq!(outcome.end, End::Early(Why::Covered));
