@@ -2440,6 +2440,9 @@ pub struct App {
     /// The capture on its way was finished because its overlay was closed, not by the user:
     /// where to say so, once the copy has answered or failed ([`App::closed_says`]).
     closed_copy: Option<Rect>,
+    /// Such a capture, where it was and whether its copy failed, while its save still runs:
+    /// its toast says "saved" only once it is.
+    closed_unsaved: Option<(u64, Rect, bool)>,
     settings_retries: u8,
     trigger_at: Option<Instant>,
     /// For a trigger from the keyboard hook: the milliseconds from the hook's callback to
@@ -2751,6 +2754,7 @@ impl App {
             wrong_told: Vec::new(),
             wrong_lines: Vec::new(),
             closed_copy: None,
+            closed_unsaved: None,
             settings_retries: 0,
             trigger_at: None,
             hook_ms: None,
@@ -6608,10 +6612,17 @@ impl App {
         if sound_wanted(copy_failed, &self.settings.screenshots) {
             crate::sound::play_capture_sound();
         }
+        let closed = self.closed_copy.is_some();
         if let Some(area) = self.closed_copy.take() {
             // Said whatever `copied_toast` is: the user did not press Copy.
-            let saved = matches!(self.waiting.toast, Some((_, ToastSays::CopiedAndSaved)));
-            self.waiting.toast = Some((area, closed_says(copy_failed, saved)));
+            let last = self.last.as_ref().filter(|l| l.id == capture);
+            if last.is_some_and(|l| l.saving) {
+                self.closed_unsaved = Some((capture, area, copy_failed));
+                self.waiting.toast = None;
+            } else {
+                let saved = last.is_some_and(|l| l.saved.is_some());
+                self.waiting.toast = Some((area, closed_says(copy_failed, saved)));
+            }
         } else if !toast_wanted(copy_failed, &self.settings.screenshots) {
             self.waiting.toast = None;
         }
@@ -6626,6 +6637,9 @@ impl App {
         {
             // Its block went ahead of the picture, which is not in yet (`on_read` takes it).
             feed.answer = Some((copy_failed, at));
+        }
+        if closed {
+            self.forget_finished_capture();
         }
     }
 
@@ -6689,6 +6703,10 @@ impl App {
         if capture & PIN_SAVE != 0 {
             self.on_pin_saved(capture, outcome);
             return;
+        }
+        if let Some((_, area, copy_failed)) = self.closed_unsaved.take_if(|c| c.0 == capture) {
+            let saved = matches!(outcome, SaveOutcome::Saved(_));
+            self.show_toast(area, closed_says(copy_failed, saved));
         }
         if let (SaveOutcome::Saved(path), Some(kept)) = (&outcome, self.kept.get_mut(capture)) {
             kept.saved = Some(path.clone());
@@ -8079,10 +8097,11 @@ impl App {
         }
     }
 
-    /// Lets go of the last picture once its preview is gone (and none waits to show) and
-    /// nothing saves it.
+    /// Lets go of the last picture once its preview is gone (and none waits to show),
+    /// nothing saves it and no message about its copy is still to come.
     fn forget_finished_capture(&mut self) {
         if !self.waiting.card
+            && self.closed_copy.is_none()
             && self
                 .last
                 .as_ref()
@@ -9736,6 +9755,45 @@ mod tests {
             drop(app);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// The toast of a capture closed from outside says "saved" only once its file is
+    /// written, whichever of the copy and the save answers first.
+    #[test]
+    fn a_closed_capture_says_saved_only_once_it_is() {
+        let dir = app_test_path("closed-save");
+        let _ = std::fs::remove_dir_all(&dir);
+        for (written, says) in [(true, CLOSED_COPIED_SAVED), (false, CLOSED_COPIED)] {
+            for copy_first in [true, false] {
+                let mut app = headless_app(&dir);
+                let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 2, h: 2 }));
+                let mut last = LastCapture::new(4, picture, false, true, true);
+                last.saving = true;
+                app.last = Some(last);
+                app.closed_copy = Some(Rect::default());
+                app.stage = Stage::Copying(4);
+                app.waiting.toast = Some((Rect::default(), ToastSays::CopiedAndSaved));
+                let outcome = || match written {
+                    true => SaveOutcome::Saved(dir.join("a.png")),
+                    false => SaveOutcome::NeedsOtherFolder {
+                        kind: SaveFailure::DiskFull,
+                        reason: "the disk is full".to_owned(),
+                        stage: snip_output::SaveStage::Write,
+                        code: None,
+                    },
+                };
+                if !copy_first {
+                    app.on_saved(4, outcome());
+                }
+                app.on_copied(4, Ok(()), Instant::now(), Default::default());
+                if copy_first {
+                    app.on_saved(4, outcome());
+                }
+                app.show_waiting();
+                assert_eq!(app.toasts_said, [says], "copy first: {copy_first}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// One wrong value in the settings file costs only itself, at the start and later, and is
