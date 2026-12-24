@@ -253,7 +253,7 @@ const IDLE_TRIM_TIMER: usize = 0x5352;
 /// The hidden window's timer that sweeps the temporary folder while Core runs
 /// ([`crate::record_flow::SWEEP_EVERY`]), so its copies go after about a day even when Core
 /// runs for weeks without a recording. A window timer: it never wakes a sleeping PC.
-const SWEEP_TIMER: usize = 0x5355;
+const SWEEP_TIMER: usize = 0x5356;
 
 /// How the screen is frozen: `snip_capture::freeze_quick_with_defer` in the product, with
 /// the Desktop Duplication sessions made ahead when there are any (a freeze that does not
