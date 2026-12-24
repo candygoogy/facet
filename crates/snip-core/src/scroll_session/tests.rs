@@ -1167,18 +1167,17 @@ fn a_window_over_the_part_from_the_start_says_why_nothing_was_captured() {
     assert!(page.plans.is_empty());
 }
 
-/// A page on which something never stands still, from the first frame on: nothing is
-/// captured, and the line says why.
+/// A page on which something never stands still, from the first frame on: every view gets
+/// its time and is then joined as it is, to the bottom.
 #[test]
-fn a_page_that_never_stands_still_says_so() {
+fn a_page_that_never_stands_still_is_captured_as_it_is() {
     let now = clock();
     let mut page = Fake::new(2000, &now, 3);
     page.restless = true;
     let ran = go(&mut page, &[], true, 30_000);
-    assert_eq!(ran.outcome.end, End::Early(Why::Unsettled));
-    assert_eq!(ran.outcome.says, Some(UNSETTLED_NOTHING));
-    assert!(ran.outcome.picture.is_none());
-    assert!(page.plans.is_empty(), "the page was moved");
+    assert_eq!(ran.outcome.end, End::Bottom);
+    assert_eq!(ran.outcome.says, None);
+    assert_eq!(ran.outcome.picture.expect("a picture").size.h, 2000);
 }
 
 /// A part taller than the maximum height is not refused: its first screen is the picture,
@@ -1193,10 +1192,10 @@ fn a_part_taller_than_the_maximum_gives_its_first_screen() {
     assert_eq!(picture_of(ran, &page), H);
 }
 
-/// Done while a picture that just came into view is still blank: the stitcher holds its
-/// rows back, the picture ends above it, and the run says that something was left out.
+/// Done while a picture that just came into view is still blank: what was joined stays,
+/// the blank picture too.
 #[test]
-fn rows_held_back_at_the_end_are_said() {
+fn done_while_a_picture_is_blank_keeps_what_was_joined() {
     let now = clock();
     let mut page = Fake::new(2000, &now, 3);
     page.solid(500, 550);
@@ -1204,8 +1203,8 @@ fn rows_held_back_at_the_end_are_said() {
     // second in, and is waited for from then.
     let ran = go(&mut page, &[(1500, Control::Done)], true, 30_000);
     assert_eq!(ran.outcome.end, End::Done);
-    assert_eq!(ran.outcome.says, Some(HELD_BACK));
-    assert_eq!(picture_of(ran, &page), 500);
+    assert_eq!(ran.outcome.says, None);
+    assert!(picture_of(ran, &page) >= 550);
 }
 
 /// F4. A picture of one flat colour (or one that never loads), in the middle of the page or

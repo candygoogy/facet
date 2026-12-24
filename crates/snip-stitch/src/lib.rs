@@ -1,11 +1,16 @@
 //! Vertical stitching of packed four-byte pixels, independent of capture and UI.
 //!
-//! Start with a settled frame. Crop scrollbar tracks before submission. A guide
-//! describes one scroll surface with stable part identities. A provider that
-//! omits overlays, recycles identities or reports a different instant can make
-//! the result ambiguous. Never mix guided and unguided frames in one run.
+//! The page's own report says how far it scrolled; rows that show the same in both views
+//! confirm it. A page row is seen in several views, and what floats over the page covers it
+//! near the view's edges. So each view takes over from the one before near the middle of the
+//! two, at a row that both show alike. A difference decides which view a row comes from. It
+//! never stops the run: only a place that cannot be known does.
+//!
+//! Crop scrollbar tracks before submission. Never mix guided and unguided frames.
 #![forbid(unsafe_code)]
 
+use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 
 /// Unclipped part bounds relative to the frame, in device pixels.
@@ -66,104 +71,89 @@ impl Guide {
     }
 }
 
-/// A lost or invalid frame can shorten the safe prefix. Always use
-/// [`Stitcher::finish`] to obtain the result, even after reaching the limit.
+/// Always use [`Stitcher::finish`] to obtain the result, even after reaching the limit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Step {
-    /// Accepted at this offset from the first frame, including a refresh in place.
+    /// Accepted at this offset from the first frame. A view above the last one adds nothing.
     Accepted(usize),
-    /// With a guide, scroll back or retry after settling. Without one, stop.
+    /// Its place is not known. With a guide, scroll back or retry after settling. Without
+    /// one, stop.
     Lost,
-    /// Size, guidance or layout changed. Start a new run.
+    /// Wrong size or an unusable guide. Start a new run.
     Invalid,
     /// Storage limit reached. The last frame may have been partly consumed.
     Limit,
 }
 
-/// A matching plan. Rows above the top cut can contain a header. Rows below
-/// the bottom cut belong to the trailing bar of the most recent frame.
-struct Band {
-    top: usize,
-    bottom: usize,
-    sides: Vec<(Range<usize>, usize)>,
-    media: Vec<Part>,
-    // End of the visible page before reserving space for floating pictures.
-    media_bottom: usize,
-    // Entirely in the overlap, kept from the preceding complete exposure.
-    outgoing: Vec<Part>,
-    // Media proven stationary since the first exposure, never replacement sources.
-    fixed: Vec<Part>,
-    // A lower overlay travels with the provisional tail. It is always
-    // removed by the next frame, never copied into the permanent prefix.
-    trailing: Vec<Part>,
-    // Media reported in the previous view that disappeared in the new view,
-    // kept in the previous view's coordinates.
-    vanished: Vec<Part>,
-    // Moving media IDs already seen shifting with the page across two accepted views.
-    moved: Vec<u64>,
-    entered: Vec<u64>,
-    first_footer: bool,
-    header: Option<Part>,
-    pinned_top: Option<usize>,
-    edge: bool,
+/// Pixels in one cell of a row's fingerprint.
+const CELL: usize = 16;
+/// Cells found nowhere else that must agree before they alone confirm a place.
+const ENOUGH: u32 = 8;
+/// The same, for a place the report does not name.
+const PLENTY: u32 = 64;
+
+/// One view as fingerprints: a hash for every [`CELL`] pixels of every row. Its lowest bit
+/// says that the cell differs from the one above it: a flat cell proves no place.
+struct View {
+    cells: Vec<u64>,
+    /// How bright each cell is.
+    tone: Vec<u8>,
+    parts: Vec<Part>,
+    covers: Vec<Cover>,
+    /// Parts seen moving with the page: they are its own.
+    own: Vec<u64>,
 }
 
-/// An incremental stitcher. Keeps the output itself as its matching history.
+/// A part that keeps its place in the view while the page moves under it.
+#[derive(Clone)]
+struct Cover {
+    id: u64,
+    /// Where it is in this view and where it was in the one before, clipped to the view.
+    x: Range<usize>,
+    y: Range<usize>,
+    was: Range<usize>,
+    /// It lies in the lower half: the last view shows it. Else the first one does.
+    lower: bool,
+    /// The pixels show it standing still too.
+    seen: bool,
+}
+
+/// What [`Stitcher::near`] found when it could not confirm the report: the votes for every
+/// distance from `-height`, and the near distance at which most agrees.
+type Looked = (Vec<u32>, Option<(i64, Count)>);
+
+/// How two views compare at one distance.
+#[derive(Clone, Copy, Default)]
+struct Count {
+    same: u32,
+    other: u32,
+    /// Cells that differ, flat ones included.
+    unlike: u32,
+}
+
+/// An incremental stitcher. Keeps the output, and of the views only the last one's
+/// fingerprints.
 pub struct Stitcher {
     width: usize,
     height: usize,
     limit: usize,
+    /// Cells in a row.
+    cells: usize,
     rows: Vec<Box<[u8]>>,
-    anchor: Option<Guide>,
+    /// Report's position of the first frame's top, as the last report has it.
+    base: Option<f64>,
+    /// The base before the pixels contradicted a report. If that report was only from
+    /// another moment than its frame, this one still holds.
+    before: Option<f64>,
+    last: Option<View>,
+    /// The last view's offset, and the row of it from which the output shows it.
+    off: usize,
+    seam: usize,
     pending: Vec<(u64, usize)>,
     accepted_blank: Vec<u64>,
     allocation_failed: bool,
     joined: bool,
     still: bool,
-    disputed: Option<usize>,
-    previous: Band,
-    provisional_edge: Option<usize>,
-}
-
-impl Band {
-    fn is_fixed(&self, id: u64) -> bool {
-        self.fixed.iter().chain(&self.trailing).any(|p| p.id == id)
-    }
-
-    // A picture beside a lower overlay can be fully visible even though
-    // some of its rows will be replaced on the next scroll.
-    fn complete(&self, p: &Part) -> bool {
-        p.y.start >= self.top as i32
-            && (p.y.end <= self.bottom as i32
-                || (!self.trailing.is_empty()
-                    && p.y.end <= self.media_bottom as i32
-                    && !self.trailing.iter().any(|q| {
-                        p.x.start < q.x.end
-                            && q.x.start < p.x.end
-                            && p.y.start < q.y.end
-                            && q.y.start < p.y.end
-                    })))
-    }
-
-    fn plain(height: usize) -> Self {
-        Self {
-            top: 0,
-            bottom: height,
-            sides: Vec::new(),
-            media: Vec::new(),
-            media_bottom: height,
-            outgoing: Vec::new(),
-            fixed: Vec::new(),
-            trailing: Vec::new(),
-            vanished: Vec::new(),
-            moved: Vec::new(),
-            entered: Vec::new(),
-            first_footer: false,
-            header: None,
-            pinned_top: None,
-            edge: false,
-        }
-    }
 }
 
 impl Stitcher {
@@ -182,40 +172,31 @@ impl Stitcher {
             width,
             height,
             limit,
+            cells: width.div_ceil(CELL),
             rows: Vec::new(),
-            anchor: None,
+            base: None,
+            before: None,
+            last: None,
+            off: 0,
+            seam: 0,
             pending: Vec::new(),
             accepted_blank: Vec::new(),
             allocation_failed: false,
             joined: false,
             still: false,
-            disputed: None,
-            previous: Band::plain(height),
-            provisional_edge: None,
         })
     }
 
-    /// Pending media IDs and their top rows relative to the first frame.
-    /// Wait for a complete but blank box, or move just far enough to reveal
-    /// its bottom. A nonempty list means the tail is still provisional.
+    /// Pictures that show whole in the last view and are still blank, with their top rows
+    /// relative to the first frame. Worth waiting for in place.
     pub fn pending_media(&self) -> &[(u64, usize)] {
         &self.pending
     }
 
-    /// After the load deadline, keep complete exposures even if still solid.
-    /// A box that has never been fully visible cannot be accepted this way.
+    /// After the load deadline, take pictures that are still blank as they are.
     pub fn accept_pending(&mut self) {
-        let Some(g) = &self.anchor else { return };
-        self.pending.retain(|&(id, y)| {
-            if g.parts.iter().any(|p| {
-                p.id == id && self.previous.complete(p) && y + p.y.len() <= self.rows.len()
-            }) {
-                self.accepted_blank.push(id);
-                false
-            } else {
-                true
-            }
-        });
+        self.accepted_blank
+            .extend(self.pending.drain(..).map(|(id, _)| id));
     }
 
     /// Whether a storage limit was caused by failure to allocate output rows.
@@ -223,44 +204,28 @@ impl Stitcher {
         self.allocation_failed
     }
 
-    /// Consume the run. Withhold an unjoined capture and any unresolved media
-    /// at the tail. Without bounds, withhold the last viewport unless the
-    /// caller supplied an identical settled frame. Each pixel has four bytes.
+    /// Consume the run. An unjoined first frame gives nothing: the caller has it. Without
+    /// guides, withhold the last viewport unless the caller supplied an identical settled
+    /// frame. Each pixel has four bytes.
     pub fn finish(self) -> Vec<Box<[u8]>> {
         self.finish_with_cut().0
     }
 
-    /// Return the verified rows and the number withheld from the joined tail.
-    /// An unjoined first frame is handled separately by the caller.
+    /// Return the joined rows and the number withheld from their end.
     pub fn finish_with_cut(mut self) -> (Vec<Box<[u8]>>, usize) {
         if !self.joined {
             return (Vec::new(), 0);
         }
         let height = self.rows.len();
-        if self.previous.first_footer {
-            // The first bar is already in the picture. The last bar hides
-            // page pixels we never saw, so report those rows as missing.
-            self.rows
-                .truncate((height - self.height + self.previous.bottom).max(self.height));
-        }
-        if self.anchor.is_none() && !self.still {
-            self.rows.truncate(self.rows.len() - self.height);
-        }
-        if let Some(y) = self.provisional_edge {
-            self.rows.truncate(y);
-        }
-        if let Some(y) = self.disputed {
-            self.rows.truncate(y);
-        }
-        if let Some(y) = self.pending.iter().map(|p| p.1).min() {
-            self.rows.truncate(y);
+        if self.base.is_none() && !self.still {
+            self.rows.truncate(height - self.height);
         }
         let cut = height - self.rows.len();
         (self.rows, cut)
     }
 
-    // Allocate before touching any existing row, even the provisional footer.
-    // On failure the caller can still finish the last accepted picture.
+    // Allocate before touching any existing row. On failure the caller can still finish the
+    // last accepted picture.
     fn append(&mut self, pixels: &[u8]) -> bool {
         self.append_with(pixels, |source| {
             let mut row = Vec::new();
@@ -292,8 +257,7 @@ impl Stitcher {
         true
     }
 
-    /// Offer a packed frame. On a lost match, another frame can still bridge
-    /// the gap. If the surface changes, discard further readings from it.
+    /// Offer a packed frame. On a lost place, another frame can still bridge the gap.
     pub fn push(&mut self, pixels: &[u8], guide: Option<Guide>) -> Step {
         let stride = self.width * 4;
         if pixels.len() != stride * self.height || guide.as_ref().is_some_and(|g| !g.valid()) {
@@ -302,248 +266,98 @@ impl Stitcher {
         if self.allocation_failed {
             return Step::Limit;
         }
-        if self.rows.is_empty() {
+        let position = guide.as_ref().map(|g| g.position);
+        let (cells, tone) = self.fingerprint(pixels);
+        let mut new = View {
+            cells,
+            tone,
+            parts: guide.map_or(Vec::new(), |g| g.parts),
+            covers: Vec::new(),
+            own: Vec::new(),
+        };
+        let Some(old) = &self.last else {
             if !self.append(pixels) {
                 return Step::Limit;
             }
-            self.anchor = guide;
-            self.track_media(0);
+            self.base = position;
+            self.track_blank(pixels, &new);
+            self.last = Some(new);
             return Step::Accepted(0);
+        };
+        if position.is_some() != self.base.is_some() {
+            return Step::Invalid;
         }
+        let d = match position.zip(self.base) {
+            Some((at, base)) => {
+                let by = |base: f64| (at - base).round() as i64 - self.off as i64;
+                let mut reported = by(base);
+                let mut d = None;
+                if let Some(before) = self.before.take() {
+                    d = self.near(old, &new, by(before)).ok();
+                    if d.is_some() {
+                        (reported, self.base) = (by(before), Some(before));
+                    }
+                }
+                let Some(d) = d.or_else(|| self.place(old, &new, reported)) else {
+                    return Step::Lost;
+                };
+                let off = self.off as i64 + d;
+                if d != reported {
+                    let far = (d - reported).abs() > 2;
+                    if far {
+                        // The report's parts are not where this frame shows them.
+                        new.parts.clear();
+                        self.before = self.base;
+                    }
+                    self.base = Some(at - off as f64);
+                }
+                if d < 0 || (d == 0 && self.pending.is_empty()) {
+                    return Step::Accepted(off.max(0) as usize);
+                }
+                d as usize
+            }
+            None => {
+                self.still = old.cells == new.cells;
+                match self.blind(old, &new) {
+                    Some(d) => d,
+                    None => return Step::Lost,
+                }
+            }
+        };
         if self.rows.len() == self.limit {
             return Step::Limit;
         }
-        let last = self.rows.len() - self.height;
-        let (steps, reported) = match (&self.anchor, &guide) {
-            (Some(old), Some(new)) => {
-                if (old.extent - new.extent).abs() > 0.5 {
-                    return Step::Invalid;
-                }
-                let shift = (new.position - old.position).round();
-                if shift < 0. && !self.pending.is_empty() && -shift <= last as f64 {
-                    return self.revisit(last - (-shift) as usize, pixels, new);
-                }
-                if shift < 0.0 || shift > self.height as f64 {
-                    return Step::Lost;
-                }
-                let d = shift as usize;
-                if d == 0 {
-                    if self.pending.is_empty() {
-                        return Step::Lost;
-                    }
-                    (0..1, None)
-                } else {
-                    // Allow one device pixel of rounding at either endpoint.
-                    (
-                        d.saturating_sub(2).max(1)..(d + 3).min(self.height),
-                        Some(d),
-                    )
-                }
-            }
-            (None, None) => {
-                self.still = self.rows[last..]
-                    .iter()
-                    .map(AsRef::as_ref)
-                    .eq(pixels.chunks_exact(stride));
-                if self.still {
-                    return Step::Lost;
-                }
-                (1..self.height, None)
-            }
-            _ => return Step::Invalid,
-        };
-        let mut found = None;
-        let mut conflict = None;
-        for d in steps {
-            let mut band = if let (Some(a), Some(b)) = (&self.anchor, &guide) {
-                let Some(plan) = self.layout(a, b, d) else {
-                    continue;
-                };
-                plan
-            } else {
-                Band::plain(self.height)
-            };
-            let mut check = self.compare(last, pixels, &band, d);
-            if reported == Some(d) && check.is_err() {
-                self.verify_edges(last, pixels, &mut band, d);
-                check = self.compare(last, pixels, &band, d);
-            }
-            if let Err(row) = check
-                && let Some(from) = row.checked_sub(last)
-                && self.shadow(last, pixels, &band, d, from)
-            {
-                band.bottom = from;
-                check = self.compare(last, pixels, &band, d);
-            }
-            match check {
-                Ok(true) if found.is_some() => return Step::Lost,
-                Ok(true) => found = Some((d, band)),
-                Err(y) if reported == Some(d) => conflict = Some(y),
-                _ => {}
-            }
-        }
-        let Some((d, band)) = found else {
-            if let Some(y) = conflict {
-                self.dispute(y);
-            }
-            return Step::Lost;
-        };
-        if guide.is_none() && d >= self.height.div_ceil(2) {
-            return Step::Lost;
-        }
-        if guide.as_ref().is_some_and(|g| g.parts.is_empty())
-            && (1..self.height)
-                .any(|other| other != d && self.compare(last, pixels, &band, other) == Ok(true))
-        {
-            return Step::Lost;
-        }
-        let off = last + d;
-        // The overlap test deliberately ignores moving media. If the top
-        // has already disappeared, only an earlier exposure can supply it.
-        // The first pair can also reveal a previously unknown footer.
-        if let (Some(old), Some(new)) = (&self.anchor, &guide) {
-            // The first observation of a bubble can move the cut up.
-            // Neither that cut nor a media refresh may split a clipped box.
-            if !self.preserves_boxes(old, new, pixels, &band, d) {
-                return Step::Lost;
-            }
-            let missing = new.parts.iter().filter(|p| {
-                p.media
-                    && !band.is_fixed(p.id)
-                    && p.y.start < band.top as i32
-                    && !self.span(p).is_empty()
-                    && !old.parts.iter().any(|q| {
-                        q.media
-                            && q.id == p.id
-                            && q.x == p.x
-                            && q.y.end <= band.bottom as i32
-                            && q.y.start.checked_sub(d as i32) == Some(p.y.start)
-                            && q.y.end.checked_sub(d as i32) == Some(p.y.end)
-                    })
-            });
-            if let Some(top) = missing.map(|p| p.y.start).min() {
-                self.dispute(off.saturating_add_signed(top as isize));
-                return Step::Lost;
-            }
-        }
-        // A later short overlap can look perfect just because the disputed
-        // row has scrolled out of it. Require that row to be checked again.
-        if let Some(y) = self.disputed
-            && (y < off + band.top
-                || y >= last + band.bottom
-                || self.rows[y].as_ref() != &pixels[(y - off) * stride..(y - off + 1) * stride])
-        {
-            return Step::Lost;
-        }
-        if self.pending.iter().any(|&(id, y)| {
-            !band.is_fixed(id)
-                && (y < off + band.top
-                    || guide
-                        .as_ref()
-                        .is_none_or(|g| !g.parts.iter().any(|p| p.id == id && p.media)))
-        }) {
-            return Step::Lost;
-        }
-        let end = (off + self.height).min(self.limit);
-        // Losing a viewport-height panel can leave only its labels in
-        // the report. An unlabelled icon below the overlap would then be
-        // appended a second time without contradicting any matched pixel.
-        if self.previous.sides.iter().any(|(x, bottom)| {
-            *bottom == self.height
-                && !band
-                    .sides
-                    .iter()
-                    .any(|(now, b)| now == x && *b == self.height)
-        }) {
-            return Step::Lost;
-        }
-        let cut = last + band.bottom;
-        // A short step can leave one or both margin samples inside the
-        // retained first footer. Use the clear margin just above it instead.
-        let margin = if band.first_footer && cut.saturating_sub(2) < self.height {
-            band.bottom
+        new.covers = self.covers(old, &new, d);
+        let sides = self.sides(old, &new, d);
+        new.covers.extend(sides);
+        let own = new.parts.iter().filter(|p| {
+            old.own.contains(&p.id)
+                || (d > 2
+                    && old
+                        .parts
+                        .iter()
+                        .any(|q| q.id == p.id && (q.y.start - p.y.start - d as i32).abs() <= 1))
+        });
+        new.own = own.map(|p| p.id).collect();
+        let seam = if d == 0 {
+            self.seam
         } else {
-            cut
+            self.seam(old, &new, d)
         };
-        for (x, bottom) in &band.sides {
-            if *bottom > band.bottom - d
-                && (margin < 2
-                    || self.rows[margin - 1][x.clone()] != self.rows[margin - 2][x.clone()])
-            {
-                return Step::Lost;
-            }
-        }
-        if d > 0
-            && self.provisional_edge.is_some()
-            && (!band.edge || band.bottom != self.previous.bottom)
-        {
-            return Step::Lost;
-        }
-        // A whole moving exposure may neither contain a fixed overlay nor
-        // replace its first copy in the output.
-        for media in band.media.iter().filter(|p| band.complete(p)) {
-            let y = &media.y;
-            let x = self.span(media);
-            let start = off + y.start as usize;
-            let stop = off + y.end as usize;
-            if (band.first_footer && start < self.height && stop > band.bottom)
-                || band.fixed.iter().any(|p| {
-                    let fixed = self.span(p);
-                    fixed.start < x.end
-                        && x.start < fixed.end
-                        && ((p.y.start < y.end && y.start < p.y.end)
-                            || ((p.y.start as usize) < stop && start < p.y.end as usize))
-                })
-            {
-                return Step::Lost;
-            }
-        }
-        // Never replace an intact floating image with a partial last view.
-        if !band.trailing.is_empty() && end < off + self.height {
+        // The rows this view adds come first: without the memory for them nothing changes.
+        let off = self.off + d;
+        let (before, end) = (self.rows.len(), (off + self.height).min(self.limit));
+        if !self.append(&pixels[(before - off) * stride..(end - off) * stride]) {
             return Step::Limit;
         }
-        let old_end = self.rows.len();
-        if !self.append(&pixels[(old_end - off) * stride..(end - off) * stride]) {
-            return Step::Limit;
-        }
-        if d > 0 {
-            self.provisional_edge = (band.edge
-                && (!self.previous.edge || band.bottom != self.previous.bottom))
-                .then_some(cut);
-        }
-        let from = if band.first_footer {
-            cut.max(self.height)
-        } else {
-            cut
+        let Some(old) = self.last.take() else {
+            return Step::Invalid;
         };
-        let (prefix, tail) = self.rows.split_at_mut(from);
-        for (i, row) in tail.iter_mut().enumerate() {
-            let y = from + i;
-            let at = (y - off) * stride;
-            if y < old_end {
-                row.copy_from_slice(&pixels[at..at + stride]);
-            }
-            for (x, bottom) in &band.sides {
-                if y - off < *bottom && (!band.edge || y - off < band.bottom) {
-                    row[x.clone()].copy_from_slice(&prefix[margin - 1][x.clone()]);
-                }
-            }
-        }
-        for media in band.media.iter().filter(|p| band.complete(p)) {
-            let y = &media.y;
-            let x = self.span(media);
-            if off + y.end as usize <= end {
-                for r in y.clone().map(|v| v as usize) {
-                    self.rows[off + r][x.clone()]
-                        .copy_from_slice(&pixels[r * stride + x.start..r * stride + x.end]);
-                }
-            }
-        }
-        self.anchor = guide;
-        self.disputed = None;
-        self.previous = band;
-        self.track_media(off);
+        self.lay(pixels, &old, &new, d, seam, before);
+        (self.off, self.seam) = (off, seam);
         self.joined |= d > 0;
+        self.track_blank(pixels, &new);
+        self.last = Some(new);
         if end == self.limit {
             Step::Limit
         } else {
@@ -551,232 +365,575 @@ impl Stitcher {
         }
     }
 
-    fn preserves_boxes(
-        &self,
-        old: &Guide,
-        new: &Guide,
-        pixels: &[u8],
-        band: &Band,
-        d: usize,
-    ) -> bool {
-        let stride = self.width * 4;
-        let off = self.rows.len() - self.height + d;
-        for p in &new.parts {
-            if p.media || p.y.start > 0 || p.y.end <= 0 {
+    fn fingerprint(&self, pixels: &[u8]) -> (Vec<u64>, Vec<u8>) {
+        let mut tone = Vec::with_capacity(self.cells * self.height);
+        let mut cells: Vec<u64> = Vec::with_capacity(self.cells * self.height);
+        for row in pixels.chunks_exact(self.width * 4) {
+            for cell in row.chunks(CELL * 4) {
+                let mut h = 0x9E37_79B9_7F4A_7C15u64;
+                let (words, rest) = cell.as_chunks::<8>();
+                let mut green = 0;
+                for w in words {
+                    h = (h ^ u64::from_le_bytes(*w)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+                    h ^= h >> 32;
+                    green += u32::from(w[1]) + u32::from(w[5]);
+                }
+                for b in rest {
+                    h = (h ^ u64::from(*b)).wrapping_mul(0xD6E8_FEB8_6659_FD93);
+                    h ^= h >> 32;
+                }
+                let above = cells.len().checked_sub(self.cells).map(|i| cells[i]);
+                let detail = above.is_some_and(|a| (a ^ h) > 1);
+                cells.push(h & !1 | u64::from(detail));
+                tone.push((green * 4 / cell.len() as u32) as u8);
+            }
+        }
+        (cells, tone)
+    }
+
+    /// The rows of the new view that the old one shows too, when the page moved by `d`.
+    fn overlap(&self, d: i64) -> Range<usize> {
+        let h = self.height as i64;
+        (-d).clamp(0, h) as usize..(h - d).clamp(0, h) as usize
+    }
+
+    fn count_row(&self, old: &View, new: &View, d: i64, r: usize, hide: &[bool]) -> Count {
+        let n = self.cells;
+        let was = (r as i64 + d) as usize * n;
+        let mut c = Count::default();
+        for (k, (a, b)) in new.cells[r * n..(r + 1) * n]
+            .iter()
+            .zip(&old.cells[was..was + n])
+            .enumerate()
+        {
+            if hide[r * n + k] {
                 continue;
             }
-            let retained = band.outgoing.iter().any(|a| a.id == p.id);
-            // Wider wrappers extend outside the capture and can never
-            // supply an entire box. They still undergo normal pixel checks.
-            if !retained
-                && (p.y.start == 0
-                    || p.x.start < 0
-                    || p.x.end > self.width as i32
-                    || p.y.len() > self.height)
+            let detail = ((a | b) & 1) as u32;
+            if (a ^ b) <= 1 {
+                c.same += detail;
+            } else {
+                c.other += detail;
+                c.unlike += 1;
+            }
+        }
+        c
+    }
+
+    fn count(&self, old: &View, new: &View, d: i64, hide: &[bool]) -> Count {
+        self.overlap(d).fold(Count::default(), |sum, r| {
+            let c = self.count_row(old, new, d, r, hide);
+            Count {
+                same: sum.same + c.same,
+                other: sum.other + c.other,
+                unlike: sum.unlike + c.unlike,
+            }
+        })
+    }
+
+    /// How far the page moved between two views, near `reported` when the pixels allow it.
+    fn place(&self, old: &View, new: &View, reported: i64) -> Option<i64> {
+        let (votes, best) = match self.near(old, new, reported) {
+            Ok(d) => return Some(d),
+            Err(looked) => looked,
+        };
+        // The page's content moved by itself, or the report was from another moment: one
+        // distance stands out, and most of what the views share agrees there.
+        let h = self.height as i64;
+        let at = |d: i64| votes[(d + h) as usize];
+        let far = |a: i64, b: i64| (a - b).abs() > 2;
+        let other = (1 - h..h)
+            .filter(|d| *d != 0 && far(*d, reported))
+            .max_by_key(|&d| at(d))
+            .filter(|&d| at(d) >= PLENTY)
+            .filter(|&d| (1 - h..h).all(|e| e == 0 || !far(e, d) || at(e) * 4 < at(d)));
+        if let Some(d) = other {
+            // What stands still fits at a pattern's own distance too.
+            let still = new.cells.iter().zip(&old.cells);
+            let still: Vec<bool> = still.map(|(a, b)| (a ^ b) <= 1).collect();
+            let c = self.count(old, new, d, &still);
+            if c.same >= c.other {
+                return Some(d);
+            }
+        }
+        let (d, c) = best?;
+        // Rows that all look alike still have to agree at the reported place.
+        if c.same >= ENOUGH && c.same >= 9 * c.other {
+            return Some(d);
+        }
+        let hide = self.hidden(
+            &self.covers(old, new, reported.clamp(0, h) as usize),
+            reported,
+        );
+        // A window can show its old picture for a moment after the report has moved on.
+        let shows = |r: usize, k: usize| new.cells[r * self.cells + k] & 1 == 1;
+        if old.cells == new.cells
+            && self
+                .overlap(reported)
+                .any(|r| (0..self.cells).any(|k| shows(r, k) && !hide[r * self.cells + k]))
+        {
+            return None;
+        }
+        // One colour, or only what stands still: the pixels say nothing about the place.
+        let against = self
+            .overlap(reported)
+            .flat_map(|r| (0..self.cells).map(move |k| r * self.cells + k))
+            .filter(|&i| !hide[i])
+            .filter(|&i| {
+                let a = new.cells[i];
+                let b = old.cells[(i as i64 + reported * self.cells as i64) as usize];
+                (a ^ b) > 1 && (a | b) & 1 == 1 && (a ^ old.cells[i]) > 1
+            })
+            .count();
+        if reported.abs() < h && against < ENOUGH as usize {
+            return Some(reported);
+        }
+        // Text on something see-through over a background that stands still is never the
+        // same twice, but nearly.
+        self.alike(old, new, reported).then_some(reported)
+    }
+
+    /// The reported distance, or one a pixel or two from it, when the pixels confirm it;
+    /// else the votes for every distance and the best of the near ones.
+    fn near(&self, old: &View, new: &View, reported: i64) -> Result<i64, Looked> {
+        let h = self.height as i64;
+        // One pixel of rounding at either end.
+        let near: Vec<i64> = [0, -1, 1, -2, 2]
+            .iter()
+            .map(|by| reported + by)
+            .filter(|d| d.abs() < h && (*d > 0) == (reported > 0))
+            .collect();
+        let hide = self.hidden(
+            &self.covers(old, new, reported.clamp(0, h) as usize),
+            reported,
+        );
+        let mut best: Option<(i64, Count)> = None;
+        for &d in &near {
+            let c = self.count(old, new, d, &hide);
+            if c.unlike == 0 && c.same > 0 {
+                return Ok(d);
+            }
+            if best.is_none_or(|(_, b)| c.same > b.same) {
+                best = Some((d, c));
+            }
+        }
+        // Something differs. What decides is detail that each view shows only once.
+        let votes = self.votes(old, new);
+        let at = |d: i64| votes[(d + h) as usize];
+        let voted = near
+            .iter()
+            .copied()
+            .max_by_key(|&d| (at(d), -(d - reported).abs()));
+        let sure = voted.map_or(0, at);
+        let most = (1 - h..h)
+            .filter(|d| *d != 0 && !near.contains(d))
+            .map(at)
+            .max()
+            .unwrap_or(0);
+        match voted {
+            Some(d) if sure >= ENOUGH && (most < PLENTY || most <= 4 * sure) => Ok(d),
+            _ => Err((votes, best)),
+        }
+    }
+
+    /// Whether the two views' brightness agrees clearly better at a distance than around it.
+    fn alike(&self, old: &View, new: &View, d: i64) -> bool {
+        const AROUND: i64 = 40;
+        // Only cells that did not stand still say how far the page moved.
+        let n = self.cells;
+        let moved: Vec<bool> = (0..new.cells.len())
+            .map(|i| (new.cells[i] ^ old.cells[i]) > 1)
+            .collect();
+        let off = |d: i64| {
+            let (mut sum, mut count) = (0u64, 0u64);
+            for i in self.overlap(d).flat_map(|r| r * n..(r + 1) * n) {
+                if moved[i] {
+                    let was = (i as i64 + d * n as i64) as usize;
+                    sum += u64::from(new.tone[i].abs_diff(old.tone[was]));
+                    count += 1;
+                }
+            }
+            sum * 1000 / count.max(1)
+        };
+        let here = (d - 2..=d + 2).map(off).min().unwrap_or(0);
+        let mut around: Vec<u64> = (d - AROUND..=d + AROUND)
+            .filter(|e| (e - d).abs() > 2)
+            .map(off)
+            .collect();
+        around.sort_unstable();
+        here < around[0] && here * 3 < around[around.len() / 2] * 2
+    }
+
+    /// For every distance (from `-height`), the cells that both views show exactly once in
+    /// their column and that lie that far apart.
+    fn votes(&self, old: &View, new: &View) -> Vec<u32> {
+        const TWICE: u32 = u32::MAX;
+        // What stands still in both says nothing about how far the page moved.
+        let index = |view: &View, other: &View| {
+            let mut rows: HashMap<u64, u32, BuildHasherDefault<Plain>> = HashMap::default();
+            for (i, cell) in view
+                .cells
+                .iter()
+                .enumerate()
+                .filter(|(i, c)| **c & 1 == 1 && (**c ^ other.cells[*i]) > 1)
             {
-                continue;
+                let key = cell ^ (i % self.cells) as u64;
+                rows.entry(key)
+                    .and_modify(|r| *r = TWICE)
+                    .or_insert((i / self.cells) as u32);
             }
+            rows
+        };
+        let mut votes = vec![0; self.height * 2];
+        let was = index(old, new);
+        for (key, now) in index(new, old) {
+            if now != TWICE
+                && let Some(&before) = was.get(&key).filter(|r| **r != TWICE)
+            {
+                votes[(before + self.height as u32 - now) as usize] += 1;
+            }
+        }
+        votes
+    }
+
+    /// Without a report: the one distance at which everything agrees, in the nearer half.
+    fn blind(&self, old: &View, new: &View) -> Option<usize> {
+        if self.still {
+            return None;
+        }
+        let same = |d: usize| {
+            let n = self.cells;
+            let (a, b) = (&new.cells[..(self.height - d) * n], &old.cells[d * n..]);
+            a.iter().zip(b).all(|(a, b)| (a ^ b) <= 1)
+                && a.iter().zip(b).skip(n).any(|(a, _)| a & 1 == 1)
+        };
+        let mut fits = (1..self.height).filter(|d| same(*d));
+        fits.next()
+            .filter(|d| fits.next().is_none() && *d < self.height.div_ceil(2))
+    }
+
+    /// Parts that kept their place in the view, or nearly, while the page moved by `d`.
+    fn covers(&self, old: &View, new: &View, d: usize) -> Vec<Cover> {
+        let (w, h) = (self.width as i32, self.height as i32);
+        let clip =
+            |r: &Range<i32>, end: i32| r.start.clamp(0, end) as usize..r.end.clamp(0, end) as usize;
+        let known = |p: &Part| old.covers.iter().any(|c| c.id == p.id);
+        let mut found = Vec::new();
+        for p in &new.parts {
             let Some(q) = old.parts.iter().find(|q| q.id == p.id) else {
                 continue;
             };
-            if !retained
-                && (p.y == q.y || (i64::from(q.y.end) - i64::from(p.y.end) - d as i64).abs() > 1)
+            // A sticky part first moves up a little, until it sticks.
+            let rise = i64::from(q.y.start) - i64::from(p.y.start);
+            let stays = rise.abs() <= 2 || (0..d as i64).contains(&rise);
+            let (x, y) = (clip(&p.x, w), clip(&p.y, h));
+            if !(stays && (rise + 2 < d as i64 || (known(p) && rise == 0)))
+                || x.is_empty()
+                || y.is_empty()
+                || x.len() * y.len() * 5 > self.width * self.height * 2
             {
                 continue;
             }
-            if (retained && q.y.end >= band.bottom as i32) || p.y.end as usize > band.bottom - d {
-                return false;
+            let columns = x.start.div_ceil(CELL)..x.end / CELL;
+            let (mut stood, mut moved) = (0, 0);
+            for r in y.clone() {
+                for k in columns.clone() {
+                    let a = new.cells[r * self.cells + k];
+                    let like = |by: i64| {
+                        let r = r as i64 + by;
+                        (0..self.height as i64).contains(&r) && {
+                            let b = old.cells[r as usize * self.cells + k];
+                            (a ^ b) <= 1 && (a | b) & 1 == 1
+                        }
+                    };
+                    stood += u32::from(like(rise));
+                    moved += u32::from(like(d as i64));
+                }
+            }
+            // A frame around the page's own content stays too. What shows in it moves.
+            if d > 0 && moved > stood {
+                continue;
+            }
+            found.push(Cover {
+                id: p.id,
+                x,
+                lower: y.start * 2 >= self.height,
+                y,
+                was: clip(&q.y, h),
+                seen: stood > moved,
+            });
+        }
+        // What belongs to a panel that shows in the first view stays with it.
+        let panels = found.clone();
+        for c in &mut found {
+            c.lower &= !panels.iter().any(|p: &Cover| {
+                !p.lower
+                    && (p.x.start <= c.x.start && c.x.end <= p.x.end)
+                    && (p.y.start <= c.y.start && c.y.end <= p.y.end)
+            });
+        }
+        found
+    }
+
+    /// Columns beside the page that no report names: everything in them stood still.
+    fn sides(&self, old: &View, new: &View, d: usize) -> Vec<Cover> {
+        let n = self.cells;
+        // Bars at the view's edges are no columns: the seam goes past them.
+        let inner = self.height / 8..self.height - self.height / 8;
+        // For every column, how much detail stood still; nothing where anything else did not.
+        let mut count = vec![Some(0u32); n];
+        for r in 0..self.height {
+            for (k, stood) in count.iter_mut().enumerate() {
+                let (a, b) = (new.cells[r * n + k], old.cells[r * n + k]);
+                if (a ^ b) > 1 {
+                    *stood = None;
+                } else if let Some(stood) = stood
+                    && a & 1 == 1
+                    && inner.contains(&r)
+                {
+                    let along = r + d < self.height && (a ^ old.cells[(r + d) * n + k]) <= 1;
+                    *stood += u32::from(!along);
+                }
+            }
+        }
+        let mut found: Vec<Cover> = Vec::new();
+        let mut k = 0;
+        while k < n {
+            let run = count[k..].iter().take_while(|c| c.is_some()).count();
+            let stood: u32 = count[k..k + run].iter().flatten().sum();
+            let flat = |r: usize| (k..k + run).all(|k| new.cells[r * n + k] & 1 == 0);
+            if stood >= ENOUGH && run * 5 <= n * 2 && (1..self.height).any(flat) {
+                found.push(Cover {
+                    // Not an id that a report gives.
+                    id: u64::MAX - k as u64,
+                    x: k * CELL..((k + run) * CELL).min(self.width),
+                    y: 0..self.height,
+                    was: 0..self.height,
+                    lower: false,
+                    seen: true,
+                });
+            }
+            k += run + 1;
+        }
+        found
+    }
+
+    /// How far a part's shadow may reach past its box.
+    fn reach(&self) -> usize {
+        (self.height / 40).min(48)
+    }
+
+    fn wide(&self, r: &Range<usize>, end: usize) -> Range<usize> {
+        r.start.saturating_sub(self.reach())..(r.end + self.reach()).min(end)
+    }
+
+    /// The columns that a cover and its shadow take. A panel as tall as the view has none.
+    fn beside(&self, c: &Cover) -> Range<usize> {
+        if c.y.len() == self.height {
+            c.x.clone()
+        } else {
+            self.wide(&c.x, self.width)
+        }
+    }
+
+    /// The new view's cells that lie under a cover in either view.
+    fn hidden(&self, covers: &[Cover], d: i64) -> Vec<bool> {
+        let mut hide = vec![false; self.cells * self.height];
+        for c in covers {
+            let x = self.beside(c);
+            let x = x.start / CELL..x.end.div_ceil(CELL);
+            let now = self.wide(&c.y, self.height);
+            let was = self.wide(&c.was, self.height);
+            let up = |r: usize| (r as i64 - d).clamp(0, self.height as i64) as usize;
+            for r in now.chain(up(was.start)..up(was.end)) {
+                hide[r * self.cells + x.start..r * self.cells + x.end].fill(true);
+            }
+        }
+        hide
+    }
+
+    /// The row of the new view from which it takes over: near the middle of the two views,
+    /// after rows that both show alike, and not through anything that differs.
+    fn seam(&self, old: &View, new: &View, d: usize) -> usize {
+        /// Rows with detail above the seam that are looked at.
+        const ABOVE: usize = 16;
+        let overlap = self.height - d;
+        let hide = self.hidden(&new.covers, d as i64);
+        let rows: Vec<Count> = (0..overlap)
+            .map(|r| self.count_row(old, new, d as i64, r, &hide))
+            .collect();
+        let (same, other) = rows.iter().fold((0u64, 0u64), |(s, o), c| {
+            (s + u64::from(c.same), o + u64::from(c.other))
+        });
+        let mut above = VecDeque::new();
+        let (mut s, mut o) = (0u64, 0u64);
+        let mut best = (u64::MAX, overlap / 2);
+        for r in 0..=overlap {
+            // Where the page's content moved by itself, nothing below that place agrees: a
+            // seam there would drop rows or show them twice.
+            if same == 0 || above.is_empty() || (s > 0 && s * (same + other) * 2 >= same * (s + o))
+            {
+                let cut = |r: Option<usize>| {
+                    r.and_then(|r| rows.get(r))
+                        .map_or(0, |c| u64::from(c.unlike.min(20)))
+                };
+                let far = r.abs_diff(overlap / 2) as u64;
+                let cost = far + 20 * (cut(r.checked_sub(1)) + cut(Some(r)));
+                if cost < best.0 {
+                    best = (cost, r);
+                }
+            }
+            let Some(c) = rows.get(r).filter(|c| c.same + c.other > 0) else {
+                continue;
+            };
+            above.push_back((u64::from(c.same), u64::from(c.other)));
+            (s, o) = (s + u64::from(c.same), o + u64::from(c.other));
+            if above.len() > ABOVE
+                && let Some((a, b)) = above.pop_front()
+            {
+                (s, o) = (s - a, o - b);
+            }
+        }
+        best.1
+    }
+
+    /// Lays the new view over the output from its row `seam` down. The rows from `before`
+    /// on are its own already.
+    fn lay(&mut self, pixels: &[u8], old: &View, new: &View, d: usize, seam: usize, before: usize) {
+        let off = self.off + d;
+        let stride = self.width * 4;
+        let overlap = self.height - d;
+        let shifted = |c: &Cover| {
+            let was = self.wide(&c.was, self.height);
+            was.start.saturating_sub(d)..was.end.saturating_sub(d)
+        };
+        let meet = |a: &Range<usize>, b: &Range<usize>| a.start < b.end && b.start < a.end;
+        // Places where the output is better than the new view, and the other way round.
+        let mut keep: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+        let mut take: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+        for c in &new.covers {
+            let (x, y) = (self.beside(c), self.wide(&c.y, self.height));
+            let under = shifted(c);
+            if !c.lower || (y.end <= overlap && !meet(&y, &under)) {
+                keep.push((x.clone(), y.clone()));
+            }
+            if c.lower {
+                take.push((x, under.start..under.end.min(y.start)));
+            }
+        }
+        // Gone from the view, and never seen to move with the page: it floated there. Near
+        // the top it may as well lie under a bar now.
+        let top = (d + self.height / 8) as i32;
+        let gone = |q: &&Part| q.y.start >= top && !old.own.contains(&q.id);
+        for q in old.parts.iter().filter(gone) {
+            let y = q.y.start.max(0) as usize..q.y.end.clamp(0, self.height as i32) as usize;
+            let x = self.wide(&self.span(q), self.width);
+            let y = self.wide(&y, self.height);
+            let y = y.start.saturating_sub(d)..y.end.saturating_sub(d).min(seam);
+            if !y.is_empty()
+                && x.len() * y.len() * 5 <= self.width * self.height * 2
+                && !new.parts.iter().any(|p| p.id == q.id)
+                && !new
+                    .covers
+                    .iter()
+                    .any(|c| meet(&self.beside(c), &x) && meet(&self.wide(&c.y, self.height), &y))
+            {
+                take.push((x, y));
+            }
+        }
+        // A picture is taken whole from one view: it may play, or have loaded in between.
+        for p in new.parts.iter().filter(|p| p.media) {
+            if new.covers.iter().any(|c| c.id == p.id) {
+                continue;
             }
             let x = self.span(p);
-            for m in band.media.iter().filter(|m| band.complete(m)) {
-                let mx = self.span(m);
-                let shared = mx.start.max(x.start)..mx.end.min(x.end);
-                if shared.is_empty() {
-                    continue;
+            let whole = |y: &Range<i32>, covers: &[Cover]| {
+                y.start >= 0
+                    && y.end <= self.height as i32
+                    && !covers
+                        .iter()
+                        .any(|c| meet(&c.x, &x) && meet(&c.y, &(y.start as usize..y.end as usize)))
+            };
+            let up = d as i32;
+            let q = old.parts.iter().find(|q| {
+                q.media && q.x == p.x && q.y.len() == p.y.len() && {
+                    (q.y.start - p.y.start - up).abs() <= 1
                 }
-                for r in m.y.start as usize..m.y.end.min(p.y.end) as usize {
-                    if self.rows[off + r][shared.clone()]
-                        != pixels[r * stride + shared.start..r * stride + shared.end]
-                    {
-                        return false;
+            });
+            let end = p.y.end.clamp(0, self.height as i32) as usize;
+            if end <= seam {
+                continue;
+            }
+            if whole(&p.y, &new.covers) {
+                take.push((x, p.y.start as usize..end));
+            } else if p.y.start < seam as i32 && q.is_some_and(|q| whole(&q.y, &old.covers)) {
+                keep.push((x, seam..end));
+            }
+        }
+        let mut kept = Vec::new();
+        for r in seam..before.saturating_sub(off).min(self.height) {
+            let row = &mut self.rows[off + r];
+            kept.clear();
+            // At a fractional scale a view's last row is a mixture with what is below it.
+            let whole = off + r + 1 < before;
+            for (x, _) in keep.iter().filter(|(_, y)| whole && y.contains(&r)) {
+                kept.push((x.start * 4, row[x.start * 4..x.end * 4].to_vec()));
+            }
+            row.copy_from_slice(&pixels[r * stride..(r + 1) * stride]);
+            for (x, was) in &kept {
+                row[*x..x + was.len()].copy_from_slice(was);
+            }
+        }
+        for (x, y) in &take {
+            for r in y.clone() {
+                if let Some(row) = self.rows.get_mut(off + r) {
+                    let from = r * stride;
+                    row[x.start * 4..x.end * 4]
+                        .copy_from_slice(&pixels[from + x.start * 4..from + x.end * 4]);
+                }
+            }
+        }
+        // A panel as tall as the view shows once, in the first view. Below it stands its
+        // background, not the panel again.
+        for c in new.covers.iter().filter(|c| c.seen && !c.lower && d > 0) {
+            let x = c.x.start * 4..c.x.end * 4;
+            let line = |r: usize| &pixels[r * stride + x.start..r * stride + x.end];
+            // The longest flat stretch.
+            let (mut from, mut run, mut most) = (c.y.end - 1, 0, 0);
+            for r in c.y.start + 1..c.y.end {
+                run = if line(r) == line(r - 1) { run + 1 } else { 0 };
+                if run > most {
+                    (from, most) = (r, run);
+                }
+            }
+            // The view's last row was not kept.
+            let below = c.y.start.max(overlap.saturating_sub(1))..c.y.end;
+            let taken = take.iter().filter(|(x, y)| meet(x, &c.x) && meet(y, &c.y));
+            for (x, y) in taken
+                .map(|(x, y)| (x.clone(), y.clone()))
+                .chain([(c.x.clone(), below.clone())])
+            {
+                let x = x.start.max(c.x.start) * 4..x.end.min(c.x.end) * 4;
+                for r in y.start.max(c.y.start)..y.end.min(c.y.end) {
+                    if let Some(row) = self.rows.get_mut(off + r) {
+                        row[x.clone()].copy_from_slice(&pixels[from * stride..][x.clone()]);
+                    }
+                }
+            }
+            // A bar at the foot of the view lies over the panel.
+            for bar in new.covers.iter().filter(|b| b.lower && meet(&b.x, &c.x)) {
+                let x = bar.x.start * 4..bar.x.end * 4;
+                for r in bar.y.start.max(below.start)..bar.y.end {
+                    if let Some(row) = self.rows.get_mut(off + r) {
+                        row[x.clone()].copy_from_slice(&pixels[r * stride..][x.clone()]);
                     }
                 }
             }
         }
-        true
     }
 
-    // Only extend the tail over a connected, stationary shadow on a
-    // flat background. Every newly revealed pixel must match that
-    // background. Everything beside the shadow must scroll exactly.
-    fn shadow(&self, last: usize, pixels: &[u8], band: &Band, d: usize, from: usize) -> bool {
-        let Some(p) = band
-            .trailing
-            .iter()
-            .find(|p| p.y.start as usize == band.bottom)
-        else {
-            return false;
-        };
-        if d == 0
-            || from <= d + band.top
-            || band.bottom - from > p.y.len()
-            || band.fixed.iter().any(|q| q.y.end as usize > from - d)
-        {
-            return false;
-        }
-        let stride = self.width * 4;
-        let row = |r: usize| &pixels[r * stride..(r + 1) * stride];
-        let image = self.span(p);
-        let pad = p.y.len() * 4;
-        let area = image.start.saturating_sub(pad)..(image.end + pad).min(stride);
-        let above = &self.rows[last + from - 1][area.clone()];
-        let bg = &above[..4];
-        if !above.as_chunks::<4>().0.iter().all(|px| px == bg) {
-            return false;
-        }
-        let mut attached = image;
-        for r in (from..band.bottom).rev() {
-            let old = &self.rows[last + r];
-            let scroll = row(r - d);
-            if old[..area.start] != scroll[..area.start]
-                || old[area.end..] != scroll[area.end..]
-                || old[area.clone()] != row(r)[area.clone()]
-                || (r - d < from
-                    && !scroll[area.clone()]
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .all(|px| px == bg))
-            {
-                return false;
-            }
-            let mut ink = old[area.clone()].as_chunks::<4>().0.iter();
-            let Some(first) = ink.position(|px| px != bg) else {
-                return false;
-            };
-            let left = area.start + first * 4;
-            let right = left + 4 + ink.by_ref().take_while(|px| *px != bg).count() * 4;
-            if left >= attached.end || attached.start >= right || ink.any(|px| px != bg) {
-                return false;
-            }
-            attached = left..right;
-        }
-        true
-    }
-
-    // Try only the exact reported displacement, and only after the regular
-    // comparison failed. Overlays can explain disagreement in the overlap.
-    // They never supply pixels for the newly appended page content.
-    fn verify_edges(&self, last: usize, pixels: &[u8], band: &mut Band, d: usize) {
-        let stride = self.width * 4;
-        let h = self.height;
-        let row = |r: usize| &pixels[r * stride..(r + 1) * stride];
-        // A stationary band must disagree at the scrolling position on
-        // every row. Never mask a flat or repeating match. Remember only
-        // the location of the first copy, and prove it again on each move.
-        let overlap = h - d;
-        if band.top == 0 && band.media.is_empty() && band.sides.is_empty() {
-            let from = self.previous.pinned_top.unwrap_or(last);
-            let top = (0..overlap)
-                .take_while(|&r| {
-                    self.rows[from + r].as_ref() == row(r)
-                        && self.rows[last + r + d].as_ref() != row(r)
-                })
-                .count();
-            if top <= h / 2 && (1..top).any(|r| row(r) != row(0)) {
-                band.top = top;
-                band.pinned_top = Some(from);
-            }
-        }
-        if band.bottom == h {
-            let bottom = (d..h)
-                .rev()
-                .take_while(|&r| {
-                    let old = self.rows[last + r].as_ref();
-                    old == row(r) && old != row(r - d)
-                })
-                .count();
-            let detailed = (h - bottom..h).any(|r| row(r) != row(h - 1));
-            // A one-pixel window edge has no vertical detail. Require
-            // horizontal detail and a disagreement in every column.
-            let tail = row(h - 1).as_chunks::<4>().0;
-            let line = bottom == 1
-                && tail.iter().any(|p| p != &tail[0])
-                && tail
-                    .iter()
-                    .zip(row(h - d - 1).as_chunks::<4>().0)
-                    .all(|(a, b)| a != b);
-            if line
-                || (bottom <= h / 2 && detailed && band.media.is_empty() && band.sides.is_empty())
-            {
-                band.bottom -= bottom;
-                band.edge = true;
-            }
-        }
-
-        // A rounded side bound may miss one column. Require the exact same
-        // stationary column in the first exposure, and never extend the
-        // rectangle into the rows we will append.
-        for (x, bottom) in &mut band.sides {
-            if *bottom > band.bottom.saturating_sub(d) || *bottom <= band.top {
-                continue;
-            }
-            let fixed = |col: usize| {
-                (band.top..*bottom).all(|y| self.rows[y][col..col + 4] == row(y)[col..col + 4])
-            };
-            if x.start >= 4 && fixed(x.start - 4) {
-                x.start -= 4;
-            }
-            if x.end < stride && fixed(x.end) {
-                x.end += 4;
-            }
-        }
-
-        // A provider may keep reporting a pinned row in document coordinates.
-        // Match the entire interior of a reported row from the first view.
-        // The two border rows and everything outside it must still scroll.
-        if band.top != 0 || !band.media.is_empty() || !band.sides.is_empty() {
-            return;
-        }
-        let matches = |p: &Part| {
-            let x = self.span(p);
-            if p.media
-                || p.y.start < 0
-                || p.y.end > h as i32
-                || p.y.len() < 4
-                || p.y.len() >= band.bottom.saturating_sub(d)
-                || x.len() <= stride / 2
-            {
-                return false;
-            }
-            let mut detail = false;
-            for y in 1..p.y.len() - 1 {
-                let src = &self.rows[p.y.start as usize + y][x.clone()];
-                if src != &row(y)[x.clone()] {
-                    return false;
-                }
-                detail |= src != &row(1)[x.clone()];
-            }
-            detail
-        };
-        let source = if let Some(p) = &self.previous.header {
-            matches(p).then_some(p)
-        } else if last == 0 {
-            self.anchor
-                .as_ref()
-                .and_then(|g| g.parts.iter().find(|p| p.y.end <= d as i32 && matches(p)))
-        } else {
-            None
-        };
-        if let Some(p) = source {
-            band.header = Some(p.clone());
-        }
-    }
-
-    /// Compare bracketed samples taken at one unchanged report. A pinned
-    /// header can reflect a playing video through translucent paint. Only
-    /// ignore that motion where the layout would keep the earlier rows.
-    /// This does not accept a join: push still verifies the entire overlap.
+    /// Compare samples taken at one unchanged report: the same outside pictures, which may
+    /// play, and outside what stands over the page.
     pub fn same_content(&self, a: &[u8], b: &[u8], g: &Guide) -> bool {
         let stride = self.width * 4;
         if a.len() != stride * self.height || b.len() != a.len() {
@@ -785,28 +942,9 @@ impl Stitcher {
         if a == b {
             return true;
         }
-        let mut masks = Vec::new();
-        for p in &g.parts {
-            if p.media {
-                masks.push(p);
-            }
-        }
-        if let Some(old) = &self.anchor {
-            let shift = (g.position - old.position).round();
-            if (0.0..self.height as f64).contains(&shift)
-                && let Some(band) = self.layout(old, g, shift as usize)
-            {
-                masks.extend(g.parts.iter().filter(|p| {
-                    !p.media
-                        && p.y.start <= 0
-                        && p.y.end <= band.top as i32
-                        && old
-                            .parts
-                            .iter()
-                            .any(|q| q.id == p.id && q.x == p.x && q.y == p.y)
-                }));
-            }
-        }
+        let covers = self.last.iter().flat_map(|v| &v.covers);
+        let covered = |p: &Part| covers.clone().any(|c| c.id == p.id);
+        let masks: Vec<&Part> = g.parts.iter().filter(|p| p.media || covered(p)).collect();
         let mut spans = Vec::new();
         for (y, (left, right)) in a
             .chunks_exact(stride)
@@ -825,7 +963,11 @@ impl Stitcher {
                     .map(|p| self.span(p)),
             );
             spans.sort_unstable_by_key(|s| s.start);
-            for span in spans.iter().cloned().chain(std::iter::once(stride..stride)) {
+            for span in spans
+                .iter()
+                .map(|s| s.start * 4..s.end * 4)
+                .chain(std::iter::once(stride..stride))
+            {
                 if start < span.start && left[start..span.start] != right[start..span.start] {
                     return false;
                 }
@@ -835,466 +977,66 @@ impl Stitcher {
         true
     }
 
-    fn dispute(&mut self, y: usize) {
-        self.disputed = Some(self.disputed.map_or(y, |old| old.min(y)));
-    }
-
-    fn track_media(&mut self, off: usize) {
-        self.pending.clear();
-        let Some(g) = &self.anchor else { return };
+    /// Notes the pictures that show whole but in one colour: they may still be loading.
+    fn track_blank(&mut self, pixels: &[u8], view: &View) {
+        /// Smaller ones are icons: nothing to wait for.
+        const SMALL: usize = 40 * 40;
         self.accepted_blank
-            .retain(|id| g.parts.iter().any(|p| p.id == *id && p.media));
-        for p in &g.parts {
-            if !p.media || self.previous.is_fixed(p.id) || p.y.start < self.previous.top as i32 {
-                continue;
-            }
-            let y = off + p.y.start as usize;
-            let end = off + p.y.end as usize;
-            let x = self.span(p);
-            if x.is_empty() {
-                continue;
-            }
-            // A featureless centre can be a loading placeholder. Do not let it
-            // scroll out of reach, even when the frame pair agrees perfectly.
-            if !self.previous.complete(p)
-                || end > self.rows.len()
-                || (!self.accepted_blank.contains(&p.id) && self.blank(y..end, x))
-            {
-                self.pending.push((p.id, y));
-            }
-        }
-    }
-
-    fn blank(&self, y: Range<usize>, x: Range<usize>) -> bool {
-        let dx = x.len() / 32 * 4;
-        let dy = y.len() / 8;
-        let first = &self.rows[y.start + dy][x.start + dx..x.start + dx + 4];
-        self.rows[y.start + dy..y.end - dy].iter().all(|row| {
-            row[x.start + dx..x.end - dx]
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .all(|px| px == first)
-        })
-    }
-
-    // A short backtrack can expose a loaded image that was still blank at
-    // the frontier. Require identical page coordinates and unchanged pixels
-    // on both sides of the replacement. Never move the frontier backwards.
-    fn revisit(&mut self, off: usize, pixels: &[u8], new: &Guide) -> Step {
+            .retain(|id| view.parts.iter().any(|p| p.id == *id));
         let stride = self.width * 4;
-        let Some(anchor) = &self.anchor else {
-            return Step::Lost;
-        };
-        let Some(band) = self.layout(anchor, new, 0) else {
-            return Step::Lost;
-        };
-        if !band.fixed.is_empty()
-            || !band.trailing.is_empty()
-            || self.compare(off, pixels, &band, 0) != Ok(true)
-        {
-            return Step::Lost;
-        }
-        let mut changed = false;
-        for &(id, y) in &self.pending {
-            let Some(p) = new.parts.iter().find(|p| p.id == id && p.media) else {
-                continue;
-            };
-            let Some(q) = self
-                .anchor
-                .as_ref()
-                .and_then(|g| g.parts.iter().find(|q| q.id == id))
-            else {
-                continue;
-            };
-            let x = self.span(p);
-            if p.x != q.x
-                || p.y.len() != q.y.len()
-                || p.y.start <= self.previous.top as i32
-                || p.y.end >= self.previous.bottom as i32
-                || off + p.y.start as usize != y
-            {
-                continue;
-            }
-            let end = off + p.y.end as usize;
-            let source = &pixels[(y - off) * stride..(end - off) * stride];
-            for (row, frame_row) in self.rows[y..end]
-                .iter_mut()
-                .zip(source.chunks_exact(stride))
-            {
-                row[x.clone()].copy_from_slice(&frame_row[x.clone()]);
-            }
-            changed = true;
-        }
-        if changed {
-            self.track_media(self.rows.len() - self.height);
-            Step::Accepted(off)
-        } else {
-            Step::Lost
-        }
+        self.pending = view
+            .parts
+            .iter()
+            .filter(|p| {
+                let x = self.span(p);
+                p.media
+                    && p.y.start >= 0
+                    && p.y.end <= self.height as i32
+                    && x.len() * p.y.len() >= SMALL
+                    && !self.accepted_blank.contains(&p.id)
+                    && !view.covers.iter().any(|c| c.id == p.id)
+                    && {
+                        let (dx, dy) = (x.len() / 8, p.y.len() / 8);
+                        let rows = p.y.start as usize + dy..p.y.end as usize - dy;
+                        let first = rows.start * stride + (x.start + dx) * 4;
+                        let first = &pixels[first..first + 4];
+                        rows.into_iter().all(|r| {
+                            pixels[r * stride + (x.start + dx) * 4..r * stride + (x.end - dx) * 4]
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .all(|px| px == first)
+                        })
+                    }
+            })
+            .map(|p| (p.id, self.off + p.y.start as usize))
+            .collect();
     }
 
+    /// The columns of a part that the view shows.
     fn span(&self, p: &Part) -> Range<usize> {
-        let clip = |v: i32| v.clamp(0, self.width as i32) as usize * 4;
+        let clip = |v: i32| v.clamp(0, self.width as i32) as usize;
         clip(p.x.start)..clip(p.x.end)
     }
+}
 
-    fn layout(&self, old: &Guide, new: &Guide, d: usize) -> Option<Band> {
-        let mut band = Band::plain(self.height);
-        if d == 0 {
-            band.entered.clone_from(&self.previous.entered);
-            band.outgoing.clone_from(&self.previous.outgoing);
-            band.header.clone_from(&self.previous.header);
-            band.pinned_top = self.previous.pinned_top;
-            band.edge = self.previous.edge;
-            band.top = self.previous.top;
-            band.bottom = self.previous.bottom;
-            band.media_bottom = self.previous.media_bottom;
-            band.sides.clone_from(&self.previous.sides);
-        }
-        let previous = |p: &Part| old.parts.iter().find(|q| q.id == p.id);
-        let moves = |p: &Part, q: &Part| {
-            (i64::from(q.y.start) - i64::from(p.y.start) - d as i64).abs() <= 1
-        };
-        for p in &new.parts {
-            let span = self.span(p);
-            if span.is_empty() {
-                continue;
-            }
-            if p.media {
-                if let Some(q) = previous(p) {
-                    if !q.media || q.x != p.x {
-                        return None;
-                    }
-                    if self.previous.is_fixed(p.id) || (d != 0 && p.y == q.y) {
-                        if p.y != q.y || p.y.start < 0 || p.y.end > self.height as i32 {
-                            return None;
-                        }
-                        // A late stationary image can only have arrived in
-                        // the last strip. Never reclassify a moving image.
-                        if self.joined
-                            && !self.previous.is_fixed(p.id)
-                            && !self.previous.entered.contains(&p.id)
-                        {
-                            return None;
-                        }
-                        band.fixed.push(p.clone());
-                        continue;
-                    }
-                    let shift = if d == 0 {
-                        (new.position - old.position).round() as i64
-                    } else {
-                        d as i64
-                    };
-                    if i64::from(q.y.start) - i64::from(p.y.start) != shift
-                        || i64::from(q.y.end) - i64::from(p.y.end) != shift
-                    {
-                        return None;
-                    }
-                    if d > 0 || self.previous.moved.contains(&p.id) {
-                        band.moved.push(p.id);
-                    }
-                } else if old.parts.iter().any(|q| {
-                    q.media && q.x == p.x && q.y == p.y && !new.parts.iter().any(|r| r.id == q.id)
-                }) {
-                    // A different identity in the exact same box could be a
-                    // recreated overlay. Replacing the overlap would duplicate it.
-                    return None;
-                }
-                if previous(p).is_none()
-                    && p.y.start >= (self.height - d) as i32
-                    && p.y.end <= self.height as i32
-                {
-                    band.entered.push(p.id);
-                }
-                band.media.push(p.clone());
-                continue;
-            }
-            let Some(q) = previous(p) else { continue };
-            if p.x != q.x {
-                return None;
-            }
-            // Clipping a moving box can repaint its own controls. Keep the
-            // complete earlier box, including its scrollbar. Its bottom must
-            // move with the page even when the reported top is clipped to 0.
-            // Neither the bottom edge nor any new row may be masked.
-            if d > 0
-                && !q.media
-                && p.y.start <= 0
-                && p.y.end > 0
-                && (p.y.start == 0 || moves(p, q))
-                && (i64::from(q.y.end) - i64::from(p.y.end) - d as i64).abs() <= 1
-                && ((q.y.start > self.previous.top as i32 && q.y.start < d as i32)
-                    || self.previous.outgoing.iter().any(|a| a.id == p.id))
-                && q.y.end < self.previous.bottom as i32
-            {
-                band.outgoing.push(p.clone());
-                continue;
-            }
-            if moves(p, q) && p.y != q.y {
-                continue;
-            }
-            if d == 0 {
-                continue;
-            }
-            let bottom = p.y.end.clamp(0, self.height as i32) as usize;
-            let top = p.y.start.clamp(0, self.height as i32) as usize;
-            let separate = new
-                .parts
-                .iter()
-                .any(|r| previous(r).is_some_and(|s| moves(r, s)))
-                && !new.parts.iter().any(|r| {
-                    p.x.start < r.x.end
-                        && r.x.start < p.x.end
-                        && previous(r).is_some_and(|s| moves(r, s) && r.y != s.y)
-                });
-            if separate && span.len() < self.width * 2 {
-                // Like the adapter's full-height panel, a panel below
-                // a header can end one rounded pixel beyond the crop.
-                if q.y.end > self.height as i32
-                    && (q.y.end as usize != self.height + 1 || q.y != p.y)
-                {
-                    return None;
-                }
-                band.sides.push((span, bottom));
-            } else if bottom <= self.height / 2 {
-                band.top = band.top.max(bottom);
-            } else if top >= self.height / 2 && p.y == q.y {
-                // A floating control's shadow can extend beyond its bounds.
-                let margin = if bottom == self.height {
-                    0
-                } else {
-                    bottom - top
-                };
-                band.bottom = band.bottom.min(top.saturating_sub(margin));
-            } else {
-                return None;
-            }
-        }
-        if self
-            .previous
-            .fixed
-            .iter()
-            .chain(&self.previous.trailing)
-            .any(|p| !band.is_fixed(p.id))
-        {
-            return None;
-        }
-        band.first_footer = if d == 0 {
-            self.previous.first_footer
-        } else {
-            band.fixed.iter().any(|p| p.y.start >= band.bottom as i32)
-        };
-        // Keep the first copy of a reported footer. Otherwise start the
-        // replaceable tail above the lower images. Even a one-row move
-        // then replaces each old image in full, using only the new view.
-        if !band.first_footer {
-            band.trailing.extend(
-                band.fixed
-                    .extract_if(.., |p| p.y.start as usize >= self.height / 2),
-            );
-            if d != 0 {
-                band.media_bottom = band.bottom;
-            }
-            for p in &band.trailing {
-                let x = self.span(p);
-                if band.sides.iter().any(|(side, bottom)| {
-                    *bottom > p.y.start as usize && side.start < x.end && x.start < side.end
-                }) {
-                    return None;
-                }
-                band.bottom = band.bottom.min(p.y.start as usize);
-            }
-        }
-        for p in &band.fixed {
-            if (self.joined && !self.previous.is_fixed(p.id))
-                || (p.y.start < band.bottom as i32
-                    && p.y.end as usize > band.bottom.saturating_sub(d))
-            {
-                return None;
-            }
-        }
-        if self.joined
-            && (band.first_footer != self.previous.first_footer
-                || (band.first_footer && band.bottom != self.previous.bottom))
-        {
-            return None;
-        }
-        if d > 0 || (new.position - old.position).round() == 0.0 {
-            for q in &old.parts {
-                if q.media
-                    && !self.previous.is_fixed(q.id)
-                    && !self.previous.moved.contains(&q.id)
-                    && q.y.end > 0
-                    && q.y.start < self.height as i32
-                    && !self.span(q).is_empty()
-                    && !new.parts.iter().any(|p| p.id == q.id)
-                {
-                    band.vanished.push(q.clone());
-                }
-            }
-        }
-        Some(band)
+/// Fingerprints are hashes already.
+#[derive(Default)]
+struct Plain(u64);
+
+impl Hasher for Plain {
+    fn finish(&self) -> u64 {
+        self.0
     }
 
-    // Ok(false) means the overlap has no usable vertical detail. Err carries
-    // the first contradictory output row, including a one-pixel difference.
-    fn compare(
-        &self,
-        start_row: usize,
-        pixels: &[u8],
-        band: &Band,
-        d: usize,
-    ) -> Result<bool, usize> {
-        let stride = self.width * 4;
-        let old = &self.rows[start_row..];
-        // Layout is only a hypothesis. Confirm each fixed image against the
-        // original pixels, including those outside the candidate overlap.
-        let first = band.fixed.iter().map(|p| (p, 0));
-        let last = band.trailing.iter().map(|p| (p, start_row));
-        for (p, from) in first.chain(last) {
-            let x = self.span(p);
-            for y in p.y.clone().map(|y| y as usize) {
-                if self.rows[from + y][x.clone()]
-                    != pixels[y * stride + x.start..y * stride + x.end]
-                {
-                    return Ok(false);
-                }
-            }
+    fn write(&mut self, bytes: &[u8]) {
+        for b in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(*b);
         }
-        if band.first_footer
-            && self.rows[band.bottom..self.height]
-                .iter()
-                .map(AsRef::as_ref)
-                .ne(pixels[band.bottom * stride..].chunks_exact(stride))
-        {
-            return Ok(false);
-        }
-        let end = band.bottom.saturating_sub(d);
-        let mut check_vanished = Vec::new();
-        for q in &band.vanished {
-            let ny_start = i64::from(q.y.start) - d as i64;
-            let ny_end = i64::from(q.y.end) - d as i64;
-            if ny_end > band.top as i64 && ny_start < end as i64 {
-                let q_top = start_row.saturating_add_signed(q.y.start as isize);
-                check_vanished.push((self.span(q), ny_start, ny_end, q_top));
-            }
-        }
-        let mut detail = false;
-        let mut skip = Vec::new();
-        let mut soft = Vec::new();
-        for r in band.top..end {
-            let output = start_row + r + d;
-            if band.first_footer && (band.bottom..self.height).contains(&output) {
-                continue;
-            }
-            let a = &old[r + d];
-            let b = &pixels[r * stride..(r + 1) * stride];
-            skip.clear();
-            for p in &band.fixed {
-                if p.y.contains(&(r as i32)) || p.y.contains(&(output as i32)) {
-                    skip.push(self.span(p));
-                }
-            }
-            if let Some(p) = &band.header
-                && (1..p.y.len() - 1).contains(&r)
-            {
-                skip.push(self.span(p));
-            }
-            skip.extend(
-                band.sides
-                    .iter()
-                    .filter(|(_, bottom)| r < *bottom)
-                    .map(|(x, _)| x.clone()),
-            );
-            let has_check = check_vanished
-                .iter()
-                .any(|(_, s, e, _)| *s <= r as i64 && (r as i64) < *e);
-            if !has_check {
-                for p in &band.outgoing {
-                    if r + 1 < p.y.end as usize {
-                        skip.push(self.span(p));
-                    }
-                }
-                skip.extend(
-                    band.media
-                        .iter()
-                        .filter(|p| p.y.contains(&(r as i32)))
-                        .map(|p| self.span(p)),
-                );
-            } else {
-                // Non-replacing masks (clipped boxes and top-clipped media that
-                // will never become pending) must not hide a vanished picture.
-                skip.extend(
-                    band.media
-                        .iter()
-                        .filter(|p| p.y.start >= band.top as i32 && p.y.contains(&(r as i32)))
-                        .map(|p| self.span(p)),
-                );
-                soft.clear();
-                for p in &band.outgoing {
-                    if r + 1 < p.y.end as usize {
-                        soft.push(self.span(p));
-                    }
-                }
-                soft.extend(
-                    band.media
-                        .iter()
-                        .filter(|p| p.y.start < band.top as i32 && p.y.contains(&(r as i32)))
-                        .map(|p| self.span(p)),
-                );
-                for (vx, ny_start, ny_end, _) in &check_vanished {
-                    if *ny_start <= r as i64 && (r as i64) < *ny_end {
-                        let mut i = 0;
-                        while i < soft.len() {
-                            let s = soft[i].clone();
-                            if s.end <= vx.start || vx.end <= s.start {
-                                i += 1;
-                            } else {
-                                soft.swap_remove(i);
-                                if s.start < vx.start {
-                                    soft.push(s.start..vx.start);
-                                }
-                                if vx.end < s.end {
-                                    soft.push(vx.end..s.end);
-                                }
-                            }
-                        }
-                    }
-                }
-                skip.append(&mut soft);
-            }
-            skip.sort_unstable_by_key(|x| x.start);
-            let mut start = 0;
-            for x in skip.iter().cloned().chain(std::iter::once(stride..stride)) {
-                if start < x.start {
-                    let s = start..x.start;
-                    if a[s.clone()] != b[s.clone()] {
-                        let mut err = start_row + r + d;
-                        if has_check {
-                            for (vx, ny_start, ny_end, q_top) in &check_vanished {
-                                if *ny_start <= r as i64 && (r as i64) < *ny_end {
-                                    let overlap = s.start.max(vx.start)..s.end.min(vx.end);
-                                    if !overlap.is_empty() && a[overlap.clone()] != b[overlap] {
-                                        err = err.min(*q_top);
-                                    }
-                                }
-                            }
-                        }
-                        return Err(err);
-                    }
-                    if !detail
-                        && r > band.top
-                        && a[s.clone()] != old[r + d - 1][s.clone()]
-                        && (d == 0 || a[s.clone()] != old[r][s])
-                    {
-                        detail = true;
-                    }
-                }
-                start = start.max(x.end);
-            }
-        }
-        Ok(detail)
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(26);
     }
 }
 

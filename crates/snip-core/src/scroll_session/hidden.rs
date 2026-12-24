@@ -730,19 +730,10 @@ fn a_real_page_scrolls_into_one_picture() {
     let extent = last.extent().expect("a range");
     if outcome.end == End::Bottom {
         let whole = (extent - origin).round() as usize + frame_h;
-        if outcome.says == Some(HELD_BACK) {
-            // Rows the run said it left out (behind a fixed bar to the last).
-            println!(
-                "{name}: {} rows left out at the end, as said",
-                whole.saturating_sub(picture.size.h as usize)
-            );
-            assert!((picture.size.h as usize) < whole, "nothing was left out");
-        } else {
-            assert_eq!(
-                picture.size.h as usize, whole,
-                "the picture is as tall as the page from where the run began"
-            );
-        }
+        assert_eq!(
+            picture.size.h as usize, whole,
+            "the picture is as tall as the page from where the run began"
+        );
     }
     let said_by_page = truth(edge.hwnd).expect("the page's own word");
     println!(

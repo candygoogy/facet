@@ -158,13 +158,22 @@ impl Rolled {
         (at, begun)
     }
 
-    /// The page with what floats over it at `at`: what a picture ending there shows.
-    fn truth(&self, at: usize) -> Vec<u8> {
-        let mut rows = self.body.clone();
-        for f in self.floating.iter().filter(|f| f.shows.contains(&at)) {
-            put(&mut rows[at * VW * 4..], f);
+    /// How many rows of the picture show anything but their own row of the page, and how
+    /// many a part of something that floated over it.
+    fn check(&self, rows: &[u8]) -> (usize, usize) {
+        let (mut wrong, mut left) = (0, 0);
+        for (row, own) in rows.chunks(VW * 4).zip(self.body.chunks(VW * 4)) {
+            let pixels = row.as_chunks::<4>().0.iter().zip(own.as_chunks::<4>().0);
+            let mut differ = pixels.filter(|(a, b)| a != b).map(|(a, b)| {
+                // A box that repaints changes the first byte of one pixel.
+                let floats = a[3] == 255 && (201..=202).contains(&a[0]);
+                (floats, floats || a[1..] == b[1..])
+            });
+            let all: Vec<_> = differ.by_ref().collect();
+            wrong += usize::from(all.iter().any(|d| !d.1));
+            left += usize::from(all.iter().any(|d| d.0));
         }
-        rows
+        (wrong, left)
     }
 }
 
@@ -269,6 +278,7 @@ struct Rolling {
     end: End,
     rows: usize,
     wrong: usize,
+    left: usize,
     lost: bool,
     scrolls: usize,
     floats: bool,
@@ -287,39 +297,24 @@ fn roll(seed: usize, hand: Hand) -> Rolling {
         script: vec![(page.start + done, Control::Done)],
     };
     let (_tx, rx) = channel();
-    let (mut height, mut lost) = (0, false);
+    let mut lost = false;
     let options = Options {
         auto: hand.auto,
         max_height: page.limit as u32,
     };
     let outcome = run(&mut page, &mut clock, &rx, options, &mut |e| match e {
-        ScrollEvent::Progress { height: h, .. } => height = h as usize,
         ScrollEvent::Say(line) => lost |= line == HAND_LOST,
         _ => {}
     });
     let rows = outcome.picture.expect("a picture").bgra;
     let count = rows.len() / (VW * 4);
     lost |= matches!(outcome.end, End::Early(_));
-    // The last view taken may show what floats over it. A run the maximum height ended took
-    // the view it ended on as well when that is what filled it up, else perhaps not.
-    let mut views = vec![height.saturating_sub(VH)];
-    if outcome.end == End::Limit {
-        views.push(page.place().0);
-        if count > height {
-            views.remove(0);
-        }
-    }
-    let wrong = views.iter().map(|at| {
-        let truth = page.truth(*at);
-        rows.chunks(VW * 4)
-            .zip(truth.chunks(VW * 4))
-            .filter(|(a, b)| a != b)
-            .count()
-    });
+    let (wrong, left) = page.check(&rows);
     Rolling {
         end: outcome.end,
         rows: count,
-        wrong: wrong.min().unwrap_or(0),
+        wrong,
+        left,
         lost,
         scrolls: page.scrolls.len(),
         floats: !page.floating.is_empty(),
@@ -336,61 +331,19 @@ const SEEN_ONCE: [usize; 18] = [
 /// A few of those on which Facet's own notches of more than half a view did the same.
 const SEEN_ONCE_BY_AUTO: [usize; 6] = [13, 61, 120, 339, 544, 984];
 
-/// The page glides from view to view, and the reports on the way show what floats: nothing
-/// of it stays.
+/// Whatever floats over a page, however far each scroll goes: the run gets to the end, and
+/// every row is the page's own but for what floated there.
 #[test]
-fn a_floating_picture_seen_in_one_view_never_stays() {
-    for glide in [150, 400] {
+fn what_floats_over_a_page_never_costs_a_row_of_it() {
+    for glide in [0, 150] {
         for (auto, seeds) in [(false, &SEEN_ONCE[..]), (true, &SEEN_ONCE_BY_AUTO[..])] {
             for seed in seeds {
                 let hand = Hand { auto, glide };
-                assert_eq!(roll(*seed, hand).wrong, 0, "page {seed}, {hand:?}");
+                let page = roll(*seed, hand);
+                assert_eq!((page.wrong, page.lost), (0, false), "page {seed}, {hand:?}");
             }
         }
     }
-}
-
-/// The same with a short step: the bar at the top covers the place in the next view.
-#[test]
-fn a_floating_picture_whose_place_goes_under_a_bar_never_stays() {
-    let hand = Hand {
-        auto: false,
-        glide: 150,
-    };
-    let mut page = Rolled::new(0, hand);
-    let over = |id, x, y, shows| Floating { id, x, y, shows };
-    page.floating = vec![
-        over(1, 0..VW, 0..16, 0..9999),
-        over(2, 20..28, 42..50, 20..21),
-    ];
-    page.on_page.clear();
-    (page.total, page.limit) = (58 + VH, 1000);
-    page.body = (0..VW * page.total)
-        .flat_map(|i| (i as u32 * 37).to_le_bytes())
-        .collect();
-    let ms = Duration::from_millis;
-    page.scrolls = vec![
-        (page.start + ms(REST), 0, 20),
-        (page.start + ms(2 * REST + 150), 20, 58),
-    ];
-    let own = page.body[62 * VW * 4..70 * VW * 4].to_vec();
-    let mut clock = Fixed {
-        now: Rc::clone(&page.now),
-        script: vec![(page.start + ms(4 * REST), Control::Done)],
-    };
-    let (_tx, rx) = channel();
-    let options = Options {
-        auto: false,
-        max_height: 1000,
-    };
-    let outcome = run(&mut page, &mut clock, &rx, options, &mut |_| {});
-    let rows = outcome.picture.expect("a picture").bgra;
-    // Only the last view taken may show it: that one, or the page's own rows.
-    let height = rows.len() / (VW * 4);
-    assert!(
-        height == 20 + VH || rows[62 * VW * 4..70 * VW * 4] == own,
-        "{height} rows with a stale picture"
-    );
 }
 
 /// A list of eight rows of 30, each with a text and an avatar; `rows` says which stand in it.
@@ -489,124 +442,6 @@ fn a_list_that_changed_meanwhile_is_never_joined_to_what_it_was() {
     }
 }
 
-/// Which identity a part of the next view gets, `by` rows further down the page.
-#[test]
-fn a_part_keeps_its_identity_by_its_place_on_the_page() {
-    let part = |id, x: Range<i32>, y: Range<i32>| Part {
-        id,
-        x,
-        y,
-        media: true,
-    };
-    let old = Guide {
-        position: 100.0,
-        extent: 1000.0,
-        parts: vec![
-            part(1, 0..10, 0..20),
-            part(2, 0..10, 40..60),
-            part(3, 20..30, 0..8),
-        ],
-    };
-    let page: Vec<u8> = (0..VW * 300)
-        .flat_map(|i| (i as u32 * 37).to_le_bytes())
-        .collect();
-    let frame = |at: usize| page[at * VW * 4..][..VH * VW * 4].to_vec();
-    let ids = |by: usize, parts, shows: usize| {
-        let mut new = Guide {
-            position: 100.0 + by as f64,
-            extent: 1000.0,
-            parts,
-        };
-        let (was, now) = (frame(0), frame(shows));
-        rows::keep_identities((&old, &was), (&mut new, &now), VW as u32);
-        new.parts.iter().map(|p| p.id).collect::<Vec<_>>()
-    };
-    let at = |id, y: Range<i32>| part(id, 0..10, y);
-    assert_eq!(ids(30, vec![at(9, 10..30)], 30), [2], "built again");
-    assert_eq!(
-        ids(30, vec![at(9, 10..30)], 31),
-        [9],
-        "shows something else"
-    );
-    assert_eq!(ids(30, vec![at(9, 10..31)], 30), [9], "another box");
-    assert_eq!(
-        ids(30, vec![at(9, 40..60)], 30),
-        [9],
-        "at its place in the view"
-    );
-    let two = vec![at(8, 10..30), at(9, 10..30)];
-    assert_eq!(ids(30, two, 30), [8, 9], "either could be it");
-    assert_eq!(
-        ids(30, vec![at(1, 10..30)], 30),
-        [1],
-        "it is there and moved"
-    );
-    assert_eq!(
-        ids(30, vec![part(3, 20..30, -4..4)], 30),
-        [3],
-        "a bar that slides"
-    );
-    let bar = vec![part(3, 20..30, 0..8)];
-    assert_eq!(ids(90, bar, 90), [3], "a bar that stays, a view further on");
-    // Row 1 has left the view, and its element now stands for a row further down.
-    let ids = ids(30, vec![at(2, 10..30), at(1, 60..80)], 30);
-    assert_eq!(ids[0], 2);
-    assert!(![1, 2, 3].contains(&ids[1]), "a row of its own");
-}
-
-/// What each report says of a picture that shows at rows 50 to 60 of a view of 80, joined at
-/// position 100, when the next view to join is at 170.
-#[test]
-fn only_a_report_that_shows_it_counts_against_a_picture() {
-    let picture = |id, y: Range<i32>| Part {
-        id,
-        x: 5..15,
-        y,
-        media: true,
-    };
-    let view = |position, parts| Guide {
-        position,
-        extent: 1000.0,
-        parts,
-    };
-    let floated = |reports: &[(f64, Vec<Part>, bool)]| {
-        let mut places = places::Places::default();
-        let old = view(100.0, vec![picture(7, 50..60)]);
-        places.note(100.0, &old.parts, true);
-        places.joined(&old, 80, false);
-        for (at, pictures, whole) in reports {
-            places.note(*at, pictures, *whole);
-        }
-        places.note(170.0, &[], true);
-        places.floated(&old, &view(170.0, Vec::new()))
-    };
-    assert!(
-        !floated(&[]),
-        "nothing seen on the way: as if it were the page's own"
-    );
-    assert!(
-        floated(&[(120.0, vec![picture(7, 50..60)], true)]),
-        "it stood still"
-    );
-    assert!(floated(&[(120.0, vec![], true)]), "gone, its place in view");
-    assert!(
-        !floated(&[(120.0, vec![], false)]),
-        "the report left something out"
-    );
-    assert!(
-        !floated(&[(120.0, vec![picture(7, 30..40)], true)]),
-        "it moved with the page"
-    );
-    assert!(
-        !floated(&[(120.0, vec![picture(8, 30..40)], true)]),
-        "the same row, built anew"
-    );
-    assert!(
-        !floated(&[(158.0, vec![], true)]),
-        "a list dropped it as it left the view"
-    );
-}
-
 /// All 30,000 pages, for a change to the joining (`VANISH_AUTO`, `VANISH_GLIDE`,
 /// `VANISH_COUNT`, `VANISH_OUT` for a line per page). Prints; asserts only that no row is
 /// wrong. With `VANISH_GLIDE=0` the page jumps: nothing on the way shows what floats, and
@@ -632,10 +467,11 @@ fn random_pages_scrolled_by_hand() {
     let tally = |f: &dyn Fn(&Rolling) -> bool| all.iter().filter(|(_, r)| f(r)).count();
     let wrong: Vec<usize> = all.iter().filter(|r| r.1.wrong > 0).map(|r| r.0).collect();
     println!(
-        "{hand:?}: {count} pages; wrong {} ({} rows); lost {}, of them without a floating \
+        "{hand:?}: {count} pages; wrong {} ({} rows); something floating left in {}; lost {}, of them without a floating \
          picture {}; limit {}; most scrolls {}; wrong: {wrong:?}",
         wrong.len(),
         all.iter().map(|r| r.1.wrong).sum::<usize>(),
+        tally(&|r| r.left > 0),
         tally(&|r| r.lost),
         tally(&|r| r.lost && !r.floats),
         tally(&|r| r.end == End::Limit),
