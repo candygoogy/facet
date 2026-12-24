@@ -37,6 +37,8 @@ struct State {
     closing: bool,
     /// The thread has ended (or never started): nothing more gets written.
     ended: bool,
+    /// The edits written since [`Writer::take_written`].
+    written: Vec<Edit>,
 }
 
 struct Shared {
@@ -145,7 +147,8 @@ impl Writer {
     pub fn write(&self, edit: Edit, ok: impl Fn(&Settings) -> bool + Send + 'static) {
         if self.thread.is_none() {
             let ok = Box::new(ok);
-            write_batch(&self.path, vec![Queued { edit, ok }], &self.refused);
+            let written = write_batch(&self.path, vec![Queued { edit, ok }], &self.refused);
+            self.shared.lock().written.extend(written);
             return;
         }
         self.shared.lock().queue.push(Queued {
@@ -153,6 +156,11 @@ impl Writer {
             ok: Box::new(ok),
         });
         self.shared.changed.notify_all();
+    }
+
+    /// The edits written since the last call, for [`Reading::wrote`](crate::Reading::wrote).
+    pub fn take_written(&self) -> Vec<Edit> {
+        std::mem::take(&mut self.shared.lock().written)
     }
 
     /// Waits until every edit given so far is written (or has failed).
@@ -194,16 +202,19 @@ fn run(shared: &Shared, path: &Path, refused: &Refused) {
             state.busy = true;
             std::mem::take(&mut state.queue)
         };
-        write_batch(path, batch, refused);
-        shared.lock().busy = false;
+        let written = write_batch(path, batch, refused);
+        let mut state = shared.lock();
+        state.written.extend(written);
+        state.busy = false;
+        drop(state);
         shared.changed.notify_all();
     }
 }
 
 /// Writes `batch` in one go, a later edit of a key replacing an earlier one. When the
 /// whole does not read back, each edit is tried alone, so one refused edit loses no other.
-/// `refused` hears of any left out.
-fn write_batch(path: &Path, mut batch: Vec<Queued>, refused: &Refused) {
+/// `refused` hears of any left out. Returns those written.
+fn write_batch(path: &Path, mut batch: Vec<Queued>, refused: &Refused) -> Vec<Edit> {
     // Only the last value of each key stays.
     let mut i = 0;
     while i < batch.len() {
@@ -214,27 +225,32 @@ fn write_batch(path: &Path, mut batch: Vec<Queued>, refused: &Refused) {
             i += 1;
         }
     }
-    let edits: Vec<Edit> = batch.iter().map(|q| q.edit.clone()).collect();
+    let mut edits: Vec<Edit> = batch.iter().map(|q| q.edit.clone()).collect();
     let all = write_values(path, &edits, |s| batch.iter().all(|q| (q.ok)(s)));
     let mut left_out = false;
     match all {
         Ok(_) => {}
         Err(WriteError::WouldNotRead) if batch.len() > 1 => {
-            for q in &batch {
-                if let Err(e) = write_values(path, std::slice::from_ref(&q.edit), &q.ok) {
-                    report(&q.edit, &e);
-                    left_out = true;
+            edits.clear();
+            for q in batch {
+                match write_values(path, std::slice::from_ref(&q.edit), &q.ok) {
+                    Ok(_) => edits.push(q.edit),
+                    Err(e) => {
+                        report(&q.edit, &e);
+                        left_out = true;
+                    }
                 }
             }
         }
         Err(e) => {
-            edits.iter().for_each(|edit| report(edit, &e));
+            edits.drain(..).for_each(|edit| report(&edit, &e));
             left_out = true;
         }
     }
     if left_out {
         refused();
     }
+    edits
 }
 
 fn key_of(edit: &Edit) -> (&'static str, &'static str) {

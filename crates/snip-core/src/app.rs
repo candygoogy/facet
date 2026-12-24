@@ -2473,6 +2473,9 @@ pub struct App {
     /// The settings file could not be read at the start, nor since: the defaults are in use
     /// with automatic saving off, and no Windows setting is touched.
     settings_unreadable: bool,
+    /// What the settings file said when it was last read: only a change of it counts.
+    /// `None` until it could be read.
+    settings_read: Option<SettingsRead>,
     /// The last read of the settings file failed.
     settings_failing: bool,
     /// The user was told so, until a good read.
@@ -2636,7 +2639,7 @@ impl App {
         let AtStart {
             settings,
             first_run_done,
-            wrong,
+            read,
             unreadable,
         } = settings_at_start(&settings_path, ran_before);
         let settings_unreadable = unreadable.is_some();
@@ -2795,6 +2798,7 @@ impl App {
             session_refused: 0,
             held: Held::default(),
             settings_unreadable,
+            settings_read: read,
             settings_failing: false,
             unreadable_told: false,
             not_saved_told: false,
@@ -2887,7 +2891,9 @@ impl App {
             Err(e) => warn!("display notices: cannot register ({e})"),
         }
         // After the lock state is known: on the lock screen these wait too.
-        app.tell_wrong(&wrong);
+        if let Some(read) = app.settings_read.clone() {
+            app.tell_wrong(&read.wrong);
+        }
         match unreadable {
             Some(Unreadable::Broken) => app.tell_unreadable(),
             // Tried again for a second before the user hears of it.
@@ -4033,9 +4039,8 @@ impl App {
         self.pin_flattens.clear();
         self.pins.drop_all();
         // A tool chosen in the last moments is not lost.
-        if self.tool_due.take().is_some() {
-            // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
-            let _ = unsafe { KillTimer(Some(self.hwnd), TOOL_TIMER) };
+        if self.tool_due.is_some() {
+            self.stop_tool_timer();
             self.write_last_tool();
         }
         // The choices remembered last are on disk before Core ends.
@@ -4302,10 +4307,14 @@ impl App {
         if busy {
             return;
         }
+        self.stop_tool_timer();
+        self.write_last_tool();
+    }
+
+    fn stop_tool_timer(&mut self) {
         // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
         let _ = unsafe { KillTimer(Some(self.hwnd), TOOL_TIMER) };
         self.tool_due = None;
-        self.write_last_tool();
     }
 
     /// Writes the tool last chosen into the settings file (`last_tool`) if it changed.
@@ -8213,7 +8222,8 @@ impl App {
             SettingsFound::Missing if self.settings_unreadable => {
                 self.apply_reading(SettingsRead::default());
             }
-            SettingsFound::Missing => {}
+            // What is in use stays, also once Core's next choice makes the file again.
+            SettingsFound::Missing => self.settings_read = Some(SettingsRead::default()),
             SettingsFound::Failed => self.settings_failed(),
         }
         self.retry_failed_keys();
@@ -8321,7 +8331,8 @@ impl App {
     }
 
     /// The settings file read again: applied ([`App::apply`]), a wrong value left as it is in
-    /// use and named to the user once. The first good file after one that could not be read
+    /// use and named to the user once, and so is one that says what it said before
+    /// ([`SettingsRead::following`]). The first good file after one that could not be read
     /// at the start also brings what waited for it ([`App::apply_now`]).
     fn apply_reading(&mut self, reading: SettingsRead) {
         self.unreadable_told = false;
@@ -8330,6 +8341,10 @@ impl App {
             self.stop_settings_timer();
         }
         self.tell_wrong(&reading.wrong);
+        let written = self.settings_writer.take_written();
+        if let Some(read) = &mut self.settings_read {
+            written.iter().for_each(|edit| read.wrote(edit));
+        }
         if self.settings_unreadable {
             let file = reading.settings.general.paused;
             if self.pause_chosen {
@@ -8339,7 +8354,17 @@ impl App {
                 self.set_paused(file);
             }
         }
-        let new = reading.keeping(&self.settings);
+        let current = self.deferred.as_ref().unwrap_or(&self.settings);
+        let last_tool = current.screenshots.last_tool;
+        let new = reading.following(self.settings_read.as_ref(), current);
+        self.settings_read = Some(reading);
+        let tool = new.screenshots.last_tool;
+        if tool != last_tool {
+            // Edited in the file: an older choice still to be written is not.
+            self.tools.set_last(tool);
+            self.stop_tool_timer();
+            self.remember(|s| s.screenshots.last_tool = tool);
+        }
         self.apply(new);
     }
 
@@ -9118,8 +9143,8 @@ const SETTINGS_NOT_SAVED: &str =
 struct AtStart {
     settings: Settings,
     first_run_done: bool,
-    /// The keys with a wrong value ([`SettingsRead::wrong`]).
-    wrong: Vec<String>,
+    /// What the file said, nothing without one; `None` when it could not be read.
+    read: Option<SettingsRead>,
     unreadable: Option<Unreadable>,
 }
 
@@ -9142,7 +9167,7 @@ fn unreadable_settings(why: Unreadable) -> AtStart {
     AtStart {
         settings,
         first_run_done: true,
-        wrong: Vec::new(),
+        read: None,
         unreadable: Some(why),
     }
 }
@@ -9167,7 +9192,7 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
             return unreadable_settings(Unreadable::Refused);
         }
     };
-    let SettingsRead { settings, wrong } = match text.as_deref().map(snip_settings::read) {
+    let read = match text.as_deref().map(snip_settings::read) {
         None => SettingsRead::default(),
         Some(Ok(r)) => r,
         Some(Err(e)) => {
@@ -9178,6 +9203,7 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
             return unreadable_settings(Unreadable::Broken);
         }
     };
+    let settings = read.settings.clone();
     let (settings, first_run_done) = match snip_settings::first_run(text.as_deref(), ran_before) {
         FirstRun::Done => (settings, true),
         FirstRun::NotDone => {
@@ -9198,7 +9224,7 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
     AtStart {
         settings,
         first_run_done,
-        wrong,
+        read: Some(read),
         unreadable: None,
     }
 }
@@ -9985,6 +10011,92 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert_eq!(text, "[recording]\nmicrophone = false\n");
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file did not take a choice: it stays in use however often the same file is read,
+    /// also with something else Core wrote into it, and a later edit of the file wins.
+    #[test]
+    fn a_refused_choice_outlasts_reads_of_the_same_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = app_test_path("refused-choice");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let file = |microphone: bool| {
+            format!("[general]\nfirst_run_done = true\n[recording]\nmicrophone = {microphone}\n")
+        };
+        std::fs::write(&path, file(true)).unwrap();
+        let mut app = headless_app(&dir);
+        assert!(app.settings.recording.microphone);
+        // Read before the choice, and handled after it.
+        assert!(app.read_settings_off_thread(Event::SettingsRechecked));
+        let late = app.events.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Read and write are shared, a rename over it is not.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&path)
+            .unwrap();
+        app.remember_record_sound((app.settings.recording.system_sound, false));
+        app.settings_writer.flush();
+        drop(held);
+        app.handle_event(late);
+        while app.settings_reload_pending {
+            let event = app.events.recv_timeout(Duration::from_secs(10)).unwrap();
+            app.handle_event(event);
+        }
+        assert!(!app.settings.recording.microphone, "the same file");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), file(true));
+
+        // Two choices of one key, the first taken: that one is no edit of somebody else's.
+        app.write_choices((Mode::Window, false));
+        app.settings_writer.flush();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&path)
+            .unwrap();
+        app.write_choices((Mode::Freeform, false));
+        app.settings_writer.flush();
+        drop(held);
+        app.on_settings_file_changed();
+        assert!(!app.settings.recording.microphone, "Core's own write");
+        assert_eq!(app.settings.screenshots.mode, ModeName::Freeform);
+
+        for microphone in [false, true] {
+            std::fs::write(&path, file(microphone)).unwrap();
+            app.on_settings_file_changed();
+        }
+        assert!(app.settings.recording.microphone, "a later edit");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file's `last_tool` edited by hand is the tool from then on: an older choice that
+    /// waits to be written is not, and the file keeps the edit.
+    #[test]
+    fn a_last_tool_edited_in_the_file_is_never_written_back() {
+        let dir = app_test_path("last-tool-edit");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let file = |tool: &str| {
+            format!("[general]\nfirst_run_done = true\n[screenshots]\nlast_tool = \"{tool}\"\n")
+        };
+        std::fs::write(&path, file("pen")).unwrap();
+        let mut app = headless_app(&dir);
+        app.tools.chose(snip_draw::Tool::Highlighter);
+        app.schedule_tool_write();
+        assert!(app.tool_due.is_some());
+        std::fs::write(&path, file("blur")).unwrap();
+        app.on_settings_file_changed();
+        assert_eq!(app.tools.last_name(), snip_settings::ToolName::Blur);
+        app.schedule_tool_write();
+        assert!(app.tool_due.is_none());
+        app.shutdown();
+        drop(app);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), file("blur"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

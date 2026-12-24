@@ -67,6 +67,14 @@ impl ToolMemory {
         self.0.last.set(kept);
     }
 
+    /// The settings file has another `last_tool` than before.
+    pub fn set_last(&self, last: ToolName) {
+        // The shape chosen stays when it only says Shapes again.
+        if self.last_name() != last {
+            self.0.last.set(tool_of(last));
+        }
+    }
+
     /// What Quick redact covers, as last set in this session.
     pub fn redact(&self) -> RedactOptions {
         self.0.redact.get()

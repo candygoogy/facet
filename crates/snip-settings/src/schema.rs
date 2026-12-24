@@ -930,11 +930,14 @@ pub struct Reading {
     /// The keys with a wrong value, by their full names (`recording.fps`; `recording` when
     /// the whole section is something else), in the file's order. Never a value.
     pub wrong: Vec<String>,
+    /// What the text says, as it says it.
+    says: Table,
 }
 
 impl From<Settings> for Reading {
     fn from(settings: Settings) -> Self {
         Reading {
+            says: Table::try_from(&settings).unwrap_or_default(),
             settings,
             wrong: Vec::new(),
         }
@@ -942,55 +945,48 @@ impl From<Settings> for Reading {
 }
 
 impl Reading {
-    /// The settings, with what `current` has for each wrong key in place of the default: a
-    /// slip in the file changes nothing that is in use.
-    pub fn keeping(self, current: &Settings) -> Settings {
-        if self.wrong.is_empty() {
-            return self.settings;
+    /// `edit` was written into the file since: what it says then is no change of its own.
+    pub fn wrote(&mut self, edit: &crate::Edit) {
+        let text = toml::to_string(&self.says).unwrap_or_default();
+        if let Some(says) = crate::write::wanted(&text, edit) {
+            self.says = says;
         }
+    }
+
+    /// The settings to use once the file reads so: `current`, but for the keys that say
+    /// something else than `before`, at the last read (all of them without one). A wrong value
+    /// changes nothing that is in use either.
+    pub fn following(&self, before: Option<&Reading>, current: &Settings) -> Settings {
         let tables = (Table::try_from(&self.settings), Table::try_from(current));
         let (Ok(mut table), Ok(now)) = tables else {
-            return self.settings;
+            return self.settings.clone();
         };
-        for name in &self.wrong {
-            let (section, key) = match name.split_once('.') {
-                Some((section, key)) => (section, Some(key)),
-                None => (name.as_str(), None),
-            };
-            let from = now.get(section);
-            let Some(key) = key else {
-                put(&mut table, section, from);
+        for (section, into) in &mut table {
+            let from = now.get(section).and_then(|s| s.as_table());
+            let (Some(into), Some(from)) = (into.as_table_mut(), from) else {
                 continue;
             };
-            let from = from.and_then(|s| s.get(key));
-            if let Some(into) = table.get_mut(section).and_then(|s| s.as_table_mut()) {
-                put(into, key, from);
+            let keys: Vec<String> = into.keys().chain(from.keys()).cloned().collect();
+            for key in keys {
+                let said = |r: &Reading| r.says.get(section)?.get(&key).cloned();
+                let wrong = |w: &String| w == section || *w == format!("{section}.{key}");
+                if before.is_some_and(|b| said(b) == said(self)) || self.wrong.iter().any(wrong) {
+                    match from.get(&key) {
+                        Some(v) => into.insert(key, v.clone()),
+                        None => into.remove(&key),
+                    };
+                }
             }
         }
-        parse_table(&table).unwrap_or(self.settings)
-    }
-}
-
-fn put(table: &mut Table, key: &str, value: Option<&toml::Value>) {
-    match value {
-        Some(v) => {
-            table.insert(key.to_owned(), v.clone());
-        }
-        None => {
-            table.remove(key);
-        }
+        parse_table(&table).unwrap_or_else(|_| self.settings.clone())
     }
 }
 
 /// Reads the settings text as [`parse`] does, except that a wrong value costs only itself:
 /// it takes its default and its key is named. An error only for text that is no TOML at all.
 pub fn read(text: &str) -> Result<Reading, SettingsError> {
-    match parse(text) {
-        Ok(settings) => return Ok(settings.into()),
-        Err(e @ SettingsError::Syntax { .. }) => return Err(e),
-        Err(SettingsError::Invalid { .. }) => {}
-    }
-    let mut table = parse_toml(text)?;
+    let says = parse_toml(text)?;
+    let mut table = says.clone();
     let mut wrong = Vec::new();
     // One wrong value at a time, as `parse_table` names the first it meets; at most one turn
     // for each key there is.
@@ -1000,7 +996,13 @@ pub fn read(text: &str) -> Result<Reading, SettingsError> {
         .sum();
     for _ in 0..=keys {
         match parse_table(&table) {
-            Ok(settings) => return Ok(Reading { settings, wrong }),
+            Ok(settings) => {
+                return Ok(Reading {
+                    settings,
+                    wrong,
+                    says,
+                });
+            }
             Err(SettingsError::Invalid { key, message }) => {
                 let gone = match key.split_once('.') {
                     Some((section, name)) => table
@@ -1483,17 +1485,49 @@ mod read_tests {
         now.screenshots.mode = ModeName::Freeform;
         now.recording.fps = 30;
         now.text.enabled = !now.text.enabled;
-        let kept = r.keeping(&now);
+        let kept = r.following(None, &now);
         now.general.paused = true;
         now.screenshots.auto_save = false;
         now.recording.auto_save = false;
         assert_eq!(kept, now);
     }
 
+    /// Only what changed in the file counts: a value that stays as it was, is missing as
+    /// before or is wrong leaves what is in use; one that is new, other or gone does not.
+    #[test]
+    fn a_reading_changes_only_what_changed_in_the_file() {
+        let mut before = None;
+        let mut follow = |text: &str, now: &Settings| {
+            let reading = read(text).expect("reads");
+            let new = reading.following(before.as_ref(), now);
+            before = Some(reading);
+            new.recording
+        };
+        let mut now = Settings::default();
+        now.recording.fps = 30;
+        now.recording.microphone = true;
+        // The first counts as a whole.
+        let first = follow("[recording]\nfps = 60\n", &now);
+        assert_eq!((first.fps, first.microphone), (60, false));
+        for (text, fps, microphone) in [
+            ("[recording]\nfps = 60\n", 30, true),
+            // The default, but now the file says it.
+            ("[recording]\nfps = 60\nmicrophone = false\n", 30, false),
+            ("recording = 1\n", 30, true),
+            ("[recording]\nfps = 60\nmicrophone = false\n", 60, false),
+            ("[recording]\nmicrophone = false\n", 60, true),
+            ("", 30, false),
+        ] {
+            let r = follow(text, &now);
+            assert_eq!((r.fps, r.microphone), (fps, microphone), "{text}");
+        }
+    }
+
     #[test]
     fn a_good_file_reads_as_before_and_a_broken_one_not_at_all() {
         let good = "[recording]\nfps = 30\n";
-        assert_eq!(read(good).ok(), parse(good).ok().map(Reading::from));
+        let r = read(good).expect("reads");
+        assert_eq!((Ok(r.settings), r.wrong), (parse(good), Vec::new()));
         assert!(matches!(
             read("[recording]\nfps = "),
             Err(SettingsError::Syntax { .. })
