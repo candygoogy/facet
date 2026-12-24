@@ -188,6 +188,9 @@ pub struct KeyMachine {
     /// A recording counts down: only Esc comes from the hook (it discards), every other
     /// key goes on to the program in front.
     escape_only: bool,
+    /// While only Esc is taken, plain Enter is taken too: a scrolling capture, which Enter
+    /// finishes.
+    enter_too: bool,
     /// The overlay's keyboard selection runs: while routing, Ctrl+arrows are its too.
     keyboard_selection: bool,
     /// Pin to screen is on: while routing, plain Ctrl+T is the overlay's too.
@@ -212,6 +215,7 @@ impl KeyMachine {
             win_fired: false,
             routing: false,
             escape_only: false,
+            enter_too: false,
             keyboard_selection: false,
             pins: false,
             ctrl_used: false,
@@ -262,6 +266,12 @@ impl KeyMachine {
         self.escape_only = on;
     }
 
+    /// While only Esc is taken ([`KeyMachine::set_escape_only`]), takes plain Enter (no
+    /// modifier held) too: a scrolling capture, which Enter finishes and Esc throws away.
+    pub fn set_enter_too(&mut self, on: bool) {
+        self.enter_too = on;
+    }
+
     /// The overlay's keyboard selection runs (`on`) or not: while it runs, routing takes
     /// Ctrl+arrows too (its 10 px steps), which otherwise stay the program's. As with
     /// [`KeyMachine::set_routing`], a swallowed press keeps its key-up swallowed.
@@ -277,7 +287,10 @@ impl KeyMachine {
     /// The press of `vk` for the overlay, when routing is on and the overlay uses it (or
     /// Esc, while only Esc is taken).
     fn for_overlay(&self, vk: u16, ctrl_used: bool) -> Option<OverlayKey> {
-        let escape = self.escape_only && vk == VK_ESCAPE && self.held & WIN == 0;
+        let escape = self.escape_only
+            && self.held & WIN == 0
+            && (vk == VK_ESCAPE
+                || (self.enter_too && vk == VK_RETURN && self.held & (CTRL | SHIFT | ALT) == 0));
         ((self.routing && is_overlay_key(vk, self.held, self.keyboard_selection, self.pins))
             || escape)
             .then_some(OverlayKey {
@@ -703,6 +716,30 @@ mod tests {
             ),
             [Pass, Pass, Pass, Pass, Pass, Pass]
         );
+        assert_eq!(run(&mut m, &[down(0x0D), up(0x0D)]), [Pass, Pass]);
+    }
+
+    /// A scrolling capture takes Esc and plain Enter, nothing else, and Enter with a
+    /// modifier stays the program's.
+    #[test]
+    fn during_a_scrolling_capture_esc_and_plain_enter_are_taken() {
+        let mut m = with_prt_scn();
+        m.set_escape_only(true);
+        m.set_enter_too(true);
+        let enter = SwallowAndForward(key(0x0D, false, false, false));
+        assert_eq!(run(&mut m, &[down(0x0D), up(0x0D)]), [enter, Swallow]);
+        let esc = SwallowAndForward(key(ESC, false, false, false));
+        assert_eq!(run(&mut m, &[down(ESC), up(ESC)]), [esc, Swallow]);
+        assert_eq!(run(&mut m, &[down(TAB), up(TAB)]), [Pass, Pass]);
+        assert_eq!(
+            run(
+                &mut m,
+                &[down(VK_LCONTROL), down(0x0D), up(0x0D), up(VK_LCONTROL)]
+            ),
+            [Pass, Pass, Pass, Pass]
+        );
+        // Without the countdown's switch, Enter is never taken.
+        m.set_escape_only(false);
         assert_eq!(run(&mut m, &[down(0x0D), up(0x0D)]), [Pass, Pass]);
     }
 

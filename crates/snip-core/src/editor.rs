@@ -58,6 +58,10 @@ const MAX_SHARE: f32 = 0.8;
 /// TODO(observe) Snipping Tool's size).
 pub const MIN_CROP_PX: i32 = 8;
 
+/// Below this zoom a picture shown whole counts as too small to read: a tall one then opens
+/// fitted to its width ([`Zoom::fit_width`]).
+const TALL_WHOLE: f32 = 0.25;
+
 /// How far the picture is enlarged on screen: screen pixels per picture pixel.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Zoom {
@@ -77,6 +81,22 @@ impl Zoom {
         Zoom {
             factor: across.min(down).clamp(MIN_ZOOM, 1.0),
         }
+    }
+
+    /// The zoom a tall picture opens at instead of [`Zoom::fit`]: fitted to the width,
+    /// never above 1.0, when showing it whole would put it under a quarter of its size
+    /// while its width fits at twice that or more. That is a scrolling capture, read from
+    /// its top; shown whole it would be a strip too thin to read. `None` for every other
+    /// picture.
+    pub fn fit_width(picture: Size, viewport: Size) -> Option<Zoom> {
+        if picture.w == 0 || picture.h == 0 || viewport.w == 0 || viewport.h == 0 {
+            return None;
+        }
+        let across = (viewport.w as f32 / picture.w as f32).min(1.0);
+        let down = viewport.h as f32 / picture.h as f32;
+        (down < TALL_WHOLE && across >= 2.0 * down).then(|| Zoom {
+            factor: across.clamp(MIN_ZOOM, 1.0),
+        })
     }
 
     /// `wheel_notches` steps of [`ZOOM_STEP`] in (positive) or out, kept within
@@ -518,6 +538,15 @@ mod tests {
             MIN_ZOOM
         );
         assert_eq!(Zoom::fit(size(0, 0), size(1000, 1000)).factor, 1.0);
+        // A scrolling capture opens fitted to its width; ordinary pictures do not.
+        let width = |p, v| Zoom::fit_width(p, v).map(|z| z.factor);
+        assert_eq!(width(size(1280, 14_236), size(1600, 900)), Some(1.0));
+        assert_eq!(width(size(3200, 30_000), size(1600, 900)), Some(0.5));
+        assert_eq!(width(size(4000, 2000), size(1000, 1000)), None);
+        assert_eq!(width(size(1000, 4000), size(1000, 1000)), None);
+        // As wide as it is tall on screen: shown whole, as before.
+        assert_eq!(width(size(100_000, 100_000), size(1000, 1000)), None);
+        assert_eq!(width(size(0, 0), size(1000, 1000)), None);
     }
 
     #[test]

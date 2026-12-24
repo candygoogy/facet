@@ -481,6 +481,7 @@ pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
         zones_hint_shown => toml_u8,
         pin_hint_shown => toml_u8,
         pins => toml_bool,
+        scroll_max_height => |v: &u32| v.to_string(),
     );
     diff_fields!(edits, "recording", old.recording, new.recording;
         enabled => toml_bool,
@@ -931,6 +932,7 @@ mod tests {
         new.screenshots.zones_hint_shown = 3;
         new.screenshots.pin_hint_shown = 3;
         new.screenshots.pins = !old.screenshots.pins;
+        new.screenshots.scroll_max_height = 12_000;
         new.recording.enabled = !old.recording.enabled;
         new.recording.fps = 30;
         new.recording.system_sound = !old.recording.system_sound;

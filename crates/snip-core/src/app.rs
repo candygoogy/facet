@@ -102,6 +102,8 @@ use crate::overlay_window::{
 use crate::pin::{PinEvent, PinId, PinManager, PinOptions, PinRequest};
 use crate::prefix_warm::{self, PrefixWarm};
 use crate::preview_window::Preview;
+mod scroll;
+
 use crate::record_flow::{
     ALREADY_RUNNING, Ending, RECORDING_OFF, RecordOptions, RecordRefusal, RecordSelection,
     Recorder, VideoEvent,
@@ -2572,6 +2574,8 @@ pub struct App {
     data_dir: PathBuf,
     /// The screen recording: the helper, and where the recording is.
     recorder: Recorder,
+    /// The scrolling capture under way, if any ([`scroll`]).
+    scroll: Option<scroll::Running>,
     /// The clips a click on their notification can still open, newest last.
     clips: std::collections::VecDeque<(u64, PathBuf)>,
     /// The recording's corner card showing (or asked for, in a run without windows): its
@@ -2858,6 +2862,7 @@ impl App {
             notifier,
             kept: KeptCaptures::default(),
             session,
+            scroll: None,
             recorder: {
                 let mb = video_mailbox;
                 Recorder::new(
@@ -3431,6 +3436,8 @@ impl App {
             }
             Command::Pause => self.set_paused(true),
             Command::Resume => self.set_paused(false),
+            // A scrolling capture under way is kept first, and Core stays ([`scroll`]).
+            Command::Quit if self.scroll_active() => self.keep_scroll_before_quit(),
             // Each modified editor asks first; Core quits once they are answered, and a
             // cancel keeps it running.
             Command::Quit => self.ask_unsaved_editors(true),
@@ -3730,6 +3737,13 @@ impl App {
                 push_unique(h);
             }
         }
+        // A scrolling capture's bar and border, while they enter or leave.
+        for handles in self.scroll.iter().flat_map(scroll::Running::frame_waits) {
+            active = true;
+            for h in handles {
+                push_unique(h);
+            }
+        }
         for h in self.editors.iter().filter_map(Editor::frame_waits) {
             active = true;
             push_unique(h);
@@ -3834,6 +3848,7 @@ impl App {
                 self.tray_menu = None;
             }
         }
+        self.scroll_on_frame(signalled);
         if let Some((_, menu)) = &self.pin_menu {
             menu.on_frame(signalled);
             if !menu.is_open() {
@@ -4054,6 +4069,12 @@ impl App {
     pub fn shutdown(&mut self) {
         // A recording under way is finished and kept (at most a few seconds' wait).
         self.recorder.finish_for_quit();
+        // A scrolling capture under way cannot be kept here: its picture would open in an
+        // editor that is about to go (a forced end, or the session's). The log says so.
+        if self.scroll_active() {
+            warn!("scroll: Core ends during a run; the joined part is not kept");
+            self.tell_scroll(crate::scroll_session::Control::Cancel);
+        }
         self.sync_display_hold();
         let unsaved = self.editors.iter().filter(|e| e.is_modified()).count();
         if unsaved > 0 {
@@ -4201,6 +4222,9 @@ impl App {
             || self.tray_menu.as_ref().is_some_and(TrayMenuWindow::is_open)
             || self.pin_menu.as_ref().is_some_and(|m| m.1.is_open())
             || self.recorder.active()
+            // A scrolling capture: its bar and border draw with the renderer, and its
+            // frames come from a device on the renderer's graphics card.
+            || self.scroll.is_some()
     }
 
     /// Sets or kills [`IDLE_TRIM_TIMER`] as [`IdleTrim::on_turn`] says. Only a few fields
@@ -4526,7 +4550,8 @@ impl App {
     fn sync_key_routing(&mut self) {
         // During a recording's countdown or a pending game foreground acquisition, the hook
         // takes Esc only so Esc never reaches the game before ownership arrives.
-        let escape_only = self.recorder.counting_down()
+        let escape_only = self.scroll_active()
+            || self.recorder.counting_down()
             || self
                 .overlay
                 .as_ref()
@@ -4547,6 +4572,10 @@ impl App {
         // The pin setting can change without reinstalling the hook.
         if wanted && let Some(r) = &self.keys.routing {
             r.set_pins(self.settings.screenshots.pins);
+        }
+        // A scrolling capture takes plain Enter (Done) along with Esc, once its bar shows.
+        if let Some(r) = &self.keys.routing {
+            r.set_enter_too(self.scroll_takes_enter());
         }
         #[cfg(test)]
         let routing: Option<&dyn RouteKeys> = self
@@ -4575,6 +4604,22 @@ impl App {
     fn handle_event(&mut self, event: Event) {
         match event {
             Event::Trigger(t, hooked) => self.on_trigger_from(t, hooked),
+            // Esc throws a scrolling capture away (the hook routes Esc while it runs).
+            Event::OverlayKey(key)
+                if self.scroll_active()
+                    && key.vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 =>
+            {
+                info!("scroll: Esc");
+                self.tell_scroll(crate::scroll_session::Control::Cancel);
+            }
+            // Enter keeps it.
+            Event::OverlayKey(key)
+                if self.scroll_takes_enter()
+                    && key.vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0 =>
+            {
+                info!("scroll: Enter");
+                self.tell_scroll(crate::scroll_session::Control::Done);
+            }
             // Esc during the countdown throws the recording away (the hook routes the keys
             // while it runs).
             Event::OverlayKey(key)
@@ -4605,6 +4650,8 @@ impl App {
                 if reason == CloseReason::SessionLocked {
                     self.set_locked(true);
                 }
+                // A scrolling capture ends with what it has joined.
+                self.halt_scroll_for(reason);
                 // The user left: the capture would start at a moment nobody chose, over
                 // whatever is there after the return. A monitor change alone is no leaving.
                 if self.delay_pending
@@ -4743,13 +4790,18 @@ impl App {
     /// A capture is under way: the overlay is open or a delayed capture waits. A command
     /// line's capture works while paused; a key's does not (see `on_trigger`).
     fn busy(&self) -> bool {
-        self.delay_pending || self.overlay.as_ref().is_some_and(Overlay::is_open)
+        self.delay_pending
+            || self.overlay.as_ref().is_some_and(Overlay::is_open)
+            // A scrolling capture owns the screen's frames and the page until it ends.
+            || self.scroll_active()
     }
 
     /// A capture holds the keys and the windows: the overlay is open, or a recording runs
     ///. New settings wait for its end ([`App::apply`]).
     fn capture_in_progress(&self) -> bool {
-        self.overlay.as_ref().is_some_and(Overlay::is_open) || self.recorder.active()
+        self.overlay.as_ref().is_some_and(Overlay::is_open)
+            || self.recorder.active()
+            || self.scroll_active()
     }
 
     // ---------- Screen recording ----------
@@ -5837,6 +5889,7 @@ impl App {
         let delivered_now = !matches!(result, OverlayResult::Copy(..));
         match result {
             OverlayResult::Cancelled => {}
+            OverlayResult::Scroll(zone) => self.start_scroll(zone),
             OverlayResult::Record(selection) => {
                 // Before the recording's job is made from the settings.
                 if let Some(sound) = record_sound {
@@ -10596,6 +10649,89 @@ mod tests {
         app.on_command(delayed());
         app.handle_event(Event::CloseOverlay(CloseReason::DisplayChanged));
         assert!(app.delay_pending);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scrolling capture counts as busy and takes Enter while it runs. A lock ends it
+    /// with what it has joined: the run is told once, its line waits for the unlock (nothing
+    /// shows on the lock screen), and Facet is free again when the run says it is over. A
+    /// monitor change does the same; another window coming to the front does not.
+    #[test]
+    fn a_lock_ends_a_scrolling_capture_with_what_it_has_and_says_so_after_the_unlock() {
+        use crate::scroll_flow::End;
+        use crate::scroll_session::{Control, FAILED, HALTED, Outcome, ScrollEvent};
+        let zone = Rect {
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 700,
+        };
+        let ended = |says| {
+            ScrollEvent::Ended(Outcome {
+                end: End::Done,
+                picture: None,
+                says: Some(says),
+            })
+        };
+        let dir = app_test_path("scroll-lock");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = headless_app(&dir);
+        assert!(!app.busy());
+        let (running, heard) = scroll::Running::for_test(zone);
+        app.scroll = Some(running);
+        assert!(app.busy() && app.capture_in_progress() && app.scroll_takes_enter());
+
+        app.handle_event(Event::CloseOverlay(CloseReason::ForegroundChanged));
+        assert!(
+            heard.try_recv().is_err(),
+            "another window in front is no reason"
+        );
+        app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
+        assert_eq!(heard.try_recv(), Ok(Control::Halt));
+        assert!(heard.try_recv().is_err(), "told once");
+        // The session ends with what it joined and its line.
+        app.on_scroll_event(ended(HALTED));
+        assert!(!app.busy() && !app.scroll_takes_enter());
+        assert!(app.toasts_said.is_empty(), "nothing on the lock screen");
+        app.handle_event(Event::Unlocked);
+        assert_eq!(app.toasts_said, [HALTED]);
+
+        // The monitors changed, the display went off, the PC goes to sleep: the same.
+        for reason in [
+            CloseReason::DisplayChanged,
+            CloseReason::DisplayOff,
+            CloseReason::Suspending,
+            CloseReason::SessionDisconnected,
+            CloseReason::DesktopSwitched,
+        ] {
+            let (running, heard) = scroll::Running::for_test(zone);
+            app.scroll = Some(running);
+            app.handle_event(Event::CloseOverlay(reason));
+            assert_eq!(heard.try_recv(), Ok(Control::Halt), "{reason:?}");
+        }
+        // A run that broke (its thread panicked) ends like any other: Facet is free again
+        // and one line says so.
+        app.on_scroll_event(ended(FAILED));
+        assert!(!app.busy());
+        assert_eq!(app.toasts_said.last(), Some(&FAILED));
+
+        // Quit asked during a run: the run is told Done, and nothing is said yet. With a
+        // picture kept, one line says so and Core stays; with nothing joined (as here)
+        // there is nothing to keep, no line claims otherwise, and the quit goes ahead.
+        use crate::scroll_session::{NOTHING, QUIT_HELD};
+        assert_eq!(scroll::after_quit_asked(true), Some(QUIT_HELD));
+        assert_eq!(scroll::after_quit_asked(false), None);
+        let (running, heard) = scroll::Running::for_test(zone);
+        app.scroll = Some(running);
+        app.on_command(Command::Quit);
+        assert_eq!(heard.try_recv(), Ok(Control::Done));
+        assert!(!app.quit_requested());
+        assert!(!app.toasts_said.contains(&QUIT_HELD));
+        app.on_scroll_event(ended(NOTHING));
+        assert!(app.quit_requested());
+        assert_eq!(app.toasts_said.last(), Some(&NOTHING));
+        assert!(!app.toasts_said.contains(&QUIT_HELD));
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
