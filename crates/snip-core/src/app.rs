@@ -252,9 +252,6 @@ const SETTINGS_SECOND_LOOK: Duration = Duration::from_secs(1);
 /// The hidden window's timer that gives the renderer's memory back ([`idle_trim::DELAY`]
 /// after the last drawing).
 const IDLE_TRIM_TIMER: usize = 0x5352;
-/// The hidden window's timer that lets go of the last captures' staging textures while an
-/// editor or a recording keeps [`IDLE_TRIM_TIMER`] away ([`App::staging_trim`]).
-const STAGING_TRIM_TIMER: usize = 0x5355;
 
 /// How the screen is frozen: `snip_capture::freeze_quick_with_defer` in the product, with
 /// the Desktop Duplication sessions made ahead when there are any (a freeze that does not
@@ -2421,9 +2418,6 @@ pub struct App {
     warm_fs_check: Option<(Instant, isize, FullScreenCheck)>,
     /// When the renderer gives back the memory it keeps between drawings.
     idle_trim: IdleTrim,
-    /// When the staging textures the last captures left go while an editor is open or a
-    /// recording runs, which may be for hours: the idle trim's rule, without those two.
-    staging_trim: IdleTrim,
     /// When the Win+Shift prefix warms the overlay's first frame.
     prefix_warm: PrefixWarm,
     /// The open editor windows, each on its own picture ("Mark up").
@@ -2714,7 +2708,6 @@ impl App {
             warm: Warm::default(),
             warm_fs_check: None,
             idle_trim: IdleTrim::default(),
-            staging_trim: IdleTrim::default(),
             prefix_warm: PrefixWarm::default(),
             editors: Vec::new(),
             pins,
@@ -3972,8 +3965,6 @@ impl App {
             self.on_tool_timer();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == IDLE_TRIM_TIMER {
             self.on_idle_trim_timer();
-        } else if ours && msg.message == WM_TIMER && msg.wParam.0 == STAGING_TRIM_TIMER {
-            self.on_staging_trim_timer();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SESSION_TIMER {
             self.watch_the_session();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SETTINGS_TIMER {
@@ -4046,17 +4037,6 @@ impl App {
     /// Whether a window that draws with the renderer is open, or a capture or recording is
     /// under way ([`IdleTrim::on_turn`]).
     fn renderer_in_use(&self) -> bool {
-        self.capture_in_use() || self.long_use()
-    }
-
-    /// Whether an editor is open or a recording runs: they keep the idle trim away for as
-    /// long as they last, and read nothing back through the kept staging textures.
-    fn long_use(&self) -> bool {
-        !self.editors.is_empty() || self.recorder.active()
-    }
-
-    /// Whether a capture is under way or what it brings up still shows.
-    fn capture_in_use(&self) -> bool {
         // The overlay covers its lens; `reading`, the stage and `waiting` cover a picture
         // read back from the renderer's device and its copy, before the toast and card show.
         self.delay_pending
@@ -4069,61 +4049,38 @@ impl App {
                 .overlay
                 .as_ref()
                 .is_some_and(|o| o.is_open() || o.is_fading())
+            || !self.editors.is_empty()
             || self.preview.as_ref().is_some_and(Preview::is_open)
             || self.toast.as_ref().is_some_and(Toast::is_open)
             || self.tray_menu.as_ref().is_some_and(TrayMenuWindow::is_open)
             || self.pin_menu.as_ref().is_some_and(|m| m.1.is_open())
+            || self.recorder.active()
     }
 
-    /// Sets or kills [`IDLE_TRIM_TIMER`] and [`STAGING_TRIM_TIMER`] as [`IdleTrim::on_turn`]
-    /// says. Only a few fields are read here, after every message.
+    /// Sets or kills [`IDLE_TRIM_TIMER`] as [`IdleTrim::on_turn`] says. Only a few fields
+    /// are read here, after every message.
     fn schedule_idle_trim(&mut self) {
         let in_use = self.renderer_in_use();
         self.prefix_warm.on_turn(in_use, Instant::now);
         if self.renderer.is_none() {
             return;
         }
-        let idle = self.idle_trim.on_turn(in_use);
-        self.set_trim_timer(IDLE_TRIM_TIMER, idle);
-        let staging_in_use = self.staging_in_use();
-        let staging = self.staging_trim.on_turn(staging_in_use);
-        self.set_trim_timer(STAGING_TRIM_TIMER, staging);
-    }
-
-    /// Whether the kept staging textures are not [`App::staging_trim`]'s to let go of: a
-    /// capture may take them, or the idle trim does it.
-    fn staging_in_use(&self) -> bool {
-        self.capture_in_use() || !self.long_use()
-    }
-
-    /// Does to the trim timer `id` what its [`IdleTrim`] said.
-    fn set_trim_timer(&self, id: usize, timer: idle_trim::Timer) {
-        match timer {
+        match self.idle_trim.on_turn(in_use) {
             // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to
             // it. If it fails, the memory is only kept until the next idle turn's timer.
             idle_trim::Timer::Set => unsafe {
                 SetTimer(
                     Some(self.hwnd),
-                    id,
+                    IDLE_TRIM_TIMER,
                     idle_trim::DELAY.as_millis() as u32,
                     None,
                 );
             },
             // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
             idle_trim::Timer::Kill => unsafe {
-                let _ = KillTimer(Some(self.hwnd), id);
+                let _ = KillTimer(Some(self.hwnd), IDLE_TRIM_TIMER);
             },
             idle_trim::Timer::Keep => {}
-        }
-    }
-
-    /// [`STAGING_TRIM_TIMER`] ran out: no capture for [`idle_trim::DELAY`], so the staging
-    /// textures go although an editor or a recording goes on. Captures in a row keep them.
-    fn on_staging_trim_timer(&mut self) {
-        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
-        let _ = unsafe { KillTimer(Some(self.hwnd), STAGING_TRIM_TIMER) };
-        if self.staging_trim.on_timer(self.staging_in_use()) {
-            snip_capture::release_kept_staging();
         }
     }
 
@@ -4281,7 +4238,7 @@ impl App {
         let editor = Editor::open_with(picture, file, options)?;
         self.editors.push(editor);
         // An open editor keeps the idle trim away; it reads nothing back through them. Those
-        // of later captures go with [`App::staging_trim`].
+        // of later captures stay: the next one is faster with them.
         snip_capture::release_kept_staging();
         Ok(())
     }
@@ -11603,11 +11560,10 @@ mod tests {
         }
     }
 
-    /// An open editor keeps the idle trim away, for hours perhaps: the staging textures of
-    /// a capture taken meanwhile go once no other capture follows, and those of a lost
-    /// device at once.
+    /// The staging textures of a capture taken while an editor is open stay for the next
+    /// one, which is faster with them; those of a lost device go at once.
     #[test]
-    fn the_staging_textures_go_after_a_capture_while_an_editor_is_open() {
+    fn the_staging_textures_stay_for_the_next_capture_and_go_with_a_lost_device() {
         let dir = app_test_path("staging-trim");
         let mut app = headless_app(&dir);
         let renderer = Rc::new(Renderer::new(snip_render::Backend::Software).unwrap());
@@ -11629,21 +11585,11 @@ mod tests {
         app.delay_pending = true;
         app.schedule_idle_trim();
         read_a_capture_back(&renderer);
-        assert_eq!(snip_capture::kept_staging(&device), 1);
-        app.on_staging_trim_timer();
-        assert_eq!(
-            snip_capture::kept_staging(&device),
-            1,
-            "a capture is under way"
-        );
         app.delay_pending = false;
         app.schedule_idle_trim();
         app.on_idle_trim_timer();
-        app.on_staging_trim_timer();
-        assert_eq!(snip_capture::kept_staging(&device), 0, "after the capture");
+        assert_eq!(snip_capture::kept_staging(&device), 1, "for the next one");
 
-        read_a_capture_back(&renderer);
-        assert_eq!(snip_capture::kept_staging(&device), 1);
         renderer.simulate_device_lost();
         assert!(renderer.recover_if_lost().unwrap());
         app.follow_device();
