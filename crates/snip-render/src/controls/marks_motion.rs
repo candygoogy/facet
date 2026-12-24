@@ -1069,6 +1069,15 @@ impl CropMotion {
         }
     }
 
+    /// Windows' "Animation effects" turned `on` or off: turned off, the crop marks are
+    /// where they go at once.
+    pub fn set_enabled(&mut self, on: bool) {
+        self.enabled = on;
+        if !on {
+            self.since = None;
+        }
+    }
+
     /// The crop tool comes on (`true`) or goes at `now`.
     pub fn set(&mut self, on: bool, now: Instant) {
         if on == self.on {

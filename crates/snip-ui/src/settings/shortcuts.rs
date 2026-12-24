@@ -43,7 +43,7 @@ use crate::widgets::icon::glyph;
 use crate::widgets::info_bar::{InfoBar, Problem, Severity};
 use crate::widgets::keycaps::{Keycaps, ListeningField, keys_of, keys_of_shortcut};
 use crate::widgets::motion::{
-    Fold, InlineReveal, REVEAL, faded, glide, hover_state, kept, set_hover, transition,
+    Fold, InlineReveal, REVEAL, drop_in, faded, glide, hover_state, kept, set_hover, transition,
 };
 use crate::widgets::shortcut_recorder::{Recorder, RecorderEvent, RecorderState, conflicts};
 
@@ -54,7 +54,7 @@ const FADE_IN: Duration = crate::widgets::motion::FAST;
 pub(crate) const PRINT_SCREEN_TITLE: &str = "Use the Print screen key to open Facet";
 /// Its description.
 pub(crate) const PRINT_SCREEN_DESCRIPTION: &str = "Off leaves PrtScn to Windows";
-/// How long new keys take to drop into place.
+/// How long new keys take to drop into place, faded in on the way ([`drop_in`]).
 const KEYS_IN: Duration = crate::widgets::motion::FAST;
 
 /// Starts listening to keys for the recorder, each sent on the channel; the result stops it
@@ -695,8 +695,11 @@ fn summary(model: &Entity<Model>, m: &Model, cx: &App) -> AnyElement {
                     .child(caps)
                     .with_animation(
                         ("summary-caps-in", m.keys_changes as usize),
-                        Animation::new(KEYS_IN).with_easing(crate::widgets::motion::decelerate_at),
-                        |this, t| this.top(px(-SLIDE * (1.0 - t))).opacity(t),
+                        Animation::new(KEYS_IN),
+                        |this, t| {
+                            let (opacity, left) = drop_in(t, KEYS_IN);
+                            this.top(px(-SLIDE * left)).opacity(opacity)
+                        },
                     )
                     .into_any_element()
             } else {
@@ -995,8 +998,11 @@ fn shortcut_card(model: &Entity<Model>, m: &Model, which: Which, cx: &App) -> An
                     .child(caps)
                     .with_animation(
                         (which.caps_in_id(), m.keys_changes as usize),
-                        Animation::new(KEYS_IN).with_easing(crate::widgets::motion::decelerate_at),
-                        |this, t| this.top(px(-SLIDE * (1.0 - t))).opacity(t),
+                        Animation::new(KEYS_IN),
+                        |this, t| {
+                            let (opacity, left) = drop_in(t, KEYS_IN);
+                            this.top(px(-SLIDE * left)).opacity(opacity)
+                        },
                     )
                     .into_any_element()
             } else {

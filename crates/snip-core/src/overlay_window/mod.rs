@@ -91,6 +91,7 @@ mod keyboard;
 mod line;
 mod logging;
 mod loupe;
+mod magnet_motion;
 mod misclick;
 mod narrator;
 mod nudge;
@@ -1625,8 +1626,10 @@ enum SnapTrigger {
     /// Mouse button released: ignores speed, still respects Ctrl and arrow-nudge bypasses.
     Release,
 }
-/// Duration of the brief luminous lock-in pulse when a magnetic snap edge newly lands.
-const SNAP_PULSE_MS: f32 = 120.0;
+// The magnetic edges' fades, pulse and flight: the motion table's ([`magnet_motion`]).
+use magnet_motion::{
+    DRAG_FADE_IN_S, DRAG_FADE_OUT_S, Flight, HOVER_FADE_IN_S, HOVER_FADE_OUT_S, SNAP_PULSE_MS,
+};
 /// Acquire reach when hovering before a drag to catch start corners/edges, in DIPs.
 const START_SNAP_REACH_DIP: f32 = 5.0;
 /// Sticky release reach once locked onto a start corner/edge while hovering, in DIPs.
@@ -1644,23 +1647,14 @@ const HOVER_SNAP_SPEED_DIP_PER_S: f32 = 450.0;
 const DETENT_REARM_DIP: f32 = 12.0;
 /// Minimum interval between one-shot corner detents so closely packed corners never ping-pong.
 const DETENT_COOLDOWN: Duration = Duration::from_millis(200);
-/// Exponential smoothing time constant while gliding the viewfinder target between nearby
-/// corners/edges, in seconds (~50 ms to settle at 240 Hz).
-const HOVER_GLIDE_TAU_S: f32 = 0.016;
-/// Duration of the pre-drag L-corner viewfinder's smooth close-in fade, in seconds.
-const HOVER_FADE_IN_S: f32 = 0.085;
-/// Duration of the pre-drag L-corner viewfinder's smooth dissolve out, in seconds.
-const HOVER_FADE_OUT_S: f32 = 0.105;
-/// Duration of a dragged edge's luminous snap glow fade-in, in seconds.
-const DRAG_FADE_IN_S: f32 = 0.065;
-/// Duration of a dragged edge's luminous snap glow dissolve-out, in seconds.
-const DRAG_FADE_OUT_S: f32 = 0.090;
 
 /// Smooth 240 Hz animation state for the pre-drag magnetic corner viewfinder (native
 /// hardware cursor stays untouched and 0-latency at all times).
 struct HoverVisual {
     /// Smoothly gliding viewfinder position in virtual-desktop subpixels.
     pos: PointF,
+    /// Its flight to the corner of `ghost`: where `pos` comes from.
+    flight: Flight,
     /// Last stepped timestamp for frame-rate-independent smoothing.
     last_step: Instant,
     /// Viewfinder visibility (`0.0` hidden .. `1.0` fully closed-in and opaque).
@@ -1866,6 +1860,7 @@ impl MagneticState {
                     vis.presence = 1.0;
                 }
             } else if vis.releasing {
+                vis.pos = vis.flight.at(now);
                 vis.presence = (vis.presence - dt / HOVER_FADE_OUT_S).max(0.0);
                 if vis.presence <= 0.002 {
                     self.hover_visual = None;
@@ -1873,30 +1868,9 @@ impl MagneticState {
                     moving = true;
                 }
             } else {
-                let target_x = vis.ghost.corner.x as f32;
-                let target_y = vis.ghost.corner.y as f32;
-                let k = 1.0 - (-dt / HOVER_GLIDE_TAU_S).exp();
-                // Glide locked axes smoothly between neighboring targets; keep any unlocked
-                // axis tracking the pointer 1:1 with zero lag.
-                if vis.ghost.x.is_some() {
-                    vis.pos.x += (target_x - vis.pos.x) * k;
-                } else {
-                    vis.pos.x = target_x;
-                }
-                if vis.ghost.y.is_some() {
-                    vis.pos.y += (target_y - vis.pos.y) * k;
-                } else {
-                    vis.pos.y = target_y;
-                }
+                vis.pos = vis.flight.at(now);
                 vis.presence = (vis.presence + dt / HOVER_FADE_IN_S).min(1.0);
-                let dx = target_x - vis.pos.x;
-                let dy = target_y - vis.pos.y;
-                let settled = dx * dx + dy * dy <= 0.15 * 0.15 && vis.presence >= 0.998;
-                if settled {
-                    vis.pos = PointF {
-                        x: target_x,
-                        y: target_y,
-                    };
+                if vis.flight.landed(now) && vis.presence >= 0.998 {
                     vis.presence = 1.0;
                 } else {
                     moving = true;
@@ -2602,9 +2576,8 @@ impl Exit {
             return (None, false);
         };
         let elapsed = now.saturating_duration_since(m.since).as_secs_f32() * 1000.0;
-        let raw = (elapsed / snip_render::RECORD_MORPH_MS as f32).clamp(0.0, 1.0);
-        let t = snip_render::decelerate(raw);
-        let moving = raw < 1.0;
+        let t = snip_render::record_morph_share(elapsed);
+        let moving = elapsed < snip_render::RECORD_MORPH_MS as f32;
         (
             Some(snip_render::RecordMorph {
                 from: std::sync::Arc::clone(&m.from),
@@ -10878,6 +10851,10 @@ impl State {
             match &mut s.magnetic.hover_visual {
                 Some(vis) => {
                     vis.ghost = g;
+                    // A locked axis flies to its new target, an unlocked one stays on the
+                    // pointer 1:1 with zero lag.
+                    vis.flight
+                        .aim(g.corner, (g.x.is_some(), g.y.is_some()), now);
                     vis.releasing = false;
                     changed = true;
                 }
@@ -10887,6 +10864,7 @@ impl State {
                             x: snapped_pt.x as f32,
                             y: snapped_pt.y as f32,
                         },
+                        flight: Flight::new(snapped_pt, now),
                         last_step: now,
                         presence: if s.animations { 0.0 } else { 1.0 },
                         ghost: g,

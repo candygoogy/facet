@@ -1211,9 +1211,11 @@ impl Home {
     }
 
     /// The InfoBar of the moment: Core can't be reached, or the shortcuts are paused (and
-    /// sliding away once resumed). One value from 0 to 1 says how far it is there: it comes
-    /// down 8 px into place as it fades in (167 ms, decelerate) and goes up 8 px as it fades
-    /// out (167 ms, linear), and called back on the way it turns from where it got to.
+    /// sliding away once resumed). It comes down 8 px into place and goes up 8 px as it
+    /// leaves, over 167 ms, fading evenly over 83 ms ([`MOVING_FADE`]) both ways; called back
+    /// on the way, each turns from where it got to.
+    ///
+    /// [`MOVING_FADE`]: crate::widgets::motion::MOVING_FADE
     fn bar(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         let current = self.current_bar();
         let policy = if current.is_some() {
@@ -1225,6 +1227,13 @@ impl Home {
             "home-info-bar",
             if current.is_some() { 1.0_f32 } else { 0.0 },
             policy,
+            window,
+            cx,
+        );
+        let faded_in = transition(
+            "home-info-bar-fade",
+            if current.is_some() { 1.0_f32 } else { 0.0 },
+            Transition::new(crate::widgets::motion::MOVING_FADE),
             window,
             cx,
         );
@@ -1259,7 +1268,7 @@ impl Home {
             }
             (Some(now), None) => self.bar_view(now, true, cx).into_any_element(),
             // No bar is due: the last one slides away, taking no input.
-            (None, _) if shown > 0.0 => self
+            (None, _) if faded_in > 0.0 => self
                 .bar_view(self.bar_last.clone()?, false, cx)
                 .into_any_element(),
             (None, _) => return None,
@@ -1267,8 +1276,8 @@ impl Home {
         Some(
             div()
                 .debug_selector(|| INFO_BAR_SELECTOR.into())
-                .when(shown < 1.0, |this| {
-                    this.opacity(shown).top(px(-BAR_SLIDE * (1.0 - shown)))
+                .when(shown < 1.0 || faded_in < 1.0, |this| {
+                    this.opacity(faded_in).top(px(-BAR_SLIDE * (1.0 - shown)))
                 })
                 .child(content)
                 .into_any_element(),

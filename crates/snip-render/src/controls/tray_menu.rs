@@ -724,6 +724,12 @@ pub struct TrayMenuView<'a> {
     /// The header's second line, 0.0 "Shortcuts are paused" to 1.0 "Shortcuts are on": they
     /// cross-fade when the switch turns.
     pub line: f32,
+    /// How the switch looks while it moves ([`crate::SwitchMotion`]); `None`: from
+    /// [`TrayMenuView::switch`] and the header's look.
+    pub knob: Option<SwitchLook>,
+    /// The pin menu's opacity slider's thumb, its accent centre's radius in DIPs while it
+    /// grows or shrinks; `None`: the size of its state ([`pin_opacity_thumb_state`]).
+    pub thumb: Option<f32>,
     /// The rows still blending out of an old look ([`TrayMenu::row_state`],
     /// [`crate::row_pace`]): each with the look it blends from and how far, 0.0 to 1.0. A
     /// row lights at once and fades out.
@@ -945,12 +951,26 @@ fn paint_header(
         right: r.right - px(HEADER_INSET),
         bottom: top + th,
     };
-    let look = SwitchLook {
+    let look = view.knob.unwrap_or(SwitchLook {
         on: view.switch,
+        fill: view.switch,
         hover: lit,
         press: pressed,
-    };
+    });
     paint_switch(p, track, look, view.accent, view.dark, scale);
+}
+
+/// The look of the pin menu's opacity slider's thumb: pressed while dragged, hovered while
+/// its row is lit. Its accent centre grows and shrinks over [`crate::BUTTON_BLEND`] as
+/// every slider's ([`TrayMenuView::thumb`]).
+pub fn pin_opacity_thumb_state(m: &TrayMenu) -> ControlState {
+    if m.dragging {
+        ControlState::Pressed
+    } else if m.highlight == Some(TrayItem::PinOpacity) {
+        ControlState::Hovered
+    } else {
+        ControlState::Normal
+    }
 }
 
 /// The pin menu's opacity row `r` past its label: the slider (the flyouts' look) and the
@@ -960,14 +980,10 @@ fn paint_opacity(p: &mut Painter<'_>, view: &TrayMenuView<'_>, r: RectF, ink: [u
     let Some(s) = m.opacity else { return };
     let scale = m.scale_percent;
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
-    let state = if m.dragging {
-        ControlState::Pressed
-    } else if m.highlight == Some(TrayItem::PinOpacity) {
-        ControlState::Hovered
-    } else {
-        ControlState::Normal
-    };
-    let parts = slider_parts(&s, thumb_centre_px(thumb_centre_dip(state), scale));
+    let radius = view
+        .thumb
+        .unwrap_or_else(|| thumb_centre_dip(pin_opacity_thumb_state(m)));
+    let parts = slider_parts(&s, thumb_centre_px(radius, scale));
     paint_slider(p, &parts, view.accent, view.dark, scale);
     let value = RectF {
         left: r.right - px(CAPS_INSET) - px(OPACITY_VALUE),

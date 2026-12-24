@@ -974,7 +974,7 @@ fn a_bar_going_away_takes_no_clicks_with_and_without_animations(cx: &mut TestApp
     a_bar_going_away_takes_no_clicks(true, "bar-away-off", cx);
 }
 
-/// Where the InfoBar's top is now (it slides with its opacity, both from one value).
+/// Where the InfoBar's top is now.
 fn bar_top(cx: &mut VisualTestContext) -> f32 {
     let bar = cx
         .debug_bounds(home::INFO_BAR_SELECTOR)
@@ -982,8 +982,8 @@ fn bar_top(cx: &mut VisualTestContext) -> f32 {
     f32::from(bar.origin.y)
 }
 
-/// The paused bar, sent away and called back halfway, turns from where it got to: no jump
-/// in its opacity (its slide is drawn from the same value, so the slide shows it).
+/// The paused bar, sent away and called back halfway through its fade, turns from where it
+/// got to: no jump. Sent away for good, it is gone once faded out, after 83 ms.
 #[gpui::test]
 fn an_info_bar_called_back_halfway_turns_without_a_jump(cx: &mut TestAppContext) {
     let core = FakeCore::start();
@@ -993,10 +993,10 @@ fn an_info_bar_called_back_halfway_turns_without_a_jump(cx: &mut TestAppContext)
     draw(cx);
     let at_rest = bar_top(cx);
 
-    // Resumed: the bar leaves; halfway through its 167 ms it is called back (paused again).
+    // Resumed: the bar leaves; halfway through its fade it is called back (paused again).
     core.paused.store(false, Ordering::Relaxed);
     click_control(cx, home::RESUME_SELECTOR);
-    cx.executor().advance_clock(Duration::from_millis(83));
+    cx.executor().advance_clock(Duration::from_millis(41));
     draw(cx);
     let halfway = bar_top(cx);
     assert!(
@@ -1018,6 +1018,12 @@ fn an_info_bar_called_back_halfway_turns_without_a_jump(cx: &mut TestAppContext)
     cx.executor().advance_clock(Duration::from_millis(400));
     draw(cx);
     assert!((bar_top(cx) - at_rest).abs() < 0.01);
+
+    core.paused.store(false, Ordering::Relaxed);
+    click_control(cx, home::RESUME_SELECTOR);
+    cx.executor().advance_clock(Duration::from_millis(90));
+    draw(cx);
+    assert!(cx.debug_bounds(home::INFO_BAR_SELECTOR).is_none(), "gone");
 }
 
 /// While the two-line "Shortcuts are paused" InfoBar is visible at Home's default height, the

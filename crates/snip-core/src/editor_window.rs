@@ -273,8 +273,7 @@ const AUTO_COPY_HOLD: Duration = Duration::from_millis(200);
 /// How long after the last wheel message a burst of them is over.
 const WHEEL_SETTLE: Duration = Duration::from_millis(120);
 /// How long a zoom from the buttons, their keys or Fit takes to glide to where it lands,
-/// on [`snip_render::decelerate`]: the wheel and the
-/// slider stay at once.
+/// on [`snip_render::glide`]: the wheel and the slider stay at once.
 const ZOOM_GLIDE: Duration = Duration::from_millis(snip_geometry::design::motion::FAST_MS);
 
 /// A zoom gliding to the window's zoom and pan ([`ZOOM_GLIDE`]): the zoom and pan it
@@ -745,6 +744,8 @@ struct State {
     /// sets it ([`State::frame_now`]).
     #[cfg(test)]
     frame_clock: Option<Instant>,
+    /// The frame being made: the one time all of it is worked out at ([`State::frame_now`]).
+    frame_time: Option<Instant>,
     /// `collect_changes()` was deferred during a `driven()` drag so 1-8 kHz input does not
     /// re-hash `shown_now()` until the swap chain's next frame signal.
     schedule_pending: bool,
@@ -879,7 +880,7 @@ struct State {
     toast_scenes: usize,
     /// The unsaved-changes question while it asks ([`State::ask_unsaved`]).
     question: Option<unsaved::Question>,
-    /// The question showing, opening, or answered and fading out ([`snip_render::FLYOUT`]).
+    /// The question showing, opening, or answered and fading out ([`snip_render::DIALOG`]).
     question_motion: Appearing<Bar>,
     /// Its buttons blending into their hover and press looks.
     question_looks: BarLooks,
@@ -1274,6 +1275,7 @@ impl Editor {
             pacer_clock: None,
             #[cfg(test)]
             frame_clock: None,
+            frame_time: None,
             schedule_pending: false,
             frame_in_hand: false,
             wheeled: false,
@@ -1351,7 +1353,7 @@ impl Editor {
             #[cfg(test)]
             toast_scenes: 0,
             question: None,
-            question_motion: Appearing::new(snip_render::FLYOUT, animations, unsaved::same),
+            question_motion: Appearing::new(snip_render::DIALOG, animations, unsaved::same),
             question_looks: BarLooks::new(animations),
             question_backdrop: snip_render::Backdrop::new(0.0),
             scan_glow: None,
@@ -2138,7 +2140,7 @@ impl State {
         let to = (self.zoom, self.pan);
         let Some(g) = self.zoom_glide else { return to };
         let t = now.saturating_duration_since(g.since).as_secs_f32() / ZOOM_GLIDE.as_secs_f32();
-        glide_view(g.from, to, snip_render::decelerate(t.min(1.0)))
+        glide_view(g.from, to, snip_render::glide(t.min(1.0)))
     }
 
     /// Whether a zoom still glides at `now`.
@@ -2289,6 +2291,7 @@ impl State {
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
                 if msg == WM_SETTINGCHANGE {
                     self.hover_time_ms = snip_win::mouse_hover_time().as_millis() as u32;
+                    self.animations_changed(snip_win::animations_enabled());
                 }
                 let contrast = snip_render::contrast::heard(msg, &mut self.contrast_seen);
                 if contrast || snip_win::is_theme_change(msg, lp.0) {
@@ -5149,6 +5152,40 @@ impl State {
         }
     }
 
+    /// Windows' "Animation effects" is `on` (read again when a setting changed): turned
+    /// off, everything that moves is where it was going at once and nothing asks for
+    /// frames; turned on, nothing replays.
+    fn animations_changed(&mut self, on: bool) {
+        if on == self.animations {
+            return;
+        }
+        self.animations = on;
+        self.crop_motion.set_enabled(on);
+        self.chip_copies.set_enabled(on);
+        self.flyout_motion.set_enabled(on);
+        self.row_looks.set_enabled(on);
+        self.flyout_looks.set_enabled(on);
+        self.tip_motion.set_enabled(on);
+        self.zoom_chip_motion.set_enabled(on);
+        self.words_motion.set_enabled(on);
+        self.chips_motion.set_enabled(on);
+        self.row_motion.set_enabled(on);
+        self.question_motion.set_enabled(on);
+        self.question_looks.set_enabled(on);
+        if let Some(p) = &mut self.picker {
+            p.motion.set_enabled(on);
+        }
+        if !on {
+            self.zoom_glide = None;
+            self.picker_leaving = None;
+            if self.picker.is_none() {
+                self.picker_scene = None;
+            }
+        }
+        self.whole = true;
+        self.schedule();
+    }
+
     fn theme_changed(&mut self) {
         self.acrylic_changed();
         self.dark = snip_win::is_dark_mode();
@@ -5236,7 +5273,7 @@ impl State {
             self.parts.push(t.area());
         }
         self.toast = Some(ShownToast {
-            since: Instant::now(),
+            since: self.frame_now(),
             kind,
             text,
             measured: (measured, self.scale),
@@ -5262,10 +5299,11 @@ impl State {
     /// A flyout or a menu opened: the toast showing gives way, the Windows way, fading out
     /// at once over Fluent's fast 167 ms without moving ([`bar_toast`]).
     fn dismiss_toast(&mut self) {
+        let now = self.frame_now();
         if let Some(t) = &mut self.toast
             && t.dismissed.is_none()
         {
-            t.dismissed = Some(Instant::now());
+            t.dismissed = Some(now);
             self.toast_frame();
         }
     }
@@ -5478,7 +5516,7 @@ impl State {
         };
         let (text, at) = t.measured;
         let text = text.rescaled(at, self.scale);
-        let since = t.since.elapsed();
+        let since = self.frame_now().saturating_duration_since(t.since);
         let dismissed = t.dismissed.map(|d| d.saturating_duration_since(t.since));
         bar_toast(
             anchor,
@@ -5497,7 +5535,8 @@ impl State {
     /// frame without it, one that holds for its timer.
     fn toast_frame(&mut self) {
         let Some(t) = &self.toast else { return };
-        let (since, hold) = (t.since.elapsed(), t.kind.hold());
+        let since = self.frame_now().saturating_duration_since(t.since);
+        let hold = t.kind.hold();
         let dismissed = t.dismissed.map(|d| d.saturating_duration_since(t.since));
         let Some(shown) = self.toast_shown() else {
             self.toast = None;
@@ -5670,15 +5709,17 @@ impl State {
         Instant::now()
     }
 
-    /// Now, for a frame's motion (what fades, and whether the next frame is needed): the real
-    /// clock, or in a test the time it set, so a fade's tests don't depend on how fast the
-    /// machine paints.
+    /// Now, for a frame's motion (what fades, and whether the next frame is needed). One time
+    /// for the whole of a frame: were it read again to decide whether another is needed, a
+    /// motion ending between the two would stop at a frame that fell short of its end.
+    /// Outside a frame the real clock, or in a test the time it set, so a fade's tests don't
+    /// depend on how fast the machine paints.
     fn frame_now(&self) -> Instant {
         #[cfg(test)]
         if let Some(now) = self.frame_clock {
             return now;
         }
-        Instant::now()
+        self.frame_time.unwrap_or_else(Instant::now)
     }
 
     /// Collects what changed since the last frame and paints it now if the display can
@@ -5895,15 +5936,11 @@ impl State {
         } else {
             self.pinned_scene = None;
         }
-        if now.flyout.is_none() {
-            if !self.flyout_motion.running(Instant::now()) {
-                self.flyout_scene = None;
-            }
-        } else if opened {
+        if opened {
             // Any flyout or menu opening takes the toast's place (the Windows way).
             self.dismiss_toast();
             self.prepare_flyout();
-        } else if self.scene_stale() {
+        } else if now.flyout.is_some() && self.scene_stale() {
             // What lies under it changed (a drawing restyled by its slider): its acrylic
             // is made again.
             self.make_flyout_scene();
@@ -5911,8 +5948,13 @@ impl State {
                 self.parts.push(grow(f.rect, reach));
             }
         }
+        let time = self.frame_now();
         self.flyout_motion
-            .update_flyout(self.markup.flyout.as_ref(), Instant::now());
+            .update_flyout(self.markup.flyout.as_ref(), time);
+        // Only once it has begun to leave: one that had settled open was not moving before.
+        if now.flyout.is_none() && !self.flyout_motion.running(time) {
+            self.flyout_scene = None;
+        }
         if let Some(last) = self.last.take() {
             if now.bar != last.bar {
                 for b in [&now.bar, &last.bar].into_iter().flatten() {
@@ -6155,6 +6197,7 @@ impl State {
             .is_some_and(|p| p.iter().all(|r| r.intersect(&bounds).is_none()));
         self.frame_in_hand = skipped_present && had_signal;
         let now = self.frame_now();
+        self.frame_time = Some(now);
         let tracing = self.trace.is_some();
         let paint_start_qpc = tracing.then(vblank_guard::qpc_now);
         let trace_kind = tracing.then(|| self.trace_kind_at(now));
@@ -6456,6 +6499,7 @@ impl State {
             }
         }
         self.was_animating = self.deferred;
+        self.frame_time = None;
         presented
     }
 
@@ -6468,7 +6512,7 @@ impl State {
     /// open (or with none).
     fn flyout_appear(&self) -> Option<snip_render::Appear> {
         self.markup.flyout.as_ref()?;
-        self.flyout_motion.live(Instant::now())
+        self.flyout_motion.live(self.frame_now())
     }
 
     /// The area under the open flyout its acrylic reads: the flyout grown by the blur's
@@ -6629,7 +6673,7 @@ impl State {
             Some(p) => p.iter().filter_map(|r| r.intersect(&client)).collect(),
             None => vec![client],
         };
-        let now = Instant::now();
+        let now = self.frame_now();
         let frame = CanvasFrame {
             now,
             objects: paint_list(
@@ -6981,7 +7025,7 @@ impl State {
         }
         // A flyout that closed fades out and slides back, over its acrylic while no other
         // flyout has taken it.
-        if let Some((g, t)) = self.flyout_motion.ghost(Instant::now())
+        if let Some((g, t)) = self.flyout_motion.ghost(self.frame_now())
             && area.intersect(&grow(g.rect, reach)).is_some()
         {
             let scene = self
@@ -7011,7 +7055,7 @@ impl State {
                 Some(a) => Motion::flyout_appearing(a),
                 None => Motion::SETTLED,
             };
-            self.flyout_looks.add_to(&mut motion, Instant::now());
+            self.flyout_looks.add_to(&mut motion, self.frame_now());
             let scene = self
                 .flyout_scene
                 .as_ref()
@@ -7037,7 +7081,7 @@ impl State {
         {
             paint_magnifier(p, m, cells, self.dark, &self.backdrop);
         }
-        let now = Instant::now();
+        let now = self.frame_now();
         if let Some((t, a)) = self.tip_motion.ghost(now)
             && area.intersect(&grow(t.rect, reach)).is_some()
         {
@@ -8211,8 +8255,8 @@ mod tests {
             assert!(s.glow_at(started + snip_render::SCAN_GLOW_DELAY).is_some());
             started
         };
-        // Answered late (as if 300 ms had passed): the glow fades out over the words.
-        e.state.borrow_mut().scan_glow = Some((started - Duration::from_millis(300), None));
+        // Answered late, 300 ms on by the frames' clock: the glow fades out over the words.
+        e.state.borrow_mut().frame_clock = Some(started + Duration::from_millis(300));
         answer(&job, reply, hello_world(), Vec::new());
         let s = e.state.borrow();
         let (_, fading) = s.scan_glow.expect("fading out");
@@ -8222,6 +8266,7 @@ mod tests {
         drop(s);
         // A quick scan: answered at once, nothing glows.
         let e = animated_editor_with_text(true);
+        e.state.borrow_mut().frame_clock = Some(started);
         let (job, reply) = scan(&e);
         answer(&job, reply, hello_world(), Vec::new());
         assert!(e.state.borrow().scan_glow.is_none());
@@ -9694,6 +9739,33 @@ mod tests {
         assert!(s.zoom_glide.is_none());
     }
 
+    /// A zoom glides on Windows 11's point-to-point curve, frame by frame at 60 and 240 Hz:
+    /// under way on the first frame, never back, there at 167 ms.
+    #[test]
+    fn a_zoom_glides_on_the_point_to_point_curve() {
+        let e = animated_editor_with_text(true);
+        let mut s = e.state.borrow_mut();
+        let from = s.zoom.factor;
+        s.key(EditorKey::ZoomIn);
+        let (since, to) = (s.zoom_glide.unwrap().since, s.zoom.factor);
+        for hz in [60_u32, 240] {
+            let mut last = from;
+            for n in 1..=hz / 6 {
+                let t = n as f32 / hz as f32;
+                let f = s.shown_view_at(since + Duration::from_secs_f32(t)).0.factor;
+                let e = snip_render::cubic_bezier(0.55, 0.55, 0.0, 1.0, (t / 0.167).min(1.0));
+                let want = from * (to / from).powf(e);
+                assert!(
+                    (f - want).abs() < 1e-3 * want,
+                    "{hz} Hz {n}: {f} for {want}"
+                );
+                assert!(f > last || f == to, "{hz} Hz {n}: {last} then {f}");
+                last = f;
+            }
+        }
+        assert_eq!(s.shown_view_at(since + ZOOM_GLIDE).0.factor, to);
+    }
+
     /// Entering the crop tool on a cropped picture glides to the whole picture fitted: the
     /// glide starts with the kept part where it showed (its top-left on the same window
     /// point), though the pan now places the whole picture's; Apply glides back the same
@@ -10051,6 +10123,17 @@ mod tests {
             assert!(leaving.bar_ghost(now + snip_render::CLOSE).is_none());
             assert!(s.picker_scene.is_some() || !s.acrylic, "over its acrylic");
         }
+        // "Animation effects" off meanwhile: it is gone at once, its acrylic with it.
+        {
+            let gone = animated_editor_with_text(true);
+            click(&gone, ColorPick);
+            gone.state.borrow_mut().paint_now().unwrap();
+            click(&gone, Back);
+            let mut s = gone.state.borrow_mut();
+            assert!(s.picker_leaving.is_some() && s.picker_scene.is_some());
+            s.animations_changed(false);
+            assert!(s.picker_leaving.is_none() && s.picker_scene.is_none());
+        }
         // Opened again while it fades: it comes back from there, not from nothing.
         let reopened = Instant::now();
         click(&e, ColorPick);
@@ -10111,22 +10194,30 @@ mod tests {
         }
     }
 
-    /// A flyout that closes fades out and slides back over 167 ms, gone for input at once;
-    /// at once with Windows' "Animation effects" off.
+    /// A flyout that closes fades out as it slides back, gone for input at once, over its
+    /// acrylic until it has, closed while it still opens or once it has settled (its
+    /// acrylic went before its fade began); at once with Windows' "Animation effects" off.
     #[test]
     fn a_closed_flyout_fades_out_before_its_acrylic_goes() {
         use std::time::Instant;
-        for on in [true, false] {
+        for (on, settled) in [(true, false), (true, true), (false, false)] {
             let e = animated_editor(on);
             click(&e, ControlId::Pen);
             click(&e, ControlId::Pen);
             assert_eq!(e.flyout(), Some(FlyoutKind::Pen));
             e.state.borrow_mut().paint_now().unwrap();
+            if settled {
+                std::thread::sleep(snip_render::FLYOUT_OPEN);
+                let mut s = e.state.borrow_mut();
+                s.paint_now().unwrap();
+                assert!(!s.flyout_motion.running(Instant::now()), "settled open");
+            }
             press_key(&e, VK_ESCAPE.0);
             assert_eq!(e.flyout(), None);
             let mut s = e.state.borrow_mut();
-            s.paint_now().unwrap();
+            // The frame's own time, however long it takes to paint.
             let now = Instant::now();
+            s.paint_now().unwrap();
             let ghost = s.flyout_motion.ghost(now).map(|(f, _)| f.kind);
             assert_eq!(ghost, on.then_some(FlyoutKind::Pen));
             assert_eq!(
@@ -10134,7 +10225,8 @@ mod tests {
                 on && s.acrylic,
                 "kept while it fades"
             );
-            assert!(s.flyout_motion.ghost(now + snip_render::CLOSE).is_none());
+            let gone = Instant::now() + snip_render::CLOSE;
+            assert!(s.flyout_motion.ghost(gone).is_none());
         }
     }
 
@@ -11868,5 +11960,82 @@ mod tests {
             "genuine due cooldown wake must still present"
         );
         send(&e, WM_LBUTTONUP, 0, p5);
+    }
+
+    /// An opening flyout and a toast coming in end at a frame that shows them whole: all of
+    /// a frame, what it paints and whether another follows, is worked out at one time. The
+    /// frames' clock runs an hour ahead here, so anything of a frame that read the real one
+    /// would never move.
+    #[test]
+    fn an_opening_flyout_and_a_toast_come_to_rest_whole() {
+        const HOUR: Duration = Duration::from_secs(3_600);
+        let e = animated_editor(true);
+        let clock = std::cell::Cell::new(Instant::now() + HOUR);
+        let picture = || {
+            let s = e.state.borrow();
+            let size = s.target.as_ref().unwrap().size();
+            let mut whole = s.renderer.offscreen(size).unwrap();
+            s.paint_into(&mut whole, None).unwrap();
+            whole.read_back().unwrap()
+        };
+        for toast in [false, true] {
+            snip_render::assert_last_frame_is_settled(
+                if toast {
+                    "the editor's toast"
+                } else {
+                    "the editor's flyout"
+                },
+                Duration::from_secs(1),
+                &(1.0, 1.0),
+                || {
+                    // Each run its own ten seconds, the one before long over.
+                    clock.set(clock.get() + Duration::from_secs(10));
+                    e.state.borrow_mut().frame_clock = Some(clock.get());
+                    if toast {
+                        let mut s = e.state.borrow_mut();
+                        s.toast = None;
+                        s.show_toast(ToastKind::Note, "There was no text detected".into());
+                    } else {
+                        if e.flyout().is_some() {
+                            press_key(&e, VK_ESCAPE.0);
+                            e.state.borrow_mut().paint_now().unwrap();
+                            clock.set(clock.get() + Duration::from_secs(1));
+                            e.state.borrow_mut().frame_clock = Some(clock.get());
+                            e.state.borrow_mut().paint_now().unwrap();
+                        }
+                        click(&e, ControlId::Pen);
+                        if e.flyout().is_none() {
+                            click(&e, ControlId::Pen);
+                        }
+                        assert_eq!(e.flyout(), Some(FlyoutKind::Pen));
+                    }
+                    (true, clock.get())
+                },
+                |first, now| {
+                    let mut s = e.state.borrow_mut();
+                    s.frame_clock = Some(now);
+                    if !std::mem::take(first) && !s.deferred {
+                        return None;
+                    }
+                    s.paint_now().unwrap();
+                    Some(if toast {
+                        let t = s.toast_shown().unwrap();
+                        assert!(t.opacity < 255 || t.offset == 0);
+                        (f32::from(t.opacity) / 255.0, 1.0)
+                    } else {
+                        s.flyout_appear()
+                            .map_or((1.0, 1.0), |a| (a.opacity, a.slide))
+                    })
+                },
+            );
+            // And so it paints: as with "Animation effects" off.
+            let last = picture();
+            e.state.borrow_mut().animations_changed(false);
+            assert!(picture() == last, "toast: {toast}");
+            e.state.borrow_mut().animations_changed(true);
+            if !toast {
+                press_key(&e, VK_ESCAPE.0);
+            }
+        }
     }
 }
