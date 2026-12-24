@@ -68,6 +68,14 @@ struct Fake {
     restless: bool,
     /// The user holds Ctrl from the first to the second moment.
     ctrl: Option<(Instant, Instant)>,
+    /// The step (counted from 1) that stalls, and for how long.
+    stall: Option<(usize, Duration)>,
+    /// While a step stalls: until when, what the report says, and what the window shows.
+    stalled: Option<(Instant, f64, f64)>,
+    /// No report is answered in time from the first to the second moment.
+    silent: Option<(Instant, Instant)>,
+    /// The report stands one row short of the end for this long, the window at the end.
+    late_end: Duration,
 }
 
 impl Fake {
@@ -107,6 +115,10 @@ impl Fake {
             covered_frames: 0,
             restless: false,
             ctrl: None,
+            stall: None,
+            stalled: None,
+            silent: None,
+            late_end: Duration::ZERO,
         }
     }
 
@@ -165,7 +177,10 @@ impl Fake {
 impl Page for Fake {
     fn read(&mut self) -> Result<ScrollReport, ReportError> {
         self.pass(3);
-        if self.silent_from.is_some_and(|t| self.now.get() >= t) {
+        let now = self.now.get();
+        if self.silent_from.is_some_and(|t| now >= t)
+            || self.silent.is_some_and(|(a, b)| (a..b).contains(&now))
+        {
             return Err(ReportError::TimedOut);
         }
         if self.breaks_from.is_some_and(|t| self.now.get() >= t) {
@@ -176,8 +191,17 @@ impl Page for Fake {
         }
         self.settle();
         let total = self.rows.len() as f64;
+        let said = self
+            .stalled
+            .filter(|s| self.now.get() < s.0)
+            .map_or(self.position, |s| s.1);
+        let late = self.position >= self.extent()
+            && self
+                .changed
+                .is_some_and(|(at, _)| self.now.get() < at + self.late_end);
+        let said = if late { said - 1.0 } else { said };
         let crop = self.crop();
-        let top = self.position as i32;
+        let top = said as i32;
         let parts = self
             .images
             .iter()
@@ -198,7 +222,7 @@ impl Page for Fake {
         Ok(ScrollReport {
             owner: 1,
             rect: crop,
-            percent: self.position / self.extent() * 100.0,
+            percent: said / self.extent() * 100.0,
             view: H as f64 / total * 100.0,
             parts,
             truncated: false,
@@ -213,6 +237,10 @@ impl Page for Fake {
             Some((at, old)) if self.now.get() < at + self.paint_lag => old,
             _ => self.position,
         };
+        let painted = self
+            .stalled
+            .filter(|s| self.now.get() < s.0)
+            .map_or(painted, |s| s.2);
         let top = painted as usize;
         let mut frame = self.rows[top..top + H].concat();
         if self.cover_at_end.is_some()
@@ -283,6 +311,16 @@ impl Page for Fake {
                 Duration::from_millis(200),
             ),
         });
+        if let Some((step, stays)) = self.stall
+            && self.plans.len() == step
+            && let Some((_, from, to, _)) = self.moving
+        {
+            // The report stands just inside the step, the window shows the page further
+            // on, and both stay so until the rest of the step comes at once.
+            let until = now + stays;
+            self.moving = Some((until, from, to, Duration::ZERO));
+            self.stalled = Some((until, from + 20.0, from + 90.0));
+        }
         Ok(())
     }
 }
@@ -1277,4 +1315,60 @@ fn a_key_that_changes_the_wheel_is_waited_out_however_long_it_is_held() {
     assert_eq!(ran.events, [KEY_WAITING]);
     assert_eq!(ran.modes, [Mode::Auto], "the page stays Facet's to scroll");
     assert_eq!(picture_of(ran, &page), 2000);
+}
+
+/// A step of Facet's own that stalls part of the way on a busy PC (seen on real Edge, and
+/// what ended `cookie` in the page set): the report stands a few pixels into the step, the
+/// window shows the page further on, and both hold still for longer than a settled page
+/// needs. That frame is no place to join at, and the rest of the step is not the user's
+/// doing. The run looks longer and goes on, whether the notch is known yet or not.
+#[test]
+fn a_step_that_stalls_part_of_the_way_is_waited_for() {
+    for step in [1, 2, 6] {
+        let now = clock();
+        let mut page = Fake::new(2000, &now, 2000);
+        page.stall = Some((step, Duration::from_millis(700)));
+        // Done only for a run that would otherwise wait for the user for ever.
+        let ran = go(&mut page, &[(90_000, Control::Done)], true, 30_000);
+        assert_eq!(ran.outcome.end, End::Bottom, "step {step}");
+        assert_eq!(
+            ran.modes,
+            [Mode::Auto],
+            "step {step}: nobody took the page over"
+        );
+        assert!(ran.events.is_empty(), "step {step}: {:?}", ran.events);
+        assert_eq!(picture_of(ran, &page), 2000, "step {step}");
+    }
+}
+
+/// A busy app that answers no report for a while (Edge does that when its process gets no
+/// time for half a second) is waited for: the run goes on where it was. One that stays
+/// silent still ends it (`an_app_that_answers_too_slowly_ends_the_run_with_the_joined_part`).
+#[test]
+fn an_app_that_answers_nothing_for_a_moment_is_waited_for() {
+    for from in [0, 1500, 1700, 2500] {
+        let now = clock();
+        let mut page = Fake::new(2000, &now, 2000);
+        let at = now.get() + Duration::from_millis(from);
+        page.silent = Some((at, at + Duration::from_millis(1200)));
+        let ran = go(&mut page, &[(90_000, Control::Done)], true, 30_000);
+        assert_eq!(ran.outcome.end, End::Bottom, "silent from {from} ms");
+        assert_eq!(ran.modes, [Mode::Auto], "silent from {from} ms");
+        assert_eq!(picture_of(ran, &page), 2000, "silent from {from} ms");
+    }
+}
+
+/// The report reaches the end of the page after the picture has: the frame was joined one
+/// row further than the report said, and shows nothing new when the report catches up. It
+/// is the right frame for that place, so the run is at the bottom, not unsettled.
+#[test]
+fn a_report_that_reaches_the_end_after_the_picture_did_ends_at_the_bottom() {
+    for late in [600, 2500] {
+        let now = clock();
+        let mut page = Fake::new(2000, &now, 2000);
+        page.late_end = Duration::from_millis(late);
+        let ran = go(&mut page, &[(90_000, Control::Done)], true, 30_000);
+        assert_eq!(ran.outcome.end, End::Bottom, "{late} ms late");
+        assert_eq!(picture_of(ran, &page), 2000, "{late} ms late");
+    }
 }
