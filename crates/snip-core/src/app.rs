@@ -2054,10 +2054,14 @@ const CLOSED_COPIED_SAVED: &str = "Capture closed, copied and saved";
 const CLOSED_NOT_COPIED: &str = "Capture closed, but it couldn\u{2019}t be copied";
 
 /// Such a capture, until its toast says what became of it: once its copy has answered and
-/// no save of it runs.
+/// no save of it runs. Also one whose picture could not be read back after the clipboard
+/// was given its block: no picture comes to say it.
 struct ClosedCapture {
     id: u64,
     area: Rect,
+    /// Its picture could not be read back: nothing is saved, and with `Some(true)` something
+    /// should have been.
+    unread: Option<bool>,
     copy_failed: Option<bool>,
     saving: bool,
     saved: bool,
@@ -2068,10 +2072,26 @@ impl ClosedCapture {
         ClosedCapture {
             id,
             area,
+            unread: None,
             copy_failed: None,
             saving: false,
             saved: false,
         }
+    }
+}
+
+/// What a capture whose picture could not be read back says: `copied` when the clipboard has
+/// it all the same, `to_save` when it was to be saved too.
+fn unread_says(copied: bool, to_save: bool) -> ToastSays {
+    if copied && !to_save {
+        ToastSays::Copied
+    } else if copied {
+        ToastSays::Say(
+            snip_render::ToastKind::Problem,
+            crate::editor_window::SAVE_FAILED,
+        )
+    } else {
+        copy_failed_toast()
     }
 }
 
@@ -2503,6 +2523,10 @@ pub struct App {
     /// The captures finished because their overlay was closed, not by the user, that have
     /// not said so yet ([`App::closed_done`]).
     closed: Vec<ClosedCapture>,
+    /// For tests: a picture on its way back from the graphics card fails, as a lost device
+    /// makes it.
+    #[cfg(test)]
+    fail_read: bool,
     settings_retries: u8,
     trigger_at: Option<Instant>,
     /// For a trigger from the keyboard hook: the milliseconds from the hook's callback to
@@ -2832,6 +2856,8 @@ impl App {
             wrong_told: Vec::new(),
             wrong_lines: Vec::new(),
             closed: Vec::new(),
+            #[cfg(test)]
+            fail_read: false,
             settings_retries: 0,
             trigger_at: None,
             hook_ms: None,
@@ -6272,14 +6298,28 @@ impl App {
                 },
                 None,
             ),
-            None => match read.unwrap_or_else(|| start_read(&frozen, &region)) {
-                Ok(r) => (Coming::Read(r), drawing),
-                Err(e) => {
-                    error!("capture: cannot read the selection back: {e}");
-                    self.closed_copy_failed(self.next_capture);
-                    return;
+            None => {
+                let read = match read {
+                    // The one asked for as the overlay closed failed: the frozen picture is
+                    // still here, so it is asked for once more.
+                    Some(Err(e)) => {
+                        warn!("capture: cannot read the selection back, trying again: {e}");
+                        start_read(&frozen, &region)
+                    }
+                    Some(read) => read,
+                    None => start_read(&frozen, &region),
+                };
+                match read {
+                    Ok(r) => (Coming::Read(r), drawing),
+                    Err(e) => {
+                        error!("capture: cannot read the selection back: {e}");
+                        let id = self.next_capture;
+                        self.next_capture += 1;
+                        self.unread(id, region_bounds(&region), save_as, pin.is_some());
+                        return;
+                    }
                 }
-            },
+            }
         };
         drop(frozen);
         // A plain selection on its way to the clipboard: the clipboard's block is written
@@ -6382,6 +6422,12 @@ impl App {
             }
             Coming::Read(rb) => rb.poll().map_err(|e| e.to_string()),
         };
+        #[cfg(test)]
+        let result = if self.fail_read {
+            Err("failed for the test".to_owned())
+        } else {
+            result
+        };
         match result {
             Ok(None) => {}
             Ok(Some(picture)) => {
@@ -6393,19 +6439,19 @@ impl App {
             }
             Err(e) => {
                 error!("capture: cannot read the selection back: {e}");
-                let read = self.reading.take();
-                if let Some(r) = &read {
-                    self.closed_copy_failed(r.id);
-                }
-                let handed = read
-                    .and_then(|r| r.clip)
-                    .is_some_and(|f| f.handed.is_some());
+                let Some(r) = self.reading.take() else {
+                    return;
+                };
+                let handed = r.clip.as_ref().is_some_and(|f| f.handed.is_some());
+                self.stage = self.stage.read_failed(handed);
                 if handed {
                     // Hand-off does not imply placement. Only the owner's reply
                     // can report success, even if it arrives after this failure.
                     error!("capture: no PNG or save after readback failure");
+                    self.unread_handed(&r);
+                } else {
+                    self.unread(r.id, r.bounds, r.save_as, r.pin.is_some());
                 }
-                self.stage = self.stage.read_failed(handed);
                 self.waiting.timing = None;
             }
         }
@@ -6789,17 +6835,52 @@ impl App {
         }
         let i = self.closed.iter().position(|c| c.id == capture)?;
         let c = self.closed.get(i).filter(|c| !c.saving)?;
-        let said = (c.area, closed_says(c.copy_failed?, c.saved));
+        let copy_failed = c.copy_failed?;
+        let says = match c.unread {
+            Some(to_save) => unread_says(!copy_failed, to_save),
+            None => closed_says(copy_failed, c.saved),
+        };
+        let area = c.area;
         self.closed.remove(i);
-        Some(said)
+        // As for every capture, its "copied" shows only with `copied_toast` on.
+        (says != ToastSays::Copied || self.settings.screenshots.copied_toast).then_some((area, says))
     }
 
-    /// The picture of `capture` cannot be read: said, if it was finished as its overlay
-    /// closed.
-    fn closed_copy_failed(&mut self, capture: u64) {
+    /// The picture of `capture` cannot be read, so it is neither copied nor saved: said on the
+    /// monitor of `area`, whatever `copied_toast` is. A pin shows its picture already: only
+    /// its automatic save is missed.
+    fn unread(&mut self, capture: u64, area: Rect, save_as: bool, pinned: bool) {
         if let Some(i) = self.closed.iter().position(|c| c.id == capture) {
             let area = self.closed.remove(i).area;
             self.show_toast(area, closed_says(true, false));
+        } else if save_as || pinned {
+            if save_as || self.settings.screenshots.auto_save {
+                self.waiting.toast = Some((area, unread_says(true, true)));
+            }
+        } else {
+            self.waiting.toast = Some((area, unread_says(false, false)));
+        }
+    }
+
+    /// The picture of `r` cannot be read, but the clipboard was given its block: its answer
+    /// tells what became of it ([`App::closed_done`]), now if it came already.
+    fn unread_handed(&mut self, r: &Reading) {
+        let to_save = r.save_as || self.settings.screenshots.auto_save;
+        let answer = r.clip.as_ref().and_then(|f| f.answer);
+        let i = self.closed.iter().position(|c| c.id == r.id);
+        let mut capture = match i {
+            Some(i) => self.closed.remove(i),
+            None => ClosedCapture {
+                unread: Some(to_save),
+                ..ClosedCapture::new(r.id, r.bounds)
+            },
+        };
+        if let Some((copy_failed, _)) = answer {
+            capture.copy_failed = Some(copy_failed);
+        }
+        self.closed.push(capture);
+        if answer.is_some() {
+            self.waiting.toast = self.closed_done(r.id);
         }
     }
 
@@ -10577,6 +10658,116 @@ mod tests {
             drop(app);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A capture whose picture cannot be read back from the graphics card never goes without
+    /// a word: it could not be copied, or saved when that was asked for. A pin shows its
+    /// picture already, so it misses only its automatic save.
+    #[test]
+    fn a_capture_that_cannot_be_read_back_says_so() {
+        use crate::{editor_window::SAVE_FAILED, record_flow::COPY_FAILED_TITLE};
+        let dir = app_test_path("unread");
+        let _ = std::fs::remove_dir_all(&dir);
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let layout = Layout::new(vec![monitor(1, 0, 64, 32)]).unwrap();
+        for (pin, save_as, auto_save, says) in [
+            (None, false, false, Some(COPY_FAILED_TITLE)),
+            (None, false, true, Some(COPY_FAILED_TITLE)),
+            (None, true, false, Some(SAVE_FAILED)),
+            (Some(PinId(1)), false, true, Some(SAVE_FAILED)),
+            (Some(PinId(1)), false, false, None),
+        ] {
+            let mut app = headless_app(&dir);
+            app.settings.screenshots.copied_toast = false;
+            app.settings.screenshots.auto_save = auto_save;
+            app.fail_read = true;
+            app.pin_delivery = pin;
+            let picture = Bitmap::new(snip_geometry::Size { w: 64, h: 32 });
+            let source = CaptureSource {
+                frozen: snip_capture::Frozen::from_pictures(
+                    &renderer.device(),
+                    &layout,
+                    &[picture],
+                )
+                .unwrap(),
+                read: None,
+                attempt: None,
+            };
+            let region = Region::Rect(layout.monitors()[0].bounds);
+            app.deliver(region, None, save_as, source, true, true);
+            assert!(app.reading.is_none() && app.stage == Stage::Idle);
+            app.show_waiting();
+            let expected: Vec<_> = says.into_iter().collect();
+            assert_eq!(app.toasts_said, expected, "{pin:?} {save_as} {auto_save}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The clipboard was given a capture's block before its picture failed to come: its
+    /// answer, before or after the failure, decides what is said.
+    #[test]
+    fn an_unread_capture_the_clipboard_has_says_what_became_of_it() {
+        use crate::{editor_window::SAVE_FAILED, record_flow::COPY_FAILED_TITLE};
+        let dir = app_test_path("unread-handed");
+        let _ = std::fs::remove_dir_all(&dir);
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let layout = Layout::new(vec![monitor(1, 0, 64, 32)]).unwrap();
+        for answer_first in [true, false] {
+            for (copied, auto_save, says) in [
+                (true, false, None),
+                (true, true, Some(SAVE_FAILED)),
+                (false, false, Some(COPY_FAILED_TITLE)),
+            ] {
+                let mut app = headless_app(&dir);
+                app.settings.screenshots.auto_save = auto_save;
+                let picture = Bitmap::new(snip_geometry::Size { w: 64, h: 32 });
+                let device = renderer.device();
+                let frozen =
+                    snip_capture::Frozen::from_pictures(&device, &layout, &[picture]).unwrap();
+                let bounds = layout.monitors()[0].bounds;
+                let (sender, _receiver) = snip_output::picture_channel();
+                app.stage = Stage::Copying(4);
+                app.reading = Some(Reading {
+                    id: 4,
+                    coming: Coming::Read(start_read(&frozen, &Region::Rect(bounds)).unwrap()),
+                    bounds,
+                    drawing: None,
+                    save_as: false,
+                    corner_card: true,
+                    skip_hidden_scan: true,
+                    started: Instant::now(),
+                    pin: None,
+                    instant: false,
+                    ticket: snip_output::ClipTicket::now(),
+                    clip: Some(ClipFeed {
+                        slot: Arc::default(),
+                        handed: Some((
+                            Rc::new(RefCell::new(Some(sender))),
+                            snip_output::ClipPng::default(),
+                        )),
+                        answer: None,
+                    }),
+                });
+                app.fail_read = true;
+                let result = || copied.then_some(()).ok_or(snip_output::ClipError::Busy);
+                if answer_first {
+                    app.on_copied(4, result(), Instant::now(), Default::default());
+                }
+                app.poll_reading(false);
+                if !answer_first {
+                    app.show_waiting();
+                    assert!(app.toasts_said.is_empty(), "not known yet");
+                    app.on_copied(4, result(), Instant::now(), Default::default());
+                }
+                let plain = app.waiting.toast.is_some_and(|t| t.1 == ToastSays::Copied);
+                assert_eq!(plain, says.is_none(), "copied, with nothing else to say");
+                app.show_waiting();
+                let expected: Vec<_> = says.into_iter().collect();
+                assert_eq!(app.toasts_said, expected, "{answer_first} {copied} {auto_save}");
+                assert!(app.closed.is_empty());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The toast of a capture closed from outside says "saved" only once its file is
