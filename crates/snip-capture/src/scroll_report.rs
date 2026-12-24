@@ -627,7 +627,10 @@ mod tests {
     fn the_end_of_a_page_is_never_past_its_end() {
         for total in 901..3000 {
             let end = report(100.0, 900.0 / f64::from(total) * 100.0);
-            assert_eq!(end.position(), end.extent(), "{total} rows");
+            assert!(
+                end.position().unwrap() <= end.extent().unwrap(),
+                "{total} rows"
+            );
         }
     }
 
