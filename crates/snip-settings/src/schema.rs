@@ -945,6 +945,13 @@ impl From<Settings> for Reading {
 }
 
 impl Reading {
+    /// The `last_tool` the text names.
+    pub fn last_tool(&self) -> Option<ToolName> {
+        let tool = self.settings.screenshots.last_tool;
+        let named = self.says(("screenshots", "last_tool"))?.as_str()?;
+        (named == tool.as_str()).then_some(tool)
+    }
+
     /// What the text says for `key` of `section`, as it says it.
     pub(crate) fn says(&self, (section, key): (&str, &str)) -> Option<&Value> {
         self.says.get(section)?.get(key)

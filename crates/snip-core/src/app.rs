@@ -2475,6 +2475,9 @@ pub struct App {
     settings_unreadable: bool,
     /// It could be read, at the start or since.
     settings_read: bool,
+    /// The `last_tool` it named when it was last read, and the one Core gave to be written
+    /// since.
+    tool_said: (Option<ToolName>, Option<ToolName>),
     /// The last read of the settings file failed.
     settings_failing: bool,
     /// The user was told so, until a good read.
@@ -2638,6 +2641,7 @@ impl App {
         let AtStart {
             settings,
             first_run_done,
+            last_tool,
             wrong,
             unreadable,
         } = settings_at_start(&settings_path, ran_before);
@@ -2798,6 +2802,7 @@ impl App {
             held: Held::default(),
             settings_unreadable,
             settings_read: !settings_unreadable,
+            tool_said: (last_tool, None),
             settings_failing: false,
             unreadable_told: false,
             not_saved_told: false,
@@ -4321,6 +4326,7 @@ impl App {
             return;
         }
         self.remember(|s| s.screenshots.last_tool = last);
+        self.tool_said.1 = Some(last);
         let value = format!("\"{}\"", last.as_str());
         self.write_setting("screenshots", "last_tool", &value, move |s| {
             s.screenshots.last_tool == last
@@ -8357,9 +8363,12 @@ impl App {
             // Chosen while the file could not be written.
             self.write_paused();
         }
+        let said = reading.last_tool();
+        let (before, wrote) = std::mem::replace(&mut self.tool_said, (said, None));
+        let edited = said.is_some() && said != before && said != wrote;
         let new = self.settings_writer.keeping(reading, &self.settings);
         let tool = new.screenshots.last_tool;
-        if tool != self.settings.screenshots.last_tool {
+        if edited || tool != self.settings.screenshots.last_tool {
             // Edited in the file: an older choice still to be written is not.
             self.tools.set_last(tool);
             self.stop_tool_timer();
@@ -9143,6 +9152,8 @@ const SETTINGS_NOT_SAVED: &str =
 struct AtStart {
     settings: Settings,
     first_run_done: bool,
+    /// The one the file names, if it does.
+    last_tool: Option<ToolName>,
     /// The keys with a wrong value ([`SettingsRead::wrong`]).
     wrong: Vec<String>,
     unreadable: Option<Unreadable>,
@@ -9167,6 +9178,7 @@ fn unreadable_settings(why: Unreadable) -> AtStart {
     AtStart {
         settings,
         first_run_done: true,
+        last_tool: None,
         wrong: Vec::new(),
         unreadable: Some(why),
     }
@@ -9192,9 +9204,7 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
             return unreadable_settings(Unreadable::Refused);
         }
     };
-    let SettingsRead {
-        settings, wrong, ..
-    } = match text.as_deref().map(snip_settings::read) {
+    let reading = match text.as_deref().map(snip_settings::read) {
         None => SettingsRead::default(),
         Some(Ok(r)) => r,
         Some(Err(e)) => {
@@ -9205,6 +9215,10 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
             return unreadable_settings(Unreadable::Broken);
         }
     };
+    let last_tool = reading.last_tool();
+    let SettingsRead {
+        settings, wrong, ..
+    } = reading;
     let (settings, first_run_done) = match snip_settings::first_run(text.as_deref(), ran_before) {
         FirstRun::Done => (settings, true),
         FirstRun::NotDone => {
@@ -9225,6 +9239,7 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
     AtStart {
         settings,
         first_run_done,
+        last_tool,
         wrong,
         unreadable: None,
     }
@@ -10188,6 +10203,54 @@ mod tests {
         app.shutdown();
         drop(app);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), file("blur"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `last_tool` that comes into the file counts over an older choice that still waits,
+    /// also when it names the tool in use, the default. An edit of another key does not.
+    #[test]
+    fn a_last_tool_that_comes_into_the_file_counts_also_as_the_default() {
+        use snip_settings::ToolName;
+        let dir = app_test_path("tool-default");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let first_run = "[general]\nfirst_run_done = true\n";
+        std::fs::write(&path, first_run).unwrap();
+        let mut app = headless_app(&dir);
+        app.tools.chose(snip_draw::Tool::Pen);
+        app.schedule_tool_write();
+        std::fs::write(&path, format!("{first_run}[recording]\nfps = 30\n")).unwrap();
+        app.on_settings_file_changed();
+        assert!(app.tool_due.is_some(), "another key");
+        assert_eq!(app.tools.last_name(), ToolName::Pen);
+        let select = format!("{first_run}[screenshots]\nlast_tool = \"select\"\n");
+        std::fs::write(&path, &select).unwrap();
+        app.on_settings_file_changed();
+        assert_eq!(app.tools.last_name(), ToolName::Select);
+        assert!(app.tool_due.is_none());
+
+        // Core's own write of a choice is no edit: the next choice still waits.
+        app.tools.chose(snip_draw::Tool::Pen);
+        app.write_last_tool();
+        app.tools.chose(snip_draw::Tool::Blur);
+        app.schedule_tool_write();
+        app.on_settings_file_changed();
+        assert_eq!(app.tools.last_name(), ToolName::Blur);
+        app.shutdown();
+        drop(app);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved, select.replace("select", "blur"));
+
+        // The tool it named as Core started is no news either.
+        let mut app = headless_app(&dir);
+        app.tools.chose(snip_draw::Tool::Pen);
+        app.schedule_tool_write();
+        std::fs::write(&path, format!("{saved}sound = false\n")).unwrap();
+        app.on_settings_file_changed();
+        assert_eq!(app.tools.last_name(), ToolName::Pen);
+        assert!(app.tool_due.is_some());
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
