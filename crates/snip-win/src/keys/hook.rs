@@ -55,6 +55,8 @@ pub(crate) struct HookShared {
     pub(crate) routing: AtomicBool,
     /// Only Esc is taken ([`KeyRouting::set_escape_only`]).
     pub(crate) escape_only: AtomicBool,
+    /// Plain Enter is taken with Esc ([`KeyRouting::set_enter_too`]).
+    pub(crate) enter_too: AtomicBool,
     /// The overlay's keyboard selection runs ([`KeyRouting::set_keyboard_selection`]).
     pub(crate) keyboard_selection: AtomicBool,
     /// Pin to screen is enabled for the overlay.
@@ -85,6 +87,12 @@ impl KeyRouting {
     /// Ctrl+arrows are the overlay's too.
     pub fn set_keyboard_selection(&self, on: bool) {
         self.0.keyboard_selection.store(on, Ordering::Release);
+    }
+
+    /// Plain Enter taken along with Esc while only Esc is taken (a scrolling capture, which
+    /// Enter finishes) on or off, from the next key event.
+    pub fn set_enter_too(&self, on: bool) {
+        self.0.enter_too.store(on, Ordering::Release);
     }
 
     /// Route plain Ctrl+T while Pin to screen is enabled.
@@ -395,6 +403,9 @@ fn decide(k: &KBDLLHOOKSTRUCT) -> bool {
         state
             .machine
             .set_escape_only(state.shared.escape_only.load(Ordering::Acquire));
+        state
+            .machine
+            .set_enter_too(state.shared.enter_too.load(Ordering::Acquire));
         state
             .machine
             .set_keyboard_selection(state.shared.keyboard_selection.load(Ordering::Acquire));

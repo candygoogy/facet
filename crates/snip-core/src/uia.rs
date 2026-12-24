@@ -1496,7 +1496,16 @@ mod tests {
             .iter()
             .map(|&j| t.elements[j].name.as_ref())
             .collect();
-        assert_eq!(items, ["Rectangle", "Window", "Full screen", "Freeform"]);
+        assert_eq!(
+            items,
+            [
+                "Rectangle",
+                "Window",
+                "Full screen",
+                "Freeform",
+                "Scrolling"
+            ]
+        );
         assert_eq!(get(&t, "Window").checked, Some(true));
         assert_eq!(get(&t, "Window").role, Role::MenuItem);
         assert_eq!(

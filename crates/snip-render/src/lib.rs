@@ -117,6 +117,11 @@ pub use controls::{
 };
 pub use controls::{SCAN_GLOW_DELAY, glow_reach_px, paint_extractor_glow, scan_glow};
 pub use controls::{
+    SCROLL_BAR_NAME, SCROLL_RAIL_DIP, SCROLL_RAIL_GAP_DIP, ScrollBarState, ScrollBarView,
+    ScrollRail, ScrollWho, paint_scroll_bar, paint_scroll_rail, scroll_bar, scroll_rail_spans,
+    scroll_slot_px, scroll_slot_text,
+};
+pub use controls::{
     SLOT_GLIDE_MS, glide_slot_px, record_bar_counting, record_bar_with_slot, record_slot_px,
     slot_fit_key, slot_glide_share, start_bar_with_slot, start_slot_px,
 };
