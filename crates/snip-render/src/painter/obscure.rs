@@ -140,6 +140,9 @@ pub(crate) struct Scratch {
     created: usize,
     /// How many drawings blew pixelations up: for tests.
     blown_up: usize,
+    /// Whether pixelations are blown up by way of a strip, whatever is cheaper.
+    #[cfg(test)]
+    pub(crate) by_strip: Option<bool>,
 }
 
 /// A blur's result kept between frames: `key` names the blur and everything under it
@@ -1290,6 +1293,8 @@ impl Painter<'_> {
         let few = across.len() * down.len() <= across.len() + down.len() + STRIP
             || self.layers > 0
             || strip.w > MAX_SIDE;
+        #[cfg(test)]
+        let few = self.target.res.scratch.by_strip.map_or(few, |strip| !strip);
         self.target.res.scratch.blown_up += if few {
             across.len() * down.len()
         } else {
@@ -1309,8 +1314,17 @@ impl Painter<'_> {
         };
         let drawn = self.offscreen(&bitmap, Point { x: 0, y: 0 }, |p| {
             p.set_transform([m[0], 0.0, 0.0, 1.0, m[4] - left, 0.0]);
-            for x in &across {
-                p.draw_part_of(&o.bitmap, x.map(|x| both(x, (0.0, h))), mode);
+            // A pixel further than what shows: which pixel is the outermost is decided once,
+            // when the strip is drawn. The sums round otherwise here than there.
+            let (first, last, px) = (shown.left as f32, shown.right as f32, 1.0 / m[0]);
+            for &[(a, b), dest, src] in &across {
+                let a = if a == first { a - px } else { a };
+                let b = if b == last { b + px } else { b };
+                p.draw_part_of(
+                    &o.bitmap,
+                    [(a, b), dest, src].map(|x| both(x, (0.0, h))),
+                    mode,
+                );
             }
         });
         if drawn {
