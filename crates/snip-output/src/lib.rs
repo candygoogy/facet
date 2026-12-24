@@ -9,10 +9,10 @@ mod png_parallel;
 pub mod save;
 
 pub use clipboard::{
-    ClipError, ClipPng, DibBlock, PictureReceiver, PictureSender, PlaceSteps, clipboard_number,
-    copy_dib_then, copy_dib_timed, copy_files, copy_image, copy_image_then, copy_image_timed,
-    copy_text, flush_clipboard, paste_image, picture_channel, read_files, read_image, read_text,
-    start_clipboard_thread,
+    ClipError, ClipPng, DibBlock, PictureReceiver, PictureSender, PlaceSteps, clipboard_files,
+    clipboard_number, copy_dib_then, copy_dib_timed, copy_files, copy_image, copy_image_then,
+    copy_image_timed, copy_text, flush_clipboard, paste_image, picture_channel, read_files,
+    read_image, read_text, start_clipboard_thread,
 };
 pub use drag::{drag_out, drag_thumbnail};
 pub use encode::{encode_jpg, encode_png};

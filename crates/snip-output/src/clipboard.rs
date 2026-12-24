@@ -24,7 +24,8 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
-    GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
@@ -248,6 +249,17 @@ pub fn clipboard_number() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
+/// The files the clipboard holds now, none when it holds something else (that is asked
+/// without opening it). `None` when they cannot be read, as while another program has it
+/// open. The paths are the user's: to compare in memory, never to log or store.
+pub fn clipboard_files() -> Option<Vec<PathBuf>> {
+    // SAFETY: a plain call; the clipboard need not be open.
+    if unsafe { IsClipboardFormatAvailable(u32::from(CF_HDROP.0)) }.is_err() {
+        return Some(Vec::new());
+    }
+    read_files().map(|(paths, _)| paths)
+}
+
 /// Renders every format still delayed, then closes the owner window and ends its thread.
 ///
 /// Core calls this once on exit, before the process ends: without it the PNG form is lost
@@ -315,9 +327,7 @@ pub fn paste_result() -> Result<(Bitmap, &'static str), PasteFailure> {
             return Ok(Some(bytes));
         }
         // SAFETY: only query the format we just failed to obtain. No rendering.
-        if unsafe { windows::Win32::System::DataExchange::IsClipboardFormatAvailable(format) }
-            .is_ok()
-        {
+        if unsafe { IsClipboardFormatAvailable(format) }.is_ok() {
             Err(PasteFailure::Read)
         } else {
             Ok(None)
@@ -388,8 +398,8 @@ pub fn read_text() -> Option<String> {
     String::from_utf16(&units).ok()
 }
 
-/// The files on the clipboard (CF_HDROP) and the "Preferred DropEffect" next to them, for
-/// tests. `None` if the clipboard cannot be opened or holds no files.
+/// The files on the clipboard (CF_HDROP) and the "Preferred DropEffect" next to them.
+/// `None` if the clipboard cannot be opened or holds no files.
 pub fn read_files() -> Option<(Vec<PathBuf>, Option<u32>)> {
     let open = open_clipboard(None).ok()?;
     let paths = parse_drop_files(open.bytes(u32::from(CF_HDROP.0))?.as_ref())?;
