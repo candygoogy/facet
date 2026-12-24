@@ -771,7 +771,7 @@ fn x_scrolled() -> Layout {
     let rc = rect_of(&pc);
     let rd = in_page(rect_of(&pd));
     let checks = vec![
-        // A post cut by the header: its visible part, or its button.
+        // A post half behind the header: down from the page's top, or its button.
         ([612, pa.bottom - 6], ra),
         ([480, 150], ra),
         (
@@ -2024,12 +2024,6 @@ fn every_layout_lights_the_right_zone_and_only_a_sparse_or_drawn_window_gets_a_p
         }
     }
     for (name, scale, reader, s) in rows {
-        // Posts without a role: a diagnostic, with the behaviour from before posts were
-        // told apart. Only the readers must agree.
-        if name == "x-no-role" {
-            assert!(full(s.readers), "{name} {scale}% {reader}\n{table}");
-            continue;
-        }
         assert!(
             full(s.first) && full(s.wheel) && full(s.readers) && full(s.stable),
             "{name} {scale}% {reader}\n{table}\n{misses}"

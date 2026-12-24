@@ -96,7 +96,8 @@ struct Reader {
     error: Option<String>,
     tree: Option<ZoneTree>,
     parts: usize,
-    truncated: bool,
+    /// Whether a budget cut the read short; `None` where the reader does not say.
+    truncated: Option<bool>,
 }
 
 fn page_reader(client: &Client, hwnd: HWND, window: Rect, clip: Rect) -> (Reader, Reader) {
@@ -127,7 +128,7 @@ fn page_reader(client: &Client, hwnd: HWND, window: Rect, clip: Rect) -> (Reader
         error,
         tree: tree.clone(),
         parts,
-        truncated: false,
+        truncated: None,
     };
     // The browser stage: the controls outside the page join the page's tree.
     let start = Instant::now();
@@ -159,7 +160,7 @@ fn page_reader(client: &Client, hwnd: HWND, window: Rect, clip: Rect) -> (Reader
         error,
         tree,
         parts,
-        truncated,
+        truncated: Some(truncated),
     };
     (page, browser)
 }
@@ -217,7 +218,7 @@ fn window_reader(
         error,
         tree,
         parts,
-        truncated,
+        truncated: Some(truncated),
     }
 }
 
@@ -239,7 +240,9 @@ fn reader_json(out: &mut String, reader: &Reader, window: Rect, scale: u32) {
         reader.name,
         reader.micros,
         reader.parts,
-        reader.truncated,
+        reader
+            .truncated
+            .map_or_else(|| "null".to_owned(), |t| t.to_string()),
         reader
             .error
             .as_ref()
