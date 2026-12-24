@@ -470,3 +470,431 @@ fn measure_drawing_frames() {
         }
     }
 }
+
+/// Adds `strokes` freehand strokes and `blurs` blurs over the visible area of `e`,
+/// each as its own undo step, then paints once.
+fn populate_for_trace(e: &Editor, strokes: usize, blurs: usize) {
+    let mut s = e.state.borrow_mut();
+    let size = s.picture.size;
+    let (w, h) = (size.w as f32, size.h.min(2160) as f32);
+    for k in 0..strokes {
+        let fx = (k * 37 % 100) as f32 / 100.0;
+        let fy = (k * 61 % 100) as f32 / 100.0;
+        let (x, y) = (fx * (w - 400.0) + 50.0, fy * (h - 400.0) + 50.0);
+        s.markup.doc.add(Object::Stroke(Stroke {
+            points: (0..180)
+                .map(|i| {
+                    let t = i as f32 * 0.08;
+                    PointF {
+                        x: x + i as f32 * 1.5 + 16.0 * t.sin(),
+                        y: y + 40.0 * (t * 0.5).cos(),
+                    }
+                })
+                .collect::<Vec<_>>()
+                .into(),
+            color: RED,
+            width: 4.0,
+            highlighter: k % 6 == 1,
+        }));
+    }
+    for k in 0..blurs {
+        let fx = ((k * 29 + 11) % 80) as f32 / 100.0;
+        let fy = ((k * 43 + 7) % 80) as f32 / 100.0;
+        let (x, y) = (fx * (w - 300.0) + 60.0, fy * (h - 240.0) + 60.0);
+        s.markup.doc.add(Object::Blur(Blur {
+            rect: RectF {
+                left: x,
+                top: y,
+                right: x + 200.0,
+                bottom: y + 120.0,
+            },
+            look: if k % 2 == 0 {
+                BlurLook::Blur
+            } else {
+                BlurLook::Pixelate
+            },
+            strength: 5,
+        }));
+    }
+    s.whole = true;
+    s.paint_now().unwrap();
+}
+
+/// Summary of one editor session parsed from a `SNIP_EDITOR_FRAME_TRACE` CSV.
+#[derive(Debug, Clone, PartialEq)]
+struct TraceSessionSummary {
+    window: u32,
+    frames: usize,
+    paint_med_ms: f64,
+    paint_p95_ms: f64,
+    paint_max_ms: f64,
+    over_refresh: usize,
+}
+
+/// Parses `SNIP_EDITOR_FRAME_TRACE` CSV content into per-session paint-time summaries.
+fn analyse_editor_trace(csv: &str, refresh_ms: f64) -> Vec<TraceSessionSummary> {
+    let mut sessions: Vec<(u32, f64, Vec<f64>)> = Vec::new();
+    let mut current_freq = 10_000_000.0f64;
+    for line in csv.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("window,") {
+            continue;
+        }
+        if line.starts_with("# editor_session ") {
+            let win = line
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix("window=")?.parse::<u32>().ok())
+                .unwrap_or(0);
+            current_freq = line
+                .split_whitespace()
+                .find_map(|tok| tok.strip_prefix("qpc_freq=")?.parse::<f64>().ok())
+                .filter(|&f| f > 0.0)
+                .unwrap_or(10_000_000.0);
+            sessions.push((win, current_freq, Vec::new()));
+            continue;
+        }
+        let cols: Vec<&str> = line.split(',').collect();
+        // Column 8 = paint_start_qpc, Column 9 = paint_done_qpc
+        if cols.len() <= 9 {
+            continue;
+        }
+        if let (Ok(start), Ok(done)) = (cols[8].parse::<i64>(), cols[9].parse::<i64>())
+            && done >= start
+        {
+            let ms = (done - start) as f64 * 1000.0 / current_freq;
+            if let Some(last) = sessions.last_mut() {
+                last.2.push(ms);
+            } else {
+                sessions.push((0, current_freq, vec![ms]));
+            }
+        }
+    }
+    sessions
+        .into_iter()
+        .map(|(window, _freq, paints)| {
+            let frames = paints.len();
+            let over_refresh = paints.iter().filter(|&&m| m > refresh_ms).count();
+            let (paint_med_ms, paint_p95_ms, paint_max_ms) = summary(paints);
+            TraceSessionSummary {
+                window,
+                frames,
+                paint_med_ms,
+                paint_p95_ms,
+                paint_max_ms,
+                over_refresh,
+            }
+        })
+        .collect()
+}
+
+/// Pumps queued Win32 messages for this thread's windows.
+fn pump_messages() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, MSG, PM_REMOVE, PeekMessageW, TranslateMessage,
+    };
+    let mut msg = MSG::default();
+    // SAFETY: `msg` is a live local; pumps only this thread's queue.
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Sends one message to visible editor `e`, waiting for its frame signal and pumping.
+fn drive_visible(e: &Editor, msg: u32, wp: usize, l: LPARAM) {
+    let hwnd = e.state.borrow().hwnd;
+    if let Some(h) = e.frame_waits() {
+        // SAFETY: `h` is the editor swap chain's live waitable handle.
+        unsafe { WaitForSingleObject(h, 50) };
+    }
+    // SAFETY: our own editor window on this thread.
+    unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wp)), Some(l)) };
+    pump_messages();
+}
+
+/// Part 1 item 7 on-screen editor trace:
+/// 1. 4K picture with 200 strokes and 12 blurs: Ctrl+wheel zoom in/out and Ctrl+Z held down.
+/// 2. 3840 x 30,000 tall picture: pan, long blur, auto-copy, background Save (PNG + JPEG)
+///    while continuing to draw/pan, and Pin to screen.
+///
+/// Run with `SNIP_EDITOR_FRAME_TRACE=<path.csv>` (and optional `SNIP_PIN_FRAME_TRACE`,
+/// `SNIP_TRACE_DIR`) in `--release --lib` when the user is away. Never touches the registry.
+#[test]
+#[ignore = "desktop-trace: shows an editor window for Part 1 item 7; run with --ignored when the user is away"]
+fn trace_editor_on_screen() {
+    use crate::pin::{PinManager, PinOptions};
+
+    struct Cleanup(std::path::PathBuf, std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(&self.1);
+            let _ = snip_output::copy_text("");
+        }
+    }
+
+    snip_win::set_dpi_awareness().unwrap();
+    let trace_dir = std::env::var_os("SNIP_TRACE_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                r"\..\..\target\snip-editor-trace"
+            ))
+        });
+    std::fs::create_dir_all(&trace_dir).unwrap();
+    let png_path = trace_dir.join("tall-trace.png");
+    let jpg_path = trace_dir.join("tall-trace.jpg");
+    let _cleanup = Cleanup(png_path.clone(), jpg_path.clone());
+    let _ = std::fs::remove_file(&png_path);
+    let _ = std::fs::remove_file(&jpg_path);
+
+    let notch = |up: bool, ctrl: bool| -> usize {
+        let delta: i16 = if up { 120 } else { -120 };
+        ((delta as u16 as usize) << 16) | if ctrl { 0x8 } else { 0 }
+    };
+
+    // Part A: 4K picture, 200 strokes + 12 blurs, Ctrl+wheel zoom in/out, Ctrl+Z held down.
+    {
+        let pic = picture(3840, 2160);
+        let e = Editor::open_with(
+            pic,
+            None,
+            EditorOptions {
+                show: true,
+                auto_copy: false,
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        populate_for_trace(&e, 200, 12);
+        pump_messages();
+        let c = canvas(&e);
+        let mut screen = POINT {
+            x: (c.left + c.right) / 2,
+            y: (c.top + c.bottom) / 2,
+        };
+        let hwnd = e.state.borrow().hwnd;
+        // SAFETY: our own editor window; `screen` is a live local.
+        let _ = unsafe { ClientToScreen(hwnd, &mut screen) };
+        let sp = Point {
+            x: screen.x,
+            y: screen.y,
+        };
+
+        // Zoom in and out repeatedly across power-of-two boundaries (~60 notches total).
+        for _cycle in 0..2 {
+            for up in [true, false] {
+                for _ in 0..15 {
+                    drive_visible(&e, WM_MOUSEWHEEL, notch(up, true), lp(sp));
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+            }
+        }
+
+        // Undo held down (repeating Ctrl+Z across 60 objects).
+        hold_keys_for_tests(&[VK_CONTROL.0]);
+        for _ in 0..60 {
+            drive_visible(&e, WM_KEYDOWN, 0x5A, LPARAM(0));
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        hold_keys_for_tests(&[]);
+        pump_messages();
+    }
+
+    // Part B: 3840 x 30,000 tall picture: pan, long blur, auto-copy, PNG+JPEG save, pin.
+    {
+        let pic = picture(3840, 30_000);
+        let e = Editor::open_with(
+            pic,
+            Some(png_path.clone()),
+            EditorOptions {
+                show: true,
+                auto_copy: true,
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        pump_messages();
+        let c = canvas(&e);
+        let mut screen = POINT {
+            x: (c.left + c.right) / 2,
+            y: (c.top + c.bottom) / 2,
+        };
+        let hwnd = e.state.borrow().hwnd;
+        // SAFETY: our own editor window; `screen` is a live local.
+        let _ = unsafe { ClientToScreen(hwnd, &mut screen) };
+        let sp = Point {
+            x: screen.x,
+            y: screen.y,
+        };
+
+        // Pan down across the tall picture.
+        for _ in 0..80 {
+            drive_visible(&e, WM_MOUSEWHEEL, notch(false, false), lp(sp));
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+
+        // Draw a long blur across the visible canvas.
+        e.state.borrow_mut().key(EditorKey::Blur);
+        let start = Point {
+            x: c.left + (c.width() as i32) / 4,
+            y: c.top + (c.height() as i32) / 4,
+        };
+        let end = Point {
+            x: c.left + (c.width() as i32) * 3 / 4,
+            y: c.top + (c.height() as i32) * 3 / 4,
+        };
+        let blur_path = line(
+            start,
+            80,
+            (end.x - start.x) as f32 / 80.0,
+            (end.y - start.y) as f32 / 80.0,
+        );
+        drive_visible(&e, WM_LBUTTONDOWN, MK_LBUTTON, lp(blur_path[0]));
+        for &pt in &blur_path[1..] {
+            drive_visible(&e, WM_MOUSEMOVE, MK_LBUTTON, lp(pt));
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        drive_visible(&e, WM_LBUTTONUP, 0, lp(*blur_path.last().unwrap()));
+
+        // Wait for auto-copy while pumping frames so band-by-band flattening progresses.
+        let copy_deadline = Instant::now() + std::time::Duration::from_secs(10);
+        let mut copied = false;
+        while Instant::now() < copy_deadline {
+            pump_messages();
+            if snip_output::read_image().is_some_and(|b| b.size == Size { w: 3840, h: 30_000 }) {
+                copied = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(copied, "tall picture auto-copy did not land on clipboard");
+
+        // Trigger background PNG save and immediately pan while it writes.
+        assert!(e.state.borrow_mut().save_to(
+            png_path.clone(),
+            ImageFormat::Png,
+            Saving::Background
+        ));
+        for _ in 0..20 {
+            drive_visible(&e, WM_MOUSEWHEEL, notch(true, false), lp(sp));
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        let save_deadline = Instant::now() + std::time::Duration::from_secs(15);
+        while Instant::now() < save_deadline && !png_path.exists() {
+            pump_messages();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(png_path.exists(), "tall PNG save did not finish");
+
+        // Trigger background JPEG save and immediately pan while it writes.
+        assert!(e.state.borrow_mut().save_to(
+            jpg_path.clone(),
+            ImageFormat::Jpg,
+            Saving::Background
+        ));
+        for _ in 0..20 {
+            drive_visible(&e, WM_MOUSEWHEEL, notch(false, false), lp(sp));
+            std::thread::sleep(std::time::Duration::from_millis(8));
+        }
+        let save_deadline = Instant::now() + std::time::Duration::from_secs(15);
+        while Instant::now() < save_deadline && !jpg_path.exists() {
+            pump_messages();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(jpg_path.exists(), "tall JPEG save did not finish");
+
+        // Pin the tall picture (scaled down to fit the graphics card, as App::pin_large_from_editor does).
+        let src = e.pin_source().expect("editor pin_source");
+        let renderer = Renderer::new(Backend::Hardware).unwrap();
+        let flat = snip_render::flatten_image(
+            &renderer,
+            &src.picture,
+            &src.image,
+            &src.drawing,
+            Point { x: 0, y: 0 },
+            &Region::Rect(src.part),
+        )
+        .unwrap();
+        let fitted = snip_render::thumbnail(
+            &flat,
+            Size {
+                w: 16_384,
+                h: 16_384,
+            },
+        );
+        let mut pins = PinManager::new(PinOptions {
+            show: true,
+            animate: Some(true),
+        });
+        let pin_id = pins
+            .pin_bitmap_zoomed(&renderer, &fitted, Point { x: 160, y: 120 }, 0.1)
+            .unwrap();
+        let pin_hwnd = HWND(pins.hwnd(pin_id).unwrap() as *mut core::ffi::c_void);
+        for _ in 0..8 {
+            // SAFETY: our own pin window on this thread.
+            unsafe {
+                SendMessageW(
+                    pin_hwnd,
+                    WM_MOUSEWHEEL,
+                    Some(WPARAM(notch(true, true))),
+                    Some(lp(Point { x: 200, y: 200 })),
+                );
+            }
+            pump_messages();
+            std::thread::sleep(std::time::Duration::from_millis(12));
+        }
+        drop(pins);
+    }
+
+    // Clean up temporary files and clear clipboard immediately before reading trace CSV.
+    drop(_cleanup);
+
+    // Analyse the written editor trace CSV if SNIP_EDITOR_FRAME_TRACE was set.
+    if let Ok(trace_path) = std::env::var(crate::frame_trace::EDITOR_TRACE_VAR)
+        && let Ok(csv) = std::fs::read_to_string(&trace_path)
+    {
+        // Nominal 240 Hz refresh = 4.17 ms; allow known power-of-two zoom crossings + tall tile steps.
+        let summaries = analyse_editor_trace(&csv, 4.17);
+        for s in &summaries {
+            println!(
+                "TRACE_SUMMARY window={} frames={} paint_med_ms={:.2} paint_p95_ms={:.2} paint_max_ms={:.2} over_refresh={}",
+                s.window, s.frames, s.paint_med_ms, s.paint_p95_ms, s.paint_max_ms, s.over_refresh
+            );
+        }
+        assert!(
+            !summaries.is_empty() && summaries.iter().all(|s| s.frames > 0),
+            "expected traced frames in {trace_path}"
+        );
+        // Median paint time must stay well inside one 240 Hz refresh (4.17 ms).
+        for s in &summaries {
+            assert!(
+                s.paint_med_ms <= 4.17,
+                "editor window {} median paint {:.2} ms exceeded one 240 Hz refresh",
+                s.window,
+                s.paint_med_ms
+            );
+        }
+    }
+}
+
+#[test]
+fn analyse_editor_trace_summarizes_paint_times_and_over_refresh_counts() {
+    let csv = "\
+window,frame,kind,trigger,input_count,first_input_qpc,last_input_qpc,woke_qpc,paint_start_qpc,paint_done_qpc,present_done_qpc
+# editor_session window=1 qpc_freq=10000000
+1,0,zoom,wheel,1,0,0,0,10000,25000,30000
+1,1,zoom,wheel,1,0,0,0,40000,60000,65000
+1,2,zoom,wheel,1,0,0,0,80000,140000,145000
+";
+    let got = analyse_editor_trace(csv, 4.17);
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].window, 1);
+    assert_eq!(got[0].frames, 3);
+    assert_eq!(got[0].over_refresh, 1);
+    assert!((got[0].paint_med_ms - 2.0).abs() < 0.01);
+    assert!((got[0].paint_max_ms - 6.0).abs() < 0.01);
+}
