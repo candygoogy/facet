@@ -21,7 +21,7 @@ use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_LINEAR,
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, DCOMPOSITION_OPACITY_MODE_MULTIPLY,
     IDCompositionAnimation, IDCompositionDevice, IDCompositionEffect, IDCompositionEffectGroup,
-    IDCompositionScaleTransform, IDCompositionTarget, IDCompositionVisual, IDCompositionVisual2,
+    IDCompositionScaleTransform, IDCompositionVisual, IDCompositionVisual2,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -32,7 +32,8 @@ use windows::core::Interface;
 use crate::easing::{CubicCurve, accelerate_curve, linear_curve, open_curve};
 use crate::pin_chrome::decelerate_curve;
 use crate::renderer::{
-    Renderer, SurfaceLayer, Target, begin_time, composition_device, is_loss, set_opacity, win,
+    Renderer, SurfaceLayer, Target, Targets, begin_time, composition_device, is_loss, set_opacity,
+    win,
 };
 
 /// How far a closing pin shrinks, about its centre, as it fades (board: 1 to 0.96).
@@ -61,6 +62,8 @@ struct Frame {
     root: (IDCompositionVisual, IDCompositionEffectGroup),
     shadow: (IDCompositionVisual, IDCompositionEffectGroup),
     ring: (IDCompositionVisual, IDCompositionEffectGroup),
+    /// The chrome's window's target, last ([`Targets`]).
+    _targets: Targets,
 }
 
 /// The DirectComposition objects of one pin window: a root visual, which fades and shrinks
@@ -71,7 +74,6 @@ struct Frame {
 /// [`Renderer::pin_picture`]. Changes show from [`PinLayer::commit`].
 pub struct PinLayer {
     pub(crate) device: IDCompositionDevice,
-    _target: IDCompositionTarget,
     root: IDCompositionVisual,
     picture: IDCompositionVisual,
     /// The picture's zoom.
@@ -91,6 +93,8 @@ pub struct PinLayer {
     /// The frame's visuals in the chrome's window, in the pin's coordinates
     /// ([`PinLayer::set_frame`]).
     frame: RefCell<Option<Frame>>,
+    /// The pin window's target, last ([`Targets`]).
+    targets: Targets,
 }
 
 impl Renderer {
@@ -129,7 +133,6 @@ impl Renderer {
                 .map_err(win("render: pin setup"))?;
             Ok(PinLayer {
                 device,
-                _target: target,
                 root,
                 picture,
                 zoom,
@@ -139,6 +142,7 @@ impl Renderer {
                 offset: Cell::new((0.0, 0.0)),
                 opacity: Cell::new(1.0),
                 frame: RefCell::new(None),
+                targets: Targets::new(target),
             })
         }
     }
@@ -187,6 +191,7 @@ impl Renderer {
                 trim: None,
                 #[cfg(any(test, feature = "test-support"))]
                 commit_tracker: None,
+                _targets: layer.targets.clone(),
             },
         )
     }
@@ -301,6 +306,7 @@ impl PinLayer {
         root: &IDCompositionVisual,
         shadow: &IDCompositionVisual,
         ring: &IDCompositionVisual,
+        targets: &Targets,
     ) -> Result<(), WinError> {
         // SAFETY: plain calls on a live device.
         let effect = || unsafe { self.device.CreateEffectGroup() };
@@ -314,6 +320,7 @@ impl PinLayer {
             root: (root.clone(), made.0),
             shadow: (shadow.clone(), made.1),
             ring: (ring.clone(), made.2),
+            _targets: targets.clone(),
         };
         set_opacity(&frame.root.0, &frame.root.1, 1.0)
             .and_then(|()| frame_set_opacity(&frame, self.opacity.get()))

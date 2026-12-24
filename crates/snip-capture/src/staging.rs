@@ -87,6 +87,16 @@ pub(crate) fn take(need: &Shape) -> Option<(Shape, ID3D11Texture2D)> {
     Some((shape, texture))
 }
 
+/// Lets go of the kept textures of `device`, which each hold it, as its owner goes.
+pub(crate) fn release_of(device: &ID3D11Device) {
+    let address = device.as_raw() as usize;
+    let mut kept = KEPT_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner);
+    let gone: Vec<Kept> = kept.extract_if(.., |k| k.0.device == address).collect();
+    // Released after the lock.
+    drop(kept);
+    drop(gone);
+}
+
 /// Keeps `texture`, which nothing uses any more, for a later read; if [`KEPT`] of its device
 /// are kept already, the smallest of those goes.
 pub(crate) fn put_back(shape: Shape, texture: ID3D11Texture2D) {

@@ -42,7 +42,7 @@ use windows::Win32::Graphics::DirectComposition::{
     DCOMPOSITION_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, IDCompositionAnimation,
     IDCompositionDevice, IDCompositionEffect, IDCompositionEffectGroup,
     IDCompositionMatrixTransform, IDCompositionScaleTransform, IDCompositionSurface,
-    IDCompositionTarget, IDCompositionTransform, IDCompositionVisual,
+    IDCompositionTransform, IDCompositionVisual,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
@@ -56,7 +56,7 @@ use crate::controls::{Tooltip, hint_beside, hint_text_width, on_accent, paint_to
 use crate::easing::{CubicCurve, CubicPiece, decelerate, linear_curve, open_curve};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle};
 use crate::pin_layer::{PinLayer, compositor_animation};
-use crate::renderer::{Renderer, SurfaceLayer, win};
+use crate::renderer::{Renderer, SurfaceLayer, Targets, win};
 
 /// The close button's side and its inset from the picture's top-right corner, in DIPs; on a
 /// small pin ([`SMALL_DIP`]) the smaller pair.
@@ -1168,7 +1168,6 @@ fn child(
 
 /// The visuals a chrome is made of, before they are wrapped in fades.
 struct Built {
-    target: IDCompositionTarget,
     root: IDCompositionVisual,
     frame_origin: IDCompositionVisual,
     frame_root: IDCompositionVisual,
@@ -1196,6 +1195,8 @@ struct Built {
     looks: [IDCompositionVisual; 3],
     label: IDCompositionVisual,
     hint: IDCompositionVisual,
+    /// The window's target, last ([`Targets`]).
+    targets: Targets,
 }
 
 /// Makes the chrome's visuals for window `hwnd` on `device`, back to front: the frame (the
@@ -1255,7 +1256,6 @@ fn build(device: &IDCompositionDevice, hwnd: HWND) -> windows::core::Result<Buil
         let hint = child(device, &root)?;
         target.SetRoot(&root)?;
         Ok(Built {
-            target,
             root,
             frame_origin,
             frame_root,
@@ -1283,6 +1283,7 @@ fn build(device: &IDCompositionDevice, hwnd: HWND) -> windows::core::Result<Buil
             looks,
             label,
             hint,
+            targets: Targets::new(target),
         })
     }
 }
@@ -1291,7 +1292,6 @@ fn build(device: &IDCompositionDevice, hwnd: HWND) -> windows::core::Result<Buil
 /// ([`PinLayer::commit`]).
 pub struct PinChrome {
     device: IDCompositionDevice,
-    _target: IDCompositionTarget,
     /// Everything, kept with the chrome.
     _root: IDCompositionVisual,
     /// The same root, which [`PinChrome::cover`] fades.
@@ -1378,6 +1378,8 @@ pub struct PinChrome {
     /// The whole chrome while a capture's overlay comes over the pin ([`PinChrome::cover`]):
     /// made the first time, so a chrome never covered keeps no effect on its root.
     cover: RefCell<Option<Fade>>,
+    /// Its window's target, last ([`Targets`]).
+    targets: Targets,
 }
 
 impl Renderer {
@@ -1408,7 +1410,6 @@ impl Renderer {
             label: Fade::new(&device, b.label)?,
             hint: Fade::new(&device, b.hint)?,
             device,
-            _target: b.target,
             cover_root: b.root.clone(),
             _root: b.root,
             frame_origin: b.frame_origin,
@@ -1447,6 +1448,7 @@ impl Renderer {
             painted: Cell::new(None),
             look: Cell::new(look),
             cover: RefCell::new(None),
+            targets: b.targets.clone(),
         };
         // SAFETY: an effect of this device into a live visual of it.
         unsafe { chrome.depth.SetEffect(&chrome.badge.effect) }
@@ -1461,7 +1463,7 @@ impl Renderer {
         chrome.rest_fade.set_now(1.0)?;
         chrome.badge.set_now(1.0)?;
         chrome.place()?;
-        layer.set_frame(&b.frame_root, &b.shadow_group, &b.ring_group)?;
+        layer.set_frame(&b.frame_root, &b.shadow_group, &b.ring_group, &b.targets)?;
         Ok(chrome)
     }
 }
@@ -2118,6 +2120,7 @@ impl PinChrome {
                 trim: None,
                 #[cfg(any(test, feature = "test-support"))]
                 commit_tracker: None,
+                _targets: self.targets.clone(),
             },
         )?;
         let mut p = target.begin()?;
@@ -2149,6 +2152,7 @@ impl PinChrome {
                 trim: None,
                 #[cfg(any(test, feature = "test-support"))]
                 commit_tracker: None,
+                _targets: self.targets.clone(),
             },
         )?;
         let mut p = target.begin()?;
