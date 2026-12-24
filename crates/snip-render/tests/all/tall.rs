@@ -72,12 +72,50 @@ fn worst(a: &Bitmap, b: &Bitmap) -> (u8, usize) {
         .unwrap()
 }
 
+/// [`worst`] of two pixelations of a long side: a block's edge may land one row (or column,
+/// `across`) over, as Direct2D blows a block up from another bitmap's place, so a pixel also
+/// passes as its neighbour along the side. A picture showing through would match neither.
+fn worst_of_blocks(a: &Bitmap, b: &Bitmap, across: bool) -> (u8, usize) {
+    assert_eq!(a.size, b.size);
+    let (w, h) = (a.size.w, a.size.h);
+    let mut most = (0u8, 0usize);
+    for y in 0..h {
+        for x in 0..w {
+            let Some(p) = a.pixel(x, y) else { continue };
+            let off = |q: [u8; 4]| p.iter().zip(q).map(|(a, b)| a.abs_diff(b)).max().unwrap();
+            let least = [-1i32, 0, 1]
+                .into_iter()
+                .filter_map(|d| {
+                    let (dx, dy) = if across { (d, 0) } else { (0, d) };
+                    b.pixel(x.checked_add_signed(dx)?, y.checked_add_signed(dy)?)
+                })
+                .map(off)
+                .min()
+                .unwrap();
+            most = most.max((least, (y * w + x) as usize));
+        }
+    }
+    most
+}
+
+/// Where the drawing starts along the long side: a part of a pixel at which no zoom tested
+/// puts a sample on a row's edge or a grey halfway between two levels, where noise decides.
+const START: f32 = 3.22;
+
 type Draw = fn(&mut Painter<'_>, &snip_render::Image, Rect, RectF);
 
 /// Draws rows (or columns) `CUT - 200 .. CUT + 200` of the long picture at `zoom`, placed at
 /// a fraction of a pixel, from its tiles and from a picture of those rows (and more, from
-/// [`NEAR`]) alone, with `draw`; the largest difference and where.
-fn tile_edge_against_one_bitmap(across: bool, smooth: bool, zoom: f32, draw: Draw) -> (u8, usize) {
+/// [`NEAR`]) alone, with `draw`, that one `shift` rows on; the largest difference and where,
+/// and (for the smooth picture) how many rows the one is off the other, before the cut or after
+/// it, whichever is more.
+fn tile_edge_against_one_bitmap(
+    across: bool,
+    smooth: bool,
+    zoom: f32,
+    draw: Draw,
+    shift: i32,
+) -> (u8, usize, f32) {
     let r = Renderer::new(Backend::Software).unwrap();
     let long = painted(20_000, across, smooth);
     let tiled = r.image(&long).unwrap();
@@ -97,9 +135,9 @@ fn tile_edge_against_one_bitmap(across: bool, smooth: bool, zoom: f32, draw: Dra
     let (dest, size) = if across {
         (
             RectF {
-                left: 3.25,
+                left: START,
                 top: 1.5,
-                right: 3.25 + n,
+                right: START + n,
                 bottom: 1.5 + 64.0 * zoom,
             },
             Size {
@@ -111,9 +149,9 @@ fn tile_edge_against_one_bitmap(across: bool, smooth: bool, zoom: f32, draw: Dra
         (
             RectF {
                 left: 1.5,
-                top: 3.25,
+                top: START,
                 right: 1.5 + 64.0 * zoom,
-                bottom: 3.25 + n,
+                bottom: START + n,
             },
             Size {
                 w: (64.0 * zoom) as u32 + 4,
@@ -127,15 +165,46 @@ fn tile_edge_against_one_bitmap(across: bool, smooth: bool, zoom: f32, draw: Dra
         draw(p, &tiled, src, dest);
     });
     let small_src = src.translate(
-        if across { -small_rect.left } else { 0 },
-        if across { 0 } else { -small_rect.top },
+        if across { shift - small_rect.left } else { 0 },
+        if across { 0 } else { shift - small_rect.top },
     );
     let b = paint_offscreen(&r, size, |p| {
         p.clear([0, 0, 0, 0]);
         draw(p, &small, small_src, dest);
     });
     // No row lost or blended into the clear background: the drawing covers what it did.
-    worst(&a, &b)
+    let (diff, at) = worst(&a, &b);
+    // The mean difference over some rows, whatever the filter does to single pixels.
+    let mean = |from_row: i32, to_row: i32| {
+        let on = |row: i32| START + (row - from) as f32 * zoom;
+        let (first, last) = (on(from_row).ceil() as u32, on(to_row).floor() as u32);
+        let mut sum = 0i64;
+        let mut n = 0i64;
+        for k in first..last {
+            for side in 8..(48.0 * zoom) as u32 + 8 {
+                let (x, y) = if across { (k, side) } else { (side, k) };
+                if let (Some(a), Some(b)) = (a.pixel(x, y), b.pixel(x, y))
+                    && a[3] == 255
+                {
+                    sum += i64::from(a[0]) - i64::from(b[0]);
+                    n += 1;
+                }
+            }
+        }
+        sum as f32 / n.max(1) as f32
+    };
+    // The smooth grey rises 2 levels a row from 64 rows before the cut to 64 after it, and
+    // falls as fast for 128 before and after those: a shift makes the one lighter and the
+    // other darker, a filter's rounding both alike.
+    let cut = CUT as i32;
+    let rows = if smooth {
+        let before = mean(cut - 60, cut) - mean(cut - 180, cut - 76);
+        let after = mean(cut, cut + 60) - mean(cut + 76, cut + 180);
+        before.abs().max(after.abs()) / 4.0
+    } else {
+        0.0
+    };
+    (diff, at, rows)
 }
 
 fn quality(p: &mut Painter<'_>, i: &snip_render::Image, s: Rect, d: RectF) {
@@ -151,26 +220,37 @@ fn quick(p: &mut Painter<'_>, i: &snip_render::Image, s: Rect, d: RectF) {
 /// background; but Direct2D's high-quality filter at a zoom other than 100 % divided by a
 /// power of two gives other pixels for the same rows from two plain bitmaps laid out
 /// otherwise (up to 32 levels apart on such stripes), so there it is checked on a smooth
-/// grey, where a row lost, doubled or shifted still shows (2 levels a row) and its filter's
-/// own differences do not.
+/// grey (2 levels a row), where its filter's own differences stay within those 2 levels, and
+/// the rows' place is checked on its own: a shift of one row must not pass, on either side of
+/// the cut.
 fn tile_edge_checks(across: bool) {
     let cases: [(&str, Draw, bool, &[f32]); 3] = [
         (
             "quick",
             quick,
             false,
-            &[1.0, 0.5, 1.0 / 3.0, 0.33, 0.1, 1.5],
+            &[1.0, 0.5, 1.0 / 3.0, 0.33, 0.1, 1.25, 1.5, 2.5],
         ),
         ("quality", quality, false, &[1.0, 0.5, 0.25, 1.5, 2.0]),
         ("quality", quality, true, &[1.0 / 3.0, 0.33, 0.1, 0.75]),
     ];
     for (name, draw, smooth, zooms) in cases {
         for &zoom in zooms {
-            let (diff, at) = tile_edge_against_one_bitmap(across, smooth, zoom, draw);
+            let same =
+                |(diff, _, rows): (u8, usize, f32)| diff <= 1 + u8::from(smooth) && rows < 0.5;
+            let as_is = tile_edge_against_one_bitmap(across, smooth, zoom, draw, 0);
             assert!(
-                diff <= 1 + u8::from(smooth),
-                "{name} at {zoom} (smooth {smooth}): {diff} at pixel {at}"
+                same(as_is),
+                "{name} at {zoom} (smooth {smooth}): difference, pixel, rows off {as_is:?}"
             );
+            // The check itself: a row's shift does not pass it.
+            for shift in [-1, 1] {
+                let shifted = tile_edge_against_one_bitmap(across, smooth, zoom, draw, shift);
+                assert!(
+                    !same(shifted),
+                    "{name} at {zoom} (smooth {smooth}): shifted by {shift} passes, {shifted:?}"
+                );
+            }
         }
     }
 }
@@ -442,6 +522,148 @@ fn a_blur_longer_than_one_bitmap_flattens_as_a_short_part_of_it_does() {
                     diff <= 3,
                     "{backend:?} {look:?} {strength} at {edge}: {diff} at pixel {i}"
                 );
+            }
+        }
+    }
+}
+
+/// The part of a tall picture (or a wide one, `across`) `from..to` over its short side and
+/// `along_from..along_to` down its long one.
+fn lying(across: bool, from: i32, to: i32, along_from: i32, along_to: i32) -> Rect {
+    if across {
+        rect(along_from, from, along_to, to)
+    } else {
+        rect(from, along_from, to, along_to)
+    }
+}
+
+/// Twelve target pixels of `d` (and `draft`, a blur being drawn) over `image` at `zoom`, from
+/// picture row `row` on, as a narrow repaint of the editor shows them.
+fn narrow_view(
+    r: &Renderer,
+    (image, origin): (&snip_render::Image, Point),
+    (d, draft): (&Document, Option<&Object>),
+    (across, zoom, row): (bool, f32, f32),
+) -> Bitmap {
+    let side = (64.0 * zoom) as u32;
+    let size = if across {
+        Size { w: 12, h: side }
+    } else {
+        Size { w: side, h: 12 }
+    };
+    let back = -row * zoom;
+    let offset = if across {
+        PointF { x: back, y: 0.0 }
+    } else {
+        PointF { x: 0.0, y: back }
+    };
+    let backing = snip_render::Backing { image, origin };
+    let view = snip_render::ViewTransform {
+        scale: zoom,
+        offset,
+    };
+    paint_offscreen(r, size, |p| {
+        snip_render::paint_document(p, Some(&backing), d, draft, None, view);
+    })
+}
+
+#[test]
+fn a_narrow_part_of_a_blur_reads_past_a_tile_edge_as_one_bitmap_does() {
+    // The blur reads far more rows than are painted, over an edge between tiles, where no one
+    // tile holds them all: what is read must not be cut to what is painted. Ten rows
+    // flattened, and a strip of the screen at each zoom, against the same rows of one bitmap.
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        for across in [false, true] {
+            let long = striped(20_000, across);
+            let tiled = r.image(&long).unwrap();
+            assert!(tiled.is_tiled());
+            let near = lying(across, 0, 64, 3200, 5600);
+            let few = part(&long, near);
+            let one = r.image(&few).unwrap();
+            let at = Point {
+                x: near.left,
+                y: near.top,
+            };
+            let start = Point { x: 0, y: 0 };
+            for look in [BlurLook::Blur, BlurLook::Pixelate] {
+                let b = lying(across, 3, 61, 3950, 4400);
+                let [left, top, right, bottom] =
+                    [b.left, b.top, b.right, b.bottom].map(|v| v as f32);
+                let over = blur(look, 10, left, top, right, bottom);
+                let mut d = Document::new(long.size);
+                d.add(over.clone());
+                let nothing = Document::new(long.size);
+                for row in [4090, 4160, 4210] {
+                    let what = format!("{backend:?} {look:?}, across {across}, row {row}");
+                    let out = Region::Rect(lying(across, 0, 64, row, row + 10));
+                    let flat = flatten_image(&r, &long, &tiled, &d, start, &out).unwrap();
+                    let same = flatten(&r, &few, &d, at, &out).unwrap();
+                    let (diff, i) = worst(&flat, &same);
+                    assert!(diff <= 1, "{what}, flattened: {diff} at pixel {i}");
+                    for zoom in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5] {
+                        for (d, draft) in [(&d, None), (&nothing, Some(&over))] {
+                            let how = (across, zoom, row as f32 + 0.3);
+                            let a = narrow_view(&r, (&tiled, start), (d, draft), how);
+                            let b = narrow_view(&r, (&one, at), (d, draft), how);
+                            let (diff, i) = worst(&a, &b);
+                            let drawn = draft.is_some();
+                            assert!(
+                                diff <= 1,
+                                "{what} at {zoom}, drawn {drawn}: {diff} at pixel {i}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blur_along_a_whole_tall_picture_never_asks_for_more_than_a_card_holds() {
+    // 17,500 rows (or columns) at the strongest, over what one bitmap holds: flattened whole,
+    // and on the screen from 100 to 250 %, each edge between its pieces is as the same drawing
+    // over only the rows round there.
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        for across in [false, true] {
+            let long = striped(20_000, across);
+            let tiled = r.image(&long).unwrap();
+            for look in [BlurLook::Blur, BlurLook::Pixelate] {
+                let b = lying(across, 3, 61, 500, 18_000);
+                let [left, top, right, bottom] =
+                    [b.left, b.top, b.right, b.bottom].map(|v| v as f32);
+                let mut d = Document::new(long.size);
+                d.add(blur(look, 10, left, top, right, bottom));
+                let start = Point { x: 0, y: 0 };
+                let whole = Region::Rect(lying(across, 0, 64, 0, 20_000));
+                let flat = flatten_image(&r, &long, &tiled, &d, start, &whole).unwrap();
+                for edge in PIECE_EDGES {
+                    let what = format!("{backend:?} {look:?}, across {across}, edge {edge}");
+                    let near = lying(across, 0, 64, edge - 600, edge + 600);
+                    let few = part(&long, near);
+                    let one = r.image(&few).unwrap();
+                    let at = Point {
+                        x: near.left,
+                        y: near.top,
+                    };
+                    let out = lying(across, 0, 64, edge - 200, edge + 200);
+                    let same = flatten(&r, &few, &d, at, &Region::Rect(out)).unwrap();
+                    let compare = |a: &Bitmap, b: &Bitmap| match look {
+                        BlurLook::Blur => worst(a, b),
+                        BlurLook::Pixelate => worst_of_blocks(a, b, across),
+                    };
+                    let (diff, i) = compare(&part(&flat, out), &same);
+                    assert!(diff <= 3, "{what}, flattened: {diff} at pixel {i}");
+                    for zoom in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5] {
+                        let how = (across, zoom, edge as f32 - 2.7);
+                        let a = narrow_view(&r, (&tiled, start), (&d, None), how);
+                        let b = narrow_view(&r, (&one, at), (&d, None), how);
+                        let (diff, i) = compare(&a, &b);
+                        assert!(diff <= 3, "{what} at {zoom}: {diff} at pixel {i}");
+                    }
+                }
             }
         }
     }
