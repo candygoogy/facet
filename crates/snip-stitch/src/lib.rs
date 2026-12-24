@@ -87,8 +87,14 @@ struct Band {
     bottom: usize,
     sides: Vec<(Range<usize>, usize)>,
     media: Vec<(Range<usize>, Range<i32>)>,
+    // Entirely in the overlap, kept from the preceding complete exposure.
+    outgoing: Vec<Part>,
     // Media proven stationary since the first exposure, never replacement sources.
     fixed: Vec<Part>,
+    // A lower overlay travels with the provisional tail. It is always
+    // removed by the next frame, never copied into the permanent prefix.
+    trailing: Vec<Part>,
+    entered: Vec<u64>,
     first_footer: bool,
     header: Option<Part>,
     pinned_top: Option<usize>,
@@ -114,7 +120,7 @@ pub struct Stitcher {
 
 impl Band {
     fn is_fixed(&self, id: u64) -> bool {
-        self.fixed.iter().any(|p| p.id == id)
+        self.fixed.iter().chain(&self.trailing).any(|p| p.id == id)
     }
 
     fn plain(height: usize) -> Self {
@@ -123,7 +129,10 @@ impl Band {
             bottom: height,
             sides: Vec::new(),
             media: Vec::new(),
+            outgoing: Vec::new(),
             fixed: Vec::new(),
+            trailing: Vec::new(),
+            entered: Vec::new(),
             first_footer: false,
             header: None,
             pinned_top: None,
@@ -455,6 +464,10 @@ impl Stitcher {
                 return Step::Lost;
             }
         }
+        // Never replace an intact floating image with a partial last view.
+        if !band.trailing.is_empty() && end < off + self.height {
+            return Step::Limit;
+        }
         let old_end = self.rows.len();
         if !self.append(&pixels[(old_end - off) * stride..(end - off) * stride]) {
             return Step::Limit;
@@ -730,7 +743,10 @@ impl Stitcher {
         let Some(band) = self.layout(anchor, new, 0) else {
             return Step::Lost;
         };
-        if !band.fixed.is_empty() || self.compare(off, pixels, &band, 0) != Ok(true) {
+        if !band.fixed.is_empty()
+            || !band.trailing.is_empty()
+            || self.compare(off, pixels, &band, 0) != Ok(true)
+        {
             return Step::Lost;
         }
         let mut changed = false;
@@ -780,6 +796,8 @@ impl Stitcher {
     fn layout(&self, old: &Guide, new: &Guide, d: usize) -> Option<Band> {
         let mut band = Band::plain(self.height);
         if d == 0 {
+            band.entered.clone_from(&self.previous.entered);
+            band.outgoing.clone_from(&self.previous.outgoing);
             band.header.clone_from(&self.previous.header);
             band.pinned_top = self.previous.pinned_top;
             band.edge = self.previous.edge;
@@ -801,10 +819,16 @@ impl Stitcher {
                     if !q.media || q.x != p.x {
                         return None;
                     }
-                    // A fixed image is tied to its first exposure. It cannot
-                    // switch to moving content (or vice versa) mid-capture.
                     if self.previous.is_fixed(p.id) || (d != 0 && p.y == q.y) {
-                        if p.y != q.y || (self.joined && !self.previous.is_fixed(p.id)) {
+                        if p.y != q.y || p.y.start < 0 || p.y.end > self.height as i32 {
+                            return None;
+                        }
+                        // A late stationary image can only have arrived in
+                        // the last strip. Never reclassify a moving image.
+                        if self.joined
+                            && !self.previous.is_fixed(p.id)
+                            && !self.previous.entered.contains(&p.id)
+                        {
                             return None;
                         }
                         band.fixed.push(p.clone());
@@ -827,12 +851,35 @@ impl Stitcher {
                     // recreated overlay. Replacing the overlap would duplicate it.
                     return None;
                 }
+                if previous(p).is_none()
+                    && p.y.start >= (self.height - d) as i32
+                    && p.y.end <= self.height as i32
+                {
+                    band.entered.push(p.id);
+                }
                 band.media.push((span, p.y.clone()));
                 continue;
             }
             let Some(q) = previous(p) else { continue };
             if p.x != q.x {
                 return None;
+            }
+            // Clipping a moving box can repaint its own controls. Keep the
+            // complete earlier box, including its scrollbar. Its bottom must
+            // move with the page even when the reported top is clipped to 0.
+            // Neither the bottom edge nor any new row may be masked.
+            if d > 0
+                && !q.media
+                && p.y.start <= 0
+                && p.y.end > 0
+                && (p.y.start == 0 || moves(p, q))
+                && (i64::from(q.y.end) - i64::from(p.y.end) - d as i64).abs() <= 1
+                && ((q.y.start > self.previous.top as i32 && q.y.start < d as i32)
+                    || self.previous.outgoing.iter().any(|a| a.id == p.id))
+                && q.y.end < self.previous.bottom as i32
+            {
+                band.outgoing.push(p.clone());
+                continue;
             }
             if moves(p, q) && p.y != q.y {
                 continue;
@@ -852,7 +899,11 @@ impl Stitcher {
                         && previous(r).is_some_and(|s| moves(r, s) && r.y != s.y)
                 });
             if separate && span.len() < self.width * 2 {
-                if q.y.end > self.height as i32 {
+                // Like the adapter's full-height panel, a panel below
+                // a header can end one rounded pixel beyond the crop.
+                if q.y.end > self.height as i32
+                    && (q.y.end as usize != self.height + 1 || q.y != p.y)
+                {
                     return None;
                 }
                 band.sides.push((span, bottom));
@@ -870,17 +921,43 @@ impl Stitcher {
                 return None;
             }
         }
-        if self.joined && band.fixed.len() != self.previous.fixed.len() {
+        if self
+            .previous
+            .fixed
+            .iter()
+            .chain(&self.previous.trailing)
+            .any(|p| !band.is_fixed(p.id))
+        {
             return None;
         }
-        for p in &band.fixed {
-            if p.y.start < 0 || p.y.end > self.height as i32 {
-                return None;
+        band.first_footer = if d == 0 {
+            self.previous.first_footer
+        } else {
+            band.fixed.iter().any(|p| p.y.start >= band.bottom as i32)
+        };
+        // Keep the first copy of a reported footer. Otherwise start the
+        // replaceable tail above the lower images. Even a one-row move
+        // then replaces each old image in full, using only the new view.
+        if !band.first_footer {
+            band.trailing.extend(
+                band.fixed
+                    .extract_if(.., |p| p.y.start as usize >= self.height / 2),
+            );
+            for p in &band.trailing {
+                let x = self.span(p);
+                if band.sides.iter().any(|(side, bottom)| {
+                    *bottom > p.y.start as usize && side.start < x.end && x.start < side.end
+                }) {
+                    return None;
+                }
+                band.bottom = band.bottom.min(p.y.start as usize);
             }
-            if p.y.start >= band.bottom as i32 {
-                band.first_footer = true;
-            } else if p.y.end as usize > band.bottom.saturating_sub(d) {
-                // Appending would require inventing the pixels behind it.
+        }
+        for p in &band.fixed {
+            if (self.joined && !self.previous.is_fixed(p.id))
+                || (p.y.start < band.bottom as i32
+                    && p.y.end as usize > band.bottom.saturating_sub(d))
+            {
                 return None;
             }
         }
@@ -906,10 +983,14 @@ impl Stitcher {
         let old = &self.rows[start_row..];
         // Layout is only a hypothesis. Confirm each fixed image against the
         // original pixels, including those outside the candidate overlap.
-        for p in &band.fixed {
+        let first = band.fixed.iter().map(|p| (p, 0));
+        let last = band.trailing.iter().map(|p| (p, start_row));
+        for (p, from) in first.chain(last) {
             let x = self.span(p);
             for y in p.y.clone().map(|y| y as usize) {
-                if self.rows[y][x.clone()] != pixels[y * stride + x.start..y * stride + x.end] {
+                if self.rows[from + y][x.clone()]
+                    != pixels[y * stride + x.start..y * stride + x.end]
+                {
                     return Ok(false);
                 }
             }
@@ -942,6 +1023,11 @@ impl Stitcher {
                 && (1..p.y.len() - 1).contains(&r)
             {
                 skip.push(self.span(p));
+            }
+            for p in &band.outgoing {
+                if r + 1 < p.y.end as usize {
+                    skip.push(self.span(p));
+                }
             }
             skip.extend(
                 band.sides

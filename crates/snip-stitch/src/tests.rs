@@ -857,6 +857,17 @@ fn generated(scale: usize, bits: usize, steps: &[usize]) -> (bool, usize) {
     if bits & 32 != 0 {
         fixed.push(part(7, 24..30, 29..37, true));
     }
+    let bubble = part(8, 39..45, 72..78, true);
+    let floating = |off| bits & 128 != 0 || (bits & 256 != 0 && off >= px(60));
+    if bits & 512 != 0 {
+        moving.push(part(9, 12..46, 105..140, false));
+    }
+    if bits & 1024 != 0 {
+        // The panel starts below the header. Its bottom rounds one
+        // physical pixel past the crop at fractional scale.
+        fixed[0].y = px(13) as i32..h as i32 + i32::from(scale == 6);
+        fixed.push(part(10, 2..8, 14..20, true));
+    }
     for i in 0..13 {
         let y = 4 + i * 20;
         moving.push(part(100 + i as u64, 21..48, y..y + 15, false));
@@ -898,9 +909,23 @@ fn generated(scale: usize, bits: usize, steps: &[usize]) -> (bool, usize) {
         let mut g = reading(off);
         g.extent = (total - h) as f64;
         g.parts = fixed.clone();
+        if floating(off) {
+            paint(&mut frame, &bubble);
+            g.parts.push(bubble.clone());
+        }
         for p in &moving {
-            let y = p.y.start - off as i32..p.y.end - off as i32;
+            let mut y = p.y.start - off as i32..p.y.end - off as i32;
             if y.start < h as i32 && y.end > 0 {
+                if p.id == 9 && y.start < 0 {
+                    // Clipping repaints the end of the inner scrollbar.
+                    // The complete exposure has the original thumb.
+                    if y.end > px(15) as i32 {
+                        frame[(y.end as usize - px(15)) * stride + px(45) * 4] ^= 1;
+                    }
+                    if steps.len() == 1 {
+                        y.start = 0;
+                    }
+                }
                 g.parts.push(Part { y, ..p.clone() });
             }
         }
@@ -916,6 +941,9 @@ fn generated(scale: usize, bits: usize, steps: &[usize]) -> (bool, usize) {
         i += 1;
     };
     let (rows, cut) = stitch.finish_with_cut();
+    if !rows.is_empty() && floating(rows.len() - h) {
+        paint(&mut truth[(rows.len() - h) * stride..], &bubble);
+    }
     let expected = total - if footer { px(12) } else { 0 };
     for (y, r) in rows.iter().enumerate() {
         assert!(
@@ -992,5 +1020,85 @@ fn failed_tail_allocation_keeps_the_last_join_intact() {
         let (rows, cut) = s.finish_with_cut();
         assert_eq!(cut, 0);
         assert_eq!(rows.concat(), source[..32 * 32]);
+    }
+}
+
+#[test]
+fn generated_floating_and_clipped_parts() {
+    let mut counts = [0; 4];
+    let mut verified = 0;
+    for scale in [4, 5, 6, 8] {
+        for (case, bits) in [128, 256, 512, 1024 | 1 | 2 | 8].into_iter().enumerate() {
+            for steps in [&[23][..], &[9, 30, 17, 27], &[27], &[28, 21, 12]] {
+                let (complete, n) = generated(scale, bits, steps);
+                counts[case] += usize::from(complete);
+                verified += n;
+            }
+        }
+    }
+    println!("bottoms per 16 layouts {counts:?}, {verified} rows verified");
+    assert_eq!(counts, [16; 4]);
+}
+
+#[test]
+fn the_last_bubble_survives_short_steps_and_a_refused_frame() {
+    let source = page(10, 64);
+    for limit in [34, 64] {
+        let Some(mut stitch) = Stitcher::new(10, 24, limit) else {
+            unreachable!()
+        };
+        let mut truth = Vec::new();
+        for off in [0, 7, 8, 12] {
+            let mut frame = source[off * 40..(off + 24) * 40].to_vec();
+            for y in 17..22 {
+                frame[y * 40 + 24..y * 40 + 36].fill(y as u8);
+            }
+            let mut g = reading(off);
+            g.parts.push(Part {
+                id: 1,
+                x: 6..9,
+                y: 17..22,
+                media: true,
+            });
+            if off == 12 && limit == 64 {
+                frame[18 * 40 + 24] ^= 1;
+            }
+            let step = stitch.push(&frame, Some(g));
+            if off == 12 {
+                assert_eq!(step, if limit == 64 { Step::Lost } else { Step::Limit });
+            } else {
+                assert_eq!(step, Step::Accepted(off));
+                truth = source[..off * 40].to_vec();
+                truth.extend_from_slice(&frame);
+            }
+        }
+        assert_eq!(stitch.finish().concat(), truth);
+    }
+}
+
+#[test]
+fn clipping_never_hides_a_conflict_beside_or_below_the_box() {
+    let data = page(8, 40);
+    for (x, y) in [(0, 1), (7, 2), (3, 5), (4, 6)] {
+        let Some(mut stitch) = Stitcher::new(8, 24, 64) else {
+            unreachable!()
+        };
+        for off in [0, 8] {
+            let mut g = reading(off);
+            g.parts.push(Part {
+                id: 1,
+                x: 1..7,
+                y: 4 - off as i32..14 - off as i32,
+                media: false,
+            });
+            let mut f = data[off * 32..(off + 24) * 32].to_vec();
+            if off != 0 {
+                f[(y * 8 + x) * 4] ^= 1;
+                assert_eq!(stitch.push(&f, Some(g)), Step::Lost);
+            } else {
+                assert_eq!(stitch.push(&f, Some(g)), Step::Accepted(0));
+            }
+        }
+        assert!(stitch.finish().is_empty());
     }
 }
