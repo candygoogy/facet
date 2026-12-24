@@ -1178,8 +1178,9 @@ impl Markup {
 
     fn history(&mut self, step: fn(&mut ToolState, &mut Document) -> Effect) -> Effect {
         let before = self.frame_area();
+        let crop = self.doc.crop();
         let effect = step(&mut self.tools, &mut self.doc);
-        if effect == Effect::Changed {
+        if self.doc.crop() != crop {
             // The tools mark the canvas from 0, 0; the desktop can start elsewhere.
             let _ = self.tools.changed_area();
             self.mark(self.canvas);
@@ -3442,8 +3443,16 @@ mod tests {
         click(&mut m, &sel, ControlId::Undo);
         assert!(m.doc.objects().next().is_none());
         assert_ne!(state_of(&m, ControlId::Redo), ControlState::Disabled);
-        // Undo marks the whole desktop: the drawing repaints wherever it was.
-        assert_eq!(m.take_dirty(), Some(MONITOR));
+        // Undo marks where the drawing was, not the whole desktop.
+        let dirty = m.take_dirty().unwrap();
+        let drawn = Rect {
+            left: 200,
+            top: 200,
+            right: 300,
+            bottom: 250,
+        };
+        assert_eq!(dirty.intersect(&drawn), Some(drawn));
+        assert!(dirty.width() < 200 && dirty.height() < 150, "{dirty:?}");
     }
 
     #[test]

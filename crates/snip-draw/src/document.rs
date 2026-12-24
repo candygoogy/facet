@@ -6,6 +6,7 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::history::{History, Step};
+use crate::hit::{bounds, covered_by};
 use crate::object::{Object, ObjectId};
 
 /// An object with its stamp: a number no other object content ever had in this process
@@ -194,7 +195,7 @@ impl Document {
             back,
             ordered: false,
         };
-        self.toggle(&mut step);
+        self.toggle(&mut step, &mut Vec::new());
         self.history.push(step);
         true
     }
@@ -255,20 +256,30 @@ impl Document {
 
     /// Undoes the last step.
     pub fn undo(&mut self) -> bool {
+        self.undo_onto(&mut Vec::new())
+    }
+
+    /// [`Document::undo`], adding to `changed` the areas it painted differently.
+    pub(crate) fn undo_onto(&mut self, changed: &mut Vec<RectF>) -> bool {
         let Some(mut step) = self.history.done.pop() else {
             return false;
         };
-        self.toggle(&mut step);
+        self.toggle(&mut step, changed);
         self.history.undone.push(step);
         true
     }
 
     /// Redoes the last undone step.
     pub fn redo(&mut self) -> bool {
+        self.redo_onto(&mut Vec::new())
+    }
+
+    /// [`Document::redo`], adding to `changed` the areas it painted differently.
+    pub(crate) fn redo_onto(&mut self, changed: &mut Vec<RectF>) -> bool {
         let Some(mut step) = self.history.undone.pop() else {
             return false;
         };
-        self.toggle(&mut step);
+        self.toggle(&mut step, changed);
         self.history.done.push(step);
         true
     }
@@ -301,25 +312,58 @@ impl Document {
         }
     }
 
-    /// Swaps what the step holds with what the document holds: undo and redo alike.
-    fn toggle(&mut self, step: &mut Step) {
+    /// `area` where the objects from `front` on lie over it: with the blurs among them that
+    /// show it.
+    fn seen_through(&self, front: usize, area: RectF) -> RectF {
+        covered_by(self.objects[front..].iter().map(|(_, s)| &s.object), area)
+    }
+
+    /// Swaps what the step holds with what the document holds: undo and redo alike. Adds to
+    /// `changed` the areas that paint differently after it.
+    fn toggle(&mut self, step: &mut Step, changed: &mut Vec<RectF>) {
         match step {
             Step::Presence { index, id, held } => match held.take() {
-                Some(object) => self.objects.insert(*index, (*id, object)),
-                None => *held = Some(self.objects.remove(*index).1),
+                Some(object) => {
+                    let area = bounds(&object.object);
+                    self.objects.insert(*index, (*id, object));
+                    changed.push(self.seen_through(*index + 1, area));
+                }
+                None => {
+                    let object = self.objects.remove(*index).1;
+                    changed.push(self.seen_through(*index, bounds(&object.object)));
+                    *held = Some(object);
+                }
             },
             Step::Replace { index, other } => {
-                std::mem::swap(&mut self.objects[*index].1, other);
+                let now = &mut self.objects[*index].1;
+                let both = bounds(&now.object).union(&bounds(&other.object));
+                std::mem::swap(now, other);
+                changed.push(self.seen_through(*index + 1, both));
             }
             Step::Reorder { back, ordered } => {
                 self.objects.swap(*back, *back + 1);
                 std::mem::swap(&mut self.ordered_by_id, ordered);
+                let [a, b] = [*back, *back + 1].map(|i| bounds(&self.objects[i].1.object));
+                changed.push(self.seen_through(*back + 2, a.union(&b)));
             }
-            Step::Clear { held } => std::mem::swap(&mut self.objects, held),
-            Step::Crop { other } => std::mem::swap(&mut self.crop, other),
+            Step::Clear { held } => {
+                // One side is empty: everything drawn came or went.
+                std::mem::swap(&mut self.objects, held);
+                let all = self.objects.iter().chain(held.iter());
+                changed.extend(all.map(|(_, s)| bounds(&s.object)));
+            }
+            Step::Crop { other } => {
+                std::mem::swap(&mut self.crop, other);
+                changed.push(RectF {
+                    left: 0.0,
+                    top: 0.0,
+                    right: self.canvas.w as f32,
+                    bottom: self.canvas.h as f32,
+                });
+            }
             Step::Group(steps) => {
                 for s in steps.iter_mut().rev() {
-                    self.toggle(s);
+                    self.toggle(s, changed);
                 }
                 steps.reverse();
             }

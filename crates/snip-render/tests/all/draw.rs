@@ -9,7 +9,7 @@ use snip_draw::{
 };
 use snip_geometry::{Bitmap, Point, PointF, Rect, RectF, Region, Size};
 use snip_render::{
-    Backend, Renderer, ViewTransform, assert_picture, flatten, paint_document,
+    Backend, Backing, Renderer, ViewTransform, assert_picture, flatten, paint_document,
     paint_selection_frame,
 };
 
@@ -567,6 +567,109 @@ fn partial_paint_matches_full_paint() {
             "{tool:?}: {} pixels differ from the whole painting, first {:?}",
             diffs.len(),
             &diffs[..diffs.len().min(6)]
+        );
+    }
+}
+
+/// An undo or redo repaints what its step drew and the blurs that show it, not the whole
+/// picture: painted over the frame before, those parts give the whole painting's pixels, and
+/// strokes elsewhere are not drawn. Counted, not timed: redrawing 200 strokes for one small
+/// blur undone took about 30 ms when the graphics driver had to make room for them.
+#[test]
+fn undo_and_redo_repaint_only_what_their_step_changed() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 640, h: 400 };
+    let mut picture = Bitmap::new(size);
+    for (i, px) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (i as u32 % size.w, i as u32 / size.w);
+        *px = [(x * 7) as u8, (y * 5) as u8, (x * y) as u8, 255];
+    }
+    let image = r.image(&picture).unwrap();
+    let show = |pt: &mut snip_render::Painter<'_>, d: &Document, area: RectF| {
+        pt.clip(area, |pt| {
+            let all = Rect {
+                left: 0,
+                top: 0,
+                right: size.w as i32,
+                bottom: size.h as i32,
+            };
+            pt.bitmap(&image, all, RectF::from(all));
+            let backing = Backing {
+                image: &image,
+                origin: Point { x: 0, y: 0 },
+            };
+            paint_document(pt, Some(&backing), d, None, None, ViewTransform::IDENTITY);
+        });
+    };
+    let everything = RectF {
+        left: 0.0,
+        top: 0.0,
+        right: size.w as f32,
+        bottom: size.h as f32,
+    };
+    let line = |x: f32, y: f32| stroke(zigzag(x, y, 40, 3.0, 12.0), RED, 4.0, false);
+    let blur = |look, x: f32, y: f32| {
+        Object::Blur(Blur {
+            rect: RectF {
+                left: x,
+                top: y,
+                right: x + 90.0,
+                bottom: y + 50.0,
+            },
+            look,
+            strength: 5,
+        })
+    };
+    // Far from every step below: never to be drawn again.
+    let far: Vec<Object> = (0..12)
+        .map(|i| line(500.0, 20.0 + i as f32 * 30.0))
+        .collect();
+    let mut d = doc(size, far);
+    let under = d.add(line(30.0, 40.0));
+    let front = d.add(blur(BlurLook::Blur, 60.0, 30.0));
+    d.add(blur(BlurLook::Pixelate, 130.0, 50.0));
+    d.replace(under, line(40.0, 60.0));
+    d.reorder(front, true);
+    let two = d.add_many([line(20.0, 200.0), line(200.0, 300.0)]);
+    d.remove(under);
+    d.remove_many(&two);
+    let steps = 8;
+
+    let mut tools = ToolState::new(default_style());
+    let mut t = r.offscreen(size).unwrap();
+    let mut pt = t.begin().unwrap();
+    show(&mut pt, &d, everything);
+    pt.finish().unwrap();
+    for (k, back) in std::iter::repeat_n(true, steps)
+        .chain(std::iter::repeat_n(false, steps))
+        .enumerate()
+    {
+        let effect = if back {
+            tools.undo(&mut d)
+        } else {
+            tools.redo(&mut d)
+        };
+        assert_eq!(effect, snip_draw::Effect::Changed, "step {k}");
+        let parts: Vec<RectF> = tools
+            .changed_areas()
+            .map(|a| RectF::from(ViewTransform::IDENTITY.to_target(a)))
+            .collect();
+        let before = t.ink_chunk_counts().1;
+        for part in parts {
+            assert!(part.right < 480.0, "step {k} repaints {part:?}");
+            let mut pt = t.begin().unwrap();
+            show(&mut pt, &d, part);
+            pt.finish().unwrap();
+        }
+        let drawn = t.ink_chunk_counts().1 - before;
+        assert!(drawn <= 8, "step {k} drew {drawn} chunks");
+        let mut whole = r.offscreen(size).unwrap();
+        let mut pt = whole.begin().unwrap();
+        show(&mut pt, &d, everything);
+        pt.finish().unwrap();
+        assert!(
+            t.read_back().unwrap() == whole.read_back().unwrap(),
+            "step {k}: its parts do not give the whole painting"
         );
     }
 }
