@@ -4,7 +4,7 @@
 
 use std::f32::consts::{PI, TAU};
 
-use snip_geometry::PointF;
+use snip_geometry::{PointF, RectF};
 
 use crate::object::{Shape, ShapeKind};
 
@@ -44,6 +44,12 @@ pub(crate) fn bearing(v: PointF) -> f32 {
     v.x.atan2(-v.y)
 }
 
+/// How many strips stand for an oval or a turned shape in [`Shape::hidden_under`].
+const HIDING_STRIPS: usize = 32;
+
+/// How many sides the polygon round an oval has there.
+const OVAL_SIDES: usize = 64;
+
 impl Shape {
     /// Whether the shape turns by its angle (a rectangle or an oval), rather than by its
     /// ends.
@@ -76,6 +82,85 @@ impl Shape {
                 ..*self
             }
         }
+    }
+
+    /// The rectangles a filled rectangle or oval hides the picture under, its opaque outline
+    /// included; none for a shape without a fill or with one that can be seen through. An
+    /// upright rectangle is one of them; an oval or a turned shape is cut in
+    /// [`HIDING_STRIPS`] strips, each as wide as the shape is anywhere in it, so nothing it
+    /// covers is left out.
+    pub fn hidden_under(&self) -> Vec<RectF> {
+        if !self.carries_angle() || self.fill.is_none_or(|f| f.a != 255) {
+            return Vec::new();
+        }
+        let out = if self.outline.a == 255 {
+            self.width.max(0.0) / 2.0
+        } else {
+            0.0
+        };
+        let box_ = self.corners_grown(out);
+        let outline: Vec<PointF> = if self.kind == ShapeKind::Rectangle {
+            if self.angle == 0.0 {
+                return vec![RectF {
+                    left: box_[0].x,
+                    top: box_[0].y,
+                    right: box_[2].x,
+                    bottom: box_[2].y,
+                }];
+            }
+            box_.to_vec()
+        } else {
+            // A polygon round the oval: its corners a little outside, its sides touching.
+            let c = self.centre();
+            let grow = 1.0 / (PI / OVAL_SIDES as f32).cos();
+            let half = |a: PointF, b: PointF| PointF {
+                x: (b.x - a.x) / 2.0 * grow,
+                y: (b.y - a.y) / 2.0 * grow,
+            };
+            let (u, v) = (half(box_[0], box_[1]), half(box_[1], box_[2]));
+            (0..OVAL_SIDES)
+                .map(|i| {
+                    let (sin, cos) = (TAU * i as f32 / OVAL_SIDES as f32).sin_cos();
+                    PointF {
+                        x: c.x + u.x * cos + v.x * sin,
+                        y: c.y + u.y * cos + v.y * sin,
+                    }
+                })
+                .collect()
+        };
+        let (top, bottom) = outline
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(t, b), q| (t.min(q.y), b.max(q.y)));
+        let step = (bottom - top) / HIDING_STRIPS as f32;
+        (0..HIDING_STRIPS)
+            .filter_map(|i| {
+                let (y0, y1) = (top + step * i as f32, top + step * (i + 1) as f32);
+                let (mut left, mut right) = (f32::MAX, f32::MIN);
+                for (i, p) in outline.iter().enumerate() {
+                    let q = outline[(i + 1) % outline.len()];
+                    // The part of this side inside the strip.
+                    let (lo, hi) = (p.y.min(q.y).max(y0), p.y.max(q.y).min(y1));
+                    if lo > hi {
+                        continue;
+                    }
+                    for y in [lo, hi] {
+                        let xs = if p.y == q.y {
+                            [p.x, q.x]
+                        } else {
+                            [p.x + (q.x - p.x) * ((y - p.y) / (q.y - p.y)); 2]
+                        };
+                        left = left.min(xs[0]).min(xs[1]);
+                        right = right.max(xs[0]).max(xs[1]);
+                    }
+                }
+                (left < right).then_some(RectF {
+                    left,
+                    top: y0,
+                    right,
+                    bottom: y1,
+                })
+            })
+            .collect()
     }
 
     /// The corners of the upright box from `a` to `b` as they lie in the picture once

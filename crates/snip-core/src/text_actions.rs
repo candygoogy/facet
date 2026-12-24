@@ -495,10 +495,10 @@ fn placed(r: RectF, origin: PointF) -> RectF {
     }
 }
 
-/// Whether a black box, Blur or Pixelate of `doc` covers all of `r`.
+/// Whether a black box, Blur, Pixelate or filled rectangle of `doc` covers all of `r`.
 fn covered(doc: &Document, r: RectF) -> bool {
     doc.objects().any(|(_, o)| {
-        hiding_rect(o).is_some_and(|x| {
+        hiding_rects(o).iter().any(|x| {
             x.left <= r.left && x.top <= r.top && x.right >= r.right && x.bottom >= r.bottom
         })
     })
@@ -550,24 +550,26 @@ fn keep_inside(words: &mut Recognised, path: &ClosedPath) {
     });
 }
 
-/// The rectangle of `o` when it hides what is under it: a black box, a Blur or a Pixelate.
-/// What the user hides with any of them stays hidden in every text that leaves.
-fn hiding_rect(o: &Object) -> Option<RectF> {
+/// The rectangles under which `o` hides the picture: a black box, a Blur, a Pixelate or a
+/// filled shape ([`snip_draw::Shape::hidden_under`]). What the user hides with any of them
+/// stays hidden in every text that leaves.
+fn hiding_rects(o: &Object) -> Vec<RectF> {
     match o {
-        Object::Redaction(r) => Some(r.rect),
-        Object::Blur(b) => Some(b.rect),
-        _ => None,
+        Object::Redaction(r) => vec![r.rect],
+        Object::Blur(b) => vec![b.rect],
+        Object::Shape(s) => s.hidden_under(),
+        _ => Vec::new(),
     }
 }
 
-/// The rectangles of `doc`'s hiding objects (black boxes, Blur and Pixelate, in the
-/// drawing's coordinates) in the pixels of a picture whose top-left is at `origin` there:
+/// The rectangles of `doc`'s hiding objects (black boxes, Blur, Pixelate and filled shapes, in
+/// the drawing's coordinates) in the pixels of a picture whose top-left is at `origin` there:
 /// the words under them, wholly or partly, copy as `[REDACTED]`, and the QR codes under
 /// them neither open nor copy ([`qr_hidden`]). An undone or moved one gives them back.
 pub(crate) fn redacted_rects(doc: &Document, origin: Point) -> Vec<RectF> {
     let (x, y) = (origin.x as f32, origin.y as f32);
     doc.objects()
-        .filter_map(|(_, o)| hiding_rect(o))
+        .flat_map(|(_, o)| hiding_rects(o))
         .map(|r| RectF {
             left: r.left - x,
             top: r.top - y,
@@ -1082,6 +1084,61 @@ mod tests {
                 .copy_all(&redacted_rects(&d, Point { x: 0, y: 0 }))
                 .unwrap_or_default();
             assert!(back.contains("anna@example.com"), "{back:?}");
+        }
+    }
+
+    /// A filled rectangle or oval hides the words and codes it covers any part of, wherever it
+    /// is turned; its outline alone, or a fill that can be seen through, hides nothing, nor
+    /// does an oval the words beside it in its box's corners.
+    #[test]
+    fn a_filled_shape_hides_what_it_covers() {
+        use snip_draw::{Color, Shape, ShapeKind};
+        let word = |text: &str, left: f32, top: f32| Word {
+            text: text.into(),
+            rect: r(left, top, left + 40.0, top + 10.0),
+        };
+        let mut text = words(&[]);
+        text.lines = vec![Line {
+            words: vec![word("corner", 0.0, 0.0), word("middle", 180.0, 95.0)],
+        }];
+        let t = ready(text);
+        let black = Color {
+            a: 255,
+            ..Color::default()
+        };
+        let clear = Color { a: 128, ..black };
+        let shape = |kind, fill, angle| {
+            Object::Shape(Shape {
+                kind,
+                a: PointF { x: -4.0, y: -4.0 },
+                b: PointF { x: 404.0, y: 204.0 },
+                outline: black,
+                width: 2.0,
+                fill,
+                angle,
+            })
+        };
+        let copied = |o: Object| {
+            let mut d = doc();
+            d.add(o);
+            t.copy_all(&redacted_rects(&d, Point { x: 0, y: 0 }))
+                .unwrap()
+        };
+        use ShapeKind::{Line as Straight, Oval, Rectangle};
+        for (kind, fill, angle, want) in [
+            (Rectangle, Some(black), 0.0, "[REDACTED]"),
+            (Oval, Some(black), 0.0, "corner [REDACTED]"),
+            (Oval, Some(black), -0.7, "corner [REDACTED]"),
+            (Rectangle, Some(black), -0.7, "corner [REDACTED]"),
+            (Rectangle, None, 0.0, "corner middle"),
+            (Rectangle, Some(clear), 0.0, "corner middle"),
+            (Straight, Some(black), 0.0, "corner middle"),
+        ] {
+            assert_eq!(
+                copied(shape(kind, fill, angle)),
+                want,
+                "{kind:?} {fill:?} {angle}"
+            );
         }
     }
 

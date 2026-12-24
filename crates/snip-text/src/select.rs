@@ -1,5 +1,7 @@
 //! Picking words with the pointer, and the text and rectangles of a picked range.
 
+use std::ops::Range;
+
 use crate::join::join_lines;
 use crate::model::{Recognised, Word, contains, distance_sq, union_all};
 use snip_geometry::{PointF, RectF};
@@ -74,8 +76,12 @@ pub fn select_all(r: &Recognised) -> Option<(WordIndex, WordIndex)> {
     Some((first, last))
 }
 
-/// The words of each line inside `range`, line by line. Indices past the end are skipped.
-fn range_lines(r: &Recognised, range: (WordIndex, WordIndex)) -> impl Iterator<Item = &[Word]> {
+/// Each line that `range` reaches, with which of its words are inside. Indices past the end
+/// are skipped.
+fn range_lines(
+    r: &Recognised,
+    range: (WordIndex, WordIndex),
+) -> impl Iterator<Item = (&[Word], Range<usize>)> {
     let (from, to) = (range.0.min(range.1), range.0.max(range.1));
     r.lines
         .iter()
@@ -90,7 +96,7 @@ fn range_lines(r: &Recognised, range: (WordIndex, WordIndex)) -> impl Iterator<I
                 l.words.len()
             };
             let end = end.min(l.words.len());
-            l.words.get(start.min(end)..end).unwrap_or_default()
+            (l.words.as_slice(), start.min(end)..end)
         })
 }
 
@@ -102,7 +108,7 @@ pub fn text_of(r: &Recognised, range: (WordIndex, WordIndex), redacted: &[RectF]
 /// One rectangle per line of `range`: the union of the line's words inside the range.
 pub fn line_rects(r: &Recognised, range: (WordIndex, WordIndex)) -> Vec<RectF> {
     range_lines(r, range)
-        .filter_map(|words| union_all(words.iter().map(|w| &w.rect)))
+        .filter_map(|(words, range)| union_all(words[range].iter().map(|w| &w.rect)))
         .collect()
 }
 
