@@ -57,6 +57,9 @@ DisableProgramGroupPage=yes
 MinVersion=10.0.22621
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+; The program people start is 64-bit, like Facet (from Inno Setup 6.7.0). It only unpacks and
+; starts Setup itself, which stays 32-bit, as does the uninstaller: [Code] runs as before.
+UseSetupLdr=x64
 WizardStyle=modern dynamic
 Compression=lzma2
 SolidCompression=yes
