@@ -1,0 +1,696 @@
+//! Recorded pages through both readers, offline. A recording is a page's parts as Edge's
+//! UI Automation would give them, numbers only: one line per part in pre-order, `parent
+//! control flags aria left top right bottom`, rectangles in hundredths of a DIP relative to
+//! the page's top left. Flags: 1 offscreen, 2 a Group outside the control view, 4 the ARIA
+//! role `article`, 8 a dialog, 16 focusable (the rest are notes for a person). The page sits
+//! in [`edge`]'s renderer, so a recording is 1600 × 920 DIP.
+
+use std::path::Path;
+
+use snip_geometry::ZoneLevel;
+
+use super::*;
+
+/// One recorded part.
+pub(super) struct Part {
+    pub parent: i32,
+    pub control: u16,
+    /// Its row in the recording.
+    pub row: usize,
+}
+
+/// The recording `text` as a document node for [`edge`], and its parts, read as the page
+/// reader's walk reads it ([`crate::uia`]): offscreen parts and tooltips left out with
+/// their subtrees, at most [`crate::uia::MAX_ELEMENTS`] parts and
+/// [`crate::uia::MAX_VISITS`] visits. With `peek`, an offscreen Group under a Document or
+/// under another such wrapper, one of whose first [`crate::uia::PEEK`] children is on screen
+/// with bounds, stays as a wrapper without bounds or type (a body one viewport tall whose
+/// content overflows it), each child looked at a visit, [`crate::uia::PEEKS`] in all.
+pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
+    use crate::uia::{MAX_ELEMENTS, MAX_VISITS, PEEK, PEEKS};
+    let rows: Vec<Vec<i64>> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.split_whitespace().map(|s| s.parse().unwrap()).collect())
+        .collect();
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
+    for (i, v) in rows.iter().enumerate() {
+        if v[0] >= 0 {
+            kids[v[0] as usize].push(i);
+        }
+    }
+    let offscreen = |i: usize| rows[i][2] & 1 != 0;
+    let mut wrapper = vec![false; rows.len()];
+    let mut nodes: Vec<(i32, N)> = Vec::new();
+    let mut parts = Vec::new();
+    // Recorded index to kept index: what the walk leaves out goes with its subtree.
+    let mut kept: Vec<Option<usize>> = Vec::new();
+    let (mut visits, mut peeks) = (0usize, PEEKS);
+    for (i, v) in rows.iter().enumerate() {
+        let (parent, mut control, flags) = (v[0] as i32, v[1] as u16, v[2] as u32);
+        // The first row is the page's own element, where the walk starts.
+        let parent_kept = if parent < 0 {
+            None
+        } else {
+            match kept.get(parent as usize).copied().flatten() {
+                Some(p) => Some(p),
+                None => {
+                    kept.push(None);
+                    continue;
+                }
+            }
+        };
+        if i > 0 {
+            if nodes.len() > MAX_ELEMENTS as usize || visits >= MAX_VISITS {
+                break;
+            }
+            visits += 1;
+        }
+        let mut structure = false;
+        if i > 0 && offscreen(i) {
+            let limit = PEEK.min(peeks).min(MAX_VISITS - visits);
+            let mut looked = 0;
+            let up = parent as usize;
+            let shows = peek
+                && control == 50_026
+                && (up == 0 || wrapper[up] || rows[up][1] == 50_030)
+                && kids[i].iter().take(limit).any(|&k| {
+                    looked += 1;
+                    on_screen(&rows[k])
+                });
+            visits += looked;
+            peeks -= looked;
+            wrapper[i] = shows;
+            if !shows {
+                kept.push(None);
+                continue;
+            }
+            structure = true;
+            control = 0;
+        } else if control == 50_022 {
+            kept.push(None);
+            continue;
+        }
+        let dip = |h: i64, up: bool| {
+            if up {
+                (h as f64 / 100.0).ceil() as i32
+            } else {
+                (h as f64 / 100.0).floor() as i32
+            }
+        };
+        let rect = if structure || v[4] >= v[6] || v[5] >= v[7] {
+            [0, 0, 0, 0]
+        } else {
+            [
+                dip(v[4], false),
+                dip(v[5], false) + RENDERER[1],
+                dip(v[6], true),
+                dip(v[7], true) + RENDERER[1],
+            ]
+        };
+        let group = if control == 50_026 && flags & 4 != 0 {
+            Group::Article
+        } else if control == 50_026 && flags & 2 != 0 {
+            Group::Layout
+        } else {
+            Group::Control
+        };
+        kept.push(Some(nodes.len()));
+        nodes.push((
+            parent_kept.map_or(-1, |p| p as i32),
+            N {
+                control,
+                rect,
+                group,
+                kids: Vec::new(),
+            },
+        ));
+        parts.push(Part {
+            parent: parent_kept.map_or(-1, |p| p as i32),
+            control,
+            row: i,
+        });
+    }
+    // Children back into their parents, last first so each parent is complete when moved.
+    let mut slots: Vec<Option<N>> = Vec::with_capacity(nodes.len());
+    let mut parents = Vec::with_capacity(nodes.len());
+    for (p, node) in nodes {
+        parents.push(p);
+        slots.push(Some(node));
+    }
+    for i in (1..slots.len()).rev() {
+        let node = slots[i].take().unwrap();
+        let p = parents[i] as usize;
+        slots[p].as_mut().unwrap().kids.insert(0, node);
+    }
+    let mut doc = slots[0].take().unwrap();
+    doc.control = DOCUMENT;
+    doc.rect = RENDERER;
+    (doc, parts)
+}
+
+/// A recorded part on screen with bounds.
+fn on_screen(row: &[i64]) -> bool {
+    row[2] & 1 == 0 && row[4] < row[6] && row[5] < row[7]
+}
+
+pub(super) fn layout_of(name: &'static str, text: &str) -> Layout {
+    let peek = std::env::var_os("SNIP_ZONE_WALK").is_some_and(|v| v == "peek");
+    layout_with(name, text, peek)
+}
+
+fn layout_with(name: &'static str, text: &str, peek: bool) -> Layout {
+    let (doc, _) = document_of(text, peek);
+    Layout {
+        name,
+        size: [1600, 1000],
+        kind: Kind::Browser,
+        roots: edge(doc),
+        children: vec![RENDERER],
+        checks: Vec::new(),
+        stable: Vec::new(),
+        picture: None,
+    }
+}
+
+/// A rectangle back in page DIP.
+fn page_dip(r: Rect, scale: u32) -> [i32; 4] {
+    let back = |v: i32, o: i32| ((v - o) * 100).div_euclid(scale as i32);
+    [
+        back(r.left, ORIGIN[0]),
+        back(r.top, ORIGIN[1]) - RENDERER[1],
+        back(r.right, ORIGIN[0]),
+        back(r.bottom, ORIGIN[1]) - RENDERER[1],
+    ]
+}
+
+fn write_levels(out: &mut String, tree: &ZoneTree, p: Point, scale: u32) {
+    let mut chain = tree.chain(p);
+    let mut level = ZoneLevel::default();
+    let pick = level.build(&mut chain, ZoneScale::new(scale));
+    let at = pick.and_then(|z| chain.iter().position(|c| c.rect == z.rect));
+    let _ = write!(out, "{}", at.map_or(-1, |a| a as i32));
+    for z in &chain {
+        let r = page_dip(z.rect, scale);
+        let _ = write!(out, " {} {} {} {} {}", r[0], r[1], r[2], r[3], z.control);
+    }
+}
+
+/// Every recording `*.tree` in `SNIP_ZONE_PAGES` through both readers at 100, 150 and 200 %:
+/// for each point of a 20 DIP grid, the default level's index and the chain (page DIP and
+/// control), into `<name>.<scale>.out`; and the read times into `times.txt`.
+#[test]
+#[ignore = "offline measurement: reads recorded pages from SNIP_ZONE_PAGES"]
+fn zone_pages() {
+    let Some(dir) = std::env::var_os("SNIP_ZONE_PAGES") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let mut times = String::new();
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "tree"))
+        .collect();
+    names.sort();
+    for path in names {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let name: &'static str = Box::leak(stem.clone().into_boxed_str());
+        let layout = layout_of(name, &text);
+        for scale in [100, 150, 200] {
+            let raw = raw_of(&layout, scale);
+            // Detection: both readers' trees from the raw parts, best of 5.
+            let mut best = u128::MAX;
+            let mut trees = None;
+            for _ in 0..5 {
+                let start = Instant::now();
+                let page = page_tree_of(&layout, &raw, scale);
+                let whole = window_tree(&layout, &raw, scale);
+                best = best.min(start.elapsed().as_micros());
+                trees = Some((page, whole));
+            }
+            let (page, whole) = trees.unwrap();
+            // No page tree: the reader found no page parts (an empty chain is written).
+            let page = page.unwrap_or_else(|| ZoneTree::new(Rect::default(), []));
+            let mut out = String::new();
+            let start = Instant::now();
+            let mut points = 0u128;
+            for gy in 0..46 {
+                for gx in 0..80 {
+                    let at = [10 + gx * 20, 10 + gy * 20 + RENDERER[1]];
+                    let p = to_point(at, scale);
+                    let _ = write!(out, "{} {} |", at[0], at[1] - RENDERER[1]);
+                    write_levels(&mut out, &page, p, scale);
+                    out.push_str(" |");
+                    write_levels(&mut out, &whole, p, scale);
+                    // A small move: the page reader's pick 5 DIP right and down.
+                    let q = to_point([at[0] + 5, at[1] + 5], scale);
+                    let mut chain = page.chain(q);
+                    match ZoneLevel::default().build(&mut chain, ZoneScale::new(scale)) {
+                        Some(z) => {
+                            let r = page_dip(z.rect, scale);
+                            let _ = write!(out, " | {} {} {} {}", r[0], r[1], r[2], r[3]);
+                        }
+                        None => out.push_str(" | -"),
+                    }
+                    out.push('\n');
+                    points += 1;
+                }
+            }
+            let pick_ns = start.elapsed().as_nanos() / points / 2;
+            let _ = writeln!(
+                times,
+                "{stem} {scale} parts {} trees_us {best} per_point_ns {pick_ns}",
+                raw.page.len()
+            );
+            std::fs::write(dir.join(format!("{stem}.{scale}.out")), out).unwrap();
+        }
+    }
+    std::fs::write(dir.join("times.txt"), times).unwrap();
+}
+
+/// A recording's name, its text, and points with the rectangle each should light.
+type Recorded = (&'static str, &'static str, &'static [([i32; 2], [i32; 4])]);
+
+/// Recorded public pages, pruned to the parts the walk reads (numbers only), with what a
+/// person would capture at points the earlier rules got wrong, in page DIP.
+const RECORDED: [Recorded; 5] = [
+    // A consent wall over a news page: the wall, not the page behind it.
+    (
+        "news-consent-wall",
+        include_str!("zones_pages/news-consent-wall.tree"),
+        &[
+            ([1150, 430], [0, 0, 1600, 920]),
+            ([70, 530], [0, 0, 1600, 920]),
+            ([730, 230], [0, 0, 1600, 920]),
+            ([910, 570], [0, 0, 1600, 920]),
+        ],
+    ),
+    // Documentation scrolled under its sticky header, which stops short of the scrollbar.
+    (
+        "docs-sticky-header",
+        include_str!("zones_pages/docs-sticky-header.tree"),
+        &[
+            ([650, 870], [408, 862, 1176, 892]),
+            ([150, 30], [98, 21, 181, 45]),
+            ([730, 690], [424, 659, 1176, 774]),
+        ],
+    ),
+    // An encyclopedia page scrolled: its body, one viewport tall, is offscreen.
+    (
+        "wiki-scrolled-body",
+        include_str!("zones_pages/wiki-scrolled-body.tree"),
+        &[
+            ([730, 50], [291, 10, 1214, 63]),
+            ([410, 910], [266, 784, 1214, 920]),
+            ([10, 190], [0, 0, 1600, 920]),
+        ],
+    ),
+    // A chat's table: rows, not cells.
+    (
+        "chat-table-rows",
+        include_str!("zones_pages/chat-table-rows.tree"),
+        &[
+            ([230, 110], [25, 109, 332, 135]),
+            ([1010, 810], [344, 803, 1262, 842]),
+            ([1430, 150], [17, 0, 1583, 920]),
+        ],
+    ),
+    // A consent dialog over a video page: its buttons and the dialog, not the page.
+    (
+        "video-consent-dialog",
+        include_str!("zones_pages/video-consent-dialog.tree"),
+        &[
+            ([810, 870], [755, 834, 845, 874]),
+            ([330, 750], [0, 0, 1600, 920]),
+            ([450, 330], [450, 0, 1150, 920]),
+        ],
+    ),
+];
+
+#[test]
+fn recorded_pages_light_what_a_person_would_capture_at_every_scale() {
+    let mut misses = String::new();
+    for (name, text, checks) in RECORDED {
+        let layout = layout_with(name, text, true);
+        for scale in [100, 150, 200] {
+            let raw = raw_of(&layout, scale);
+            // As the app does: the whole window when the page reader finds no page.
+            let tree = page_tree_of(&layout, &raw, scale)
+                .unwrap_or_else(|| window_tree(&layout, &raw, scale));
+            for &(at, want) in checks {
+                let p = to_point([at[0], at[1] + RENDERER[1]], scale);
+                let mut chain = tree.chain(p);
+                let got = ZoneLevel::default()
+                    .build(&mut chain, ZoneScale::new(scale))
+                    .map(|z| page_dip(z.rect, scale));
+                // Rounding at 150 and 200 % moves an edge by up to 2 DIP.
+                let near = got.is_some_and(|g| g.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 2));
+                if !near {
+                    let _ = writeln!(
+                        misses,
+                        "{name} {scale}% at {at:?}: want {want:?} got {got:?}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(misses.is_empty(), "\n{misses}");
+}
+
+/// Whether a level of the chain the wheel walks at `p` is `v` whole (or one level with it).
+fn reaches(tree: &ZoneTree, v: Rect, p: Point, scale: u32) -> bool {
+    let z = ZoneScale::new(scale);
+    let mut chain = tree.chain(p);
+    let _ = ZoneLevel::default().build(&mut chain, z);
+    chain
+        .iter()
+        .any(|l| l.rect == v || z.near(&l.rect, &v) && l.rect.contains(p))
+}
+
+fn is_target(control: u16) -> bool {
+    matches!(
+        control,
+        50_000 | 50_002
+            ..=50_005 | 50_007 | 50_011 | 50_013 | 50_019 | 50_024 | 50_029 | 50_031 | 50_035
+    )
+}
+
+/// What its ancestors alone leave of each part of `raw` in `clip`; `None` for nothing.
+fn shown_parts(raw: &[RawPart], clip: Rect) -> Vec<Option<Rect>> {
+    let mut clips: Vec<Option<Rect>> = Vec::with_capacity(raw.len());
+    for (i, part) in raw.iter().enumerate() {
+        let up = match part.parent {
+            None => Some(clip),
+            Some(q) if q < i => clips[q],
+            Some(_) => None,
+        };
+        clips.push(up.filter(|_| !part.skip).and_then(|u| {
+            if part.rect.is_empty() {
+                Some(u)
+            } else {
+                part.rect.intersect(&u)
+            }
+        }));
+    }
+    clips
+}
+
+/// The controls Chromium paints on top somewhere on the 20 DIP grid of `hits` (recorded
+/// parts by grid point, in the rows of the recording) that no such point reaches whole.
+fn painted_but_lost(
+    raw: &[RawPart],
+    rows: &[usize],
+    hits: &[Vec<i64>],
+    clip: Rect,
+    scale: u32,
+) -> Vec<usize> {
+    let z = ZoneScale::new(scale);
+    let mut parts = snip_geometry::clip_parts_to_ancestors(clip, raw, z);
+    crate::uia::filter_web_groups(&mut parts, scale);
+    let tree = ZoneTree::at_scale(clip, parts, z);
+    let shown = shown_parts(raw, clip);
+    // Per control: whether it was reached.
+    let mut seen: std::collections::BTreeMap<usize, bool> = Default::default();
+    for (gy, row) in hits.iter().enumerate() {
+        for (gx, &hit) in row.iter().enumerate() {
+            let at = [10 + gx as i32 * 20, 10 + gy as i32 * 20 + RENDERER[1]];
+            let p = to_point(at, scale);
+            let mut k = usize::try_from(hit)
+                .ok()
+                .and_then(|h| rows.binary_search(&h).ok());
+            while let Some(i) = k.filter(|&i| !is_target(raw[i].control)) {
+                k = raw[i].parent;
+            }
+            let Some(i) = k else { continue };
+            let Some(v) = shown[i].filter(|v| z.large_enough(v) && v.contains(p)) else {
+                continue;
+            };
+            *seen.entry(i).or_default() |= reaches(&tree, v, p, scale);
+        }
+    }
+    seen.into_iter()
+        .filter_map(|(i, got)| (!got).then_some(i))
+        .collect()
+}
+
+/// Every recording `*.tree` in `SNIP_ZONE_PAGES`: the walk's visits, whether the replay
+/// follows it, and where its `*.hit` is there, the controls Chromium paints that no point
+/// reaches; into `lost.txt` there.
+#[test]
+#[ignore = "offline measurement: reads recorded pages from SNIP_ZONE_PAGES"]
+fn zone_pages_reach_what_is_painted() {
+    let Some(dir) = std::env::var_os("SNIP_ZONE_PAGES") else {
+        return;
+    };
+    let dir = Path::new(&dir);
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "tree"))
+        .collect();
+    names.sort();
+    let mut out = String::new();
+    let (mut painted, mut replay, mut visits) = (0, 0, 0);
+    for path in names {
+        let text = std::fs::read_to_string(&path).unwrap();
+        let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let name: &'static str = Box::leak(stem.clone().into_boxed_str());
+        match replay_matches_walk(&text) {
+            Ok(n) => visits += n,
+            Err(e) => {
+                replay += 1;
+                let _ = writeln!(out, "{stem}: the replay differs from the walk: {e}");
+            }
+        }
+        let Ok(hits) = std::fs::read_to_string(path.with_extension("hit")) else {
+            continue;
+        };
+        let hits: Vec<Vec<i64>> = hits
+            .lines()
+            .map(|l| l.split_whitespace().map(|s| s.parse().unwrap()).collect())
+            .collect();
+        let rows: Vec<usize> = document_of(&text, true).1.iter().map(|p| p.row).collect();
+        let layout = layout_with(name, &text, true);
+        for scale in [100, 150, 200] {
+            let raw = raw_of(&layout, scale).page;
+            assert_eq!(rows.len(), raw.len(), "{stem}");
+            let clip = to_rect(layout.children[0], scale);
+            for i in painted_but_lost(&raw, &rows, &hits, clip, scale) {
+                painted += 1;
+                let (r, control) = (page_dip(raw[i].rect, scale), raw[i].control);
+                let _ = writeln!(
+                    out,
+                    "{stem} {scale}% painted but lost: row {} control {control} {r:?}",
+                    rows[i]
+                );
+            }
+        }
+    }
+    let _ = writeln!(
+        out,
+        "painted but lost {painted}, replays differing {replay}, visits {visits}"
+    );
+    std::fs::write(dir.join("lost.txt"), &out).unwrap();
+    assert_eq!(replay, 0, "\n{out}");
+}
+
+/// Whether [`document_of`] keeps what the page reader's walk keeps from the recording
+/// `text`, read through a cache that answers as Edge did: the same parts in the same order
+/// with the same parents and types. Gives the walk's visits.
+fn replay_matches_walk(text: &str) -> Result<usize, String> {
+    let rows: Vec<Vec<i64>> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.split_whitespace().map(|s| s.parse().unwrap()).collect())
+        .collect();
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); rows.len()];
+    for (i, v) in rows.iter().enumerate() {
+        if v[0] >= 0 {
+            kids[v[0] as usize].push(i);
+        }
+    }
+    let offscreen = |i: usize| rows[i][2] & 1 != 0;
+    let visits = std::cell::Cell::new(0usize);
+    let walked = crate::uia::walk(
+        &0usize,
+        None,
+        |&i| Some(kids[i].iter().map(|&k| Some(k))),
+        |&i| {
+            visits.set(visits.get() + 1);
+            (!offscreen(i) && rows[i][1] != 50_022).then_some((rows[i][1] as u16, Rect::default()))
+        },
+        |&i| offscreen(i).then_some(rows[i][1] as u16),
+        |&k| {
+            visits.set(visits.get() + 1);
+            on_screen(&rows[k])
+        },
+        || false,
+    )
+    .map_err(|_| "the walk failed".to_string())?;
+    let walked: Vec<(i32, u16)> = walked
+        .parts
+        .iter()
+        .map(|p| (p.parent.map_or(0, |q| q as i32 + 1), p.control))
+        .collect();
+    let (_, parts) = document_of(text, true);
+    let replayed: Vec<(i32, u16)> = parts[1..].iter().map(|p| (p.parent, p.control)).collect();
+    match walked.iter().zip(&replayed).position(|(a, b)| a != b) {
+        None if walked.len() == replayed.len() => Ok(visits.get()),
+        at => Err(format!(
+            "walk {} parts, replay {}, first difference at {at:?}",
+            walked.len(),
+            replayed.len()
+        )),
+    }
+}
+
+#[test]
+fn the_replay_keeps_what_the_walk_keeps_in_the_recorded_pages() {
+    for (name, text, _) in RECORDED {
+        if let Err(e) = replay_matches_walk(text) {
+            panic!("{name}: {e}");
+        }
+    }
+}
+
+/// One part of a made-up page for [`walked`]: its parent, type, bounds in DIP and whether
+/// its provider calls it offscreen.
+type Made = (Option<usize>, u16, [i32; 4], bool);
+
+/// `parts` (the first is the Document) as the page reader's walk reads them at `scale`: the
+/// tree of what it keeps, and the visits.
+fn walked(parts: &[Made], scale: u32) -> (ZoneTree, usize) {
+    let area = to_rect(RENDERER, scale);
+    let bounds = |r: [i32; 4]| {
+        if r == [0; 4] {
+            Rect::default()
+        } else {
+            to_rect(r, scale)
+        }
+    };
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
+    for (i, p) in parts.iter().enumerate() {
+        if let Some(q) = p.0 {
+            kids[q].push(i);
+        }
+    }
+    // The walk starts above the Document, as at the renderer's window.
+    let top = parts.len();
+    let visits = std::cell::Cell::new(0);
+    let mut read = crate::uia::walk(
+        &top,
+        None,
+        |&i| {
+            let own = if i == top { &[0][..] } else { &kids[i][..] };
+            Some(own.iter().map(|&k| Some(k)))
+        },
+        |&i| {
+            visits.set(visits.get() + 1);
+            let (_, control, rect, off) = parts[i];
+            (!off).then(|| (control, bounds(rect)))
+        },
+        |&i| parts[i].3.then_some(parts[i].1),
+        |&i| {
+            visits.set(visits.get() + 1);
+            !parts[i].3 && parts[i].2 != [0; 4]
+        },
+        || false,
+    )
+    .map_err(|_| "the walk failed")
+    .unwrap();
+    let zones = parts_from_raw(&mut read.parts, area, &[], scale, true);
+    let tree = ZoneTree::at_scale(area, zones, ZoneScale::new(scale));
+    (tree, visits.get())
+}
+
+/// `rows` rows of 8 links, 30 DIP a row, scrolled until row `first` is at the page's top,
+/// under `list` in the Document or right under the Document.
+fn long_list(rows: i32, first: i32, row: u16, list: Option<u16>) -> Vec<Made> {
+    let mut parts: Vec<Made> = vec![(None, DOCUMENT, RENDERER, false)];
+    if let Some(list) = list {
+        let bounds = [100, 80 - 30 * first, 1500, 80 + 30 * (rows - first)];
+        parts.push((Some(0), list, bounds, false));
+    }
+    let holder = parts.len() - 1;
+    for i in 0..rows {
+        let top = 80 + 30 * (i - first);
+        let off = !(80..1000).contains(&top);
+        parts.push((Some(holder), row, [100, top, 1500, top + 30], off));
+        let row = parts.len() - 1;
+        for c in 0..8 {
+            let left = 100 + 175 * c;
+            parts.push((Some(row), LINK, [left, top, left + 175, top + 30], off));
+        }
+    }
+    parts
+}
+
+/// A long list scrolled far down keeps its zones, in a Table and right under the Document,
+/// and the walk spends its allowance of looks above the plain visits at most.
+#[test]
+fn a_long_list_scrolled_far_down_keeps_its_zones() {
+    for (rows, first) in [(300, 250), (1000, 950), (3000, 2900)] {
+        for list in [None, Some(TABLE)] {
+            for row in [DATA_ITEM, 50_026] {
+                let parts = long_list(rows, first, row, list);
+                // The Document, the Table, each row, and the links of those in view.
+                let shown = parts[1..].iter().filter(|p| p.1 == LINK && !p.3).count();
+                let plain = 1 + usize::from(list.is_some()) + rows as usize + shown;
+                for scale in [100, 150, 200] {
+                    let name = format!("{rows} rows of {row} at {first} in {list:?}, {scale} %");
+                    let (tree, visits) = walked(&parts, scale);
+                    assert!(
+                        visits <= plain + crate::uia::PEEKS,
+                        "{name}: {visits} visits, {plain} without looks"
+                    );
+                    let lit = pick_at(&tree, to_point([700, 515], scale), scale).0;
+                    let link = to_rect([625, 500, 800, 530], scale);
+                    assert_eq!(lit, Some(link), "{name}");
+                }
+            }
+        }
+    }
+}
+
+/// An offscreen body whose content is in view is read through, also after offscreen Groups
+/// with nothing in view; a hidden toolbar is not, so the bounds its link had in the past
+/// stay off the button in view.
+#[test]
+fn only_an_offscreen_group_is_read_through() {
+    let (button, stale) = ([640, 320, 780, 366], [610, 305, 730, 390]);
+    let at = [700, 340];
+    for scale in [100, 150, 200] {
+        for before in [0, 7] {
+            let mut parts: Vec<Made> = vec![(None, DOCUMENT, RENDERER, false)];
+            for _ in 0..before {
+                parts.push((Some(0), 50_026, [0, -900, 1600, -840], true));
+                let group = parts.len() - 1;
+                for _ in 0..16 {
+                    parts.push((Some(group), LINK, [0, -900, 90, -840], true));
+                }
+            }
+            parts.push((Some(0), 50_026, [0, -920, 1600, 0], true));
+            let body = parts.len() - 1;
+            parts.push((Some(body), LINK, button, false));
+            let tree = walked(&parts, scale).0;
+            let lit = pick_at(&tree, to_point(at, scale), scale).0;
+            assert_eq!(lit, Some(to_rect(button, scale)), "body, {before} before");
+        }
+        // UI Automation's bars, and a list.
+        for bar in [
+            50_021, 50_010, 50_017, 50_018, 50_037, 50_040, 50_009, 50_008,
+        ] {
+            let parts = [
+                (None, DOCUMENT, RENDERER, false),
+                (Some(0), BUTTON, button, false),
+                (Some(0), bar, [0; 4], true),
+                (Some(2), LINK, stale, false),
+            ];
+            let tree = walked(&parts, scale).0;
+            let lit = pick_at(&tree, to_point(at, scale), scale).0;
+            assert_eq!(lit, Some(to_rect(button, scale)), "bar {bar}");
+        }
+    }
+}
