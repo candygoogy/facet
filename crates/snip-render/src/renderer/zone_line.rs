@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::Interface;
 
-use super::{Layers, Renderer, SurfaceLayer, Target, win};
+use super::{Layers, Renderer, SurfaceLayer, Target, Targets, win};
 use crate::overlay::{LinePiece, LineTemplate, line_pieces, line_template, paint_highlight};
 
 /// The zone line of one overlay window ([`Renderer::zone_line`]).
@@ -31,6 +31,8 @@ pub struct ZoneLine {
     /// Where the pieces show the line now (window pixels); `None`: not placed since the
     /// template was painted.
     placed: Option<Rect>,
+    /// The window's targets, last ([`Targets`]).
+    _targets: Targets,
 }
 
 struct Template {
@@ -76,6 +78,7 @@ impl Renderer {
             pieces,
             template: None,
             placed: None,
+            _targets: layers.targets.clone(),
         })
     }
 }
@@ -139,6 +142,7 @@ impl ZoneLine {
                     trim: Some(virtual_surface),
                     #[cfg(any(test, feature = "test-support"))]
                     commit_tracker: Some(layers.commit_tracker()),
+                    _targets: layers.targets.clone(),
                 },
             )?;
             self.template = Some(Template {

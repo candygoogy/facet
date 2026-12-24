@@ -19,7 +19,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::Interface;
 
-use super::{Image, Layers, Renderer, SurfaceLayer, Target, win};
+use super::{Image, Layers, Renderer, SurfaceLayer, Target, Targets, win};
 use crate::controls::{SelectionMotion, Tooltip, hint_shadow_reach_px, paint_hint_at};
 use crate::overlay::{Hole, marks_hole};
 use crate::painter::{Backdrop, Under};
@@ -99,6 +99,8 @@ pub struct HintLayer {
     painted: Option<PaintKey>,
     /// How many times the hint surface was painted, for tests.
     paints: u32,
+    /// The window's targets, last ([`Targets`]).
+    _targets: Targets,
 }
 
 impl Renderer {
@@ -145,6 +147,7 @@ impl Renderer {
                 trim: Some(virtual_surface),
                 #[cfg(any(test, feature = "test-support"))]
                 commit_tracker: Some(layers.commit_tracker()),
+                _targets: layers.targets.clone(),
             },
         )?;
         Ok(HintLayer {
@@ -154,6 +157,7 @@ impl Renderer {
             placed: None,
             painted: None,
             paints: 0,
+            _targets: layers.targets.clone(),
         })
     }
 }

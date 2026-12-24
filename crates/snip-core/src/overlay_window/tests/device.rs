@@ -90,3 +90,47 @@ fn a_lost_shared_device_is_made_again_once_and_every_window_follows() {
     assert_eq!(overlay.state.borrow().built_on, renderer.generation());
     assert_eq!(Renderer::devices_made(), made + 2, "the overlay made none");
 }
+
+/// How many references `device` has.
+fn references(device: &ID3D11Device) -> u32 {
+    use windows::core::{IUnknown, Interface};
+    let raw = device.as_raw();
+    // SAFETY: the raw pointer is `device`'s, alive for the whole call; the reference added is
+    // given back at once.
+    unsafe {
+        let unknown = IUnknown::from_raw_borrowed(&raw).unwrap();
+        (Interface::vtable(unknown).AddRef)(unknown.as_raw());
+        (Interface::vtable(unknown).Release)(unknown.as_raw())
+    }
+}
+
+/// An overlay that goes takes all it made on its graphics device with it, also after a
+/// capture that read pixels back: nothing but the test still holds the device. Each overlay
+/// that left something kept its whole device, 45 to 90 MB, until the process ended, and this
+/// crate's tests, which make hundreds, reached 13 GB.
+#[test]
+fn an_overlay_that_goes_leaves_nothing_on_its_device() {
+    let bounds = rect(0, 0, 1280, 720);
+    for animations in [false, true] {
+        let (mut overlay, layout) = hidden_overlay(bounds, animations);
+        let device = overlay.device().unwrap();
+        show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+        settle_frames(&mut overlay);
+        pointer_drag(&overlay, at(200, 200), at(800, 600));
+        settle_frames(&mut overlay);
+        // The colour picker reads the screen back.
+        for id in [ControlId::MoreTools, ControlId::ToolColorPicker] {
+            let p = bar_point(&overlay, id);
+            click_at(&mut overlay, p);
+        }
+        settle_frames(&mut overlay);
+        assert!(references(&device) > 1);
+        drop(overlay);
+        // The compositor lets go a moment after the last commit.
+        let end = Instant::now() + Duration::from_secs(5);
+        while references(&device) > 1 && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(references(&device), 1, "animations {animations}");
+    }
+}

@@ -16,7 +16,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::core::Interface;
 
-use super::{Image, Layers, MarksSet, Renderer, SurfaceLayer, Target, win};
+use super::{Image, Layers, MarksSet, Renderer, SurfaceLayer, Target, Targets, win};
 use crate::overlay::{
     OverlayView, UnderlayFootprint, UnderlayPrep, drawing_content_bounds, paint_underlay_part,
     underlay_footprint, underlay_surface_parts,
@@ -43,6 +43,8 @@ pub struct UnderlayLayer {
     blank: bool,
     /// How many update passes painted at least one dirty rect, for tests.
     paints: u32,
+    /// The window's targets, last ([`Targets`]).
+    _targets: Targets,
 }
 
 impl Renderer {
@@ -61,6 +63,7 @@ impl Renderer {
             presented: None,
             blank: true,
             paints: 0,
+            _targets: layers.targets.clone(),
         }
     }
 }
@@ -104,6 +107,7 @@ impl UnderlayLayer {
                     trim: Some(virtual_surface),
                     #[cfg(any(test, feature = "test-support"))]
                     commit_tracker: Some(layers.commit_tracker()),
+                    _targets: layers.targets.clone(),
                 },
             )?;
             self.target = Some(target);
