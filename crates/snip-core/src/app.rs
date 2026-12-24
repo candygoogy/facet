@@ -4868,6 +4868,7 @@ impl App {
 
     fn on_video_event(&mut self, event: VideoEvent) {
         let was_active = self.recorder.active();
+        let found = matches!(event, VideoEvent::Found { .. });
         let endings = match event {
             VideoEvent::Exited { child, code } => self.recorder.on_exit(child, code),
             VideoEvent::Launched { child, result } => self.recorder.on_launched(child, result),
@@ -4885,6 +4886,10 @@ impl App {
             && let Some(o) = &mut self.overlay
         {
             o.cancel_record_hold();
+        }
+        // A recording found while the session is locked: its Stop came before this Core.
+        if found && self.locked && self.session_unknown == 0 {
+            self.stop_recording_for(CloseReason::SessionLocked.describe());
         }
         self.sync_display_hold();
         self.show_endings(endings);
@@ -9507,6 +9512,62 @@ mod tests {
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got, [Ok(VideoRequest::Report), Ok(VideoRequest::Stop)]);
+    }
+
+    /// The PC locks, or Facet quits, before the helper has said whether an earlier Core's
+    /// recording runs: the Stop or Finish follows the question. Locked already when Core
+    /// starts: it stops what it finds.
+    #[test]
+    fn what_ends_a_recording_is_not_lost_while_core_still_asks() {
+        use snip_ipc::{MicState, RecState, VideoReply, VideoRequest};
+        for (n, end) in ["lock", "quit", "locked"].into_iter().enumerate() {
+            let dir = app_test_path("asking");
+            let _ = std::fs::remove_dir_all(&dir);
+            let core_pipe = format!(r"\\.\pipe\snip-core-unit-{}-asking{n}", std::process::id());
+            let (tx, asked) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            let _helper = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
+                &snip_ipc::video_pipe_name(&core_pipe),
+                move |r| {
+                    let _ = tx.lock().unwrap().send(r);
+                    VideoReply::State {
+                        state: RecState::Recording {
+                            elapsed_ms: 60_000,
+                            mic: MicState::On,
+                        },
+                    }
+                },
+            )
+            .unwrap();
+            let mut options = Options::headless(Box::new(Values::default()));
+            options.core_pipe = core_pipe;
+            if end == "locked" {
+                options.session_locked = || Some(true);
+            }
+            let mut app =
+                App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+            // The answer may lie in the mailbox already; Core has not seen it yet.
+            match end {
+                "lock" => app.handle_event(Event::StopRecording("the session locked")),
+                "quit" => app.shutdown(),
+                _ => {
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while !app.recording() && Instant::now() < until {
+                        assert!(app.pump());
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+            let wait = Duration::from_secs(5);
+            let got = [asked.recv_timeout(wait), asked.recv_timeout(wait)];
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+            let last = match end {
+                "quit" => VideoRequest::Finish,
+                _ => VideoRequest::Stop,
+            };
+            assert_eq!(got, [Ok(VideoRequest::Report), Ok(last)], "{end}");
+        }
     }
 
     /// While the session is locked no notice of a capture or a recording goes to Windows,

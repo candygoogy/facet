@@ -294,7 +294,8 @@ pub(crate) struct Recorder {
     /// helper may outlive an earlier Core) and after a launch that only forwarded.
     adopt_wanted: bool,
     /// Asked where the recording of an earlier Core is ([`Recorder::ask`]), until the answer
-    /// or anything newer: a report, a job of this Core's.
+    /// or anything newer: a report, a job of this Core's. What ends a recording is sent
+    /// meanwhile too: it reaches the helper after the question.
     asked: bool,
     /// A helper from before [`VideoRequest::Report`] runs: it may be recording, and cannot
     /// say so. Until it reports or ends, a lock and a quit tell it to stop all the same.
@@ -392,13 +393,17 @@ impl Recorder {
     }
 
     /// The answer to [`Recorder::ask`]. A recording under way is taken as this Core's own:
-    /// its state, and the helper to watch. Not when something newer came first.
+    /// its state, and the helper to watch. When a newer state came first, only the helper.
     pub(crate) fn on_found(
         &mut self,
         reply: Result<VideoReply, IpcError>,
         server: Option<u32>,
     ) -> Vec<Ending> {
         if !std::mem::take(&mut self.asked) || self.active() {
+            if matches!(self.phase, Phase::Live(_)) && server.is_some() {
+                self.server = server;
+                self.adopt();
+            }
             return Vec::new();
         }
         let mut shown = Vec::new();
@@ -434,9 +439,10 @@ impl Recorder {
         shown
     }
 
-    /// A recording is under way, or may be ([`Recorder::unsure`]): what must end it, does.
+    /// A recording is under way, or may be ([`Recorder::unsure`], or not known yet): what
+    /// must end it, does.
     pub(crate) fn may_record(&self) -> bool {
-        self.active() || self.unsure
+        self.active() || self.unsure || self.asked
     }
 
     /// Starts `facet-video.exe <command>` on this thread and watches its exit as the
@@ -967,10 +973,16 @@ impl Recorder {
             phase = ?self.phase,
             "record: facet-video.exe ended during a recording"
         );
+        self.ended_unreported()
+    }
+
+    /// The recording is over and no report told how.
+    fn ended_unreported(&mut self) -> Vec<Ending> {
+        self.give_back_name();
         self.phase = Phase::Idle;
         self.quiet_game = false;
         self.copy_saved = false;
-        // No report came, so no clip is known: nothing claims the progress was kept.
+        // No clip is known: nothing claims the progress was kept.
         vec![Ending::Message {
             title: STOPPED_TITLE,
             line: FAILED,
@@ -1038,6 +1050,16 @@ impl Recorder {
                 warn!(start, "record: the helper refused a request");
                 self.start_failed(child, start)
             }
+            // Told to stop, and there is no helper: nothing records. One that is watched
+            // says so with its exit.
+            Err(IpcError::NoServer) if !start && child == self.serial && self.child.is_none() => {
+                self.unsure = false;
+                if !matches!(self.phase, Phase::Live(_)) {
+                    return Vec::new();
+                }
+                error!("record: the helper is gone");
+                self.ended_unreported()
+            }
             Err(e) => {
                 warn!(?e, start, "record: the helper did not answer");
                 // A helper that ended as the job reached it: the job goes to a new one, here
@@ -1060,14 +1082,7 @@ impl Recorder {
         if !start || child != self.serial || self.phase != Phase::Starting {
             return Vec::new();
         }
-        self.give_back_name();
-        self.phase = Phase::Idle;
-        self.quiet_game = false;
-        self.copy_saved = false;
-        vec![Ending::Message {
-            title: STOPPED_TITLE,
-            line: FAILED,
-        }]
+        self.ended_unreported()
     }
 
     /// The recording ended without a clip: the empty file that held its name goes.
@@ -1124,7 +1139,7 @@ impl Recorder {
         }
         self.give_back_name();
         self.phase = Phase::Idle;
-        self.unsure = false;
+        (self.asked, self.unsure) = (false, false);
         self.quiet_game = false;
         self.copy_saved = false;
     }
@@ -1590,6 +1605,26 @@ mod tests {
         let _ = r.on_found(Err(IpcError::Truncated), pid);
         assert!(r.may_record() && !r.active());
         let _ = r.on_state(finished(StopReason::User, false, false));
+        assert!(!r.may_record());
+
+        // The helper's own report came first: it is watched all the same.
+        let mut r = asked();
+        let _ = r.on_state(RecState::Paused {
+            elapsed_ms: 60_000,
+            mic: MicState::On,
+        });
+        assert!(r.on_found(recording(), pid).is_empty());
+        assert!(r.child.is_some(), "its end is heard");
+        assert!(
+            matches!(r.phase, Phase::Live(RecState::Paused { .. })),
+            "the newer state stays"
+        );
+
+        // It could not say, and by the time it is told to stop it is gone.
+        let mut r = asked();
+        let _ = r.on_found(Err(IpcError::Truncated), None);
+        assert!(r.may_record());
+        let _ = r.on_reply(r.serial, false, false, Err(IpcError::NoServer), None);
         assert!(!r.may_record());
     }
 
