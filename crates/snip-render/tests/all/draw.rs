@@ -446,6 +446,75 @@ fn zooming_within_a_power_of_two_keeps_the_ink_chunks() {
     assert_eq!(at(&mut t, 1.8), 2 * chunks, "made again at 1.8");
 }
 
+/// A frame that follows a zoom past a power of two makes only the few chunks it is told to
+/// and draws the others as it kept them; once none stands in, the pixels are those of a
+/// target that never saw another scale. Counted, not timed: all made in one frame, 100
+/// chunks held the window's thread for 30 ms.
+#[test]
+fn a_zoom_past_a_power_of_two_makes_a_few_ink_chunks_a_frame() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 400, h: 300 };
+    let wave = |k: usize| {
+        let at = |i: usize| {
+            let a = i as f32 * 0.12;
+            p(10.0 + i as f32 * 0.7, 8.0 + k as f32 * 6.0 + 5.0 * a.sin())
+        };
+        stroke((0..150).map(at).collect(), RED, 3.0, k % 3 == 1)
+    };
+    let mut d = doc(size, (0..20).map(wave).collect());
+    let paint_at = |t: &mut snip_render::Target, d: &Document, scale: f32| {
+        let mut pt = t.begin().unwrap();
+        pt.clear(WHITE);
+        let offset = p(0.0, 0.0);
+        paint_document(
+            &mut pt,
+            None,
+            d,
+            None,
+            None,
+            ViewTransform { scale, offset },
+        );
+        pt.finish().unwrap();
+        t.ink_chunk_counts().0
+    };
+    let mut t = r.offscreen(size).unwrap();
+    let mut made = paint_at(&mut t, &d, 2.0);
+    let chunks = made;
+    assert!(chunks >= 20, "{chunks} chunks");
+    // A blur whose result is kept: what it reads must not be a stand-in.
+    d.add(Object::Blur(Blur {
+        rect: RectF {
+            left: 20.0,
+            top: 20.0,
+            right: 60.0,
+            bottom: 50.0,
+        },
+        look: BlurLook::Blur,
+        strength: 3,
+    }));
+    paint_at(&mut t, &d, 2.0);
+    made = t.ink_chunk_counts().0;
+    let mut frames = 0;
+    loop {
+        t.limit_ink(Some(3));
+        let now = paint_at(&mut t, &d, 2.2);
+        assert!(now - made <= 3, "frame {frames} made {}", now - made);
+        made = now;
+        frames += 1;
+        if !t.ink_stood_in() {
+            break;
+        }
+        assert!(frames <= chunks, "never done");
+    }
+    assert_eq!(frames, chunks.div_ceil(3), "as few frames as that takes");
+    let mut fresh = r.offscreen(size).unwrap();
+    paint_at(&mut fresh, &d, 2.2);
+    assert!(
+        t.read_back().unwrap() == fresh.read_back().unwrap(),
+        "not the pixels of ink made for this scale"
+    );
+}
+
 #[test]
 fn a_drawn_stroke_s_points_are_read_once_however_often_it_is_painted() {
     // A frame's cost does not grow with the points drawn.

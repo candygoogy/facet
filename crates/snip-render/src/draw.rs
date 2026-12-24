@@ -503,7 +503,10 @@ fn with_under(
         x: area.left,
         y: area.top,
     };
-    p.offscreen(&bitmap, at, |p| paint(p, &under, at));
+    // A blur's result is kept, so what it reads is exact.
+    p.exact_ink(|p| {
+        p.offscreen(&bitmap, at, |p| paint(p, &under, at));
+    });
     p.give_back(bitmap);
 }
 
