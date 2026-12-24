@@ -4,20 +4,14 @@
 use proptest::prelude::*;
 use snip_geometry::{
     BAR_LEVEL_SIDE_DIP, DEFAULT_LEVEL_AREA_DIP2, DEFAULT_LEVEL_SIDE_DIP, ITEM_GROUP, LAYOUT_GROUP,
-    MIN_LEVEL_SIDE_DIP, NEAR_LEVEL_DIP, NEAR_RECT_PX, Point, RawPart, Rect, Zone, ZoneKind,
-    ZoneLevel, ZoneScale, ZoneTree, clip_parts_to_ancestors, clip_parts_without_bands,
+    MIN_LEVEL_SIDE_DIP, NEAR_LEVEL_DIP, NEAR_RECT_PX, Point, Rect, Zone, ZoneKind, ZoneLevel,
+    ZoneScale, ZoneTree,
 };
 
 const SCALES: [u32; 8] = [100, 125, 150, 175, 200, 225, 250, 300];
 
-/// A zone of any kind below the window: 0 a part, 1 a child window, 2 a covered part, 3 a
-/// part taking the pointer only in its lower half.
+/// A zone of any kind below the window: 0 a part, 1 a child window, 2 a covered part.
 fn zone_of(rect: Rect, kind: u8, control: u16) -> Zone {
-    let from = if kind == 3 {
-        rect.top + (rect.bottom - rect.top) / 2
-    } else {
-        i32::MIN
-    };
     let kind = match kind {
         1 => ZoneKind::Child,
         2 => ZoneKind::Covered,
@@ -28,7 +22,6 @@ fn zone_of(rect: Rect, kind: u8, control: u16) -> Zone {
         kind,
         depth: 0,
         raw_depth: 0,
-        from,
         control: if kind == ZoneKind::Child { 0 } else { control },
     }
 }
@@ -43,7 +36,6 @@ fn zone(rect: Rect, child: bool, control: u16) -> Zone {
         },
         depth: 0,
         raw_depth: 0,
-        from: i32::MIN,
         control: if child { 0 } else { control },
     }
 }
@@ -82,7 +74,6 @@ fn chain() -> impl Strategy<Value = Vec<Zone>> {
                 kind: ZoneKind::Window,
                 depth: 0,
                 raw_depth: 0,
-                from: i32::MIN,
                 control: 0,
             }];
             for (l, t, rr, b, child, control) in insets {
@@ -231,7 +222,6 @@ fn a_table_row_whose_cell_is_narrower_than_three_quarters_still_passes_the_oracl
             kind: ZoneKind::Window,
             depth: 0,
             raw_depth: 0,
-            from: i32::MIN,
             control: 0,
         },
         zone(r(10, 10, 990, 790), false, 50_030),
@@ -241,263 +231,7 @@ fn a_table_row_whose_cell_is_narrower_than_three_quarters_still_passes_the_oracl
     check_levels(&input, 100).unwrap();
 }
 
-/// A box in DIP: left, top, width, height.
-type Dip = (i32, i32, i32, i32);
-
-/// A page with a sticky header, in DIP.
-#[derive(Debug, Clone)]
-struct Sticky {
-    /// Left and right of the column holding it all; the whole page for `None`.
-    column: Option<(i32, i32)>,
-    /// A 3 DIP strip (a progress bar) at the very top, before the header.
-    strip: bool,
-    header: i32,
-    /// A second strip right under the header.
-    second: Option<i32>,
-    /// Top and height of what scrolls behind the header, as wide as it.
-    body: (i32, i32),
-    /// Boxes in the body, each with controls in it.
-    posts: Vec<(i32, i32, Vec<(u16, Dip)>)>,
-    /// A dialog in the body: 0 none, 1 without bounds, 2 far down, 3 near the header.
-    dialog: u8,
-    /// Narrower layers beside the body, before (`true`) or after it.
-    layers: Vec<(bool, u16, Dip, Vec<Dip>)>,
-}
-
-fn sticky() -> impl Strategy<Value = Sticky> {
-    // Near the header, so many of them reach over its bottom edge.
-    let small = || (0i32..560, 60i32..260, 12i32..200, 12i32..60);
-    let control = prop::sample::select(&[50_000u16, 50_005, 50_007, 50_029][..]);
-    let posts = prop::collection::vec(
-        (
-            -300i32..300,
-            40i32..600,
-            prop::collection::vec((control, small()), 0..4),
-        ),
-        0..4,
-    );
-    let layer = (
-        any::<bool>(),
-        prop::sample::select(&[50_026u16, LAYOUT_GROUP, 50_009, 50_032][..]),
-        (0i32..400, 60i32..200, 60i32..500, 40i32..500),
-        prop::collection::vec(small(), 0..3),
-    );
-    (
-        prop::option::of(Just((400, 1000))),
-        any::<bool>(),
-        40i32..150,
-        prop::option::of(20i32..60),
-        (-2000i32..240, 60i32..6000),
-        posts,
-        0u8..4,
-        prop::collection::vec(layer, 0..3),
-    )
-        .prop_map(
-            |(column, strip, header, second, body, posts, dialog, layers)| Sticky {
-                column,
-                strip,
-                header,
-                second,
-                body,
-                posts,
-                dialog,
-                layers,
-            },
-        )
-}
-
-/// Who a control of a [`Sticky`] page belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Of {
-    Header,
-    Body,
-    /// A layer, or a dialog in the body.
-    Front,
-}
-
-/// The parts of a [`Sticky`] page in pixels.
-struct StickyParts {
-    raw: Vec<RawPart>,
-    controls: Vec<(usize, Of)>,
-    /// The layers and dialogs.
-    fronts: Vec<usize>,
-    /// The header's bottom.
-    line: i32,
-}
-
-fn sticky_parts(page: &Sticky, scale: u32) -> StickyParts {
-    let s = |v: i32| v * scale as i32 / 100;
-    let r = |l, t, w, h| Rect {
-        left: s(l),
-        top: s(t),
-        right: s(l + w),
-        bottom: s(t + h),
-    };
-    let mut raw: Vec<RawPart> = Vec::new();
-    let mut controls = Vec::new();
-    let mut fronts = Vec::new();
-    let mut add = |rect, parent, control| {
-        raw.push(RawPart {
-            rect,
-            parent,
-            control,
-            skip: false,
-        });
-        raw.len() - 1
-    };
-    let doc = add(r(0, 80, 1600, 920), None, 50_030);
-    let (left, right) = page.column.unwrap_or((0, 1600));
-    let wide = right - left;
-    let top = match page.column {
-        Some(_) => add(r(left, 80, wide, 920), Some(doc), LAYOUT_GROUP),
-        None => doc,
-    };
-    if page.strip {
-        add(r(left, 80, wide, 3), Some(top), LAYOUT_GROUP);
-    }
-    let header = add(r(left, 80, wide, page.header), Some(top), LAYOUT_GROUP);
-    for k in 0..3 {
-        let tab = r(left + 10 + k * 190, 84, 170, page.header - 8);
-        let tab = add(tab, Some(header), 50_019);
-        controls.push((tab, Of::Header));
-        // Its label, around its middle.
-        let label = r(left + 60 + k * 190, 80 + page.header / 2 - 10, 70, 20);
-        add(label, Some(tab), 50_020);
-    }
-    let mut line = 80 + page.header;
-    if let Some(h) = page.second {
-        let bar = add(r(left, line, wide, h), Some(top), LAYOUT_GROUP);
-        let tab = r(left + 10, line + 2, 170, h - 4);
-        controls.push((add(tab, Some(bar), 50_019), Of::Header));
-        line += h;
-    }
-    for before in [true, false] {
-        for (_, control, (x, y, w, h), buttons) in page.layers.iter().filter(|l| l.0 == before) {
-            // Never as wide as the header.
-            let layer = add(
-                r(left + x, *y, (*w).min(wide - x - 40), *h),
-                Some(top),
-                *control,
-            );
-            fronts.push(layer);
-            for &(bx, by, bw, bh) in buttons {
-                let button = r(left + x + bx % w, y + by - 60, bw, bh);
-                controls.push((add(button, Some(layer), 50_000), Of::Front));
-            }
-        }
-        if !before {
-            continue;
-        }
-        let body = add(
-            r(left, page.body.0, wide, page.body.1),
-            Some(top),
-            LAYOUT_GROUP,
-        );
-        for (y, h, links) in &page.posts {
-            // Inset, so none is a header of the body.
-            let post = add(r(left + 5, *y, wide - 10, *h), Some(body), 50_026);
-            for &(control, (lx, ly, lw, lh)) in links {
-                controls.push((add(r(left + lx, ly, lw, lh), Some(post), control), Of::Body));
-            }
-        }
-        let dialog = match page.dialog {
-            1 => Some(r(0, 0, 0, 0)),
-            2 => Some(r(left + 60, 600, 400, 300)),
-            3 => Some(r(left + 60, 100, 400, 300)),
-            _ => None,
-        };
-        if let Some(rect) = dialog {
-            let dialog = add(rect, Some(body), 50_032);
-            fronts.push(dialog);
-            let close = r(left + 400, rect.top * 100 / scale as i32 + 10, 40, 32);
-            controls.push((add(close, Some(dialog), 50_000), Of::Front));
-        }
-    }
-    StickyParts {
-        raw,
-        controls,
-        fronts,
-        line: s(line),
-    }
-}
-
-/// A sticky header takes no control off the chain: every control the tree without the band
-/// rule reaches whole at the centre of what shows of it is still reached there, whole. Only
-/// those wholly behind the header are left out, and one partly behind it shows from the
-/// header down. What the header holds is reached wherever nothing lies in front.
-fn check_sticky(page: &Sticky, scale: u32) -> Result<(), TestCaseError> {
-    let rules = ZoneScale::new(scale);
-    let StickyParts {
-        raw,
-        controls,
-        fronts,
-        line,
-    } = sticky_parts(page, scale);
-    let doc = raw[0].rect;
-    let with = ZoneTree::at_scale(doc, clip_parts_to_ancestors(doc, &raw, rules), rules);
-    let without = ZoneTree::at_scale(doc, clip_parts_without_bands(doc, &raw, rules), rules);
-    let reached = |tree: &ZoneTree, v: Rect, p: Point| {
-        let mut chain = tree.chain(p);
-        let _ = ZoneLevel::default().build(&mut chain, rules);
-        chain
-            .iter()
-            .any(|z| z.rect == v || rules.near(&z.rect, &v) && z.rect.contains(p))
-    };
-    for (i, of) in controls {
-        // What its ancestors leave of it.
-        let mut shown = Some(raw[i].rect);
-        let mut up = raw[i].parent;
-        while let Some(a) = up {
-            if !raw[a].rect.is_empty() {
-                shown = shown.and_then(|r| r.intersect(&raw[a].rect));
-            }
-            up = raw[a].parent;
-        }
-        let Some(v) = shown.filter(|v| rules.large_enough(v)) else {
-            continue;
-        };
-        let top = if of == Of::Body {
-            v.top.max(line)
-        } else {
-            v.top
-        };
-        if v.bottom <= top + rules.step_px() as i32 {
-            continue;
-        }
-        let p = Point {
-            x: v.left + (v.right - v.left) / 2,
-            y: top + (v.bottom - top) / 2,
-        };
-        // Something in front of a header's own control can sit in the bare tree under a post
-        // that happens to hold the control too: no reach to keep.
-        let behind = of == Of::Header && fronts.iter().any(|&k| raw[k].rect.contains(p));
-        if !behind && reached(&without, v, p) {
-            prop_assert!(
-                reached(&with, v, p),
-                "{of:?} control {v:?} lost at {p:?}, {scale} %: {:?}",
-                with.chain(p)
-            );
-        }
-        if of == Of::Header && !behind {
-            prop_assert!(
-                reached(&with, v, p),
-                "header control {v:?} lost at {p:?}, {scale} %: {:?}",
-                with.chain(p)
-            );
-        }
-    }
-    Ok(())
-}
-
 proptest! {
-    #[test]
-    fn a_sticky_header_takes_no_control_off_the_chain(
-        page in sticky(),
-        scale in prop::sample::select(&[100u32, 150, 200][..]),
-    ) {
-        check_sticky(&page, scale)?;
-    }
-
     #[test]
     fn built_levels_keep_the_window_pass_the_floor_are_never_near_and_pick_the_default(
         input in chain(),
@@ -509,7 +243,7 @@ proptest! {
     #[test]
     fn tree_chains_pass_the_floor_and_hold_no_near_levels(
         zones in prop::collection::vec(
-            (0i32..900, 0i32..700, 1i32..400, 1i32..400, 0u8..4, 50_000u16..50_041),
+            (0i32..900, 0i32..700, 1i32..400, 1i32..400, 0u8..3, 50_000u16..50_041),
             0..60,
         ),
         scale in prop::sample::select(&SCALES[..]),
@@ -534,7 +268,7 @@ proptest! {
     #[test]
     fn tree_chains_step_one_level_at_a_time_into_held_zones_of_the_tree(
         zones in prop::collection::vec(
-            (0i32..900, 0i32..700, 1i32..400, 1i32..400, 0u8..4, 50_000u16..50_041),
+            (0i32..900, 0i32..700, 1i32..400, 1i32..400, 0u8..3, 50_000u16..50_041),
             0..80,
         ),
         scale in prop::sample::select(&SCALES[..]),
@@ -572,15 +306,7 @@ proptest! {
                         && t.rect.intersect(&z.rect) == Some(z.rect)
                 };
                 let whole = |t: &Zone| Zone { depth: z.depth, ..*t } == *z;
-                // Below a sticky header, what shows of it.
-                let shown = |t: &Zone| {
-                    t.from > t.rect.top && Rect { top: t.from, ..t.rect } == z.rect
-                };
-                prop_assert!(
-                    all.iter().any(whole)
-                        || all.iter().any(shown)
-                        || (z.kind == ZoneKind::Covered && all.iter().any(piece))
-                );
+                prop_assert!(all.iter().any(whole) || (z.kind == ZoneKind::Covered && all.iter().any(piece)));
             }
             let last = chain[chain.len() - 1].rect;
             prop_assert!(last.contains(p) || last.contains(end));

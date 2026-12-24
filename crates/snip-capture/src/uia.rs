@@ -1020,7 +1020,6 @@ mod tests {
             rect: rect(0, 0, width, height),
             depth,
             raw_depth: 0,
-            from: i32::MIN,
             control,
             kind: ZoneKind::Part,
         };
@@ -1040,7 +1039,6 @@ mod tests {
             rect: rect(0, 0, width, height),
             depth,
             raw_depth: 0,
-            from: i32::MIN,
             control,
             kind: ZoneKind::Part,
         };
@@ -1085,7 +1083,6 @@ mod tests {
             kind: ZoneKind::Child,
             depth: 1,
             raw_depth: 0,
-            from: i32::MIN,
             control: 0,
         };
         let frame = rect(-1910, 316, -174, 1263);

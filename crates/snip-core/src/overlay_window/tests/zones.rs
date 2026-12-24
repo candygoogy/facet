@@ -236,7 +236,6 @@ fn app_tree(button: bool) -> ZoneTree {
         kind,
         depth: 0,
         raw_depth: 0,
-        from: i32::MIN,
         control,
     };
     let pane = zone(pane(), ZoneKind::Child, 0);
@@ -913,7 +912,6 @@ fn zone_wheel_step_shows_the_chain_as_a_breadcrumb_with_the_picked_level_bold() 
         kind: ZoneKind::Part,
         depth: 0,
         raw_depth: 0,
-        from: i32::MIN,
         control,
     };
     let mut chain = vec![Zone {
@@ -948,7 +946,6 @@ fn zone_breadcrumb_repeats_plain_names_and_says_page_only_in_a_browser() {
         kind: ZoneKind::Part,
         depth: 0,
         raw_depth: 0,
-        from: i32::MIN,
         control,
     };
     let mut chain = vec![Zone {
@@ -997,7 +994,6 @@ fn zone_breadcrumb_names_the_window_by_its_app() {
         kind: ZoneKind::Window,
         depth: 0,
         raw_depth: 0,
-        from: i32::MIN,
         control: 0,
     }];
     let first = |title: &str| {
@@ -1089,7 +1085,6 @@ fn corner_cover() -> FakeZones {
             kind: ZoneKind::Child,
             depth: 1,
             raw_depth: 0,
-            from: i32::MIN,
             control: 0,
         }],
     );
@@ -1130,7 +1125,6 @@ fn check_revealed_parent(inner: Rect, image: Rect, y: i32, bottom: i32, merged: 
         kind: ZoneKind::Child,
         depth: 0,
         raw_depth: 0,
-        from: i32::MIN,
         control: 0,
     };
     let tree = ZoneTree::new(
@@ -1241,7 +1235,6 @@ fn wheel_parent_contains_the_whole_pane_under_a_corner_cover() {
                 kind: ZoneKind::Child,
                 depth: 1,
                 raw_depth: 0,
-                from: i32::MIN,
                 control: 0,
             }),
         ),
@@ -1296,7 +1289,6 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
             kind: ZoneKind::Part,
             depth: 1,
             raw_depth: 0,
-            from: i32::MIN,
             control: 50_007,
         }],
     );
@@ -1464,7 +1456,6 @@ fn window_first_keeps_start_and_phone_separate_in_rectangle() {
             kind: ZoneKind::Part,
             depth: 1,
             raw_depth: 0,
-            from: i32::MIN,
             control: 0,
         }),
     );
@@ -1562,7 +1553,6 @@ fn a_delivery_with_a_cover_changing_the_winning_strip_keeps_the_level() {
             control: 50_006,
             depth: 1,
             raw_depth: 0,
-            from: i32::MIN,
         }],
     );
     let bare = ZoneTree::new(window(), []);
@@ -1611,7 +1601,6 @@ fn a_delivery_with_a_cover_keeps_a_native_pane_after_uia_merges_it() {
         control: 0,
         depth: 0,
         raw_depth: 0,
-        from: i32::MIN,
     };
     for (light, wheel, moved, uia) in [
         (ZonesLight::Settled, false, false, pane()),
@@ -1805,7 +1794,6 @@ fn a_delivery_keeps_the_occlusion_of_a_window_whose_covers_stayed() {
         kind,
         depth: 0,
         raw_depth: 0,
-        from: i32::MIN,
         control,
     };
     let image = rect(340, 200, 460, 310);
@@ -1865,7 +1853,6 @@ fn a_part_crossing_monitors_is_clipped_even_when_the_listed_frame_is_on_one() {
         kind: ZoneKind::Part,
         depth: 0,
         raw_depth: 0,
-        from: i32::MIN,
         control: 50_006,
     };
     let mut source = app_zones(ZoneTree::new(window(), [part]), None);
@@ -1930,7 +1917,6 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
                 kind: ZoneKind::Part,
                 depth: 1,
                 raw_depth: 0,
-                from: i32::MIN,
                 control: 50_007,
             },
             Zone {
@@ -1938,7 +1924,6 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
                 kind: ZoneKind::Part,
                 depth: 1,
                 raw_depth: 0,
-                from: i32::MIN,
                 control: 50_006,
             },
         ],
@@ -2260,7 +2245,6 @@ fn two_parts_lit(t0: Instant) -> Overlay {
         kind,
         depth: 0,
         raw_depth: 0,
-        from: i32::MIN,
         control,
     };
     let tree = ZoneTree::new(
@@ -2902,7 +2886,6 @@ fn off_screen_window_steps_cleanly_by_wheel_and_never_self_holds() {
         kind,
         depth: 0,
         raw_depth: 0,
-        from: i32::MIN,
         control,
     };
     let tree = ZoneTree::new(
@@ -3649,7 +3632,6 @@ fn warm_crossing_rechecks_fast_parts_at_rest_unless_the_wheel_took_over() {
                     control: 50_000,
                     depth: 1,
                     raw_depth: 0,
-                    from: i32::MIN,
                 }],
             ),
         ));
@@ -4114,7 +4096,6 @@ fn breadcrumb_flips_inside_at_top_edge_clamps_right_edge_and_stays_inside_full_m
                 kind: ZoneKind::Part,
                 depth: 1,
                 raw_depth: 0,
-                from: i32::MIN,
                 control: 50_033,
             },
             Zone {
@@ -4122,7 +4103,6 @@ fn breadcrumb_flips_inside_at_top_edge_clamps_right_edge_and_stays_inside_full_m
                 kind: ZoneKind::Part,
                 depth: 2,
                 raw_depth: 0,
-                from: i32::MIN,
                 control: 50_006,
             },
         ],

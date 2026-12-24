@@ -187,7 +187,6 @@ fn child_zones_of(layout: &Layout, scale: u32) -> Vec<Zone> {
             kind: ZoneKind::Child,
             depth: 1,
             raw_depth: 0,
-            from: i32::MIN,
             control: 0,
         })
         .collect()
@@ -749,12 +748,13 @@ fn rect_of(p: &Post) -> [i32; 4] {
     [COL[0], p.top, COL[1], p.bottom]
 }
 
-/// Clip a DIP rectangle to the visible page below the sticky header.
-fn under_header(r: [i32; 4]) -> [i32; 4] {
-    [r[0], r[1].max(133), r[2], r[3].min(1000)]
+/// Clip a DIP rectangle to the visible page. Which of a sticky header and what scrolled
+/// behind it is on top is not known, so a post runs up to the page's top.
+fn in_page(r: [i32; 4]) -> [i32; 4] {
+    [r[0], r[1].max(80), r[2], r[3].min(1000)]
 }
 
-/// A scrolled X timeline: a post cut by the sticky header, one with a photo, one with a
+/// A scrolled X timeline: a post half behind the sticky header, one with a photo, one with a
 /// quote, a promoted post cut by the bottom of the window.
 fn x_scrolled() -> Layout {
     let (a, pa) = post(-20, 6, Media::None);
@@ -766,14 +766,11 @@ fn x_scrolled() -> Layout {
     // A wrapper with no bounds around one post, as Chromium can expose.
     let b = g([0; 4], vec![b]);
     let document = x_document(Vec::new(), -2300, vec![z, a, b, c, d, e]);
-    let ra = under_header(rect_of(&pa));
+    let ra = in_page(rect_of(&pa));
     let rb = rect_of(&pb);
     let rc = rect_of(&pc);
-    let rd = under_header(rect_of(&pd));
+    let rd = in_page(rect_of(&pd));
     let checks = vec![
-        // The sticky header's tabs over a post scrolled under them.
-        ([600, 110], [444, 80, 743, 133]),
-        ([900, 110], [743, 80, 1043, 133]),
         // A post cut by the header: its visible part, or its button.
         ([612, pa.bottom - 6], ra),
         ([480, 150], ra),
@@ -809,7 +806,7 @@ fn x_scrolled() -> Layout {
         // Promoted post cut by the window.
         ([800, pd.text[1] + 10], rd),
         ([480, 950], rd),
-        ([700, 980], under_header(pd.media)),
+        ([700, 980], in_page(pd.media)),
         // The rest of the page.
         ([300, 110], [180, 84, 431, 136]),
         ([300, 800], [168, 80, 443, 1000]),
@@ -865,7 +862,7 @@ fn x_top() -> Layout {
     let re = rect_of(&pe);
     let rf = rect_of(&pf);
     let rg = rect_of(&pg);
-    let rh = under_header(rect_of(&ph));
+    let rh = in_page(rect_of(&ph));
     let checks = vec![
         ([700, 170], [512, 150, 1027, 200]),
         ([980, 230], [950, 215, 1027, 251]),
@@ -1888,12 +1885,11 @@ fn the_wheel_steps_from_the_post_out_to_the_page_and_in_to_its_parts() {
 }
 
 type WheelPath = (&'static [[i32; 4]], &'static [[i32; 4]]);
-// Up: the post, the timeline below the sticky header, the column with its header, the main
-// area with the sidebar, the page, the window. Down: the post's wrappers to a line of text.
+// Up: the post, the column with its header, the main area with the sidebar, the page, the
+// window. Down: the post's wrappers to a line of text.
 const WHEEL_PHOTO: WheelPath = (
     &[
         [444, 188, 1043, 598],
-        [444, 133, 1043, 1000],
         [443, 80, 1044, 1000],
         [443, 80, 1433, 1000],
         [0, 80, 1600, 1000],

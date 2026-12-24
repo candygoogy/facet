@@ -145,7 +145,6 @@ pub(super) fn top(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<
             kind: ZoneKind::Part,
             depth: 1,
             raw_depth: 0,
-            from: i32::MIN,
         })
     };
     add(band, 50_040);
@@ -261,7 +260,6 @@ fn title_row(window: Rect, zones: &mut Vec<Zone>, scale: u32, page: Option<i32>)
         kind: ZoneKind::Part,
         depth: 1,
         raw_depth: 0,
-        from: i32::MIN,
     });
 }
 
@@ -297,7 +295,6 @@ mod tests {
             control,
             depth: 1,
             raw_depth: 0,
-            from: i32::MIN,
             kind: ZoneKind::Part,
         }
     }

@@ -169,7 +169,6 @@ impl ChildState {
                 kind: ZoneKind::Child,
                 depth: 1,
                 raw_depth: 0,
-                from: i32::MIN,
                 control: 0,
             });
             if self.collect_renderers && is_renderer() {
@@ -1397,7 +1396,6 @@ impl ZoneSource {
                             kind: ZoneKind::Part,
                             depth: 1,
                             raw_depth: 0,
-                            from: i32::MIN,
                             control: 0,
                         });
                         let mut entry = Entry::new(window);
@@ -2128,7 +2126,6 @@ fn page_tree(
             control: 50_033,
             depth: 1,
             raw_depth: 0,
-            from: i32::MIN,
         });
     }
     zones.extend(parts);
@@ -3310,7 +3307,6 @@ mod tests {
             control,
             depth,
             raw_depth: 0,
-            from: i32::MIN,
         }
     }
 
@@ -3801,7 +3797,6 @@ mod tests {
                     kind: ZoneKind::Child,
                     depth: 1,
                     raw_depth: 0,
-                    from: i32::MIN,
                     control: 0,
                 })
                 .chain(self.native_children.iter().copied())
@@ -4069,7 +4064,6 @@ mod tests {
             control: 50_000,
             depth: 1,
             raw_depth: 0,
-            from: i32::MIN,
         };
         let top = button(rect(100, 30, 220, 80));
         let inner = button(rect(300, 180, 680, 260));
@@ -4699,7 +4693,6 @@ mod tests {
                     control: 50_000,
                     depth: 1,
                     raw_depth: 0,
-                    from: i32::MIN,
                 }]),
                 3 => {
                     source.parts = channel().0;
@@ -4735,7 +4728,6 @@ mod tests {
             control: 50_000,
             depth: 1,
             raw_depth: 0,
-            from: i32::MIN,
         };
         let sidebar = part(rect(20, 150, 220, 220));
         let web = part(rect(300, 180, 680, 260));
@@ -4841,7 +4833,6 @@ mod tests {
             control: 50_000,
             depth: 1,
             raw_depth: 0,
-            from: i32::MIN,
         };
         let button = part(rect(300, 180, 680, 260));
         for (capped, with_renderer, recovers) in [
@@ -5637,7 +5628,6 @@ mod tests {
             control: 0,
             depth: 1,
             raw_depth: 0,
-            from: i32::MIN,
         };
         let top = Zone {
             rect: rect(100, 30, 220, 80),
@@ -7736,7 +7726,6 @@ mod tests {
                 kind: ZoneKind::Part,
                 depth: 2,
                 raw_depth: 0,
-                from: i32::MIN,
                 control: 0,
             })
             .collect();
@@ -7793,7 +7782,6 @@ mod tests {
             control: 0,
             depth: 1,
             raw_depth: 0,
-            from: i32::MIN,
         };
         let web = Zone {
             rect: rect(300, 180, 680, 260),
