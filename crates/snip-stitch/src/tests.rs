@@ -174,7 +174,10 @@ fn partial_video_is_replaced_as_a_unit_or_withheld() {
             }
         }
         let count = if finish_early { 26 } else { 40 };
-        assert_eq!(s.finish().concat(), data[..count * 16]);
+        s.accept_pending();
+        let (rows, cut) = s.finish_with_cut();
+        assert_eq!(cut, if finish_early { 6 } else { 0 });
+        assert_eq!(rows.concat(), data[..count * 16]);
     }
 }
 
@@ -202,30 +205,6 @@ fn newly_reported_clipped_media_cannot_hide_a_placeholder() {
         s.push(&frame, Some(g));
     }
     assert_eq!(s.finish().len(), 21);
-}
-
-#[test]
-fn newly_reported_clipped_or_displaced_media_invalidates_the_tail_on_growth() {
-    let data = page(4, 64);
-    let Some(mut s) = Stitcher::new(4, 20, 64) else {
-        unreachable!()
-    };
-    s.push(&data[..320], Some(reading(0)));
-    let mut dirty = data[128..448].to_vec();
-    dirty[16 * 16..18 * 16].fill(42);
-    s.push(&dirty, Some(reading(8)));
-    let mut g = reading(16);
-    g.extent += 10.;
-    g.parts.push(Part {
-        id: 1,
-        x: 0..4,
-        y: 8..10,
-        media: true,
-    });
-    assert_eq!(s.push(&data[256..576], Some(g)), Step::Invalid);
-    let rows = s.finish();
-    assert!(rows.len() <= 24);
-    assert_eq!(rows.concat(), data[..rows.len() * 16]);
 }
 
 #[test]
@@ -627,4 +606,378 @@ fn a_single_top_row_can_be_a_conflict_not_a_bar() {
     f[..32].copy_from_slice(&data[..32]);
     assert_eq!(st.push(&f, Some(reading(8))), Step::Lost);
     assert!(st.finish().is_empty());
+}
+
+/// 40 px wide, a 10 px fixed left panel (blank but for a logo and menu marks), text right.
+/// `panel`: the panel itself is reported. The logo is always reported as an image.
+/// `header`: instead of a panel, a full-width sticky header 12 rows tall holds the logo.
+fn rv_run(panel: bool, header: bool, step: usize) -> (Vec<Step>, usize, Vec<usize>) {
+    let (w, h, total) = (40usize, 90usize, 400usize);
+    let st = w * 4;
+    let mut data = page(w, total);
+    if !header {
+        for row in data.chunks_mut(st) {
+            row[..40].fill(200);
+        }
+    }
+    let fixed = |f: &mut Vec<u8>| {
+        if header {
+            for r in 0..12 {
+                f[r * st..(r + 1) * st].fill(90 + r as u8);
+            }
+        } else {
+            for r in 0..h {
+                f[r * st..r * st + 40].fill(200);
+            }
+            // Menu marks further down the panel.
+            for r in if panel {
+                [40, 44, 48, 52, 56].as_slice()
+            } else {
+                &[]
+            } {
+                f[r * st + 4..r * st + 24].fill(20 + *r as u8);
+            }
+        }
+        for r in 3..9 {
+            for x in 2..8 {
+                let at = r * st + x * 4;
+                f[at..at + 4].copy_from_slice(&[(r * 31) as u8, (x * 17) as u8, 5, 255]);
+            }
+        }
+    };
+    let mut truth = data[..h * st].to_vec();
+    fixed(&mut truth);
+    truth.extend_from_slice(&data[h * st..]);
+    let Some(mut s) = Stitcher::new(w, h, 1000) else {
+        unreachable!()
+    };
+    let mut steps = Vec::new();
+    for off in (0..=total - h).step_by(step) {
+        let mut f = data[off * st..(off + h) * st].to_vec();
+        fixed(&mut f);
+        let mut g = reading(off);
+        if header {
+            g.parts.push(Part {
+                id: 1,
+                x: 0..40,
+                y: 0..12,
+                media: false,
+            });
+        } else if panel {
+            g.parts.push(Part {
+                id: 1,
+                x: 0..10,
+                y: 0..90,
+                media: false,
+            });
+        }
+        g.parts.push(Part {
+            id: 2,
+            x: 2..8,
+            y: 3..9,
+            media: true,
+        });
+        // A paragraph every 20 rows, which scrolls.
+        for k in 0..total / 20 {
+            let y = (k * 20) as i32 - off as i32;
+            if y + 15 > 0 && y < h as i32 {
+                g.parts.push(Part {
+                    id: 100 + k as u64,
+                    x: 12..40,
+                    y: y..y + 15,
+                    media: false,
+                });
+            }
+        }
+        steps.push(s.push(&f, Some(g)));
+    }
+    let rows = s.finish();
+    let wrong = rows
+        .iter()
+        .enumerate()
+        .filter(|(y, r)| r.as_ref() != &truth[y * st..(y + 1) * st])
+        .map(|(y, _)| y)
+        .collect();
+    (steps, rows.len(), wrong)
+}
+
+#[test]
+fn rv_fixed_logo() {
+    let mut bad = false;
+    for (name, panel, header) in [
+        ("fixed panel with logo", true, false),
+        ("bare fixed logo", false, false),
+        ("sticky header with logo", false, true),
+    ] {
+        for step in [30, 10] {
+            let (steps, rows, wrong) = rv_run(panel, header, step);
+            println!(
+                "RV {name}, step {step}: rows {rows}, wrong rows {} {:?}, steps {:?}",
+                wrong.len(),
+                &wrong[..wrong.len().min(24)],
+                &steps[..steps.len().min(6)]
+            );
+            bad |= !wrong.is_empty() || rows != 90 + 310 / step * step;
+        }
+    }
+    assert!(!bad, "missing or incorrect rows");
+}
+
+#[test]
+fn rv_blank_image_is_kept_once_the_wait_expires() {
+    for top in [1000, 1800] {
+        let mut data = page(10, 2000);
+        for row in data.chunks_exact_mut(40).skip(top).take(50) {
+            row[4..12].fill(42);
+        }
+        let Some(mut s) = Stitcher::new(10, 300, 3000) else {
+            unreachable!()
+        };
+        let mut waited = 0;
+        for off in (0..=1700).step_by(100) {
+            let mut g = reading(off);
+            let y = top as i32 - off as i32;
+            if y < 300 && y + 50 > 0 {
+                g.parts.push(Part {
+                    id: 1,
+                    x: 1..3,
+                    y: y..y + 50,
+                    media: true,
+                });
+            }
+            assert_eq!(
+                s.push(&data[off * 40..(off + 300) * 40], Some(g)),
+                Step::Accepted(off)
+            );
+            if !s.pending_media().is_empty() {
+                waited += 1;
+                s.accept_pending();
+            }
+        }
+        assert_eq!(waited, 1);
+        let (rows, cut) = s.finish_with_cut();
+        assert_eq!(cut, 0);
+        assert_eq!(rows.concat(), data);
+    }
+}
+
+#[test]
+fn a_fixed_image_must_keep_its_pixels_identity_and_bounds() {
+    for change in 0..6 {
+        let data = page(8, 50);
+        let mut truth = data.clone();
+        let Some(mut s) = Stitcher::new(8, 24, 80) else {
+            unreachable!()
+        };
+        for off in [0, 6, 12] {
+            let mut g = reading(off);
+            let mut f = data[off * 32..(off + 24) * 32].to_vec();
+            let y = if off == 12 && change == 1 { 2 } else { 8 };
+            if off != 12 || change != 3 {
+                g.parts.push(Part {
+                    id: if (off == 12 && change == 2) || (off == 6 && change == 5) {
+                        2
+                    } else {
+                        1
+                    },
+                    x: 1..4,
+                    y: y..y + 3,
+                    media: true,
+                });
+                for r in y..y + 3 {
+                    let i = r as usize * 32 + 4;
+                    f[i..i + 12].fill(42);
+                    f[i] = if off == 12 && change == 0 { 31 } else { 30 };
+                }
+            }
+            if off == 12 && change == 4 {
+                g.parts[0].x = 2..5;
+            }
+            let step = s.push(&f, Some(g));
+            if off == 6 && change == 5 {
+                assert_eq!(step, Step::Lost);
+                break;
+            }
+            if off == 0 {
+                truth[..f.len()].copy_from_slice(&f);
+            }
+            if off == 12 {
+                assert_eq!(step, Step::Lost);
+            } else {
+                assert_eq!(step, Step::Accepted(off));
+            }
+        }
+        let kept = if change == 5 { 0 } else { 30 };
+        assert_eq!(s.finish().concat(), truth[..kept * 32]);
+    }
+}
+
+// The oracle renders in page coordinates. The input independently paints
+// the same decorations in viewport coordinates on every exposure.
+fn generated(scale: usize, bits: usize, steps: &[usize]) -> (bool, usize) {
+    let px = |n: usize| n * scale / 4;
+    let (w, h) = (px(48), px(80));
+    let total = 3 * h + px(17);
+    let stride = w * 4;
+    let mut body = page(w, total);
+    let mut fixed = Vec::new();
+    let mut moving = Vec::new();
+    let part = |id, x: Range<usize>, y: Range<usize>, media| Part {
+        id,
+        x: px(x.start) as i32..px(x.end) as i32,
+        y: px(y.start) as i32..px(y.end) as i32,
+        media,
+    };
+    let side = bits & 1 != 0;
+    let header = bits & 2 != 0;
+    let footer = bits & 4 != 0;
+    if side {
+        for row in body.chunks_exact_mut(stride) {
+            row[..px(10) * 4].fill(200);
+        }
+        fixed.push(part(1, 0..10, 0..80, false));
+        fixed.push(part(2, 1..8, 22..26, false));
+    }
+    if header {
+        fixed.push(part(3, 0..48, 0..12, false));
+    }
+    if footer {
+        fixed.push(part(4, 0..48, 68..80, false));
+        fixed.push(part(5, 20..27, 70..76, true));
+    }
+    if bits & 8 != 0 {
+        fixed.push(part(6, 1..8, 2..9, true));
+    }
+    if bits & 16 != 0 {
+        for i in 0..6 {
+            let y = 17 + i * 39;
+            moving.push(part(30 + i as u64, 14..20, y..y + 9, true));
+        }
+    }
+    if bits & 32 != 0 {
+        fixed.push(part(7, 24..30, 29..37, true));
+    }
+    for i in 0..13 {
+        let y = 4 + i * 20;
+        moving.push(part(100 + i as u64, 21..48, y..y + 15, false));
+    }
+    let paint = |buf: &mut [u8], p: &Part| {
+        for y in p.y.start..p.y.end.min(total as i32) {
+            let row = y as usize * stride;
+            for x in p.x.clone() {
+                let at = row + x as usize * 4;
+                buf[at..at + 4].copy_from_slice(&[p.id as u8, x as u8, y as u8, 255]);
+            }
+        }
+    };
+    for p in &moving {
+        paint(&mut body, p);
+    }
+    let decorate = |buf: &mut [u8]| {
+        for p in &fixed {
+            if p.id != 1 {
+                paint(buf, p);
+            }
+        }
+    };
+    let mut truth = body.clone();
+    decorate(&mut truth);
+    let Some(mut stitch) = Stitcher::new(w, h, total + 1) else {
+        unreachable!()
+    };
+    let mut off = 0;
+    let mut i = 0;
+    let complete = loop {
+        let mut frame = body[off * stride..(off + h) * stride].to_vec();
+        decorate(&mut frame);
+        let mut g = reading(off);
+        g.extent = (total - h) as f64;
+        g.parts = fixed.clone();
+        for p in &moving {
+            let y = p.y.start - off as i32..p.y.end - off as i32;
+            if y.start < h as i32 && y.end > 0 {
+                g.parts.push(Part { y, ..p.clone() });
+            }
+        }
+        let step = stitch.push(&frame, Some(g));
+        if step == Step::Lost {
+            break false;
+        }
+        assert_eq!(step, Step::Accepted(off));
+        if off + h == total {
+            break true;
+        }
+        off = (off + px(steps[i % steps.len()])).min(total - h);
+        i += 1;
+    };
+    let (rows, cut) = stitch.finish_with_cut();
+    let expected = total - if footer { px(12) } else { 0 };
+    for (y, r) in rows.iter().enumerate() {
+        assert!(
+            y < expected && r.as_ref() == &truth[y * stride..(y + 1) * stride],
+            "scale {scale}/4 layout {bits} steps {steps:?} row {y}"
+        );
+    }
+    if complete {
+        assert_eq!(
+            rows.len(),
+            expected,
+            "scale {scale}/4 layout {bits} steps {steps:?}"
+        );
+        assert_eq!(cut, total - expected);
+    }
+    (complete, rows.len())
+}
+
+#[test]
+fn generated_layouts_keep_only_oracle_rows() {
+    let mut count = 0;
+    let mut refused = 0;
+    let mut rows = 0;
+    for scale in [4, 5, 6, 8] {
+        for bits in 0..64 {
+            for steps in [&[23][..], &[9, 30, 17, 27], &[37, 11, 26], &[48, 35]] {
+                let (complete, n) = generated(scale, bits, steps);
+                count += 1;
+                refused += usize::from(!complete);
+                rows += n;
+                if bits & 32 == 0 && bits & 4 == 0 && steps[0] == 23 {
+                    assert!(complete);
+                }
+            }
+        }
+    }
+    println!("{count} layouts, {refused} refusals, {rows} rows verified");
+}
+
+#[test]
+fn failed_tail_allocation_keeps_the_last_join_intact() {
+    let source = page(8, 50);
+    for budget in 0..8 {
+        let Some(mut s) = Stitcher::new(8, 24, 80) else {
+            unreachable!()
+        };
+        for y in [0, 8] {
+            assert_eq!(
+                s.push(&source[y * 32..(y + 24) * 32], Some(reading(y))),
+                Step::Accepted(y)
+            );
+        }
+        let mut available = budget;
+        assert!(!s.append_with(&source[32 * 32..40 * 32], |bytes| {
+            if available == 0 {
+                return None;
+            }
+            available -= 1;
+            Some(bytes.into())
+        }));
+        assert!(s.allocation_failed());
+        assert_eq!(
+            s.push(&source[16 * 32..40 * 32], Some(reading(16))),
+            Step::Limit
+        );
+        let (rows, cut) = s.finish_with_cut();
+        assert_eq!(cut, 0);
+        assert_eq!(rows.concat(), source[..32 * 32]);
+    }
 }

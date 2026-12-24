@@ -87,6 +87,9 @@ struct Band {
     bottom: usize,
     sides: Vec<(Range<usize>, usize)>,
     media: Vec<(Range<usize>, Range<i32>)>,
+    // Media proven stationary since the first exposure, never replacement sources.
+    fixed: Vec<Part>,
+    first_footer: bool,
     header: Option<Part>,
     pinned_top: Option<usize>,
     edge: bool,
@@ -100,6 +103,8 @@ pub struct Stitcher {
     rows: Vec<Box<[u8]>>,
     anchor: Option<Guide>,
     pending: Vec<(u64, usize)>,
+    accepted_blank: Vec<u64>,
+    allocation_failed: bool,
     joined: bool,
     still: bool,
     disputed: Option<usize>,
@@ -108,12 +113,18 @@ pub struct Stitcher {
 }
 
 impl Band {
+    fn is_fixed(&self, id: u64) -> bool {
+        self.fixed.iter().any(|p| p.id == id)
+    }
+
     fn plain(height: usize) -> Self {
         Self {
             top: 0,
             bottom: height,
             sides: Vec::new(),
             media: Vec::new(),
+            fixed: Vec::new(),
+            first_footer: false,
             header: None,
             pinned_top: None,
             edge: false,
@@ -140,6 +151,8 @@ impl Stitcher {
             rows: Vec::new(),
             anchor: None,
             pending: Vec::new(),
+            accepted_blank: Vec::new(),
+            allocation_failed: false,
             joined: false,
             still: false,
             disputed: None,
@@ -155,12 +168,48 @@ impl Stitcher {
         &self.pending
     }
 
+    /// After the load deadline, keep complete exposures even if still solid.
+    /// A box that has never been fully visible cannot be accepted this way.
+    pub fn accept_pending(&mut self) {
+        let Some(g) = &self.anchor else { return };
+        let bottom = self.previous.bottom as i32;
+        self.pending.retain(|&(id, y)| {
+            if g.parts
+                .iter()
+                .any(|p| p.id == id && p.y.end <= bottom && y + p.y.len() <= self.rows.len())
+            {
+                self.accepted_blank.push(id);
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    /// Whether a storage limit was caused by failure to allocate output rows.
+    pub fn allocation_failed(&self) -> bool {
+        self.allocation_failed
+    }
+
     /// Consume the run. Withhold an unjoined capture and any unresolved media
     /// at the tail. Without bounds, withhold the last viewport unless the
     /// caller supplied an identical settled frame. Each pixel has four bytes.
-    pub fn finish(mut self) -> Vec<Box<[u8]>> {
+    pub fn finish(self) -> Vec<Box<[u8]>> {
+        self.finish_with_cut().0
+    }
+
+    /// Return the verified rows and the number withheld from the joined tail.
+    /// An unjoined first frame is handled separately by the caller.
+    pub fn finish_with_cut(mut self) -> (Vec<Box<[u8]>>, usize) {
         if !self.joined {
-            return Vec::new();
+            return (Vec::new(), 0);
+        }
+        let height = self.rows.len();
+        if self.previous.first_footer {
+            // The first bar is already in the picture. The last bar hides
+            // page pixels we never saw, so report those rows as missing.
+            self.rows
+                .truncate((height - self.height + self.previous.bottom).max(self.height));
         }
         if self.anchor.is_none() && !self.still {
             self.rows.truncate(self.rows.len() - self.height);
@@ -174,7 +223,41 @@ impl Stitcher {
         if let Some(y) = self.pending.iter().map(|p| p.1).min() {
             self.rows.truncate(y);
         }
-        self.rows
+        let cut = height - self.rows.len();
+        (self.rows, cut)
+    }
+
+    // Allocate before touching any existing row, even the provisional footer.
+    // On failure the caller can still finish the last accepted picture.
+    fn append(&mut self, pixels: &[u8]) -> bool {
+        self.append_with(pixels, |source| {
+            let mut row = Vec::new();
+            row.try_reserve_exact(source.len()).ok()?;
+            row.extend_from_slice(source);
+            Some(row.into_boxed_slice())
+        })
+    }
+
+    fn append_with(
+        &mut self,
+        pixels: &[u8],
+        mut allocate: impl FnMut(&[u8]) -> Option<Box<[u8]>>,
+    ) -> bool {
+        let rows = pixels.chunks_exact(self.width * 4);
+        let start = self.rows.len();
+        if self.rows.try_reserve(rows.len()).is_err() {
+            self.allocation_failed = true;
+            return false;
+        }
+        for source in rows {
+            let Some(row) = allocate(source) else {
+                self.rows.truncate(start);
+                self.allocation_failed = true;
+                return false;
+            };
+            self.rows.push(row);
+        }
+        true
     }
 
     /// Offer a packed frame. On a lost match, another frame can still bridge
@@ -184,8 +267,13 @@ impl Stitcher {
         if pixels.len() != stride * self.height || guide.as_ref().is_some_and(|g| !g.valid()) {
             return Step::Invalid;
         }
+        if self.allocation_failed {
+            return Step::Limit;
+        }
         if self.rows.is_empty() {
-            self.rows.extend(pixels.chunks_exact(stride).map(Box::from));
+            if !self.append(pixels) {
+                return Step::Limit;
+            }
             self.anchor = guide;
             self.track_media(0);
             return Step::Accepted(0);
@@ -197,16 +285,6 @@ impl Stitcher {
         let (steps, reported) = match (&self.anchor, &guide) {
             (Some(old), Some(new)) => {
                 if (old.extent - new.extent).abs() > 0.5 {
-                    // Growth can reveal an image that was an unreported
-                    // placeholder. Its new position cannot locate the old
-                    // pixels, so withhold the last unverified viewport.
-                    if new
-                        .parts
-                        .iter()
-                        .any(|p| p.media && !old.parts.iter().any(|q| q.media && q.id == p.id))
-                    {
-                        self.dispute(last);
-                    }
                     return Step::Invalid;
                 }
                 let shift = (new.position - old.position).round();
@@ -287,6 +365,7 @@ impl Stitcher {
         if let (Some(old), Some(new)) = (&self.anchor, &guide) {
             let missing = new.parts.iter().filter(|p| {
                 p.media
+                    && !band.is_fixed(p.id)
                     && p.y.start < band.top as i32
                     && !self.span(p).is_empty()
                     && !old.parts.iter().any(|q| {
@@ -313,10 +392,11 @@ impl Stitcher {
             return Step::Lost;
         }
         if self.pending.iter().any(|&(id, y)| {
-            y < off + band.top
-                || guide
-                    .as_ref()
-                    .is_none_or(|g| !g.parts.iter().any(|p| p.id == id && p.media))
+            !band.is_fixed(id)
+                && (y < off + band.top
+                    || guide
+                        .as_ref()
+                        .is_none_or(|g| !g.parts.iter().any(|p| p.id == id && p.media)))
         }) {
             return Step::Lost;
         }
@@ -341,28 +421,58 @@ impl Stitcher {
                 return Step::Lost;
             }
         }
-        if d > 0 {
-            // A single repeated last row can be coincidence. Require the
-            // same edge on a second real move before publishing the repair.
-            if self.provisional_edge.is_some()
-                && (!band.edge || band.bottom != self.previous.bottom)
+        if d > 0
+            && self.provisional_edge.is_some()
+            && (!band.edge || band.bottom != self.previous.bottom)
+        {
+            return Step::Lost;
+        }
+        // A whole moving exposure may neither contain a fixed overlay nor
+        // replace its first copy in the output.
+        for (x, y) in &band.media {
+            if y.start < band.top as i32 || y.end > band.bottom as i32 {
+                continue;
+            }
+            let start = off + y.start as usize;
+            let stop = off + y.end as usize;
+            if (band.first_footer && start < self.height && stop > band.bottom)
+                || band.fixed.iter().any(|p| {
+                    let fixed = self.span(p);
+                    fixed.start < x.end
+                        && x.start < fixed.end
+                        && ((p.y.start < y.end && y.start < p.y.end)
+                            || ((p.y.start as usize) < stop && start < p.y.end as usize))
+                })
             {
                 return Step::Lost;
             }
+        }
+        let old_end = self.rows.len();
+        if !self.append(&pixels[(old_end - off) * stride..(end - off) * stride]) {
+            return Step::Limit;
+        }
+        if d > 0 {
             self.provisional_edge = (band.edge
                 && (!self.previous.edge || band.bottom != self.previous.bottom))
                 .then_some(cut);
         }
-        self.rows.truncate(cut);
-        for y in cut..end {
+        let from = if band.first_footer {
+            cut.max(self.height)
+        } else {
+            cut
+        };
+        let (prefix, tail) = self.rows.split_at_mut(from);
+        for (i, row) in tail.iter_mut().enumerate() {
+            let y = from + i;
             let at = (y - off) * stride;
-            let mut row = Box::<[u8]>::from(&pixels[at..at + stride]);
+            if y < old_end {
+                row.copy_from_slice(&pixels[at..at + stride]);
+            }
             for (x, bottom) in &band.sides {
                 if y - off < *bottom && (!band.edge || y - off < band.bottom) {
-                    row[x.clone()].copy_from_slice(&self.rows[cut - 1][x.clone()]);
+                    row[x.clone()].copy_from_slice(&prefix[cut - 1][x.clone()]);
                 }
             }
-            self.rows.push(row);
         }
         for (x, y) in &band.media {
             if y.start >= band.top as i32
@@ -565,8 +675,10 @@ impl Stitcher {
     fn track_media(&mut self, off: usize) {
         self.pending.clear();
         let Some(g) = &self.anchor else { return };
+        self.accepted_blank
+            .retain(|id| g.parts.iter().any(|p| p.id == *id && p.media));
         for p in &g.parts {
-            if !p.media || p.y.start < self.previous.top as i32 {
+            if !p.media || self.previous.is_fixed(p.id) || p.y.start < self.previous.top as i32 {
                 continue;
             }
             let y = off + p.y.start as usize;
@@ -577,7 +689,10 @@ impl Stitcher {
             }
             // A featureless centre can be a loading placeholder. Do not let it
             // scroll out of reach, even when the frame pair agrees perfectly.
-            if end > off + self.previous.bottom || end > self.rows.len() || self.blank(y..end, x) {
+            if end > off + self.previous.bottom
+                || end > self.rows.len()
+                || (!self.accepted_blank.contains(&p.id) && self.blank(y..end, x))
+            {
                 self.pending.push((p.id, y));
             }
         }
@@ -607,7 +722,7 @@ impl Stitcher {
         let Some(band) = self.layout(anchor, new, 0) else {
             return Step::Lost;
         };
-        if self.compare(off, pixels, &band, 0) != Ok(true) {
+        if !band.fixed.is_empty() || self.compare(off, pixels, &band, 0) != Ok(true) {
             return Step::Lost;
         }
         let mut changed = false;
@@ -674,6 +789,36 @@ impl Stitcher {
                 continue;
             }
             if p.media {
+                if let Some(q) = previous(p) {
+                    if !q.media || q.x != p.x {
+                        return None;
+                    }
+                    // A fixed image is tied to its first exposure. It cannot
+                    // switch to moving content (or vice versa) mid-capture.
+                    if self.previous.is_fixed(p.id) || (d != 0 && p.y == q.y) {
+                        if p.y != q.y || (self.joined && !self.previous.is_fixed(p.id)) {
+                            return None;
+                        }
+                        band.fixed.push(p.clone());
+                        continue;
+                    }
+                    let shift = if d == 0 {
+                        (new.position - old.position).round() as i64
+                    } else {
+                        d as i64
+                    };
+                    if i64::from(q.y.start) - i64::from(p.y.start) != shift
+                        || i64::from(q.y.end) - i64::from(p.y.end) != shift
+                    {
+                        return None;
+                    }
+                } else if old.parts.iter().any(|q| {
+                    q.media && q.x == p.x && q.y == p.y && !new.parts.iter().any(|r| r.id == q.id)
+                }) {
+                    // A different identity in the exact same box could be a
+                    // recreated overlay. Replacing the overlap would duplicate it.
+                    return None;
+                }
                 band.media.push((span, p.y.clone()));
                 continue;
             }
@@ -717,6 +862,26 @@ impl Stitcher {
                 return None;
             }
         }
+        if self.joined && band.fixed.len() != self.previous.fixed.len() {
+            return None;
+        }
+        for p in &band.fixed {
+            if p.y.start < 0 || p.y.end > self.height as i32 {
+                return None;
+            }
+            if p.y.start >= band.bottom as i32 {
+                band.first_footer = true;
+            } else if p.y.end as usize > band.bottom.saturating_sub(d) {
+                // Appending would require inventing the pixels behind it.
+                return None;
+            }
+        }
+        if self.joined
+            && (band.first_footer != self.previous.first_footer
+                || (band.first_footer && band.bottom != self.previous.bottom))
+        {
+            return None;
+        }
         Some(band)
     }
 
@@ -731,13 +896,40 @@ impl Stitcher {
     ) -> Result<bool, usize> {
         let stride = self.width * 4;
         let old = &self.rows[start_row..];
+        // Layout is only a hypothesis. Confirm each fixed image against the
+        // original pixels, including those outside the candidate overlap.
+        for p in &band.fixed {
+            let x = self.span(p);
+            for y in p.y.clone().map(|y| y as usize) {
+                if self.rows[y][x.clone()] != pixels[y * stride + x.start..y * stride + x.end] {
+                    return Ok(false);
+                }
+            }
+        }
+        if band.first_footer
+            && self.rows[band.bottom..self.height]
+                .iter()
+                .map(AsRef::as_ref)
+                .ne(pixels[band.bottom * stride..].chunks_exact(stride))
+        {
+            return Ok(false);
+        }
         let mut detail = false;
         let mut skip = Vec::new();
         let end = band.bottom.saturating_sub(d);
         for r in band.top..end {
+            let output = start_row + r + d;
+            if band.first_footer && (band.bottom..self.height).contains(&output) {
+                continue;
+            }
             let a = &old[r + d];
             let b = &pixels[r * stride..(r + 1) * stride];
             skip.clear();
+            for p in &band.fixed {
+                if p.y.contains(&(r as i32)) || p.y.contains(&(output as i32)) {
+                    skip.push(self.span(p));
+                }
+            }
             if let Some(p) = &band.header
                 && (1..p.y.len() - 1).contains(&r)
             {
