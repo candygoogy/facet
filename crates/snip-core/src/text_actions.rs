@@ -1142,7 +1142,8 @@ mod tests {
     }
 
     /// The words and codes under what a hiding object paints are hidden, though its own edges
-    /// end within a pixel before they begin: a painted pixel is a whole one.
+    /// end within a pixel before they begin: a painted pixel is a whole one. And those under a
+    /// wide outline round a flat oval, where the oval alone does not reach.
     #[test]
     fn what_is_hidden_is_every_painted_pixel() {
         use snip_draw::{Blur, BlurLook, Color, Redaction, Shape, ShapeKind};
@@ -1182,6 +1183,10 @@ mod tests {
             (
                 shape(ShapeKind::Rectangle, at(21.0, 51.0), at(99.25, 69.25), 2.0),
                 beside,
+            ),
+            (
+                shape(ShapeKind::Oval, at(20.0, 26.0), at(220.0, 34.0), 12.0),
+                r(211.0, 10.0, 261.0, 24.0),
             ),
         ] {
             let t = ready(lines(&[&[("word", word)]]));
