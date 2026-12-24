@@ -202,6 +202,8 @@ enum Retry {
 pub(crate) struct ScrollFlow {
     policy: Policy,
     plain_text: bool,
+    /// How long the page must have stood still at least ([`Self::set_rest`]).
+    rest: Duration,
     phase: Phase,
     wait: Wait,
     /// Last position change seen, and that position.
@@ -229,6 +231,7 @@ impl ScrollFlow {
         ScrollFlow {
             policy,
             plain_text: false,
+            rest: Duration::ZERO,
             phase: if auto { Phase::Auto } else { Phase::Hand },
             wait: Wait::Settle,
             changed_at: now,
@@ -268,6 +271,13 @@ impl ScrollFlow {
     /// no visible media and no pending loads. Other callers keep thirds.
     pub(crate) fn set_plain_text(&mut self, plain: bool) {
         self.plain_text = plain;
+    }
+
+    /// Set before each Seen: how long the page must have stood still for this one to count
+    /// as settled, when that is more than the usual time (Facet's own step stands short of
+    /// where it should end).
+    pub(crate) fn set_rest(&mut self, rest: Duration) {
+        self.rest = rest;
     }
 
     /// How long pictures that are still blank are waited for.
@@ -367,7 +377,8 @@ impl ScrollFlow {
             Duration::from_millis(150)
         } else {
             self.policy.quiet
-        };
+        }
+        .max(self.rest);
         let settled = seen.stable
             && self.still.saturating_add(1) >= self.policy.still_captures
             && now.duration_since(self.changed_at) >= quiet;

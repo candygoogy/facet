@@ -63,6 +63,15 @@ const SLIVER: u32 = 6;
 /// Two steps agree on a notch when they differ by no more than this, in physical pixels
 /// (a provider rounds its position).
 const NOTCH_AGREES: f64 = 2.0;
+/// How long a part must have rested that stands short of where the last wheel step should
+/// have brought it, before that is taken for where it stays.
+const STALLED: Duration = Duration::from_millis(1500);
+/// The same while the size of a notch is not known, for a step of less than a tenth of the
+/// view: a wheel seldom moves so little, the start of a step always does.
+const BARELY_MOVED: Duration = Duration::from_secs(1);
+/// After this many steps that did stay short, the page has its own idea of where to stop
+/// (it snaps to its sections), and none is waited for any more.
+const SHORT_STEPS: u8 = 2;
 
 /// How the part is moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -167,6 +176,8 @@ pub struct Mover {
     measured: Option<f64>,
     /// The step still to be measured: notches sent and the position they left from.
     sent: Option<(i32, f64)>,
+    /// Steps that stayed short of where they should have ended, however long they had.
+    short: u8,
 }
 
 impl Mover {
@@ -177,6 +188,7 @@ impl Mover {
             per_notch: None,
             measured: None,
             sent: None,
+            short: 0,
         }
     }
 
@@ -221,6 +233,38 @@ impl Mover {
         Ok(Plan::Wheel(signed))
     }
 
+    /// How long the part, now at `position`, must have rested before what it shows may be
+    /// joined; zero when nothing speaks against the usual moment.
+    ///
+    /// On a busy PC a wheel step can stall part of the way: the report stands a few pixels
+    /// into the step, the window may show the page further on, and both hold still for
+    /// longer than a settled page needs. A frame taken then belongs to no reported place.
+    /// So a part that stands short of where the step should end is looked at for longer.
+    /// `at_end`: the top or bottom of the content, where a step is cut short. `view`: the
+    /// height of the part.
+    pub fn rest(&self, position: f64, at_end: bool, view: f64) -> Duration {
+        let Some((notches, from)) = self.sent else {
+            return Duration::ZERO;
+        };
+        let moved = (position - from) * f64::from(notches.signum());
+        if at_end || moved < 0.5 || self.short >= SHORT_STEPS {
+            return Duration::ZERO;
+        }
+        match self.per_notch.or(self.measured) {
+            Some(_) if self.stands_short(notches, moved) => STALLED,
+            None if moved < view / 10.0 => BARELY_MOVED,
+            _ => Duration::ZERO,
+        }
+    }
+
+    /// Whether `moved` is less than what `notches` move, as far as that is known.
+    fn stands_short(&self, notches: i32, moved: f64) -> bool {
+        let count = f64::from(notches.abs());
+        self.per_notch
+            .or(self.measured)
+            .is_some_and(|px| moved + NOTCH_AGREES + count < px * count)
+    }
+
     /// Forgets the step that is still to be measured: somebody else has moved the part
     /// since it was sent, so where it settles says nothing about a notch.
     pub fn forget(&mut self) {
@@ -236,6 +280,9 @@ impl Mover {
         let moved = (position - from).abs();
         if at_end || notches == 0 || moved < 0.5 {
             return;
+        }
+        if self.stands_short(notches, moved) {
+            self.short = self.short.saturating_add(1);
         }
         if self.per_notch.is_some() {
             return;
@@ -814,6 +861,47 @@ mod tests {
         m.landed(1343.0, false);
         assert_eq!(m.per_notch(), Some(267.0));
         assert_eq!(m.plan(1343.0, 1615.0, 816.0), Ok(Plan::Wheel(1)));
+    }
+
+    /// A step that stands short of where it should end is looked at for longer, a whole one
+    /// never. A page that keeps stopping short (it snaps to its sections) costs that twice.
+    #[test]
+    fn a_step_that_stands_short_needs_a_longer_rest() {
+        let mut m = Mover::new(Route::WheelMessage);
+        assert_eq!(m.rest(0.0, true, 816.0), Duration::ZERO, "nothing sent");
+        let _ = m.plan(0.0, 272.0, 816.0);
+        assert_eq!(m.rest(0.0, true, 816.0), Duration::ZERO, "has not begun");
+        assert_eq!(m.rest(20.0, false, 816.0), BARELY_MOVED);
+        assert_eq!(m.rest(267.0, false, 816.0), Duration::ZERO);
+        m.landed(267.0, false);
+        let _ = m.plan(267.0, 539.0, 816.0);
+        assert_eq!(
+            m.rest(300.0, false, 816.0),
+            STALLED,
+            "against the first step"
+        );
+        assert_eq!(m.rest(533.0, false, 816.0), Duration::ZERO);
+        m.landed(533.0, false);
+        // Back up by one notch: the same the other way round.
+        let _ = m.plan(533.0, 400.0, 816.0);
+        assert_eq!(m.rest(500.0, false, 816.0), STALLED);
+        assert_eq!(m.rest(266.0, false, 816.0), Duration::ZERO);
+        m.landed(266.0, false);
+        // The content ends inside the step.
+        let _ = m.plan(266.0, 538.0, 816.0);
+        assert_eq!(m.rest(300.0, true, 816.0), Duration::ZERO);
+        m.landed(300.0, true);
+        for from in [300.0, 400.0] {
+            let _ = m.plan(from, from + 272.0, 816.0);
+            assert_eq!(m.rest(from + 100.0, false, 816.0), STALLED);
+            m.landed(from + 100.0, false);
+        }
+        let _ = m.plan(500.0, 772.0, 816.0);
+        assert_eq!(
+            m.rest(600.0, false, 816.0),
+            Duration::ZERO,
+            "it stops short by itself"
+        );
     }
 
     /// A step cut short by the end of the content teaches nothing, and neither does one

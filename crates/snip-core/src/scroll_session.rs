@@ -58,6 +58,9 @@ const MIN_SIDE: u32 = 64;
 const NEAR_LIMIT_SHARE: f64 = 0.9;
 /// Reads tried in a row before the app counts as too slow.
 const READ_TRIES: u8 = 2;
+/// How long an app may go on answering no report in time before the run ends: a busy one
+/// needs a moment, and nothing is joined meanwhile.
+const ANSWER_WAIT: Duration = Duration::from_secs(3);
 /// How long the part under the pick is looked for before the run is refused, and how often.
 const PART_WAIT: Duration = Duration::from_secs(2);
 const PART_GAP: Duration = Duration::from_millis(100);
@@ -344,6 +347,8 @@ pub(crate) fn run(
     let mut first: Option<Vec<u8>> = None;
     let mut taken: Option<Joined> = None;
     let mut slow = false;
+    // Since when no report has been answered in time.
+    let mut silent_since: Option<Instant> = None;
     let mut gone = false;
     let mut halted = false;
     // Since when another program's window lies over the part, and whether that was said.
@@ -495,14 +500,44 @@ pub(crate) fn run(
                         None => Input::Tick,
                     }
                 } else {
+                    let began = clock.now();
                     let (sample, stable) = match capture(page) {
                         Ok(captured) => captured,
+                        // The app is busy: asked again for a while. That time is none of
+                        // the page's, which may have stood still just as well.
+                        Err(Fail::Slow)
+                            if clock
+                                .now()
+                                .duration_since(*silent_since.get_or_insert(began))
+                                < ANSWER_WAIT =>
+                        {
+                            let heard = clock.wait(COVER_GAP, controls);
+                            hidden += clock.now().duration_since(began);
+                            input = match heard {
+                                Some(control) => {
+                                    halted |= control == Control::Halt;
+                                    control_input(control)
+                                }
+                                None => Input::Tick,
+                            };
+                            continue;
+                        }
                         Err(fail) => {
                             slow = fail == Fail::Slow;
                             gone = fail == Fail::Gone;
                             break End::Early(Why::Changed);
                         }
                     };
+                    silent_since = None;
+                    // The report has caught up with a window that was ahead of it: this is
+                    // the place where the last frame was joined, and that frame is right.
+                    if let (Some(t), Some(origin)) = (taken.as_mut(), origin)
+                        && (origin + t.offset as f64 - sample.position).abs() < 0.5
+                        && (t.position - sample.position).abs() >= 0.5
+                        && stitcher.same_content(&t.frame, &sample.frame, &t.guide)
+                    {
+                        t.position = sample.position;
+                    }
                     if page.covered() {
                         // It came while the frame was taken: that frame is not looked at.
                         Input::Tick
@@ -532,6 +567,12 @@ pub(crate) fn run(
                                 && !sample.report.parts.iter().any(|part| part.media)
                                 && stitcher.pending_media().is_empty(),
                         );
+                        // A step of Facet's own that stands short of where it should end may
+                        // have stalled, and its frame need not be from the reported place.
+                        let at_end = sample.position < 0.5 || sample.extent - sample.position < 0.5;
+                        flow.set_rest(mover.as_ref().map_or(Duration::ZERO, |m| {
+                            m.rest(sample.position, at_end, f64::from(height))
+                        }));
                         let seen = Seen {
                             position: sample.position,
                             extent: sample.extent,
