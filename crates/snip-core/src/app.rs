@@ -298,10 +298,12 @@ pub type DisplayHoldFn = Box<dyn FnMut(bool)>;
 /// recordings folder"). Swapped in tests, which never open Explorer.
 pub type RevealFn = Box<dyn Fn(&Path)>;
 
-/// Puts a clip's file on the clipboard (a recording's "Copy"):
-/// [`snip_output::copy_files`] in the product. Swapped in tests, which never use the
+/// Puts a clip's file on the clipboard (a recording's "Copy") without waiting for it:
+/// [`snip_output::copy_file_then`] in the product. Swapped in tests, which never use the
 /// clipboard.
-pub type CopyFileFn = Box<dyn Fn(&Path) -> Result<(), snip_output::ClipError>>;
+pub type CopyFileFn = Box<dyn Fn(&Path, CopyDone)>;
+/// Takes the outcome of a [`CopyFileFn`], on any thread.
+pub type CopyDone = Box<dyn FnOnce(Result<(), snip_output::ClipError>) + Send>;
 
 /// Takes over the journal entries the copy named snip recorded ([`legacy::reconcile`]),
 /// and once that has happened, clears snip's notifications from the notification centre
@@ -431,7 +433,7 @@ impl Options {
             video: Box::new(crate::video_helper::start_video_helper),
             core_pipe: crate::ipc_server::core_pipe_name().unwrap_or_default(),
             reveal: Box::new(select_in_explorer),
-            copy_file: Box::new(|path| snip_output::copy_files(&[path.to_path_buf()])),
+            copy_file: Box::new(|path, done| snip_output::copy_file_then(path.to_path_buf(), done)),
             display_hold: Box::new(keep_display_on),
             full_screen_check: snip_win::full_screen_game_monitor,
             session_locked: snip_win::session_lock,
@@ -472,9 +474,9 @@ impl Options {
             }),
             core_pipe: String::new(),
             reveal: Box::new(|_| info!("explorer: not opened in this run")),
-            copy_file: Box::new(|_| {
+            copy_file: Box::new(|_, done| {
                 info!("clipboard: not used in this run");
-                Ok(())
+                done(Ok(()));
             }),
             display_hold: Box::new(|on| info!(on, "display: not held in this run")),
             full_screen_check: no_full_screen,
@@ -4989,29 +4991,33 @@ impl App {
     /// helper opened for review (`[recording] after_stop = "review"`) has no notice.
     /// A clip made with auto-save off goes on the clipboard first only when not opened for
     /// review; its notice says so, or, when no notice says it (a warning, the preview off),
-    /// a toast does.
+    /// a toast does. What comes after such a copy shows once the clipboard has answered,
+    /// which this thread does not wait for.
     fn show_endings(&mut self, endings: Vec<Ending>) {
-        // The clip copied (or not), until a notice has said it.
-        let mut copied: Option<bool> = None;
-        let mut untold = false;
-        for ending in endings {
+        self.show_endings_after(None, endings);
+    }
+
+    /// [`App::show_endings`], the clip `copied` before them (or not), if it was to be.
+    fn show_endings_after(&mut self, copied: Option<bool>, endings: Vec<Ending>) {
+        // Until a notice has said it.
+        let mut untold = copied.is_some();
+        let mut endings = endings.into_iter();
+        while let Some(ending) = endings.next() {
             match ending {
-                Ending::Copy { path, temporary } => {
-                    let ok = match (self.copy_file)(&path) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            warn!("record: cannot copy the clip: {e:?}");
-                            false
-                        }
-                    };
-                    if temporary {
+                Ending::Copy {
+                    path,
+                    temporary: true,
+                } => {
+                    let rest = endings.collect();
+                    self.copy_clip(&path, move |app, ok| {
                         info!(ok, "record: the clip copied (auto-save off)");
-                        copied = Some(ok);
-                        untold = true;
-                    } else {
-                        info!(ok, "record: saved game clip also copied to clipboard");
-                    }
+                        app.show_endings_after(Some(ok), rest);
+                    });
+                    return;
                 }
+                Ending::Copy { path, .. } => self.copy_clip(&path, |_, ok| {
+                    info!(ok, "record: saved game clip also copied to clipboard");
+                }),
                 Ending::Toast {
                     problem,
                     text,
@@ -5130,17 +5136,36 @@ impl App {
             }
         }
         if untold && let Some(ok) = copied {
-            let says = if ok {
-                ToastSays::Say(snip_render::ToastKind::Done, crate::record_flow::COPIED)
-            } else {
-                ToastSays::Say(
-                    snip_render::ToastKind::Problem,
-                    crate::record_flow::COPY_FAILED_TITLE,
-                )
-            };
-            let area = self.toast_area();
-            self.show_toast(area, says);
+            self.say_clip_copied(ok);
         }
+    }
+
+    /// The toast that says a clip was copied, or could not be.
+    fn say_clip_copied(&mut self, ok: bool) {
+        let says = if ok {
+            ToastSays::Say(snip_render::ToastKind::Done, crate::record_flow::COPIED)
+        } else {
+            ToastSays::Say(
+                snip_render::ToastKind::Problem,
+                crate::record_flow::COPY_FAILED_TITLE,
+            )
+        };
+        let area = self.toast_area();
+        self.show_toast(area, says);
+    }
+
+    /// Copies the clip at `path`, and has `then` run here once it is on the clipboard or
+    /// could not be put there.
+    fn copy_clip(&self, path: &Path, then: impl FnOnce(&mut App, bool) + Send + 'static) {
+        let mb = self.mailbox.clone();
+        let done = move |result: Result<(), snip_output::ClipError>| {
+            if let Err(e) = &result {
+                warn!("record: cannot copy the clip: {e:?}");
+            }
+            let ok = result.is_ok();
+            mb.send(Event::Call(Box::new(move |app: &mut App| then(app, ok))));
+        };
+        (self.copy_file)(path, Box::new(done));
     }
 
     /// Hands a recording's notice to the notifier, with `[screenshots] notification =
@@ -5322,26 +5347,7 @@ impl App {
                 self.show_endings(endings);
             }
             Click::Folder => (self.reveal)(&path),
-            Click::CopyFile => match (self.copy_file)(&path) {
-                Ok(()) => {
-                    let area = self.toast_area();
-                    self.show_toast(
-                        area,
-                        ToastSays::Say(snip_render::ToastKind::Done, crate::record_flow::COPIED),
-                    );
-                }
-                Err(e) => {
-                    warn!("notification: cannot copy the clip: {e:?}");
-                    let area = self.toast_area();
-                    self.show_toast(
-                        area,
-                        ToastSays::Say(
-                            snip_render::ToastKind::Problem,
-                            crate::record_flow::COPY_FAILED_TITLE,
-                        ),
-                    );
-                }
-            },
+            Click::CopyFile => self.copy_clip(&path, App::say_clip_copied),
             Click::SaveElsewhere => {}
         }
     }
@@ -9764,6 +9770,51 @@ mod tests {
         }
     }
 
+    /// The clipboard is held by another program as a clip ends: Core goes on (it hears of a
+    /// lock), and says what became of the clip once the clipboard has answered.
+    #[test]
+    fn a_clip_s_slow_copy_never_holds_core_up() {
+        for (copied, says) in [
+            (true, crate::record_flow::COPIED),
+            (false, crate::record_flow::COPY_FAILED_TITLE),
+        ] {
+            let dir = app_test_path("slow-clip-copy");
+            let _ = std::fs::remove_dir_all(&dir);
+            let waiting: Rc<RefCell<Option<CopyDone>>> = Rc::default();
+            let slow = Rc::clone(&waiting);
+            let mut options = Options::headless(Box::new(Values::default()));
+            options.copy_file = Box::new(move |_, done| {
+                slow.replace(Some(done));
+            });
+            let mut app =
+                App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+            app.show_endings(vec![Ending::Copy {
+                path: dir.join("a.mp4"),
+                temporary: true,
+            }]);
+            app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
+            app.run_pending();
+            assert!(app.locked && app.toasts_said.is_empty());
+            app.handle_event(Event::Unlocked);
+
+            let done = waiting.take().expect("the copy was asked for");
+            std::thread::spawn(move || {
+                done(if copied {
+                    Ok(())
+                } else {
+                    Err(snip_output::ClipError::Busy)
+                });
+            })
+            .join()
+            .unwrap();
+            assert!(app.toasts_said.is_empty());
+            app.run_pending();
+            assert_eq!(app.toasts_said, [says]);
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// A capture finished because its overlay was closed says so, never "copied" when it was
     /// not, whatever `copied_toast` is, and after the unlock when the session is locked.
     #[test]
@@ -11395,7 +11446,7 @@ mod tests {
             video: Box::new(|_| Err(WinError::new("facet-video: none in this test", 1))),
             core_pipe: String::new(),
             reveal: Box::new(|_| {}),
-            copy_file: Box::new(|_| Ok(())),
+            copy_file: Box::new(|_, done| done(Ok(()))),
             display_hold: Box::new(|_| {}),
             full_screen_check: no_full_screen,
             session_locked: || Some(false),
@@ -13208,13 +13259,13 @@ enabled = false
                 shown: Arc::clone(&shown_ref),
             }))
         });
-        options.copy_file = Box::new(move |p| {
+        options.copy_file = Box::new(move |p, done| {
             copied_ref.lock().unwrap().push(p.to_path_buf());
-            if fail_ref.load(Ordering::SeqCst) {
+            done(if fail_ref.load(Ordering::SeqCst) {
                 Err(snip_output::ClipError::Win(WinError::new("copy failed", 1)))
             } else {
                 Ok(())
-            }
+            });
         });
 
         let mut app = App::start_with(path, dir.join("data"), options).unwrap();
@@ -13244,6 +13295,7 @@ enabled = false
                 quiet_game: true,
             },
         ]);
+        app.run_pending();
         assert_eq!(*copied_paths.lock().unwrap(), vec![clip.clone()]);
         assert!(
             shown.lock().unwrap().is_empty(),
@@ -13272,6 +13324,7 @@ enabled = false
                 quiet_game: true,
             },
         ]);
+        app.run_pending();
         let notices = shown.lock().unwrap().clone();
         assert_eq!(notices.len(), 1, "copy failure warning must not be hidden");
         match &notices[0] {

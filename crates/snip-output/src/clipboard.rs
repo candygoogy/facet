@@ -308,6 +308,16 @@ pub fn copy_files(paths: &[PathBuf]) -> Result<(), ClipError> {
     send(Content::Files(paths.to_vec()))
 }
 
+/// Like [`copy_files`] for one file, without waiting: `done` is called with the outcome, on
+/// the clipboard's own thread (or here at once if that cannot start).
+pub fn copy_file_then(path: PathBuf, done: impl FnOnce(Result<(), ClipError>) + Send + 'static) {
+    hand_over(
+        Content::Files(vec![path]),
+        ClipTicket::now(),
+        Reply(Some(Box::new(move |result, _| done(result)))),
+    );
+}
+
 /// Renders every format still delayed, then closes the owner window and ends its thread.
 ///
 /// Core calls this once on exit, before the process ends: without it the PNG form is lost
