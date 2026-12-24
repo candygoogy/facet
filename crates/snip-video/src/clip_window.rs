@@ -33,7 +33,7 @@ use snip_media::{
     MediaError, Player, TICKS_PER_SECOND, TOO_SHORT, TrimRange, clip_is_fragmented, media_device,
     remux_unless, strip_thumbnails, time_of, trim, trimmed_name,
 };
-use snip_output::unique_path;
+use snip_output::{ClipTicket, unique_path};
 use snip_render::window::transient::work_area_for;
 use snip_render::window::{
     frame_client_size, frame_outer_for, frame_scale, mica_or_solid, register_frame_class,
@@ -3085,13 +3085,14 @@ impl State {
         if self.preparing() {
             return;
         }
-        self.copy_file(self.path.clone());
+        self.copy_file(self.path.clone(), ClipTicket::now());
     }
 
-    /// Puts `path` on the clipboard as a file; the toast says how it went.
-    pub(super) fn copy_file(&mut self, path: PathBuf) {
+    /// Puts `path` on the clipboard as a file, its copy asked for at `ticket`; the toast says
+    /// how it went.
+    pub(super) fn copy_file(&mut self, path: PathBuf, ticket: ClipTicket) {
         let _ = self.spawn("facet-clip-copy", move || {
-            let r = snip_output::copy_files(&[path]);
+            let r = snip_output::copy_files_asked(&[path], ticket);
             if let Err(e) = &r {
                 warn!("clip: cannot copy the file: {e}");
             }

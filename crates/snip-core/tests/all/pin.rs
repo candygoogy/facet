@@ -267,7 +267,12 @@ fn a_request_before_the_png_waits_for_it() {
     let id = pins
         .pin_bitmap(&renderer, &picture, Point { x: 0, y: 0 })
         .unwrap();
-    assert!(pins.wait_for_png(id, PinRequest::Copy));
+    // The copy counts from when it was asked for, not from the picture's arrival.
+    let copy = PinRequest::Copy(snip_output::ClipTicket::now());
+    assert!(pins.wait_for_png(id, copy));
+    let png = || Arc::new(snip_output::encode_png(&picture));
+    assert_eq!(pins.set_png(id, png()), Some(copy));
+    assert!(pins.wait_for_png(id, copy));
     assert!(pins.wait_for_png(id, PinRequest::SaveAs));
     assert_eq!(
         pins.set_png(id, Arc::new(snip_output::encode_png(&picture))),

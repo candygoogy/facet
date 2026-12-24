@@ -7623,7 +7623,9 @@ impl App {
     /// Does `action` to pin `id`, from its menu or its keys.
     fn on_pin_action(&mut self, id: PinId, action: PinAction) {
         match action {
-            PinAction::Copy => self.pin_request(id, PinRequest::Copy),
+            PinAction::Copy => {
+                self.pin_request(id, PinRequest::Copy(snip_output::ClipTicket::now()));
+            }
             PinAction::SaveAs => self.pin_request(id, PinRequest::SaveAs),
             PinAction::Edit => self.pin_request(id, PinRequest::Edit),
             PinAction::Zoom100 => self.pins.set_zoom(id, 1.0),
@@ -7658,7 +7660,7 @@ impl App {
             return;
         };
         match request {
-            PinRequest::Copy => self.copy_pin(png, area),
+            PinRequest::Copy(ticket) => self.copy_pin(png, area, ticket),
             PinRequest::SaveAs => self.save_pin_as(id, png, area),
             PinRequest::Edit => self.edit_pin(png, area),
             PinRequest::DragOut(at) => self.drag_pin_out(id, png, at),
@@ -7711,11 +7713,11 @@ impl App {
         }
     }
 
-    /// "Copy": the pin's picture (its PNG, the pin at `area`) to the clipboard, decoded off
-    /// this thread; then the toast confirms it ([`App::say_pin_copied`]).
-    fn copy_pin(&mut self, png: Arc<Vec<u8>>, area: Rect) {
+    /// "Copy", asked for at `ticket`: the pin's picture (its PNG, the pin at `area`) to the
+    /// clipboard, decoded off this thread; then the toast confirms it
+    /// ([`App::say_pin_copied`]).
+    fn copy_pin(&mut self, png: Arc<Vec<u8>>, area: Rect, ticket: snip_output::ClipTicket) {
         let mb = self.mailbox.clone();
-        let ticket = snip_output::ClipTicket::now();
         let spawned = std::thread::Builder::new()
             .name("snip-pin-copy".into())
             .spawn(move || {

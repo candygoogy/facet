@@ -347,6 +347,8 @@ pub(super) struct HandleDrag {
 pub(super) struct TrimJob {
     pub(super) id: u64,
     pub(super) cancel: Arc<AtomicBool>,
+    /// From its start: its copy never replaces what was copied while it ran.
+    pub(super) ticket: ClipTicket,
 }
 
 /// A file removed when dropped: a trimmed copy that finished as it was cancelled, removed
@@ -512,7 +514,8 @@ impl State {
             self.show_toast(ToastKind::Problem, SAVE_FAILED);
             return;
         }
-        self.trim_job = Some(TrimJob { id, cancel });
+        let ticket = ClipTicket::now();
+        self.trim_job = Some(TrimJob { id, cancel, ticket });
         self.set_busy(Some(trimming_text(0)), now);
         // The handles lock and Apply waits: the focus goes to Cancel.
         if self
@@ -555,7 +558,7 @@ impl State {
             // takes its place on the clipboard.
             TrimEnd::Saved(path) if self.bar_state.temporary => {
                 self.open_trimmed(path.clone(), now);
-                self.copy_file(path);
+                self.copy_file(path, job.ticket);
             }
             TrimEnd::Saved(path) => {
                 self.open_trimmed(path, now);

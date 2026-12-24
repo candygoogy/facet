@@ -61,7 +61,7 @@ pub enum ClipError {
 /// When a copy was asked for. A picture may come long after (it is read back from the
 /// graphics card, or an edit's copy is held): it is placed only if nothing was copied since,
 /// here or in another program. Taking one reads a number, and never opens the clipboard.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClipTicket {
     /// Windows' count of the clipboard's changes then; 0 when it does not tell.
     sequence: u32,
@@ -302,10 +302,15 @@ pub fn copy_text(s: &str) -> Result<(), ClipError> {
 /// "Preferred DropEffect" set to copy, so a paste in Explorer or a chat app copies the files.
 /// Retries as [`copy_image`] does. `paths` must not be empty.
 pub fn copy_files(paths: &[PathBuf]) -> Result<(), ClipError> {
+    copy_files_asked(paths, ClipTicket::now())
+}
+
+/// [`copy_files`] for a copy asked for at `ticket`.
+pub fn copy_files_asked(paths: &[PathBuf], ticket: ClipTicket) -> Result<(), ClipError> {
     if paths.is_empty() {
         return Err(WinError::new("copy_files: no paths", E_INVALIDARG.0).into());
     }
-    send(Content::Files(paths.to_vec()))
+    send_asked(Content::Files(paths.to_vec()), ticket)
 }
 
 /// Like [`copy_files`] for one file, without waiting: `done` is called with the outcome, on
