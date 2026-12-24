@@ -132,12 +132,6 @@ impl ZoneScale {
         }
     }
 
-    /// One pixel per 100 % of scale, rounded up: how far apart rounding can leave two edges
-    /// that touch.
-    pub fn step_px(&self) -> u32 {
-        self.min_side_px.div_ceil(MIN_LEVEL_SIDE_DIP)
-    }
-
     /// True when a web Group of bounds `r` is kept as a zone: at least
     /// [`WEB_GROUP_SIDE_DIP`] on each side.
     pub fn group_kept(&self, r: &Rect) -> bool {
@@ -224,7 +218,7 @@ fn is_bar(control: u16) -> bool {
 /// Inside a Document, at `scale`:
 /// - **What a dialog covering the page hides.** A dialog (a Window) over the whole visible
 ///   page, also short of its scrollbar, is a modal layer (a consent wall): what came
-///   before it in the page, its own ancestors aside, stays as a [`ZoneKind::Covered`] zone,
+///   before it in the page and lies under it, its own ancestors aside, stays as a [`ZoneKind::Covered`] zone,
 ///   which the wheel reaches from a point on it.
 /// - **Items of a repeating list** ([`ITEM_GROUP`]): see [`items_of`].
 pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScale) -> Vec<Zone> {
@@ -237,9 +231,11 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
     let mut at_out: Vec<Option<usize>> = Vec::with_capacity(raw.len());
     let item = items_of(raw, scale);
     let none = Rect::default();
-    // Per page (by its first index in `out`): the last dialog over all of it, and how much
-    // of `out` there was before that dialog. Only the last one decides what is covered.
-    let mut walls: Vec<(usize, usize, usize)> = Vec::new();
+    // Per page (by its first index in `out`): the last dialog over all of it, how much of
+    // `out` there was before that dialog, and its bounds. Only the last one decides what is
+    // covered. In the order of the dialogs, so a later wall has the last word on what an
+    // earlier one in a page inside it brought back.
+    let mut walls: Vec<(usize, usize, usize, Rect)> = Vec::new();
     for (i, part) in raw.iter().enumerate() {
         let parent_clip = match part.parent {
             None => Clip::root(root_clip),
@@ -291,11 +287,10 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
                     &rect,
                 ))
         {
-            let wall = (parent_clip.page_start, i, out.len());
-            match walls.iter_mut().find(|w| w.0 == wall.0) {
-                Some(w) => *w = wall,
-                None => walls.push(wall),
+            if let Some(old) = walls.iter().position(|w| w.0 == parent_clip.page_start) {
+                walls.remove(old);
             }
+            walls.push((parent_clip.page_start, i, out.len(), rect));
         }
         let control = if item.get(i).copied().unwrap_or(false) && is_group(part.control) {
             ITEM_GROUP
@@ -320,9 +315,12 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
         }
         clips.push(clip);
     }
-    for (from, dialog, upto) in walls {
+    for (from, dialog, upto, wall) in walls {
         for z in &mut out[from.min(upto)..upto] {
-            z.kind = ZoneKind::Covered;
+            // What lies wholly beside the dialog is not under it.
+            if z.rect.intersect(&wall).is_some() {
+                z.kind = ZoneKind::Covered;
+            }
         }
         let mut up = raw[dialog].parent.filter(|&q| q < dialog);
         while let Some(a) = up {
@@ -2862,10 +2860,66 @@ mod tests {
     }
 
     #[test]
+    fn a_control_wholly_beside_a_dialog_short_of_the_scrollbar_still_lights() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let (tab, story) = (web_rect(1576, 300, 1600, 380), web_rect(640, 320, 780, 366));
+        let wall = web_rect(0, 80, 1576, 1000);
+        let raw = [
+            raw_part(doc, None, 50_030),
+            raw_part(tab, Some(0), 50_000),
+            raw_part(story, Some(0), 50_000),
+            raw_part(wall, Some(0), 50_032),
+            raw_part(web_rect(1010, 680, 1190, 728), Some(3), 50_000),
+        ];
+        for scale in SCALES {
+            let lit = |x, y| lit_at(doc, &raw, Point { x, y }, scale).map(|(r, _)| r);
+            assert_eq!(lit(1588, 340), Some(sc(tab, scale)), "{scale}");
+            assert_ne!(lit(700, 340), Some(sc(story, scale)), "{scale}");
+        }
+    }
+
+    #[test]
+    fn a_dialog_in_an_inner_page_stays_under_a_later_one_over_everything() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let frame = web_rect(200, 280, 800, 550);
+        let button = web_rect(1010, 680, 1190, 728);
+        // With and without an older dialog over everything holding the inner page.
+        let older = [
+            raw_part(doc, None, 50_030),
+            raw_part(doc, Some(0), 50_032),
+            raw_part(frame, Some(1), 50_030),
+            raw_part(frame, Some(2), 50_026),
+            raw_part(frame, Some(3), 50_032),
+            raw_part(doc, Some(0), 50_032),
+            raw_part(button, Some(5), 50_000),
+        ];
+        let plain = [
+            raw_part(doc, None, 50_030),
+            raw_part(frame, Some(0), 50_030),
+            raw_part(frame, Some(1), 50_026),
+            raw_part(frame, Some(2), 50_032),
+            raw_part(doc, Some(0), 50_032),
+            raw_part(button, Some(4), 50_000),
+        ];
+        for scale in SCALES {
+            for raw in [&older[..], &plain] {
+                let lit = |x, y| lit_at(doc, raw, Point { x, y }, scale).map(|(r, _)| r);
+                let of = raw.len();
+                assert_eq!(lit(300, 320), Some(sc(doc, scale)), "{of} parts {scale}");
+                assert_eq!(
+                    lit(1100, 700),
+                    Some(sc(button, scale)),
+                    "{of} parts {scale}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn thousands_of_full_page_dialogs_leave_the_last_on_top_with_its_ancestors() {
         // Dialogs over the whole page, by turns beside the one before and inside it: only
-        // the last one, its button and the dialog holding it stay on top, and each dialog
-        // covers only what came after the one before it, so the pass stays linear.
+        // the last one, its button and the dialog holding it stay on top. Only that last one
+        // covers anything, once after the pass, so the pass stays linear.
         const DIALOGS: usize = 4000;
         let doc = rect(0, 0, 1600, 920);
         let button = rect(20, 20, 60, 60);
