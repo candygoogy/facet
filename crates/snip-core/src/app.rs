@@ -3862,7 +3862,7 @@ impl App {
         let started = Instant::now();
         let mut next = self.next_waiting();
         if next.is_some() && self.locked.is_none() {
-            self.ask_whether_locked();
+            self.ask_whether_locked(false);
             next = self.next_waiting();
         }
         if next.is_some()
@@ -4813,15 +4813,10 @@ impl App {
     /// registering, so a lock between the two comes as a notice.
     fn watch_the_session(&mut self) {
         self.stop_session_timer();
-        if !self.session_notices_come {
+        let came = self.session_notices_come;
+        if !came {
             match (self.session_notices)(self.hwnd) {
-                Ok(()) => {
-                    self.session_notices_come = true;
-                    // An unlock before now had no notice.
-                    if (self.session_locked)().is_none() {
-                        self.set_locked(None);
-                    }
-                }
+                Ok(()) => self.session_notices_come = true,
                 Err(e) => {
                     warn!("session notices: cannot register ({e}); asked again later");
                     self.session_refused = self.session_refused.saturating_add(1);
@@ -4835,15 +4830,16 @@ impl App {
                 }
             }
         }
-        self.ask_whether_locked();
+        // They come from now on: an unlock before had none.
+        self.ask_whether_locked(!came && self.session_notices_come);
     }
 
     /// Asks Windows whether the session is locked. A lock no notice told of yet does what
-    /// its notice does. A known lock stays while Windows does not say.
-    fn ask_whether_locked(&mut self) {
+    /// its notice does. A known lock stays while Windows does not say, unless `forget`.
+    fn ask_whether_locked(&mut self, forget: bool) {
         let Some(locked) = (self.session_locked)() else {
-            if self.locked != Some(true) {
-                self.locked = None;
+            if forget || self.locked != Some(true) {
+                self.set_locked(None);
             }
             return;
         };
@@ -5176,7 +5172,7 @@ impl App {
     /// `auto_save` off says the clip was copied rather than saved.
     fn show_clip_notice(&mut self, id: u64, clip: ClipNotice, auto_save: bool) {
         if self.locked.is_none() {
-            self.ask_whether_locked();
+            self.ask_whether_locked(false);
         }
         if self.locked == Some(true) {
             if self.held.clip.as_ref().is_none_or(|held| held.0 < id) {
@@ -5209,7 +5205,7 @@ impl App {
     /// priority notifications button, before it opens Windows' page. Shown whatever the
     /// preview style is; false when this run can't show notifications.
     pub(crate) fn send_first_notification(&mut self) -> bool {
-        self.ask_whether_locked();
+        self.ask_whether_locked(false);
         let unlocked = self.locked == Some(false);
         let notifier = self.notifier.as_mut();
         let Some(notifier) = notifier.filter(|n| unlocked && n.available()) else {
@@ -6938,7 +6934,7 @@ impl App {
             info!("first notification: not shown");
             return;
         }
-        self.ask_whether_locked();
+        self.ask_whether_locked(false);
         if let Some(clip) = n.clip {
             if n.capture >= self.newest_clip {
                 self.show_clip_notice(n.capture, clip, n.auto_save);
@@ -10761,6 +10757,45 @@ mod tests {
         let timer_left = unsafe { KillTimer(Some(app.hwnd), SESSION_TIMER) };
         assert!(timer_left.is_err(), "nothing asks again once they come");
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows is asked once as its lock notices come, and that answer counts for all: an
+    /// unlock and a lock are both seen, also when it says nothing right after.
+    #[test]
+    fn one_answer_counts_as_the_lock_notices_come() {
+        thread_local! {
+            static ANSWERS: RefCell<Vec<Option<bool>>> = const { RefCell::new(Vec::new()) };
+            static COME: Cell<bool> = const { Cell::new(false) };
+        }
+        let dir = app_test_path("session-one-answer");
+        for (before, answer) in [(Some(true), false), (None, true)] {
+            let _ = std::fs::remove_dir_all(&dir);
+            COME.set(false);
+            let mut options = Options::headless(Box::new(Values::default()));
+            options.session_locked = || ANSWERS.with_borrow_mut(|a| a.pop().flatten());
+            options.session_notices = |_| {
+                if COME.get() {
+                    return Ok(());
+                }
+                Err(WinError::new("no session service yet", 1722))
+            };
+            let mut app =
+                App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+            app.run_pending();
+            app.locked = before;
+            COME.set(true);
+            ANSWERS.set(vec![Some(answer)]);
+            app.watch_the_session();
+            assert_eq!(app.locked, Some(answer));
+            let events: Vec<Event> = app.events.try_iter().collect();
+            let told = matches!(
+                events.as_slice(),
+                [Event::CloseOverlay(_), Event::StopRecording(_)]
+            );
+            assert_eq!((told, events.is_empty()), (answer, !answer));
+            drop(app);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
