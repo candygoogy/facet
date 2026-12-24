@@ -35,9 +35,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetWindowLongPtrW,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, WM_MOUSEWHEEL,
-    WS_EX_TRANSPARENT, WindowFromPoint,
+    FindWindowExW, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetCursorPos,
+    GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, PostMessageW, WDA_EXCLUDEFROMCAPTURE, WM_MOUSEWHEEL, WS_EX_TRANSPARENT,
+    WindowFromPoint,
 };
 use windows::core::PCWSTR;
 
@@ -50,6 +51,9 @@ pub const PERCENT_FAST: Duration = Duration::from_millis(150);
 const MAX_WINDOWS: usize = 2000;
 /// The most notches one step sends.
 const MAX_NOTCHES: i32 = 40;
+/// How far an auto-hidden taskbar may reach into the part and still be no cover, in
+/// physical pixels (it keeps two pixels at 100%).
+const SLIVER: u32 = 6;
 /// Two steps agree on a notch when they differ by no more than this, in physical pixels
 /// (a provider rounds its position).
 const NOTCH_AGREES: f64 = 2.0;
@@ -85,6 +89,9 @@ pub enum MoveError {
     PointerOutside,
     /// No route moves this part.
     NoRoute,
+    /// Another window lies over every place of the picked window a wheel message could be
+    /// aimed at: nothing is sent, as nothing is looked at while the part is covered.
+    Covered,
 }
 
 /// What the session does for one move.
@@ -233,21 +240,28 @@ pub trait Wheel {
     fn send(&mut self, notches: i32) -> Result<(), MoveError>;
 }
 
-/// [`Route::WheelMessage`]: `WM_MOUSEWHEEL` posted to the window under the picked point,
-/// which is where Windows sends a real wheel turn with the pointer there.
+/// [`Route::WheelMessage`]: `WM_MOUSEWHEEL` posted to the picked window at one place of
+/// it, which is where Windows sends a real wheel turn with the pointer there.
+///
+/// A message only ever goes to the picked top-level window, and only while that window is
+/// what shows at the place: both are checked before every message. Another window of the
+/// same program over the place (a second browser window) is not the picked one, and a
+/// turn there would scroll a page the user did not pick.
 #[derive(Debug, Clone, Copy)]
 pub struct MessageWheel {
     hwnd: isize,
+    /// The picked top-level window, which `hwnd` is or lies in.
+    window: PartWindow,
     /// The process the window belonged to when it was found.
     pid: u32,
     point: Point,
 }
 
 impl MessageWheel {
-    /// The window of process `pid` under `point` (physical screen pixels). `None` when
-    /// another process's window is there: its page is not the one picked. Call it before
-    /// any window of Facet's own covers the point.
-    pub fn at(point: Point, pid: u32) -> Option<MessageWheel> {
+    /// The window of process `pid` under `point` (physical screen pixels), when it is the
+    /// picked top-level window `window` or lies in it. `None` when anything else is there.
+    /// Call it before any window of Facet's own covers the point.
+    pub fn at(point: Point, pid: u32, window: PartWindow) -> Option<MessageWheel> {
         // SAFETY: plain window queries; a window that closes in between makes them fail.
         unsafe {
             let hwnd = WindowFromPoint(POINT {
@@ -259,11 +273,14 @@ impl MessageWheel {
             }
             let mut owner = 0u32;
             GetWindowThreadProcessId(hwnd, Some(&raw mut owner));
-            (owner == pid).then_some(MessageWheel {
-                hwnd: hwnd.0 as isize,
-                pid,
-                point,
-            })
+            (owner == pid && GetAncestor(hwnd, GA_ROOT).0 as isize == window.root).then_some(
+                MessageWheel {
+                    hwnd: hwnd.0 as isize,
+                    window,
+                    pid,
+                    point,
+                },
+            )
         }
     }
 }
@@ -288,8 +305,14 @@ impl Wheel for MessageWheel {
         let mut owner = 0u32;
         // SAFETY: a plain query; for a handle that is no window it leaves `owner` at 0.
         unsafe { GetWindowThreadProcessId(HWND(self.hwnd as *mut _), Some(&raw mut owner)) };
-        if owner != self.pid {
+        // SAFETY: a plain query; a handle that is no window has no ancestor.
+        let root = unsafe { GetAncestor(HWND(self.hwnd as *mut _), GA_ROOT) };
+        if owner != self.pid || root.0 as isize != self.window.root {
             return Err(MoveError::Gone);
+        }
+        // Something else shows at the place now: a turn there would be its turn.
+        if !self.window.shows_at(self.point) {
+            return Err(MoveError::Covered);
         }
         // A message holds at most 273 notches (a 16-bit turn); the mover sends far fewer.
         let (wparam, lparam) = wheel_params(notches, self.point);
@@ -402,13 +425,11 @@ fn same_part(found: (u64, u32), picked: (u64, u32)) -> bool {
     found == picked
 }
 
-/// The top-level window that shows the picked part, to see whether another program's
-/// window lies over it ([`PartWindow::covered`]).
-#[derive(Debug, Clone, Copy)]
+/// The top-level window that shows the picked part, to see whether another window lies
+/// over it ([`PartWindow::covered`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PartWindow {
     root: isize,
-    /// The processes that are the part's own: its window's and the one that reports it.
-    pids: [u32; 2],
 }
 
 impl PartWindow {
@@ -431,24 +452,33 @@ impl PartWindow {
                 return None;
             }
             let root = GetAncestor(hwnd, GA_ROOT);
-            if root.is_invalid() {
-                return None;
-            }
-            let mut root_pid = 0u32;
-            GetWindowThreadProcessId(root, Some(&raw mut root_pid));
-            Some(PartWindow {
+            (!root.is_invalid()).then_some(PartWindow {
                 root: root.0 as isize,
-                pids: [pid, root_pid],
             })
         }
     }
 
-    /// Whether a window of another program lies over `crop` (physical screen pixels) in
-    /// front of the part's window: a notification, a pop-up, a window dragged across. Such
-    /// a window would be in the frames. Left out are this process's own windows (the bar
-    /// and border are not in the frames), windows that are not shown (hidden, minimised,
-    /// cloaked) and windows the pointer goes through (`WS_EX_TRANSPARENT`: overlays that
-    /// cover the whole screen while showing nothing).
+    /// Whether the picked window itself is what shows at `point`: nothing that would be in
+    /// a frame lies over it there.
+    pub fn shows_at(&self, point: Point) -> bool {
+        !self.covered(Rect {
+            left: point.x,
+            top: point.y,
+            right: point.x + 1,
+            bottom: point.y + 1,
+        })
+    }
+
+    /// Whether another window lies over `crop` (physical screen pixels) in front of the
+    /// picked window: a notification, a pop-up, a window dragged across, a second window of
+    /// the same program, and the picked window's own menus and tooltips too. Each of them
+    /// would be in the frames, lies still over a page that moves, and over the last new rows
+    /// nothing else would catch it. Left out is only what is in no frame or shows nothing:
+    /// this process's own windows and any window that is left out of captures (the bar and
+    /// border, a recording's control bar), windows that are not shown (hidden, minimised,
+    /// cloaked), windows the pointer goes through (`WS_EX_TRANSPARENT`: overlays that cover
+    /// the whole screen while showing nothing), and the sliver an auto-hidden taskbar keeps
+    /// at the screen's edge.
     pub fn covered(&self, crop: Rect) -> bool {
         let own = std::process::id();
         let mut after = HWND::default();
@@ -465,7 +495,7 @@ impl PartWindow {
                 return false;
             }
             after = hwnd;
-            if covers(hwnd, crop, own, self.pids) {
+            if covers(hwnd, crop, own) {
                 return true;
             }
         }
@@ -473,9 +503,9 @@ impl PartWindow {
     }
 }
 
-/// Whether `hwnd`, a top-level window in front of the part's, shows something of another
-/// program over `crop`.
-fn covers(hwnd: HWND, crop: Rect, own: u32, part: [u32; 2]) -> bool {
+/// Whether `hwnd`, a top-level window in front of the picked one, would show in a frame of
+/// `crop`.
+fn covers(hwnd: HWND, crop: Rect, own: u32) -> bool {
     // SAFETY: plain window queries with live out pointers; a window that closes in between
     // makes them fail, which counts as "not there".
     unsafe {
@@ -484,7 +514,14 @@ fn covers(hwnd: HWND, crop: Rect, own: u32, part: [u32; 2]) -> bool {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
-        if pid == own || part.contains(&pid) {
+        if pid == own {
+            return false;
+        }
+        // Left out of captures by its own program: it is in no frame.
+        let mut affinity = 0u32;
+        if GetWindowDisplayAffinity(hwnd, &raw mut affinity).is_ok()
+            && affinity == WDA_EXCLUDEFROMCAPTURE.0
+        {
             return false;
         }
         if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0 {
@@ -514,21 +551,34 @@ fn covers(hwnd: HWND, crop: Rect, own: u32, part: [u32; 2]) -> bool {
         {
             return false;
         }
-        overlaps(
-            Rect {
-                left: r.left,
-                top: r.top,
-                right: r.right,
-                bottom: r.bottom,
-            },
-            crop,
-        )
+        let window = Rect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        };
+        if !overlaps(window, crop) {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let n = GetClassNameW(hwnd, &mut class).clamp(0, 64) as usize;
+        !taskbar_sliver(&String::from_utf16_lossy(&class[..n]), window, crop)
     }
 }
 
 /// Two rectangles share at least one pixel.
 fn overlaps(a: Rect, b: Rect) -> bool {
     a.intersect(&b).is_some_and(|both| !both.is_empty())
+}
+
+/// The few pixels an auto-hidden taskbar keeps on screen: a window of the taskbar's class
+/// that reaches into `crop` by no more than [`SLIVER`] in one direction. A taskbar that
+/// shows (or slides in) reaches further and is a cover like any other window.
+fn taskbar_sliver(class: &str, window: Rect, crop: Rect) -> bool {
+    matches!(class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
+        && window
+            .intersect(&crop)
+            .is_some_and(|both| both.width().min(both.height()) <= SLIVER)
 }
 
 #[cfg(test)]
@@ -592,6 +642,28 @@ mod tests {
         assert_eq!(m.plan(136.0, 436.0, 900.0), Ok(Plan::Wheel(1)));
         m.landed(269.0, false);
         assert_eq!(m.per_notch(), Some(133.0));
+    }
+
+    /// An auto-hidden taskbar's sliver at the screen's edge is no cover; a taskbar that
+    /// shows is one, and so is any other window however thin.
+    #[test]
+    fn an_auto_hidden_taskbars_sliver_is_no_cover() {
+        let crop = Rect {
+            left: 0,
+            top: 100,
+            right: 1920,
+            bottom: 1080,
+        };
+        let at = |top| Rect {
+            left: 0,
+            top,
+            right: 1920,
+            bottom: 1128,
+        };
+        assert!(taskbar_sliver("Shell_TrayWnd", at(1078), crop));
+        assert!(taskbar_sliver("Shell_SecondaryTrayWnd", at(1076), crop));
+        assert!(!taskbar_sliver("Shell_TrayWnd", at(1032), crop));
+        assert!(!taskbar_sliver("Chrome_WidgetWin_1", at(1078), crop));
     }
 
     /// A window covers the part when it shares pixels with the crop; touching edges do
