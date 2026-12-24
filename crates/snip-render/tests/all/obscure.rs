@@ -1097,7 +1097,7 @@ fn text_picture(dark: bool) -> (Bitmap, Vec<Object>) {
 }
 
 #[test]
-#[ignore = "pictures: writes the blur's look at strengths 1, 3, 6 and 10 to SNIP_BLUR_PICTURES"]
+#[ignore = "pictures: writes both looks at strengths 1, 3, 6 and 10 to SNIP_BLUR_PICTURES"]
 fn blur_pictures() {
     let Some(dir) = std::env::var_os("SNIP_BLUR_PICTURES") else {
         return;
@@ -1108,12 +1108,14 @@ fn blur_pictures() {
         let (base, text) = text_picture(dark);
         for strength in [1u8, 3, 6, 10] {
             // The box covers the text but its right end, so the sharp text and the band show.
-            let mut objects = text.clone();
-            objects.push(blur(rf(10.0, 8.0, 430.0, 212.0), BlurLook::Blur, strength));
-            let f = flat(&r, &base, &doc(base.size, objects));
-            let theme = if dark { "dark" } else { "light" };
-            snip_render::write_picture(&dir.join(format!("blur-{theme}-{strength:02}.png")), &f)
-                .unwrap();
+            for (look, name) in [(BlurLook::Blur, "blur"), (BlurLook::Pixelate, "pixelate")] {
+                let mut objects = text.clone();
+                objects.push(blur(rf(10.0, 8.0, 430.0, 212.0), look, strength));
+                let f = flat(&r, &base, &doc(base.size, objects));
+                let theme = if dark { "dark" } else { "light" };
+                let file = format!("{name}-{theme}-{strength:02}.png");
+                snip_render::write_picture(&dir.join(file), &f).unwrap();
+            }
         }
     }
 }
