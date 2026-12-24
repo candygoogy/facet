@@ -5,11 +5,10 @@
 //! pattern. Desktop only. Home is raised above the (topmost) pattern first, so it is both
 //! clickable and in the picture unless New takes it out.
 //!
-//! `FACET_EXE`: the `facet.exe` to run (`facet-ui.exe` beside it). `HOME_NEW_AT` (optional):
-//! a point on New, "x,y" in DIPs from Home's client area's top-left; by default 45,20, on
-//! New's label (the bar's 16-DIP inset, 4-DIP top, 32-DIP-high button), left of its chevron.
+//! `FACET_EXE`: the `facet.exe` to run (`facet-ui.exe` beside it). New is found by its name
+//! through UI Automation, as Narrator finds it, so the click follows Home's layout.
 //! The test runs per-monitor DPI aware, as Facet does, so rectangles, the click and the
-//! picture are all in physical pixels; the DIPs scale by Home's own DPI.
+//! picture are all in physical pixels.
 
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -18,8 +17,18 @@ use std::time::{Duration, Instant};
 
 use snip_e2e::{PATTERN_READY_TITLE, pattern_launch, pattern_pixel, sys};
 use snip_win::test_copy::{KeptApartBy, test_command, test_command_with_others};
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+};
+use windows::Win32::UI::Accessibility::{
+    CUIAutomation8, IUIAutomation, IUIAutomationElement, TreeScope_Descendants,
+    UIA_ButtonControlTypeId, UIA_ControlTypePropertyId, UIA_NamePropertyId,
+};
 
 const UI_CLASS: &str = "Zed::Window";
+/// New's name for Narrator (`home.rs`, `NEW_NAME`).
+const NEW_NAME: &str = "New screenshot";
 
 struct Ended(Child);
 impl Drop for Ended {
@@ -54,6 +63,45 @@ impl Drop for Leftovers<'_> {
     }
 }
 
+/// The middle of the button named `name` in the window `hwnd`, on the screen, once UI
+/// Automation has it (Home makes its tree when the first client asks).
+fn button_centre(hwnd: isize, name: &str) -> Option<(i32, i32)> {
+    let find = || -> windows::core::Result<IUIAutomationElement> {
+        // SAFETY: plain COM calls with live arguments, on a thread inside COM (below).
+        unsafe {
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation8, None, CLSCTX_INPROC_SERVER)?;
+            let window = uia.ElementFromHandle(HWND(hwnd as *mut _))?;
+            let named = uia.CreatePropertyCondition(UIA_NamePropertyId, &name.into())?;
+            let button = uia.CreatePropertyCondition(
+                UIA_ControlTypePropertyId,
+                &UIA_ButtonControlTypeId.0.into(),
+            )?;
+            window.FindFirst(
+                TreeScope_Descendants,
+                &uia.CreateAndCondition(&named, &button)?,
+            )
+        }
+    };
+    // SAFETY: plain call; the test's thread stays in COM until it ends.
+    let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    let mut at = None;
+    sys::wait_for(Duration::from_secs(5), || {
+        at = find()
+            // SAFETY: a plain getter on a live element.
+            .and_then(|e| unsafe { e.CurrentBoundingRectangle() })
+            .ok()
+            .filter(|r| r.right > r.left && r.bottom > r.top)
+            .map(|r| {
+                (
+                    i32::midpoint(r.left, r.right),
+                    i32::midpoint(r.top, r.bottom),
+                )
+            });
+        at.is_some()
+    });
+    at
+}
+
 #[allow(
     clippy::unwrap_used,
     reason = "a desktop test's helper: a bad file fails the test"
@@ -80,9 +128,6 @@ fn homes_new_leaves_home_out_of_the_picture() {
     // Physical pixels everywhere, as Facet's windows and its picture use them.
     snip_win::set_dpi_awareness().unwrap();
     let facet = PathBuf::from(std::env::var("FACET_EXE").expect("FACET_EXE"));
-    let at = std::env::var("HOME_NEW_AT").unwrap_or_else(|_| "45,20".to_owned());
-    let (nx, ny) = at.split_once(',').expect("x,y");
-    let (nx, ny): (f64, f64) = (nx.trim().parse().unwrap(), ny.trim().parse().unwrap());
     let root = PathBuf::from(concat!(env!("CARGO_TARGET_TMPDIR"), "/home-new"));
     let _ = std::fs::remove_dir_all(&root);
     let (data, shots) = (root.join("data"), root.join("shots"));
@@ -161,17 +206,8 @@ fn homes_new_leaves_home_out_of_the_picture() {
     }));
     std::thread::sleep(Duration::from_millis(1500));
     let [l, t, r, b] = sys::window_rect(home).unwrap();
-    let [cl, ct, ..] = sys::client_rect(home).unwrap();
-    let scale = f64::from(sys::dpi_of(home)) / 96.0;
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "a point on the screen, a few thousand pixels"
-    )]
-    let (px, py) = (
-        cl + (nx * scale).round() as i32,
-        ct + (ny * scale).round() as i32,
-    );
-    println!("Home {l},{t} to {r},{b}, client from {cl},{ct}, scale {scale}; New at {px},{py}");
+    let (px, py) = button_centre(home, NEW_NAME).expect("no New button in Home");
+    println!("Home {l},{t} to {r},{b}; New at {px},{py}");
 
     // The pattern is topmost over every monitor, so Home opens under it, where it is neither
     // clickable nor in any picture: raised among the topmost windows above it, without
