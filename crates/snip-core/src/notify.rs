@@ -202,7 +202,7 @@ pub struct Notice {
 }
 
 /// The picture of `n`'s notification as a PNG, empty for none. The notice of a failure has
-/// none: what failed may be the very drawing that covers a part of the capture.
+/// none, a clip's neither: what failed may be the very drawing that covers a part of a capture.
 fn notice_png(n: &Notice) -> Vec<u8> {
     match &n.clip {
         None if matches!(
@@ -215,7 +215,9 @@ fn notice_png(n: &Notice) -> Vec<u8> {
         None => hero_png(&hero_picture(&n.picture)),
         // The helper's thumbnail, framed as a capture's picture is, with a play badge.
         Some(ClipNotice::Saved {
-            thumbnail: Some(t), ..
+            thumbnail: Some(t),
+            warning: None,
+            ..
         }) => std::fs::read(t)
             .ok()
             .and_then(|b| snip_output::encode::decode_png(&b))
@@ -1542,6 +1544,39 @@ mod tests {
             reason: "full".to_owned(),
             kind: SaveFailure::DiskFull,
         }));
+    }
+
+    /// A clip's notice shows its picture, unless it says that something went wrong.
+    #[test]
+    fn a_clip_s_failure_notification_has_no_picture() {
+        let dir = std::env::current_exe()
+            .expect("test program path")
+            .with_file_name("snip-core-clip-picture");
+        std::fs::create_dir_all(&dir).expect("scratch folder");
+        let thumbnail = dir.join("clip.png");
+        let png = snip_output::encode_png(&Bitmap::new(Size { w: 64, h: 36 }));
+        std::fs::write(&thumbnail, png).expect("the picture");
+        let has = |warning| {
+            !notice_png(&Notice {
+                capture: 1,
+                note: PreviewNote::None,
+                auto_save: false,
+                picture: Arc::new(Bitmap::new(Size { w: 1, h: 1 })),
+                copied_at: None,
+                clip: Some(ClipNotice::Saved {
+                    path: dir.join("clip.mp4"),
+                    thumbnail: Some(thumbnail.clone()),
+                    warning,
+                }),
+            })
+            .is_empty()
+        };
+        assert!(has(None));
+        assert!(!has(Some(snip_render::ClipWarning::new(
+            crate::record_flow::COPY_FAILED_TITLE,
+            crate::record_flow::COPY_FAILED,
+        ))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
