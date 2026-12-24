@@ -22,7 +22,7 @@ use snip_settings::{AfterStop, Settings};
 use tracing::{error, info, warn};
 
 use crate::app::App;
-use crate::video_helper::{VideoChild, VideoLauncher, send_to_helper};
+use crate::video_helper::{VideoChild, VideoLauncher, ask_running_helper, send_to_helper};
 
 /// The launcher, shared with the worker thread that starts the helper ahead of a job.
 type SharedLauncher = Arc<dyn Fn(&[&str]) -> Result<VideoChild, snip_win::WinError> + Send + Sync>;
@@ -1152,7 +1152,8 @@ impl Recorder {
     }
 
     /// Core is quitting: a recording under way is told to finish (the file is kept), and
-    /// its answer is waited for, at most [`FINISH_WAIT`].
+    /// its answer is waited for, at most [`FINISH_WAIT`]. While Core has none of its own,
+    /// only a helper that is there already is told: none is waited for.
     pub(crate) fn finish_for_quit(&mut self) {
         if !self.may_record() {
             // A helper started ahead ends at once rather than when its idle time runs out.
@@ -1161,11 +1162,17 @@ impl Recorder {
             }
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        send_to_helper(&self.core_pipe, VideoRequest::Finish, move |r, _| {
-            let _ = tx.send(r);
-        });
-        match rx.recv_timeout(FINISH_WAIT) {
+        let answer = if self.active() {
+            let (tx, rx) = mpsc::channel();
+            send_to_helper(&self.core_pipe, VideoRequest::Finish, move |r, _| {
+                let _ = tx.send(r);
+            });
+            rx.recv_timeout(FINISH_WAIT)
+        } else {
+            Ok(ask_running_helper(&self.core_pipe, &VideoRequest::Finish))
+        };
+        match answer {
+            Ok(Err(IpcError::NoServer)) if !self.active() => {}
             Ok(Ok(_)) => info!("record: finished as Core ends"),
             Ok(Err(e)) => warn!(?e, "record: the helper did not finish as Core ends"),
             Err(_) => warn!("record: the helper took too long to finish as Core ends"),
@@ -1590,6 +1597,18 @@ mod tests {
         };
         assert_eq!(r.on_state(failed), no_media);
         assert!(!r.active());
+    }
+
+    /// A quit right after the start, before the answer whether a helper records: none
+    /// runs, so Core doesn't wait for one to appear.
+    #[test]
+    fn a_quit_while_core_still_asks_waits_for_no_helper() {
+        let mut r = quiet_recorder();
+        r.asked = true;
+        let started = Instant::now();
+        r.finish_for_quit();
+        assert!(started.elapsed() < Duration::from_secs(1), "waited");
+        assert!(!r.may_record());
     }
 
     /// A Core that starts takes over the recording a helper is making for an earlier Core,

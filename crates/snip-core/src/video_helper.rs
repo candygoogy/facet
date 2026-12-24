@@ -281,6 +281,15 @@ pub fn send_to_helper(
     *worker = Some(tx);
 }
 
+/// Sends `r` from this thread to a helper that runs already, and waits for its answer.
+pub(crate) fn ask_running_helper(
+    core_pipe: &str,
+    r: &VideoRequest,
+) -> Result<VideoReply, IpcError> {
+    let pipe = video_pipe_name(core_pipe);
+    send_as_with::<VideoProtocol>(&pipe, r, send_timeout_ms(r), |_| {})
+}
+
 fn deliver(job: Job) {
     let until = Instant::now() + PIPE_APPEARS;
     let mut server = None;
