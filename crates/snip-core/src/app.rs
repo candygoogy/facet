@@ -242,6 +242,9 @@ const LAYOUT_SETTLE: Duration = Duration::from_secs(1);
 /// The hidden window's timer that asks for the session's notices again
 /// ([`App::watch_the_session`]).
 const SESSION_TIMER: usize = 0x5353;
+/// How many looks may leave open whether the session is locked before that counts as
+/// unlocked: with the waits of [`snip_win::session_notice_retry`], 31 seconds.
+const UNKNOWN_LOOKS: u32 = 5;
 /// The hidden window's timer that reads a settings file once more that could not be read
 /// ([`App::settings_failed`]).
 const SETTINGS_TIMER: usize = 0x5354;
@@ -370,9 +373,9 @@ pub struct Options {
     /// ([`snip_win::full_screen_game_monitor`] in the product; [`no_full_screen`] in tests,
     /// so what the user has in front never changes what a test sees).
     pub full_screen_check: fn() -> FullScreenCheck,
-    /// Reads whether the session is locked, at the start ([`snip_win::session_is_locked`] in
-    /// the product; never in tests, which may run while it is).
-    pub session_locked: fn() -> bool,
+    /// Reads whether the session is locked, at the start ([`snip_win::session_lock`] in the
+    /// product; never in tests, which may run while it is); `None` when Windows cannot tell.
+    pub session_locked: fn() -> Option<bool>,
     /// Asks Windows for the lock and unlock notices of a window
     /// ([`snip_win::register_session_notices`]); it can fail early after a sign-in.
     pub session_notices: fn(HWND) -> Result<(), WinError>,
@@ -431,7 +434,7 @@ impl Options {
             copy_file: Box::new(|path| snip_output::copy_files(&[path.to_path_buf()])),
             display_hold: Box::new(keep_display_on),
             full_screen_check: snip_win::full_screen_game_monitor,
-            session_locked: snip_win::session_is_locked,
+            session_locked: snip_win::session_lock,
             session_notices: snip_win::register_session_notices,
         }
     }
@@ -475,7 +478,7 @@ impl Options {
             }),
             display_hold: Box::new(|on| info!(on, "display: not held in this run")),
             full_screen_check: no_full_screen,
-            session_locked: || false,
+            session_locked: || Some(false),
             session_notices: snip_win::register_session_notices,
         }
     }
@@ -951,6 +954,8 @@ thread_local! {
     static SETTINGS_FLUSH: RefCell<Option<snip_settings::Flusher>> = const { RefCell::new(None) };
     /// The saves under way of the App on this thread, for the hidden window's end of session.
     static SAVES: RefCell<Option<Arc<UnderWay>>> = const { RefCell::new(None) };
+    /// Where the notifier's notices wait, for the hidden window's lock messages.
+    static NOTICE_GATE: RefCell<Option<Arc<crate::notify::Gate>>> = const { RefCell::new(None) };
     /// Where the picture of the capture whose block is on the clipboard goes for its PNG
     /// ([`ClipFeed::handed`]), for the hidden window's end of session.
     static DUE_PICTURE: RefCell<std::rc::Weak<DuePicture>> = const { RefCell::new(std::rc::Weak::new()) };
@@ -2369,11 +2374,13 @@ pub struct App {
     /// Dropped, it ends the waiting delay's thread before its time ([`App::cancel_delay`]).
     delay_cancel: Option<Sender<()>>,
     /// See [`Options::session_locked`].
-    session_locked: fn() -> bool,
+    session_locked: fn() -> Option<bool>,
     /// See [`Options::session_notices`].
     session_notices: fn(HWND) -> Result<(), WinError>,
-    /// How many times in a row Windows refused the session's notices.
-    session_notices_failed: u32,
+    /// The session's notices come: registered.
+    session_notices_come: bool,
+    /// How many times in a row Core asked without learning whether the session is locked.
+    session_unknown: u32,
     /// The session is locked: Facet hands Windows no notice and shows nothing of its own
     /// until the unlock ([`App::set_locked`]).
     locked: bool,
@@ -2685,10 +2692,12 @@ impl App {
             last_ignored_trigger: None,
             delay_pending: false,
             delay_cancel: None,
-            locked: false,
+            // Until [`App::watch_the_session`] knows better.
+            locked: true,
             session_locked,
             session_notices,
-            session_notices_failed: 0,
+            session_notices_come: false,
+            session_unknown: 0,
             held: Held::default(),
             settings_unreadable,
             settings_failing: false,
@@ -2760,6 +2769,7 @@ impl App {
         app.schedule_idle_trim();
         SYSTEM.set(Some(Rc::clone(&app.system)));
         MAILBOX.set(Some(app.mailbox.clone()));
+        NOTICE_GATE.set(app.notifier.as_ref().and_then(|n| n.gate()));
         SETTINGS_FLUSH.set(Some(app.settings_writer.flusher()));
         // Lock, unlock and disconnect notices for the hidden window (WM_WTSSESSION_CHANGE);
         // power and display broadcasts reach it anyway.
@@ -3945,6 +3955,7 @@ impl App {
         // Saves already asked for finish first.
         self.saver = None;
         SAVES.set(None);
+        NOTICE_GATE.set(None);
         self.system.borrow_mut().exit();
         SYSTEM.set(None);
         MAILBOX.set(None);
@@ -4447,7 +4458,7 @@ impl App {
             }
             Event::CloseOverlay(reason) => {
                 if reason == CloseReason::SessionLocked {
-                    self.set_locked(true);
+                    self.lock_heard(true);
                 }
                 // The user left: the capture would start at a moment nobody chose, over
                 // whatever is there after the return. A monitor change alone is no leaving.
@@ -4472,7 +4483,7 @@ impl App {
                 }
             }
             Event::StopRecording(why) => self.stop_recording_for(why),
-            Event::Unlocked => self.set_locked(false),
+            Event::Unlocked => self.lock_heard(false),
             Event::Args(args) => match parse_command(&args) {
                 Ok(c) if crate::command::window_may_carry(&c) => self.on_command(c),
                 Ok(c) => warn!(?c, "command line: only taken over the pipe; dropped"),
@@ -4687,28 +4698,41 @@ impl App {
     /// may start after Facet does at a sign-in), [`SESSION_TIMER`] asks again, less and less
     /// often. Once they come, the state is read: after registering, so a lock between the
     /// two comes as a notice, and not before, as nothing would tell of the unlock.
+    ///
+    /// Until the state is known it counts as locked for what the lock screen would show, for
+    /// [`UNKNOWN_LOOKS`] looks (half a minute): then as unlocked, unless Windows says it is
+    /// locked, so a PC where Windows never answers still gets its notices.
     fn watch_the_session(&mut self) {
-        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
-        let _ = unsafe { KillTimer(Some(self.hwnd), SESSION_TIMER) };
-        if let Err(e) = (self.session_notices)(self.hwnd) {
-            self.session_notices_failed = self.session_notices_failed.saturating_add(1);
-            let wait = snip_win::session_notice_retry(self.session_notices_failed);
-            let ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
-            // SAFETY: our own window, on this thread; without a callback the timer posts
-            // WM_TIMER to it (`dispatch_message`).
-            if unsafe { SetTimer(Some(self.hwnd), SESSION_TIMER, ms, None) } == 0 {
-                warn!("session notices: cannot set the timer to ask again");
+        self.stop_session_timer();
+        if !self.session_notices_come {
+            match (self.session_notices)(self.hwnd) {
+                Ok(()) => self.session_notices_come = true,
+                Err(e) => warn!("session notices: cannot register ({e}); asked again later"),
             }
-            warn!(
-                ms,
-                "session notices: cannot register ({e}); asked again later"
-            );
-            return;
         }
-        let failed = std::mem::take(&mut self.session_notices_failed);
-        let locked = (self.session_locked)();
-        if failed > 0 {
-            info!(failed, locked, "session notices: registered");
+        let now = (self.session_locked)();
+        let Some(locked) = now.filter(|_| self.session_notices_come) else {
+            self.session_unknown = self.session_unknown.saturating_add(1);
+            let waited_enough = self.session_unknown > UNKNOWN_LOOKS;
+            // With the notices, the next lock or unlock tells.
+            if !(waited_enough && self.session_notices_come) {
+                let wait = snip_win::session_notice_retry(self.session_unknown);
+                let ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+                // SAFETY: our own window, on this thread; without a callback the timer posts
+                // WM_TIMER to it (`dispatch_message`).
+                if unsafe { SetTimer(Some(self.hwnd), SESSION_TIMER, ms, None) } == 0 {
+                    warn!("session notices: cannot set the timer to ask again");
+                }
+            }
+            if self.session_unknown == UNKNOWN_LOOKS + 1 {
+                warn!("session: whether it is locked stays unknown; notices show");
+            }
+            self.set_locked(!waited_enough || now == Some(true));
+            return;
+        };
+        let looks = std::mem::take(&mut self.session_unknown);
+        if looks > 0 {
+            info!(looks, locked, "session: known now");
             if locked {
                 // The lock nobody told of does what its notice would have done.
                 self.mailbox
@@ -4716,6 +4740,19 @@ impl App {
                 self.mailbox
                     .send(Event::StopRecording(CloseReason::SessionLocked.describe()));
             }
+        }
+        self.set_locked(locked);
+    }
+
+    fn stop_session_timer(&self) {
+        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
+        let _ = unsafe { KillTimer(Some(self.hwnd), SESSION_TIMER) };
+    }
+
+    /// Windows' notice that the session locked or unlocked: the state is known.
+    fn lock_heard(&mut self, locked: bool) {
+        if std::mem::take(&mut self.session_unknown) > 0 && self.session_notices_come {
+            self.stop_session_timer();
         }
         self.set_locked(locked);
     }
@@ -4730,14 +4767,18 @@ impl App {
     /// notifications on the lock screen, their pictures too, so none goes there before.
     fn set_locked(&mut self, locked: bool) {
         if self.locked == locked {
+            // The notifier may have heard of a lock that never got here.
+            if let Some(n) = self.notifier.as_mut() {
+                n.hold(locked);
+            }
             return;
         }
         info!(locked, "session");
         self.locked = locked;
-        if let Some(n) = self.notifier.as_mut() {
-            n.hold(locked);
-        }
         if locked {
+            if let Some(n) = self.notifier.as_mut() {
+                n.hold(true);
+            }
             return;
         }
         let Held {
@@ -4753,6 +4794,13 @@ impl App {
         }
         if let Some((area, says)) = toast {
             self.show_toast(area, says);
+        }
+        if self.waiting.card {
+            self.show_waiting();
+        }
+        // Last: a notice that waited in the notifier sees the newer ones and gives way.
+        if let Some(n) = self.notifier.as_mut() {
+            n.hold(false);
         }
     }
 
@@ -9238,6 +9286,17 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let stop = recording_stop_reason(msg, wp.0, display).map(Event::StopRecording);
             let unlocked = (msg == WM_WTSSESSION_CHANGE && wp.0 == WTS_SESSION_UNLOCK as usize)
                 .then_some(Event::Unlocked);
+            let locked = matches!(close, Some(Event::CloseOverlay(CloseReason::SessionLocked)));
+            if locked || unlocked.is_some() {
+                // Ahead of the mailbox, which other work may hold up.
+                NOTICE_GATE.with(|cell| {
+                    if let Ok(slot) = cell.try_borrow()
+                        && let Some(gate) = slot.as_ref()
+                    {
+                        gate.heard(locked);
+                    }
+                });
+            }
             if close.is_some() || stop.is_some() || unlocked.is_some() {
                 MAILBOX.with(|cell| {
                     if let Ok(slot) = cell.try_borrow()
@@ -9481,7 +9540,7 @@ mod tests {
             let mut options = Options::headless(Box::new(Values::default()));
             options.notifier = Box::new(move |_, _, _, _| Some(Box::new(spy)));
             if at_start {
-                options.session_locked = || true;
+                options.session_locked = || Some(true);
             }
             let mut app = App::start_with(path, dir.join("data"), options).unwrap();
             if !at_start {
@@ -9732,7 +9791,7 @@ mod tests {
         let dir = app_test_path("session-notices");
         let _ = std::fs::remove_dir_all(&dir);
         let mut options = Options::headless(Box::new(Values::default()));
-        options.session_locked = || true;
+        options.session_locked = || Some(true);
         options.session_notices = |_| {
             ASKED.set(ASKED.get() + 1);
             if ASKED.get() < 3 {
@@ -9748,14 +9807,101 @@ mod tests {
             wParam: WPARAM(SESSION_TIMER),
             ..MSG::default()
         };
-        assert!(!app.locked);
+        // Not known yet: no notice may go where the lock screen shows it.
+        assert!(app.locked);
         app.dispatch_message(&timer);
-        assert_eq!((ASKED.get(), app.locked), (2, false));
+        assert_eq!((ASKED.get(), app.locked), (2, true));
         app.dispatch_message(&timer);
         assert_eq!((ASKED.get(), app.locked), (3, true));
         // SAFETY: our own window, on this thread; it fails when no such timer is set.
         let timer_left = unsafe { KillTimer(Some(app.hwnd), SESSION_TIMER) };
         assert!(timer_left.is_err(), "nothing asks again once they come");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows never tells whether the session is locked: notices wait for half a minute,
+    /// then they come, and nothing goes on asking.
+    #[test]
+    fn an_unknown_lock_state_holds_the_notices_for_half_a_minute_at_most() {
+        let waits: Duration = (1..=UNKNOWN_LOOKS)
+            .map(snip_win::session_notice_retry)
+            .sum();
+        assert_eq!(waits, Duration::from_secs(31));
+        let dir = app_test_path("session-unknown");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut options = Options::headless(Box::new(Values::default()));
+        options.session_locked = || None;
+        options.session_notices = |_| Ok(());
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let timer = MSG {
+            hwnd: app.hwnd,
+            message: WM_TIMER,
+            wParam: WPARAM(SESSION_TIMER),
+            ..MSG::default()
+        };
+        for look in 1..=UNKNOWN_LOOKS {
+            assert!(app.locked, "after look {look}");
+            app.dispatch_message(&timer);
+        }
+        assert!(!app.locked);
+        // SAFETY: our own window, on this thread; it fails when no such timer is set.
+        let timer_left = unsafe { KillTimer(Some(app.hwnd), SESSION_TIMER) };
+        assert!(
+            timer_left.is_err(),
+            "nothing asks again: a lock or unlock tells"
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows' message of a lock shuts the way of a notice already with the notifier, while
+    /// Core still has other work before it handles the lock; its handling of the unlock
+    /// opens it.
+    #[test]
+    fn a_lock_shuts_the_notifier_as_its_message_arrives() {
+        struct Gated(Arc<crate::notify::Gate>);
+        impl Notifier for Gated {
+            fn available(&self) -> bool {
+                true
+            }
+            fn show(&mut self, _: Notice) {}
+            fn withdraw(&mut self, _: u64) {}
+            fn hold(&mut self, locked: bool) {
+                self.0.hold(locked);
+            }
+            fn gate(&self) -> Option<Arc<crate::notify::Gate>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+        let dir = app_test_path("lock-gate");
+        let _ = std::fs::remove_dir_all(&dir);
+        let gate = Arc::new(crate::notify::Gate::default());
+        let gated = Gated(Arc::clone(&gate));
+        let mut options = Options::headless(Box::new(Values::default()));
+        options.notifier = Box::new(move |_, _, _, _| Some(Box::new(gated)));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        assert!(!gate.is_shut());
+        let hwnd = app.hwnd;
+        let session = |what: u32| {
+            // SAFETY: called as Windows calls it for the window, on its thread.
+            unsafe { core_proc(hwnd, WM_WTSSESSION_CHANGE, WPARAM(what as usize), LPARAM(0)) };
+        };
+        session(WTS_SESSION_LOCK);
+        assert!(gate.is_shut() && !app.locked, "ahead of Core");
+        app.run_pending();
+        assert!(gate.is_shut() && app.locked);
+        session(WTS_SESSION_UNLOCK);
+        assert!(gate.is_shut());
+        app.run_pending();
+        assert!(!gate.is_shut() && !app.locked);
+        // A lock that Core itself never got to handle: the unlock opens it all the same.
+        gate.heard(true);
+        session(WTS_SESSION_UNLOCK);
+        app.run_pending();
+        assert!(!gate.is_shut());
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10957,7 +11103,7 @@ mod tests {
             copy_file: Box::new(|_| Ok(())),
             display_hold: Box::new(|_| {}),
             full_screen_check: no_full_screen,
-            session_locked: || false,
+            session_locked: || Some(false),
             session_notices: snip_win::register_session_notices,
         }
     }

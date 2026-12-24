@@ -7,8 +7,8 @@
 //! - A Save as copy ([`SaveGuard`], [`saves_holding`]) is what the user asked for: it goes
 //!   on to the end after its window closes, and the helper stays for it. It is cut only when
 //!   it has written nothing for [`SAVE_STALL`] with its window closed. One that fails then
-//!   says so in a Windows notification ([`say_not_saved`]), or in the log when none can be
-//!   shown.
+//!   says so in a Windows notification ([`say_not_saved`]), after the unlock when the
+//!   session is locked, or in the log when none can be shown.
 
 use std::io::{Read, Write};
 use std::path::Path;
@@ -23,7 +23,8 @@ use tracing::{info, warn};
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
 /// The helper is ending and has waited long enough: what still runs stops.
 static CUT: AtomicBool = AtomicBool::new(false);
-/// Notifications of windows that have gone, being handed to Windows now.
+/// Notifications of windows that have gone, being handed to Windows now or waiting for the
+/// session's unlock.
 static NOTICES: AtomicUsize = AtomicUsize::new(0);
 
 /// How many workers that own a temporary file run now (Save as copies apart).
@@ -43,7 +44,7 @@ pub fn temp_work_cut() -> bool {
     CUT.load(Ordering::SeqCst)
 }
 
-/// How many notices of closed windows are being handed to Windows: the helper stays.
+/// How many notices of closed windows are not with Windows yet: the helper stays.
 pub fn notices_open() -> usize {
     NOTICES.load(Ordering::SeqCst)
 }
@@ -185,9 +186,30 @@ pub(crate) fn errors_notify(settings_text: Option<&str>) -> bool {
     }
 }
 
+/// How often a notice that waits looks whether the session is still locked.
+const LOCK_LOOK: Duration = Duration::from_secs(2);
+/// How many looks may leave that open before it counts as unlocked: half a minute, as in
+/// Core.
+const UNKNOWN_LOOKS: u32 = 15;
+
+/// Waits while the session is locked, as Windows shows notifications on the lock screen.
+/// `lock` asks Windows ([`snip_win::session_lock`]), `pause` waits between two looks.
+fn wait_for_unlock(lock: impl Fn() -> Option<bool>, mut pause: impl FnMut(Duration)) {
+    let mut unknown = 0;
+    loop {
+        match lock() {
+            Some(false) => return,
+            Some(true) => unknown = 0,
+            None if unknown == UNKNOWN_LOOKS => return,
+            None => unknown += 1,
+        }
+        pause(LOCK_LOOK);
+    }
+}
+
 /// The Save as of a window that has closed did not write `to`: a Windows notification
-/// says so, as Facet's other messages do; when it cannot be shown, the log does. On a
-/// thread of its own, counted in [`notices_open`] from this call, so a caller still holding
+/// says so with the file's name, as Facet's other messages do, once the session is not
+/// locked; when it cannot be shown, the log does. On a thread of its own, counted in [`notices_open`] from this call, so a caller still holding
 /// its [`SaveGuard`] never lets the helper end in between.
 pub(crate) fn say_not_saved(to: &Path) {
     let text = crate::link::settings_path().and_then(|p| std::fs::read_to_string(p).ok());
@@ -197,7 +219,11 @@ pub(crate) fn say_not_saved(to: &Path) {
     }
     static NEXT: AtomicU32 = AtomicU32::new(0);
     NOTICES.fetch_add(1, Ordering::SeqCst);
-    let message = to.display().to_string();
+    // The name alone: the folder says more about the user than the message needs.
+    let message = to
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let tag = format!(
         "video-save-{}-{}",
         std::process::id(),
@@ -206,6 +232,7 @@ pub(crate) fn say_not_saved(to: &Path) {
     let spawned = std::thread::Builder::new()
         .name("facet-clip-not-saved".into())
         .spawn(move || {
+            wait_for_unlock(snip_win::session_lock, std::thread::sleep);
             let xml = toast_xml(&ToastText {
                 launch: "",
                 title: super::SAVE_FAILED,
@@ -330,6 +357,27 @@ pub fn sweep_leftovers(folder: &Path, ended: &dyn Fn(u32) -> bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A failed save's notice waits for the unlock, and half a minute at most while Windows
+    /// does not tell whether the session is locked.
+    #[test]
+    fn a_save_failure_waits_for_the_unlock() {
+        let waited = |answers: &[Option<bool>], then: Option<bool>| {
+            let looks = std::cell::Cell::new(0);
+            let mut waited = Duration::ZERO;
+            let lock = || {
+                let n = looks.replace(looks.get() + 1);
+                answers.get(n).copied().unwrap_or(then)
+            };
+            wait_for_unlock(lock, |d| waited += d);
+            waited
+        };
+        assert_eq!(waited(&[], Some(false)), Duration::ZERO);
+        assert_eq!(waited(&[Some(true); 100], Some(false)), LOCK_LOOK * 100);
+        assert_eq!(waited(&[], None), Duration::from_secs(30));
+        // A lock in between: the half minute starts again.
+        assert_eq!(waited(&[None, Some(true)], None), Duration::from_secs(34));
+    }
 
     #[test]
     fn a_save_failure_notifies_by_preview_errors_and_when_unreadable() {
