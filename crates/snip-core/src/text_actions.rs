@@ -16,7 +16,7 @@ use std::sync::{Arc, Weak};
 
 use snip_draw::{Document, Object, ObjectId, Redaction};
 use snip_geometry::{Bitmap, ClosedPath, Point, PointF, Rect, RectF};
-use snip_ocr::{Done, Job, OcrError, QrHit};
+use snip_ocr::{Deliver, Done, Job, OcrError, QrHit};
 use snip_render::{Chip, ControlId, ToastKind, WordLines, qr_chip};
 use snip_text::{
     ALL_REDACTIONS_REMOVED, NO_TEXT, NO_TEXT_OR_QR, NOTHING_TO_REDACT, Recognised,
@@ -134,10 +134,10 @@ impl fmt::Debug for TextSink {
 }
 
 /// Queues a job on the recognition thread; `snip_ocr::submit`, which tests replace.
-pub(crate) type Submit = fn(Job, Box<dyn FnOnce(Done) + Send>) -> bool;
+pub(crate) type Submit = fn(Job, Deliver) -> bool;
 
 /// Queues a job with its opacity hint and per-scan lifetime.
-type SubmitOpaque = fn(Job, bool, Weak<()>, Box<dyn FnOnce(Done) + Send>) -> bool;
+type SubmitOpaque = fn(Job, bool, Weak<()>, Deliver) -> bool;
 
 /// What the worker needs to do with pixels and words outside the selection.
 pub(crate) enum ScanMask {
@@ -285,7 +285,7 @@ impl TextActions {
         };
         let interest = Arc::new(());
         let opaque = matches!(mask, ScanMask::Opaque);
-        let deliver: Box<dyn FnOnce(Done) + Send> = if let ScanMask::Freeform(path) = mask {
+        let deliver: Deliver = if let ScanMask::Freeform(path) = mask {
             let owner = Arc::downgrade(&interest);
             Box::new(move |mut done: Done| {
                 // Still on the OCR worker. A cancelled running job still returns its
@@ -347,6 +347,22 @@ impl TextActions {
                 qr: done.qr,
             },
         };
+    }
+
+    /// Takes QR codes read later than the words they belong to ([`Done::qr`]): kept when the
+    /// scan shown is still theirs and has none yet. Whether they were.
+    pub(crate) fn late_codes(&mut self, done: Done) -> bool {
+        if done.token != self.last_token || done.qr.is_empty() {
+            return false;
+        }
+        match &mut self.state {
+            TextState::Ready { qr, .. } | TextState::Failed { qr, .. } if qr.is_empty() => {
+                tracing::info!(token = done.token, "scan: the QR codes came later");
+                *qr = done.qr;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn end_attempt(&mut self, result: &'static str) {
@@ -658,7 +674,7 @@ mod tests {
     }
 
     /// Takes the job and never answers: each test hands `finish` the result it wants.
-    fn fake_submit(job: Job, _done: Box<dyn FnOnce(Done) + Send>) -> bool {
+    fn fake_submit(job: Job, _done: Deliver) -> bool {
         JOBS.with(|j| j.borrow_mut().push(job));
         true
     }
@@ -1142,6 +1158,34 @@ mod tests {
         }
     }
 
+    /// Codes that come after their words are kept while that scan is the one shown, and
+    /// dropped once it was cancelled or another one started.
+    #[test]
+    fn late_codes_are_kept_only_by_the_scan_shown() {
+        let hit = || QrHit {
+            text: "https://example.com/late".into(),
+            rect: Rect::default(),
+        };
+        let late = |token| done(token, Ok(Recognised::default()), vec![hit()]);
+        let mut t = actions();
+        let first = t.start(picture(), &sink()).unwrap();
+        assert!(!t.late_codes(late(first)), "still running");
+        t.finish(done(first, Ok(words(&["word"])), vec![]));
+        assert!(t.late_codes(late(first)));
+        assert_eq!(t.qr(), [hit()]);
+        assert_eq!(t.copy_all(&[]).as_deref(), Some("word"));
+        assert!(!t.late_codes(late(first)), "once only");
+        let second = t.start(picture(), &sink()).unwrap();
+        t.finish(done(second, Err(OcrError::NoLanguage), vec![]));
+        assert!(!t.late_codes(late(first)), "of the scan before");
+        assert!(t.late_codes(late(second)), "words not read");
+        let third = t.start(picture(), &sink()).unwrap();
+        t.finish(done(third, Ok(words(&["word"])), vec![]));
+        t.cancel();
+        assert!(!t.late_codes(late(third)), "cancelled");
+        assert!(t.qr().is_empty());
+    }
+
     /// A QR code under a Blur, a Pixelate or a black box, even partly, neither opens nor
     /// copies; moved off it, it does both again.
     #[test]
@@ -1245,12 +1289,7 @@ mod tests {
 
     #[test]
     fn freeform_worker_receives_the_mask_and_returns_only_inside_words_with_qr() {
-        fn recognise(
-            job: Job,
-            opaque: bool,
-            owner: Weak<()>,
-            deliver: Box<dyn FnOnce(Done) + Send>,
-        ) -> bool {
+        fn recognise(job: Job, opaque: bool, owner: Weak<()>, deliver: Deliver) -> bool {
             assert!(owner.upgrade().is_some() && job.qr);
             let transparent = job
                 .picture
@@ -1327,12 +1366,7 @@ mod tests {
         thread_local! {
             static FLAGS: RefCell<Vec<(bool, bool)>> = const { RefCell::new(Vec::new()) };
         }
-        fn record(
-            job: Job,
-            opaque: bool,
-            interest: Weak<()>,
-            _done: Box<dyn FnOnce(Done) + Send>,
-        ) -> bool {
+        fn record(job: Job, opaque: bool, interest: Weak<()>, _done: Deliver) -> bool {
             assert!(interest.upgrade().is_some());
             FLAGS.with(|f| f.borrow_mut().push((job.qr, opaque)));
             true

@@ -34,12 +34,7 @@ pub struct Job {
 impl Job {
     /// Like [`submit_opaque`], but skip this job if its owner drops the last
     /// strong reference to `interest` before recognition starts.
-    pub fn submit_while_wanted(
-        self,
-        opaque: bool,
-        interest: Weak<()>,
-        done: Box<dyn FnOnce(Done) + Send>,
-    ) -> bool {
+    pub fn submit_while_wanted(self, opaque: bool, interest: Weak<()>, done: Deliver) -> bool {
         Work {
             job: self,
             opaque,
@@ -240,6 +235,10 @@ fn whiten_transparent_scalar(bgra: &mut [u8]) {
     }
 }
 
+/// Takes what a [`Job`] found: once, and a second time with the codes alone when they were
+/// read too late to come with the words ([`Done::qr`]).
+pub type Deliver = Box<dyn Fn(Done) + Send>;
+
 /// What a [`Job`] found.
 #[derive(Debug, Clone)]
 pub struct Done {
@@ -247,7 +246,9 @@ pub struct Done {
     pub token: u64,
     /// The words, or why they could not be read.
     pub text: Result<Recognised, OcrError>,
-    /// The QR codes found.
+    /// The QR codes found. A read that takes much longer than the words' has its codes, if
+    /// it finds any, delivered on their own later, as a second `Done` of the same token
+    /// without words.
     pub qr: Vec<QrHit>,
 }
 
@@ -255,35 +256,63 @@ struct Work {
     job: Job,
     opaque: bool,
     interest: Option<Weak<()>>,
-    done: Box<dyn FnOnce(Done) + Send>,
+    done: Deliver,
 }
 
 impl Work {
     fn queue(self) -> bool {
         WORKER
-            .send(0, self, |work| work.run(crate::recognise::recognise_shared))
+            .send(0, self, |work| {
+                work.run(crate::recognise::recognise_shared, read_qr);
+            })
             .is_ok()
     }
 
-    fn run(self, recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>) {
+    fn run(
+        self,
+        recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>,
+        read: fn(&Bitmap) -> Vec<QrHit>,
+    ) {
         // Check once at dequeue, before cropping, whitening or starting QR.
         // An already running scan still delivers its result with its token.
         if self.interest.is_some_and(|owner| owner.upgrade().is_none()) {
             return;
         }
-        (self.done)(work_shared(self.job, self.opaque, recognise));
+        let deliver = self.done;
+        let (done, late) = work_with(self.job, self.opaque, recognise, read);
+        let token = done.token;
+        deliver(done);
+        let Some(codes) = late else { return };
+        // Waits beside the recognition thread, which goes on with the next picture; no longer
+        // than the read, which is bounded.
+        let waiter = std::thread::Builder::new()
+            .name("snip-ocr-late".into())
+            .spawn(move || {
+                if let Ok(qr) = codes.recv()
+                    && !qr.is_empty()
+                {
+                    deliver(Done {
+                        token,
+                        text: Ok(Recognised::default()),
+                        qr,
+                    });
+                }
+            });
+        if let Err(e) = waiter {
+            tracing::warn!(token, "scan: no thread for the late QR codes: {e}");
+        }
     }
 }
 
 /// Queues `job` on the recognition thread, starting the thread when it is not running. `done` is
 /// called there with the result, so it must not touch a window: it should post the result
 /// on to the window's thread. False when the thread cannot start.
-pub fn submit(job: Job, done: Box<dyn FnOnce(Done) + Send>) -> bool {
+pub fn submit(job: Job, done: Deliver) -> bool {
     submit_opaque(job, false, done)
 }
 
 /// Like [`submit`], skipping the full-bitmap transparency scan when `opaque` is true.
-pub fn submit_opaque(job: Job, opaque: bool, done: Box<dyn FnOnce(Done) + Send>) -> bool {
+pub fn submit_opaque(job: Job, opaque: bool, done: Deliver) -> bool {
     Work {
         job,
         opaque,
@@ -311,22 +340,25 @@ static WORKER: Workers<Work> = Workers::new("snip-ocr");
 /// Reads `job`'s words with `recognise` and, when the job asks for them, its QR codes on a
 /// second thread at the same time (a 4K picture costs ~110 ms of QR reading, which would
 /// otherwise add to recognition's time). The codes are read even when the words cannot be,
-/// but the words wait for them at most [`QR_GRACE`].
+/// but words wait for them at most [`QR_GRACE`].
+#[cfg(test)]
 fn work_shared(
     job: Job,
     opaque: bool,
     recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>,
 ) -> Done {
-    work_with(job, opaque, recognise, read_qr)
+    work_with(job, opaque, recognise, read_qr).0
 }
 
-/// [`work_shared`], reading the codes with `read`.
+/// Reads `job`'s words with `recognise` and its codes with `read`, on a second thread at the
+/// same time ([`Work::run`]). With the words, where the codes will come when they were not
+/// read in time.
 fn work_with(
     mut job: Job,
     mut opaque: bool,
     recognise: impl FnOnce(&Arc<Bitmap>) -> Result<Recognised, OcrError>,
     read: fn(&Bitmap) -> Vec<QrHit>,
-) -> Done {
+) -> (Done, Option<std::sync::mpsc::Receiver<Vec<QrHit>>>) {
     // The overlay hands off its entire readback. Whiten it once after dequeue, before
     // sharing with QR. A retained editor image still uses the copy-on-write path below.
     if !opaque
@@ -337,7 +369,7 @@ fn work_with(
         opaque = true;
     }
     let Some(part) = job.part_assuming_opaque(opaque) else {
-        return Done {
+        let failed = Done {
             token: job.token,
             text: Err(OcrError::Failed(snip_win::WinError::new(
                 "ocr: the part to read lies outside the picture",
@@ -345,6 +377,7 @@ fn work_with(
             ))),
             qr: Vec::new(),
         };
+        return (failed, None);
     };
     let shared: Arc<Bitmap> = match part {
         Cow::Borrowed(_) => Arc::clone(&job.picture),
@@ -352,16 +385,24 @@ fn work_with(
     };
     let qr_read = job.qr.then(|| start_qr(&shared, read));
     let text = recognise(&shared);
+    let mut late = None;
     let qr = match qr_read {
         Some(QrRead::Thread(answer)) => {
-            // The words never wait long for the codes: past the grace the read is left to
-            // finish on its own (bounded by `qr::MAX_FINDERS`) and its codes are dropped.
-            answer.recv_timeout(QR_GRACE).unwrap_or_else(|e| {
+            // Words never wait long for the codes: past the grace the read is left to finish
+            // on its own (bounded by `qr::MAX_FINDERS`) and its codes come after. Without
+            // words nobody waits for those, and "nothing found" must not be said too soon.
+            let grace = if text.as_ref().is_ok_and(|t| !t.is_empty()) {
+                QR_GRACE
+            } else {
+                QR_GRACE_ALONE
+            };
+            answer.recv_timeout(grace).unwrap_or_else(|e| {
                 tracing::warn!(
                     token = job.token,
                     ?e,
-                    "scan: QR read not done; words go without it"
+                    "scan: QR read not done; the words go first"
                 );
+                late = Some(answer);
                 Vec::new()
             })
         }
@@ -369,17 +410,22 @@ fn work_with(
         Some(QrRead::Here) => read(&shared),
         Some(QrRead::Busy) | None => Vec::new(),
     };
-    Done {
+    let done = Done {
         token: job.token,
         text,
         qr,
-    }
+    };
+    (done, late)
 }
 
 /// How long after the words are read their delivery may wait for the QR codes. A 4K
 /// picture's codes take ~110 ms, read while the words are, so they are almost always in
 /// before the words.
 pub(crate) const QR_GRACE: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// The same when no words were found or they could not be read: longer than the heaviest
+/// read let through takes (about a second), and still an end.
+const QR_GRACE_ALONE: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// How many QR reads left behind past [`QR_GRACE`] may still be running before no new
 /// one starts: each holds a core until it ends.
@@ -478,15 +524,18 @@ mod tests {
         let worker = std::thread::spawn(move || {
             let mut calls = Vec::new();
             for work in jobs {
-                work.run(|picture| {
-                    let id = picture.bgra[0];
-                    calls.push(id);
-                    if id == b'A' {
-                        entered.send(()).unwrap();
-                        gate.recv().unwrap();
-                    }
-                    Ok(Recognised::default())
-                });
+                work.run(
+                    |picture| {
+                        let id = picture.bgra[0];
+                        calls.push(id);
+                        if id == b'A' {
+                            entered.send(()).unwrap();
+                            gate.recv().unwrap();
+                        }
+                        Ok(Recognised::default())
+                    },
+                    read_qr,
+                );
             }
             calls
         });
@@ -552,6 +601,58 @@ mod tests {
         Vec::new()
     }
 
+    /// One word, for a picture whose words were read.
+    fn a_word() -> Recognised {
+        Recognised {
+            lines: vec![snip_text::Line {
+                words: vec![snip_text::Word {
+                    text: "word".to_owned(),
+                    ..Default::default()
+                }],
+            }],
+        }
+    }
+
+    /// A QR read that takes longer than the words wait for it.
+    fn slow_read(_: &Bitmap) -> Vec<QrHit> {
+        std::thread::sleep(QR_GRACE + std::time::Duration::from_millis(200));
+        vec![QrHit {
+            text: "https://example.com/slow".to_owned(),
+            rect: Rect::default(),
+        }]
+    }
+
+    /// Codes read after the words went are delivered on their own when they come. Without
+    /// words, the answer waits for them and holds them.
+    #[test]
+    fn codes_read_late_come_after_the_words_and_with_no_words_at_once() {
+        for (words, texts) in [
+            (Ok(a_word()), vec![0, 1]),
+            (Ok(Recognised::default()), vec![1]),
+            (Err(OcrError::NoLanguage), vec![1]),
+        ] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let work = Work {
+                job: Job {
+                    token: 11,
+                    picture: Arc::new(code_picture("x")),
+                    crop: None,
+                    qr: true,
+                },
+                opaque: true,
+                interest: None,
+                done: Box::new(move |done| tx.send(done).unwrap()),
+            };
+            let answer = words.clone();
+            work.run(|_| answer, slow_read);
+            // Ends when the last sender is gone: nothing more can come.
+            let got: Vec<Done> = rx.iter().collect();
+            assert_eq!(got.iter().map(|d| d.qr.len()).collect::<Vec<_>>(), texts);
+            assert!(got.iter().all(|d| d.token == 11));
+            assert_eq!(got[0].text, words);
+        }
+    }
+
     /// The words are delivered when they are read, not when a QR read that does not end
     /// ends: they wait for it at most the grace.
     #[test]
@@ -564,12 +665,7 @@ mod tests {
         };
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let _ = tx.send(work_with(
-                job,
-                false,
-                |_| Ok(Recognised::default()),
-                stuck_read,
-            ));
+            let _ = tx.send(work_with(job, false, |_| Ok(a_word()), stuck_read).0);
         });
         // Far past the grace, far short of never.
         let done = rx.recv_timeout(QR_GRACE * 10);
@@ -577,7 +673,7 @@ mod tests {
         let done = done.expect("the words waited for the codes");
         assert_eq!(
             (done.token, done.text, done.qr),
-            (9, Ok(Recognised::default()), Vec::new())
+            (9, Ok(a_word()), Vec::new())
         );
     }
 

@@ -169,7 +169,12 @@ impl State {
         let running =
             matches!(self.text.state(), TextState::Running { token } if *token == done.token);
         if !running {
-            // Late, or of an older scan: dropped.
+            // Of an older or cancelled scan: dropped. The codes of the scan shown, read
+            // after its words: their chips come now, with nothing said.
+            if self.session.is_some() && self.text.late_codes(done) {
+                self.make_chips();
+                self.redraw();
+            }
             return;
         }
         let Some(s) = &mut self.session else {
@@ -185,7 +190,23 @@ impl State {
             self.extracted();
             return;
         }
-        // Each QR code found gets its chip, words or not, in a row by the toolbar.
+        self.make_chips();
+        let Some(s) = &mut self.session else { return };
+        // The e2e harness waits for this line; a count only, no text.
+        info!(qr_chips = s.scan.chips.len(), "overlay: scan done");
+        match s.scan.shared.scan_done(&self.text, s.markup.scan_text_on()) {
+            AfterScan::Redact => self.apply_quick_redact(),
+            AfterScan::Status(status) => {
+                self.show_toast(status_kind(&status), status.into(), ToastOn::Toolbar);
+            }
+            AfterScan::Hint => self.show_note(ToastKind::Note, DRAG_TO_SELECT.into()),
+            AfterScan::Quiet => self.redraw(),
+        }
+    }
+
+    /// Gives each QR code found its chip, words or not, in a row by the toolbar.
+    fn make_chips(&mut self) {
+        let Some(s) = &mut self.session else { return };
         (s.scan.chips, s.scan.codes) = s
             .scan
             .shared
@@ -198,16 +219,6 @@ impl State {
         place_chips(s, &self.layout);
         s.scan.chip_over = None;
         prepare_chips(s, &mut self.windows);
-        // The e2e harness waits for this line; a count only, no text.
-        info!(qr_chips = s.scan.chips.len(), "overlay: scan done");
-        match s.scan.shared.scan_done(&self.text, s.markup.scan_text_on()) {
-            AfterScan::Redact => self.apply_quick_redact(),
-            AfterScan::Status(status) => {
-                self.show_toast(status_kind(&status), status.into(), ToastOn::Toolbar);
-            }
-            AfterScan::Hint => self.show_note(ToastKind::Note, DRAG_TO_SELECT.into()),
-            AfterScan::Quiet => self.redraw(),
-        }
     }
 
     /// Drops the selection's words and a scan under way, its pixels still coming or its

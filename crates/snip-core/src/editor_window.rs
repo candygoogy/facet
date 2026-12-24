@@ -3396,13 +3396,18 @@ impl State {
     fn text_done(&mut self, mut done: Done) {
         let running =
             matches!(self.text.state(), TextState::Running { token } if *token == done.token);
-        if !running {
-            // Late, or of an older scan: dropped.
-            return;
-        }
         // Assign button IDs in reading order so grouped chips still act on their own code.
         done.qr
             .sort_unstable_by_key(|hit| (hit.rect.top, hit.rect.left));
+        if !running {
+            // Of an older or cancelled scan: dropped. The codes of the scan shown, read
+            // after its words: their chips come now, with nothing said.
+            if self.text.late_codes(done) {
+                self.scan.chips_for = None;
+                self.prepare_chips();
+            }
+            return;
+        }
         self.text.finish(done);
         self.markup.set_scanning(false);
         self.end_scan_glow();
@@ -7795,7 +7800,7 @@ mod tests {
     // each job with the callback its result goes back through; the clipboard and Windows
     // are stand-ins too, so nothing is copied or opened.
 
-    type Reply = Box<dyn FnOnce(Done) + Send>;
+    type Reply = snip_ocr::Deliver;
 
     thread_local! {
         /// The jobs the stand-in recogniser was given, on this test's thread.
@@ -8609,6 +8614,32 @@ mod tests {
         drop(s);
         click_at(&e, copy);
         assert_eq!(copied(), vec!["https://example.com".to_owned()]);
+    }
+
+    /// Codes read after the words get their chips when they come.
+    #[test]
+    fn chips_of_codes_that_come_late_show_when_they_come() {
+        let e = editor_with_text(pattern(300, 240));
+        let (job, reply) = scan(&e);
+        reply(Done {
+            token: job.token,
+            text: Ok(words_at(&[("word", 10.0, 10.0)])),
+            qr: Vec::new(),
+        });
+        pump();
+        assert!(e.state.borrow().shown_chips().is_empty());
+        reply(Done {
+            token: job.token,
+            text: Ok(snip_text::Recognised::default()),
+            qr: vec![QrHit {
+                text: "https://example.com/late".into(),
+                rect: rect(100, 100, 200, 200),
+            }],
+        });
+        pump();
+        let s = e.state.borrow();
+        assert_eq!(s.shown_chips().len(), 1);
+        assert!(s.text.copy_all(&[]).is_some());
     }
 
     #[test]

@@ -791,7 +791,7 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn keep_job(job: snip_ocr::Job, _done: Box<dyn FnOnce(snip_ocr::Done) + Send>) -> bool {
+fn keep_job(job: snip_ocr::Job, _done: snip_ocr::Deliver) -> bool {
     TEXT_JOBS.with(|j| j.borrow_mut().push(job));
     true
 }
