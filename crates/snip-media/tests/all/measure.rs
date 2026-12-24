@@ -373,3 +373,254 @@ fn recording_at_4k60() {
         );
     }
 }
+
+/// A 4K60 clip with sound as Facet's recorder writes one, kept at `SNIP_MEASURE_CLIP` between
+/// runs (made there when missing, `SNIP_MEASURE_SECONDS` long, 18 s): busy frames at
+/// capture-like times (up to 6 ms off their slot), and none while the screen stands still,
+/// about one frame in eight and a still second from 4 s.
+fn kept_still_screen_4k60_clip() -> PathBuf {
+    let path = PathBuf::from(std::env::var("SNIP_MEASURE_CLIP").expect("SNIP_MEASURE_CLIP"));
+    if path.exists() {
+        return path;
+    }
+    let seconds: u64 = std::env::var("SNIP_MEASURE_SECONDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(18);
+    let size = Size { w: 3840, h: 2160 };
+    let pre = MediaDevice::new().unwrap();
+    let device = pre.device();
+    let frames: Vec<ID3D11Texture2D> = (0..8).map(|n| busy_texture(device, size, n)).collect();
+    let sounds: Vec<Vec<f32>> = (0..60).map(sound).collect();
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut w = VideoWriter::create(&path, size, FPS, device).unwrap();
+    let start = Instant::now();
+    let last = seconds * u64::from(FPS) - 1;
+    for n in 0..=last {
+        let tt = time_of(n, FPS);
+        let due = start + Duration::from_nanos(tt as u64 * 100);
+        std::thread::sleep(due.saturating_duration_since(Instant::now()));
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        let still = seed % 8 == 3 || (4 * u64::from(FPS)..5 * u64::from(FPS)).contains(&n);
+        if n == 0 || n == last || !still {
+            let at = if n == 0 {
+                0
+            } else {
+                tt + (seed % 120_001) as i64 - 60_000
+            };
+            let frame = SourceFrame {
+                texture: frames[(n % 8) as usize].clone(),
+                capture_time: at,
+                content_size: size,
+            };
+            w.write_frame(&frame, at).unwrap();
+        }
+        w.write_audio(&sounds[(n % 60) as usize], tt).unwrap();
+    }
+    assert_eq!(w.dropped_busy(), 0);
+    w.finish().unwrap();
+    remux_to_plain(&path, Duration::from_secs(60)).unwrap();
+    path
+}
+
+/// Trims of the kept 4K60 clip with frames left out ([`kept_still_screen_4k60_clip`]): cuts
+/// off a key frame, encoded whole (as such clips were before) and by the smart trim in turn,
+/// and one on the clip's start, each `SNIP_MEASURE_ROUNDS` times (3). Time, processor time
+/// and route.
+#[test]
+#[ignore = "measure: needs the GPU encoder"]
+fn trims_of_a_still_screen_4k60_clip() {
+    let path = kept_still_screen_4k60_clip();
+    let rounds: usize = std::env::var("SNIP_MEASURE_ROUNDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3);
+    // Frame numbers at the rate the clip is read at, from its stored frames and length.
+    let stored = coded_frames(&path).unwrap();
+    let (frames, length) = (stored.len(), stored.last().unwrap().time);
+    let read_fps = (frames as f64 / (length as f64 / TICKS_PER_SECOND as f64)).round() as u64;
+    let last = (length * read_fps as i64 / TICKS_PER_SECOND) as u64 - 2;
+    let long = (read_fps * 2 + 17, last);
+    let short = (read_fps * 6 + 31, read_fps * 12);
+    let cases = [
+        ("long_whole", long, false),
+        ("long_smart", long, true),
+        ("short_whole", short, false),
+        ("short_smart", short, true),
+        ("start", (0, read_fps * 9), true),
+    ];
+    println!(
+        "MEASURE clip frames={frames} read_fps~{read_fps} mb={:.1}",
+        std::fs::metadata(&path).unwrap().len() as f64 / 1_048_576.0
+    );
+    for round in 0..rounds {
+        for (name, (first, last), smart) in cases {
+            let dst = path.with_extension(format!("{name}.mp4"));
+            let _ = std::fs::remove_file(&dst);
+            let cpu0 = process_cpu_ms();
+            let t = Instant::now();
+            let route = trim_by(&path, TrimRange { first, last }, &dst, |_| true, smart);
+            let took = t.elapsed();
+            println!(
+                "MEASURE trim round={round} case={name} ms={:.1} route={route:?} cpu_ms={:.0}",
+                ms(took),
+                process_cpu_ms() - cpu0,
+            );
+            let _ = std::fs::remove_file(&dst);
+        }
+    }
+}
+
+/// Gives back what `device`'s driver keeps, as `how` says: `none`, `flush` (the immediate
+/// context flushed), `trim` (flushed, then `IDXGIDevice3::Trim`) or `clear` (its state
+/// cleared first, as the renderer's idle trim does).
+fn give(device: &GraphicsDevice, how: &str) {
+    use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
+    use windows::core::Interface as _;
+    if how == "none" {
+        return;
+    }
+    let d3d = device.device();
+    // SAFETY: plain calls on the live, multithread-protected device.
+    unsafe {
+        if let Ok(context) = d3d.GetImmediateContext() {
+            if how == "clear" {
+                context.ClearState();
+            }
+            context.Flush();
+        }
+        if how != "flush" {
+            d3d.cast::<IDXGIDevice3>().unwrap().Trim();
+        }
+    }
+}
+
+/// What the clip window leaves on its media device after closing, without a window: on the
+/// kept clip (`SNIP_MEASURE_CLIP`), the player opened, its first frame, the trim strip's 12
+/// frames at 120 px, 10 exact seeks, then all closed. `SNIP_MEASURE_GIVE_BACK` ([`give`])
+/// says what is done after the strip (the clip still open) and after closing. Private memory
+/// at each step, the seeks and the next open's time, `SNIP_MEASURE_ROUNDS` rounds (4) on one
+/// device.
+#[test]
+#[ignore = "measure: needs the GPU decoder"]
+fn what_a_closed_clip_leaves_on_the_media_device() {
+    let path = kept_still_screen_4k60_clip();
+    let rounds: usize = std::env::var("SNIP_MEASURE_ROUNDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4);
+    let give_back = std::env::var("SNIP_MEASURE_GIVE_BACK").unwrap_or_else(|_| "none".into());
+    let media = MediaDevice::new().unwrap();
+    let device = media.device();
+    for round in 0..rounds {
+        let before = memory().0;
+        let t = Instant::now();
+        let mut p = Player::open(&path, device).unwrap();
+        let opened = t.elapsed();
+        p.set_muted(true);
+        let first = loop {
+            if p.frame().is_some() {
+                break t.elapsed();
+            }
+            assert!(t.elapsed() < Duration::from_secs(10), "no first frame");
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        let frames = p.frames();
+        let open_mb = memory().0;
+        let cells = 12u64;
+        let wanted: Vec<u64> = (0..cells)
+            .map(|i| ((2 * i + 1) * frames / (2 * cells)).min(frames - 1))
+            .collect();
+        let thumbs = strip_thumbnails(&path, device, &wanted, 120, &|| false).unwrap();
+        // The clip stays open: what the strip left, and what a seek costs after it went.
+        std::thread::sleep(Duration::from_millis(300));
+        let strip_mb = memory().0;
+        give(device, &give_back);
+        std::thread::sleep(Duration::from_millis(300));
+        let strip_given_mb = memory().0;
+        let mut seeks = Vec::new();
+        for i in 0..10u64 {
+            let target = (i * 7 + 3) * frames / 73;
+            let t = Instant::now();
+            p.seek_frame(target);
+            loop {
+                let _ = p.frame();
+                if p.frame_shown() == Some(target) && !p.frame_is_provisional() {
+                    break;
+                }
+                assert!(t.elapsed() < Duration::from_secs(5), "seek to {target}");
+                std::thread::sleep(Duration::from_micros(500));
+            }
+            seeks.push(ms(t.elapsed()));
+        }
+        let first_seek = seeks[0];
+        seeks.sort_by(f64::total_cmp);
+        let seeked_mb = memory().0;
+        drop(p);
+        drop(thumbs);
+        std::thread::sleep(Duration::from_millis(300));
+        let closed = memory().0;
+        let t = Instant::now();
+        give(device, &give_back);
+        let give_ms = ms(t.elapsed());
+        std::thread::sleep(Duration::from_millis(300));
+        let after = memory().0;
+        println!(
+            "MEASURE closed round={round} give_back={give_back} open_ms={:.1} first_frame_ms={:.1} \
+             private_mb_before={before:.1} open_mb={open_mb:.1} strip_mb={strip_mb:.1} \
+             strip_given_mb={strip_given_mb:.1} first_seek_ms={first_seek:.1} \
+             seek_ms_p50={:.1} seeked_mb={seeked_mb:.1} closed_mb={closed:.1} \
+             given_back_mb={after:.1} give_ms={give_ms:.2}",
+            ms(opened),
+            ms(first),
+            percentile(&seeks, 0.5),
+        );
+    }
+}
+
+/// What a finished recording leaves on the media device its review opens on: 5 s of 4K60,
+/// the writer finished and gone, then what `trim` ([`give`]) gives back; `SNIP_MEASURE_ROUNDS`
+/// recordings (2).
+#[test]
+#[ignore = "measure: needs the GPU encoder"]
+fn what_a_recording_leaves_on_the_media_device() {
+    let rounds: usize = std::env::var("SNIP_MEASURE_ROUNDS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    let size = Size { w: 3840, h: 2160 };
+    let media = MediaDevice::new().unwrap();
+    let device = media.device();
+    let frames: Vec<ID3D11Texture2D> = (0..4).map(|n| busy_texture(device, size, n)).collect();
+    for round in 0..rounds {
+        let out = Clip::new("measure-left");
+        let before = memory().0;
+        let mut w = VideoWriter::create(&out.0, size, FPS, device).unwrap();
+        let start = Instant::now();
+        for n in 0..300u64 {
+            let t = time_of(n, FPS);
+            let due = start + Duration::from_nanos(t as u64 * 100);
+            std::thread::sleep(due.saturating_duration_since(Instant::now()));
+            let frame = SourceFrame {
+                texture: frames[(n % 4) as usize].clone(),
+                capture_time: t,
+                content_size: size,
+            };
+            w.write_frame(&frame, t).unwrap();
+            w.write_audio(&sound(n % 60), t).unwrap();
+        }
+        let recording = memory().0;
+        w.finish().unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        let finished = memory().0;
+        give(device, "trim");
+        std::thread::sleep(Duration::from_millis(300));
+        println!(
+            "MEASURE recorded round={round} private_mb_before={before:.1} \
+             recording_mb={recording:.1} finished_mb={finished:.1} given_back_mb={:.1}",
+            memory().0
+        );
+    }
+}

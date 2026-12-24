@@ -2679,7 +2679,7 @@ fn bench_runs(args: &Args, ctx: Ctx, snip: Option<Proc>) -> Result<(String, bool
             })
             .ok_or("the key press was refused")?,
             Trigger::Uri => {
-                let mut c = ctx.snip_command();
+                let mut c = ctx.snip_command()?;
                 c.args(["--uri", BENCH_LINK]);
                 let t0 = ctx.clock.now();
                 launched = Some(

@@ -139,9 +139,7 @@ fn with_the_demo_switch_the_overlay_stays_capturable_and_waits_for_the_picture()
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
     overlay.state.borrow_mut().show_chrome = true;
     let mut frozen = grey_frozen(&mut overlay, &layout);
-    frozen
-        .clean_later(0, Some(white(&layout)), Duration::from_millis(30))
-        .unwrap();
+    frozen.clean_when_waited_for(0, white(&layout)).unwrap();
     overlay
         .show(frozen, Vec::new(), Mode::Rectangle, false)
         .unwrap();
@@ -226,9 +224,7 @@ fn a_plain_copy_is_already_reading_the_final_selection_when_the_fade_starts() {
 fn a_capture_confirmed_before_the_pointer_free_picture_reads_that_picture() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
     let mut frozen = grey_frozen(&mut overlay, &layout);
-    frozen
-        .clean_later(0, Some(white(&layout)), Duration::from_millis(60))
-        .unwrap();
+    frozen.clean_when_waited_for(0, white(&layout)).unwrap();
     overlay
         .show(frozen, Vec::new(), Mode::FullScreen, false)
         .unwrap();
@@ -2177,8 +2173,8 @@ fn late_pointer_free_picture_commits_atomically_with_line_and_bands() {
     }
     let paints_before = overlay.state.borrow().windows[0].picture_paints;
     ready
-        .recv_timeout(Duration::from_secs(2))
-        .expect("replacement picture did not arrive before deadline");
+        .recv()
+        .expect("the replacement picture's thread ended without one");
     overlay.state.borrow_mut().take_clean();
     assert!(
         overlay.state.borrow().windows[0].picture_paints > paints_before,

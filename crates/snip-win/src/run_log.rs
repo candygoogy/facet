@@ -438,8 +438,23 @@ fn replace_trimmed(path: &Path) -> io::Result<u64> {
 }
 
 /// Run a single-threaded scenario with its own in-memory event sink.
+///
+/// Another test's thread, which listens to nothing, may be the first to reach a message of
+/// `f`. With a single listener in the program, tracing asks only that thread whether anybody
+/// wants the message, and remembers its "no" for all threads. So two listeners that hear
+/// nothing are kept for good: tracing then asks every listener there is.
 #[cfg(any(test, feature = "test-support"))]
 pub fn events(f: impl FnOnce()) -> String {
+    static KEPT: std::sync::OnceLock<[tracing::Dispatch; 2]> = std::sync::OnceLock::new();
+    KEPT.get_or_init(|| {
+        [(); 2].map(|()| {
+            tracing::Dispatch::new(
+                tracing_subscriber::fmt()
+                    .with_writer(std::io::sink)
+                    .finish(),
+            )
+        })
+    });
     #[derive(Default)]
     struct Sink(std::sync::Mutex<Vec<u8>>);
     impl std::io::Write for &Sink {

@@ -17,6 +17,7 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use snip_e2e::{PATTERN_READY_TITLE, pattern_launch, pattern_pixel, sys};
+use snip_win::test_copy::{KeptApartBy, test_command, test_command_with_others};
 
 const UI_CLASS: &str = "Zed::Window";
 
@@ -41,7 +42,11 @@ impl Drop for Leftovers<'_> {
         if self.ui != 0 && sys::process_running(self.ui) {
             sys::end_process_and_wait(self.ui, 1, Duration::from_secs(3));
         }
-        let _ = Command::new(self.facet)
+        // Never a panic here, and nothing to quit when the program was refused.
+        let Ok(mut quit) = test_command(self.facet, KeptApartBy::DataFolder) else {
+            return;
+        };
+        let _ = quit
             .env("SNIP_DATA_DIR", self.data)
             .env("SNIP_NO_SYSTEM_CHANGES", "1")
             .arg("quit")
@@ -96,11 +101,16 @@ fn homes_new_leaves_home_out_of_the_picture() {
     )
     .unwrap();
     let clip = sys::backup_clipboard();
-    let command = |c: &mut Command| {
+    let command = || {
+        let mut c = test_command_with_others(&facet, KeptApartBy::DataFolder)
+            .unwrap_or_else(|why| panic!("{why}"));
         c.env("SNIP_DATA_DIR", &data)
             .env("SNIP_NO_SYSTEM_CHANGES", "1");
+        c
     };
 
+    // Made before the pattern shows: a refused program ends the test with nothing started.
+    let mut start_core = command();
     let launch = pattern_launch(&[], false);
     let pattern = Ended({
         use std::os::windows::process::CommandExt;
@@ -115,9 +125,7 @@ fn homes_new_leaves_home_out_of_the_picture() {
             .into_iter()
             .any(|h| sys::title(h) == PATTERN_READY_TITLE)
     }));
-    let mut c = Command::new(&facet);
-    command(&mut c);
-    let core = Ended(c.spawn().unwrap());
+    let core = Ended(start_core.spawn().unwrap());
     let mut leftovers = Leftovers {
         facet: &facet,
         data: &data,
@@ -132,8 +140,7 @@ fn homes_new_leaves_home_out_of_the_picture() {
         "Core (pid {}) did not get ready",
         core.0.id()
     );
-    let mut c = Command::new(&facet);
-    command(&mut c);
+    let mut c = command();
     let mut launcher = c.arg("home").spawn().unwrap();
     let launcher_pid = launcher.id();
     let mut ui = 0;
@@ -247,8 +254,7 @@ fn homes_new_leaves_home_out_of_the_picture() {
         .into_iter()
         .map(sys::close_window)
         .count();
-    let mut c = Command::new(&facet);
-    command(&mut c);
+    let mut c = command();
     let _ = c.arg("quit").status();
     sys::wait_for(Duration::from_secs(5), || {
         !sys::process_running(core.0.id())

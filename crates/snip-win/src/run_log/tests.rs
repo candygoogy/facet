@@ -181,3 +181,15 @@ fn actual_tracing_writer_keeps_multiline_records_together() -> io::Result<()> {
     );
     Ok(())
 }
+
+/// A message is heard by the test that listens for it although another thread, listening to
+/// nothing, reached it first: tests run beside each other.
+#[test]
+fn events_are_heard_whichever_thread_logs_them_first() {
+    let says = || tracing::info!("one place in the code");
+    let heard = events(|| {
+        std::thread::scope(|s| s.spawn(says).join()).unwrap();
+        says();
+    });
+    assert_eq!(heard.matches("one place in the code").count(), 1, "{heard}");
+}

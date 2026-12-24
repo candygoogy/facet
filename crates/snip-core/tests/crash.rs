@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+use snip_win::test_copy::{KeptApartBy, test_command};
 use windows::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
 use windows::Win32::Foundation::{HANDLE, STILL_ACTIVE, UNICODE_STRING};
 use windows::Win32::System::Diagnostics::ToolHelp::{
@@ -75,7 +76,8 @@ impl Family {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut c = Command::new(EXE);
+        let mut c = test_command(Path::new(EXE), KeptApartBy::DataFolder)
+            .unwrap_or_else(|why| panic!("{why}"));
         c.args(args)
             .env("SNIP_DATA_DIR", &self.dir)
             .env("SNIP_NO_SYSTEM_CHANGES", "1")

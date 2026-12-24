@@ -35,7 +35,14 @@ struct SlotState<T> {
     /// The value was put (it may have been taken since).
     put: bool,
     notify: Option<Notify>,
+    /// What puts the value once a test's [`Slot::wait_take`] begins ([`Slot::on_wait`]).
+    #[cfg(any(test, feature = "test-support"))]
+    filler: Option<Filler<T>>,
 }
+
+/// Fills a slot, called with it.
+#[cfg(any(test, feature = "test-support"))]
+type Filler<T> = Box<dyn FnOnce(&Slot<T>) + Send>;
 
 impl<T> Slot<T> {
     pub(crate) fn new() -> Arc<Slot<T>> {
@@ -44,6 +51,8 @@ impl<T> Slot<T> {
                 value: None,
                 put: false,
                 notify: None,
+                #[cfg(any(test, feature = "test-support"))]
+                filler: None,
             }),
             filled: Condvar::new(),
         })
@@ -74,6 +83,18 @@ impl<T> Slot<T> {
 
     /// The value, waiting for it until `until`; `None` if it was not put by then.
     pub(crate) fn wait_take(&self, until: Instant) -> Option<T> {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            let filler = self
+                .state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .filler
+                .take();
+            if let Some(fill) = filler {
+                fill(self);
+            }
+        }
         let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if let Some(v) = s.value.take() {
@@ -89,6 +110,17 @@ impl<T> Slot<T> {
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
         }
+    }
+
+    /// Has `fill` put the value as the first [`Slot::wait_take`] begins, on the thread that
+    /// waits: a test's value that comes to whoever waits for it, never to one who does not,
+    /// however slow the run.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn on_wait(&self, fill: impl FnOnce(&Slot<T>) + Send + 'static) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .filler = Some(Box::new(fill));
     }
 
     /// Has `notify` called once the value is put: now, if it already was.

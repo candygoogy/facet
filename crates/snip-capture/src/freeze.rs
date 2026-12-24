@@ -568,7 +568,17 @@ impl Frozen {
         clean: Option<snip_geometry::Bitmap>,
         after: Duration,
     ) -> Result<(), CaptureError> {
-        self.clean_later_with(index, clean, after, Err("no pointer told"))
+        self.clean_later_with(index, clean, Some(after), Err("no pointer told"))
+    }
+
+    /// [`Frozen::clean_later`] with a picture that comes as [`Frozen::settle`] begins to wait
+    /// for it, and never to one who does not wait: no time to get right in a test.
+    pub fn clean_when_waited_for(
+        &mut self,
+        index: usize,
+        clean: snip_geometry::Bitmap,
+    ) -> Result<(), CaptureError> {
+        self.clean_later_with(index, Some(clean), None, Err("no pointer told"))
     }
 
     /// [`Frozen::clean_later`] for a pointer that covered `part` (the monitor's own
@@ -580,14 +590,15 @@ impl Frozen {
         after: Duration,
         part: Rect,
     ) -> Result<(), CaptureError> {
-        self.clean_later_with(index, Some(clean), after, Ok([part, Rect::default()]))
+        self.clean_later_with(index, Some(clean), Some(after), Ok([part, Rect::default()]))
     }
 
+    /// `after` this call, or with `None` once it is waited for.
     fn clean_later_with(
         &mut self,
         index: usize,
         clean: Option<snip_geometry::Bitmap>,
-        after: Duration,
+        after: Option<Duration>,
         parts: Result<[Rect; 2], &'static str>,
     ) -> Result<(), CaptureError> {
         let m = self
@@ -598,9 +609,7 @@ impl Frozen {
         let slot = CleanSlot::new();
         let size = m.bounds.size();
         let device = self.device.clone();
-        let filler = Arc::clone(&slot);
-        std::thread::spawn(move || {
-            std::thread::sleep(after);
+        let fill = move |slot: &CleanSlot| {
             let shot = clean.ok_or(CaptureError::Unsupported).and_then(|picture| {
                 // SAFETY: a plain getter; only the device is used here, which is free-threaded.
                 let context = unsafe { device.GetImmediateContext() }
@@ -633,8 +642,18 @@ impl Frozen {
                     parts,
                 ))
             });
-            filler.put(shot);
-        });
+            slot.put(shot);
+        };
+        match after {
+            Some(after) => {
+                let filler = Arc::clone(&slot);
+                std::thread::spawn(move || {
+                    std::thread::sleep(after);
+                    fill(&filler);
+                });
+            }
+            None => slot.on_wait(fill),
+        }
         m.method = Method::Duplication;
         m.pointer_in_picture = true;
         m.clean = Clean::Pending {
@@ -1901,10 +1920,11 @@ pub fn trim_idle() {
     crate::staging::trim_idle();
 }
 
-/// Lets go of the staging textures kept for the next read back, as [`trim_idle`] does: for
-/// work that keeps Core's idle trim away for long (an editor, a recording) and reads none.
+/// Lets go of the staging textures kept for the next read back, as [`trim_idle`] does, and
+/// has the device free them: for work that keeps Core's idle trim away for long (an editor,
+/// a recording) and reads none. Call on the renderer's thread.
 pub fn release_kept_staging() {
-    crate::staging::trim_idle();
+    crate::staging::release_now();
 }
 
 /// Lets go of the staging textures kept for the next read back from `device`, and so of the

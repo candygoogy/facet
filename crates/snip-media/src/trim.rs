@@ -130,7 +130,7 @@ pub fn trim_by(
     }
     let mut result = match done {
         Some(r) => r,
-        None => transcode_with_fallback(src, range, &temp, &progress, true),
+        None => transcode_with_fallback(src, range, &temp, &progress, None),
     };
     result = result.and_then(|route| {
         std::fs::OpenOptions::new()
@@ -153,26 +153,28 @@ pub fn trim_by(
     result
 }
 
-/// Encodes the range again, hardware encoder first, then Windows' software one. Without
-/// `sound` it writes the picture alone and takes a range of any length (the smart trim's
-/// head).
+/// What the smart trim asks of its head: the picture alone, however short.
+#[derive(Clone, Copy)]
+struct Head {
+    /// Where the key frame it leads to is stored: the head is the frames before it, whatever
+    /// their numbers (two frames can share one in a clip with frames left out, whose average
+    /// rate is below the one it was recorded at).
+    until: Ticks,
+    /// The rate the encoder is set to, when it is not the one the clip is read at.
+    writer_fps: Option<u8>,
+}
+
+/// Encodes the range again, hardware encoder first, then Windows' software one; with `head`
+/// only the smart trim's head of it.
 fn transcode_with_fallback(
     src: &Path,
     range: TrimRange,
     temp: &Path,
     progress: &dyn Fn(f32) -> bool,
-    sound: bool,
+    head: Option<Head>,
 ) -> Result<TrimRoute, MediaError> {
     let mut hardware_failed = false;
-    let mut r = encode(
-        src,
-        range,
-        temp,
-        progress,
-        true,
-        sound,
-        &mut hardware_failed,
-    );
+    let mut r = encode(src, range, temp, progress, true, head, &mut hardware_failed);
     if hardware_failed && let Err(MediaError::Encoder(e) | MediaError::Disk(e)) = &r {
         // The hardware encoder failed mid-way (or surfaced an ambiguous device HRESULT through
         // `WriteSample` / `Finalize`): once more with Windows' software one. If the cause is a
@@ -185,7 +187,7 @@ fn transcode_with_fallback(
             temp,
             progress,
             false,
-            sound,
+            head,
             &mut hardware_failed,
         );
     }
@@ -241,8 +243,32 @@ fn mp4_reader_might_have_keyframe_at<R: Read + Seek>(
     len: u64,
     frame: u64,
 ) -> Option<bool> {
+    let moov = match read_moov(r, len)? {
+        Moov::Fragmented => return Some(true),
+        Moov::Plain(moov) => moov,
+    };
+    let kids = children(&moov).ok()?;
+    if first(&kids, b"mvex").is_some() {
+        return Some(true);
+    }
+    kids.iter()
+        .filter(|c| c.kind == *b"trak")
+        .find_map(|trak| check_video_trak(trak.body, frame))
+}
+
+/// What [`read_moov`] found.
+enum Moov {
+    /// The file has fragments (`moof`).
+    Fragmented,
+    /// The body of its `moov`.
+    Plain(Vec<u8>),
+}
+
+/// The body of the file's `moov` (the last one among its first boxes), or that it is
+/// fragmented; `None` for no `moov`, one over 64 MB, or any box that runs past the file.
+fn read_moov<R: Read + Seek>(r: &mut R, len: u64) -> Option<Moov> {
     const MAX_BOXES: usize = 256;
-    /// The largest `moov` read for the check; a larger one fails open.
+    /// The largest `moov` read.
     const MAX_MOOV: u64 = 64 << 20;
     r.seek(SeekFrom::Start(0)).ok()?;
     let mut moov: Option<(u64, u64)> = None;
@@ -254,8 +280,7 @@ fn mp4_reader_might_have_keyframe_at<R: Read + Seek>(
         r.seek(SeekFrom::Start(pos)).ok()?;
         let (_, kind, body, end) = read_box_header(r, len)?;
         if kind == *b"moof" {
-            // Fragmented MP4: sync samples live inside fragments, not `moov/stss`.
-            return Some(true);
+            return Some(Moov::Fragmented);
         }
         if kind == *b"moov" {
             moov = Some((body, end));
@@ -269,13 +294,48 @@ fn mp4_reader_might_have_keyframe_at<R: Read + Seek>(
     let mut moov = vec![0u8; (moov_end - moov_body) as usize];
     r.seek(SeekFrom::Start(moov_body)).ok()?;
     r.read_exact(&mut moov).ok()?;
+    Some(Moov::Plain(moov))
+}
+
+/// The frame rate the picture of the plain MP4 at `path` was stored at, as Media
+/// Foundation's MP4 writer records it: its track's timescale is the rate times 1000 (Facet's
+/// recorder and trims write through it). `None` for any other timescale, or a file it cannot
+/// read. Media Foundation's reader rates a clip by its frames over its length instead, lower
+/// for a clip with frames left out (a still screen), so the rate an encoder must be set to
+/// for the source's own parameter sets is this one.
+fn stored_fps(path: &Path) -> Option<u8> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    let Moov::Plain(moov) = read_moov(&mut file, len)? else {
+        return None;
+    };
     let kids = children(&moov).ok()?;
-    if first(&kids, b"mvex").is_some() {
-        return Some(true);
-    }
-    kids.iter()
+    let timescale = kids
+        .iter()
         .filter(|c| c.kind == *b"trak")
-        .find_map(|trak| check_video_trak(trak.body, frame))
+        .find_map(|trak| video_timescale(trak.body))?;
+    stored_fps_of(timescale)
+}
+
+/// The rate a picture track's timescale says, if it is a whole rate times 1000.
+fn stored_fps_of(timescale: u32) -> Option<u8> {
+    if timescale == 0 || !timescale.is_multiple_of(1000) {
+        return None;
+    }
+    u8::try_from(timescale / 1000).ok().filter(|&f| f > 0)
+}
+
+/// The timescale of a picture track (`None` for another kind or a damaged one).
+fn video_timescale(trak: &[u8]) -> Option<u32> {
+    let trak = children(trak).ok()?;
+    let mdia = children(first(&trak, b"mdia")?).ok()?;
+    let mut hdlr = Reader::new(first(&mdia, b"hdlr")?);
+    hdlr.full().ok()?;
+    hdlr.u32().ok()?;
+    if hdlr.kind().ok()? != *b"vide" {
+        return None;
+    }
+    header_timescale(first(&mdia, b"mdhd")?, 12, 20).ok()
 }
 
 /// The entries of a sample table box (`stts`, `stss`): version and flags, a count, then the
@@ -330,7 +390,9 @@ fn check_video_trak(trak: &[u8], frame: u64) -> Option<bool> {
         total_samples = total_samples.checked_add(u64::from(count))?;
         total_dur = total_dur.checked_add(u64::from(count).checked_mul(u64::from(delta))?)?;
     }
-    if total_samples == 0 || total_dur == 0 {
+    // The walk below visits each sample up to the cut: fail open for a table claiming more
+    // than any clip Facet keeps (a damaged count).
+    if total_samples == 0 || total_dur == 0 || total_samples > 1 << 26 {
         return Some(true);
     }
     // Check if the track's average frame rate resolves cleanly to an integer fps.
@@ -342,7 +404,7 @@ fn check_video_trak(trak: &[u8], frame: u64) -> Option<bool> {
     if fps == 0 {
         return Some(true);
     }
-    // Check both sample-index match (exact for CFR) and timestamp match via `stts`.
+    // Sample-index match (exact for a clip with every frame stored): fail open.
     let wanted_1based = frame.saturating_add(1);
     if stss
         .binary_search(&u32::try_from(wanted_1based).unwrap_or(u32::MAX))
@@ -350,41 +412,28 @@ fn check_video_trak(trak: &[u8], frame: u64) -> Option<bool> {
     {
         return Some(true);
     }
-    // Walk `stts` to map each `stss` 1-based sample number to its presentation time in 100 ns
-    // ticks; if any sync sample lands on `nearest_frame(time, fps) == frame`, return true.
-    let mut stss_idx = 0usize;
+    // Walk `stts` for the frame shown at `frame`: the last sample whose time is numbered at
+    // most `frame` (a key frame stored a little after its slot, or before frames left out,
+    // is still the one shown there). It must be a sync sample.
+    let mut shown: Option<u64> = None;
     let mut sample_1based = 1u64;
     let mut pts_units = 0u64;
-    for &(count, delta) in &stts {
-        let run_end = sample_1based.saturating_add(u64::from(count));
-        while stss_idx < stss.len() {
-            let sync = u64::from(stss[stss_idx]);
-            if sync < sample_1based {
-                stss_idx += 1;
-                continue;
-            }
-            if sync >= run_end {
-                break;
-            }
-            let offset = sync - sample_1based;
-            let sync_units = pts_units.checked_add(offset.checked_mul(u64::from(delta))?)?;
-            let ticks = (i128::from(sync_units) * i128::from(TICKS_PER_SECOND)
+    'walk: for &(count, delta) in &stts {
+        for _ in 0..count {
+            let ticks = (i128::from(pts_units) * i128::from(TICKS_PER_SECOND)
                 + i128::from(timescale) / 2)
                 / i128::from(timescale);
-            if let Ok(t) = Ticks::try_from(ticks)
-                && nearest_frame(t, fps) == frame
-            {
-                return Some(true);
+            let t = Ticks::try_from(ticks).ok()?;
+            if nearest_frame(t, fps) > frame {
+                break 'walk;
             }
-            stss_idx += 1;
+            shown = Some(sample_1based);
+            sample_1based = sample_1based.checked_add(1)?;
+            pts_units = pts_units.checked_add(u64::from(delta))?;
         }
-        if stss_idx >= stss.len() {
-            break;
-        }
-        pts_units = pts_units.checked_add(u64::from(count).checked_mul(u64::from(delta))?)?;
-        sample_1based = run_end;
     }
-    Some(false)
+    let shown = u32::try_from(shown?).ok()?;
+    Some(stss.binary_search(&shown).is_ok())
 }
 
 /// Lossless compressed H.264 stream-copy fast-path when `range.first` lands directly on a
@@ -412,11 +461,31 @@ fn try_stream_copy(
     }
     let span = t1 - t0;
 
+    // The frame shown at the cut is the last one stored with a number at most `first`: the
+    // seek lands on the key frame at or before `t0`, and a key frame stored a little after
+    // `t0` (uneven capture times), or one before frames left out (a still screen), is still
+    // the one shown there.
     seek(&reader, t0)?;
-    let Some((first_time, first_sample)) = read_stored(&reader)? else {
+    let Some(mut shown) = read_stored(&reader)? else {
         return Ok(false);
     };
-    if nearest_frame(first_time, fps) != range.first || !is_idr_sample(&first_sample) {
+    let mut next_sample = read_stored(&reader)?;
+    if nearest_frame(shown.0, fps) > range.first {
+        return Ok(false);
+    }
+    while let Some((t, _)) = &next_sample
+        && nearest_frame(*t, fps) <= range.first
+    {
+        if *t < shown.0 {
+            return Ok(false);
+        }
+        shown = next_sample
+            .take()
+            .ok_or(MediaError::Unsupported("no frame"))?;
+        next_sample = read_stored(&reader)?;
+    }
+    let (first_time, first_sample) = shown;
+    if !is_idr_sample(&first_sample) {
         return Ok(false);
     }
 
@@ -426,7 +495,6 @@ fn try_stream_copy(
     // SAFETY: plain getter on a live sample.
     let first_dur = unsafe { first_sample.GetSampleDuration() }.unwrap_or(0);
     let mut cur = Some((0i64, first_sample, first_time + first_dur - t0));
-    let mut next_sample = read_stored(&reader)?;
 
     while let Some((at, sample, end)) = cur.take() {
         let (following, continues) = match next_sample.take() {
@@ -581,20 +649,27 @@ struct ReadyFrame {
     out_size: Size,
 }
 
-/// Decodes and encodes again into `out`. Every Media Foundation object is released before it
-/// returns, so the file at `out` is closed. `hardware_failed` tells whether a failure came
-/// from a hardware encoder taking or finishing the frames (worth a try in software).
+/// Decodes and encodes again into `out`: the range with its sound, or the smart trim's
+/// `head` of it. Every Media Foundation object is released before it returns, so the file at
+/// `out` is closed. `hardware_failed` tells whether a failure came from a hardware encoder
+/// taking or finishing the frames (worth a try in software).
 fn encode(
     src: &Path,
     range: TrimRange,
     out_path: &Path,
     progress: &dyn Fn(f32) -> bool,
     hardware: bool,
-    sound: bool,
+    head: Option<Head>,
     hardware_failed: &mut bool,
 ) -> Result<(), MediaError> {
     *hardware_failed = false;
     let url = HSTRING::from(src.as_os_str());
+    let sound = head.is_none();
+    // Where the part written ends, from the clip's start.
+    let end_of = |fps| match head {
+        Some(h) => h.until,
+        None => time_of(range.last.saturating_add(1), fps),
+    };
     let cancelled = AtomicBool::new(false);
     let (meta_tx, meta_rx) = mpsc::sync_channel::<Result<VideoMeta, MediaError>>(1);
     let (frame_tx, frame_rx) = mpsc::sync_channel::<Result<ReadyFrame, MediaError>>(DECODE_QUEUE);
@@ -625,7 +700,11 @@ fn encode(
                 return;
             }
             let t0 = time_of(range.first, fps);
-            let t1 = time_of(range.last.saturating_add(1), fps);
+            let t1 = end_of(fps);
+            let kept = |t: Ticks| match head {
+                Some(h) => t < h.until,
+                None => nearest_frame(t, fps) <= range.last,
+            };
             if sound && t1 - t0 < TOO_SHORT {
                 let _ = meta_tx.send(Err(MediaError::TooShort));
                 return;
@@ -663,7 +742,7 @@ fn encode(
                     return;
                 }
                 let (following, continues) = match next_frame.take() {
-                    Some(f) if nearest_frame(f.time, fps) <= range.last => (Some(f), true),
+                    Some(f) if kept(f.time) => (Some(f), true),
                     Some(_) => (None, true),
                     None => (None, false),
                 };
@@ -713,8 +792,10 @@ fn encode(
                 .map_err(|_| MediaError::Encoder("trim: decoder thread stopped".into()))??;
             let fps = meta.fps;
             let t0 = time_of(range.first, fps);
-            let t1 = time_of(range.last.saturating_add(1), fps);
+            let t1 = end_of(fps);
             let span = t1 - t0;
+            // Times are read at the clip's rate; the encoder is set to the writer's.
+            let fps = head.and_then(|h| h.writer_fps).unwrap_or(fps);
             let mut audio = if sound {
                 AudioIn::open(&url, t0)?
             } else {
@@ -1621,15 +1702,27 @@ mod tests {
     }
 
     fn synthetic_mp4(stss_entries: Option<&[u32]>, fragmented: bool) -> Vec<u8> {
+        // stts: 180 frames, delta = 1000 (60 fps at timescale 60000).
+        synthetic_mp4_timed(&[(180, 1000)], stss_entries, fragmented)
+    }
+
+    /// A plain MP4's index with a picture track at 60000 units a second whose `stts` holds
+    /// `runs` (count, delta).
+    fn synthetic_mp4_timed(
+        runs: &[(u32, u32)],
+        stss_entries: Option<&[u32]>,
+        fragmented: bool,
+    ) -> Vec<u8> {
         let mut mdhd = vec![0u8; 24];
         mdhd[12..16].copy_from_slice(&60_000u32.to_be_bytes()); // timescale = 60000
         let mut hdlr = vec![0u8; 16];
         hdlr[8..12].copy_from_slice(b"vide");
-        // stts: 180 frames, delta = 1000 (60 fps at timescale 60000).
-        let mut stts = vec![0u8; 16];
-        stts[4..8].copy_from_slice(&1u32.to_be_bytes());
-        stts[8..12].copy_from_slice(&180u32.to_be_bytes());
-        stts[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        let mut stts = vec![0u8; 8];
+        stts[4..8].copy_from_slice(&(runs.len() as u32).to_be_bytes());
+        for &(count, delta) in runs {
+            stts.extend_from_slice(&count.to_be_bytes());
+            stts.extend_from_slice(&delta.to_be_bytes());
+        }
 
         let mut stbl_body = mp4_box(b"stts", &stts);
         if let Some(entries) = stss_entries {
@@ -1691,5 +1784,42 @@ mod tests {
             mp4_reader_might_have_keyframe_at(&mut Cursor::new(&frag), frag.len() as u64, 30),
             Some(true)
         );
+    }
+
+    /// A key frame stored before frames left out (a still screen) is the frame shown up to
+    /// the next stored one: a cut there may be copied; one past the next stored frame not.
+    #[test]
+    fn the_precheck_takes_a_key_frame_shown_across_frames_left_out() {
+        // 30 frames, a key frame lasting 10 frames' time, 149 more: 180 frames in 3.15 s,
+        // which the clip's rate (rounded, 57 fps) numbers 29 and 38 for samples 31 and 32.
+        let bytes = synthetic_mp4_timed(
+            &[(30, 1000), (1, 10_000), (149, 1000)],
+            Some(&[1, 31, 91]),
+            false,
+        );
+        let check = |frame| {
+            let mut cur = Cursor::new(&bytes);
+            mp4_reader_might_have_keyframe_at(&mut cur, bytes.len() as u64, frame)
+        };
+        assert_eq!(check(29), Some(true));
+        assert_eq!(check(33), Some(true));
+        assert_eq!(check(37), Some(true));
+        assert_eq!(check(38), Some(false));
+        assert_eq!(check(28), Some(false));
+        // A count no clip has fails open instead of walking it.
+        let huge = synthetic_mp4_timed(&[(u32::MAX, 1)], Some(&[1]), false);
+        assert_eq!(
+            mp4_reader_might_have_keyframe_at(&mut Cursor::new(&huge), huge.len() as u64, 30),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn a_stored_rate_comes_from_whole_thousands_of_a_timescale() {
+        assert_eq!(stored_fps_of(60_000), Some(60));
+        assert_eq!(stored_fps_of(30_000), Some(30));
+        assert_eq!(stored_fps_of(59_976), None);
+        assert_eq!(stored_fps_of(0), None);
+        assert_eq!(stored_fps_of(256_000), None);
     }
 }
