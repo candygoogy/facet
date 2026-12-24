@@ -1515,33 +1515,51 @@ mod tests {
         BitImage { row_words, words }
     }
 
-    /// The pictures handed to `rqrr` in this process: their sizes, and whether it reads them
-    /// within its limits.
-    static HANDED_OVER: Mutex<Vec<((usize, usize), bool)>> = Mutex::new(Vec::new());
+    /// The pictures handed to `rqrr` in this process: their sizes, and how many of their rows
+    /// cross the middle of a finder pattern, counted once for each it crosses.
+    static HANDED_OVER: Mutex<Vec<((usize, usize), usize)>> = Mutex::new(Vec::new());
 
-    /// Notes that `bits` (`w`×`h`) goes to `rqrr`.
+    /// Notes that `bits` (`w`×`h`) goes to `rqrr`. Counted here from the pixels alone, by
+    /// nothing the limits under test use.
     pub(super) fn handed_over(bits: &BitImage, w: usize, h: usize) {
-        let cheap = Regions::of(bits, w, h).cheap(w, h);
-        HANDED_OVER.lock().unwrap().push(((w, h), cheap));
+        let crossed = |y: usize| {
+            let mut runs = vec![0usize];
+            for x in 0..w {
+                if x > 0 && bits.get(x, y) != bits.get(x - 1, y) {
+                    runs.push(0);
+                }
+                *runs.last_mut().unwrap() += 1;
+            }
+            let dark = usize::from(!bits.get(0, y));
+            let finders = runs.windows(5).skip(dark).step_by(2);
+            finders
+                .filter(|r| [r[1], r[2], r[3], r[4]] == [r[0], 3 * r[0], r[0], r[0]])
+                .count()
+        };
+        let crossed = (0..h).map(crossed).sum();
+        HANDED_OVER.lock().unwrap().push(((w, h), crossed));
     }
 
     /// The codes in `b`, and how many pictures its search handed to `rqrr`; an error as soon
-    /// as one of them is past the limits, as `rqrr` may take minutes over it. No clock
-    /// decides, so a busy machine changes nothing.
-    fn read_counted(b: Bitmap) -> Result<(Vec<QrHit>, usize), &'static str> {
+    /// as there are more than `most`, or one shows a field of finder patterns, as `rqrr` may
+    /// take minutes over it. No clock decides, so a busy machine changes nothing.
+    fn read_counted(b: Bitmap, most: usize) -> Result<(Vec<QrHit>, usize), Vec<usize>> {
+        /// Three rows through each of the sixty finders of twenty codes.
+        const ROWS: usize = 180;
         let size = (b.size.w as usize, b.size.h as usize);
-        let handed = || -> Vec<bool> {
+        let handed = || -> Vec<usize> {
             let all = HANDED_OVER.lock().unwrap();
             all.iter().filter(|p| p.0 == size).map(|p| p.1).collect()
         };
+        let bad = |handed: &[usize]| handed.len() > most || handed.iter().any(|&r| r > ROWS);
         assert!(handed().is_empty(), "{size:?} is another test's size too");
         let read = std::thread::spawn(move || read_qr(&b));
-        while !read.is_finished() && !handed().contains(&false) {
+        while !read.is_finished() && !bad(&handed()) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         let handed = handed();
-        if handed.contains(&false) {
-            return Err("handed over past the limits");
+        if bad(&handed) {
+            return Err(handed);
         }
         Ok((read.join().unwrap(), handed.len()))
     }
@@ -1553,21 +1571,22 @@ mod tests {
     /// The odd sizes are this test's own.
     #[test]
     fn a_field_of_finder_patterns_is_not_read() {
-        for (w, h, module) in [
-            (320u32, 241u32, 1i32),
-            (320, 243, 3),
-            (640, 481, 2),
-            (960, 541, 3),
-            (3840, 2161, 1),
-            (3840, 2163, 2),
-            (3840, 2165, 3),
-            (3840, 2167, 5),
+        // The last number: how many polarities still go to `rqrr`. It is the inverted one, where
+        // that is quick; with pixels this small on a 4K screen it is not.
+        for (w, h, module, most) in [
+            (320u32, 241u32, 1i32, 1),
+            (320, 243, 3, 1),
+            (640, 481, 2, 1),
+            (960, 541, 3, 1),
+            (3840, 2161, 1, 0),
+            (3840, 2163, 2, 1),
+            (3840, 2165, 3, 1),
+            (3840, 2167, 5, 1),
         ] {
-            let read = read_counted(finder_field(w, h, module));
+            let read = read_counted(finder_field(w, h, module), most);
             eprintln!("{w} x {h}, {module} px: {read:?}");
-            // One polarity may still go to `rqrr`, when that stays within its limits.
             assert!(
-                matches!(&read, Ok((hits, 0 | 1)) if hits.is_empty()),
+                matches!(&read, Ok((hits, _)) if hits.is_empty()),
                 "{w} x {h}, {module} px: {read:?}"
             );
         }
@@ -1578,7 +1597,7 @@ mod tests {
                 bgra: vec![255; w as usize * h as usize * 4],
             };
             draw_code(&mut b, "https://example.com", 40, 40, 4);
-            let (hits, handed) = read_counted(b).unwrap();
+            let (hits, handed) = read_counted(b, 2).unwrap();
             assert!(
                 hits.len() == 1 && handed > 0,
                 "{w} x {h}: {hits:?}, {handed}"
