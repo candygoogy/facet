@@ -980,11 +980,19 @@ impl System {
     /// stays as Core set it until the next start, and the startup entry is what starts Core
     /// at the next sign-in). A setting goes back only when the user turns its switch off, or
     /// at uninstall.
-    fn exit(&mut self) {
+    /// `limit` is the session's end's: a clipboard that does not answer holds nothing else up.
+    fn exit(&mut self, limit: Option<Duration>) {
         if std::mem::replace(&mut self.exited, true) {
             return;
         }
-        snip_output::flush_clipboard();
+        match limit {
+            None => snip_output::flush_clipboard(),
+            Some(limit) => {
+                if !snip_output::flush_clipboard_within(limit) {
+                    warn!("session end: the clipboard may lose its PNG");
+                }
+            }
+        }
     }
 }
 
@@ -996,8 +1004,9 @@ thread_local! {
     static MAILBOX: RefCell<Option<Mailbox>> = const { RefCell::new(None) };
     /// The settings writer of the App on this thread, for the hidden window's end of session.
     static SETTINGS_FLUSH: RefCell<Option<snip_settings::Flusher>> = const { RefCell::new(None) };
-    /// The saves under way of the App on this thread, for the hidden window's end of session.
-    static SAVES: RefCell<Option<Arc<UnderWay>>> = const { RefCell::new(None) };
+    /// The saves under way of the App and the editors on this thread, for the hidden window's
+    /// end of session.
+    static SAVES: Arc<UnderWay> = Arc::default();
     /// Where the notifier's notices wait, for the hidden window's lock messages.
     static NOTICE_GATE: RefCell<Option<Arc<crate::notify::Gate>>> = const { RefCell::new(None) };
     /// Where the picture of the capture whose block is on the clipboard goes for its PNG
@@ -1185,6 +1194,25 @@ impl UnderWay {
     }
 }
 
+/// One save on a thread of its own, counted among those the session's end waits for while it
+/// lives.
+pub(crate) struct CountedSave(Arc<UnderWay>);
+
+impl CountedSave {
+    /// On the UI thread, before the save's thread starts.
+    pub(crate) fn new() -> CountedSave {
+        let saves = SAVES.with(Arc::clone);
+        saves.change(|n| n + 1);
+        CountedSave(saves)
+    }
+}
+
+impl Drop for CountedSave {
+    fn drop(&mut self) {
+        self.0.change(|n| n.saturating_sub(1));
+    }
+}
+
 /// The worker thread that encodes and saves, one picture after the other.
 struct SaveWorker {
     under_way: Arc<UnderWay>,
@@ -1199,7 +1227,7 @@ impl SaveWorker {
 
     fn start_with(post: impl Fn(Event) + Send + 'static) -> Option<SaveWorker> {
         let (tx, rx) = mpsc::channel::<SaveJob>();
-        let under_way = Arc::new(UnderWay::default());
+        let under_way = SAVES.with(Arc::clone);
         let done = Arc::clone(&under_way);
         let thread = std::thread::Builder::new()
             .name("snip-save".into())
@@ -4009,9 +4037,8 @@ impl App {
         self.tray = None;
         // Saves already asked for finish first.
         self.saver = None;
-        SAVES.set(None);
         NOTICE_GATE.set(None);
-        self.system.borrow_mut().exit();
+        self.system.borrow_mut().exit(None);
         SYSTEM.set(None);
         MAILBOX.set(None);
         SETTINGS_FLUSH.set(None);
@@ -6703,7 +6730,6 @@ impl App {
     fn send_save(&mut self, job: SaveJob) -> bool {
         if self.saver.is_none() {
             self.saver = SaveWorker::start(self.mailbox.clone());
-            SAVES.set(self.saver.as_ref().map(|s| Arc::clone(&s.under_way)));
         }
         self.saver.as_ref().is_some_and(|s| s.queue(job))
     }
@@ -9318,9 +9344,11 @@ fn flush_settings_for_session_end() -> bool {
         let Ok(slot) = cell.try_borrow() else {
             return false;
         };
-        let all = slot
-            .as_ref()
-            .is_none_or(|f| f.flush_within(SESSION_END_SETTINGS_WAIT));
+        let all = slot.as_ref().is_none_or(|f| {
+            // The last chance of what a broken file did not take.
+            f.retry();
+            f.flush_within(SESSION_END_SETTINGS_WAIT)
+        });
         if !all {
             warn!("session end: a setting may not be written in time");
         }
@@ -9331,20 +9359,17 @@ fn flush_settings_for_session_end() -> bool {
 /// How long everything done at the session's end may take together. Windows gives a program
 /// five seconds to answer WM_ENDSESSION.
 const SESSION_END_LIMIT: Duration = Duration::from_secs(4);
+/// The clipboard's part of it at most, so that a save always has some of the time left.
+const SESSION_END_CLIPBOARD_WAIT: Duration = Duration::from_secs(2);
 
 /// The session ends (WM_ENDSESSION): waits for the pictures still being saved, at most
 /// `limit`. Whether all were.
-fn finish_saves_for_session_end(limit: Duration) -> bool {
-    SAVES.with(|cell| {
-        let Ok(slot) = cell.try_borrow() else {
-            return false;
-        };
-        let left = slot.as_ref().map_or(0, |saves| saves.wait(limit));
-        if left > 0 {
-            warn!(left, "session end: a picture may not be saved in time");
-        }
-        left == 0
-    })
+pub(crate) fn finish_saves_for_session_end(limit: Duration) -> bool {
+    let left = SAVES.with(|saves| saves.wait(limit));
+    if left > 0 {
+        warn!(left, "session end: a picture may not be saved in time");
+    }
+    left == 0
 }
 
 unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -9464,7 +9489,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         && let Some(system) = slot.as_ref()
                         && let Ok(mut system) = system.try_borrow_mut()
                     {
-                        system.exit();
+                        system.exit(Some(SESSION_END_CLIPBOARD_WAIT));
                     }
                 });
                 flush_settings_for_session_end();

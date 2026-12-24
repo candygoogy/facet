@@ -4670,7 +4670,10 @@ impl State {
             // Shared, so it is still here to wait for should the thread not start.
             let before = Arc::new(Mutex::new(self.save_running.take()));
             let earlier = Arc::clone(&before);
+            // The session's end waits for it.
+            let counted = crate::app::CountedSave::new();
             let job = move || {
+                let _counted = counted;
                 let earlier = earlier
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -7443,7 +7446,10 @@ mod tests {
         e.state.borrow_mut().save_gate = Some(gate);
         assert!(e.state.borrow_mut().save_over_file(Saving::Background));
         assert!(!file.exists() && e.toast().is_none() && e.is_modified());
+        let session_may_end = crate::app::finish_saves_for_session_end;
+        assert!(!session_may_end(Duration::ZERO), "a sign-out waits for it");
         release.send(()).unwrap();
+        assert!(session_may_end(Duration::from_secs(10)) && file.exists());
         answered(&e);
         assert_eq!(e.toast().as_deref(), Some("File saved"));
         assert!(!e.is_modified(), "marked saved");
