@@ -1602,7 +1602,8 @@ impl Editor {
     }
 
     /// The window rectangle (client pixels) of command-row, flyout or colour picker's bar
-    /// button `id`, or of the picker's open menu's item `id`.
+    /// button `id`, of the picker's open menu's item `id`, or of the unsaved question's
+    /// button `id` while it asks.
     pub fn control_rect(&self, id: ControlId) -> Option<Rect> {
         let s = self.state.try_borrow().ok()?;
         let bar = s
@@ -1618,7 +1619,11 @@ impl Editor {
             let items = k.bar.menu.items.iter().filter(|_| k.bar.menu_open());
             k.bar.controls.iter().chain(items).find(|c| c.id == id)
         });
-        bar.or(flyout).or(picker).map(|c| c.rect)
+        let question = s
+            .question
+            .as_ref()
+            .and_then(|q| q.bar.controls.iter().find(|c| c.id == id));
+        bar.or(flyout).or(picker).or(question).map(|c| c.rect)
     }
 
     /// The colour picker's bar, while the picker is the tool.

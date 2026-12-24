@@ -19,14 +19,12 @@ use snip_render::{ControlId, FlyoutKind};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_CAPTION_BUTTON_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
-use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    DispatchMessageW, EnumWindows, GW_OWNER, GetWindow, GetWindowRect, HTCLOSE, IsWindowVisible,
-    MSG, PM_REMOVE, PeekMessageW, PostMessageW, SendMessageW, TranslateMessage, WM_CAPTURECHANGED,
-    WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
-    WM_RBUTTONUP,
+    DispatchMessageW, GetWindowRect, HTCLOSE, MSG, PM_REMOVE, PeekMessageW, SendMessageW,
+    TranslateMessage, WM_CAPTURECHANGED, WM_CLOSE, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_RBUTTONUP,
 };
-use windows::core::BOOL;
 
 /// A picture with a different colour in every pixel.
 fn pattern(w: u32, h: u32) -> Arc<Bitmap> {
@@ -698,33 +696,12 @@ fn copy_flattens_drawings_and_crop() {
     assert_eq!(b.pixel(10, 20), Some([pen.b, pen.g, pen.r, 0xff]));
 }
 
-/// The window owned by `owner` that shows (the dialog), searched from another thread.
-fn owned_window(owner: isize) -> Option<isize> {
-    struct Find {
-        owner: isize,
-        found: isize,
-    }
-    unsafe extern "system" fn each(w: HWND, lp: LPARAM) -> BOOL {
-        // SAFETY: `lp` is the `Find` passed below, alive through EnumWindows.
-        let f = unsafe { &mut *(lp.0 as *mut Find) };
-        // SAFETY: plain queries.
-        let (o, visible) = unsafe { (GetWindow(w, GW_OWNER), IsWindowVisible(w).as_bool()) };
-        if visible && o.is_ok_and(|o| o.0 as isize == f.owner) {
-            f.found = w.0 as isize;
-            return BOOL(0);
-        }
-        BOOL(1)
-    }
-    let mut f = Find { owner, found: 0 };
-    // SAFETY: `f` outlives the call.
-    let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut f as isize)) };
-    (f.found != 0).then_some(f.found)
-}
-
+/// Closing an edited picture on the visible window asks in the window itself: the question is
+/// painted over the picture, Esc keeps the window and the edit, and Don't save closes it.
+/// Nothing is lost silently.
 #[test]
-#[ignore = "desktop: shows a window and a dialog; run with --ignored when the user is away"]
+#[ignore = "desktop: shows a window; run with --ignored when the user is away"]
 fn closing_modified_document_asks() {
-    // Nothing is lost silently.
     let e = shown(pattern(400, 300), false);
     click(&e, ControlId::Pen);
     drag(
@@ -732,34 +709,41 @@ fn closing_modified_document_asks() {
         &[on_picture(&e, 50.0, 50.0), on_picture(&e, 150.0, 60.0)],
     );
     assert!(e.is_modified());
-    let owner = e.hwnd();
-    // The dialog is modal on this thread: another one finds it and answers Cancel (Esc).
-    let answer = std::thread::spawn(move || {
-        let end = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < end {
-            if let Some(d) = owned_window(owner) {
-                // SAFETY: posting to a window of this process.
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(HWND(d as *mut core::ffi::c_void)),
-                        WM_CLOSE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                };
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        false
-    });
+    // The frame at rest: the row's own motion is over.
+    pump_until(Duration::from_millis(600), || false);
+    let before = e.read_back().unwrap();
+
     send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
     assert!(
-        answer.join().unwrap(),
-        "no dialog owned by the editor appeared"
+        e.is_open() && e.asking(),
+        "the window closed without asking"
     );
-    assert!(e.is_open());
-    assert!(e.is_modified());
+    let save = e.control_rect(ControlId::DialogPrimary).unwrap();
+    // Off the label, on the button's own colour.
+    let (x, y) = (save.left as u32 + 8, centre(save).y as u32);
+    let painted = |b: &Bitmap| b.pixel(x, y) != before.pixel(x, y);
+    assert!(
+        pump_until(Duration::from_secs(2), || painted(&e.read_back().unwrap())),
+        "the question is not painted in the window"
+    );
+    // SAFETY: a key message to our own window, on its thread.
+    unsafe {
+        SendMessageW(
+            hwnd(&e),
+            WM_KEYDOWN,
+            Some(WPARAM(usize::from(VK_ESCAPE.0))),
+            Some(LPARAM(1)),
+        )
+    };
+    assert!(e.is_open() && !e.asking() && e.is_modified());
+    assert!(
+        pump_until(Duration::from_secs(2), || !painted(&e.read_back().unwrap())),
+        "the question stayed on the window after Esc"
+    );
+
+    send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
+    click(&e, ControlId::DialogSecondary);
+    assert!(!e.is_open(), "Don't save did not close the window");
 }
 
 #[test]
@@ -834,6 +818,8 @@ fn auto_copy_follows_each_undo_step() {
     // Each finished step is on the clipboard within 50 ms; undo too; off, nothing.
     let picture = pattern(400, 300);
     let e = shown(Arc::clone(&picture), true);
+    // A picture of its own first: one left by an earlier run would pass for the copy.
+    snip_output::copy_image(pattern(8, 8)).unwrap();
     click(&e, ControlId::Pen);
     drag(
         &e,
