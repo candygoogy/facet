@@ -2,6 +2,7 @@
 
 use snip_e2e::video_pattern::paint_frame;
 use snip_media::marks::{MARKS_MIN, read_counter, read_stripe};
+use snip_media::test_programs::pattern_had_no_clock;
 
 #[test]
 fn frame_painter_draws_the_counter() {
@@ -28,6 +29,10 @@ fn frame_painter_draws_the_counter() {
 /// check is informational: it prints every tone-minus-stripe offset and fails only past 50 ms,
 /// which means the pattern itself is broken. The pacing check stays strict: an unevenly paced
 /// pattern must never be read as a recorder's fault.
+///
+/// On a display without a refresh clock (a virtual one) the even refreshes can't be judged.
+/// The test says so (`NOT JUDGED`, shown for a passing run too: `.config/nextest.toml`) and
+/// still checks the rest: the frame numbers' steps, the stripes, the tones and their offsets.
 #[test]
 #[ignore = "desktop: shows the pattern and plays a tone; run with --ignored when the user is away"]
 fn smoke_six_seconds() {
@@ -61,11 +66,19 @@ fn smoke_six_seconds() {
         .map(|l| l.split(' ').filter_map(|v| v.parse().ok()).collect())
         .unwrap_or_default();
     eprintln!("pacing (presents judged, slips, readings not judged): {pacing:?}");
-    assert!(
-        matches!(pacing[..], [p, 0, _] if p > 0),
-        "the pattern's own frames were not evenly paced, or could not be judged (pacing {pacing:?}: presents judged, slips, readings without a per-present refresh)\n{stderr}"
-    );
-    assert!(out.status.success(), "{stderr}");
+    if pattern_had_no_clock(&text) {
+        eprintln!(
+            "NOT JUDGED: whether the pattern's frames came evenly. This display gives no refresh clock; run the test on a real screen."
+        );
+        assert_eq!(pacing, [0, 0, 0], "{stderr}");
+        assert_eq!(out.status.code(), Some(3), "not a pass either: {stderr}");
+    } else {
+        assert!(
+            matches!(pacing[..], [p, 0, _] if p > 0),
+            "the pattern's own frames were not evenly paced, or could not be judged (pacing {pacing:?}: presents judged, slips, readings without a per-present refresh)\n{stderr}"
+        );
+        assert!(out.status.success(), "{stderr}");
+    }
     let (stripes, tones) = (times("stripe"), times("tone"));
     assert_eq!((stripes.len(), tones.len()), (6, 6), "{text}");
     let _ = std::fs::remove_dir_all(dir);

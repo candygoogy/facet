@@ -14,7 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use snip_ipc::{PixelRect, RecordJob, StopReason, Target};
-use snip_media::test_programs::{VIDEO_PATTERN_TITLE, windows_of};
+use snip_media::test_programs::{VIDEO_PATTERN_TITLE, pattern_had_no_clock, windows_of};
 use snip_media::{
     GraphicsDevice, MediaError, Recorder, RecorderHooks, TICKS_PER_SECOND, Ticks, inspect,
 };
@@ -49,10 +49,15 @@ fn start(args: &[&str]) -> Pattern {
 
 /// The full-screen pattern, then the 1280x720 video pattern window over it, and that window.
 fn patterns() -> (Pattern, Pattern, HWND) {
+    patterns_with(&[])
+}
+
+/// [`patterns`], the video pattern started with `extra` arguments too.
+fn patterns_with(extra: &[&str]) -> (Pattern, Pattern, HWND) {
     snip_win::set_dpi_awareness().unwrap();
     let back = start(&[]);
     thread::sleep(Duration::from_millis(500));
-    let front = start(&["--video", "--size", "1280x720"]);
+    let front = start(&[&["--video", "--size", "1280x720"], extra].concat());
     let hwnd = window_of(front.0.id());
     thread::sleep(Duration::from_millis(300));
     (back, front, hwnd)
@@ -133,6 +138,7 @@ impl Files {
     fn clean(&self) {
         let _ = std::fs::remove_file(&self.clip);
         let _ = std::fs::remove_file(&self.thumbnail);
+        let _ = std::fs::remove_file(self.clip.with_extension("log"));
         let name = self
             .clip
             .file_name()
@@ -180,12 +186,17 @@ fn near(a: Ticks, b: Ticks, within: Ticks) -> bool {
     (a - b).abs() <= within
 }
 
+/// A frame number the pattern showed for its full time must be in the clip. On a display
+/// without a refresh clock (a virtual one) nobody can tell how long a frame was shown: there
+/// the missing numbers are printed as `NOT JUDGED` (shown for a passing run too:
+/// `.config/nextest.toml`) and everything else is still checked.
 #[test]
 #[ignore = "desktop: records the test pattern; run with --ignored when the user is away"]
 fn five_seconds_of_a_zone() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_back, _front, hwnd) = patterns();
     let files = Files::new("rec-five");
+    let log = files.clip.with_extension("log");
+    let (_back, _front, hwnd) = patterns_with(&["--log", log.to_str().unwrap()]);
     let g = GraphicsDevice::new().unwrap();
     let armed = Recorder::prepare(
         &job(client_zone(hwnd), &files),
@@ -199,6 +210,7 @@ fn five_seconds_of_a_zone() {
     println!("{summary:?}");
     let r = inspect(&summary.path).unwrap();
     println!("{r:?}");
+    let pattern_log = std::fs::read_to_string(&log).unwrap();
     assert!(
         near(r.duration, 5 * S, 2 * FRAME),
         "duration {}",
@@ -215,15 +227,18 @@ fn five_seconds_of_a_zone() {
         "frame 0 captured {:?} ticks from the start (want -25 to +50 ms)",
         summary.first_frame_at
     );
-    assert!(
-        r.counter_gaps <= 1,
+    let gaps = format!(
         "{} counter gaps (first counter {:?}, last {:?}, {} frames, {} dropped by the writer)",
-        r.counter_gaps,
-        r.first_counter,
-        r.last_counter,
-        r.frames,
-        summary.frames_dropped
+        r.counter_gaps, r.first_counter, r.last_counter, r.frames, summary.frames_dropped
     );
+    if pattern_had_no_clock(&pattern_log) {
+        println!(
+            "NOT JUDGED: {gaps}. This display gives no refresh clock, so they may be the pattern's own; run the test on a real screen."
+        );
+        assert_eq!(summary.frames_dropped, 0, "{gaps}");
+    } else {
+        assert!(r.counter_gaps <= 1, "{gaps}");
+    }
     assert!(r.has_audio);
     assert!(
         r.worst_av_offset_ms.is_some_and(|o| o.abs() <= 40.0),

@@ -9,7 +9,9 @@
 //! variable-refresh display sets below the nominal one), judged only once the display has
 //! settled (at least [`SETTLE_MIN`] in; printed, and logged as `settled <s>`); a slip is
 //! printed at once (`UNEVEN PACING`) and makes it exit with code 3, as does a run that never
-//! settles. `--log` writes the measured rate as
+//! settles. A display whose statistics count presents but no refresh (a virtual one) gives no
+//! clock to judge by: said once, logged as `no refresh clock`, and not a pass either.
+//! `--log` writes the measured rate as
 //! `refresh <Hz>` each time it is measured again and, per stripe, `stripe <frame>
 //! <qpc>` (the time the stripe was on the screen, from the swap chain's statistics) and,
 //! per tone, `tone <qpc>` (the time its first sample was played, from the audio clock), both
@@ -29,6 +31,7 @@ use std::sync::{Arc, Mutex};
 
 use snip_geometry::{Rect, Size};
 use snip_media::marks::{self, MARKS_MIN, TONE_HZ, TONE_MS};
+use snip_media::test_programs::NO_REFRESH_CLOCK;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BOX, ID3D11DeviceContext, ID3D11RenderTargetView, ID3D11Texture2D,
@@ -384,9 +387,26 @@ pub struct Pacing {
     /// Presents' stretches that took the wrong number of refreshes before the pacing
     /// settled: start-up, not counted as slips.
     pub startup_misses: u64,
+    /// The first present counted without a refresh time, and whether [`RATE_STRETCH`] of them
+    /// came with no refresh sampled at all: the display gives no clock.
+    clockless_from: Option<u32>,
+    no_clock: bool,
 }
 
 impl Pacing {
+    /// A reading that counts present `present_count` but holds no refresh time. True once, when
+    /// [`RATE_STRETCH`] presents were shown and no refresh was ever sampled: this display gives
+    /// no refresh clock (measured 2026-12-24 on a virtual display: every reading of a run had
+    /// the refresh counts and the refresh time at 0).
+    pub fn without_refresh(&mut self, present_count: u32) -> bool {
+        let from = *self.clockless_from.get_or_insert(present_count);
+        let found = !self.no_clock
+            && self.first_sync.is_none()
+            && present_count.wrapping_sub(from) >= RATE_STRETCH;
+        self.no_clock |= found;
+        found
+    }
+
     /// Present `id` changed the content: it must come `per_frame` presents after the last
     /// one that did. Returns what was wrong otherwise (counted as a slip).
     pub fn content(&mut self, id: u32, per_frame: u32) -> Option<String> {
@@ -423,6 +443,9 @@ impl Pacing {
         let min = SETTLE_MIN as f64 / UNITS_PER_SEC as f64;
         let tol = RATE_TOLERANCE * 100.0;
         Some(match self.last_stretch {
+            None if self.no_clock && self.first_sync.is_none() => format!(
+                "{NO_REFRESH_CLOCK}: this display's frame statistics count presents but no refresh, so the pacing can't be judged here"
+            ),
             None => format!(
                 "no stretch of {RATE_STRETCH} refreshes was measured (a run too short, or no frame statistics), so the pacing was never judged"
             ),
@@ -1128,7 +1151,14 @@ pub fn run(
 
         let mut st = DXGI_FRAME_STATISTICS::default();
         // SAFETY: the out pointer is valid for the call.
-        if unsafe { g.swap.GetFrameStatistics(&mut st) }.is_ok() && st.PresentCount != 0 {
+        let read = unsafe { g.swap.GetFrameStatistics(&mut st) }.is_ok() && st.PresentCount != 0;
+        if read && st.SyncQPCTime == 0 {
+            // Presents without a refresh time: no time to place stripes and tones by either.
+            if pacing.without_refresh(st.PresentCount) {
+                eprintln!("video pattern: {NO_REFRESH_CLOCK} on this display");
+                log.line(NO_REFRESH_CLOCK);
+            }
+        } else if read {
             stats_ok = true;
             let sync = to_units(st.SyncQPCTime);
             if let Some((psync, prefresh)) = prev_sync {
@@ -1550,6 +1580,30 @@ mod tests {
             "{why:?}"
         );
         let why = Pacing::default().not_settled();
+        assert!(
+            why.as_deref().is_some_and(|w| w.contains("no stretch")),
+            "{why:?}"
+        );
+    }
+
+    /// A virtual display's run (2026-12-24): the presents count up and nothing else does. Said
+    /// once, after a stretch of presents, and never a pass. A display that ever sampled a
+    /// refresh is not excused.
+    #[test]
+    fn a_display_without_a_refresh_clock_is_named() {
+        let mut p = Pacing::default();
+        let said: Vec<u32> = (3..1485).filter(|&pc| p.without_refresh(pc)).collect();
+        assert_eq!(said, [3 + RATE_STRETCH]);
+        let why = p.not_settled();
+        assert!(
+            why.as_deref().is_some_and(|w| w.contains(NO_REFRESH_CLOCK)),
+            "{why:?}"
+        );
+
+        let mut p = Pacing::default();
+        assert_eq!(p.rate(100, 1_000_000), None);
+        assert!(!(3..1485).any(|pc| p.without_refresh(pc)));
+        let why = p.not_settled();
         assert!(
             why.as_deref().is_some_and(|w| w.contains("no stretch")),
             "{why:?}"
