@@ -96,6 +96,9 @@ struct Band {
     // A lower overlay travels with the provisional tail. It is always
     // removed by the next frame, never copied into the permanent prefix.
     trailing: Vec<Part>,
+    // Media reported in the previous view that disappeared in the new view,
+    // kept in the previous view's coordinates.
+    vanished: Vec<Part>,
     entered: Vec<u64>,
     first_footer: bool,
     header: Option<Part>,
@@ -150,6 +153,7 @@ impl Band {
             outgoing: Vec::new(),
             fixed: Vec::new(),
             trailing: Vec::new(),
+            vanished: Vec::new(),
             entered: Vec::new(),
             first_footer: false,
             header: None,
@@ -356,16 +360,17 @@ impl Stitcher {
             } else {
                 Band::plain(self.height)
             };
-            let mut check = self.compare(last, pixels, &band, d);
+            let mut check = self.compare(last, pixels, &band, d, guide.as_ref());
             if reported == Some(d) && check.is_err() {
                 self.verify_edges(last, pixels, &mut band, d);
-                check = self.compare(last, pixels, &band, d);
+                check = self.compare(last, pixels, &band, d, guide.as_ref());
             }
             if let Err(row) = check
-                && self.shadow(last, pixels, &band, d, row - last)
+                && let Some(from) = row.checked_sub(last)
+                && self.shadow(last, pixels, &band, d, from)
             {
-                band.bottom = row - last;
-                check = self.compare(last, pixels, &band, d);
+                band.bottom = from;
+                check = self.compare(last, pixels, &band, d, guide.as_ref());
             }
             match check {
                 Ok(true) if found.is_some() => return Step::Lost,
@@ -384,8 +389,9 @@ impl Stitcher {
             return Step::Lost;
         }
         if guide.as_ref().is_some_and(|g| g.parts.is_empty())
-            && (1..self.height)
-                .any(|other| other != d && self.compare(last, pixels, &band, other) == Ok(true))
+            && (1..self.height).any(|other| {
+                other != d && self.compare(last, pixels, &band, other, guide.as_ref()) == Ok(true)
+            })
         {
             return Step::Lost;
         }
@@ -528,6 +534,17 @@ impl Stitcher {
                 for r in y.clone().map(|v| v as usize) {
                     self.rows[off + r][x.clone()]
                         .copy_from_slice(&pixels[r * stride + x.start..r * stride + x.end]);
+                }
+            }
+        }
+        if let Some(new) = &guide {
+            for q in &band.vanished {
+                if let Some(ny) = self.can_replace_vanished(q, new, &band, d, off) {
+                    let x = self.span(q);
+                    for r in ny {
+                        self.rows[off + r][x.clone()]
+                            .copy_from_slice(&pixels[r * stride + x.start..r * stride + x.end]);
+                    }
                 }
             }
         }
@@ -883,7 +900,7 @@ impl Stitcher {
         };
         if !band.fixed.is_empty()
             || !band.trailing.is_empty()
-            || self.compare(off, pixels, &band, 0) != Ok(true)
+            || self.compare(off, pixels, &band, 0, Some(new)) != Ok(true)
         {
             return Step::Lost;
         }
@@ -1109,7 +1126,109 @@ impl Stitcher {
         {
             return None;
         }
+        if d > 0 || (new.position - old.position).round() == 0.0 {
+            for q in &old.parts {
+                if q.media
+                    && !self.previous.is_fixed(q.id)
+                    && q.y.end > 0
+                    && q.y.start < self.height as i32
+                    && !self.span(q).is_empty()
+                    && !new.parts.iter().any(|p| p.id == q.id)
+                {
+                    band.vanished.push(q.clone());
+                }
+            }
+        }
         Some(band)
+    }
+
+    // A one-view picture that vanished may be overwritten whole from the new
+    // view only when the shifted box lies cleanly inside the usable page area
+    // and touches no fixed overlay, clipped box or incomplete media.
+    fn can_replace_vanished(
+        &self,
+        q: &Part,
+        new: &Guide,
+        band: &Band,
+        d: usize,
+        off: usize,
+    ) -> Option<Range<usize>> {
+        if q.y.start < self.previous.top as i32 || q.y.end > self.height as i32 {
+            return None;
+        }
+        let ny_start = i64::from(q.y.start) - d as i64;
+        let ny_end = i64::from(q.y.end) - d as i64;
+        if ny_start < band.top as i64 || ny_end > band.bottom as i64 {
+            return None;
+        }
+        let ny = ny_start as usize..ny_end as usize;
+        let start = off + ny.start;
+        let stop = off + ny.end;
+        let end = (off + self.height).min(self.limit);
+        if stop > end || (band.first_footer && start < self.height && stop > band.bottom) {
+            return None;
+        }
+        let x = self.span(q);
+        let overlaps = |px: Range<usize>, py: Range<i32>| {
+            px.start < x.end
+                && x.start < px.end
+                && py.start < ny.end as i32
+                && (ny.start as i32) < py.end
+        };
+        if band.fixed.iter().any(|p| {
+            let fx = self.span(p);
+            fx.start < x.end
+                && x.start < fx.end
+                && ((p.y.start < ny.end as i32 && (ny.start as i32) < p.y.end)
+                    || ((p.y.start as usize) < stop && start < p.y.end as usize))
+        }) {
+            return None;
+        }
+        if band
+            .trailing
+            .iter()
+            .any(|p| overlaps(self.span(p), p.y.clone()))
+        {
+            return None;
+        }
+        if band
+            .sides
+            .iter()
+            .any(|(sx, bottom)| sx.start < x.end && x.start < sx.end && ny.start < *bottom)
+        {
+            return None;
+        }
+        if let Some(p) = &band.header {
+            let hx = self.span(p);
+            if hx.start < x.end && x.start < hx.end && ny.start + 1 < p.y.len() && 1 < ny.end {
+                return None;
+            }
+        }
+        if band.outgoing.iter().any(|p| {
+            let ox = self.span(p);
+            ox.start < x.end && x.start < ox.end && ny.start < p.y.end as usize
+        }) {
+            return None;
+        }
+        if new.parts.iter().any(|p| {
+            !p.media
+                && p.y.start < 0
+                && p.y.end > 0
+                && p.x.start >= 0
+                && p.x.end <= self.width as i32
+                && p.y.len() <= self.height
+                && overlaps(self.span(p), p.y.clone())
+        }) {
+            return None;
+        }
+        if band
+            .media
+            .iter()
+            .any(|m| !band.complete(m) && overlaps(self.span(m), m.y.clone()))
+        {
+            return None;
+        }
+        Some(ny)
     }
 
     // Ok(false) means the overlap has no usable vertical detail. Err carries
@@ -1120,6 +1239,7 @@ impl Stitcher {
         pixels: &[u8],
         band: &Band,
         d: usize,
+        guide: Option<&Guide>,
     ) -> Result<bool, usize> {
         let stride = self.width * 4;
         let old = &self.rows[start_row..];
@@ -1145,9 +1265,29 @@ impl Stitcher {
         {
             return Ok(false);
         }
+        let end = band.bottom.saturating_sub(d);
+        let mut replace_vanished = Vec::new();
+        let mut check_vanished = Vec::new();
+        if !band.vanished.is_empty() {
+            let off = start_row + d;
+            for q in &band.vanished {
+                if let Some(new) = guide
+                    && let Some(ny) = self.can_replace_vanished(q, new, band, d, off)
+                {
+                    replace_vanished.push((self.span(q), ny));
+                } else {
+                    let ny_start = i64::from(q.y.start) - d as i64;
+                    let ny_end = i64::from(q.y.end) - d as i64;
+                    if ny_end > band.top as i64 && ny_start < end as i64 {
+                        let q_top = start_row.saturating_add_signed(q.y.start as isize);
+                        check_vanished.push((self.span(q), ny_start, ny_end, q_top));
+                    }
+                }
+            }
+        }
         let mut detail = false;
         let mut skip = Vec::new();
-        let end = band.bottom.saturating_sub(d);
+        let mut soft = Vec::new();
         for r in band.top..end {
             let output = start_row + r + d;
             if band.first_footer && (band.bottom..self.height).contains(&output) {
@@ -1166,30 +1306,92 @@ impl Stitcher {
             {
                 skip.push(self.span(p));
             }
-            for p in &band.outgoing {
-                if r + 1 < p.y.end as usize {
-                    skip.push(self.span(p));
-                }
-            }
             skip.extend(
                 band.sides
                     .iter()
                     .filter(|(_, bottom)| r < *bottom)
                     .map(|(x, _)| x.clone()),
             );
-            skip.extend(
-                band.media
-                    .iter()
-                    .filter(|p| p.y.contains(&(r as i32)))
-                    .map(|p| self.span(p)),
-            );
+            for (vx, ny) in &replace_vanished {
+                if ny.contains(&r) {
+                    skip.push(vx.clone());
+                }
+            }
+            let has_check = check_vanished
+                .iter()
+                .any(|(_, s, e, _)| *s <= r as i64 && (r as i64) < *e);
+            if !has_check {
+                for p in &band.outgoing {
+                    if r + 1 < p.y.end as usize {
+                        skip.push(self.span(p));
+                    }
+                }
+                skip.extend(
+                    band.media
+                        .iter()
+                        .filter(|p| p.y.contains(&(r as i32)))
+                        .map(|p| self.span(p)),
+                );
+            } else {
+                // Non-replacing masks (clipped boxes and top-clipped media that
+                // will never become pending) must not hide a vanished picture.
+                skip.extend(
+                    band.media
+                        .iter()
+                        .filter(|p| p.y.start >= band.top as i32 && p.y.contains(&(r as i32)))
+                        .map(|p| self.span(p)),
+                );
+                soft.clear();
+                for p in &band.outgoing {
+                    if r + 1 < p.y.end as usize {
+                        soft.push(self.span(p));
+                    }
+                }
+                soft.extend(
+                    band.media
+                        .iter()
+                        .filter(|p| p.y.start < band.top as i32 && p.y.contains(&(r as i32)))
+                        .map(|p| self.span(p)),
+                );
+                for (vx, ny_start, ny_end, _) in &check_vanished {
+                    if *ny_start <= r as i64 && (r as i64) < *ny_end {
+                        let mut i = 0;
+                        while i < soft.len() {
+                            let s = soft[i].clone();
+                            if s.end <= vx.start || vx.end <= s.start {
+                                i += 1;
+                            } else {
+                                soft.swap_remove(i);
+                                if s.start < vx.start {
+                                    soft.push(s.start..vx.start);
+                                }
+                                if vx.end < s.end {
+                                    soft.push(vx.end..s.end);
+                                }
+                            }
+                        }
+                    }
+                }
+                skip.append(&mut soft);
+            }
             skip.sort_unstable_by_key(|x| x.start);
             let mut start = 0;
             for x in skip.iter().cloned().chain(std::iter::once(stride..stride)) {
                 if start < x.start {
                     let s = start..x.start;
                     if a[s.clone()] != b[s.clone()] {
-                        return Err(start_row + r + d);
+                        let mut err = start_row + r + d;
+                        if has_check {
+                            for (vx, ny_start, ny_end, q_top) in &check_vanished {
+                                if *ny_start <= r as i64 && (r as i64) < *ny_end {
+                                    let overlap = s.start.max(vx.start)..s.end.min(vx.end);
+                                    if !overlap.is_empty() && a[overlap.clone()] != b[overlap] {
+                                        err = err.min(*q_top);
+                                    }
+                                }
+                            }
+                        }
+                        return Err(err);
                     }
                     if !detail
                         && r > band.top

@@ -1286,3 +1286,311 @@ fn neither_a_long_step_nor_an_image_can_repaint_a_clipped_box() {
     }
     assert_eq!(accepted, [Step::Lost; 2]);
 }
+
+#[test]
+fn vanished_floating_picture_behind_clipped_media_leaves_no_stale_pixels() {
+    // Rebuilds the short T6 reproducer (offsets 0, 39, 67): a one-view floating
+    // button overlaps a clipped image and a complete image repaints only part of it.
+    let mut data = page(48, 147);
+    for px in data.as_chunks_mut::<4>().0 {
+        px[3] = 255;
+    }
+    let Some(mut stitch) = Stitcher::new(48, 80, 1000) else {
+        unreachable!()
+    };
+    let moving = [
+        (20u64, 14..37, 80..123, true),
+        (21, 4..27, 58..115, true),
+        (22, 1..19, 82..147, false),
+    ];
+    for off in [0usize, 39, 67] {
+        let mut frame = data[off * 192..(off + 80) * 192].to_vec();
+        let mut g = Guide {
+            position: off as f64,
+            extent: 67.0,
+            parts: Vec::new(),
+        };
+        for (id, x, y, media) in &moving {
+            if y.start < (off + 80) as i32 {
+                g.parts.push(Part {
+                    id: *id,
+                    x: x.clone(),
+                    y: y.start - off as i32..y.end - off as i32,
+                    media: *media,
+                });
+            }
+        }
+        if off == 39 {
+            g.parts.push(Part {
+                id: 1,
+                x: 8..16,
+                y: 40..47,
+                media: true,
+            });
+            for y in 40..47 {
+                for x in 8..16 {
+                    frame[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4].copy_from_slice(&[
+                        201,
+                        x as u8,
+                        (y - 40) as u8,
+                        255,
+                    ]);
+                }
+            }
+        }
+        if !matches!(stitch.push(&frame, Some(g)), Step::Accepted(_)) {
+            break;
+        }
+    }
+    let rows = stitch.finish();
+    assert!(!rows.is_empty());
+    assert_eq!(rows.concat(), data[..rows.len() * 192]);
+}
+
+#[test]
+fn vanished_floating_picture_behind_clipped_box_or_top_edge_leaves_no_stale_pixels() {
+    // Behind a clipped non-media box (band.outgoing) and partially scrolled off the top.
+    let data = page(48, 220);
+    for (step, by) in [(36usize, 40i32..46i32), (46, 44..49)] {
+        let Some(mut stitch) = Stitcher::new(48, 80, 1000) else {
+            unreachable!()
+        };
+        let offsets = [0usize, 20, 20 + step];
+        for &off in &offsets {
+            let mut frame = data[off * 192..(off + 80) * 192].to_vec();
+            let mut g = Guide {
+                position: off as f64,
+                extent: 140.0,
+                parts: Vec::new(),
+            };
+            let box_y = 41 - off as i32..95 - off as i32;
+            if box_y.end > 0 && box_y.start < 80 {
+                g.parts.push(Part {
+                    id: 24,
+                    x: 2..20,
+                    y: box_y,
+                    media: false,
+                });
+            }
+            if off == 20 {
+                g.parts.push(Part {
+                    id: 1,
+                    x: 4..12,
+                    y: by.clone(),
+                    media: true,
+                });
+                for y in by.start as usize..by.end as usize {
+                    for x in 4..12 {
+                        frame[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4]
+                            .copy_from_slice(&[205, x as u8, y as u8, 255]);
+                    }
+                }
+            }
+            let verdict = stitch.push(&frame, Some(g));
+            if off == 20 + step {
+                assert_eq!(verdict, Step::Lost);
+                break;
+            }
+            assert_eq!(verdict, Step::Accepted(off));
+        }
+        let rows = stitch.finish();
+        assert_eq!(rows.len(), 20 + by.start as usize);
+        assert_eq!(rows.concat(), data[..rows.len() * 192]);
+    }
+}
+
+#[test]
+fn vanished_floating_picture_over_plain_page_is_replaced_cleanly() {
+    let data = page(48, 200);
+    let Some(mut stitch) = Stitcher::new(48, 80, 1000) else {
+        unreachable!()
+    };
+    for off in [0usize, 30, 60, 90, 120] {
+        let mut frame = data[off * 192..(off + 80) * 192].to_vec();
+        let mut g = Guide {
+            position: off as f64,
+            extent: 120.0,
+            parts: Vec::new(),
+        };
+        if off == 30 {
+            g.parts.push(Part {
+                id: 1,
+                x: 8..16,
+                y: 40..48,
+                media: true,
+            });
+            for y in 40..48 {
+                for x in 8..16 {
+                    frame[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4]
+                        .copy_from_slice(&[201, x as u8, y as u8, 255]);
+                }
+            }
+        }
+        assert_eq!(stitch.push(&frame, Some(g)), Step::Accepted(off));
+    }
+    let (rows, cut) = stitch.finish_with_cut();
+    assert_eq!(cut, 0);
+    assert_eq!(rows.concat(), data);
+}
+
+#[test]
+fn swapped_or_dropped_picture_still_reaches_the_bottom() {
+    let data = page(48, 200);
+    // Page swaps media id 10 -> 11 with updated pixels at page y=50..68,
+    // and drops media id 12 at page y=110..124 on a later view.
+    let mut swap_truth = data.clone();
+    for y in 50..68 {
+        for x in 10..26 {
+            swap_truth[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4]
+                .copy_from_slice(&[111, x as u8, y as u8, 255]);
+        }
+    }
+    let Some(mut stitch) = Stitcher::new(48, 80, 1000) else {
+        unreachable!()
+    };
+    for off in [0usize, 25, 50, 75, 100, 120] {
+        let src = if off == 0 { &data } else { &swap_truth };
+        let mut frame = src[off * 192..(off + 80) * 192].to_vec();
+        let mut g = Guide {
+            position: off as f64,
+            extent: 120.0,
+            parts: Vec::new(),
+        };
+        if off == 0 {
+            g.parts.push(Part {
+                id: 10,
+                x: 10..26,
+                y: 50..68,
+                media: true,
+            });
+        } else if off <= 50 {
+            g.parts.push(Part {
+                id: 11,
+                x: 10..26,
+                y: 50 - off as i32..68 - off as i32,
+                media: true,
+            });
+        }
+        if off == 50 {
+            g.parts.push(Part {
+                id: 12,
+                x: 20..36,
+                y: 60..74,
+                media: true,
+            });
+            for y in 60..74 {
+                for x in 20..36 {
+                    frame[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4]
+                        .copy_from_slice(&[122, x as u8, y as u8, 255]);
+                }
+            }
+        }
+        assert_eq!(stitch.push(&frame, Some(g)), Step::Accepted(off));
+    }
+    let (rows, cut) = stitch.finish_with_cut();
+    assert_eq!(cut, 0);
+    assert_eq!(rows.concat(), swap_truth);
+}
+
+#[test]
+fn vanished_picture_never_brings_in_a_fixed_overlay() {
+    let data = page(48, 200);
+    let Some(mut stitch) = Stitcher::new(48, 80, 1000) else {
+        unreachable!()
+    };
+    let mut truth = data.clone();
+    // Fixed upper logo at x=6..14, y=10..18.
+    let paint_logo = |buf: &mut [u8]| {
+        for y in 10..18 {
+            for x in 6..14 {
+                buf[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4]
+                    .copy_from_slice(&[77, x as u8, y as u8, 255]);
+            }
+        }
+    };
+    paint_logo(&mut truth);
+    for off in [0usize, 24, 48] {
+        let mut frame = data[off * 192..(off + 80) * 192].to_vec();
+        paint_logo(&mut frame);
+        let mut g = Guide {
+            position: off as f64,
+            extent: 120.0,
+            parts: vec![Part {
+                id: 9,
+                x: 6..14,
+                y: 10..18,
+                media: true,
+            }],
+        };
+        if off == 24 {
+            // One-view button at y=36..44; at off=48 its shifted rect y=12..20
+            // overlaps the fixed logo at y=10..18, so it must NOT copy the logo.
+            g.parts.push(Part {
+                id: 1,
+                x: 6..14,
+                y: 36..44,
+                media: true,
+            });
+            for y in 36..44 {
+                for x in 6..14 {
+                    frame[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4]
+                        .copy_from_slice(&[201, x as u8, y as u8, 255]);
+                }
+            }
+        }
+        let step = stitch.push(&frame, Some(g));
+        if off == 48 {
+            assert_eq!(step, Step::Lost);
+            break;
+        }
+        assert_eq!(step, Step::Accepted(off));
+    }
+    let rows = stitch.finish();
+    assert!(rows.len() <= 24 + 36);
+    assert_eq!(rows.concat(), truth[..rows.len() * 192]);
+}
+
+#[test]
+fn vanished_picture_inside_pending_media_completes_cleanly() {
+    // A one-view button overlaps a bottom-clipped moving image that stays
+    // pending until a later view exposes it whole and overwrites it cleanly.
+    let data = page(48, 200);
+    let Some(mut stitch) = Stitcher::new(48, 80, 1000) else {
+        unreachable!()
+    };
+    for off in [0usize, 40, 73, 93, 108, 120] {
+        let mut frame = data[off * 192..(off + 80) * 192].to_vec();
+        let mut g = Guide {
+            position: off as f64,
+            extent: 120.0,
+            parts: Vec::new(),
+        };
+        let pic_y = 111 - off as i32..184 - off as i32;
+        if pic_y.end > 0 && pic_y.start < 80 {
+            g.parts.push(Part {
+                id: 20,
+                x: 7..28,
+                y: pic_y,
+                media: true,
+            });
+        }
+        if off == 73 {
+            g.parts.push(Part {
+                id: 1,
+                x: 7..15,
+                y: 64..74,
+                media: true,
+            });
+            for y in 64..74 {
+                for x in 7..15 {
+                    frame[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4]
+                        .copy_from_slice(&[201, x as u8, y as u8, 255]);
+                }
+            }
+        }
+        assert_eq!(stitch.push(&frame, Some(g)), Step::Accepted(off));
+    }
+    let (rows, cut) = stitch.finish_with_cut();
+    assert_eq!(cut, 0);
+    assert_eq!(rows.concat(), data);
+}
