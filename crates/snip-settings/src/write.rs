@@ -132,7 +132,11 @@ fn write_once(
 ) -> Result<Settings, WriteError> {
     let before = read_text(path)?;
     let table = table_of(&before.0).ok_or(WriteError::Broken)?;
-    let says = |edit: &Edit| table.get(edit.key().0)?.get(edit.key().1).cloned();
+    // A `nan`, which equals nothing, counts as none.
+    let says = |edit: &Edit| {
+        let value = table.get(edit.key().0)?.get(edit.key().1)?;
+        Some(value.clone()).filter(|v| v == value)
+    };
     let says: Vec<Option<Value>> = edits.iter().map(says).collect();
     let newer = *said.get_or_insert_with(|| says.clone()) != says;
     let (text, settings) = edited(&before.0, edits, ok)?;
@@ -733,6 +737,16 @@ mod tests {
             assert_eq!(after, outside, "{r:?}");
             assert!(matches!(r, Err(WriteError::Changed)));
         }
+    }
+
+    /// A value that equals nothing, not even itself, is replaced like any other.
+    #[test]
+    fn a_nan_does_not_look_like_a_newer_value() {
+        let file = scratch("nan").join("settings.toml");
+        std::fs::write(&file, "[recording]\nfps = nan\n").expect("seed");
+        write_values(&file, &[set("recording", "fps", "30")], |_| true).expect("written");
+        let after = std::fs::read_to_string(&file).expect("read back");
+        assert_eq!(after, "[recording]\nfps = 30\n");
     }
 
     /// A file that is no TOML, and one whose only `[general]` stands inside a note, are
