@@ -656,8 +656,10 @@ impl Renderer {
         self.dev().mark_lost();
     }
 
-    /// An off-screen target of `size` (at least 1×1), empty, for picture tests and painting
-    /// that is read back.
+    /// An off-screen target of `size` (at least 1×1), for picture tests and painting that is
+    /// read back. What it holds at first isn't promised: whoever paints only a part of it
+    /// clears it first ([`Painter::clear`]). On Windows' software renderer, which tests that
+    /// don't clear run on, it is emptied here.
     pub fn offscreen(&self, size: Size) -> Result<Target, WinError> {
         self.dev().check()?;
         let size = at_least_one(size);
@@ -673,12 +675,15 @@ impl Renderer {
         if self.dev().software {
             // Now and then a new bitmap there holds what was in its memory before.
             // SAFETY: a drawing of its own on the context just made.
-            unsafe {
+            let ended = unsafe {
                 ctx.BeginDraw();
                 ctx.Clear(None);
                 ctx.EndDraw(None, None)
+            };
+            if ended.as_ref().is_err_and(|e| is_loss(e.code().0)) {
+                self.dev().mark_lost();
             }
-            .map_err(win("render: EndDraw"))?;
+            ended.map_err(win("render: EndDraw"))?;
         }
         self.target(ctx, size, bitmap, None)
     }

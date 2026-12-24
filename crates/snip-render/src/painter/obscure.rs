@@ -707,12 +707,13 @@ fn blurred(
     let used = out.size();
     let part = out.translate(-from.x, -from.y);
     let part = if p.target.dev.software {
-        blur_alone(p, fx, n, part)?
+        blur_alone(p, fx, n, part)
     } else {
-        Some(part)
+        Ok(Some(part))
     };
     let bitmap = p.scratch(used);
-    let drawn = bitmap.as_ref().zip(part).is_some_and(|(bitmap, part)| {
+    let read = part.as_ref().ok().copied().flatten();
+    let drawn = bitmap.as_ref().zip(read).is_some_and(|(bitmap, part)| {
         p.paint_bitmap(bitmap, Point { x: 0, y: 0 }, |ctx| {
             draw_part(
                 ctx,
@@ -732,11 +733,11 @@ fn blurred(
         p.give_back(means);
     }
     let Some(bitmap) = bitmap else {
-        return Ok(None);
+        return part.and(Ok(None));
     };
     if !drawn {
         p.give_back(bitmap);
-        return Ok(None);
+        return part.and(Ok(None));
     }
     Ok(Some(Obscured {
         bitmap,
