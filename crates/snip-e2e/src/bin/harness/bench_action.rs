@@ -374,7 +374,7 @@ fn first_change(
     Err("no changed frame at the picker bar".to_owned())
 }
 
-fn pin(ctx: &Ctx, pid: u32, a: (i32, i32), b: (i32, i32)) -> Result<f64, String> {
+pub(super) fn pin(ctx: &Ctx, pid: u32, a: (i32, i32), b: (i32, i32)) -> Result<f64, String> {
     let overlay = check_overlay(ctx, pid)?;
     if sys::window_at(a.0, a.1) != overlay || sys::window_at(b.0, b.1) != overlay {
         return Err("selection is outside the test overlay".to_owned());

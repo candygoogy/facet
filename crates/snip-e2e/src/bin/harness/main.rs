@@ -59,6 +59,7 @@
 
 mod bench_action;
 mod demo;
+mod memory;
 mod rec_test;
 mod record;
 mod smooth;
@@ -82,11 +83,12 @@ use snip_e2e::{
 };
 use snip_geometry::{Bitmap, Layout, Rect, dip_to_px};
 
-const USAGE: &str = "usage: harness e2e|bench|smooth|split|rec-test|soak|demo --snip <exe> --pattern <exe> \
+const USAGE: &str = "usage: harness e2e|bench|smooth|split|rec-test|soak|demo|memory --snip <exe> --pattern <exe> \
                      --dir <dir> [--out <file>] [--runs N] [--idle-minutes M] \
                      [--tool snip|snipping-tool] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] \
                      [--grant-foreground] [--trigger keys|uri] [--scenario picker|pin] [--region full] [--only <name,...>] [--no-recorder] \
-                     [--unfocused] [--seconds N] [--countdown-runs N] [--active|--passive] [--hours N]                      [--interval-minutes M] [--with-recording] [--with-ui] [--with-editor]";
+                     [--unfocused] [--seconds N] [--countdown-runs N] [--zone-settle-ms N] [--rounds N] [--rest-seconds N] [--active|--passive] [--hours N] \
+                     [--interval-minutes M] [--with-recording] [--with-ui] [--with-editor]";
 
 /// A pixel channel may differ this much and still count as unchanged (the benchmark probe).
 const PROBE_TOLERANCE: i16 = 8;
@@ -176,6 +178,13 @@ struct Args {
     /// `rec-test --countdown-runs N`: N short recordings with the countdown, each from a cold
     /// helper, instead of the recording cases (0: the cases).
     countdown_runs: u32,
+    /// `rec-test --zone-settle-ms N`: pause after releasing a dragged recording zone before
+    /// pressing Enter so the helper can remake its kept encoder for the zone size (0: immediate).
+    zone_settle_ms: u32,
+    /// `memory --rounds N`: rounds per phase (captures, editors, pins).
+    memory_rounds: u32,
+    /// `memory --rest-seconds N`: idle rest after each action.
+    rest_seconds: u32,
     /// `soak`'s options.
     soak: soak::SoakArgs,
 }
@@ -223,6 +232,9 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         unfocused: false,
         seconds: rec_test::DEFAULT_SECONDS,
         countdown_runs: 0,
+        zone_settle_ms: 0,
+        memory_rounds: memory::DEFAULT_ROUNDS,
+        rest_seconds: memory::DEFAULT_REST_SECONDS,
         soak: soak::SoakArgs {
             interval_minutes: 10,
             ..Default::default()
@@ -274,6 +286,27 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                     .ok()
                     .filter(|&n| n >= 1)
                     .ok_or("--countdown-runs takes a whole number from 1")?;
+            }
+            "--zone-settle-ms" => {
+                args.zone_settle_ms = value
+                    .parse()
+                    .ok()
+                    .filter(|&ms| ms <= 5000)
+                    .ok_or("--zone-settle-ms takes a whole number of ms up to 5000")?;
+            }
+            "--rounds" => {
+                args.memory_rounds = value
+                    .parse()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or("--rounds takes a whole number from 1")?;
+            }
+            "--rest-seconds" => {
+                args.rest_seconds = value
+                    .parse()
+                    .ok()
+                    .filter(|&n| n >= 1)
+                    .ok_or("--rest-seconds takes a whole number from 1")?;
             }
             "--hours" => {
                 args.soak.hours = value
@@ -382,6 +415,7 @@ fn main() -> ExitCode {
         "rec-test" => rec_test::rec_test(&args),
         "soak" => soak::soak(&args),
         "demo" => demo::demo(&args),
+        "memory" => memory::memory(&args),
         _ => Err(USAGE.to_owned()),
     };
     match result {
@@ -438,6 +472,8 @@ struct Ctx {
     log: wait::Log,
     /// The recording helper's log.
     helper_log: wait::Log,
+    /// `rec-test`: wait after releasing a zone drag before pressing Enter (`--zone-settle-ms`).
+    zone_settle_ms: std::cell::Cell<u32>,
     /// Set once a pattern had to be kept on the screen: the run ends, pressing no key.
     halt: snip_e2e::rec_guard::Halt,
 }
@@ -477,6 +513,7 @@ impl Ctx {
             settings: std::cell::RefCell::new(String::new()),
             log: wait::Log::new(&data),
             helper_log: wait::Log::helper(&data),
+            zone_settle_ms: std::cell::Cell::new(args.zone_settle_ms),
             halt: snip_e2e::rec_guard::Halt::default(),
             data,
             shots,
@@ -3359,6 +3396,73 @@ mod tests {
         );
         // What the kill case recorded with, and what made the check wait in vain.
         assert!(opens_at_once(record::Zone::FullScreen.mode(), false));
+    }
+
+    #[test]
+    fn rec_test_parses_zone_settle_ms_with_zero_default() {
+        let base = [
+            "rec-test",
+            "--snip",
+            "f.exe",
+            "--pattern",
+            "p.exe",
+            "--dir",
+            "d",
+        ];
+        let def = parse_args_from(base.iter().map(|s| (*s).to_owned())).unwrap();
+        assert_eq!(def.zone_settle_ms, 0);
+
+        let custom = parse_args_from(
+            base.iter()
+                .chain(&["--seconds", "60", "--zone-settle-ms", "500"])
+                .map(|s| (*s).to_owned()),
+        )
+        .unwrap();
+        assert_eq!(custom.seconds, 60);
+        assert_eq!(custom.zone_settle_ms, 500);
+
+        assert!(
+            parse_args_from(
+                base.iter()
+                    .chain(&["--zone-settle-ms", "5001"])
+                    .map(|s| (*s).to_owned()),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn memory_parses_rounds_and_rest_seconds_with_defaults() {
+        let base = [
+            "memory",
+            "--snip",
+            "f.exe",
+            "--pattern",
+            "p.exe",
+            "--dir",
+            "d",
+        ];
+        let def = parse_args_from(base.iter().map(|s| (*s).to_owned())).unwrap();
+        assert_eq!(def.command, "memory");
+        assert_eq!(def.memory_rounds, memory::DEFAULT_ROUNDS);
+        assert_eq!(def.rest_seconds, memory::DEFAULT_REST_SECONDS);
+
+        let custom = parse_args_from(
+            base.iter()
+                .chain(&["--rounds", "3", "--rest-seconds", "20", "--out", "m.txt"])
+                .map(|s| (*s).to_owned()),
+        )
+        .unwrap();
+        assert_eq!(custom.memory_rounds, 3);
+        assert_eq!(custom.rest_seconds, 20);
+        assert_eq!(custom.out, Some(PathBuf::from("m.txt")));
+
+        for bad in [&["--rounds", "0"][..], &["--rest-seconds", "0"]] {
+            assert!(
+                parse_args_from(base.iter().chain(bad).map(|s| (*s).to_owned())).is_err(),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
