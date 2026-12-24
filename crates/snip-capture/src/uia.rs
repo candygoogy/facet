@@ -33,6 +33,7 @@ pub const MAX_ELEMENTS: i32 = 4000;
 
 // Allow skipped siblings without letting a mostly offscreen list run unbounded.
 pub(crate) const MAX_VISITS: usize = 2 * MAX_ELEMENTS as usize;
+/// The clock is read at the first step of the walk after this many more visits.
 const CLOCK_BATCH: usize = 64;
 
 pub(crate) struct Snapshot<T> {
@@ -292,7 +293,8 @@ impl Client {
                 cached_children,
                 |e| cached_part(e, groups),
                 // Only a page has a body Chromium calls offscreen.
-                |e, limit, looked| groups && shows_a_child(e, limit, looked),
+                |e| groups.then(|| offscreen_type(e)).flatten(),
+                on_screen,
                 || Instant::now() >= deadline,
             )
         })();
@@ -318,19 +320,22 @@ impl Client {
 /// The parts under `root`'s cached subtree in pre-order with their parents, at most
 /// [`MAX_ELEMENTS`]; offscreen parts and tooltips are left out with their subtrees.
 ///
-/// An offscreen part one of whose first children is on screen (`shown`, which looks at no
-/// more than the children it is given and spends a visit per child it looks at) stays as a
-/// wrapper without bounds: Chromium calls a `body` one viewport tall offscreen once the
-/// page scrolls past it, while the content that overflows it is in view. Only the children
-/// of `root`, a Document or such a wrapper get that look: a long table's rows above the view
-/// would spend the budget before the walk reaches the screen. The clock is read once every
-/// [`CLOCK_BATCH`] visits however many a peek spends.
+/// An offscreen Group (`offscreen_type` gives an offscreen part's type) one of whose first [`PEEK`] children is `on_screen`
+/// stays as a wrapper without bounds: Chromium calls a `body` one viewport tall offscreen
+/// once the page scrolls past it, while the content that overflows it is in view. Any other
+/// type keeps what offscreen means for it: a hidden toolbar's buttons can still report the
+/// bounds they had. Only the children of `root`, a Document or such a wrapper get that
+/// look, each child looked at spends a visit, and one walk looks at [`PEEKS`] of them at
+/// most: a long list's rows above the view must not spend the budget before the walk
+/// reaches the screen. The clock is read at the first step after each [`CLOCK_BATCH`]
+/// visits, so a look in between puts it off by at most [`PEEK`].
 pub(crate) fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
     root: &T,
     page: Option<Rect>,
     children: impl Fn(&T) -> Option<I>,
     read: impl Fn(&T) -> Option<(u16, Rect)>,
-    shown: impl Fn(&T, usize, &mut usize) -> bool,
+    offscreen_type: impl Fn(&T) -> Option<u16>,
+    on_screen: impl Fn(&T) -> bool,
     mut expired: impl FnMut() -> bool,
 ) -> Result<Snapshot<RawPart>, ReadError> {
     if expired() {
@@ -342,6 +347,7 @@ pub(crate) fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
         stack.push((cursor, None, true));
     }
     let mut visits = 0usize;
+    let mut peeks = PEEKS;
     let mut next_check = CLOCK_BATCH;
     while let Some((cursor, parent, peek)) = stack.last_mut() {
         if cursor.len() == 0 {
@@ -365,12 +371,19 @@ pub(crate) fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
         let (parent, peek) = (*parent, *peek);
         let mut wrapper = false;
         let Some((control, rect)) = read(&elem).or_else(|| {
-            if !peek {
+            if !peek || peeks == 0 || offscreen_type(&elem) != Some(50_026) {
                 return None;
             }
+            let limit = PEEK.min(peeks).min(MAX_VISITS - visits);
             let mut looked = 0;
-            wrapper = shown(&elem, PEEK.min(MAX_VISITS - visits), &mut looked);
+            wrapper = children(&elem).is_some_and(|kids| {
+                kids.take(limit).any(|kid| {
+                    looked += 1;
+                    kid.is_some_and(|k| on_screen(&k))
+                })
+            });
             visits += looked;
+            peeks -= looked;
             wrapper.then_some((0, Rect::default()))
         }) else {
             continue;
@@ -402,29 +415,33 @@ pub(crate) fn walk<T, I: ExactSizeIterator<Item = Option<T>>>(
     })
 }
 
-/// How many children of an offscreen part [`walk`] looks at for one on screen.
+/// How many children of an offscreen Group [`walk`] looks at for one on screen.
 pub(crate) const PEEK: usize = 16;
 
-/// Whether offscreen `elem` has one of its first `limit` children on screen with bounds;
-/// `looked` counts the children read.
-fn shows_a_child(elem: &IUIAutomationElement, limit: usize, looked: &mut usize) -> bool {
+/// How many such children one walk looks at in all. The page's own wrappers come first and
+/// are few: over the 100 recorded pages a walk never looks at more than 35. This leaves
+/// room for more than three times that, and costs a long list of offscreen Groups at most
+/// 128 of the walk's [`MAX_VISITS`].
+pub(crate) const PEEKS: usize = 128;
+
+/// The control type of `elem` when its provider calls it offscreen.
+fn offscreen_type(elem: &IUIAutomationElement) -> Option<u16> {
     // SAFETY: cached reads stay in this process on the same MTA thread.
     if !unsafe { elem.CachedIsOffscreen() }.is_ok_and(|b| b.as_bool()) {
-        return false;
+        return None;
     }
-    let Some(kids) = cached_children(elem) else {
-        return false;
-    };
-    kids.take(limit).any(|kid| {
-        *looked += 1;
-        kid.is_some_and(|k| {
-            // SAFETY: as above.
-            unsafe { k.CachedIsOffscreen() }.is_ok_and(|b| !b.as_bool())
-                // SAFETY: as above.
-                && unsafe { k.CachedBoundingRectangle() }
-                    .is_ok_and(|r| r.left < r.right && r.top < r.bottom)
-        })
-    })
+    // SAFETY: as above.
+    let control = unsafe { elem.CachedControlType() }.ok()?;
+    u16::try_from(control.0).ok()
+}
+
+/// Whether `elem` is on screen with bounds.
+fn on_screen(elem: &IUIAutomationElement) -> bool {
+    // SAFETY: cached reads stay in this process on the same MTA thread.
+    unsafe { elem.CachedIsOffscreen() }.is_ok_and(|b| !b.as_bool())
+        // SAFETY: as above.
+        && unsafe { elem.CachedBoundingRectangle() }
+            .is_ok_and(|r| r.left < r.right && r.top < r.bottom)
 }
 
 fn cached_part(elem: &IUIAutomationElement, groups: bool) -> Option<(u16, Rect)> {
@@ -804,7 +821,7 @@ mod tests {
                 })
             };
             let read = |&i: &i32| (visible || i % 100 == 0).then_some((i as u16, Rect::default()));
-            let snapshot = walk(&0, None, children, read, |_, _, _| false, || false).unwrap();
+            let snapshot = walk(&0, None, children, read, |_| None, |_| false, || false).unwrap();
             assert!(
                 snapshot
                     .parts
@@ -823,7 +840,8 @@ mod tests {
                 None,
                 children,
                 read,
-                |_, _, _| false,
+                |_| None,
+                |_| false,
                 || {
                     checks += 1;
                     checks == 2
@@ -847,16 +865,9 @@ mod tests {
         };
         let offscreen = |id: i32| matches!(id, 1 | 2);
         let read = |&id: &i32| (!offscreen(id)).then_some((50_026, rect(0, 0, 100, 100)));
-        let shown = |&id: &i32, limit: usize, looked: &mut usize| {
-            offscreen(id)
-                && kids(&id).is_some_and(|k| {
-                    k.take(limit).any(|k| {
-                        *looked += 1;
-                        k.is_some_and(|k| !offscreen(k))
-                    })
-                })
-        };
-        let snapshot = walk(&0, None, kids, read, shown, || false).unwrap();
+        let hidden = |&id: &i32| offscreen(id).then_some(50_026);
+        let on_screen = |&id: &i32| !offscreen(id);
+        let snapshot = walk(&0, None, kids, read, hidden, on_screen, || false).unwrap();
         let parts: Vec<_> = snapshot
             .parts
             .iter()
@@ -876,51 +887,52 @@ mod tests {
             5 => Some(vec![Some(1)].into_iter()),
             _ => kids(&id),
         };
-        let deep = walk(&0, None, deep, read, shown, || false).unwrap();
+        let deep = walk(&0, None, deep, read, hidden, on_screen, || false).unwrap();
         assert_eq!(deep.parts.len(), 1);
         // Without the peek the whole page is gone.
-        let none = walk(&0, None, kids, read, |_, _, _| false, || false).unwrap();
+        let none = walk(&0, None, kids, read, |_| None, |_| false, || false).unwrap();
         assert!(none.parts.is_empty());
     }
 
     #[test]
-    fn peeks_spend_visits_the_clock_sees_and_stop_at_the_budget() {
-        // Every child but the first is offscreen, and looking at its children for one on
-        // screen costs `k` visits. The clock is still read every CLOCK_BATCH visits, and
-        // the walk spends no more than its budget.
-        for k in [1, 15, 16] {
-            let reads = Cell::new(0usize);
-            let peeked = Cell::new(0usize);
-            let checks = Cell::new(0usize);
-            let kids = |&i: &usize| (i == 0).then(|| (1..100_000).map(Some));
-            let result = walk(
-                &0,
-                None,
-                kids,
-                |&i| {
-                    reads.set(reads.get() + 1);
-                    (i == 1).then_some((1, Rect::default()))
-                },
-                |_, limit, looked| {
-                    let k = k.min(limit);
-                    *looked += k;
-                    peeked.set(peeked.get() + k);
-                    false
-                },
-                || {
-                    checks.set(checks.get() + 1);
-                    false
-                },
-            )
-            .unwrap();
-            let visits = reads.get() + peeked.get();
-            assert!(result.truncated, "k {k}");
-            assert!(visits <= MAX_VISITS, "k {k}: {visits} visits");
-            assert!(
-                checks.get() >= visits / CLOCK_BATCH,
-                "k {k}: {} checks for {visits} visits",
-                checks.get()
-            );
+    fn looks_into_offscreen_groups_spend_visits_and_stop_at_their_allowance() {
+        // Every child of the root is an offscreen Group with `k` offscreen children: the
+        // walk looks at PEEKS of those in all, then passes the rest over at a visit each.
+        for k in [1, 15, 16, 40] {
+            for groups in [1_000, 100_000] {
+                let reads = Cell::new(0usize);
+                let looked = Cell::new(0usize);
+                let checks = Cell::new(0usize);
+                let result = walk(
+                    &0usize,
+                    None,
+                    |&i: &usize| Some((0..if i == 0 { groups } else { k }).map(|n| Some(n + 1))),
+                    |_| {
+                        reads.set(reads.get() + 1);
+                        None
+                    },
+                    |_| Some(50_026),
+                    |_| {
+                        looked.set(looked.get() + 1);
+                        false
+                    },
+                    || {
+                        checks.set(checks.get() + 1);
+                        false
+                    },
+                )
+                .unwrap();
+                let visits = reads.get() + looked.get();
+                assert_eq!(looked.get(), PEEKS, "{groups} of {k}");
+                assert_eq!(visits, (groups + PEEKS).min(MAX_VISITS), "{groups} of {k}");
+                assert_eq!(result.truncated, groups + PEEKS > MAX_VISITS);
+                // One look can put a check off, never leave one out.
+                assert!(
+                    checks.get() >= visits / (CLOCK_BATCH + PEEK),
+                    "{groups} of {k}: {} checks for {visits} visits",
+                    checks.get()
+                );
+            }
         }
     }
 
@@ -940,7 +952,8 @@ mod tests {
                     })
                 },
                 |_| Some((1, Rect::default())),
-                |_, _, _| false,
+                |_| None,
+                |_| false,
                 || false,
             )
             .unwrap();
@@ -986,12 +999,21 @@ mod tests {
                 _ => (50_026, page),
             })
         };
-        let full = walk(&0, None, children, read, |_, _, _| false, || false)
+        let full = walk(&0, None, children, read, |_| None, |_| false, || false)
             .unwrap()
             .parts;
         assert_eq!(full.len(), MAX_ELEMENTS as usize);
         assert_eq!(full.last().unwrap().control, 50_026);
-        let browser = walk(&0, Some(page), children, read, |_, _, _| false, || false).unwrap();
+        let browser = walk(
+            &0,
+            Some(page),
+            children,
+            read,
+            |_| None,
+            |_| false,
+            || false,
+        )
+        .unwrap();
         assert!(!browser.truncated);
         let browser = browser.parts;
         assert_eq!(browser.len(), 4);

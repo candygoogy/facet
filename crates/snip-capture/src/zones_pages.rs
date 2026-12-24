@@ -12,11 +12,9 @@ use snip_geometry::ZoneLevel;
 use super::*;
 
 /// One recorded part.
-#[allow(dead_code)]
 pub(super) struct Part {
     pub parent: i32,
     pub control: u16,
-    pub flags: u32,
     /// Its row in the recording.
     pub row: usize,
 }
@@ -24,12 +22,12 @@ pub(super) struct Part {
 /// The recording `text` as a document node for [`edge`], and its parts, read as the page
 /// reader's walk reads it ([`crate::uia`]): offscreen parts and tooltips left out with
 /// their subtrees, at most [`crate::uia::MAX_ELEMENTS`] parts and
-/// [`crate::uia::MAX_VISITS`] visits. With `peek`, an offscreen child of a Document or of
-/// another such wrapper, one of whose first [`crate::uia::PEEK`] children is on screen with
-/// bounds, stays as a wrapper without bounds or type (a body one viewport tall whose content
-/// overflows it), each child looked at a visit.
+/// [`crate::uia::MAX_VISITS`] visits. With `peek`, an offscreen Group under a Document or
+/// under another such wrapper, one of whose first [`crate::uia::PEEK`] children is on screen
+/// with bounds, stays as a wrapper without bounds or type (a body one viewport tall whose
+/// content overflows it), each child looked at a visit, [`crate::uia::PEEKS`] in all.
 pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
-    use crate::uia::{MAX_ELEMENTS, MAX_VISITS, PEEK};
+    use crate::uia::{MAX_ELEMENTS, MAX_VISITS, PEEK, PEEKS};
     let rows: Vec<Vec<i64>> = text
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -47,7 +45,7 @@ pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
     let mut parts = Vec::new();
     // Recorded index to kept index: what the walk leaves out goes with its subtree.
     let mut kept: Vec<Option<usize>> = Vec::new();
-    let mut visits = 0usize;
+    let (mut visits, mut peeks) = (0usize, PEEKS);
     for (i, v) in rows.iter().enumerate() {
         let (parent, mut control, flags) = (v[0] as i32, v[1] as u16, v[2] as u32);
         // The first row is the page's own element, where the walk starts.
@@ -70,16 +68,18 @@ pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
         }
         let mut structure = false;
         if i > 0 && offscreen(i) {
-            let limit = PEEK.min(MAX_VISITS - visits);
+            let limit = PEEK.min(peeks).min(MAX_VISITS - visits);
             let mut looked = 0;
             let up = parent as usize;
             let shows = peek
+                && control == 50_026
                 && (up == 0 || wrapper[up] || rows[up][1] == 50_030)
                 && kids[i].iter().take(limit).any(|&k| {
                     looked += 1;
                     on_screen(&rows[k])
                 });
             visits += looked;
+            peeks -= looked;
             wrapper[i] = shows;
             if !shows {
                 kept.push(None);
@@ -128,7 +128,6 @@ pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
         parts.push(Part {
             parent: parent_kept.map_or(-1, |p| p as i32),
             control,
-            flags,
             row: i,
         });
     }
@@ -522,13 +521,10 @@ fn replay_matches_walk(text: &str) -> Result<usize, String> {
             visits.set(visits.get() + 1);
             (!offscreen(i) && rows[i][1] != 50_022).then_some((rows[i][1] as u16, Rect::default()))
         },
-        |&i, limit, looked| {
-            offscreen(i)
-                && kids[i].iter().take(limit).any(|&k| {
-                    *looked += 1;
-                    visits.set(visits.get() + 1);
-                    on_screen(&rows[k])
-                })
+        |&i| offscreen(i).then_some(rows[i][1] as u16),
+        |&k| {
+            visits.set(visits.get() + 1);
+            on_screen(&rows[k])
         },
         || false,
     )
@@ -559,69 +555,142 @@ fn the_replay_keeps_what_the_walk_keeps_in_the_recorded_pages() {
     }
 }
 
-/// A table of `rows` rows of 8 cells, 30 DIP a row, scrolled until row `first` is at the
-/// page's top: as the page reader's walk reads it, a row in view lights.
+/// One part of a made-up page for [`walked`]: its parent, type, bounds in DIP and whether
+/// its provider calls it offscreen.
+type Made = (Option<usize>, u16, [i32; 4], bool);
+
+/// `parts` (the first is the Document) as the page reader's walk reads them at `scale`: the
+/// tree of what it keeps, and the visits.
+fn walked(parts: &[Made], scale: u32) -> (ZoneTree, usize) {
+    let area = to_rect(RENDERER, scale);
+    let bounds = |r: [i32; 4]| {
+        if r == [0; 4] {
+            Rect::default()
+        } else {
+            to_rect(r, scale)
+        }
+    };
+    let mut kids: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
+    for (i, p) in parts.iter().enumerate() {
+        if let Some(q) = p.0 {
+            kids[q].push(i);
+        }
+    }
+    // The walk starts above the Document, as at the renderer's window.
+    let top = parts.len();
+    let visits = std::cell::Cell::new(0);
+    let mut read = crate::uia::walk(
+        &top,
+        None,
+        |&i| {
+            let own = if i == top { &[0][..] } else { &kids[i][..] };
+            Some(own.iter().map(|&k| Some(k)))
+        },
+        |&i| {
+            visits.set(visits.get() + 1);
+            let (_, control, rect, off) = parts[i];
+            (!off).then(|| (control, bounds(rect)))
+        },
+        |&i| parts[i].3.then_some(parts[i].1),
+        |&i| {
+            visits.set(visits.get() + 1);
+            !parts[i].3 && parts[i].2 != [0; 4]
+        },
+        || false,
+    )
+    .map_err(|_| "the walk failed")
+    .unwrap();
+    let zones = parts_from_raw(&mut read.parts, area, &[], scale, true);
+    let tree = ZoneTree::at_scale(area, zones, ZoneScale::new(scale));
+    (tree, visits.get())
+}
+
+/// `rows` rows of 8 links, 30 DIP a row, scrolled until row `first` is at the page's top,
+/// under `list` in the Document or right under the Document.
+fn long_list(rows: i32, first: i32, row: u16, list: Option<u16>) -> Vec<Made> {
+    let mut parts: Vec<Made> = vec![(None, DOCUMENT, RENDERER, false)];
+    if let Some(list) = list {
+        let bounds = [100, 80 - 30 * first, 1500, 80 + 30 * (rows - first)];
+        parts.push((Some(0), list, bounds, false));
+    }
+    let holder = parts.len() - 1;
+    for i in 0..rows {
+        let top = 80 + 30 * (i - first);
+        let off = !(80..1000).contains(&top);
+        parts.push((Some(holder), row, [100, top, 1500, top + 30], off));
+        let row = parts.len() - 1;
+        for c in 0..8 {
+            let left = 100 + 175 * c;
+            parts.push((Some(row), LINK, [left, top, left + 175, top + 30], off));
+        }
+    }
+    parts
+}
+
+/// A long list scrolled far down keeps its zones, in a Table and right under the Document,
+/// and the walk spends its allowance of looks above the plain visits at most.
 #[test]
-fn a_long_table_scrolled_far_down_keeps_its_zones() {
-    let area = to_rect(RENDERER, 100);
-    let window = to_rect([0, 0, 1600, 1000], 100);
+fn a_long_list_scrolled_far_down_keeps_its_zones() {
     for (rows, first) in [(300, 250), (1000, 950), (3000, 2900)] {
-        let mut parts = vec![
-            (None, DOCUMENT, RENDERER),
-            (
-                Some(0),
-                50_036,
-                [100, 80 - 30 * first, 1500, 80 + 30 * (rows - first)],
-            ),
-        ];
-        for i in 0..rows {
-            let top = 80 + 30 * (i - first);
-            parts.push((Some(1), DATA_ITEM, [100, top, 1500, top + 30]));
-            let row = parts.len() - 1;
-            for c in 0..8 {
-                let left = 100 + 175 * c;
-                parts.push((Some(row), DATA_ITEM, [left, top, left + 175, top + 30]));
+        for list in [None, Some(TABLE)] {
+            for row in [DATA_ITEM, 50_026] {
+                let parts = long_list(rows, first, row, list);
+                // The Document, the Table, each row, and the links of those in view.
+                let shown = parts[1..].iter().filter(|p| p.1 == LINK && !p.3).count();
+                let plain = 1 + usize::from(list.is_some()) + rows as usize + shown;
+                for scale in [100, 150, 200] {
+                    let name = format!("{rows} rows of {row} at {first} in {list:?}, {scale} %");
+                    let (tree, visits) = walked(&parts, scale);
+                    assert!(
+                        visits <= plain + crate::uia::PEEKS,
+                        "{name}: {visits} visits, {plain} without looks"
+                    );
+                    let lit = pick_at(&tree, to_point([700, 515], scale), scale).0;
+                    let link = to_rect([625, 500, 800, 530], scale);
+                    assert_eq!(lit, Some(link), "{name}");
+                }
             }
         }
-        let mut kids: Vec<Vec<usize>> = vec![Vec::new(); parts.len()];
-        for (i, p) in parts.iter().enumerate() {
-            if let Some(q) = p.0 {
-                kids[q].push(i);
+    }
+}
+
+/// An offscreen body whose content is in view is read through, also after offscreen Groups
+/// with nothing in view; a hidden toolbar is not, so the bounds its link had in the past
+/// stay off the button in view.
+#[test]
+fn only_an_offscreen_group_is_read_through() {
+    let (button, stale) = ([640, 320, 780, 366], [610, 305, 730, 390]);
+    let at = [700, 340];
+    for scale in [100, 150, 200] {
+        for before in [0, 7] {
+            let mut parts: Vec<Made> = vec![(None, DOCUMENT, RENDERER, false)];
+            for _ in 0..before {
+                parts.push((Some(0), 50_026, [0, -900, 1600, -840], true));
+                let group = parts.len() - 1;
+                for _ in 0..16 {
+                    parts.push((Some(group), LINK, [0, -900, 90, -840], true));
+                }
             }
+            parts.push((Some(0), 50_026, [0, -920, 1600, 0], true));
+            let body = parts.len() - 1;
+            parts.push((Some(body), LINK, button, false));
+            let tree = walked(&parts, scale).0;
+            let lit = pick_at(&tree, to_point(at, scale), scale).0;
+            assert_eq!(lit, Some(to_rect(button, scale)), "body, {before} before");
         }
-        let shows = |i: usize| to_rect(parts[i].2, 100).intersect(&area).is_some();
-        // The walk starts above the Document, as at the renderer's window.
-        let top = parts.len();
-        let mut read = crate::uia::walk(
-            &top,
-            None,
-            |&i| {
-                let own = if i == top { &[0][..] } else { &kids[i][..] };
-                Some(own.iter().map(|&k| Some(k)))
-            },
-            |&i| shows(i).then(|| (parts[i].1, to_rect(parts[i].2, 100))),
-            |&i, limit, looked| {
-                !shows(i)
-                    && kids[i].iter().take(limit).any(|&k| {
-                        *looked += 1;
-                        shows(k)
-                    })
-            },
-            || false,
-        )
-        .map_err(|_| "the walk failed")
-        .unwrap();
-        assert!(!read.truncated, "{rows} rows at {first}: cut short");
-        let zones = parts_from_raw(&mut read.parts, area, &[], 100, true);
-        let (tree, _) = page_tree(window, area, window, Vec::new(), zones, 100.into())
-            .map_err(|_| "no page tree")
-            .unwrap();
-        let want = to_rect([100, 80 + 30 * 14, 1500, 80 + 30 * 15], 100);
-        // The row or its cell, whichever the wheel starts at.
-        let got = pick_at(&tree, to_point([700, 515], 100), 100).0;
-        assert!(
-            got.is_some_and(|r| (r.top, r.bottom) == (want.top, want.bottom)),
-            "{rows} rows at {first}: {got:?}"
-        );
+        // UI Automation's bars, and a list.
+        for bar in [
+            50_021, 50_010, 50_017, 50_018, 50_037, 50_040, 50_009, 50_008,
+        ] {
+            let parts = [
+                (None, DOCUMENT, RENDERER, false),
+                (Some(0), BUTTON, button, false),
+                (Some(0), bar, [0; 4], true),
+                (Some(2), LINK, stale, false),
+            ];
+            let tree = walked(&parts, scale).0;
+            let lit = pick_at(&tree, to_point(at, scale), scale).0;
+            assert_eq!(lit, Some(to_rect(button, scale)), "bar {bar}");
+        }
     }
 }
