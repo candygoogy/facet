@@ -1524,50 +1524,62 @@ mod tests {
         assert!(slot.borrow().is_some());
     }
 
-    /// The switch, a row the pointer left and the opacity slider's thumb end at a frame that
-    /// shows them settled, not a step short of it until the menu's next change.
+    /// The switch, and a row the pointer left with the opacity slider's thumb it went to,
+    /// end at a frame that shows them settled, not a step short of it until the menu's next
+    /// change. Each on its own: the switch moves longest and would paint the others' ends.
     #[test]
     fn the_tray_menu_s_switch_rows_and_thumb_come_to_rest() {
         let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
         let slot = HostSlot::default();
-        snip_render::assert_last_frame_is_settled(
-            "the tray menu",
-            Duration::from_millis(600),
-            // The knob and its line off, the thumb hovered, no row still blending.
-            &(0.0, 0.0, 7.0, 0),
-            || {
-                let menu = hidden_menu(&renderer, &slot);
-                let now = {
+        // The knob, its line, the slider's thumb, how many rows still blend.
+        for (part, turned, settled) in [
+            ("the tray menu's switch", true, (0.0, 0.0, 6.0, 0)),
+            ("the tray menu's rows and thumb", false, (1.0, 1.0, 7.0, 0)),
+        ] {
+            snip_render::assert_last_frame_is_settled(
+                part,
+                Duration::from_millis(600),
+                &settled,
+                || {
+                    let menu = hidden_menu(&renderer, &slot);
+                    let mut now = Instant::now();
+                    {
+                        let mut inner = menu.shared.inner.borrow_mut();
+                        let inner = &mut *inner;
+                        inner.animate = true;
+                        inner.looks = Looks::new(true, row_pace);
+                        if turned {
+                            inner.slide_switch(true);
+                            now = inner.switch.2;
+                        } else {
+                            inner.switch.2 = now.checked_sub(SWITCH_SLIDE).unwrap();
+                            let left = inner.menu.rows[0].0;
+                            assert_ne!(left, TrayItem::PinOpacity);
+                            inner.menu.highlight = Some(left);
+                            paint(inner, now).unwrap();
+                            inner.menu.highlight = Some(TrayItem::PinOpacity);
+                            inner.stale = true;
+                        }
+                    }
+                    ((menu, (-1.0, -1.0, 0.0, usize::MAX)), now)
+                },
+                |(menu, drawn), now| {
+                    let hwnd = menu.shared.hwnd.get().unwrap();
                     let mut inner = menu.shared.inner.borrow_mut();
-                    let inner = &mut *inner;
-                    inner.animate = true;
-                    inner.looks = Looks::new(true, row_pace);
-                    let left = inner.menu.rows[0].0;
-                    assert_ne!(left, TrayItem::PinOpacity);
-                    inner.menu.highlight = Some(left);
-                    paint(inner, Instant::now()).unwrap();
-                    inner.menu.highlight = Some(TrayItem::PinOpacity);
-                    inner.slide_switch(true);
-                    inner.switch.2
-                };
-                ((menu, (1.0, 1.0, 0.0, usize::MAX)), now)
-            },
-            |(menu, drawn), now| {
-                let hwnd = menu.shared.hwnd.get().unwrap();
-                let mut inner = menu.shared.inner.borrow_mut();
-                if !needs_frame(&inner, now) {
-                    return None;
-                }
-                assert!(!tick(&mut inner, hwnd, now));
-                let thumb = inner.parts_at(now).1;
-                *drawn = (
-                    inner.switch_at(now),
-                    inner.switch_over(now, LINE_FADE),
-                    thumb,
-                    inner.looks.blending(now).count(),
-                );
-                Some(*drawn)
-            },
-        );
+                    if !needs_frame(&inner, now) {
+                        return None;
+                    }
+                    assert!(!tick(&mut inner, hwnd, now));
+                    let thumb = inner.parts_at(now).1;
+                    *drawn = (
+                        inner.switch_at(now),
+                        inner.switch_over(now, LINE_FADE),
+                        thumb,
+                        inner.looks.blending(now).count(),
+                    );
+                    Some(*drawn)
+                },
+            );
+        }
     }
 }
