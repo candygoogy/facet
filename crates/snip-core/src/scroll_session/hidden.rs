@@ -606,6 +606,11 @@ fn a_real_page_scrolls_into_one_picture() {
             }
         })
     });
+    // `SCROLL_KEEP=<folder>`: what the run saw, kept there when it does not reach the end.
+    let keep = std::env::var_os("SCROLL_KEEP").map(PathBuf::from);
+    if let Some(dir) = &keep {
+        trace::start(dir, move || truth(HWND(hwnd as *mut _)).map(|said| said.sy));
+    }
     let outcome = guarded(|| {
         live_with(
             zone,
@@ -661,6 +666,9 @@ fn a_real_page_scrolls_into_one_picture() {
         )
     });
     let took = began.elapsed();
+    if keep.is_some() {
+        trace::finish(outcome.end != End::Bottom);
+    }
     resting.store(false, std::sync::atomic::Ordering::Relaxed);
     if let Some(pointer) = pointer {
         let _ = pointer.join();

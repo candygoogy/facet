@@ -297,7 +297,13 @@ fn move_page(
         m.landed(sample.position, sample.extent - sample.position < 0.5);
     }
     let plan = m.plan(sample.position, target, f64::from(height))?;
-    page.scroll(&sample.report, plan)
+    let sent = page.scroll(&sample.report, plan);
+    #[cfg(test)]
+    trace::moved(&format!(
+        "from {} to {target}: {plan:?} {sent:?}",
+        sample.position
+    ));
+    sent
 }
 
 /// Runs one scrolling capture to its end. `emit` gets the progress; the outcome is
@@ -532,6 +538,8 @@ pub(crate) fn run(
                             stable,
                             still,
                         };
+                        #[cfg(test)]
+                        trace::seen(&sample, stable, still);
                         last = Some(sample);
                         Input::Seen(seen)
                     }
@@ -585,6 +593,8 @@ pub(crate) fn run(
                     (None, None, Some(guide)) => stitcher.push(&sample.frame, Some(guide.clone())),
                 };
                 let new = again.is_none() && behind.is_none();
+                #[cfg(test)]
+                trace::pushed(guide.as_ref(), step, new);
                 // What the stitcher waits for now, this frame included. Only a picture
                 // that shows whole is worth waiting for in place; one that is cut off by
                 // the view's end needs the next frames, not time.
@@ -1264,3 +1274,5 @@ fn live_with<F: FrameSource>(
 mod hidden;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod trace;
