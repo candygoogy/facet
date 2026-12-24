@@ -5187,7 +5187,10 @@ impl App {
             }
             return;
         }
-        self.newest_clip = self.newest_clip.max(id);
+        if id < self.newest_clip {
+            return;
+        }
+        self.newest_clip = id;
         if !self.uses_notification() {
             self.show_clip_card(id, clip, auto_save);
             return;
@@ -9835,10 +9838,15 @@ mod tests {
         }
     }
 
-    /// Two clips end while the session is locked, the first one's copy answering last: the
-    /// newer one is told of at the unlock.
+    /// Two clips end while the session is locked, the first one's copy answering last,
+    /// before the unlock or after it: the newer one is told of.
     #[test]
     fn a_late_copy_never_hides_a_newer_clip_s_notice() {
+        a_late_copy(true);
+        a_late_copy(false);
+    }
+
+    fn a_late_copy(before_the_unlock: bool) {
         let dir = app_test_path("lock-order");
         let _ = std::fs::remove_dir_all(&dir);
         let waiting: Rc<RefCell<Option<CopyDone>>> = Rc::default();
@@ -9865,9 +9873,15 @@ mod tests {
             saved("a.mp4"),
         ]);
         app.show_endings(vec![saved("b.mp4")]);
-        waiting.take().expect("the copy was asked for")(Ok(()));
+        let answer = waiting.take().expect("the copy was asked for");
+        if !before_the_unlock {
+            app.handle_event(Event::Unlocked);
+        }
+        answer(Ok(()));
         app.run_pending();
-        app.handle_event(Event::Unlocked);
+        if before_the_unlock {
+            app.handle_event(Event::Unlocked);
+        }
         let (id, _) = app.clip_card().expect("a card");
         let shown = app.clips.iter().find(|c| c.0 == id).map(|c| c.1.clone());
         assert_eq!(shown, Some(dir.join("b.mp4")));
