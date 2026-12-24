@@ -269,7 +269,7 @@ const AUTO_COPY_TIMER: usize = 0x534E_4148;
 /// flattens, reads back and encodes once, not once per stroke (a 4K picture costs several
 /// ms of this thread and a 33 MB copy each time). A new step restarts the wait; losing the
 /// activation (before any paste elsewhere) and closing copy at once.
-const AUTO_COPY_HOLD: Duration = Duration::from_millis(200);
+pub const AUTO_COPY_HOLD: Duration = Duration::from_millis(200);
 /// How long after the last wheel message a burst of them is over.
 const WHEEL_SETTLE: Duration = Duration::from_millis(120);
 /// How long a zoom from the buttons, their keys or Fit takes to glide to where it lands,

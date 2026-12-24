@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use snip_core::{Editor, EditorOptions, EditorRequest, MAX_ZOOM};
+use snip_core::{AUTO_COPY_HOLD, Editor, EditorOptions, EditorRequest, MAX_ZOOM};
 use snip_draw::Object;
 use snip_geometry::{Bitmap, Point, PointF, Rect, Size};
 use snip_render::{ControlId, FlyoutKind};
@@ -815,11 +815,12 @@ fn has_mica_and_system_caption_buttons() {
 #[test]
 #[ignore = "desktop: shows a window and uses the clipboard; run with --ignored when the user is away"]
 fn auto_copy_follows_each_undo_step() {
-    // Each finished step is on the clipboard within 50 ms; undo too; off, nothing.
+    // Each finished step is on the clipboard within 50 ms of the end of the wait that joins a
+    // run of steps; undo too; off, nothing.
     let picture = pattern(400, 300);
-    let e = shown(Arc::clone(&picture), true);
     // A picture of its own first: one left by an earlier run would pass for the copy.
     snip_output::copy_image(pattern(8, 8)).unwrap();
+    let e = shown(Arc::clone(&picture), true);
     click(&e, ControlId::Pen);
     drag(
         &e,
@@ -836,7 +837,13 @@ fn auto_copy_follows_each_undo_step() {
         "auto-copy: on the clipboard after {:.1} ms",
         took.as_secs_f64() * 1000.0
     );
-    assert!(took <= Duration::from_millis(50), "{took:?}");
+    // A window timer fires up to one clock tick (15.6 ms) late.
+    let limit = AUTO_COPY_HOLD + Duration::from_millis(16 + 50);
+    assert!(
+        took >= AUTO_COPY_HOLD / 2,
+        "{took:?}: not the held copy of this step"
+    );
+    assert!(took <= limit, "{took:?}, want at most {limit:?}");
     click(&e, ControlId::Undo);
     assert!(pump_until(Duration::from_secs(1), || {
         snip_output::read_image().is_some_and(|b| b == *picture)
