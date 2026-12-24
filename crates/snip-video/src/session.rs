@@ -222,15 +222,6 @@ impl Session {
         self.state.clone()
     }
 
-    /// The clip is open in its clip window because no Core heard of it, whatever its job
-    /// says about review: a Core that comes back is told so, and shows no notice for it.
-    pub fn opened_unheard(&mut self) -> RecState {
-        if let RecState::Finished { opened, .. } = &mut self.state {
-            *opened = true;
-        }
-        self.state.clone()
-    }
-
     /// Where the recording is.
     pub fn state(&self) -> &RecState {
         &self.state
