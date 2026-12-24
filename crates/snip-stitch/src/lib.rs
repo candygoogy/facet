@@ -96,6 +96,11 @@ struct Band {
     // A lower overlay travels with the provisional tail. It is always
     // removed by the next frame, never copied into the permanent prefix.
     trailing: Vec<Part>,
+    // Media reported in the previous view that disappeared in the new view,
+    // kept in the previous view's coordinates.
+    vanished: Vec<Part>,
+    // Moving media IDs already seen shifting with the page across two accepted views.
+    moved: Vec<u64>,
     entered: Vec<u64>,
     first_footer: bool,
     header: Option<Part>,
@@ -150,6 +155,8 @@ impl Band {
             outgoing: Vec::new(),
             fixed: Vec::new(),
             trailing: Vec::new(),
+            vanished: Vec::new(),
+            moved: Vec::new(),
             entered: Vec::new(),
             first_footer: false,
             header: None,
@@ -362,9 +369,10 @@ impl Stitcher {
                 check = self.compare(last, pixels, &band, d);
             }
             if let Err(row) = check
-                && self.shadow(last, pixels, &band, d, row - last)
+                && let Some(from) = row.checked_sub(last)
+                && self.shadow(last, pixels, &band, d, from)
             {
-                band.bottom = row - last;
+                band.bottom = from;
                 check = self.compare(last, pixels, &band, d);
             }
             match check {
@@ -983,6 +991,9 @@ impl Stitcher {
                     {
                         return None;
                     }
+                    if d > 0 || self.previous.moved.contains(&p.id) {
+                        band.moved.push(p.id);
+                    }
                 } else if old.parts.iter().any(|q| {
                     q.media && q.x == p.x && q.y == p.y && !new.parts.iter().any(|r| r.id == q.id)
                 }) {
@@ -1109,6 +1120,20 @@ impl Stitcher {
         {
             return None;
         }
+        if d > 0 || (new.position - old.position).round() == 0.0 {
+            for q in &old.parts {
+                if q.media
+                    && !self.previous.is_fixed(q.id)
+                    && !self.previous.moved.contains(&q.id)
+                    && q.y.end > 0
+                    && q.y.start < self.height as i32
+                    && !self.span(q).is_empty()
+                    && !new.parts.iter().any(|p| p.id == q.id)
+                {
+                    band.vanished.push(q.clone());
+                }
+            }
+        }
         Some(band)
     }
 
@@ -1145,9 +1170,19 @@ impl Stitcher {
         {
             return Ok(false);
         }
+        let end = band.bottom.saturating_sub(d);
+        let mut check_vanished = Vec::new();
+        for q in &band.vanished {
+            let ny_start = i64::from(q.y.start) - d as i64;
+            let ny_end = i64::from(q.y.end) - d as i64;
+            if ny_end > band.top as i64 && ny_start < end as i64 {
+                let q_top = start_row.saturating_add_signed(q.y.start as isize);
+                check_vanished.push((self.span(q), ny_start, ny_end, q_top));
+            }
+        }
         let mut detail = false;
         let mut skip = Vec::new();
-        let end = band.bottom.saturating_sub(d);
+        let mut soft = Vec::new();
         for r in band.top..end {
             let output = start_row + r + d;
             if band.first_footer && (band.bottom..self.height).contains(&output) {
@@ -1166,30 +1201,87 @@ impl Stitcher {
             {
                 skip.push(self.span(p));
             }
-            for p in &band.outgoing {
-                if r + 1 < p.y.end as usize {
-                    skip.push(self.span(p));
-                }
-            }
             skip.extend(
                 band.sides
                     .iter()
                     .filter(|(_, bottom)| r < *bottom)
                     .map(|(x, _)| x.clone()),
             );
-            skip.extend(
-                band.media
-                    .iter()
-                    .filter(|p| p.y.contains(&(r as i32)))
-                    .map(|p| self.span(p)),
-            );
+            let has_check = check_vanished
+                .iter()
+                .any(|(_, s, e, _)| *s <= r as i64 && (r as i64) < *e);
+            if !has_check {
+                for p in &band.outgoing {
+                    if r + 1 < p.y.end as usize {
+                        skip.push(self.span(p));
+                    }
+                }
+                skip.extend(
+                    band.media
+                        .iter()
+                        .filter(|p| p.y.contains(&(r as i32)))
+                        .map(|p| self.span(p)),
+                );
+            } else {
+                // Non-replacing masks (clipped boxes and top-clipped media that
+                // will never become pending) must not hide a vanished picture.
+                skip.extend(
+                    band.media
+                        .iter()
+                        .filter(|p| p.y.start >= band.top as i32 && p.y.contains(&(r as i32)))
+                        .map(|p| self.span(p)),
+                );
+                soft.clear();
+                for p in &band.outgoing {
+                    if r + 1 < p.y.end as usize {
+                        soft.push(self.span(p));
+                    }
+                }
+                soft.extend(
+                    band.media
+                        .iter()
+                        .filter(|p| p.y.start < band.top as i32 && p.y.contains(&(r as i32)))
+                        .map(|p| self.span(p)),
+                );
+                for (vx, ny_start, ny_end, _) in &check_vanished {
+                    if *ny_start <= r as i64 && (r as i64) < *ny_end {
+                        let mut i = 0;
+                        while i < soft.len() {
+                            let s = soft[i].clone();
+                            if s.end <= vx.start || vx.end <= s.start {
+                                i += 1;
+                            } else {
+                                soft.swap_remove(i);
+                                if s.start < vx.start {
+                                    soft.push(s.start..vx.start);
+                                }
+                                if vx.end < s.end {
+                                    soft.push(vx.end..s.end);
+                                }
+                            }
+                        }
+                    }
+                }
+                skip.append(&mut soft);
+            }
             skip.sort_unstable_by_key(|x| x.start);
             let mut start = 0;
             for x in skip.iter().cloned().chain(std::iter::once(stride..stride)) {
                 if start < x.start {
                     let s = start..x.start;
                     if a[s.clone()] != b[s.clone()] {
-                        return Err(start_row + r + d);
+                        let mut err = start_row + r + d;
+                        if has_check {
+                            for (vx, ny_start, ny_end, q_top) in &check_vanished {
+                                if *ny_start <= r as i64 && (r as i64) < *ny_end {
+                                    let overlap = s.start.max(vx.start)..s.end.min(vx.end);
+                                    if !overlap.is_empty() && a[overlap.clone()] != b[overlap] {
+                                        err = err.min(*q_top);
+                                    }
+                                }
+                            }
+                        }
+                        return Err(err);
                     }
                     if !detail
                         && r > band.top
