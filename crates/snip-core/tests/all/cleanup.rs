@@ -203,6 +203,16 @@ impl Sandbox {
         )
     }
 
+    /// What Core and the cleanup logged, each line with its time.
+    fn log(&self) -> String {
+        let files = std::fs::read_dir(self.dir.join("logs"))
+            .into_iter()
+            .flatten();
+        files
+            .filter_map(|f| std::fs::read_to_string(f.ok()?.path()).ok())
+            .collect()
+    }
+
     fn watched(&self) -> Vec<Option<String>> {
         WATCHED
             .iter()
@@ -307,6 +317,11 @@ fn uninstall_cleanup_ends_core_and_puts_every_value_back() {
             && notification::is_registered(&store)
     });
     assert!(applied, "Core did not make its changes: {:?}", sb.watched());
+    // The clock below is for Core's closing: on a busy PC its start can take seconds more.
+    let listens = wait_until(Duration::from_secs(20), || {
+        sb.log().contains("pipe: listening")
+    });
+    assert!(listens, "Core did not start:\n{}", sb.log());
     let pending = sb.pending();
     for id in [
         "print-screen",
@@ -317,7 +332,9 @@ fn uninstall_cleanup_ends_core_and_puts_every_value_back() {
         assert!(pending.iter().any(|p| p == id), "{id} in {pending:?}");
     }
 
+    let asked = Instant::now();
     let (status, said) = sb.cleanup();
+    let took = asked.elapsed();
     assert!(status.success(), "first run: {status}: {said}");
     let core = sb.core.as_mut().unwrap();
     let mut ended = None;
@@ -326,7 +343,11 @@ fn uninstall_cleanup_ends_core_and_puts_every_value_back() {
         ended.is_some()
     });
     // Ended by its own quit, not by force: it answered the request.
-    assert!(ended.is_some_and(|s| s.success()), "Core: {ended:?}");
+    assert!(
+        ended.is_some_and(|s| s.success()),
+        "Core: {ended:?}, the cleanup took {took:?}\n{}",
+        sb.log()
+    );
     assert_eq!(sb.pending(), Vec::<String>::new());
     assert_eq!(sb.watched(), start);
     for key in SCREENCLIP_KEYS {
