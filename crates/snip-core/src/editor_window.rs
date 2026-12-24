@@ -269,7 +269,7 @@ const AUTO_COPY_TIMER: usize = 0x534E_4148;
 /// flattens, reads back and encodes once, not once per stroke (a 4K picture costs several
 /// ms of this thread and a 33 MB copy each time). A new step restarts the wait; losing the
 /// activation (before any paste elsewhere) and closing copy at once.
-const AUTO_COPY_HOLD: Duration = Duration::from_millis(200);
+pub const AUTO_COPY_HOLD: Duration = Duration::from_millis(200);
 /// How long after the last wheel message a burst of them is over.
 const WHEEL_SETTLE: Duration = Duration::from_millis(120);
 /// How many ink chunks each frame after a zoom makes for its new scale, until all shown are
@@ -1618,7 +1618,8 @@ impl Editor {
     }
 
     /// The window rectangle (client pixels) of command-row, flyout or colour picker's bar
-    /// button `id`, or of the picker's open menu's item `id`.
+    /// button `id`, of the picker's open menu's item `id`, or of the unsaved question's
+    /// button `id` while it asks.
     pub fn control_rect(&self, id: ControlId) -> Option<Rect> {
         let s = self.state.try_borrow().ok()?;
         let bar = s
@@ -1634,7 +1635,11 @@ impl Editor {
             let items = k.bar.menu.items.iter().filter(|_| k.bar.menu_open());
             k.bar.controls.iter().chain(items).find(|c| c.id == id)
         });
-        bar.or(flyout).or(picker).map(|c| c.rect)
+        let question = s
+            .question
+            .as_ref()
+            .and_then(|q| q.bar.controls.iter().find(|c| c.id == id));
+        bar.or(flyout).or(picker).or(question).map(|c| c.rect)
     }
 
     /// The colour picker's bar, while the picker is the tool.

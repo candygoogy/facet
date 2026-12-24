@@ -8,7 +8,7 @@
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Dwm::{
-    DWM_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+    DWM_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW, DWMSBT_TABBEDWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWINDOWATTRIBUTE, DwmExtendFrameIntoClientArea,
     DwmGetWindowAttribute, DwmSetWindowAttribute,
 };
@@ -20,6 +20,8 @@ use crate::WinError;
 
 /// The value of `DWMWA_SYSTEMBACKDROP_TYPE` for Mica (`DWMSBT_MAINWINDOW`).
 pub const MICA_BACKDROP: i32 = DWMSBT_MAINWINDOW.0;
+/// Its value for Mica Alt (`DWMSBT_TABBEDWINDOW`), which the home and settings window has.
+pub const MICA_ALT_BACKDROP: i32 = DWMSBT_TABBEDWINDOW.0;
 
 fn handle(hwnd: isize) -> HWND {
     HWND(hwnd as *mut core::ffi::c_void)
@@ -69,7 +71,7 @@ pub fn set_dark_frame(hwnd: isize, dark: bool) {
 }
 
 /// The system backdrop DWM has for `hwnd` (`DWMWA_SYSTEMBACKDROP_TYPE`): [`MICA_BACKDROP`]
-/// for Mica. `None` when it cannot be read.
+/// for Mica, [`MICA_ALT_BACKDROP`] for Mica Alt. `None` when it cannot be read.
 pub fn backdrop_type(hwnd: isize) -> Option<i32> {
     let mut value = DWM_SYSTEMBACKDROP_TYPE(0);
     // SAFETY: `value` is a live local of the attribute's size (4 bytes).
