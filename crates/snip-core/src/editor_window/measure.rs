@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::*;
 use crate::win_input::hold_keys_for_tests;
+use windows::Win32::Foundation::WAIT_OBJECT_0;
 use windows::Win32::System::Threading::GetCurrentThread;
 use windows::Win32::System::Threading::WaitForSingleObject;
 use windows::Win32::System::WindowsProgramming::QueryThreadCycleTime;
@@ -602,16 +603,18 @@ fn pump_messages() {
     }
 }
 
-/// Sends one message to visible editor `e`, waiting for its frame signal and pumping.
+/// Sends one message to visible editor `e`, then paints the frame it asks for on the
+/// display's signal, as Core's loop does.
 fn drive_visible(e: &Editor, msg: u32, wp: usize, l: LPARAM) {
     let hwnd = e.state.borrow().hwnd;
-    if let Some(h) = e.frame_waits() {
-        // SAFETY: `h` is the editor swap chain's live waitable handle.
-        unsafe { WaitForSingleObject(h, 50) };
-    }
     // SAFETY: our own editor window on this thread.
     unsafe { SendMessageW(hwnd, msg, Some(WPARAM(wp)), Some(l)) };
     pump_messages();
+    if let Some(h) = e.frame_waits() {
+        // SAFETY: `h` is the editor's live frame handle.
+        let signalled = unsafe { WaitForSingleObject(h, 50) } == WAIT_OBJECT_0;
+        e.on_frame(signalled.then_some(h));
+    }
 }
 
 /// Part 1 item 7 on-screen editor trace:
@@ -778,7 +781,8 @@ fn trace_editor_on_screen() {
         if no_clipboard {
             // Hidden-desktop mode: exercise band-by-band flattening without touching the clipboard.
             let src = e.pin_source().expect("editor pin_source");
-            let renderer = Renderer::new(Backend::Hardware).unwrap();
+            // The editor's own device, as the app has it: the picture lives there.
+            let renderer = Rc::clone(&e.state.borrow().renderer);
             let mut work = snip_render::start_flatten_image(
                 &renderer,
                 &src.picture,
@@ -855,7 +859,7 @@ fn trace_editor_on_screen() {
 
         // Pin the tall picture (scaled down to fit the graphics card, as App::pin_large_from_editor does).
         let src = e.pin_source().expect("editor pin_source");
-        let renderer = Renderer::new(Backend::Hardware).unwrap();
+        let renderer = Rc::clone(&e.state.borrow().renderer);
         let flat = snip_render::flatten_image(
             &renderer,
             &src.picture,
@@ -911,9 +915,10 @@ fn trace_editor_on_screen() {
                 s.window, s.frames, s.paint_med_ms, s.paint_p95_ms, s.paint_max_ms, s.over_refresh
             );
         }
+        // Each window gets more than a hundred moves: a handful of frames measures nothing.
         assert!(
-            !summaries.is_empty() && summaries.iter().all(|s| s.frames > 0),
-            "expected traced frames in {trace_path}"
+            summaries.len() == 2 && summaries.iter().all(|s| s.frames >= 50),
+            "too few traced frames in {trace_path}"
         );
         // Median paint time must stay well inside one 240 Hz refresh (4.17 ms).
         for s in &summaries {
