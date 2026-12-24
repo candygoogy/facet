@@ -1047,6 +1047,8 @@ fn detect_full(bits: &BitImage, w: usize, h: usize, places: Option<usize>) -> Ve
         tracing::info!("qr: far more finder patterns than codes could hold; not read");
         return Vec::new();
     }
+    #[cfg(test)]
+    tests::handed_over(bits, w, h);
     snip_win::catch_panic(AssertUnwindSafe(|| {
         let mut img = PreparedImage::prepare_from_bitmap(w, h, |x, y| bits.get(x, y));
         img.detect_grids()
@@ -1513,29 +1515,93 @@ mod tests {
         BitImage { row_words, words }
     }
 
+    /// The pictures handed to `rqrr` in this process: their sizes, and how many of their rows
+    /// cross the middle of a finder pattern, counted once for each it crosses.
+    static HANDED_OVER: Mutex<Vec<((usize, usize), usize)>> = Mutex::new(Vec::new());
+
+    /// Notes that `bits` (`w`×`h`) goes to `rqrr`. Counted here from the pixels alone, by
+    /// nothing the limits under test use.
+    pub(super) fn handed_over(bits: &BitImage, w: usize, h: usize) {
+        let crossed = |y: usize| {
+            let mut runs = vec![0usize];
+            for x in 0..w {
+                if x > 0 && bits.get(x, y) != bits.get(x - 1, y) {
+                    runs.push(0);
+                }
+                *runs.last_mut().unwrap() += 1;
+            }
+            let dark = usize::from(!bits.get(0, y));
+            let finders = runs.windows(5).skip(dark).step_by(2);
+            finders
+                .filter(|r| [r[1], r[2], r[3], r[4]] == [r[0], 3 * r[0], r[0], r[0]])
+                .count()
+        };
+        let crossed = (0..h).map(crossed).sum();
+        HANDED_OVER.lock().unwrap().push(((w, h), crossed));
+    }
+
+    /// The codes in `b`, and how many pictures its search handed to `rqrr`; an error as soon
+    /// as there are more than `most`, or one shows a field of finder patterns, as `rqrr` may
+    /// take minutes over it. No clock decides, so a busy machine changes nothing.
+    fn read_counted(b: Bitmap, most: usize) -> Result<(Vec<QrHit>, usize), Vec<usize>> {
+        /// Three rows through each of the sixty finders of twenty codes.
+        const ROWS: usize = 180;
+        let size = (b.size.w as usize, b.size.h as usize);
+        let handed = || -> Vec<usize> {
+            let all = HANDED_OVER.lock().unwrap();
+            all.iter().filter(|p| p.0 == size).map(|p| p.1).collect()
+        };
+        let bad = |handed: &[usize]| handed.len() > most || handed.iter().any(|&r| r > ROWS);
+        assert!(handed().is_empty(), "{size:?} is another test's size too");
+        let read = std::thread::spawn(move || read_qr(&b));
+        while !read.is_finished() && !bad(&handed()) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let handed = handed();
+        if bad(&handed) {
+            return Err(handed);
+        }
+        Ok((read.join().unwrap(), handed.len()))
+    }
+
     /// A picture tiled with finder patterns is not handed to `rqrr`, whose time grows
     /// faster than the square of their number: the read ends at once with nothing, on the
     /// small path and the fused one, up to a whole 4K screen of them, in either polarity (the
     /// gaps between them look like finders too when inverted, each part of one huge region).
+    /// The odd sizes are this test's own.
     #[test]
     fn a_field_of_finder_patterns_is_not_read() {
-        for (w, h, module) in [
-            (320u32, 240u32, 1i32),
-            (320, 240, 3),
-            (640, 480, 2),
-            (960, 540, 3),
-            (3840, 2160, 1),
-            (3840, 2160, 2),
-            (3840, 2160, 3),
-            (3840, 2160, 5),
+        // The last number: how many polarities still go to `rqrr`. It is the inverted one, where
+        // that is quick; with pixels this small on a 4K screen it is not.
+        for (w, h, module, most) in [
+            (320u32, 241u32, 1i32, 1),
+            (320, 243, 3, 1),
+            (640, 481, 2, 1),
+            (960, 541, 3, 1),
+            (3840, 2161, 1, 0),
+            (3840, 2163, 2, 1),
+            (3840, 2165, 3, 1),
+            (3840, 2167, 5, 1),
         ] {
-            let b = finder_field(w, h, module);
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(read_qr(&b));
-            });
-            let read = rx.recv_timeout(std::time::Duration::from_secs(20));
-            assert_eq!(read.ok(), Some(Vec::new()), "{w} x {h}, {module} px");
+            let read = read_counted(finder_field(w, h, module), most);
+            eprintln!("{w} x {h}, {module} px: {read:?}");
+            assert!(
+                matches!(&read, Ok((hits, _)) if hits.is_empty()),
+                "{w} x {h}, {module} px: {read:?}"
+            );
+        }
+        // The count is taken on both paths: a picture of one code does go to `rqrr`.
+        for (w, h) in [(320u32, 247u32), (960, 547)] {
+            let mut b = Bitmap {
+                size: snip_geometry::Size { w, h },
+                bgra: vec![255; w as usize * h as usize * 4],
+            };
+            draw_code(&mut b, "https://example.com", 40, 40, 4);
+            let (hits, handed) = read_counted(b, 2).unwrap();
+            assert!(
+                hits.len() == 1 && handed > 0,
+                "{w} x {h}: {hits:?}, {handed}"
+            );
         }
     }
 

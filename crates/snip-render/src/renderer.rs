@@ -128,6 +128,8 @@ pub(crate) struct DeviceState {
     /// A device context used only to make images; Direct2D bitmaps work in every
     /// device context of the same Direct2D device.
     resources: ID2D1DeviceContext,
+    /// It is Windows' software renderer, however it was come by.
+    pub(crate) software: bool,
     lost: Cell<bool>,
     /// Pictures copied to the graphics card ([`Renderer::image`]) and read back from it
     /// ([`Target::read_back`]), for tests that count them.
@@ -185,19 +187,22 @@ impl DeviceState {
     fn on(factory: &ID2D1Factory1, d3d: ID3D11Device) -> Result<DeviceState, WinError> {
         let dxgi: IDXGIDevice = d3d.cast().map_err(win("render: IDXGIDevice"))?;
         // SAFETY: `dxgi` is a live device of this thread; the calls only read it.
-        let (d2d, resources) = unsafe {
+        let (d2d, resources, adapter) = unsafe {
             let d2d = factory
                 .CreateDevice(&dxgi)
                 .map_err(win("render: ID2D1Factory1::CreateDevice"))?;
             let resources = d2d
                 .CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)
                 .map_err(win("render: CreateDeviceContext"))?;
-            (d2d, resources)
+            let adapter = dxgi.GetAdapter().and_then(|a| a.GetDesc());
+            (d2d, resources, adapter)
         };
         Ok(DeviceState {
             d3d,
             d2d,
             resources,
+            // "Microsoft Basic Render Driver" has these two numbers on every PC.
+            software: adapter.is_ok_and(|a| (a.VendorId, a.DeviceId) == (0x1414, 0x8c)),
             lost: Cell::new(false),
             #[cfg(feature = "test-support")]
             copies: Cell::new((0, 0)),
@@ -651,8 +656,10 @@ impl Renderer {
         self.dev().mark_lost();
     }
 
-    /// An off-screen target of `size` (at least 1×1), for picture tests and painting
-    /// that is read back.
+    /// An off-screen target of `size` (at least 1×1), for picture tests and painting that is
+    /// read back. What it holds at first isn't promised: whoever paints only a part of it
+    /// clears it first ([`Painter::clear`]). On Windows' software renderer, which tests that
+    /// don't clear run on, it is emptied here.
     pub fn offscreen(&self, size: Size) -> Result<Target, WinError> {
         self.dev().check()?;
         let size = at_least_one(size);
@@ -665,6 +672,19 @@ impl Renderer {
         )?;
         // SAFETY: `bitmap` was made by `ctx` for drawing into.
         unsafe { ctx.SetTarget(&bitmap) };
+        if self.dev().software {
+            // Now and then a new bitmap there holds what was in its memory before.
+            // SAFETY: a drawing of its own on the context just made.
+            let ended = unsafe {
+                ctx.BeginDraw();
+                ctx.Clear(None);
+                ctx.EndDraw(None, None)
+            };
+            if ended.as_ref().is_err_and(|e| is_loss(e.code().0)) {
+                self.dev().mark_lost();
+            }
+            ended.map_err(win("render: EndDraw"))?;
+        }
         self.target(ctx, size, bitmap, None)
     }
 
@@ -4294,6 +4314,20 @@ mod vignette_tests {
         assert!(*light == vignette_bitmap(VIGNETTE_SIZE, 0.5, dim_edge(0.5), 1));
         r.trim_idle(0, false);
         assert!(!Rc::ptr_eq(&first, &r.vignette(center, edge)));
+    }
+}
+
+#[cfg(test)]
+mod software_tests {
+    use super::*;
+
+    /// Blurs are drawn another way on it, also when the device was made elsewhere.
+    #[test]
+    fn the_software_renderer_is_known_by_its_device() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        assert!(r.dev().software);
+        let same = Renderer::with_device(&r.dev().d3d).unwrap();
+        assert!(same.dev().software);
     }
 }
 
