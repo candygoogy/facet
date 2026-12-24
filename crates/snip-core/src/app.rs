@@ -2473,9 +2473,8 @@ pub struct App {
     /// The settings file could not be read at the start, nor since: the defaults are in use
     /// with automatic saving off, and no Windows setting is touched.
     settings_unreadable: bool,
-    /// What the settings file said when it was last read: only a change of it counts.
-    /// `None` until it could be read.
-    settings_read: Option<SettingsRead>,
+    /// It could be read, at the start or since.
+    settings_read: bool,
     /// The last read of the settings file failed.
     settings_failing: bool,
     /// The user was told so, until a good read.
@@ -2639,7 +2638,7 @@ impl App {
         let AtStart {
             settings,
             first_run_done,
-            read,
+            wrong,
             unreadable,
         } = settings_at_start(&settings_path, ran_before);
         let settings_unreadable = unreadable.is_some();
@@ -2798,7 +2797,7 @@ impl App {
             session_refused: 0,
             held: Held::default(),
             settings_unreadable,
-            settings_read: read,
+            settings_read: !settings_unreadable,
             settings_failing: false,
             unreadable_told: false,
             not_saved_told: false,
@@ -2891,9 +2890,7 @@ impl App {
             Err(e) => warn!("display notices: cannot register ({e})"),
         }
         // After the lock state is known: on the lock screen these wait too.
-        if let Some(read) = app.settings_read.clone() {
-            app.tell_wrong(&read.wrong);
-        }
+        app.tell_wrong(&wrong);
         match unreadable {
             Some(Unreadable::Broken) => app.tell_unreadable(),
             // Tried again for a second before the user hears of it.
@@ -8235,8 +8232,7 @@ impl App {
             SettingsFound::Missing if self.settings_unreadable => {
                 self.apply_reading(SettingsRead::default());
             }
-            // What is in use stays, also once Core's next choice makes the file again.
-            SettingsFound::Missing => self.settings_read = Some(SettingsRead::default()),
+            SettingsFound::Missing => {}
             SettingsFound::Failed => self.settings_failed(),
         }
         self.retry_failed_keys();
@@ -8344,9 +8340,9 @@ impl App {
     }
 
     /// The settings file read again: applied ([`App::apply`]), a wrong value left as it is in
-    /// use and named to the user once, and so is one that says what it said before
-    /// ([`SettingsRead::following`]). The first good file after one that could not be read
-    /// at the start also brings what waited for it ([`App::apply_now`]).
+    /// use and named to the user once, a choice the file did not take kept
+    /// ([`snip_settings::Writer::keeping`]). The first good file after one that could not be
+    /// read at the start also brings what waited for it ([`App::apply_now`]).
     fn apply_reading(&mut self, reading: SettingsRead) {
         self.unreadable_told = false;
         self.not_saved_told = false;
@@ -8354,24 +8350,16 @@ impl App {
             self.stop_settings_timer();
         }
         self.tell_wrong(&reading.wrong);
-        let written = self.settings_writer.take_written();
-        if let Some(read) = &mut self.settings_read {
-            written.iter().for_each(|edit| read.wrote(edit));
-        }
-        let first = self.settings_read.is_none();
-        let paused = reading.settings.general.paused;
-        let current = self.deferred.as_ref().unwrap_or(&self.settings);
-        let last_tool = current.screenshots.last_tool;
-        let new = reading.following(self.settings_read.as_ref(), current);
-        self.settings_read = Some(reading);
-        if first && self.pause_chosen {
+        let first = !std::mem::replace(&mut self.settings_read, true);
+        if std::mem::take(&mut self.pause_chosen) {
             // Chosen while the file could not be written.
             self.write_paused();
         } else if first {
-            self.set_paused(paused);
+            self.set_paused(reading.settings.general.paused);
         }
+        let new = self.settings_writer.keeping(reading, &self.settings);
         let tool = new.screenshots.last_tool;
-        if tool != last_tool {
+        if tool != self.settings.screenshots.last_tool {
             // Edited in the file: an older choice still to be written is not.
             self.tools.set_last(tool);
             self.stop_tool_timer();
@@ -8724,13 +8712,12 @@ impl App {
             return;
         }
         self.paused = paused;
-        let readable = self.settings_read.is_some();
-        self.pause_chosen |= !readable;
+        self.pause_chosen |= !self.settings_read;
         info!(paused, "pause");
         // Remembered in the settings file (`[general] paused`), so it outlasts a restart.
         self.remember(|s| s.general.paused = paused);
         // Not while it cannot be read: its first good reading writes it.
-        if readable {
+        if self.settings_read {
             self.write_paused();
         }
         if let Some(tray) = self.tray.as_mut() {
@@ -9156,8 +9143,8 @@ const SETTINGS_NOT_SAVED: &str =
 struct AtStart {
     settings: Settings,
     first_run_done: bool,
-    /// What the file said, nothing without one; `None` when it could not be read.
-    read: Option<SettingsRead>,
+    /// The keys with a wrong value ([`SettingsRead::wrong`]).
+    wrong: Vec<String>,
     unreadable: Option<Unreadable>,
 }
 
@@ -9180,7 +9167,7 @@ fn unreadable_settings(why: Unreadable) -> AtStart {
     AtStart {
         settings,
         first_run_done: true,
-        read: None,
+        wrong: Vec::new(),
         unreadable: Some(why),
     }
 }
@@ -9205,7 +9192,9 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
             return unreadable_settings(Unreadable::Refused);
         }
     };
-    let read = match text.as_deref().map(snip_settings::read) {
+    let SettingsRead {
+        settings, wrong, ..
+    } = match text.as_deref().map(snip_settings::read) {
         None => SettingsRead::default(),
         Some(Ok(r)) => r,
         Some(Err(e)) => {
@@ -9216,7 +9205,6 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
             return unreadable_settings(Unreadable::Broken);
         }
     };
-    let settings = read.settings.clone();
     let (settings, first_run_done) = match snip_settings::first_run(text.as_deref(), ran_before) {
         FirstRun::Done => (settings, true),
         FirstRun::NotDone => {
@@ -9237,7 +9225,7 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
     AtStart {
         settings,
         first_run_done,
-        read: Some(read),
+        wrong,
         unreadable: None,
     }
 }
@@ -10093,7 +10081,86 @@ mod tests {
             app.on_settings_file_changed();
         }
         assert!(app.settings.recording.microphone, "a later edit");
+
+        // Nobody could read what the file said at the refusal: the next good read counts.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        app.remember_record_sound((app.settings.recording.system_sound, false));
+        app.settings_writer.flush();
+        drop(held);
+        assert!(!app.settings.recording.microphone);
+        app.on_settings_file_changed();
+        assert!(app.settings.recording.microphone, "nothing to compare with");
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `facet.exe screenclip on` and `off` take effect at once, in the settings and in what
+    /// Windows is told, and stay with the next read of the same file.
+    #[test]
+    fn screenclip_on_and_off_take_effect_without_a_restart() {
+        let dir = app_test_path("screenclip-switch");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[general]\nfirst_run_done = true\n").unwrap();
+        let mut app = headless_app(&dir);
+        app.settings.shortcuts.always_win_shift_s = false;
+        for (switch, on) in [(Switch::On, true), (Switch::Off, false), (Switch::On, true)] {
+            app.on_command(Command::Screenclip(switch));
+            for _ in 0..2 {
+                let read = snip_settings::read(&std::fs::read_to_string(&path).unwrap());
+                let saved = read.unwrap().settings.shortcuts.always_win_shift_s;
+                let used = app.settings.shortcuts.always_win_shift_s;
+                let told = screenclip::is_registered(app.system.borrow().store.as_ref());
+                assert_eq!((saved, used, told), (on, on, on), "{switch:?}");
+                app.on_settings_file_changed();
+            }
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A choice that was saved goes with the file: one made again without the key gives the
+    /// default, whichever of the write and the removal was looked at in between.
+    #[test]
+    fn a_saved_choice_goes_with_the_file() {
+        let dir = app_test_path("saved-choice-gone");
+        let path = dir.join("settings.toml");
+        for (saw_the_write, saw_no_file) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let first_run = "[general]\nfirst_run_done = true\n";
+            std::fs::write(
+                &path,
+                format!("{first_run}[recording]\nsystem_sound = true\n"),
+            )
+            .unwrap();
+            let mut app = headless_app(&dir);
+            app.remember_record_sound((false, app.settings.recording.microphone));
+            app.settings_writer.flush();
+            if saw_the_write {
+                app.on_settings_file_changed();
+            }
+            assert!(!app.settings.recording.system_sound);
+            std::fs::remove_file(&path).unwrap();
+            if saw_no_file {
+                app.on_settings_file_changed();
+                assert!(!app.settings.recording.system_sound, "it stays in use");
+            }
+            std::fs::write(&path, first_run).unwrap();
+            app.on_settings_file_changed();
+            assert!(
+                app.settings.recording.system_sound,
+                "saw the write {saw_the_write}, saw no file {saw_no_file}"
+            );
+            drop(app);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

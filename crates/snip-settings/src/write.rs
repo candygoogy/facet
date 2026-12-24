@@ -44,14 +44,22 @@ pub enum Edit {
     },
 }
 
+/// A setting's section and key.
+pub(crate) type Key = (&'static str, &'static str);
+
 impl Edit {
+    pub(crate) fn key(&self) -> Key {
+        match self {
+            Edit::Set { section, key, .. } | Edit::Remove { section, key } => (section, key),
+        }
+    }
+
     /// Whether the value written is good, `wrong` naming the file's wrong ones
     /// ([`crate::Reading::wrong`]).
     fn reads_back(&self, wrong: &[String]) -> bool {
-        let (Edit::Set { section, key, .. } | Edit::Remove { section, key }) = self;
         !wrong
             .iter()
-            .any(|w| w == section || w.split_once('.') == Some((*section, *key)))
+            .any(|w| w == self.key().0 || w.split_once('.') == Some(self.key()))
     }
 }
 
@@ -89,21 +97,23 @@ pub fn write_values(
     edits: &[Edit],
     ok: impl Fn(&Settings) -> bool,
 ) -> Result<Settings, WriteError> {
-    write_values_with(path, edits, ok, || ())
+    write_values_with(path, edits, ok, &mut None, || ())
 }
 
 /// [`write_values`], calling `flushed` each time the temporary copy is on disk, right
-/// before the file is read again (where a test writes it from outside).
-fn write_values_with(
+/// before the file is read again (where a test writes it from outside). `said` gets what the
+/// edited keys said when the file could first be read, unless it is given.
+pub(crate) fn write_values_with(
     path: &Path,
     edits: &[Edit],
     ok: impl Fn(&Settings) -> bool,
+    said: &mut Option<Vec<Option<Value>>>,
     mut flushed: impl FnMut(),
 ) -> Result<Settings, WriteError> {
     let _lock = crate::lock::take(path);
-    let (mut tries, mut first) = (1, None);
+    let mut tries = 1;
     loop {
-        match write_once(path, edits, &ok, &mut first, &mut flushed) {
+        match write_once(path, edits, &ok, said, &mut flushed) {
             Err(e) if tries < TRIES && !matches!(e, WriteError::WouldNotRead) => {
                 tries += 1;
                 std::thread::sleep(PAUSE);
@@ -117,27 +127,22 @@ fn write_once(
     path: &Path,
     edits: &[Edit],
     ok: &impl Fn(&Settings) -> bool,
-    first: &mut Option<Vec<Option<Value>>>,
+    said: &mut Option<Vec<Option<Value>>>,
     flushed: &mut impl FnMut(),
 ) -> Result<Settings, WriteError> {
     let before = read_text(path)?;
+    let table = table_of(&before.0).ok_or(WriteError::Broken)?;
+    let says = |edit: &Edit| table.get(edit.key().0)?.get(edit.key().1).cloned();
+    let says: Vec<Option<Value>> = edits.iter().map(says).collect();
+    let newer = *said.get_or_insert_with(|| says.clone()) != says;
     let (text, settings) = edited(&before.0, edits, ok)?;
     // Skip temp-file creation, fsync, and atomic rename when the file already exists on disk
     // with identical bytes.
     if before.1 && text == before.0 {
         return Ok(settings);
     }
-    // What the edited keys said at the first try: a newer value is not replaced.
-    let table = table_of(&before.0).unwrap_or_default();
-    let says: Vec<Option<Value>> = edits
-        .iter()
-        .map(
-            |(Edit::Set { section, key, .. } | Edit::Remove { section, key })| {
-                table.get(*section)?.get(key).cloned()
-            },
-        )
-        .collect();
-    if *first.get_or_insert_with(|| says.clone()) != says {
+    // A newer value than at the first try is not replaced.
+    if newer {
         return Err(WriteError::Changed);
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -163,17 +168,14 @@ fn read_text(path: &Path) -> Result<(String, bool), WriteError> {
     }
 }
 
-/// `original` with `edits` made, and the settings it reads back as; an error when it is no
-/// TOML, an edit cannot be made alone, the result does not read back or `ok` refuses it. A
-/// wrong value elsewhere in the file stays as it is and holds nothing back.
+/// `original` with `edits` made, and the settings it reads back as; an error when an
+/// edit cannot be made alone, the result does not read back or `ok` refuses it. A wrong value
+/// elsewhere in the file stays as it is and holds nothing back.
 fn edited(
     original: &str,
     edits: &[Edit],
     ok: &impl Fn(&Settings) -> bool,
 ) -> Result<(String, Settings), WriteError> {
-    if table_of(original).is_none() {
-        return Err(WriteError::Broken);
-    }
     let mut text = original.to_owned();
     for edit in edits {
         text = with_edit(&text, edit).ok_or(WriteError::WouldNotRead)?;
@@ -233,7 +235,7 @@ fn table_of(text: &str) -> Option<Table> {
 }
 
 /// What `text` says once `edit` is made: that value changed and nothing else.
-pub(crate) fn wanted(text: &str, edit: &Edit) -> Option<Table> {
+fn wanted(text: &str, edit: &Edit) -> Option<Table> {
     let mut table = table_of(text)?;
     match edit {
         Edit::Set {
@@ -688,6 +690,7 @@ mod tests {
             &file,
             &[set("screenshots", "last_tool", "\"pen\"")],
             |_| true,
+            &mut None,
             || {
                 if once.take().is_some() {
                     std::fs::write(&file, outside).expect("outside write");
@@ -719,6 +722,7 @@ mod tests {
                 &file,
                 &edits,
                 |_| true,
+                &mut None,
                 || {
                     if once.take().is_some() {
                         std::fs::write(&file, outside).expect("outside write");
@@ -764,6 +768,7 @@ mod tests {
             &file,
             &edit,
             |_| true,
+            &mut None,
             || {
                 pass += 1;
                 std::fs::write(&file, format!("own = {pass}\n")).expect("outside write");
@@ -779,6 +784,7 @@ mod tests {
             &file,
             &edit,
             |_| true,
+            &mut None,
             || std::fs::write(&file, half).expect("outside write"),
         );
         assert_eq!(std::fs::read(&file).expect("read back"), half, "{r:?}");
