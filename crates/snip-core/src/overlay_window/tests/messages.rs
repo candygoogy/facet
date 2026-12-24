@@ -227,6 +227,7 @@ fn a_game_hides_itself(overlay: &mut Overlay) {
         .borrow_mut()
         .hidden_found(Some(snip_win::HiddenWindow {
             name: "Battlefield\u{2122} 6".to_owned(),
+            titled: true,
             pid: 7,
             hides: snip_win::Hides::Excluded,
         }));
@@ -247,8 +248,8 @@ fn a_window_hiding_itself_is_named_under_the_capture_bar_and_takes_no_clicks() {
     assert_eq!(n.message.kind, ToastKind::Problem);
     assert_eq!(
         n.message.text,
-        "Battlefield\u{2122} 6 hides itself from screenshots, so what\u{2019}s behind it shows \
-         instead"
+        "\u{201C}Battlefield\u{2122} 6\u{201D} hides itself from screenshots, so what\u{2019}s \
+         behind it shows instead"
     );
     assert_eq!((n.anchor.bar, n.anchor.side), (bar, ToastSide::Below));
     assert_eq!((n.offset, n.opacity), (0, 255));

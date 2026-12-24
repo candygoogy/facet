@@ -24,8 +24,11 @@ const PAD: f32 = 8.0;
 const GLYPH_INSET: f32 = 12.0;
 const GLYPH: f32 = 16.0;
 const GLYPH_GAP: f32 = 8.0;
-/// The label: its widest, and the space before the buttons.
+/// The label: its widest (what names where a button leads is never cut, a link's scheme and
+/// host, an email's domain, a phone number: the chip grows for it), the least an email's part
+/// before its domain keeps when it is cut, and the space before the buttons.
 const LABEL_MAX: f32 = 240.0;
+const LABEL_NAME_MIN: f32 = 48.0;
 const LABEL_GAP: f32 = 12.0;
 /// The primary button's padding each side (WinUI's ButtonPadding, 11 rounded to the grid).
 const PRIMARY_PAD: f32 = 12.0;
@@ -68,7 +71,8 @@ const ON_ACCENT_BOTTOM_LIGHT: [u8; 4] = [0x00, 0x00, 0x00, 0x66];
 pub struct Chip {
     /// Its panel.
     pub rect: Rect,
-    /// What the code says, on one line ([`snip_text::qr_label`]).
+    /// What the code says, on one line ([`snip_text::qr_label`]); a long email's part before
+    /// its domain is cut.
     pub label: String,
     /// What kind of code it is: its glyph, and how the label is coloured.
     pub kind: QrKind,
@@ -310,7 +314,8 @@ fn chip_rect(code: Rect, bounds: Rect, w: i32, h: i32, gap: i32) -> Rect {
 /// The chip of QR code `index` of `kind`, found at `code`: centred under it, above it when
 /// there is no room below, and kept inside `bounds`. Its buttons are
 /// [`ControlId::QrPrimary`] and [`ControlId::QrCopy`] of `index`, labelled by
-/// [`qr_buttons`]; the kind's glyph and `label` are shown at the left.
+/// [`qr_buttons`]; the kind's glyph and `label` are shown at the left, an email's cut before
+/// its domain where it is long ([`email_label`]).
 pub fn qr_chip(
     code: Rect,
     bounds: Rect,
@@ -321,10 +326,25 @@ pub fn qr_chip(
 ) -> Chip {
     let px = |dip: f32| dip_to_px(dip, scale_percent);
     let buttons = qr_buttons(kind);
+    let label = match kind {
+        QrKind::Email => email_label(label),
+        QrKind::Link | QrKind::Phone | QrKind::Text => label,
+    };
+    // What says where the primary button leads always fits whole, at the size the text is
+    // drawn (whole pixels): only a link's path and plain text are cut at the edge.
+    let whole = match kind {
+        QrKind::Link => {
+            let (scheme, host, _) = link_parts(&label);
+            width_at_most(scheme) + width_at_most(host)
+        }
+        QrKind::Email | QrKind::Phone => width_at_most(&label),
+        QrKind::Text => 0.0,
+    };
+    let whole = (whole * px(TEXT) as f32 / TEXT).ceil() as i32;
     let label_w = if label.is_empty() {
         0
     } else {
-        px(GLYPH_GAP) + px(text_width(&label).min(LABEL_MAX))
+        px(GLYPH_GAP) + px(text_width(&label).min(LABEL_MAX)).max(whole)
     };
     let lead = px(GLYPH_INSET) + px(GLYPH) + label_w + px(LABEL_GAP);
     let primary_w = buttons
@@ -455,6 +475,48 @@ fn text_width(text: &str) -> f32 {
             _ => 8.0,
         })
         .sum()
+}
+
+/// The most `text` can take in DIPs in Segoe UI Variable Text (or Segoe UI) at 14 DIPs: for
+/// what must not be cut. Measured, each class by its widest character.
+fn width_at_most(text: &str) -> f32 {
+    text.chars()
+        .map(|c| match c {
+            'i' | 'j' | 'l' | '.' | ',' | ':' | ';' | '\'' => 3.5,
+            ' ' | '!' | '(' | ')' | '[' | ']' | '{' | '}' | 'f' => 4.5,
+            't' | 'r' => 5.0,
+            '-' | '/' | '_' | '*' | 's' => 6.0,
+            'c' | 'k' | 'v' | 'x' | 'y' | 'z' => 7.1,
+            'a' | 'e' | 'h' | 'n' | 'u' | '$' | '0'..='9' => 8.0,
+            'b' | 'd' | 'g' | 'o' | 'p' | 'q' | '#' => 8.4,
+            'A'..='Z' if !matches!(c, 'M' | 'W') => 10.7,
+            '+' | '=' | '^' | '~' | 'w' | '…' => 10.4,
+            'm' | '&' => 12.2,
+            _ => 14.0,
+        })
+        .sum()
+}
+
+/// An email's label as its chip shows it: whole where it fits, else the part before the `@`
+/// cut with "…", so that the domain the mail goes to always shows whole.
+fn email_label(label: String) -> String {
+    if text_width(&label) <= LABEL_MAX {
+        return label;
+    }
+    let Some((name, domain)) = label.rfind('@').map(|at| label.split_at(at)) else {
+        return label;
+    };
+    let room = (LABEL_MAX - width_at_most(domain) - width_at_most("…")).max(LABEL_NAME_MIN);
+    let mut used = 0.0;
+    let mut kept = 0;
+    for c in name.chars() {
+        used += width_at_most(c.encode_utf8(&mut [0; 4]));
+        if used > room {
+            return format!("{}…{domain}", &name[..kept]);
+        }
+        kept += c.len_utf8();
+    }
+    label
 }
 
 /// The Segoe Fluent glyph of `kind`: Link, Mail, Phone, TextFont.
@@ -798,6 +860,26 @@ mod tests {
             c.primary.as_ref().map(|b| b.rect),
             laid.primary.as_ref().map(|b| b.rect.translate(dx, dy))
         );
+    }
+
+    /// A link's host is never cut: the chip grows past the usual label width to hold it,
+    /// and only the path is cut.
+    #[test]
+    fn a_long_host_fits_whole_in_its_chip() {
+        let host = "accounts.example.com.signin.oauth.session-verify.id-1830.evil.example";
+        let label = format!("https://{host}/x");
+        let code = r(0, 0, 10, 10);
+        let wide = r(0, 0, 4000, 1000);
+        let c = qr_chip(code, wide, 100, label, QrKind::Link, 0);
+        let room = c.primary.as_ref().map_or(0, |b| b.rect.left)
+            - c.rect.left
+            - (GLYPH_INSET + GLYPH + GLYPH_GAP + LABEL_GAP) as i32;
+        let need = width_at_most("https://") + width_at_most(host);
+        assert!(
+            need > LABEL_MAX,
+            "the case needs a host wider than the usual label"
+        );
+        assert!(room as f32 >= need, "room {room}, host needs {need}");
     }
 
     #[test]

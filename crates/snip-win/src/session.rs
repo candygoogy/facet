@@ -1,6 +1,6 @@
 //! When the user leaves the PC: the session locks or is disconnected, the PC goes to sleep
 //! or the display turns off. What each of Windows' messages means ([`away_reason`]), whether
-//! the session is locked now ([`session_is_locked`]), and a hidden window for a program that
+//! the session is locked now ([`session_lock`]), and a hidden window for a program that
 //! has none to hear them with ([`AwayWatch`]).
 
 use std::cell::RefCell;
@@ -14,9 +14,9 @@ use windows::Win32::System::Power::{
     UnregisterPowerSettingNotification,
 };
 use windows::Win32::System::RemoteDesktop::{
-    NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTSFreeMemory, WTSINFOEXW,
-    WTSQuerySessionInformationW, WTSRegisterSessionNotification, WTSSessionInfoEx,
-    WTSUnRegisterSessionNotification,
+    NOTIFY_FOR_THIS_SESSION, WTS_CURRENT_SESSION, WTS_SESSIONSTATE_LOCK, WTS_SESSIONSTATE_UNLOCK,
+    WTSFreeMemory, WTSINFOEXW, WTSQuerySessionInformationW, WTSRegisterSessionNotification,
+    WTSSessionInfoEx, WTSUnRegisterSessionNotification,
 };
 use windows::Win32::System::SystemServices::GUID_SESSION_DISPLAY_STATUS;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -79,6 +79,11 @@ pub fn session_display_state(lp: LPARAM) -> Option<u32> {
 
 /// Whether this session is locked, as Windows reports it now. False when it cannot tell.
 pub fn session_is_locked() -> bool {
+    session_lock() == Some(true)
+}
+
+/// Whether this session is locked, as Windows reports it now; `None` when it cannot tell.
+pub fn session_lock() -> Option<bool> {
     let mut buffer = windows::core::PWSTR::null();
     let mut bytes = 0u32;
     // SAFETY: the out-pointers are live locals; on success Windows allocates `buffer`,
@@ -93,27 +98,33 @@ pub fn session_is_locked() -> bool {
         )
     };
     if asked.is_err() || buffer.is_null() {
-        return false;
+        return None;
     }
     let locked = if (bytes as usize) >= size_of::<WTSINFOEXW>() {
         // SAFETY: Windows filled at least a WTSINFOEXW at `buffer` for WTSSessionInfoEx, and
         // the allocation is suitably aligned for it.
         let info = unsafe { &*(buffer.0 as *const WTSINFOEXW) };
-        // SAFETY: level 1 is the only level, and its union member is WTSInfoExLevel1, read
-        // only after the level is checked.
-        info.Level == 1 && locked_from_flags(unsafe { info.Data.WTSInfoExLevel1.SessionFlags })
+        (info.Level == 1)
+            // SAFETY: level 1 is the only level, and its union member is WTSInfoExLevel1,
+            // read only after the level is checked.
+            .then(|| locked_from_flags(unsafe { info.Data.WTSInfoExLevel1.SessionFlags }))
+            .flatten()
     } else {
-        false
+        None
     };
     // SAFETY: `buffer` came from WTSQuerySessionInformationW and is freed once.
     unsafe { WTSFreeMemory(buffer.0.cast()) };
     locked
 }
 
-/// `SessionFlags` of WTSINFOEX_LEVEL1_W: locked is WTS_SESSIONSTATE_LOCK; unlocked and
-/// unknown are not.
-fn locked_from_flags(flags: i32) -> bool {
-    flags as u32 == WTS_SESSIONSTATE_LOCK
+/// `SessionFlags` of WTSINFOEX_LEVEL1_W: locked, unlocked, or `None` for any other value
+/// (WTS_SESSIONSTATE_UNKNOWN).
+fn locked_from_flags(flags: i32) -> Option<bool> {
+    match flags as u32 {
+        WTS_SESSIONSTATE_LOCK => Some(true),
+        WTS_SESSIONSTATE_UNLOCK => Some(false),
+        _ => None,
+    }
 }
 
 /// Asks Windows for lock, unlock and disconnect notices (`WM_WTSSESSION_CHANGE`) to `hwnd`,
@@ -278,7 +289,6 @@ mod tests {
 
     use std::rc::Rc;
 
-    use windows::Win32::System::RemoteDesktop::WTS_SESSIONSTATE_UNLOCK;
     use windows::Win32::UI::WindowsAndMessaging::{
         IsWindowVisible, PBT_APMRESUMEAUTOMATIC, SendMessageW, WTS_SESSION_UNLOCK,
     };
@@ -289,10 +299,13 @@ mod tests {
     /// the display every 30 s (2026-11-26). Windows reports the state in `SessionFlags`.
     #[test]
     fn session_flags_tell_locked_from_unlocked() {
-        assert!(locked_from_flags(WTS_SESSIONSTATE_LOCK as i32));
-        assert!(!locked_from_flags(WTS_SESSIONSTATE_UNLOCK as i32));
-        // Unknown (WTS_SESSIONSTATE_UNKNOWN, -1): treated as unlocked, as before.
-        assert!(!locked_from_flags(-1));
+        assert_eq!(locked_from_flags(WTS_SESSIONSTATE_LOCK as i32), Some(true));
+        assert_eq!(
+            locked_from_flags(WTS_SESSIONSTATE_UNLOCK as i32),
+            Some(false)
+        );
+        // WTS_SESSIONSTATE_UNKNOWN: each caller decides what that counts as.
+        assert_eq!(locked_from_flags(-1), None);
     }
 
     /// The notices reach the watch's own hidden window as Windows sends them.

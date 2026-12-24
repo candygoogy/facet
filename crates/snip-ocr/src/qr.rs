@@ -1,5 +1,6 @@
 //! QR code reading with `rqrr`.
 
+use std::collections::{HashMap, HashSet};
 use std::mem::MaybeUninit;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Mutex, PoisonError};
@@ -21,6 +22,20 @@ const PARALLEL_MIN_ROWS: usize = 32;
 /// Number of horizontal stripes in the fused parallel threshold pass (matches
 /// `snip_win::split_background`'s 4 threads: caller + 3 helpers).
 const PARALLEL_STRIPES: usize = 4;
+
+/// The most finder patterns (a code's three corner marks) a picture may show for `rqrr` to
+/// be run on it: twenty codes. `rqrr` tries every pair of finders that line up, copying the
+/// whole picture for each try, so a picture tiled with finders would hold the recognition
+/// thread for minutes; with this many at most, its worst case stays around a second.
+pub(crate) const MAX_FINDERS: usize = 60;
+
+/// The most `rqrr` may paint while it looks for finder patterns, in whole pictures: it
+/// paints each dark region a possible finder touches to measure it, remembers 251 of them,
+/// and paints a forgotten one back and again. A page of text costs a few pictures.
+const MAX_PAINTED: u64 = 40;
+
+/// How many dark regions `rqrr` remembers at a time.
+const REGIONS_KEPT: usize = 251;
 
 /// The QR codes in `b`, with their rectangles in `b`'s pixels. On large pictures the normal
 /// and inverted passes (for light codes on a dark background) run in parallel, preferring the
@@ -1023,8 +1038,15 @@ fn threshold_both_parallel(
 
 /// Runs `rqrr` over the full-size binarised image `bits`. Feeding the full frame preserves
 /// `rqrr`'s perspective refinement (which scales adjustments by current translation terms, so
-/// cropping or shifting the origin can lose marginal codes or shift their bounds).
-fn detect_full(bits: &BitImage, w: usize, h: usize) -> Vec<QrHit> {
+/// cropping or shifting the origin can lose marginal codes or shift their bounds). `places` is
+/// how many places along its rows look like a finder, if they are counted: with few, `rqrr`
+/// can neither take many finders nor forget (and paint again) any region, whatever they are.
+fn detect_full(bits: &BitImage, w: usize, h: usize, places: Option<usize>) -> Vec<QrHit> {
+    let few = places.is_some_and(|n| n <= MAX_FINDERS);
+    if !few && !Regions::of(bits, w, h).cheap(w, h) {
+        tracing::info!("qr: far more finder patterns than codes could hold; not read");
+        return Vec::new();
+    }
     snip_win::catch_panic(AssertUnwindSafe(|| {
         let mut img = PreparedImage::prepare_from_bitmap(w, h, |x, y| bits.get(x, y));
         img.detect_grids()
@@ -1048,62 +1070,236 @@ fn read_qr_parallel(bgra: &[u8], w: usize, h: usize) -> Option<Vec<QrHit>> {
     let (bits0, hits0, bits1, hits1) = threshold_both_parallel(bgra, w, h)?;
     let hits = match (hits0 >= 3, hits1 >= 3) {
         (false, false) => Vec::new(),
-        (true, false) => detect_full(&bits0, w, h),
-        (false, true) => detect_full(&bits1, w, h),
+        (true, false) => detect_full(&bits0, w, h, Some(hits0)),
+        (false, true) => detect_full(&bits1, w, h, Some(hits1)),
         (true, true) => {
             let normal = Mutex::new(None);
             let inverted = Mutex::new(None);
             let _ = snip_win::split_background(2, &|i| {
                 if i == 0 {
                     *normal.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(detect_full(&bits0, w, h));
+                        Some(detect_full(&bits0, w, h, Some(hits0)));
                 } else {
                     *inverted.lock().unwrap_or_else(PoisonError::into_inner) =
-                        Some(detect_full(&bits1, w, h));
+                        Some(detect_full(&bits1, w, h, Some(hits1)));
                 }
             });
             let h0 = normal
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner)
-                .unwrap_or_else(|| detect_full(&bits0, w, h));
+                .unwrap_or_else(|| detect_full(&bits0, w, h, Some(hits0)));
             if !h0.is_empty() {
                 h0
             } else {
                 inverted
                     .into_inner()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .unwrap_or_else(|| detect_full(&bits1, w, h))
+                    .unwrap_or_else(|| detect_full(&bits1, w, h, Some(hits1)))
             }
         }
     };
     Some(hits)
 }
 
-/// The codes `rqrr` finds in `luma` (`w`×`h`), each luma value XORed with `flip` first.
+/// The codes `rqrr` finds in `luma` (`w`×`h`), each luma value XORed with `flip` first:
+/// the picture binarised as the fused path does it, then [`detect_full`].
 fn read_pass(luma: &[u8], w: usize, h: usize, flip: u8) -> Vec<QrHit> {
-    // `rqrr` reads pixels it did not make; should it panic on one, that pass finds nothing
-    // instead of taking the recognition thread down. `catch_panic` also tells Core's crash
-    // handler that this panic is handled, so Core is not restarted for it.
-    snip_win::catch_panic(AssertUnwindSafe(|| {
-        let mut thresh = AdaptiveThreshold::new(w);
-        let mut img = PreparedImage::prepare_from_bitmap(w, h, |x, y| {
-            if x == 0 {
-                thresh.threshold_row(&luma[y * w..(y + 1) * w], y, flip);
+    let row_words = w.div_ceil(64);
+    let mut words = vec![0u64; row_words * h];
+    let mut thresh = AdaptiveThreshold::new(w);
+    for (y, out) in words.chunks_exact_mut(row_words).enumerate() {
+        thresh.threshold_row(&luma[y * w..(y + 1) * w], y, flip);
+        for (x, &black) in thresh.row_black.iter().enumerate() {
+            out[x >> 6] |= u64::from(black) << (x & 63);
+        }
+    }
+    detect_full(&BitImage { row_words, words }, w, h, None)
+}
+
+/// Calls `run(start, len, black)` for each run of one colour in row `y` of `bits`
+/// (`w` wide), left to right; uniform words are skipped whole.
+fn row_runs(bits: &BitImage, y: usize, w: usize, mut run: impl FnMut(usize, usize, bool)) {
+    let row = &bits.words[y * bits.row_words..(y + 1) * bits.row_words];
+    let mut start = 0usize;
+    let mut black = row.first().is_some_and(|w0| w0 & 1 != 0);
+    let mut x = 0usize;
+    while x < w {
+        let word = row[x >> 6];
+        let bit = x & 63;
+        let uniform = if black { u64::MAX } else { 0 };
+        if bit == 0 && word == uniform && x + 64 <= w {
+            x += 64;
+            continue;
+        }
+        // The next pixel of the other colour in this word, if any.
+        let other = (word ^ uniform) >> bit;
+        if other == 0 {
+            x = (x - bit + 64).min(w);
+            continue;
+        }
+        let next = (x + other.trailing_zeros() as usize).min(w);
+        if next >= w {
+            break;
+        }
+        run(start, next - start, black);
+        start = next;
+        black = !black;
+        x = next;
+    }
+    if w > start {
+        run(start, w - start, black);
+    }
+}
+
+/// The dark regions of a picture, and the places in it where `rqrr` looks for a finder: what
+/// tells how much work a read is before it starts, as nothing can stop it once it runs.
+struct Regions {
+    /// Each region's joined ones ([`Regions::root`]), and the pixels of each.
+    parent: Vec<u32>,
+    pixels: Vec<u64>,
+    /// In the order `rqrr` comes to them, each 1:1:3:1:1 of dark and light along a row: the
+    /// regions of its first, middle and last dark run.
+    places: Vec<[u32; 3]>,
+}
+
+/// What a read costs `rqrr` until it has its finders.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Work {
+    /// The finders it takes.
+    finders: usize,
+    /// The pixels it paints.
+    painted: u64,
+}
+
+impl Regions {
+    /// The regions of `bits` (`w`×`h`), joined up, down, left and right.
+    fn of(bits: &BitImage, w: usize, h: usize) -> Regions {
+        let mut all = Regions {
+            parent: Vec::new(),
+            pixels: Vec::new(),
+            places: Vec::new(),
+        };
+        // The dark runs of the row above and of this one: start, end, region.
+        let mut above: Vec<(usize, usize, u32)> = Vec::new();
+        let mut here: Vec<(usize, usize, u32)> = Vec::new();
+        for y in 0..h {
+            here.clear();
+            let mut lengths = [0usize; 5];
+            let mut seen = 0usize;
+            let mut i = 0usize;
+            row_runs(bits, y, w, |start, len, black| {
+                lengths.rotate_left(1);
+                lengths[4] = len;
+                seen += 1;
+                if !black {
+                    return;
+                }
+                let end = start + len;
+                while i < above.len() && above[i].1 <= start {
+                    i += 1;
+                }
+                let mut region = None;
+                let mut k = i;
+                while k < above.len() && above[k].0 < end {
+                    let up = all.root(above[k].2);
+                    region = Some(region.map_or(up, |r| all.join(r, up)));
+                    k += 1;
+                }
+                let region = region.unwrap_or_else(|| {
+                    let new = u32::try_from(all.parent.len()).unwrap_or(u32::MAX);
+                    all.parent.push(new);
+                    all.pixels.push(0);
+                    new
+                });
+                all.pixels[region as usize] += len as u64;
+                here.push((start, end, region));
+                if seen >= 5
+                    && test_11311(&lengths)
+                    && let [.., a, b, c] = here[..]
+                {
+                    all.places.push([a.2, b.2, c.2]);
+                }
+            });
+            std::mem::swap(&mut above, &mut here);
+        }
+        all
+    }
+
+    fn root(&mut self, mut i: u32) -> u32 {
+        while self.parent[i as usize] != i {
+            let up = self.parent[self.parent[i as usize] as usize];
+            self.parent[i as usize] = up;
+            i = up;
+        }
+        i
+    }
+
+    fn join(&mut self, a: u32, b: u32) -> u32 {
+        let (a, b) = (self.root(a), self.root(b));
+        if a == b {
+            return a;
+        }
+        let (kept, gone) = (a.min(b), a.max(b));
+        self.parent[gone as usize] = kept;
+        self.pixels[kept as usize] += std::mem::take(&mut self.pixels[gone as usize]);
+        kept
+    }
+
+    /// Whether `rqrr` reads the `w`×`h` picture within [`MAX_FINDERS`] and [`MAX_PAINTED`].
+    fn cheap(&mut self, w: usize, h: usize) -> bool {
+        let most = Work {
+            finders: MAX_FINDERS,
+            painted: MAX_PAINTED * (w * h) as u64,
+        };
+        let work = self.work(most);
+        work.finders <= most.finders && work.painted <= most.painted
+    }
+
+    /// What finding the finders costs `rqrr`, its own steps gone through on the regions
+    /// (`is_capstone` and `get_region` in its source), up to just past `most`.
+    fn work(&mut self, most: Work) -> Work {
+        let mut work = Work {
+            finders: 0,
+            painted: 0,
+        };
+        // The regions remembered, each with when it was last looked at; those taken as a
+        // finder's ring are never measured again.
+        let mut kept: HashMap<u32, usize> = HashMap::new();
+        let mut taken: HashSet<u32> = HashSet::new();
+        for now in 0..self.places.len() {
+            if work.finders > most.finders || work.painted > most.painted {
+                break;
             }
-            thresh.row_black[x]
-        });
-        img.detect_grids()
-            .into_iter()
-            .filter_map(|grid| {
-                let (_, text) = grid.decode().ok()?;
-                Some(QrHit {
-                    text,
-                    rect: bounds(&grid.bounds, w, h),
-                })
-            })
-            .collect()
-    }))
-    .unwrap_or_default()
+            let [left, stone, ring] = self.places[now].map(|r| self.root(r));
+            for region in [ring, stone] {
+                if taken.contains(&region) {
+                    continue;
+                }
+                if !kept.contains_key(&region) {
+                    if kept.len() >= REGIONS_KEPT
+                        && let Some(old) = kept.iter().min_by_key(|&(_, at)| *at).map(|(r, _)| *r)
+                    {
+                        kept.remove(&old);
+                        if !taken.contains(&old) {
+                            work.painted += self.pixels[old as usize];
+                        }
+                    }
+                    work.painted += self.pixels[region as usize];
+                }
+                kept.insert(region, now);
+            }
+            if left != ring || ring == stone || taken.contains(&ring) || taken.contains(&stone) {
+                continue;
+            }
+            let share = self.pixels[stone as usize] * 100 / self.pixels[ring as usize].max(1);
+            if share > 10 && share < 70 {
+                taken.insert(ring);
+                work.finders += 1;
+                work.painted += 2 * self.pixels[ring as usize];
+            }
+        }
+        work
+    }
 }
 
 /// The rectangle around a code's four corners, kept inside the `w`×`h` picture.
@@ -1257,6 +1453,176 @@ mod tests {
                     let want = f * (s - 1) / s;
                     assert_eq!(got, want, "decay64 mismatch s={s} f={f}");
                 }
+            }
+        }
+    }
+
+    /// A white picture tiled with finder patterns of `module` pixels a module, two
+    /// modules apart.
+    fn finder_field(w: u32, h: u32, module: i32) -> Bitmap {
+        let mut b = Bitmap {
+            size: snip_geometry::Size { w, h },
+            bgra: vec![255; w as usize * h as usize * 4],
+        };
+        let pitch = 9 * module;
+        let mut square = |x0: i32, y0: i32, side: i32, grey: u8| {
+            for y in y0..(y0 + side).min(h as i32) {
+                for x in x0..(x0 + side).min(w as i32) {
+                    let i = (y as usize * w as usize + x as usize) * 4;
+                    b.bgra[i..i + 3].fill(grey);
+                }
+            }
+        };
+        for y in (0..h as i32).step_by(pitch as usize) {
+            for x in (0..w as i32).step_by(pitch as usize) {
+                square(x, y, 7 * module, 0);
+                square(x + module, y + module, 5 * module, 255);
+                square(x + 2 * module, y + 2 * module, 3 * module, 0);
+            }
+        }
+        b
+    }
+
+    /// `text`'s code drawn dark on `b` at (`left`, `top`), `module` pixels a module.
+    fn draw_code(b: &mut Bitmap, text: &str, left: usize, top: usize, module: usize) {
+        let code = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium).unwrap();
+        let n = code.size() as usize;
+        for y in 0..n * module {
+            for x in 0..n * module {
+                if code.get_module((x / module) as i32, (y / module) as i32) {
+                    let i = ((top + y) * b.size.w as usize + left + x) * 4;
+                    b.bgra[i..i + 3].fill(0);
+                }
+            }
+        }
+    }
+
+    /// The binarised picture the fused path would hand `rqrr`, normal polarity.
+    fn bits_of(b: &Bitmap) -> BitImage {
+        let (w, h) = (b.size.w as usize, b.size.h as usize);
+        let luma = bgra_to_luma(&b.bgra);
+        let row_words = w.div_ceil(64);
+        let mut words = vec![0u64; row_words * h];
+        let mut thresh = AdaptiveThreshold::new(w);
+        for (y, out) in words.chunks_exact_mut(row_words).enumerate() {
+            thresh.threshold_row(&luma[y * w..(y + 1) * w], y, 0);
+            for (x, &black) in thresh.row_black.iter().enumerate() {
+                out[x >> 6] |= u64::from(black) << (x & 63);
+            }
+        }
+        BitImage { row_words, words }
+    }
+
+    /// A picture tiled with finder patterns is not handed to `rqrr`, whose time grows
+    /// faster than the square of their number: the read ends at once with nothing, on the
+    /// small path and the fused one, up to a whole 4K screen of them, in either polarity (the
+    /// gaps between them look like finders too when inverted, each part of one huge region).
+    #[test]
+    fn a_field_of_finder_patterns_is_not_read() {
+        for (w, h, module) in [
+            (320u32, 240u32, 1i32),
+            (320, 240, 3),
+            (640, 480, 2),
+            (960, 540, 3),
+            (3840, 2160, 1),
+            (3840, 2160, 2),
+            (3840, 2160, 3),
+            (3840, 2160, 5),
+        ] {
+            let b = finder_field(w, h, module);
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(read_qr(&b));
+            });
+            let read = rx.recv_timeout(std::time::Duration::from_secs(20));
+            assert_eq!(read.ok(), Some(Vec::new()), "{w} x {h}, {module} px");
+        }
+    }
+
+    /// Real layouts are still read whole: a 4K screen with twelve codes of several sizes
+    /// in rows and columns (36 finders), and finders are counted one per corner mark.
+    #[test]
+    fn a_screen_of_many_codes_is_still_read() {
+        // What `rqrr` alone finds on the binarised picture, as Facet read it before the cap.
+        let rqrr_alone = |bits: &BitImage, w: usize, h: usize| -> Vec<String> {
+            let mut img = PreparedImage::prepare_from_bitmap(w, h, |x, y| bits.get(x, y));
+            let mut t: Vec<String> = img
+                .detect_grids()
+                .into_iter()
+                .filter_map(|g| g.decode().ok().map(|(_, t)| t))
+                .collect();
+            t.sort();
+            t
+        };
+        let texts_of = |hits: Vec<QrHit>| -> Vec<String> {
+            let mut t: Vec<String> = hits.into_iter().map(|q| q.text).collect();
+            t.sort();
+            t
+        };
+        // A full-HD screen with three codes of different sizes, as a page shows them; then
+        // a 4K screen with twelve, staggered.
+        type Layout = (u32, u32, Vec<(usize, usize, usize)>);
+        let layouts: [Layout; 2] = [
+            (
+                1920,
+                1080,
+                vec![(140, 160, 4), (900, 300, 6), (1500, 620, 3)],
+            ),
+            (
+                3840,
+                2160,
+                (0..12)
+                    .map(|i| {
+                        let (row, col) = (i / 4, i % 4);
+                        (
+                            120 + col * 900 + row * 37,
+                            120 + row * 680 + col * 53,
+                            [3, 4, 6, 8][col],
+                        )
+                    })
+                    .collect(),
+            ),
+        ];
+        for (w, h, codes) in layouts {
+            let mut b = Bitmap {
+                size: snip_geometry::Size { w, h },
+                bgra: vec![255; w as usize * h as usize * 4],
+            };
+            let mut texts = Vec::new();
+            for (i, &(x, y, module)) in codes.iter().enumerate() {
+                let text = format!("https://example.com/sheet/{i}");
+                draw_code(&mut b, &text, x, y, module);
+                texts.push(text);
+            }
+            texts.sort();
+            let bits = bits_of(&b);
+            let most = Work {
+                finders: usize::MAX,
+                painted: u64::MAX,
+            };
+            let counted = Regions::of(&bits, w as usize, h as usize)
+                .work(most)
+                .finders;
+            // Three finders a code; a pattern in a code's data that looks like one may count
+            // too, but no more than one a code, so these stay well under the cap.
+            let n = codes.len();
+            assert!(
+                (3 * n..=4 * n).contains(&counted) && counted < MAX_FINDERS,
+                "{w}x{h}: {counted} finders counted for {n} codes"
+            );
+            // The cap takes nothing away: the read finds what `rqrr` alone finds.
+            let alone = rqrr_alone(&bits, w as usize, h as usize);
+            let ours = texts_of(detect_full(&bits, w as usize, h as usize, None));
+            assert_eq!(ours, alone, "{w}x{h}");
+            let read = texts_of(read_qr(&b));
+            eprintln!(
+                "{w}x{h}: {n} codes, {counted} finders, rqrr alone reads {}, read_qr {}",
+                alone.len(),
+                read.len()
+            );
+            assert!(alone.iter().all(|t| read.contains(t)), "{w}x{h}: {read:?}");
+            if n <= 3 {
+                assert_eq!(read, texts, "{w}x{h}");
             }
         }
     }

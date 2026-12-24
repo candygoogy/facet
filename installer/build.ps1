@@ -393,6 +393,10 @@ try {
     if (-not (Test-Path -LiteralPath $setup -PathType Leaf)) {
         throw "ISCC did not write $setup"
     }
+    # snip.iss asks for the 64-bit loader (UseSetupLdr=x64): the machine field of the PE header.
+    $bytes = [System.IO.File]::ReadAllBytes($setup)
+    $machine = [BitConverter]::ToUInt16($bytes, [BitConverter]::ToInt32($bytes, 0x3C) + 4)
+    if ($machine -ne 0x8664) { throw ('{0} is not a 64-bit program (machine 0x{1:X4})' -f $setup, $machine) }
     Write-Host "Setup: $setup"
 }
 catch {

@@ -1326,6 +1326,9 @@ pub struct Painter<'a> {
     /// in drawing coordinates: blurs are worked out over it, as one painting of it works
     /// them out, and only drawn here ([`Painter::set_band_of`]).
     band_of: Option<snip_geometry::Rect>,
+    /// The size of the bitmap being painted into instead of the target, inside
+    /// [`Painter::offscreen`]: what is skipped as unseen is measured against it.
+    offscreen_size: Option<snip_geometry::Size>,
 }
 
 impl<'a> Painter<'a> {
@@ -1370,7 +1373,22 @@ impl<'a> Painter<'a> {
             layers: 0,
             surface: surface.is_some(),
             band_of: None,
+            offscreen_size: None,
         }
+    }
+
+    /// What can be seen of the painting, in pixels of what is painted into: the innermost
+    /// clip, or all of the target (or of the bitmap of [`Painter::offscreen`]).
+    fn seen(&self) -> RectF {
+        self.clips.last().unwrap_or_else(|| {
+            let s = self.offscreen_size.unwrap_or_else(|| self.target.size());
+            RectF {
+                left: 0.0,
+                top: 0.0,
+                right: s.w as f32,
+                bottom: s.h as f32,
+            }
+        })
     }
 
     /// This painting is the part of the painting of `whole` (drawing coordinates) that its
@@ -2226,13 +2244,7 @@ impl<'a> Painter<'a> {
         }
         let sx = (dest.right - dest.left) / src.width() as f32;
         let sy = (dest.bottom - dest.top) / src.height() as f32;
-        let size = self.target.size();
-        let shown = self.clips.last().unwrap_or(RectF {
-            left: 0.0,
-            top: 0.0,
-            right: size.w as f32,
-            bottom: size.h as f32,
-        });
+        let shown = self.seen();
         let dev = Rc::clone(&self.target.dev);
         let old = self.transform;
         self.set_transform([
@@ -2574,13 +2586,7 @@ impl<'a> Painter<'a> {
     /// The pixels painting can show now, in the painter's coordinates: the clip of
     /// [`Painter::clip`], or else the whole target, rounded outwards. `None` when empty.
     pub(crate) fn area_shown(&self) -> Option<Rect> {
-        let s = self.target.size();
-        let t = self.clips.last().unwrap_or(RectF {
-            left: 0.0,
-            top: 0.0,
-            right: s.w as f32,
-            bottom: s.h as f32,
-        });
+        let t = self.seen();
         let m = self.transform;
         if m[0].abs() < f32::EPSILON || m[3].abs() < f32::EPSILON {
             return None;
@@ -2938,7 +2944,10 @@ mod obscure;
 pub use acrylic::Backdrop;
 pub(crate) use acrylic::{Recipe, ShadowLayer, Under, clear_of_outline};
 pub(crate) use ink::InkCache;
-pub(crate) use obscure::{Obscured, Scratch, input_area, paint_obscured, paint_rect, pixel_rect};
+pub(crate) use obscure::{
+    Averaged, Obscured, Scratch, cells_around, fits_one_bitmap, input_area, paint_obscured,
+    paint_rect, pieces, pixel_rect,
+};
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

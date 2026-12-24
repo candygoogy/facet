@@ -450,7 +450,12 @@ impl State {
         // own.
         match &session.mode {
             SessionMode::Snip { quick_markup, .. } => {
-                self.last_choices = Some((session.bar.mode, *quick_markup));
+                // Scrolling is picked for one capture. Its part is picked as a rectangle,
+                // but that is not a mode the user chose: what the next capture starts
+                // with stays as it was.
+                if !session.bar.scrolling() {
+                    self.last_choices = Some((session.bar.mode, *quick_markup));
+                }
             }
             SessionMode::Record { .. }
             | SessionMode::Extractor {
@@ -1051,6 +1056,8 @@ pub(super) fn fades_out(
         && how == Closing::User
         && match result {
             OverlayResult::SaveAs(..) => false,
+            // The windows must be gone before the first frame of the page is taken.
+            OverlayResult::Scroll(..) => false,
             OverlayResult::Record(..) => record_fades,
             _ => true,
         }

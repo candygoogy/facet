@@ -5,6 +5,9 @@
 //! lives under `HKCU\Software\snip-test\<tag>`, and Core runs headless (no key, no window,
 //! no tray). No copy touches the user's own registry values, settings, journal or Core: the
 //! pipe and the single instance are the data folder's own.
+//!
+//! A release build of facet.exe ignores `SNIP_TEST_REGISTRY`: these tests then fail before
+//! they start it ([`test_command`]), and say so.
 
 // A test program: unwrapping is how it reports failure.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -13,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use snip_win::test_copy::{KeptApartBy, refusal, test_command};
 use snip_win::{Journal, Store, TestRegistryStore};
 use snip_win::{notification, screenclip};
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -147,6 +151,16 @@ fn subkey(key: &str) -> &str {
     key.strip_prefix(r"HKCU\").unwrap_or(key)
 }
 
+/// The facet.exe these tests start says what it was built with, whatever this test program
+/// was: a release one is refused before it starts. Reads the program, never runs it.
+#[test]
+fn only_a_debug_facet_exe_is_started_on_the_test_registry() {
+    let facet = std::fs::read(EXE).unwrap();
+    assert_eq!(refusal(&facet, KeptApartBy::DataFolder), None);
+    let refused = refusal(&facet, KeptApartBy::TestRegistry);
+    assert_eq!(refused.is_none(), cfg!(debug_assertions), "{refused:?}");
+}
+
 /// A data folder and a test registry key of their own; both go when dropped, with any copy
 /// still running.
 struct Sandbox {
@@ -178,7 +192,8 @@ impl Sandbox {
 
     /// [`Sandbox::command`], for the program at `exe`.
     fn command_at(&self, exe: &Path, args: &[&str]) -> Command {
-        let mut c = Command::new(exe);
+        let mut c =
+            test_command(exe, KeptApartBy::TestRegistry).unwrap_or_else(|why| panic!("{why}"));
         c.args(args)
             .env("SNIP_DATA_DIR", &self.dir)
             .env("SNIP_TEST_REGISTRY", &self.tag)
@@ -201,6 +216,16 @@ impl Sandbox {
             out.status,
             String::from_utf8_lossy(&out.stdout).into_owned(),
         )
+    }
+
+    /// What Core and the cleanup logged, each line with its time.
+    fn log(&self) -> String {
+        let files = std::fs::read_dir(self.dir.join("logs"))
+            .into_iter()
+            .flatten();
+        files
+            .filter_map(|f| std::fs::read_to_string(f.ok()?.path()).ok())
+            .collect()
     }
 
     fn watched(&self) -> Vec<Option<String>> {
@@ -307,6 +332,11 @@ fn uninstall_cleanup_ends_core_and_puts_every_value_back() {
             && notification::is_registered(&store)
     });
     assert!(applied, "Core did not make its changes: {:?}", sb.watched());
+    // The clock below is for Core's closing: on a busy PC its start can take seconds more.
+    let listens = wait_until(Duration::from_secs(20), || {
+        sb.log().contains("pipe: listening")
+    });
+    assert!(listens, "Core did not start:\n{}", sb.log());
     let pending = sb.pending();
     for id in [
         "print-screen",
@@ -317,7 +347,9 @@ fn uninstall_cleanup_ends_core_and_puts_every_value_back() {
         assert!(pending.iter().any(|p| p == id), "{id} in {pending:?}");
     }
 
+    let asked = Instant::now();
     let (status, said) = sb.cleanup();
+    let took = asked.elapsed();
     assert!(status.success(), "first run: {status}: {said}");
     let core = sb.core.as_mut().unwrap();
     let mut ended = None;
@@ -326,7 +358,11 @@ fn uninstall_cleanup_ends_core_and_puts_every_value_back() {
         ended.is_some()
     });
     // Ended by its own quit, not by force: it answered the request.
-    assert!(ended.is_some_and(|s| s.success()), "Core: {ended:?}");
+    assert!(
+        ended.is_some_and(|s| s.success()),
+        "Core: {ended:?}, the cleanup took {took:?}\n{}",
+        sb.log()
+    );
     assert_eq!(sb.pending(), Vec::<String>::new());
     assert_eq!(sb.watched(), start);
     for key in SCREENCLIP_KEYS {

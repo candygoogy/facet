@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::num::NonZero;
 use std::sync::{Arc, OnceLock, mpsc};
 
-use snip_geometry::{Bitmap, Rect, RectF, Size};
+use snip_geometry::{Bitmap, PointF, Rect, RectF, Size};
 use snip_text::{Line, Recognised, Word};
 use snip_win::WinError;
 use windows::Graphics::Imaging::{
@@ -293,7 +293,7 @@ fn recognise_prepared_with(
         .map_err(failed("OcrEngine::RecognizeAsync"))?
         .join()
         .map_err(failed("ocr: recognition"))?;
-    read_result(&result).map_err(failed("ocr: reading the result"))
+    read_result(&result, bitmap).map_err(failed("ocr: reading the result"))
 }
 
 /// Drops this thread's engine, if it has one; the next recognition makes another.
@@ -386,8 +386,14 @@ fn prepare(b: &Bitmap, tile: &Tile, max_side: u32) -> Result<Prepared, OcrError>
     })
 }
 
-/// The lines and words of `result`.
-fn read_result(result: &OcrResult) -> windows::core::Result<Recognised> {
+/// The lines and words of `result`, read from `bitmap`, each where it stands in it.
+fn read_result(result: &OcrResult, bitmap: &SoftwareBitmap) -> windows::core::Result<Recognised> {
+    // No angle at all is no turn.
+    let angle = result.TextAngle().and_then(|a| a.Value()).unwrap_or(0.0) as f32;
+    let centre = PointF {
+        x: bitmap.PixelWidth()? as f32 / 2.0,
+        y: bitmap.PixelHeight()? as f32 / 2.0,
+    };
     let lines = result.Lines()?;
     let mut out = Recognised {
         lines: Vec::with_capacity(lines.Size().unwrap_or(0) as usize),
@@ -399,12 +405,16 @@ fn read_result(result: &OcrResult) -> windows::core::Result<Recognised> {
             let r = w.BoundingRect()?;
             words.push(Word {
                 text: w.Text()?.to_string_lossy(),
-                rect: RectF {
-                    left: r.X,
-                    top: r.Y,
-                    right: r.X + r.Width,
-                    bottom: r.Y + r.Height,
-                },
+                rect: turned(
+                    RectF {
+                        left: r.X,
+                        top: r.Y,
+                        right: r.X + r.Width,
+                        bottom: r.Y + r.Height,
+                    },
+                    angle,
+                    centre,
+                ),
             });
         }
         if !words.is_empty() {
@@ -412,6 +422,34 @@ fn read_result(result: &OcrResult) -> windows::core::Result<Recognised> {
         }
     }
     Ok(out)
+}
+
+/// The upright rectangle around `r` turned clockwise by `degrees` about `centre`. The
+/// recogniser gives its words where they would stand if the picture's text were level, and
+/// takes a single short word for a tilted one at times: without this a word could be tens of
+/// pixels from its box, and a blur over it would not hide it from "Copy all text".
+fn turned(r: RectF, degrees: f32, centre: PointF) -> RectF {
+    if degrees == 0.0 {
+        return r;
+    }
+    let (sin, cos) = degrees.to_radians().sin_cos();
+    let (mx, my) = (
+        (r.left + r.right) / 2.0 - centre.x,
+        (r.top + r.bottom) / 2.0 - centre.y,
+    );
+    let (x, y) = (
+        centre.x + mx * cos - my * sin,
+        centre.y + mx * sin + my * cos,
+    );
+    let (hw, hh) = ((r.right - r.left) / 2.0, (r.bottom - r.top) / 2.0);
+    let w = hw * cos.abs() + hh * sin.abs();
+    let h = hw * sin.abs() + hh * cos.abs();
+    RectF {
+        left: x - w,
+        top: y - h,
+        right: x + w,
+        bottom: y + h,
+    }
 }
 
 /// A Windows bitmap holding the part `src` of `b`, which must lie inside `b`, with `margin`

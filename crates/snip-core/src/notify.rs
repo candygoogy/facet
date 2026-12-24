@@ -13,7 +13,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Size};
@@ -199,6 +199,41 @@ pub struct Notice {
     /// A recording's notice: then `capture` is its number, and `note` and `picture` are not
     /// used.
     pub clip: Option<ClipNotice>,
+}
+
+/// The picture of `n`'s notification as a PNG, empty for none. The notice of a failure has
+/// none, a clip's neither: what failed may be the very drawing that covers a part of a capture.
+fn notice_png(n: &Notice) -> Vec<u8> {
+    match &n.clip {
+        None if matches!(
+            n.note,
+            PreviewNote::CopyFailed | PreviewNote::SaveFailed { .. }
+        ) =>
+        {
+            Vec::new()
+        }
+        None => hero_png(&hero_picture(&n.picture)),
+        // The helper's thumbnail, framed as a capture's picture is, with a play badge.
+        Some(ClipNotice::Saved {
+            thumbnail: Some(t),
+            warning: None,
+            ..
+        }) => std::fs::read(t)
+            .ok()
+            .and_then(|b| snip_output::encode::decode_png(&b))
+            .map(|b| {
+                let mut hero = hero_picture(&b);
+                let badge = Instant::now();
+                draw_play_badge(&mut hero);
+                debug!(
+                    us = badge.elapsed().as_micros() as u64,
+                    "notification: play badge drawn"
+                );
+                hero_png(&hero)
+            })
+            .unwrap_or_default(),
+        Some(_) => Vec::new(),
+    }
 }
 
 /// The toast XML for `n`, from the run `session`, with the picture file `image` (none when
@@ -494,13 +529,16 @@ pub trait Notifier {
     /// still on screen leave it, so none covers the overlay (the picture keeps them); they
     /// stay in the notification centre. Returns at once.
     fn hide_banners(&mut self, _why: &'static str) {}
-    /// The session locked (`true`) or unlocked: a notice on its way to Windows waits for the
-    /// unlock, since Windows shows notifications on the lock screen. Returns at once.
-    fn hold(&mut self, _locked: bool) {}
+    /// What its notices pass on their way to Windows, for the window that hears of a lock
+    /// first ([`Gate::heard`]).
+    fn gate(&self) -> Option<Arc<Gate>> {
+        None
+    }
 }
 
-/// Hands back, from the notifier's thread, a notice Windows refused to show, so its capture
-/// gets the corner card.
+/// Hands back, from the notifier's thread, a notice that did not go to Windows: Windows
+/// refused it (the notifier is unavailable from then on), or the session locked since the
+/// notice was given, or may have. Core decides what becomes of it.
 pub type RefusedSink = Box<dyn Fn(Notice) + Send>;
 
 /// Makes the [`Notifier`] at Core's start, for the data folder and the run's session name;
@@ -523,7 +561,8 @@ pub fn windows_notifier() -> NotifierFactory {
 }
 
 enum Job {
-    Show(Notice),
+    /// With the gate's lock count as the notice was given ([`Gate::locks`]).
+    Show(Notice, u64),
     Withdraw(u64),
     /// The banners on screen leave it; the log's word for why.
     HideBanners(&'static str),
@@ -542,40 +581,69 @@ struct WindowsNotifier {
     gate: Arc<Gate>,
 }
 
-/// Where the worker's notice waits while the session is locked.
+/// The last look before a notice goes to Windows, which shows notifications on the lock
+/// screen: only a session known to be unlocked, and not locked since the notice was given,
+/// lets it through. Nothing waits here.
 #[derive(Default)]
-struct Gate {
-    state: Mutex<GateState>,
-    changed: Condvar,
+pub struct Gate(Mutex<GateState>);
+
+#[derive(Default)]
+struct GateState {
+    locked: bool,
+    /// How many locks were heard of.
+    locks: u64,
+    /// Core ends: nothing more is shown.
+    ending: bool,
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-enum GateState {
-    #[default]
-    Open,
-    /// The session is locked.
-    Held,
-    /// Core ends: what still waits is not shown.
-    Ending,
+/// What becomes of a notice at the [`Gate`].
+#[derive(Debug, PartialEq, Eq)]
+enum Pass {
+    Go,
+    /// Back to Core ([`RefusedSink`]).
+    Back,
+    Ended,
 }
 
 impl Gate {
-    fn set(&self, to: GateState) {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if *state != GateState::Ending {
-            *state = to;
-        }
-        self.changed.notify_all();
+    fn state(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Waits while the session is locked; whether the notice may go to Windows now.
-    fn pass(&self) -> bool {
-        let state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        let state = self
-            .changed
-            .wait_while(state, |s| *s == GateState::Held)
-            .unwrap_or_else(PoisonError::into_inner);
-        *state != GateState::Ending
+    /// The session locked or unlocked: Windows' message as it arrives, ahead of Core's own
+    /// handling, or its answer to Core.
+    pub fn heard(&self, locked: bool) {
+        let mut s = self.state();
+        s.locks += u64::from(locked && !s.locked);
+        s.locked = locked;
+    }
+
+    /// Whether Windows' last word was a lock (tests).
+    #[cfg(test)]
+    pub(crate) fn is_shut(&self) -> bool {
+        self.state().locked
+    }
+
+    fn locks(&self) -> u64 {
+        self.state().locks
+    }
+
+    fn end(&self) {
+        self.state().ending = true;
+    }
+
+    /// Whether a notice given at the lock count `locks` may go. `lock_now` asks Windows, as
+    /// the message of a lock may still be on its way, and a lock heard of meanwhile counts.
+    fn pass(&self, locks: u64, lock_now: impl FnOnce() -> Option<bool>) -> Pass {
+        let unlocked = lock_now() == Some(false);
+        let s = self.state();
+        if s.ending {
+            Pass::Ended
+        } else if unlocked && !s.locked && s.locks == locks {
+            Pass::Go
+        } else {
+            Pass::Back
+        }
     }
 }
 
@@ -631,7 +699,8 @@ impl Notifier for WindowsNotifier {
     }
 
     fn show(&mut self, notice: Notice) {
-        self.send(Job::Show(notice));
+        let locks = self.gate.locks();
+        self.send(Job::Show(notice, locks));
     }
 
     fn withdraw(&mut self, capture: u64) {
@@ -642,12 +711,8 @@ impl Notifier for WindowsNotifier {
         self.send(Job::HideBanners(why));
     }
 
-    fn hold(&mut self, locked: bool) {
-        self.gate.set(if locked {
-            GateState::Held
-        } else {
-            GateState::Open
-        });
+    fn gate(&self) -> Option<Arc<Gate>> {
+        Some(Arc::clone(&self.gate))
     }
 }
 
@@ -655,7 +720,7 @@ impl Drop for WindowsNotifier {
     fn drop(&mut self) {
         // The worker clears this run's notifications once its inbox closes; a Windows call
         // that hangs does not hold Core's exit past the wait.
-        self.gate.set(GateState::Ending);
+        self.gate.end();
         self.jobs = None;
         let _ = self.ended.recv_timeout(EXIT_WAIT);
     }
@@ -694,9 +759,9 @@ impl Worker {
         let mut banners = Banners::new();
         while let Ok(job) = inbox.recv() {
             match job {
-                Job::Show(notice) => {
+                Job::Show(notice, locks) => {
                     let capture = notice.capture;
-                    if let Some(shown) = self.show(&toasts, notice) {
+                    if let Some(shown) = self.show(&toasts, notice, locks) {
                         banners.shown(capture, Instant::now(), shown);
                     }
                 }
@@ -725,30 +790,10 @@ impl Worker {
 
     /// Shows `n`'s notification; the notification shown, for its banner to be taken off
     /// the screen later ([`Banners`]).
-    fn show(&self, toasts: &Toasts, n: Notice) -> Option<Shown> {
+    fn show(&self, toasts: &Toasts, n: Notice, locks: u64) -> Option<Shown> {
         let capture = n.capture;
         let started = Instant::now();
-        let png = match &n.clip {
-            None => hero_png(&hero_picture(&n.picture)),
-            // The helper's thumbnail, framed as a capture's picture is, with a play badge.
-            Some(ClipNotice::Saved {
-                thumbnail: Some(t), ..
-            }) => std::fs::read(t)
-                .ok()
-                .and_then(|b| snip_output::encode::decode_png(&b))
-                .map(|b| {
-                    let mut hero = hero_picture(&b);
-                    let badge = Instant::now();
-                    draw_play_badge(&mut hero);
-                    debug!(
-                        us = badge.elapsed().as_micros() as u64,
-                        "notification: play badge drawn"
-                    );
-                    hero_png(&hero)
-                })
-                .unwrap_or_default(),
-            Some(_) => Vec::new(),
-        };
+        let png = notice_png(&n);
         let path = picture_path(&self.data_dir, &self.session, n.capture);
         let written = !png.is_empty()
             && path
@@ -771,12 +816,22 @@ impl Worker {
             state = user_notification_state();
         }
         let waited_ms = ms_since(started) - built_ms;
-        if !self.gate.pass() {
-            return None;
-        }
+        let mut pass = Pass::Go;
+        let last = || {
+            pass = self.gate.pass(locks, snip_win::session_lock);
+            pass == Pass::Go
+        };
         let shown = Instant::now();
-        match toasts.show_kept(&xml, &n.capture.to_string()) {
-            Ok(kept) => {
+        match toasts.show_kept(&xml, &n.capture.to_string(), last) {
+            Ok(None) => {
+                info!(capture, ?pass, "notification: not shown");
+                let _ = std::fs::remove_file(&path);
+                if pass == Pass::Back {
+                    (self.on_refused)(n);
+                }
+                None
+            }
+            Ok(Some(kept)) => {
                 info!(
                     capture = n.capture,
                     built_ms,
@@ -1449,22 +1504,83 @@ mod tests {
 
     use snip_win::SaveFailure;
 
-    /// A notice already with the notifier's thread at the lock waits there for the unlock,
-    /// and is dropped when Core ends first.
+    /// Only a session known to be unlocked lets a notice through, and no lock since the
+    /// notice was given, not even one heard of while Windows is asked.
     #[test]
-    fn a_notice_on_its_way_waits_for_the_unlock() {
-        for (then, shown) in [(GateState::Open, true), (GateState::Ending, false)] {
-            let gate = Arc::new(Gate::default());
-            assert!(gate.pass());
-            gate.set(GateState::Held);
-            let (tx, rx) = mpsc::channel();
-            let theirs = Arc::clone(&gate);
-            let waiting = std::thread::spawn(move || tx.send(theirs.pass()));
-            assert!(rx.recv_timeout(Duration::from_millis(50)).is_err());
-            gate.set(then);
-            assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(shown));
-            let _ = waiting.join();
-        }
+    fn a_notice_passes_only_while_the_session_is_known_to_be_unlocked() {
+        let gate = Gate::default();
+        assert_eq!(gate.pass(0, || Some(false)), Pass::Go);
+        assert_eq!(gate.pass(0, || Some(true)), Pass::Back);
+        assert_eq!(gate.pass(0, || None), Pass::Back);
+        let locks = |unlocks: bool| {
+            gate.heard(true);
+            if unlocks {
+                gate.heard(false);
+            }
+            Some(false)
+        };
+        assert_eq!(gate.pass(0, || locks(false)), Pass::Back);
+        assert_eq!(gate.pass(1, || Some(false)), Pass::Back, "still locked");
+        gate.heard(false);
+        assert_eq!(gate.pass(1, || Some(false)), Pass::Go);
+        assert_eq!(gate.pass(1, || locks(true)), Pass::Back);
+        gate.end();
+        assert_eq!(gate.pass(2, || Some(false)), Pass::Ended);
+    }
+
+    /// A failure's notification has no picture, whatever its capture holds.
+    #[test]
+    fn a_failure_s_notification_has_no_picture() {
+        let has = |note| {
+            !notice_png(&Notice {
+                capture: 1,
+                note,
+                auto_save: true,
+                picture: Arc::new(Bitmap::new(Size { w: 4, h: 4 })),
+                copied_at: None,
+                clip: None,
+            })
+            .is_empty()
+        };
+        assert!(has(PreviewNote::None));
+        assert!(!has(PreviewNote::CopyFailed));
+        assert!(!has(PreviewNote::SaveFailed {
+            reason: "full".to_owned(),
+            kind: SaveFailure::DiskFull,
+        }));
+    }
+
+    /// A clip's notice shows its picture, unless it says that something went wrong.
+    #[test]
+    fn a_clip_s_failure_notification_has_no_picture() {
+        let dir = std::env::current_exe()
+            .expect("test program path")
+            .with_file_name("snip-core-clip-picture");
+        std::fs::create_dir_all(&dir).expect("scratch folder");
+        let thumbnail = dir.join("clip.png");
+        let png = snip_output::encode_png(&Bitmap::new(Size { w: 64, h: 36 }));
+        std::fs::write(&thumbnail, png).expect("the picture");
+        let has = |warning| {
+            !notice_png(&Notice {
+                capture: 1,
+                note: PreviewNote::None,
+                auto_save: false,
+                picture: Arc::new(Bitmap::new(Size { w: 1, h: 1 })),
+                copied_at: None,
+                clip: Some(ClipNotice::Saved {
+                    path: dir.join("clip.mp4"),
+                    thumbnail: Some(thumbnail.clone()),
+                    warning,
+                }),
+            })
+            .is_empty()
+        };
+        assert!(has(None));
+        assert!(!has(Some(snip_render::ClipWarning::new(
+            crate::record_flow::COPY_FAILED_TITLE,
+            crate::record_flow::COPY_FAILED,
+        ))));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

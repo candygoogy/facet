@@ -517,12 +517,35 @@ pub fn decodable(w: u32, h: u32) -> bool {
     w > 0 && h > 0 && bytes.is_some_and(|n| n <= MAX_DECODED_BYTES)
 }
 
+/// The most pixels a picture pasted from outside (the clipboard) may have: Facet's own
+/// tallest picture, a scrolling capture's 30,000 rows, at the width of a 5K monitor
+/// (153.6 million pixels, 614 MB decoded). Checked from the header, before anything is
+/// allocated or decoded: a small file cannot make Facet fill a gibibyte.
+pub const MAX_PASTED_PIXELS: u64 = 5_120 * 30_000;
+
+/// Whether a picture of `w` by `h` pixels pasted from outside may be decoded: it is
+/// [`decodable`] and has at most [`MAX_PASTED_PIXELS`].
+pub fn pastable(w: u32, h: u32) -> bool {
+    decodable(w, h) && u64::from(w) * u64::from(h) <= MAX_PASTED_PIXELS
+}
+
 /// A PNG of any colour type, as a premultiplied bitmap. `None` if it does not decode.
 ///
 /// One buffer, one pass: the rows are decoded straight into the bitmap's own buffer and
 /// turned into premultiplied BGRA where they lie (backwards for fewer than 4 bytes a pixel,
 /// so no pixel is overwritten before it is read); opaque pixels only swap red and blue.
 pub fn decode_png(bytes: &[u8]) -> Option<Bitmap> {
+    decode_png_if(bytes, decodable)
+}
+
+/// [`decode_png`] of a PNG from outside (the clipboard): `None`, before anything is
+/// allocated, when its header claims more than [`pastable`] allows.
+pub fn decode_pasted_png(bytes: &[u8]) -> Option<Bitmap> {
+    decode_png_if(bytes, pastable)
+}
+
+/// [`decode_png`], refusing from the header alone a picture whose size `fits` rejects.
+fn decode_png_if(bytes: &[u8], fits: fn(u32, u32) -> bool) -> Option<Bitmap> {
     // The default limit (64 MiB) is below a picture spanning several 4K monitors.
     let limits = png::Limits { bytes: 1 << 30 };
     let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), limits);
@@ -531,7 +554,7 @@ pub fn decode_png(bytes: &[u8]) -> Option<Bitmap> {
     // png's limits leave out the output buffer, sized from the header alone.
     let (w, h) = (reader.info().width, reader.info().height);
     let len = reader.output_buffer_size()?;
-    if !decodable(w, h) || len as u64 > MAX_DECODED_BYTES {
+    if !fits(w, h) || len as u64 > MAX_DECODED_BYTES {
         return None;
     }
     // Zeroed by the system as it is first touched, not by a pass of its own.

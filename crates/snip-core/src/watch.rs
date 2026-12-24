@@ -1,7 +1,9 @@
-//! Watches the settings file's folder and reports a change 100 ms after the last change
-//! notification, so an editor's several writes give one re-read.
+//! Watches the settings file and reports a change 100 ms after the last change notification
+//! of its folder, so an editor's several writes give one re-read. What happens to the other
+//! files there, such as the writer's own temporary, is not reported.
 
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -18,6 +20,29 @@ use windows::core::PCWSTR;
 /// The quiet time after the last notification before the change is reported.
 const SETTLE: Duration = Duration::from_millis(100);
 
+/// The settings file as last seen: what it holds, or why that could not be read.
+struct Seen {
+    file: PathBuf,
+    holds: Result<Vec<u8>, ErrorKind>,
+}
+
+impl Seen {
+    fn new(file: &Path) -> Seen {
+        Seen {
+            file: file.to_path_buf(),
+            holds: std::fs::read(file).map_err(|e| e.kind()),
+        }
+    }
+
+    /// Whether the file holds something else than at the last look; one that is there and
+    /// cannot be read may.
+    fn changed(&mut self) -> bool {
+        let now = std::fs::read(&self.file).map_err(|e| e.kind());
+        let before = std::mem::replace(&mut self.holds, now);
+        before != self.holds || !matches!(self.holds, Ok(_) | Err(ErrorKind::NotFound))
+    }
+}
+
 /// The watching thread. Dropping it stops the thread.
 pub struct SettingsWatcher {
     /// The stop event, as a number so it can cross threads.
@@ -28,15 +53,16 @@ pub struct SettingsWatcher {
 }
 
 impl SettingsWatcher {
-    /// Starts watching `folder` (not its subfolders). `on_change` runs on the watching
-    /// thread once the folder has been quiet for 100 ms after a change, receiving a flag
-    /// that turns `true` as soon as the watcher is being dropped. `None` when the folder
-    /// cannot be watched.
+    /// Starts watching `file`. `on_change` runs on the watching thread once it has changed
+    /// and its folder has been quiet for 100 ms, receiving a flag that turns `true` as soon
+    /// as the watcher is being dropped. `None` when the folder cannot be watched.
     pub fn start(
-        folder: &Path,
+        file: &Path,
         on_change: impl Fn(&AtomicBool) + Send + 'static,
     ) -> Option<SettingsWatcher> {
-        let name: Vec<u16> = folder
+        let mut seen = Seen::new(file);
+        let name: Vec<u16> = file
+            .parent()?
             .as_os_str()
             .to_string_lossy()
             .encode_utf16()
@@ -69,7 +95,11 @@ impl SettingsWatcher {
             .name("snip-settings-watch".into())
             .spawn(move || {
                 let (change, stop) = (HANDLE(change_n as *mut _), HANDLE(stop_n as *mut _));
-                watch(change, stop, &thread_stopping, &on_change);
+                watch(change, stop, &thread_stopping, &mut || {
+                    if seen.changed() {
+                        on_change(&thread_stopping);
+                    }
+                });
                 // SAFETY: the notification handle is this thread's alone from here.
                 let _ = unsafe { FindCloseChangeNotification(change) };
             });
@@ -106,7 +136,7 @@ impl Drop for SettingsWatcher {
 }
 
 /// The watching loop: waits for a change, then for 100 ms without one, then reports.
-fn watch(change: HANDLE, stop: HANDLE, stopping: &AtomicBool, on_change: &dyn Fn(&AtomicBool)) {
+fn watch(change: HANDLE, stop: HANDLE, stopping: &AtomicBool, on_change: &mut dyn FnMut()) {
     let handles = [stop, change];
     let settle_ms = u32::try_from(SETTLE.as_millis()).unwrap_or(100);
     loop {
@@ -132,7 +162,7 @@ fn watch(change: HANDLE, stop: HANDLE, stopping: &AtomicBool, on_change: &dyn Fn
         if stopping.load(Ordering::Acquire) {
             return;
         }
-        on_change(stopping);
+        on_change();
     }
 }
 
@@ -144,5 +174,50 @@ trait Offset {
 impl Offset for windows::Win32::Foundation::WAIT_EVENT {
     fn offset(self, n: u32) -> Self {
         windows::Win32::Foundation::WAIT_EVENT(self.0 + n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    /// Only the settings file's own changes count, each once: not the writer's temporary
+    /// beside it, which comes and goes with a write the file does not take.
+    #[test]
+    fn only_a_change_of_the_file_itself_counts() {
+        let dir = std::env::current_exe()
+            .expect("test program path")
+            .with_file_name("snip-core-watch-seen");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch folder");
+        let (file, tmp) = (dir.join("settings.toml"), dir.join("settings.toml.1-0.tmp"));
+        std::fs::write(&file, "a").expect("seed");
+        let mut seen = Seen::new(&file);
+        std::fs::write(&tmp, "ab").expect("temporary");
+        assert!(!seen.changed());
+        std::fs::rename(&tmp, &file).expect("replaced");
+        assert!(seen.changed() && !seen.changed());
+        // As long as the old one, and as old: a copy put back does that.
+        let written = std::fs::metadata(&file).and_then(|m| m.modified());
+        std::fs::write(&tmp, "cd").expect("temporary");
+        let opened = std::fs::File::options().write(true).open(&tmp);
+        opened
+            .and_then(|f| f.set_modified(written?))
+            .expect("the old time");
+        std::fs::rename(&tmp, &file).expect("replaced");
+        assert!(seen.changed() && !seen.changed());
+        // One that cannot be read may say anything, and so may the next that can.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&file)
+            .expect("held");
+        assert!(seen.changed() && seen.changed());
+        drop(held);
+        assert!(seen.changed() && !seen.changed());
+        std::fs::remove_file(&file).expect("removed");
+        assert!(seen.changed() && !seen.changed());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -48,7 +48,7 @@ use snip_geometry::{
     Bitmap, Handle, Layout, Monitor, MonitorId, Point, PointF, Rect, RectF, Region, Size, dip_to_px,
 };
 use snip_ocr::Done;
-use snip_output::{ClipError, Kind, SaveOutcome};
+use snip_output::{ClipError, ClipTicket, Kind, SaveOutcome};
 use snip_render::window::transient::{primary_work_area, work_area_for};
 use snip_render::window::{
     frame_client_size, frame_outer_for, frame_scale, mica_or_solid, register_frame_class,
@@ -109,7 +109,7 @@ use crate::picker::{BarKey, bar_again, bar_key, copy_format, show_colour};
 use crate::scan_state::{self, AfterScan, QuickRedact, ScanState, remove_redactions_at};
 use crate::text_actions::{
     DRAG_TO_SELECT, QrClick, TextActions, TextSink, TextState, chip_of, message_text, qr_click,
-    redaction_kind, remove_all_redactions, status_kind,
+    qr_hidden, redacted_rects, redaction_kind, remove_all_redactions, status_kind,
 };
 use crate::tool_memory::ToolMemory;
 use crate::vblank_guard;
@@ -347,6 +347,8 @@ const MK_MBUTTON: usize = 0x0010;
 pub(crate) const SAVE_FAILED: &str = "Couldn\u{2019}t save that image.";
 /// See [`SAVE_FAILED`]: `ErrorCopyToClipboard`.
 const COPY_FAILED: &str = "Couldn\u{2019}t copy that image.";
+/// As the two above, for "Pin to screen".
+const PIN_FAILED: &str = "Couldn\u{2019}t pin that image.";
 /// See [`SAVE_FAILED`]: `ErrorSomethingWentWrong` (the automatic copy of an
 /// edit could not make its picture).
 const SOMETHING_WENT_WRONG: &str = "Something went wrong.";
@@ -761,6 +763,8 @@ struct State {
     ink: Option<InkTrail>,
     auto: AutoCopy,
     auto_copy: bool,
+    /// When the step the automatic copy shows was made: what was copied since stays.
+    auto_ticket: ClipTicket,
     /// The automatic copy's picture on its way back from the graphics card, taken without
     /// waiting at a later message or [`COPY_TIMER`] ([`State::poll_copy`]).
     copy_back: Option<Flattening>,
@@ -889,6 +893,14 @@ struct State {
     scan_glow: Option<(Instant, Option<Instant>)>,
 }
 
+/// The number of the QR code chip `c` is for.
+fn chip_index(c: &Chip) -> usize {
+    match c.copy.id {
+        ControlId::QrCopy(i) => usize::from(i),
+        _ => usize::MAX,
+    }
+}
+
 /// Scan text on the editor's picture. The words themselves are the
 /// window's [`TextActions`]'.
 #[derive(Default)]
@@ -904,16 +916,19 @@ struct Scan {
     chips_overflow: bool,
     /// Reused across pans and zoom steps. Codes first, then the words.
     obstacles: Vec<Rect>,
+    /// The codes that have a chip (none under a hiding object), in window pixels, in the
+    /// chips' order.
+    shown_codes: Vec<Rect>,
     /// The view the chips were placed for ([`State::chips_key`]).
     chips_for: Option<u64>,
     /// The chip button the main button went down on; it acts on release over it.
     chip_press: Option<ControlId>,
 }
 
-/// Hands a flattened picture to the clipboard's thread, `done` called there once it is
-/// on the clipboard or could not be put there; `snip_output::copy_image_then`, which tests
-/// replace.
-type CopyImage = fn(Arc<Bitmap>, Box<dyn FnOnce(Result<(), ClipError>) + Send>);
+/// Hands a flattened picture, its copy asked for at the ticket, to the clipboard's thread,
+/// `done` called there once it is on the clipboard or could not be put there;
+/// `snip_output::copy_image_timed`, which tests replace.
+type CopyImage = fn(Arc<Bitmap>, ClipTicket, Box<dyn FnOnce(Result<(), ClipError>) + Send>);
 
 /// The canvas under an open flyout, painted off-screen once, for the flyout's acrylic.
 struct FlyoutScene {
@@ -1269,6 +1284,7 @@ impl Editor {
             wheeling: false,
             ink: None,
             auto: AutoCopy::default(),
+            auto_ticket: ClipTicket::now(),
             auto_copy: options.auto_copy,
             copy_back: None,
             copy_due: false,
@@ -1351,6 +1367,7 @@ impl Editor {
         {
             let mut s = editor.state.borrow_mut();
             s.fit();
+            s.open_at_width();
             s.sync_handle_scale();
             // The first frame, before the window shows: it opens with its content.
             s.paint_now()?;
@@ -1488,6 +1505,13 @@ impl Editor {
     pub fn say_pinned(&self) {
         if let Ok(mut s) = self.state.try_borrow_mut() {
             s.show_toast(ToastKind::Pinned, snip_render::TOAST_TEXT_PINNED.into());
+        }
+    }
+
+    /// Its picture could not be pinned: the same toast says so.
+    pub fn say_pin_failed(&self) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.show_toast(ToastKind::Problem, PIN_FAILED.into());
         }
     }
 
@@ -1677,8 +1701,8 @@ impl Editor {
     pub fn set_auto_copy(&self, on: bool) {
         if let Ok(mut s) = self.state.try_borrow_mut() {
             s.auto_copy = on;
-            if !on && s.cancel_held_copy() {
-                s.auto.not_copied();
+            if !on {
+                s.cancel_pending_picture();
             }
         }
     }
@@ -2044,6 +2068,25 @@ impl State {
         self.pan = PointF { x: 0.0, y: 0.0 };
         self.clamp();
         self.whole = true;
+        self.sync_zoom_slider();
+    }
+
+    /// A tall picture (a scrolling capture) opens fitted to the window's width with its top
+    /// at the canvas's top, not as a thin strip ([`Zoom::fit_width`]). "Best fit" stays
+    /// what it is.
+    fn open_at_width(&mut self) {
+        let Some(zoom) = Zoom::fit_width(
+            self.visible().size(),
+            fit_viewport(self.canvas(), self.scale),
+        ) else {
+            return;
+        };
+        self.zoom = zoom;
+        self.fitted = false;
+        self.whole = false;
+        // As far down as the picture's top may go: the canvas's top.
+        self.pan.y = f32::MAX;
+        self.clamp();
         self.sync_zoom_slider();
     }
 
@@ -2516,6 +2559,9 @@ impl State {
         }
         // A newer step while a copy is held: the wait starts again, for the newest picture.
         go |= self.copy_due && self.auto != before;
+        if go || self.auto != before {
+            self.auto_ticket = ClipTicket::now();
+        }
         if go {
             self.auto_copy_soon();
         }
@@ -3376,13 +3422,18 @@ impl State {
     fn text_done(&mut self, mut done: Done) {
         let running =
             matches!(self.text.state(), TextState::Running { token } if *token == done.token);
-        if !running {
-            // Late, or of an older scan: dropped.
-            return;
-        }
         // Assign button IDs in reading order so grouped chips still act on their own code.
         done.qr
             .sort_unstable_by_key(|hit| (hit.rect.top, hit.rect.left));
+        if !running {
+            // Of an older or cancelled scan: dropped. The codes of the scan shown, read
+            // after its words: their chips come now, with nothing said.
+            if self.text.late_codes(done) {
+                self.scan.chips_for = None;
+                self.prepare_chips();
+            }
+            return;
+        }
         self.text.finish(done);
         self.markup.set_scanning(false);
         self.end_scan_glow();
@@ -3542,6 +3593,7 @@ impl State {
     /// code's, so it tells from a copy of the picture.
     fn copy_words(&mut self, text: &str) {
         if (self.copy_text)(text) {
+            self.cancel_pending_picture();
             self.show_toast(ToastKind::Done, QR_TEXT_COPIED.into());
         }
     }
@@ -3632,9 +3684,11 @@ impl State {
     /// hands the code's text to Windows. The editor stays open: it is a normal window, and
     /// the program that opens comes in front of it.
     fn click_chip(&mut self, id: ControlId) {
-        match qr_click(self.text.qr(), id) {
+        let hidden = self.hidden_rects();
+        match qr_click(self.text.qr(), id, &hidden) {
             Some(QrClick::Copy(text)) => {
                 if (self.copy_text)(&text) {
+                    self.cancel_pending_picture();
                     self.confirm_copy(id);
                 }
             }
@@ -3645,7 +3699,18 @@ impl State {
         }
     }
 
-    /// What the chips' places depend on: the view, the canvas and the scale.
+    /// The drawing's hiding objects in the read picture's pixels ([`redacted_rects`]);
+    /// none before a scan.
+    fn hidden_rects(&self) -> Vec<RectF> {
+        self.scan
+            .shared
+            .origin
+            .map(|origin| redacted_rects(&self.markup.doc, origin))
+            .unwrap_or_default()
+    }
+
+    /// What the chips' places depend on: the view, the canvas, the scale and which codes
+    /// the drawing hides.
     fn chips_key(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -3658,6 +3723,10 @@ impl State {
             .hash(&mut h);
         // Hover and selection change the highlights, never the positions of words.
         (self.canvas(), self.scale).hash(&mut h);
+        let hidden = self.hidden_rects();
+        for hit in self.text.qr() {
+            qr_hidden(hit, &hidden).hash(&mut h);
+        }
         h.finish()
     }
 
@@ -3697,23 +3766,46 @@ impl State {
                     .flat_map(|line| line.words.iter().map(|word| view.to_target(word.rect))),
             );
         }
+        let hidden = self.hidden_rects();
         let scan = &mut self.scan;
         scan.obstacles = obstacles;
         let (codes, words) = scan.obstacles.split_at(hits.len());
-        if scan
-            .chips
-            .first()
-            .is_none_or(|chip| chip.scale_percent != self.scale)
+        // The codes under a hiding object of the drawing get no chip: what the user hid
+        // shows in none. Rebuilt when that changes ([`State::chips_key`]).
+        let shown: Vec<bool> = hits.iter().map(|hit| !qr_hidden(hit, &hidden)).collect();
+        let kept = |i: usize| shown.get(i).copied().unwrap_or(false);
+        if scan.chips.len() != shown.iter().filter(|s| **s).count()
+            || scan
+                .chips
+                .first()
+                .is_some_and(|chip| chip.scale_percent != self.scale)
+            || scan.chips.iter().any(|c| !kept(chip_index(c)))
         {
             scan.chips = (0..u8::MAX)
                 .zip(hits)
+                .filter(|(index, _)| kept(usize::from(*index)))
                 .map(|(index, hit)| {
                     chip_of(hit, codes[usize::from(index)], canvas, self.scale, index)
                 })
                 .collect();
         }
-        let clear =
-            Chip::place_in_editor(&mut scan.chips, codes, picture, canvas, notice, zoom, words);
+        scan.shown_codes.clear();
+        scan.shown_codes.extend(
+            codes
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| kept(*i))
+                .map(|(_, c)| *c),
+        );
+        let clear = Chip::place_in_editor(
+            &mut scan.chips,
+            &scan.shown_codes,
+            picture,
+            canvas,
+            notice,
+            zoom,
+            words,
+        );
         scan.chips_overflow = clear < scan.chips.len();
         if let Some(id) = self.scan.chip_press {
             self.chip_look(id, ControlState::Pressed);
@@ -4156,6 +4248,7 @@ impl State {
         }
         let text = format.text(self.picked);
         if (self.copy_text)(&text) {
+            self.cancel_pending_picture();
             info!("editor: colour value copied");
             self.confirm_copy(self.picker_format.value_id());
         }
@@ -4265,7 +4358,7 @@ impl State {
         }
     }
 
-    // A newer manual copy supersedes both the hold timer and GPU readback.
+    // A newer copy by hand, of the picture or of text, supersedes both the hold timer and GPU readback.
     // Leave an already submitted copy in flight until its answer arrives.
     fn cancel_pending_picture(&mut self) {
         let held = self.cancel_held_copy();
@@ -4289,13 +4382,14 @@ impl State {
             self.start_auto_copy();
             return;
         }
+        let ticket = ClipTicket::now();
         let Some(b) = self.flattened() else {
             warn!("editor: nothing copied: the picture could not be flattened");
             self.show_toast(ToastKind::Problem, COPY_FAILED.into());
             return;
         };
         self.auto.copied_by_hand();
-        self.send_copy(b, true);
+        self.send_copy(b, ticket, true);
     }
 
     /// An automatic copy is due: held for [`State::copy_hold`] after this step (a newer step
@@ -4361,7 +4455,7 @@ impl State {
         if original {
             // Undo can remove the last edit while its read-back is still pending.
             self.drop_copy_back();
-            self.send_copy(Arc::clone(&self.picture), false);
+            self.send_copy(Arc::clone(&self.picture), self.auto_ticket, false);
             return;
         }
         let keep = self.copy_back.take().and_then(Flattening::into_kept);
@@ -4452,7 +4546,7 @@ impl State {
             "editor: auto-copy read back"
         );
         self.drop_copy_back();
-        self.send_copy(Arc::new(b), false);
+        self.send_copy(Arc::new(b), self.auto_ticket, false);
     }
 
     /// Drops the automatic copy on its way back from the graphics card, with its staging
@@ -4466,13 +4560,14 @@ impl State {
         true
     }
 
-    /// Hands the flattened picture `b` to the clipboard's thread, whose answer comes back
-    /// through [`Answers::list`].
-    fn send_copy(&mut self, b: Arc<Bitmap>, by_hand: bool) {
+    /// Hands the flattened picture `b`, its copy asked for at `ticket`, to the clipboard's
+    /// thread, whose answer comes back through [`Answers::list`].
+    fn send_copy(&mut self, b: Arc<Bitmap>, ticket: ClipTicket, by_hand: bool) {
         let answers = Arc::clone(&self.answers);
         let hwnd = self.hwnd.0 as isize;
         (self.copy_image)(
             b,
+            ticket,
             Box::new(move |result| {
                 if let Err(e) = &result {
                     warn!("editor: copy failed: {e}");
@@ -4662,7 +4757,10 @@ impl State {
             // Shared, so it is still here to wait for should the thread not start.
             let before = Arc::new(Mutex::new(self.save_running.take()));
             let earlier = Arc::clone(&before);
+            // The session's end waits for it.
+            let counted = crate::app::CountedSave::new();
             let job = move || {
+                let _counted = counted;
                 let earlier = earlier
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
@@ -4971,7 +5069,7 @@ impl State {
         // clipboard as they did when each step copied at once.
         if self.cancel_held_copy() && self.auto_copy {
             match self.flattened() {
-                Some(b) => self.send_copy(b, false),
+                Some(b) => self.send_copy(b, self.auto_ticket, false),
                 None => {
                     warn!("editor: the last edits not copied: the picture could not be flattened")
                 }
@@ -7108,9 +7206,13 @@ fn cached_system_cursor(shape: PCWSTR) -> Option<HCURSOR> {
     unsafe { LoadCursorW(None, shape) }.ok()
 }
 
-/// [`snip_output::copy_image_then`].
-fn copy_image_now(b: Arc<Bitmap>, done: Box<dyn FnOnce(Result<(), ClipError>) + Send>) {
-    snip_output::copy_image_then(b, done);
+/// [`snip_output::copy_image_timed`].
+fn copy_image_now(
+    b: Arc<Bitmap>,
+    ticket: ClipTicket,
+    done: Box<dyn FnOnce(Result<(), ClipError>) + Send>,
+) {
+    snip_output::copy_image_timed(b, ticket, |result, _| done(result));
 }
 
 /// What to repaint round a crop rectangle that moves from `a` to `b` (window pixels), its
@@ -7169,7 +7271,6 @@ mod tests {
     }
 
     use super::*;
-    use crate::text_actions::redacted_rects;
     use crate::win_input::hold_keys_for_tests;
     use snip_ocr::QrHit;
     use windows::Win32::Foundation::RECT;
@@ -7472,7 +7573,10 @@ mod tests {
         e.state.borrow_mut().save_gate = Some(gate);
         assert!(e.state.borrow_mut().save_over_file(Saving::Background));
         assert!(!file.exists() && e.toast().is_none() && e.is_modified());
+        let session_may_end = crate::app::finish_saves_for_session_end;
+        assert!(!session_may_end(Duration::ZERO), "a sign-out waits for it");
         release.send(()).unwrap();
+        assert!(session_may_end(Duration::from_secs(10)) && file.exists());
         answered(&e);
         assert_eq!(e.toast().as_deref(), Some("File saved"));
         assert!(!e.is_modified(), "marked saved");
@@ -7737,7 +7841,7 @@ mod tests {
     // each job with the callback its result goes back through; the clipboard and Windows
     // are stand-ins too, so nothing is copied or opened.
 
-    type Reply = Box<dyn FnOnce(Done) + Send>;
+    type Reply = snip_ocr::Deliver;
 
     thread_local! {
         /// The jobs the stand-in recogniser was given, on this test's thread.
@@ -7765,7 +7869,11 @@ mod tests {
         true
     }
 
-    fn record_image(_: Arc<Bitmap>, _: Box<dyn FnOnce(Result<(), ClipError>) + Send>) {
+    fn record_image(
+        _: Arc<Bitmap>,
+        _: ClipTicket,
+        _: Box<dyn FnOnce(Result<(), ClipError>) + Send>,
+    ) {
         IMAGES.with(|n| n.set(n.get() + 1));
     }
 
@@ -7788,7 +7896,7 @@ mod tests {
         static PICTURES: RefCell<Vec<Arc<Bitmap>>> = const { RefCell::new(Vec::new()) };
     }
 
-    fn keep_image(b: Arc<Bitmap>, _: Box<dyn FnOnce(Result<(), ClipError>) + Send>) {
+    fn keep_image(b: Arc<Bitmap>, _: ClipTicket, _: Box<dyn FnOnce(Result<(), ClipError>) + Send>) {
         PICTURES.with(|p| p.borrow_mut().push(b));
     }
 
@@ -7963,6 +8071,27 @@ mod tests {
             0,
             "no staging texture is kept once the pixels are delivered"
         );
+    }
+
+    /// Text copied from the editor, or the automatic copy turned off, while a step's picture
+    /// is still on the graphics card: that picture never comes.
+    #[test]
+    fn a_picture_on_its_way_gives_way_to_a_newer_copy_and_to_the_switch() {
+        for off in [false, true] {
+            let e = auto_copying();
+            e.state.borrow_mut().copy_text = |_| true;
+            redact_step(&mut e.state.borrow_mut(), redaction(20.0));
+            assert!(e.state.borrow().copy_back.is_some());
+            if off {
+                e.set_auto_copy(false);
+            } else {
+                e.state.borrow_mut().copy_words("newer");
+            }
+            let mut s = e.state.borrow_mut();
+            poll_until_sent(&mut s);
+            assert!(pictures().is_empty(), "off: {off}");
+            assert_eq!(s.auto, AutoCopy::default(), "off: {off}");
+        }
     }
 
     #[test]
@@ -8551,6 +8680,32 @@ mod tests {
         drop(s);
         click_at(&e, copy);
         assert_eq!(copied(), vec!["https://example.com".to_owned()]);
+    }
+
+    /// Codes read after the words get their chips when they come.
+    #[test]
+    fn chips_of_codes_that_come_late_show_when_they_come() {
+        let e = editor_with_text(pattern(300, 240));
+        let (job, reply) = scan(&e);
+        reply(Done {
+            token: job.token,
+            text: Ok(words_at(&[("word", 10.0, 10.0)])),
+            qr: Vec::new(),
+        });
+        pump();
+        assert!(e.state.borrow().shown_chips().is_empty());
+        reply(Done {
+            token: job.token,
+            text: Ok(snip_text::Recognised::default()),
+            qr: vec![QrHit {
+                text: "https://example.com/late".into(),
+                rect: rect(100, 100, 200, 200),
+            }],
+        });
+        pump();
+        let s = e.state.borrow();
+        assert_eq!(s.shown_chips().len(), 1);
+        assert!(s.text.copy_all(&[]).is_some());
     }
 
     #[test]
@@ -9615,20 +9770,19 @@ mod tests {
     fn a_command_row_button_blends_into_its_hover() {
         for on in [true, false] {
             let e = animated_editor_with_text(on);
+            // The frames' clock stands still: however long a paint takes (a loaded or locked
+            // PC once made one outlast the 83 ms), the blend begins at this time.
+            let now = Instant::now();
+            e.state.borrow_mut().frame_clock = Some(now);
             e.state.borrow_mut().paint_now().unwrap();
             let button = centre(e.control_rect(ControlId::ColorPick).unwrap());
             send(&e, WM_MOUSEMOVE, 0, button);
             let mut s = e.state.borrow_mut();
-            // The blend starts during this paint. Read before it, the blend is still to run
-            // however long the paint takes (a loaded or locked PC once made it outlast the
-            // 83 ms); read after it, the end is surely past.
-            let before = Instant::now();
             s.paint_now().unwrap();
-            let after = Instant::now();
             let row = s.markup.shown_toolbar().unwrap().rect;
-            assert_eq!(s.row_looks.running(before), on);
+            assert_eq!(s.row_looks.running(now), on);
             assert_eq!(s.parts.contains(&row), on, "{:?}", s.parts);
-            assert!(!s.row_looks.running(after + snip_render::BUTTON_BLEND));
+            assert!(!s.row_looks.running(now + snip_render::BUTTON_BLEND));
         }
     }
 
@@ -11086,6 +11240,17 @@ mod tests {
         e.state.borrow().pacer_clock.unwrap()
     }
 
+    /// Starts the pacer's clock, moved by hand from then on, at a frame just presented. Else
+    /// the last present would be the window's first paint, on the real clock: on a slow run
+    /// the pacer takes the time since for an idle gap and asks the real compositor whether
+    /// VRR still runs.
+    fn start_pacer(s: &mut State) -> Instant {
+        let now = Instant::now();
+        s.pacer_clock = Some(now);
+        s.pacer.note_present(now);
+        now
+    }
+
     fn advance_pacer(e: &Editor, ms: u64) {
         let mut s = e.state.borrow_mut();
         s.pacer_clock = s.pacer_clock.map(|t| t + Duration::from_millis(ms));
@@ -11158,7 +11323,7 @@ mod tests {
         let waitable = {
             let mut s = e.state.borrow_mut();
             s.pacer.set_nominal_for_test(Some(p240));
-            s.pacer_clock = Some(Instant::now());
+            start_pacer(&mut s);
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 11));
             s.paint_now().unwrap();
             s.show = true;
@@ -11294,10 +11459,12 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
+            let now = start_pacer(&mut s);
+            s.frame_clock = Some(now);
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 12));
             s.paint_now().unwrap();
             s.show = true;
-            seed_vrr(&mut s, Instant::now(), freq, 60.0);
+            seed_vrr(&mut s, now, freq, 60.0);
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
         // Trigger zoom glide (Ctrl+=): the next frame is a continuous animation tick.
@@ -11316,8 +11483,9 @@ mod tests {
         // Step one animation frame and settle.
         {
             let mut s = e.state.borrow_mut();
+            let now = s.frame_clock.unwrap();
             if let Some(g) = &mut s.zoom_glide {
-                g.since = Instant::now() - Duration::from_secs(1);
+                g.since = now - Duration::from_secs(1);
             }
             s.zoom_chip_motion = Appearing::new(snip_render::TIP, false, |_, _| true);
         }
@@ -11358,7 +11526,7 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
-            s.pacer_clock = Some(Instant::now());
+            start_pacer(&mut s);
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 32));
             s.paint_now().unwrap();
             s.show = true;
@@ -11440,7 +11608,7 @@ mod tests {
             // `frame_waitable` well before the cooldown deadline expires.
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_millis(80)));
-            s.pacer_clock = Some(Instant::now());
+            start_pacer(&mut s);
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 33));
             s.paint_now().unwrap();
             s.show = true;
@@ -11468,15 +11636,14 @@ mod tests {
 
         // Let Move 1 retire so `frame_waitable` holds a ready credit while still well inside
         // the 80 ms cooldown interval.
-        {
-            let s = e.state.borrow();
-            let _ = s
+        assert!(
+            e.state
+                .borrow_mut()
                 .target
-                .as_ref()
-                .map(|t| t.wait_for_gpu(Duration::from_millis(200)));
-        }
-        // Real time for the credit to land; the pacer's clock moves on by the same.
-        std::thread::sleep(Duration::from_millis(25));
+                .as_mut()
+                .unwrap()
+                .wait_for_signal()
+        );
         advance_pacer(&e, 25);
 
         // Rapid move inside the 80 ms cooldown interval arms the drag cooldown timer.
@@ -11555,7 +11722,7 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
-            s.pacer_clock = Some(Instant::now());
+            start_pacer(&mut s);
             s.paint_now().unwrap();
             s.show = true;
             let now = s.pacer_clock.unwrap();
@@ -11570,18 +11737,13 @@ mod tests {
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
         paint_if_waiting(&e);
 
-        // Present one VRR frame and let it fully retire, then drain all waitable credits so
-        // zero credits remain on the swap chain.
+        // Present one VRR frame, its credit held back: the swap chain has none, whenever the
+        // display takes that frame.
         advance_pacer(&e, 10);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
         let (taken_empty, cd_h) = {
             let mut s = e.state.borrow_mut();
-            let _ = s
-                .target
-                .as_ref()
-                .map(|t| t.wait_for_gpu(Duration::from_millis(200)));
-            std::thread::sleep(Duration::from_millis(25));
-            let _ = s.target.as_mut().map(Target::frame_ready);
+            s.target.as_mut().unwrap().hold_signals_back(true);
             assert!(
                 !s.target.as_mut().unwrap().frame_ready(),
                 "swap chain must have zero remaining waitable credits"
@@ -11617,16 +11779,18 @@ mod tests {
         // Now present another frame, wait for a real retirement credit to land on `frame_waitable`,
         // and fire an unchanged cooldown tick -> the drain takes >= 1 real credit, so
         // `frame_in_hand` MUST preserve that real credit.
+        e.state
+            .borrow_mut()
+            .target
+            .as_mut()
+            .unwrap()
+            .hold_signals_back(false);
         let p2 = over(&e, 140.0, 70.0);
         advance_pacer(&e, 10);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
         let (taken_ready, cd_h2) = {
             let mut s = e.state.borrow_mut();
-            let _ = s
-                .target
-                .as_ref()
-                .map(|t| t.wait_for_gpu(Duration::from_millis(200)));
-            std::thread::sleep(Duration::from_millis(25));
+            assert!(s.target.as_mut().unwrap().wait_for_signal());
             s.frame_in_hand = false;
             s.whole = false;
             s.parts.clear();
@@ -11667,7 +11831,7 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
-            s.pacer_clock = Some(Instant::now());
+            start_pacer(&mut s);
             s.paint_now().unwrap();
             s.show = true;
             let now = s.pacer_clock.unwrap();
@@ -11757,7 +11921,7 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_millis(40)));
-            s.pacer_clock = Some(Instant::now());
+            start_pacer(&mut s);
             s.paint_now().unwrap();
             s.show = true;
             let now = s.pacer_clock.unwrap();
@@ -11844,6 +12008,8 @@ mod tests {
         {
             let mut s = e.state.borrow_mut();
             s.animations = true;
+            // The toast still comes in, however long the frame after it takes.
+            s.frame_clock = Some(woke2);
             s.show_toast(ToastKind::Problem, "saved".into());
         }
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p5);

@@ -323,3 +323,76 @@ fn measure_staging_fresh_against_reused() {
         median(&mut kept_ms)
     );
 }
+
+/// What the kept staging textures hold after a capture of two 4K monitors, before and after
+/// they are let go, and what the next read costs with them and without.
+#[test]
+#[ignore = "measure: run by hand"]
+fn measure_what_the_kept_staging_textures_hold() {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+        DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIDevice,
+    };
+    use windows::core::Interface;
+    let (device, kind) = device();
+    let adapter: IDXGIAdapter3 = {
+        let dxgi: IDXGIDevice = device.cast().unwrap();
+        // SAFETY: a plain getter on a valid device.
+        unsafe { dxgi.GetAdapter() }.unwrap().cast().unwrap()
+    };
+    // Local (the card's own) and non-local (shared) memory of this process, in MB.
+    let used = || {
+        [
+            DXGI_MEMORY_SEGMENT_GROUP_LOCAL,
+            DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
+        ]
+        .map(|group| {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: a valid adapter and a live struct to fill.
+            unsafe { adapter.QueryVideoMemoryInfo(0, group, &mut info) }.unwrap();
+            info.CurrentUsage as f64 / 1_048_576.0
+        })
+    };
+    let layout = layout(&[rect(0, 0, 3840, 2160), rect(3840, 0, 7680, 2160)]);
+    let pictures: Vec<Bitmap> = layout
+        .monitors()
+        .iter()
+        .map(|m| busy(m.bounds.size()))
+        .collect();
+    let frozen = Frozen::from_pictures(&device, &layout, &pictures).unwrap();
+    let read = || {
+        let t = Instant::now();
+        let mut readback = start_read(&frozen, &Region::Rect(rect(0, 0, 7680, 2160))).unwrap();
+        while readback.poll().unwrap().is_none() {
+            std::hint::spin_loop();
+        }
+        t.elapsed().as_secs_f64() * 1000.0
+    };
+    read();
+    let (mut kept_ms, mut fresh_ms) = (Vec::new(), Vec::new());
+    for _ in 0..15 {
+        kept_ms.push(read());
+        snip_capture::release_kept_staging();
+        fresh_ms.push(read());
+    }
+    // The card's driver frees what was released a little later.
+    let settle = || std::thread::sleep(Duration::from_millis(500));
+    settle();
+    let kept = used();
+    let textures = snip_capture::kept_staging(&device);
+    let t = Instant::now();
+    snip_capture::release_kept_staging();
+    let release_ms = t.elapsed().as_secs_f64() * 1000.0;
+    settle();
+    let gone = used();
+    eprintln!(
+        "MEASURE kept staging device={kind} textures={textures} local_mb={:.1}->{:.1} shared_mb={:.1}->{:.1} \
+         release_ms={release_ms:.3} read_p50_ms kept={:.3} after_release={:.3}",
+        kept[0],
+        gone[0],
+        kept[1],
+        gone[1],
+        median(&mut kept_ms),
+        median(&mut fresh_ms)
+    );
+}

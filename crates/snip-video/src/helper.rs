@@ -2019,6 +2019,12 @@ impl App {
             c.turn(now);
         }
         let open = self.clips.len();
+        let left = self.clips.iter().filter(|c| !c.closed()).count();
+        if gives_back(open, left, self.job.is_some()) {
+            for c in self.clips.iter().filter(|c| c.closed()) {
+                c.give_back_memory();
+            }
+        }
         self.clips.retain(|c| !c.closed());
         if open > 0 && self.clips.is_empty() && self.job.is_none() {
             // The last clip window closed and no recording was asked for: done.
@@ -2531,6 +2537,13 @@ fn mic_of(s: &RecState) -> Option<snip_ipc::MicState> {
     }
 }
 
+/// Whether the clips that closed (`open` before, `left` now) give their graphics memory back:
+/// another clip keeps the process, which would otherwise end with all of it, and no recording
+/// runs that would wait for it.
+fn gives_back(open: usize, left: usize, recording: bool) -> bool {
+    0 < left && left < open && !recording
+}
+
 /// The zone and screen of `job`: a zone as given; a window where it is now.
 fn geo_of(job: &RecordJob) -> Option<Geo> {
     let (zone, monitor) = match &job.target {
@@ -2557,6 +2570,15 @@ fn geo_of(job: &RecordJob) -> Option<Geo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_closed_clip_gives_its_memory_back_while_another_stays_and_nothing_records() {
+        assert!(gives_back(2, 1, false));
+        assert!(!gives_back(2, 1, true), "a recording would wait for it");
+        assert!(!gives_back(1, 0, false), "the process ends");
+        assert!(!gives_back(2, 2, false), "none closed");
+        assert!(!gives_back(0, 0, false));
+    }
 
     #[test]
     fn ready_event_omits_the_clip_path() {

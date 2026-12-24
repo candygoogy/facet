@@ -179,6 +179,9 @@ pub enum OverlayResult {
     /// Start (or Enter) on the Record side: record this. The overlay's
     /// windows are already left out of captures.
     Record(crate::record_flow::RecordSelection),
+    /// A part was picked with Scrolling on: scroll it and join what it shows into one tall
+    /// picture. The rectangle picked, in virtual-desktop pixels.
+    Scroll(Rect),
     /// Esc, Close, Discard, or something other than the user closed it ([`CloseReason`]).
     Cancelled,
 }
@@ -201,6 +204,7 @@ impl std::fmt::Debug for OverlayResult {
                 .field("at", at)
                 .finish(),
             OverlayResult::Record(r) => f.debug_tuple("Record").field(r).finish(),
+            OverlayResult::Scroll(r) => f.debug_tuple("Scroll").field(r).finish(),
             OverlayResult::Cancelled => f.write_str("Cancelled"),
         }
     }
@@ -5722,8 +5726,9 @@ impl State {
             pid = found.pid,
             black, "overlay: a window over the screen hides itself from screenshots"
         );
+        let name = snip_render::hidden_window_name(&found.name, found.titled);
         s.hidden = Some(extractor::NoticeSays::hidden(
-            snip_render::hides_itself_line(&found.name, black),
+            snip_render::hides_itself_line(&name, black),
         ));
         self.redraw();
     }
@@ -11954,13 +11959,24 @@ impl State {
                     | ControlId::ToolColorPicker
                     | ControlId::ToolTextExtractor
                     | ControlId::Back
+                    | ControlId::ModeScrolling
             )
         {
             s.highlight_shown = None;
             s.zones.ctrl_at = None;
         }
-        if let Some(mode) = id.mode() {
+        // Scrolling picks its part as Rectangle mode does (the bar holds which of the two).
+        let picked = id
+            .mode()
+            .or((id == ControlId::ModeScrolling).then_some(Mode::Rectangle));
+        if let Some(mode) = picked {
             // The menu already made `mode` the bar's.
+            if id == ControlId::ModeScrolling {
+                s.bar.set_scrolling();
+            } else if s.bar.scrolling() {
+                // A mode picked by its key, past the menu: it ends Scrolling too.
+                s.bar.set_mode(mode);
+            }
             s.markup.toolbar = None;
             s.markup.close_flyout();
             s.magnetic.end_drag();
@@ -12179,6 +12195,16 @@ impl State {
                     quick_markup,
                     unified_overlay,
                 } => {
+                    // Scrolling: the part is scrolled live, so nothing is marked up first.
+                    if s.bar.scrolling()
+                        && let Region::Rect(zone) = &region
+                    {
+                        let zone = *zone;
+                        if let Some(token) = self.guard_commit_result() {
+                            self.finish_result(OverlayResult::Scroll(zone), token);
+                        }
+                        return;
+                    }
                     if !(quick_markup || unified_overlay) {
                         if let Some(Ok(found)) =
                             s.hidden_scan.as_ref().map(mpsc::Receiver::try_recv)

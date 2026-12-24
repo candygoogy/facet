@@ -224,15 +224,19 @@ pub fn answer(app: &AppHandle, request: Request) -> Reply {
         // them: a read that a write of Core's overtook is read again.
         Request::SettingsChanged => {
             for _ in 0..SETTINGS_GEN_RETRIES {
-                let loaded = app.reload_settings_off_thread();
-                match app.call(move |a| a.apply_current_settings(loaded)) {
+                let Some(look) = app.reload_settings_off_thread() else {
+                    return refused(CLOSING);
+                };
+                match app.call(move |a| a.apply_current_settings(look)) {
                     Some(true) => return Reply::Ok,
                     Some(false) => {}
                     None => return refused(CLOSING),
                 }
             }
-            let loaded = app.reload_settings_off_thread();
-            ok(app.call(move |a| a.apply_reloaded_settings(loaded)))
+            match app.reload_settings_off_thread() {
+                Some(look) => ok(app.call(move |a| a.apply_reloaded_settings(look))),
+                None => refused(CLOSING),
+            }
         }
         Request::Screenclip { on } => app
             .call(move |a| {

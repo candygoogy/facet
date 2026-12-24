@@ -3,8 +3,8 @@
 use proptest::prelude::*;
 use snip_geometry::{PointF, RectF};
 use snip_text::{
-    Line, Recognised, Sensitive, Word, all_text, find_sensitive, qr_kind, qr_label, select_range,
-    text_of,
+    Line, Recognised, Sensitive, Word, all_text, find_sensitive, is_hidden_char, line_label,
+    qr_kind, qr_target, select_range, text_of,
 };
 
 /// Word texts: any Unicode, or pieces that look like addresses and numbers.
@@ -108,8 +108,16 @@ proptest! {
 
     #[test]
     fn qr_functions_never_panic(text in any::<String>()) {
-        let _ = qr_kind(&text);
-        let label = qr_label(&text);
+        let target = qr_target(&text);
+        prop_assert_eq!(qr_kind(&text), target.kind);
+        prop_assert!(!target.label.chars().any(|c| c.is_control() || is_hidden_char(c)));
+        if let Some(open) = &target.open {
+            prop_assert!(open.is_ascii());
+            const REFUSED: &str = "\"<>^|`{}\\";
+            let plain = !open.chars().any(|c| c.is_ascii_whitespace() || c.is_ascii_control() || REFUSED.contains(c));
+            prop_assert!(plain, "{:?}", open);
+        }
+        let label = line_label(&text);
         prop_assert!(label.chars().count() <= 60);
         prop_assert!(!label.chars().any(char::is_control));
         // Matches the simple two-pass reference on arbitrary Unicode.
@@ -118,7 +126,7 @@ proptest! {
         for c in text.chars() {
             if c.is_whitespace() {
                 space = !ref_line.is_empty();
-            } else if !c.is_control() {
+            } else if !c.is_control() && !is_hidden_char(c) {
                 if space {
                     ref_line.push(' ');
                     space = false;

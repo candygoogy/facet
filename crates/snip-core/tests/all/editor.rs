@@ -518,6 +518,16 @@ fn a_flyout_opens_on_the_display_s_frames() {
     // The pen flyout fades and slides in, frame after frame of
     // the display (the window waits for its frame signal between them), then settles.
     snip_win::set_dpi_awareness().unwrap();
+    // The opening takes real time, so a turn that a busy PC holds up skips frames of it: only
+    // an opening without such a turn tells how many frames it is made of.
+    let frames = (0..10).find_map(|_| flyout_frames(Duration::from_millis(30)));
+    let frames = frames.expect("an opening that nothing held up");
+    assert!(frames > 2, "{frames} frames");
+}
+
+/// Opens the pen flyout and plays it to its end: the frames it took, or `None` when a turn
+/// took longer than `slow`.
+fn flyout_frames(slow: Duration) -> Option<usize> {
     let e = Editor::open_with(
         pattern(400, 300),
         None,
@@ -535,17 +545,20 @@ fn a_flyout_opens_on_the_display_s_frames() {
     assert!(e.flyout_opening());
     assert!(e.frame_waits().is_some(), "a frame waits for the display");
     let start = std::time::Instant::now();
-    let mut frames = 0;
+    let (mut frames, mut held_up, mut turn) = (0, false, start);
     // The tool's button can still blend once the flyout is in place: frames go on until
     // both have settled, and then none waits.
     while e.frame_waits().is_some() && start.elapsed() < Duration::from_secs(2) {
-        frames += usize::from(e.flyout_opening());
+        let opening = e.flyout_opening();
+        frames += usize::from(opening);
         e.on_frame(None);
         std::thread::sleep(Duration::from_millis(8));
+        held_up |= opening && turn.elapsed() > slow;
+        turn = std::time::Instant::now();
     }
     assert!(!e.flyout_opening());
-    assert!(frames > 2, "{frames} frames");
     assert!(e.frame_waits().is_none(), "frames stop once all is settled");
+    (!held_up).then_some(frames)
 }
 
 #[test]

@@ -132,6 +132,82 @@ fn reads_a_word_touching_the_bottom_edge() {
     }
 }
 
+/// `text` on a wide white picture, each column moved down by `slope` times its distance from
+/// the left edge.
+fn sloping(text: &str, family: &'static str, px: f32, slope: f32) -> Bitmap {
+    let size = Size { w: 1900, h: 240 };
+    let r = Renderer::new(Backend::Software).unwrap();
+    let mut t = r.offscreen(size).unwrap();
+    let mut p = t.begin().unwrap();
+    p.clear([255; 4]);
+    let style = TextStyle {
+        family,
+        size: px,
+        weight: 400,
+        align: TextAlign::Start,
+    };
+    let rect = RectF {
+        left: 40.0,
+        top: 90.0,
+        right: 1880.0,
+        bottom: 90.0 + 2.0 * px,
+    };
+    p.text(text, rect, &style, [0, 0, 0, 255]);
+    p.finish().unwrap();
+    let level = t.read_back().unwrap();
+    let mut b = white(size);
+    for y in 0..size.h {
+        for x in 0..size.w {
+            let from = y as i32 - (x as f32 * slope).round() as i32;
+            if (0..size.h as i32).contains(&from) {
+                let (to, at) = (4 * (y * size.w + x), 4 * (from as u32 * size.w + x));
+                let (to, at) = (to as usize, at as usize);
+                b.bgra[to..to + 4].copy_from_slice(&level.bgra[at..at + 4]);
+            }
+        }
+    }
+    b
+}
+
+/// Each word's box is where the word's ink is: a blur over the word must reach its box. The
+/// recogniser takes some of the short level words for tilted ones, and the long lines are.
+#[test]
+fn a_words_box_is_where_its_ink_is() {
+    let line = "Quiet maple orchards hum softly beside the harbour";
+    let mut cases = vec![(line, UI_FONT, 24.0, 0.06), (line, UI_FONT, 24.0, -0.04)];
+    for px in [14.0, 16.0, 20.0, 24.0, 32.0] {
+        for family in [UI_FONT, "Consolas"] {
+            cases.push(("Lantern", family, px, 0.0));
+            cases.push(("hillfill", family, px, 0.0));
+        }
+    }
+    for (text, family, px, slope) in cases {
+        let b = sloping(text, family, px, slope);
+        let found = snip_ocr::recognise(&b).unwrap();
+        assert!(!found.is_empty(), "{text} {family} {px}: nothing read");
+        let words: Vec<_> = found.lines.iter().flat_map(|l| &l.words).collect();
+        for y in 0..b.size.h {
+            for x in 0..b.size.w {
+                if b.pixel(x, y).unwrap()[1] > 128 {
+                    continue;
+                }
+                let (x, y) = (x as f32, y as f32);
+                assert!(
+                    words.iter().any(|w| {
+                        let r = &w.rect;
+                        x > r.left - 3.0
+                            && x < r.right + 3.0
+                            && y > r.top - 3.0
+                            && y < r.bottom + 3.0
+                    }),
+                    "{text} {family} {px} {slope}: ink at {x},{y}, boxes {:?}",
+                    words.iter().map(|w| w.rect).collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn blank_picture_has_no_text() {
     let found = recognise(&white(Size { w: 1200, h: 300 })).unwrap();

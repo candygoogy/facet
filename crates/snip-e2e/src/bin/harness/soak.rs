@@ -319,7 +319,7 @@ fn ui_step(ctx: &Ctx, flags: &Flags) -> Result<(), String> {
         // The helper would otherwise stay idle for minutes after its windows close (its
         // `LINGER`); the cycle checks that it ends.
         let mut command = ctx
-            .snip_command()
+            .snip_command()?
             .arg(word)
             .env("SNIP_UI_LINGER_MS", "0")
             .spawn()

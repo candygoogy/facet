@@ -65,29 +65,36 @@ pub fn is_ours(dir: &Path) -> bool {
     holds_settings(dir) || holds_journal(dir)
 }
 
-/// Whether `dir` holds a settings file of Facet's: `settings.toml` that parses as one and
-/// sets at least one of its keys (a file without any parses too, as all defaults).
+/// Whether `dir` holds a settings file of Facet's: `settings.toml` in which at least one of
+/// Facet's keys has a value Facet takes, and at least as many do as keys or whole sections
+/// are wrong. One value an older version wrote and this one refuses costs nobody the rest of
+/// their settings.
 fn holds_settings(dir: &Path) -> bool {
     let Ok(text) = std::fs::read_to_string(dir.join("settings.toml")) else {
         return false;
     };
     let known = snip_settings::to_toml(&snip_settings::Settings::default());
-    let (Ok(_), Ok(file), Ok(known)) = (
-        snip_settings::parse(&text),
+    let (Ok(reading), Ok(file), Ok(known)) = (
+        snip_settings::read(&text),
         text.parse::<toml::Table>(),
         known.parse::<toml::Table>(),
     ) else {
         return false;
     };
-    known.iter().any(|(section, keys)| {
-        let (Some(keys), Some(set)) = (
-            keys.as_table(),
-            file.get(section).and_then(toml::Value::as_table),
-        ) else {
-            return false;
-        };
-        keys.keys().any(|k| set.contains_key(k))
-    })
+    let good: usize = known
+        .iter()
+        .filter_map(|(section, keys)| {
+            let set = file.get(section)?.as_table()?;
+            let taken = |key: &str| !reading.wrong.contains(&format!("{section}.{key}"));
+            Some(
+                keys.as_table()?
+                    .keys()
+                    .filter(|k| set.contains_key(*k) && taken(k))
+                    .count(),
+            )
+        })
+        .sum();
+    good > 0 && good >= reading.wrong.len()
 }
 
 /// Whether `dir` holds a journal of Facet's: `journal.toml` under its heading (also when
@@ -335,6 +342,11 @@ mod tests {
             ("notes.db", "theirs"),
             ("settings.toml", "[general]\nlanguage = 'en'\n"),
             ("settings.toml", "not a settings file"),
+            // One key of the same name is no proof when the others are wrong for Facet.
+            (
+                "settings.toml",
+                "[general]\npaused = true\ntray_icon = 'theirs.ico'\n[recording]\nfps = 25\n",
+            ),
             ("journal.toml", "title = 'my days'\n"),
             (
                 "journal.toml",
@@ -359,6 +371,17 @@ mod tests {
             (
                 "settings.toml",
                 "[general]\nfirst_run_done = true\n".to_owned(),
+            ),
+            // A whole section that is wrong, and one good key.
+            (
+                "settings.toml",
+                "recording = 1\n[screenshots]\nauto_save = false\n".to_owned(),
+            ),
+            // One value of an older version that is wrong now.
+            (
+                "settings.toml",
+                "[general]\npaused = true\n[screenshots]\nauto_save = false\n[recording]\nfps = 50\n"
+                    .to_owned(),
             ),
             (
                 "settings.toml",

@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
     D3D11_SDK_VERSION, D3D11CreateDevice, ID3D11Device, ID3D11Multithread, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::IDXGIAdapter;
+use windows::Win32::Graphics::Dxgi::{IDXGIAdapter, IDXGIDevice3};
 use windows::Win32::Media::MediaFoundation::{IMFDXGIDeviceManager, MFCreateDXGIDeviceManager};
 use windows::core::Interface;
 
@@ -239,6 +239,32 @@ pub fn media_device() -> Result<Arc<MediaDevice>, MediaError> {
     let made = Arc::new(MediaDevice::new()?);
     *slot = Some(Arc::clone(&made));
     Ok(made)
+}
+
+/// Gives back what the graphics driver keeps for the kept [`MediaDevice`]'s next work (about
+/// 135 MB after a 4K clip closed), if there is one; the next clip opens as fast. It takes 2
+/// to 3 ms, for which the device's other users wait: not while one records. Call on a worker
+/// thread.
+pub fn give_back_idle_media_memory() {
+    let kept = MEDIA
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .as_ref()
+        .map(Arc::clone);
+    let Some(kept) = kept else {
+        return;
+    };
+    let d3d = kept.device().device();
+    // SAFETY: plain calls on the live, multithread-protected device; both only release
+    // memory nothing uses. Its state is left alone, as other users may be drawing with it.
+    unsafe {
+        if let Ok(context) = d3d.GetImmediateContext() {
+            context.Flush();
+        }
+        if let Ok(dxgi) = d3d.cast::<IDXGIDevice3>() {
+            dxgi.Trim();
+        }
+    }
 }
 
 /// Warms the recorder's encoder ahead of a recording: a writer as the recording's, on

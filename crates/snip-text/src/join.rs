@@ -1,20 +1,24 @@
 //! The recognised text as one string, for "Copy all text".
 
-use crate::model::{Recognised, Word, is_redacted};
+use std::ops::Range;
+
+use crate::model::{Line, Recognised, hidden_words};
 use snip_geometry::RectF;
 
 /// What a run of redacted words becomes.
 const MARKER: &str = "[REDACTED]";
 
 /// All the text: words joined by one space, lines by `"\r\n"`. A run of words on one line
-/// whose centres lie under a `redacted` rectangle becomes one `"[REDACTED]"`.
+/// hidden by a `redacted` rectangle (a black box, a blur or a filled shape over any part of
+/// them) becomes one `"[REDACTED]"`.
 pub fn all_text(r: &Recognised, redacted: &[RectF]) -> String {
     let cap: usize = r
         .lines
         .iter()
         .map(|l| l.words.iter().map(|w| w.text.len() + 1).sum::<usize>() + 2)
         .sum();
-    join_lines_with_capacity(r.lines.iter().map(|l| l.words.as_slice()), redacted, cap)
+    let whole = r.lines.iter().map(|l| 0..l.words.len());
+    join_lines(&r.lines, whole.enumerate(), redacted, cap)
 }
 
 /// `text` as one line, for the Text extractor's "Remove line breaks": the
@@ -30,28 +34,24 @@ pub fn without_line_breaks(text: &str) -> String {
     out
 }
 
-/// The lines' words joined by one space, the lines by `"\r\n"`, each run of redacted words
-/// on a line as one [`MARKER`].
-pub(crate) fn join_lines<'a>(
-    lines: impl IntoIterator<Item = &'a [Word]>,
-    redacted: &[RectF],
-) -> String {
-    join_lines_with_capacity(lines, redacted, 0)
-}
-
-fn join_lines_with_capacity<'a>(
-    lines: impl IntoIterator<Item = &'a [Word]>,
+/// The words of `lines` in each of the `ranges` (a line's number, and its words) joined by one
+/// space, the lines by `"\r\n"`, each run of redacted words on a line as one [`MARKER`].
+pub(crate) fn join_lines(
+    lines: &[Line],
+    ranges: impl IntoIterator<Item = (usize, Range<usize>)>,
     redacted: &[RectF],
     capacity: usize,
 ) -> String {
     let mut out = String::with_capacity(capacity);
-    for (i, words) in lines.into_iter().enumerate() {
+    // Of all the lines whole: what is hidden outside the ranges can hide a part of them.
+    let hidden = hidden_words(lines, redacted);
+    for (i, (line, range)) in ranges.into_iter().enumerate() {
         if i > 0 {
             out.push_str("\r\n");
         }
         let mut in_run = false;
-        for (j, w) in words.iter().enumerate() {
-            let hidden = is_redacted(w, redacted);
+        let line = lines[line].words.iter().zip(&hidden[line]);
+        for (j, (w, &hidden)) in line.take(range.end).skip(range.start).enumerate() {
             if hidden && in_run {
                 continue;
             }

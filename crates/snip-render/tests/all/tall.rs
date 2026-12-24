@@ -72,12 +72,24 @@ fn worst(a: &Bitmap, b: &Bitmap) -> (u8, usize) {
         .unwrap()
 }
 
+/// Where the drawing starts along the long side: a part of a pixel at which no zoom tested
+/// puts a sample on a row's edge or a grey halfway between two levels, where noise decides.
+const START: f32 = 3.22;
+
 type Draw = fn(&mut Painter<'_>, &snip_render::Image, Rect, RectF);
 
 /// Draws rows (or columns) `CUT - 200 .. CUT + 200` of the long picture at `zoom`, placed at
 /// a fraction of a pixel, from its tiles and from a picture of those rows (and more, from
-/// [`NEAR`]) alone, with `draw`; the largest difference and where.
-fn tile_edge_against_one_bitmap(across: bool, smooth: bool, zoom: f32, draw: Draw) -> (u8, usize) {
+/// [`NEAR`]) alone, with `draw`, that one `shift` rows on; the largest difference and where,
+/// and (for the smooth picture) how many rows the one is off the other, before the cut or after
+/// it, whichever is more.
+fn tile_edge_against_one_bitmap(
+    across: bool,
+    smooth: bool,
+    zoom: f32,
+    draw: Draw,
+    shift: i32,
+) -> (u8, usize, f32) {
     let r = Renderer::new(Backend::Software).unwrap();
     let long = painted(20_000, across, smooth);
     let tiled = r.image(&long).unwrap();
@@ -97,9 +109,9 @@ fn tile_edge_against_one_bitmap(across: bool, smooth: bool, zoom: f32, draw: Dra
     let (dest, size) = if across {
         (
             RectF {
-                left: 3.25,
+                left: START,
                 top: 1.5,
-                right: 3.25 + n,
+                right: START + n,
                 bottom: 1.5 + 64.0 * zoom,
             },
             Size {
@@ -111,9 +123,9 @@ fn tile_edge_against_one_bitmap(across: bool, smooth: bool, zoom: f32, draw: Dra
         (
             RectF {
                 left: 1.5,
-                top: 3.25,
+                top: START,
                 right: 1.5 + 64.0 * zoom,
-                bottom: 3.25 + n,
+                bottom: START + n,
             },
             Size {
                 w: (64.0 * zoom) as u32 + 4,
@@ -127,15 +139,52 @@ fn tile_edge_against_one_bitmap(across: bool, smooth: bool, zoom: f32, draw: Dra
         draw(p, &tiled, src, dest);
     });
     let small_src = src.translate(
-        if across { -small_rect.left } else { 0 },
-        if across { 0 } else { -small_rect.top },
+        if across { shift - small_rect.left } else { 0 },
+        if across { 0 } else { shift - small_rect.top },
     );
     let b = paint_offscreen(&r, size, |p| {
         p.clear([0, 0, 0, 0]);
         draw(p, &small, small_src, dest);
     });
     // No row lost or blended into the clear background: the drawing covers what it did.
-    worst(&a, &b)
+    let (diff, at) = worst(&a, &b);
+    // The mean difference over some rows, whatever the filter does to single pixels.
+    let mean = |from_row: i32, to_row: i32| {
+        let on = |row: i32| START + (row - from) as f32 * zoom;
+        let (first, last) = (on(from_row).ceil() as u32, on(to_row).floor() as u32);
+        let mut sum = 0i64;
+        let mut n = 0i64;
+        // The pixels the 64 rows (or columns) fill, the other way.
+        let sides = 1.5f32.ceil() as u32..(1.5 + 64.0 * zoom).floor() as u32;
+        for k in first..last {
+            for side in sides.clone() {
+                let (x, y) = if across { (k, side) } else { (side, k) };
+                if let (Some(a), Some(b)) = (a.pixel(x, y), b.pixel(x, y))
+                    && a[3] == 255
+                {
+                    sum += i64::from(a[0]) - i64::from(b[0]);
+                    n += 1;
+                }
+            }
+        }
+        assert!(
+            n > 0,
+            "nothing measured at {zoom}, rows {from_row} to {to_row}"
+        );
+        sum as f32 / n as f32
+    };
+    // The smooth grey rises 2 levels a row from 64 rows before the cut to 64 after it, and
+    // falls as fast for 128 before and after those: a shift makes the one lighter and the
+    // other darker, a filter's rounding both alike.
+    let cut = CUT as i32;
+    let rows = if smooth {
+        let before = mean(cut - 60, cut) - mean(cut - 180, cut - 76);
+        let after = mean(cut, cut + 60) - mean(cut + 76, cut + 180);
+        before.abs().max(after.abs()) / 4.0
+    } else {
+        0.0
+    };
+    (diff, at, rows)
 }
 
 fn quality(p: &mut Painter<'_>, i: &snip_render::Image, s: Rect, d: RectF) {
@@ -151,26 +200,37 @@ fn quick(p: &mut Painter<'_>, i: &snip_render::Image, s: Rect, d: RectF) {
 /// background; but Direct2D's high-quality filter at a zoom other than 100 % divided by a
 /// power of two gives other pixels for the same rows from two plain bitmaps laid out
 /// otherwise (up to 32 levels apart on such stripes), so there it is checked on a smooth
-/// grey, where a row lost, doubled or shifted still shows (2 levels a row) and its filter's
-/// own differences do not.
+/// grey (2 levels a row), where its filter's own differences stay within those 2 levels, and
+/// the rows' place is checked on its own: a shift of one row must not pass, on either side of
+/// the cut.
 fn tile_edge_checks(across: bool) {
     let cases: [(&str, Draw, bool, &[f32]); 3] = [
         (
             "quick",
             quick,
             false,
-            &[1.0, 0.5, 1.0 / 3.0, 0.33, 0.1, 1.5],
+            &[1.0, 0.5, 1.0 / 3.0, 0.33, 0.1, 1.25, 1.5, 2.5],
         ),
         ("quality", quality, false, &[1.0, 0.5, 0.25, 1.5, 2.0]),
         ("quality", quality, true, &[1.0 / 3.0, 0.33, 0.1, 0.75]),
     ];
     for (name, draw, smooth, zooms) in cases {
         for &zoom in zooms {
-            let (diff, at) = tile_edge_against_one_bitmap(across, smooth, zoom, draw);
+            let same =
+                |(diff, _, rows): (u8, usize, f32)| diff <= 1 + u8::from(smooth) && rows < 0.5;
+            let as_is = tile_edge_against_one_bitmap(across, smooth, zoom, draw, 0);
             assert!(
-                diff <= 1 + u8::from(smooth),
-                "{name} at {zoom} (smooth {smooth}): {diff} at pixel {at}"
+                same(as_is),
+                "{name} at {zoom} (smooth {smooth}): difference, pixel, rows off {as_is:?}"
             );
+            // The check itself: a row's shift does not pass it.
+            for shift in [-1, 1] {
+                let shifted = tile_edge_against_one_bitmap(across, smooth, zoom, draw, shift);
+                assert!(
+                    !same(shifted),
+                    "{name} at {zoom} (smooth {smooth}): shifted by {shift} passes, {shifted:?}"
+                );
+            }
         }
     }
 }
@@ -287,6 +347,15 @@ fn drawing_across_the_edges(size: Size, on_cut: bool) -> Document {
 /// enough for one target), both cut to the rows the small one has all the blurs' input for
 /// (they read at most ~100 rows round them); the largest difference.
 fn banded_against_one_pass(doc: &Document) -> (u8, usize) {
+    let (banded, one) = banded_and_one_pass(doc);
+    worst(&banded, &one)
+}
+
+/// The first row of the pictures of [`banded_and_one_pass`].
+const FIRST_ROW: i32 = 12_288 - 250;
+
+/// The two pictures [`banded_against_one_pass`] compares: in bands, and in one pass.
+fn banded_and_one_pass(doc: &Document) -> (Bitmap, Bitmap) {
     let r = Renderer::new(Backend::Software).unwrap();
     let long = striped(20_000, false);
     let image = r.image(&long).unwrap();
@@ -306,19 +375,31 @@ fn banded_against_one_pass(doc: &Document) -> (u8, usize) {
     assert_eq!(part(&flat, plain), part(&long, plain));
     let near = rect(0, 12_288 - 400, 64, 16_384 + 400);
     let few = part(&long, near);
-    let out = rect(0, near.top + 150, 64, near.bottom - 150);
+    let out = rect(0, FIRST_ROW, 64, near.bottom - 150);
     let at = Point { x: 0, y: near.top };
     let one = flatten(&r, &few, doc, at, &Region::Rect(out)).unwrap();
-    worst(&part(&flat, out), &one)
+    (part(&flat, out), one)
 }
 
 #[test]
 fn a_tall_picture_flattens_with_its_drawing_as_one_pass_over_the_same_rows_does() {
     let doc = drawing_across_the_edges(Size { w: 64, h: 20_000 }, false);
-    // Exact but at a blurred box's feathered edge (see
-    // `flatten::tests::a_flattening_in_bands_gives_the_pixels_of_one_pass`).
-    let (diff, at) = banded_against_one_pass(&doc);
-    assert!(diff <= 3, "{diff} at pixel {at}");
+    let (banded, one) = banded_and_one_pass(&doc);
+    // Inside the blur's and the pixelation's boxes, hidden the same to a level.
+    let [first, second] = BAND_EDGES.map(|e| e as i32 - FIRST_ROW);
+    for box_ in [
+        rect(4, first - 37, 30, first + 61),
+        rect(30, second - 50, 60, second + 45),
+    ] {
+        let (diff, at) = worst(&part(&banded, box_), &part(&one, box_));
+        assert!(diff <= 1, "{diff} at pixel {at} inside a box");
+    }
+    // A few levels at the blurred box's feathered edge, whose opacity gradient Direct2D works
+    // out a level or so otherwise at another place on the target (see
+    // `flatten::tests::a_flattening_in_bands_gives_the_pixels_of_one_pass`): the further
+    // the blur is from the picture there, the more it shows.
+    let (diff, at) = worst(&banded, &one);
+    assert!(diff <= 4, "{diff} at pixel {at}");
 }
 
 #[test]
@@ -371,5 +452,385 @@ fn a_tall_picture_flattening_comes_over_several_turns_with_the_same_pixels() {
             let _ = work.poll().unwrap();
         }
         drop(work);
+    }
+}
+
+/// Both renderers: the graphics card's (the software one again where there is none) and
+/// Windows' software one.
+const BOTH: [Backend; 2] = [Backend::Hardware, Backend::Software];
+
+/// Where the pieces of a blur too long for one bitmap meet.
+const PIECE_EDGES: [i32; 4] = [4096, 8192, 12_288, 16_384];
+
+#[test]
+fn no_target_larger_than_a_graphics_card_holds_on_any_renderer() {
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        assert!(r.offscreen(Size { w: 64, h: 16_384 }).is_ok());
+        assert!(r.offscreen(Size { w: 64, h: 16_385 }).is_err());
+        assert!(r.offscreen(Size { w: 16_385, h: 64 }).is_err());
+    }
+}
+
+#[test]
+fn a_blur_longer_than_one_bitmap_flattens_as_a_short_part_of_it_does() {
+    // 19,000 rows, over what one bitmap holds, on both renderers. Round every edge between
+    // its pieces (and between the flattening's bands) the rows are those of the same drawing
+    // over only the rows round there, made in one bitmap: hidden alike, no seam.
+    let long = striped(20_000, false);
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        let image = r.image(&long).unwrap();
+        for (look, strength) in [
+            (BlurLook::Blur, 6),
+            (BlurLook::Blur, 10),
+            (BlurLook::Pixelate, 6),
+        ] {
+            let mut d = Document::new(long.size);
+            d.add(blur(look, strength, 12.0, 100.0, 50.0, 19_100.0));
+            let at = Point { x: 0, y: 0 };
+            let whole = Region::Rect(rect(0, 0, 64, 20_000));
+            let flat = flatten_image(&r, &long, &image, &d, at, &whole).unwrap();
+            for edge in PIECE_EDGES {
+                let near = rect(0, edge - 600, 64, edge + 600);
+                let out = rect(0, edge - 200, 64, edge + 200);
+                let few = part(&long, near);
+                let from = Point { x: 0, y: near.top };
+                let one = flatten(&r, &few, &d, from, &Region::Rect(out)).unwrap();
+                let (diff, i) = worst(&part(&flat, out), &one);
+                assert!(
+                    diff <= 3,
+                    "{backend:?} {look:?} {strength} at {edge}: {diff} at pixel {i}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blur_along_the_whole_width_of_one_bitmap_is_as_a_short_part_of_it() {
+    // The strongest blur over a picture as long as one bitmap holds, and one a little
+    // shorter: with the whole blocks round it, its means may not ask for a larger one. Its
+    // ends and its middle are those of the same drawing over only the pixels round there.
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        for across in [true, false] {
+            for (long, from, to) in [
+                (16_384, 300, 16_100),
+                (16_380, 300, 16_100),
+                (16_384, 0, 16_384),
+            ] {
+                let picture = striped(long, across);
+                let b = lying(across, 6, 54, from, to);
+                let [left, top, right, bottom] =
+                    [b.left, b.top, b.right, b.bottom].map(|v| v as f32);
+                let mut d = Document::new(picture.size);
+                d.add(blur(BlurLook::Blur, 10, left, top, right, bottom));
+                let whole = Region::Rect(lying(across, 0, 64, 0, long as i32));
+                let flat = flatten(&r, &picture, &d, Point { x: 0, y: 0 }, &whole).unwrap();
+                for at in [200, 8000, 15_400] {
+                    let near = lying(across, 0, 64, at - 200, (at + 800).min(long as i32));
+                    let out = lying(across, 0, 64, at, at + 400);
+                    let origin = Point {
+                        x: near.left,
+                        y: near.top,
+                    };
+                    let few = part(&picture, near);
+                    let one = flatten(&r, &few, &d, origin, &Region::Rect(out)).unwrap();
+                    let (diff, i) = worst(&part(&flat, out), &one);
+                    assert!(
+                        diff <= 3,
+                        "{backend:?}, across {across}, {long}, {from} to {to}, at {at}: {diff} at pixel {i}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn every_pixel_of_a_long_pixelation_is_its_blocks_mean() {
+    // The box reaches into its second column of blocks only, and over 19,000 rows: no block
+    // may end a row late far down, nor one come out black for what lies past the box.
+    let long = striped(20_000, false);
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        let image = r.image(&long).unwrap();
+        for strength in [1u8, 3, 6, 10] {
+            let n = snip_draw::pixel_block(strength) as usize;
+            let mut d = Document::new(long.size);
+            d.add(blur(
+                BlurLook::Pixelate,
+                strength,
+                12.0,
+                100.0,
+                50.0,
+                19_100.0,
+            ));
+            let whole = Region::Rect(rect(0, 0, 64, 20_000));
+            let flat = flatten_image(&r, &long, &image, &d, Point { x: 0, y: 0 }, &whole).unwrap();
+            for top in (100..19_100).step_by(n) {
+                let rows = top..(top + n).min(19_100);
+                // Every row of the picture is one colour.
+                let mut mean = [0f32; 3];
+                for y in rows.clone() {
+                    let p = long.pixel(0, y as u32).unwrap();
+                    for (m, v) in mean.iter_mut().zip(p) {
+                        *m += f32::from(v) / rows.len() as f32;
+                    }
+                }
+                for y in rows {
+                    for x in 12..50 {
+                        let p = flat.pixel(x, y as u32).unwrap();
+                        assert!(
+                            mean.iter()
+                                .zip(p)
+                                .all(|(m, v)| (m - f32::from(v)).abs() <= 2.0),
+                            "{backend:?} {strength}: {p:?} at {x},{y}, the block's mean {mean:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The part of a tall picture (or a wide one, `across`) `from..to` over its short side and
+/// `along_from..along_to` down its long one.
+fn lying(across: bool, from: i32, to: i32, along_from: i32, along_to: i32) -> Rect {
+    if across {
+        rect(along_from, from, along_to, to)
+    } else {
+        rect(from, along_from, to, along_to)
+    }
+}
+
+/// Twelve target pixels of `d` (and `draft`, a blur being drawn) over `image` at `zoom`, from
+/// picture row `row` on, as a narrow repaint of the editor shows them.
+fn narrow_view(
+    r: &Renderer,
+    (image, origin): (&snip_render::Image, Point),
+    (d, draft): (&Document, Option<&Object>),
+    (across, zoom, row): (bool, f32, f32),
+) -> Bitmap {
+    let side = (64.0 * zoom) as u32;
+    let size = if across {
+        Size { w: 12, h: side }
+    } else {
+        Size { w: side, h: 12 }
+    };
+    let back = -row * zoom;
+    let offset = if across {
+        PointF { x: back, y: 0.0 }
+    } else {
+        PointF { x: 0.0, y: back }
+    };
+    let backing = snip_render::Backing { image, origin };
+    let view = snip_render::ViewTransform {
+        scale: zoom,
+        offset,
+    };
+    paint_offscreen(r, size, |p| {
+        snip_render::paint_document(p, Some(&backing), d, draft, None, view);
+    })
+}
+
+#[test]
+fn a_narrow_part_of_a_blur_reads_past_a_tile_edge_as_one_bitmap_does() {
+    // The blur reads far more rows than are painted, over an edge between tiles, where no one
+    // tile holds them all: what is read must not be cut to what is painted. Ten rows
+    // flattened, and a strip of the screen at each zoom, against the same rows of one bitmap;
+    // on the screen the blur and its fade at the box's edge each round once.
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        for across in [false, true] {
+            let long = striped(20_000, across);
+            let tiled = r.image(&long).unwrap();
+            assert!(tiled.is_tiled());
+            let near = lying(across, 0, 64, 3200, 5600);
+            let few = part(&long, near);
+            let one = r.image(&few).unwrap();
+            let at = Point {
+                x: near.left,
+                y: near.top,
+            };
+            let start = Point { x: 0, y: 0 };
+            for look in [BlurLook::Blur, BlurLook::Pixelate] {
+                let b = lying(across, 3, 61, 3950, 4400);
+                let [left, top, right, bottom] =
+                    [b.left, b.top, b.right, b.bottom].map(|v| v as f32);
+                let over = blur(look, 10, left, top, right, bottom);
+                let mut d = Document::new(long.size);
+                d.add(over.clone());
+                let nothing = Document::new(long.size);
+                for row in [4090, 4160, 4210] {
+                    let what = format!("{backend:?} {look:?}, across {across}, row {row}");
+                    let out = Region::Rect(lying(across, 0, 64, row, row + 10));
+                    let flat = flatten_image(&r, &long, &tiled, &d, start, &out).unwrap();
+                    let same = flatten(&r, &few, &d, at, &out).unwrap();
+                    let (diff, i) = worst(&flat, &same);
+                    assert!(diff <= 1, "{what}, flattened: {diff} at pixel {i}");
+                    for zoom in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5] {
+                        for (d, draft) in [(&d, None), (&nothing, Some(&over))] {
+                            let how = (across, zoom, row as f32 + 0.3);
+                            let a = narrow_view(&r, (&tiled, start), (d, draft), how);
+                            let b = narrow_view(&r, (&one, at), (d, draft), how);
+                            let (diff, i) = worst(&a, &b);
+                            let drawn = draft.is_some();
+                            assert!(
+                                diff <= 2,
+                                "{what} at {zoom}, drawn {drawn}: {diff} at pixel {i}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blur_along_a_whole_tall_picture_never_asks_for_more_than_a_card_holds() {
+    // 17,500 rows (or columns) at the strongest, over what one bitmap holds: flattened whole,
+    // and on the screen from 100 to 250 %, each edge between its pieces is as the same drawing
+    // over only the rows round there.
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        for across in [false, true] {
+            let long = striped(20_000, across);
+            let tiled = r.image(&long).unwrap();
+            for look in [BlurLook::Blur, BlurLook::Pixelate] {
+                let b = lying(across, 3, 61, 500, 18_000);
+                let [left, top, right, bottom] =
+                    [b.left, b.top, b.right, b.bottom].map(|v| v as f32);
+                let mut d = Document::new(long.size);
+                d.add(blur(look, 10, left, top, right, bottom));
+                let start = Point { x: 0, y: 0 };
+                let whole = Region::Rect(lying(across, 0, 64, 0, 20_000));
+                let flat = flatten_image(&r, &long, &tiled, &d, start, &whole).unwrap();
+                for edge in PIECE_EDGES {
+                    let what = format!("{backend:?} {look:?}, across {across}, edge {edge}");
+                    let near = lying(across, 0, 64, edge - 600, edge + 600);
+                    let few = part(&long, near);
+                    let one = r.image(&few).unwrap();
+                    let at = Point {
+                        x: near.left,
+                        y: near.top,
+                    };
+                    let out = lying(across, 0, 64, edge - 200, edge + 200);
+                    let same = flatten(&r, &few, &d, at, &Region::Rect(out)).unwrap();
+                    let (diff, i) = worst(&part(&flat, out), &same);
+                    assert!(diff <= 3, "{what}, flattened: {diff} at pixel {i}");
+                    for zoom in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5] {
+                        let how = (across, zoom, edge as f32 - 2.7);
+                        let a = narrow_view(&r, (&tiled, start), (&d, None), how);
+                        let b = narrow_view(&r, (&one, at), (&d, None), how);
+                        let (diff, i) = worst(&a, &b);
+                        assert!(diff <= 3, "{what} at {zoom}: {diff} at pixel {i}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// One frame of a drawing over `picture` at `zoom`, as the editor paints it.
+fn frame(r: &Renderer, picture: &Bitmap, d: &Document, zoom: f32, offset: f32) -> Bitmap {
+    let image = r.image(picture).unwrap();
+    let h = (picture.size.h as f32 * zoom) as u32 + 2;
+    let mut t = r.offscreen(Size { w: 64, h }).unwrap();
+    let mut p = t.begin().unwrap();
+    let backing = snip_render::Backing {
+        image: &image,
+        origin: Point { x: 0, y: 0 },
+    };
+    let view = snip_render::ViewTransform {
+        scale: zoom,
+        offset: PointF { x: 0.0, y: offset },
+    };
+    snip_render::paint_document(&mut p, Some(&backing), d, None, None, view);
+    p.finish().unwrap();
+    t.read_back().unwrap()
+}
+
+#[test]
+fn nothing_shows_through_between_the_pieces_of_a_long_blur_at_any_zoom() {
+    // White, with a black mark 12 rows high on each edge between pieces: hidden it is a grey
+    // smear, and any row showing through between two pieces would be far darker.
+    let size = Size { w: 640, h: 20_000 };
+    let mut picture = Bitmap::new(size);
+    picture.bgra.fill(255);
+    for edge in PIECE_EDGES {
+        let row = size.w as usize * 4;
+        for y in edge as usize - 6..edge as usize + 6 {
+            for px in picture.bgra[y * row..(y + 1) * row].as_chunks_mut::<4>().0 {
+                *px = [0, 0, 0, 255];
+            }
+        }
+    }
+    let plain = Document::new(size);
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        for (look, strength) in [(BlurLook::Blur, 10), (BlurLook::Pixelate, 10)] {
+            let mut d = Document::new(size);
+            d.add(blur(look, strength, -50.0, 100.0, 700.0, 19_100.0));
+            for (zoom, offset) in [(0.1, 0.0), (0.1, 0.37), (0.1313, 0.0), (0.37, 0.21)] {
+                let f = frame(&r, &picture, &d, zoom, offset);
+                let bare = frame(&r, &picture, &plain, zoom, offset);
+                let darkest = |b: &Bitmap, edge: i32| {
+                    let y = (edge as f32 * zoom + offset) as u32;
+                    (y - 3..=y + 3)
+                        .map(|y| b.pixel(32, y).unwrap()[0])
+                        .min()
+                        .unwrap()
+                };
+                for edge in PIECE_EDGES {
+                    assert!(darkest(&bare, edge) < 100, "the mark shows without a blur");
+                    let got = darkest(&f, edge);
+                    assert!(
+                        got > 150,
+                        "{backend:?} {look:?} at {zoom} + {offset}, row {edge}: {got}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn two_blurs_over_marks_far_apart_paint_in_one_frame() {
+    let picture = striped(20_000, false);
+    let line = |y: f32| {
+        Object::Shape(Shape {
+            kind: ShapeKind::Arrow,
+            a: PointF { x: 6.0, y },
+            b: PointF {
+                x: 58.0,
+                y: y + 60.0,
+            },
+            outline: RED,
+            width: 5.0,
+            fill: None,
+            angle: 0.0,
+        })
+    };
+    let mut d = Document::new(picture.size);
+    let mut marks = Document::new(picture.size);
+    for y in [500.0, 19_000.0] {
+        d.add(line(y));
+        marks.add(line(y));
+    }
+    for y in [480.0, 18_980.0] {
+        d.add(blur(BlurLook::Blur, 5, 8.0, y, 56.0, y + 120.0));
+    }
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        let (f, bare) = (
+            frame(&r, &picture, &d, 0.1, 0.0),
+            frame(&r, &picture, &marks, 0.1, 0.0),
+        );
+        for y in [53, 1903] {
+            assert_ne!(f.pixel(3, y), bare.pixel(3, y), "{backend:?}, row {y}");
+        }
     }
 }

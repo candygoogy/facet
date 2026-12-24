@@ -423,10 +423,10 @@ fn second_trigger_while_open_is_ignored() {
         video: Box::new(|_| Err(snip_win::WinError::new("facet-video: none", 1))),
         core_pipe: String::new(),
         reveal: Box::new(|_| {}),
-        copy_file: Box::new(|_| Ok(())),
+        copy_file: Box::new(|_, done| done(Ok(()))),
         display_hold: Box::new(|_| {}),
         full_screen_check: snip_core::no_full_screen,
-        session_locked: || false,
+        session_locked: || Some(false),
         session_notices: snip_win::register_session_notices,
     };
     let mut app = sb.start(options);
@@ -1025,6 +1025,14 @@ impl FakeHelper {
             .collect()
     }
 
+    /// The file the `n`th job asked for, which is the one the helper reports.
+    fn clip(&self, app: &mut App, n: usize) -> PathBuf {
+        assert!(pump_until(app, Duration::from_secs(3), |_| {
+            self.jobs().len() >= n
+        }));
+        self.jobs()[n - 1].out_path.clone()
+    }
+
     fn exits(&self, code: u32) {
         let tx = self.exit.lock().unwrap().take().unwrap();
         tx.send(code).unwrap();
@@ -1155,8 +1163,9 @@ fn the_display_is_held_on_while_a_recording_runs() {
     app.on_recording_state(recording(1200));
     app.on_recording_state(snip_ipc::RecState::Finishing);
     assert_eq!(held(), [true], "held once, through the recording");
+    let clip = helper.clip(&mut app, 1);
     app.on_recording_state(snip_ipc::RecState::Finished {
-        path: sb.dir.join("videos").join("clip.mp4"),
+        path: clip,
         duration_ms: 1200,
         stopped: snip_ipc::StopReason::User,
         without_sound: false,
@@ -1318,7 +1327,7 @@ fn settings_changed_during_a_recording_apply_after_it_ends() {
     app.on_settings_file_changed();
     assert!(app.last_applied().deferred);
     assert_eq!(app.settings().recording.fps, 60);
-    let clip = videos.join("Screen Recording 1.mp4");
+    let clip = helper.clip(&mut app, 1);
     app.on_recording_state(snip_ipc::RecState::Finished {
         path: clip.clone(),
         duration_ms: 4000,
@@ -1353,22 +1362,13 @@ fn a_clip_the_user_stopped_opens_for_review() {
     let shown = Shown::default();
     let mut app = sb.start(helper.options(&shown));
     let jobs = |app: &mut App, n: usize| {
-        assert!(pump_until(app, Duration::from_secs(3), |_| {
-            helper.requests.lock().unwrap().len() >= n
-        }));
-        helper
-            .requests
-            .lock()
-            .unwrap()
-            .iter()
-            .filter_map(|r| match r {
-                snip_ipc::VideoRequest::Start { job } => Some(job.review),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
+        helper.clip(app, n);
+        let jobs = helper.jobs();
+        jobs.iter().map(|j| j.review).collect::<Vec<_>>()
     };
-    let finish = |app: &mut App, clip: &PathBuf, stopped, without_sound, opened| {
+    let finish = |app: &mut App, n: usize, stopped, without_sound, opened| {
         snip_core::start_recording(app, zone(100, 100, 900, 600)).unwrap();
+        let clip = helper.clip(app, n);
         app.on_recording_state(recording(4000));
         app.on_recording_state(snip_ipc::RecState::Finished {
             path: clip.clone(),
@@ -1378,15 +1378,14 @@ fn a_clip_the_user_stopped_opens_for_review() {
             thumbnail: None,
             opened,
         });
+        clip
     };
 
-    let clip = videos.join("Screen Recording 1.mp4");
-    finish(&mut app, &clip, snip_ipc::StopReason::User, false, true);
+    finish(&mut app, 1, snip_ipc::StopReason::User, false, true);
     assert_eq!(jobs(&mut app, 1), [true]);
     assert!(shown.all().is_empty(), "{:?}", shown.all());
 
-    let quiet = videos.join("Screen Recording 2.mp4");
-    finish(&mut app, &quiet, snip_ipc::StopReason::User, true, true);
+    finish(&mut app, 2, snip_ipc::StopReason::User, true, true);
     assert_eq!(jobs(&mut app, 2), [true, true]);
     assert_eq!(
         shown.all(),
@@ -1398,14 +1397,7 @@ fn a_clip_the_user_stopped_opens_for_review() {
     );
 
     // The helper could not open its window: the notice, at once.
-    let unopened = videos.join("Screen Recording 3.mp4");
-    finish(
-        &mut app,
-        &unopened,
-        snip_ipc::StopReason::User,
-        false,
-        false,
-    );
+    let unopened = finish(&mut app, 3, snip_ipc::StopReason::User, false, false);
     let notices = shown.all();
     assert!(
         matches!(
@@ -1415,14 +1407,7 @@ fn a_clip_the_user_stopped_opens_for_review() {
         "{notices:?}"
     );
 
-    let full = videos.join("Screen Recording 4.mp4");
-    finish(
-        &mut app,
-        &full,
-        snip_ipc::StopReason::DiskFull,
-        false,
-        false,
-    );
+    let full = finish(&mut app, 4, snip_ipc::StopReason::DiskFull, false, false);
     let notices = shown.all();
     assert!(
         matches!(
@@ -1569,9 +1554,9 @@ fn a_saved_clip_shows_the_card_whose_buttons_each_reach_the_clip() {
     let sink = Arc::clone(&revealed);
     options.reveal = Box::new(move |p| sink.lock().unwrap().push(p.to_path_buf()));
     let sink = Arc::clone(&copied);
-    options.copy_file = Box::new(move |p| {
+    options.copy_file = Box::new(move |p, done| {
         sink.lock().unwrap().push(p.to_path_buf());
-        Ok(())
+        done(Ok(()));
     });
     let mut app = sb.start(options);
     snip_core::start_recording(&mut app, zone(100, 100, 900, 600)).unwrap();
@@ -1677,9 +1662,9 @@ fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
     let copied = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
     let mut options = helper.options(&shown);
     let sink = Arc::clone(&copied);
-    options.copy_file = Box::new(move |p| {
+    options.copy_file = Box::new(move |p, done| {
         sink.lock().unwrap().push(p.to_path_buf());
-        Ok(())
+        done(Ok(()));
     });
     let mut app = sb.start(options);
     snip_core::start_recording(&mut app, zone(100, 100, 900, 600)).unwrap();
@@ -1705,6 +1690,7 @@ fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
         thumbnail: None,
         opened: false,
     });
+    app.run_pending();
     assert_eq!(*copied.lock().unwrap(), std::slice::from_ref(&clip));
     let (id, note) = app.clip_card().expect("the card shows");
     assert_eq!(
@@ -1753,6 +1739,7 @@ fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
         thumbnail: None,
         opened: false,
     });
+    app.run_pending();
     assert_eq!(copied.lock().unwrap().len(), 3);
     let (_, note) = app.clip_card().expect("the card shows");
     assert_eq!(

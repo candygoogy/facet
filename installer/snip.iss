@@ -40,6 +40,7 @@ AppVersion={#AppVersion}
 AppVerName=Facet {#AppVersion}
 ; The Publisher of the Apps list entry (and of winget's manifest, which matches it).
 AppPublisher=candygoogy
+AppCopyright=Copyright (c) 2026 candygoogy
 UninstallDisplayName=Facet
 UninstallDisplayIcon={app}\facet.exe
 ; Setup's own icon: the app icon both exes carry (relative to this script).
@@ -57,6 +58,9 @@ DisableProgramGroupPage=yes
 MinVersion=10.0.22621
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+; The program people start is 64-bit, like Facet (from Inno Setup 6.7.0). It only unpacks and
+; starts Setup itself, which stays 32-bit, as does the uninstaller: [Code] runs as before.
+UseSetupLdr=x64
 WizardStyle=modern dynamic
 Compression=lzma2
 SolidCompression=yes

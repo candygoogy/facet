@@ -102,6 +102,8 @@ use crate::overlay_window::{
 use crate::pin::{PinEvent, PinId, PinManager, PinOptions, PinRequest};
 use crate::prefix_warm::{self, PrefixWarm};
 use crate::preview_window::Preview;
+mod scroll;
+
 use crate::record_flow::{
     ALREADY_RUNNING, Ending, RECORDING_OFF, RecordOptions, RecordRefusal, RecordSelection,
     Recorder, VideoEvent,
@@ -143,6 +145,8 @@ pub const TEST_REGISTRY_VAR: &str = "SNIP_TEST_REGISTRY";
 /// [`DATA_DIR_VAR`] names a data folder of its own.
 #[cfg(all(debug_assertions, feature = "test-hooks"))]
 pub fn test_registry() -> Option<TestRegistryStore> {
+    // Says in the program's bytes that this function is in it (`snip_win::test_copy`).
+    let _ = std::hint::black_box(snip_win::TEST_REGISTRY_MARKER.as_ptr());
     let tag = snip_win::test_var_os!(TEST_REGISTRY_VAR)
         .and_then(|tag| tag.into_string().ok())
         .filter(|tag| !tag.is_empty())?;
@@ -250,6 +254,10 @@ const SETTINGS_SECOND_LOOK: Duration = Duration::from_secs(1);
 /// The hidden window's timer that gives the renderer's memory back ([`idle_trim::DELAY`]
 /// after the last drawing).
 const IDLE_TRIM_TIMER: usize = 0x5352;
+/// The hidden window's timer that sweeps the temporary folder while Core runs
+/// ([`crate::record_flow::SWEEP_EVERY`]), so its copies go after about a day even when Core
+/// runs for weeks without a recording. A window timer: it never wakes a sleeping PC.
+const SWEEP_TIMER: usize = 0x5356;
 
 /// How the screen is frozen: `snip_capture::freeze_quick_with_defer` in the product, with
 /// the Desktop Duplication sessions made ahead when there are any (a freeze that does not
@@ -295,10 +303,12 @@ pub type DisplayHoldFn = Box<dyn FnMut(bool)>;
 /// recordings folder"). Swapped in tests, which never open Explorer.
 pub type RevealFn = Box<dyn Fn(&Path)>;
 
-/// Puts a clip's file on the clipboard (a recording's "Copy"):
-/// [`snip_output::copy_files`] in the product. Swapped in tests, which never use the
+/// Puts a clip's file on the clipboard (a recording's "Copy") without waiting for it:
+/// [`snip_output::copy_file_then`] in the product. Swapped in tests, which never use the
 /// clipboard.
-pub type CopyFileFn = Box<dyn Fn(&Path) -> Result<(), snip_output::ClipError>>;
+pub type CopyFileFn = Box<dyn Fn(&Path, CopyDone)>;
+/// Takes the outcome of a [`CopyFileFn`], on any thread.
+pub type CopyDone = Box<dyn FnOnce(Result<(), snip_output::ClipError>) + Send>;
 
 /// Takes over the journal entries the copy named snip recorded ([`legacy::reconcile`]),
 /// and once that has happened, clears snip's notifications from the notification centre
@@ -370,9 +380,9 @@ pub struct Options {
     /// ([`snip_win::full_screen_game_monitor`] in the product; [`no_full_screen`] in tests,
     /// so what the user has in front never changes what a test sees).
     pub full_screen_check: fn() -> FullScreenCheck,
-    /// Reads whether the session is locked, at the start ([`snip_win::session_is_locked`] in
-    /// the product; never in tests, which may run while it is).
-    pub session_locked: fn() -> bool,
+    /// Reads whether the session is locked ([`snip_win::session_lock`] in the
+    /// product; never in tests, which may run while it is); `None` when Windows cannot tell.
+    pub session_locked: fn() -> Option<bool>,
     /// Asks Windows for the lock and unlock notices of a window
     /// ([`snip_win::register_session_notices`]); it can fail early after a sign-in.
     pub session_notices: fn(HWND) -> Result<(), WinError>,
@@ -428,10 +438,10 @@ impl Options {
             video: Box::new(crate::video_helper::start_video_helper),
             core_pipe: crate::ipc_server::core_pipe_name().unwrap_or_default(),
             reveal: Box::new(select_in_explorer),
-            copy_file: Box::new(|path| snip_output::copy_files(&[path.to_path_buf()])),
+            copy_file: Box::new(|path, done| snip_output::copy_file_then(path.to_path_buf(), done)),
             display_hold: Box::new(keep_display_on),
             full_screen_check: snip_win::full_screen_game_monitor,
-            session_locked: snip_win::session_is_locked,
+            session_locked: snip_win::session_lock,
             session_notices: snip_win::register_session_notices,
         }
     }
@@ -469,13 +479,13 @@ impl Options {
             }),
             core_pipe: String::new(),
             reveal: Box::new(|_| info!("explorer: not opened in this run")),
-            copy_file: Box::new(|_| {
+            copy_file: Box::new(|_, done| {
                 info!("clipboard: not used in this run");
-                Ok(())
+                done(Ok(()));
             }),
             display_hold: Box::new(|on| info!(on, "display: not held in this run")),
             full_screen_check: no_full_screen,
-            session_locked: || false,
+            session_locked: || Some(false),
             session_notices: snip_win::register_session_notices,
         }
     }
@@ -516,11 +526,12 @@ enum Event {
     TrayMenu(TrayCommand),
     /// Settings read and parsed off the UI thread after flushing pending Core writes
     /// (`None` when an off-thread reload aborted or failed to read/parse).
-    SettingsLoaded(Option<(u64, Box<SettingsRead>)>),
+    SettingsLoaded(SettingsLook),
     /// The same from the second look at a file that could not be read ([`SETTINGS_TIMER`]).
-    SettingsRechecked(Option<(u64, Box<SettingsRead>)>),
+    SettingsRechecked(SettingsLook),
     SettingsRetry,
-    DelayOver(Option<Mode>),
+    /// With the delay's number: one cancelled as its time was up starts nothing.
+    DelayOver(Option<Mode>, u64),
     Saved {
         capture: u64,
         outcome: SaveOutcome,
@@ -544,8 +555,8 @@ enum Event {
     /// A click on a Windows notification, with the arguments of the part clicked; from a
     /// COM thread.
     Notification(String),
-    /// Windows refused the notification of this notice; from the notifier's thread.
-    NotificationRefused(Notice),
+    /// This notice did not go to Windows ([`crate::notify::RefusedSink`]).
+    NotificationReturned(Notice),
     /// Windows asked to end the session while editors have unsaved edits: each is asked.
     AskUnsaved,
     /// A text recognition the overlay started has finished ([`Mailbox::text_sink`]).
@@ -630,13 +641,42 @@ pub(crate) struct SettingsReloader {
     path: PathBuf,
     flusher: snip_settings::Flusher,
     write_gen: Arc<AtomicU64>,
+    looks: Arc<AtomicU64>,
+}
+
+/// One look at the settings file.
+pub(crate) struct SettingsLook {
+    /// How many settings Core had written when it began.
+    write_gen: u64,
+    /// Its number among all looks, whoever takes them: an older one that comes back late,
+    /// failed or not, is not used ([`App::is_newest_look`]).
+    order: u64,
+    found: SettingsFound,
+}
+
+enum SettingsFound {
+    Good(Box<SettingsRead>),
+    /// There is no file.
+    Missing,
+    /// It is there, or may be, and cannot be read or is no settings file.
+    Failed,
+}
+
+impl SettingsFound {
+    fn error(e: &std::io::Error) -> SettingsFound {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            SettingsFound::Missing
+        } else {
+            SettingsFound::Failed
+        }
+    }
 }
 
 impl SettingsReloader {
     /// Waits for pending Core writes (in steps of [`SETTINGS_FLUSH_WAIT`]), then reads and parses
-    /// `settings.toml` with retries on transient I/O errors. Returns `(write_gen, SettingsRead)`
-    /// so Core's UI thread can reject snapshots superseded by a later `write_setting`.
-    pub(crate) fn load(&self, stop: Option<&AtomicBool>) -> Option<(u64, SettingsRead)> {
+    /// `settings.toml` with retries on transient I/O errors. The look tells Core's UI thread
+    /// whether a later `write_setting` or a later look overtook it; `None` when stopped.
+    pub(crate) fn load(&self, stop: Option<&AtomicBool>) -> Option<SettingsLook> {
         let mut gen_tries = 0u8;
         let mut io_retries = 0u8;
         loop {
@@ -644,6 +684,14 @@ impl SettingsReloader {
                 return None;
             }
             let write_gen = self.write_gen.load(Ordering::Acquire);
+            let order = self.looks.fetch_add(1, Ordering::AcqRel);
+            let look = |found| {
+                Some(SettingsLook {
+                    write_gen,
+                    order,
+                    found,
+                })
+            };
             // A slow disk holds the reload back, never drops it: it waits on, looking
             // at `stop` (Core's exit) between waits.
             if !self.flusher.flush_within(SETTINGS_FLUSH_WAIT) {
@@ -659,14 +707,14 @@ impl SettingsReloader {
                             gen_tries += 1;
                             continue;
                         }
-                        return Some((write_gen, reading));
+                        return look(SettingsFound::Good(Box::new(reading)));
                     }
                     Err(e) => {
                         warn!(
                             problem = settings_problem(&e),
                             "settings: the last good settings stay"
                         );
-                        return None;
+                        return look(SettingsFound::Failed);
                     }
                 },
                 Err(e) => {
@@ -679,7 +727,7 @@ impl SettingsReloader {
                         std::thread::sleep(SETTINGS_RETRY_GAP);
                         continue;
                     }
-                    return None;
+                    return look(SettingsFound::error(&e));
                 }
             }
         }
@@ -697,7 +745,7 @@ pub struct AppHandle {
 impl AppHandle {
     /// Flushes pending Core writes and reads + parses the settings file on the caller's
     /// thread (off Core's UI thread).
-    pub(crate) fn reload_settings_off_thread(&self) -> Option<(u64, SettingsRead)> {
+    pub(crate) fn reload_settings_off_thread(&self) -> Option<SettingsLook> {
         self.reloader.load(None)
     }
     /// Runs `f` on the App at the UI thread's next turn and returns its result; `None` once
@@ -933,11 +981,19 @@ impl System {
     /// stays as Core set it until the next start, and the startup entry is what starts Core
     /// at the next sign-in). A setting goes back only when the user turns its switch off, or
     /// at uninstall.
-    fn exit(&mut self) {
+    /// `limit` is the session's end's: a clipboard that does not answer holds nothing else up.
+    fn exit(&mut self, limit: Option<Duration>) {
         if std::mem::replace(&mut self.exited, true) {
             return;
         }
-        snip_output::flush_clipboard();
+        match limit {
+            None => snip_output::flush_clipboard(),
+            Some(limit) => {
+                if !snip_output::flush_clipboard_within(limit) {
+                    warn!("session end: the clipboard may lose its PNG");
+                }
+            }
+        }
     }
 }
 
@@ -949,8 +1005,11 @@ thread_local! {
     static MAILBOX: RefCell<Option<Mailbox>> = const { RefCell::new(None) };
     /// The settings writer of the App on this thread, for the hidden window's end of session.
     static SETTINGS_FLUSH: RefCell<Option<snip_settings::Flusher>> = const { RefCell::new(None) };
-    /// The saves under way of the App on this thread, for the hidden window's end of session.
-    static SAVES: RefCell<Option<Arc<UnderWay>>> = const { RefCell::new(None) };
+    /// The saves under way of the App and the editors on this thread, for the hidden window's
+    /// end of session.
+    static SAVES: Arc<UnderWay> = Arc::default();
+    /// Where the notifier's notices wait, for the hidden window's lock messages.
+    static NOTICE_GATE: RefCell<Option<Arc<crate::notify::Gate>>> = const { RefCell::new(None) };
     /// Where the picture of the capture whose block is on the clipboard goes for its PNG
     /// ([`ClipFeed::handed`]), for the hidden window's end of session.
     static DUE_PICTURE: RefCell<std::rc::Weak<DuePicture>> = const { RefCell::new(std::rc::Weak::new()) };
@@ -1136,6 +1195,25 @@ impl UnderWay {
     }
 }
 
+/// One save on a thread of its own, counted among those the session's end waits for while it
+/// lives.
+pub(crate) struct CountedSave(Arc<UnderWay>);
+
+impl CountedSave {
+    /// On the UI thread, before the save's thread starts.
+    pub(crate) fn new() -> CountedSave {
+        let saves = SAVES.with(Arc::clone);
+        saves.change(|n| n + 1);
+        CountedSave(saves)
+    }
+}
+
+impl Drop for CountedSave {
+    fn drop(&mut self) {
+        self.0.change(|n| n.saturating_sub(1));
+    }
+}
+
 /// The worker thread that encodes and saves, one picture after the other.
 struct SaveWorker {
     under_way: Arc<UnderWay>,
@@ -1150,7 +1228,7 @@ impl SaveWorker {
 
     fn start_with(post: impl Fn(Event) + Send + 'static) -> Option<SaveWorker> {
         let (tx, rx) = mpsc::channel::<SaveJob>();
-        let under_way = Arc::new(UnderWay::default());
+        let under_way = SAVES.with(Arc::clone);
         let done = Arc::clone(&under_way);
         let thread = std::thread::Builder::new()
             .name("snip-save".into())
@@ -1485,15 +1563,13 @@ fn copy_failed_toast() -> ToastSays {
     )
 }
 
-/// Whether the drawing hides part of the picture (a blur, a redaction): then the picture
-/// never goes out without it.
-fn hides_part(doc: &Document) -> bool {
-    doc.objects().any(|(_, o)| {
-        matches!(
-            o,
-            snip_draw::Object::Blur(_) | snip_draw::Object::Redaction(_)
-        )
-    })
+/// Whether `o` hides what lies under it: a blur, a redaction, a filled shape.
+fn hides_part(o: &snip_draw::Object) -> bool {
+    match o {
+        snip_draw::Object::Blur(_) | snip_draw::Object::Redaction(_) => true,
+        snip_draw::Object::Shape(s) => s.fill.is_some(),
+        _ => false,
+    }
 }
 
 /// What a capture with a drawing delivers, once the drawing was painted in or not.
@@ -1501,23 +1577,17 @@ fn hides_part(doc: &Document) -> bool {
 enum DrawingOutcome {
     /// This picture goes to the clipboard and the file.
     Deliver(Bitmap),
-    /// Nothing goes out: the drawing hides part of `plain` and could not be painted in.
+    /// Nothing goes out: the drawing could not be painted into `plain`.
     Withhold { plain: Bitmap, error: WinError },
 }
 
-/// The rule for a drawing `flattened` into the picture or not:
-/// a drawing that could not be painted in is left out, unless it hides part of the picture
-/// (`hides`, [`hides_part`]): then nothing is delivered, as the plain picture shows what
-/// the user covered.
-fn drawing_outcome(
-    hides: bool,
-    flattened: Result<Bitmap, WinError>,
-    plain: Bitmap,
-) -> DrawingOutcome {
+/// The rule for a drawing `flattened` into the picture or not: a picture never goes out
+/// without its drawing. It may show what the user covered, and would count as the copy they
+/// asked for.
+fn drawing_outcome(flattened: Result<Bitmap, WinError>, plain: Bitmap) -> DrawingOutcome {
     match flattened {
         Ok(flat) => DrawingOutcome::Deliver(flat),
-        Err(error) if hides => DrawingOutcome::Withhold { plain, error },
-        Err(_) => DrawingOutcome::Deliver(plain),
+        Err(error) => DrawingOutcome::Withhold { plain, error },
     }
 }
 
@@ -1567,10 +1637,7 @@ fn masked(mut plain: Bitmap, doc: &Document, origin: Point) -> Bitmap {
     const GREY: [u8; 4] = [0x80, 0x80, 0x80, 0xff];
     let (w, h) = (plain.size.w as i64, plain.size.h as i64);
     for (_, o) in doc.objects() {
-        if !matches!(
-            o,
-            snip_draw::Object::Blur(_) | snip_draw::Object::Redaction(_)
-        ) {
+        if !hides_part(o) {
             continue;
         }
         let r = snip_draw::bounds(o);
@@ -1978,8 +2045,6 @@ struct Held {
     toast: Option<(Rect, ToastSays)>,
     /// A recording's notice, as [`App::show_clip_notice`] takes it.
     clip: Option<(u64, ClipNotice, bool)>,
-    /// A notice Windows refused.
-    refused: Option<Notice>,
 }
 
 /// What a capture says that was finished because something other than the user closed its
@@ -1987,6 +2052,28 @@ struct Held {
 const CLOSED_COPIED: &str = "Capture closed and copied to clipboard";
 const CLOSED_COPIED_SAVED: &str = "Capture closed, copied and saved";
 const CLOSED_NOT_COPIED: &str = "Capture closed, but it couldn\u{2019}t be copied";
+
+/// Such a capture, until its toast says what became of it: once its copy has answered and
+/// no save of it runs.
+struct ClosedCapture {
+    id: u64,
+    area: Rect,
+    copy_failed: Option<bool>,
+    saving: bool,
+    saved: bool,
+}
+
+impl ClosedCapture {
+    fn new(id: u64, area: Rect) -> ClosedCapture {
+        ClosedCapture {
+            id,
+            area,
+            copy_failed: None,
+            saving: false,
+            saved: false,
+        }
+    }
+}
 
 /// The toast of such a capture, once its copy has answered.
 fn closed_says(copy_failed: bool, saved: bool) -> ToastSays {
@@ -2030,6 +2117,8 @@ struct Reading {
     pin: Option<PinId>,
     /// PrtScn's, with no overlay ([`App::instant_delivery`]).
     instant: bool,
+    /// When its copy was asked for: anything copied since stays.
+    ticket: snip_output::ClipTicket,
     /// The clipboard's block, written straight from the read back ([`ClipTap`]), which the
     /// clipboard gets before the picture is in.
     clip: Option<ClipFeed>,
@@ -2234,7 +2323,8 @@ fn hidden_from_capture(area: Rect) -> Option<PreviewNote> {
         ms = ms_since(started),
         "capture: a window over the area hides itself from captures"
     );
-    Some(PreviewNote::hides_itself(&found.name, black))
+    let name = snip_render::hidden_window_name(&found.name, found.titled);
+    Some(PreviewNote::hides_itself(&name, black))
 }
 
 /// What the toast says once Windows' Alt+PrtScn has copied the active window: that it was
@@ -2244,7 +2334,8 @@ fn window_copy_says(hidden: Option<&snip_win::HiddenWindow>) -> ToastSays {
     let Some(h) = hidden else {
         return ToastSays::WindowCopied;
     };
-    let line = snip_render::hides_itself_line(&h.name, h.hides == snip_win::Hides::Black);
+    let name = snip_render::hidden_window_name(&h.name, h.titled);
+    let line = snip_render::hides_itself_line(&name, h.hides == snip_win::Hides::Black);
     ToastSays::Say(
         snip_render::ToastKind::Problem,
         snip_render::kept_line(line).unwrap_or(snip_render::HIDES_ITSELF_TEXT),
@@ -2280,6 +2371,10 @@ pub struct App {
     /// Incremented after each [`App::write_setting`] enqueue so off-thread reloads never
     /// overwrite a newer in-memory Core write with a stale snapshot from disk.
     settings_write_gen: Arc<AtomicU64>,
+    /// The number of the next look at the settings file, for every reader of it.
+    settings_looks: Arc<AtomicU64>,
+    /// The newest look used ([`SettingsLook::order`]).
+    settings_look: u64,
     /// True while a fallback off-thread reload (scheduled after dropping a stale snapshot) is
     /// already in flight, bounding fallback threads to at most one.
     settings_reload_pending: bool,
@@ -2363,35 +2458,51 @@ pub struct App {
     /// The next number of a recording's notice: a sequence of its own, so a clip never
     /// makes the last capture's notice older than the latest ([`CLIP_IDS`]).
     next_clip: u64,
+    /// The newest one's that was told of.
+    newest_clip: u64,
     captures_started: u64,
     last_ignored_trigger: Option<Instant>,
     delay_pending: bool,
     /// Dropped, it ends the waiting delay's thread before its time ([`App::cancel_delay`]).
     delay_cancel: Option<Sender<()>>,
+    /// The number of the delay started last.
+    delay_id: u64,
     /// See [`Options::session_locked`].
-    session_locked: fn() -> bool,
+    session_locked: fn() -> Option<bool>,
     /// See [`Options::session_notices`].
     session_notices: fn(HWND) -> Result<(), WinError>,
-    /// How many times in a row Windows refused the session's notices.
-    session_notices_failed: u32,
-    /// The session is locked: Facet hands Windows no notice and shows nothing of its own
-    /// until the unlock ([`App::set_locked`]).
-    locked: bool,
+    /// The session's notices come: registered.
+    session_notices_come: bool,
+    /// How many times Windows refused them.
+    session_refused: u32,
+    /// Whether the session is locked: Facet then shows nothing until the unlock
+    /// ([`App::set_locked`]). `None` while Windows does not say: only Facet's own windows
+    /// show then, which the lock screen never does.
+    locked: Option<bool>,
     held: Held,
     /// The settings file could not be read at the start, nor since: the defaults are in use
     /// with automatic saving off, and no Windows setting is touched.
     settings_unreadable: bool,
+    /// It could be read, at the start or since.
+    settings_read: bool,
+    /// The `last_tool` it named when it was last read, and the one Core gave to be written
+    /// since.
+    tool_said: (Option<ToolName>, Option<ToolName>),
     /// The last read of the settings file failed.
     settings_failing: bool,
     /// The user was told so, until a good read.
     unreadable_told: bool,
+    /// The user was told that a choice could not be saved, until a good read.
+    not_saved_told: bool,
     /// Pause or Resume was chosen while it could not be read.
     pause_chosen: bool,
     /// The wrong values of the settings file the user was told of last.
     wrong_told: Vec<String>,
-    /// The capture on its way was finished because its overlay was closed, not by the user:
-    /// where to say so, once the copy has answered or failed ([`App::closed_says`]).
-    closed_copy: Option<Rect>,
+    /// The lines made for it so far: a toast's text is static, so each is made once.
+    wrong_lines: Vec<&'static str>,
+    /// The captures finished because their overlay was closed, not by the user, that have
+    /// not said so yet ([`App::closed_done`]).
+    closed: Vec<ClosedCapture>,
     settings_retries: u8,
     trigger_at: Option<Instant>,
     /// For a trigger from the keyboard hook: the milliseconds from the hook's callback to
@@ -2456,6 +2567,8 @@ pub struct App {
     data_dir: PathBuf,
     /// The screen recording: the helper, and where the recording is.
     recorder: Recorder,
+    /// The scrolling capture under way, if any ([`scroll`]).
+    scroll: Option<scroll::Running>,
     /// The clips a click on their notification can still open, newest last.
     clips: std::collections::VecDeque<(u64, PathBuf)>,
     /// The recording's corner card showing (or asked for, in a run without windows): its
@@ -2519,6 +2632,16 @@ impl App {
             snip_win::set_dpi_awareness()?;
         }
         let hwnd = create_core_window()?;
+        // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to it.
+        // If it fails, the sweeps at start and at each recording still run.
+        unsafe {
+            SetTimer(
+                Some(hwnd),
+                SWEEP_TIMER,
+                crate::record_flow::SWEEP_EVERY.as_millis() as u32,
+                None,
+            )
+        };
         let (tx, events) = mpsc::channel();
         let mailbox = Mailbox {
             tx,
@@ -2533,13 +2656,14 @@ impl App {
                 &data_dir,
                 &session,
                 Arc::new(move |args: String| mb.send(Event::Notification(args))),
-                Box::new(move |n| refused.send(Event::NotificationRefused(n))),
+                Box::new(move |n| refused.send(Event::NotificationReturned(n))),
             )
         };
 
         let AtStart {
             settings,
             first_run_done,
+            last_tool,
             wrong,
             unreadable,
         } = settings_at_start(&settings_path, ran_before);
@@ -2601,28 +2725,31 @@ impl App {
             (None, None)
         };
 
-        let settings_writer = snip_settings::Writer::start(settings_path.clone());
+        let mb = mailbox.clone();
+        let settings_writer = snip_settings::Writer::start(settings_path.clone(), move || {
+            mb.send(Event::Call(Box::new(App::tell_not_saved)));
+        });
         let settings_write_gen = Arc::new(AtomicU64::new(0));
-        let watcher = settings_dir.as_deref().and_then(|dir| {
+        let settings_looks = Arc::new(AtomicU64::new(1));
+        let watcher = {
             let mb = mailbox.clone();
             let reloader = SettingsReloader {
                 path: settings_path.clone(),
                 flusher: settings_writer.flusher(),
                 write_gen: Arc::clone(&settings_write_gen),
+                looks: Arc::clone(&settings_looks),
             };
-            let w = SettingsWatcher::start(dir, move |stop| {
-                let loaded = reloader
-                    .load(Some(stop))
-                    .map(|(write_gen, settings)| (write_gen, Box::new(settings)));
-                if !stop.load(Ordering::Acquire) {
-                    mb.send(Event::SettingsLoaded(loaded));
+            SettingsWatcher::start(&settings_path, move |stop| {
+                if let Some(look) = reloader.load(Some(stop))
+                    && !stop.load(Ordering::Acquire)
+                {
+                    mb.send(Event::SettingsLoaded(look));
                 }
-            });
-            if w.is_none() {
-                warn!("settings: the folder cannot be watched; changes need a restart");
-            }
-            w
-        });
+            })
+        };
+        if watcher.is_none() {
+            warn!("settings: the folder cannot be watched; changes need a restart");
+        }
 
         // Pause outlasts a restart: Core starts paused when it was paused as it ended.
         let paused = settings.general.paused;
@@ -2636,6 +2763,8 @@ impl App {
             tool_due: None,
             settings_writer,
             settings_write_gen,
+            settings_looks,
+            settings_look: 0,
             settings_reload_pending: false,
             settings_path,
             settings,
@@ -2681,21 +2810,28 @@ impl App {
             last: None,
             next_capture: 1,
             next_clip: CLIP_IDS,
+            newest_clip: 0,
             captures_started: 0,
             last_ignored_trigger: None,
             delay_pending: false,
             delay_cancel: None,
-            locked: false,
+            delay_id: 0,
+            locked: None,
             session_locked,
             session_notices,
-            session_notices_failed: 0,
+            session_notices_come: false,
+            session_refused: 0,
             held: Held::default(),
             settings_unreadable,
+            settings_read: !settings_unreadable,
+            tool_said: (last_tool, None),
             settings_failing: false,
             unreadable_told: false,
+            not_saved_told: false,
             pause_chosen: false,
             wrong_told: Vec::new(),
-            closed_copy: None,
+            wrong_lines: Vec::new(),
+            closed: Vec::new(),
             settings_retries: 0,
             trigger_at: None,
             hook_ms: None,
@@ -2721,6 +2857,7 @@ impl App {
             notifier,
             kept: KeptCaptures::default(),
             session,
+            scroll: None,
             recorder: {
                 let mb = video_mailbox;
                 Recorder::new(
@@ -2760,6 +2897,7 @@ impl App {
         app.schedule_idle_trim();
         SYSTEM.set(Some(Rc::clone(&app.system)));
         MAILBOX.set(Some(app.mailbox.clone()));
+        NOTICE_GATE.set(app.notifier.as_ref().and_then(|n| n.gate()));
         SETTINGS_FLUSH.set(Some(app.settings_writer.flusher()));
         // Lock, unlock and disconnect notices for the hidden window (WM_WTSSESSION_CHANGE);
         // power and display broadcasts reach it anyway.
@@ -3159,8 +3297,9 @@ impl App {
     /// [`App::apply_reloaded_settings`]). On any error (half-written, garbage, locked, gone)
     /// the last good settings stay; a file that cannot be opened is tried again a few times.
     pub fn on_settings_file_changed(&mut self) {
-        let loaded = self.settings_reloader().load(None);
-        self.apply_reloaded_settings(loaded);
+        if let Some(look) = self.settings_reloader().load(None) {
+            self.apply_reloaded_settings(look);
+        }
     }
 
     /// Registers again each hotkey another program held when it was last tried, so a key
@@ -3257,6 +3396,8 @@ impl App {
             Command::Capture { mode, delay } => match delay {
                 Some(seconds) if !self.busy() => {
                     self.delay_pending = true;
+                    self.delay_id += 1;
+                    let id = self.delay_id;
                     let mb = self.mailbox.clone();
                     let (cancel, cancelled) = mpsc::channel::<()>();
                     self.delay_cancel = Some(cancel);
@@ -3266,7 +3407,7 @@ impl App {
                             .spawn(move || {
                                 let wait = Duration::from_secs(u64::from(seconds));
                                 if cancelled.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
-                                    mb.send(Event::DelayOver(mode));
+                                    mb.send(Event::DelayOver(mode, id));
                                 }
                             });
                     if spawned.is_err() {
@@ -3288,6 +3429,8 @@ impl App {
             }
             Command::Pause => self.set_paused(true),
             Command::Resume => self.set_paused(false),
+            // A scrolling capture under way is kept first, and Core stays ([`scroll`]).
+            Command::Quit if self.scroll_active() => self.keep_scroll_before_quit(),
             // Each modified editor asks first; Core quits once they are answered, and a
             // cancel keeps it running.
             Command::Quit => self.ask_unsaved_editors(true),
@@ -3587,6 +3730,13 @@ impl App {
                 push_unique(h);
             }
         }
+        // A scrolling capture's bar and border, while they enter or leave.
+        for handles in self.scroll.iter().flat_map(scroll::Running::frame_waits) {
+            active = true;
+            for h in handles {
+                push_unique(h);
+            }
+        }
         for h in self.editors.iter().filter_map(Editor::frame_waits) {
             active = true;
             push_unique(h);
@@ -3691,6 +3841,7 @@ impl App {
                 self.tray_menu = None;
             }
         }
+        self.scroll_on_frame(signalled);
         if let Some((_, menu)) = &self.pin_menu {
             menu.on_frame(signalled);
             if !menu.is_open() {
@@ -3726,7 +3877,7 @@ impl App {
     /// show over it: `transient::Host::place` raises each to the top of the topmost
     /// windows, above the overlay's (raised once, when it opened), without the focus.
     fn next_waiting(&self) -> Option<Show> {
-        if self.locked {
+        if self.locked == Some(true) {
             return None;
         }
         let busy = self
@@ -3747,7 +3898,11 @@ impl App {
     fn show_waiting(&mut self) {
         let at = self.waiting.timing.as_ref().map(|d| ms_since(d.confirmed));
         let started = Instant::now();
-        let next = self.next_waiting();
+        let mut next = self.next_waiting();
+        if next.is_some() && self.locked.is_none() {
+            self.ask_whether_locked(false);
+            next = self.next_waiting();
+        }
         if next.is_some()
             && self.overlay.as_ref().is_some_and(Overlay::is_fading)
             && let Some(d) = self.waiting.timing.as_mut()
@@ -3907,6 +4062,12 @@ impl App {
     pub fn shutdown(&mut self) {
         // A recording under way is finished and kept (at most a few seconds' wait).
         self.recorder.finish_for_quit();
+        // A scrolling capture under way cannot be kept here: its picture would open in an
+        // editor that is about to go (a forced end, or the session's). The log says so.
+        if self.scroll_active() {
+            warn!("scroll: Core ends during a run; the joined part is not kept");
+            self.tell_scroll(crate::scroll_session::Control::Cancel);
+        }
         self.sync_display_hold();
         let unsaved = self.editors.iter().filter(|e| e.is_modified()).count();
         if unsaved > 0 {
@@ -3919,9 +4080,8 @@ impl App {
         self.pin_flattens.clear();
         self.pins.drop_all();
         // A tool chosen in the last moments is not lost.
-        if self.tool_due.take().is_some() {
-            // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
-            let _ = unsafe { KillTimer(Some(self.hwnd), TOOL_TIMER) };
+        if self.tool_due.is_some() {
+            self.stop_tool_timer();
             self.write_last_tool();
         }
         // The choices remembered last are on disk before Core ends.
@@ -3944,8 +4104,8 @@ impl App {
         self.tray = None;
         // Saves already asked for finish first.
         self.saver = None;
-        SAVES.set(None);
-        self.system.borrow_mut().exit();
+        NOTICE_GATE.set(None);
+        self.system.borrow_mut().exit(None);
         SYSTEM.set(None);
         MAILBOX.set(None);
         SETTINGS_FLUSH.set(None);
@@ -3963,6 +4123,8 @@ impl App {
             self.on_tool_timer();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == IDLE_TRIM_TIMER {
             self.on_idle_trim_timer();
+        } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SWEEP_TIMER {
+            crate::record_flow::sweep_temporary_soon(&self.data_dir);
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SESSION_TIMER {
             self.watch_the_session();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SETTINGS_TIMER {
@@ -4053,6 +4215,9 @@ impl App {
             || self.tray_menu.as_ref().is_some_and(TrayMenuWindow::is_open)
             || self.pin_menu.as_ref().is_some_and(|m| m.1.is_open())
             || self.recorder.active()
+            // A scrolling capture: its bar and border draw with the renderer, and its
+            // frames come from a device on the renderer's graphics card.
+            || self.scroll.is_some()
     }
 
     /// Sets or kills [`IDLE_TRIM_TIMER`] as [`IdleTrim::on_turn`] says. Only a few fields
@@ -4134,6 +4299,9 @@ impl App {
         }
         self.device_generation = generation;
         info!(generation, "graphics device made again: the windows follow");
+        // The kept staging textures are the old device's, which they hold alive: no later
+        // read can take them.
+        snip_capture::release_kept_staging();
         // The pins' pictures were on the old device: each is made again from its PNG.
         self.pin_menu = None;
         if self.pins.count() > 0
@@ -4188,10 +4356,14 @@ impl App {
         if busy {
             return;
         }
+        self.stop_tool_timer();
+        self.write_last_tool();
+    }
+
+    fn stop_tool_timer(&mut self) {
         // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
         let _ = unsafe { KillTimer(Some(self.hwnd), TOOL_TIMER) };
         self.tool_due = None;
-        self.write_last_tool();
     }
 
     /// Writes the tool last chosen into the settings file (`last_tool`) if it changed.
@@ -4201,6 +4373,7 @@ impl App {
             return;
         }
         self.remember(|s| s.screenshots.last_tool = last);
+        self.tool_said.1 = Some(last);
         let value = format!("\"{}\"", last.as_str());
         self.write_setting("screenshots", "last_tool", &value, move |s| {
             s.screenshots.last_tool == last
@@ -4232,7 +4405,8 @@ impl App {
         };
         let editor = Editor::open_with(picture, file, options)?;
         self.editors.push(editor);
-        // An open editor keeps the idle trim away; it reads nothing back through them.
+        // An open editor keeps the idle trim away; it reads nothing back through them. Those
+        // of later captures stay: the next one is faster with them.
         snip_capture::release_kept_staging();
         Ok(())
     }
@@ -4370,7 +4544,8 @@ impl App {
     fn sync_key_routing(&mut self) {
         // During a recording's countdown or a pending game foreground acquisition, the hook
         // takes Esc only so Esc never reaches the game before ownership arrives.
-        let escape_only = self.recorder.counting_down()
+        let escape_only = self.scroll_active()
+            || self.recorder.counting_down()
             || self
                 .overlay
                 .as_ref()
@@ -4391,6 +4566,10 @@ impl App {
         // The pin setting can change without reinstalling the hook.
         if wanted && let Some(r) = &self.keys.routing {
             r.set_pins(self.settings.screenshots.pins);
+        }
+        // A scrolling capture takes plain Enter (Done) along with Esc, once its bar shows.
+        if let Some(r) = &self.keys.routing {
+            r.set_enter_too(self.scroll_takes_enter());
         }
         #[cfg(test)]
         let routing: Option<&dyn RouteKeys> = self
@@ -4419,6 +4598,22 @@ impl App {
     fn handle_event(&mut self, event: Event) {
         match event {
             Event::Trigger(t, hooked) => self.on_trigger_from(t, hooked),
+            // Esc throws a scrolling capture away (the hook routes Esc while it runs).
+            Event::OverlayKey(key)
+                if self.scroll_active()
+                    && key.vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 =>
+            {
+                info!("scroll: Esc");
+                self.tell_scroll(crate::scroll_session::Control::Cancel);
+            }
+            // Enter keeps it.
+            Event::OverlayKey(key)
+                if self.scroll_takes_enter()
+                    && key.vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0 =>
+            {
+                info!("scroll: Enter");
+                self.tell_scroll(crate::scroll_session::Control::Done);
+            }
             // Esc during the countdown throws the recording away (the hook routes the keys
             // while it runs).
             Event::OverlayKey(key)
@@ -4449,6 +4644,8 @@ impl App {
                 if reason == CloseReason::SessionLocked {
                     self.set_locked(true);
                 }
+                // A scrolling capture ends with what it has joined.
+                self.halt_scroll_for(reason);
                 // The user left: the capture would start at a moment nobody chose, over
                 // whatever is there after the return. A monitor change alone is no leaving.
                 if self.delay_pending
@@ -4485,21 +4682,24 @@ impl App {
                 }
                 self.on_tray(command);
             }
-            Event::SettingsLoaded(loaded) => {
+            Event::SettingsLoaded(look) => {
                 self.settings_reload_pending = false;
-                self.apply_reloaded_settings(loaded.map(|(write_gen, s)| (write_gen, *s)));
+                self.apply_reloaded_settings(look);
             }
-            Event::SettingsRechecked(loaded) => {
+            Event::SettingsRechecked(look) => {
                 // Not when a good read came while this one was under way.
-                if loaded.is_none() && self.settings_failing && self.settings_path.exists() {
+                if matches!(look.found, SettingsFound::Failed)
+                    && self.settings_failing
+                    && self.is_newest_look(look.order)
+                {
                     self.tell_unreadable();
                 }
-                self.apply_reloaded_settings(loaded.map(|(write_gen, s)| (write_gen, *s)));
+                self.apply_reloaded_settings(look);
             }
             Event::SettingsRetry => self.reload_settings(),
             // Cancelled when its time was already up.
-            Event::DelayOver(_) if !self.delay_pending => {}
-            Event::DelayOver(mode) => {
+            Event::DelayOver(_, id) if !self.delay_pending || id != self.delay_id => {}
+            Event::DelayOver(mode, _) => {
                 self.cancel_delay();
                 self.trigger_at = Some(Instant::now());
                 self.hook_ms = None;
@@ -4509,7 +4709,7 @@ impl App {
             Event::Preview { capture, action } => self.on_preview(capture, action),
             Event::ClipCard { id, action } => self.on_clip_card(id, action),
             Event::Notification(args) => self.on_notification(&args),
-            Event::NotificationRefused(n) => self.on_notification_refused(n),
+            Event::NotificationReturned(n) => self.on_notification_returned(n),
             Event::TextDone(done) => {
                 if let Some(o) = self.overlay.as_mut() {
                     o.text_done(done);
@@ -4548,6 +4748,7 @@ impl App {
             path: self.settings_path.clone(),
             flusher: self.settings_writer.flusher(),
             write_gen: Arc::clone(&self.settings_write_gen),
+            looks: Arc::clone(&self.settings_looks),
         }
     }
 
@@ -4583,13 +4784,18 @@ impl App {
     /// A capture is under way: the overlay is open or a delayed capture waits. A command
     /// line's capture works while paused; a key's does not (see `on_trigger`).
     fn busy(&self) -> bool {
-        self.delay_pending || self.overlay.as_ref().is_some_and(Overlay::is_open)
+        self.delay_pending
+            || self.overlay.as_ref().is_some_and(Overlay::is_open)
+            // A scrolling capture owns the screen's frames and the page until it ends.
+            || self.scroll_active()
     }
 
     /// A capture holds the keys and the windows: the overlay is open, or a recording runs
     ///. New settings wait for its end ([`App::apply`]).
     fn capture_in_progress(&self) -> bool {
-        self.overlay.as_ref().is_some_and(Overlay::is_open) || self.recorder.active()
+        self.overlay.as_ref().is_some_and(Overlay::is_open)
+            || self.recorder.active()
+            || self.scroll_active()
     }
 
     // ---------- Screen recording ----------
@@ -4685,39 +4891,55 @@ impl App {
 
     /// Asks Windows for the lock and unlock notices. While it refuses (its session service
     /// may start after Facet does at a sign-in), [`SESSION_TIMER`] asks again, less and less
-    /// often. Once they come, the state is read: after registering, so a lock between the
-    /// two comes as a notice, and not before, as nothing would tell of the unlock.
+    /// often. Whether the session is locked is asked each time, and counts at once: after
+    /// registering, so a lock between the two comes as a notice.
     fn watch_the_session(&mut self) {
-        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
-        let _ = unsafe { KillTimer(Some(self.hwnd), SESSION_TIMER) };
-        if let Err(e) = (self.session_notices)(self.hwnd) {
-            self.session_notices_failed = self.session_notices_failed.saturating_add(1);
-            let wait = snip_win::session_notice_retry(self.session_notices_failed);
-            let ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
-            // SAFETY: our own window, on this thread; without a callback the timer posts
-            // WM_TIMER to it (`dispatch_message`).
-            if unsafe { SetTimer(Some(self.hwnd), SESSION_TIMER, ms, None) } == 0 {
-                warn!("session notices: cannot set the timer to ask again");
+        self.stop_session_timer();
+        let came = self.session_notices_come;
+        if !came {
+            match (self.session_notices)(self.hwnd) {
+                Ok(()) => self.session_notices_come = true,
+                Err(e) => {
+                    warn!("session notices: cannot register ({e}); asked again later");
+                    self.session_refused = self.session_refused.saturating_add(1);
+                    let wait = snip_win::session_notice_retry(self.session_refused);
+                    let ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
+                    // SAFETY: our own window, on this thread; without a callback the timer
+                    // posts WM_TIMER to it (`dispatch_message`).
+                    if unsafe { SetTimer(Some(self.hwnd), SESSION_TIMER, ms, None) } == 0 {
+                        warn!("session notices: cannot set the timer to ask again");
+                    }
+                }
             }
-            warn!(
-                ms,
-                "session notices: cannot register ({e}); asked again later"
-            );
-            return;
         }
-        let failed = std::mem::take(&mut self.session_notices_failed);
-        let locked = (self.session_locked)();
-        if failed > 0 {
-            info!(failed, locked, "session notices: registered");
-            if locked {
-                // The lock nobody told of does what its notice would have done.
-                self.mailbox
-                    .send(Event::CloseOverlay(CloseReason::SessionLocked));
-                self.mailbox
-                    .send(Event::StopRecording(CloseReason::SessionLocked.describe()));
+        // They come from now on: an unlock before had none.
+        self.ask_whether_locked(!came && self.session_notices_come);
+    }
+
+    /// Asks Windows whether the session is locked. A lock no notice told of yet does what
+    /// its notice does. A known lock stays while Windows does not say, unless `forget`.
+    fn ask_whether_locked(&mut self, forget: bool) {
+        let Some(locked) = (self.session_locked)() else {
+            if forget || self.locked != Some(true) {
+                self.set_locked(None);
             }
+            return;
+        };
+        if let Some(gate) = self.notifier.as_ref().and_then(|n| n.gate()) {
+            gate.heard(locked);
+        }
+        if locked && self.locked != Some(true) {
+            self.mailbox
+                .send(Event::CloseOverlay(CloseReason::SessionLocked));
+            self.mailbox
+                .send(Event::StopRecording(CloseReason::SessionLocked.describe()));
         }
         self.set_locked(locked);
+    }
+
+    fn stop_session_timer(&self) {
+        // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
+        let _ = unsafe { KillTimer(Some(self.hwnd), SESSION_TIMER) };
     }
 
     /// No delayed capture waits any more.
@@ -4726,33 +4948,27 @@ impl App {
         self.delay_cancel = None;
     }
 
-    /// The session locked, or unlocked: what came meanwhile shows now, once. Windows shows
-    /// notifications on the lock screen, their pictures too, so none goes there before.
-    fn set_locked(&mut self, locked: bool) {
-        if self.locked == locked {
+    /// The session is locked, or not, or nobody knows any more: once it is not known to be
+    /// locked, what came meanwhile shows, once.
+    fn set_locked(&mut self, locked: impl Into<Option<bool>>) {
+        let locked = locked.into();
+        let before = std::mem::replace(&mut self.locked, locked);
+        if before == locked {
             return;
         }
-        info!(locked, "session");
-        self.locked = locked;
-        if let Some(n) = self.notifier.as_mut() {
-            n.hold(locked);
-        }
-        if locked {
+        info!(?locked, "session");
+        if before != Some(true) {
             return;
         }
-        let Held {
-            toast,
-            clip,
-            refused,
-        } = std::mem::take(&mut self.held);
-        if let Some(n) = refused {
-            self.on_notification_refused(n);
-        }
+        let Held { toast, clip } = std::mem::take(&mut self.held);
         if let Some((id, clip, auto_save)) = clip {
             self.show_clip_notice(id, clip, auto_save);
         }
         if let Some((area, says)) = toast {
             self.show_toast(area, says);
+        }
+        if self.waiting.card {
+            self.show_waiting();
         }
     }
 
@@ -4850,29 +5066,40 @@ impl App {
     /// helper opened for review (`[recording] after_stop = "review"`) has no notice.
     /// A clip made with auto-save off goes on the clipboard first only when not opened for
     /// review; its notice says so, or, when no notice says it (a warning, the preview off),
-    /// a toast does.
+    /// a toast does. What comes after such a copy shows once the clipboard has answered,
+    /// which this thread does not wait for. Their notice's number is given now, so that it
+    /// tells which recording ended last, however long the copy takes.
     fn show_endings(&mut self, endings: Vec<Ending>) {
-        // The clip copied (or not), until a notice has said it.
-        let mut copied: Option<bool> = None;
-        let mut untold = false;
-        for ending in endings {
+        if endings.is_empty() {
+            return;
+        }
+        let id = self.next_clip;
+        self.next_clip += 1;
+        self.show_endings_after(id, None, endings);
+    }
+
+    /// [`App::show_endings`], their notice numbered `id`, and the clip `copied` before them
+    /// (or not), if it was to be.
+    fn show_endings_after(&mut self, id: u64, copied: Option<bool>, endings: Vec<Ending>) {
+        // Until a notice has said it.
+        let mut untold = copied.is_some();
+        let mut endings = endings.into_iter();
+        while let Some(ending) = endings.next() {
             match ending {
-                Ending::Copy { path, temporary } => {
-                    let ok = match (self.copy_file)(&path) {
-                        Ok(()) => true,
-                        Err(e) => {
-                            warn!("record: cannot copy the clip: {e:?}");
-                            false
-                        }
-                    };
-                    if temporary {
+                Ending::Copy {
+                    path,
+                    temporary: true,
+                } => {
+                    let rest = endings.collect();
+                    self.copy_clip(&path, move |app, ok| {
                         info!(ok, "record: the clip copied (auto-save off)");
-                        copied = Some(ok);
-                        untold = true;
-                    } else {
-                        info!(ok, "record: saved game clip also copied to clipboard");
-                    }
+                        app.show_endings_after(id, Some(ok), rest);
+                    });
+                    return;
                 }
+                Ending::Copy { path, .. } => self.copy_clip(&path, |_, ok| {
+                    info!(ok, "record: saved game clip also copied to clipboard");
+                }),
                 Ending::Toast {
                     problem,
                     text,
@@ -4911,7 +5138,8 @@ impl App {
                             crate::record_flow::not_copied,
                         ));
                     }
-                    let temporary = copied.is_some();
+                    let temporary =
+                        copied.is_some() || snip_ipc::is_temporary_clip(&path, &self.data_dir);
                     let screenshots = &self.settings.screenshots;
                     let note = |warning| PreviewNote::ClipSaved { warning, temporary };
                     if let Some(w) = warning
@@ -4925,7 +5153,8 @@ impl App {
                     }
                     // A clip that is neither saved nor copied has no plain notice: the
                     // toast says the copy failed.
-                    let plain_but_not_copied = copied == Some(false) && warning.is_none();
+                    let plain_but_not_copied =
+                        temporary && copied != Some(true) && warning.is_none();
                     if plain_but_not_copied {
                         continue;
                     }
@@ -4946,8 +5175,6 @@ impl App {
                     if !preview_wanted(&note(warning), screenshots) {
                         continue;
                     }
-                    let id = self.next_clip;
-                    self.next_clip += 1;
                     self.clips.push_back((id, path.clone()));
                     while self.clips.len() > crate::notify::KEPT {
                         if let Some((gone, _)) = self.clips.pop_front()
@@ -4968,7 +5195,7 @@ impl App {
                         thumbnail,
                         warning,
                     };
-                    self.show_clip_notice(id, saved, copied.is_none());
+                    self.show_clip_notice(id, saved, !temporary);
                     if told {
                         untold = false;
                     }
@@ -4984,24 +5211,41 @@ impl App {
                         info!("record: message not shown (preview_errors off)");
                         continue;
                     }
-                    let id = self.next_clip;
-                    self.next_clip += 1;
                     self.show_clip_notice(id, ClipNotice::Message { title, line }, true);
                 }
             }
         }
         if untold && let Some(ok) = copied {
-            let says = if ok {
-                ToastSays::Say(snip_render::ToastKind::Done, crate::record_flow::COPIED)
-            } else {
-                ToastSays::Say(
-                    snip_render::ToastKind::Problem,
-                    crate::record_flow::COPY_FAILED_TITLE,
-                )
-            };
-            let area = self.toast_area();
-            self.show_toast(area, says);
+            self.say_clip_copied(ok);
         }
+    }
+
+    /// The toast that says a clip was copied, or could not be.
+    fn say_clip_copied(&mut self, ok: bool) {
+        let says = if ok {
+            ToastSays::Say(snip_render::ToastKind::Done, crate::record_flow::COPIED)
+        } else {
+            ToastSays::Say(
+                snip_render::ToastKind::Problem,
+                crate::record_flow::COPY_FAILED_TITLE,
+            )
+        };
+        let area = self.toast_area();
+        self.show_toast(area, says);
+    }
+
+    /// Copies the clip at `path`, and has `then` run here once it is on the clipboard or
+    /// could not be put there.
+    fn copy_clip(&self, path: &Path, then: impl FnOnce(&mut App, bool) + Send + 'static) {
+        let mb = self.mailbox.clone();
+        let done = move |result: Result<(), snip_output::ClipError>| {
+            if let Err(e) = &result {
+                warn!("record: cannot copy the clip: {e:?}");
+            }
+            let ok = result.is_ok();
+            mb.send(Event::Call(Box::new(move |app: &mut App| then(app, ok))));
+        };
+        (self.copy_file)(path, Box::new(done));
     }
 
     /// Hands a recording's notice to the notifier, with `[screenshots] notification =
@@ -5009,10 +5253,19 @@ impl App {
     /// corner card shows it.
     /// `auto_save` off says the clip was copied rather than saved.
     fn show_clip_notice(&mut self, id: u64, clip: ClipNotice, auto_save: bool) {
-        if self.locked {
-            self.held.clip = Some((id, clip, auto_save));
+        if self.locked.is_none() {
+            self.ask_whether_locked(false);
+        }
+        if self.locked == Some(true) {
+            if self.held.clip.as_ref().is_none_or(|held| held.0 < id) {
+                self.held.clip = Some((id, clip, auto_save));
+            }
             return;
         }
+        if id < self.newest_clip {
+            return;
+        }
+        self.newest_clip = id;
         if !self.uses_notification() {
             self.show_clip_card(id, clip, auto_save);
             return;
@@ -5034,7 +5287,10 @@ impl App {
     /// priority notifications button, before it opens Windows' page. Shown whatever the
     /// preview style is; false when this run can't show notifications.
     pub(crate) fn send_first_notification(&mut self) -> bool {
-        let Some(notifier) = self.notifier.as_mut().filter(|n| n.available()) else {
+        self.ask_whether_locked(false);
+        let unlocked = self.locked == Some(false);
+        let notifier = self.notifier.as_mut();
+        let Some(notifier) = notifier.filter(|n| unlocked && n.available()) else {
             info!("first notification: notifications are unavailable");
             return false;
         };
@@ -5183,26 +5439,7 @@ impl App {
                 self.show_endings(endings);
             }
             Click::Folder => (self.reveal)(&path),
-            Click::CopyFile => match (self.copy_file)(&path) {
-                Ok(()) => {
-                    let area = self.toast_area();
-                    self.show_toast(
-                        area,
-                        ToastSays::Say(snip_render::ToastKind::Done, crate::record_flow::COPIED),
-                    );
-                }
-                Err(e) => {
-                    warn!("notification: cannot copy the clip: {e:?}");
-                    let area = self.toast_area();
-                    self.show_toast(
-                        area,
-                        ToastSays::Say(
-                            snip_render::ToastKind::Problem,
-                            crate::record_flow::COPY_FAILED_TITLE,
-                        ),
-                    );
-                }
-            },
+            Click::CopyFile => self.copy_clip(&path, App::say_clip_copied),
             Click::SaveElsewhere => {}
         }
     }
@@ -5642,6 +5879,7 @@ impl App {
         let delivered_now = !matches!(result, OverlayResult::Copy(..));
         match result {
             OverlayResult::Cancelled => {}
+            OverlayResult::Scroll(zone) => self.start_scroll(zone),
             OverlayResult::Record(selection) => {
                 // Before the recording's job is made from the settings.
                 if let Some(sound) = record_sound {
@@ -5684,7 +5922,11 @@ impl App {
                     // An earlier capture's own end is not this one's.
                     self.poll_reading(true);
                 }
-                self.closed_copy = closed.then(|| region_bounds(&region));
+                if closed {
+                    let area = region_bounds(&region);
+                    self.closed
+                        .push(ClosedCapture::new(self.next_capture, area));
+                }
                 self.deliver(region, drawing, false, source, true, skip_hidden_scan);
                 // The GPU may still be busy or have failed. Never wait for it to start fading.
                 if let Some(o) = &mut self.overlay {
@@ -5974,6 +6216,7 @@ impl App {
         skip_hidden_scan: bool,
     ) {
         let confirmed = Instant::now();
+        let ticket = snip_output::ClipTicket::now();
         // Taken first: a return below must not leave them set for the next capture.
         let pin = self.pin_delivery.take();
         let instant = std::mem::take(&mut self.instant_delivery);
@@ -6033,7 +6276,7 @@ impl App {
                 Ok(r) => (Coming::Read(r), drawing),
                 Err(e) => {
                     error!("capture: cannot read the selection back: {e}");
-                    self.closed_copy_failed();
+                    self.closed_copy_failed(self.next_capture);
                     return;
                 }
             },
@@ -6098,6 +6341,7 @@ impl App {
             started: confirmed,
             pin,
             instant,
+            ticket,
             clip,
         });
         // With the graphics card idle (PrtScn, no overlay) the copy may be done already.
@@ -6149,9 +6393,11 @@ impl App {
             }
             Err(e) => {
                 error!("capture: cannot read the selection back: {e}");
-                let handed = self
-                    .reading
-                    .take()
+                let read = self.reading.take();
+                if let Some(r) = &read {
+                    self.closed_copy_failed(r.id);
+                }
+                let handed = read
                     .and_then(|r| r.clip)
                     .is_some_and(|f| f.handed.is_some());
                 if handed {
@@ -6159,7 +6405,6 @@ impl App {
                     // can report success, even if it arrives after this failure.
                     error!("capture: no PNG or save after readback failure");
                 }
-                self.closed_copy_failed();
                 self.stage = self.stage.read_failed(handed);
                 self.waiting.timing = None;
             }
@@ -6183,10 +6428,10 @@ impl App {
         else {
             return;
         };
-        let id = r.id;
+        let (id, ticket) = (r.id, r.ticket);
         let (picture, later) = snip_output::picture_channel();
         let mb = self.mailbox.clone();
-        let png = snip_output::copy_dib_timed(block, later, move |result, steps| {
+        let png = snip_output::copy_dib_timed(block, later, ticket, move |result, steps| {
             mb.send(Event::Copied {
                 steps,
                 capture: id,
@@ -6206,10 +6451,9 @@ impl App {
     /// The picture of `r` is back: copies it without waiting for the clipboard, saves it
     /// and has the toast and the card wait for the clipboard's answer.
     /// `bitmap`, read back for `region` (whose bounds are `bounds`), with Quick markup's
-    /// drawing painted in and cut to the region. If that fails the capture still goes out
-    /// without the drawing, unless the drawing hides part of the picture
-    /// ([`drawing_outcome`]): then the device is recovered and the painting tried once more,
-    /// and if that fails too nothing goes out.
+    /// drawing painted in and cut to the region. If that fails the device is recovered and
+    /// the painting tried once more, and if that fails too nothing goes out
+    /// ([`drawing_outcome`]).
     fn with_drawing(
         &mut self,
         bitmap: Bitmap,
@@ -6217,7 +6461,6 @@ impl App {
         region: &Region,
         bounds: Rect,
     ) -> DrawingOutcome {
-        let hides = hides_part(doc);
         let origin = Point {
             x: bounds.left,
             y: bounds.top,
@@ -6233,11 +6476,10 @@ impl App {
             Some(overlay) => flatten(&overlay.renderer(), &bitmap, doc, origin, region),
             None => Err(no_renderer()),
         };
-        if hides
-            && let Err(e) = &result
+        if let Err(e) = &result
             && let Some(overlay) = self.overlay.as_mut()
         {
-            warn!("capture: cannot paint the blur into the picture, trying again: {e}");
+            warn!("capture: cannot paint the drawing into the picture, trying again: {e}");
             result = overlay
                 .device()
                 .and_then(|_| flatten(&overlay.renderer(), &bitmap, doc, origin, region));
@@ -6248,19 +6490,16 @@ impl App {
                 ms = ms_since(started),
                 "capture: drawing flattened"
             ),
-            Err(e) if hides => error!(
-                "capture: cannot paint the drawing into the picture; it hides part of it, so                  nothing is copied or saved: {e}"
+            Err(e) => error!(
+                "capture: cannot paint the drawing into the picture; nothing is copied or \
+                 saved: {e}"
             ),
-            Err(e) => {
-                error!("capture: cannot paint the drawing into the picture; copied without it: {e}")
-            }
         }
-        drawing_outcome(hides, result, bitmap)
+        drawing_outcome(result, bitmap)
     }
 
-    /// Capture `r` had a drawing that hides part of its picture and could not be painted
-    /// in: nothing reaches the clipboard or a file. It ends as a failed copy does (no sound,
-    /// no toast, the card's "Couldn't copy that image."), the card showing the picture with
+    /// Capture `r` had a drawing that could not be painted in: nothing reaches the
+    /// clipboard or a file. It ends as a failed copy does (no sound, no toast, the card's "Couldn't copy that image."), the card showing the picture with
     /// what the drawing hid covered.
     fn withhold(&mut self, r: &Reading, plain: Bitmap, error: WinError, black: bool) {
         let id = r.id;
@@ -6340,14 +6579,18 @@ impl App {
             }
             None => {
                 let mb = self.mailbox.clone();
-                snip_output::copy_image_timed(Arc::clone(&bitmap), move |result, steps| {
-                    mb.send(Event::Copied {
-                        steps,
-                        capture: id,
-                        result,
-                        at: Instant::now(),
-                    });
-                })
+                snip_output::copy_image_timed(
+                    Arc::clone(&bitmap),
+                    r.ticket,
+                    move |result, steps| {
+                        mb.send(Event::Copied {
+                            steps,
+                            capture: id,
+                            result,
+                            at: Instant::now(),
+                        });
+                    },
+                )
             }
         };
         // The clipboard thread can work during the exit. Start the fade before any file
@@ -6406,6 +6649,9 @@ impl App {
                     last.save_failed = Some((SaveFailure::FolderMissing, reason));
                 }
             }
+        }
+        if answered.is_some() && self.closed.iter().any(|c| c.id == id) {
+            self.waiting.toast = self.closed_done(id);
         }
         // Once the copy and any auto-save are under way, so neither waits for window enumeration.
         // Skip when the overlay's background monitor scan already confirmed no capture-hiding
@@ -6470,6 +6716,7 @@ impl App {
         if let Err(e) = result {
             let (stage, code) = match e {
                 snip_output::ClipError::Busy => ("open", None),
+                snip_output::ClipError::Newer => ("newer copy", None),
                 snip_output::ClipError::Win(error) => (error.context, Some(error.code)),
             };
             warn!(
@@ -6502,16 +6749,20 @@ impl App {
                 "capture: on the clipboard"
             );
         }
+        let closed = self.closed.iter_mut().find(|c| c.id == capture);
+        let closed = closed.map(|c| c.copy_failed = Some(copy_failed)).is_some();
         if stale {
+            if let Some((area, says)) = self.closed_done(capture) {
+                self.show_toast(area, says);
+            }
             return;
         }
         if sound_wanted(copy_failed, &self.settings.screenshots) {
             crate::sound::play_capture_sound();
         }
-        if let Some(area) = self.closed_copy.take() {
+        if closed {
             // Said whatever `copied_toast` is: the user did not press Copy.
-            let saved = matches!(self.waiting.toast, Some((_, ToastSays::CopiedAndSaved)));
-            self.waiting.toast = Some((area, closed_says(copy_failed, saved)));
+            self.waiting.toast = self.closed_done(capture);
         } else if !toast_wanted(copy_failed, &self.settings.screenshots) {
             self.waiting.toast = None;
         }
@@ -6529,9 +6780,25 @@ impl App {
         }
     }
 
-    /// The picture of a capture finished as its overlay closed cannot be read: said, once.
-    fn closed_copy_failed(&mut self) {
-        if let Some(area) = self.closed_copy.take() {
+    /// What `capture` says, if it was finished because its overlay was closed and what
+    /// became of it is known now; once. Its picture may still be on its way, and with it its
+    /// save.
+    fn closed_done(&mut self, capture: u64) -> Option<(Rect, ToastSays)> {
+        if self.reading.as_ref().is_some_and(|r| r.id == capture) {
+            return None;
+        }
+        let i = self.closed.iter().position(|c| c.id == capture)?;
+        let c = self.closed.get(i).filter(|c| !c.saving)?;
+        let said = (c.area, closed_says(c.copy_failed?, c.saved));
+        self.closed.remove(i);
+        Some(said)
+    }
+
+    /// The picture of `capture` cannot be read: said, if it was finished as its overlay
+    /// closed.
+    fn closed_copy_failed(&mut self, capture: u64) {
+        if let Some(i) = self.closed.iter().position(|c| c.id == capture) {
+            let area = self.closed.remove(i).area;
             self.show_toast(area, closed_says(true, false));
         }
     }
@@ -6564,6 +6831,9 @@ impl App {
             target,
             pin: None,
         });
+        if let Some(c) = self.closed.iter_mut().find(|c| c.id == capture) {
+            c.saving = sent;
+        }
         match self.last.as_mut().filter(|l| l.id == capture) {
             Some(last) if sent => last.saving = true,
             Some(last) => {
@@ -6580,7 +6850,6 @@ impl App {
     fn send_save(&mut self, job: SaveJob) -> bool {
         if self.saver.is_none() {
             self.saver = SaveWorker::start(self.mailbox.clone());
-            SAVES.set(self.saver.as_ref().map(|s| Arc::clone(&s.under_way)));
         }
         self.saver.as_ref().is_some_and(|s| s.queue(job))
     }
@@ -6589,6 +6858,12 @@ impl App {
         if capture & PIN_SAVE != 0 {
             self.on_pin_saved(capture, outcome);
             return;
+        }
+        if let Some(c) = self.closed.iter_mut().find(|c| c.id == capture) {
+            (c.saving, c.saved) = (false, matches!(outcome, SaveOutcome::Saved(_)));
+        }
+        if let Some((area, says)) = self.closed_done(capture) {
+            self.show_toast(area, says);
         }
         if let (SaveOutcome::Saved(path), Some(kept)) = (&outcome, self.kept.get_mut(capture)) {
             kept.saved = Some(path.clone());
@@ -6628,9 +6903,11 @@ impl App {
     }
 
     /// Whether a capture's news goes to a Windows notification rather than the corner card:
-    /// `[screenshots] notification = "windows"` and a notifier that works.
+    /// `[screenshots] notification = "windows"`, a notifier that works, and a session known
+    /// to be unlocked, as Windows shows notifications on the lock screen.
     fn uses_notification(&self) -> bool {
         self.settings.screenshots.notification == Notification::Windows
+            && self.locked == Some(false)
             && self.notifier.as_ref().is_some_and(|n| n.available())
     }
 
@@ -6730,41 +7007,38 @@ impl App {
         true
     }
 
-    /// Windows refused the notification of `n`'s capture (the worker hands it back; the
-    /// notifier is unavailable from now on): that capture's corner card shows instead, if it
-    /// is still the latest capture and may have a card. The capture comes back as the last
-    /// one from the notice and the kept picture's file if it was already let go.
-    fn on_notification_refused(&mut self, n: Notice) {
-        if self.locked {
-            self.held.refused = Some(n);
+    /// `n` did not go to Windows: refused (the notifier is unavailable from now on), or the
+    /// session locked meanwhile, or may have. It shows as any notice does now, on the corner
+    /// card or at the unlock, unless a newer one of its kind has been told of. The capture
+    /// comes back as the last one from the notice and the kept picture's file if it was
+    /// already let go.
+    fn on_notification_returned(&mut self, n: Notice) {
+        if n.capture == FIRST_NOTIFICATION_ID {
+            info!("first notification: not shown");
             return;
         }
+        self.ask_whether_locked(false);
         if let Some(clip) = n.clip {
-            info!(
-                capture = n.capture,
-                "notification: a recording's refused; the corner card shows"
-            );
-            self.show_clip_card(n.capture, clip, n.auto_save);
+            if n.capture >= self.newest_clip {
+                self.show_clip_notice(n.capture, clip, n.auto_save);
+            }
             return;
         }
         let latest = self.next_capture.saturating_sub(1);
-        let Some(kept) = self.kept.get(n.capture) else {
-            return;
-        };
-        if n.capture != latest || !kept.corner_card {
+        let Some(kept) = self.kept.get(n.capture).filter(|k| k.id == latest) else {
             info!(
                 capture = n.capture,
-                "notification: refused for a capture that has no card now"
+                "notification: returned for a capture that is not the latest"
             );
             return;
-        }
+        };
         if self.last.as_ref().is_some_and(|l| l.id != n.capture) {
             return;
         }
-        let saved = kept.saved.clone();
+        let (saved, card) = (kept.saved.clone(), kept.corner_card);
         let last = self.last.get_or_insert_with(|| {
-            let mut l =
-                LastCapture::new(n.capture, Arc::clone(&n.picture), false, n.auto_save, true);
+            let picture = Arc::clone(&n.picture);
+            let mut l = LastCapture::new(n.capture, picture, false, n.auto_save, card);
             l.saved = saved;
             l
         });
@@ -6778,10 +7052,6 @@ impl App {
             | PreviewNote::ClipSaved { .. }
             | PreviewNote::ClipMessage { .. } => {}
         }
-        info!(
-            capture = n.capture,
-            "notification: refused; the corner card shows"
-        );
         self.show_preview();
     }
 
@@ -6876,7 +7146,7 @@ impl App {
     /// (no second entrance; [`Toast::show`]); a capture that opens the overlay drops it at
     /// once before this (`capture`, `clear_for_menu_capture`).
     fn show_toast(&mut self, area: Rect, says: ToastSays) {
-        if self.locked {
+        if self.locked == Some(true) {
             self.held.toast = Some((area, says));
             return;
         }
@@ -7492,7 +7762,9 @@ impl App {
     /// Does `action` to pin `id`, from its menu or its keys.
     fn on_pin_action(&mut self, id: PinId, action: PinAction) {
         match action {
-            PinAction::Copy => self.pin_request(id, PinRequest::Copy),
+            PinAction::Copy => {
+                self.pin_request(id, PinRequest::Copy(snip_output::ClipTicket::now()));
+            }
             PinAction::SaveAs => self.pin_request(id, PinRequest::SaveAs),
             PinAction::Edit => self.pin_request(id, PinRequest::Edit),
             PinAction::Zoom100 => self.pins.set_zoom(id, 1.0),
@@ -7527,7 +7799,7 @@ impl App {
             return;
         };
         match request {
-            PinRequest::Copy => self.copy_pin(png, area),
+            PinRequest::Copy(ticket) => self.copy_pin(png, area, ticket),
             PinRequest::SaveAs => self.save_pin_as(id, png, area),
             PinRequest::Edit => self.edit_pin(png, area),
             PinRequest::DragOut(at) => self.drag_pin_out(id, png, at),
@@ -7580,14 +7852,15 @@ impl App {
         }
     }
 
-    /// "Copy": the pin's picture (its PNG, the pin at `area`) to the clipboard, decoded off
-    /// this thread; then the toast confirms it ([`App::say_pin_copied`]).
-    fn copy_pin(&mut self, png: Arc<Vec<u8>>, area: Rect) {
+    /// "Copy", asked for at `ticket`: the pin's picture (its PNG, the pin at `area`) to the
+    /// clipboard, decoded off this thread; then the toast confirms it
+    /// ([`App::say_pin_copied`]).
+    fn copy_pin(&mut self, png: Arc<Vec<u8>>, area: Rect, ticket: snip_output::ClipTicket) {
         let mb = self.mailbox.clone();
         let spawned = std::thread::Builder::new()
             .name("snip-pin-copy".into())
             .spawn(move || {
-                let copied = snip_output::clipboard::copy_pin_png(png).is_ok();
+                let copied = snip_output::clipboard::copy_pin_png(png, ticket).is_ok();
                 mb.send(Event::Call(Box::new(move |app: &mut App| {
                     app.say_pin_copied(copied, area);
                 })));
@@ -7761,7 +8034,16 @@ impl App {
                     .push(PinWork::new(PinFlat::Large { editor, centre }, work));
                 self.poll_pin_flattens();
             }
-            Err(e) => error!("editor: cannot pin the picture: {e}"),
+            Err(e) => self.editor_pin_failed(editor, &e),
+        }
+    }
+
+    /// A picture asked for with "Pin to screen" in `editor` never became a pin: the editor's
+    /// toast says so (if it is still open), as nothing else would show it.
+    fn editor_pin_failed(&self, editor: Option<isize>, why: &dyn std::fmt::Display) {
+        error!("editor: cannot pin the picture: {why}");
+        if let Some(e) = self.editors.iter().find(|e| Some(e.hwnd()) == editor) {
+            e.say_pin_failed();
         }
     }
 
@@ -7786,7 +8068,7 @@ impl App {
                 })));
             });
         if let Err(e) = spawned {
-            error!("editor: cannot pin the picture: {e}");
+            self.editor_pin_failed(editor, &e);
         }
     }
 
@@ -7837,7 +8119,7 @@ impl App {
         let id = match self.pins.pin_bitmap_zoomed(&renderer, &bitmap, at, zoom) {
             Ok(id) => id,
             Err(e) => {
-                error!("editor: cannot pin the picture: {e}");
+                self.editor_pin_failed(editor, &e);
                 return;
             }
         };
@@ -7885,7 +8167,7 @@ impl App {
         let id = match pinned {
             Ok(id) => id,
             Err(e) => {
-                error!("editor: cannot pin the picture: {e}");
+                self.editor_pin_failed(self.editors.get(i).map(Editor::hwnd), &e);
                 return;
             }
         };
@@ -7944,9 +8226,9 @@ impl App {
                     self.pin_flattens.swap_remove(i);
                     warn!(pin = id.0, "pin: no PNG for its menu: {e}");
                 }
-                (Err(e), PinFlat::Large { .. }) => {
+                (Err(e), PinFlat::Large { editor, .. }) => {
                     self.pin_flattens.swap_remove(i);
-                    error!("editor: cannot pin the picture: {e}");
+                    self.editor_pin_failed(editor, &e);
                 }
             }
         }
@@ -8000,52 +8282,61 @@ impl App {
     /// of reverting Core's newer in-memory choice.
     /// [`App::apply_reloaded_settings`] for the pipe, whose `Ok` means applied: false, with
     /// nothing done, when Core wrote a setting after `loaded` was read (read it again).
-    pub(crate) fn apply_current_settings(&mut self, loaded: Option<(u64, SettingsRead)>) -> bool {
-        if loaded.as_ref().is_some_and(|(write_gen, _)| {
-            *write_gen != self.settings_write_gen.load(Ordering::Acquire)
-        }) {
+    pub(crate) fn apply_current_settings(&mut self, look: SettingsLook) -> bool {
+        if matches!(look.found, SettingsFound::Good(_))
+            && look.write_gen != self.settings_write_gen.load(Ordering::Acquire)
+        {
             return false;
         }
-        self.apply_reloaded_settings(loaded);
+        self.apply_reloaded_settings(look);
         true
     }
 
-    pub(crate) fn apply_reloaded_settings(&mut self, loaded: Option<(u64, SettingsRead)>) {
+    /// Whether no look begun after the one numbered `order` was used: what an older one
+    /// found is out of date.
+    fn is_newest_look(&self, order: u64) -> bool {
+        order >= self.settings_look
+    }
+
+    pub(crate) fn apply_reloaded_settings(&mut self, look: SettingsLook) {
+        if !self.is_newest_look(look.order) {
+            info!("settings: an older look at the file came late; not used");
+            self.retry_failed_keys();
+            return;
+        }
+        self.settings_look = look.order;
         self.settings_retries = 0;
-        if let Some((write_gen, new)) = loaded {
-            if write_gen != self.settings_write_gen.load(Ordering::Acquire) {
+        match look.found {
+            SettingsFound::Good(_)
+                if look.write_gen != self.settings_write_gen.load(Ordering::Acquire) =>
+            {
                 if !self.settings_reload_pending {
                     self.settings_reload_pending =
                         self.read_settings_off_thread(Event::SettingsLoaded);
                 }
-                self.retry_failed_keys();
-                return;
             }
-            self.apply_reading(new);
-        } else if self.settings_unreadable && !self.settings_path.exists() {
+            SettingsFound::Good(new) => self.apply_reading(*new),
             // The broken file was taken away: as with no file from the start.
-            self.apply_reading(SettingsRead::default());
-        } else {
-            self.settings_failed();
+            SettingsFound::Missing if self.settings_unreadable => {
+                self.apply_reading(SettingsRead::default());
+            }
+            SettingsFound::Missing => {}
+            SettingsFound::Failed => self.settings_failed(),
         }
         self.retry_failed_keys();
     }
 
     /// Reads the settings file on a thread of its own; it comes back as `event`. Whether the
     /// thread started.
-    fn read_settings_off_thread(
-        &self,
-        event: fn(Option<(u64, Box<SettingsRead>)>) -> Event,
-    ) -> bool {
+    fn read_settings_off_thread(&self, event: fn(SettingsLook) -> Event) -> bool {
         let reloader = self.settings_reloader();
         let mb = self.mailbox.clone();
         std::thread::Builder::new()
             .name("snip-settings-reload".into())
             .spawn(move || {
-                let loaded = reloader
-                    .load(None)
-                    .map(|(write_gen, settings)| (write_gen, Box::new(settings)));
-                mb.send(event(loaded));
+                if let Some(look) = reloader.load(None) {
+                    mb.send(event(look));
+                }
             })
             .is_ok()
     }
@@ -8054,7 +8345,7 @@ impl App {
     /// is read once more a second after the last such read, and the user hears of it only
     /// if it still cannot be ([`App::tell_unreadable`]). Nothing more once they were told.
     fn settings_failed(&mut self) {
-        if self.unreadable_told || !self.settings_path.exists() {
+        if self.unreadable_told {
             return;
         }
         self.settings_failing = true;
@@ -8082,13 +8373,18 @@ impl App {
     fn reload_settings(&mut self) {
         // Core's own choices still on their way would read back as undone.
         self.settings_writer.flush();
+        let order = self.settings_looks.fetch_add(1, Ordering::AcqRel);
         let new = match std::fs::read_to_string(&self.settings_path) {
             Ok(text) => snip_settings::read(&text),
             Err(e) => {
                 warn!("settings: cannot read the file ({e}); the last good settings stay");
-                if self.settings_retries < SETTINGS_RETRIES
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
+                if matches!(SettingsFound::error(&e), SettingsFound::Missing) {
+                    self.apply_reloaded_settings(SettingsLook {
+                        write_gen: self.settings_write_gen.load(Ordering::Acquire),
+                        order,
+                        found: SettingsFound::Missing,
+                    });
+                } else if self.settings_retries < SETTINGS_RETRIES {
                     self.settings_retries += 1;
                     let mb = self.mailbox.clone();
                     let _ = std::thread::Builder::new()
@@ -8105,6 +8401,7 @@ impl App {
                 return;
             }
         };
+        self.settings_look = order;
         match new {
             Ok(new) => self.apply_reading(new),
             Err(e) => {
@@ -8131,24 +8428,38 @@ impl App {
     }
 
     /// The settings file read again: applied ([`App::apply`]), a wrong value left as it is in
-    /// use and named to the user once. The first good file after one that could not be read
-    /// at the start also brings what waited for it ([`App::apply_now`]).
+    /// use and named to the user once, a choice the file did not take kept
+    /// ([`snip_settings::Writer::keeping`]). The first good file after one that could not be
+    /// read at the start also brings what waited for it ([`App::apply_now`]).
     fn apply_reading(&mut self, reading: SettingsRead) {
         self.unreadable_told = false;
+        self.not_saved_told = false;
         if std::mem::take(&mut self.settings_failing) {
             self.stop_settings_timer();
         }
         self.tell_wrong(&reading.wrong);
-        if self.settings_unreadable {
-            let file = reading.settings.general.paused;
-            if self.pause_chosen {
-                // Chosen while the file could not be written.
-                self.write_paused();
-            } else {
-                self.set_paused(file);
-            }
+        let chosen = std::mem::take(&mut self.pause_chosen);
+        if !self.settings_read && !chosen {
+            // Not written back: the file is not known to be readable yet.
+            self.set_paused(reading.settings.general.paused);
+            self.pause_chosen = false;
         }
-        let new = reading.keeping(&self.settings);
+        self.settings_read = true;
+        if chosen {
+            // Chosen while the file could not be written.
+            self.write_paused();
+        }
+        let said = reading.last_tool();
+        let (before, wrote) = std::mem::replace(&mut self.tool_said, (said, None));
+        let edited = said.is_some() && said != before && said != wrote;
+        let new = self.settings_writer.keeping(reading, &self.settings);
+        let tool = new.screenshots.last_tool;
+        if edited || tool != self.settings.screenshots.last_tool {
+            // Edited in the file: an older choice still to be written is not.
+            self.tools.set_last(tool);
+            self.stop_tool_timer();
+            self.remember(|s| s.screenshots.last_tool = tool);
+        }
         self.apply(new);
     }
 
@@ -8170,8 +8481,14 @@ impl App {
                 n - 1
             ),
         };
-        // Leaked: a toast's text is static, and this one comes once per slip in the file.
-        self.settings_toast(Box::leak(line.into_boxed_str()));
+        // Leaked once for each line there can be: a key's name and a count.
+        let known = self.wrong_lines.iter().copied().find(|l| *l == line);
+        let line = known.unwrap_or_else(|| {
+            let line: &'static str = Box::leak(line.into_boxed_str());
+            self.wrong_lines.push(line);
+            line
+        });
+        self.settings_toast(line);
     }
 
     /// Tells the user that the settings file cannot be read, once until it can be again.
@@ -8182,6 +8499,15 @@ impl App {
             } else {
                 SETTINGS_STAY
             });
+        }
+    }
+
+    /// Tells the user that the settings file did not take a choice, once until it is read
+    /// again. The choice stays in use, and is not written any more: a later edit of the file
+    /// counts.
+    fn tell_not_saved(&mut self) {
+        if !std::mem::replace(&mut self.not_saved_told, true) {
+            self.settings_toast(SETTINGS_NOT_SAVED);
         }
     }
 
@@ -8206,7 +8532,8 @@ impl App {
         new.general.paused = self.paused;
         if self.capture_in_progress() {
             // Settings the same as in use replace any that waited: the change was undone.
-            let waits = new != self.settings;
+            // The first good file counts whatever it says ([`App::apply_now`]).
+            let waits = new != self.settings || self.settings_unreadable;
             self.deferred = waits.then_some(new);
             self.applied.deferred = waits;
             if waits {
@@ -8480,11 +8807,14 @@ impl App {
             return;
         }
         self.paused = paused;
-        self.pause_chosen |= self.settings_unreadable;
+        self.pause_chosen |= !self.settings_read;
         info!(paused, "pause");
         // Remembered in the settings file (`[general] paused`), so it outlasts a restart.
         self.remember(|s| s.general.paused = paused);
-        self.write_paused();
+        // Not while it cannot be read: its first good reading writes it.
+        if self.settings_read {
+            self.write_paused();
+        }
         if let Some(tray) = self.tray.as_mut() {
             tray.set_paused(paused);
         }
@@ -8900,10 +9230,16 @@ const SETTINGS_UNREADABLE: &str =
 const SETTINGS_STAY: &str =
     "Facet can\u{2019}t read settings.toml, so your last settings stay in use";
 
+/// What the user is told when it did not take a choice.
+const SETTINGS_NOT_SAVED: &str =
+    "Facet can\u{2019}t save to settings.toml, so your last choice isn\u{2019}t kept";
+
 /// What [`settings_at_start`] found.
 struct AtStart {
     settings: Settings,
     first_run_done: bool,
+    /// The one the file names, if it does.
+    last_tool: Option<ToolName>,
     /// The keys with a wrong value ([`SettingsRead::wrong`]).
     wrong: Vec<String>,
     unreadable: Option<Unreadable>,
@@ -8928,6 +9264,7 @@ fn unreadable_settings(why: Unreadable) -> AtStart {
     AtStart {
         settings,
         first_run_done: true,
+        last_tool: None,
         wrong: Vec::new(),
         unreadable: Some(why),
     }
@@ -8953,7 +9290,7 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
             return unreadable_settings(Unreadable::Refused);
         }
     };
-    let SettingsRead { settings, wrong } = match text.as_deref().map(snip_settings::read) {
+    let reading = match text.as_deref().map(snip_settings::read) {
         None => SettingsRead::default(),
         Some(Ok(r)) => r,
         Some(Err(e)) => {
@@ -8964,6 +9301,10 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
             return unreadable_settings(Unreadable::Broken);
         }
     };
+    let last_tool = reading.last_tool();
+    let SettingsRead {
+        settings, wrong, ..
+    } = reading;
     let (settings, first_run_done) = match snip_settings::first_run(text.as_deref(), ran_before) {
         FirstRun::Done => (settings, true),
         FirstRun::NotDone => {
@@ -8984,6 +9325,7 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
     AtStart {
         settings,
         first_run_done,
+        last_tool,
         wrong,
         unreadable: None,
     }
@@ -9180,20 +9522,17 @@ fn flush_settings_for_session_end() -> bool {
 /// How long everything done at the session's end may take together. Windows gives a program
 /// five seconds to answer WM_ENDSESSION.
 const SESSION_END_LIMIT: Duration = Duration::from_secs(4);
+/// The clipboard's part of it at most, so that a save always has some of the time left.
+const SESSION_END_CLIPBOARD_WAIT: Duration = Duration::from_secs(2);
 
 /// The session ends (WM_ENDSESSION): waits for the pictures still being saved, at most
 /// `limit`. Whether all were.
-fn finish_saves_for_session_end(limit: Duration) -> bool {
-    SAVES.with(|cell| {
-        let Ok(slot) = cell.try_borrow() else {
-            return false;
-        };
-        let left = slot.as_ref().map_or(0, |saves| saves.wait(limit));
-        if left > 0 {
-            warn!(left, "session end: a picture may not be saved in time");
-        }
-        left == 0
-    })
+pub(crate) fn finish_saves_for_session_end(limit: Duration) -> bool {
+    let left = SAVES.with(|saves| saves.wait(limit));
+    if left > 0 {
+        warn!(left, "session end: a picture may not be saved in time");
+    }
+    left == 0
 }
 
 unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -9238,6 +9577,17 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             let stop = recording_stop_reason(msg, wp.0, display).map(Event::StopRecording);
             let unlocked = (msg == WM_WTSSESSION_CHANGE && wp.0 == WTS_SESSION_UNLOCK as usize)
                 .then_some(Event::Unlocked);
+            let locked = matches!(close, Some(Event::CloseOverlay(CloseReason::SessionLocked)));
+            if locked || unlocked.is_some() {
+                // Ahead of the mailbox, which other work may hold up.
+                NOTICE_GATE.with(|cell| {
+                    if let Ok(slot) = cell.try_borrow()
+                        && let Some(gate) = slot.as_ref()
+                    {
+                        gate.heard(locked);
+                    }
+                });
+            }
             if close.is_some() || stop.is_some() || unlocked.is_some() {
                 MAILBOX.with(|cell| {
                     if let Ok(slot) = cell.try_borrow()
@@ -9302,7 +9652,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                         && let Some(system) = slot.as_ref()
                         && let Ok(mut system) = system.try_borrow_mut()
                     {
-                        system.exit();
+                        system.exit(Some(SESSION_END_CLIPBOARD_WAIT));
                     }
                 });
                 flush_settings_for_session_end();
@@ -9450,6 +9800,67 @@ mod tests {
         assert_eq!(got, [Ok(VideoRequest::Report), Ok(VideoRequest::Stop)]);
     }
 
+    /// The PC locks, or Facet quits, before the helper has said whether an earlier Core's
+    /// recording runs: the Stop or Finish goes out all the same. Locked already when Core
+    /// starts: it stops what it finds.
+    #[test]
+    fn what_ends_a_recording_is_not_lost_while_core_still_asks() {
+        use snip_ipc::{MicState, RecState, VideoReply, VideoRequest};
+        for (n, end) in ["lock", "quit", "locked"].into_iter().enumerate() {
+            let dir = app_test_path("asking");
+            let _ = std::fs::remove_dir_all(&dir);
+            let core_pipe = format!(r"\\.\pipe\snip-core-unit-{}-asking{n}", std::process::id());
+            let (tx, asked) = mpsc::channel();
+            let tx = Mutex::new(tx);
+            let _helper = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
+                &snip_ipc::video_pipe_name(&core_pipe),
+                move |r| {
+                    let _ = tx.lock().unwrap().send(r);
+                    VideoReply::State {
+                        state: RecState::Recording {
+                            elapsed_ms: 60_000,
+                            mic: MicState::On,
+                        },
+                    }
+                },
+            )
+            .unwrap();
+            let mut options = Options::headless(Box::new(Values::default()));
+            options.core_pipe = core_pipe;
+            if end == "locked" {
+                options.session_locked = || Some(true);
+            }
+            let mut app =
+                App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+            // The answer may lie in the mailbox already; Core has not seen it yet.
+            match end {
+                "lock" => app.handle_event(Event::StopRecording("the session locked")),
+                "quit" => app.shutdown(),
+                _ => {
+                    let until = Instant::now() + Duration::from_secs(5);
+                    while !app.recording() && Instant::now() < until {
+                        assert!(app.pump());
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+            }
+            let wait = Duration::from_secs(5);
+            let got = [asked.recv_timeout(wait), asked.recv_timeout(wait)];
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+            let last = match end {
+                "quit" => VideoRequest::Finish,
+                _ => VideoRequest::Stop,
+            };
+            let mut want = [Ok(VideoRequest::Report), Ok(last)];
+            if end == "quit" && got[0] == want[1] {
+                // Core asks the question on another thread, and the Finish may overtake it.
+                want.reverse();
+            }
+            assert_eq!(got, want, "{end}");
+        }
+    }
+
     /// While the session is locked no notice of a capture or a recording goes to Windows,
     /// which would show it on the lock screen; at the unlock the newest comes, once.
     #[test]
@@ -9481,7 +9892,7 @@ mod tests {
             let mut options = Options::headless(Box::new(Values::default()));
             options.notifier = Box::new(move |_, _, _, _| Some(Box::new(spy)));
             if at_start {
-                options.session_locked = || true;
+                options.session_locked = || Some(true);
             }
             let mut app = App::start_with(path, dir.join("data"), options).unwrap();
             if !at_start {
@@ -9521,6 +9932,625 @@ mod tests {
         }
     }
 
+    /// Two clips end while the session is locked, the first one's copy answering last,
+    /// before the unlock or after it: the newer one is told of.
+    #[test]
+    fn a_late_copy_never_hides_a_newer_clip_s_notice() {
+        a_late_copy(true);
+        a_late_copy(false);
+    }
+
+    fn a_late_copy(before_the_unlock: bool) {
+        let dir = app_test_path("lock-order");
+        let _ = std::fs::remove_dir_all(&dir);
+        let waiting: Rc<RefCell<Option<CopyDone>>> = Rc::default();
+        let slow = Rc::clone(&waiting);
+        let mut options = Options::headless(Box::new(Values::default()));
+        options.copy_file = Box::new(move |_, done| {
+            slow.replace(Some(done));
+        });
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        app.settings.screenshots.preview = true;
+        app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
+        let saved = |name: &str| Ending::Saved {
+            path: dir.join(name),
+            thumbnail: None,
+            warning: None,
+            quiet_game: false,
+        };
+        app.show_endings(vec![
+            Ending::Copy {
+                path: dir.join("a.mp4"),
+                temporary: true,
+            },
+            saved("a.mp4"),
+        ]);
+        app.show_endings(vec![saved("b.mp4")]);
+        let answer = waiting.take().expect("the copy was asked for");
+        if !before_the_unlock {
+            app.handle_event(Event::Unlocked);
+        }
+        answer(Ok(()));
+        app.run_pending();
+        if before_the_unlock {
+            app.handle_event(Event::Unlocked);
+        }
+        let (id, _) = app.clip_card().expect("a card");
+        let shown = app.clips.iter().find(|c| c.0 == id).map(|c| c.1.clone());
+        assert_eq!(shown, Some(dir.join("b.mp4")));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows does not say whether the session is locked: nothing goes to Windows, and
+    /// Facet's own card tells of a clip at once.
+    #[test]
+    fn an_unknown_lock_state_shows_facet_s_own_card() {
+        struct Never;
+        impl Notifier for Never {
+            fn available(&self) -> bool {
+                true
+            }
+            fn show(&mut self, _: Notice) {
+                panic!("a notice went to Windows");
+            }
+            fn withdraw(&mut self, _: u64) {}
+        }
+        let dir = app_test_path("lock-unknown");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut options = Options::headless(Box::new(Values::default()));
+        options.notifier = Box::new(move |_, _, _, _| Some(Box::new(Never)));
+        options.session_locked = || None;
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        app.settings.screenshots.preview = true;
+        app.settings.screenshots.notification = Notification::Windows;
+        app.show_endings(vec![Ending::Saved {
+            path: dir.join("a.mp4"),
+            thumbnail: None,
+            warning: None,
+            quiet_game: false,
+        }]);
+        assert!(app.clip_card().is_some());
+        app.shutdown();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Notices that came back from the notifier: the newest of each kind shows, at the
+    /// unlock when the session is locked, and on Facet's own card when Windows does not say.
+    #[test]
+    fn notices_that_came_back_show_the_newest_of_each_kind() {
+        thread_local!(static LOCK: Cell<Option<bool>> = const { Cell::new(Some(false)) });
+        struct Spy(Arc<Mutex<Vec<u64>>>);
+        impl Notifier for Spy {
+            fn available(&self) -> bool {
+                true
+            }
+            fn show(&mut self, notice: Notice) {
+                self.0.lock().unwrap().push(notice.capture);
+            }
+            fn withdraw(&mut self, _: u64) {}
+        }
+        let dir = app_test_path("came-back");
+        let _ = std::fs::remove_dir_all(&dir);
+        let shown = Arc::new(Mutex::new(Vec::new()));
+        let took = || std::mem::take(&mut *shown.lock().unwrap());
+        let spy = Spy(Arc::clone(&shown));
+        let mut options = Options::headless(Box::new(Values::default()));
+        options.notifier = Box::new(move |_, _, _, _| Some(Box::new(spy)));
+        options.session_locked = || LOCK.get();
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        app.settings.screenshots.preview = true;
+        app.settings.screenshots.notification = Notification::Windows;
+        let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 2, h: 2 }));
+        app.next_capture = 9;
+        for id in [7, 8] {
+            app.last = Some(LastCapture::new(
+                id,
+                Arc::clone(&picture),
+                false,
+                true,
+                true,
+            ));
+            assert!(app.show_card());
+        }
+        app.last = None;
+        for name in ["a.mp4", "b.mp4"] {
+            app.show_endings(vec![Ending::Saved {
+                path: dir.join(name),
+                thumbnail: None,
+                warning: None,
+                quiet_game: false,
+            }]);
+        }
+        let ids = took();
+        // The newest first, so that the order of coming back decides nothing.
+        let all = |app: &mut App| {
+            for &capture in ids.iter().rev() {
+                let clip = (capture >= CLIP_IDS).then_some(ClipNotice::Message {
+                    title: "t",
+                    line: "l",
+                });
+                app.on_notification_returned(Notice {
+                    capture,
+                    note: PreviewNote::None,
+                    auto_save: true,
+                    picture: Arc::clone(&picture),
+                    copied_at: None,
+                    clip,
+                });
+            }
+            app.show_waiting();
+        };
+        LOCK.set(Some(true));
+        all(&mut app);
+        assert_eq!(took(), [0u64; 0]);
+        app.handle_event(Event::Unlocked);
+        let mut newest = took();
+        newest.sort_unstable();
+        assert_eq!(newest, [ids[1], ids[3]]);
+        LOCK.set(None);
+        app.run_pending();
+        app.set_locked(false);
+        all(&mut app);
+        assert_eq!(took(), [0u64; 0]);
+        assert_eq!(app.clip_card().map(|c| c.0), Some(ids[3]));
+        app.shutdown();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A choice the settings file does not take is said once, and stays in use; what the
+    /// file says after a later edit counts.
+    #[test]
+    fn a_choice_that_cannot_be_saved_is_said_once_and_stays_in_use() {
+        let dir = app_test_path("not-saved");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "recording = 1\n").unwrap();
+        let mut app = headless_app(&dir);
+        app.toasts_said.clear();
+        for microphone in [true, false, true] {
+            app.remember_record_sound((app.settings.recording.system_sound, microphone));
+            app.settings_writer.flush();
+            app.run_pending();
+        }
+        assert!(app.settings.recording.microphone);
+        let said = app.toasts_said.iter();
+        assert_eq!(said.filter(|t| t.contains("save")).count(), 1);
+        std::fs::write(&path, "[recording]\nmicrophone = false\n").unwrap();
+        app.on_settings_file_changed();
+        app.settings_writer.flush();
+        assert!(!app.settings.recording.microphone);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "[recording]\nmicrophone = false\n");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file did not take a choice: it stays in use however often the same file is read,
+    /// also with something else Core wrote into it, and a later edit of the file wins.
+    #[test]
+    fn a_refused_choice_outlasts_reads_of_the_same_file() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = app_test_path("refused-choice");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let file = |microphone: bool| {
+            format!("[general]\nfirst_run_done = true\n[recording]\nmicrophone = {microphone}\n")
+        };
+        std::fs::write(&path, file(true)).unwrap();
+        let mut app = headless_app(&dir);
+        assert!(app.settings.recording.microphone);
+        // Read before the choice, and handled after it.
+        assert!(app.read_settings_off_thread(Event::SettingsRechecked));
+        let late = app.events.recv_timeout(Duration::from_secs(10)).unwrap();
+        // Read and write are shared, a rename over it is not.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&path)
+            .unwrap();
+        app.remember_record_sound((app.settings.recording.system_sound, false));
+        app.settings_writer.flush();
+        drop(held);
+        app.handle_event(late);
+        while app.settings_reload_pending {
+            let event = app.events.recv_timeout(Duration::from_secs(10)).unwrap();
+            app.handle_event(event);
+        }
+        assert!(!app.settings.recording.microphone, "the same file");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), file(true));
+
+        // Two choices of one key, the first taken: that one is no edit of somebody else's.
+        app.write_choices((Mode::Window, false));
+        app.settings_writer.flush();
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(3)
+            .open(&path)
+            .unwrap();
+        app.write_choices((Mode::Freeform, false));
+        app.settings_writer.flush();
+        drop(held);
+        app.on_settings_file_changed();
+        assert!(!app.settings.recording.microphone, "Core's own write");
+        assert_eq!(app.settings.screenshots.mode, ModeName::Freeform);
+
+        for microphone in [false, true] {
+            std::fs::write(&path, file(microphone)).unwrap();
+            app.on_settings_file_changed();
+        }
+        assert!(app.settings.recording.microphone, "a later edit");
+
+        // Nobody could read what the file said at the refusal: the next good read counts.
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        app.remember_record_sound((app.settings.recording.system_sound, false));
+        app.settings_writer.flush();
+        drop(held);
+        assert!(!app.settings.recording.microphone);
+        app.on_settings_file_changed();
+        assert!(app.settings.recording.microphone, "nothing to compare with");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `facet.exe screenclip on` and `off` take effect at once, in the settings and in what
+    /// Windows is told, and stay with the next read of the same file.
+    #[test]
+    fn screenclip_on_and_off_take_effect_without_a_restart() {
+        let dir = app_test_path("screenclip-switch");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[general]\nfirst_run_done = true\n").unwrap();
+        let mut app = headless_app(&dir);
+        app.settings.shortcuts.always_win_shift_s = false;
+        for (switch, on) in [(Switch::On, true), (Switch::Off, false), (Switch::On, true)] {
+            app.on_command(Command::Screenclip(switch));
+            for _ in 0..2 {
+                let read = snip_settings::read(&std::fs::read_to_string(&path).unwrap());
+                let saved = read.unwrap().settings.shortcuts.always_win_shift_s;
+                let used = app.settings.shortcuts.always_win_shift_s;
+                let told = screenclip::is_registered(app.system.borrow().store.as_ref());
+                assert_eq!((saved, used, told), (on, on, on), "{switch:?}");
+                app.on_settings_file_changed();
+            }
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A choice that was saved goes with the file: one made again without the key gives the
+    /// default, whichever of the write and the removal was looked at in between.
+    #[test]
+    fn a_saved_choice_goes_with_the_file() {
+        let dir = app_test_path("saved-choice-gone");
+        let path = dir.join("settings.toml");
+        for (saw_the_write, saw_no_file) in
+            [(true, true), (true, false), (false, true), (false, false)]
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let first_run = "[general]\nfirst_run_done = true\n";
+            std::fs::write(
+                &path,
+                format!("{first_run}[recording]\nsystem_sound = true\n"),
+            )
+            .unwrap();
+            let mut app = headless_app(&dir);
+            app.remember_record_sound((false, app.settings.recording.microphone));
+            app.settings_writer.flush();
+            if saw_the_write {
+                app.on_settings_file_changed();
+            }
+            assert!(!app.settings.recording.system_sound);
+            std::fs::remove_file(&path).unwrap();
+            if saw_no_file {
+                app.on_settings_file_changed();
+                assert!(!app.settings.recording.system_sound, "it stays in use");
+            }
+            std::fs::write(&path, first_run).unwrap();
+            app.on_settings_file_changed();
+            assert!(
+                app.settings.recording.system_sound,
+                "saw the write {saw_the_write}, saw no file {saw_no_file}"
+            );
+            drop(app);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The file's `last_tool` edited by hand is the tool from then on: an older choice that
+    /// waits to be written is not, and the file keeps the edit.
+    #[test]
+    fn a_last_tool_edited_in_the_file_is_never_written_back() {
+        let dir = app_test_path("last-tool-edit");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let file = |tool: &str| {
+            format!("[general]\nfirst_run_done = true\n[screenshots]\nlast_tool = \"{tool}\"\n")
+        };
+        std::fs::write(&path, file("pen")).unwrap();
+        let mut app = headless_app(&dir);
+        app.tools.chose(snip_draw::Tool::Highlighter);
+        app.schedule_tool_write();
+        assert!(app.tool_due.is_some());
+        std::fs::write(&path, file("blur")).unwrap();
+        app.on_settings_file_changed();
+        assert_eq!(app.tools.last_name(), snip_settings::ToolName::Blur);
+        app.schedule_tool_write();
+        assert!(app.tool_due.is_none());
+        app.shutdown();
+        drop(app);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), file("blur"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A `last_tool` that comes into the file counts over an older choice that still waits,
+    /// also when it names the tool in use, the default. An edit of another key does not.
+    #[test]
+    fn a_last_tool_that_comes_into_the_file_counts_also_as_the_default() {
+        use snip_settings::ToolName;
+        let dir = app_test_path("tool-default");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let first_run = "[general]\nfirst_run_done = true\n";
+        std::fs::write(&path, first_run).unwrap();
+        let mut app = headless_app(&dir);
+        app.tools.chose(snip_draw::Tool::Pen);
+        app.schedule_tool_write();
+        std::fs::write(&path, format!("{first_run}[recording]\nfps = 30\n")).unwrap();
+        app.on_settings_file_changed();
+        assert!(app.tool_due.is_some(), "another key");
+        assert_eq!(app.tools.last_name(), ToolName::Pen);
+        let select = format!("{first_run}[screenshots]\nlast_tool = \"select\"\n");
+        std::fs::write(&path, &select).unwrap();
+        app.on_settings_file_changed();
+        assert_eq!(app.tools.last_name(), ToolName::Select);
+        assert!(app.tool_due.is_none());
+
+        // Core's own write of a choice is no edit: the next choice still waits.
+        app.tools.chose(snip_draw::Tool::Pen);
+        app.write_last_tool();
+        app.tools.chose(snip_draw::Tool::Blur);
+        app.schedule_tool_write();
+        app.on_settings_file_changed();
+        assert_eq!(app.tools.last_name(), ToolName::Blur);
+        app.shutdown();
+        drop(app);
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(saved, select.replace("select", "blur"));
+
+        // The tool it named as Core started is no news either.
+        let mut app = headless_app(&dir);
+        app.tools.chose(snip_draw::Tool::Pen);
+        app.schedule_tool_write();
+        std::fs::write(&path, format!("{saved}sound = false\n")).unwrap();
+        app.on_settings_file_changed();
+        assert_eq!(app.tools.last_name(), ToolName::Pen);
+        assert!(app.tool_due.is_some());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Pause that the first good file brings is taken over, and that file stays as it is.
+    #[test]
+    fn a_pause_the_file_brings_is_not_written_back() {
+        let dir = app_test_path("pause-brought");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[general\n").unwrap();
+        let mut app = headless_app(&dir);
+        std::fs::write(&path, "[general]\npaused=true\n").unwrap();
+        app.on_settings_file_changed();
+        assert!(app.is_paused());
+        assert_eq!(app.settings_write_gen.load(Ordering::Acquire), 0);
+        app.on_command(Command::Resume);
+        assert_eq!(app.settings_write_gen.load(Ordering::Acquire), 1, "chosen");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first good file gets the pause chosen before it, once: a later edit stays, also
+    /// while a recording holds the settings back.
+    #[test]
+    fn a_pause_chosen_without_a_file_is_written_once() {
+        use snip_ipc::{MicState, RecState};
+        let dir = app_test_path("pause-once");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[general\n").unwrap();
+        let mut app = headless_app(&dir);
+        app.on_command(Command::Pause);
+        app.on_recording_state(RecState::Recording {
+            elapsed_ms: 1000,
+            mic: MicState::On,
+        });
+        let mut said = Vec::new();
+        for _ in 0..2 {
+            std::fs::write(&path, "[general]\npaused = false\n").unwrap();
+            app.on_settings_file_changed();
+            app.settings_writer.flush();
+            said.push(std::fs::read_to_string(&path).unwrap());
+        }
+        app.on_recording_state(RecState::Discarded);
+        app.run_pending();
+        assert!(app.is_paused());
+        assert_eq!(
+            said,
+            ["[general]\npaused = true\n", "[general]\npaused = false\n"]
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A temporary clip that ended before this Core heard of its recording is told of, and
+    /// not copied: something newer may be on the clipboard. One this Core saw recording is.
+    #[test]
+    fn a_clip_of_an_earlier_run_is_told_of_and_not_copied() {
+        use snip_ipc::{MicState, RecState, StopReason};
+        for live in [false, true] {
+            let dir = app_test_path("earlier-clip");
+            let _ = std::fs::remove_dir_all(&dir);
+            // A clip's path has no `..`, as in the real data folder.
+            let dir = std::path::absolute(&dir).unwrap();
+            let copies = Rc::new(Cell::new(0));
+            let copied = Rc::clone(&copies);
+            let mut options = Options::headless(Box::new(Values::default()));
+            options.copy_file = Box::new(move |_, done| {
+                copied.set(copied.get() + 1);
+                done(Ok(()));
+            });
+            let mut app =
+                App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+            if live {
+                app.on_recording_state(RecState::Recording {
+                    elapsed_ms: 1000,
+                    mic: MicState::On,
+                });
+            }
+            let folder = snip_ipc::temporary_recordings_folder(&dir.join("data"));
+            app.on_recording_state(RecState::Finished {
+                path: folder.join("Screen Recording 2026-12-01 101112.mp4"),
+                duration_ms: 4000,
+                stopped: StopReason::User,
+                without_sound: false,
+                thumbnail: None,
+                opened: false,
+            });
+            app.run_pending();
+            assert_eq!(copies.get(), i32::from(live));
+            let (_, note) = app.clip_card().expect("its notice");
+            let PreviewNote::ClipSaved { warning, temporary } = note else {
+                panic!("another notice");
+            };
+            assert!(temporary, "nothing says it was saved");
+            assert_eq!(warning.is_none(), live);
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Pause chosen while the settings file could not be read is written once it can be,
+    /// over what the file says; until then nothing is, and nobody is told it failed.
+    #[test]
+    fn a_pause_chosen_without_a_file_is_kept() {
+        let dir = app_test_path("pause-broken");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[general\n").unwrap();
+        let mut app = headless_app(&dir);
+        app.on_command(Command::Pause);
+        app.settings_writer.flush();
+        app.run_pending();
+        assert_eq!(app.toasts_said, [SETTINGS_UNREADABLE]);
+        std::fs::write(&path, "[general]\npaused = false\n").unwrap();
+        app.on_settings_file_changed();
+        app.settings_writer.flush();
+        assert!(app.is_paused());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "[general]\npaused = true\n");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn closed(id: u64, saving: bool) -> ClosedCapture {
+        ClosedCapture {
+            saving,
+            ..ClosedCapture::new(id, Rect::default())
+        }
+    }
+
+    /// Two captures finished because their overlay closed, each with its save still running:
+    /// each says what became of it.
+    #[test]
+    fn each_closed_capture_says_what_became_of_it() {
+        let dir = app_test_path("closed-two");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = headless_app(&dir);
+        for id in [4, 5] {
+            let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 2, h: 2 }));
+            let mut last = LastCapture::new(id, picture, false, true, true);
+            last.saving = true;
+            app.last = Some(last);
+            app.closed.push(closed(id, true));
+            app.stage = Stage::Copying(id);
+            app.on_copied(id, Ok(()), Instant::now(), Default::default());
+        }
+        let failed = SaveOutcome::NeedsOtherFolder {
+            kind: SaveFailure::DiskFull,
+            reason: "the disk is full".to_owned(),
+            stage: snip_output::SaveStage::Write,
+            code: None,
+        };
+        app.on_saved(4, failed);
+        app.on_saved(5, SaveOutcome::Saved(dir.join("a.png")));
+        app.show_waiting();
+        assert_eq!(app.toasts_said, [CLOSED_COPIED, CLOSED_COPIED_SAVED]);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The clipboard is held by another program as a clip ends: Core goes on (it hears of a
+    /// lock), and says what became of the clip once the clipboard has answered.
+    #[test]
+    fn a_clip_s_slow_copy_never_holds_core_up() {
+        for (copied, says) in [
+            (true, crate::record_flow::COPIED),
+            (false, crate::record_flow::COPY_FAILED_TITLE),
+        ] {
+            let dir = app_test_path("slow-clip-copy");
+            let _ = std::fs::remove_dir_all(&dir);
+            let waiting: Rc<RefCell<Option<CopyDone>>> = Rc::default();
+            let slow = Rc::clone(&waiting);
+            let mut options = Options::headless(Box::new(Values::default()));
+            options.copy_file = Box::new(move |_, done| {
+                slow.replace(Some(done));
+            });
+            let mut app =
+                App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+            app.show_endings(vec![Ending::Copy {
+                path: dir.join("a.mp4"),
+                temporary: true,
+            }]);
+            app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
+            app.run_pending();
+            assert!(app.locked == Some(true) && app.toasts_said.is_empty());
+            app.handle_event(Event::Unlocked);
+
+            let done = waiting.take().expect("the copy was asked for");
+            std::thread::spawn(move || {
+                done(if copied {
+                    Ok(())
+                } else {
+                    Err(snip_output::ClipError::Busy)
+                });
+            })
+            .join()
+            .unwrap();
+            assert!(app.toasts_said.is_empty());
+            app.run_pending();
+            assert_eq!(app.toasts_said, [says]);
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
     /// A capture finished because its overlay was closed says so, never "copied" when it was
     /// not, whatever `copied_toast` is, and after the unlock when the session is locked.
     #[test]
@@ -9531,7 +10561,7 @@ mod tests {
             let mut app = headless_app(&dir);
             app.settings.screenshots.copied_toast = false;
             app.set_locked(true);
-            app.closed_copy = Some(Rect::default());
+            app.closed.push(closed(4, false));
             app.stage = Stage::Copying(4);
             let result = if failed {
                 Err(snip_output::ClipError::Busy)
@@ -9547,6 +10577,45 @@ mod tests {
             drop(app);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// The toast of a capture closed from outside says "saved" only once its file is
+    /// written, whichever of the copy and the save answers first.
+    #[test]
+    fn a_closed_capture_says_saved_only_once_it_is() {
+        let dir = app_test_path("closed-save");
+        let _ = std::fs::remove_dir_all(&dir);
+        for (written, says) in [(true, CLOSED_COPIED_SAVED), (false, CLOSED_COPIED)] {
+            for copy_first in [true, false] {
+                let mut app = headless_app(&dir);
+                let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 2, h: 2 }));
+                let mut last = LastCapture::new(4, picture, false, true, true);
+                last.saving = true;
+                app.last = Some(last);
+                app.closed.push(closed(4, true));
+                app.stage = Stage::Copying(4);
+                app.waiting.toast = Some((Rect::default(), ToastSays::CopiedAndSaved));
+                let outcome = || match written {
+                    true => SaveOutcome::Saved(dir.join("a.png")),
+                    false => SaveOutcome::NeedsOtherFolder {
+                        kind: SaveFailure::DiskFull,
+                        reason: "the disk is full".to_owned(),
+                        stage: snip_output::SaveStage::Write,
+                        code: None,
+                    },
+                };
+                if !copy_first {
+                    app.on_saved(4, outcome());
+                }
+                app.on_copied(4, Ok(()), Instant::now(), Default::default());
+                if copy_first {
+                    app.on_saved(4, outcome());
+                }
+                app.show_waiting();
+                assert_eq!(app.toasts_said, [says], "copy first: {copy_first}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// One wrong value in the settings file costs only itself, at the start and later, and is
@@ -9581,6 +10650,11 @@ mod tests {
         app.on_settings_file_changed();
         assert_eq!(app.settings.recording.fps, 30);
         assert_eq!(app.toasts_said.len(), 2, "{:?}", app.toasts_said);
+        // The first slip once more: said again, in the text kept from the first time.
+        std::fs::write(&path, file("50", "")).unwrap();
+        app.on_settings_file_changed();
+        assert_eq!(app.toasts_said[2], app.toasts_said[0]);
+        assert!(std::ptr::eq(app.toasts_said[2], app.toasts_said[0]));
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9714,7 +10788,7 @@ mod tests {
             app.handle_event(Event::CloseOverlay(reason));
             assert!(!app.delay_pending, "{reason:?}");
             // Its time was up just then.
-            app.handle_event(Event::DelayOver(None));
+            app.handle_event(Event::DelayOver(None, app.delay_id));
             assert_eq!(app.captures_started(), 0, "{reason:?}");
         }
         app.on_command(delayed());
@@ -9724,15 +10798,177 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Windows refuses the lock notices twice, as it may right after a sign-in: Core asks
-    /// again, and once they come it knows that the session was locked meanwhile.
+    /// A scrolling capture counts as busy and takes Enter while it runs. A lock ends it
+    /// with what it has joined: the run is told once, its line waits for the unlock (nothing
+    /// shows on the lock screen), and Facet is free again when the run says it is over. A
+    /// monitor change does the same; another window coming to the front does not.
     #[test]
-    fn the_lock_notices_are_asked_for_until_they_come() {
-        thread_local!(static ASKED: Cell<u32> = const { Cell::new(0) });
+    fn a_lock_ends_a_scrolling_capture_with_what_it_has_and_says_so_after_the_unlock() {
+        use crate::scroll_flow::End;
+        use crate::scroll_session::{Control, FAILED, HALTED, Outcome, ScrollEvent};
+        let zone = Rect {
+            left: 100,
+            top: 100,
+            right: 900,
+            bottom: 700,
+        };
+        let ended = |says| {
+            ScrollEvent::Ended(Outcome {
+                end: End::Done,
+                picture: None,
+                says: Some(says),
+            })
+        };
+        let dir = app_test_path("scroll-lock");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = headless_app(&dir);
+        assert!(!app.busy());
+        let (running, heard) = scroll::Running::for_test(zone);
+        app.scroll = Some(running);
+        assert!(app.busy() && app.capture_in_progress() && app.scroll_takes_enter());
+
+        app.handle_event(Event::CloseOverlay(CloseReason::ForegroundChanged));
+        assert!(
+            heard.try_recv().is_err(),
+            "another window in front is no reason"
+        );
+        app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
+        assert_eq!(heard.try_recv(), Ok(Control::Halt));
+        assert!(heard.try_recv().is_err(), "told once");
+        // The session ends with what it joined and its line.
+        app.on_scroll_event(ended(HALTED));
+        assert!(!app.busy() && !app.scroll_takes_enter());
+        assert!(app.toasts_said.is_empty(), "nothing on the lock screen");
+        app.handle_event(Event::Unlocked);
+        assert_eq!(app.toasts_said, [HALTED]);
+
+        // The monitors changed, the display went off, the PC goes to sleep: the same.
+        for reason in [
+            CloseReason::DisplayChanged,
+            CloseReason::DisplayOff,
+            CloseReason::Suspending,
+            CloseReason::SessionDisconnected,
+            CloseReason::DesktopSwitched,
+        ] {
+            let (running, heard) = scroll::Running::for_test(zone);
+            app.scroll = Some(running);
+            app.handle_event(Event::CloseOverlay(reason));
+            assert_eq!(heard.try_recv(), Ok(Control::Halt), "{reason:?}");
+        }
+        // A run that broke (its thread panicked) ends like any other: Facet is free again
+        // and one line says so.
+        app.on_scroll_event(ended(FAILED));
+        assert!(!app.busy());
+        assert_eq!(app.toasts_said.last(), Some(&FAILED));
+
+        // Quit asked during a run: the run is told Done, and nothing is said yet. With a
+        // picture kept, one line says so and Core stays; with nothing joined (as here)
+        // there is nothing to keep, no line claims otherwise, and the quit goes ahead.
+        use crate::scroll_session::{NOTHING, QUIT_HELD};
+        assert_eq!(scroll::after_quit_asked(true), Some(QUIT_HELD));
+        assert_eq!(scroll::after_quit_asked(false), None);
+        let (running, heard) = scroll::Running::for_test(zone);
+        app.scroll = Some(running);
+        app.on_command(Command::Quit);
+        assert_eq!(heard.try_recv(), Ok(Control::Done));
+        assert!(!app.quit_requested());
+        assert!(!app.toasts_said.contains(&QUIT_HELD));
+        app.on_scroll_event(ended(NOTHING));
+        assert!(app.quit_requested());
+        assert_eq!(app.toasts_said.last(), Some(&NOTHING));
+        assert!(!app.toasts_said.contains(&QUIT_HELD));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A delay cancelled just as its time was up does not start the capture of the next one.
+    #[test]
+    fn a_cancelled_delay_never_starts_the_next_ones_capture() {
+        let dir = app_test_path("delay-next");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = headless_app(&dir);
+        let delayed = |seconds| Command::Capture {
+            mode: None,
+            delay: Some(seconds),
+        };
+        app.on_command(delayed(0));
+        // Its time is up, and the event waits behind the lock.
+        let over = app.events.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(over, Event::DelayOver(..)));
+        app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
+        app.on_command(delayed(250));
+        app.handle_event(over);
+        assert!(app.delay_pending && app.captures_started() == 0);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A look at the settings file that comes back after a newer one was applied is dropped,
+    /// a failed one too.
+    #[test]
+    fn an_older_look_at_the_settings_never_undoes_a_newer_one() {
+        let dir = app_test_path("settings-order");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let file = |auto_save: &str| {
+            format!("[general]\nfirst_run_done = true\n[screenshots]\nauto_save = {auto_save}\n")
+        };
+        for older in [file("true"), "[screenshots\n".to_owned()] {
+            std::fs::write(&path, file("true")).unwrap();
+            let mut app = headless_app(&dir);
+            std::fs::write(&path, &older).unwrap();
+            assert!(app.read_settings_off_thread(Event::SettingsRechecked));
+            let late = app.events.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::fs::write(&path, file("false")).unwrap();
+            app.on_settings_file_changed();
+            app.handle_event(late);
+            assert!(!app.settings.screenshots.auto_save, "{older}");
+            assert!(!app.settings_failing, "{older}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first settings file that can be read counts as one even when it says what Core
+    /// already uses: read during a recording, it brings its Windows settings at the end.
+    #[test]
+    fn the_first_readable_settings_file_counts_after_a_recording_too() {
+        use snip_ipc::{MicState, RecState};
+        let dir = app_test_path("settings-first-good");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[screenshots\n").unwrap();
+        let mut app = headless_app(&dir);
+        assert!(app.settings_unreadable);
+        app.on_recording_state(RecState::Recording {
+            elapsed_ms: 1000,
+            mic: MicState::On,
+        });
+        std::fs::write(&path, snip_settings::to_toml(&app.settings)).unwrap();
+        app.on_settings_file_changed();
+        assert!(app.settings_unreadable, "waits for the recording's end");
+        app.on_recording_state(RecState::Discarded);
+        app.run_pending();
+        assert!(!app.settings_unreadable);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows refuses the lock notices twice, as it may right after a sign-in: Core asks
+    /// again until they come. A lock it learns of meanwhile does at once what its notice
+    /// would do. Once they come, a lock that Windows no longer confirms is not known any
+    /// more, as its unlock may have been missed: what waited shows on Facet's own card.
+    #[test]
+    fn a_lock_counts_at_once_also_before_its_notices_come() {
+        thread_local! {
+            static ASKED: Cell<u32> = const { Cell::new(0) };
+            static LOCK: Cell<Option<bool>> = const { Cell::new(None) };
+        }
         let dir = app_test_path("session-notices");
         let _ = std::fs::remove_dir_all(&dir);
         let mut options = Options::headless(Box::new(Values::default()));
-        options.session_locked = || true;
+        options.session_locked = || LOCK.get();
         options.session_notices = |_| {
             ASKED.set(ASKED.get() + 1);
             if ASKED.get() < 3 {
@@ -9742,20 +10978,125 @@ mod tests {
         };
         let mut app =
             App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        app.run_pending();
         let timer = MSG {
             hwnd: app.hwnd,
             message: WM_TIMER,
             wParam: WPARAM(SESSION_TIMER),
             ..MSG::default()
         };
-        assert!(!app.locked);
+        assert_eq!(app.locked, None);
+        let message = || ClipNotice::Message {
+            title: "t",
+            line: "l",
+        };
+        LOCK.set(Some(true));
         app.dispatch_message(&timer);
-        assert_eq!((ASKED.get(), app.locked), (2, false));
+        assert_eq!((ASKED.get(), app.locked), (2, Some(true)));
+        let events: Vec<Event> = app.events.try_iter().collect();
+        let locked = CloseReason::SessionLocked;
+        assert!(matches!(
+            events.as_slice(),
+            [Event::CloseOverlay(r), Event::StopRecording(why)]
+                if *r == locked && *why == locked.describe()
+        ));
+        app.show_clip_notice(CLIP_IDS, message(), true);
+        assert!(app.clip_card().is_none());
+        LOCK.set(None);
         app.dispatch_message(&timer);
-        assert_eq!((ASKED.get(), app.locked), (3, true));
+        assert_eq!((ASKED.get(), app.locked), (3, None));
+        assert!(app.clip_card().is_some());
+        LOCK.set(Some(false));
+        app.show_clip_notice(CLIP_IDS + 1, message(), true);
+        assert_eq!(
+            app.locked,
+            Some(false),
+            "asked again when there is something to show"
+        );
         // SAFETY: our own window, on this thread; it fails when no such timer is set.
         let timer_left = unsafe { KillTimer(Some(app.hwnd), SESSION_TIMER) };
         assert!(timer_left.is_err(), "nothing asks again once they come");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows is asked once as its lock notices come, and that answer counts for all: an
+    /// unlock and a lock are both seen, also when it says nothing right after.
+    #[test]
+    fn one_answer_counts_as_the_lock_notices_come() {
+        thread_local! {
+            static ANSWERS: RefCell<Vec<Option<bool>>> = const { RefCell::new(Vec::new()) };
+            static COME: Cell<bool> = const { Cell::new(false) };
+        }
+        let dir = app_test_path("session-one-answer");
+        for (before, answer) in [(Some(true), false), (None, true)] {
+            let _ = std::fs::remove_dir_all(&dir);
+            COME.set(false);
+            let mut options = Options::headless(Box::new(Values::default()));
+            options.session_locked = || ANSWERS.with_borrow_mut(|a| a.pop().flatten());
+            options.session_notices = |_| {
+                if COME.get() {
+                    return Ok(());
+                }
+                Err(WinError::new("no session service yet", 1722))
+            };
+            let mut app =
+                App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+            app.run_pending();
+            app.locked = before;
+            COME.set(true);
+            ANSWERS.set(vec![Some(answer)]);
+            app.watch_the_session();
+            assert_eq!(app.locked, Some(answer));
+            let events: Vec<Event> = app.events.try_iter().collect();
+            let told = matches!(
+                events.as_slice(),
+                [Event::CloseOverlay(_), Event::StopRecording(_)]
+            );
+            assert_eq!((told, events.is_empty()), (answer, !answer));
+            drop(app);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Windows' message of a lock reaches the notifier while Core still has other work
+    /// before it handles the lock.
+    #[test]
+    fn a_lock_shuts_the_notifier_as_its_message_arrives() {
+        struct Gated(Arc<crate::notify::Gate>);
+        impl Notifier for Gated {
+            fn available(&self) -> bool {
+                true
+            }
+            fn show(&mut self, _: Notice) {}
+            fn withdraw(&mut self, _: u64) {}
+            fn gate(&self) -> Option<Arc<crate::notify::Gate>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+        let dir = app_test_path("lock-gate");
+        let _ = std::fs::remove_dir_all(&dir);
+        let gate = Arc::new(crate::notify::Gate::default());
+        let gated = Gated(Arc::clone(&gate));
+        let mut options = Options::headless(Box::new(Values::default()));
+        options.notifier = Box::new(move |_, _, _, _| Some(Box::new(gated)));
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        assert!(!gate.is_shut());
+        let hwnd = app.hwnd;
+        let session = |what: u32| {
+            // SAFETY: called as Windows calls it for the window, on its thread.
+            unsafe { core_proc(hwnd, WM_WTSSESSION_CHANGE, WPARAM(what as usize), LPARAM(0)) };
+        };
+        session(WTS_SESSION_LOCK);
+        assert!(gate.is_shut());
+        assert_eq!(app.locked, Some(false), "ahead of Core");
+        app.run_pending();
+        assert_eq!(app.locked, Some(true));
+        session(WTS_SESSION_UNLOCK);
+        app.run_pending();
+        assert!(!gate.is_shut());
+        assert_eq!(app.locked, Some(false));
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -9795,7 +11136,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // Process ids are multiples of four, so this one is never in use.
-        let leftover = dir.join("~Screenshot.png.4294967293-0.facet-tmp");
+        let leftover = dir.join("~Screenshot.png.4294967292-0.facet-tmp");
         let file = std::fs::File::create(&leftover).unwrap();
         file.set_modified(std::time::SystemTime::now() - Duration::from_secs(7 * 60 * 60))
             .unwrap();
@@ -9870,6 +11211,7 @@ mod tests {
         assert_eq!(window_copy_says(None), ToastSays::WindowCopied);
         let game = snip_win::HiddenWindow {
             name: "Battlefield\u{2122} 6".to_owned(),
+            titled: true,
             pid: 7,
             hides: snip_win::Hides::Excluded,
         };
@@ -9877,8 +11219,8 @@ mod tests {
         assert_eq!(says.kind(), snip_render::ToastKind::Problem);
         assert_eq!(
             says.text(),
-            "Battlefield\u{2122} 6 hides itself from screenshots, so what\u{2019}s behind it \
-             shows instead"
+            "\u{201C}Battlefield\u{2122} 6\u{201D} hides itself from screenshots, so what\u{2019}s \
+             behind it shows instead"
         );
     }
 
@@ -10002,7 +11344,8 @@ mod tests {
 
     #[test]
     fn blurs_and_redactions_hide_part_of_the_picture() {
-        assert!(hides_part(&blur_doc(rf(0.0, 0.0, 10.0, 10.0))));
+        let hides = |d: &Document| d.objects().any(|(_, o)| hides_part(o));
+        assert!(hides(&blur_doc(rf(0.0, 0.0, 10.0, 10.0))));
         let mut d = Document::new(snip_geometry::Size { w: 100, h: 100 });
         d.add(snip_draw::Object::Stroke(snip_draw::Stroke {
             points: vec![snip_geometry::PointF { x: 1.0, y: 1.0 }].into(),
@@ -10010,11 +11353,11 @@ mod tests {
             width: 4.0,
             highlighter: false,
         }));
-        assert!(!hides_part(&d));
+        assert!(!hides(&d));
         d.add(snip_draw::Object::Redaction(snip_draw::Redaction {
             rect: rf(0.0, 0.0, 5.0, 5.0),
         }));
-        assert!(hides_part(&d));
+        assert!(hides(&d));
     }
 
     #[test]
@@ -10069,27 +11412,19 @@ mod tests {
     }
 
     #[test]
-    fn a_blurred_capture_that_cannot_be_flattened_delivers_nothing() {
-        // Never the plain picture, which shows what the blur hid.
+    fn a_capture_whose_drawing_cannot_be_painted_in_delivers_nothing() {
+        // Never the plain picture, whatever was drawn: it shows what the drawing covered,
+        // and would count as a normal copy.
         let plain = filled(8, 8, [1, 2, 3, 255]);
         let failed = Err(WinError::new("render: flatten", -1));
         assert!(matches!(
-            drawing_outcome(true, failed, plain.clone()),
+            drawing_outcome(failed, plain.clone()),
             DrawingOutcome::Withhold { .. }
         ));
         // Flattened, it goes out.
         let flat = filled(8, 8, [9, 9, 9, 255]);
-        match drawing_outcome(true, Ok(flat.clone()), plain.clone()) {
+        match drawing_outcome(Ok(flat.clone()), plain) {
             DrawingOutcome::Deliver(b) => assert_eq!(b.bgra, flat.bgra),
-            other => panic!("{other:?}"),
-        }
-        // Without anything that hides, the capture still goes out without the drawing.
-        match drawing_outcome(
-            false,
-            Err(WinError::new("render: flatten", -1)),
-            plain.clone(),
-        ) {
-            DrawingOutcome::Deliver(b) => assert_eq!(b.bgra, plain.bgra),
             other => panic!("{other:?}"),
         }
     }
@@ -10807,6 +12142,49 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A picture too tall for one pin whose flattening fails is not pinned, and the editor it
+    /// was asked in says so in its toast. Headless, with a hidden editor.
+    #[test]
+    fn a_tall_pin_that_cannot_be_painted_says_so_in_its_editor() {
+        let dir = app_test_path("tall-pin-fails");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut app, _) = app_with_tall_pin(&dir);
+        let editor = Editor::open_with(
+            Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: false,
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        let mut pin = app.pin_flattens.pop().unwrap();
+        pin.what = PinFlat::Large {
+            editor: Some(editor.hwnd()),
+            centre: Point { x: 0, y: 0 },
+        };
+        let last = pin.since;
+        app.editors.push(editor);
+        app.pin_flattens.push(pin);
+        app.pin_flattens[0].work.hang_for_tests();
+        for _ in 0..60_000 {
+            app.poll_pin_flattens_at(last + READ_LIMIT * 2);
+            if app.pin_flattens.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(500));
+        }
+        assert!(app.pin_flattens.is_empty(), "never given up");
+        assert_eq!(app.pin_count(), 0);
+        assert_eq!(
+            app.editors[0].toast().as_deref(),
+            Some("Couldn\u{2019}t pin that image")
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A clipboard picture is pinned centred on the work area at 100 %, or zoomed out to
     /// fit 80 % of it.
     #[test]
@@ -10954,10 +12332,10 @@ mod tests {
             video: Box::new(|_| Err(WinError::new("facet-video: none in this test", 1))),
             core_pipe: String::new(),
             reveal: Box::new(|_| {}),
-            copy_file: Box::new(|_| Ok(())),
+            copy_file: Box::new(|_, done| done(Ok(()))),
             display_hold: Box::new(|_| {}),
             full_screen_check: no_full_screen,
-            session_locked: || false,
+            session_locked: || Some(false),
             session_notices: snip_win::register_session_notices,
         }
     }
@@ -11541,6 +12919,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Reads a 1024 x 512 picture back on `renderer`'s device, as a capture does.
+    fn read_a_capture_back(renderer: &Renderer) {
+        let layout = Layout::new(vec![monitor(1, 0, 1024, 512)]).unwrap();
+        let picture = Bitmap::new(snip_geometry::Size { w: 1024, h: 512 });
+        let frozen =
+            snip_capture::Frozen::from_pictures(&renderer.device(), &layout, &[picture]).unwrap();
+        let region = Region::Rect(layout.monitors()[0].bounds);
+        let mut readback = snip_capture::start_read(&frozen, &region).unwrap();
+        while readback.poll().unwrap().is_none() {
+            std::thread::yield_now();
+        }
+    }
+
+    /// The staging textures of a capture taken while an editor is open stay for the next
+    /// one, which is faster with them; those of a lost device go at once.
+    #[test]
+    fn the_staging_textures_stay_for_the_next_capture_and_go_with_a_lost_device() {
+        let dir = app_test_path("staging-trim");
+        let mut app = headless_app(&dir);
+        let renderer = Rc::new(Renderer::new(snip_render::Backend::Software).unwrap());
+        app.renderer = Some(Rc::clone(&renderer));
+        app.device_generation = renderer.generation();
+        let editor = Editor::open_with(
+            Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: false,
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        app.editors.push(editor);
+
+        let device = renderer.device();
+        app.delay_pending = true;
+        app.schedule_idle_trim();
+        read_a_capture_back(&renderer);
+        app.delay_pending = false;
+        app.schedule_idle_trim();
+        app.on_idle_trim_timer();
+        assert_eq!(snip_capture::kept_staging(&device), 1, "for the next one");
+
+        renderer.simulate_device_lost();
+        assert!(renderer.recover_if_lost().unwrap());
+        app.follow_device();
+        assert_eq!(snip_capture::kept_staging(&device), 0, "the lost device's");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// The capture whose notification Windows refused gets the
     /// corner card instead, with what the notification would have said; a refusal for an
     /// older capture shows nothing, as a newer capture has its own news. Headless: the card
@@ -11568,14 +12997,14 @@ mod tests {
                 .keep(Kept::new(id, Arc::clone(&picture), None, true));
         }
         // The capture was already forgotten (its notification handed over, its save over).
-        app.on_notification_refused(notice(2));
+        app.on_notification_returned(notice(2));
         let last = app.last.as_ref().expect("the capture is back for its card");
         assert_eq!((last.id, last.note()), (2, notice(2).note));
         assert!(last.auto_save && app.waiting.card);
 
         app.last = None;
         app.waiting.card = false;
-        app.on_notification_refused(notice(1));
+        app.on_notification_returned(notice(1));
         assert!(
             app.last.is_none() && !app.waiting.card,
             "an older capture's"
@@ -12767,13 +14196,13 @@ enabled = false
                 shown: Arc::clone(&shown_ref),
             }))
         });
-        options.copy_file = Box::new(move |p| {
+        options.copy_file = Box::new(move |p, done| {
             copied_ref.lock().unwrap().push(p.to_path_buf());
-            if fail_ref.load(Ordering::SeqCst) {
+            done(if fail_ref.load(Ordering::SeqCst) {
                 Err(snip_output::ClipError::Win(WinError::new("copy failed", 1)))
             } else {
                 Ok(())
-            }
+            });
         });
 
         let mut app = App::start_with(path, dir.join("data"), options).unwrap();
@@ -12803,6 +14232,7 @@ enabled = false
                 quiet_game: true,
             },
         ]);
+        app.run_pending();
         assert_eq!(*copied_paths.lock().unwrap(), vec![clip.clone()]);
         assert!(
             shown.lock().unwrap().is_empty(),
@@ -12831,6 +14261,7 @@ enabled = false
                 quiet_game: true,
             },
         ]);
+        app.run_pending();
         let notices = shown.lock().unwrap().clone();
         assert_eq!(notices.len(), 1, "copy failure warning must not be hidden");
         match &notices[0] {
@@ -13001,12 +14432,13 @@ enabled = false
         let dir = scratch_dir("reloader");
         let path = dir.join("settings.toml");
         std::fs::write(&path, "").unwrap();
-        let writer = snip_settings::Writer::start(path.clone());
+        let writer = snip_settings::Writer::start(path.clone(), || ());
         let write_gen = Arc::new(AtomicU64::new(0));
         let reloader = SettingsReloader {
             path: path.clone(),
             flusher: writer.flusher(),
             write_gen: Arc::clone(&write_gen),
+            looks: Arc::default(),
         };
 
         let stopped = AtomicBool::new(true);
@@ -13026,15 +14458,27 @@ enabled = false
         write_gen.fetch_add(1, Ordering::AcqRel);
 
         let bg_reloader = reloader.clone();
-        let (seen_gen, loaded) = std::thread::spawn(move || bg_reloader.load(None))
+        let look = std::thread::spawn(move || bg_reloader.load(None))
             .join()
             .unwrap()
-            .expect("reloader must flush the queued write and read settings");
-        assert_eq!(seen_gen, 1);
+            .expect("only a stop ends a look without an answer");
+        assert_eq!(look.write_gen, 1);
+        let SettingsFound::Good(loaded) = look.found else {
+            panic!("reloader must flush the queued write and read settings");
+        };
         assert!(!loaded.settings.screenshots.copied_toast);
 
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The newest look at the settings file, begun after `write_gen` writes of Core's.
+    fn newest_look(app: &App, write_gen: u64, settings: Settings) -> SettingsLook {
+        SettingsLook {
+            write_gen,
+            order: app.settings_looks.fetch_add(1, Ordering::AcqRel),
+            found: SettingsFound::Good(Box::new(settings.into())),
+        }
     }
 
     /// A stale off-thread settings snapshot (from an earlier write generation) must never
@@ -13058,7 +14502,7 @@ enabled = false
         // A stale off-thread snapshot taken at write_gen 0 still says copied_toast = true.
         let mut stale = Settings::default();
         stale.screenshots.copied_toast = true;
-        app.apply_reloaded_settings(Some((0, stale.into())));
+        app.apply_reloaded_settings(newest_look(&app, 0, stale));
         assert!(
             !app.settings.screenshots.copied_toast,
             "stale snapshot must not revert Core's newer in-memory setting"
@@ -13070,7 +14514,7 @@ enabled = false
         fresh.screenshots.copied_toast = false;
         fresh.screenshots.auto_copy_edits = !app.settings.screenshots.auto_copy_edits;
         let expected_auto_copy = fresh.screenshots.auto_copy_edits;
-        app.apply_reloaded_settings(Some((1, fresh.into())));
+        app.apply_reloaded_settings(newest_look(&app, 1, fresh));
         assert_eq!(app.settings.screenshots.auto_copy_edits, expected_auto_copy);
 
         drop(app);
@@ -13094,14 +14538,14 @@ enabled = false
 
         let mut stale = Settings::default();
         stale.screenshots.copied_toast = true;
-        assert!(!app.apply_current_settings(Some((0, stale.into()))));
+        assert!(!app.apply_current_settings(newest_look(&app, 0, stale)));
         assert!(!app.settings.screenshots.copied_toast);
         assert!(!app.settings_reload_pending, "the pipe reads again itself");
 
         let mut fresh = Settings::default();
         fresh.screenshots.auto_copy_edits = !app.settings.screenshots.auto_copy_edits;
         let expected = fresh.screenshots.auto_copy_edits;
-        assert!(app.apply_current_settings(Some((1, fresh.into()))));
+        assert!(app.apply_current_settings(newest_look(&app, 1, fresh)));
         assert_eq!(app.settings.screenshots.auto_copy_edits, expected);
 
         drop(app);

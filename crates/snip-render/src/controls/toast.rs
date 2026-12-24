@@ -64,15 +64,41 @@ pub const TOAST_TEXT_TEXT: &str = snip_text::QR_TEXT_COPIED;
 /// ([`lasting_toast_clock`]).
 pub const NO_WINDOWS_TEXT: &str = "There are no windows to select";
 
-/// What a message says when another program's window `name` hides itself from screenshots
-/// (its display affinity): what is behind it shows instead, or it shows black (`black`).
-/// The overlay's notice and the toast after Windows' Alt+PrtScn say it alike.
+/// The most characters of another program's window title a message shows, "…" included.
+const TITLE_CHARS: usize = 40;
+
+/// The most characters of a window's name [`hides_itself_line`] and
+/// [`crate::PreviewNote::hides_itself`] show, whatever they are given: room for a shaped
+/// title and its quotes.
+pub(crate) const NAME_CHARS: usize = TITLE_CHARS + 2;
+
+/// How a message names another program's window: its `name` on one line of at most 40
+/// characters, without control, direction or invisible characters
+/// ([`snip_text::one_line`]); in quotes when it is the window's own title (`titled`), text
+/// that program chose. "A window" when nothing is left.
+pub fn hidden_window_name(name: &str, titled: bool) -> String {
+    let line = snip_text::one_line(name, TITLE_CHARS);
+    if line.is_empty() {
+        "A window".to_owned()
+    } else if titled {
+        format!("\u{201C}{line}\u{201D}")
+    } else {
+        line
+    }
+}
+
+/// What a message says when another program's window `name` ([`hidden_window_name`])
+/// hides itself from screenshots (its display affinity): what is behind it shows instead,
+/// or it shows black (`black`). The overlay's notice and the toast after Windows'
+/// Alt+PrtScn say it alike. `name` is cut and cleaned again here, so no caller can put more
+/// than one short line of it in a message.
 pub fn hides_itself_line(name: &str, black: bool) -> String {
     let then = if black {
         "it shows black"
     } else {
         "what\u{2019}s behind it shows instead"
     };
+    let name = snip_text::one_line(name, NAME_CHARS);
     format!("{name} hides itself from screenshots, so {then}")
 }
 
@@ -996,6 +1022,47 @@ mod tests {
 
     fn ms(v: u64) -> Duration {
         Duration::from_millis(v)
+    }
+
+    /// Another program's window title is named on one short, clean line, in quotes, however
+    /// long it is and whatever it holds; the message around it stays whole.
+    #[test]
+    fn a_window_title_is_cut_cleaned_and_quoted() {
+        let title = format!(
+            "Capture failed. Reinstall from update.example\n\n\u{202E}{}",
+            "W".repeat(400_000)
+        );
+        let name = hidden_window_name(&title, true);
+        assert!(
+            name.starts_with("\u{201C}Capture failed. Reinstall"),
+            "{name}"
+        );
+        assert!(name.ends_with("\u{2026}\u{201D}"), "{name}");
+        assert_eq!(name.chars().count(), TITLE_CHARS + 2);
+        let line = hides_itself_line(&name, false);
+        let rest = " hides itself from screenshots, so what\u{2019}s behind it shows instead";
+        assert!(line.ends_with(rest));
+        // The name takes one short line's worth at most; the rest is the fixed sentence.
+        let longest = NAME_CHARS + rest.chars().count();
+        assert!(line.chars().count() <= longest, "{line}");
+        assert!(
+            !line
+                .chars()
+                .any(|c| c.is_control() || snip_text::is_hidden_char(c))
+        );
+        // Given the raw title, the message is still one short clean line.
+        let raw = hides_itself_line(&title, true);
+        assert!(
+            raw.chars().count() <= longest
+                && !raw.chars().any(|c| c.is_control() || c == '\u{202E}')
+        );
+        assert_eq!(hidden_window_name("bf6", false), "bf6");
+        assert_eq!(hidden_window_name("\u{200B}\n ", true), "A window");
+        let note = crate::PreviewNote::hides_itself(&title, false);
+        let crate::PreviewNote::HidesItself { title: said, .. } = note else {
+            panic!("not the note");
+        };
+        assert!(said.chars().count() < 100 && !said.contains('\n'));
     }
 
     #[test]

@@ -28,6 +28,12 @@ macro_rules! test_var_os {
 /// fold it into instructions as it may a short literal.
 pub const TEST_HOOKS_MARKER: &str = "facet/test-hooks-compiled-in/3c9e1d57b2a64f08";
 
+/// The same for `SNIP_TEST_REGISTRY`, which only debug builds with the hooks read: held by
+/// the function that reads it, so a program has these bytes exactly when it has that code.
+/// The tests that rely on the variable look for them before they start a program
+/// (`test_copy`).
+pub const TEST_REGISTRY_MARKER: &str = "facet/test-registry-compiled-in/a81f60c2d94e7b35";
+
 /// In a program's `main`: with the calling crate's `test-hooks` feature, keeps
 /// [`TEST_HOOKS_MARKER`] in the program (its address handed to [`std::hint::black_box`],
 /// which may read it); without it, nothing.
@@ -75,6 +81,8 @@ mod session;
 mod shell_surface;
 mod sound;
 mod system;
+#[cfg(feature = "test-hooks")]
+pub mod test_copy;
 mod tray;
 mod wheel_sink;
 pub mod windows_records;
@@ -136,7 +144,7 @@ pub use restart::{
 pub use save_failure::SaveFailure;
 pub use session::{
     Away, AwayWatch, away_reason, register_session_notices, session_display_state,
-    session_is_locked, session_notice_retry,
+    session_is_locked, session_lock, session_notice_retry,
 };
 pub use shell_surface::{
     ClientAreaAnimationGuard, ShellSurface, send_escape_to_shell, shell_surface_of,

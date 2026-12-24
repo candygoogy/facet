@@ -5,7 +5,7 @@
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use toml::Table;
+use toml::{Table, Value};
 
 use crate::shortcut::{Key, Shortcut};
 
@@ -212,7 +212,15 @@ pub struct Screenshots {
     /// the editor's "Pin to screen", "Pin from clipboard" and the pin rows of the tray menu.
     /// Default on; off hides them all and closes the pins that are open.
     pub pins: bool,
+    /// The tallest picture a scrolling capture takes, in pixels; it stops there and keeps
+    /// what it has. Default 30,000; values outside 2,000 to 100,000 are clamped.
+    pub scroll_max_height: u32,
 }
+
+/// The default and the range of `[screenshots] scroll_max_height`.
+pub const SCROLL_MAX_HEIGHT: u32 = 30_000;
+/// See [`SCROLL_MAX_HEIGHT`].
+pub const SCROLL_MAX_HEIGHT_RANGE: std::ops::RangeInclusive<u32> = 2_000..=100_000;
 
 impl Default for Screenshots {
     fn default() -> Self {
@@ -243,6 +251,7 @@ impl Default for Screenshots {
             zones_hint_shown: 0,
             pin_hint_shown: 0,
             pins: true,
+            scroll_max_height: SCROLL_MAX_HEIGHT,
         }
     }
 }
@@ -930,11 +939,14 @@ pub struct Reading {
     /// The keys with a wrong value, by their full names (`recording.fps`; `recording` when
     /// the whole section is something else), in the file's order. Never a value.
     pub wrong: Vec<String>,
+    /// What the text says, as it says it.
+    says: Table,
 }
 
 impl From<Settings> for Reading {
     fn from(settings: Settings) -> Self {
         Reading {
+            says: Table::try_from(&settings).unwrap_or_default(),
             settings,
             wrong: Vec::new(),
         }
@@ -942,55 +954,45 @@ impl From<Settings> for Reading {
 }
 
 impl Reading {
+    /// The `last_tool` the text names.
+    pub fn last_tool(&self) -> Option<ToolName> {
+        let tool = self.settings.screenshots.last_tool;
+        let named = self.says(("screenshots", "last_tool"))?.as_str()?;
+        (named == tool.as_str()).then_some(tool)
+    }
+
+    /// What the text says for `key` of `section`, as it says it.
+    pub(crate) fn says(&self, (section, key): (&str, &str)) -> Option<&Value> {
+        self.says.get(section)?.get(key)
+    }
+
     /// The settings, with what `current` has for each wrong key in place of the default: a
     /// slip in the file changes nothing that is in use.
-    pub fn keeping(self, current: &Settings) -> Settings {
-        if self.wrong.is_empty() {
-            return self.settings;
-        }
+    pub(crate) fn keeping(self, current: &Settings) -> Settings {
         let tables = (Table::try_from(&self.settings), Table::try_from(current));
         let (Ok(mut table), Ok(now)) = tables else {
             return self.settings;
         };
         for name in &self.wrong {
-            let (section, key) = match name.split_once('.') {
-                Some((section, key)) => (section, Some(key)),
-                None => (name.as_str(), None),
-            };
-            let from = now.get(section);
-            let Some(key) = key else {
-                put(&mut table, section, from);
-                continue;
-            };
-            let from = from.and_then(|s| s.get(key));
-            if let Some(into) = table.get_mut(section).and_then(|s| s.as_table_mut()) {
-                put(into, key, from);
+            // A key, or a whole section.
+            let (section, key) = name.split_once('.').unwrap_or((name, ""));
+            let kept = |k: &str| key.is_empty() || k == key;
+            if let Some(Value::Table(into)) = table.get_mut(section)
+                && let Some(Value::Table(from)) = now.get(section)
+            {
+                into.retain(|k, _| !kept(k));
+                into.extend(from.clone().into_iter().filter(|(k, _)| kept(k)));
             }
         }
         parse_table(&table).unwrap_or(self.settings)
     }
 }
 
-fn put(table: &mut Table, key: &str, value: Option<&toml::Value>) {
-    match value {
-        Some(v) => {
-            table.insert(key.to_owned(), v.clone());
-        }
-        None => {
-            table.remove(key);
-        }
-    }
-}
-
 /// Reads the settings text as [`parse`] does, except that a wrong value costs only itself:
 /// it takes its default and its key is named. An error only for text that is no TOML at all.
 pub fn read(text: &str) -> Result<Reading, SettingsError> {
-    match parse(text) {
-        Ok(settings) => return Ok(settings.into()),
-        Err(e @ SettingsError::Syntax { .. }) => return Err(e),
-        Err(SettingsError::Invalid { .. }) => {}
-    }
-    let mut table = parse_toml(text)?;
+    let says = parse_toml(text)?;
+    let mut table = says.clone();
     let mut wrong = Vec::new();
     // One wrong value at a time, as `parse_table` names the first it meets; at most one turn
     // for each key there is.
@@ -1000,7 +1002,13 @@ pub fn read(text: &str) -> Result<Reading, SettingsError> {
         .sum();
     for _ in 0..=keys {
         match parse_table(&table) {
-            Ok(settings) => return Ok(Reading { settings, wrong }),
+            Ok(settings) => {
+                return Ok(Reading {
+                    settings,
+                    wrong,
+                    says,
+                });
+            }
             Err(SettingsError::Invalid { key, message }) => {
                 let gone = match key.split_once('.') {
                     Some((section, name)) => table
@@ -1031,6 +1039,10 @@ fn validate(mut settings: Settings) -> Result<Settings, SettingsError> {
         });
     }
     settings.screenshots.preview_seconds = settings.screenshots.preview_seconds.clamp(1, 30);
+    settings.screenshots.scroll_max_height = settings.screenshots.scroll_max_height.clamp(
+        *SCROLL_MAX_HEIGHT_RANGE.start(),
+        *SCROLL_MAX_HEIGHT_RANGE.end(),
+    );
     Ok(settings)
 }
 
@@ -1329,6 +1341,15 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn scroll_max_height_defaults_to_30000_and_is_clamped() {
+        assert_eq!(Settings::default().screenshots.scroll_max_height, 30_000);
+        let read = |v: &str| parse(&format!("[screenshots]\nscroll_max_height = {v}\n")).unwrap();
+        assert_eq!(read("12000").screenshots.scroll_max_height, 12_000);
+        assert_eq!(read("10").screenshots.scroll_max_height, 2_000);
+        assert_eq!(read("5000000").screenshots.scroll_max_height, 100_000);
+    }
+
     /// The file format: each key is read by its name into its own field, and every key the
     /// file leaves out keeps its default (an older file has fewer keys).
     #[test]
@@ -1493,7 +1514,8 @@ mod read_tests {
     #[test]
     fn a_good_file_reads_as_before_and_a_broken_one_not_at_all() {
         let good = "[recording]\nfps = 30\n";
-        assert_eq!(read(good).ok(), parse(good).ok().map(Reading::from));
+        let r = read(good).expect("reads");
+        assert_eq!((Ok(r.settings), r.wrong), (parse(good), Vec::new()));
         assert!(matches!(
             read("[recording]\nfps = "),
             Err(SettingsError::Syntax { .. })

@@ -52,6 +52,8 @@ impl Default for GifSeams {
     fn default() -> GifSeams {
         GifSeams {
             save_dialog: Arc::new(snip_output::save_gif_dialog),
+            // Its place on the clipboard counts from here, not from the click: the user asked
+            // for exactly this GIF, and the window says when it is there.
             clipboard: Arc::new(|files: &[PathBuf]| {
                 snip_output::copy_files(files).map_err(|e| e.to_string())
             }),

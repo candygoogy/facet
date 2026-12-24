@@ -6,7 +6,7 @@ use std::time::Instant;
 
 use snip_capture::start_read;
 use snip_draw::Document;
-use snip_geometry::{Layout, Point, PointF, Rect, Region, dip_to_px};
+use snip_geometry::{Layout, Point, PointF, Rect, RectF, Region, dip_to_px};
 use snip_render::{
     Chip, ChipsView, ControlId, ControlState, MarkupView, Motion, OverlayView, TOOLBAR_GAP_DIP,
     TextMenuItem, ToastKind, dim_for_theme, place_qr_row,
@@ -21,8 +21,8 @@ use super::extractor::ToastOn;
 use super::{Cancel, Session, State, TEXT_COPIED, region_bounds};
 use crate::scan_state::{self, AfterScan, QuickRedact, remove_redactions_at};
 use crate::text_actions::{
-    DRAG_TO_SELECT, QrClick, ScanMask, TextActions, TextState, chip_of, qr_click, redaction_kind,
-    status_kind,
+    DRAG_TO_SELECT, QrClick, ScanMask, TextActions, TextState, chip_of, qr_click, qr_hidden,
+    redacted_rects, redaction_kind, status_kind,
 };
 
 impl State {
@@ -169,7 +169,12 @@ impl State {
         let running =
             matches!(self.text.state(), TextState::Running { token } if *token == done.token);
         if !running {
-            // Late, or of an older scan: dropped.
+            // Of an older or cancelled scan: dropped. The codes of the scan shown, read
+            // after its words: their chips come now, with nothing said.
+            if self.session.is_some() && self.text.late_codes(done) {
+                self.make_chips();
+                self.redraw();
+            }
             return;
         }
         let Some(s) = &mut self.session else {
@@ -185,16 +190,8 @@ impl State {
             self.extracted();
             return;
         }
-        // Each QR code found gets its chip, words or not, in a row by the toolbar.
-        (s.scan.chips, s.scan.codes) = s
-            .scan
-            .shared
-            .origin
-            .map(|origin| qr_chips(self.text.qr(), origin, &self.layout))
-            .unwrap_or_default();
-        place_chips(s, &self.layout);
-        s.scan.chip_over = None;
-        prepare_chips(s, &mut self.windows);
+        self.make_chips();
+        let Some(s) = &mut self.session else { return };
         // The e2e harness waits for this line; a count only, no text.
         info!(qr_chips = s.scan.chips.len(), "overlay: scan done");
         match s.scan.shared.scan_done(&self.text, s.markup.scan_text_on()) {
@@ -205,6 +202,23 @@ impl State {
             AfterScan::Hint => self.show_note(ToastKind::Note, DRAG_TO_SELECT.into()),
             AfterScan::Quiet => self.redraw(),
         }
+    }
+
+    /// Gives each QR code found its chip, words or not, in a row by the toolbar.
+    fn make_chips(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        (s.scan.chips, s.scan.codes) = s
+            .scan
+            .shared
+            .origin
+            .map(|origin| {
+                let hidden = redacted_rects(&s.markup.doc, origin);
+                qr_chips(self.text.qr(), origin, &self.layout, &hidden)
+            })
+            .unwrap_or_default();
+        place_chips(s, &self.layout);
+        s.scan.chip_over = None;
+        prepare_chips(s, &mut self.windows);
     }
 
     /// Drops the selection's words and a scan under way, its pixels still coming or its
@@ -368,7 +382,12 @@ impl State {
     /// Windows, then the overlay closes as with Esc: a topmost full-screen overlay would
     /// hide the program that opens.
     pub(super) fn click_chip(&mut self, id: ControlId) {
-        match qr_click(self.text.qr(), id) {
+        let hidden = self
+            .session
+            .as_ref()
+            .and_then(|s| Some(redacted_rects(&s.markup.doc, s.scan.shared.origin?)))
+            .unwrap_or_default();
+        match qr_click(self.text.qr(), id, &hidden) {
             // The chip shows what it copies: its copy button confirms it with the check.
             Some(QrClick::Copy(text)) => {
                 if (self.copy_text)(&text)
@@ -425,10 +444,17 @@ fn scan_toast_on(extractor: bool) -> ToastOn {
 /// The chips of the QR codes `hits` (in the pixels of a picture whose top-left is at
 /// `origin`), at most 255, laid out at the scale of each code's monitor ([`place_chips`]
 /// places them), and their codes on the screen. An email's or a phone number's label
-/// leaves out its scheme.
-fn qr_chips(hits: &[snip_ocr::QrHit], origin: Point, layout: &Layout) -> (Vec<Chip>, Vec<Rect>) {
+/// leaves out its scheme. None for the codes under a hiding object of the drawing
+/// (`hidden`, [`redacted_rects`]): what the user hid shows in no chip.
+fn qr_chips(
+    hits: &[snip_ocr::QrHit],
+    origin: Point,
+    layout: &Layout,
+    hidden: &[RectF],
+) -> (Vec<Chip>, Vec<Rect>) {
     (0..u8::MAX)
         .zip(hits)
+        .filter(|(_, hit)| !qr_hidden(hit, hidden))
         .map(|(index, hit)| {
             let code = hit.rect.translate(origin.x, origin.y);
             let monitor = layout.nearest(centre_of_rect(code));

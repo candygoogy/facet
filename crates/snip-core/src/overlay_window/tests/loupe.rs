@@ -53,6 +53,16 @@ fn timer_after(overlay: &mut Overlay, after: Duration) {
     turn(overlay);
 }
 
+/// The lens's timer fires once the drag has rested for `rested`, counted from its last move
+/// as the lens counts it, not from now: how long the test took since then does not matter.
+fn timer_after_rest(overlay: &mut Overlay, rested: Duration) {
+    let mut state = overlay.state.borrow_mut();
+    let moved = state.session.as_ref().unwrap().loupe_pace.last().unwrap();
+    state.on_loupe_timer(moved + rested);
+    drop(state);
+    turn(overlay);
+}
+
 /// The pointer rests: the magnifier's timer fires, long after its dwell.
 fn rest(overlay: &mut Overlay) {
     overlay
@@ -654,9 +664,9 @@ fn the_ctrl_hint_shows_on_a_resting_drag_up_to_three_times_and_ctrl_ends_it() {
         overlay.set_magnifier_hint_shown(shown);
         drag(&mut overlay, at(700, 500));
         // Not before the drag has rested 350 ms.
-        timer_after(&mut overlay, Duration::from_millis(300));
+        timer_after_rest(&mut overlay, Duration::from_millis(300));
         assert_eq!(hint(&overlay), None);
-        timer_after(&mut overlay, Duration::from_millis(400));
+        timer_after_rest(&mut overlay, Duration::from_millis(400));
         assert_eq!(hint(&overlay).as_deref(), Some(CTRL_HINT));
         assert_eq!(overlay.take_magnifier_hint_change(), Some(shown + 1));
         // Once per capture: the next rest of this one shows none.
@@ -664,7 +674,7 @@ fn the_ctrl_hint_shows_on_a_resting_drag_up_to_three_times_and_ctrl_ends_it() {
         settle_frames(&mut overlay);
         overlay.state.borrow_mut().hide_hint();
         drag(&mut overlay, at(650, 450));
-        timer_after(&mut overlay, Duration::from_secs(1));
+        timer_after_rest(&mut overlay, Duration::from_secs(1));
         assert_eq!(hint(&overlay), None);
         assert_eq!(overlay.take_magnifier_hint_change(), None);
     }
@@ -672,7 +682,7 @@ fn the_ctrl_hint_shows_on_a_resting_drag_up_to_three_times_and_ctrl_ends_it() {
     let mut done = lens_overlay(Mode::Rectangle, MagnifierMode::Ctrl);
     done.set_magnifier_hint_shown(HINT_TIMES);
     drag(&mut done, at(700, 500));
-    timer_after(&mut done, Duration::from_secs(1));
+    timer_after_rest(&mut done, Duration::from_secs(1));
     assert_eq!(hint(&done), None);
     assert_eq!(done.take_magnifier_hint_change(), None);
     // Ctrl showing the lens ends it for good: the count becomes 3 at once.

@@ -161,24 +161,14 @@ pub fn hold_apply(bar: &mut Bar, held: bool) {
     }
 }
 
-/// What Apply does given the trim job there is (`Some(cancelled)`) or none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Apply {
-    /// A trim starts.
-    Start,
-    /// A cancelled trim still winds down: this one starts once it has.
-    Queue,
-    /// A trim runs: nothing.
-    Ignore,
-}
-
-/// See [`Apply`].
-pub fn apply_now(job: Option<bool>) -> Apply {
-    match job {
-        None => Apply::Start,
-        Some(true) => Apply::Queue,
-        Some(false) => Apply::Ignore,
+/// Whether an Apply asked for at `ticket` starts a trim now, given the trim job there is
+/// (`Some(cancelled)`) or none. It waits in `queued`, with its ticket, while a cancelled trim
+/// winds down; while one runs it does nothing.
+pub fn apply_now(job: Option<bool>, ticket: ClipTicket, queued: &mut Option<ClipTicket>) -> bool {
+    if job == Some(true) {
+        *queued = Some(ticket);
     }
+    job.is_none()
 }
 
 /// What takes the focus before the clip bar: the timeline's thumb with a clip loaded
@@ -347,6 +337,8 @@ pub(super) struct HandleDrag {
 pub(super) struct TrimJob {
     pub(super) id: u64,
     pub(super) cancel: Arc<AtomicBool>,
+    /// From its Apply: its copy never replaces what was copied since.
+    pub(super) ticket: ClipTicket,
 }
 
 /// A file removed when dropped: a trimmed copy that finished as it was cancelled, removed
@@ -423,7 +415,7 @@ impl State {
             info!("clip: trim cancelled");
             j.cancel.store(true, Ordering::Relaxed);
         }
-        self.apply_queued = false;
+        self.apply_queued = None;
         if self.trim.is_none() {
             return;
         }
@@ -455,6 +447,11 @@ impl State {
     /// Apply (Enter): the kept part re-encoded on a worker into a new file beside the
     /// original ([`TRIM_REPLACES_ORIGINAL`] is false); the bar counts the percent meanwhile.
     pub(super) fn trim_apply(&mut self, now: Instant) {
+        self.trim_apply_at(ClipTicket::now(), now);
+    }
+
+    /// [`Self::trim_apply`], asked for at `ticket`.
+    fn trim_apply_at(&mut self, ticket: ClipTicket, now: Instant) {
         if self.trim.is_none()
             || self.player.is_none()
             || too_short_to_trim(self.frames, self.fps())
@@ -466,13 +463,8 @@ impl State {
             .trim_job
             .as_ref()
             .map(|j| j.cancel.load(Ordering::Relaxed));
-        match apply_now(job) {
-            Apply::Start => {}
-            Apply::Queue => {
-                self.apply_queued = true;
-                return;
-            }
-            Apply::Ignore => return,
+        if !apply_now(job, ticket, &mut self.apply_queued) {
+            return;
         }
         // A handle held with the mouse lets go: what shows is what is written.
         self.end_drags(now);
@@ -512,7 +504,7 @@ impl State {
             self.show_toast(ToastKind::Problem, SAVE_FAILED);
             return;
         }
-        self.trim_job = Some(TrimJob { id, cancel });
+        self.trim_job = Some(TrimJob { id, cancel, ticket });
         self.set_busy(Some(trimming_text(0)), now);
         // The handles lock and Apply waits: the focus goes to Cancel.
         if self
@@ -555,7 +547,7 @@ impl State {
             // takes its place on the clipboard.
             TrimEnd::Saved(path) if self.bar_state.temporary => {
                 self.open_trimmed(path.clone(), now);
-                self.copy_file(path);
+                self.copy_file(path, job.ticket);
             }
             TrimEnd::Saved(path) => {
                 self.open_trimmed(path, now);
@@ -574,9 +566,9 @@ impl State {
                 }
             }
         }
-        if std::mem::take(&mut self.apply_queued) && self.trim.is_some() {
+        if let Some(ticket) = self.apply_queued.take() {
             // An Apply waited for this cancelled trim to wind down.
-            self.trim_apply(now);
+            self.trim_apply_at(ticket, now);
         }
     }
 

@@ -33,7 +33,7 @@ use snip_media::{
     MediaError, Player, TICKS_PER_SECOND, TOO_SHORT, TrimRange, clip_is_fragmented, media_device,
     remux_unless, strip_thumbnails, time_of, trim, trimmed_name,
 };
-use snip_output::unique_path;
+use snip_output::{ClipTicket, unique_path};
 use snip_render::window::transient::work_area_for;
 use snip_render::window::{
     frame_client_size, frame_outer_for, frame_scale, mica_or_solid, register_frame_class,
@@ -83,13 +83,13 @@ pub use temp_work::{
 use temp_work::{SaveGuard, TempWorker, copy_through_temp, say_not_saved};
 #[cfg(test)]
 use trimming::report_trim;
+use trimming::{TrimEdit, TrimEnd, TrimJob, is_handle};
 pub use trimming::{
-    Apply, apply_now, drag_trim, entry_focus, exact_ms, focus_lead_for, handle_target, hold_apply,
+    apply_now, drag_trim, entry_focus, exact_ms, focus_lead_for, handle_target, hold_apply,
     kept_of, min_kept_frames, place_trimmed, run_trim, seek_frame_at, strip_frames,
     too_short_to_trim, trim_key, trim_progress, trim_readouts, trimmed_path, trimmed_path_with,
     trimming_text,
 };
-use trimming::{TrimEdit, TrimEnd, TrimJob, is_handle};
 
 /// Observed values (as Snipping Tool): the clip opens paused on its first
 /// frame, at full volume, and a trim makes a new file beside the original.
@@ -694,6 +694,18 @@ fn drop_elsewhere<T: Send + 'static>(name: &str, value: T) {
     }
 }
 
+/// A closed window's player, and whether the media device gives its memory back after it.
+struct Closing(Option<Player>, bool);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        if self.1 {
+            snip_media::give_back_idle_media_memory();
+        }
+    }
+}
+
 /// Whether the window does `a` for its clip: a temporary clip (auto-save off) was never
 /// saved, so it has no folder to open and nothing to delete (its copy goes by itself after
 /// a day), and the Delete key does nothing for it either.
@@ -1139,6 +1151,9 @@ struct State {
     deleting: bool,
     /// The window has closed: its workers' results have nowhere to show.
     closing: Arc<AtomicBool>,
+    /// Once its player is gone, the media device gives back the memory it keeps
+    /// ([`ClipWindow::give_back_memory`]).
+    give_back: bool,
     /// Trim mode, when on.
     trim: Option<TrimEdit>,
     /// The trim running (or, cancelled, winding down), and the next job's number.
@@ -1157,7 +1172,7 @@ struct State {
     layout_k: f32,
     leaving: Option<TrimRange>,
     /// An Apply waits for a cancelled trim to wind down.
-    apply_queued: bool,
+    apply_queued: Option<ClipTicket>,
     /// The GIF panel (and its too-long dialog), its motion and its workers' seams.
     gif: gif::GifUi,
     /// Delete's question when the Recycle Bin cannot take the clip.
@@ -1332,6 +1347,14 @@ impl ClipWindow {
         self.state.try_borrow().is_ok_and(|s| s.closed)
     }
 
+    /// Asks a closed window to give back, as it drops, the memory its clip leaves on the
+    /// shared media device: the process stays, for another clip.
+    pub fn give_back_memory(&self) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.give_back = true;
+        }
+    }
+
     /// Shows it in front (another `OpenClip` for the same file).
     pub fn bring_to_front(&self) {
         let hwnd = self.hwnd();
@@ -1469,7 +1492,7 @@ impl Drop for ClipWindow {
         let mut s = self.state.borrow_mut();
         // The player's drop waits for its thread: not on this one.
         if let Some(p) = s.player.take() {
-            drop_elsewhere("facet-clip-close", p);
+            drop_elsewhere("facet-clip-close", Closing(Some(p), s.give_back));
         }
         s.stop_strip();
         s.closing.store(true, Ordering::SeqCst);
@@ -1684,6 +1707,7 @@ impl State {
             saving: false,
             deleting: false,
             closing: Arc::new(AtomicBool::new(false)),
+            give_back: false,
             trim: None,
             trim_job: None,
             jobs: 0,
@@ -1694,7 +1718,7 @@ impl State {
             trim_presence: Presence::new(UNFOLD, animate),
             layout_k: 0.0,
             leaving: None,
-            apply_queued: false,
+            apply_queued: None,
             gif: gif::GifUi::new(animate),
             delete_ask: delete_ask::DeleteAsk::new(animate),
             parts: Vec::new(),
@@ -3085,13 +3109,14 @@ impl State {
         if self.preparing() {
             return;
         }
-        self.copy_file(self.path.clone());
+        self.copy_file(self.path.clone(), ClipTicket::now());
     }
 
-    /// Puts `path` on the clipboard as a file; the toast says how it went.
-    pub(super) fn copy_file(&mut self, path: PathBuf) {
+    /// Puts `path` on the clipboard as a file, its copy asked for at `ticket`; the toast says
+    /// how it went.
+    pub(super) fn copy_file(&mut self, path: PathBuf, ticket: ClipTicket) {
         let _ = self.spawn("facet-clip-copy", move || {
-            let r = snip_output::copy_files(&[path]);
+            let r = snip_output::copy_files_asked(&[path], ticket);
             if let Err(e) = &r {
                 warn!("clip: cannot copy the file: {e}");
             }
@@ -5128,13 +5153,15 @@ mod tests {
         assert_eq!(exist, [true, false, false]);
     }
 
-    /// Apply starts a trim; while a cancelled one winds down it waits for it, and while one
-    /// runs it does nothing. A clip shorter than a trim can keep has Apply disabled.
+    /// Apply starts a trim; while a cancelled one winds down it waits for it with its place
+    /// on the clipboard, and while one runs it does nothing. A clip shorter than a trim can keep has Apply disabled.
     #[test]
     fn apply_waits_for_a_cancelled_trim_and_holds_for_a_short_clip() {
-        assert_eq!(apply_now(None), Apply::Start);
-        assert_eq!(apply_now(Some(true)), Apply::Queue);
-        assert_eq!(apply_now(Some(false)), Apply::Ignore);
+        let (asked, mut queued) = (ClipTicket::now(), None);
+        assert!(apply_now(None, asked, &mut queued));
+        assert!(!apply_now(Some(false), asked, &mut queued) && queued.is_none());
+        assert!(!apply_now(Some(true), asked, &mut queued));
+        assert_eq!(queued, Some(asked));
         let l = clip_layout(Size { w: 1000, h: 640 }, 100);
         let mut bar = clip_bar(
             l.bar,

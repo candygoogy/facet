@@ -208,6 +208,20 @@ pub fn flush(limit: Duration) -> bool {
     true
 }
 
+/// Whether Core took a report. One it refused (it was busy, or is closing) is sent again.
+fn heard(answer: &Result<snip_ipc::Reply, snip_ipc::IpcError>) -> bool {
+    matches!(answer, Ok(r) if !matches!(r, snip_ipc::Reply::Refused { .. }))
+}
+
+#[test]
+fn a_refused_report_is_not_heard() {
+    let refused = snip_ipc::Reply::Refused {
+        reason: "busy".to_owned(),
+    };
+    assert!(!heard(&Ok(refused)) && !heard(&Err(snip_ipc::IpcError::NoServer)));
+    assert!(heard(&Ok(snip_ipc::Reply::Ok)));
+}
+
 fn send_loop(pipe: &str, shared: &(Mutex<Pending>, Condvar)) {
     let (lock, wake) = shared;
     let mut failing = false;
@@ -225,15 +239,11 @@ fn send_loop(pipe: &str, shared: &(Mutex<Pending>, Condvar)) {
         let request = Request::RecordingState {
             state: state.clone(),
         };
-        let ok = match snip_ipc::send(pipe, &request, SEND_TIMEOUT_MS) {
-            Ok(_) => true,
-            Err(e) => {
-                if !failing {
-                    warn!("report to Core failed ({e:?}); trying again every 2 s");
-                }
-                false
-            }
-        };
+        let answer = snip_ipc::send(pipe, &request, SEND_TIMEOUT_MS);
+        let ok = heard(&answer);
+        if !ok && !failing {
+            warn!("report to Core failed ({answer:?}); trying again every 2 s");
+        }
         let mut p = lock.lock().unwrap_or_else(PoisonError::into_inner);
         if ok {
             if failing {

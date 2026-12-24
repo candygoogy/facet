@@ -54,10 +54,11 @@ pub use controls::toast::{
     TOAST_ENTER_FADE, TOAST_ENTER_MOVE, TOAST_LEAVE, TOAST_TEXT, TOAST_TEXT_COLOUR,
     TOAST_TEXT_NO_PICTURE, TOAST_TEXT_PINNED, TOAST_TEXT_SAVED, TOAST_TEXT_TEXT, TOAST_TEXT_WINDOW,
     ToastAnchor, ToastColour, ToastKind, ToastLayout, ToastMessage, ToastSays, ToastSide,
-    ToastText, ToastView, bar_toast, bar_toast_rect, bar_toast_replaced, hides_itself_line,
-    kept_line, lasting_toast_clock, measure_toast_text, paint_bar_toast, paint_bar_toast_replacing,
-    paint_toast, paint_toast_surface, toast_gone, toast_layout, toast_leaves, toast_message_width,
-    toast_motion, toast_moving, toast_rect, toast_side, toast_text, toast_text_width,
+    ToastText, ToastView, bar_toast, bar_toast_rect, bar_toast_replaced, hidden_window_name,
+    hides_itself_line, kept_line, lasting_toast_clock, measure_toast_text, paint_bar_toast,
+    paint_bar_toast_replacing, paint_toast, paint_toast_surface, toast_gone, toast_layout,
+    toast_leaves, toast_message_width, toast_motion, toast_moving, toast_rect, toast_side,
+    toast_text, toast_text_width,
 };
 pub use controls::{
     Appear, Appearing, BAR, BLEND, Bar, BarAnimations, BarResponse, Behind, Blend, CLOSE,
@@ -115,6 +116,11 @@ pub use controls::{
     paint_game_hud, paint_game_hud_with,
 };
 pub use controls::{SCAN_GLOW_DELAY, glow_reach_px, paint_extractor_glow, scan_glow};
+pub use controls::{
+    SCROLL_BAR_NAME, SCROLL_RAIL_DIP, SCROLL_RAIL_GAP_DIP, ScrollBarState, ScrollBarView,
+    ScrollRail, ScrollWho, paint_scroll_bar, paint_scroll_rail, scroll_bar, scroll_rail_spans,
+    scroll_slot_px, scroll_slot_text,
+};
 pub use controls::{
     SLOT_GLIDE_MS, glide_slot_px, record_bar_counting, record_bar_with_slot, record_slot_px,
     slot_fit_key, slot_glide_share, start_bar_with_slot, start_slot_px,

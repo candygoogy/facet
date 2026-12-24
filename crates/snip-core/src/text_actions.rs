@@ -16,12 +16,12 @@ use std::sync::{Arc, Weak};
 
 use snip_draw::{Document, Object, ObjectId, Redaction};
 use snip_geometry::{Bitmap, ClosedPath, Point, PointF, Rect, RectF};
-use snip_ocr::{Done, Job, OcrError, QrHit};
+use snip_ocr::{Deliver, Done, Job, OcrError, QrHit};
 use snip_render::{Chip, ControlId, ToastKind, WordLines, qr_chip};
 use snip_text::{
-    ALL_REDACTIONS_REMOVED, NO_TEXT, NO_TEXT_OR_QR, NOTHING_TO_REDACT, QrKind, Recognised,
+    ALL_REDACTIONS_REMOVED, NO_TEXT, NO_TEXT_OR_QR, NOTHING_TO_REDACT, Recognised,
     SELECTION_REDACTED, SELECTION_UNREDACTED, Sensitive, WordIndex, find_sensitive, line_rects,
-    qr_copy_text, qr_kind, qr_label, quick_redact_summary,
+    qr_target, quick_redact_summary,
 };
 use snip_win::WinError;
 use windows::Win32::Foundation::E_FAIL;
@@ -134,10 +134,10 @@ impl fmt::Debug for TextSink {
 }
 
 /// Queues a job on the recognition thread; `snip_ocr::submit`, which tests replace.
-pub(crate) type Submit = fn(Job, Box<dyn FnOnce(Done) + Send>) -> bool;
+pub(crate) type Submit = fn(Job, Deliver) -> bool;
 
 /// Queues a job with its opacity hint and per-scan lifetime.
-type SubmitOpaque = fn(Job, bool, Weak<()>, Box<dyn FnOnce(Done) + Send>) -> bool;
+type SubmitOpaque = fn(Job, bool, Weak<()>, Deliver) -> bool;
 
 /// What the worker needs to do with pixels and words outside the selection.
 pub(crate) enum ScanMask {
@@ -285,7 +285,7 @@ impl TextActions {
         };
         let interest = Arc::new(());
         let opaque = matches!(mask, ScanMask::Opaque);
-        let deliver: Box<dyn FnOnce(Done) + Send> = if let ScanMask::Freeform(path) = mask {
+        let deliver: Deliver = if let ScanMask::Freeform(path) = mask {
             let owner = Arc::downgrade(&interest);
             Box::new(move |mut done: Done| {
                 // Still on the OCR worker. A cancelled running job still returns its
@@ -347,6 +347,22 @@ impl TextActions {
                 qr: done.qr,
             },
         };
+    }
+
+    /// Takes QR codes read later than the words they belong to ([`Done::qr`]): kept when the
+    /// scan shown is still theirs and has none yet. Whether they were.
+    pub(crate) fn late_codes(&mut self, done: Done) -> bool {
+        if done.token != self.last_token || done.qr.is_empty() {
+            return false;
+        }
+        match &mut self.state {
+            TextState::Ready { qr, .. } | TextState::Failed { qr, .. } if qr.is_empty() => {
+                tracing::info!(token = done.token, "scan: the QR codes came later");
+                *qr = done.qr;
+                true
+            }
+            _ => false,
+        }
     }
 
     fn end_attempt(&mut self, result: &'static str) {
@@ -495,14 +511,12 @@ fn placed(r: RectF, origin: PointF) -> RectF {
     }
 }
 
-/// Whether a redaction of `doc` covers all of `r`.
+/// Whether a black box, Blur, Pixelate or filled rectangle of `doc` covers all of `r`.
 fn covered(doc: &Document, r: RectF) -> bool {
     doc.objects().any(|(_, o)| {
-        matches!(o, Object::Redaction(x)
-            if x.rect.left <= r.left
-                && x.rect.top <= r.top
-                && x.rect.right >= r.right
-                && x.rect.bottom >= r.bottom)
+        o.hidden_under().into_iter().map(RectF::from).any(|x| {
+            x.left <= r.left && x.top <= r.top && x.right >= r.right && x.bottom >= r.bottom
+        })
     })
 }
 
@@ -552,26 +566,31 @@ fn keep_inside(words: &mut Recognised, path: &ClosedPath) {
     });
 }
 
-/// The rectangles of `doc`'s redactions (in the drawing's coordinates) in the pixels of a
-/// picture whose top-left is at `origin` there: the words under them copy as `[REDACTED]`.
+/// The rectangles of `doc`'s hiding objects (black boxes, Blur, Pixelate and filled shapes, in
+/// the drawing's coordinates, [`Object::hidden_under`]) in the pixels of a picture whose
+/// top-left is at `origin` there:
+/// the words under them, wholly or partly, copy as `[REDACTED]`, and the QR codes under
+/// them neither open nor copy ([`qr_hidden`]). An undone or moved one gives them back.
 pub(crate) fn redacted_rects(doc: &Document, origin: Point) -> Vec<RectF> {
-    let (x, y) = (origin.x as f32, origin.y as f32);
     doc.objects()
-        .filter_map(|(_, o)| match o {
-            Object::Redaction(r) => Some(RectF {
-                left: r.rect.left - x,
-                top: r.rect.top - y,
-                right: r.rect.right - x,
-                bottom: r.rect.bottom - y,
-            }),
-            _ => None,
-        })
+        .flat_map(|(_, o)| o.hidden_under())
+        .map(|r| r.translate(-origin.x, -origin.y).into())
         .collect()
 }
 
+/// Whether QR code `hit` lies wholly or partly under one of the `hidden` rectangles
+/// ([`redacted_rects`], the read picture's pixels): its chip does not show, and its
+/// buttons do nothing.
+pub(crate) fn qr_hidden(hit: &QrHit, hidden: &[RectF]) -> bool {
+    let c = RectF::from(hit.rect);
+    hidden
+        .iter()
+        .any(|r| r.left < c.right && c.left < r.right && r.top < c.bottom && c.top < r.bottom)
+}
+
 /// The chip of QR code `hit`, number `index`, shown at `code` (a window's pixels) and kept
-/// inside `bounds` at `scale_percent`. An email's or a phone number's label leaves out its
-/// scheme.
+/// inside `bounds` at `scale_percent`. Its label comes from the parsed address
+/// ([`snip_text::qr_target`]): a link's whole host, an email's address, a phone's number.
 pub(crate) fn chip_of(
     hit: &QrHit,
     code: Rect,
@@ -579,12 +598,8 @@ pub(crate) fn chip_of(
     scale_percent: u32,
     index: u8,
 ) -> Chip {
-    let kind = qr_kind(&hit.text);
-    let label = match kind {
-        QrKind::Email | QrKind::Phone => qr_label(&qr_copy_text(&hit.text, kind)),
-        QrKind::Link | QrKind::Text => qr_label(&hit.text),
-    };
-    qr_chip(code, bounds, scale_percent, label, kind, index)
+    let t = qr_target(&hit.text);
+    qr_chip(code, bounds, scale_percent, t.label, t.kind, index)
 }
 
 /// What a click on a QR chip's button does.
@@ -598,23 +613,30 @@ pub(crate) enum QrClick {
 }
 
 /// What a click on chip button `id` of the codes `qr` does; `None` for no such code, or a
-/// primary button on a code that is no address. Only an `http(s)` link with a host, a
-/// `mailto:` or a `tel:` address is ever handed to Windows (Global Constraints): the chip
-/// has no such button for anything else, and this checks again right before the call.
-pub(crate) fn qr_click(qr: &[QrHit], id: ControlId) -> Option<QrClick> {
+/// primary button on a code that is no address. Only the address [`snip_text::qr_target`]
+/// rebuilt from an `http(s)` link, a `mailto:` or a `tel:` code is ever handed to Windows
+/// (Global Constraints), never the code's own text: the chip has no such button for
+/// anything else, and this checks again right before the call.
+/// A code under a hiding object of the drawing (`hidden`, [`redacted_rects`]) does
+/// neither.
+pub(crate) fn qr_click(qr: &[QrHit], id: ControlId, hidden: &[RectF]) -> Option<QrClick> {
     let (ControlId::QrCopy(index) | ControlId::QrPrimary(index)) = id else {
         return None;
     };
-    let text = &qr.get(usize::from(index))?.text;
-    let kind = qr_kind(text);
-    if let ControlId::QrCopy(_) = id {
-        return Some(QrClick::Copy(qr_copy_text(text, kind)));
-    }
-    if kind == QrKind::Text {
-        tracing::warn!("text: a QR code that is no address was not opened");
+    let hit = qr.get(usize::from(index))?;
+    if qr_hidden(hit, hidden) {
+        tracing::info!("text: a QR code under a hiding object was not opened or copied");
         return None;
     }
-    Some(QrClick::Open(text.clone()))
+    let t = qr_target(&hit.text);
+    if let ControlId::QrCopy(_) = id {
+        return Some(QrClick::Copy(t.copy));
+    }
+    let Some(address) = t.open else {
+        tracing::warn!("text: a QR code that is no address was not opened");
+        return None;
+    };
+    Some(QrClick::Open(address))
 }
 
 #[cfg(test)]
@@ -635,7 +657,7 @@ mod tests {
     }
 
     /// Takes the job and never answers: each test hands `finish` the result it wants.
-    fn fake_submit(job: Job, _done: Box<dyn FnOnce(Done) + Send>) -> bool {
+    fn fake_submit(job: Job, _done: Deliver) -> bool {
         JOBS.with(|j| j.borrow_mut().push(job));
         true
     }
@@ -1028,6 +1050,242 @@ mod tests {
         );
     }
 
+    /// What the user hid with Blur or Pixelate is hidden in every text that leaves, as
+    /// under a black box: Copy all text, a copied selection and Quick redact. A word
+    /// partly covered counts as hidden; an undone blur gives the words back.
+    #[test]
+    fn words_under_a_blur_or_pixelate_are_hidden() {
+        let t = ready(contacts());
+        for look in [snip_draw::BlurLook::Blur, snip_draw::BlurLook::Pixelate] {
+            let mut d = doc();
+            d.add(Object::Blur(snip_draw::Blur {
+                rect: r(-20.0, -20.0, 420.0, 420.0),
+                look,
+                strength: 10,
+            }));
+            let copied = t
+                .copy_all(&redacted_rects(&d, Point { x: 0, y: 0 }))
+                .unwrap_or_default();
+            assert!(
+                !copied.contains("anna@example.com") && !copied.contains("3475550142"),
+                "{look:?}: {copied:?}"
+            );
+            assert!(copied.contains("[REDACTED]"), "{copied:?}");
+            // Already hidden: Quick redact adds no black box over it.
+            let before = d.objects().count();
+            assert_eq!(
+                t.quick_redact(&mut d, PointF { x: 0.0, y: 0.0 }, RedactOptions::default()),
+                NOTHING_TO_REDACT
+            );
+            assert_eq!(d.objects().count(), before);
+            d.undo();
+            let back = t
+                .copy_all(&redacted_rects(&d, Point { x: 0, y: 0 }))
+                .unwrap_or_default();
+            assert!(back.contains("anna@example.com"), "{back:?}");
+        }
+    }
+
+    /// A filled rectangle or oval hides the words and codes it covers any part of, wherever it
+    /// is turned; its outline alone, or a fill that can be seen through, hides nothing, nor
+    /// does an oval the words beside it in its box's corners.
+    #[test]
+    fn a_filled_shape_hides_what_it_covers() {
+        use snip_draw::{Color, Shape, ShapeKind};
+        let word = |text: &str, left: f32, top: f32| Word {
+            text: text.into(),
+            rect: r(left, top, left + 40.0, top + 10.0),
+        };
+        let mut text = words(&[]);
+        text.lines = vec![Line {
+            words: vec![word("corner", 0.0, 0.0), word("middle", 180.0, 95.0)],
+        }];
+        let t = ready(text);
+        let black = Color {
+            a: 255,
+            ..Color::default()
+        };
+        let clear = Color { a: 128, ..black };
+        let shape = |kind, fill, angle| {
+            Object::Shape(Shape {
+                kind,
+                a: PointF { x: -4.0, y: -4.0 },
+                b: PointF { x: 404.0, y: 204.0 },
+                outline: black,
+                width: 2.0,
+                fill,
+                angle,
+            })
+        };
+        let copied = |o: Object| {
+            let mut d = doc();
+            d.add(o);
+            t.copy_all(&redacted_rects(&d, Point { x: 0, y: 0 }))
+                .unwrap()
+        };
+        use ShapeKind::{Line as Straight, Oval, Rectangle};
+        for (kind, fill, angle, want) in [
+            (Rectangle, Some(black), 0.0, "[REDACTED]"),
+            (Oval, Some(black), 0.0, "corner [REDACTED]"),
+            (Oval, Some(black), -0.7, "corner [REDACTED]"),
+            (Rectangle, Some(black), -0.7, "corner [REDACTED]"),
+            (Rectangle, None, 0.0, "corner middle"),
+            (Rectangle, Some(clear), 0.0, "corner middle"),
+            (Straight, Some(black), 0.0, "corner middle"),
+        ] {
+            assert_eq!(
+                copied(shape(kind, fill, angle)),
+                want,
+                "{kind:?} {fill:?} {angle}"
+            );
+        }
+    }
+
+    /// The words and codes under what a hiding object paints are hidden, though its own edges
+    /// end within a pixel before they begin: a painted pixel is a whole one. And those under a
+    /// wide outline round a flat oval, where the oval alone does not reach.
+    #[test]
+    fn what_is_hidden_is_every_painted_pixel() {
+        use snip_draw::{Blur, BlurLook, Color, Redaction, Shape, ShapeKind};
+        let black = Color {
+            a: 255,
+            ..Color::default()
+        };
+        let rect = r(20.0, 50.0, 100.25, 70.25);
+        let shape = |kind, a, b, width| {
+            Object::Shape(Shape {
+                kind,
+                a,
+                b,
+                outline: black,
+                width,
+                fill: Some(black),
+                angle: 0.0,
+            })
+        };
+        let at = |x, y| PointF { x, y };
+        let blur = |look| {
+            Object::Blur(Blur {
+                rect,
+                look,
+                strength: 5,
+            })
+        };
+        let beside = r(100.5, 55.0, 140.0, 65.0);
+        for (o, word) in [
+            (blur(BlurLook::Pixelate), beside),
+            (blur(BlurLook::Blur), beside),
+            (Object::Redaction(Redaction { rect }), beside),
+            (
+                Object::Redaction(Redaction { rect }),
+                r(30.0, 70.5, 60.0, 80.0),
+            ),
+            (
+                shape(ShapeKind::Rectangle, at(21.0, 51.0), at(99.25, 69.25), 2.0),
+                beside,
+            ),
+            (
+                shape(ShapeKind::Oval, at(20.0, 26.0), at(220.0, 34.0), 12.0),
+                r(211.0, 10.0, 261.0, 24.0),
+            ),
+        ] {
+            let t = ready(lines(&[&[("word", word)]]));
+            let mut d = doc();
+            d.add(o.clone());
+            let hidden = redactions(&d);
+            assert_eq!(t.copy_all(&hidden).as_deref(), Some("[REDACTED]"), "{o:?}");
+            let code = QrHit {
+                text: "https://example.com/".into(),
+                rect: word.whole_pixels(),
+            };
+            assert!(qr_hidden(&code, &hidden), "{o:?}");
+        }
+    }
+
+    /// Codes that come after their words are kept while that scan is the one shown, and
+    /// dropped once it was cancelled or another one started.
+    #[test]
+    fn late_codes_are_kept_only_by_the_scan_shown() {
+        let hit = || QrHit {
+            text: "https://example.com/late".into(),
+            rect: Rect::default(),
+        };
+        let late = |token| done(token, Ok(Recognised::default()), vec![hit()]);
+        let mut t = actions();
+        let first = t.start(picture(), &sink()).unwrap();
+        assert!(!t.late_codes(late(first)), "still running");
+        t.finish(done(first, Ok(words(&["word"])), vec![]));
+        assert!(t.late_codes(late(first)));
+        assert_eq!(t.qr(), [hit()]);
+        assert_eq!(t.copy_all(&[]).as_deref(), Some("word"));
+        assert!(!t.late_codes(late(first)), "once only");
+        let second = t.start(picture(), &sink()).unwrap();
+        t.finish(done(second, Err(OcrError::NoLanguage), vec![]));
+        assert!(!t.late_codes(late(first)), "of the scan before");
+        assert!(t.late_codes(late(second)), "words not read");
+        let third = t.start(picture(), &sink()).unwrap();
+        t.finish(done(third, Ok(words(&["word"])), vec![]));
+        t.cancel();
+        assert!(!t.late_codes(late(third)), "cancelled");
+        assert!(t.qr().is_empty());
+    }
+
+    /// A QR code under a Blur, a Pixelate or a black box, even partly, neither opens nor
+    /// copies; moved off it, it does both again.
+    #[test]
+    fn a_qr_code_under_a_hiding_object_does_nothing() {
+        let qr = [QrHit {
+            text: "https://example.com/menu".into(),
+            rect: Rect {
+                left: 100,
+                top: 100,
+                right: 200,
+                bottom: 200,
+            },
+        }];
+        let partly = [r(180.0, 0.0, 400.0, 400.0)];
+        assert_eq!(qr_click(&qr, ControlId::QrPrimary(0), &partly), None);
+        assert_eq!(qr_click(&qr, ControlId::QrCopy(0), &partly), None);
+        let beside = [r(201.0, 0.0, 400.0, 400.0)];
+        assert_eq!(
+            qr_click(&qr, ControlId::QrPrimary(0), &beside),
+            Some(QrClick::Open("https://example.com/menu".into()))
+        );
+    }
+
+    /// A chip's primary button hands Windows the address rebuilt from the parsed code,
+    /// never the code's own text, and nothing for a code that is no clean address.
+    #[test]
+    fn a_click_opens_the_rebuilt_address_only() {
+        let hit = |text: &str| QrHit {
+            text: text.into(),
+            rect: Rect {
+                left: 0,
+                top: 0,
+                right: 10,
+                bottom: 10,
+            },
+        };
+        let qr = [
+            hit("tel:+39 090 555-0142"),
+            hit("mailto:anna@example.com?bcc=x@evil.example"),
+            hit("tel:555\" --a=1 --b=\"x"),
+            hit("https://good.example@evil.example/"),
+        ];
+        let open = |i: u8| qr_click(&qr, ControlId::QrPrimary(i), &[]);
+        assert_eq!(open(0), Some(QrClick::Open("tel:+390905550142".into())));
+        assert_eq!(
+            open(1),
+            Some(QrClick::Open("mailto:anna@example.com".into()))
+        );
+        assert_eq!(open(2), None);
+        assert_eq!(open(3), None);
+        assert_eq!(
+            qr_click(&qr, ControlId::QrCopy(2), &[]),
+            Some(QrClick::Copy(qr[2].text.clone()))
+        );
+    }
+
     #[test]
     fn disabled_never_starts() {
         let calls = snip_ocr::calls();
@@ -1075,12 +1333,7 @@ mod tests {
 
     #[test]
     fn freeform_worker_receives_the_mask_and_returns_only_inside_words_with_qr() {
-        fn recognise(
-            job: Job,
-            opaque: bool,
-            owner: Weak<()>,
-            deliver: Box<dyn FnOnce(Done) + Send>,
-        ) -> bool {
+        fn recognise(job: Job, opaque: bool, owner: Weak<()>, deliver: Deliver) -> bool {
             assert!(owner.upgrade().is_some() && job.qr);
             let transparent = job
                 .picture
@@ -1157,12 +1410,7 @@ mod tests {
         thread_local! {
             static FLAGS: RefCell<Vec<(bool, bool)>> = const { RefCell::new(Vec::new()) };
         }
-        fn record(
-            job: Job,
-            opaque: bool,
-            interest: Weak<()>,
-            _done: Box<dyn FnOnce(Done) + Send>,
-        ) -> bool {
+        fn record(job: Job, opaque: bool, interest: Weak<()>, _done: Deliver) -> bool {
             assert!(interest.upgrade().is_some());
             FLAGS.with(|f| f.borrow_mut().push((job.qr, opaque)));
             true

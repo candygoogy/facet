@@ -4,12 +4,13 @@
 #![allow(clippy::unwrap_used)]
 
 use snip_draw::{
-    Color, Document, Input, Mods, Object, Redaction, Shape, ShapeKind, Stroke, Tool, ToolState,
-    default_style,
+    Blur, BlurLook, Color, Document, Input, Mods, Object, Redaction, Shape, ShapeKind, Stroke,
+    Tool, ToolState, default_style,
 };
-use snip_geometry::{Bitmap, PointF, Rect, RectF, Size};
+use snip_geometry::{Bitmap, Point, PointF, Rect, RectF, Region, Size};
 use snip_render::{
-    Backend, Renderer, ViewTransform, assert_picture, paint_document, paint_selection_frame,
+    Backend, Renderer, ViewTransform, assert_picture, flatten, paint_document,
+    paint_selection_frame,
 };
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -34,6 +35,129 @@ const YELLOW: Color = Color {
 
 fn p(x: f32, y: f32) -> PointF {
     PointF { x, y }
+}
+
+/// Every pixel a hiding object paints on, wholly or partly, counts as hidden (what the text
+/// and code checks ask), however flat an oval is and however wide its outline, turned or not,
+/// at any part of a pixel; and little more does. A Blur's fading band is not counted.
+#[test]
+fn what_a_hiding_object_paints_is_what_it_hides() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 320, h: 220 };
+    let shape = |kind, (rx, ry): (f32, f32), width, angle| {
+        let c = p(160.3, 110.45);
+        Object::Shape(Shape {
+            kind,
+            a: p(c.x - rx, c.y - ry),
+            b: p(c.x + rx, c.y + ry),
+            outline: RED,
+            width,
+            fill: Some(BLUE),
+            angle,
+        })
+    };
+    let mut objects = Vec::new();
+    for radii in [
+        (100.0, 4.0),
+        (100.0, 0.5),
+        (3.0, 70.0),
+        (60.0, 50.0),
+        (90.0, 20.0),
+    ] {
+        for width in [1.0, 12.0, 24.0] {
+            for angle in [0.0, 0.4, -1.1] {
+                objects.push(shape(ShapeKind::Oval, radii, width, angle));
+                objects.push(shape(ShapeKind::Rectangle, radii, width, angle));
+            }
+        }
+    }
+    let rect = RectF {
+        left: 20.6,
+        top: 30.25,
+        right: 100.25,
+        bottom: 80.5,
+    };
+    objects.push(Object::Redaction(Redaction { rect }));
+    objects.push(Object::Blur(Blur {
+        rect,
+        look: BlurLook::Pixelate,
+        strength: 5,
+    }));
+    // Another colour in every pixel, so that a pixelation changes them all.
+    let mut picture = Bitmap::new(size);
+    for (i, px) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (i as u32 % size.w, i as u32 / size.w);
+        *px = [
+            (x * 97 % 251) as u8,
+            (y * 89 % 241) as u8,
+            (x * y * 31 % 256) as u8,
+            255,
+        ];
+    }
+    let all = Region::Rect(Rect {
+        left: 0,
+        top: 0,
+        right: size.w as i32,
+        bottom: size.h as i32,
+    });
+    for o in objects {
+        let mut d = Document::new(size);
+        d.add(o.clone());
+        let got = flatten(&r, &picture, &d, Point { x: 0, y: 0 }, &all).unwrap();
+        let hidden = o.hidden_under();
+        let is_hidden = |x: i32, y: i32| hidden.iter().any(|h| h.contains(Point { x, y }));
+        let painted = |x: i32, y: i32| {
+            let (x, y) = (x as u32, y as u32);
+            got.pixel(x, y).unwrap() != picture.pixel(x, y).unwrap()
+        };
+        let mut beyond = 0;
+        for y in 0..size.h as i32 {
+            for x in 0..size.w as i32 {
+                assert!(!painted(x, y) || is_hidden(x, y), "{o:?} paints {x},{y}");
+                beyond += u32::from(is_hidden(x, y) && !painted(x, y));
+            }
+        }
+        let count = hidden.iter().map(|h| h.width() * h.height()).sum::<u32>();
+        // A turned shape's strips go in steps along it, which shows most on a thin one.
+        let turned = matches!(&o, Object::Shape(s) if s.angle != 0.0);
+        let most = if turned { 50 } else { 15 };
+        assert!(
+            beyond * 100 < count * most,
+            "{o:?}: {beyond} of {count} not painted"
+        );
+    }
+}
+
+/// A black box shows no part of what is under a pixel its edge runs through.
+#[test]
+fn a_black_boxs_edge_is_black_too() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 40, h: 30 };
+    let mut picture = Bitmap::new(size);
+    picture.bgra.fill(255);
+    let mut d = Document::new(size);
+    d.add(Object::Redaction(Redaction {
+        rect: RectF {
+            left: 10.7,
+            top: 8.2,
+            right: 25.25,
+            bottom: 20.5,
+        },
+    }));
+    let all = Region::Rect(Rect {
+        left: 0,
+        top: 0,
+        right: 40,
+        bottom: 30,
+    });
+    let got = flatten(&r, &picture, &d, Point { x: 0, y: 0 }, &all).unwrap();
+    for y in 0..30 {
+        for x in 0..40 {
+            let inside = (10..26).contains(&x) && (8..21).contains(&y);
+            let want = if inside { [0, 0, 0, 255] } else { WHITE };
+            assert_eq!(got.pixel(x, y), Some(want), "{x},{y}");
+        }
+    }
 }
 
 fn stroke(points: Vec<PointF>, color: Color, width: f32, highlighter: bool) -> Object {

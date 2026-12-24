@@ -4,9 +4,9 @@
 
 use std::f32::consts::{PI, TAU};
 
-use snip_geometry::PointF;
+use snip_geometry::{PointF, Rect, RectF};
 
-use crate::object::{Shape, ShapeKind};
+use crate::object::{Object, Shape, ShapeKind};
 
 /// How far the rotation handle stands off a shape's outline, in DIPs: above the middle of
 /// its top edge, in the shape's own turned frame. TODO(F8 observe): Snipping Tool's.
@@ -44,6 +44,48 @@ pub(crate) fn bearing(v: PointF) -> f32 {
     v.x.atan2(-v.y)
 }
 
+/// How many strips stand for an oval or a turned shape in [`Shape::hidden_under`].
+const HIDING_STRIPS: usize = 32;
+
+/// How many sides the polygon round an oval has there.
+const OVAL_SIDES: usize = 64;
+
+/// The corners, round 0, 0, of a polygon that holds the oval of radii `a` and `b` with an
+/// outline reaching `out` past it. The outline is as wide everywhere, so its outer edge is no
+/// oval: each side is a tangent of the oval moved out by `out`.
+fn round_oval(a: f32, b: f32, out: f32) -> impl Iterator<Item = PointF> {
+    let (a, b) = (f64::from(a).max(0.01), f64::from(b).max(0.01));
+    let side = move |i: usize| {
+        let (sin, cos) = (std::f64::consts::TAU * i as f64 / OVAL_SIDES as f64).sin_cos();
+        let (x, y) = (b * cos, a * sin);
+        let len = x.hypot(y);
+        // Its direction outwards, and how far from the middle it lies.
+        (x / len, y / len, a * b / len + f64::from(out))
+    };
+    (0..OVAL_SIDES).map(move |i| {
+        let ((ax, ay, a), (bx, by, b)) = (side(i), side(i + 1));
+        let det = ax * by - ay * bx;
+        PointF {
+            x: ((a * by - b * ay) / det) as f32,
+            y: ((ax * b - bx * a) / det) as f32,
+        }
+    })
+}
+
+impl Object {
+    /// The picture's pixels the object hides: those under a black box, a Blur (its box; the
+    /// band that fades out round it hides nothing), a Pixelate or a filled shape, whole ones
+    /// where it covers a part. None for any other object.
+    pub fn hidden_under(&self) -> Vec<Rect> {
+        match self {
+            Object::Redaction(r) => vec![r.rect.whole_pixels()],
+            Object::Blur(b) => vec![b.rect.whole_pixels()],
+            Object::Shape(s) => s.hidden_under().iter().map(RectF::whole_pixels).collect(),
+            Object::Stroke(_) | Object::Text(_) => Vec::new(),
+        }
+    }
+}
+
 impl Shape {
     /// Whether the shape turns by its angle (a rectangle or an oval), rather than by its
     /// ends.
@@ -76,6 +118,79 @@ impl Shape {
                 ..*self
             }
         }
+    }
+
+    /// The rectangles a filled rectangle or oval hides the picture under, its opaque outline
+    /// included; none for a shape without a fill or with one that can be seen through. An
+    /// upright rectangle is one of them; an oval or a turned shape is cut in
+    /// [`HIDING_STRIPS`] strips, each as wide as the shape is anywhere in it, so nothing it
+    /// covers is left out.
+    fn hidden_under(&self) -> Vec<RectF> {
+        if !self.carries_angle() || self.fill.is_none_or(|f| f.a != 255) {
+            return Vec::new();
+        }
+        let out = if self.outline.a == 255 {
+            self.width.max(0.0) / 2.0
+        } else {
+            0.0
+        };
+        let outline: Vec<PointF> = if self.kind == ShapeKind::Rectangle {
+            let box_ = self.corners_grown(out);
+            if self.angle == 0.0 {
+                return vec![RectF {
+                    left: box_[0].x,
+                    top: box_[0].y,
+                    right: box_[2].x,
+                    bottom: box_[2].y,
+                }];
+            }
+            box_.to_vec()
+        } else {
+            let c = self.centre();
+            let radius = |a: f32, b: f32| (a - b).abs() / 2.0;
+            round_oval(radius(self.a.x, self.b.x), radius(self.a.y, self.b.y), out)
+                .map(|p| {
+                    let p = PointF {
+                        x: c.x + p.x,
+                        y: c.y + p.y,
+                    };
+                    rotate_about(p, c, self.angle)
+                })
+                .collect()
+        };
+        let (top, bottom) = outline
+            .iter()
+            .fold((f32::MAX, f32::MIN), |(t, b), q| (t.min(q.y), b.max(q.y)));
+        let step = (bottom - top) / HIDING_STRIPS as f32;
+        (0..HIDING_STRIPS)
+            .filter_map(|i| {
+                let (y0, y1) = (top + step * i as f32, top + step * (i + 1) as f32);
+                let (mut left, mut right) = (f32::MAX, f32::MIN);
+                for (i, p) in outline.iter().enumerate() {
+                    let q = outline[(i + 1) % outline.len()];
+                    // The part of this side inside the strip.
+                    let (lo, hi) = (p.y.min(q.y).max(y0), p.y.max(q.y).min(y1));
+                    if lo > hi {
+                        continue;
+                    }
+                    for y in [lo, hi] {
+                        let xs = if p.y == q.y {
+                            [p.x, q.x]
+                        } else {
+                            [p.x + (q.x - p.x) * ((y - p.y) / (q.y - p.y)); 2]
+                        };
+                        left = left.min(xs[0]).min(xs[1]);
+                        right = right.max(xs[0]).max(xs[1]);
+                    }
+                }
+                (left < right).then_some(RectF {
+                    left,
+                    top: y0,
+                    right,
+                    bottom: y1,
+                })
+            })
+            .collect()
     }
 
     /// The corners of the upright box from `a` to `b` as they lie in the picture once

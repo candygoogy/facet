@@ -354,6 +354,34 @@ fn the_text_menus_copy_text_copies_the_selection_and_select_all_selects_every_wo
     settle_frames(&mut overlay);
 }
 
+/// Codes read after the words get their chips when they come; those of a scan no longer
+/// shown get none.
+#[test]
+fn chips_of_codes_that_come_late_show_when_they_come() {
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    answer(&mut overlay, &job, hello_world());
+    assert!(chips_of(&overlay).is_empty());
+    let late = |token| snip_ocr::Done {
+        token,
+        text: Ok(snip_text::Recognised::default()),
+        qr: vec![snip_ocr::QrHit {
+            text: "https://example.com/late".to_owned(),
+            rect: rect(100, 100, 200, 200),
+        }],
+    };
+    overlay.text_done(late(job.token + 1));
+    assert!(chips_of(&overlay).is_empty(), "of another scan");
+    overlay.text_done(late(job.token));
+    let chips = chips_of(&overlay);
+    assert_eq!(chips.len(), 1);
+    assert_eq!(chips[0].label, "https://example.com/late");
+    // The words are still there.
+    let all = overlay.state.borrow().text.copy_all(&[]);
+    assert_eq!(all.as_deref(), Some("Hello world"));
+    settle_frames(&mut overlay);
+}
+
 /// The bars' motion at `at`, as the overlay's last frame took it.
 fn motion_at(overlay: &Overlay, at: Instant) -> snip_render::Motion {
     let state = overlay.state.borrow();

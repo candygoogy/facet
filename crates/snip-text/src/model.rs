@@ -53,14 +53,6 @@ pub(crate) fn union_all<'a>(rects: impl IntoIterator<Item = &'a RectF>) -> Optio
     })
 }
 
-/// The middle of `r`.
-pub(crate) fn centre(r: &RectF) -> PointF {
-    PointF {
-        x: (r.left + r.right) / 2.0,
-        y: (r.top + r.bottom) / 2.0,
-    }
-}
-
 /// True when `p` is inside `r`; the left and top edges count as inside, the right and
 /// bottom edges do not.
 pub(crate) fn contains(r: &RectF, p: PointF) -> bool {
@@ -74,16 +66,551 @@ pub(crate) fn distance_sq(r: &RectF, p: PointF) -> f32 {
     dx * dx + dy * dy
 }
 
-/// True when the word's centre is under one of the `redacted` rectangles.
-pub(crate) fn is_redacted(w: &Word, redacted: &[RectF]) -> bool {
-    let c = centre(&w.rect);
-    redacted.iter().any(|r| contains(r, c))
+/// True when the word is hidden by one of the `redacted` rectangles (black boxes, blurs,
+/// filled shapes): one reaches into its box at all, however long the word is. The
+/// recogniser's boxes end where the letters' ink does, so there is no margin: one that only
+/// touches the box covers no ink, and any further it covers part of a character.
+fn is_redacted(w: &Word, redacted: &[RectF]) -> bool {
+    let w = &w.rect;
+    redacted.iter().any(|r| {
+        r.right.min(w.right) > r.left.max(w.left) && r.bottom.min(w.bottom) > r.top.max(w.top)
+    })
+}
+
+/// The widest gap between two pieces of one address, as a part of the line's tallest box,
+/// where one of them ends or begins with a character addresses are held together by: the
+/// recogniser often takes a link apart there. A space after a full stop is wider.
+const ADDRESS_GAP: f32 = 0.37;
+
+/// The same between any two pieces: less than any space.
+const PIECE_GAP: f32 = 0.2;
+
+/// The same after a piece that reads as an address: a space and more. A word too many hidden
+/// beside a link is better than a part of the link left.
+const LINK_GAP: f32 = 1.0;
+
+/// The same before one that does not show its beginning: "anna" "smith@example.com". Less than
+/// most spaces, as a word is oftener on its own there.
+const BEFORE_GAP: f32 = 0.5;
+
+/// What addresses are held together by.
+const HOLDS: &str = ":/.-_?=&@#%+~";
+
+/// Whether `s`, a word or the pieces of one, reads as an address: a link with its scheme or
+/// `www.`, an email address, or a host with a path.
+fn is_address(s: &str) -> bool {
+    let s = s.to_ascii_lowercase();
+    let host = |h: &str| {
+        let end = h.split(':').next().and_then(|h| h.rsplit_once('.'));
+        end.is_some_and(|(_, e)| e.len() > 1 && e.chars().all(|c| c.is_ascii_alphabetic()))
+    };
+    s.contains("://")
+        || s.contains("www.")
+        || s.contains('@')
+        || s.split_once('/').is_some_and(|(h, _)| host(h))
+}
+
+/// Whether address `s` is there from its beginning: nothing before it belongs to it.
+fn begins(s: &str) -> bool {
+    let s = s.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let scheme = s.split_once("://").map(|(scheme, _)| scheme);
+    s.to_ascii_lowercase().starts_with("www.")
+        || scheme.is_some_and(|s| s.chars().all(char::is_alphanumeric))
+}
+
+/// Whether `w` may be a part of an address: something that holds one together is in it, not
+/// just the punctuation after a word.
+fn is_part(w: &Word) -> bool {
+    let s = w.text.trim_end_matches(['.', ',', ':', ';', '!', '?', ')']);
+    s.contains(|c| HOLDS.contains(c)) && s.contains(char::is_alphanumeric)
+}
+
+/// Which of the `words` of a line are one piece with the word after them: pieces of the same
+/// link, address or number the recogniser took apart, by the gaps between them. With `rest`
+/// the first word goes on with an address of the line before. And where the address begins
+/// that the line ends in.
+fn joined_words(words: &[Word], rest: bool) -> (Vec<bool>, Option<f32>) {
+    let tallest = tallest(words);
+    let near = |i: usize, most: f32| {
+        let gap = words[i + 1].rect.left - words[i].rect.right;
+        gap > -tallest && gap < most * tallest
+    };
+    let holds = |c: Option<char>| c.is_some_and(|c| HOLDS.contains(c));
+    let last = words.len().saturating_sub(1);
+    let mut joined: Vec<bool> = (0..last)
+        .map(|i| {
+            let (a, b) = (&words[i].text, &words[i + 1].text);
+            let held = holds(a.chars().next_back()) || holds(b.chars().next());
+            near(i, if held { ADDRESS_GAP } else { PIECE_GAP })
+        })
+        .collect();
+    // An address takes the word on each side with it, and goes on through what may be more of
+    // it, but not on through ordinary words.
+    let more = |i: usize, most: f32, joined: &[bool]| {
+        near(i, most) && (joined[i] || is_part(&words[i]) || is_part(&words[i + 1]))
+    };
+    let mut ends = None;
+    let mut from = 0;
+    while from < words.len() {
+        let to = (from..last).find(|&i| !joined[i]).unwrap_or(last);
+        let text: String = words[from..=to].iter().map(|w| w.text.as_str()).collect();
+        if is_address(&text) || rest && from == 0 {
+            let mut i = to;
+            while i < last && (i == to && near(i, LINK_GAP) || more(i, LINK_GAP, &joined)) {
+                joined[i] = true;
+                i += 1;
+            }
+            let ending = i == last && (to == last || is_part(&words[last]));
+            let mut i = from;
+            while i > 0
+                && !begins(&text)
+                && (i == from && near(i - 1, BEFORE_GAP) || more(i - 1, BEFORE_GAP, &joined))
+            {
+                i -= 1;
+                joined[i] = true;
+            }
+            ends = ending.then(|| words[i].rect.left).or(ends);
+        }
+        from = to + 1;
+    }
+    (joined, ends)
+}
+
+fn tallest(words: &[Word]) -> f32 {
+    let heights = words.iter().map(|w| w.rect.bottom - w.rect.top);
+    heights.fold(0.0, f32::max)
+}
+
+/// A line with the box round it and its tallest word's height.
+struct Row<'a> {
+    line: usize,
+    words: &'a [Word],
+    rect: RectF,
+    tall: f32,
+}
+
+impl<'a> Row<'a> {
+    /// `None` for a line without words.
+    fn of((line, Line { words }): (usize, &'a Line)) -> Option<Row<'a>> {
+        let rect = union_all(words.iter().map(|w| &w.rect))?;
+        let tall = tallest(words);
+        Some(Row {
+            line,
+            words,
+            rect,
+            tall,
+        })
+    }
+}
+
+/// The one of `rows` (from the top down) that row `at`, which ends in an address begun at
+/// `from`, goes on in: the next one of its column, beginning under the row's beginning or the
+/// address's (or both rows in the middle), unless its first word had found room behind the
+/// address, as wide as the rows round there are, or begins an address of its own. No row is
+/// next to one that begins `reach` away.
+fn goes_on(rows: &[Row<'_>], reach: f32, at: usize, from: f32) -> Option<usize> {
+    let next = |a: usize, b: usize, from: f32| {
+        let (p, q) = (&rows[a].rect, &rows[b].rect);
+        let tall = rows[a].tall.max(rows[b].tall);
+        let near = |x: f32, y: f32| (x - y).abs() < 2.0 * tall;
+        let below = q.top > (p.top + p.bottom) / 2.0 && q.top - p.bottom < 1.5 * tall;
+        let centred = near(p.left + p.right, q.left + q.right);
+        below && (near(p.left, q.left) || near(from, q.left) || centred)
+    };
+    let close = |a: usize, b: usize| (rows[a].rect.top - rows[b].rect.top).abs() <= reach;
+    let after = |a: usize, from: f32| {
+        let mut below = (a + 1..rows.len()).take_while(|&b| close(a, b));
+        below.find(|&b| next(a, b, from))
+    };
+    let to = after(at, from)?;
+    let words = rows[to].words;
+    let (joined, _) = joined_words(words, false);
+    let first = &words[..=joined.iter().take_while(|j| **j).count()];
+    let text: String = first.iter().map(|w| w.text.as_str()).collect();
+    let email = |w: &Word| w.text.contains('@');
+    if begins(&text) || rows[at].words.iter().any(email) && first.iter().any(email) {
+        return None;
+    }
+    let mut above = (0..at).rev().take_while(|&b| close(at, b));
+    let before = above.find(|&b| next(b, at, rows[b].rect.left));
+    let around = [before, Some(at), Some(to), after(to, rows[to].rect.left)];
+    let rights = around.iter().flatten().map(|&i| rows[i].rect.right);
+    let wide = union_all(first.iter().map(|w| &w.rect)).map_or(0.0, |b| b.right - b.left);
+    let end = rows[at].rect.right + wide + rows[to].tall / 2.0;
+    (end > rights.fold(f32::MIN, f32::max)).then_some(to)
+}
+
+/// Which words of `lines` are hidden by the `redacted` rectangles: each one covered in any
+/// part, and with it all pieces of the same link, address or number ([`joined_words`]), in the
+/// next line too ([`goes_on`]).
+pub(crate) fn hidden_words(lines: &[Line], redacted: &[RectF]) -> Vec<Vec<bool>> {
+    let under = |l: &Line| l.words.iter().map(|w| is_redacted(w, redacted)).collect();
+    let mut hidden: Vec<Vec<bool>> = lines.iter().map(under).collect();
+    if !hidden.iter().flatten().any(|h| *h) {
+        return hidden;
+    }
+    // From the top down, so that a line's rest is known before the line it goes on in.
+    let mut rows: Vec<Row<'_>> = lines.iter().enumerate().filter_map(Row::of).collect();
+    rows.sort_by(|a, b| a.rect.top.total_cmp(&b.rect.top));
+    let reach = rows
+        .iter()
+        .map(|r| r.rect.bottom - r.rect.top)
+        .fold(0.0, f32::max)
+        * 2.5;
+    let mut rest = vec![false; rows.len()];
+    let mut joins = Vec::new();
+    for (at, row) in rows.iter().enumerate() {
+        let (joined, ends) = joined_words(row.words, rest[at]);
+        let pairs = joined.iter().enumerate().filter(|(_, j)| **j);
+        joins.extend(pairs.map(|(i, _)| ((row.line, i), (row.line, i + 1))));
+        if let Some(to) = ends.and_then(|from| goes_on(&rows, reach, at, from)) {
+            rest[to] = true;
+            joins.push(((row.line, joined.len()), (rows[to].line, 0)));
+        }
+    }
+    for &((a, i), (b, j)) in &joins {
+        hidden[b][j] |= hidden[a][i];
+    }
+    for &((a, i), (b, j)) in joins.iter().rev() {
+        hidden[a][i] |= hidden[b][j];
+    }
+    hidden
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_util::line;
+
+    /// A word under a box, or partly under it, is hidden; one a box only touches is not.
+    #[test]
+    fn a_word_partly_covered_is_hidden() {
+        let w = &line(&["word"]).words[0];
+        let (l, t, r, b) = (w.rect.left, w.rect.top, w.rect.right, w.rect.bottom);
+        let rect = |left, top, right, bottom| RectF {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        assert!(is_redacted(w, &[rect(l, t, r, b)]));
+        let third = l + (r - l) / 3.0;
+        assert!(
+            is_redacted(w, &[rect(l - 5.0, t - 5.0, third, b + 5.0)]),
+            "a third of it"
+        );
+        let sliver = r - 0.5;
+        assert!(
+            is_redacted(w, &[rect(sliver, t - 5.0, r + 5.0, b + 5.0)]),
+            "half a pixel of its last letter"
+        );
+        assert!(!is_redacted(w, &[rect(l - 5.0, t, l, b)]), "touching");
+        assert!(!is_redacted(w, &[rect(r, t, r + 10.0, b)]), "touching");
+        assert!(!is_redacted(w, &[]));
+    }
+
+    /// However long a word is, a box over any part of one of its characters hides it: the
+    /// recogniser gives a whole link, account number or path as one word.
+    #[test]
+    fn a_long_word_with_a_part_of_one_character_covered_is_hidden() {
+        const CHAR: f32 = 10.0;
+        for text in [
+            "https://shop.example.com/account/reset-password?user=anna&code=482139",
+            "postgres://app:hunter2@db.internal.example.com:5432/production-main",
+            "DE89370400440532013000",
+        ] {
+            let n = text.chars().count() as f32;
+            let r = Recognised {
+                lines: vec![Line {
+                    words: vec![Word {
+                        text: text.to_owned(),
+                        rect: RectF {
+                            left: 0.0,
+                            top: 0.0,
+                            right: n * CHAR,
+                            bottom: 20.0,
+                        },
+                    }],
+                }],
+            };
+            // The last six, the last one, half of the first, one in the middle; each over the
+            // whole height, and over the lower half only.
+            for (from, to) in [(n - 6.0, n), (n - 1.0, n), (-1.0, 0.5), (16.0, 17.0)] {
+                for top in [-4.0, 10.0] {
+                    let over = RectF {
+                        left: from * CHAR,
+                        top,
+                        right: to * CHAR,
+                        bottom: 24.0,
+                    };
+                    assert_eq!(
+                        crate::all_text(&r, &[over]),
+                        "[REDACTED]",
+                        "{text}, {over:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A link the recogniser took apart is hidden whole when any piece of it is, in all the
+    /// text and in a selection that leaves the covered piece out. The word right after it goes
+    /// with it, as that could be a piece too; the words further on do not.
+    /// The boxes are those of a 20 px monospaced line.
+    #[test]
+    fn a_link_read_in_pieces_is_hidden_whole() {
+        let mut left = 0.0;
+        let words: Vec<Word> = [
+            ("see", 33.0, 11.0),
+            ("https", 53.0, 5.0),
+            (":", 3.0, 5.0),
+            ("//shop.example.com/reset", 262.0, 3.0),
+            ("?", 8.0, 2.0),
+            ("code=482139", 119.0, 13.0),
+            ("today.", 60.0, 11.0),
+            ("Bye", 32.0, 0.0),
+        ]
+        .map(|(text, wide, gap)| {
+            let w = Word {
+                text: text.to_owned(),
+                rect: RectF {
+                    left,
+                    top: 0.0,
+                    right: left + wide,
+                    bottom: 18.0,
+                },
+            };
+            left = w.rect.right + gap;
+            w
+        })
+        .into();
+        let last = words[5].rect;
+        let over = RectF {
+            left: last.right - 10.0,
+            ..last
+        };
+        let r = Recognised {
+            lines: vec![Line { words }],
+        };
+        assert_eq!(crate::all_text(&r, &[over]), "see [REDACTED] Bye");
+        let at = |word| crate::WordIndex { line: 0, word };
+        assert_eq!(
+            crate::text_of(&r, (at(0), at(3)), &[over]),
+            "see [REDACTED]"
+        );
+        assert_eq!(crate::text_of(&r, (at(7), at(7)), &[over]), "Bye");
+    }
+
+    /// Words of one line, 12 px high, each with its width and the gap after it.
+    fn spaced(words: &[(&str, f32, f32)]) -> Recognised {
+        let mut left = 0.0;
+        let words = words.iter().map(|&(text, wide, gap)| {
+            let rect = RectF {
+                left,
+                top: 0.0,
+                right: left + wide,
+                bottom: 12.0,
+            };
+            left = rect.right + gap;
+            let text = text.to_owned();
+            Word { text, rect }
+        });
+        Recognised {
+            lines: vec![Line {
+                words: words.collect(),
+            }],
+        }
+    }
+
+    /// All the text of one line with a box over word `at` alone.
+    fn copied(r: &Recognised, at: usize) -> String {
+        crate::all_text(r, &[r.lines[0].words[at].rect])
+    }
+
+    /// The pieces beside one that reads as an address belong to it at gaps where ordinary words
+    /// are two: whichever is covered, none of them is copied. The rest of the line is.
+    #[test]
+    fn a_piece_beside_an_address_is_hidden_with_it() {
+        for line in [
+            &[("https://example.com/", 150.0, 5.0), ("account", 60.0, 5.0)][..],
+            &[
+                ("https://example.com/", 150.0, 11.0),
+                ("account", 60.0, 5.0),
+            ],
+            &[("www.example.com/my", 150.0, 5.0), ("account", 60.0, 5.0)],
+            &[("example.com/my", 110.0, 5.0), ("account", 60.0, 5.0)],
+            &[("anna", 40.0, 5.0), ("smith@example.com", 130.0, 20.0)],
+            &[("anna@", 45.0, 5.0), ("example.com", 90.0, 5.0)],
+            &[
+                ("https://example.com/", 150.0, 5.0),
+                ("my", 20.0, 5.0),
+                ("page?code=48", 90.0, 6.0),
+                ("2139", 40.0, 5.0),
+            ],
+        ] {
+            let r = spaced(line);
+            for at in 0..line.len() {
+                assert_eq!(copied(&r, at), "[REDACTED]", "{line:?}, word {at} covered");
+            }
+        }
+        let r = spaced(&[
+            ("see", 20.0, 5.0),
+            ("https://example.com/", 150.0, 5.0),
+            ("then", 30.0, 5.0),
+            ("call", 25.0, 5.0),
+            ("me.", 20.0, 5.0),
+            ("Bye", 20.0, 5.0),
+        ]);
+        assert_eq!(copied(&r, 1), "see [REDACTED] call me. Bye");
+        assert_eq!(
+            copied(&r, 3),
+            "see https://example.com/ then [REDACTED] me. Bye"
+        );
+    }
+
+    /// Where a line begins, and its words with their widths.
+    type Placed<'a> = (f32, &'a [(&'a str, f32)]);
+
+    /// Lines 12 px high, 20 px apart, each beginning at its first number: words with their
+    /// widths, 5 px apart.
+    fn paragraph(lines: &[Placed<'_>]) -> Recognised {
+        let mut r = Recognised::default();
+        for (i, (left, words)) in lines.iter().enumerate() {
+            let words: Vec<_> = words.iter().map(|&(t, wide)| (t, wide, 5.0)).collect();
+            let mut line = spaced(&words).lines.remove(0);
+            for w in &mut line.words {
+                w.rect.left += left;
+                w.rect.right += left;
+                w.rect.top += 20.0 * i as f32;
+                w.rect.bottom += 20.0 * i as f32;
+            }
+            r.lines.push(line);
+        }
+        r
+    }
+
+    /// An address that goes on in the next line, and the one after, is hidden whole whichever
+    /// line is covered, in all the text and in a selection of one line.
+    #[test]
+    fn an_address_over_lines_is_hidden_whole() {
+        let r = paragraph(&[
+            (
+                0.0,
+                &[
+                    ("Please", 40.0),
+                    ("reset", 30.0),
+                    ("it", 10.0),
+                    ("today,", 40.0),
+                    ("here", 50.0),
+                ],
+            ),
+            (
+                0.0,
+                &[("at", 15.0), ("https://example.com/account/", 180.0)],
+            ),
+            (0.0, &[("reset-password-for-the-user-", 195.0)]),
+            (
+                0.0,
+                &[
+                    ("anna?code=482139", 120.0),
+                    ("or", 12.0),
+                    ("call", 25.0),
+                    ("me.", 18.0),
+                ],
+            ),
+        ]);
+        let want = [
+            "Please reset it today, here",
+            "at [REDACTED]",
+            "[REDACTED]",
+            "[REDACTED] call me.",
+        ];
+        for (line, word) in [(1, 1), (2, 0), (3, 0)] {
+            let over = [r.lines[line].words[word].rect];
+            assert_eq!(crate::all_text(&r, &over), want.join("\r\n"), "line {line}");
+            for (line, want) in want.iter().enumerate() {
+                let at = |word| crate::WordIndex { line, word };
+                assert_eq!(&crate::text_of(&r, (at(0), at(9)), &over), want);
+            }
+        }
+        // Beginning under the address, beside a name in front of it; and in the middle.
+        let link = ("https://example.com/", 150.0);
+        let cases: [&[Placed<'_>]; 2] = [
+            &[
+                (0.0, &[("Link:", 60.0), link]),
+                (65.0, &[("account", 70.0)]),
+            ],
+            &[(0.0, &[link]), (45.0, &[("account", 60.0)])],
+        ];
+        for lines in cases {
+            let r = paragraph(lines);
+            let text = crate::all_text(&r, &[r.lines[1].words[0].rect]);
+            assert!(!text.contains("example"), "{text:?}");
+        }
+    }
+
+    /// The text after a link that ends before its line is full is copied, and so are a list's
+    /// other addresses, and what stands in another column or further down.
+    #[test]
+    fn what_follows_a_covered_address_in_the_next_line_is_copied() {
+        let link = ("https://example.com/", 150.0);
+        let long: &[_] = &[("Then", 30.0), ("call", 25.0), ("me", 200.0)];
+        let cases: [&[Placed<'_>]; 6] = [
+            &[(0.0, &[link]), (0.0, long)],
+            &[(0.0, long), (0.0, &[link]), (0.0, &[("Bye", 20.0)])],
+            &[
+                (0.0, &[link][..]),
+                (0.0, &[("https://example.org/", 148.0)]),
+            ],
+            &[
+                (0.0, &[("anna@example.com", 130.0)][..]),
+                (0.0, &[("bo@example.org", 110.0)]),
+            ],
+            &[(0.0, &[link][..]), (300.0, &[("account", 60.0)])],
+            &[
+                (0.0, &[link][..]),
+                (0.0, &[]),
+                (0.0, &[]),
+                (0.0, &[("account", 60.0)]),
+            ],
+        ];
+        for lines in cases {
+            let r = paragraph(lines);
+            let of = |l: &Line| l.words.iter().any(|w| w.text.contains("example.com"));
+            let at = r.lines.iter().position(of).unwrap();
+            let text = crate::all_text(&r, &[r.lines[at].words[0].rect]);
+            let mut want: Vec<String> = Vec::new();
+            for (i, l) in r.lines.iter().enumerate() {
+                let words: Vec<_> = l.words.iter().map(|w| w.text.as_str()).collect();
+                want.push(if i == at {
+                    "[REDACTED]".into()
+                } else {
+                    words.join(" ")
+                });
+            }
+            assert_eq!(text, want.join("\r\n"));
+        }
+    }
+
+    /// Words of ordinary text, dates and sums stay apart at the same gaps.
+    #[test]
+    fn ordinary_words_beside_a_covered_one_are_copied() {
+        let words = [
+            "Pay",
+            "1.50/2",
+            "by",
+            "12.05.",
+            "and/or",
+            "well-known",
+            "end.",
+        ];
+        let r = spaced(&words.map(|w| (w, 40.0, 5.0)));
+        for at in 0..words.len() {
+            let mut want = words;
+            want[at] = "[REDACTED]";
+            assert_eq!(copied(&r, at), want.join(" "));
+        }
+    }
 
     #[test]
     fn counts_and_emptiness() {

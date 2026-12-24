@@ -32,9 +32,9 @@ pub fn bounds(o: &Object) -> RectF {
             }
         }
         Object::Text(t) => t.bounds(),
-        Object::Redaction(r) => r.rect,
+        Object::Redaction(r) => r.rect.whole_pixels().into(),
         // A blur paints its feather band too, outside its box.
-        Object::Blur(b) => upright(b.rect).grow(feather(b)),
+        Object::Blur(b) => RectF::from(b.rect.whole_pixels()).grow(feather(b)),
     }
 }
 
@@ -49,9 +49,10 @@ fn feather(b: &Blur) -> f32 {
 /// What a blur's pixels are made from: its box, and for a blur what lies within its reach
 /// around it.
 fn reads(b: &Blur) -> RectF {
+    let box_ = RectF::from(b.rect.whole_pixels());
     match b.look {
-        BlurLook::Blur => upright(b.rect).grow(blur_reach(b.strength).max(feather(b))),
-        BlurLook::Pixelate => upright(b.rect),
+        BlurLook::Blur => box_.grow(blur_reach(b.strength).max(feather(b))),
+        BlurLook::Pixelate => box_,
     }
 }
 
@@ -382,7 +383,7 @@ mod tests {
 
     #[test]
     fn a_blur_paints_its_feather_band_but_is_hit_on_its_box() {
-        // Strength 4: sigma 6.4, a 7-pixel band, a reach of 20.
+        // Strength 4: a 7-pixel band, a reach of 97.
         let area = rect(100.0, 100.0, 200.0, 150.0);
         let b = Object::Blur(Blur {
             rect: area,

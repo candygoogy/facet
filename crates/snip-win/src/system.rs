@@ -87,6 +87,10 @@ const DEFAULT_ACCENT: [u8; 4] = [0xD4, 0x78, 0x00, 0xFF];
 /// Makes the process per-monitor DPI aware (version 2), so every coordinate is in physical
 /// pixels. Succeeds as well when the process already has that awareness.
 pub fn set_dpi_awareness() -> Result<(), WinError> {
+    // One call at a time: while another thread's sets it (tests start many at once), Windows
+    // refuses this one before it says that the process has it.
+    static SETTING: Mutex<()> = Mutex::new(());
+    let _one = crate::lock(&SETTING);
     // SAFETY: the argument is a constant context Windows defines.
     match unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) } {
         Ok(()) => Ok(()),
@@ -464,10 +468,12 @@ impl Drop for ColourWatch {
 /// Hands `address` (a web link, a `mailto:` or a `tel:` address, or one of snip's own fixed
 /// `ms-settings:` pages) to Windows to open in the program the user chose for it
 /// (`ShellExecuteW` with "open", shown normally). Call it on the UI thread, and only with an
-/// address checked to be one of those kinds: Windows opens whatever it is given. An address
-/// holding a NUL character is refused.
+/// address checked to be one of those kinds: Windows opens whatever it is given. Callers
+/// percent-encode first ([`snip_text`]'s QR gate does): an address holding anything but
+/// printable ASCII, or a character a program could take for the end of its argument or a
+/// shell character (`"`, `'`, `<`, `>`, `^`, `|`, `` ` ``, `{`, `}`), is refused.
 pub fn open_address(address: &str) -> Result<(), WinError> {
-    if address.is_empty() || address.contains('\0') {
+    if !address_is_plain(address) {
         return Err(WinError::failed("ShellExecuteW: address"));
     }
     let file = HSTRING::from(address);
@@ -483,6 +489,19 @@ pub fn open_address(address: &str) -> Result<(), WinError> {
         let code = u32::try_from(code).unwrap_or(0);
         Err(WinError::from_win32("ShellExecuteW", WIN32_ERROR(code)))
     }
+}
+
+/// Whether `address` may be handed to Windows: not empty, printable ASCII only, and none
+/// of the characters [`open_address`] refuses.
+fn address_is_plain(address: &str) -> bool {
+    !address.is_empty()
+        && address.bytes().all(|b| {
+            b.is_ascii_graphic()
+                && !matches!(
+                    b,
+                    b'"' | b'\'' | b'<' | b'>' | b'^' | b'|' | b'`' | b'{' | b'}'
+                )
+        })
 }
 
 /// Opens an Explorer window on the folder holding `file` with `file` selected
@@ -2567,6 +2586,8 @@ impl Drop for WorkerExitGuard {
             state.running = None;
         } else {
             state.retired_workers = state.retired_workers.saturating_sub(1);
+            #[cfg(any(test, feature = "test-support"))]
+            self.shared.cond.notify_all();
         }
     }
 }
@@ -2808,6 +2829,16 @@ impl TestForegroundHelper {
     /// Number of retired workers still blocked in an old job.
     pub fn retired_workers(&self) -> usize {
         crate::lock(&self.pool.shared.state).retired_workers
+    }
+
+    /// Waits until the last retired worker has left its old job, however long that takes.
+    pub fn wait_for_retired(&self) {
+        let shared = &self.pool.shared;
+        let state = crate::lock(&shared.state);
+        let _left = shared
+            .cond
+            .wait_while(state, |s| s.retired_workers != 0)
+            .unwrap_or_else(|e| e.into_inner());
     }
 }
 
@@ -3202,6 +3233,32 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn only_plain_addresses_reach_windows() {
+        for ok in [
+            crate::screenclip::DEFAULT_APPS_PAGE,
+            "ms-settings:notifications",
+            "https://example.com/a%22b?c=1#d",
+            "tel:+390905550142",
+            "mailto:anna@example.com",
+        ] {
+            assert!(address_is_plain(ok), "{ok:?}");
+        }
+        for bad in [
+            "",
+            "tel:555\" --a=1",
+            "https://example.com/a b",
+            "https://example.com/\u{202E}x",
+            "https://example.com/é",
+            "https://example.com/a|b",
+            "https://example.com/a^b",
+            "https://example.com/\0",
+            "https://example.com/\n",
+        ] {
+            assert!(!address_is_plain(bad), "{bad:?}");
+        }
+    }
 
     #[test]
     fn windows_takes_the_power_throttling_opt_out() {

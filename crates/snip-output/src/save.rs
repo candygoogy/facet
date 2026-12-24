@@ -241,33 +241,34 @@ pub fn write_unique(folder: &Path, name: &str, bytes: &[u8]) -> std::io::Result<
 fn temporary_path(folder: &Path, name: &str) -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    if name.len() <= 64 && !name.contains(['\\', '/']) {
-        folder.join(format!("~{name}.{pid}-{n}.facet-tmp"))
-    } else {
-        folder.join(format!("~{pid}-{n}.facet-tmp"))
+    folder.join(temporary_name(Some(name), std::process::id(), n))
+}
+
+/// The name of process `pid`'s temporary number `n` for the file `name`: without it when it
+/// is long or no plain name.
+fn temporary_name(name: Option<&str>, pid: u32, n: u32) -> String {
+    match name.filter(|name| name.len() <= 64 && !name.contains(['\\', '/'])) {
+        Some(name) => format!("~{name}.{pid}-{n}.facet-tmp"),
+        None => format!("~{pid}-{n}.facet-tmp"),
     }
 }
 
-/// The process whose temporary `file_name` is, when it is exactly a name of
-/// [`temporary_path`]'s for a picture.
+/// The process whose temporary `file_name` is, when it is exactly the name
+/// [`temporary_name`] gives a picture's, of a process id Windows can give (a multiple of
+/// four, not 0).
 fn temporary_owner(file_name: &str) -> Option<u32> {
     let stem = file_name.strip_prefix('~')?.strip_suffix(".facet-tmp")?;
-    let tail = match stem.rsplit_once('.') {
-        None => stem,
+    let (name, tail) = match stem.rsplit_once('.') {
+        None => (None, stem),
         Some((name, tail)) => {
             format_of(Path::new(name))?;
-            tail
+            (Some(name), tail)
         }
     };
     let (pid, n) = tail.split_once('-')?;
-    let number = |s: &str| {
-        s.bytes()
-            .all(|b| b.is_ascii_digit())
-            .then(|| s.parse().ok())?
-    };
-    number(n)?;
-    number(pid)
+    let (pid, n) = (pid.parse().ok()?, n.parse().ok()?);
+    let possible = pid != 0 && pid % 4 == 0;
+    (possible && temporary_name(name, pid, n) == file_name).then_some(pid)
 }
 
 /// How long a temporary has gone unwritten before it counts as left over. On a folder other
@@ -535,37 +536,44 @@ mod tests {
         let dir = fresh_dir("sweep");
         let old = std::time::SystemTime::now() - LEFTOVER_AGE - std::time::Duration::from_secs(60);
         let gone = [
-            "~Screenshot 1.png.11-0.facet-tmp",
-            "~a.JPG.11-3.facet-tmp",
-            "~11-4.facet-tmp",
+            "~Screenshot 1.png.44-0.facet-tmp",
+            "~a.JPG.44-3.facet-tmp",
+            "~44-4.facet-tmp",
         ];
         let kept = [
-            "~Screenshot 1.png.22-0.facet-tmp",
-            "~Recording.mp4.11-0.facet-tmp",
-            "~Screenshot 1.png.11.facet-tmp",
-            "~Screenshot 1.png.+11-0.facet-tmp",
-            "~Screenshot 1.png.11-.facet-tmp",
-            "Screenshot 1.png.11-0.facet-tmp",
-            "~Screenshot 1.png.11-0.facet-tmp.png",
+            "~Screenshot 1.png.88-0.facet-tmp",
+            "~Recording.mp4.44-0.facet-tmp",
+            "~Screenshot 1.png.44.facet-tmp",
+            "~Screenshot 1.png.+44-0.facet-tmp",
+            "~Screenshot 1.png.44-.facet-tmp",
+            "Screenshot 1.png.44-0.facet-tmp",
+            "~Screenshot 1.png.44-0.facet-tmp.png",
             "~-.facet-tmp",
             "Screenshot 1.png",
+            // Names no save makes: a name too long to be kept in one, padded numbers, and
+            // process ids Windows never gives.
+            &format!("~{}.jpg.44-1.facet-tmp", "a".repeat(75)),
+            "~mine.png.0000000044-0.facet-tmp",
+            "~mine.png.44-00001.facet-tmp",
+            "~0-1.facet-tmp",
+            "~mine.png.45-0.facet-tmp",
         ];
         for name in gone.iter().chain(&kept) {
             let f = std::fs::File::create(dir.join(name)).unwrap();
             f.set_modified(old).unwrap();
         }
-        let young = "~young.png.11-0.facet-tmp";
+        let young = "~young.png.44-0.facet-tmp";
         std::fs::write(dir.join(young), b"x").unwrap();
-        std::fs::create_dir(dir.join("~folder.png.11-0.facet-tmp")).unwrap();
+        std::fs::create_dir(dir.join("~folder.png.44-0.facet-tmp")).unwrap();
         // Also what this very code names its temporaries is recognised.
         let own = temporary_path(&dir, "Screenshot 2.png");
         let own = own.file_name().unwrap().to_str().unwrap();
         assert_eq!(temporary_owner(own), Some(std::process::id()));
 
-        assert_eq!(sweep_leftovers(&dir, &|pid| pid == 11), gone.len());
+        assert_eq!(sweep_leftovers(&dir, &|pid| pid != 88), gone.len());
         assert!(gone.iter().all(|n| !dir.join(n).exists()));
         assert!(kept.iter().all(|n| dir.join(n).exists()));
-        assert!(dir.join(young).exists() && dir.join("~folder.png.11-0.facet-tmp").exists());
+        assert!(dir.join(young).exists() && dir.join("~folder.png.44-0.facet-tmp").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

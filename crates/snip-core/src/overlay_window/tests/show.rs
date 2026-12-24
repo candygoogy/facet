@@ -8243,7 +8243,7 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
         (p.generation, p.reply.clone())
     };
     entered_rx
-        .recv_timeout(Duration::from_millis(500))
+        .recv()
         .expect("worker 1 must enter stalled AttachThreadInput");
     {
         let mut st = overlay.state.borrow_mut();
@@ -8265,9 +8265,10 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
     overlay.set_full_screen_open_check(Some((DESKTOP, false)));
     overlay.set_full_screen_game(None);
     show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
-    settle_frames(&mut overlay);
+    // The reply first: frames settled before it would run the overlay's own 500 ms wait for
+    // it on the real clock.
     let (desk_gen, desk_set) = posted_rx
-        .recv_timeout(Duration::from_millis(500))
+        .recv()
         .expect("desktop capture must run on fresh worker while worker 1 stays stalled");
     assert!(desk_set);
     assert_eq!(helper.active_epoch(), 2);
@@ -8276,6 +8277,7 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
         .state
         .borrow_mut()
         .on_foreground_done(desk_gen, desk_set);
+    settle_frames(&mut overlay);
     {
         let mut st = overlay.state.borrow_mut();
         st.on_down(Point { x: 100, y: 100 });
@@ -8296,15 +8298,15 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
     overlay.set_full_screen_open_check(Some((GAME, true)));
     overlay.set_full_screen_game(Some(Some(bounds)));
     show_grey_rectangle(&mut overlay, &layout, true, Activation::Focused);
-    settle_frames(&mut overlay);
     let (game3_gen, game3_set) = posted_rx
-        .recv_timeout(Duration::from_millis(500))
+        .recv()
         .expect("next game session must not queue behind stalled worker 1");
     assert!(game3_set);
     overlay
         .state
         .borrow_mut()
         .on_foreground_done(game3_gen, game3_set);
+    settle_frames(&mut overlay);
     assert!(overlay.state.borrow().session.as_ref().unwrap().had_focus);
 
     // Unblock stalled worker 1 now and deliver a late reply for `stalled_gen` during session 3!
@@ -8314,10 +8316,7 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
         g.1 = true;
         cv.notify_all();
     }
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while helper.retired_workers() != 0 && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    helper.wait_for_retired();
     assert_eq!(helper.retired_workers(), 0);
     // Even if a late WM_OVERLAY_FOREGROUND for `stalled_gen` arrives carrying a FOREIGN
     // observation now, strict session fencing must keep session 3 open and restore unrevoked.
