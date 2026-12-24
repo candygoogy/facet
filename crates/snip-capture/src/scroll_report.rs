@@ -104,7 +104,8 @@ impl ScrollReport {
         let extent = self.extent()?;
         (0.0..=100.0)
             .contains(&self.percent)
-            .then(|| extent * self.percent / 100.0)
+            // For some page heights 100 percent comes out a last digit past the end.
+            .then(|| (extent * self.percent / 100.0).min(extent))
     }
 
     /// The percent that brings this physical position to the top of the view.
@@ -620,6 +621,14 @@ mod tests {
         assert_eq!(report(50.0, 100.0).extent(), None);
         assert_eq!(report(50.0, 0.0).extent(), None);
         assert_eq!(report(101.0, 25.0).position(), None);
+    }
+
+    #[test]
+    fn the_end_of_a_page_is_never_past_its_end() {
+        for total in 901..3000 {
+            let end = report(100.0, 900.0 / f64::from(total) * 100.0);
+            assert_eq!(end.position(), end.extent(), "{total} rows");
+        }
     }
 
     #[test]
