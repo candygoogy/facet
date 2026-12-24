@@ -8347,19 +8347,18 @@ impl App {
         if let Some(read) = &mut self.settings_read {
             written.iter().for_each(|edit| read.wrote(edit));
         }
-        if self.settings_unreadable {
-            let file = reading.settings.general.paused;
-            if self.pause_chosen {
-                // Chosen while the file could not be written.
-                self.write_paused();
-            } else {
-                self.set_paused(file);
-            }
-        }
+        let first = self.settings_read.is_none();
+        let paused = reading.settings.general.paused;
         let current = self.deferred.as_ref().unwrap_or(&self.settings);
         let last_tool = current.screenshots.last_tool;
         let new = reading.following(self.settings_read.as_ref(), current);
         self.settings_read = Some(reading);
+        if first && self.pause_chosen {
+            // Chosen while the file could not be written.
+            self.write_paused();
+        } else if first {
+            self.set_paused(paused);
+        }
         let tool = new.screenshots.last_tool;
         if tool != last_tool {
             // Edited in the file: an older choice still to be written is not.
@@ -8714,12 +8713,13 @@ impl App {
             return;
         }
         self.paused = paused;
-        self.pause_chosen |= self.settings_unreadable;
+        let readable = self.settings_read.is_some();
+        self.pause_chosen |= !readable;
         info!(paused, "pause");
         // Remembered in the settings file (`[general] paused`), so it outlasts a restart.
         self.remember(|s| s.general.paused = paused);
         // Not while it cannot be read: its first good reading writes it.
-        if !self.settings_unreadable {
+        if readable {
             self.write_paused();
         }
         if let Some(tray) = self.tray.as_mut() {
@@ -10099,6 +10099,40 @@ mod tests {
         app.shutdown();
         drop(app);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), file("blur"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first good file gets the pause chosen before it, once: a later edit stays, also
+    /// while a recording holds the settings back.
+    #[test]
+    fn a_pause_chosen_without_a_file_is_written_once() {
+        use snip_ipc::{MicState, RecState};
+        let dir = app_test_path("pause-once");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[general\n").unwrap();
+        let mut app = headless_app(&dir);
+        app.on_command(Command::Pause);
+        app.on_recording_state(RecState::Recording {
+            elapsed_ms: 1000,
+            mic: MicState::On,
+        });
+        let mut said = Vec::new();
+        for _ in 0..2 {
+            std::fs::write(&path, "[general]\npaused = false\n").unwrap();
+            app.on_settings_file_changed();
+            app.settings_writer.flush();
+            said.push(std::fs::read_to_string(&path).unwrap());
+        }
+        app.on_recording_state(RecState::Discarded);
+        app.run_pending();
+        assert!(app.is_paused());
+        assert_eq!(
+            said,
+            ["[general]\npaused = true\n", "[general]\npaused = false\n"]
+        );
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
