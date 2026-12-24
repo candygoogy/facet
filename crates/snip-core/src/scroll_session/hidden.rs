@@ -30,6 +30,7 @@ use windows::Win32::System::StationsAndDesktops::{
     GetThreadDesktop, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
 };
 use windows::Win32::System::Threading::{GetCurrentThreadId, WaitForMultipleObjects};
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
@@ -37,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumWindows, FindWindowW, GetClassNameW, GetClientRect, GetWindowRect,
     GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsWindowVisible, MSG, PM_REMOVE,
     PW_RENDERFULLCONTENT, PeekMessageW, PostMessageW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SetWindowPos, TranslateMessage, WM_CLOSE,
+    SetWindowPos, TranslateMessage, WM_CLOSE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WindowFromPoint,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -572,6 +573,17 @@ fn a_real_page_scrolls_into_one_picture() {
         std::thread::sleep(limit);
         let _ = bar.send(Control::Done);
     });
+    // A pointer resting on a link as the run starts (`SCROLL_HOVER`). `start`: it leaves
+    // when the run has its part, which is what the page hears when the shield comes up.
+    // `stay`: it never leaves, as without a shield.
+    let hover = setting("SCROLL_HOVER", "");
+    let resting = Arc::new(std::sync::atomic::AtomicBool::new(!hover.is_empty()));
+    let pointer = (!hover.is_empty()).then(|| {
+        let pointer = rest_pointer(edge.hwnd, Arc::clone(&resting));
+        // Time for the address bubble to show.
+        std::thread::sleep(Duration::from_millis(1500));
+        pointer
+    });
     // Another program's window over the part, from about two seconds in, for three.
     let cover = (setting("SCROLL_COVER", "0") == "1").then(|| {
         let (x, y) = (zone.left + 200, zone.top + 150);
@@ -618,6 +630,9 @@ fn a_real_page_scrolls_into_one_picture() {
                         began.elapsed().as_millis()
                     );
                     *crop_seen.borrow_mut() = Some(crop);
+                    if hover == "start" {
+                        resting.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
                 ScrollEvent::Progress {
                     height, mode, top, ..
@@ -646,6 +661,10 @@ fn a_real_page_scrolls_into_one_picture() {
         )
     });
     let took = began.elapsed();
+    resting.store(false, std::sync::atomic::Ordering::Relaxed);
+    if let Some(pointer) = pointer {
+        let _ = pointer.join();
+    }
     if let Some(cover) = cover {
         let _ = cover.join();
         assert!(
@@ -1103,6 +1122,240 @@ fn a_tall_picture_opens_at_the_width_with_its_top() {
         picture.size.h,
         save("editor-tall", &picture).expect("saved").display()
     );
+}
+
+/// A pointer resting on a link of the page, at (300, 300) of the browser's window, as far
+/// as a desktop without a pointer can have one: mouse moves posted to the window for as
+/// long as `resting` holds. Then the pointer is off the links (moves posted at (1000, 300),
+/// where our links page has none) and the window is told that it has left: what the page
+/// hears when Facet's shield comes up under a real pointer.
+fn rest_pointer(
+    hwnd: HWND,
+    resting: Arc<std::sync::atomic::AtomicBool>,
+) -> std::thread::JoinHandle<()> {
+    let target = hwnd.0 as isize;
+    let post = move |msg: u32, x: isize, y: isize| {
+        // SAFETY: posts to the test's own browser window on the hidden desktop.
+        unsafe {
+            let _ = PostMessageW(
+                Some(HWND(target as *mut _)),
+                msg,
+                WPARAM(0),
+                LPARAM((y << 16) | x),
+            );
+        }
+    };
+    std::thread::spawn(move || {
+        let mut i = 0isize;
+        while resting.load(std::sync::atomic::Ordering::Relaxed) {
+            post(WM_MOUSEMOVE, 300 + i % 3, 300);
+            i += 1;
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        for i in 0..5 {
+            post(WM_MOUSEMOVE, 1000 + i % 3, 300);
+            std::thread::sleep(Duration::from_millis(60));
+        }
+        post(WM_MOUSELEAVE, 0, 0);
+    })
+}
+
+/// The top-level windows in front of `picked` that show, as lines to print: class, place,
+/// whether the pointer goes through them, and how see-through a layered one is.
+fn windows_in_front(picked: HWND) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut after = HWND::default();
+    for _ in 0..500 {
+        // SAFETY: a plain walk of this desktop's top-level windows from the front.
+        let Ok(h) = (unsafe {
+            windows::Win32::UI::WindowsAndMessaging::FindWindowExW(
+                None,
+                Some(after),
+                PCWSTR::null(),
+                PCWSTR::null(),
+            )
+        }) else {
+            break;
+        };
+        if h.is_invalid() || h == picked {
+            break;
+        }
+        after = h;
+        // SAFETY: plain queries of a window that may vanish (then they fail).
+        unsafe {
+            if !IsWindowVisible(h).as_bool() {
+                continue;
+            }
+            let mut class = [0u16; 64];
+            let n = GetClassNameW(h, &mut class) as usize;
+            let mut r = RECT::default();
+            let _ = GetWindowRect(h, &mut r);
+            let style = windows::Win32::UI::WindowsAndMessaging::GetWindowLongPtrW(
+                h,
+                windows::Win32::UI::WindowsAndMessaging::GWL_EXSTYLE,
+            ) as u32;
+            let (mut alpha, mut flags) = (0u8, Default::default());
+            let layered = windows::Win32::UI::WindowsAndMessaging::GetLayeredWindowAttributes(
+                h,
+                None,
+                Some(&raw mut alpha),
+                Some(&raw mut flags),
+            )
+            .is_ok();
+            lines.push(format!(
+                "{} at {},{} {}x{} through {} layered alpha {}",
+                String::from_utf16_lossy(&class[..n]),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                style & 0x20 != 0,
+                if layered {
+                    alpha.to_string()
+                } else {
+                    "none".into()
+                },
+            ));
+        }
+    }
+    lines
+}
+
+/// Looks every 50 ms until `what` holds, for at most `ms`. Whether it came to hold.
+fn within(ms: u64, mut what: impl FnMut() -> bool) -> bool {
+    let began = Instant::now();
+    loop {
+        if what() {
+            return true;
+        }
+        if began.elapsed() >= Duration::from_millis(ms) {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The third look's T3, the safety net. A link under the resting pointer brings up the
+/// browser's address bubble and a tooltip: windows the pointer goes through, which the
+/// picked window owns and which show. While they show the part counts as covered, half-way
+/// down the page and in its last view alike, and no longer once the pointer has left.
+#[test]
+#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+fn a_browsers_address_bubble_is_a_cover_while_it_shows() {
+    safe_desktop().expect("a hidden desktop");
+    // SAFETY: plain calls at the start of the test, on its own thread.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let edge = Edge::start("links", "1", "e2e-link-bubble").expect("Edge with the links page");
+    let client = edge.client().expect("the window's client area");
+    let at = Point {
+        x: client.left + 300,
+        y: client.top + 300,
+    };
+    let reader = ScrollReader::new().expect("a reader");
+    let owner = part_at(&reader, at).expect("the page");
+    let window = PartWindow::at(at, owner.pid).expect("the picked window");
+    let extent = reader
+        .read(&owner, Instant::now() + Duration::from_millis(250))
+        .ok()
+        .and_then(|r| r.extent())
+        .expect("a range");
+    assert!(!window.covered(client), "covered before any pointer");
+    for (place, position) in [
+        ("half-way down", (extent / 2.0).round()),
+        ("the last view", extent),
+    ] {
+        let stands = put(&reader, &owner, position).expect("a position");
+        let resting = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let pointer = rest_pointer(edge.hwnd, Arc::clone(&resting));
+        let shows = within(5000, || window.covered(client));
+        println!("link bubble, {place} (at {stands} px): counted as a cover {shows}");
+        for line in windows_in_front(edge.hwnd) {
+            println!("link bubble, {place}: in front: {line}");
+        }
+        resting.store(false, std::sync::atomic::Ordering::Relaxed);
+        let _ = pointer.join();
+        let gone = within(5000, || !window.covered(client));
+        println!("link bubble, {place}: gone once the pointer has left {gone}");
+        for line in windows_in_front(edge.hwnd) {
+            println!("link bubble, {place}: still in front: {line}");
+        }
+        assert!(shows, "{place}: the bubble shows and is no cover");
+        assert!(
+            gone,
+            "{place}: the pointer has left and the part still counts as covered"
+        );
+    }
+}
+
+/// The third look's T3, the shield. Over a real page, the window Windows finds at a place
+/// inside the part is the shield, not the page: the page gets none of the pointer's
+/// messages while it is up. A wheel turn that reaches the shield takes it down, tells the
+/// run and is handed on: the page scrolls by that turn. Taken down, the place is the
+/// page's again.
+#[test]
+#[ignore = "hidden desktop: starts Edge and shows Facet's shield; run under hidden.exe"]
+fn the_shield_takes_the_pointers_place_and_hands_a_wheel_turn_on() {
+    safe_desktop().expect("a hidden desktop");
+    // SAFETY: plain calls at the start of the test, on its own thread.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let edge = Edge::start("text", "1", "e2e-shield").expect("Edge with the test page");
+    let client = edge.client().expect("the window's client area");
+    let at = POINT {
+        x: client.left + (client.width() / 2) as i32,
+        y: client.top + (client.height() / 2) as i32,
+    };
+    // SAFETY: a plain query.
+    let under = || unsafe { WindowFromPoint(at) };
+    let page = under();
+    let told = std::rc::Rc::new(std::cell::Cell::new(0u32));
+    let shield = {
+        let told = std::rc::Rc::clone(&told);
+        crate::scroll_shield_window::ScrollShield::new(client, move || told.set(told.get() + 1))
+            .expect("the shield")
+    };
+    assert_eq!(under(), page, "hidden, the shield takes nothing");
+    shield.set(true);
+    assert_eq!(under(), shield.hwnd(), "up, the place is the shield's");
+    let run = |ms: u64| {
+        let began = Instant::now();
+        while began.elapsed() < Duration::from_millis(ms) {
+            let mut msg = MSG::default();
+            // SAFETY: the standard message loop of this thread's own windows.
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let before = truth(edge.hwnd).expect("the page's own word").sy;
+    // One notch towards the user, with the pointer's place on the screen, as Windows
+    // sends it to the window under the pointer.
+    let turn = WPARAM((((-120i16) as u16 as u32) << 16) as usize);
+    let place = LPARAM((((at.y as u16 as u32) << 16) | (at.x as u16 as u32)) as isize);
+    // SAFETY: posts to the test's own window.
+    unsafe {
+        let _ = PostMessageW(Some(shield.hwnd()), WM_MOUSEWHEEL, turn, place);
+    }
+    run(1200);
+    let after = truth(edge.hwnd).expect("the page's own word").sy;
+    println!(
+        "shield: told {} time(s); the page went from {before} to {after} px",
+        told.get()
+    );
+    assert_eq!(told.get(), 1, "the run is told once");
+    assert_eq!(under(), page, "taken down, the place is the page's again");
+    assert!(after > before, "the user's turn did not reach the page");
+    shield.set(true);
+    assert_eq!(under(), shield.hwnd(), "up again when Facet scrolls again");
 }
 
 /// The browser's visible top-level windows on this desktop that show one of our pages.
