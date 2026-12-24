@@ -348,6 +348,8 @@ const MK_MBUTTON: usize = 0x0010;
 pub(crate) const SAVE_FAILED: &str = "Couldn\u{2019}t save that image.";
 /// See [`SAVE_FAILED`]: `ErrorCopyToClipboard`.
 const COPY_FAILED: &str = "Couldn\u{2019}t copy that image.";
+/// As the two above, for "Pin to screen".
+const PIN_FAILED: &str = "Couldn\u{2019}t pin that image.";
 /// See [`SAVE_FAILED`]: `ErrorSomethingWentWrong` (the automatic copy of an
 /// edit could not make its picture).
 const SOMETHING_WENT_WRONG: &str = "Something went wrong.";
@@ -1497,6 +1499,13 @@ impl Editor {
     pub fn say_pinned(&self) {
         if let Ok(mut s) = self.state.try_borrow_mut() {
             s.show_toast(ToastKind::Pinned, snip_render::TOAST_TEXT_PINNED.into());
+        }
+    }
+
+    /// Its picture could not be pinned: the same toast says so.
+    pub fn say_pin_failed(&self) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.show_toast(ToastKind::Problem, PIN_FAILED.into());
         }
     }
 

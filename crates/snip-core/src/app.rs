@@ -7779,7 +7779,16 @@ impl App {
                     .push(PinWork::new(PinFlat::Large { editor, centre }, work));
                 self.poll_pin_flattens();
             }
-            Err(e) => error!("editor: cannot pin the picture: {e}"),
+            Err(e) => self.editor_pin_failed(editor, &e),
+        }
+    }
+
+    /// A picture asked for with "Pin to screen" in `editor` never became a pin: the editor's
+    /// toast says so (if it is still open), as nothing else would show it.
+    fn editor_pin_failed(&self, editor: Option<isize>, why: &dyn std::fmt::Display) {
+        error!("editor: cannot pin the picture: {why}");
+        if let Some(e) = self.editors.iter().find(|e| Some(e.hwnd()) == editor) {
+            e.say_pin_failed();
         }
     }
 
@@ -7804,7 +7813,7 @@ impl App {
                 })));
             });
         if let Err(e) = spawned {
-            error!("editor: cannot pin the picture: {e}");
+            self.editor_pin_failed(editor, &e);
         }
     }
 
@@ -7855,7 +7864,7 @@ impl App {
         let id = match self.pins.pin_bitmap_zoomed(&renderer, &bitmap, at, zoom) {
             Ok(id) => id,
             Err(e) => {
-                error!("editor: cannot pin the picture: {e}");
+                self.editor_pin_failed(editor, &e);
                 return;
             }
         };
@@ -7903,7 +7912,7 @@ impl App {
         let id = match pinned {
             Ok(id) => id,
             Err(e) => {
-                error!("editor: cannot pin the picture: {e}");
+                self.editor_pin_failed(self.editors.get(i).map(Editor::hwnd), &e);
                 return;
             }
         };
@@ -7962,9 +7971,9 @@ impl App {
                     self.pin_flattens.swap_remove(i);
                     warn!(pin = id.0, "pin: no PNG for its menu: {e}");
                 }
-                (Err(e), PinFlat::Large { .. }) => {
+                (Err(e), PinFlat::Large { editor, .. }) => {
                     self.pin_flattens.swap_remove(i);
-                    error!("editor: cannot pin the picture: {e}");
+                    self.editor_pin_failed(editor, &e);
                 }
             }
         }
@@ -10822,6 +10831,49 @@ mod tests {
             std::thread::sleep(Duration::from_micros(500));
         }
         assert!(app.pin_flattens.is_empty(), "never given up");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A picture too tall for one pin whose flattening fails is not pinned, and the editor it
+    /// was asked in says so in its toast. Headless, with a hidden editor.
+    #[test]
+    fn a_tall_pin_that_cannot_be_painted_says_so_in_its_editor() {
+        let dir = app_test_path("tall-pin-fails");
+        let _ = std::fs::remove_dir_all(&dir);
+        let (mut app, _) = app_with_tall_pin(&dir);
+        let editor = Editor::open_with(
+            Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: false,
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        let mut pin = app.pin_flattens.pop().unwrap();
+        pin.what = PinFlat::Large {
+            editor: Some(editor.hwnd()),
+            centre: Point { x: 0, y: 0 },
+        };
+        let last = pin.since;
+        app.editors.push(editor);
+        app.pin_flattens.push(pin);
+        app.pin_flattens[0].work.hang_for_tests();
+        for _ in 0..60_000 {
+            app.poll_pin_flattens_at(last + READ_LIMIT * 2);
+            if app.pin_flattens.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_micros(500));
+        }
+        assert!(app.pin_flattens.is_empty(), "never given up");
+        assert_eq!(app.pin_count(), 0);
+        assert_eq!(
+            app.editors[0].toast().as_deref(),
+            Some("Couldn\u{2019}t pin that image")
+        );
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
