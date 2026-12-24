@@ -406,7 +406,7 @@ impl Recorder {
         if !std::mem::take(&mut self.asked) || self.active() {
             if matches!(self.phase, Phase::Live(_)) && server.is_some() {
                 self.server = server;
-                self.adopt();
+                return self.adopt();
             }
             return Vec::new();
         }
@@ -438,7 +438,7 @@ impl Recorder {
         }
         if server.is_some() {
             self.server = server;
-            self.adopt();
+            shown.extend(self.adopt());
         }
         shown
     }
@@ -956,8 +956,7 @@ impl Recorder {
         if code == u32::from(HELPER_FORWARDED_EXIT) {
             info!("record: facet-video.exe handed its arguments to the helper already running");
             self.adopt_wanted = true;
-            self.adopt();
-            return Vec::new();
+            return self.adopt();
         }
         self.server = None;
         self.adopt_wanted = false;
@@ -1013,14 +1012,14 @@ impl Recorder {
         // The answer is judged first, against the child it was sent to: adopting raises the
         // serial, and a refused Start judged after it would leave Core "starting".
         let current = child == self.serial;
-        let endings = self.judge_reply(child, start, clip, reply);
+        let mut endings = self.judge_reply(child, start, clip, reply);
         if let Some(pid) = server
             && current
         {
             self.server = Some(pid);
             // A helper Core did not start answered (the one a forwarding launch handed its
             // arguments to, or one that outlived an earlier Core): watch it when wanted.
-            self.adopt();
+            endings.extend(self.adopt());
         }
         endings
     }
@@ -1103,18 +1102,23 @@ impl Recorder {
         }
     }
 
-    /// Watches the helper last reached on the pipe as Core's own, while Core has none.
-    fn adopt(&mut self) {
+    /// Watches the helper last reached on the pipe as Core's own, while Core has none. One
+    /// that has ended since records no more.
+    fn adopt(&mut self) -> Vec<Ending> {
         if self.child.is_some() || !self.adopt_wanted {
-            return;
+            return Vec::new();
         }
         let Some(pid) = self.server else {
-            return;
+            return Vec::new();
         };
         let Some(mut child) = VideoChild::adopt(pid) else {
-            warn!(pid, "record: cannot watch the running helper");
+            warn!(pid, "record: the helper that answered is gone");
             self.server = None;
-            return;
+            self.unsure = false;
+            return match self.phase {
+                Phase::Live(_) => self.ended_unreported(),
+                _ => Vec::new(),
+            };
         };
         self.serial += 1;
         let (sink, serial) = (Arc::clone(&self.sink), self.serial);
@@ -1127,6 +1131,7 @@ impl Recorder {
         self.child = Some(child);
         self.adopt_wanted = false;
         info!(pid, "record: watching the helper that was already running");
+        Vec::new()
     }
 
     /// Core is quitting: a recording under way is told to finish (the file is kept), and
@@ -1630,6 +1635,11 @@ mod tests {
             matches!(r.phase, Phase::Live(RecState::Paused { .. })),
             "the newer state stays"
         );
+
+        // It ended right after its answer: nobody records.
+        let mut r = asked();
+        let _ = r.on_found(recording(), Some(u32::MAX));
+        assert!(!r.may_record());
 
         // It could not say, and by the time it is told to stop it is gone.
         let mut r = asked();
