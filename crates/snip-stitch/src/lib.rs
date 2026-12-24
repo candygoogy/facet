@@ -414,9 +414,17 @@ impl Stitcher {
             return Step::Lost;
         }
         let cut = last + band.bottom;
+        // A short step can leave one or both margin samples inside the
+        // retained first footer. Use the clear margin just above it instead.
+        let margin = if band.first_footer && cut.saturating_sub(2) < self.height {
+            band.bottom
+        } else {
+            cut
+        };
         for (x, bottom) in &band.sides {
             if *bottom > band.bottom - d
-                && (cut < 2 || self.rows[cut - 1][x.clone()] != self.rows[cut - 2][x.clone()])
+                && (margin < 2
+                    || self.rows[margin - 1][x.clone()] != self.rows[margin - 2][x.clone()])
             {
                 return Step::Lost;
             }
@@ -470,7 +478,7 @@ impl Stitcher {
             }
             for (x, bottom) in &band.sides {
                 if y - off < *bottom && (!band.edge || y - off < band.bottom) {
-                    row[x.clone()].copy_from_slice(&prefix[cut - 1][x.clone()]);
+                    row[x.clone()].copy_from_slice(&prefix[margin - 1][x.clone()]);
                 }
             }
         }

@@ -727,7 +727,7 @@ fn rv_fixed_logo() {
 fn rv_blank_image_is_kept_once_the_wait_expires() {
     for top in [1000, 1800] {
         let mut data = page(10, 2000);
-        for row in data.chunks_exact_mut(40).skip(top).take(50) {
+        for row in data.as_chunks_mut::<40>().0.iter_mut().skip(top).take(50) {
             row[4..12].fill(42);
         }
         let Some(mut s) = Stitcher::new(10, 300, 3000) else {
@@ -866,7 +866,12 @@ fn generated(scale: usize, bits: usize, steps: &[usize]) -> (bool, usize) {
             let row = y as usize * stride;
             for x in p.x.clone() {
                 let at = row + x as usize * 4;
-                buf[at..at + 4].copy_from_slice(&[p.id as u8, x as u8, y as u8, 255]);
+                let color = if p.id == 4 && bits & 64 != 0 {
+                    [91; 4]
+                } else {
+                    [p.id as u8, x as u8, y as u8, 255]
+                };
+                buf[at..at + 4].copy_from_slice(&color);
             }
         }
     };
@@ -927,6 +932,14 @@ fn generated(scale: usize, bits: usize, steps: &[usize]) -> (bool, usize) {
         assert_eq!(cut, total - expected);
     }
     (complete, rows.len())
+}
+
+#[test]
+fn a_short_move_must_not_extend_the_footer_into_the_side_panel() {
+    for scale in [4, 5, 6, 8] {
+        let (complete, _) = generated(scale, 1 | 4 | 64, &[9, 30, 17, 27]);
+        assert!(complete);
+    }
 }
 
 #[test]
