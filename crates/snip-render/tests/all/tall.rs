@@ -154,8 +154,10 @@ fn tile_edge_against_one_bitmap(
         let (first, last) = (on(from_row).ceil() as u32, on(to_row).floor() as u32);
         let mut sum = 0i64;
         let mut n = 0i64;
+        // The pixels the 64 rows (or columns) fill, the other way.
+        let sides = 1.5f32.ceil() as u32..(1.5 + 64.0 * zoom).floor() as u32;
         for k in first..last {
-            for side in 8..(48.0 * zoom) as u32 + 8 {
+            for side in sides.clone() {
                 let (x, y) = if across { (k, side) } else { (side, k) };
                 if let (Some(a), Some(b)) = (a.pixel(x, y), b.pixel(x, y))
                     && a[3] == 255
@@ -165,7 +167,11 @@ fn tile_edge_against_one_bitmap(
                 }
             }
         }
-        sum as f32 / n.max(1) as f32
+        assert!(
+            n > 0,
+            "nothing measured at {zoom}, rows {from_row} to {to_row}"
+        );
+        sum as f32 / n as f32
     };
     // The smooth grey rises 2 levels a row from 64 rows before the cut to 64 after it, and
     // falls as fast for 128 before and after those: a shift makes the one lighter and the
@@ -496,6 +502,47 @@ fn a_blur_longer_than_one_bitmap_flattens_as_a_short_part_of_it_does() {
                     diff <= 3,
                     "{backend:?} {look:?} {strength} at {edge}: {diff} at pixel {i}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_blur_along_the_whole_width_of_one_bitmap_is_as_a_short_part_of_it() {
+    // The strongest blur over a picture as long as one bitmap holds, and one a little
+    // shorter: with the whole blocks round it, its means may not ask for a larger one. Its
+    // ends and its middle are those of the same drawing over only the pixels round there.
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        for across in [true, false] {
+            for (long, from, to) in [
+                (16_384, 300, 16_100),
+                (16_380, 300, 16_100),
+                (16_384, 0, 16_384),
+            ] {
+                let picture = striped(long, across);
+                let b = lying(across, 6, 54, from, to);
+                let [left, top, right, bottom] =
+                    [b.left, b.top, b.right, b.bottom].map(|v| v as f32);
+                let mut d = Document::new(picture.size);
+                d.add(blur(BlurLook::Blur, 10, left, top, right, bottom));
+                let whole = Region::Rect(lying(across, 0, 64, 0, long as i32));
+                let flat = flatten(&r, &picture, &d, Point { x: 0, y: 0 }, &whole).unwrap();
+                for at in [200, 8000, 15_400] {
+                    let near = lying(across, 0, 64, at - 200, (at + 800).min(long as i32));
+                    let out = lying(across, 0, 64, at, at + 400);
+                    let origin = Point {
+                        x: near.left,
+                        y: near.top,
+                    };
+                    let few = part(&picture, near);
+                    let one = flatten(&r, &few, &d, origin, &Region::Rect(out)).unwrap();
+                    let (diff, i) = worst(&part(&flat, out), &one);
+                    assert!(
+                        diff <= 3,
+                        "{backend:?}, across {across}, {long}, {from} to {to}, at {at}: {diff} at pixel {i}"
+                    );
+                }
             }
         }
     }

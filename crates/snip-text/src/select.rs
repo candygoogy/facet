@@ -81,7 +81,7 @@ pub fn select_all(r: &Recognised) -> Option<(WordIndex, WordIndex)> {
 fn range_lines(
     r: &Recognised,
     range: (WordIndex, WordIndex),
-) -> impl Iterator<Item = (&[Word], Range<usize>)> {
+) -> impl Iterator<Item = (usize, Range<usize>)> {
     let (from, to) = (range.0.min(range.1), range.0.max(range.1));
     r.lines
         .iter()
@@ -96,19 +96,19 @@ fn range_lines(
                 l.words.len()
             };
             let end = end.min(l.words.len());
-            (l.words.as_slice(), start.min(end)..end)
+            (i, start.min(end)..end)
         })
 }
 
 /// The text of the words in `range`, by the same rules as [`crate::all_text`].
 pub fn text_of(r: &Recognised, range: (WordIndex, WordIndex), redacted: &[RectF]) -> String {
-    join_lines(range_lines(r, range), redacted)
+    join_lines(&r.lines, range_lines(r, range), redacted, 0)
 }
 
 /// One rectangle per line of `range`: the union of the line's words inside the range.
 pub fn line_rects(r: &Recognised, range: (WordIndex, WordIndex)) -> Vec<RectF> {
     range_lines(r, range)
-        .filter_map(|(words, range)| union_all(words[range].iter().map(|w| &w.rect)))
+        .filter_map(|(i, range)| union_all(r.lines[i].words[range].iter().map(|w| &w.rect)))
         .collect()
 }
 

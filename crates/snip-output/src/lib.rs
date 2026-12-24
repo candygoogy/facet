@@ -10,8 +10,8 @@ pub mod save;
 
 pub use clipboard::{
     ClipError, ClipPng, ClipTicket, DibBlock, PictureReceiver, PictureSender, PlaceSteps,
-    clipboard_number, copy_dib_then, copy_dib_timed, copy_file_then, copy_files, copy_files_asked,
-    copy_image, copy_image_then, copy_image_timed, copy_text, flush_clipboard,
+    clipboard_files, clipboard_number, copy_dib_then, copy_dib_timed, copy_file_then, copy_files,
+    copy_files_asked, copy_image, copy_image_then, copy_image_timed, copy_text, flush_clipboard,
     flush_clipboard_within, paste_image, picture_channel, read_files, read_image, read_text,
     start_clipboard_thread,
 };

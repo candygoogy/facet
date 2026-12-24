@@ -438,16 +438,7 @@ impl Options {
             video: Box::new(crate::video_helper::start_video_helper),
             core_pipe: crate::ipc_server::core_pipe_name().unwrap_or_default(),
             reveal: Box::new(select_in_explorer),
-            copy_file: Box::new(|path, done| {
-                let clip = path.to_path_buf();
-                snip_output::copy_file_then(clip.clone(), move |result| {
-                    if result.is_ok() {
-                        // A clip of the temporary folder stays while the clipboard points to it.
-                        snip_ipc::note_copied_clip(&clip, snip_output::clipboard_number());
-                    }
-                    done(result);
-                });
-            }),
+            copy_file: Box::new(|path, done| snip_output::copy_file_then(path.to_path_buf(), done)),
             display_hold: Box::new(keep_display_on),
             full_screen_check: snip_win::full_screen_game_monitor,
             session_locked: snip_win::session_lock,
@@ -9810,7 +9801,7 @@ mod tests {
     }
 
     /// The PC locks, or Facet quits, before the helper has said whether an earlier Core's
-    /// recording runs: the Stop or Finish follows the question. Locked already when Core
+    /// recording runs: the Stop or Finish goes out all the same. Locked already when Core
     /// starts: it stops what it finds.
     #[test]
     fn what_ends_a_recording_is_not_lost_while_core_still_asks() {
@@ -9861,7 +9852,12 @@ mod tests {
                 "quit" => VideoRequest::Finish,
                 _ => VideoRequest::Stop,
             };
-            assert_eq!(got, [Ok(VideoRequest::Report), Ok(last)], "{end}");
+            let mut want = [Ok(VideoRequest::Report), Ok(last)];
+            if end == "quit" && got[0] == want[1] {
+                // Core asks the question on another thread, and the Finish may overtake it.
+                want.reverse();
+            }
+            assert_eq!(got, want, "{end}");
         }
     }
 

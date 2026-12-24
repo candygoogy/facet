@@ -197,7 +197,8 @@ impl Averaged {
 
 impl Means {
     /// The cells `input` touches that do not hold their blocks yet, a row of cells at a
-    /// time: `(row, first column, last column)`.
+    /// time, cut across so that each strip and the pixel round it ([`taken`]) fit one bitmap:
+    /// `(row, first column, last column)`.
     fn missing(&self, input: Rect) -> Vec<(i32, i32, i32)> {
         let Some(wanted) = input.intersect(&self.blocks) else {
             return Vec::new();
@@ -205,6 +206,7 @@ impl Means {
         let side = self.n * CELL;
         let cells = |a: i32, b: i32, from: i32| (a - from) / side..(b - from + side - 1) / side;
         let across = cells(wanted.left, wanted.right, self.blocks.left);
+        let most = ((MAX_SIDE as i32 - 2) / side).max(1);
         cells(wanted.top, wanted.bottom, self.blocks.top)
             .filter_map(|row| {
                 let mut gaps = across
@@ -212,6 +214,11 @@ impl Means {
                     .filter(|col| !self.have[(row * self.cols + col) as usize]);
                 let first = gaps.next()?;
                 Some((row, first, gaps.next_back().unwrap_or(first)))
+            })
+            .flat_map(|(row, first, last)| {
+                (first..=last)
+                    .step_by(most as usize)
+                    .map(move |from| (row, from, last.min(from + most - 1)))
             })
             .collect()
     }
@@ -389,14 +396,8 @@ fn stretches(dest: Rect, used: Size, inner: Rect) -> Vec<(Rect, D2D_RECT_F, D2D_
 
 /// The picture pixels `b` covers: its rectangle rounded outwards. `None` when empty.
 pub(crate) fn pixel_rect(b: &Blur) -> Option<Rect> {
-    let r = b.rect;
-    let out = Rect {
-        left: r.left.min(r.right).floor() as i32,
-        top: r.top.min(r.bottom).floor() as i32,
-        right: r.left.max(r.right).ceil() as i32,
-        bottom: r.top.max(r.bottom).ceil() as i32,
-    };
-    (out.right > out.left && out.bottom > out.top).then_some(out)
+    let out = b.rect.whole_pixels();
+    (!out.is_empty()).then_some(out)
 }
 
 /// The picture pixels `b` paints: its [`pixel_rect`] and, for a blur, its feather band

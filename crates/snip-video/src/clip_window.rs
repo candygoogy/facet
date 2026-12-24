@@ -3116,11 +3116,9 @@ impl State {
     /// how it went.
     pub(super) fn copy_file(&mut self, path: PathBuf, ticket: ClipTicket) {
         let _ = self.spawn("facet-clip-copy", move || {
-            let r = snip_output::copy_files_asked(std::slice::from_ref(&path), ticket);
-            match &r {
-                // A clip of the temporary folder stays while the clipboard points to it.
-                Ok(()) => snip_ipc::note_copied_clip(&path, snip_output::clipboard_number()),
-                Err(e) => warn!("clip: cannot copy the file: {e}"),
+            let r = snip_output::copy_files_asked(&[path], ticket);
+            if let Err(e) = &r {
+                warn!("clip: cannot copy the file: {e}");
             }
             Done::Copied(r.is_ok())
         });

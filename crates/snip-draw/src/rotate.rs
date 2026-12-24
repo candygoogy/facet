@@ -4,9 +4,9 @@
 
 use std::f32::consts::{PI, TAU};
 
-use snip_geometry::{PointF, RectF};
+use snip_geometry::{PointF, Rect, RectF};
 
-use crate::object::{Shape, ShapeKind};
+use crate::object::{Object, Shape, ShapeKind};
 
 /// How far the rotation handle stands off a shape's outline, in DIPs: above the middle of
 /// its top edge, in the shape's own turned frame. TODO(F8 observe): Snipping Tool's.
@@ -50,6 +50,42 @@ const HIDING_STRIPS: usize = 32;
 /// How many sides the polygon round an oval has there.
 const OVAL_SIDES: usize = 64;
 
+/// The corners, round 0, 0, of a polygon that holds the oval of radii `a` and `b` with an
+/// outline reaching `out` past it. The outline is as wide everywhere, so its outer edge is no
+/// oval: each side is a tangent of the oval moved out by `out`.
+fn round_oval(a: f32, b: f32, out: f32) -> impl Iterator<Item = PointF> {
+    let (a, b) = (f64::from(a).max(0.01), f64::from(b).max(0.01));
+    let side = move |i: usize| {
+        let (sin, cos) = (std::f64::consts::TAU * i as f64 / OVAL_SIDES as f64).sin_cos();
+        let (x, y) = (b * cos, a * sin);
+        let len = x.hypot(y);
+        // Its direction outwards, and how far from the middle it lies.
+        (x / len, y / len, a * b / len + f64::from(out))
+    };
+    (0..OVAL_SIDES).map(move |i| {
+        let ((ax, ay, a), (bx, by, b)) = (side(i), side(i + 1));
+        let det = ax * by - ay * bx;
+        PointF {
+            x: ((a * by - b * ay) / det) as f32,
+            y: ((ax * b - bx * a) / det) as f32,
+        }
+    })
+}
+
+impl Object {
+    /// The picture's pixels the object hides: those under a black box, a Blur (its box; the
+    /// band that fades out round it hides nothing), a Pixelate or a filled shape, whole ones
+    /// where it covers a part. None for any other object.
+    pub fn hidden_under(&self) -> Vec<Rect> {
+        match self {
+            Object::Redaction(r) => vec![r.rect.whole_pixels()],
+            Object::Blur(b) => vec![b.rect.whole_pixels()],
+            Object::Shape(s) => s.hidden_under().iter().map(RectF::whole_pixels).collect(),
+            Object::Stroke(_) | Object::Text(_) => Vec::new(),
+        }
+    }
+}
+
 impl Shape {
     /// Whether the shape turns by its angle (a rectangle or an oval), rather than by its
     /// ends.
@@ -89,7 +125,7 @@ impl Shape {
     /// upright rectangle is one of them; an oval or a turned shape is cut in
     /// [`HIDING_STRIPS`] strips, each as wide as the shape is anywhere in it, so nothing it
     /// covers is left out.
-    pub fn hidden_under(&self) -> Vec<RectF> {
+    fn hidden_under(&self) -> Vec<RectF> {
         if !self.carries_angle() || self.fill.is_none_or(|f| f.a != 255) {
             return Vec::new();
         }
@@ -98,8 +134,8 @@ impl Shape {
         } else {
             0.0
         };
-        let box_ = self.corners_grown(out);
         let outline: Vec<PointF> = if self.kind == ShapeKind::Rectangle {
+            let box_ = self.corners_grown(out);
             if self.angle == 0.0 {
                 return vec![RectF {
                     left: box_[0].x,
@@ -110,21 +146,15 @@ impl Shape {
             }
             box_.to_vec()
         } else {
-            // A polygon round the oval: its corners a little outside, its sides touching.
             let c = self.centre();
-            let grow = 1.0 / (PI / OVAL_SIDES as f32).cos();
-            let half = |a: PointF, b: PointF| PointF {
-                x: (b.x - a.x) / 2.0 * grow,
-                y: (b.y - a.y) / 2.0 * grow,
-            };
-            let (u, v) = (half(box_[0], box_[1]), half(box_[1], box_[2]));
-            (0..OVAL_SIDES)
-                .map(|i| {
-                    let (sin, cos) = (TAU * i as f32 / OVAL_SIDES as f32).sin_cos();
-                    PointF {
-                        x: c.x + u.x * cos + v.x * sin,
-                        y: c.y + u.y * cos + v.y * sin,
-                    }
+            let radius = |a: f32, b: f32| (a - b).abs() / 2.0;
+            round_oval(radius(self.a.x, self.b.x), radius(self.a.y, self.b.y), out)
+                .map(|p| {
+                    let p = PointF {
+                        x: c.x + p.x,
+                        y: c.y + p.y,
+                    };
+                    rotate_about(p, c, self.angle)
                 })
                 .collect()
         };

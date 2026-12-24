@@ -514,7 +514,7 @@ fn placed(r: RectF, origin: PointF) -> RectF {
 /// Whether a black box, Blur, Pixelate or filled rectangle of `doc` covers all of `r`.
 fn covered(doc: &Document, r: RectF) -> bool {
     doc.objects().any(|(_, o)| {
-        hiding_rects(o).iter().any(|x| {
+        o.hidden_under().into_iter().map(RectF::from).any(|x| {
             x.left <= r.left && x.top <= r.top && x.right >= r.right && x.bottom >= r.bottom
         })
     })
@@ -566,32 +566,15 @@ fn keep_inside(words: &mut Recognised, path: &ClosedPath) {
     });
 }
 
-/// The rectangles under which `o` hides the picture: a black box, a Blur, a Pixelate or a
-/// filled shape ([`snip_draw::Shape::hidden_under`]). What the user hides with any of them
-/// stays hidden in every text that leaves.
-fn hiding_rects(o: &Object) -> Vec<RectF> {
-    match o {
-        Object::Redaction(r) => vec![r.rect],
-        Object::Blur(b) => vec![b.rect],
-        Object::Shape(s) => s.hidden_under(),
-        _ => Vec::new(),
-    }
-}
-
 /// The rectangles of `doc`'s hiding objects (black boxes, Blur, Pixelate and filled shapes, in
-/// the drawing's coordinates) in the pixels of a picture whose top-left is at `origin` there:
+/// the drawing's coordinates, [`Object::hidden_under`]) in the pixels of a picture whose
+/// top-left is at `origin` there:
 /// the words under them, wholly or partly, copy as `[REDACTED]`, and the QR codes under
 /// them neither open nor copy ([`qr_hidden`]). An undone or moved one gives them back.
 pub(crate) fn redacted_rects(doc: &Document, origin: Point) -> Vec<RectF> {
-    let (x, y) = (origin.x as f32, origin.y as f32);
     doc.objects()
-        .flat_map(|(_, o)| hiding_rects(o))
-        .map(|r| RectF {
-            left: r.left - x,
-            top: r.top - y,
-            right: r.right - x,
-            bottom: r.bottom - y,
-        })
+        .flat_map(|(_, o)| o.hidden_under())
+        .map(|r| r.translate(-origin.x, -origin.y).into())
         .collect()
 }
 
@@ -1155,6 +1138,67 @@ mod tests {
                 want,
                 "{kind:?} {fill:?} {angle}"
             );
+        }
+    }
+
+    /// The words and codes under what a hiding object paints are hidden, though its own edges
+    /// end within a pixel before they begin: a painted pixel is a whole one. And those under a
+    /// wide outline round a flat oval, where the oval alone does not reach.
+    #[test]
+    fn what_is_hidden_is_every_painted_pixel() {
+        use snip_draw::{Blur, BlurLook, Color, Redaction, Shape, ShapeKind};
+        let black = Color {
+            a: 255,
+            ..Color::default()
+        };
+        let rect = r(20.0, 50.0, 100.25, 70.25);
+        let shape = |kind, a, b, width| {
+            Object::Shape(Shape {
+                kind,
+                a,
+                b,
+                outline: black,
+                width,
+                fill: Some(black),
+                angle: 0.0,
+            })
+        };
+        let at = |x, y| PointF { x, y };
+        let blur = |look| {
+            Object::Blur(Blur {
+                rect,
+                look,
+                strength: 5,
+            })
+        };
+        let beside = r(100.5, 55.0, 140.0, 65.0);
+        for (o, word) in [
+            (blur(BlurLook::Pixelate), beside),
+            (blur(BlurLook::Blur), beside),
+            (Object::Redaction(Redaction { rect }), beside),
+            (
+                Object::Redaction(Redaction { rect }),
+                r(30.0, 70.5, 60.0, 80.0),
+            ),
+            (
+                shape(ShapeKind::Rectangle, at(21.0, 51.0), at(99.25, 69.25), 2.0),
+                beside,
+            ),
+            (
+                shape(ShapeKind::Oval, at(20.0, 26.0), at(220.0, 34.0), 12.0),
+                r(211.0, 10.0, 261.0, 24.0),
+            ),
+        ] {
+            let t = ready(lines(&[&[("word", word)]]));
+            let mut d = doc();
+            d.add(o.clone());
+            let hidden = redactions(&d);
+            assert_eq!(t.copy_all(&hidden).as_deref(), Some("[REDACTED]"), "{o:?}");
+            let code = QrHit {
+                text: "https://example.com/".into(),
+                rect: word.whole_pixels(),
+            };
+            assert!(qr_hidden(&code, &hidden), "{o:?}");
         }
     }
 
