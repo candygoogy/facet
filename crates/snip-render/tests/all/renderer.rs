@@ -884,3 +884,187 @@ fn assert_all_fast(b: &Bitmap, px: [u8; 4]) {
         "every pixel {px:?}"
     );
 }
+
+/// How many references `device` has: its count goes back to where it was once all that was
+/// made on it is let go.
+fn references(device: &ID3D11Device) -> u32 {
+    let raw = device.as_raw();
+    // SAFETY: the raw pointer is `device`'s, alive for the whole call; the reference added is
+    // given back at once.
+    unsafe {
+        let unknown = windows::core::IUnknown::from_raw_borrowed(&raw).unwrap();
+        (Interface::vtable(unknown).AddRef)(unknown.as_raw());
+        (Interface::vtable(unknown).Release)(unknown.as_raw())
+    }
+}
+
+/// A hidden popup of the predefined STATIC class, for a composition target.
+fn hidden_window(w: i32, h: i32) -> windows::Win32::Foundation::HWND {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    use windows::core::w;
+    // SAFETY: a plain call; the caller destroys the window on this thread.
+    unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            w!("STATIC"),
+            w!("snip-render test"),
+            WS_POPUP,
+            0,
+            0,
+            w,
+            h,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .unwrap()
+}
+
+/// Runs `round` again and again on one renderer: the device must not be held by more after
+/// it than after the first, which makes what the renderer keeps.
+fn nothing_stays(what: &str, mut round: impl FnMut(&Renderer)) {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let device = r.device();
+    round(&r);
+    // The compositor lets go a moment after the last commit.
+    std::thread::sleep(Duration::from_millis(200));
+    let kept = references(&device);
+    for _ in 0..3 {
+        round(&r);
+    }
+    let end = Instant::now() + Duration::from_secs(5);
+    while references(&device) > kept && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let left = references(&device);
+    assert!(
+        left <= kept,
+        "{what}: {kept} references after one, {left} after four"
+    );
+}
+
+/// A window's composition objects are all given back with it, in whatever order its owner
+/// drops them. DirectComposition keeps a window's surfaces, and through them the device, for
+/// good when its target goes before the last surface or visual: every overlay window made
+/// again, and every pin closed, kept its picture's graphics memory until the app ended.
+#[test]
+fn a_closed_windows_surfaces_are_given_back() {
+    use snip_render::{ChromeLook, DIM_DARK_CENTER, SelectionLineView};
+    use windows::Win32::UI::WindowsAndMessaging::DestroyWindow;
+    let size = Size { w: 640, h: 360 };
+    let whole = Rect {
+        left: 0,
+        top: 0,
+        right: 640,
+        bottom: 360,
+    };
+    let paint = |t: &mut snip_render::Target| {
+        let mut p = t.begin().unwrap();
+        p.clear(RED);
+        p.finish().unwrap();
+        t.present().unwrap();
+    };
+    for layers_first in [true, false] {
+        let what = format!("an overlay window, its layers first: {layers_first}");
+        nothing_stays(&what, |r| {
+            let (hwnd, below) = (hidden_window(640, 360), hidden_window(640, 1));
+            let (mut picture, marks, layers) = r
+                .for_layered_window(hwnd.0 as isize, DIM_DARK_CENTER)
+                .unwrap();
+            layers.make_strip(below.0 as isize).unwrap();
+            layers.set_bands(Some(&[whole; 4])).unwrap();
+            layers.mirror_strip().unwrap();
+            let mut line = r.zone_line(&layers).unwrap();
+            line.paint(r, &layers, 100, 0.4, true).unwrap();
+            let mut selection = r.selection_line(&layers).unwrap();
+            let view = SelectionLineView {
+                rect: Rect {
+                    left: 100,
+                    top: 100,
+                    right: 300,
+                    bottom: 200,
+                },
+                handles: true,
+                thin: false,
+                shadow: true,
+                gap: 1.0,
+                step: 0.0,
+                outline_opacity: 1.0,
+                handle_grow: 1.0,
+                handle_opacity: 1.0,
+                snap: None,
+            };
+            selection
+                .paint(r, &layers, &view, 100, 0.4, true, size)
+                .unwrap();
+            let hint = r.hint_layer(&layers).unwrap();
+            paint(&mut picture);
+            layers.commit().unwrap();
+            // As the overlay does: the lines and the hint go last, after the windows.
+            let rest = if layers_first {
+                drop(layers);
+                drop((marks, picture));
+                None
+            } else {
+                drop((picture, marks));
+                Some(layers)
+            };
+            // SAFETY: both windows were made above on this thread.
+            unsafe {
+                DestroyWindow(below).unwrap();
+                DestroyWindow(hwnd).unwrap();
+            }
+            drop((line, selection, hint, rest));
+        });
+    }
+    for layer_first in [true, false] {
+        let what = format!("a pin, its layer first: {layer_first}");
+        nothing_stays(&what, |r| {
+            let (hwnd, around) = (hidden_window(640, 360), hidden_window(700, 420));
+            let layer = r.for_pin_window(hwnd.0 as isize).unwrap();
+            let look = ChromeLook {
+                dark: true,
+                accent: RED,
+                on_accent: WHITE,
+                high_contrast: false,
+                animate: true,
+            };
+            let chrome = r.pin_chrome(&layer, around.0 as isize, 100, look).unwrap();
+            let mut picture = r.pin_picture(&layer, size).unwrap();
+            paint(&mut picture);
+            if layer_first {
+                drop(layer);
+                drop((picture, chrome));
+            } else {
+                drop((chrome, picture));
+                drop(layer);
+            }
+            // SAFETY: both windows were made above on this thread.
+            unsafe {
+                DestroyWindow(around).unwrap();
+                DestroyWindow(hwnd).unwrap();
+            }
+        });
+    }
+    nothing_stays("a transparent window with a dot", |r| {
+        let hwnd = hidden_window(640, 360);
+        let mut t = r.for_paced_window(hwnd.0 as isize, true).unwrap();
+        let dot = snip_render::Dot {
+            centre: PointF { x: 50.0, y: 50.0 },
+            radius: 5.0,
+            colour: RED,
+            halo_radius: 10.0,
+            halo_colour: RED,
+            opacity: snip_render::DotOpacity::Held(1.0),
+        };
+        assert!(t.show_dot(Some(&dot)).unwrap());
+        paint(&mut t);
+        drop(t);
+        // SAFETY: the window was made above on this thread.
+        unsafe { DestroyWindow(hwnd) }.unwrap();
+    });
+}

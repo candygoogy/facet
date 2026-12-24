@@ -1907,6 +1907,12 @@ pub fn release_kept_staging() {
     crate::staging::trim_idle();
 }
 
+/// Lets go of the staging textures kept for the next read back from `device`, and so of the
+/// device itself: for the overlay that read from it, as it goes. Those of other devices stay.
+pub fn release_staging_of(device: &ID3D11Device) {
+    crate::staging::release_of(device);
+}
+
 /// The monitor's SDR white level in nits ("SDR content brightness"), or 80 when it cannot be
 /// read. Cached per monitor device name until [`forget_sdr_white_levels`].
 fn sdr_white_nits(screen: &Screen) -> f32 {
