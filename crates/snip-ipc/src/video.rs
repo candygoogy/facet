@@ -177,6 +177,37 @@ pub fn temporary_recordings_folder(data_dir: &Path) -> PathBuf {
     data_dir.join(TEMPORARY_RECORDINGS)
 }
 
+/// The file of the temporary recordings folder that says which clip Facet put on the
+/// clipboard last: the clipboard's number just after, a line break, the clip's file name.
+/// The clipboard holds only the clip's path, and the window that copied it may belong to
+/// another process than the one that sweeps the folder.
+pub const COPIED_CLIP: &str = "copied.txt";
+
+/// Notes that `path` was put on the clipboard as a file, `number` being Windows' number of
+/// the clipboard's content just after ([`COPIED_CLIP`]). Only for a clip of a temporary
+/// recordings folder: the others are never swept.
+pub fn note_copied_clip(path: &Path, number: u32) {
+    let (Some(folder), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str()))
+    else {
+        return;
+    };
+    if number == 0 || folder.file_name().is_none_or(|n| n != TEMPORARY_RECORDINGS) {
+        return;
+    }
+    if let Err(e) = std::fs::write(folder.join(COPIED_CLIP), format!("{number}\n{name}")) {
+        tracing::warn!("record: cannot note the copied clip: {e}");
+    }
+}
+
+/// The name of the clip of the temporary recordings `folder` that the clipboard still holds,
+/// when its content's number is `number`: nothing was copied since
+/// ([`note_copied_clip`]).
+pub fn clip_on_clipboard(folder: &Path, number: u32) -> Option<String> {
+    let note = std::fs::read_to_string(folder.join(COPIED_CLIP)).ok()?;
+    let (copied, name) = note.split_once('\n')?;
+    (number != 0 && copied.parse() == Ok(number)).then(|| name.to_owned())
+}
+
 /// True when `path` is a clip of the temporary recordings folder of `data_dir`, by the
 /// rules of [`clip_path_allowed`].
 pub fn is_temporary_clip(path: &Path, data_dir: &Path) -> bool {

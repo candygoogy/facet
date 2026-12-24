@@ -1172,10 +1172,18 @@ fn in_use(path: &Path) -> bool {
 /// Removes the files of the temporary recordings folder `folder` last written more than
 /// [`TEMPORARY_KEPT`] before `now`, and returns how many went. Only plain files right in
 /// the folder: no subfolder, no link, nothing outside it. A file in use (open in a clip
-/// window, or being read by the program it was dropped on) stays until a later sweep.
-pub(crate) fn sweep_temporary(folder: &Path, now: SystemTime) -> usize {
+/// window, or being read by the program it was dropped on) stays until a later sweep, and so
+/// does a clip Facet copied that the clipboard still holds, `clipboard` being the number of
+/// its content now ([`snip_ipc::clip_on_clipboard`]): a paste would find nothing.
+pub(crate) fn sweep_temporary(folder: &Path, now: SystemTime, clipboard: u32) -> usize {
     let Ok(entries) = std::fs::read_dir(folder) else {
         return 0;
+    };
+    let copied = snip_ipc::clip_on_clipboard(folder, clipboard);
+    let held = |name: &std::ffi::OsStr| {
+        copied
+            .as_deref()
+            .is_some_and(|clip| name == clip || name == snip_ipc::COPIED_CLIP)
     };
     let mut removed = 0;
     for entry in entries.flatten() {
@@ -1190,7 +1198,7 @@ pub(crate) fn sweep_temporary(folder: &Path, now: SystemTime) -> usize {
                 now.duration_since(written)
                     .is_ok_and(|age| age > TEMPORARY_KEPT)
             });
-        if !old || in_use(&entry.path()) {
+        if !old || held(&entry.file_name()) || in_use(&entry.path()) {
             continue;
         }
         match std::fs::remove_file(entry.path()) {
@@ -1213,7 +1221,8 @@ pub(crate) fn sweep_temporary_soon(data_dir: &Path) {
     let spawned = std::thread::Builder::new()
         .name("facet-temporary-sweep".into())
         .spawn(move || {
-            let removed = sweep_temporary(&folder, SystemTime::now());
+            let clipboard = snip_output::clipboard_number();
+            let removed = sweep_temporary(&folder, SystemTime::now(), clipboard);
             if removed > 0 {
                 info!(removed, "record: temporary clips over a day old removed");
             }
@@ -1442,10 +1451,10 @@ mod tests {
         write(&old, TEMPORARY_KEPT + Duration::from_secs(60));
         write(&new, TEMPORARY_KEPT - Duration::from_secs(60));
         write(&nested, TEMPORARY_KEPT * 2);
-        assert_eq!(sweep_temporary(&dir, now), 1);
+        assert_eq!(sweep_temporary(&dir, now, 0), 1);
         assert!(!old.exists() && new.exists() && nested.exists());
         // No folder: nothing to do.
-        assert_eq!(sweep_temporary(&dir.join("missing"), now), 0);
+        assert_eq!(sweep_temporary(&dir.join("missing"), now, 0), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1468,13 +1477,56 @@ mod tests {
         // std opens with read, write and delete sharing: removing it would succeed.
         let reader = std::fs::File::open(&path);
         assert!(reader.is_ok());
-        assert_eq!(sweep_temporary(&dir, now), 0);
+        assert_eq!(sweep_temporary(&dir, now, 0), 0);
         assert!(path.exists());
         drop((file, reader));
-        assert_eq!(sweep_temporary(&dir, now), 1);
+        assert_eq!(sweep_temporary(&dir, now, 0), 1);
         assert!(!path.exists());
         assert!(SWEEP_EVERY * 4 <= TEMPORARY_KEPT);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clip Facet copied stays past its day for as long as the clipboard's number is the
+    /// one of that copy: the clipboard holds only its path. The next copy, by any program,
+    /// lets it go, with the note of it.
+    #[test]
+    fn the_sweep_leaves_the_clip_the_clipboard_holds() {
+        let data = record_path("sweep-copied");
+        let dir = snip_ipc::temporary_recordings_folder(&data);
+        let _ = std::fs::remove_dir_all(&data);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let now = SystemTime::now();
+        let aged = |name: &str| {
+            let file = std::fs::File::options()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dir.join(name));
+            assert!(file.is_ok_and(|f| f.set_modified(now - TEMPORARY_KEPT * 2).is_ok()));
+        };
+        let left = || {
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        };
+        snip_ipc::note_copied_clip(&dir.join("copied.mp4"), 41);
+        for name in ["copied.mp4", "other.mp4", snip_ipc::COPIED_CLIP] {
+            aged(name);
+        }
+        assert_eq!(sweep_temporary(&dir, now, 41), 1);
+        assert_eq!(left(), ["copied.mp4", snip_ipc::COPIED_CLIP]);
+        // Something else was copied since.
+        assert_eq!(sweep_temporary(&dir, now, 42), 2);
+        assert!(left().is_empty());
+        // A saved recording gets no note beside it.
+        snip_ipc::note_copied_clip(&data.join("saved.mp4"), 41);
+        assert!(!data.join(snip_ipc::COPIED_CLIP).exists());
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     // Recording jobs require a path without parent components.

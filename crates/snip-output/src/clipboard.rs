@@ -23,8 +23,8 @@ use windows::Win32::Foundation::{
     LRESULT, SetLastError, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
+    GetClipboardSequenceNumber, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
@@ -239,6 +239,13 @@ pub fn copy_files(paths: &[PathBuf]) -> Result<(), ClipError> {
         return Err(WinError::new("copy_files: no paths", E_INVALIDARG.0).into());
     }
     send(Content::Files(paths.to_vec()))
+}
+
+/// Windows' number of what the clipboard holds now: it changes with every copy, by any
+/// program. 0 when this process may not use the clipboard. Reads nothing of the content.
+pub fn clipboard_number() -> u32 {
+    // SAFETY: a plain call; the clipboard need not be open.
+    unsafe { GetClipboardSequenceNumber() }
 }
 
 /// Renders every format still delayed, then closes the owner window and ends its thread.

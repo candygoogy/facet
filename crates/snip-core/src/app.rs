@@ -432,7 +432,12 @@ impl Options {
             video: Box::new(crate::video_helper::start_video_helper),
             core_pipe: crate::ipc_server::core_pipe_name().unwrap_or_default(),
             reveal: Box::new(select_in_explorer),
-            copy_file: Box::new(|path| snip_output::copy_files(&[path.to_path_buf()])),
+            copy_file: Box::new(|path| {
+                snip_output::copy_files(&[path.to_path_buf()])?;
+                // A clip of the temporary folder stays while the clipboard points to it.
+                snip_ipc::note_copied_clip(path, snip_output::clipboard_number());
+                Ok(())
+            }),
             display_hold: Box::new(keep_display_on),
             full_screen_check: snip_win::full_screen_game_monitor,
             session_locked: snip_win::session_is_locked,

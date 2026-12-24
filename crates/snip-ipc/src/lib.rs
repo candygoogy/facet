@@ -20,8 +20,8 @@ pub use pipe::{
     send, send_as, send_as_with, send_command, send_with, session_pipe_name, ui_instance,
 };
 pub use video::{
-    ALREADY_RUNNING, HELPER_DATA_ARG, HELPER_FORWARDED_EXIT, HELPER_SETTINGS_ARG, JobError,
-    MicState, PixelRect, RecState, RecordJob, StopReason, TEMPORARY_RECORDINGS, Target, VideoReply,
-    VideoRequest, clip_name_is_free, clip_path_allowed, is_temporary_clip,
-    temporary_recordings_folder, validate, video_pipe_name,
+    ALREADY_RUNNING, COPIED_CLIP, HELPER_DATA_ARG, HELPER_FORWARDED_EXIT, HELPER_SETTINGS_ARG,
+    JobError, MicState, PixelRect, RecState, RecordJob, StopReason, TEMPORARY_RECORDINGS, Target,
+    VideoReply, VideoRequest, clip_name_is_free, clip_on_clipboard, clip_path_allowed,
+    is_temporary_clip, note_copied_clip, temporary_recordings_folder, validate, video_pipe_name,
 };
