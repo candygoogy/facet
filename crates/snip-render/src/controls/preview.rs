@@ -40,6 +40,8 @@ pub enum PreviewNote {
     SavedAs,
     /// The picture is not on the clipboard.
     CopyFailed,
+    /// Nor is it here, but nothing went wrong: something was copied after it, and stays.
+    NewerCopy,
     /// Auto-save failed; the card offers "Save elsewhere".
     SaveFailed {
         /// What went wrong, in words. Logged; the card says Snipping Tool's sentences for
@@ -314,6 +316,12 @@ fn content(note: &PreviewNote, auto_save: bool) -> Content<'_> {
         PreviewNote::CopyFailed => Content {
             status: Status::Caution,
             title: "Couldn\u{2019}t copy that image",
+            message: saved_line(auto_save),
+            message_lines: 1,
+        },
+        PreviewNote::NewerCopy => Content {
+            status: Status::Success,
+            title: "Screenshot taken",
             message: saved_line(auto_save),
             message_lines: 1,
         },

@@ -82,7 +82,8 @@ pub(crate) const AUDIO_FAILED_TITLE: &str = "Problem with recording audio";
 pub(crate) const COPY_FAILED_TITLE: &str = "Couldn\u{2019}t copy to clipboard";
 pub(crate) const COPY_FAILED: &str =
     "Automatic save is turned off. Try Copy again, or open it and use Save as.";
-/// A temporary clip whose recording ended before this Core heard of it: told of, not copied.
+/// A temporary clip whose recording ended before this Core heard of it, or after which
+/// something newer was copied: told of, not copied.
 const EARLIER_TITLE: &str = "Your last recording is still here";
 const EARLIER: &str = "Automatic save is turned off. Open it or copy it within a day.";
 /// Top toasts.
@@ -905,7 +906,7 @@ impl Recorder {
                 });
                 let warning = warning.or_else(|| {
                     let untold = temporary && !opened && earlier;
-                    untold.then(|| ClipWarning::new(EARLIER_TITLE, EARLIER))
+                    untold.then(still_here)
                 });
                 if copied || (!opened && !temporary && copy_saved) {
                     shown.push(Ending::Copy {
@@ -1402,7 +1403,12 @@ fn finished_warning(stopped: StopReason, without_sound: bool, copied: bool) -> O
     stop.or(no_sound)
 }
 
-/// `w` for a clip whose copy to the clipboard failed (auto-save off): a warning that says
+/// The notice of a temporary clip that is not on the clipboard though nothing failed.
+pub(crate) fn still_here() -> ClipWarning {
+    ClipWarning::new(EARLIER_TITLE, EARLIER)
+}
+
+/// `w` for a clip that is not on the clipboard after all (auto-save off): a warning that says
 /// the clip was copied says only what went wrong while it recorded; others stay.
 pub(crate) fn not_copied(w: ClipWarning) -> ClipWarning {
     if w.line == PROGRESS_COPIED {

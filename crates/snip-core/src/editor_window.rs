@@ -97,6 +97,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::app::CopyEnd;
 use crate::compositor_stats;
 use crate::editor::{
     ArrowMods, AutoCopy, EditorKey, MAX_ZOOM, ZOOM_STEP, Zoom, canvas_area, centred, clamp_pan,
@@ -489,8 +490,8 @@ struct Answers {
     /// Set by worker threads before posting `WM_EDITOR_WAKE`, avoiding two mutex locks on
     /// every Win32 message (1-8 kHz `WM_MOUSEMOVE` / `WM_SETCURSOR`) when idle.
     pending: AtomicBool,
-    /// `(by_hand, copied)` for each answer not yet read.
-    list: Mutex<Vec<(bool, bool)>>,
+    /// `(by_hand, how it ended)` for each answer not yet read.
+    list: Mutex<Vec<(bool, CopyEnd)>>,
     /// The recognitions finished and not yet read ([`State::text_sink`]).
     texts: Mutex<Vec<Done>>,
     /// The saves done in the background and not yet read, oldest first, each with the
@@ -4596,7 +4597,7 @@ impl State {
                     .list
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push((by_hand, result.is_ok()));
+                    .push((by_hand, CopyEnd::from(&result)));
                 answers.pending.store(true, Ordering::Release);
                 // SAFETY: posting to a window handle is safe from any thread; a window gone
                 // meanwhile only makes the call fail.
@@ -4638,7 +4639,8 @@ impl State {
     }
 
     /// Takes the clipboard's answers: a copy by hand asks for the toast ("Copied to
-    /// clipboard", or [`COPY_FAILED`] when it failed); an automatic one lets the newest
+    /// clipboard", or [`COPY_FAILED`] when it failed; nothing when something newer was copied
+    /// meanwhile, which stays); an automatic one lets the newest
     /// wanted copy go. Finished recognitions go to the text state, which keeps only the one
     /// still running.
     fn read_answers(&mut self, force: bool) {
@@ -4659,7 +4661,7 @@ impl State {
             self.text_done(done);
         }
         self.read_saves();
-        let answers: Vec<(bool, bool)> = std::mem::take(
+        let answers: Vec<(bool, CopyEnd)> = std::mem::take(
             &mut *self
                 .answers
                 .list
@@ -4668,10 +4670,12 @@ impl State {
         );
         for (by_hand, copied) in answers {
             if by_hand {
-                if copied {
-                    self.show_toast(ToastKind::Done, "Copied to clipboard".into());
-                } else {
-                    self.show_toast(ToastKind::Problem, COPY_FAILED.into());
+                match copied {
+                    CopyEnd::Copied => {
+                        self.show_toast(ToastKind::Done, "Copied to clipboard".into());
+                    }
+                    CopyEnd::Newer => {}
+                    CopyEnd::Failed => self.show_toast(ToastKind::Problem, COPY_FAILED.into()),
                 }
             } else if self.auto.answered() {
                 if self.auto_copy {
@@ -7620,7 +7624,7 @@ mod tests {
             },
         )
         .unwrap();
-        let answer = |by_hand: bool, copied: bool| {
+        let answer = |by_hand: bool, copied: CopyEnd| {
             let (hwnd, answers) = {
                 let s = e.state.borrow();
                 (s.hwnd, Arc::clone(&s.answers))
@@ -7629,15 +7633,17 @@ mod tests {
             // SAFETY: our own window, on its thread.
             unsafe { SendMessageW(hwnd, WM_EDITOR_WAKE, Some(WPARAM(0)), Some(LPARAM(0))) };
         };
-        answer(false, true);
+        answer(false, CopyEnd::Copied);
         assert_eq!(e.toast(), None, "an automatic copy says nothing");
-        answer(true, false);
+        answer(true, CopyEnd::Newer);
+        assert_eq!(e.toast(), None, "something newer was copied and stays");
+        answer(true, CopyEnd::Failed);
         assert_eq!(
             e.toast().as_deref(),
             Some("Couldn\u{2019}t copy that image")
         );
         assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
-        answer(true, true);
+        answer(true, CopyEnd::Copied);
         assert_eq!(e.toast().as_deref(), Some("Copied to clipboard"));
         assert!(
             e.take_requests().is_empty(),
