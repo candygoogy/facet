@@ -60,7 +60,12 @@ fn reads(b: &Blur) -> RectF {
 /// front of those: what to repaint when `area` changed behind them, as a blur's pixels
 /// anywhere in it can depend on what is under it.
 pub fn covered_reach(doc: &Document, id: ObjectId, area: RectF) -> RectF {
-    doc.above(id).fold(area, |acc, o| match o {
+    covered_by(doc.above(id), area)
+}
+
+/// [`covered_reach`] for the objects `above` it, back to front.
+pub(crate) fn covered_by<'a>(above: impl Iterator<Item = &'a Object>, area: RectF) -> RectF {
+    above.fold(area, |acc, o| match o {
         Object::Blur(b) if overlap(acc, reads(b)) => acc.union(&bounds(o)),
         _ => acc,
     })

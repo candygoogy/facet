@@ -272,6 +272,10 @@ const AUTO_COPY_TIMER: usize = 0x534E_4148;
 const AUTO_COPY_HOLD: Duration = Duration::from_millis(200);
 /// How long after the last wheel message a burst of them is over.
 const WHEEL_SETTLE: Duration = Duration::from_millis(120);
+/// How many ink chunks each frame after a zoom makes for its new scale, until all shown are
+/// made. The zoom's own frames make none: even a few cost 6 to 20 ms a frame at 4K, most of
+/// it the graphics driver making room for them (measured 2026-12-24).
+const INK_ONCE_SETTLED: usize = 8;
 /// How long a zoom from the buttons, their keys or Fit takes to glide to where it lands,
 /// on [`snip_render::glide`]: the wheel and the slider stay at once.
 const ZOOM_GLIDE: Duration = Duration::from_millis(snip_geometry::design::motion::FAST_MS);
@@ -758,6 +762,11 @@ struct State {
     /// A burst of wheel messages (zoom or scroll) goes on: the picture is drawn with
     /// linear interpolation until it settles ([`WHEEL_TIMER`]).
     wheeling: bool,
+    /// Some ink on the canvas is drawn as made for another zoom
+    /// ([`snip_render::Target::limit_ink`]): frames follow until none is.
+    ink_stands_in: bool,
+    /// The zoom the last frame showed.
+    painted_zoom: f32,
     /// While the pen or the highlighter draws on a shown window: the pointer's path taken
     /// so far, so a fast stroke gets every position, not only the move messages'.
     ink: Option<InkTrail>,
@@ -1282,6 +1291,8 @@ impl Editor {
             frame_in_hand: false,
             wheeled: false,
             wheeling: false,
+            ink_stands_in: false,
+            painted_zoom: 0.0,
             ink: None,
             auto: AutoCopy::default(),
             auto_ticket: ClipTicket::now(),
@@ -6280,6 +6291,16 @@ impl State {
         } else {
             self.zoom_glide = None;
         }
+        // A zoom past a power of two needs every stroke shown made again: a few a frame once
+        // it has settled.
+        // (Never on a window that does not show: no frame follows there.)
+        let factor = std::mem::replace(&mut self.painted_zoom, self.zoom.factor);
+        let zooming = self.show && (self.wheeling || gliding || factor != self.zoom.factor);
+        target.limit_ink(if zooming {
+            Some(0)
+        } else {
+            self.ink_stands_in.then_some(INK_ONCE_SETTLED)
+        });
         #[cfg(test)]
         let paint_t = Instant::now();
         let painted = self.paint_into(&mut target, parts);
@@ -6370,10 +6391,23 @@ impl State {
                 "editor: colour picker's first frame"
             );
         }
+        let canvas = self.canvas();
+        let all_ink = parts.is_none_or(|p| p.iter().any(|r| r.intersect(&canvas) == Some(canvas)));
+        if target.ink_stood_in() {
+            self.ink_stands_in = true;
+        } else if all_ink {
+            self.ink_stands_in = false;
+        }
         self.target = Some(target);
         self.merged = merged;
         self.parts.clear();
         self.whole = false;
+        // The ink a zoom left as it was: more of it at the display's next frame. The wheel's
+        // timer and a glide bring their own.
+        if self.ink_stands_in && !self.wheeling && !gliding {
+            self.parts.push(canvas);
+            self.deferred = true;
+        }
         if let Some((area, true)) = caption_tick {
             self.parts.push(self.view().to_target(RectF::from(area)));
             self.deferred = true;
@@ -7350,6 +7384,105 @@ mod tests {
                 Some(&[rect(at, 0, at + 20, 20)][..])
             );
         }
+    }
+
+    /// A zoom past a power of two makes no stroke again while it moves; once it settles,
+    /// frames follow that make a few each until all are made for the new zoom.
+    #[test]
+    fn strokes_are_made_for_a_new_zoom_a_few_a_frame_once_it_settles() {
+        let e = animated_editor_with_text(false);
+        let (mine, at) = {
+            let mut s = e.state.borrow_mut();
+            for k in 0..30 {
+                let points = (0..100)
+                    .map(|i| PointF {
+                        x: 500.0 + i as f32,
+                        y: 300.0 + k as f32 * 5.0 + 6.0 * (i as f32 * 0.1).sin(),
+                    })
+                    .collect::<Vec<_>>();
+                s.markup
+                    .doc
+                    .add(snip_draw::Object::Stroke(snip_draw::Stroke {
+                        points: points.into(),
+                        color: snip_draw::Color {
+                            r: 255,
+                            g: 0,
+                            b: 0,
+                            a: 255,
+                        },
+                        width: 4.0,
+                        highlighter: false,
+                    }));
+            }
+            s.whole = true;
+            s.paint_now().unwrap();
+            s.show = true;
+            let c = s.canvas();
+            let mut at = POINT {
+                x: (c.left + c.right) / 2,
+                y: (c.top + c.bottom) / 2,
+            };
+            // SAFETY: our own window; `at` is a live local.
+            let _ = unsafe { ClientToScreen(s.hwnd, &mut at) };
+            (s.target.as_ref().and_then(Target::frame_waitable), at)
+        };
+        let made = |e: &Editor| {
+            let s = e.state.borrow();
+            s.target.as_ref().unwrap().ink_chunk_counts().0
+        };
+        let mut before = made(&e);
+        assert_eq!(before, 30);
+        // What was made since the last call.
+        let mut more = |e: &Editor| {
+            let now = made(e);
+            now - std::mem::replace(&mut before, now)
+        };
+        let ctrl_notch = (120 << 16) | 0x8;
+        for k in 0.. {
+            assert!(k < 12, "no power of two passed");
+            send(&e, WM_MOUSEWHEEL, ctrl_notch, Point { x: at.x, y: at.y });
+            e.on_frame(mine);
+            assert_eq!(more(&e), 0, "notch {k}");
+            if e.state.borrow().ink_stands_in {
+                break;
+            }
+        }
+        let mut settle = |e: &Editor| {
+            for k in 0.. {
+                let n = more(e);
+                assert!(n <= INK_ONCE_SETTLED, "settled frame {k} made {n}");
+                if !e.state.borrow().ink_stands_in {
+                    break;
+                }
+                assert!(k < 30, "never done");
+                e.on_frame(mine);
+            }
+        };
+        send(&e, WM_TIMER, WHEEL_TIMER, Point { x: 0, y: 0 });
+        settle(&e);
+        assert_eq!(made(&e), 60, "each stroke once for each of the two scales");
+        // The slider's step: no timer follows it.
+        {
+            let mut s = e.state.borrow_mut();
+            let c = s.canvas();
+            let middle = PointF {
+                x: c.width() as f32 / 2.0,
+                y: c.height() as f32 / 2.0,
+            };
+            s.zoom_by(8, middle);
+            s.parts.push(c);
+            s.paint_now().unwrap();
+            assert!(s.ink_stands_in);
+        }
+        settle(&e);
+        // All of it exact: a whole frame has nothing left to make.
+        let all = made(&e);
+        assert!(all > 60);
+        let mut s = e.state.borrow_mut();
+        s.whole = true;
+        s.paint_now().unwrap();
+        s.show = false;
+        assert_eq!(s.target.as_ref().unwrap().ink_chunk_counts().0, all);
     }
 
     /// Where opening an editor's time goes, step by step, for a 4K and a 3840 x 30,000

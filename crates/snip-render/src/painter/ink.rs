@@ -15,6 +15,12 @@
 //! drawn whole and the stroke drawn as it grows are the same chunks; the tools repaint each
 //! whole once it is finished, so they end with the same pixels.
 //!
+//! When the scale passes a power of two every chunk shown needs making again, which took
+//! 30 ms for 100 of them, and 20 ms more for the graphics driver to take them in (measured
+//! 2026-12-24). A frame that follows a zoom ([`crate::Target::limit_ink`]) makes none, or
+//! only a few, and draws the others as kept for a scale near it, until its caller has
+//! painted often enough to have them all.
+//!
 //! What a paint needs from a stroke's points (its reach, each chunk's reach and the hash of
 //! its points) is read once per stroke of the drawing and kept by the target under the
 //! stroke's stamp ([`snip_draw::Document::stamped`]), so a frame's cost does not grow with
@@ -53,6 +59,12 @@ pub(crate) const CHUNK: usize = snip_draw::INK_CHUNK;
 const KEEP: usize = 4096;
 /// Stroke summaries a target keeps before it drops the ones not used lately.
 const KEEP_SUMMARIES: usize = 1024;
+/// How many doublings of the scale away a chunk made for a larger scale may stand in for
+/// another: finer than needed, it only holds more triangles.
+const NEAR_FINER: u32 = 6;
+/// The same for one made for a smaller scale: at two doublings it is off by a pixel at most.
+/// Beyond, zoomed in that far, few chunks show, so they are made at once.
+const NEAR_COARSER: u32 = 2;
 /// Direct2D's default flattening tolerance, in target pixels.
 const TOLERANCE: f32 = 0.25;
 
@@ -75,6 +87,11 @@ pub(crate) struct InkCache {
     #[cfg(feature = "test-support")]
     chunks_drawn: usize,
     frame: u64,
+    /// How many more chunks this painting may make where one of another tolerance can stand
+    /// in; `None`: all it needs.
+    may_make: Option<usize>,
+    /// A chunk of another tolerance stood in since [`crate::Target::limit_ink`].
+    stood_in: bool,
 }
 
 /// A chunk as painted: tessellated, or (the last chunk of a stroke being drawn, a curve with
@@ -130,6 +147,25 @@ impl InkCache {
         self.summaries.clear();
     }
 
+    /// The chunk `key` names as kept for the tolerance nearest to `tolerance`, the finer
+    /// first, within [`NEAR_FINER`] and [`NEAR_COARSER`].
+    fn near(&mut self, key: InkKey, tolerance: f32) -> Option<Kept> {
+        let frame = self.frame;
+        for k in 1..=NEAR_FINER {
+            let by = (1_u32 << k) as f32;
+            let coarser = (k <= NEAR_COARSER).then_some(tolerance * by);
+            for t in [Some(tolerance / by), coarser].into_iter().flatten() {
+                let mut other = key;
+                other[3] = tolerance_key(t);
+                if let Some((kept, used)) = self.chunks.get_mut(&other) {
+                    *used = frame;
+                    return Some(kept.clone());
+                }
+            }
+        }
+        None
+    }
+
     /// How many stroke summaries were made.
     #[cfg(feature = "test-support")]
     pub(crate) fn summaries_made(&self) -> usize {
@@ -162,6 +198,22 @@ impl InkCache {
         if self.summaries.len() > KEEP_SUMMARIES {
             self.summaries.retain(|_, (_, used)| *used >= recent);
         }
+    }
+}
+
+impl crate::renderer::Target {
+    /// From now on each painting makes at most `most` ink chunks for a new scale (`None`:
+    /// all it needs, exactly as at rest), and draws the others as it keeps them for a scale
+    /// near it: off by a pixel at most, while a zoom moves. Set before each painting.
+    pub fn limit_ink(&mut self, most: Option<usize>) {
+        self.res.ink.may_make = most;
+        self.res.ink.stood_in = false;
+    }
+
+    /// Whether the painting since [`Target::limit_ink`](crate::Target::limit_ink) drew ink
+    /// made for another scale, so that what shows is not exact yet.
+    pub fn ink_stood_in(&self) -> bool {
+        self.res.ink.stood_in
     }
 }
 
@@ -308,6 +360,13 @@ impl<'a> Painter<'a> {
         }
     }
 
+    /// Paints with `f` with every ink chunk made for its scale: for what is kept.
+    pub(crate) fn exact_ink(&mut self, f: impl FnOnce(&mut Painter<'a>)) {
+        let most = self.target.res.ink.may_make.take();
+        f(self);
+        self.target.res.ink.may_make = most;
+    }
+
     /// The finished chunk as kept, or made now and kept: its realization when its curve
     /// has no tight turn and the device context can make one, else its geometry.
     fn finished_chunk(
@@ -323,6 +382,16 @@ impl<'a> Painter<'a> {
         if let Some((kept, used)) = res.ink.chunks.get_mut(&key) {
             *used = frame;
             return Ok(kept.clone());
+        }
+        match &mut res.ink.may_make {
+            Some(0) => {
+                if let Some(kept) = res.ink.near(key, tolerance) {
+                    res.ink.stood_in = true;
+                    return Ok(kept);
+                }
+            }
+            Some(n) => *n -= 1,
+            None => {}
         }
         let geometry = curve_geometry(&res.factory, chunk).map_err(win("render: ink"))?;
         let kept = match res.ctx1.clone().filter(|_| !has_tight_turn(chunk, width)) {
@@ -470,8 +539,12 @@ fn key(hash: u64, len: usize, width: f32, highlighter: bool, tolerance: f32) -> 
         hash,
         len as u64,
         u64::from(width.to_bits()) | (u64::from(highlighter) << 32),
-        u64::from(tolerance.to_bits()),
+        tolerance_key(tolerance),
     ]
+}
+
+fn tolerance_key(tolerance: f32) -> u64 {
+    u64::from(tolerance.to_bits())
 }
 
 /// The flattening tolerance, in picture pixels, of chunks drawn at `scale` target pixels to
