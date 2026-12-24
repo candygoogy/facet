@@ -9846,20 +9846,22 @@ mod tests {
         assert!(!app.busy());
         assert_eq!(app.toasts_said.last(), Some(&FAILED));
 
-        // Quit asked during a run: the run is told Done, so its picture is kept as Done
-        // keeps it, one line says so, and Core stays. Without a run, Quit quits.
+        // Quit asked during a run: the run is told Done, and nothing is said yet. With a
+        // picture kept, one line says so and Core stays; with nothing joined (as here)
+        // there is nothing to keep, no line claims otherwise, and the quit goes ahead.
+        use crate::scroll_session::{NOTHING, QUIT_HELD};
+        assert_eq!(scroll::after_quit_asked(true), Some(QUIT_HELD));
+        assert_eq!(scroll::after_quit_asked(false), None);
         let (running, heard) = scroll::Running::for_test(zone);
         app.scroll = Some(running);
         app.on_command(Command::Quit);
         assert_eq!(heard.try_recv(), Ok(Control::Done));
         assert!(!app.quit_requested());
-        assert_eq!(
-            app.toasts_said.last(),
-            Some(&crate::scroll_session::QUIT_HELD)
-        );
-        app.on_scroll_event(ended(HALTED));
-        app.on_command(Command::Quit);
+        assert!(!app.toasts_said.contains(&QUIT_HELD));
+        app.on_scroll_event(ended(NOTHING));
         assert!(app.quit_requested());
+        assert_eq!(app.toasts_said.last(), Some(&NOTHING));
+        assert!(!app.toasts_said.contains(&QUIT_HELD));
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

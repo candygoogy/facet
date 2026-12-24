@@ -18,6 +18,7 @@ use crate::scroll_border_window::ScrollBorder;
 use crate::scroll_session::{
     self, Control, FAILED, Mode, NOT_OFFERED, Options, Pick, ScrollEvent, Session,
 };
+use crate::scroll_shield_window::ScrollShield;
 
 /// A scrolling capture: under way, or over with its bar and border still leaving.
 pub(super) struct Running {
@@ -33,6 +34,11 @@ pub(super) struct Running {
     bar: Option<ScrollBar>,
     /// Its border, likewise.
     border: Option<ScrollBorder>,
+    /// What keeps the page from seeing the pointer while Facet scrolls, likewise.
+    shield: Option<ScrollShield>,
+    /// Quit was asked while it ran: it was told to end as Done ends it, and what happens
+    /// next waits for what it kept.
+    quit_asked: bool,
 }
 
 impl Running {
@@ -46,6 +52,8 @@ impl Running {
             area: zone,
             bar: None,
             border: None,
+            shield: None,
+            quit_asked: false,
         };
         (running, heard)
     }
@@ -76,6 +84,13 @@ fn bar_state(height: u32, mode: Mode, max_height: u32) -> snip_render::ScrollBar
         },
         max_height,
     }
+}
+
+/// What follows a run that Quit ended: the line to show when it kept a picture (Core then
+/// stays, and Quit again closes it), or nothing when it kept none (the quit goes ahead: no
+/// line may say that something was kept).
+pub(super) fn after_quit_asked(kept: bool) -> Option<&'static str> {
+    kept.then_some(crate::scroll_session::QUIT_HELD)
 }
 
 /// The middle of `r`.
@@ -112,19 +127,17 @@ impl App {
     }
 
     /// Quit was asked while a scrolling capture runs. Quitting would throw the joined part
-    /// away (its picture opens in an editor, and Core would be gone). So the run ends as
-    /// Done ends it, the picture opens, one line says what happened, and Core stays: Quit
-    /// again closes it.
+    /// away (its picture opens in an editor, and Core would be gone). So the run is told to
+    /// end as Done ends it, and what follows depends on what it kept ([`after_quit_asked`]):
+    /// with a picture, that opens, one line says so and Core stays (Quit again closes it);
+    /// with nothing joined yet there is nothing to keep, and the quit goes ahead.
     pub(super) fn keep_scroll_before_quit(&mut self) {
-        let Some(area) = self.scroll.as_ref().map(|r| r.area) else {
+        let Some(running) = self.scroll.as_mut() else {
             return;
         };
-        info!("scroll: quit asked during a run; the joined part is kept and Core stays");
+        info!("scroll: quit asked during a run; it ends as Done does first");
+        running.quit_asked = true;
         self.tell_scroll(Control::Done);
-        self.show_toast(
-            area,
-            ToastSays::Say(ToastKind::Problem, crate::scroll_session::QUIT_HELD),
-        );
     }
 
     /// Starts scrolling the part under the middle of `zone` (virtual-desktop pixels), with
@@ -166,6 +179,8 @@ impl App {
                     area: zone,
                     bar: None,
                     border: None,
+                    shield: None,
+                    quit_asked: false,
                 });
                 // Esc is the run's from here on; Enter once its bar shows.
                 self.sync_key_routing();
@@ -220,6 +235,12 @@ impl App {
             return;
         };
         let renderer = overlay.renderer();
+        // Made before the bar, so that the bar lies above it. Without it the run goes on:
+        // what the page shows under a resting pointer is then waited out as a cover.
+        let take_over = session.teller();
+        let shield = ScrollShield::new(crop, move || take_over(Control::UserScrolled))
+            .map_err(|e| warn!("scroll: no pointer shield: {e}"))
+            .ok();
         let tell = session.teller();
         match ScrollBar::show(
             &renderer,
@@ -234,7 +255,14 @@ impl App {
                 });
             },
         ) {
-            Ok(bar) => running.bar = Some(bar),
+            Ok(bar) => {
+                running.bar = Some(bar);
+                // Up from the start: Facet scrolls first.
+                if let Some(shield) = &shield {
+                    shield.set(true);
+                }
+                running.shield = shield;
+            }
             Err(e) => {
                 // Without its bar a run could not be seen, paused or finished by the
                 // mouse: it ends here, and says so.
@@ -283,6 +311,10 @@ impl App {
                 total,
             } => {
                 debug!(height, ?mode, top, total, "scroll: progress");
+                // The page does not see the pointer while Facet scrolls; by hand it does.
+                if let Some(shield) = &running.shield {
+                    shield.set(mode == Mode::Auto);
+                }
                 if let Some(bar) = &running.bar {
                     bar.update(bar_state(height, mode, max_height));
                 }
@@ -305,6 +337,8 @@ impl App {
             }
             ScrollEvent::Ended(outcome) => {
                 running.session = None;
+                running.shield = None;
+                let quit_asked = std::mem::take(&mut running.quit_asked);
                 if let Some(bar) = &running.bar {
                     if let Some(line) = outcome.says {
                         bar.say(line);
@@ -322,10 +356,19 @@ impl App {
                 if let Some(line) = outcome.says {
                     self.show_toast(area, ToastSays::Say(ToastKind::Problem, line));
                 }
+                let kept = outcome.picture.is_some();
                 if let Some(picture) = outcome.picture
                     && let Err(e) = self.open_editor(Arc::new(picture), None, Some(area))
                 {
                     warn!("scroll: cannot open the editor: {e}");
+                }
+                if quit_asked {
+                    match after_quit_asked(kept) {
+                        Some(line) => {
+                            self.show_toast(area, ToastSays::Say(ToastKind::Problem, line));
+                        }
+                        None => self.ask_unsaved_editors(true),
+                    }
                 }
             }
         }
