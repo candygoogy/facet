@@ -1669,3 +1669,5 @@ fn a_second_window_of_the_same_program_over_the_part_is_a_cover() {
     assert_eq!(outcome.end, End::Early(Why::Covered));
     assert_eq!(outcome.says, Some(COVERED_NOTHING));
 }
+
+mod hand;

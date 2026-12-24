@@ -16,10 +16,12 @@ use snip_capture::scroll_move::{
 };
 use snip_capture::scroll_report::{ReportError, ScrollOwner, ScrollReader, ScrollReport};
 use snip_geometry::{Bitmap, Monitor, Point, Rect, Size};
-use snip_stitch::{Guide, Step, Stitcher};
+use snip_stitch::{Guide, Part, Step, Stitcher};
 use tracing::{error, info, warn};
 use windows::Win32::Graphics::Direct3D11::ID3D11Device;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+
+use places::Places;
 
 use crate::scroll_flow::{Command, End, Input, Phase, Policy, ScrollFlow, Seen, Why};
 
@@ -72,6 +74,10 @@ const SCROLL_BAR_DIP: f32 = 17.0;
 const COVER_WAIT: Duration = Duration::from_secs(7);
 const COVER_SAY: Duration = Duration::from_secs(1);
 const COVER_GAP: Duration = Duration::from_millis(50);
+/// For how long after a scroll began the report is read between two captures, and how often,
+/// while a picture may have floated ([`places`]).
+const LOOK_FOR: Duration = Duration::from_millis(400);
+const LOOK_GAP: Duration = Duration::from_millis(10);
 
 /// What the session needs from the screen.
 pub(crate) trait Page {
@@ -362,14 +368,24 @@ pub(crate) fn run(
     let mut shown = (0u32, Mode::Auto, 0u32, 0u32);
     // Where on the page the first frame was taken.
     let mut origin: Option<f64> = None;
+    // Which pictures are the page's own ([`places`]).
+    let mut places = Places::default();
+    // When the last scroll began, the user's or Facet's.
+    let mut scrolled: Option<Instant> = None;
     let mut input = Input::Tick;
     let end = loop {
+        if input == Input::UserScrolled {
+            scrolled = Some(clock.now());
+        }
         let mut command = flow.on(run_time(clock, hidden), input);
         // The bar comes first, except before a push: the flow waits for that answer.
         if !matches!(command, Command::Push | Command::End(_))
             && let Ok(control) = controls.try_recv()
         {
             halted |= control == Control::Halt;
+            if control == Control::UserScrolled {
+                scrolled = Some(clock.now());
+            }
             command = flow.on(run_time(clock, hidden), control_input(control));
         }
         // Facet could not go on moving a page that is still there: the user scrolls it.
@@ -422,7 +438,7 @@ pub(crate) fn run(
         }
         input = match command {
             Command::End(end) => break end,
-            Command::Wait(d) => match clock.wait(d, controls) {
+            Command::Wait(d) => match look_on(page, clock, controls, &mut places, d, scrolled) {
                 Some(control) => {
                     halted |= control == Control::Halt;
                     control_input(control)
@@ -501,7 +517,7 @@ pub(crate) fn run(
                     }
                 } else {
                     let began = clock.now();
-                    let (sample, stable) = match capture(page) {
+                    let (sample, stable) = match capture(page, &mut places) {
                         Ok(captured) => captured,
                         // The app is busy: asked again for a while. That time is none of
                         // the page's, which may have stood still just as well.
@@ -616,7 +632,17 @@ pub(crate) fn run(
                 let behind = taken
                     .as_ref()
                     .filter(|t| sample.position < t.position - 0.5);
+                let floated = again.is_none()
+                    && behind.is_none()
+                    && taken
+                        .as_ref()
+                        .zip(guide.as_ref())
+                        .is_some_and(|(t, view)| places.floated(&t.guide, view));
+                if floated {
+                    info!("scroll: a picture floated over the last view and is gone");
+                }
                 let step = match (again, behind, &guide) {
+                    _ if floated => Step::Lost,
                     (Some(t), _, _) => Step::Accepted(t.offset),
                     (None, _, None) => Step::Invalid,
                     (None, Some(t), Some(guide)) => {
@@ -656,6 +682,7 @@ pub(crate) fn run(
                             origin = Some(sample.position);
                         }
                         if new && let Some(guide) = guide {
+                            places.joined(&guide, height, taken.is_none());
                             taken = Some(Joined {
                                 position: sample.position,
                                 offset,
@@ -682,6 +709,7 @@ pub(crate) fn run(
                 }
             }
             Command::ScrollTo(target) => {
+                scrolled = Some(clock.now());
                 // The flow moves on with pictures still blank only when their time is
                 // over: what showed whole is taken as it is before it leaves the view.
                 if !stitcher.pending_media().is_empty() {
@@ -831,8 +859,9 @@ fn control_input(control: Control) -> Input {
     }
 }
 
-/// A frame between two reads, and whether the two reads agree.
-fn capture(page: &mut dyn Page) -> Result<(Sample, bool), Fail> {
+/// A frame between two reads, and whether the two reads agree. Both reads tell `places`
+/// where the page's pictures are.
+fn capture(page: &mut dyn Page, places: &mut Places) -> Result<(Sample, bool), Fail> {
     let before = read(page)?;
     let frame = page.frame().ok_or(Fail::Gone)?;
     let after = read(page)?;
@@ -840,6 +869,9 @@ fn capture(page: &mut dyn Page) -> Result<(Sample, bool), Fail> {
         return Err(Fail::Gone);
     };
     let stable = before.same_as(&after);
+    let crop = page.crop();
+    note(places, &before, crop);
+    note(places, &after, crop);
     Ok((
         Sample {
             report: before,
@@ -849,6 +881,48 @@ fn capture(page: &mut dyn Page) -> Result<(Sample, bool), Fail> {
         },
         stable,
     ))
+}
+
+/// Tells `places` where the pictures are in one report, relative to `crop`.
+fn note(places: &mut Places, report: &ScrollReport, crop: Rect) {
+    let Some(at) = report.position() else {
+        return;
+    };
+    let pictures = report.parts.iter().filter(|p| p.media).map(|p| Part {
+        id: p.id,
+        x: p.rect.left - crop.left..p.rect.right - crop.left,
+        y: p.rect.top - crop.top..p.rect.bottom - crop.top,
+        media: true,
+    });
+    places.note(at, &pictures.collect::<Vec<_>>(), !report.truncated);
+}
+
+/// Waits up to `d` for the bar. While a picture may have floated, for a moment after a
+/// scroll began (`scrolled`), it reads the report meanwhile: a scroll can be over before the
+/// next capture, and only a report on the way shows which pictures move with the page.
+fn look_on(
+    page: &mut dyn Page,
+    clock: &mut dyn Clock,
+    controls: &Receiver<Control>,
+    places: &mut Places,
+    d: Duration,
+    scrolled: Option<Instant>,
+) -> Option<Control> {
+    let until = clock.now() + d;
+    loop {
+        let now = clock.now();
+        let left = until.saturating_duration_since(now);
+        let looks = places.in_doubt() && scrolled.is_some_and(|s| now < s + LOOK_FOR);
+        if left <= LOOK_GAP || !looks {
+            return clock.wait(left, controls);
+        }
+        if let Some(control) = clock.wait(LOOK_GAP, controls) {
+            return Some(control);
+        }
+        if let Ok(report) = page.read() {
+            note(places, &report, page.crop());
+        }
+    }
 }
 
 /// One report; a read the app did not answer in time is tried once more.
@@ -1310,6 +1384,8 @@ fn live_with<F: FrameSource>(
     );
     outcome
 }
+
+mod places;
 
 #[cfg(test)]
 mod hidden;

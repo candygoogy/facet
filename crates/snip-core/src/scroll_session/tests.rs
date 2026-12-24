@@ -1372,3 +1372,5 @@ fn a_report_that_reaches_the_end_after_the_picture_did_ends_at_the_bottom() {
         assert_eq!(picture_of(ran, &page), 2000, "{late} ms late");
     }
 }
+
+mod vanish;
