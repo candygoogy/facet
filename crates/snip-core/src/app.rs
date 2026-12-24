@@ -8187,6 +8187,8 @@ impl App {
     /// picture's; the editor (`editor`, if still open) says so.
     fn on_large_editor_pin(&mut self, editor: Option<isize>, bitmap: Bitmap, centre: Point) {
         if !self.settings.screenshots.pins {
+            // As the pins already open, which went with the setting: but not without a word.
+            self.editor_pin_failed(editor, &"pins were turned off meanwhile");
             return;
         }
         let Some(renderer) = self.renderer.clone() else {
@@ -12459,6 +12461,32 @@ mod tests {
             std::thread::sleep(Duration::from_micros(500));
         }
         assert!(app.pin_flattens.is_empty(), "never given up");
+        assert_eq!(app.pin_count(), 0);
+        assert_eq!(
+            app.editors[0].toast().as_deref(),
+            Some("Couldn\u{2019}t pin that image")
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pins turned off while a large pin was being made: its editor says it was not pinned.
+    #[test]
+    fn a_large_pin_made_after_pins_were_turned_off_says_so() {
+        let dir = app_test_path("large-pin-off");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = headless_app(&dir);
+        app.settings.screenshots.pins = false;
+        let picture = Bitmap::new(snip_geometry::Size { w: 200, h: 100 });
+        let options = EditorOptions {
+            show: false,
+            auto_copy: false,
+            ..EditorOptions::default()
+        };
+        let editor = Editor::open_with(Arc::new(picture.clone()), None, options).unwrap();
+        let hwnd = editor.hwnd();
+        app.editors.push(editor);
+        app.on_large_editor_pin(Some(hwnd), picture, Point { x: 0, y: 0 });
         assert_eq!(app.pin_count(), 0);
         assert_eq!(
             app.editors[0].toast().as_deref(),
