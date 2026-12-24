@@ -44,6 +44,7 @@ pub(crate) const HALTED: &str =
 pub(crate) const FAILED: &str = "Something went wrong while scrolling. Nothing was kept";
 pub(crate) const QUIT_HELD: &str = "Kept the scrolling capture. Quit again to close Facet";
 pub(crate) const COVER_WAITING: &str = "Another window is in the way. Waiting for it to go";
+pub(crate) const KEY_WAITING: &str = "Ctrl or Shift is held down. Waiting for you to let go";
 pub(crate) const COVERED: &str = "Another window stayed in the way. Kept the part before it";
 pub(crate) const COVERED_NOTHING: &str = "Another window stayed in the way. Nothing was captured";
 pub(crate) const GONE: &str = "Couldn\u{2019}t read the part any more. Kept the part before it";
@@ -324,8 +325,12 @@ pub(crate) fn run(
     // How long another window has lain over the part so far ([`run_time`]).
     let mut hidden = Duration::ZERO;
     // A move that could not be sent because another window lay over every place of the
-    // picked window to aim at: sent as soon as one is free.
+    // picked window to aim at, or because the user holds a key that changes what a wheel
+    // turn does: sent as soon as that is over.
     let mut held: Option<f64> = None;
+    // Since when such a key has held the move back, and whether that was said.
+    let mut key_since: Option<Instant> = None;
+    let mut told_key = false;
     let mut flow = ScrollFlow::new(Policy::new(height), options.auto, clock.now());
     let mut mover: Option<Mover> = None;
     let mut last: Option<Sample> = None;
@@ -366,6 +371,7 @@ pub(crate) fn run(
         // still held back is not made.
         if flow.phase() != Phase::Auto {
             held = None;
+            key_since = None;
             if let Some(m) = mover.as_mut() {
                 m.forget();
             }
@@ -416,21 +422,46 @@ pub(crate) fn run(
                 // A move that was held back goes first, when a place to aim at is free.
                 let mut blocked = false;
                 let mut refused = None;
+                let mut key = false;
                 if let Some(target) = held.take() {
                     match move_page(page, &mut mover, last.as_ref(), target, height, true) {
                         Ok(()) => {}
-                        Err(MoveError::Covered) => {
+                        Err(why @ (MoveError::Covered | MoveError::KeyHeld)) => {
                             held = Some(target);
                             blocked = true;
+                            key = why == MoveError::KeyHeld;
                         }
                         Err(why) => refused = Some(why),
                     }
+                }
+                if !key {
+                    key_since = None;
+                    told_key = false;
                 }
                 if let Some(why) = refused {
                     // Facet can't move this part: the user can, and the run goes on.
                     info!(?why, "scroll: no automatic move; by hand from here");
                     emit(ScrollEvent::Say(cannot_move(why)));
                     Input::UserScrolled
+                } else if key && !page.covered() {
+                    // The user holds Ctrl or Shift for something else. The run waits until
+                    // the key is up, however long that is, and says so after a moment.
+                    let now = clock.now();
+                    let since = *key_since.get_or_insert(now);
+                    if now.duration_since(since) >= COVER_SAY && !told_key {
+                        told_key = true;
+                        emit(ScrollEvent::Say(KEY_WAITING));
+                    }
+                    covered_since = None;
+                    let heard = clock.wait(COVER_GAP, controls);
+                    hidden += clock.now().duration_since(now);
+                    match heard {
+                        Some(control) => {
+                            halted |= control == Control::Halt;
+                            control_input(control)
+                        }
+                        None => Input::Tick,
+                    }
                 } else if blocked || page.covered() {
                     // No frame is looked at while another window lies over the part (a
                     // notification, a pop-up, another window of the same program): it would
@@ -616,8 +647,9 @@ pub(crate) fn run(
                     Ok(()) => Input::Tick,
                     // Another window lies over every place of the picked window a wheel
                     // message could go to: nothing is sent to anything else. Held until a
-                    // place is free; the capture step waits as for any cover.
-                    Err(MoveError::Covered) => {
+                    // place is free; the capture step waits as for any cover. The same
+                    // while a key is down that would turn the step into a zoom.
+                    Err(MoveError::Covered | MoveError::KeyHeld) => {
                         held = Some(target);
                         Input::Tick
                     }

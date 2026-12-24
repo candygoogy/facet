@@ -830,7 +830,14 @@ fn a_real_page_scrolls_into_one_picture() {
     // The page's own rows without its fixed parts, against the whole picture.
     // The page's view begins at the part's top left corner, which is the crop's when the
     // whole window is picked, as here: the page's own numbers are the crop's.
-    let fixed = said_by_page.fixed.clone();
+    // A box's shadow reaches past the box the page reports (`SCROLL_SHADOW=<px>`): it may
+    // show where the box may, and nowhere else.
+    let shadow: i64 = setting("SCROLL_SHADOW", "0").parse().expect("pixels");
+    let fixed: Vec<_> = said_by_page
+        .fixed
+        .iter()
+        .map(|b| (b.0 - shadow, b.1 - shadow, b.2 + shadow, b.3 + shadow))
+        .collect();
     println!("{name}: fixed parts, in the crop: {fixed:?}");
     drop(edge);
     let reference =

@@ -37,7 +37,8 @@ use windows::Win32::Graphics::Dwm::{
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
+    GetAsyncKeyState, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
+    VK_CONTROL, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     FindWindowExW, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetCursorPos,
@@ -97,6 +98,9 @@ pub enum MoveError {
     /// Another window lies over every place of the picked window a wheel message could be
     /// aimed at: nothing is sent, as nothing is looked at while the part is covered.
     Covered,
+    /// Ctrl or Shift is held down: a wheel turn would zoom the page or move it sideways.
+    /// Nothing is sent until the key is up ([`wheel_key_held`]).
+    KeyHeld,
 }
 
 /// What the session does for one move.
@@ -246,6 +250,16 @@ impl Mover {
     }
 }
 
+/// Whether Ctrl or Shift is held down now, with or without the focus. A wheel message says
+/// which keys are down, but a browser asks the keyboard as well: with Ctrl held for
+/// something else, a notch of Facet's zooms the page, and with Shift it moves it sideways.
+fn wheel_key_held() -> bool {
+    [VK_CONTROL, VK_SHIFT]
+        .iter()
+        // SAFETY: a plain query.
+        .any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0)
+}
+
 /// Sends wheel notches to the part.
 pub trait Wheel {
     /// `notches` above zero scrolls down, below zero up.
@@ -326,6 +340,9 @@ impl Wheel for MessageWheel {
         if !self.window.shows_at(self.point) {
             return Err(MoveError::Covered);
         }
+        if wheel_key_held() {
+            return Err(MoveError::KeyHeld);
+        }
         // A message holds at most 273 notches (a 16-bit turn); the mover sends far fewer.
         let (wparam, lparam) = wheel_params(notches, self.point);
         // SAFETY: posting to a window handle is safe even when the window is gone.
@@ -366,6 +383,9 @@ impl Wheel for InputWheel {
             || !self.part.contains(Point { x: at.x, y: at.y })
         {
             return Err(MoveError::PointerOutside);
+        }
+        if wheel_key_held() {
+            return Err(MoveError::KeyHeld);
         }
         let input = INPUT {
             r#type: INPUT_MOUSE,

@@ -66,6 +66,8 @@ struct Fake {
     covered_frames: usize,
     /// Something on the page never stands still (and nothing says that it is a picture).
     restless: bool,
+    /// The user holds Ctrl from the first to the second moment.
+    ctrl: Option<(Instant, Instant)>,
 }
 
 impl Fake {
@@ -104,6 +106,7 @@ impl Fake {
             cover_since: None,
             covered_frames: 0,
             restless: false,
+            ctrl: None,
         }
     }
 
@@ -255,6 +258,13 @@ impl Page for Fake {
             return Err(MoveError::Denied);
         }
         let now = self.now.get();
+        if matches!(plan, Plan::Wheel(_))
+            && self
+                .ctrl
+                .is_some_and(|(from, to)| (from..to).contains(&now))
+        {
+            return Err(MoveError::KeyHeld);
+        }
         self.plans.push((now.duration_since(self.start), plan));
         let from = report.position().unwrap_or(self.position);
         self.moving = Some(match plan {
@@ -1249,4 +1259,22 @@ fn the_wait_for_the_timing_ends_with_esc_or_with_its_thread() {
     assert!(!part_found(&timing, &controls), "Esc was not heard");
     drop(tx);
     assert!(part_found(&timing, &controls), "the run goes on without it");
+}
+
+/// Ctrl held down for something else while Facet scrolls (a browser would zoom the page on
+/// the next notch, and one in the page set did): no notch goes out until it is up, however
+/// long that takes. The run says what it waits for and goes on by itself.
+#[test]
+fn a_key_that_changes_the_wheel_is_waited_out_however_long_it_is_held() {
+    let now = clock();
+    let mut page = Fake::new(2000, &now, 2000);
+    let held = now.get() + Duration::from_millis(1500);
+    page.ctrl = Some((held, held + Duration::from_secs(20)));
+    // Done only for a run that would otherwise wait for the user for ever.
+    let ran = go(&mut page, &[(90_000, Control::Done)], true, 30_000);
+    assert_eq!(ran.outcome.end, End::Bottom);
+    assert_eq!(ran.outcome.says, None);
+    assert_eq!(ran.events, [KEY_WAITING]);
+    assert_eq!(ran.modes, [Mode::Auto], "the page stays Facet's to scroll");
+    assert_eq!(picture_of(ran, &page), 2000);
 }
