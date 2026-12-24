@@ -360,38 +360,98 @@ impl Obscured {
 /// rounding of a step adds up to half a pixel and a block ends a row late.
 const STRETCH: i32 = 1024;
 
-/// The drawings that blow `used` pixels, one a block, up over `dest`, for the part `inner`:
-/// what each shows, where it goes and from which pixels, all in whole blocks. Each reaches a
-/// block past what it shows, so that no edge is drawn softened at a zoom.
-fn stretches(dest: Rect, used: Size, inner: Rect) -> Vec<(Rect, D2D_RECT_F, D2D_RECT_F)> {
-    let n = (dest.width() / used.w.max(1)).max(1) as i32;
-    let step = (STRETCH / n).max(1);
-    let (cols, rows) = (used.w as i32, used.h as i32);
+/// The most target pixels of one drawing where the pixels' centres are not all half a pixel
+/// from the blocks' edges (at a zoom, or moved by part of a pixel), for the same reason.
+const STRETCH_ZOOMED: f32 = 512.0;
+
+/// How near a pixel's centre may come to a block's edge, in blocks, before the renderer can
+/// take the block past it: a graphics card finds its place in a bitmap to 1/256 of a pixel,
+/// and the software renderer strays as far over [`STRETCH_ZOOMED`].
+const NEAR_EDGE: f64 = 1.0 / 256.0;
+
+/// Part of a row or column of blocks blown up by one drawing: what it shows and where it
+/// goes, in picture pixels, and the blocks it takes, each from and to.
+type Span = [(f32, f32); 3];
+
+/// The drawings that blow the `count` blocks of side `n` from `start` on up along one axis,
+/// for the part `inner`, the target at `scale` and `offset`. Each reaches a block past what
+/// it shows, so that no edge is drawn softened at a zoom, and is moved by [`NEAR_EDGE`] when
+/// that keeps all pixels' centres clear of its edges. When it does not, those pixels come
+/// after it, each from its own block alone, as do the ones along the outer edges, which
+/// nothing past them keeps from being drawn softened.
+fn spans(
+    (start, n, count): (i32, i32, i32),
+    inner: (i32, i32),
+    (scale, offset): (f32, f32),
+) -> Vec<Span> {
+    let long = if scale == 1.0 && offset.fract() == 0.0 {
+        STRETCH
+    } else {
+        STRETCH.min((STRETCH_ZOOMED / scale) as i32)
+    };
+    let step = (long / n).max(1);
+    let (scale, offset) = (f64::from(scale), f64::from(offset));
+    let near = NEAR_EDGE * f64::from(n) * scale;
+    let place = |block: i32| (start + block * n) as f32;
+    let picture = |target: i32| ((f64::from(target) - offset) / scale) as f32;
+    // Where an edge is, counted from the centre of the target's first pixel; and the pixels
+    // whose centres are within `reach` of a place.
+    let at = |edge: i32| f64::from(start + edge * n) * scale + offset - 0.5;
+    let close = |at: f64, reach: f64| (at - reach).ceil() as i32..=(at + reach).floor() as i32;
     let mut out = Vec::new();
-    for row in (0..rows).step_by(step as usize) {
-        for col in (0..cols).step_by(step as usize) {
-            let place = |c0: i32, r0: i32, c1: i32, r1: i32| Rect {
-                left: dest.left + c0 * n,
-                top: dest.top + r0 * n,
-                right: dest.left + c1 * n,
-                bottom: dest.top + r1 * n,
+    for first in (0..count).step_by(step as usize) {
+        let end = (first + step).min(count);
+        let shown = |from: f32, to: f32| {
+            let from = from.max(place(first)).max(inner.0 as f32);
+            let to = to.min(place(end)).min(inner.1 as f32);
+            (from < to).then_some((from, to))
+        };
+        let Some(all) = shown(f32::MIN, f32::MAX) else {
+            continue;
+        };
+        let clear = [0.0, -1.001 * near, 1.001 * near].into_iter().find(|by| {
+            (first.max(1)..=end.min(count - 1)).all(|e| close(at(e) + by, near).is_empty())
+        });
+        let by = (clear.unwrap_or(0.0) / scale) as f32;
+        let (a, b) = ((first - 1).max(0), (end + 1).min(count));
+        out.push([all, (place(a) + by, place(b) + by), (a as f32, b as f32)]);
+        for edge in first..=end {
+            let reach = match (edge == 0 || edge == count, clear) {
+                (true, _) => 0.5 + near,
+                (false, None) => near,
+                (false, Some(_)) => continue,
             };
-            let (c1, r1) = ((col + step).min(cols), (row + step).min(rows));
-            let Some(shown) = place(col, row, c1, r1).intersect(&inner) else {
-                continue;
-            };
-            let (c0, r0) = ((col - 1).max(0), (row - 1).max(0));
-            let (c1, r1) = ((c1 + 1).min(cols), (r1 + 1).min(rows));
-            let src = D2D_RECT_F {
-                left: c0 as f32,
-                top: r0 as f32,
-                right: c1 as f32,
-                bottom: r1 as f32,
-            };
-            out.push((shown, rect(RectF::from(place(c0, r0, c1, r1))), src));
+            for px in close(at(edge), reach) {
+                let block = (edge - i32::from(f64::from(px) < at(edge))).clamp(0, count - 1);
+                if let Some(shown) = shown(picture(px), picture(px + 1)) {
+                    let dest = (picture(px - 1), picture(px + 2));
+                    out.push([shown, dest, (block as f32, (block + 1) as f32)]);
+                }
+            }
         }
     }
     out
+}
+
+/// The drawings that blow `used` pixels, one a block, up over `dest`, for the part `inner`,
+/// under the painter's transform `m`: what each shows, where it goes and from which pixels.
+/// In this order: where two overlap, the later one is right.
+fn stretches(dest: Rect, used: Size, inner: Rect, m: &[f32; 6]) -> Vec<[RectF; 3]> {
+    let n = (dest.width() / used.w.max(1)).max(1) as i32;
+    let across = (dest.left, n, used.w as i32);
+    let across = spans(across, (inner.left, inner.right), (m[0], m[4]));
+    let down = (dest.top, n, used.h as i32);
+    let down = spans(down, (inner.top, inner.bottom), (m[3], m[5]));
+    let both = |x: (f32, f32), y: (f32, f32)| RectF {
+        left: x.0,
+        top: y.0,
+        right: x.1,
+        bottom: y.1,
+    };
+    down.iter()
+        .flat_map(|y| across.iter().map(move |x| (x, y)))
+        .map(|(x, y)| [0, 1, 2].map(|i| both(x[i], y[i])))
+        .collect()
 }
 
 /// The picture pixels `b` covers: its rectangle rounded outwards. `None` when empty.
@@ -1110,25 +1170,25 @@ impl Painter<'_> {
         } else {
             D2D1_INTERPOLATION_MODE_LINEAR
         };
-        let src = D2D_RECT_F {
+        let src = RectF {
             left: 0.0,
             top: 0.0,
             right: o.used.w as f32,
             bottom: o.used.h as f32,
         };
-        let dest = rect(RectF::from(o.dest));
         let bitmap = o.bitmap.clone();
         let inner = match o.feather {
             Some((b, _)) => o.shown.intersect(&b),
             None => Some(o.shown),
         };
         let stretches = match inner {
-            Some(inner) if o.blocks => stretches(o.dest, o.used, inner),
-            Some(inner) => vec![(inner, dest, src)],
+            Some(inner) if o.blocks => stretches(o.dest, o.used, inner, &m),
+            Some(inner) => vec![[RectF::from(inner), RectF::from(o.dest), src]],
             None => Vec::new(),
         };
-        for (shown, dest, src) in stretches {
-            self.clip(RectF::from(shown), |p| {
+        for [shown, dest, src] in stretches {
+            let (dest, src) = (rect(dest), rect(src));
+            self.clip(shown, |p| {
                 // SAFETY: drawing a bitmap of this device, not the target, between BeginDraw
                 // and EndDraw.
                 unsafe {

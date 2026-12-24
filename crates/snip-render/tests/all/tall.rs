@@ -754,6 +754,98 @@ fn frame(r: &Renderer, picture: &Bitmap, d: &Document, zoom: f32, offset: f32) -
 }
 
 #[test]
+fn a_pixelation_shows_each_block_to_its_edge_at_any_zoom() {
+    // Single pixels of black and white, tinted by row and by column: every block has a mean
+    // of its own near the middle, and a pixel of the picture showing through would be far off.
+    let size = Size { w: 700, h: 9000 };
+    let mut picture = Bitmap::new(size);
+    for (i, px) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (i as u32 % size.w, i as u32 / size.w);
+        let white = ((x + y) % 2) as u8 * 200;
+        *px = [
+            white + (y / 9 % 56) as u8,
+            white + (x / 9 % 56) as u8,
+            white,
+            255,
+        ];
+    }
+    let view = Size { w: 640, h: 700 };
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        let image = r.image(&picture).unwrap();
+        let backing = snip_render::Backing {
+            image: &image,
+            origin: Point { x: 0, y: 0 },
+        };
+        for strength in [1u8, 3, 5, 7, 8, 9, 10] {
+            let mut d = Document::new(size);
+            d.add(blur(
+                BlurLook::Pixelate,
+                strength,
+                21.0,
+                40.0,
+                645.0,
+                8990.0,
+            ));
+            // As exported: each block its mean.
+            let whole = Region::Rect(rect(0, 0, 700, 9000));
+            let flat = flatten(&r, &picture, &d, Point { x: 0, y: 0 }, &whole).unwrap();
+            // The box's corners, and rows on both sides of an edge between two pieces.
+            for (zoom, part, row) in [
+                (0.125f32, 0.13f32, 3600.0f32),
+                (0.25, 0.63, 0.0),
+                (1.0, 0.5, 20.0),
+                (1.33, 0.21, 0.0),
+                (0.3, 0.37, 3000.0),
+                (1.0, 0.37, 3800.0),
+                (1.0, 0.0, 3800.0),
+                (1.5, 0.0, 3900.0),
+                (1.75, 0.63, 3900.0),
+                (2.5, 0.13, 4000.0),
+                (8.0, 0.13, 4050.0),
+            ] {
+                let offset = PointF {
+                    x: part - (10.0 * zoom).floor(),
+                    y: part - (row * zoom).floor(),
+                };
+                let at = snip_render::ViewTransform {
+                    scale: zoom,
+                    offset,
+                };
+                let got = paint_offscreen(&r, view, |p| {
+                    snip_render::paint_document(p, Some(&backing), &d, None, None, at);
+                });
+                // The box's pixel at each target pixel's centre; none past the box, or for a
+                // centre between two pixels, where either is right.
+                let under = |t: u32, offset: f32, from: f64, to: f64| {
+                    let at = (f64::from(t) + 0.5 - f64::from(offset)) / f64::from(zoom);
+                    let clear = (at - at.round()).abs() * f64::from(zoom) > 0.005;
+                    (clear && at > from && at < to).then_some(at as u32)
+                };
+                let cols: Vec<(usize, usize)> = (0..view.w)
+                    .filter_map(|x| Some((x as usize, under(x, offset.x, 21.0, 645.0)? as usize)))
+                    .collect();
+                let (is, want) = (got.bgra.as_chunks::<4>().0, flat.bgra.as_chunks::<4>().0);
+                for y in 0..view.h {
+                    let Some(row) = under(y, offset.y, 40.0, 8990.0) else {
+                        continue;
+                    };
+                    let is = &is[(y * view.w) as usize..][..view.w as usize];
+                    let want = &want[(row * size.w) as usize..][..size.w as usize];
+                    for &(x, col) in &cols {
+                        let (is, want) = (is[x], want[col]);
+                        assert!(
+                            is == want || is.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 1),
+                            "{backend:?} {strength}, {zoom} + {part}: {is:?} at {x},{y}, not {want:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn nothing_shows_through_between_the_pieces_of_a_long_blur_at_any_zoom() {
     // White, with a black mark 12 rows high on each edge between pieces: hidden it is a grey
     // smear, and any row showing through between two pieces would be far darker.
