@@ -816,6 +816,9 @@ struct State {
     /// For tests: making the flattened picture fails, as a graphics error makes it.
     #[cfg(test)]
     fail_flatten: bool,
+    /// For tests: a picture on its way back from the graphics card is not ready yet.
+    #[cfg(test)]
+    hold_read_back: bool,
     /// For tests: a background save waits for this before it encodes.
     #[cfg(test)]
     save_gate: Option<std::sync::mpsc::Receiver<()>>,
@@ -1319,6 +1322,8 @@ impl Editor {
             lose_paints: (0, 0),
             #[cfg(test)]
             fail_flatten: false,
+            #[cfg(test)]
+            hold_read_back: false,
             #[cfg(test)]
             save_gate: None,
             #[cfg(test)]
@@ -4536,6 +4541,10 @@ impl State {
     /// Takes the automatic copy's picture once the graphics card has copied it back, never
     /// waiting, and hands it to the clipboard's thread.
     fn poll_copy(&mut self) {
+        #[cfg(test)]
+        if self.hold_read_back {
+            return;
+        }
         let Some(f) = &mut self.copy_back else {
             return;
         };
@@ -9200,6 +9209,8 @@ mod tests {
                 if readback {
                     s.fire_held_copy(true);
                     assert!(s.copy_back.is_some());
+                    // Not ready before the text is copied: it would rightly go out first.
+                    s.hold_read_back = true;
                 }
                 s.markup.copy_caption = record_copy;
                 s.auto.note(Effect::Changed);
@@ -9207,6 +9218,7 @@ mod tests {
             ctrl(if readback { 0x58 } else { 0x43 });
             assert_eq!(copied(), ["A"]);
             let mut s = e.state.borrow_mut();
+            s.hold_read_back = false;
             s.fire_held_copy(true);
             s.poll_copy();
             assert!(!s.copy_due && s.copy_back.is_none() && pictures().is_empty());
@@ -9670,7 +9682,9 @@ mod tests {
         let hwnd = e.state.borrow().hwnd;
         // SAFETY: a plain query on our window.
         let now = unsafe { GetDpiForWindow(hwnd) };
-        let dpi = if now == 192 { 144 } else { 192 };
+        // A larger scale: the frame keeps the present one's size here, and at a smaller scale
+        // that would take a few pixels of the least size.
+        let dpi = now + 48;
         // Far smaller than the least size.
         let mut suggested = RECT {
             left: 0,
