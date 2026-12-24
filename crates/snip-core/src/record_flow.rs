@@ -815,15 +815,20 @@ impl Recorder {
     /// as it comes.
     pub(crate) fn on_state(&mut self, state: RecState) -> Vec<Ending> {
         let mut shown = Vec::new();
+        let mut earlier = false;
         if let RecState::Finished { path, .. } = &state {
             if self.told.as_ref() == Some(path) {
                 info!("record: that clip was told of already");
                 return shown;
             }
             self.told = Some(path.clone());
+            // Neither the clip this Core asked for nor the end of a recording it took over:
+            // nothing of a job under way changes.
+            earlier = self.taken.as_ref().map_or(!self.active(), |t| t != path);
         }
+        let other = earlier && self.active();
         self.asked = false;
-        if state != RecState::Idle {
+        if !other && state != RecState::Idle {
             self.unreported = None;
             self.unsure = false;
         }
@@ -857,12 +862,16 @@ impl Recorder {
                 opened,
             } => {
                 info!(duration_ms, ?stopped, without_sound, "record: clip saved");
-                // Neither the clip this Core asked for nor the end of a recording it took
-                // over: that one ended before this Core started.
-                let ours = self.taken.take().map(|t| t == path);
-                let earlier = !ours.unwrap_or(self.active());
+                let quiet_game = self.quiet_game;
+                let (mut asked, mut copy_saved) = (None, false);
+                if !earlier {
+                    self.taken = None;
+                    asked = self.thumbnail.take();
+                    copy_saved = std::mem::take(&mut self.copy_saved);
+                    self.quiet_game = false;
+                    self.phase = Phase::Idle;
+                }
                 // Only the file Core named is read for the notification's picture.
-                let asked = self.thumbnail.take();
                 let thumbnail = thumbnail.filter(|t| {
                     let ours = asked.as_ref() == Some(t);
                     if !ours {
@@ -870,9 +879,6 @@ impl Recorder {
                     }
                     ours
                 });
-                let quiet_game = std::mem::take(&mut self.quiet_game);
-                let copy_saved = std::mem::take(&mut self.copy_saved);
-                self.phase = Phase::Idle;
                 // Auto-save off (without game_always_save): the clip sits in the temporary
                 // folder. Copy it to the clipboard at once only when the helper did not open
                 // the clip window for review; when the clip window opened, leave the
@@ -2172,6 +2178,69 @@ mod tests {
             mic: MicState::Off,
         });
         assert!(!r.counting_down());
+    }
+
+    /// A clip of an earlier run told of late, while this Core's own job starts: its notice
+    /// shows, nothing is copied, and the job keeps what it is and its own copy.
+    #[test]
+    fn a_late_clip_of_an_earlier_run_leaves_the_current_job_alone() {
+        let dir = record_path("late-earlier");
+        let _ = std::fs::remove_dir_all(&dir);
+        let finished = |path: &Path, thumbnail: Option<PathBuf>| RecState::Finished {
+            path: path.to_path_buf(),
+            duration_ms: 3000,
+            stopped: StopReason::User,
+            without_sound: false,
+            thumbnail,
+            opened: false,
+        };
+        for game in [true, false] {
+            let mut a = Ahead::new(&format!("late-earlier-{game}"));
+            let mut settings = Settings::default();
+            settings.recording.auto_save = false;
+            settings.recording.folder = dir.join("saved").to_string_lossy().into_owned();
+            let opts = RecordOptions {
+                quiet_game: game,
+                ..RecordOptions::default()
+            };
+            let selection = zone(r(0, 0, 1920, 1080));
+            assert_eq!(
+                a.recorder
+                    .start(&settings, &dir.join("data"), "s", selection, opts),
+                Ok(())
+            );
+            let VideoRequest::Start { job } = a.next_request() else {
+                panic!("no job sent");
+            };
+            let late = a
+                .recorder
+                .on_state(finished(&dir.join("earlier.mp4"), None));
+            assert!(
+                matches!(late.as_slice(), [Ending::Saved { .. }]),
+                "{late:?}"
+            );
+            assert!(a.recorder.active() && a.recorder.unreported.is_some());
+            let thumbnail = Some(job.thumbnail_path.clone());
+            let own = a
+                .recorder
+                .on_state(finished(&job.out_path, thumbnail.clone()));
+            assert_eq!(
+                own,
+                [
+                    Ending::Copy {
+                        path: job.out_path.clone(),
+                        temporary: !game,
+                    },
+                    Ending::Saved {
+                        path: job.out_path,
+                        thumbnail,
+                        warning: None,
+                        quiet_game: game,
+                    },
+                ]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
