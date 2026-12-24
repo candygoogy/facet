@@ -5055,7 +5055,8 @@ impl App {
                             crate::record_flow::not_copied,
                         ));
                     }
-                    let temporary = copied.is_some();
+                    let temporary =
+                        copied.is_some() || snip_ipc::is_temporary_clip(&path, &self.data_dir);
                     let screenshots = &self.settings.screenshots;
                     let note = |warning| PreviewNote::ClipSaved { warning, temporary };
                     if let Some(w) = warning
@@ -5069,7 +5070,8 @@ impl App {
                     }
                     // A clip that is neither saved nor copied has no plain notice: the
                     // toast says the copy failed.
-                    let plain_but_not_copied = copied == Some(false) && warning.is_none();
+                    let plain_but_not_copied =
+                        temporary && copied != Some(true) && warning.is_none();
                     if plain_but_not_copied {
                         continue;
                     }
@@ -5110,7 +5112,7 @@ impl App {
                         thumbnail,
                         warning,
                     };
-                    self.show_clip_notice(id, saved, copied.is_none());
+                    self.show_clip_notice(id, saved, !temporary);
                     if told {
                         untold = false;
                     }
@@ -10098,6 +10100,53 @@ mod tests {
         drop(app);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), file("blur"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A temporary clip that ended before this Core heard of its recording is told of, and
+    /// not copied: something newer may be on the clipboard. One this Core saw recording is.
+    #[test]
+    fn a_clip_of_an_earlier_run_is_told_of_and_not_copied() {
+        use snip_ipc::{MicState, RecState, StopReason};
+        for live in [false, true] {
+            let dir = app_test_path("earlier-clip");
+            let _ = std::fs::remove_dir_all(&dir);
+            // A clip's path has no `..`, as in the real data folder.
+            let dir = std::path::absolute(&dir).unwrap();
+            let copies = Rc::new(Cell::new(0));
+            let copied = Rc::clone(&copies);
+            let mut options = Options::headless(Box::new(Values::default()));
+            options.copy_file = Box::new(move |_, done| {
+                copied.set(copied.get() + 1);
+                done(Ok(()));
+            });
+            let mut app =
+                App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+            if live {
+                app.on_recording_state(RecState::Recording {
+                    elapsed_ms: 1000,
+                    mic: MicState::On,
+                });
+            }
+            let folder = snip_ipc::temporary_recordings_folder(&dir.join("data"));
+            app.on_recording_state(RecState::Finished {
+                path: folder.join("Screen Recording 2026-12-01 101112.mp4"),
+                duration_ms: 4000,
+                stopped: StopReason::User,
+                without_sound: false,
+                thumbnail: None,
+                opened: false,
+            });
+            app.run_pending();
+            assert_eq!(copies.get(), i32::from(live));
+            let (_, note) = app.clip_card().expect("its notice");
+            let PreviewNote::ClipSaved { warning, temporary } = note else {
+                panic!("another notice");
+            };
+            assert!(temporary, "nothing says it was saved");
+            assert_eq!(warning.is_none(), live);
+            drop(app);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// Pause chosen while the settings file could not be read is written once it can be,

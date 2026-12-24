@@ -81,6 +81,9 @@ pub(crate) const AUDIO_FAILED_TITLE: &str = "Problem with recording audio";
 pub(crate) const COPY_FAILED_TITLE: &str = "Couldn\u{2019}t copy to clipboard";
 pub(crate) const COPY_FAILED: &str =
     "Automatic save is turned off. Try Copy again, or open it and use Save as.";
+/// A temporary clip whose recording ended before this Core heard of it: told of, not copied.
+const EARLIER_TITLE: &str = "Your last recording is still here";
+const EARLIER: &str = "Automatic save is turned off. Open it or copy it within a day.";
 /// Top toasts.
 pub(crate) const COPIED: &str = "Copied to clipboard";
 pub(crate) const TOO_SHORT: &str = "The recording was too short to save";
@@ -854,7 +857,10 @@ impl Recorder {
                 opened,
             } => {
                 info!(duration_ms, ?stopped, without_sound, "record: clip saved");
-                self.taken = None;
+                // Neither the clip this Core asked for nor the end of a recording it took
+                // over: that one ended before this Core started.
+                let ours = self.taken.take().map(|t| t == path);
+                let earlier = !ours.unwrap_or(self.active());
                 // Only the file Core named is read for the notification's picture.
                 let asked = self.thumbnail.take();
                 let thumbnail = thumbnail.filter(|t| {
@@ -870,12 +876,13 @@ impl Recorder {
                 // Auto-save off (without game_always_save): the clip sits in the temporary
                 // folder. Copy it to the clipboard at once only when the helper did not open
                 // the clip window for review; when the clip window opened, leave the
-                // clipboard alone until the user explicitly chooses Copy.
+                // clipboard alone until the user explicitly chooses Copy. Nor one that ended
+                // before this Core started: the clipboard may hold something newer.
                 let temporary = self
                     .temporary
                     .as_ref()
                     .is_some_and(|folder| snip_ipc::clip_path_allowed(&path, folder));
-                let copied = !opened && temporary;
+                let copied = !opened && temporary && !earlier;
                 // One notice says it all: the clip's actions stay with its warning.
                 let warning = finished_warning(stopped, without_sound, temporary).map(|w| {
                     if temporary && !copied {
@@ -884,7 +891,11 @@ impl Recorder {
                         w
                     }
                 });
-                if !opened && (temporary || copy_saved) {
+                let warning = warning.or_else(|| {
+                    let untold = temporary && !opened && earlier;
+                    untold.then(|| ClipWarning::new(EARLIER_TITLE, EARLIER))
+                });
+                if copied || (!opened && !temporary && copy_saved) {
                     shown.push(Ending::Copy {
                         path: path.clone(),
                         temporary,
@@ -1678,6 +1689,7 @@ mod tests {
             crate::video_helper::folder_args(&data, Path::new("settings.toml")),
             Arc::new(|_| {}),
         );
+        let _ = r.on_state(RecState::Finishing);
         let shown = r.on_state(RecState::Finished {
             path: clip.clone(),
             duration_ms: 4000,
