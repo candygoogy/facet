@@ -345,10 +345,14 @@ impl ScrollReader {
         .map_err(|_| ReportError::Unavailable)
     }
 
-    /// Asks the part to scroll by nothing (`ScrollAmount_NoAmount` on both axes). UI
+    /// Asks the part to scroll by "no amount" (`ScrollAmount_NoAmount` on both axes). UI
     /// Automation handles it as any request to scroll, so how long the call takes tells how
-    /// long a real one would, and the part stays where it is: Edge 159 on a desktop that is
-    /// not shown held it the same two seconds as `SetScrollPercent` and did not move (r1222).
+    /// long a real one would: Edge 159 on a desktop that is not shown held it the same two
+    /// seconds as `SetScrollPercent` (r1222). A page at rest stays where it is. It is not
+    /// without effect, though: Chromium answers it by setting the page to the position its
+    /// accessibility data last knew, so a move that is under way when the call arrives is
+    /// cut short or goes back a little, and the call brings the part's window to the front
+    /// (the third look, r1222). Only for a part that nothing else moves.
     pub fn scroll_nothing(&self, owner: &ScrollOwner) -> Result<(), ReportError> {
         // SAFETY: plain COM call on the thread that made the client.
         unsafe {

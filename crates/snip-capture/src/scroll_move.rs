@@ -1,18 +1,23 @@
 //! Moving the scrolled part for the scrolling capture, three ways behind one interface.
 //!
-//! 1. [`Route::Percent`]: UI Automation's `SetScrollPercent`. Exact, no input, no pointer.
-//!    UI Automation can wait two seconds inside the call before it reaches the provider
-//!    (seen with Edge and with a WPF scroll viewer on a desktop that is not shown, r1222), so
-//!    the route is timed first, on a thread of its own, with a request that moves nothing
-//!    ([`timed_scroll`]: `Scroll` by "no amount", which waits the same two seconds), and
-//!    taken only when that call returned at once. No real move is ever made on that thread:
-//!    one that came back two seconds late would throw the page after the user had taken it.
-//!    `SetScrollPercent(-1, -1)` is no such request: Chromium takes it as "to the top"
-//!    (seen with Edge 159).
-//! 2. [`Route::WheelMessage`]: `WM_MOUSEWHEEL` posted to the part's own window. No real
+//! 1. [`Route::WheelMessage`]: `WM_MOUSEWHEEL` posted to the part's own window. No real
 //!    input: the pointer is neither read nor moved and the focus stays where it is. The
 //!    distance of one notch belongs to the app and the user's wheel setting, so the first
-//!    step sends one notch and later steps are sized from what it moved.
+//!    steps send one notch and later steps are sized from what two of them moved. The
+//!    first choice wherever the picked window takes such messages.
+//! 2. [`Route::Percent`]: UI Automation's `SetScrollPercent`. Exact, no input, no pointer,
+//!    but only for parts that nothing else moves, and only when it is fast. UI Automation
+//!    can wait two seconds inside the call before it reaches the provider (seen with Edge
+//!    and with a WPF scroll viewer on a desktop that is not shown, r1222), and any call
+//!    through the Scroll pattern brings the part's window to the front. So the route is
+//!    timed first, on a thread of its own ([`timed_scroll`]: `Scroll` by "no amount", which
+//!    waits the same two seconds), and taken only when that call returned at once.
+//!    That timing call is not harmless either, which is why it is not made where wheel
+//!    messages work: Chromium answers "no amount" by putting the page where its
+//!    accessibility data last knew it, so a move under way is cut short or goes back a
+//!    little (the third look, r1222). And `SetScrollPercent(-1, -1)` is taken as "to the
+//!    top" (seen with Edge 159). A call under way cannot be called back: when the run ends
+//!    or the user takes the page within its two seconds, it still arrives.
 //! 3. [`Route::WheelInput`]: real wheel input, for parts that take neither. Off unless the
 //!    caller allows it, and only while the pointer rests inside the part: Facet never moves
 //!    the pointer.
@@ -35,7 +40,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowExW, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetCursorPos,
+    FindWindowExW, GA_ROOT, GA_ROOTOWNER, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetCursorPos,
     GetWindowDisplayAffinity, GetWindowLongPtrW, GetWindowThreadProcessId, IsIconic,
     IsWindowVisible, PostMessageW, WDA_EXCLUDEFROMCAPTURE, WM_MOUSEWHEEL, WS_EX_TRANSPARENT,
     WindowFromPoint,
@@ -106,7 +111,10 @@ pub enum Plan {
 /// What is known of the percent route in this run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Percent {
-    /// The timing call ([`timed_scroll`]) has not returned, or was never made.
+    /// Not timed and not to be used: wheel messages move this part, and the timing call
+    /// would disturb it.
+    NotTimed,
+    /// The timing call ([`timed_scroll`]) has not returned.
     Trying,
     /// How long the timing call took.
     Took(Duration),
@@ -123,22 +131,26 @@ pub struct Routes {
     pub wheel_input: bool,
 }
 
-/// The first way that can be used, in the order exact, no input, input. The percent route
-/// is taken only when its timing call returned within [`PERCENT_FAST`]; while that call has
-/// not returned it counts as slow.
+/// The first way that can be used: wheel messages where the part's window takes them; else
+/// the exact route, when its timing call returned within [`PERCENT_FAST`] (while that call
+/// has not returned it counts as slow); else real wheel input, where allowed.
 pub fn choose(routes: Routes) -> Option<Route> {
+    if routes.wheel_message {
+        return Some(Route::WheelMessage);
+    }
     match routes.percent {
         Percent::Took(d) if d <= PERCENT_FAST => Some(Route::Percent),
-        Percent::Trying | Percent::Took(_) => {
-            if routes.wheel_message {
-                Some(Route::WheelMessage)
-            } else if routes.wheel_input {
-                Some(Route::WheelInput)
-            } else {
-                None
-            }
+        Percent::NotTimed | Percent::Trying | Percent::Took(_) => {
+            routes.wheel_input.then_some(Route::WheelInput)
         }
     }
+}
+
+/// Whether the exact route is timed at all for a part with this many places a wheel
+/// message can be aimed at: only where there is none. The timing call itself disturbs a
+/// page (a move under way is cut short) and brings its window to the front.
+pub fn times_the_exact_route(wheel_places: usize) -> bool {
+    wheel_places == 0
 }
 
 /// The route in use and, for the wheel routes, what one notch moves.
@@ -381,9 +393,12 @@ impl Wheel for InputWheel {
 
 /// Times a request to scroll on the part `id` of process `pid` under `point`, on a thread
 /// of its own, and tells how long the call took when it returns, which can be two seconds
-/// later. The request scrolls by nothing ([`ScrollReader::scroll_nothing`]), so nothing
-/// moves, now or late. Nothing arrives when the part under the point is no longer that part
-/// or the call fails: the percent route is then not taken.
+/// later. The request scrolls by "no amount" ([`ScrollReader::scroll_nothing`]): a page at
+/// rest stays where it is, but the call is no secret to it (see the module's notes), so it
+/// is made only for a part that nothing else moves ([`times_the_exact_route`]), where no
+/// move of Facet's can be under way when it arrives. It cannot be called back. Nothing
+/// arrives when the part under the point is no longer that part or the call fails: the
+/// percent route is then not taken.
 pub fn timed_scroll(point: Point, id: u64, pid: u32) -> Receiver<Duration> {
     let (tx, rx) = channel();
     // Without a thread there is no answer, and the percent route is not taken.
@@ -476,9 +491,11 @@ impl PartWindow {
     /// nothing else would catch it. Left out is only what is in no frame or shows nothing:
     /// this process's own windows and any window that is left out of captures (the bar and
     /// border, a recording's control bar), windows that are not shown (hidden, minimised,
-    /// cloaked), windows the pointer goes through (`WS_EX_TRANSPARENT`: overlays that cover
-    /// the whole screen while showing nothing), and the sliver an auto-hidden taskbar keeps
-    /// at the screen's edge.
+    /// cloaked), other programs' windows the pointer goes through (`WS_EX_TRANSPARENT`:
+    /// overlays that cover the whole screen while showing nothing), and the sliver an
+    /// auto-hidden taskbar keeps at the screen's edge. A window the pointer goes through
+    /// that the picked window owns does count: a browser's address bubble and its tooltips
+    /// are such windows, and they show.
     pub fn covered(&self, crop: Rect) -> bool {
         let own = std::process::id();
         let mut after = HWND::default();
@@ -495,7 +512,7 @@ impl PartWindow {
                 return false;
             }
             after = hwnd;
-            if covers(hwnd, crop, own) {
+            if covers(hwnd, crop, own, self.root) {
                 return true;
             }
         }
@@ -503,9 +520,9 @@ impl PartWindow {
     }
 }
 
-/// Whether `hwnd`, a top-level window in front of the picked one, would show in a frame of
-/// `crop`.
-fn covers(hwnd: HWND, crop: Rect, own: u32) -> bool {
+/// Whether `hwnd`, a top-level window in front of the picked one (`root`), would show in a
+/// frame of `crop`.
+fn covers(hwnd: HWND, crop: Rect, own: u32, root: isize) -> bool {
     // SAFETY: plain window queries with live out pointers; a window that closes in between
     // makes them fail, which counts as "not there".
     unsafe {
@@ -524,7 +541,11 @@ fn covers(hwnd: HWND, crop: Rect, own: u32) -> bool {
         {
             return false;
         }
-        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0 {
+        // A window the pointer goes through shows nothing as a rule, unless it is the
+        // picked window's own (its address bubble, a tooltip).
+        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0
+            && GetAncestor(hwnd, GA_ROOTOWNER).0 as isize != root
+        {
             return false;
         }
         let mut cloaked = 0u32;
@@ -597,25 +618,33 @@ mod tests {
         Percent::Took(Duration::from_millis(ms))
     }
 
+    /// Wheel messages come first wherever the part's window takes them, and the exact
+    /// route is then neither timed nor used: its timing call cuts a move under way short
+    /// and brings the window to the front (the third look's T1). Without them the exact
+    /// route is taken only when its timing call came back fast.
     #[test]
-    fn the_percent_route_is_taken_only_when_its_timing_call_came_back_fast() {
-        assert_eq!(choose(routes(took(3), true, true)), Some(Route::Percent));
-        // Two seconds inside UI Automation, or no answer yet: wheel messages instead.
-        assert_eq!(
-            choose(routes(took(2010), true, true)),
-            Some(Route::WheelMessage)
-        );
-        assert_eq!(
-            choose(routes(Percent::Trying, true, false)),
-            Some(Route::WheelMessage)
-        );
-        // Real input comes last and only when allowed.
+    fn wheel_messages_come_first_and_the_exact_route_only_where_nothing_else_moves() {
+        for percent in [Percent::NotTimed, Percent::Trying, took(3), took(2010)] {
+            assert_eq!(
+                choose(routes(percent, true, true)),
+                Some(Route::WheelMessage)
+            );
+        }
+        assert!(!times_the_exact_route(2) && !times_the_exact_route(1));
+        assert!(times_the_exact_route(0));
+        assert_eq!(choose(routes(took(3), false, true)), Some(Route::Percent));
+        // Two seconds inside UI Automation, or no answer yet: real input, only when allowed.
         assert_eq!(
             choose(routes(Percent::Trying, false, true)),
             Some(Route::WheelInput)
         );
+        assert_eq!(
+            choose(routes(took(2010), false, true)),
+            Some(Route::WheelInput)
+        );
         assert_eq!(choose(routes(took(2010), false, false)), None);
         assert_eq!(choose(routes(Percent::Trying, false, false)), None);
+        assert_eq!(choose(routes(Percent::NotTimed, false, false)), None);
     }
 
     /// The timing call is made only on the picked part: another element, or the same

@@ -75,9 +75,16 @@ impl Fake {
             rows: rows(total),
             position: 0.0,
             moving: None,
+            // A part with a fast exact route is one that takes no wheel messages: only
+            // there is the exact route timed and used. Every other part is moved by wheel
+            // messages and never timed.
             routes: Routes {
-                percent: Percent::Trying,
-                wheel_message: true,
+                percent: if percent_ms > 150 {
+                    Percent::NotTimed
+                } else {
+                    Percent::Trying
+                },
+                wheel_message: percent_ms > 150,
                 wheel_input: false,
             },
             percent_takes: Duration::from_millis(percent_ms),
@@ -233,7 +240,7 @@ impl Page for Fake {
     }
 
     fn routes(&mut self) -> Routes {
-        if self.now.get() >= self.timed {
+        if self.routes.percent != Percent::NotTimed && self.now.get() >= self.timed {
             self.routes.percent = Percent::Took(self.percent_takes);
         }
         self.routes
@@ -1076,6 +1083,27 @@ fn a_page_that_ignores_wheel_messages_is_handed_to_the_user() {
     assert_eq!(picture_of(ran, &page), H);
 }
 
+/// By hand a cover never ends the run: the pointer is the user's, and what the page shows
+/// under it (a link's address bubble) goes when they move it. The run says what it waits
+/// for and waits until the user ends it.
+#[test]
+fn by_hand_a_cover_is_waited_out_however_long_it_stays() {
+    let now = clock();
+    let mut page = Fake::new(3000, &now, 3);
+    page.cover_since = Some(now.get() + Duration::from_millis(1500));
+    page.cover_at_end = Some(Duration::from_secs(600));
+    let ran = go(
+        &mut page,
+        &[(1000, Control::UserScrolled), (30_000, Control::Done)],
+        true,
+        30_000,
+    );
+    assert_eq!(ran.outcome.end, End::Done);
+    assert_eq!(ran.events, [COVER_WAITING]);
+    assert_eq!(ran.modes, [Mode::Auto, Mode::Hand]);
+    assert!(picture_of(ran, &page) > H);
+}
+
 /// A window that lies over the part from the start and stays: nothing is captured, and the
 /// line says why.
 #[test]
@@ -1148,6 +1176,17 @@ fn a_picture_that_stays_blank_does_not_end_the_run() {
         assert_eq!(ran.outcome.says, None, "a blank picture at {a}");
         assert_eq!(picture_of(ran, &page), 2000, "a blank picture at {a}");
     }
+}
+
+/// The line of a run the maximum height ended says that it was reached only when the
+/// picture has that many rows; a picture that ends short of it (a view that did not fit
+/// any more) says that instead.
+#[test]
+fn the_limits_line_claims_no_more_than_the_picture_has() {
+    assert_eq!(limit_line(30_000, 30_000), AT_LIMIT);
+    assert_eq!(limit_line(130, 130), AT_LIMIT);
+    assert_eq!(limit_line(107, 130), BEFORE_LIMIT);
+    assert_eq!(limit_line(0, 130), BEFORE_LIMIT);
 }
 
 /// A picture too large for memory in one piece keeps its first rows instead of nothing.

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use snip_capture::scroll_frames::MonitorFrames;
 use snip_capture::scroll_move::{
     MessageWheel, MoveError, Mover, PartWindow, Percent, Plan, Routes, Wheel, choose, timed_scroll,
+    times_the_exact_route,
 };
 use snip_capture::scroll_report::{ReportError, ScrollOwner, ScrollReader, ScrollReport};
 use snip_geometry::{Bitmap, Monitor, Point, Rect, Size};
@@ -26,6 +27,8 @@ use crate::scroll_flow::{Command, End, Input, Phase, Policy, ScrollFlow, Seen, W
 pub(crate) const NOT_OFFERED: &str = "This part can\u{2019}t be captured by scrolling";
 pub(crate) const NEAR_LIMIT: &str = "Almost at the maximum height";
 pub(crate) const AT_LIMIT: &str = "Reached the maximum height";
+pub(crate) const BEFORE_LIMIT: &str =
+    "Stopped before the maximum height: the next part would not fit";
 pub(crate) const LOST: &str = "Couldn\u{2019}t line up the next part. Kept the part before it";
 pub(crate) const CHANGED: &str = "The page changed while scrolling. Kept the part before it";
 pub(crate) const UNSETTLED: &str = "The page kept moving. Kept the part before it";
@@ -435,7 +438,10 @@ pub(crate) fn run(
                     // moment, and ends with what it has when it stays.
                     let now = clock.now();
                     let waited = now.duration_since(*covered_since.get_or_insert(now));
-                    if waited >= COVER_WAIT {
+                    // While Facet scrolls, a cover that stays ends the run. By hand the run
+                    // waits as long as the user does: the pointer is theirs, and a link's
+                    // address bubble goes when they move it.
+                    if waited >= COVER_WAIT && flow.phase() == Phase::Auto {
                         break End::Early(Why::Covered);
                     }
                     if waited >= COVER_SAY && !told_cover {
@@ -576,8 +582,9 @@ pub(crate) fn run(
                             });
                         }
                     }
-                    Step::Limit => joined = limit,
-                    Step::Lost | Step::Invalid => {}
+                    // The bar keeps the height that is joined: with a picture that stays at
+                    // the view's end the picture ends up to a view short of the limit.
+                    Step::Limit | Step::Lost | Step::Invalid => {}
                 }
                 if !told_near
                     && f64::from(joined) >= f64::from(limit) * NEAR_LIMIT_SHARE
@@ -686,10 +693,23 @@ pub(crate) fn run(
             Some(HALTED)
         } else if gone {
             Some(GONE)
+        } else if end == End::Limit {
+            Some(limit_line(picture.as_ref().map_or(0, |p| p.size.h), limit))
         } else {
             says(end).or(held_back.then_some(HELD_BACK))
         },
         picture,
+    }
+}
+
+/// The line for a run the maximum height ended: that it was reached, when the picture has
+/// that many rows; otherwise that the run stopped before it (the stitcher takes whole
+/// views where a picture stays at the view's end, so the last one may not have fitted).
+fn limit_line(rows: u32, limit: u32) -> &'static str {
+    if rows >= limit {
+        AT_LIMIT
+    } else {
+        BEFORE_LIMIT
     }
 }
 
@@ -1117,9 +1137,14 @@ fn live_with<F: FrameSource>(
                 .collect()
         })
         .unwrap_or_default();
-    // The exact route is timed from here, with a request that moves nothing: by the first
-    // move the run knows whether it is fast.
-    let timing = Some(timed_scroll(point, owner.id, owner.pid));
+    // Wheel messages move the part wherever its window takes them, and the exact route is
+    // then neither timed nor used: the call that times it cuts a move under way short and
+    // brings the window to the front. Only a part that nothing else moves is timed, from
+    // here, so that by the first move the run knows whether the exact route is fast. That
+    // call cannot be called back: should the run end or the user take the page within its
+    // two seconds, it still arrives (it moves nothing on a page at rest).
+    let timing =
+        times_the_exact_route(wheels.len()).then(|| timed_scroll(point, owner.id, owner.pid));
     let mut page = LivePage {
         reader,
         owner,
@@ -1130,7 +1155,11 @@ fn live_with<F: FrameSource>(
         wheel_from: None,
         wheel_moved: false,
         window,
-        percent: Percent::Trying,
+        percent: if timing.is_some() {
+            Percent::Trying
+        } else {
+            Percent::NotTimed
+        },
         timing,
     };
     info!(
