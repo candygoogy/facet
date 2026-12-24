@@ -38,6 +38,8 @@ fn facet_exe_names_itself_facet() {
         String::from_utf16_lossy(units)
     };
     assert_eq!(value("FileDescription"), "Facet");
+    assert_eq!(value("CompanyName"), "candygoogy");
+    assert_eq!(value("LegalCopyright"), "Copyright (c) 2026 candygoogy");
     assert_eq!(value("ProductName"), "Facet");
     assert_eq!(value("OriginalFilename"), "facet.exe");
     assert_eq!(value("FileVersion"), env!("CARGO_PKG_VERSION"));
