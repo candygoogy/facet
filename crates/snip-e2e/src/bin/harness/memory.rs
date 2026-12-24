@@ -9,7 +9,7 @@
 //! only Core's logs (or all of it with `SNIP_E2E_KEEP=1`).
 
 use std::io::Write;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use snip_e2e::sys;
 
@@ -176,16 +176,14 @@ fn wait_rest_and_read(
     if !all_closed {
         return Err("Facet windows did not close before rest".to_owned());
     }
+    let resting = Instant::now();
     let trim_limit = rest + Duration::from_secs(10);
     let trim_line = ctx
         .log
         .wait_for_more(IDLE_TRIM_LINE, before, trim_limit)
         .ok();
-    // Honor the full requested rest even when the 10 s trim fired earlier.
-    let elapsed_wait = Duration::from_secs(10);
-    if rest > elapsed_wait {
-        std::thread::sleep(rest.saturating_sub(elapsed_wait));
-    }
+    // The whole rest, whenever the trim came.
+    std::thread::sleep(rest.saturating_sub(resting.elapsed()));
     let trim_mb = trim_line
         .as_deref()
         .and_then(|l| log_number(l, "private_mb"));
