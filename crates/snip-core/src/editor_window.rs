@@ -48,7 +48,7 @@ use snip_geometry::{
     Bitmap, Handle, Layout, Monitor, MonitorId, Point, PointF, Rect, RectF, Region, Size, dip_to_px,
 };
 use snip_ocr::Done;
-use snip_output::{ClipError, Kind, SaveOutcome};
+use snip_output::{ClipError, ClipTicket, Kind, SaveOutcome};
 use snip_render::window::transient::{primary_work_area, work_area_for};
 use snip_render::window::{
     frame_client_size, frame_outer_for, frame_scale, mica_or_solid, register_frame_class,
@@ -760,6 +760,8 @@ struct State {
     ink: Option<InkTrail>,
     auto: AutoCopy,
     auto_copy: bool,
+    /// When the step the automatic copy shows was made: what was copied since stays.
+    auto_ticket: ClipTicket,
     /// The automatic copy's picture on its way back from the graphics card, taken without
     /// waiting at a later message or [`COPY_TIMER`] ([`State::poll_copy`]).
     copy_back: Option<Flattening>,
@@ -909,10 +911,10 @@ struct Scan {
     chip_press: Option<ControlId>,
 }
 
-/// Hands a flattened picture to the clipboard's thread, `done` called there once it is
-/// on the clipboard or could not be put there; `snip_output::copy_image_then`, which tests
-/// replace.
-type CopyImage = fn(Arc<Bitmap>, Box<dyn FnOnce(Result<(), ClipError>) + Send>);
+/// Hands a flattened picture, its copy asked for at the ticket, to the clipboard's thread,
+/// `done` called there once it is on the clipboard or could not be put there;
+/// `snip_output::copy_image_timed`, which tests replace.
+type CopyImage = fn(Arc<Bitmap>, ClipTicket, Box<dyn FnOnce(Result<(), ClipError>) + Send>);
 
 /// The canvas under an open flyout, painted off-screen once, for the flyout's acrylic.
 struct FlyoutScene {
@@ -1267,6 +1269,7 @@ impl Editor {
             wheeling: false,
             ink: None,
             auto: AutoCopy::default(),
+            auto_ticket: ClipTicket::now(),
             auto_copy: options.auto_copy,
             copy_back: None,
             copy_due: false,
@@ -1675,8 +1678,8 @@ impl Editor {
     pub fn set_auto_copy(&self, on: bool) {
         if let Ok(mut s) = self.state.try_borrow_mut() {
             s.auto_copy = on;
-            if !on && s.cancel_held_copy() {
-                s.auto.not_copied();
+            if !on {
+                s.cancel_pending_picture();
             }
         }
     }
@@ -2513,6 +2516,9 @@ impl State {
         }
         // A newer step while a copy is held: the wait starts again, for the newest picture.
         go |= self.copy_due && self.auto != before;
+        if go || self.auto != before {
+            self.auto_ticket = ClipTicket::now();
+        }
         if go {
             self.auto_copy_soon();
         }
@@ -3539,6 +3545,7 @@ impl State {
     /// code's, so it tells from a copy of the picture.
     fn copy_words(&mut self, text: &str) {
         if (self.copy_text)(text) {
+            self.cancel_pending_picture();
             self.show_toast(ToastKind::Done, QR_TEXT_COPIED.into());
         }
     }
@@ -3632,6 +3639,7 @@ impl State {
         match qr_click(self.text.qr(), id) {
             Some(QrClick::Copy(text)) => {
                 if (self.copy_text)(&text) {
+                    self.cancel_pending_picture();
                     self.confirm_copy(id);
                 }
             }
@@ -4153,6 +4161,7 @@ impl State {
         }
         let text = format.text(self.picked);
         if (self.copy_text)(&text) {
+            self.cancel_pending_picture();
             info!("editor: colour value copied");
             self.confirm_copy(self.picker_format.value_id());
         }
@@ -4262,7 +4271,7 @@ impl State {
         }
     }
 
-    // A newer manual copy supersedes both the hold timer and GPU readback.
+    // A newer copy by hand, of the picture or of text, supersedes both the hold timer and GPU readback.
     // Leave an already submitted copy in flight until its answer arrives.
     fn cancel_pending_picture(&mut self) {
         let held = self.cancel_held_copy();
@@ -4286,13 +4295,14 @@ impl State {
             self.start_auto_copy();
             return;
         }
+        let ticket = ClipTicket::now();
         let Some(b) = self.flattened() else {
             warn!("editor: nothing copied: the picture could not be flattened");
             self.show_toast(ToastKind::Problem, COPY_FAILED.into());
             return;
         };
         self.auto.copied_by_hand();
-        self.send_copy(b, true);
+        self.send_copy(b, ticket, true);
     }
 
     /// An automatic copy is due: held for [`State::copy_hold`] after this step (a newer step
@@ -4358,7 +4368,7 @@ impl State {
         if original {
             // Undo can remove the last edit while its read-back is still pending.
             self.drop_copy_back();
-            self.send_copy(Arc::clone(&self.picture), false);
+            self.send_copy(Arc::clone(&self.picture), self.auto_ticket, false);
             return;
         }
         let keep = self.copy_back.take().and_then(Flattening::into_kept);
@@ -4449,7 +4459,7 @@ impl State {
             "editor: auto-copy read back"
         );
         self.drop_copy_back();
-        self.send_copy(Arc::new(b), false);
+        self.send_copy(Arc::new(b), self.auto_ticket, false);
     }
 
     /// Drops the automatic copy on its way back from the graphics card, with its staging
@@ -4463,13 +4473,14 @@ impl State {
         true
     }
 
-    /// Hands the flattened picture `b` to the clipboard's thread, whose answer comes back
-    /// through [`Answers::list`].
-    fn send_copy(&mut self, b: Arc<Bitmap>, by_hand: bool) {
+    /// Hands the flattened picture `b`, its copy asked for at `ticket`, to the clipboard's
+    /// thread, whose answer comes back through [`Answers::list`].
+    fn send_copy(&mut self, b: Arc<Bitmap>, ticket: ClipTicket, by_hand: bool) {
         let answers = Arc::clone(&self.answers);
         let hwnd = self.hwnd.0 as isize;
         (self.copy_image)(
             b,
+            ticket,
             Box::new(move |result| {
                 if let Err(e) = &result {
                     warn!("editor: copy failed: {e}");
@@ -4968,7 +4979,7 @@ impl State {
         // clipboard as they did when each step copied at once.
         if self.cancel_held_copy() && self.auto_copy {
             match self.flattened() {
-                Some(b) => self.send_copy(b, false),
+                Some(b) => self.send_copy(b, self.auto_ticket, false),
                 None => {
                     warn!("editor: the last edits not copied: the picture could not be flattened")
                 }
@@ -7064,9 +7075,13 @@ fn cached_system_cursor(shape: PCWSTR) -> Option<HCURSOR> {
     unsafe { LoadCursorW(None, shape) }.ok()
 }
 
-/// [`snip_output::copy_image_then`].
-fn copy_image_now(b: Arc<Bitmap>, done: Box<dyn FnOnce(Result<(), ClipError>) + Send>) {
-    snip_output::copy_image_then(b, done);
+/// [`snip_output::copy_image_timed`].
+fn copy_image_now(
+    b: Arc<Bitmap>,
+    ticket: ClipTicket,
+    done: Box<dyn FnOnce(Result<(), ClipError>) + Send>,
+) {
+    snip_output::copy_image_timed(b, ticket, |result, _| done(result));
 }
 
 /// What to repaint round a crop rectangle that moves from `a` to `b` (window pixels), its
@@ -7721,7 +7736,11 @@ mod tests {
         true
     }
 
-    fn record_image(_: Arc<Bitmap>, _: Box<dyn FnOnce(Result<(), ClipError>) + Send>) {
+    fn record_image(
+        _: Arc<Bitmap>,
+        _: ClipTicket,
+        _: Box<dyn FnOnce(Result<(), ClipError>) + Send>,
+    ) {
         IMAGES.with(|n| n.set(n.get() + 1));
     }
 
@@ -7744,7 +7763,7 @@ mod tests {
         static PICTURES: RefCell<Vec<Arc<Bitmap>>> = const { RefCell::new(Vec::new()) };
     }
 
-    fn keep_image(b: Arc<Bitmap>, _: Box<dyn FnOnce(Result<(), ClipError>) + Send>) {
+    fn keep_image(b: Arc<Bitmap>, _: ClipTicket, _: Box<dyn FnOnce(Result<(), ClipError>) + Send>) {
         PICTURES.with(|p| p.borrow_mut().push(b));
     }
 
@@ -7919,6 +7938,27 @@ mod tests {
             0,
             "no staging texture is kept once the pixels are delivered"
         );
+    }
+
+    /// Text copied from the editor, or the automatic copy turned off, while a step's picture
+    /// is still on the graphics card: that picture never comes.
+    #[test]
+    fn a_picture_on_its_way_gives_way_to_a_newer_copy_and_to_the_switch() {
+        for off in [false, true] {
+            let e = auto_copying();
+            e.state.borrow_mut().copy_text = |_| true;
+            redact_step(&mut e.state.borrow_mut(), redaction(20.0));
+            assert!(e.state.borrow().copy_back.is_some());
+            if off {
+                e.set_auto_copy(false);
+            } else {
+                e.state.borrow_mut().copy_words("newer");
+            }
+            let mut s = e.state.borrow_mut();
+            poll_until_sent(&mut s);
+            assert!(pictures().is_empty(), "off: {off}");
+            assert_eq!(s.auto, AutoCopy::default(), "off: {off}");
+        }
     }
 
     #[test]

@@ -2068,6 +2068,8 @@ struct Reading {
     pin: Option<PinId>,
     /// PrtScn's, with no overlay ([`App::instant_delivery`]).
     instant: bool,
+    /// When its copy was asked for: anything copied since stays.
+    ticket: snip_output::ClipTicket,
     /// The clipboard's block, written straight from the read back ([`ClipTap`]), which the
     /// clipboard gets before the picture is in.
     clip: Option<ClipFeed>,
@@ -6084,6 +6086,7 @@ impl App {
         skip_hidden_scan: bool,
     ) {
         let confirmed = Instant::now();
+        let ticket = snip_output::ClipTicket::now();
         // Taken first: a return below must not leave them set for the next capture.
         let pin = self.pin_delivery.take();
         let instant = std::mem::take(&mut self.instant_delivery);
@@ -6208,6 +6211,7 @@ impl App {
             started: confirmed,
             pin,
             instant,
+            ticket,
             clip,
         });
         // With the graphics card idle (PrtScn, no overlay) the copy may be done already.
@@ -6293,10 +6297,10 @@ impl App {
         else {
             return;
         };
-        let id = r.id;
+        let (id, ticket) = (r.id, r.ticket);
         let (picture, later) = snip_output::picture_channel();
         let mb = self.mailbox.clone();
-        let png = snip_output::copy_dib_timed(block, later, move |result, steps| {
+        let png = snip_output::copy_dib_timed(block, later, ticket, move |result, steps| {
             mb.send(Event::Copied {
                 steps,
                 capture: id,
@@ -6444,14 +6448,18 @@ impl App {
             }
             None => {
                 let mb = self.mailbox.clone();
-                snip_output::copy_image_timed(Arc::clone(&bitmap), move |result, steps| {
-                    mb.send(Event::Copied {
-                        steps,
-                        capture: id,
-                        result,
-                        at: Instant::now(),
-                    });
-                })
+                snip_output::copy_image_timed(
+                    Arc::clone(&bitmap),
+                    r.ticket,
+                    move |result, steps| {
+                        mb.send(Event::Copied {
+                            steps,
+                            capture: id,
+                            result,
+                            at: Instant::now(),
+                        });
+                    },
+                )
             }
         };
         // The clipboard thread can work during the exit. Start the fade before any file
@@ -6574,6 +6582,7 @@ impl App {
         if let Err(e) = result {
             let (stage, code) = match e {
                 snip_output::ClipError::Busy => ("open", None),
+                snip_output::ClipError::Newer => ("newer copy", None),
                 snip_output::ClipError::Win(error) => (error.context, Some(error.code)),
             };
             warn!(
@@ -7702,10 +7711,11 @@ impl App {
     /// this thread; then the toast confirms it ([`App::say_pin_copied`]).
     fn copy_pin(&mut self, png: Arc<Vec<u8>>, area: Rect) {
         let mb = self.mailbox.clone();
+        let ticket = snip_output::ClipTicket::now();
         let spawned = std::thread::Builder::new()
             .name("snip-pin-copy".into())
             .spawn(move || {
-                let copied = snip_output::clipboard::copy_pin_png(png).is_ok();
+                let copied = snip_output::clipboard::copy_pin_png(png, ticket).is_ok();
                 mb.send(Event::Call(Box::new(move |app: &mut App| {
                     app.say_pin_copied(copied, area);
                 })));
