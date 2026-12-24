@@ -1007,6 +1007,24 @@ fn rows_held_back_at_the_end_are_said() {
     assert_eq!(picture_of(ran, &page), 500);
 }
 
+/// F4. A picture of one flat colour (or one that never loads), in the middle of the page or
+/// near its end: it is waited for, then taken as it is, and the run goes on to the bottom
+/// with the whole page. It used to end with "kept moving" or "couldn't line up", without
+/// the rest of the page.
+#[test]
+fn a_picture_that_stays_blank_does_not_end_the_run() {
+    // The last one first shows whole at the page's very end: no move follows its wait.
+    for (a, b) in [(1800, 1850), (1000, 1050), (1960, 1990)] {
+        let now = clock();
+        let mut page = Fake::new(2000, &now, 3);
+        page.solid(a, b);
+        let ran = go(&mut page, &[], true, 30_000);
+        assert_eq!(ran.outcome.end, End::Bottom, "a blank picture at {a}");
+        assert_eq!(ran.outcome.says, None, "a blank picture at {a}");
+        assert_eq!(picture_of(ran, &page), 2000, "a blank picture at {a}");
+    }
+}
+
 /// A picture too large for memory in one piece keeps its first rows instead of nothing.
 #[test]
 fn a_picture_that_does_not_fit_in_memory_keeps_its_first_rows() {

@@ -182,6 +182,45 @@ impl FrameSource for WindowFrames {
     }
 }
 
+/// [`WindowFrames`] that also keeps what a run saw: with a name, every frame that differs
+/// from the one before is written under the scratch folder's `e2e/frames` (the first 120),
+/// to look at afterwards (`SCROLL_DUMP=1`).
+struct Kept {
+    frames: WindowFrames,
+    name: Option<String>,
+    last: Vec<u8>,
+    written: usize,
+}
+
+impl FrameSource for Kept {
+    fn frame(&mut self) -> Option<Vec<u8>> {
+        let px = self.frames.frame()?;
+        if let Some(name) = &self.name
+            && self.written < 120
+            && px != self.last
+        {
+            self.written += 1;
+            let crop = self.frames.crop;
+            let dir = Path::new(SCRATCH).join("e2e").join("frames");
+            let picture = Bitmap {
+                size: Size {
+                    w: crop.width(),
+                    h: crop.height(),
+                },
+                bgra: px.clone(),
+            };
+            if std::fs::create_dir_all(&dir).is_ok() {
+                let _ = std::fs::write(
+                    dir.join(format!("{name}-{:03}.png", self.written)),
+                    snip_output::encode_png(&picture),
+                );
+            }
+            self.last.clone_from(&px);
+        }
+        Some(px)
+    }
+}
+
 /// Writes `picture` as a PNG under the scratch folder's `e2e`.
 fn save(name: &str, picture: &Bitmap) -> Result<PathBuf, String> {
     let dir = Path::new(SCRATCH).join("e2e");
@@ -558,7 +597,14 @@ fn a_real_page_scrolls_into_one_picture() {
         live_with(
             zone,
             scale_percent,
-            |crop| Some(WindowFrames { hwnd, crop }),
+            |crop| {
+                Some(Kept {
+                    frames: WindowFrames { hwnd, crop },
+                    name: (setting("SCROLL_DUMP", "0") == "1").then(|| name.clone()),
+                    last: Vec::new(),
+                    written: 0,
+                })
+            },
             Options {
                 auto: true,
                 max_height: 30_000,
@@ -649,11 +695,20 @@ fn a_real_page_scrolls_into_one_picture() {
         .expect("a report");
     let extent = last.extent().expect("a range");
     if outcome.end == End::Bottom {
-        assert_eq!(
-            picture.size.h as usize,
-            (extent - origin).round() as usize + frame_h,
-            "the picture is as tall as the page from where the run began"
-        );
+        let whole = (extent - origin).round() as usize + frame_h;
+        if outcome.says == Some(HELD_BACK) {
+            // Rows the run said it left out (behind a fixed bar to the last).
+            println!(
+                "{name}: {} rows left out at the end, as said",
+                whole.saturating_sub(picture.size.h as usize)
+            );
+            assert!((picture.size.h as usize) < whole, "nothing was left out");
+        } else {
+            assert_eq!(
+                picture.size.h as usize, whole,
+                "the picture is as tall as the page from where the run began"
+            );
+        }
     }
     let said_by_page = truth(edge.hwnd).expect("the page's own word");
     println!(
@@ -719,15 +774,9 @@ fn a_real_page_scrolls_into_one_picture() {
     }
 
     // The page's own rows without its fixed parts, against the whole picture.
-    let (dx, dy) = (
-        i64::from(crop.left - client.left),
-        i64::from(crop.top - client.top),
-    );
-    let fixed: Vec<(i64, i64, i64, i64)> = said_by_page
-        .fixed
-        .iter()
-        .map(|b| (b.0 - dx, b.1 - dy, b.2 - dx, b.3 - dy))
-        .collect();
+    // The page's view begins at the part's top left corner, which is the crop's when the
+    // whole window is picked, as here: the page's own numbers are the crop's.
+    let fixed = said_by_page.fixed.clone();
     println!("{name}: fixed parts, in the crop: {fixed:?}");
     drop(edge);
     let reference =

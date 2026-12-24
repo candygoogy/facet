@@ -242,6 +242,11 @@ impl ScrollFlow {
         self.plain_text = plain;
     }
 
+    /// How long pictures that are still blank are waited for.
+    pub(crate) fn pending_max(&self) -> Duration {
+        self.policy.pending_max
+    }
+
     fn fast_step(&self) -> bool {
         self.plain_text
             && self.phase == Phase::Auto

@@ -43,7 +43,7 @@ pub(crate) const FAILED: &str = "Something went wrong while scrolling. Nothing w
 pub(crate) const COVER_WAITING: &str = "Another window is in the way. Waiting for it to go";
 pub(crate) const COVERED: &str = "Another window stayed in the way. Kept the part before it";
 pub(crate) const GONE: &str = "Couldn\u{2019}t read the part any more. Kept the part before it";
-pub(crate) const HELD_BACK: &str = "The last part couldn\u{2019}t be checked and was left out";
+pub(crate) const HELD_BACK: &str = "The last part was hidden or still loading and was left out";
 pub(crate) const SHORT_OF_MEMORY: &str =
     "Not enough memory for the whole picture. Kept the first part";
 
@@ -280,6 +280,8 @@ pub(crate) fn run(
     // Since when another program's window lies over the part, and whether that was said.
     let mut covered_since: Option<Instant> = None;
     let mut told_cover = false;
+    // Since when a picture that shows whole has been blank.
+    let mut blank_since: Option<Instant> = None;
     let mut joined = 0u32;
     let mut told_near = false;
     let mut told_lost = false;
@@ -424,6 +426,14 @@ pub(crate) fn run(
                     m.landed(sample.position, sample.extent - sample.position < 0.5);
                 }
                 let guide = sample.report.guide(crop);
+                // A picture that shows whole but blank may still be loading: it gets its
+                // time, by hand too, and is then taken as it is.
+                let now = clock.now();
+                if blank_since.is_some_and(|since| now.duration_since(since) >= flow.pending_max())
+                {
+                    stitcher.accept_pending();
+                    blank_since = None;
+                }
                 // The stitcher takes a frame at an unchanged position only to fill in
                 // pictures that were loading: with none, the frame it already has stands.
                 let again = taken.as_ref().filter(|t| {
@@ -454,6 +464,15 @@ pub(crate) fn run(
                     (None, None, Some(guide)) => stitcher.push(&sample.frame, Some(guide.clone())),
                 };
                 let new = again.is_none() && behind.is_none();
+                // What the stitcher waits for now, this frame included. Only a picture
+                // that shows whole is worth waiting for in place; one that is cut off by
+                // the view's end needs the next frames, not time.
+                let blank = whole_and_blank(&stitcher, guide.as_ref(), height);
+                if blank {
+                    blank_since.get_or_insert(now);
+                } else {
+                    blank_since = None;
+                }
                 match step {
                     Step::Accepted(offset) => {
                         let reach = u32::try_from(offset)
@@ -483,12 +502,18 @@ pub(crate) fn run(
                     told_near = true;
                     emit(ScrollEvent::Say(NEAR_LIMIT));
                 }
+                // The flow waits in place only for what waiting can help.
                 Input::Pushed {
                     step,
-                    pending: !stitcher.pending_media().is_empty(),
+                    pending: blank,
                 }
             }
             Command::ScrollTo(target) => {
+                // The flow moves on with pictures still blank only when their time is
+                // over: what showed whole is taken as it is before it leaves the view.
+                if !stitcher.pending_media().is_empty() {
+                    stitcher.accept_pending();
+                }
                 let moved = last.as_ref().ok_or(MoveError::NoRoute).and_then(|sample| {
                     if mover.is_none() {
                         let routes = page.routes();
@@ -526,10 +551,19 @@ pub(crate) fn run(
     if !end.keeps() {
         return none(end, None);
     }
-    let rows = stitcher.finish();
+    // A picture that showed whole and stayed blank has had its time when the run ends
+    // without another push or move (it first showed whole at the page's end): taken as it
+    // is, as it would be before a move.
+    if blank_since.is_some_and(|since| clock.now().duration_since(since) >= flow.pending_max()) {
+        stitcher.accept_pending();
+    }
+    // The rows' own memory ran out: that ended the run, not the maximum height.
+    let no_memory = stitcher.allocation_failed();
     // Rows the stitcher holds back at the end (a picture that was still blank, a row that
-    // did not line up) are not in the picture, though the bar counted them.
-    let held_back = !rows.is_empty() && (rows.len() as u64) < u64::from(joined);
+    // did not line up, what a fixed bar hid to the last) are not in the picture, though
+    // the bar counted them.
+    let (rows, cut) = stitcher.finish_with_cut();
+    let held_back = cut > 0;
     if slow {
         // Only what was joined and checked is kept; with nothing joined, nothing is.
         let (picture, _) = picture(rows, width);
@@ -567,7 +601,7 @@ pub(crate) fn run(
             } else {
                 NOTHING
             })
-        } else if short {
+        } else if short || no_memory {
             Some(SHORT_OF_MEMORY)
         } else if halted {
             Some(HALTED)
@@ -578,6 +612,19 @@ pub(crate) fn run(
         },
         picture,
     }
+}
+
+/// Whether the stitcher waits for a picture that shows whole in the frame (`guide`'s parts
+/// are relative to it, `height` rows tall) and is still blank.
+fn whole_and_blank(stitcher: &Stitcher, guide: Option<&Guide>, height: u32) -> bool {
+    guide.is_some_and(|guide| {
+        stitcher.pending_media().iter().any(|(id, _)| {
+            guide
+                .parts
+                .iter()
+                .any(|part| part.id == *id && part.y.end <= height as i32)
+        })
+    })
 }
 
 /// `run` with a certain end: a panic in it (a bug, or a library's) becomes an outcome that
