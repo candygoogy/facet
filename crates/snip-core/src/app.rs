@@ -8346,12 +8346,16 @@ impl App {
             self.stop_settings_timer();
         }
         self.tell_wrong(&reading.wrong);
-        let first = !std::mem::replace(&mut self.settings_read, true);
-        if std::mem::take(&mut self.pause_chosen) {
+        let chosen = std::mem::take(&mut self.pause_chosen);
+        if !self.settings_read && !chosen {
+            // Not written back: the file is not known to be readable yet.
+            self.set_paused(reading.settings.general.paused);
+            self.pause_chosen = false;
+        }
+        self.settings_read = true;
+        if chosen {
             // Chosen while the file could not be written.
             self.write_paused();
-        } else if first {
-            self.set_paused(reading.settings.general.paused);
         }
         let new = self.settings_writer.keeping(reading, &self.settings);
         let tool = new.screenshots.last_tool;
@@ -10184,6 +10188,25 @@ mod tests {
         app.shutdown();
         drop(app);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), file("blur"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Pause that the first good file brings is taken over, and that file stays as it is.
+    #[test]
+    fn a_pause_the_file_brings_is_not_written_back() {
+        let dir = app_test_path("pause-brought");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[general\n").unwrap();
+        let mut app = headless_app(&dir);
+        std::fs::write(&path, "[general]\npaused=true\n").unwrap();
+        app.on_settings_file_changed();
+        assert!(app.is_paused());
+        assert_eq!(app.settings_write_gen.load(Ordering::Acquire), 0);
+        app.on_command(Command::Resume);
+        assert_eq!(app.settings_write_gen.load(Ordering::Acquire), 1, "chosen");
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
