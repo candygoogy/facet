@@ -320,6 +320,8 @@ pub(crate) struct Recorder {
     taken: Option<PathBuf>,
     /// The job was given to a new helper already.
     resent: bool,
+    /// Another recording ended since the job was sent.
+    other_ended: bool,
     /// The clip told of last: a report of it once more, its answer having come too late for
     /// the helper, changes nothing.
     told: Option<PathBuf>,
@@ -373,6 +375,7 @@ impl Recorder {
             unreported: None,
             taken: None,
             resent: false,
+            other_ended: false,
             told: None,
             temporary,
             copying: false,
@@ -748,6 +751,7 @@ impl Recorder {
         self.unreported = Some(job.clone());
         self.taken = Some(job.out_path.clone());
         self.resent = false;
+        self.other_ended = false;
         self.send(VideoRequest::Start { job });
         // Let the helper start while we check the temporary folder and launch
         // its cleanup thread. Only files over a day old are eligible.
@@ -828,6 +832,7 @@ impl Recorder {
             earlier = self.taken.as_ref().map_or(!self.active(), |t| t != path);
         }
         let other = earlier && self.active();
+        self.other_ended |= other;
         self.asked = false;
         if !other && state != RecState::Idle {
             self.unreported = None;
@@ -1076,7 +1081,17 @@ impl Recorder {
             }
             Ok(VideoReply::Refused { .. }) => {
                 warn!(start, "record: the helper refused a request");
-                self.start_failed(child, start)
+                if !start || child != self.serial || self.phase == Phase::Idle {
+                    return Vec::new();
+                }
+                // Of a recording Core did not know of, the helper may have told already:
+                // that one is what is live, until its own end, and the job is over.
+                let live = self.phase.clone();
+                let endings = self.ended_unreported();
+                if live != Phase::Starting && !self.other_ended {
+                    self.phase = live;
+                }
+                endings
             }
             // Told to stop, and there is no helper: nothing records. One that is watched
             // says so with its exit.
@@ -2439,6 +2454,56 @@ mod tests {
                     },
                 ]
             );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A helper that cannot say what it records (0.5.0's) refuses a job while an earlier
+    /// Core's recording ends. Its reports and the refusal come on two channels: in any order
+    /// the job is over, with its name given back, and Core is free once that recording is.
+    #[test]
+    fn a_job_refused_as_an_earlier_recording_ends_leaves_core_free() {
+        let dir = record_path("refused-late");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = Settings::default();
+        settings.recording.folder = dir.join("saved").to_string_lossy().into_owned();
+        for refused_at in 0..3 {
+            let mut a = Ahead::new(&format!("refused-late-{refused_at}"));
+            let selection = || zone(r(0, 0, 1920, 1080));
+            let (data, opts) = (dir.join("data"), RecordOptions::default);
+            let started = a.recorder.start(&settings, &data, "s", selection(), opts());
+            assert_eq!(started, Ok(()));
+            let VideoRequest::Start { job } = a.next_request() else {
+                panic!("no job sent");
+            };
+            let rec = &mut a.recorder;
+            let mut reports = vec![
+                RecState::Finishing,
+                RecState::Finished {
+                    path: dir.join("saved").join("earlier.mp4"),
+                    duration_ms: 3000,
+                    stopped: StopReason::User,
+                    without_sound: false,
+                    thumbnail: None,
+                    opened: true,
+                },
+            ]
+            .into_iter();
+            for at in 0..3 {
+                if at == refused_at {
+                    let refused = Ok(VideoReply::Refused {
+                        reason: ALREADY_RUNNING.into(),
+                    });
+                    let said = rec.on_reply(rec.serial, true, false, refused, None);
+                    assert!(matches!(said.as_slice(), [Ending::Message { .. }]));
+                    assert!(!job.out_path.exists(), "the name is given back");
+                } else {
+                    rec.on_state(reports.next().unwrap());
+                }
+                assert_eq!(rec.active(), at < 2 && (at, refused_at) != (0, 0), "{at}");
+            }
+            let again = rec.start(&settings, &data, "s", selection(), opts());
+            assert_eq!(again, Ok(()), "refused at {refused_at}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
