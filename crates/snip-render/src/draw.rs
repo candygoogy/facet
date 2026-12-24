@@ -1677,11 +1677,11 @@ mod tests {
         let id2 = doc.add(blur_obj(480.0, 340.0, 580.0, 420.0, BlurLook::Blur));
 
         // Frame 1: two disjoint blurs over plain backing. Each blur keeps its own output
-        // bitmap; the picture's block means and the bitmap they pass through are shared (4
+        // bitmap; the picture's block means and the two bitmaps they pass through are shared (5
         // total), with zero union scratch bitmap.
         let frame1 = render_doc(&r, &mut target, &bg_img, &doc, None, None);
         assert_eq!(target.res.scratch.made(), 2);
-        assert_eq!(target.res.scratch.created(), 4);
+        assert_eq!(target.res.scratch.created(), 5);
 
         // Frame 2: dragging blur #2 (unstamped `in_progress`, `hidden = Some(id2)`).
         // Blur #1 must stay cached (`made` rises by 1, not 2), and pixels must match a fresh

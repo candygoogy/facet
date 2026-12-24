@@ -72,32 +72,6 @@ fn worst(a: &Bitmap, b: &Bitmap) -> (u8, usize) {
         .unwrap()
 }
 
-/// [`worst`] of two pixelations of a long side: a block's edge may land one row (or column,
-/// `across`) over, as Direct2D blows a block up from another bitmap's place, so a pixel also
-/// passes as its neighbour along the side. A picture showing through would match neither.
-fn worst_of_blocks(a: &Bitmap, b: &Bitmap, across: bool) -> (u8, usize) {
-    assert_eq!(a.size, b.size);
-    let (w, h) = (a.size.w, a.size.h);
-    let mut most = (0u8, 0usize);
-    for y in 0..h {
-        for x in 0..w {
-            let Some(p) = a.pixel(x, y) else { continue };
-            let off = |q: [u8; 4]| p.iter().zip(q).map(|(a, b)| a.abs_diff(b)).max().unwrap();
-            let least = [-1i32, 0, 1]
-                .into_iter()
-                .filter_map(|d| {
-                    let (dx, dy) = if across { (d, 0) } else { (0, d) };
-                    b.pixel(x.checked_add_signed(dx)?, y.checked_add_signed(dy)?)
-                })
-                .map(off)
-                .min()
-                .unwrap();
-            most = most.max((least, (y * w + x) as usize));
-        }
-    }
-    most
-}
-
 /// Where the drawing starts along the long side: a part of a pixel at which no zoom tested
 /// puts a sample on a row's edge or a grey halfway between two levels, where noise decides.
 const START: f32 = 3.22;
@@ -517,14 +491,58 @@ fn a_blur_longer_than_one_bitmap_flattens_as_a_short_part_of_it_does() {
                 let few = part(&long, near);
                 let from = Point { x: 0, y: near.top };
                 let one = flatten(&r, &few, &d, from, &Region::Rect(out)).unwrap();
-                let (diff, i) = match look {
-                    BlurLook::Blur => worst(&part(&flat, out), &one),
-                    BlurLook::Pixelate => worst_of_blocks(&part(&flat, out), &one, false),
-                };
+                let (diff, i) = worst(&part(&flat, out), &one);
                 assert!(
                     diff <= 3,
                     "{backend:?} {look:?} {strength} at {edge}: {diff} at pixel {i}"
                 );
+            }
+        }
+    }
+}
+
+#[test]
+fn every_pixel_of_a_long_pixelation_is_its_blocks_mean() {
+    // The box reaches into its second column of blocks only, and over 19,000 rows: no block
+    // may end a row late far down, nor one come out black for what lies past the box.
+    let long = striped(20_000, false);
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        let image = r.image(&long).unwrap();
+        for strength in [1u8, 3, 6, 10] {
+            let n = snip_draw::pixel_block(strength) as usize;
+            let mut d = Document::new(long.size);
+            d.add(blur(
+                BlurLook::Pixelate,
+                strength,
+                12.0,
+                100.0,
+                50.0,
+                19_100.0,
+            ));
+            let whole = Region::Rect(rect(0, 0, 64, 20_000));
+            let flat = flatten_image(&r, &long, &image, &d, Point { x: 0, y: 0 }, &whole).unwrap();
+            for top in (100..19_100).step_by(n) {
+                let rows = top..(top + n).min(19_100);
+                // Every row of the picture is one colour.
+                let mut mean = [0f32; 3];
+                for y in rows.clone() {
+                    let p = long.pixel(0, y as u32).unwrap();
+                    for (m, v) in mean.iter_mut().zip(p) {
+                        *m += f32::from(v) / rows.len() as f32;
+                    }
+                }
+                for y in rows {
+                    for x in 12..50 {
+                        let p = flat.pixel(x, y as u32).unwrap();
+                        assert!(
+                            mean.iter()
+                                .zip(p)
+                                .all(|(m, v)| (m - f32::from(v)).abs() <= 2.0),
+                            "{backend:?} {strength}: {p:?} at {x},{y}, the block's mean {mean:?}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -654,17 +672,13 @@ fn a_blur_along_a_whole_tall_picture_never_asks_for_more_than_a_card_holds() {
                     };
                     let out = lying(across, 0, 64, edge - 200, edge + 200);
                     let same = flatten(&r, &few, &d, at, &Region::Rect(out)).unwrap();
-                    let compare = |a: &Bitmap, b: &Bitmap| match look {
-                        BlurLook::Blur => worst(a, b),
-                        BlurLook::Pixelate => worst_of_blocks(a, b, across),
-                    };
-                    let (diff, i) = compare(&part(&flat, out), &same);
+                    let (diff, i) = worst(&part(&flat, out), &same);
                     assert!(diff <= 3, "{what}, flattened: {diff} at pixel {i}");
                     for zoom in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5] {
                         let how = (across, zoom, edge as f32 - 2.7);
                         let a = narrow_view(&r, (&tiled, start), (&d, None), how);
                         let b = narrow_view(&r, (&one, at), (&d, None), how);
-                        let (diff, i) = compare(&a, &b);
+                        let (diff, i) = worst(&a, &b);
                         assert!(diff <= 3, "{what} at {zoom}: {diff} at pixel {i}");
                     }
                 }
