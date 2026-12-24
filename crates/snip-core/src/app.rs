@@ -519,9 +519,9 @@ enum Event {
     TrayMenu(TrayCommand),
     /// Settings read and parsed off the UI thread after flushing pending Core writes
     /// (`None` when an off-thread reload aborted or failed to read/parse).
-    SettingsLoaded(Option<(u64, Box<SettingsRead>)>),
+    SettingsLoaded(SettingsLook),
     /// The same from the second look at a file that could not be read ([`SETTINGS_TIMER`]).
-    SettingsRechecked(Option<(u64, Box<SettingsRead>)>),
+    SettingsRechecked(SettingsLook),
     SettingsRetry,
     /// With the delay's number: one cancelled as its time was up starts nothing.
     DelayOver(Option<Mode>, u64),
@@ -634,20 +634,59 @@ pub(crate) struct SettingsReloader {
     path: PathBuf,
     flusher: snip_settings::Flusher,
     write_gen: Arc<AtomicU64>,
+    looks: Arc<AtomicU64>,
+}
+
+/// One look at the settings file.
+pub(crate) struct SettingsLook {
+    /// How many settings Core had written when it began.
+    write_gen: u64,
+    /// Its number among all looks, whoever takes them: an older one that comes back late,
+    /// failed or not, is not used ([`App::is_newest_look`]).
+    order: u64,
+    found: SettingsFound,
+}
+
+enum SettingsFound {
+    Good(Box<SettingsRead>),
+    /// There is no file.
+    Missing,
+    /// It is there, or may be, and cannot be read or is no settings file.
+    Failed,
+}
+
+impl SettingsFound {
+    fn error(e: &std::io::Error) -> SettingsFound {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            SettingsFound::Missing
+        } else {
+            SettingsFound::Failed
+        }
+    }
 }
 
 impl SettingsReloader {
     /// Waits for pending Core writes (in steps of [`SETTINGS_FLUSH_WAIT`]), then reads and parses
-    /// `settings.toml` with retries on transient I/O errors. Returns `(write_gen, SettingsRead)`
-    /// so Core's UI thread can reject snapshots superseded by a later `write_setting`.
-    pub(crate) fn load(&self, stop: Option<&AtomicBool>) -> Option<(u64, SettingsRead)> {
+    /// `settings.toml` with retries on transient I/O errors. The look tells Core's UI thread
+    /// whether a later `write_setting` or a later look overtook it; `None` when stopped. A
+    /// good file gets the writes it refused while it was not.
+    pub(crate) fn load(&self, stop: Option<&AtomicBool>) -> Option<SettingsLook> {
         let mut gen_tries = 0u8;
         let mut io_retries = 0u8;
+        let mut retried = false;
         loop {
             if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
                 return None;
             }
             let write_gen = self.write_gen.load(Ordering::Acquire);
+            let order = self.looks.fetch_add(1, Ordering::AcqRel);
+            let look = |found| {
+                Some(SettingsLook {
+                    write_gen,
+                    order,
+                    found,
+                })
+            };
             // A slow disk holds the reload back, never drops it: it waits on, looking
             // at `stop` (Core's exit) between waits.
             if !self.flusher.flush_within(SETTINGS_FLUSH_WAIT) {
@@ -657,20 +696,24 @@ impl SettingsReloader {
             match std::fs::read_to_string(&self.path) {
                 Ok(text) => match snip_settings::read(&text) {
                     Ok(reading) => {
+                        if !retried && self.flusher.retry() {
+                            retried = true;
+                            continue;
+                        }
                         if self.write_gen.load(Ordering::Acquire) != write_gen
                             && gen_tries < SETTINGS_GEN_RETRIES
                         {
                             gen_tries += 1;
                             continue;
                         }
-                        return Some((write_gen, reading));
+                        return look(SettingsFound::Good(Box::new(reading)));
                     }
                     Err(e) => {
                         warn!(
                             problem = settings_problem(&e),
                             "settings: the last good settings stay"
                         );
-                        return None;
+                        return look(SettingsFound::Failed);
                     }
                 },
                 Err(e) => {
@@ -683,7 +726,7 @@ impl SettingsReloader {
                         std::thread::sleep(SETTINGS_RETRY_GAP);
                         continue;
                     }
-                    return None;
+                    return look(SettingsFound::error(&e));
                 }
             }
         }
@@ -701,7 +744,7 @@ pub struct AppHandle {
 impl AppHandle {
     /// Flushes pending Core writes and reads + parses the settings file on the caller's
     /// thread (off Core's UI thread).
-    pub(crate) fn reload_settings_off_thread(&self) -> Option<(u64, SettingsRead)> {
+    pub(crate) fn reload_settings_off_thread(&self) -> Option<SettingsLook> {
         self.reloader.load(None)
     }
     /// Runs `f` on the App at the UI thread's next turn and returns its result; `None` once
@@ -2275,6 +2318,10 @@ pub struct App {
     /// Incremented after each [`App::write_setting`] enqueue so off-thread reloads never
     /// overwrite a newer in-memory Core write with a stale snapshot from disk.
     settings_write_gen: Arc<AtomicU64>,
+    /// The number of the next look at the settings file, for every reader of it.
+    settings_looks: Arc<AtomicU64>,
+    /// The newest look used ([`SettingsLook::order`]).
+    settings_look: u64,
     /// True while a fallback off-thread reload (scheduled after dropping a stale snapshot) is
     /// already in flight, bounding fallback threads to at most one.
     settings_reload_pending: bool,
@@ -2602,19 +2649,20 @@ impl App {
 
         let settings_writer = snip_settings::Writer::start(settings_path.clone());
         let settings_write_gen = Arc::new(AtomicU64::new(0));
+        let settings_looks = Arc::new(AtomicU64::new(1));
         let watcher = settings_dir.as_deref().and_then(|dir| {
             let mb = mailbox.clone();
             let reloader = SettingsReloader {
                 path: settings_path.clone(),
                 flusher: settings_writer.flusher(),
                 write_gen: Arc::clone(&settings_write_gen),
+                looks: Arc::clone(&settings_looks),
             };
             let w = SettingsWatcher::start(dir, move |stop| {
-                let loaded = reloader
-                    .load(Some(stop))
-                    .map(|(write_gen, settings)| (write_gen, Box::new(settings)));
-                if !stop.load(Ordering::Acquire) {
-                    mb.send(Event::SettingsLoaded(loaded));
+                if let Some(look) = reloader.load(Some(stop))
+                    && !stop.load(Ordering::Acquire)
+                {
+                    mb.send(Event::SettingsLoaded(look));
                 }
             });
             if w.is_none() {
@@ -2635,6 +2683,8 @@ impl App {
             tool_due: None,
             settings_writer,
             settings_write_gen,
+            settings_looks,
+            settings_look: 0,
             settings_reload_pending: false,
             settings_path,
             settings,
@@ -3162,8 +3212,9 @@ impl App {
     /// [`App::apply_reloaded_settings`]). On any error (half-written, garbage, locked, gone)
     /// the last good settings stay; a file that cannot be opened is tried again a few times.
     pub fn on_settings_file_changed(&mut self) {
-        let loaded = self.settings_reloader().load(None);
-        self.apply_reloaded_settings(loaded);
+        if let Some(look) = self.settings_reloader().load(None) {
+            self.apply_reloaded_settings(look);
+        }
     }
 
     /// Registers again each hotkey another program held when it was last tried, so a key
@@ -4491,16 +4542,19 @@ impl App {
                 }
                 self.on_tray(command);
             }
-            Event::SettingsLoaded(loaded) => {
+            Event::SettingsLoaded(look) => {
                 self.settings_reload_pending = false;
-                self.apply_reloaded_settings(loaded.map(|(write_gen, s)| (write_gen, *s)));
+                self.apply_reloaded_settings(look);
             }
-            Event::SettingsRechecked(loaded) => {
+            Event::SettingsRechecked(look) => {
                 // Not when a good read came while this one was under way.
-                if loaded.is_none() && self.settings_failing && self.settings_path.exists() {
+                if matches!(look.found, SettingsFound::Failed)
+                    && self.settings_failing
+                    && self.is_newest_look(look.order)
+                {
                     self.tell_unreadable();
                 }
-                self.apply_reloaded_settings(loaded.map(|(write_gen, s)| (write_gen, *s)));
+                self.apply_reloaded_settings(look);
             }
             Event::SettingsRetry => self.reload_settings(),
             // Cancelled when its time was already up.
@@ -4554,6 +4608,7 @@ impl App {
             path: self.settings_path.clone(),
             flusher: self.settings_writer.flusher(),
             write_gen: Arc::clone(&self.settings_write_gen),
+            looks: Arc::clone(&self.settings_looks),
         }
     }
 
@@ -8042,52 +8097,61 @@ impl App {
     /// of reverting Core's newer in-memory choice.
     /// [`App::apply_reloaded_settings`] for the pipe, whose `Ok` means applied: false, with
     /// nothing done, when Core wrote a setting after `loaded` was read (read it again).
-    pub(crate) fn apply_current_settings(&mut self, loaded: Option<(u64, SettingsRead)>) -> bool {
-        if loaded.as_ref().is_some_and(|(write_gen, _)| {
-            *write_gen != self.settings_write_gen.load(Ordering::Acquire)
-        }) {
+    pub(crate) fn apply_current_settings(&mut self, look: SettingsLook) -> bool {
+        if matches!(look.found, SettingsFound::Good(_))
+            && look.write_gen != self.settings_write_gen.load(Ordering::Acquire)
+        {
             return false;
         }
-        self.apply_reloaded_settings(loaded);
+        self.apply_reloaded_settings(look);
         true
     }
 
-    pub(crate) fn apply_reloaded_settings(&mut self, loaded: Option<(u64, SettingsRead)>) {
+    /// Whether no look begun after the one numbered `order` was used: what an older one
+    /// found is out of date.
+    fn is_newest_look(&self, order: u64) -> bool {
+        order >= self.settings_look
+    }
+
+    pub(crate) fn apply_reloaded_settings(&mut self, look: SettingsLook) {
+        if !self.is_newest_look(look.order) {
+            info!("settings: an older look at the file came late; not used");
+            self.retry_failed_keys();
+            return;
+        }
+        self.settings_look = look.order;
         self.settings_retries = 0;
-        if let Some((write_gen, new)) = loaded {
-            if write_gen != self.settings_write_gen.load(Ordering::Acquire) {
+        match look.found {
+            SettingsFound::Good(_)
+                if look.write_gen != self.settings_write_gen.load(Ordering::Acquire) =>
+            {
                 if !self.settings_reload_pending {
                     self.settings_reload_pending =
                         self.read_settings_off_thread(Event::SettingsLoaded);
                 }
-                self.retry_failed_keys();
-                return;
             }
-            self.apply_reading(new);
-        } else if self.settings_unreadable && !self.settings_path.exists() {
+            SettingsFound::Good(new) => self.apply_reading(*new),
             // The broken file was taken away: as with no file from the start.
-            self.apply_reading(SettingsRead::default());
-        } else {
-            self.settings_failed();
+            SettingsFound::Missing if self.settings_unreadable => {
+                self.apply_reading(SettingsRead::default());
+            }
+            SettingsFound::Missing => {}
+            SettingsFound::Failed => self.settings_failed(),
         }
         self.retry_failed_keys();
     }
 
     /// Reads the settings file on a thread of its own; it comes back as `event`. Whether the
     /// thread started.
-    fn read_settings_off_thread(
-        &self,
-        event: fn(Option<(u64, Box<SettingsRead>)>) -> Event,
-    ) -> bool {
+    fn read_settings_off_thread(&self, event: fn(SettingsLook) -> Event) -> bool {
         let reloader = self.settings_reloader();
         let mb = self.mailbox.clone();
         std::thread::Builder::new()
             .name("snip-settings-reload".into())
             .spawn(move || {
-                let loaded = reloader
-                    .load(None)
-                    .map(|(write_gen, settings)| (write_gen, Box::new(settings)));
-                mb.send(event(loaded));
+                if let Some(look) = reloader.load(None) {
+                    mb.send(event(look));
+                }
             })
             .is_ok()
     }
@@ -8096,7 +8160,7 @@ impl App {
     /// is read once more a second after the last such read, and the user hears of it only
     /// if it still cannot be ([`App::tell_unreadable`]). Nothing more once they were told.
     fn settings_failed(&mut self) {
-        if self.unreadable_told || !self.settings_path.exists() {
+        if self.unreadable_told {
             return;
         }
         self.settings_failing = true;
@@ -8124,13 +8188,18 @@ impl App {
     fn reload_settings(&mut self) {
         // Core's own choices still on their way would read back as undone.
         self.settings_writer.flush();
+        let order = self.settings_looks.fetch_add(1, Ordering::AcqRel);
         let new = match std::fs::read_to_string(&self.settings_path) {
             Ok(text) => snip_settings::read(&text),
             Err(e) => {
                 warn!("settings: cannot read the file ({e}); the last good settings stay");
-                if self.settings_retries < SETTINGS_RETRIES
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
+                if matches!(SettingsFound::error(&e), SettingsFound::Missing) {
+                    self.apply_reloaded_settings(SettingsLook {
+                        write_gen: self.settings_write_gen.load(Ordering::Acquire),
+                        order,
+                        found: SettingsFound::Missing,
+                    });
+                } else if self.settings_retries < SETTINGS_RETRIES {
                     self.settings_retries += 1;
                     let mb = self.mailbox.clone();
                     let _ = std::thread::Builder::new()
@@ -8147,6 +8216,7 @@ impl App {
                 return;
             }
         };
+        self.settings_look = order;
         match new {
             Ok(new) => self.apply_reading(new),
             Err(e) => {
@@ -8248,7 +8318,8 @@ impl App {
         new.general.paused = self.paused;
         if self.capture_in_progress() {
             // Settings the same as in use replace any that waited: the change was undone.
-            let waits = new != self.settings;
+            // The first good file counts whatever it says ([`App::apply_now`]).
+            let waits = new != self.settings || self.settings_unreadable;
             self.deferred = waits.then_some(new);
             self.applied.deferred = waits;
             if waits {
@@ -9851,6 +9922,58 @@ mod tests {
         app.on_command(delayed(250));
         app.handle_event(over);
         assert!(app.delay_pending && app.captures_started() == 0);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A look at the settings file that comes back after a newer one was applied is dropped,
+    /// a failed one too.
+    #[test]
+    fn an_older_look_at_the_settings_never_undoes_a_newer_one() {
+        let dir = app_test_path("settings-order");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let file = |auto_save: &str| {
+            format!("[general]\nfirst_run_done = true\n[screenshots]\nauto_save = {auto_save}\n")
+        };
+        for older in [file("true"), "[screenshots\n".to_owned()] {
+            std::fs::write(&path, file("true")).unwrap();
+            let mut app = headless_app(&dir);
+            std::fs::write(&path, &older).unwrap();
+            assert!(app.read_settings_off_thread(Event::SettingsRechecked));
+            let late = app.events.recv_timeout(Duration::from_secs(10)).unwrap();
+            std::fs::write(&path, file("false")).unwrap();
+            app.on_settings_file_changed();
+            app.handle_event(late);
+            assert!(!app.settings.screenshots.auto_save, "{older}");
+            assert!(!app.settings_failing, "{older}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The first settings file that can be read counts as one even when it says what Core
+    /// already uses: read during a recording, it brings its Windows settings at the end.
+    #[test]
+    fn the_first_readable_settings_file_counts_after_a_recording_too() {
+        use snip_ipc::{MicState, RecState};
+        let dir = app_test_path("settings-first-good");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[screenshots\n").unwrap();
+        let mut app = headless_app(&dir);
+        assert!(app.settings_unreadable);
+        app.on_recording_state(RecState::Recording {
+            elapsed_ms: 1000,
+            mic: MicState::On,
+        });
+        std::fs::write(&path, snip_settings::to_toml(&app.settings)).unwrap();
+        app.on_settings_file_changed();
+        assert!(app.settings_unreadable, "waits for the recording's end");
+        app.on_recording_state(RecState::Discarded);
+        app.run_pending();
+        assert!(!app.settings_unreadable);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -13218,6 +13341,7 @@ enabled = false
             path: path.clone(),
             flusher: writer.flusher(),
             write_gen: Arc::clone(&write_gen),
+            looks: Arc::default(),
         };
 
         let stopped = AtomicBool::new(true);
@@ -13237,15 +13361,27 @@ enabled = false
         write_gen.fetch_add(1, Ordering::AcqRel);
 
         let bg_reloader = reloader.clone();
-        let (seen_gen, loaded) = std::thread::spawn(move || bg_reloader.load(None))
+        let look = std::thread::spawn(move || bg_reloader.load(None))
             .join()
             .unwrap()
-            .expect("reloader must flush the queued write and read settings");
-        assert_eq!(seen_gen, 1);
+            .expect("only a stop ends a look without an answer");
+        assert_eq!(look.write_gen, 1);
+        let SettingsFound::Good(loaded) = look.found else {
+            panic!("reloader must flush the queued write and read settings");
+        };
         assert!(!loaded.settings.screenshots.copied_toast);
 
         drop(writer);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The newest look at the settings file, begun after `write_gen` writes of Core's.
+    fn newest_look(app: &App, write_gen: u64, settings: Settings) -> SettingsLook {
+        SettingsLook {
+            write_gen,
+            order: app.settings_looks.fetch_add(1, Ordering::AcqRel),
+            found: SettingsFound::Good(Box::new(settings.into())),
+        }
     }
 
     /// A stale off-thread settings snapshot (from an earlier write generation) must never
@@ -13269,7 +13405,7 @@ enabled = false
         // A stale off-thread snapshot taken at write_gen 0 still says copied_toast = true.
         let mut stale = Settings::default();
         stale.screenshots.copied_toast = true;
-        app.apply_reloaded_settings(Some((0, stale.into())));
+        app.apply_reloaded_settings(newest_look(&app, 0, stale));
         assert!(
             !app.settings.screenshots.copied_toast,
             "stale snapshot must not revert Core's newer in-memory setting"
@@ -13281,7 +13417,7 @@ enabled = false
         fresh.screenshots.copied_toast = false;
         fresh.screenshots.auto_copy_edits = !app.settings.screenshots.auto_copy_edits;
         let expected_auto_copy = fresh.screenshots.auto_copy_edits;
-        app.apply_reloaded_settings(Some((1, fresh.into())));
+        app.apply_reloaded_settings(newest_look(&app, 1, fresh));
         assert_eq!(app.settings.screenshots.auto_copy_edits, expected_auto_copy);
 
         drop(app);
@@ -13305,14 +13441,14 @@ enabled = false
 
         let mut stale = Settings::default();
         stale.screenshots.copied_toast = true;
-        assert!(!app.apply_current_settings(Some((0, stale.into()))));
+        assert!(!app.apply_current_settings(newest_look(&app, 0, stale)));
         assert!(!app.settings.screenshots.copied_toast);
         assert!(!app.settings_reload_pending, "the pipe reads again itself");
 
         let mut fresh = Settings::default();
         fresh.screenshots.auto_copy_edits = !app.settings.screenshots.auto_copy_edits;
         let expected = fresh.screenshots.auto_copy_edits;
-        assert!(app.apply_current_settings(Some((1, fresh.into()))));
+        assert!(app.apply_current_settings(newest_look(&app, 1, fresh)));
         assert_eq!(app.settings.screenshots.auto_copy_edits, expected);
 
         drop(app);
