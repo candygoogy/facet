@@ -255,6 +255,10 @@ pub(crate) fn paint_objects(
         |p: &mut Painter<'_>, d: Drawn<'_>| cull.is_none_or(|a| touches(bounds_of(p, d), a));
     let shown = shown_blurs(p, objects);
     if shown.is_empty() {
+        // The last blur is gone: so are the averages of the picture, and the hold on it.
+        if !objects.iter().any(|d| matches!(d.object, Object::Blur(_))) {
+            p.drop_means();
+        }
         for &d in objects {
             if reaches(p, d) {
                 paint_in_picture(p, d);
@@ -1917,6 +1921,26 @@ mod tests {
         let mut fresh1 = r.offscreen(bg.size).unwrap();
         let frame1_fresh = render_doc(&r, &mut fresh1, &bg_img, &doc, None, None);
         assert_eq!(frame1.bgra, frame1_fresh.bgra);
+    }
+
+    /// The picture's block means are kept while the drawing has a blur, on show or not, and
+    /// go with the last one.
+    #[test]
+    fn the_block_means_go_with_the_last_blur() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let bg = patterned_bitmap(320, 240);
+        let bg_img = r.image(&bg).unwrap();
+        let mut target = r.offscreen(bg.size).unwrap();
+        let mut doc = Document::new(bg.size);
+        let blur = doc.add(blur_obj(20.0, 20.0, 120.0, 100.0, BlurLook::Blur));
+        render_doc(&r, &mut target, &bg_img, &doc, None, None);
+        assert_eq!(target.res.scratch.means_kept(), 1);
+        let away = blur_obj(900.0, 900.0, 990.0, 990.0, BlurLook::Blur);
+        render_doc(&r, &mut target, &bg_img, &doc, Some(&away), Some(blur));
+        assert_eq!(target.res.scratch.means_kept(), 1, "dragged out of view");
+        doc.remove(blur);
+        render_doc(&r, &mut target, &bg_img, &doc, None, None);
+        assert_eq!(target.res.scratch.means_kept(), 0);
     }
 
     #[test]
