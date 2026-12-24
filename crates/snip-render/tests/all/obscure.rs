@@ -140,18 +140,19 @@ fn pixelate_blocks_are_uniform() {
         vec![blur(rf(10.0, 10.0, 82.0, 82.0), BlurLook::Pixelate, 1)],
     );
     let f = flat(&r, &base, &d);
-    assert_eq!(pixel_block(1), 9);
-    for by in 0..8 {
-        for bx in 0..8 {
-            let (x0, y0) = (10 + bx * 9, 10 + by * 9);
-            let want = mean(&base, x0, y0, x0 + 9, y0 + 9);
+    let n = pixel_block(1);
+    assert_eq!(72 % n, 0, "whole blocks only");
+    for by in 0..72 / n {
+        for bx in 0..72 / n {
+            let (x0, y0) = (10 + bx * n, 10 + by * n);
+            let want = mean(&base, x0, y0, x0 + n, y0 + n);
             let first = f.pixel(x0, y0).unwrap();
             assert!(
                 close(first, want, 1),
                 "block {bx},{by}: {first:?} not {want:?}"
             );
-            for y in y0..y0 + 9 {
-                for x in x0..x0 + 9 {
+            for y in y0..y0 + n {
+                for x in x0..x0 + n {
                     assert_eq!(f.pixel(x, y), Some(first), "block {bx},{by} at {x},{y}");
                 }
             }
@@ -182,7 +183,7 @@ fn pixelate_averages_each_block_inside_the_rect() {
     let size = Size { w: 140, h: 120 };
     let base = varied(size);
     let area = rect(13, 7, 113, 90);
-    for strength in [1u8, 2] {
+    for strength in [1u8, 3] {
         let f = flat(&r, &base, &pixelation(size, area, strength));
         for (x0, y0, x1, y1) in blocks(area, pixel_block(strength)) {
             let want = mean(&base, x0, y0, x1, y1);
@@ -930,7 +931,7 @@ fn large_pixelate_averages_blocks_and_matches_partial_repaint() {
     let size = Size { w: W, h: H };
     let base = varied(size);
     let area = rect(23, 17, 348, 262);
-    for strength in [1u8, 2, 10] {
+    for strength in [1u8, 3, 10] {
         let f = flat(&r, &base, &pixelation(size, area, strength));
         for (bx, by, x1, y1) in blocks(area, pixel_block(strength)) {
             let want = mean(&base, bx, by, x1, y1);

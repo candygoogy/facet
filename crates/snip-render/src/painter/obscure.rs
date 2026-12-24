@@ -1808,16 +1808,16 @@ mod tests {
 
     #[test]
     fn pixelate_reads_whole_blocks_inside_the_rect() {
-        // Blocks of 9 from 10, 20; the last ones cut at 100 and 60.
+        // Blocks of 24 from 10, 20; the last ones cut at 100 and 60.
         let p = b(BlurLook::Pixelate, 1);
         let rect = r(10, 20, 100, 60);
         assert_eq!(
             input_area(&p, rect, r(30, 30, 31, 31)),
-            Some(r(28, 29, 37, 38))
+            Some(r(10, 20, 34, 44))
         );
         assert_eq!(
             input_area(&p, rect, r(95, 55, 200, 200)),
-            Some(r(91, 47, 100, 60))
+            Some(r(82, 44, 100, 60))
         );
         assert_eq!(input_area(&p, rect, r(0, 0, 5, 5)), None);
     }
@@ -1834,9 +1834,9 @@ mod tests {
             ..b(BlurLook::Blur, 1)
         };
         let rect = r(-500, -500, 500, 500);
-        // Strength 1: blocks of 9 on the picture's grid, four blocks round each pixel.
+        // Strength 1: blocks of 24 on the picture's grid, four blocks round each pixel.
         let a = input_area(&s, rect, r(0, 0, 10, 10)).unwrap_or_default();
-        assert_eq!(a, r(-36, -36, 54, 54));
+        assert_eq!(a, r(-96, -96, 120, 120));
         // Moved, the box reads the same blocks: they belong to the picture.
         let moved = Blur {
             rect: RectF {
@@ -1853,13 +1853,13 @@ mod tests {
 
     #[test]
     fn a_blur_paints_its_band_and_reads_round_its_box() {
-        // Strength 4: a band of 7, a reach of 97.
+        // Strength 4: a band of 7, a reach of 142.
         let s = b(BlurLook::Blur, 4);
         let rect = r(10, 20, 100, 60);
         assert_eq!(paint_rect(&s), Some(r(3, 13, 107, 67)));
         // The whole of it reads no further than the reach round the box.
         let a = input_area(&s, rect, r(-1000, -1000, 1000, 1000)).unwrap_or_default();
-        assert_eq!(a, r(-72, -72, 180, 144));
+        assert_eq!(a, r(-108, -108, 216, 189));
         // A pixelation paints and reads its box only.
         let px = b(BlurLook::Pixelate, 4);
         assert_eq!(paint_rect(&px), Some(rect));

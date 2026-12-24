@@ -262,10 +262,16 @@ pub struct Blur {
     pub strength: u8,
 }
 
-/// The side of a pixelation block, in picture pixels: `6 + 3 * strength` (9 to 36).
+/// The side of the blocks at strengths 1 to 10, for Pixelate and for Blur, which averages in
+/// the same ones: the one place that sets how much of the picture either leaves. Smaller
+/// blocks let someone who knows the font work hidden digits out again. Multiples of 3, the
+/// step the painter blows a blur's blocks up by.
+const BLOCKS: [u32; 10] = [24, 24, 27, 27, 30, 30, 33, 36, 39, 42];
+
+/// The side of a pixelation block, in picture pixels, by [`BLOCKS`].
 /// Strengths outside 1 to 10 count as the nearest end.
 pub fn pixel_block(strength: u8) -> u32 {
-    6 + 3 * u32::from(clamp_strength(strength))
+    BLOCKS[usize::from(clamp_strength(strength)) - 1]
 }
 
 /// The standard deviation of the blur, in picture pixels: `1.6 * strength` (1.6 to 16).
@@ -340,8 +346,11 @@ mod tests {
 
     #[test]
     fn strength_maps() {
-        assert_eq!(pixel_block(1), 9);
-        assert_eq!(pixel_block(10), 36);
+        assert_eq!(pixel_block(1), 24);
+        assert_eq!(pixel_block(BLUR_DEFAULT_STRENGTH), 30);
+        assert_eq!(pixel_block(10), 42);
+        // Never smaller at a higher strength, and whole steps of the painter's 3 px.
+        assert!(BLOCKS.is_sorted() && BLOCKS.iter().all(|n| n % 3 == 0));
         assert_eq!(blur_sigma(1), 1.6);
         assert_eq!(blur_sigma(4), 6.4);
         assert_eq!(blur_sigma(10), 16.0);
@@ -349,18 +358,18 @@ mod tests {
         assert_eq!(blur_feather(1), 4.0);
         assert_eq!(blur_feather(4), 7.0);
         assert_eq!(blur_feather(10), 16.0);
-        // Strength 4: blocks of 18, smoothed by half a block (the least), four blocks round
+        // Strength 4: blocks of 27, smoothed by half a block (the least), four blocks round
         // each pixel; the reach is the band of 7 and five blocks.
-        assert_eq!(blur_block(4), 18);
+        assert_eq!(blur_block(4), 27);
         assert_eq!(blur_block_sigma(4), 0.5);
         assert_eq!(blur_margin_blocks(4), 4);
-        assert_eq!(blur_reach(4), 97.0);
+        assert_eq!(blur_reach(4), 142.0);
         // The blocks are never smaller than Pixelate's.
         for s in 1..=10 {
             assert!(blur_block(s) >= pixel_block(s));
         }
         // Out of range counts as the nearest end.
-        assert_eq!(pixel_block(0), 9);
+        assert_eq!(pixel_block(0), 24);
         assert_eq!(blur_sigma(200), 16.0);
     }
 }

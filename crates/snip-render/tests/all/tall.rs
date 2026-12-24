@@ -517,7 +517,10 @@ fn a_blur_longer_than_one_bitmap_flattens_as_a_short_part_of_it_does() {
                 let few = part(&long, near);
                 let from = Point { x: 0, y: near.top };
                 let one = flatten(&r, &few, &d, from, &Region::Rect(out)).unwrap();
-                let (diff, i) = worst(&part(&flat, out), &one);
+                let (diff, i) = match look {
+                    BlurLook::Blur => worst(&part(&flat, out), &one),
+                    BlurLook::Pixelate => worst_of_blocks(&part(&flat, out), &one, false),
+                };
                 assert!(
                     diff <= 3,
                     "{backend:?} {look:?} {strength} at {edge}: {diff} at pixel {i}"
@@ -571,7 +574,8 @@ fn narrow_view(
 fn a_narrow_part_of_a_blur_reads_past_a_tile_edge_as_one_bitmap_does() {
     // The blur reads far more rows than are painted, over an edge between tiles, where no one
     // tile holds them all: what is read must not be cut to what is painted. Ten rows
-    // flattened, and a strip of the screen at each zoom, against the same rows of one bitmap.
+    // flattened, and a strip of the screen at each zoom, against the same rows of one bitmap;
+    // on the screen the blur and its fade at the box's edge each round once.
     for backend in BOTH {
         let r = Renderer::new(backend).unwrap();
         for across in [false, true] {
@@ -609,7 +613,7 @@ fn a_narrow_part_of_a_blur_reads_past_a_tile_edge_as_one_bitmap_does() {
                             let (diff, i) = worst(&a, &b);
                             let drawn = draft.is_some();
                             assert!(
-                                diff <= 1,
+                                diff <= 2,
                                 "{what} at {zoom}, drawn {drawn}: {diff} at pixel {i}"
                             );
                         }
