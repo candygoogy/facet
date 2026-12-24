@@ -1678,3 +1678,178 @@ fn dropped_media_id_keeps_detail_and_refuses_unload_shadow_and_refresh_erase() {
         assert_eq!(s.finish().len(), 138 - trim);
     }
 }
+
+#[test]
+fn confirmed_moving_media_keeps_clipped_box_and_media_protections() {
+    let paint = |buf: &mut [u8], x: Range<usize>, y: Range<usize>, v: u8| {
+        for r in y.clone() {
+            for c in x.clone() {
+                let px = if v == 0 {
+                    [0, 0, 0, 255]
+                } else {
+                    [(r - y.start) as u8, (c - x.start) as u8, v, 255]
+                };
+                buf[(r * 48 + c) * 4..(r * 48 + c) * 4 + 4].copy_from_slice(&px);
+            }
+        }
+    };
+    let part = |id, x: Range<i32>, y: Range<i32>, media| Part { id, x, y, media };
+    let guide = |pos: usize, parts| {
+        Some(Guide {
+            position: pos as f64,
+            extent: 40.0,
+            parts,
+        })
+    };
+    let stitch = |h| {
+        let Some(s) = Stitcher::new(48, h, 500) else {
+            unreachable!()
+        };
+        s
+    };
+
+    // Five cases from the second review (video, bar, poster, refresh, stable) at both heights.
+    for trim in 0..=1 {
+        let h = 80 - trim;
+        for case in ["video", "bar", "poster", "refresh", "stable"] {
+            let video = matches!(case, "video" | "bar" | "stable");
+            let parent_media = case == "poster";
+            let top = if case == "bar" { 34usize } else { 24 };
+            let child = if video { top + 1 } else { 48 };
+            let mut truth = page(48, 120);
+            if case == "bar" {
+                paint(&mut truth, 0..48, 0..8, 90);
+            }
+            if parent_media {
+                paint(&mut truth, 5..34, top..70, 142);
+            }
+            paint(&mut truth, 10..26, child..63, 170);
+
+            let steps: &[usize] = if case == "refresh" {
+                &[0, 20, 40, 40]
+            } else {
+                &[0, 20, 40]
+            };
+            let mut s = stitch(h);
+            for (i, &off) in steps.iter().enumerate() {
+                let mut f = truth[off * 192..(off + h) * 192].to_vec();
+                let mut parts = Vec::new();
+                if case == "bar" {
+                    paint(&mut f, 0..48, 0..8, 90);
+                    parts.push(part(8, 0..48, 0..8, false));
+                }
+                parts.push(part(
+                    1,
+                    5..34,
+                    top as i32 - off as i32..70 - off as i32,
+                    parent_media,
+                ));
+                if i + 1 < steps.len() {
+                    parts.push(part(
+                        2,
+                        10..26,
+                        child as i32 - off as i32..63 - off as i32,
+                        true,
+                    ));
+                    if video && i == 0 {
+                        paint(&mut f, 10..26, child..63, 150);
+                    }
+                } else if parent_media {
+                    paint(&mut f, 5..34, 0..70 - off, 190);
+                } else if case != "stable" {
+                    let begin = (usize::from(case == "bar") * 8).max(child.saturating_sub(off));
+                    paint(&mut f, 10..26, begin..63 - off, 199);
+                }
+                if case == "refresh" && i >= 2 {
+                    parts.push(part(3, 36..44, 103 - off as i32..111 - off as i32, true));
+                    if i == 2 {
+                        paint(&mut f, 36..44, 103 - off..111 - off, 0);
+                    }
+                }
+                assert_eq!(s.push(&f, guide(off, parts)), Step::Accepted(off));
+            }
+            let (rows, cut) = s.finish_with_cut();
+            assert_eq!(cut, 0, "{case} trim {trim}");
+            assert_eq!(
+                rows.concat(),
+                truth[..(120 - trim) * 192],
+                "{case} trim {trim}"
+            );
+        }
+
+        // A picture seen twice at the same offset during an in-place refresh is
+        // still unconfirmed: vanishing over a clipped box on the next scroll stops cleanly.
+        let body = page(48, 120);
+        let mut s = stitch(h);
+        let mut f0 = body[..h * 192].to_vec();
+        paint(&mut f0, 36..44, 60..68, 0);
+        paint(&mut f0, 36..44, 50..58, 0);
+        assert_eq!(
+            s.push(
+                &f0,
+                guide(
+                    0,
+                    vec![
+                        part(1, 5..34, 10..70, false),
+                        part(3, 36..44, 60..68, true),
+                        part(4, 36..44, 50..58, true),
+                    ]
+                )
+            ),
+            Step::Accepted(0)
+        );
+        // Refresh at offset 0: id 3 loads, id 4 stays pending, one-view overlay id 2 appears.
+        let mut f1 = body[..h * 192].to_vec();
+        paint(&mut f1, 36..44, 50..58, 0);
+        paint(&mut f1, 10..20, 40..48, 205);
+        assert_eq!(
+            s.push(
+                &f1,
+                guide(
+                    0,
+                    vec![
+                        part(1, 5..34, 10..70, false),
+                        part(2, 10..20, 40..48, true),
+                        part(3, 36..44, 60..68, true),
+                        part(4, 36..44, 50..58, true),
+                    ]
+                )
+            ),
+            Step::Accepted(0)
+        );
+        // Second refresh at offset 0: id 4 loads, id 2 stays at the same offset (not moved).
+        let mut f2 = body[..h * 192].to_vec();
+        paint(&mut f2, 10..20, 40..48, 205);
+        assert_eq!(
+            s.push(
+                &f2,
+                guide(
+                    0,
+                    vec![
+                        part(1, 5..34, 10..70, false),
+                        part(2, 10..20, 40..48, true),
+                        part(3, 36..44, 60..68, true),
+                        part(4, 36..44, 50..58, true),
+                    ]
+                )
+            ),
+            Step::Accepted(0)
+        );
+        // Scroll by 20: box 1 is clipped, id 2 vanishes -> must still be caught, not masked.
+        assert_eq!(
+            s.push(
+                &body[20 * 192..(20 + h) * 192],
+                guide(
+                    20,
+                    vec![
+                        part(1, 5..34, -10..50, false),
+                        part(3, 36..44, 40..48, true),
+                        part(4, 36..44, 30..38, true),
+                    ]
+                )
+            ),
+            Step::Lost
+        );
+        assert!(s.finish().is_empty());
+    }
+}

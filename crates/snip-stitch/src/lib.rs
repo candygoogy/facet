@@ -99,6 +99,8 @@ struct Band {
     // Media reported in the previous view that disappeared in the new view,
     // kept in the previous view's coordinates.
     vanished: Vec<Part>,
+    // Moving media IDs already seen shifting with the page across two accepted views.
+    moved: Vec<u64>,
     entered: Vec<u64>,
     first_footer: bool,
     header: Option<Part>,
@@ -154,6 +156,7 @@ impl Band {
             fixed: Vec::new(),
             trailing: Vec::new(),
             vanished: Vec::new(),
+            moved: Vec::new(),
             entered: Vec::new(),
             first_footer: false,
             header: None,
@@ -988,6 +991,9 @@ impl Stitcher {
                     {
                         return None;
                     }
+                    if d > 0 || self.previous.moved.contains(&p.id) {
+                        band.moved.push(p.id);
+                    }
                 } else if old.parts.iter().any(|q| {
                     q.media && q.x == p.x && q.y == p.y && !new.parts.iter().any(|r| r.id == q.id)
                 }) {
@@ -1118,6 +1124,7 @@ impl Stitcher {
             for q in &old.parts {
                 if q.media
                     && !self.previous.is_fixed(q.id)
+                    && !self.previous.moved.contains(&q.id)
                     && q.y.end > 0
                     && q.y.start < self.height as i32
                     && !self.span(q).is_empty()
