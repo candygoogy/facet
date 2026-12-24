@@ -1490,15 +1490,13 @@ fn copy_failed_toast() -> ToastSays {
     )
 }
 
-/// Whether the drawing hides part of the picture (a blur, a redaction): then the picture
-/// never goes out without it.
-fn hides_part(doc: &Document) -> bool {
-    doc.objects().any(|(_, o)| {
-        matches!(
-            o,
-            snip_draw::Object::Blur(_) | snip_draw::Object::Redaction(_)
-        )
-    })
+/// Whether `o` hides what lies under it: a blur, a redaction, a filled shape.
+fn hides_part(o: &snip_draw::Object) -> bool {
+    match o {
+        snip_draw::Object::Blur(_) | snip_draw::Object::Redaction(_) => true,
+        snip_draw::Object::Shape(s) => s.fill.is_some(),
+        _ => false,
+    }
 }
 
 /// What a capture with a drawing delivers, once the drawing was painted in or not.
@@ -1506,23 +1504,17 @@ fn hides_part(doc: &Document) -> bool {
 enum DrawingOutcome {
     /// This picture goes to the clipboard and the file.
     Deliver(Bitmap),
-    /// Nothing goes out: the drawing hides part of `plain` and could not be painted in.
+    /// Nothing goes out: the drawing could not be painted into `plain`.
     Withhold { plain: Bitmap, error: WinError },
 }
 
-/// The rule for a drawing `flattened` into the picture or not:
-/// a drawing that could not be painted in is left out, unless it hides part of the picture
-/// (`hides`, [`hides_part`]): then nothing is delivered, as the plain picture shows what
-/// the user covered.
-fn drawing_outcome(
-    hides: bool,
-    flattened: Result<Bitmap, WinError>,
-    plain: Bitmap,
-) -> DrawingOutcome {
+/// The rule for a drawing `flattened` into the picture or not: a picture never goes out
+/// without its drawing. It may show what the user covered, and would count as the copy they
+/// asked for.
+fn drawing_outcome(flattened: Result<Bitmap, WinError>, plain: Bitmap) -> DrawingOutcome {
     match flattened {
         Ok(flat) => DrawingOutcome::Deliver(flat),
-        Err(error) if hides => DrawingOutcome::Withhold { plain, error },
-        Err(_) => DrawingOutcome::Deliver(plain),
+        Err(error) => DrawingOutcome::Withhold { plain, error },
     }
 }
 
@@ -1572,10 +1564,7 @@ fn masked(mut plain: Bitmap, doc: &Document, origin: Point) -> Bitmap {
     const GREY: [u8; 4] = [0x80, 0x80, 0x80, 0xff];
     let (w, h) = (plain.size.w as i64, plain.size.h as i64);
     for (_, o) in doc.objects() {
-        if !matches!(
-            o,
-            snip_draw::Object::Blur(_) | snip_draw::Object::Redaction(_)
-        ) {
+        if !hides_part(o) {
             continue;
         }
         let r = snip_draw::bounds(o);
@@ -6259,10 +6248,9 @@ impl App {
     /// The picture of `r` is back: copies it without waiting for the clipboard, saves it
     /// and has the toast and the card wait for the clipboard's answer.
     /// `bitmap`, read back for `region` (whose bounds are `bounds`), with Quick markup's
-    /// drawing painted in and cut to the region. If that fails the capture still goes out
-    /// without the drawing, unless the drawing hides part of the picture
-    /// ([`drawing_outcome`]): then the device is recovered and the painting tried once more,
-    /// and if that fails too nothing goes out.
+    /// drawing painted in and cut to the region. If that fails the device is recovered and
+    /// the painting tried once more, and if that fails too nothing goes out
+    /// ([`drawing_outcome`]).
     fn with_drawing(
         &mut self,
         bitmap: Bitmap,
@@ -6270,7 +6258,6 @@ impl App {
         region: &Region,
         bounds: Rect,
     ) -> DrawingOutcome {
-        let hides = hides_part(doc);
         let origin = Point {
             x: bounds.left,
             y: bounds.top,
@@ -6286,11 +6273,10 @@ impl App {
             Some(overlay) => flatten(&overlay.renderer(), &bitmap, doc, origin, region),
             None => Err(no_renderer()),
         };
-        if hides
-            && let Err(e) = &result
+        if let Err(e) = &result
             && let Some(overlay) = self.overlay.as_mut()
         {
-            warn!("capture: cannot paint the blur into the picture, trying again: {e}");
+            warn!("capture: cannot paint the drawing into the picture, trying again: {e}");
             result = overlay
                 .device()
                 .and_then(|_| flatten(&overlay.renderer(), &bitmap, doc, origin, region));
@@ -6301,19 +6287,16 @@ impl App {
                 ms = ms_since(started),
                 "capture: drawing flattened"
             ),
-            Err(e) if hides => error!(
-                "capture: cannot paint the drawing into the picture; it hides part of it, so                  nothing is copied or saved: {e}"
+            Err(e) => error!(
+                "capture: cannot paint the drawing into the picture; nothing is copied or \
+                 saved: {e}"
             ),
-            Err(e) => {
-                error!("capture: cannot paint the drawing into the picture; copied without it: {e}")
-            }
         }
-        drawing_outcome(hides, result, bitmap)
+        drawing_outcome(result, bitmap)
     }
 
-    /// Capture `r` had a drawing that hides part of its picture and could not be painted
-    /// in: nothing reaches the clipboard or a file. It ends as a failed copy does (no sound,
-    /// no toast, the card's "Couldn't copy that image."), the card showing the picture with
+    /// Capture `r` had a drawing that could not be painted in: nothing reaches the
+    /// clipboard or a file. It ends as a failed copy does (no sound, no toast, the card's "Couldn't copy that image."), the card showing the picture with
     /// what the drawing hid covered.
     fn withhold(&mut self, r: &Reading, plain: Bitmap, error: WinError, black: bool) {
         let id = r.id;
@@ -10209,7 +10192,8 @@ mod tests {
 
     #[test]
     fn blurs_and_redactions_hide_part_of_the_picture() {
-        assert!(hides_part(&blur_doc(rf(0.0, 0.0, 10.0, 10.0))));
+        let hides = |d: &Document| d.objects().any(|(_, o)| hides_part(o));
+        assert!(hides(&blur_doc(rf(0.0, 0.0, 10.0, 10.0))));
         let mut d = Document::new(snip_geometry::Size { w: 100, h: 100 });
         d.add(snip_draw::Object::Stroke(snip_draw::Stroke {
             points: vec![snip_geometry::PointF { x: 1.0, y: 1.0 }].into(),
@@ -10217,11 +10201,11 @@ mod tests {
             width: 4.0,
             highlighter: false,
         }));
-        assert!(!hides_part(&d));
+        assert!(!hides(&d));
         d.add(snip_draw::Object::Redaction(snip_draw::Redaction {
             rect: rf(0.0, 0.0, 5.0, 5.0),
         }));
-        assert!(hides_part(&d));
+        assert!(hides(&d));
     }
 
     #[test]
@@ -10276,27 +10260,19 @@ mod tests {
     }
 
     #[test]
-    fn a_blurred_capture_that_cannot_be_flattened_delivers_nothing() {
-        // Never the plain picture, which shows what the blur hid.
+    fn a_capture_whose_drawing_cannot_be_painted_in_delivers_nothing() {
+        // Never the plain picture, whatever was drawn: it shows what the drawing covered,
+        // and would count as a normal copy.
         let plain = filled(8, 8, [1, 2, 3, 255]);
         let failed = Err(WinError::new("render: flatten", -1));
         assert!(matches!(
-            drawing_outcome(true, failed, plain.clone()),
+            drawing_outcome(failed, plain.clone()),
             DrawingOutcome::Withhold { .. }
         ));
         // Flattened, it goes out.
         let flat = filled(8, 8, [9, 9, 9, 255]);
-        match drawing_outcome(true, Ok(flat.clone()), plain.clone()) {
+        match drawing_outcome(Ok(flat.clone()), plain) {
             DrawingOutcome::Deliver(b) => assert_eq!(b.bgra, flat.bgra),
-            other => panic!("{other:?}"),
-        }
-        // Without anything that hides, the capture still goes out without the drawing.
-        match drawing_outcome(
-            false,
-            Err(WinError::new("render: flatten", -1)),
-            plain.clone(),
-        ) {
-            DrawingOutcome::Deliver(b) => assert_eq!(b.bgra, plain.bgra),
             other => panic!("{other:?}"),
         }
     }
