@@ -3,10 +3,12 @@
 //! 1. [`Route::Percent`]: UI Automation's `SetScrollPercent`. Exact, no input, no pointer.
 //!    UI Automation can wait two seconds inside the call before it reaches the provider
 //!    (seen with Edge and with a WPF scroll viewer on a desktop that is not shown, r1222), so
-//!    the run's first move is made with it on a thread of its own and timed
-//!    ([`timed_percent`]), and the route is kept only when that call returned at once. A
-//!    call that "moves nothing" is no test: Chromium takes `SetScrollPercent(-1, -1)`, which
-//!    should leave both axes alone, as "to the top" (seen with Edge 159).
+//!    the route is timed first, on a thread of its own, with a request that moves nothing
+//!    ([`timed_scroll`]: `Scroll` by "no amount", which waits the same two seconds), and
+//!    taken only when that call returned at once. No real move is ever made on that thread:
+//!    one that came back two seconds late would throw the page after the user had taken it.
+//!    `SetScrollPercent(-1, -1)` is no such request: Chromium takes it as "to the top"
+//!    (seen with Edge 159).
 //! 2. [`Route::WheelMessage`]: `WM_MOUSEWHEEL` posted to the part's own window. No real
 //!    input: the pointer is neither read nor moved and the focus stays where it is. The
 //!    distance of one notch belongs to the app and the user's wheel setting, so the first
@@ -24,21 +26,33 @@ use std::time::{Duration, Instant};
 use snip_geometry::{Point, Rect};
 
 use crate::scroll_report::{READ_DEADLINE, ScrollReader};
-use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_WHEEL, MOUSEINPUT, SendInput,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetWindowThreadProcessId, PostMessageW, WM_MOUSEWHEEL, WindowFromPoint,
+    FindWindowExW, GA_ROOT, GWL_EXSTYLE, GetAncestor, GetCursorPos, GetWindowLongPtrW,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, PostMessageW, WM_MOUSEWHEEL,
+    WS_EX_TRANSPARENT, WindowFromPoint,
 };
+use windows::core::PCWSTR;
 
 /// One wheel notch (`WHEEL_DELTA`).
 const NOTCH: i32 = 120;
-/// The run's first `SetScrollPercent` must return within this for the percent route.
+/// The timing call must return within this for the percent route.
 pub const PERCENT_FAST: Duration = Duration::from_millis(150);
+/// The most top-level windows looked at above the part's, so a changing window order can
+/// never keep the walk going.
+const MAX_WINDOWS: usize = 2000;
 /// The most notches one step sends.
 const MAX_NOTCHES: i32 = 40;
+/// Two steps agree on a notch when they differ by no more than this, in physical pixels
+/// (a provider rounds its position).
+const NOTCH_AGREES: f64 = 2.0;
 
 /// How the part is moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -76,9 +90,6 @@ pub enum MoveError {
 /// What the session does for one move.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Plan {
-    /// The run's first move: `SetScrollPercent` to this physical position on a thread of
-    /// its own, timed ([`timed_percent`]). The caller does not wait for it.
-    Trial(f64),
     /// Call `SetScrollPercent` with the percent of this physical position.
     Percent(f64),
     /// Send this many notches: above zero scrolls down.
@@ -88,11 +99,9 @@ pub enum Plan {
 /// What is known of the percent route in this run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Percent {
-    /// Not tried yet: the first move tries it.
-    Untried,
-    /// The first move is under way and its call has not returned.
+    /// The timing call ([`timed_scroll`]) has not returned, or was never made.
     Trying,
-    /// How long the first move's call took.
+    /// How long the timing call took.
     Took(Duration),
 }
 
@@ -107,27 +116,17 @@ pub struct Routes {
     pub wheel_input: bool,
 }
 
-/// How the next move is made.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Choice {
-    /// With `SetScrollPercent` on its own thread, timed: it decides the route.
-    Trial,
-    /// On this route from here on.
-    Route(Route),
-}
-
 /// The first way that can be used, in the order exact, no input, input. The percent route
-/// is tried once and kept only when its call returned within [`PERCENT_FAST`]; while that
-/// call has not returned it counts as slow.
-pub fn choose(routes: Routes) -> Option<Choice> {
+/// is taken only when its timing call returned within [`PERCENT_FAST`]; while that call has
+/// not returned it counts as slow.
+pub fn choose(routes: Routes) -> Option<Route> {
     match routes.percent {
-        Percent::Untried => Some(Choice::Trial),
-        Percent::Took(d) if d <= PERCENT_FAST => Some(Choice::Route(Route::Percent)),
+        Percent::Took(d) if d <= PERCENT_FAST => Some(Route::Percent),
         Percent::Trying | Percent::Took(_) => {
             if routes.wheel_message {
-                Some(Choice::Route(Route::WheelMessage))
+                Some(Route::WheelMessage)
             } else if routes.wheel_input {
-                Some(Choice::Route(Route::WheelInput))
+                Some(Route::WheelInput)
             } else {
                 None
             }
@@ -139,8 +138,10 @@ pub fn choose(routes: Routes) -> Option<Choice> {
 #[derive(Debug, Clone)]
 pub struct Mover {
     route: Route,
-    /// Physical pixels one notch moved, once a step has shown it.
+    /// Physical pixels one notch moves, once two steps have agreed on it.
     per_notch: Option<f64>,
+    /// What one step measured, until a second one agrees.
+    measured: Option<f64>,
     /// The step still to be measured: notches sent and the position they left from.
     sent: Option<(i32, f64)>,
 }
@@ -151,6 +152,7 @@ impl Mover {
         Mover {
             route,
             per_notch: None,
+            measured: None,
             sent: None,
         }
     }
@@ -160,7 +162,11 @@ impl Mover {
         self.route
     }
 
-    /// Physical pixels one notch moves, once known.
+    /// Physical pixels one notch moves, once known: two steps in a row that moved the same
+    /// distance a notch. It stays for the run. One step alone proves nothing: a page whose
+    /// animation stalls half-way looks settled there, and what it had moved by then would
+    /// be taken for a notch (seen on a loaded PC: 33 px instead of 267, and the next step
+    /// sent eight notches).
     pub fn per_notch(&self) -> Option<f64> {
         self.per_notch
     }
@@ -192,6 +198,12 @@ impl Mover {
         Ok(Plan::Wheel(signed))
     }
 
+    /// Forgets the step that is still to be measured: somebody else has moved the part
+    /// since it was sent, so where it settles says nothing about a notch.
+    pub fn forget(&mut self) {
+        self.sent = None;
+    }
+
     /// Tells where the part settled after the last wheel step; `at_end` when that is the
     /// top or bottom of the content, where a step is cut short and says nothing.
     pub fn landed(&mut self, position: f64, at_end: bool) {
@@ -202,7 +214,16 @@ impl Mover {
         if at_end || notches == 0 || moved < 0.5 {
             return;
         }
-        self.per_notch = Some(moved / f64::from(notches.abs()));
+        if self.per_notch.is_some() {
+            return;
+        }
+        let now = moved / f64::from(notches.abs());
+        match self.measured {
+            Some(before) if (before - now).abs() <= NOTCH_AGREES => {
+                self.per_notch = Some(before.max(now));
+            }
+            _ => self.measured = Some(now),
+        }
     }
 }
 
@@ -217,6 +238,8 @@ pub trait Wheel {
 #[derive(Debug, Clone, Copy)]
 pub struct MessageWheel {
     hwnd: isize,
+    /// The process the window belonged to when it was found.
+    pid: u32,
     point: Point,
 }
 
@@ -238,6 +261,7 @@ impl MessageWheel {
             GetWindowThreadProcessId(hwnd, Some(&raw mut owner));
             (owner == pid).then_some(MessageWheel {
                 hwnd: hwnd.0 as isize,
+                pid,
                 point,
             })
         }
@@ -258,6 +282,14 @@ impl Wheel for MessageWheel {
     fn send(&mut self, notches: i32) -> Result<(), MoveError> {
         if notches == 0 {
             return Ok(());
+        }
+        // The window may have closed and its handle gone to another program's window since
+        // it was found: nothing is posted to a window that is not the part's process's.
+        let mut owner = 0u32;
+        // SAFETY: a plain query; for a handle that is no window it leaves `owner` at 0.
+        unsafe { GetWindowThreadProcessId(HWND(self.hwnd as *mut _), Some(&raw mut owner)) };
+        if owner != self.pid {
+            return Err(MoveError::Gone);
         }
         // A message holds at most 273 notches (a 16-bit turn); the mover sends far fewer.
         let (wparam, lparam) = wheel_params(notches, self.point);
@@ -324,40 +356,179 @@ impl Wheel for InputWheel {
     }
 }
 
-/// Moves the scrolled part under `point` to `position` (physical pixels from the top of
-/// its content) with `SetScrollPercent`, on a thread of its own, and tells how long the call
-/// took when it returns, which can be two seconds later. Nothing arrives when no part there
-/// scrolls or the call fails: the percent route is then not taken.
-pub fn timed_percent(point: Point, position: f64) -> Receiver<Duration> {
+/// Times a request to scroll on the part `id` of process `pid` under `point`, on a thread
+/// of its own, and tells how long the call took when it returns, which can be two seconds
+/// later. The request scrolls by nothing ([`ScrollReader::scroll_nothing`]), so nothing
+/// moves, now or late. Nothing arrives when the part under the point is no longer that part
+/// or the call fails: the percent route is then not taken.
+pub fn timed_scroll(point: Point, id: u64, pid: u32) -> Receiver<Duration> {
     let (tx, rx) = channel();
     // Without a thread there is no answer, and the percent route is not taken.
     let _ = std::thread::Builder::new()
-        .name("snip-scroll-trial".into())
+        .name("snip-scroll-timing".into())
         .spawn(move || {
             // SAFETY: COM for this new thread, left again below when it was entered.
             let entered = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-            if let Some(took) = time_percent(point, position) {
+            if let Some(took) = time_scroll(point, id, pid) {
                 let _ = tx.send(took);
             }
             if entered {
                 // SAFETY: pairs with the successful CoInitializeEx above; every COM object
-                // of this thread was dropped inside `time_percent`.
+                // of this thread was dropped inside `time_scroll`.
                 unsafe { CoUninitialize() };
             }
         });
     rx
 }
 
-/// How long `SetScrollPercent` to `position` takes on the innermost vertically scrollable
-/// part under `point`.
-fn time_percent(point: Point, position: f64) -> Option<Duration> {
+/// How long a request to scroll by nothing takes on the vertically scrollable part under
+/// `point`, when that is still the picked one.
+fn time_scroll(point: Point, id: u64, pid: u32) -> Option<Duration> {
     let reader = ScrollReader::new().ok()?;
     let owner = reader.owner_at(point)?;
-    let report = reader.read(&owner, Instant::now() + READ_DEADLINE).ok()?;
-    let percent = report.percent_for(position)?;
+    if !same_part((owner.id, owner.pid), (id, pid)) {
+        return None;
+    }
+    // The report builds what the provider needs; without it the first call measures that.
+    reader.read(&owner, Instant::now() + READ_DEADLINE).ok()?;
     let start = Instant::now();
-    reader.scroll_to(&owner, percent).ok()?;
+    reader.scroll_nothing(&owner).ok()?;
     Some(start.elapsed())
+}
+
+/// The part found again under the point is the picked one: the same element of the same
+/// process. Something that came over the point in between is not.
+fn same_part(found: (u64, u32), picked: (u64, u32)) -> bool {
+    found == picked
+}
+
+/// The top-level window that shows the picked part, to see whether another program's
+/// window lies over it ([`PartWindow::covered`]).
+#[derive(Debug, Clone, Copy)]
+pub struct PartWindow {
+    root: isize,
+    /// The processes that are the part's own: its window's and the one that reports it.
+    pids: [u32; 2],
+}
+
+impl PartWindow {
+    /// The window of process `pid` under `point` (physical screen pixels). `None` when
+    /// another process's window is there. Call it before any window of Facet's own covers
+    /// the point.
+    pub fn at(point: Point, pid: u32) -> Option<PartWindow> {
+        // SAFETY: plain window queries; a window that closes in between makes them fail.
+        unsafe {
+            let hwnd = WindowFromPoint(POINT {
+                x: point.x,
+                y: point.y,
+            });
+            if hwnd.is_invalid() {
+                return None;
+            }
+            let mut owner = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&raw mut owner));
+            if owner != pid {
+                return None;
+            }
+            let root = GetAncestor(hwnd, GA_ROOT);
+            if root.is_invalid() {
+                return None;
+            }
+            let mut root_pid = 0u32;
+            GetWindowThreadProcessId(root, Some(&raw mut root_pid));
+            Some(PartWindow {
+                root: root.0 as isize,
+                pids: [pid, root_pid],
+            })
+        }
+    }
+
+    /// Whether a window of another program lies over `crop` (physical screen pixels) in
+    /// front of the part's window: a notification, a pop-up, a window dragged across. Such
+    /// a window would be in the frames. Left out are this process's own windows (the bar
+    /// and border are not in the frames), windows that are not shown (hidden, minimised,
+    /// cloaked) and windows the pointer goes through (`WS_EX_TRANSPARENT`: overlays that
+    /// cover the whole screen while showing nothing).
+    pub fn covered(&self, crop: Rect) -> bool {
+        let own = std::process::id();
+        let mut after = HWND::default();
+        for _ in 0..MAX_WINDOWS {
+            // SAFETY: a plain query; with no parent it walks the top-level windows from
+            // the front, each call from the window the last one gave.
+            let Ok(hwnd) =
+                (unsafe { FindWindowExW(None, Some(after), PCWSTR::null(), PCWSTR::null()) })
+            else {
+                return false;
+            };
+            if hwnd.is_invalid() || hwnd.0 as isize == self.root {
+                // The end of the list, or the part's own window: nothing lay in front.
+                return false;
+            }
+            after = hwnd;
+            if covers(hwnd, crop, own, self.pids) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Whether `hwnd`, a top-level window in front of the part's, shows something of another
+/// program over `crop`.
+fn covers(hwnd: HWND, crop: Rect, own: u32, part: [u32; 2]) -> bool {
+    // SAFETY: plain window queries with live out pointers; a window that closes in between
+    // makes them fail, which counts as "not there".
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&raw mut pid));
+        if pid == own || part.contains(&pid) {
+            return false;
+        }
+        if GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TRANSPARENT.0 != 0 {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+        .is_ok()
+            && cloaked != 0
+        {
+            return false;
+        }
+        // What shows of the window, without the unseen border it is resized by.
+        let mut r = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut r).cast(),
+            size_of::<RECT>() as u32,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        overlaps(
+            Rect {
+                left: r.left,
+                top: r.top,
+                right: r.right,
+                bottom: r.bottom,
+            },
+            crop,
+        )
+    }
+}
+
+/// Two rectangles share at least one pixel.
+fn overlaps(a: Rect, b: Rect) -> bool {
+    a.intersect(&b).is_some_and(|both| !both.is_empty())
 }
 
 #[cfg(test)]
@@ -377,32 +548,73 @@ mod tests {
     }
 
     #[test]
-    fn the_percent_route_is_tried_once_and_kept_only_when_its_call_came_back_fast() {
-        use Choice::Route as On;
-        // Nothing known yet: the first move tries it, whatever else there is.
-        assert_eq!(
-            choose(routes(Percent::Untried, true, true)),
-            Some(Choice::Trial)
-        );
-        assert_eq!(
-            choose(routes(took(3), true, true)),
-            Some(On(Route::Percent))
-        );
+    fn the_percent_route_is_taken_only_when_its_timing_call_came_back_fast() {
+        assert_eq!(choose(routes(took(3), true, true)), Some(Route::Percent));
         // Two seconds inside UI Automation, or no answer yet: wheel messages instead.
         assert_eq!(
             choose(routes(took(2010), true, true)),
-            Some(On(Route::WheelMessage))
+            Some(Route::WheelMessage)
         );
         assert_eq!(
             choose(routes(Percent::Trying, true, false)),
-            Some(On(Route::WheelMessage))
+            Some(Route::WheelMessage)
         );
         // Real input comes last and only when allowed.
         assert_eq!(
             choose(routes(Percent::Trying, false, true)),
-            Some(On(Route::WheelInput))
+            Some(Route::WheelInput)
         );
         assert_eq!(choose(routes(took(2010), false, false)), None);
+        assert_eq!(choose(routes(Percent::Trying, false, false)), None);
+    }
+
+    /// The timing call is made only on the picked part: another element, or the same
+    /// element number in another process, is something that came over the point.
+    #[test]
+    fn the_timing_call_is_only_for_the_picked_part() {
+        assert!(same_part((7, 100), (7, 100)));
+        assert!(!same_part((8, 100), (7, 100)));
+        assert!(!same_part((7, 101), (7, 100)));
+    }
+
+    /// A step the user's own scrolling got into teaches nothing about a notch.
+    #[test]
+    fn a_forgotten_step_is_not_measured() {
+        let mut m = Mover::new(Route::WheelMessage);
+        assert_eq!(m.plan(0.0, 300.0, 900.0), Ok(Plan::Wheel(1)));
+        m.forget();
+        // The user went back up; the notch had moved 133.
+        m.landed(3.0, false);
+        assert_eq!(m.plan(3.0, 303.0, 900.0), Ok(Plan::Wheel(1)));
+        m.landed(136.0, false);
+        // One clean step so far: what the user left of the first never counted.
+        assert_eq!(m.per_notch(), None);
+        assert_eq!(m.plan(136.0, 436.0, 900.0), Ok(Plan::Wheel(1)));
+        m.landed(269.0, false);
+        assert_eq!(m.per_notch(), Some(133.0));
+    }
+
+    /// A window covers the part when it shares pixels with the crop; touching edges do
+    /// not count.
+    #[test]
+    fn only_a_window_that_shares_pixels_with_the_crop_covers_it() {
+        let crop = Rect {
+            left: 100,
+            top: 100,
+            right: 500,
+            bottom: 700,
+        };
+        let at = |left, top, right, bottom| Rect {
+            left,
+            top,
+            right,
+            bottom,
+        };
+        assert!(overlaps(at(400, 600, 800, 900), crop));
+        assert!(overlaps(at(0, 0, 2000, 2000), crop));
+        assert!(!overlaps(at(500, 100, 900, 700), crop));
+        assert!(!overlaps(at(100, 700, 500, 900), crop));
+        assert!(!overlaps(at(0, 0, 0, 0), crop));
     }
 
     #[test]
@@ -412,25 +624,59 @@ mod tests {
         assert!(m.route().exact());
     }
 
-    /// The first wheel step sends one notch and measures it; later steps send as many
-    /// whole notches as stay at or before the target, and a step back passes it.
+    /// The first wheel steps send one notch each until two of them moved the same distance;
+    /// later steps send as many whole notches as stay at or before the target, and a step
+    /// back passes it.
     #[test]
-    fn wheel_steps_are_sized_from_what_one_notch_moved() {
+    fn wheel_steps_are_sized_from_what_two_notches_agreed_on() {
         let mut m = Mover::new(Route::WheelMessage);
         assert_eq!(m.plan(0.0, 300.0, 900.0), Ok(Plan::Wheel(1)));
         m.landed(133.0, false);
+        // One step proves nothing yet: one notch again.
+        assert_eq!(m.per_notch(), None);
+        assert_eq!(m.plan(133.0, 433.0, 900.0), Ok(Plan::Wheel(1)));
+        m.landed(266.0, false);
         assert_eq!(m.per_notch(), Some(133.0));
         // 300 px wanted: two notches (266 px), never three.
-        assert_eq!(m.plan(133.0, 433.0, 900.0), Ok(Plan::Wheel(2)));
-        m.landed(399.0, false);
+        assert_eq!(m.plan(266.0, 566.0, 900.0), Ok(Plan::Wheel(2)));
+        m.landed(532.0, false);
         assert_eq!(m.per_notch(), Some(133.0));
         // Less than one notch wanted: still one, or the run would stand still.
-        assert_eq!(m.plan(399.0, 450.0, 900.0), Ok(Plan::Wheel(1)));
+        assert_eq!(m.plan(532.0, 583.0, 900.0), Ok(Plan::Wheel(1)));
+        m.landed(665.0, false);
+        // Back up to 532: one notch reaches it exactly; to 433: two, passing it.
+        assert_eq!(m.plan(665.0, 532.0, 900.0), Ok(Plan::Wheel(-1)));
         m.landed(532.0, false);
-        // Back up to 399: one notch reaches it exactly; to 300: two, passing it.
-        assert_eq!(m.plan(532.0, 399.0, 900.0), Ok(Plan::Wheel(-1)));
-        m.landed(399.0, false);
-        assert_eq!(m.plan(399.0, 200.0, 900.0), Ok(Plan::Wheel(-2)));
+        assert_eq!(m.plan(532.0, 333.0, 900.0), Ok(Plan::Wheel(-2)));
+    }
+
+    /// A step whose animation stalled looks settled part of the way: what it had moved is
+    /// not a notch. Neither a stall before the size is known nor one after it changes what
+    /// the next steps send.
+    #[test]
+    fn a_step_that_stalled_part_of_the_way_does_not_set_the_notch_size() {
+        // Stalled on the second step, at 33 px of 267: no agreement, one notch again.
+        let mut m = Mover::new(Route::WheelMessage);
+        assert_eq!(m.plan(0.0, 272.0, 816.0), Ok(Plan::Wheel(1)));
+        m.landed(267.0, false);
+        assert_eq!(m.plan(267.0, 539.0, 816.0), Ok(Plan::Wheel(1)));
+        m.landed(300.0, false);
+        assert_eq!(m.per_notch(), None);
+        assert_eq!(m.plan(300.0, 572.0, 816.0), Ok(Plan::Wheel(1)));
+        // The rest of the stalled step and this one arrive together: no agreement either.
+        m.landed(801.0, false);
+        assert_eq!(m.per_notch(), None);
+        assert_eq!(m.plan(801.0, 1073.0, 816.0), Ok(Plan::Wheel(1)));
+        m.landed(1068.0, false);
+        assert_eq!(m.plan(1068.0, 1340.0, 816.0), Ok(Plan::Wheel(1)));
+        m.landed(1335.0, false);
+        assert_eq!(m.per_notch(), Some(267.0));
+        // Known: a later stall (8 px) changes nothing. Before, it made the next step send
+        // thirty-four notches.
+        assert_eq!(m.plan(1335.0, 1607.0, 816.0), Ok(Plan::Wheel(1)));
+        m.landed(1343.0, false);
+        assert_eq!(m.per_notch(), Some(267.0));
+        assert_eq!(m.plan(1343.0, 1615.0, 816.0), Ok(Plan::Wheel(1)));
     }
 
     /// A step cut short by the end of the content teaches nothing, and neither does one
@@ -442,9 +688,11 @@ mod tests {
         m.landed(133.0, false);
         let _ = m.plan(133.0, 433.0, 900.0);
         m.landed(180.0, true);
-        assert_eq!(m.per_notch(), Some(133.0));
         let _ = m.plan(180.0, 300.0, 900.0);
         m.landed(180.0, false);
+        assert_eq!(m.per_notch(), None);
+        let _ = m.plan(0.0, 300.0, 900.0);
+        m.landed(133.0, false);
         assert_eq!(m.per_notch(), Some(133.0));
     }
 
@@ -453,7 +701,9 @@ mod tests {
         let mut m = Mover::new(Route::WheelInput);
         let _ = m.plan(0.0, 300.0, 900.0);
         m.landed(1000.0, false);
-        assert_eq!(m.plan(1000.0, 1300.0, 900.0), Err(MoveError::StepTooLarge));
+        let _ = m.plan(1000.0, 1300.0, 900.0);
+        m.landed(2000.0, false);
+        assert_eq!(m.plan(2000.0, 2300.0, 900.0), Err(MoveError::StepTooLarge));
     }
 
     /// Two notches down at (640, 446): the turn is -240 in the high word, the point packed

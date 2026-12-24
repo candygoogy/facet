@@ -16,11 +16,12 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance, SAFEAR
 use windows::Win32::System::Variant::{VARIANT, VT_ARRAY, VT_I4, VariantClear};
 use windows::Win32::UI::Accessibility::{
     AutomationElementMode_None, CUIAutomation8, IUIAutomation, IUIAutomation2,
-    IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationScrollPattern, TreeScope_Subtree,
-    UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_E_ELEMENTNOTAVAILABLE,
-    UIA_E_TIMEOUT, UIA_ImageControlTypeId, UIA_IsOffscreenPropertyId, UIA_RuntimeIdPropertyId,
-    UIA_ScrollPatternId, UIA_ScrollVerticalScrollPercentPropertyId,
-    UIA_ScrollVerticalViewSizePropertyId, UIA_ScrollVerticallyScrollablePropertyId,
+    IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationScrollPattern,
+    ScrollAmount_NoAmount, TreeScope_Subtree, UIA_BoundingRectanglePropertyId,
+    UIA_ControlTypePropertyId, UIA_E_ELEMENTNOTAVAILABLE, UIA_E_TIMEOUT, UIA_ImageControlTypeId,
+    UIA_IsOffscreenPropertyId, UIA_RuntimeIdPropertyId, UIA_ScrollPatternId,
+    UIA_ScrollVerticalScrollPercentPropertyId, UIA_ScrollVerticalViewSizePropertyId,
+    UIA_ScrollVerticallyScrollablePropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, GetWindowThreadProcessId, WindowFromPoint,
@@ -340,6 +341,20 @@ impl ScrollReader {
             owner
                 .scroll
                 .SetScrollPercent(sideways, percent.clamp(0.0, 100.0))
+        }
+        .map_err(|_| ReportError::Unavailable)
+    }
+
+    /// Asks the part to scroll by nothing (`ScrollAmount_NoAmount` on both axes). UI
+    /// Automation handles it as any request to scroll, so how long the call takes tells how
+    /// long a real one would, and the part stays where it is: Edge 159 on a desktop that is
+    /// not shown held it the same two seconds as `SetScrollPercent` and did not move (r1222).
+    pub fn scroll_nothing(&self, owner: &ScrollOwner) -> Result<(), ReportError> {
+        // SAFETY: plain COM call on the thread that made the client.
+        unsafe {
+            owner
+                .scroll
+                .Scroll(ScrollAmount_NoAmount, ScrollAmount_NoAmount)
         }
         .map_err(|_| ReportError::Unavailable)
     }
