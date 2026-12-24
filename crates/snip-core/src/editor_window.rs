@@ -9635,20 +9635,19 @@ mod tests {
     fn a_command_row_button_blends_into_its_hover() {
         for on in [true, false] {
             let e = animated_editor_with_text(on);
+            // The frames' clock stands still: however long a paint takes (a loaded or locked
+            // PC once made one outlast the 83 ms), the blend begins at this time.
+            let now = Instant::now();
+            e.state.borrow_mut().frame_clock = Some(now);
             e.state.borrow_mut().paint_now().unwrap();
             let button = centre(e.control_rect(ControlId::ColorPick).unwrap());
             send(&e, WM_MOUSEMOVE, 0, button);
             let mut s = e.state.borrow_mut();
-            // The blend starts during this paint. Read before it, the blend is still to run
-            // however long the paint takes (a loaded or locked PC once made it outlast the
-            // 83 ms); read after it, the end is surely past.
-            let before = Instant::now();
             s.paint_now().unwrap();
-            let after = Instant::now();
             let row = s.markup.shown_toolbar().unwrap().rect;
-            assert_eq!(s.row_looks.running(before), on);
+            assert_eq!(s.row_looks.running(now), on);
             assert_eq!(s.parts.contains(&row), on, "{:?}", s.parts);
-            assert!(!s.row_looks.running(after + snip_render::BUTTON_BLEND));
+            assert!(!s.row_looks.running(now + snip_render::BUTTON_BLEND));
         }
     }
 
@@ -11106,6 +11105,17 @@ mod tests {
         e.state.borrow().pacer_clock.unwrap()
     }
 
+    /// Starts the pacer's clock, moved by hand from then on, at a frame just presented. Else
+    /// the last present would be the window's first paint, on the real clock: on a slow run
+    /// the pacer takes the time since for an idle gap and asks the real compositor whether
+    /// VRR still runs.
+    fn start_pacer(s: &mut State) -> Instant {
+        let now = Instant::now();
+        s.pacer_clock = Some(now);
+        s.pacer.note_present(now);
+        now
+    }
+
     fn advance_pacer(e: &Editor, ms: u64) {
         let mut s = e.state.borrow_mut();
         s.pacer_clock = s.pacer_clock.map(|t| t + Duration::from_millis(ms));
@@ -11178,7 +11188,7 @@ mod tests {
         let waitable = {
             let mut s = e.state.borrow_mut();
             s.pacer.set_nominal_for_test(Some(p240));
-            s.pacer_clock = Some(Instant::now());
+            start_pacer(&mut s);
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 11));
             s.paint_now().unwrap();
             s.show = true;
@@ -11314,10 +11324,12 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
+            let now = start_pacer(&mut s);
+            s.frame_clock = Some(now);
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 12));
             s.paint_now().unwrap();
             s.show = true;
-            seed_vrr(&mut s, Instant::now(), freq, 60.0);
+            seed_vrr(&mut s, now, freq, 60.0);
             s.target.as_ref().and_then(Target::frame_waitable).unwrap()
         };
         // Trigger zoom glide (Ctrl+=): the next frame is a continuous animation tick.
@@ -11336,8 +11348,9 @@ mod tests {
         // Step one animation frame and settle.
         {
             let mut s = e.state.borrow_mut();
+            let now = s.frame_clock.unwrap();
             if let Some(g) = &mut s.zoom_glide {
-                g.since = Instant::now() - Duration::from_secs(1);
+                g.since = now - Duration::from_secs(1);
             }
             s.zoom_chip_motion = Appearing::new(snip_render::TIP, false, |_, _| true);
         }
@@ -11378,7 +11391,7 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
-            s.pacer_clock = Some(Instant::now());
+            start_pacer(&mut s);
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 32));
             s.paint_now().unwrap();
             s.show = true;
@@ -11460,7 +11473,7 @@ mod tests {
             // `frame_waitable` well before the cooldown deadline expires.
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_millis(80)));
-            s.pacer_clock = Some(Instant::now());
+            start_pacer(&mut s);
             s.trace = Some(EditorTrace::for_path_for_test(file.clone(), freq, 33));
             s.paint_now().unwrap();
             s.show = true;
@@ -11488,15 +11501,14 @@ mod tests {
 
         // Let Move 1 retire so `frame_waitable` holds a ready credit while still well inside
         // the 80 ms cooldown interval.
-        {
-            let s = e.state.borrow();
-            let _ = s
+        assert!(
+            e.state
+                .borrow_mut()
                 .target
-                .as_ref()
-                .map(|t| t.wait_for_gpu(Duration::from_millis(200)));
-        }
-        // Real time for the credit to land; the pacer's clock moves on by the same.
-        std::thread::sleep(Duration::from_millis(25));
+                .as_mut()
+                .unwrap()
+                .wait_for_signal()
+        );
         advance_pacer(&e, 25);
 
         // Rapid move inside the 80 ms cooldown interval arms the drag cooldown timer.
@@ -11575,7 +11587,7 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
-            s.pacer_clock = Some(Instant::now());
+            start_pacer(&mut s);
             s.paint_now().unwrap();
             s.show = true;
             let now = s.pacer_clock.unwrap();
@@ -11590,18 +11602,13 @@ mod tests {
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p0);
         paint_if_waiting(&e);
 
-        // Present one VRR frame and let it fully retire, then drain all waitable credits so
-        // zero credits remain on the swap chain.
+        // Present one VRR frame, its credit held back: the swap chain has none, whenever the
+        // display takes that frame.
         advance_pacer(&e, 10);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p1);
         let (taken_empty, cd_h) = {
             let mut s = e.state.borrow_mut();
-            let _ = s
-                .target
-                .as_ref()
-                .map(|t| t.wait_for_gpu(Duration::from_millis(200)));
-            std::thread::sleep(Duration::from_millis(25));
-            let _ = s.target.as_mut().map(Target::frame_ready);
+            s.target.as_mut().unwrap().hold_signals_back(true);
             assert!(
                 !s.target.as_mut().unwrap().frame_ready(),
                 "swap chain must have zero remaining waitable credits"
@@ -11637,16 +11644,18 @@ mod tests {
         // Now present another frame, wait for a real retirement credit to land on `frame_waitable`,
         // and fire an unchanged cooldown tick -> the drain takes >= 1 real credit, so
         // `frame_in_hand` MUST preserve that real credit.
+        e.state
+            .borrow_mut()
+            .target
+            .as_mut()
+            .unwrap()
+            .hold_signals_back(false);
         let p2 = over(&e, 140.0, 70.0);
         advance_pacer(&e, 10);
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p2);
         let (taken_ready, cd_h2) = {
             let mut s = e.state.borrow_mut();
-            let _ = s
-                .target
-                .as_ref()
-                .map(|t| t.wait_for_gpu(Duration::from_millis(200)));
-            std::thread::sleep(Duration::from_millis(25));
+            assert!(s.target.as_mut().unwrap().wait_for_signal());
             s.frame_in_hand = false;
             s.whole = false;
             s.parts.clear();
@@ -11687,7 +11696,7 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_nanos(4_166_667)));
-            s.pacer_clock = Some(Instant::now());
+            start_pacer(&mut s);
             s.paint_now().unwrap();
             s.show = true;
             let now = s.pacer_clock.unwrap();
@@ -11777,7 +11786,7 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.pacer
                 .set_nominal_for_test(Some(Duration::from_millis(40)));
-            s.pacer_clock = Some(Instant::now());
+            start_pacer(&mut s);
             s.paint_now().unwrap();
             s.show = true;
             let now = s.pacer_clock.unwrap();
@@ -11864,6 +11873,8 @@ mod tests {
         {
             let mut s = e.state.borrow_mut();
             s.animations = true;
+            // The toast still comes in, however long the frame after it takes.
+            s.frame_clock = Some(woke2);
             s.show_toast(ToastKind::Problem, "saved".into());
         }
         send(&e, WM_MOUSEMOVE, MK_LBUTTON, p5);

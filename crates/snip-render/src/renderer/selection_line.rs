@@ -31,7 +31,7 @@ use windows::Win32::Graphics::Dxgi::Common::{
 use windows::core::Interface;
 
 use super::zone_line::set_piece;
-use super::{Layers, Renderer, SurfaceLayer, Target, win};
+use super::{Layers, Renderer, SurfaceLayer, Target, Targets, win};
 use crate::overlay::{
     HandlesTemplate, LinePiece, LineTemplate, SelectionDashSpec, SelectionHandlePieces,
     SelectionLineView, SelectionSnapPieces, SelectionSnapTemplate, handles_template_for,
@@ -89,6 +89,8 @@ pub struct SelectionLine {
     base_paints: u32,
     /// How many times the dash strips were repainted, for tests.
     dash_paints: u32,
+    /// The window's targets, last ([`Targets`]).
+    _targets: Targets,
 }
 
 /// Look key for [`BaseSurface`]:
@@ -218,6 +220,7 @@ impl Renderer {
             paints: 0,
             base_paints: 0,
             dash_paints: 0,
+            _targets: layers.targets.clone(),
         })
     }
 }
@@ -267,6 +270,7 @@ fn make_virtual_surface(
             trim: Some(virtual_surface),
             #[cfg(any(test, feature = "test-support"))]
             commit_tracker: Some(layers.commit_tracker()),
+            _targets: layers.targets.clone(),
         },
     )?;
     Ok((target, surface))

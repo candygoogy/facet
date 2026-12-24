@@ -4324,6 +4324,8 @@ impl Drop for Overlay {
         let mut state = self.state.borrow_mut();
         state.close();
         state.destroy_windows();
+        // The next read back is not coming: what is kept for it would hold the device.
+        snip_capture::release_staging_of(&state.renderer.device());
     }
 }
 
@@ -4642,8 +4644,8 @@ impl State {
             } = w;
             drop(stack);
             if let Some(strip) = strip {
-                // SAFETY: our own window, on its own thread; its composition target went
-                // with `stack`.
+                // SAFETY: our own window, on its own thread; its composition target goes with
+                // the last of this window's layers.
                 let _ = unsafe { DestroyWindow(strip) };
             }
             drop(marks);

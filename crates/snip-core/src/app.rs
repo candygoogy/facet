@@ -145,6 +145,8 @@ pub const TEST_REGISTRY_VAR: &str = "SNIP_TEST_REGISTRY";
 /// [`DATA_DIR_VAR`] names a data folder of its own.
 #[cfg(all(debug_assertions, feature = "test-hooks"))]
 pub fn test_registry() -> Option<TestRegistryStore> {
+    // Says in the program's bytes that this function is in it (`snip_win::test_copy`).
+    let _ = std::hint::black_box(snip_win::TEST_REGISTRY_MARKER.as_ptr());
     let tag = snip_win::test_var_os!(TEST_REGISTRY_VAR)
         .and_then(|tag| tag.into_string().ok())
         .filter(|tag| !tag.is_empty())?;
@@ -4158,6 +4160,9 @@ impl App {
         }
         self.device_generation = generation;
         info!(generation, "graphics device made again: the windows follow");
+        // The kept staging textures are the old device's, which they hold alive: no later
+        // read can take them.
+        snip_capture::release_kept_staging();
         // The pins' pictures were on the old device: each is made again from its PNG.
         self.pin_menu = None;
         if self.pins.count() > 0
@@ -4256,7 +4261,8 @@ impl App {
         };
         let editor = Editor::open_with(picture, file, options)?;
         self.editors.push(editor);
-        // An open editor keeps the idle trim away; it reads nothing back through them.
+        // An open editor keeps the idle trim away; it reads nothing back through them. Those
+        // of later captures stay: the next one is faster with them.
         snip_capture::release_kept_staging();
         Ok(())
     }
@@ -11671,6 +11677,57 @@ mod tests {
         );
         app.on_idle_trim_timer();
         assert!(picture.upgrade().is_none());
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Reads a 1024 x 512 picture back on `renderer`'s device, as a capture does.
+    fn read_a_capture_back(renderer: &Renderer) {
+        let layout = Layout::new(vec![monitor(1, 0, 1024, 512)]).unwrap();
+        let picture = Bitmap::new(snip_geometry::Size { w: 1024, h: 512 });
+        let frozen =
+            snip_capture::Frozen::from_pictures(&renderer.device(), &layout, &[picture]).unwrap();
+        let region = Region::Rect(layout.monitors()[0].bounds);
+        let mut readback = snip_capture::start_read(&frozen, &region).unwrap();
+        while readback.poll().unwrap().is_none() {
+            std::thread::yield_now();
+        }
+    }
+
+    /// The staging textures of a capture taken while an editor is open stay for the next
+    /// one, which is faster with them; those of a lost device go at once.
+    #[test]
+    fn the_staging_textures_stay_for_the_next_capture_and_go_with_a_lost_device() {
+        let dir = app_test_path("staging-trim");
+        let mut app = headless_app(&dir);
+        let renderer = Rc::new(Renderer::new(snip_render::Backend::Software).unwrap());
+        app.renderer = Some(Rc::clone(&renderer));
+        app.device_generation = renderer.generation();
+        let editor = Editor::open_with(
+            Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: false,
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        app.editors.push(editor);
+
+        let device = renderer.device();
+        app.delay_pending = true;
+        app.schedule_idle_trim();
+        read_a_capture_back(&renderer);
+        app.delay_pending = false;
+        app.schedule_idle_trim();
+        app.on_idle_trim_timer();
+        assert_eq!(snip_capture::kept_staging(&device), 1, "for the next one");
+
+        renderer.simulate_device_lost();
+        assert!(renderer.recover_if_lost().unwrap());
+        app.follow_device();
+        assert_eq!(snip_capture::kept_staging(&device), 0, "the lost device's");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

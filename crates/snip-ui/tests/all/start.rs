@@ -9,9 +9,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::time::{Duration, Instant};
 
+use snip_win::test_copy::{KeptApartBy, test_command, test_command_with_others};
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
@@ -34,7 +35,9 @@ fn data_dir(test: &str) -> PathBuf {
 }
 
 fn start(dir: &Path, args: &[&str]) -> Child {
-    Command::new(EXE)
+    // With the facet.exe beside it, which the settings window may start.
+    test_command_with_others(Path::new(EXE), KeptApartBy::DataFolder)
+        .unwrap_or_else(|why| panic!("{why}"))
         .args(args)
         .env("SNIP_DATA_DIR", dir)
         // The settings window starts a Core when none answers; it inherits these, so it
@@ -113,8 +116,9 @@ fn ended(child: &mut Child) -> bool {
 /// otherwise), before the folder goes.
 fn quit_core(dir: &Path) {
     let core = Path::new(EXE).with_file_name("facet.exe");
-    if core.exists() {
-        let _ = Command::new(core)
+    // Missing, or one that would ask the user's own Core to quit: left alone.
+    if let Ok(mut quit) = test_command(&core, KeptApartBy::DataFolder) {
+        let _ = quit
             .arg("quit")
             .env("SNIP_DATA_DIR", dir)
             .stdin(Stdio::null())

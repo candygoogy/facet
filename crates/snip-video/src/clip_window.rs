@@ -694,6 +694,18 @@ fn drop_elsewhere<T: Send + 'static>(name: &str, value: T) {
     }
 }
 
+/// A closed window's player, and whether the media device gives its memory back after it.
+struct Closing(Option<Player>, bool);
+
+impl Drop for Closing {
+    fn drop(&mut self) {
+        drop(self.0.take());
+        if self.1 {
+            snip_media::give_back_idle_media_memory();
+        }
+    }
+}
+
 /// Whether the window does `a` for its clip: a temporary clip (auto-save off) was never
 /// saved, so it has no folder to open and nothing to delete (its copy goes by itself after
 /// a day), and the Delete key does nothing for it either.
@@ -1139,6 +1151,9 @@ struct State {
     deleting: bool,
     /// The window has closed: its workers' results have nowhere to show.
     closing: Arc<AtomicBool>,
+    /// Once its player is gone, the media device gives back the memory it keeps
+    /// ([`ClipWindow::give_back_memory`]).
+    give_back: bool,
     /// Trim mode, when on.
     trim: Option<TrimEdit>,
     /// The trim running (or, cancelled, winding down), and the next job's number.
@@ -1332,6 +1347,14 @@ impl ClipWindow {
         self.state.try_borrow().is_ok_and(|s| s.closed)
     }
 
+    /// Asks a closed window to give back, as it drops, the memory its clip leaves on the
+    /// shared media device: the process stays, for another clip.
+    pub fn give_back_memory(&self) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.give_back = true;
+        }
+    }
+
     /// Shows it in front (another `OpenClip` for the same file).
     pub fn bring_to_front(&self) {
         let hwnd = self.hwnd();
@@ -1469,7 +1492,7 @@ impl Drop for ClipWindow {
         let mut s = self.state.borrow_mut();
         // The player's drop waits for its thread: not on this one.
         if let Some(p) = s.player.take() {
-            drop_elsewhere("facet-clip-close", p);
+            drop_elsewhere("facet-clip-close", Closing(Some(p), s.give_back));
         }
         s.stop_strip();
         s.closing.store(true, Ordering::SeqCst);
@@ -1684,6 +1707,7 @@ impl State {
             saving: false,
             deleting: false,
             closing: Arc::new(AtomicBool::new(false)),
+            give_back: false,
             trim: None,
             trim_job: None,
             jobs: 0,

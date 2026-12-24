@@ -887,7 +887,6 @@ impl Renderer {
             let commit_tracker = Rc::new(CommitTracker::new());
             let layers = Layers {
                 device,
-                _target: target,
                 _root: root,
                 underlay,
                 underlay_effect,
@@ -936,6 +935,7 @@ impl Renderer {
                 picture_content,
                 dim_set: RefCell::new(DimSet::Held(1.0)),
                 strip: RefCell::new(None),
+                targets: Targets::new(target),
             };
             (layers, surface, dim_ctx)
         };
@@ -960,6 +960,7 @@ impl Renderer {
             trim: None,
             #[cfg(any(test, feature = "test-support"))]
             commit_tracker: Some(layers.commit_tracker()),
+            _targets: layers.targets.clone(),
         });
         let marks = self.swap_chain_target(marks_swap, size, true, paced, true, None)?;
         Ok((picture, marks, layers))
@@ -1006,10 +1007,10 @@ impl Renderer {
                     .map_err(win("render: DirectComposition setup"))?;
                 Composition {
                     device: comp,
-                    _target: target,
                     visual,
                     dot: None,
                     fade: None,
+                    _targets: Targets::new(target),
                 }
             };
             return self.swap_chain_target(swap, size, true, flags, true, Some(composition));
@@ -1260,6 +1261,10 @@ impl Renderer {
             surface: None,
             signals_taken: 0,
             #[cfg(any(test, feature = "test-support"))]
+            signals_held_back: false,
+            #[cfg(any(test, feature = "test-support"))]
+            signal_waited_for: false,
+            #[cfg(any(test, feature = "test-support"))]
             immediate_presents: 0,
             #[cfg(any(test, feature = "test-support"))]
             synced_presents: 0,
@@ -1483,6 +1488,27 @@ fn d2d_rect(r: RectF) -> D2D_RECT_F {
     }
 }
 
+/// The DirectComposition targets of a window and of what shows the same surfaces (its edge
+/// strip), shared by all that hold a surface or a visual of theirs, each as its **last**
+/// field, so the targets go after them, whatever order the holders are dropped in.
+///
+/// A target released while one of its visuals, or a surface they show, is still held is
+/// never given back: DirectComposition keeps the surface's memory and its device for as long
+/// as the program runs. Emptying the visuals and committing first does not change that.
+#[derive(Clone)]
+pub(crate) struct Targets(Rc<RefCell<Vec<IDCompositionTarget>>>);
+
+impl Targets {
+    pub(crate) fn new(target: IDCompositionTarget) -> Targets {
+        Targets(Rc::new(RefCell::new(vec![target])))
+    }
+
+    /// Keeps `target`, whose visuals show surfaces of these, as long as these.
+    fn add(&self, target: IDCompositionTarget) {
+        self.0.borrow_mut().push(target);
+    }
+}
+
 /// A target painted into a DirectComposition surface (the picture layer of
 /// [`Renderer::for_layered_window`]): one buffer, shown from the commit that follows each
 /// painting. A surface has no frame statistics and cannot be read back.
@@ -1511,6 +1537,8 @@ pub(crate) struct SurfaceLayer {
     /// device commits (`Target::present` / `Target::present_immediate`) record snapshots too.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) commit_tracker: Option<Rc<CommitTracker>>,
+    /// Its window's targets, last ([`Targets`]).
+    pub(crate) _targets: Targets,
 }
 
 /// Test-only tracker shared between a [`Layers`] instance and every [`SurfaceLayer`] on its
@@ -1713,7 +1741,6 @@ fn composition_swap_chain(
 /// its surface is part of it: its [`Target::present`] is a commit.
 pub struct Layers {
     device: IDCompositionDevice,
-    _target: IDCompositionTarget,
     /// The root: its content is the picture (a surface), its children the
     /// underlay, dim, highlight, selection, marks, and hint above it.
     _root: IDCompositionVisual,
@@ -1805,6 +1832,8 @@ pub struct Layers {
     dim_set: RefCell<DimSet>,
     /// The edge strip, once made ([`Layers::make_strip`]).
     strip: RefCell<Option<Strip>>,
+    /// The window's target, and the strip's: last ([`Targets`]).
+    pub(crate) targets: Targets,
 }
 
 /// How the dim's opacity was last set ([`Layers::dim_set`]).
@@ -1825,7 +1854,6 @@ pub enum DimSet {
 /// A second window's view of the bottom row of a [`Layers`] window: the picture and the
 /// dim as they are there, for a window one row tall over that row ([`Layers::make_strip`]).
 struct Strip {
-    _target: IDCompositionTarget,
     _root: IDCompositionVisual,
     dim: IDCompositionVisual,
     dim_effect: IDCompositionEffectGroup,
@@ -2158,8 +2186,8 @@ impl Layers {
                 self.device.Commit()?;
                 #[cfg(any(test, feature = "test-support"))]
                 self.commit_tracker.record();
+                self.targets.add(target);
                 Ok(Strip {
-                    _target: target,
                     _root: root,
                     dim,
                     dim_effect,
@@ -2897,12 +2925,13 @@ fn check_bitmap(b: &Bitmap) -> Result<(), WinError> {
 /// shown over its content ([`Target::show_dot`]), made at its first use.
 struct Composition {
     device: IDCompositionDevice,
-    _target: IDCompositionTarget,
     /// The root visual, whose content is the swap chain.
     visual: IDCompositionVisual,
     dot: Option<dot::DotLayer>,
     /// The opacity played on `visual` ([`Target::fade_content`]), once one is.
     fade: Option<content_fade::ContentFade>,
+    /// The window's target, last ([`Targets`]).
+    _targets: Targets,
 }
 
 struct Window {
@@ -2962,6 +2991,12 @@ pub struct Target {
     pub(crate) pending: Option<WinError>,
     /// How many frame signals [`Target::frame_ready`] has taken.
     signals_taken: u64,
+    /// A test holds the signals back: [`Target::frame_ready`] finds none.
+    #[cfg(any(test, feature = "test-support"))]
+    signals_held_back: bool,
+    /// A test waited for a signal, which the next [`Target::frame_ready`] takes.
+    #[cfg(any(test, feature = "test-support"))]
+    signal_waited_for: bool,
     /// How many `SyncInterval = 0` swap-chain presents completed on this target.
     #[cfg(any(test, feature = "test-support"))]
     immediate_presents: u64,
@@ -3424,6 +3459,16 @@ impl Target {
             return false;
         };
         let mut ready = false;
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            if self.signals_held_back {
+                return false;
+            }
+            if std::mem::take(&mut self.signal_waited_for) {
+                ready = true;
+                self.signals_taken += 1;
+            }
+        }
         // The object counts the frames the display took; frames painted without waiting
         // (such as immediate presents under VRR) can stack multiple credits on retirement.
         // Drain up to 64 rounds (breaks immediately on the first WAIT_TIMEOUT, so fixed-rate
@@ -3443,6 +3488,27 @@ impl Target {
     /// a caller that compares it before and after a call knows whether that call took one.
     pub fn signals_taken(&self) -> u64 {
         self.signals_taken
+    }
+
+    /// With `on`, [`Target::frame_ready`] finds no signal whatever the display does, so a test
+    /// of a swap chain without one does not depend on when the last frame retires.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn hold_signals_back(&mut self, on: bool) {
+        self.signals_held_back = on;
+    }
+
+    /// Waits until the display has taken a frame, however long that takes, and leaves the
+    /// signal for the next [`Target::frame_ready`] to take. False for a target not paced.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn wait_for_signal(&mut self) -> bool {
+        let Some(h) = self.frame_waitable() else {
+            return false;
+        };
+        // SAFETY: a live handle owned by this target.
+        self.signal_waited_for |=
+            unsafe { WaitForSingleObject(h, windows::Win32::System::Threading::INFINITE) }
+                == WAIT_OBJECT_0;
+        self.signal_waited_for
     }
 
     /// How many `SyncInterval = 0` swap-chain presents completed on this target.
