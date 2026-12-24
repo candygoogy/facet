@@ -617,6 +617,51 @@ fn put_back(p: &mut Painter<'_>, fx: &Effects, own: ID2D1Bitmap1) {
     p.give_back(own);
 }
 
+/// The part of `fx.blur`'s output that `fx.enlarge` reads for the pixels `part` (counted
+/// from the first mean's block of side `n`), as `fx.enlarge`'s input from a cleared bitmap;
+/// and `part` counted from that bitmap's first block. `None` when it could not be made
+/// (reported by [`Painter::finish`]).
+///
+/// Read straight from the blur, a sample past what Direct2D works out of it comes from the
+/// rest of Direct2D's own temporary bitmap. Its software renderer does not clear that: now
+/// and then it held values that are not numbers, and the blur came out black there.
+fn blur_alone(
+    p: &mut Painter<'_>,
+    fx: &Effects,
+    n: i32,
+    part: Rect,
+) -> windows::core::Result<Option<Rect>> {
+    /// Blocks more each way than `part` lies on: `fx.enlarge` reads up to three of them, and
+    /// the blur's own last one may be wrong for the same reason.
+    const ROUND: i32 = 6;
+    let read = Rect {
+        left: part.left.div_euclid(n) - ROUND,
+        top: part.top.div_euclid(n) - ROUND,
+        right: (part.right - 1).div_euclid(n) + 1 + ROUND,
+        bottom: (part.bottom - 1).div_euclid(n) + 1 + ROUND,
+    };
+    let Some(own) = p.scratch_f16(read.size()) else {
+        return Ok(None);
+    };
+    // SAFETY: a plain call on a live effect.
+    let blur = unsafe { fx.blur.GetOutput()? };
+    // Not as [`draw_part`]: a part that begins outside the image is put down moved.
+    let drawn = p.offscreen(&own, out_origin(read), |p| {
+        p.clip(RectF::from(read), |p| {
+            let ctx = &p.target.res.ctx;
+            draw_image(ctx, &blur, Point { x: 0, y: 0 }, out_origin(read));
+        });
+    });
+    // Without the flush `fx.enlarge` reads the bitmap before the blur is in it.
+    // SAFETY: plain calls on a context that is drawing and on a live effect with a bitmap of
+    // its device, detached after the drawing.
+    unsafe {
+        p.target.res.ctx.Flush(None, None)?;
+        fx.enlarge.SetInput(0, &own, false);
+    }
+    Ok(drawn.then(|| part.translate(-read.left * n, -read.top * n)))
+}
+
 /// Blur `b` for the pixels `out`: the blocks of `input` (whole blocks of the picture's grid)
 /// averaged, those means blurred, then blown up smoothly to the blocks' size into `out`. Only the block means reach the result. With `keep` they are kept.
 #[allow(clippy::too_many_arguments, reason = "one blur's full description")]
@@ -671,10 +716,15 @@ fn blurred(
         fx.opaque.GetOutput()?
     };
     let used = out.size();
+    let part = out.translate(-from.x, -from.y);
+    let part = if p.target.dev.software {
+        blur_alone(p, fx, n, part)?
+    } else {
+        Some(part)
+    };
     let bitmap = p.scratch(used);
-    let drawn = bitmap.as_ref().is_some_and(|bitmap| {
+    let drawn = bitmap.as_ref().zip(part).is_some_and(|(bitmap, part)| {
         p.paint_bitmap(bitmap, Point { x: 0, y: 0 }, |ctx| {
-            let part = out.translate(-from.x, -from.y);
             draw_part(
                 ctx,
                 &image,
@@ -684,8 +734,11 @@ fn blurred(
             );
         })
     });
-    // SAFETY: detach the means so the effect graph does not keep the bitmap.
-    unsafe { fx.blur.SetInput(0, None::<&ID2D1Image>, false) };
+    // SAFETY: detach the bitmaps so the effect graph does not keep them.
+    unsafe {
+        fx.blur.SetInput(0, None::<&ID2D1Image>, false);
+        fx.enlarge.SetInput(0, None::<&ID2D1Image>, false);
+    }
     if keep.is_none() {
         p.give_back(means);
     }
