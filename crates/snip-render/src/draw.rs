@@ -1666,6 +1666,57 @@ mod tests {
         assert!((0..20).all(|y| frame.pixel(100, y) == Some([0; 4])));
     }
 
+    /// A pixelation over a 4K view takes few drawings at any zoom.
+    #[test]
+    fn a_zoomed_pixelation_takes_few_drawings() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let size = Size { w: 3840, h: 2160 };
+        let bg = Bitmap::new(size);
+        let image = r.image(&bg).unwrap();
+        let backing = Backing {
+            image: &image,
+            origin: Point { x: 0, y: 0 },
+        };
+        let mut target = r.offscreen(size).unwrap();
+        for strength in [1, 6, 10] {
+            let mut doc = Document::new(size);
+            doc.add(Object::Blur(Blur {
+                rect: RectF {
+                    left: 21.0,
+                    top: 40.0,
+                    right: 3820.0,
+                    bottom: 2140.0,
+                },
+                look: BlurLook::Pixelate,
+                strength,
+            }));
+            for (zoom, most) in [
+                (1.0, 12),
+                (0.637, 120),
+                (1.01, 120),
+                (1.33, 120),
+                (2.5, 120),
+                (4.0, 120),
+                (8.0, 120),
+            ] {
+                let part = if zoom == 1.0 { 0.0 } else { 0.13 };
+                let view = ViewTransform {
+                    scale: zoom,
+                    offset: PointF { x: part, y: part },
+                };
+                let before = target.res.scratch.blown_up();
+                let mut p = target.begin().unwrap();
+                paint_document(&mut p, Some(&backing), &doc, None, None, view);
+                p.finish().unwrap();
+                let drawings = target.res.scratch.blown_up() - before;
+                assert!(
+                    (1..=most).contains(&drawings),
+                    "strength {strength} at {zoom}: {drawings} drawings"
+                );
+            }
+        }
+    }
+
     #[test]
     fn disjoint_blurs_skip_union_scratch_and_keep_first_blur_cached_while_dragging_second() {
         let r = Renderer::new(Backend::Software).unwrap();

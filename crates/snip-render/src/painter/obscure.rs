@@ -138,6 +138,8 @@ pub(crate) struct Scratch {
     made: usize,
     /// How many scratch bitmaps were made: for tests.
     created: usize,
+    /// How many drawings blew pixelations up: for tests.
+    blown_up: usize,
 }
 
 /// A blur's result kept between frames: `key` names the blur and everything under it
@@ -256,6 +258,12 @@ impl Scratch {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn created(&self) -> usize {
         self.created
+    }
+
+    /// How many drawings blew pixelations up.
+    #[cfg(test)]
+    pub(crate) fn blown_up(&self) -> usize {
+        self.blown_up
     }
 
     /// How many scratch bitmaps (free pool + cached blur results and block means + pixelate
@@ -384,7 +392,9 @@ fn spans(
     inner: (i32, i32),
     (scale, offset): (f32, f32),
 ) -> Vec<Span> {
-    let long = if scale == 1.0 && offset.fract() == 0.0 {
+    // Then no edge can be drawn softened either.
+    let on_pixels = scale == 1.0 && offset.fract() == 0.0;
+    let long = if on_pixels {
         STRETCH
     } else {
         STRETCH.min((STRETCH_ZOOMED / scale) as i32)
@@ -417,9 +427,9 @@ fn spans(
         out.push([all, (place(a) + by, place(b) + by), (a as f32, b as f32)]);
         for edge in first..=end {
             let reach = match (edge == 0 || edge == count, clear) {
-                (true, _) => 0.5 + near,
-                (false, None) => near,
-                (false, Some(_)) => continue,
+                (true, _) if !on_pixels => 0.5 + near,
+                (_, None) => near,
+                (_, Some(_)) => continue,
             };
             for px in close(at(edge), reach) {
                 let block = (edge - i32::from(f64::from(px) < at(edge))).clamp(0, count - 1);
@@ -431,27 +441,6 @@ fn spans(
         }
     }
     out
-}
-
-/// The drawings that blow `used` pixels, one a block, up over `dest`, for the part `inner`,
-/// under the painter's transform `m`: what each shows, where it goes and from which pixels.
-/// In this order: where two overlap, the later one is right.
-fn stretches(dest: Rect, used: Size, inner: Rect, m: &[f32; 6]) -> Vec<[RectF; 3]> {
-    let n = (dest.width() / used.w.max(1)).max(1) as i32;
-    let across = (dest.left, n, used.w as i32);
-    let across = spans(across, (inner.left, inner.right), (m[0], m[4]));
-    let down = (dest.top, n, used.h as i32);
-    let down = spans(down, (inner.top, inner.bottom), (m[3], m[5]));
-    let both = |x: (f32, f32), y: (f32, f32)| RectF {
-        left: x.0,
-        top: y.0,
-        right: x.1,
-        bottom: y.1,
-    };
-    down.iter()
-        .flat_map(|y| across.iter().map(move |x| (x, y)))
-        .map(|(x, y)| [0, 1, 2].map(|i| both(x[i], y[i])))
-        .collect()
 }
 
 /// The picture pixels `b` covers: its rectangle rounded outwards. `None` when empty.
@@ -1216,9 +1205,12 @@ impl Painter<'_> {
 
     /// [`Painter::draw_obscured`], a piece without its cuts.
     fn draw_whole(&mut self, o: &Obscured) {
+        if o.blocks {
+            return self.draw_blocks(o);
+        }
         let m = self.transform;
         let one_to_one = (m[0] - 1.0).abs() < 1e-6 && (m[3] - 1.0).abs() < 1e-6;
-        let mode: D2D1_INTERPOLATION_MODE = if o.blocks || one_to_one {
+        let mode: D2D1_INTERPOLATION_MODE = if one_to_one {
             D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
         } else {
             D2D1_INTERPOLATION_MODE_LINEAR
@@ -1234,23 +1226,8 @@ impl Painter<'_> {
             Some((b, _)) => o.shown.intersect(&b),
             None => Some(o.shown),
         };
-        let stretches = match inner {
-            Some(inner) if o.blocks => stretches(o.dest, o.used, inner, &m),
-            Some(inner) => vec![[RectF::from(inner), RectF::from(o.dest), src]],
-            None => Vec::new(),
-        };
-        for [shown, dest, src] in stretches {
-            let (dest, src) = (rect(dest), rect(src));
-            self.clip(shown, |p| {
-                // SAFETY: drawing a bitmap of this device, not the target, between BeginDraw
-                // and EndDraw.
-                unsafe {
-                    p.target
-                        .res
-                        .ctx
-                        .DrawBitmap(&bitmap, Some(&dest), 1.0, mode, Some(&src), None)
-                };
-            });
+        if let Some(inner) = inner {
+            self.draw_part_of(&bitmap, [inner.into(), o.dest.into(), src], mode);
         }
         if let Some((b, width)) = o.feather {
             let drawn = self.feather_band(o, b, width, mode);
@@ -1258,6 +1235,93 @@ impl Painter<'_> {
                 self.fail(win("render: blur feather")(e));
             }
         }
+    }
+
+    /// Draws the part `src` of `bitmap` into `dest`, clipped (aliased) to `shown`.
+    fn draw_part_of(
+        &mut self,
+        bitmap: &ID2D1Bitmap1,
+        [shown, dest, src]: [RectF; 3],
+        mode: D2D1_INTERPOLATION_MODE,
+    ) {
+        let (dest, src) = (rect(dest), rect(src));
+        self.clip(shown, |p| {
+            let ctx = &p.target.res.ctx;
+            // SAFETY: drawing a bitmap of this device, not the target, between BeginDraw and
+            // EndDraw.
+            unsafe { ctx.DrawBitmap(bitmap, Some(&dest), 1.0, mode, Some(&src), None) };
+        });
+    }
+
+    /// Draws a pixelation's result, one bitmap pixel a block, blown up to the blocks' size by
+    /// the drawings of [`spans`] each way. Where one drawing for each two of them would be
+    /// many, the rows of blocks are first blown up across, into a strip a pixel a block high
+    /// whose columns are the target's, and the strip is then blown up down: each target pixel
+    /// comes from the same block, with as many drawings as there are spans.
+    fn draw_blocks(&mut self, o: &Obscured) {
+        /// About how many drawings the strip costs.
+        const STRIP: usize = 16;
+        let (m, (w, h)) = (self.transform, (o.used.w as f32, o.used.h as f32));
+        let n = (o.dest.width() / o.used.w.max(1)).max(1) as i32;
+        let (dest, shown) = (o.dest, o.shown);
+        let across = (dest.left, n, w as i32);
+        let across = spans(across, (shown.left, shown.right), (m[0], m[4]));
+        let down = (dest.top, n, h as i32);
+        let down = spans(down, (shown.top, shown.bottom), (m[3], m[5]));
+        let both = |x: (f32, f32), y: (f32, f32)| RectF {
+            left: x.0,
+            top: y.0,
+            right: x.1,
+            bottom: y.1,
+        };
+        // The target's columns that show, and the shown part's edges counted from them.
+        let seen = self.seen();
+        let [from, to] = [shown.left, shown.right].map(|x| x as f32 * m[0] + m[4]);
+        let left = from.max(seen.left).floor();
+        let wide = to.min(seen.right).ceil() - left;
+        if wide < 1.0 {
+            return;
+        }
+        let strip = Size {
+            w: wide as u32,
+            h: o.used.h,
+        };
+        let few = across.len() * down.len() <= across.len() + down.len() + STRIP
+            || self.layers > 0
+            || strip.w > MAX_SIDE;
+        self.target.res.scratch.blown_up += if few {
+            across.len() * down.len()
+        } else {
+            across.len() + down.len()
+        };
+        let mode = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+        if few {
+            for y in &down {
+                for x in &across {
+                    self.draw_part_of(&o.bitmap, [0, 1, 2].map(|i| both(x[i], y[i])), mode);
+                }
+            }
+            return;
+        }
+        let Some(bitmap) = self.scratch(strip) else {
+            return;
+        };
+        let drawn = self.offscreen(&bitmap, Point { x: 0, y: 0 }, |p| {
+            p.set_transform([m[0], 0.0, 0.0, 1.0, m[4] - left, 0.0]);
+            for x in &across {
+                p.draw_part_of(&o.bitmap, x.map(|x| both(x, (0.0, h))), mode);
+            }
+        });
+        if drawn {
+            self.set_transform([1.0, 0.0, 0.0, m[3], left, m[5]]);
+            let whole = (0.0, wide);
+            for &[shown, dest, src] in &down {
+                let shown = both((from - left, to - left), shown);
+                self.draw_part_of(&bitmap, [shown, both(whole, dest), both(whole, src)], mode);
+            }
+            self.set_transform(m);
+        }
+        self.give_back(bitmap);
     }
 
     /// The feather band of `o` around its box `b`, `width` wide: the blurred result laid
