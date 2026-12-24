@@ -12,9 +12,10 @@
 //! The engine drops some seeks: paused from playing (and before its first frame), it can
 //! answer `SetCurrentTimeEx` with `SEEKING` and `SEEKED` at once while its time stays where it
 //! was and no frame comes, for that seek and the ones after it for seconds. A frame step
-//! (`FrameStep`) wakes it; after that, seeks land again. So the worker checks each seek as it
-//! asks it (the engine takes a seek at once: its time is the time asked, or it is seeking) and,
-//! when the engine dropped it, steps a frame and asks again (see [`seek_dropped`]).
+//! (`FrameStep`) wakes it, often only the second one; after that, seeks land again. So the
+//! worker checks each seek as it asks it (the engine takes a seek at once: its time is the time
+//! asked, or it is seeking) and, while the engine drops it, steps a frame and asks again, at
+//! most [`WAKE_STEPS`] times (see [`seek_dropped`]).
 
 #![allow(unsafe_code)]
 
@@ -73,6 +74,10 @@ const SETTLE: Duration = Duration::from_millis(40);
 /// goes on; or once asked again: the frame sought was not stored, on a still screen, so the
 /// picture of the one before is its picture). Until then the picture stays provisional.
 const SETTLE_LIMIT: Duration = Duration::from_millis(500);
+/// Frame steps made to wake an engine that drops a seek. Measured 2026-12-24 (offscreen, paused
+/// after playing): the seek after the first step was dropped again, whenever it was asked in the
+/// next 1.5 s; the one after the second step was always taken, 3 ms after the pause.
+const WAKE_STEPS: u8 = 4;
 /// A seek (with its recovery) still running after this is given up.
 const SEEK_GIVE_UP: Duration = Duration::from_secs(5);
 /// Longest wait for a clip's size and length.
@@ -569,12 +574,13 @@ enum Seek {
         retried: bool,
     },
     /// The engine dropped the seek for `at`: a frame step wakes it, then the seek is asked
-    /// again. `retried` as in `Running`.
+    /// again. `retried` as in `Running`; `steps` counts the frame steps so far.
     Waking {
         goal: u64,
         at: u64,
         started: Instant,
         retried: bool,
+        steps: u8,
         /// When the frame step was asked.
         since: Instant,
     },
@@ -951,10 +957,11 @@ impl Worker {
                     at,
                     started,
                     retried,
+                    steps,
                     ..
                 } = self.seek
                 {
-                    self.woken(goal, at, started, retried);
+                    self.woken(goal, at, started, retried, steps);
                 } else if let Seek::Stepping {
                     goal,
                     left,
@@ -1029,12 +1036,12 @@ impl Worker {
     /// it shows the last frame stored with a number at most `at`, which is the frame trim
     /// keeps as `at`, also when frames came late or were left out (real timing).
     fn issue(&mut self, goal: u64, at: u64, started: Instant) {
-        self.ask(goal, at, started, false, false);
+        self.ask(goal, at, started, false, 0);
     }
 
-    /// [`Worker::issue`]; `retried` when the same seek is asked a second time, `woken` when it
-    /// is asked again after a frame step woke the engine (see [`seek_dropped`]).
-    fn ask(&mut self, goal: u64, at: u64, started: Instant, retried: bool, woken: bool) {
+    /// [`Worker::issue`]; `retried` when the same seek is asked a second time, `steps` the frame
+    /// steps made so far to wake an engine that drops it (see [`seek_dropped`]).
+    fn ask(&mut self, goal: u64, at: u64, started: Instant, retried: bool, steps: u8) {
         self.pause_engine();
         // Asked again: a tick earlier, still within frame `at`, so the engine does not take it
         // for the seek it already did.
@@ -1065,8 +1072,10 @@ impl Worker {
         };
         // Before its first frame the engine drops seeks too, but shows its first frame by
         // itself: only a seek after a frame ticked is woken for.
-        if !woken && self.ticks.picture.is_some() && seek_dropped(secs, now, seeking) {
+        let dropped = self.ticks.picture.is_some() && seek_dropped(secs, now, seeking);
+        if dropped && steps < WAKE_STEPS {
             tracing::info!(
+                steps,
                 "player: the engine dropped the seek to {at} (its time stays {now:.6} s); \
                  a frame step wakes it"
             );
@@ -1080,6 +1089,7 @@ impl Worker {
                 at,
                 started,
                 retried,
+                steps: steps + 1,
                 since: Instant::now(),
             };
             return;
@@ -1109,15 +1119,15 @@ impl Worker {
     }
 
     /// The frame step that woke the engine ended (or took too long): the seek is asked again,
-    /// or the latest one asked for meanwhile.
-    fn woken(&mut self, goal: u64, at: u64, started: Instant, retried: bool) {
+    /// or the latest one asked for meanwhile, after `steps` frame steps in all.
+    fn woken(&mut self, goal: u64, at: u64, started: Instant, retried: bool, steps: u8) {
         // The step's frame is the engine's picture before the seek, not where it lands.
         if let Some(p) = self.tick() {
             self.ticks.ticked(nearest_frame(p, self.fps), p);
         }
         match self.wanted.take() {
-            Some(next) => self.ask(next, next, Instant::now(), false, true),
-            None => self.ask(goal, at, started, retried, true),
+            Some(next) => self.ask(next, next, Instant::now(), false, steps),
+            None => self.ask(goal, at, started, retried, steps),
         }
     }
 
@@ -1212,18 +1222,20 @@ impl Worker {
             }
             self.ticks.ticked(frame, p);
         }
-        // A frame step that does not end is not waited for: the seek is asked again.
+        // A frame step that does not end is not waited for, nor another one tried: the seek is
+        // asked again.
         if let Seek::Waking {
             goal,
             at,
             started,
             retried,
             since,
+            ..
         } = self.seek
             && since.elapsed() >= SETTLE_LIMIT
         {
             tracing::debug!("player: the frame step before the seek to {at} did not end");
-            self.woken(goal, at, started, retried);
+            self.woken(goal, at, started, retried, WAKE_STEPS);
         }
         // Asked again, the engine may not say `SEEKED` for a seek so near the last one: it
         // settles anyway, with its time up, so a new frame lands it and else it is assumed.
@@ -1300,7 +1312,7 @@ impl Worker {
                              (picture {:?})",
                             self.ticks.picture
                         );
-                        self.ask(goal, at, started, true, false);
+                        self.ask(goal, at, started, true, 0);
                     }
                     Settle::Assume => {
                         tracing::info!(
