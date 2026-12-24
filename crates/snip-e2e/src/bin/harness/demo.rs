@@ -928,7 +928,7 @@ fn settings_take(d: &mut Demo) -> Result<(), String> {
     // `facet.exe home` starts the windows helper as its own child, then ends.
     let mut launcher = d
         .ctx
-        .snip_command()
+        .snip_command()?
         .arg("home")
         .env("SNIP_UI_LINGER_MS", "0")
         .spawn()

@@ -5,6 +5,9 @@
 //! lives under `HKCU\Software\snip-test\<tag>`, and Core runs headless (no key, no window,
 //! no tray). No copy touches the user's own registry values, settings, journal or Core: the
 //! pipe and the single instance are the data folder's own.
+//!
+//! A release build of facet.exe ignores `SNIP_TEST_REGISTRY`: these tests then fail before
+//! they start it ([`test_command`]), and say so.
 
 // A test program: unwrapping is how it reports failure.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -13,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use snip_win::test_copy::{KeptApartBy, refusal, test_command};
 use snip_win::{Journal, Store, TestRegistryStore};
 use snip_win::{notification, screenclip};
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -147,6 +151,16 @@ fn subkey(key: &str) -> &str {
     key.strip_prefix(r"HKCU\").unwrap_or(key)
 }
 
+/// The facet.exe these tests start says what it was built with, whatever this test program
+/// was: a release one is refused before it starts. Reads the program, never runs it.
+#[test]
+fn only_a_debug_facet_exe_is_started_on_the_test_registry() {
+    let facet = std::fs::read(EXE).unwrap();
+    assert_eq!(refusal(&facet, KeptApartBy::DataFolder), None);
+    let refused = refusal(&facet, KeptApartBy::TestRegistry);
+    assert_eq!(refused.is_none(), cfg!(debug_assertions), "{refused:?}");
+}
+
 /// A data folder and a test registry key of their own; both go when dropped, with any copy
 /// still running.
 struct Sandbox {
@@ -178,7 +192,8 @@ impl Sandbox {
 
     /// [`Sandbox::command`], for the program at `exe`.
     fn command_at(&self, exe: &Path, args: &[&str]) -> Command {
-        let mut c = Command::new(exe);
+        let mut c =
+            test_command(exe, KeptApartBy::TestRegistry).unwrap_or_else(|why| panic!("{why}"));
         c.args(args)
             .env("SNIP_DATA_DIR", &self.dir)
             .env("SNIP_TEST_REGISTRY", &self.tag)

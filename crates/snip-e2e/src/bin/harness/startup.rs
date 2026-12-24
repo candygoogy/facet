@@ -5,6 +5,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use snip_ipc::{Reply, Request, send_with, session_pipe_name};
+use snip_win::test_copy::{KeptApartBy, test_command_with_others};
 
 use super::{Args, Ctx, Proc, record};
 
@@ -47,17 +48,19 @@ impl Ctx {
         self.data.join("fallback")
     }
 
-    pub(super) fn snip_command(&self) -> Command {
-        let mut c = Command::new(&self.snip);
+    /// A command for the Facet under test, with the variables that keep it off the user's
+    /// settings; an error when it, or a program beside it, would ignore them.
+    pub(super) fn snip_command(&self) -> Result<Command, String> {
+        let mut c = test_command_with_others(&self.snip, KeptApartBy::DataFolder)?;
         c.env("SNIP_DATA_DIR", &self.data)
             .env("SNIP_NO_SYSTEM_CHANGES", "1")
             .env("APPDATA", self.fallback())
             .env("LOCALAPPDATA", self.fallback());
-        c
+        Ok(c)
     }
 
     pub(super) fn start_snip(&self, args: &Args) -> Result<Proc, String> {
-        let mut command = self.snip_command();
+        let mut command = self.snip_command()?;
         if args.command == "smooth" {
             command.env("SNIP_FRAME_TRACE", args.dir.join("frame-trace.csv"));
         } else if args.command == "demo" {

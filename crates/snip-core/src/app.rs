@@ -146,6 +146,8 @@ pub const TEST_REGISTRY_VAR: &str = "SNIP_TEST_REGISTRY";
 /// [`DATA_DIR_VAR`] names a data folder of its own.
 #[cfg(all(debug_assertions, feature = "test-hooks"))]
 pub fn test_registry() -> Option<TestRegistryStore> {
+    // Says in the program's bytes that this function is in it (`snip_win::test_copy`).
+    let _ = std::hint::black_box(snip_win::TEST_REGISTRY_MARKER.as_ptr());
     let tag = snip_win::test_var_os!(TEST_REGISTRY_VAR)
         .and_then(|tag| tag.into_string().ok())
         .filter(|tag| !tag.is_empty())?;

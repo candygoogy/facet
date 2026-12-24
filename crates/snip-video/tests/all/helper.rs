@@ -20,6 +20,7 @@ use snip_ipc::{
     VideoRequest, send_as, session_pipe_name, video_pipe_name,
 };
 use snip_media::test_programs::{VIDEO_PATTERN_TITLE, windows_of};
+use snip_win::test_copy::{KeptApartBy, test_command};
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
@@ -89,11 +90,15 @@ impl Drop for Helper {
 impl Helper {
     fn start(folder: &Folder) -> Helper {
         Helper(
-            Command::new(env!("CARGO_BIN_EXE_facet-video"))
-                .arg("record")
-                .env("SNIP_DATA_DIR", &folder.0)
-                .spawn()
-                .unwrap(),
+            test_command(
+                Path::new(env!("CARGO_BIN_EXE_facet-video")),
+                KeptApartBy::DataFolder,
+            )
+            .unwrap_or_else(|why| panic!("{why}"))
+            .arg("record")
+            .env("SNIP_DATA_DIR", &folder.0)
+            .spawn()
+            .unwrap(),
         )
     }
 
