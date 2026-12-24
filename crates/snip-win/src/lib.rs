@@ -129,7 +129,8 @@ pub use keys::{
     KeyboardHook, OverlayKey, Trigger, Watchdog, remove_keyboard_hooks,
 };
 pub use mica::{
-    MICA_BACKDROP, apply_mica, backdrop_type, is_theme_area, is_theme_change, set_dark_frame,
+    MICA_ALT_BACKDROP, MICA_BACKDROP, apply_mica, backdrop_type, is_theme_area, is_theme_change,
+    set_dark_frame,
 };
 pub use mouse_trail::{
     MOVE_HISTORY, MovePoint, MoveTrail, message_time, move_history, move_history_into,
