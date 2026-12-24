@@ -2435,6 +2435,8 @@ pub struct App {
     pause_chosen: bool,
     /// The wrong values of the settings file the user was told of last.
     wrong_told: Vec<String>,
+    /// The lines made for it so far: a toast's text is static, so each is made once.
+    wrong_lines: Vec<&'static str>,
     /// The capture on its way was finished because its overlay was closed, not by the user:
     /// where to say so, once the copy has answered or failed ([`App::closed_says`]).
     closed_copy: Option<Rect>,
@@ -2747,6 +2749,7 @@ impl App {
             unreadable_told: false,
             pause_chosen: false,
             wrong_told: Vec::new(),
+            wrong_lines: Vec::new(),
             closed_copy: None,
             settings_retries: 0,
             trigger_at: None,
@@ -8282,8 +8285,14 @@ impl App {
                 n - 1
             ),
         };
-        // Leaked: a toast's text is static, and this one comes once per slip in the file.
-        self.settings_toast(Box::leak(line.into_boxed_str()));
+        // Leaked once for each line there can be: a key's name and a count.
+        let known = self.wrong_lines.iter().copied().find(|l| *l == line);
+        let line = known.unwrap_or_else(|| {
+            let line: &'static str = Box::leak(line.into_boxed_str());
+            self.wrong_lines.push(line);
+            line
+        });
+        self.settings_toast(line);
     }
 
     /// Tells the user that the settings file cannot be read, once until it can be again.
@@ -9761,6 +9770,11 @@ mod tests {
         app.on_settings_file_changed();
         assert_eq!(app.settings.recording.fps, 30);
         assert_eq!(app.toasts_said.len(), 2, "{:?}", app.toasts_said);
+        // The first slip once more: said again, in the text kept from the first time.
+        std::fs::write(&path, file("50", "")).unwrap();
+        app.on_settings_file_changed();
+        assert_eq!(app.toasts_said[2], app.toasts_said[0]);
+        assert!(std::ptr::eq(app.toasts_said[2], app.toasts_said[0]));
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
