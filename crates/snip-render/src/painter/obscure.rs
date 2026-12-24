@@ -396,14 +396,8 @@ fn stretches(dest: Rect, used: Size, inner: Rect) -> Vec<(Rect, D2D_RECT_F, D2D_
 
 /// The picture pixels `b` covers: its rectangle rounded outwards. `None` when empty.
 pub(crate) fn pixel_rect(b: &Blur) -> Option<Rect> {
-    let r = b.rect;
-    let out = Rect {
-        left: r.left.min(r.right).floor() as i32,
-        top: r.top.min(r.bottom).floor() as i32,
-        right: r.left.max(r.right).ceil() as i32,
-        bottom: r.top.max(r.bottom).ceil() as i32,
-    };
-    (out.right > out.left && out.bottom > out.top).then_some(out)
+    let out = b.rect.whole_pixels();
+    (!out.is_empty()).then_some(out)
 }
 
 /// The picture pixels `b` paints: its [`pixel_rect`] and, for a blur, its feather band

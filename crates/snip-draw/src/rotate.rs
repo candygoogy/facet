@@ -4,9 +4,9 @@
 
 use std::f32::consts::{PI, TAU};
 
-use snip_geometry::{PointF, RectF};
+use snip_geometry::{PointF, Rect, RectF};
 
-use crate::object::{Shape, ShapeKind};
+use crate::object::{Object, Shape, ShapeKind};
 
 /// How far the rotation handle stands off a shape's outline, in DIPs: above the middle of
 /// its top edge, in the shape's own turned frame. TODO(F8 observe): Snipping Tool's.
@@ -50,6 +50,20 @@ const HIDING_STRIPS: usize = 32;
 /// How many sides the polygon round an oval has there.
 const OVAL_SIDES: usize = 64;
 
+impl Object {
+    /// The picture's pixels the object hides: those under a black box, a Blur (its box; the
+    /// band that fades out round it hides nothing), a Pixelate or a filled shape, whole ones
+    /// where it covers a part. None for any other object.
+    pub fn hidden_under(&self) -> Vec<Rect> {
+        match self {
+            Object::Redaction(r) => vec![r.rect.whole_pixels()],
+            Object::Blur(b) => vec![b.rect.whole_pixels()],
+            Object::Shape(s) => s.hidden_under().iter().map(RectF::whole_pixels).collect(),
+            Object::Stroke(_) | Object::Text(_) => Vec::new(),
+        }
+    }
+}
+
 impl Shape {
     /// Whether the shape turns by its angle (a rectangle or an oval), rather than by its
     /// ends.
@@ -89,7 +103,7 @@ impl Shape {
     /// upright rectangle is one of them; an oval or a turned shape is cut in
     /// [`HIDING_STRIPS`] strips, each as wide as the shape is anywhere in it, so nothing it
     /// covers is left out.
-    pub fn hidden_under(&self) -> Vec<RectF> {
+    fn hidden_under(&self) -> Vec<RectF> {
         if !self.carries_angle() || self.fill.is_none_or(|f| f.a != 255) {
             return Vec::new();
         }

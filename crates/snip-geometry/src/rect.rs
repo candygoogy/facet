@@ -179,6 +179,20 @@ impl RectF {
     }
 }
 
+impl RectF {
+    /// The whole pixels it reaches into: its edges rounded outwards, whichever way round it
+    /// was drawn. What hides the picture under a rectangle paints these, and what lies under
+    /// them counts as hidden.
+    pub fn whole_pixels(&self) -> Rect {
+        Rect {
+            left: self.left.min(self.right).floor() as i32,
+            top: self.top.min(self.bottom).floor() as i32,
+            right: self.left.max(self.right).ceil() as i32,
+            bottom: self.top.max(self.bottom).ceil() as i32,
+        }
+    }
+}
+
 impl From<Rect> for RectF {
     /// The same edges as `f32` (exact up to 2^24).
     #[inline]

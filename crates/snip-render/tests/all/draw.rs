@@ -7,9 +7,10 @@ use snip_draw::{
     Color, Document, Input, Mods, Object, Redaction, Shape, ShapeKind, Stroke, Tool, ToolState,
     default_style,
 };
-use snip_geometry::{Bitmap, PointF, Rect, RectF, Size};
+use snip_geometry::{Bitmap, Point, PointF, Rect, RectF, Region, Size};
 use snip_render::{
-    Backend, Renderer, ViewTransform, assert_picture, paint_document, paint_selection_frame,
+    Backend, Renderer, ViewTransform, assert_picture, flatten, paint_document,
+    paint_selection_frame,
 };
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -34,6 +35,38 @@ const YELLOW: Color = Color {
 
 fn p(x: f32, y: f32) -> PointF {
     PointF { x, y }
+}
+
+/// A black box shows no part of what is under a pixel its edge runs through.
+#[test]
+fn a_black_boxs_edge_is_black_too() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 40, h: 30 };
+    let mut picture = Bitmap::new(size);
+    picture.bgra.fill(255);
+    let mut d = Document::new(size);
+    d.add(Object::Redaction(Redaction {
+        rect: RectF {
+            left: 10.7,
+            top: 8.2,
+            right: 25.25,
+            bottom: 20.5,
+        },
+    }));
+    let all = Region::Rect(Rect {
+        left: 0,
+        top: 0,
+        right: 40,
+        bottom: 30,
+    });
+    let got = flatten(&r, &picture, &d, Point { x: 0, y: 0 }, &all).unwrap();
+    for y in 0..30 {
+        for x in 0..40 {
+            let inside = (10..26).contains(&x) && (8..21).contains(&y);
+            let want = if inside { [0, 0, 0, 255] } else { WHITE };
+            assert_eq!(got.pixel(x, y), Some(want), "{x},{y}");
+        }
+    }
 }
 
 fn stroke(points: Vec<PointF>, color: Color, width: f32, highlighter: bool) -> Object {

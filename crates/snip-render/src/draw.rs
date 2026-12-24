@@ -1212,7 +1212,8 @@ fn paint_in_picture(p: &mut Painter<'_>, d: Drawn<'_>) {
             }
         }
         Object::Text(text) => paint_annotation(p, text),
-        Object::Redaction(r) => p.fill_rect(r.rect, [0, 0, 0, 255]),
+        // Whole pixels: none at its edge shows a part of what is under it.
+        Object::Redaction(r) => p.fill_rect(r.rect.whole_pixels().into(), [0, 0, 0, 255]),
         // Painted from what is under it, by `paint_objects`.
         Object::Blur(_) => {}
     }
