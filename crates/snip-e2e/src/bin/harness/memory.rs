@@ -37,8 +37,11 @@ struct Reading {
 }
 
 impl Reading {
+    /// What the rounds are judged by: always the process after its whole rest. The trim
+    /// line's number is taken seconds earlier and may be missing in one round, so the two
+    /// must not mix in one series.
     fn value(self) -> Option<f64> {
-        self.trim_mb.or(self.process_mb)
+        self.process_mb.or(self.trim_mb)
     }
 }
 
