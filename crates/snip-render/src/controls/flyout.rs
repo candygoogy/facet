@@ -946,12 +946,13 @@ pub(crate) fn paint_flyout_in(
     }
 }
 
-/// How far `f` is from where it ends, down, at `t` (0.0 to 1.0) into its opening: it
-/// comes from the toolbar's side, so it starts above its place when it opens below the
-/// toolbar, below it when it opens above.
+/// How far `f` is from where it ends, down, at `t` (0.0 to 1.0) into its opening, in whole
+/// pixels (its text is never resampled between two): it comes from the toolbar's side, so
+/// it starts above its place when it opens below the toolbar, below it when it opens
+/// above. Its slide lands ([`crate::FLYOUT`]), so whole pixels take no late last step.
 pub fn flyout_offset(f: &Flyout, t: f32) -> f32 {
     let slide = dip_to_px(FLYOUT_SLIDE_DIP, f.scale_percent) as f32;
-    let away = (1.0 - t.clamp(0.0, 1.0)) * slide;
+    let away = ((1.0 - t.clamp(0.0, 1.0)) * slide).round();
     if f.below { -away } else { away }
 }
 
@@ -1593,16 +1594,15 @@ impl FlyoutPainting<'_> {
             &self.text(14.0, 400, TextAlign::Start),
             self.on_fill(c, t.icon),
         );
-        // The knob slides over [`crate::KNOB_SLIDE`] as the tray menu's does; it grows
+        // The switch moves as every switch does ([`crate::SwitchMotion`]): its knob swells
         // and stretches with the row's hover and press.
-        let on = self.motion.knob(c.id).unwrap_or(if on { 1.0 } else { 0.0 });
-        let look = SwitchLook {
-            on,
-            hover: self.weight(c, |s| {
-                matches!(s, ControlState::Hovered | ControlState::Pressed)
-            }),
-            press: self.weight(c, |s| s == ControlState::Pressed),
-        };
+        let look = self.motion.knob(c.id).unwrap_or_else(|| {
+            SwitchLook::rest(
+                on,
+                matches!(c.state, ControlState::Hovered | ControlState::Pressed),
+                c.state == ControlState::Pressed,
+            )
+        });
         paint_switch(p, track, look, self.accent, self.dark, self.f.scale_percent);
         self.focus_ring(p, c, radius);
     }

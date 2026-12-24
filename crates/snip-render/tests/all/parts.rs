@@ -82,7 +82,7 @@ struct Frame {
     pinned_format: Option<Flyout>,
     /// The flyout's rows blending and its knobs sliding.
     flyout_blends: Vec<Blend>,
-    knobs: Vec<(ControlId, f32)>,
+    knobs: Vec<(ControlId, snip_render::SwitchLook)>,
     /// The selection's border flash, and the start-over hint.
     flash: Option<f32>,
     hint: Option<Tooltip>,
@@ -470,7 +470,15 @@ fn a_flyout_row_blending_and_its_knob_sliding_repaint_by_parts() {
         from: ControlState::Hovered,
         t: 0.5,
     }];
-    after.knobs = vec![(ControlId::RedactEmails, 0.5)];
+    after.knobs = vec![(
+        ControlId::RedactEmails,
+        snip_render::SwitchLook {
+            on: 0.5,
+            fill: 0.5,
+            hover: 0.5,
+            press: 0.0,
+        },
+    )];
     // Painted by parts as whole (the bars' areas, the flyout's among them), not whole.
     let changed = check(&before, &after);
     assert!(

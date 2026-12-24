@@ -3,7 +3,7 @@
 //! darkens. The clip window's GIF "too long" question and the editor's unsaved-changes
 //! question are two of them.
 //!
-//! Motion: the `FLYOUT` category. While it opens (`flyout_reveal`) it fades in and shrinks
+//! Motion: the `DIALOG` category. While it opens (`flyout_reveal`) it fades in and shrinks
 //! from 105 %, the smoke fading with it; while it closes it fades out evenly and grows back
 //! on the slide's curve (`flyout_slide`).
 //!
@@ -103,8 +103,8 @@ pub fn paint_content_dialog(
     content: &DialogContent,
     look: &ClipLook<'_>,
 ) {
-    // Its opacity, and its scale's progress on the slide's curve (they part while it
-    // closes: the opacity leaves evenly, the scale accelerates).
+    // Its opacity, and how far its scale has settled ([`crate::DIALOG`]: WinUI's
+    // ContentDialog, each on its own curve and span).
     let (t, grow) = look
         .motion
         .flyout_parts()

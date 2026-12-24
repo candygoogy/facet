@@ -323,6 +323,15 @@ impl Countdown {
         let _ = self.layer.place(window);
     }
 
+    /// Windows' "Animation effects" turned `on` or off, for what is still to come and what
+    /// moves now ([`Clock::at`]).
+    pub fn set_animate(&mut self, on: bool) {
+        self.animate = on;
+        if let Some(c) = &mut self.clock {
+            c.animate = on;
+        }
+    }
+
     /// Windows' theme or accent changed: the next frame paints it again.
     pub fn repaint(&mut self) {
         self.painted = None;
@@ -436,14 +445,15 @@ mod tests {
             ..clock(start)
         };
         let at = |ms: u64| leaving.at(cancelled + Duration::from_millis(ms));
-        // It fades out evenly and shrinks over 167 ms, the shrink slowly first
-        // (accelerate), its digit held.
+        // It fades out evenly over 83 ms as it shrinks, slowly first (accelerate), its digit
+        // held; faded out, it is gone.
         assert_eq!(at(0).map(|f| f.opacity), Some(1.0));
-        let half = at(83).unwrap();
+        let half = at(41).unwrap();
         assert!((half.opacity - 0.5).abs() < 0.01, "{half:?}");
         assert!(half.scale < 1.0 && half.scale > 0.992, "{half:?}");
         assert_eq!(half.number, 2);
-        assert_eq!(at(167), None);
+        assert!(at(82).is_some());
+        assert_eq!(at(83), None);
         // Gone at once when it does not show, or with Windows' "Animation effects" off.
         assert_eq!(leave_from(Some(clock(start)), false, cancelled), None);
         let still = Clock {
@@ -463,13 +473,14 @@ mod tests {
         let held = c.at(after(3_400)).unwrap();
         assert_eq!((held.number, held.dot, held.opacity), (0, 0.0, 1.0));
         assert_eq!(c.at(after(3_900)), Some(held));
-        // The recording starts at 4 s: the dot from then, gone 250 ms later.
+        // The recording starts at 4 s: the dot from then, gone 166 ms later.
         let zero = Clock {
             zero: Some((after(4_000), held)),
             ..c
         };
         assert_eq!(zero.at(after(4_083)).map(|f| f.dot), Some(1.0));
-        assert_eq!(zero.at(after(4_250)), None);
+        assert!(zero.at(after(4_165)).is_some());
+        assert_eq!(zero.at(after(4_166)), None);
     }
 
     /// The window as the helper's loop drives it, frame by frame at 60 Hz with the states
@@ -528,7 +539,7 @@ mod tests {
             "the disc leaving"
         );
         assert!(
-            gone_at.is_some_and(|ms| (3_250..3_300).contains(&ms)),
+            gone_at.is_some_and(|ms| (3_167..3_217).contains(&ms)),
             "{gone_at:?}"
         );
         assert!(!c.layer.shown());
@@ -673,5 +684,26 @@ mod tests {
             assert!(window.intersect(&bar(top, scale)).is_none(), "{scale}%");
             assert!(window.top >= SCREEN.top, "{scale}%: on the screen");
         }
+    }
+
+    /// "Animation effects" turned off while a cancelled countdown leaves: it is gone at the
+    /// next frame.
+    #[test]
+    fn effects_off_ends_a_leaving_countdown_at_the_next_frame() {
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let mut c = Countdown::new(&renderer, SCREEN, SCREEN, 100, true).unwrap();
+        c.layer.show_window = |_| {};
+        let t0 = Instant::now();
+        let at = |ms| t0 + Duration::from_millis(ms);
+        let accent = [215, 120, 0, 255];
+        c.start(t0);
+        c.frame(at(500), true, accent).unwrap();
+        c.cancel(at(510));
+        c.frame(at(520), true, accent).unwrap();
+        assert!(c.running(), "it leaves over 83 ms");
+        c.set_animate(false);
+        assert!(c.needs_frame(at(524)));
+        c.frame(at(524), true, accent).unwrap();
+        assert!(c.over() && !c.layer.shown());
     }
 }

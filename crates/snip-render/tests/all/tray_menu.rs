@@ -57,6 +57,8 @@ fn menu_picture(dark: bool, paused: bool, lit: TrayItem) -> Bitmap {
                 icon: None,
                 switch: if paused { 0.0 } else { 1.0 },
                 line: if paused { 0.0 } else { 1.0 },
+                knob: None,
+                thumb: None,
                 fades: &[],
             },
         );

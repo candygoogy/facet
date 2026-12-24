@@ -830,7 +830,7 @@ pub(super) fn breadcrumb(
                 Some(name) => push_app_name(&mut text, name),
                 None => text.push_str("Window"),
             },
-            (ZoneKind::Part, DOCUMENT) => {
+            (ZoneKind::Part | ZoneKind::Covered, DOCUMENT) => {
                 let label = *page.get_or_insert_with(|| {
                     if app.is_some_and(is_browser) {
                         "Page"

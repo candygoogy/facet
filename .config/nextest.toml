@@ -17,6 +17,11 @@ not (
 [profile.ci.junit]
 path = "junit.xml"
 
+# A test that hangs is ended after 10 minutes and fails, instead of holding the run for good.
+# The other profiles inherit this.
+[profile.default]
+slow-timeout = { period = "60s", terminate-after = 10 }
+
 # These tests check the Z order of hidden topmost windows. Raising another
 # window between SetWindowPos and GetWindow can change their neighbours.
 [[profile.default.overrides]]

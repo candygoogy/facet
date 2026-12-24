@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use gpui::{AnyElement, IntoElement, ParentElement as _, Styled as _, div, px};
 use snip_geometry::design::motion as table;
 
-use super::motion::{HOVER_FADE, NORMAL, open_at};
+use super::motion::{HOVER_FADE, MOVING_FADE, NORMAL, open_at};
 
 /// How long the two views cross-fade, linear: Fluent's "faster" fade.
 pub const CROSS_FADE: Duration = HOVER_FADE;
@@ -229,15 +229,16 @@ pub fn title_progress(drill: Drill, from_progress: f32, since: Duration) -> f32 
 }
 
 /// The `ix`th item of a staggered list, `since` into the entrance: `(opacity, rise_px)`.
-/// Starts `ix.min(STAGGER_MAX - 1) * STAGGER_STEP` in and settles over [`STAGGER_SPAN`] on
-/// [`open_at`].
+/// Starts `ix.min(STAGGER_MAX - 1) * STAGGER_STEP` in and rises over [`STAGGER_SPAN`] on
+/// [`open_at`], fading in evenly over [`MOVING_FADE`].
 pub fn stagger(ix: usize, since: Duration) -> (f32, f32) {
     let delay = STAGGER_STEP * ix.min(STAGGER_MAX - 1) as u32;
     if since < delay {
         return (0.0, STAGGER_RISE);
     }
-    let e = open_at(progress(since.saturating_sub(delay), STAGGER_SPAN));
-    (e, STAGGER_RISE * (1.0 - e))
+    let since = since.saturating_sub(delay);
+    let e = open_at(progress(since, STAGGER_SPAN));
+    (progress(since, MOVING_FADE), STAGGER_RISE * (1.0 - e))
 }
 
 /// Wraps `item` in its staggered entrance offset/opacity at `since`, or returns `item` untouched

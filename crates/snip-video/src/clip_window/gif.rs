@@ -136,13 +136,30 @@ pub(super) struct GifUi {
 }
 
 impl GifUi {
+    /// Windows' "Animation effects" turned `on` or off: turned off, the panel, its dialog
+    /// and their texts are where they go at once, nothing fading out.
+    pub(super) fn set_enabled(&mut self, on: bool) {
+        self.shown.set_enabled(on);
+        self.dialog_shown.set_enabled(on);
+        self.panel_anims.set_enabled(on);
+        self.dialog_anims.set_enabled(on);
+        self.size.set_enabled(on);
+        self.work.set_enabled(on);
+        self.dims.set_enabled(on);
+        if !on {
+            self.dims_ghost = None;
+            self.work_ghost = None;
+            self.size_ghost = None;
+        }
+    }
+
     pub(super) fn new(animate: bool) -> GifUi {
         GifUi {
             panel: None,
             bar: None,
             dialog: None,
             shown: SlideFlyout::new(animate),
-            dialog_shown: Presence::new(FLYOUT, animate),
+            dialog_shown: Presence::new(DIALOG, animate),
             panel_anims: BarAnimations::new(animate),
             dialog_anims: BarAnimations::new(animate),
             radio_dots: [ScalarBlend::new(6.0, STATE_BLEND); 2],
@@ -1264,7 +1281,7 @@ mod tests {
     }
 
     /// Continue on the too-long dialog: the panel opens at once under the leaving dialog,
-    /// as a flyout replaced by another does, rather than after its 167 ms fade.
+    /// as a flyout replaced by another does, rather than after its 83 ms fade.
     /// At the next frame the dialog still fades out and the panel shows.
     #[test]
     fn the_panel_shows_in_the_frame_after_the_dialog_begins_to_leave() {
@@ -1313,22 +1330,39 @@ mod tests {
         assert!((after - c_shown).abs() < 1e-4, "{c_shown} -> {after}");
     }
 
-    /// Halfway through its close, the too-long dialog has faded out evenly to half while its
-    /// scale, on the slide's accelerating curve, has barely begun to grow back.
+    /// The too-long dialog closes as WinUI's ContentDialog: its `DialogHidden` transition
+    /// (microsoft-ui-xaml, `ContentDialog_themeresources.xaml`) plays Opacity 1 to 0 linear
+    /// over `ControlFasterAnimationDuration` (83 ms) and ScaleX/ScaleY 1.0 to 1.05 over
+    /// `ControlFastAnimationDuration` (167 ms) on `ControlFastOutSlowInKeySpline`
+    /// (0, 0, 0, 1), the decelerate curve, so the scale grows back quickly at first. Halfway
+    /// through the fade both go on from open, one way; faded out it is gone.
     #[test]
-    fn the_dialog_halfway_through_closing_fades_evenly_while_its_scale_accelerates() {
+    fn the_dialog_closes_fading_evenly_while_its_scale_decelerates() {
         let t0 = Instant::now();
         let mut g = GifUi::new(true);
         g.dialog_shown.set(true, t0);
         let left = t0 + std::time::Duration::from_millis(500);
         g.dialog_shown.set(false, left);
-        let m = g.dialog_motion(left + std::time::Duration::from_micros(83_500));
+        let m = g.dialog_motion(left + std::time::Duration::from_micros(41_500));
         let (opacity, scale) = (m.flyout_reveal, m.flyout_slide);
         assert!(
             opacity.is_some_and(|o| (o - 0.5).abs() < 0.01),
             "{opacity:?}"
         );
-        assert!(scale.is_some_and(|s| s > 0.8), "{scale:?}");
+        let want = 1.0 - snip_render::decelerate(41.5 / 167.0);
+        assert!(
+            scale.is_some_and(|s| (s - want).abs() < 1e-3),
+            "{scale:?}, not {want}"
+        );
+        let (mut last, mut faded) = (1.0_f32, 1.0_f32);
+        for n in 0..=20_u32 {
+            let at = left + std::time::Duration::from_nanos(1_000_000_000 / 240) * n;
+            let m = g.dialog_motion(at);
+            let (o, s) = (m.flyout_reveal.unwrap(), m.flyout_slide.unwrap());
+            assert!(o <= faded && s <= last, "frame {n}: {o} {s}");
+            (faded, last) = (o, s);
+        }
+        assert_eq!(faded, 0.0, "gone once faded out");
     }
 
     /// A GIF job cancelled as it finishes leaves nothing: a Copy cancelled before its
