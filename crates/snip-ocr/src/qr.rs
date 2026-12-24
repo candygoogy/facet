@@ -1047,6 +1047,8 @@ fn detect_full(bits: &BitImage, w: usize, h: usize, places: Option<usize>) -> Ve
         tracing::info!("qr: far more finder patterns than codes could hold; not read");
         return Vec::new();
     }
+    #[cfg(test)]
+    tests::handed_over(bits, w, h);
     snip_win::catch_panic(AssertUnwindSafe(|| {
         let mut img = PreparedImage::prepare_from_bitmap(w, h, |x, y| bits.get(x, y));
         img.detect_grids()
@@ -1513,29 +1515,74 @@ mod tests {
         BitImage { row_words, words }
     }
 
+    /// The pictures handed to `rqrr` in this process: their sizes, and whether it reads them
+    /// within its limits.
+    static HANDED_OVER: Mutex<Vec<((usize, usize), bool)>> = Mutex::new(Vec::new());
+
+    /// Notes that `bits` (`w`×`h`) goes to `rqrr`.
+    pub(super) fn handed_over(bits: &BitImage, w: usize, h: usize) {
+        let cheap = Regions::of(bits, w, h).cheap(w, h);
+        HANDED_OVER.lock().unwrap().push(((w, h), cheap));
+    }
+
+    /// The codes in `b`, and how many pictures its search handed to `rqrr`; an error as soon
+    /// as one of them is past the limits, as `rqrr` may take minutes over it. No clock
+    /// decides, so a busy machine changes nothing.
+    fn read_counted(b: Bitmap) -> Result<(Vec<QrHit>, usize), &'static str> {
+        let size = (b.size.w as usize, b.size.h as usize);
+        let handed = || -> Vec<bool> {
+            let all = HANDED_OVER.lock().unwrap();
+            all.iter().filter(|p| p.0 == size).map(|p| p.1).collect()
+        };
+        assert!(handed().is_empty(), "{size:?} is another test's size too");
+        let read = std::thread::spawn(move || read_qr(&b));
+        while !read.is_finished() && !handed().contains(&false) {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let handed = handed();
+        if handed.contains(&false) {
+            return Err("handed over past the limits");
+        }
+        Ok((read.join().unwrap(), handed.len()))
+    }
+
     /// A picture tiled with finder patterns is not handed to `rqrr`, whose time grows
     /// faster than the square of their number: the read ends at once with nothing, on the
     /// small path and the fused one, up to a whole 4K screen of them, in either polarity (the
     /// gaps between them look like finders too when inverted, each part of one huge region).
+    /// The odd sizes are this test's own.
     #[test]
     fn a_field_of_finder_patterns_is_not_read() {
         for (w, h, module) in [
-            (320u32, 240u32, 1i32),
-            (320, 240, 3),
-            (640, 480, 2),
-            (960, 540, 3),
-            (3840, 2160, 1),
-            (3840, 2160, 2),
-            (3840, 2160, 3),
-            (3840, 2160, 5),
+            (320u32, 241u32, 1i32),
+            (320, 243, 3),
+            (640, 481, 2),
+            (960, 541, 3),
+            (3840, 2161, 1),
+            (3840, 2163, 2),
+            (3840, 2165, 3),
+            (3840, 2167, 5),
         ] {
-            let b = finder_field(w, h, module);
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let _ = tx.send(read_qr(&b));
-            });
-            let read = rx.recv_timeout(std::time::Duration::from_secs(20));
-            assert_eq!(read.ok(), Some(Vec::new()), "{w} x {h}, {module} px");
+            let read = read_counted(finder_field(w, h, module));
+            eprintln!("{w} x {h}, {module} px: {read:?}");
+            // One polarity may still go to `rqrr`, when that stays within its limits.
+            assert!(
+                matches!(&read, Ok((hits, 0 | 1)) if hits.is_empty()),
+                "{w} x {h}, {module} px: {read:?}"
+            );
+        }
+        // The count is taken on both paths: a picture of one code does go to `rqrr`.
+        for (w, h) in [(320u32, 247u32), (960, 547)] {
+            let mut b = Bitmap {
+                size: snip_geometry::Size { w, h },
+                bgra: vec![255; w as usize * h as usize * 4],
+            };
+            draw_code(&mut b, "https://example.com", 40, 40, 4);
+            let (hits, handed) = read_counted(b).unwrap();
+            assert!(
+                hits.len() == 1 && handed > 0,
+                "{w} x {h}: {hits:?}, {handed}"
+            );
         }
     }
 
