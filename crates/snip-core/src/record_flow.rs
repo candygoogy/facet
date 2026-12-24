@@ -81,6 +81,9 @@ pub(crate) const AUDIO_FAILED_TITLE: &str = "Problem with recording audio";
 pub(crate) const COPY_FAILED_TITLE: &str = "Couldn\u{2019}t copy to clipboard";
 pub(crate) const COPY_FAILED: &str =
     "Automatic save is turned off. Try Copy again, or open it and use Save as.";
+/// A temporary clip whose recording ended before this Core heard of it: told of, not copied.
+const EARLIER_TITLE: &str = "Your last recording is still here";
+const EARLIER: &str = "Automatic save is turned off. Open it or copy it within a day.";
 /// Top toasts.
 pub(crate) const COPIED: &str = "Copied to clipboard";
 pub(crate) const TOO_SHORT: &str = "The recording was too short to save";
@@ -294,7 +297,8 @@ pub(crate) struct Recorder {
     /// helper may outlive an earlier Core) and after a launch that only forwarded.
     adopt_wanted: bool,
     /// Asked where the recording of an earlier Core is ([`Recorder::ask`]), until the answer
-    /// or anything newer: a report, a job of this Core's.
+    /// or anything newer: a report, a job of this Core's. What ends a recording is sent
+    /// meanwhile too: it reaches the helper after the question.
     asked: bool,
     /// A helper from before [`VideoRequest::Report`] runs: it may be recording, and cannot
     /// say so. Until it reports or ends, a lock and a quit tell it to stop all the same.
@@ -315,6 +319,9 @@ pub(crate) struct Recorder {
     taken: Option<PathBuf>,
     /// The job was given to a new helper already.
     resent: bool,
+    /// The clip told of last: a report of it once more, its answer having come too late for
+    /// the helper, changes nothing.
+    told: Option<PathBuf>,
     /// The temporary recordings folder of the data folder: a clip finished in it was made with auto-save off and goes on the clipboard.
     temporary: Option<PathBuf>,
     /// The last start had auto-save off: its file was going to the temporary folder.
@@ -365,6 +372,7 @@ impl Recorder {
             unreported: None,
             taken: None,
             resent: false,
+            told: None,
             temporary,
             copying: false,
             copy_saved: false,
@@ -392,13 +400,17 @@ impl Recorder {
     }
 
     /// The answer to [`Recorder::ask`]. A recording under way is taken as this Core's own:
-    /// its state, and the helper to watch. Not when something newer came first.
+    /// its state, and the helper to watch. When a newer state came first, only the helper.
     pub(crate) fn on_found(
         &mut self,
         reply: Result<VideoReply, IpcError>,
         server: Option<u32>,
     ) -> Vec<Ending> {
         if !std::mem::take(&mut self.asked) || self.active() {
+            if matches!(self.phase, Phase::Live(_)) && server.is_some() {
+                self.server = server;
+                return self.adopt();
+            }
             return Vec::new();
         }
         let mut shown = Vec::new();
@@ -429,14 +441,15 @@ impl Recorder {
         }
         if server.is_some() {
             self.server = server;
-            self.adopt();
+            shown.extend(self.adopt());
         }
         shown
     }
 
-    /// A recording is under way, or may be ([`Recorder::unsure`]): what must end it, does.
+    /// A recording is under way, or may be ([`Recorder::unsure`], or not known yet): what
+    /// must end it, does.
     pub(crate) fn may_record(&self) -> bool {
-        self.active() || self.unsure
+        self.active() || self.unsure || self.asked
     }
 
     /// Starts `facet-video.exe <command>` on this thread and watches its exit as the
@@ -802,6 +815,13 @@ impl Recorder {
     /// as it comes.
     pub(crate) fn on_state(&mut self, state: RecState) -> Vec<Ending> {
         let mut shown = Vec::new();
+        if let RecState::Finished { path, .. } = &state {
+            if self.told.as_ref() == Some(path) {
+                info!("record: that clip was told of already");
+                return shown;
+            }
+            self.told = Some(path.clone());
+        }
         self.asked = false;
         if state != RecState::Idle {
             self.unreported = None;
@@ -837,7 +857,10 @@ impl Recorder {
                 opened,
             } => {
                 info!(duration_ms, ?stopped, without_sound, "record: clip saved");
-                self.taken = None;
+                // Neither the clip this Core asked for nor the end of a recording it took
+                // over: that one ended before this Core started.
+                let ours = self.taken.take().map(|t| t == path);
+                let earlier = !ours.unwrap_or(self.active());
                 // Only the file Core named is read for the notification's picture.
                 let asked = self.thumbnail.take();
                 let thumbnail = thumbnail.filter(|t| {
@@ -853,12 +876,13 @@ impl Recorder {
                 // Auto-save off (without game_always_save): the clip sits in the temporary
                 // folder. Copy it to the clipboard at once only when the helper did not open
                 // the clip window for review; when the clip window opened, leave the
-                // clipboard alone until the user explicitly chooses Copy.
+                // clipboard alone until the user explicitly chooses Copy. Nor one that ended
+                // before this Core started: the clipboard may hold something newer.
                 let temporary = self
                     .temporary
                     .as_ref()
                     .is_some_and(|folder| snip_ipc::clip_path_allowed(&path, folder));
-                let copied = !opened && temporary;
+                let copied = !opened && temporary && !earlier;
                 // One notice says it all: the clip's actions stay with its warning.
                 let warning = finished_warning(stopped, without_sound, temporary).map(|w| {
                     if temporary && !copied {
@@ -867,7 +891,11 @@ impl Recorder {
                         w
                     }
                 });
-                if !opened && (temporary || copy_saved) {
+                let warning = warning.or_else(|| {
+                    let untold = temporary && !opened && earlier;
+                    untold.then(|| ClipWarning::new(EARLIER_TITLE, EARLIER))
+                });
+                if copied || (!opened && !temporary && copy_saved) {
                     shown.push(Ending::Copy {
                         path: path.clone(),
                         temporary,
@@ -939,8 +967,7 @@ impl Recorder {
         if code == u32::from(HELPER_FORWARDED_EXIT) {
             info!("record: facet-video.exe handed its arguments to the helper already running");
             self.adopt_wanted = true;
-            self.adopt();
-            return Vec::new();
+            return self.adopt();
         }
         self.server = None;
         self.adopt_wanted = false;
@@ -967,10 +994,16 @@ impl Recorder {
             phase = ?self.phase,
             "record: facet-video.exe ended during a recording"
         );
+        self.ended_unreported()
+    }
+
+    /// The recording is over and no report told how.
+    fn ended_unreported(&mut self) -> Vec<Ending> {
+        self.give_back_name();
         self.phase = Phase::Idle;
         self.quiet_game = false;
         self.copy_saved = false;
-        // No report came, so no clip is known: nothing claims the progress was kept.
+        // No clip is known: nothing claims the progress was kept.
         vec![Ending::Message {
             title: STOPPED_TITLE,
             line: FAILED,
@@ -990,14 +1023,14 @@ impl Recorder {
         // The answer is judged first, against the child it was sent to: adopting raises the
         // serial, and a refused Start judged after it would leave Core "starting".
         let current = child == self.serial;
-        let endings = self.judge_reply(child, start, clip, reply);
+        let mut endings = self.judge_reply(child, start, clip, reply);
         if let Some(pid) = server
             && current
         {
             self.server = Some(pid);
             // A helper Core did not start answered (the one a forwarding launch handed its
             // arguments to, or one that outlived an earlier Core): watch it when wanted.
-            self.adopt();
+            endings.extend(self.adopt());
         }
         endings
     }
@@ -1038,6 +1071,16 @@ impl Recorder {
                 warn!(start, "record: the helper refused a request");
                 self.start_failed(child, start)
             }
+            // Told to stop, and there is no helper: nothing records. One that is watched
+            // says so with its exit.
+            Err(IpcError::NoServer) if !start && child == self.serial && self.child.is_none() => {
+                self.unsure = false;
+                if !matches!(self.phase, Phase::Live(_)) {
+                    return Vec::new();
+                }
+                error!("record: the helper is gone");
+                self.ended_unreported()
+            }
             Err(e) => {
                 warn!(?e, start, "record: the helper did not answer");
                 // A helper that ended as the job reached it: the job goes to a new one, here
@@ -1060,14 +1103,7 @@ impl Recorder {
         if !start || child != self.serial || self.phase != Phase::Starting {
             return Vec::new();
         }
-        self.give_back_name();
-        self.phase = Phase::Idle;
-        self.quiet_game = false;
-        self.copy_saved = false;
-        vec![Ending::Message {
-            title: STOPPED_TITLE,
-            line: FAILED,
-        }]
+        self.ended_unreported()
     }
 
     /// The recording ended without a clip: the empty file that held its name goes.
@@ -1077,18 +1113,23 @@ impl Recorder {
         }
     }
 
-    /// Watches the helper last reached on the pipe as Core's own, while Core has none.
-    fn adopt(&mut self) {
+    /// Watches the helper last reached on the pipe as Core's own, while Core has none. One
+    /// that has ended since records no more.
+    fn adopt(&mut self) -> Vec<Ending> {
         if self.child.is_some() || !self.adopt_wanted {
-            return;
+            return Vec::new();
         }
         let Some(pid) = self.server else {
-            return;
+            return Vec::new();
         };
         let Some(mut child) = VideoChild::adopt(pid) else {
-            warn!(pid, "record: cannot watch the running helper");
+            warn!(pid, "record: the helper that answered is gone");
             self.server = None;
-            return;
+            self.unsure = false;
+            return match self.phase {
+                Phase::Live(_) => self.ended_unreported(),
+                _ => Vec::new(),
+            };
         };
         self.serial += 1;
         let (sink, serial) = (Arc::clone(&self.sink), self.serial);
@@ -1101,6 +1142,7 @@ impl Recorder {
         self.child = Some(child);
         self.adopt_wanted = false;
         info!(pid, "record: watching the helper that was already running");
+        Vec::new()
     }
 
     /// Core is quitting: a recording under way is told to finish (the file is kept), and
@@ -1124,7 +1166,7 @@ impl Recorder {
         }
         self.give_back_name();
         self.phase = Phase::Idle;
-        self.unsure = false;
+        (self.asked, self.unsure) = (false, false);
         self.quiet_game = false;
         self.copy_saved = false;
     }
@@ -1687,6 +1729,48 @@ mod tests {
         assert!(r.may_record() && !r.active());
         let _ = r.on_state(finished(StopReason::User, false, false));
         assert!(!r.may_record());
+
+        // The helper's own report came first: it is watched all the same.
+        let mut r = asked();
+        let _ = r.on_state(RecState::Paused {
+            elapsed_ms: 60_000,
+            mic: MicState::On,
+        });
+        assert!(r.on_found(recording(), pid).is_empty());
+        assert!(r.child.is_some(), "its end is heard");
+        assert!(
+            matches!(r.phase, Phase::Live(RecState::Paused { .. })),
+            "the newer state stays"
+        );
+
+        // It ended right after its answer: nobody records.
+        let mut r = asked();
+        let _ = r.on_found(recording(), Some(u32::MAX));
+        assert!(!r.may_record());
+
+        // It could not say, and by the time it is told to stop it is gone.
+        let mut r = asked();
+        let _ = r.on_found(Err(IpcError::Truncated), None);
+        assert!(r.may_record());
+        let _ = r.on_reply(r.serial, false, false, Err(IpcError::NoServer), None);
+        assert!(!r.may_record());
+    }
+
+    /// The helper tells of a clip once more (its first report was not answered in time):
+    /// nothing shows again, and a recording begun since goes on.
+    #[test]
+    fn a_clip_told_of_twice_counts_once() {
+        let mut r = quiet_recorder();
+        assert!(
+            !r.on_state(finished(StopReason::User, false, false))
+                .is_empty()
+        );
+        let _ = r.on_state(RecState::Countdown { seconds_left: 3 });
+        assert!(
+            r.on_state(finished(StopReason::User, false, false))
+                .is_empty()
+        );
+        assert!(r.active());
     }
 
     /// Core started again during a recording made with auto-save off: the clip lies in the
@@ -1701,6 +1785,7 @@ mod tests {
             crate::video_helper::folder_args(&data, Path::new("settings.toml")),
             Arc::new(|_| {}),
         );
+        let _ = r.on_state(RecState::Finishing);
         let shown = r.on_state(RecState::Finished {
             path: clip.clone(),
             duration_ms: 4000,
@@ -1740,10 +1825,13 @@ mod tests {
     /// ask, a window that could not open) shows its notice at once.
     #[test]
     fn a_clip_opened_for_review_shows_no_notice() {
-        let mut r = quiet_recorder();
-        assert_eq!(r.on_state(finished(StopReason::User, false, true)), []);
+        // Each is a recording of its own.
         assert_eq!(
-            r.on_state(finished(StopReason::User, true, true)),
+            quiet_recorder().on_state(finished(StopReason::User, false, true)),
+            []
+        );
+        assert_eq!(
+            quiet_recorder().on_state(finished(StopReason::User, true, true)),
             [Ending::Message {
                 title: WITHOUT_SOUND_TITLE,
                 line: WITHOUT_SOUND,
@@ -1758,11 +1846,11 @@ mod tests {
             }]
         };
         assert_eq!(
-            r.on_state(finished(StopReason::User, false, false)),
+            quiet_recorder().on_state(finished(StopReason::User, false, false)),
             notice(None)
         );
         assert_eq!(
-            r.on_state(finished(StopReason::DiskFull, false, false)),
+            quiet_recorder().on_state(finished(StopReason::DiskFull, false, false)),
             notice(Some(ClipWarning::new(STOPPED_TITLE, DISK_FULL)))
         );
     }
@@ -1794,6 +1882,8 @@ mod tests {
             }),
             []
         );
+        // Another recording, as far as this report goes.
+        a.recorder.told = None;
         // Without sound, warn about audio without claiming the clip was copied or saved.
         assert_eq!(
             a.recorder.on_state(RecState::Finished {

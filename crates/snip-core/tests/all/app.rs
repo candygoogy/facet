@@ -423,10 +423,10 @@ fn second_trigger_while_open_is_ignored() {
         video: Box::new(|_| Err(snip_win::WinError::new("facet-video: none", 1))),
         core_pipe: String::new(),
         reveal: Box::new(|_| {}),
-        copy_file: Box::new(|_| Ok(())),
+        copy_file: Box::new(|_, done| done(Ok(()))),
         display_hold: Box::new(|_| {}),
         full_screen_check: snip_core::no_full_screen,
-        session_locked: || false,
+        session_locked: || Some(false),
         session_notices: snip_win::register_session_notices,
     };
     let mut app = sb.start(options);
@@ -1569,9 +1569,9 @@ fn a_saved_clip_shows_the_card_whose_buttons_each_reach_the_clip() {
     let sink = Arc::clone(&revealed);
     options.reveal = Box::new(move |p| sink.lock().unwrap().push(p.to_path_buf()));
     let sink = Arc::clone(&copied);
-    options.copy_file = Box::new(move |p| {
+    options.copy_file = Box::new(move |p, done| {
         sink.lock().unwrap().push(p.to_path_buf());
-        Ok(())
+        done(Ok(()));
     });
     let mut app = sb.start(options);
     snip_core::start_recording(&mut app, zone(100, 100, 900, 600)).unwrap();
@@ -1677,9 +1677,9 @@ fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
     let copied = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
     let mut options = helper.options(&shown);
     let sink = Arc::clone(&copied);
-    options.copy_file = Box::new(move |p| {
+    options.copy_file = Box::new(move |p, done| {
         sink.lock().unwrap().push(p.to_path_buf());
-        Ok(())
+        done(Ok(()));
     });
     let mut app = sb.start(options);
     snip_core::start_recording(&mut app, zone(100, 100, 900, 600)).unwrap();
@@ -1705,6 +1705,7 @@ fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
         thumbnail: None,
         opened: false,
     });
+    app.run_pending();
     assert_eq!(*copied.lock().unwrap(), std::slice::from_ref(&clip));
     let (id, note) = app.clip_card().expect("the card shows");
     assert_eq!(
@@ -1753,6 +1754,7 @@ fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
         thumbnail: None,
         opened: false,
     });
+    app.run_pending();
     assert_eq!(copied.lock().unwrap().len(), 3);
     let (_, note) = app.clip_card().expect("the card shows");
     assert_eq!(

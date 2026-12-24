@@ -344,17 +344,28 @@ impl Toasts {
     }
 
     /// Shows the notification `xml` ([`toast_xml`]) for the capture `tag`, replacing one
-    /// with the same tag. Returns once Windows has taken it.
+    /// with the same tag, if `last`, asked right before, says so. Returns once Windows has
+    /// taken it, and whether it was given it.
     /// Windows takes a notification it won't show (Facet's turned off in Settings, or all
     /// of them, or by policy) without an error, so it is asked first: an error then lets
     /// the caller show the corner card instead.
-    pub fn show(&self, xml: &str, tag: &str) -> Result<(), WinError> {
-        self.show_kept(xml, tag).map(drop)
+    pub fn show(
+        &self,
+        xml: &str,
+        tag: &str,
+        last: impl FnOnce() -> bool,
+    ) -> Result<bool, WinError> {
+        Ok(self.show_kept(xml, tag, last)?.is_some())
     }
 
     /// [`Toasts::show`], handing back the notification shown, so its banner can be taken off
     /// the screen later ([`Toasts::hide`]). Drop it on this thread, before the [`Toasts`].
-    pub fn show_kept(&self, xml: &str, tag: &str) -> Result<Shown, WinError> {
+    pub fn show_kept(
+        &self,
+        xml: &str,
+        tag: &str,
+        last: impl FnOnce() -> bool,
+    ) -> Result<Option<Shown>, WinError> {
         if let Ok(setting) = self.notifier.Setting()
             && setting != NotificationSetting::Enabled
         {
@@ -372,10 +383,13 @@ impl Toasts {
             .SetTag(&HSTRING::from(tag))
             .and_then(|()| toast.SetGroup(&self.group))
             .map_err(|e| WinError::from_win("notifications: tag", &e))?;
+        if !last() {
+            return Ok(None);
+        }
         self.notifier
             .Show(&toast)
             .map_err(|e| WinError::from_win("notifications: Show", &e))?;
-        Ok(Shown(toast))
+        Ok(Some(Shown(toast)))
     }
 
     /// Takes the banner of `shown` off the screen (`ToastNotifier.Hide`: "Removes the

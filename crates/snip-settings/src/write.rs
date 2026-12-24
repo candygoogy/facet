@@ -7,19 +7,20 @@
 //! the other's keys. If both programs write the same key, the last write wins.
 
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use toml::Table;
 use toml::de::DeTable;
+use toml::{Table, Value};
 
 use crate::schema::read;
 use crate::{Settings, remove_value, set_value};
 
-/// How many times a refused rename is tried again, 20 ms apart.
-const RENAME_RETRIES: u32 = 5;
-const RENAME_PAUSE: Duration = Duration::from_millis(20);
+/// How often a write is tried in all, 20 ms apart, each time on the file as it then is:
+/// another program may hold it for a moment, or be writing it.
+const TRIES: u32 = 6;
+const PAUSE: Duration = Duration::from_millis(20);
 
 /// One change to the settings file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -60,7 +61,14 @@ pub enum WriteError {
     /// The file exists but cannot be read (locked, not UTF-8); it is never replaced.
     #[error("the settings file exists but cannot be read: {0}")]
     Unreadable(std::io::Error),
-    /// The edited text would not read back (or `ok` refused it); nothing was written.
+    /// The file is no TOML, so nobody can tell what an edit would change; it stays as it is.
+    #[error("the settings file is not valid TOML")]
+    Broken,
+    /// Another program kept writing the file, or gave the key another value; its text stays.
+    #[error("the settings file keeps being changed by another program")]
+    Changed,
+    /// The edited text would not read back (or `ok` refused it), or the one value could not
+    /// be changed without anything else; nothing was written.
     #[error("the settings file would not read back after the change")]
     WouldNotRead,
     /// The temporary file could not be written or renamed over the settings file.
@@ -72,9 +80,10 @@ pub enum WriteError {
 /// read just before writing (a missing file counts as empty), every other line, comment and
 /// unknown key stays, and the result must parse and satisfy `ok`, else nothing is written.
 /// A program that writes the file without the lock (an editor, a test harness) while the
-/// copy is flushed keeps its write: the file is read again before the rename, and if it
-/// changed the edits go onto what is there now (or nothing is written, if that would not
-/// read back). Returns the settings as written.
+/// copy is flushed keeps its write: the file is read again before the rename, and one that
+/// changed is not replaced. A write that fails is tried [`TRIES`] times on what the file
+/// then says, unless one of the keys got another value there meanwhile, and is over when this
+/// returns. Returns the settings as written.
 pub fn write_values(
     path: &Path,
     edits: &[Edit],
@@ -82,10 +91,6 @@ pub fn write_values(
 ) -> Result<Settings, WriteError> {
     write_values_with(path, edits, ok, || ())
 }
-
-/// How many times an outside write seen before the rename has the edits made again on it;
-/// past that, the last copy is renamed over it anyway.
-const OUTSIDE_RETRIES: u32 = 3;
 
 /// [`write_values`], calling `flushed` each time the temporary copy is on disk, right
 /// before the file is read again (where a test writes it from outside).
@@ -96,58 +101,57 @@ fn write_values_with(
     mut flushed: impl FnMut(),
 ) -> Result<Settings, WriteError> {
     let _lock = crate::lock::take(path);
-    let (mut original, existed) = read_text(path)?;
-    let (mut text, mut settings) = edited(&original, edits, &ok)?;
+    let (mut tries, mut first) = (1, None);
+    loop {
+        match write_once(path, edits, &ok, &mut first, &mut flushed) {
+            Err(e) if tries < TRIES && !matches!(e, WriteError::WouldNotRead) => {
+                tries += 1;
+                std::thread::sleep(PAUSE);
+            }
+            done => return done,
+        }
+    }
+}
+
+fn write_once(
+    path: &Path,
+    edits: &[Edit],
+    ok: &impl Fn(&Settings) -> bool,
+    first: &mut Option<Vec<Option<Value>>>,
+    flushed: &mut impl FnMut(),
+) -> Result<Settings, WriteError> {
+    let before = read_text(path)?;
+    let (text, settings) = edited(&before.0, edits, ok)?;
     // Skip temp-file creation, fsync, and atomic rename when the file already exists on disk
     // with identical bytes.
-    if existed && text == original {
+    if before.1 && text == before.0 {
         return Ok(settings);
     }
-
+    // What the edited keys said at the first try: a newer value is not replaced.
+    let table = table_of(&before.0).unwrap_or_default();
+    let says: Vec<Option<Value>> = edits
+        .iter()
+        .map(
+            |(Edit::Set { section, key, .. } | Edit::Remove { section, key })| {
+                table.get(*section)?.get(key).cloned()
+            },
+        )
+        .collect();
+    if *first.get_or_insert_with(|| says.clone()) != says {
+        return Err(WriteError::Changed);
+    }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(WriteError::Io)?;
     }
-
-    // The process and a count in the name: two writers never share a temporary file, even
-    // two threads of one program when the lock was not had.
-    static COUNT: AtomicU32 = AtomicU32::new(0);
-    let mut tmp_name = path.file_name().unwrap_or_default().to_owned();
-    tmp_name.push(format!(
-        ".{}-{}.tmp",
-        std::process::id(),
-        COUNT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let tmp = path.with_file_name(tmp_name);
-    let mut again = 0;
-    let result = loop {
-        if let Err(e) = write_flushed(&tmp, &text) {
-            break Err(WriteError::Io(e));
-        }
-        flushed();
-        // The fsync can take hundreds of milliseconds on a busy disk, long enough for a
-        // whole write by a program that does not take the lock to land in between.
-        let now = match read_text(path) {
-            Ok((now, _)) if now != original && again < OUTSIDE_RETRIES => now,
-            _ => break rename_over(&tmp, path).map_err(WriteError::Io),
-        };
-        again += 1;
-        match edited(&now, edits, &ok) {
-            Ok((t, s)) if t == now => {
-                // What is there now already holds the edits.
-                let _ = std::fs::remove_file(&tmp);
-                return Ok(s);
-            }
-            Ok((t, s)) => (text, settings, original) = (t, s, now),
-            Err(e) => break Err(e),
-        }
-    };
-    match result {
-        Ok(()) => Ok(settings),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
+    let tmp = Temporary::beside(path, &text).map_err(WriteError::Io)?;
+    flushed();
+    // The fsync can take hundreds of milliseconds on a busy disk, long enough for a whole
+    // write by a program that does not take the lock to land in between.
+    if read_text(path)? != before {
+        return Err(WriteError::Changed);
     }
+    tmp.replace(path).map_err(WriteError::Io)?;
+    Ok(settings)
 }
 
 /// The settings file's text, and whether it exists (a missing file reads as empty).
@@ -159,17 +163,20 @@ fn read_text(path: &Path) -> Result<(String, bool), WriteError> {
     }
 }
 
-/// `original` with `edits` made, and the settings it reads back as; an error when it does
-/// not read back or `ok` refuses it. A wrong value elsewhere in the file stays as it is and
-/// holds nothing back.
+/// `original` with `edits` made, and the settings it reads back as; an error when it is no
+/// TOML, an edit cannot be made alone, the result does not read back or `ok` refuses it. A
+/// wrong value elsewhere in the file stays as it is and holds nothing back.
 fn edited(
     original: &str,
     edits: &[Edit],
     ok: &impl Fn(&Settings) -> bool,
 ) -> Result<(String, Settings), WriteError> {
+    if table_of(original).is_none() {
+        return Err(WriteError::Broken);
+    }
     let mut text = original.to_owned();
     for edit in edits {
-        text = with_edit(&text, edit);
+        text = with_edit(&text, edit).ok_or(WriteError::WouldNotRead)?;
     }
     match read(&text) {
         Ok(r) if edits.iter().all(|e| e.reads_back(&r.wrong)) && ok(&r.settings) => {
@@ -182,8 +189,9 @@ fn edited(
 /// `text` with `edit` made. The line edit does for a file laid out as Facet writes it. One
 /// written by hand may give a section another way (`recording.fps = 60`,
 /// `recording = { fps = 60 }`): when the line edit changes anything but the
-/// one value, or not that, the edit is made where the parser found the section.
-fn with_edit(text: &str, edit: &Edit) -> String {
+/// one value, or not that, the edit is made where the parser found the section. `None` when
+/// neither changes exactly that value: nothing is guessed.
+fn with_edit(text: &str, edit: &Edit) -> Option<String> {
     let lines = match edit {
         Edit::Set {
             section,
@@ -192,15 +200,29 @@ fn with_edit(text: &str, edit: &Edit) -> String {
         } => set_value(text, section, key, value),
         Edit::Remove { section, key } => remove_value(text, section, key),
     };
-    // Text that is no TOML, or a value that is none: refused by the caller's own read.
-    let Some(wanted) = wanted(text, edit) else {
-        return lines;
-    };
-    let good = |t: &str| table_of(t).is_some_and(|t| t == wanted);
-    if good(&lines) {
-        return lines;
+    let wanted = wanted(text, edit)?;
+    let good = |t: &String| table_of(t).is_some_and(|t| same_table(&t, &wanted));
+    Some(lines)
+        .filter(good)
+        .or_else(|| in_place(text, edit).filter(good))
+}
+
+/// Whether two tables say the same, a `nan` being the same as another.
+fn same_table(a: &Table, b: &Table) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(key, v)| b.get(key).is_some_and(|w| same_value(v, w)))
+}
+
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Table(a), Value::Table(b)) => same_table(a, b),
+        (Value::Array(a), Value::Array(b)) => {
+            a.len() == b.len() && a.iter().zip(b).all(|(v, w)| same_value(v, w))
+        }
+        (Value::Float(a), Value::Float(b)) => a == b || (a.is_nan() && b.is_nan()),
+        _ => a == b,
     }
-    in_place(text, edit).filter(|t| good(t)).unwrap_or(lines)
 }
 
 /// What `text` says, an empty section counting as none.
@@ -211,7 +233,7 @@ fn table_of(text: &str) -> Option<Table> {
 }
 
 /// What `text` says once `edit` is made: that value changed and nothing else.
-fn wanted(text: &str, edit: &Edit) -> Option<Table> {
+pub(crate) fn wanted(text: &str, edit: &Edit) -> Option<Table> {
     let mut table = table_of(text)?;
     match edit {
         Edit::Set {
@@ -298,24 +320,49 @@ fn in_place(text: &str, edit: &Edit) -> Option<String> {
     Some(out)
 }
 
-/// Writes `text` to a new file at `path` and flushes it to the disk before returning, so the
-/// rename that follows never puts an empty or half-written file in place after a power cut.
-fn write_flushed(path: &Path, text: &str) -> std::io::Result<()> {
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()
+/// The new text in a file of this attempt's own beside the settings file, removed when
+/// dropped unless it took that file's place.
+struct Temporary {
+    path: PathBuf,
+    moved: bool,
 }
 
-/// Renames `from` over `to`; a refusal (another program holds `to` open) is tried again.
-fn rename_over(from: &Path, to: &Path) -> std::io::Result<()> {
-    let mut tries = 0;
-    loop {
-        match std::fs::rename(from, to) {
-            Err(_) if tries < RENAME_RETRIES => {
-                tries += 1;
-                std::thread::sleep(RENAME_PAUSE);
+impl Temporary {
+    /// Writes `text` to a new file beside `path` and flushes it to the disk before
+    /// returning, so the rename that follows never puts an empty or half-written file in
+    /// place after a power cut. A name that is taken, by whatever it may be, is left alone.
+    fn beside(path: &Path, text: &str) -> std::io::Result<Temporary> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let (mut file, tmp) = loop {
+            let mut name = path.file_name().unwrap_or_default().to_owned();
+            let n = COUNT.fetch_add(1, Ordering::Relaxed);
+            name.push(format!(".{}-{n}.tmp", std::process::id()));
+            let tmp = path.with_file_name(name);
+            match std::fs::File::create_new(&tmp) {
+                Ok(file) => {
+                    let moved = false;
+                    break (file, Temporary { path: tmp, moved });
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
             }
-            other => return other,
+        };
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(tmp)
+    }
+
+    fn replace(mut self, path: &Path) -> std::io::Result<()> {
+        std::fs::rename(&self.path, path)?;
+        self.moved = true;
+        Ok(())
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if !self.moved {
+            let _ = std::fs::remove_file(&self.path);
         }
     }
 }
@@ -654,6 +701,91 @@ mod tests {
         assert_eq!(files(&dir), ["settings.toml"], "no temporary file left");
     }
 
+    /// A key that another program gives a value of its own during the call keeps it: the
+    /// older choice is refused.
+    #[test]
+    fn a_key_changed_during_the_call_keeps_the_newer_value() {
+        let dir = scratch("overtaken");
+        let file = dir.join("settings.toml");
+        let outside = "[recording]\nmicrophone = false\n";
+        for before in ["[recording]\n", "[recording]\nmicrophone = true\n"] {
+            std::fs::write(&file, before).expect("seed");
+            let edits = [
+                set("recording", "microphone", "true"),
+                set("recording", "fps", "30"),
+            ];
+            let mut once = Some(());
+            let r = write_values_with(
+                &file,
+                &edits,
+                |_| true,
+                || {
+                    if once.take().is_some() {
+                        std::fs::write(&file, outside).expect("outside write");
+                    }
+                },
+            );
+            let after = std::fs::read_to_string(&file).expect("read back");
+            assert_eq!(after, outside, "{r:?}");
+            assert!(matches!(r, Err(WriteError::Changed)));
+        }
+    }
+
+    /// A file that is no TOML, and one whose only `[general]` stands inside a note, are
+    /// refused and stay byte for byte: an edit never repairs or rewrites what isn't its own.
+    #[test]
+    fn a_file_the_edit_cannot_be_checked_in_stays_as_it_is() {
+        let dir = scratch("unchecked");
+        let file = dir.join("settings.toml");
+        for before in [
+            "[general]\npaused = \n[screenshots]\nauto_save = false\n",
+            "note = '''\n[general]\npaused = true\n'''\n[screenshots]\nauto_save = false\n",
+        ] {
+            std::fs::write(&file, before).expect("seed");
+            let r = write_values(&file, &[set("general", "paused", "false")], |s| {
+                !s.general.paused
+            });
+            let after = std::fs::read_to_string(&file).expect("read back");
+            assert_eq!(after, before, "{r:?}");
+            assert!(r.is_err());
+        }
+    }
+
+    /// A file that another program keeps changing, or leaves unreadable, while the copy is
+    /// flushed is never renamed over; the writer's own temporary goes.
+    #[test]
+    fn a_file_changed_underneath_is_never_replaced() {
+        let dir = scratch("underneath");
+        let file = dir.join("settings.toml");
+        let edit = [set("screenshots", "last_tool", "\"pen\"")];
+        std::fs::write(&file, "[screenshots]\nquick_markup = false\n").expect("seed");
+        let mut pass = 0;
+        let r = write_values_with(
+            &file,
+            &edit,
+            |_| true,
+            || {
+                pass += 1;
+                std::fs::write(&file, format!("own = {pass}\n")).expect("outside write");
+            },
+        );
+        let after = std::fs::read_to_string(&file).expect("read back");
+        assert_eq!(after, format!("own = {pass}\n"), "{r:?}");
+        assert!(r.is_err());
+
+        std::fs::write(&file, "").expect("seed");
+        let half = [0xff, 0xfe, 0x00, 0x9f];
+        let r = write_values_with(
+            &file,
+            &edit,
+            |_| true,
+            || std::fs::write(&file, half).expect("outside write"),
+        );
+        assert_eq!(std::fs::read(&file).expect("read back"), half, "{r:?}");
+        assert!(r.is_err());
+        assert_eq!(files(&dir), ["settings.toml"], "no temporary file left");
+    }
+
     /// Two writers at the same time (Core and `snip-ui`, here two threads) lose none of
     /// each other's keys: the read-edit-rename runs under the settings lock.
     #[test]
@@ -859,6 +991,29 @@ mod tests {
         );
         // Identical settings produce no edits.
         assert!(edits_between(&new, &new).is_empty());
+    }
+
+    /// The writer's temporary never takes a file that is there already.
+    #[test]
+    fn a_temporary_name_that_is_taken_is_left_alone() {
+        let dir = scratch("taken");
+        let file = dir.join("settings.toml");
+        let theirs: Vec<PathBuf> = (0..100)
+            .map(|n| dir.join(format!("settings.toml.{}-{n}.tmp", std::process::id())))
+            .collect();
+        for t in &theirs {
+            std::fs::write(t, "theirs").expect("seed");
+        }
+        let edit = Edit::Set {
+            section: "screenshots",
+            key: "mode",
+            value: "\"window\"".into(),
+        };
+        write_values(&file, &[edit], |_| true).expect("written");
+        for t in &theirs {
+            assert_eq!(std::fs::read_to_string(t).ok().as_deref(), Some("theirs"));
+        }
+        assert_eq!(std::fs::read_dir(&dir).expect("list").count(), 101);
     }
 
     #[test]

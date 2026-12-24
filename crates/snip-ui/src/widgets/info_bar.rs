@@ -69,7 +69,7 @@ pub fn settings_not_written(title: &'static str, e: &snip_settings::WriteError) 
     use snip_settings::WriteError;
     let cause = match e {
         WriteError::Unreadable(e) | WriteError::Io(e) => Cause::of(e),
-        WriteError::WouldNotRead => Cause::Unknown,
+        WriteError::Broken | WriteError::Changed | WriteError::WouldNotRead => Cause::Unknown,
     };
     let message = match cause {
         Cause::NoAccess => "Facet can\u{2019}t write its settings file.",

@@ -160,8 +160,8 @@ pub enum PinEvent {
 /// until the PNG comes when it had not yet ([`PinManager::wait_for_png`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PinRequest {
-    /// Copy.
-    Copy,
+    /// Copy, asked for at the ticket: what is copied while it waits stays.
+    Copy(snip_output::ClipTicket),
     /// Save as.
     SaveAs,
     /// Open in editor.

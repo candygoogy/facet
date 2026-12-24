@@ -144,7 +144,7 @@ pub use restart::{
 pub use save_failure::SaveFailure;
 pub use session::{
     Away, AwayWatch, away_reason, register_session_notices, session_display_state,
-    session_is_locked, session_notice_retry,
+    session_is_locked, session_lock, session_notice_retry,
 };
 pub use shell_surface::{
     ClientAreaAnimationGuard, ShellSurface, send_escape_to_shell, shell_surface_of,

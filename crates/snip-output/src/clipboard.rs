@@ -10,7 +10,7 @@
 use std::cell::Cell;
 use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::thread::JoinHandle;
@@ -50,9 +50,67 @@ pub enum ClipError {
     /// Another program kept the clipboard open through every retry.
     #[error("the clipboard is held by another program")]
     Busy,
+    /// Something was copied after this copy was asked for ([`ClipTicket`]); it stays.
+    #[error("something newer is on the clipboard")]
+    Newer,
     /// A Windows call failed.
     #[error(transparent)]
     Win(#[from] WinError),
+}
+
+/// When a copy was asked for. A picture may come long after (it is read back from the
+/// graphics card, or an edit's copy is held): it is placed only if nothing was copied since,
+/// here or in another program. Taking one reads a number, and never opens the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClipTicket {
+    /// Windows' count of the clipboard's changes then; 0 when it does not tell.
+    sequence: u32,
+    /// This copy among this program's own.
+    order: u64,
+}
+
+/// The newest copy of this program's that was placed ([`ClipTicket::order`]).
+static PLACED: AtomicU64 = AtomicU64::new(0);
+
+impl ClipTicket {
+    /// For a copy asked for now.
+    pub fn now() -> ClipTicket {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        ClipTicket {
+            // SAFETY: a plain query.
+            sequence: unsafe { GetClipboardSequenceNumber() },
+            order: NEXT.fetch_add(1, Ordering::Relaxed),
+        }
+    }
+
+    /// Whether the copy may replace what the clipboard holds, whose count is `sequence`.
+    /// What this program put there itself (`own`) is told apart by its order, as a paste of
+    /// its PNG counts as a change too.
+    fn may_replace(self, own: bool, sequence: u32, placed: u64) -> bool {
+        if own {
+            self.order > placed
+        } else {
+            self.sequence == sequence || self.sequence == 0 || sequence == 0
+        }
+    }
+
+    /// [`ClipTicket::may_replace`] for the clipboard as it is, open on this thread for the
+    /// owner window `hwnd`, so that nothing changes it before it is emptied.
+    fn check(self, hwnd: HWND) -> Result<(), ClipError> {
+        // SAFETY: plain queries; the clipboard is open on this thread.
+        let own = unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd);
+        // SAFETY: as above.
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        if self.may_replace(own, sequence, PLACED.load(Ordering::Relaxed)) {
+            Ok(())
+        } else {
+            Err(ClipError::Newer)
+        }
+    }
+
+    fn placed(self) {
+        PLACED.store(self.order, Ordering::Relaxed);
+    }
 }
 
 /// The waits before each retry to open a busy clipboard. A program that has it open (a
@@ -84,10 +142,11 @@ pub fn copy_image(b: Arc<Bitmap>) -> Result<(), ClipError> {
     send(Content::Image(Dib::Of(b), ClipPng::default()))
 }
 
-/// Like [`copy_image`] for a pin's own Facet-encoded PNG. Call off the UI thread:
-/// the immediate bitmap is decoded here, and a delayed paste uses these same PNG bytes.
-pub fn copy_pin_png(png: Arc<Vec<u8>>) -> Result<(), ClipError> {
-    send(pin_image(png)?)
+/// Like [`copy_image`] for a pin's own Facet-encoded PNG, asked for at `ticket`. Call off
+/// the UI thread: the immediate bitmap is decoded here, and a delayed paste uses these same
+/// PNG bytes.
+pub fn copy_pin_png(png: Arc<Vec<u8>>, ticket: ClipTicket) -> Result<(), ClipError> {
+    send_asked(pin_image(png)?, ticket)
 }
 
 fn pin_image(png: Arc<Vec<u8>>) -> Result<Content, ClipError> {
@@ -110,17 +169,20 @@ pub fn copy_image_then(
     b: Arc<Bitmap>,
     done: impl FnOnce(Result<(), ClipError>) + Send + 'static,
 ) -> ClipPng {
-    copy_image_timed(b, move |result, _| done(result))
+    copy_image_timed(b, ClipTicket::now(), move |result, _| done(result))
 }
 
-/// Like [`copy_image_then`], delivering this request's measurements alongside its result.
+/// Like [`copy_image_then`] for a copy asked for at `ticket`, delivering this request's
+/// measurements alongside its result.
 pub fn copy_image_timed(
     b: Arc<Bitmap>,
+    ticket: ClipTicket,
     done: impl FnOnce(Result<(), ClipError>, PlaceSteps) + Send + 'static,
 ) -> ClipPng {
     let png = ClipPng::default();
     hand_over(
         Content::Image(Dib::Of(b), png.clone()),
+        ticket,
         Reply(Some(Box::new(done))),
     );
     png
@@ -135,18 +197,23 @@ pub fn copy_dib_then(
     picture: PictureReceiver,
     done: impl FnOnce(Result<(), ClipError>) + Send + 'static,
 ) -> ClipPng {
-    copy_dib_timed(block, picture, move |result, _| done(result))
+    copy_dib_timed(block, picture, ClipTicket::now(), move |result, _| {
+        done(result);
+    })
 }
 
-/// Like [`copy_dib_then`], delivering this request's measurements alongside its result.
+/// Like [`copy_dib_then`] for a copy asked for at `ticket`, delivering this request's
+/// measurements alongside its result.
 pub fn copy_dib_timed(
     block: DibBlock,
     picture: PictureReceiver,
+    ticket: ClipTicket,
     done: impl FnOnce(Result<(), ClipError>, PlaceSteps) + Send + 'static,
 ) -> ClipPng {
     let png = ClipPng::default();
     hand_over(
         Content::Image(Dib::Made(block, picture), png.clone()),
+        ticket,
         Reply(Some(Box::new(done))),
     );
     png
@@ -235,10 +302,25 @@ pub fn copy_text(s: &str) -> Result<(), ClipError> {
 /// "Preferred DropEffect" set to copy, so a paste in Explorer or a chat app copies the files.
 /// Retries as [`copy_image`] does. `paths` must not be empty.
 pub fn copy_files(paths: &[PathBuf]) -> Result<(), ClipError> {
+    copy_files_asked(paths, ClipTicket::now())
+}
+
+/// [`copy_files`] for a copy asked for at `ticket`.
+pub fn copy_files_asked(paths: &[PathBuf], ticket: ClipTicket) -> Result<(), ClipError> {
     if paths.is_empty() {
         return Err(WinError::new("copy_files: no paths", E_INVALIDARG.0).into());
     }
-    send(Content::Files(paths.to_vec()))
+    send_asked(Content::Files(paths.to_vec()), ticket)
+}
+
+/// Like [`copy_files`] for one file, without waiting: `done` is called with the outcome, on
+/// the clipboard's own thread (or here at once if that cannot start).
+pub fn copy_file_then(path: PathBuf, done: impl FnOnce(Result<(), ClipError>) + Send + 'static) {
+    hand_over(
+        Content::Files(vec![path]),
+        ClipTicket::now(),
+        Reply(Some(Box::new(move |result, _| done(result)))),
+    );
 }
 
 /// Windows' number of what the clipboard holds now: it changes with every copy, by any
@@ -254,13 +336,24 @@ pub fn clipboard_number() -> u32 {
 /// (the bitmap stays). Blocks until a pending PNG is encoded and placed. A later copy starts
 /// a new owner thread.
 pub fn flush_clipboard() {
-    let owner = lock(&OWNER).take();
-    if let Some(owner) = owner {
-        // WM_CLOSE destroys the window; Windows sends WM_RENDERALLFORMATS before it goes.
-        if post(owner.hwnd, WM_CLOSE).is_ok() {
-            let _ = owner.thread.join();
-        }
+    if let Some(owner) = close_owner() {
+        let _ = owner.thread.join();
     }
+}
+
+/// [`flush_clipboard`], waiting at most `limit` (at the session's end). Whether it was done
+/// in time.
+pub fn flush_clipboard_within(limit: Duration) -> bool {
+    close_owner().is_none_or(|owner| {
+        owner.ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Disconnected)
+    })
+}
+
+/// Has the owner window close, if there is one: Windows sends WM_RENDERALLFORMATS before it
+/// goes. Its thread ends then.
+fn close_owner() -> Option<Owner> {
+    let owner = lock(&OWNER).take()?;
+    post(owner.hwnd, WM_CLOSE).is_ok().then_some(owner)
 }
 
 /// The picture on the clipboard as a premultiplied bitmap, for tests.
@@ -308,7 +401,7 @@ pub enum PasteFailure {
 pub fn paste_result() -> Result<(Bitmap, &'static str), PasteFailure> {
     let open = open_clipboard(None).map_err(|e| match e {
         ClipError::Busy => PasteFailure::Busy,
-        ClipError::Win(_) => PasteFailure::Read,
+        ClipError::Win(_) | ClipError::Newer => PasteFailure::Read,
     })?;
     let read = |format| {
         if let Some(bytes) = open.bytes(format) {
@@ -467,6 +560,7 @@ enum Content {
 /// A copy waiting for the owner thread, and where its answer goes.
 struct Request {
     content: Content,
+    ticket: ClipTicket,
     answer: Reply,
     /// When it was handed over.
     asked: Instant,
@@ -626,6 +720,8 @@ struct Owner {
     hwnd: isize,
     requests: Sender<Request>,
     thread: JoinHandle<()>,
+    /// Disconnected once the thread has ended; nothing is sent.
+    ended: Receiver<()>,
 }
 
 /// The owner thread, once started. Held while a copy is handed over; the thread then places
@@ -828,9 +924,15 @@ fn win(context: &'static str, e: &windows::core::Error) -> WinError {
 
 /// Hands `content` to the owner thread (starting it if needed) and waits for the result.
 fn send(content: Content) -> Result<(), ClipError> {
+    send_asked(content, ClipTicket::now())
+}
+
+/// [`send`] for a copy asked for at `ticket`.
+fn send_asked(content: Content, ticket: ClipTicket) -> Result<(), ClipError> {
     let (answer, answered) = mpsc::channel();
     hand_over(
         content,
+        ticket,
         Reply(Some(Box::new(move |result, _| {
             let _ = answer.send(result);
         }))),
@@ -842,7 +944,7 @@ fn send(content: Content) -> Result<(), ClipError> {
 
 /// Hands `content` to the owner thread (starting it if needed) without waiting; `answer`
 /// gets the result there, or here at once when it cannot be handed over.
-fn hand_over(content: Content, answer: Reply) {
+fn hand_over(content: Content, ticket: ClipTicket, answer: Reply) {
     let asked = Instant::now();
     let mut owner = lock(&OWNER);
     let started_owner = owner.as_ref().is_none_or(|o| o.thread.is_finished());
@@ -859,6 +961,7 @@ fn hand_over(content: Content, answer: Reply) {
     };
     if let Err(mpsc::SendError(request)) = running.requests.send(Request {
         content,
+        ticket,
         answer,
         asked,
         started_owner,
@@ -876,9 +979,13 @@ impl Owner {
     fn start() -> Result<Owner, WinError> {
         let (requests, inbox) = mpsc::channel::<Request>();
         let (ready, started) = mpsc::channel::<Result<isize, WinError>>();
+        let (running, ended) = mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
             .name("snip-clipboard".into())
-            .spawn(move || owner_thread(&ready, &inbox))
+            .spawn(move || {
+                let _running = running;
+                owner_thread(&ready, &inbox);
+            })
             .map_err(|_| WinError::new("clipboard: start the owner thread", E_FAIL.0))?;
         let hwnd = started
             .recv()
@@ -887,6 +994,7 @@ impl Owner {
             hwnd,
             requests,
             thread,
+            ended,
         })
     }
 }
@@ -912,7 +1020,7 @@ fn owner_thread(ready: &Sender<Result<isize, WinError>>, inbox: &Receiver<Reques
                     wait_ms: ms_since(request.asked),
                     ..PlaceSteps::default()
                 };
-                let result = place(hwnd, request.content, &mut steps);
+                let result = place(hwnd, request.content, request.ticket, &mut steps);
                 request.answer.measured(result, steps);
             }
             continue;
@@ -1064,8 +1172,14 @@ fn render_all(hwnd: HWND) {
 }
 
 /// Empties the clipboard, taking ownership, and places `content`, timing a picture's steps
-/// into `steps`. Runs on the owner thread.
-fn place(hwnd: HWND, content: Content, steps: &mut PlaceSteps) -> Result<(), ClipError> {
+/// into `steps`; [`ClipError::Newer`], and nothing touched, when something was copied after
+/// `ticket`. Runs on the owner thread.
+fn place(
+    hwnd: HWND,
+    content: Content,
+    ticket: ClipTicket,
+    steps: &mut PlaceSteps,
+) -> Result<(), ClipError> {
     // Prepare the global memory block(s) before opening and emptying the clipboard so the
     // system-wide clipboard lock is held only for the fast metadata swap, and an allocation
     // failure never wipes what the user already had on the clipboard.
@@ -1084,12 +1198,14 @@ fn place(hwnd: HWND, content: Content, steps: &mut PlaceSteps) -> Result<(), Cli
             }
             let open = open?;
             steps.open_retries = open.retries;
+            ticket.check(hwnd)?;
             let t = Instant::now();
             // SAFETY: the clipboard is open on this thread.
             steps.other_owner = unsafe { GetClipboardOwner() }.is_ok_and(|o| o != hwnd);
             // SAFETY: the clipboard is open on this thread with our window. Emptying it sends us
             // WM_DESTROYCLIPBOARD, which drops an older pending PNG.
             unsafe { EmptyClipboard() }.map_err(|e| win("EmptyClipboard", &e))?;
+            ticket.placed();
             steps.empty_ms = ms_since(t);
             let t = Instant::now();
             put(u32::from(CF_DIBV5.0), memory)?;
@@ -1124,8 +1240,10 @@ fn place(hwnd: HWND, content: Content, steps: &mut PlaceSteps) -> Result<(), Cli
                 }
             })?;
             let _open = open_clipboard(Some(hwnd))?;
+            ticket.check(hwnd)?;
             // SAFETY: the clipboard is open on this thread with our window.
             unsafe { EmptyClipboard() }.map_err(|e| win("EmptyClipboard", &e))?;
+            ticket.placed();
             put(u32::from(CF_UNICODETEXT.0), memory)?;
         }
         Content::Files(paths) => {
@@ -1134,8 +1252,10 @@ fn place(hwnd: HWND, content: Content, steps: &mut PlaceSteps) -> Result<(), Cli
             let effect_bytes = DROPEFFECT_COPY.0.to_le_bytes();
             let effect = global_with(effect_bytes.len(), |out| out.copy_from_slice(&effect_bytes))?;
             let _open = open_clipboard(Some(hwnd))?;
+            ticket.check(hwnd)?;
             // SAFETY: the clipboard is open on this thread with our window.
             unsafe { EmptyClipboard() }.map_err(|e| win("EmptyClipboard", &e))?;
+            ticket.placed();
             put(u32::from(CF_HDROP.0), files)?;
             put(drop_effect_format(), effect)?;
         }
@@ -2062,6 +2182,25 @@ fn decode_dib24(b: &[u8]) -> Option<Bitmap> {
 mod tests {
     use super::*;
 
+    /// A copy that comes late gives way to anything copied after it was asked for, and to
+    /// nothing else: this program's older copies and a paste of their PNG do not hold it up.
+    #[test]
+    fn a_late_copy_never_replaces_a_newer_one() {
+        let (older, newer) = (ClipTicket::now(), ClipTicket::now());
+        let at = |sequence, t: ClipTicket| ClipTicket { sequence, ..t };
+        // Another program's, or nobody's: unchanged since, or changed.
+        assert!(at(5, older).may_replace(false, 5, 0));
+        assert!(!at(5, older).may_replace(false, 6, 0));
+        // Windows does not tell: as before.
+        assert!(at(0, older).may_replace(false, 6, 0));
+        assert!(at(5, older).may_replace(false, 0, 0));
+        // This program's own, whatever the count says.
+        assert!(at(5, newer).may_replace(true, 9, older.order));
+        assert!(!at(9, older).may_replace(true, 9, newer.order));
+        // Another program copied after both.
+        assert!(!at(5, newer).may_replace(false, 9, older.order));
+    }
+
     /// A BITMAPINFOHEADER of `w` by `height` (negative: top-down) at `bits` per pixel,
     /// BI_RGB, then `pixels`.
     fn dib(w: i32, height: i32, bits: u32, pixels: &[u8]) -> Vec<u8> {
@@ -2625,6 +2764,7 @@ mod tests {
         let (reply, rx) = counting();
         let request = Request {
             content: Content::Text(String::new()),
+            ticket: ClipTicket::now(),
             answer: reply,
             asked: Instant::now(),
             started_owner: false,
