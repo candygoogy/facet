@@ -4818,7 +4818,13 @@ impl App {
         self.stop_session_timer();
         if !self.session_notices_come {
             match (self.session_notices)(self.hwnd) {
-                Ok(()) => self.session_notices_come = true,
+                Ok(()) => {
+                    self.session_notices_come = true;
+                    // An unlock before now had no notice.
+                    if (self.session_locked)().is_none() {
+                        self.set_locked(None);
+                    }
+                }
                 Err(e) => {
                     warn!("session notices: cannot register ({e}); asked again later");
                     self.session_refused = self.session_refused.saturating_add(1);
@@ -4867,13 +4873,15 @@ impl App {
         self.delay_cancel = None;
     }
 
-    /// The session is locked, or not: at the unlock, what came meanwhile shows, once.
-    fn set_locked(&mut self, locked: bool) {
-        let before = self.locked.replace(locked);
-        if before == Some(locked) {
+    /// The session is locked, or not, or nobody knows any more: once it is not known to be
+    /// locked, what came meanwhile shows, once.
+    fn set_locked(&mut self, locked: impl Into<Option<bool>>) {
+        let locked = locked.into();
+        let before = std::mem::replace(&mut self.locked, locked);
+        if before == locked {
             return;
         }
-        info!(locked, "session");
+        info!(?locked, "session");
         if before != Some(true) {
             return;
         }
@@ -10612,7 +10620,8 @@ mod tests {
 
     /// Windows refuses the lock notices twice, as it may right after a sign-in: Core asks
     /// again until they come. A lock it learns of meanwhile does at once what its notice
-    /// would do, and is not forgotten when Windows stops saying.
+    /// would do. Once they come, a lock that Windows no longer confirms is not known any
+    /// more, as its unlock may have been missed: what waited shows on Facet's own card.
     #[test]
     fn a_lock_counts_at_once_also_before_its_notices_come() {
         thread_local! {
@@ -10640,6 +10649,10 @@ mod tests {
             ..MSG::default()
         };
         assert_eq!(app.locked, None);
+        let message = || ClipNotice::Message {
+            title: "t",
+            line: "l",
+        };
         LOCK.set(Some(true));
         app.dispatch_message(&timer);
         assert_eq!((ASKED.get(), app.locked), (2, Some(true)));
@@ -10650,9 +10663,19 @@ mod tests {
             [Event::CloseOverlay(r), Event::StopRecording(why)]
                 if *r == locked && *why == locked.describe()
         ));
+        app.show_clip_notice(CLIP_IDS, message(), true);
+        assert!(app.clip_card().is_none());
         LOCK.set(None);
         app.dispatch_message(&timer);
-        assert_eq!((ASKED.get(), app.locked), (3, Some(true)));
+        assert_eq!((ASKED.get(), app.locked), (3, None));
+        assert!(app.clip_card().is_some());
+        LOCK.set(Some(false));
+        app.show_clip_notice(CLIP_IDS + 1, message(), true);
+        assert_eq!(
+            app.locked,
+            Some(false),
+            "asked again when there is something to show"
+        );
         // SAFETY: our own window, on this thread; it fails when no such timer is set.
         let timer_left = unsafe { KillTimer(Some(app.hwnd), SESSION_TIMER) };
         assert!(timer_left.is_err(), "nothing asks again once they come");
