@@ -1289,62 +1289,64 @@ fn neither_a_long_step_nor_an_image_can_repaint_a_clipped_box() {
 
 #[test]
 fn vanished_floating_picture_behind_clipped_media_leaves_no_stale_pixels() {
-    // Rebuilds the short T6 reproducer (offsets 0, 39, 67): a one-view floating
-    // button overlaps a clipped image and a complete image repaints only part of it.
+    // Rebuilds the short T6 reproducer (offsets 0, 39, 67) at both viewport heights.
     let mut data = page(48, 147);
     for px in data.as_chunks_mut::<4>().0 {
         px[3] = 255;
     }
-    let Some(mut stitch) = Stitcher::new(48, 80, 1000) else {
-        unreachable!()
-    };
     let moving = [
         (20u64, 14..37, 80..123, true),
         (21, 4..27, 58..115, true),
         (22, 1..19, 82..147, false),
     ];
-    for off in [0usize, 39, 67] {
-        let mut frame = data[off * 192..(off + 80) * 192].to_vec();
-        let mut g = Guide {
-            position: off as f64,
-            extent: 67.0,
-            parts: Vec::new(),
+    for trim in 0..=1 {
+        let h = 80 - trim;
+        let Some(mut stitch) = Stitcher::new(48, h, 1000) else {
+            unreachable!()
         };
-        for (id, x, y, media) in &moving {
-            if y.start < (off + 80) as i32 {
-                g.parts.push(Part {
-                    id: *id,
-                    x: x.clone(),
-                    y: y.start - off as i32..y.end - off as i32,
-                    media: *media,
-                });
-            }
-        }
-        if off == 39 {
-            g.parts.push(Part {
-                id: 1,
-                x: 8..16,
-                y: 40..47,
-                media: true,
-            });
-            for y in 40..47 {
-                for x in 8..16 {
-                    frame[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4].copy_from_slice(&[
-                        201,
-                        x as u8,
-                        (y - 40) as u8,
-                        255,
-                    ]);
+        for off in [0usize, 39, 67] {
+            let mut frame = data[off * 192..(off + h) * 192].to_vec();
+            let mut g = Guide {
+                position: off as f64,
+                extent: 67.0,
+                parts: Vec::new(),
+            };
+            for (id, x, y, media) in &moving {
+                if y.start < (off + h) as i32 {
+                    g.parts.push(Part {
+                        id: *id,
+                        x: x.clone(),
+                        y: y.start - off as i32..y.end - off as i32,
+                        media: *media,
+                    });
                 }
             }
+            if off == 39 {
+                g.parts.push(Part {
+                    id: 1,
+                    x: 8..16,
+                    y: 40..47,
+                    media: true,
+                });
+                for y in 40..47 {
+                    for x in 8..16 {
+                        frame[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4].copy_from_slice(&[
+                            201,
+                            x as u8,
+                            (y - 40) as u8,
+                            255,
+                        ]);
+                    }
+                }
+            }
+            if !matches!(stitch.push(&frame, Some(g)), Step::Accepted(_)) {
+                break;
+            }
         }
-        if !matches!(stitch.push(&frame, Some(g)), Step::Accepted(_)) {
-            break;
-        }
+        let rows = stitch.finish();
+        assert_eq!(rows.len(), 79);
+        assert_eq!(rows.concat(), data[..rows.len() * 192]);
     }
-    let rows = stitch.finish();
-    assert!(!rows.is_empty());
-    assert_eq!(rows.concat(), data[..rows.len() * 192]);
 }
 
 #[test]
@@ -1400,44 +1402,10 @@ fn vanished_floating_picture_behind_clipped_box_or_top_edge_leaves_no_stale_pixe
 }
 
 #[test]
-fn vanished_floating_picture_over_plain_page_is_replaced_cleanly() {
-    let data = page(48, 200);
-    let Some(mut stitch) = Stitcher::new(48, 80, 1000) else {
-        unreachable!()
-    };
-    for off in [0usize, 30, 60, 90, 120] {
-        let mut frame = data[off * 192..(off + 80) * 192].to_vec();
-        let mut g = Guide {
-            position: off as f64,
-            extent: 120.0,
-            parts: Vec::new(),
-        };
-        if off == 30 {
-            g.parts.push(Part {
-                id: 1,
-                x: 8..16,
-                y: 40..48,
-                media: true,
-            });
-            for y in 40..48 {
-                for x in 8..16 {
-                    frame[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4]
-                        .copy_from_slice(&[201, x as u8, y as u8, 255]);
-                }
-            }
-        }
-        assert_eq!(stitch.push(&frame, Some(g)), Step::Accepted(off));
-    }
-    let (rows, cut) = stitch.finish_with_cut();
-    assert_eq!(cut, 0);
-    assert_eq!(rows.concat(), data);
-}
-
-#[test]
 fn swapped_or_dropped_picture_still_reaches_the_bottom() {
     let data = page(48, 200);
     // Page swaps media id 10 -> 11 with updated pixels at page y=50..68,
-    // and drops media id 12 at page y=110..124 on a later view.
+    // and later drops media id 12 while keeping its pixels painted.
     let mut swap_truth = data.clone();
     for y in 50..68 {
         for x in 10..26 {
@@ -1450,7 +1418,7 @@ fn swapped_or_dropped_picture_still_reaches_the_bottom() {
     };
     for off in [0usize, 25, 50, 75, 100, 120] {
         let src = if off == 0 { &data } else { &swap_truth };
-        let mut frame = src[off * 192..(off + 80) * 192].to_vec();
+        let frame = src[off * 192..(off + 80) * 192].to_vec();
         let mut g = Guide {
             position: off as f64,
             extent: 120.0,
@@ -1478,76 +1446,12 @@ fn swapped_or_dropped_picture_still_reaches_the_bottom() {
                 y: 60..74,
                 media: true,
             });
-            for y in 60..74 {
-                for x in 20..36 {
-                    frame[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4]
-                        .copy_from_slice(&[122, x as u8, y as u8, 255]);
-                }
-            }
         }
         assert_eq!(stitch.push(&frame, Some(g)), Step::Accepted(off));
     }
     let (rows, cut) = stitch.finish_with_cut();
     assert_eq!(cut, 0);
     assert_eq!(rows.concat(), swap_truth);
-}
-
-#[test]
-fn vanished_picture_never_brings_in_a_fixed_overlay() {
-    let data = page(48, 200);
-    let Some(mut stitch) = Stitcher::new(48, 80, 1000) else {
-        unreachable!()
-    };
-    let mut truth = data.clone();
-    // Fixed upper logo at x=6..14, y=10..18.
-    let paint_logo = |buf: &mut [u8]| {
-        for y in 10..18 {
-            for x in 6..14 {
-                buf[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4]
-                    .copy_from_slice(&[77, x as u8, y as u8, 255]);
-            }
-        }
-    };
-    paint_logo(&mut truth);
-    for off in [0usize, 24, 48] {
-        let mut frame = data[off * 192..(off + 80) * 192].to_vec();
-        paint_logo(&mut frame);
-        let mut g = Guide {
-            position: off as f64,
-            extent: 120.0,
-            parts: vec![Part {
-                id: 9,
-                x: 6..14,
-                y: 10..18,
-                media: true,
-            }],
-        };
-        if off == 24 {
-            // One-view button at y=36..44; at off=48 its shifted rect y=12..20
-            // overlaps the fixed logo at y=10..18, so it must NOT copy the logo.
-            g.parts.push(Part {
-                id: 1,
-                x: 6..14,
-                y: 36..44,
-                media: true,
-            });
-            for y in 36..44 {
-                for x in 6..14 {
-                    frame[(y * 48 + x) * 4..(y * 48 + x) * 4 + 4]
-                        .copy_from_slice(&[201, x as u8, y as u8, 255]);
-                }
-            }
-        }
-        let step = stitch.push(&frame, Some(g));
-        if off == 48 {
-            assert_eq!(step, Step::Lost);
-            break;
-        }
-        assert_eq!(step, Step::Accepted(off));
-    }
-    let rows = stitch.finish();
-    assert!(rows.len() <= 24 + 36);
-    assert_eq!(rows.concat(), truth[..rows.len() * 192]);
 }
 
 #[test]
@@ -1593,4 +1497,184 @@ fn vanished_picture_inside_pending_media_completes_cleanly() {
     let (rows, cut) = stitch.finish_with_cut();
     assert_eq!(cut, 0);
     assert_eq!(rows.concat(), data);
+}
+
+#[test]
+fn dropped_media_id_keeps_detail_and_refuses_unload_shadow_and_refresh_erase() {
+    let paint = |buf: &mut [u8], x: Range<usize>, y: Range<usize>, v: u8| {
+        for r in y.clone() {
+            for c in x.clone() {
+                let px = if v == 0 || v == 52 {
+                    [v, v, v, 255]
+                } else {
+                    [(r - y.start) as u8, (c - x.start) as u8, v, 255]
+                };
+                buf[(r * 48 + c) * 4..(r * 48 + c) * 4 + 4].copy_from_slice(&px);
+            }
+        }
+    };
+    let part = |id, x: Range<i32>, y: Range<i32>, media| Part { id, x, y, media };
+    let guide = |pos: usize, ext: usize, parts| {
+        Some(Guide {
+            position: pos as f64,
+            extent: ext as f64,
+            parts,
+        })
+    };
+
+    let stitch = |h| {
+        let Some(s) = Stitcher::new(48, h, 500) else {
+            unreachable!()
+        };
+        s
+    };
+
+    for trim in 0..=1 {
+        let h = 80 - trim;
+
+        // 1. detail: unchanged photo whose ID is dropped stays proof of the shift.
+        let mut flat = vec![0u8; 100 * 192];
+        paint(&mut flat, 10..22, 40..50, 170);
+        let mut s = stitch(h);
+        assert_eq!(
+            s.push(
+                &flat[..h * 192],
+                guide(0, 20, vec![part(5, 10..22, 40..50, true)])
+            ),
+            Step::Accepted(0)
+        );
+        assert_eq!(
+            s.push(&flat[20 * 192..(20 + h) * 192], guide(20, 20, vec![])),
+            Step::Accepted(20)
+        );
+        assert_eq!(s.finish().concat(), flat[..(100 - trim) * 192]);
+
+        // 2. unload: loaded photo seen twice, then blanked without its ID -> clean stop at 55.
+        let mut body = page(48, 120);
+        paint(&mut body, 10..22, 55..65, 170);
+        let mut s = stitch(h);
+        assert_eq!(
+            s.push(
+                &body[..h * 192],
+                guide(0, 40, vec![part(5, 10..22, 55..65, true)])
+            ),
+            Step::Accepted(0)
+        );
+        assert_eq!(
+            s.push(
+                &body[20 * 192..(20 + h) * 192],
+                guide(20, 40, vec![part(5, 10..22, 35..45, true)])
+            ),
+            Step::Accepted(20)
+        );
+        let mut unloaded = body[40 * 192..(40 + h) * 192].to_vec();
+        paint(&mut unloaded, 10..22, 15..25, 0);
+        assert_eq!(s.push(&unloaded, guide(40, 40, vec![])), Step::Lost);
+        let rows = s.finish();
+        assert_eq!(rows.len(), 55);
+        assert_eq!(rows.concat(), body[..55 * 192]);
+
+        // 3. zero: in-place refresh loads id 9 while blanking id 5 without its ID -> clean stop at 70.
+        let mut s = stitch(h);
+        assert_eq!(
+            s.push(
+                &body[..h * 192],
+                guide(0, 20, vec![part(5, 10..22, 55..65, true)])
+            ),
+            Step::Accepted(0)
+        );
+        let mut f1 = body[20 * 192..(20 + h) * 192].to_vec();
+        paint(&mut f1, 30..38, 50..58, 0);
+        assert_eq!(
+            s.push(
+                &f1,
+                guide(
+                    20,
+                    20,
+                    vec![part(5, 10..22, 35..45, true), part(9, 30..38, 50..58, true)]
+                )
+            ),
+            Step::Accepted(20)
+        );
+        let mut f2 = body[20 * 192..(20 + h) * 192].to_vec();
+        paint(&mut f2, 10..22, 35..45, 0);
+        assert_eq!(
+            s.push(&f2, guide(20, 20, vec![part(9, 30..38, 50..58, true)])),
+            Step::Lost
+        );
+        let rows = s.finish();
+        assert_eq!(rows.len(), 70);
+        assert_eq!(rows.concat(), body[..70 * 192]);
+
+        // 4. back: backtrack fills pending id 9 while id 5 drops its ID with unchanged pixels -> exact.
+        let mut s = stitch(h);
+        assert_eq!(
+            s.push(
+                &body[..h * 192],
+                guide(0, 20, vec![part(5, 10..22, 55..65, true)])
+            ),
+            Step::Accepted(0)
+        );
+        assert_eq!(
+            s.push(
+                &f1,
+                guide(
+                    20,
+                    20,
+                    vec![part(5, 10..22, 35..45, true), part(9, 30..38, 50..58, true)]
+                )
+            ),
+            Step::Accepted(20)
+        );
+        assert_eq!(
+            s.push(
+                &body[10 * 192..(10 + h) * 192],
+                guide(10, 20, vec![part(9, 30..38, 60..68, true)])
+            ),
+            Step::Accepted(10)
+        );
+        assert_eq!(s.finish().concat(), body[..(100 - trim) * 192]);
+
+        // 5. shadow: fixed logo shadow outside its bounds must not be copied when photo loses ID.
+        let mut sbody = page(48, 100);
+        paint(&mut sbody, 14..28, 30..38, 170);
+        let mut sf0 = sbody[..h * 192].to_vec();
+        let mut sf1 = sbody[20 * 192..(20 + h) * 192].to_vec();
+        for f in [&mut sf0, &mut sf1] {
+            paint(f, 4..14, 10..18, 90);
+            paint(f, 14..16, 10..18, 52);
+        }
+        let mut s = stitch(h);
+        assert_eq!(
+            s.push(
+                &sf0,
+                guide(
+                    0,
+                    20,
+                    vec![part(9, 4..14, 10..18, true), part(5, 14..28, 30..38, true)]
+                )
+            ),
+            Step::Accepted(0)
+        );
+        assert_eq!(
+            s.push(&sf1, guide(20, 20, vec![part(9, 4..14, 10..18, true)])),
+            Step::Lost
+        );
+        assert!(s.finish().is_empty());
+
+        // 6. header: one-view button scrolling wholly behind a pinned header (existing limitation).
+        let hbody = page(48, 138);
+        let mut s = stitch(h);
+        for off in [0usize, 20, 58] {
+            let mut f = hbody[off * 192..(off + h) * 192].to_vec();
+            paint(&mut f, 0..48, 0..16, 30);
+            let mut parts = vec![part(9, 0..48, 0..16, false)];
+            if off == 20 {
+                paint(&mut f, 30..38, 42..50, 190);
+                parts.push(part(5, 30..38, 42..50, true));
+            }
+            assert_eq!(s.push(&f, guide(off, 58, parts)), Step::Accepted(off));
+        }
+        assert_eq!(s.finish().len(), 138 - trim);
+    }
 }

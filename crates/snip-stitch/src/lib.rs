@@ -360,17 +360,17 @@ impl Stitcher {
             } else {
                 Band::plain(self.height)
             };
-            let mut check = self.compare(last, pixels, &band, d, guide.as_ref());
+            let mut check = self.compare(last, pixels, &band, d);
             if reported == Some(d) && check.is_err() {
                 self.verify_edges(last, pixels, &mut band, d);
-                check = self.compare(last, pixels, &band, d, guide.as_ref());
+                check = self.compare(last, pixels, &band, d);
             }
             if let Err(row) = check
                 && let Some(from) = row.checked_sub(last)
                 && self.shadow(last, pixels, &band, d, from)
             {
                 band.bottom = from;
-                check = self.compare(last, pixels, &band, d, guide.as_ref());
+                check = self.compare(last, pixels, &band, d);
             }
             match check {
                 Ok(true) if found.is_some() => return Step::Lost,
@@ -389,9 +389,8 @@ impl Stitcher {
             return Step::Lost;
         }
         if guide.as_ref().is_some_and(|g| g.parts.is_empty())
-            && (1..self.height).any(|other| {
-                other != d && self.compare(last, pixels, &band, other, guide.as_ref()) == Ok(true)
-            })
+            && (1..self.height)
+                .any(|other| other != d && self.compare(last, pixels, &band, other) == Ok(true))
         {
             return Step::Lost;
         }
@@ -534,17 +533,6 @@ impl Stitcher {
                 for r in y.clone().map(|v| v as usize) {
                     self.rows[off + r][x.clone()]
                         .copy_from_slice(&pixels[r * stride + x.start..r * stride + x.end]);
-                }
-            }
-        }
-        if let Some(new) = &guide {
-            for q in &band.vanished {
-                if let Some(ny) = self.can_replace_vanished(q, new, &band, d, off) {
-                    let x = self.span(q);
-                    for r in ny {
-                        self.rows[off + r][x.clone()]
-                            .copy_from_slice(&pixels[r * stride + x.start..r * stride + x.end]);
-                    }
                 }
             }
         }
@@ -900,7 +888,7 @@ impl Stitcher {
         };
         if !band.fixed.is_empty()
             || !band.trailing.is_empty()
-            || self.compare(off, pixels, &band, 0, Some(new)) != Ok(true)
+            || self.compare(off, pixels, &band, 0) != Ok(true)
         {
             return Step::Lost;
         }
@@ -1142,95 +1130,6 @@ impl Stitcher {
         Some(band)
     }
 
-    // A one-view picture that vanished may be overwritten whole from the new
-    // view only when the shifted box lies cleanly inside the usable page area
-    // and touches no fixed overlay, clipped box or incomplete media.
-    fn can_replace_vanished(
-        &self,
-        q: &Part,
-        new: &Guide,
-        band: &Band,
-        d: usize,
-        off: usize,
-    ) -> Option<Range<usize>> {
-        if q.y.start < self.previous.top as i32 || q.y.end > self.height as i32 {
-            return None;
-        }
-        let ny_start = i64::from(q.y.start) - d as i64;
-        let ny_end = i64::from(q.y.end) - d as i64;
-        if ny_start < band.top as i64 || ny_end > band.bottom as i64 {
-            return None;
-        }
-        let ny = ny_start as usize..ny_end as usize;
-        let start = off + ny.start;
-        let stop = off + ny.end;
-        let end = (off + self.height).min(self.limit);
-        if stop > end || (band.first_footer && start < self.height && stop > band.bottom) {
-            return None;
-        }
-        let x = self.span(q);
-        let overlaps = |px: Range<usize>, py: Range<i32>| {
-            px.start < x.end
-                && x.start < px.end
-                && py.start < ny.end as i32
-                && (ny.start as i32) < py.end
-        };
-        if band.fixed.iter().any(|p| {
-            let fx = self.span(p);
-            fx.start < x.end
-                && x.start < fx.end
-                && ((p.y.start < ny.end as i32 && (ny.start as i32) < p.y.end)
-                    || ((p.y.start as usize) < stop && start < p.y.end as usize))
-        }) {
-            return None;
-        }
-        if band
-            .trailing
-            .iter()
-            .any(|p| overlaps(self.span(p), p.y.clone()))
-        {
-            return None;
-        }
-        if band
-            .sides
-            .iter()
-            .any(|(sx, bottom)| sx.start < x.end && x.start < sx.end && ny.start < *bottom)
-        {
-            return None;
-        }
-        if let Some(p) = &band.header {
-            let hx = self.span(p);
-            if hx.start < x.end && x.start < hx.end && ny.start + 1 < p.y.len() && 1 < ny.end {
-                return None;
-            }
-        }
-        if band.outgoing.iter().any(|p| {
-            let ox = self.span(p);
-            ox.start < x.end && x.start < ox.end && ny.start < p.y.end as usize
-        }) {
-            return None;
-        }
-        if new.parts.iter().any(|p| {
-            !p.media
-                && p.y.start < 0
-                && p.y.end > 0
-                && p.x.start >= 0
-                && p.x.end <= self.width as i32
-                && p.y.len() <= self.height
-                && overlaps(self.span(p), p.y.clone())
-        }) {
-            return None;
-        }
-        if band
-            .media
-            .iter()
-            .any(|m| !band.complete(m) && overlaps(self.span(m), m.y.clone()))
-        {
-            return None;
-        }
-        Some(ny)
-    }
-
     // Ok(false) means the overlap has no usable vertical detail. Err carries
     // the first contradictory output row, including a one-pixel difference.
     fn compare(
@@ -1239,7 +1138,6 @@ impl Stitcher {
         pixels: &[u8],
         band: &Band,
         d: usize,
-        guide: Option<&Guide>,
     ) -> Result<bool, usize> {
         let stride = self.width * 4;
         let old = &self.rows[start_row..];
@@ -1266,23 +1164,13 @@ impl Stitcher {
             return Ok(false);
         }
         let end = band.bottom.saturating_sub(d);
-        let mut replace_vanished = Vec::new();
         let mut check_vanished = Vec::new();
-        if !band.vanished.is_empty() {
-            let off = start_row + d;
-            for q in &band.vanished {
-                if let Some(new) = guide
-                    && let Some(ny) = self.can_replace_vanished(q, new, band, d, off)
-                {
-                    replace_vanished.push((self.span(q), ny));
-                } else {
-                    let ny_start = i64::from(q.y.start) - d as i64;
-                    let ny_end = i64::from(q.y.end) - d as i64;
-                    if ny_end > band.top as i64 && ny_start < end as i64 {
-                        let q_top = start_row.saturating_add_signed(q.y.start as isize);
-                        check_vanished.push((self.span(q), ny_start, ny_end, q_top));
-                    }
-                }
+        for q in &band.vanished {
+            let ny_start = i64::from(q.y.start) - d as i64;
+            let ny_end = i64::from(q.y.end) - d as i64;
+            if ny_end > band.top as i64 && ny_start < end as i64 {
+                let q_top = start_row.saturating_add_signed(q.y.start as isize);
+                check_vanished.push((self.span(q), ny_start, ny_end, q_top));
             }
         }
         let mut detail = false;
@@ -1312,11 +1200,6 @@ impl Stitcher {
                     .filter(|(_, bottom)| r < *bottom)
                     .map(|(x, _)| x.clone()),
             );
-            for (vx, ny) in &replace_vanished {
-                if ny.contains(&r) {
-                    skip.push(vx.clone());
-                }
-            }
             let has_check = check_vanished
                 .iter()
                 .any(|(_, s, e, _)| *s <= r as i64 && (r as i64) < *e);
