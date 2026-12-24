@@ -656,7 +656,7 @@ impl Renderer {
         self.dev().mark_lost();
     }
 
-    /// An off-screen target of `size` (at least 1×1), for picture tests and painting
+    /// An off-screen target of `size` (at least 1×1), empty, for picture tests and painting
     /// that is read back.
     pub fn offscreen(&self, size: Size) -> Result<Target, WinError> {
         self.dev().check()?;
@@ -670,6 +670,16 @@ impl Renderer {
         )?;
         // SAFETY: `bitmap` was made by `ctx` for drawing into.
         unsafe { ctx.SetTarget(&bitmap) };
+        if self.dev().software {
+            // Now and then a new bitmap there holds what was in its memory before.
+            // SAFETY: a drawing of its own on the context just made.
+            unsafe {
+                ctx.BeginDraw();
+                ctx.Clear(None);
+                ctx.EndDraw(None, None)
+            }
+            .map_err(win("render: EndDraw"))?;
+        }
         self.target(ctx, size, bitmap, None)
     }
 

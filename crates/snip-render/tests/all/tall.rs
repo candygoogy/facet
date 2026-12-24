@@ -734,7 +734,7 @@ fn a_blur_along_a_whole_tall_picture_never_asks_for_more_than_a_card_holds() {
     }
 }
 
-/// One frame of a drawing over `picture` at `zoom`, as the editor paints it.
+/// One frame of `picture` and a drawing over it at `zoom`, as the editor paints them.
 fn frame(r: &Renderer, picture: &Bitmap, d: &Document, zoom: f32, offset: f32) -> Bitmap {
     let image = r.image(picture).unwrap();
     let h = (picture.size.h as f32 * zoom) as u32 + 2;
@@ -748,6 +748,14 @@ fn frame(r: &Renderer, picture: &Bitmap, d: &Document, zoom: f32, offset: f32) -
         scale: zoom,
         offset: PointF { x: 0.0, y: offset },
     };
+    let Size { w, h } = picture.size;
+    let shown = RectF {
+        left: 0.0,
+        top: offset,
+        right: w as f32 * zoom,
+        bottom: h as f32 * zoom + offset,
+    };
+    p.bitmap(&image, rect(0, 0, w as i32, h as i32), shown);
     snip_render::paint_document(&mut p, Some(&backing), d, None, None, view);
     p.finish().unwrap();
     t.read_back().unwrap()
