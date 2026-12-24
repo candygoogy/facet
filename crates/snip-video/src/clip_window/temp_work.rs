@@ -234,16 +234,11 @@ pub(crate) fn say_not_saved(to: &Path) {
                 image: None,
                 buttons: &[],
             });
-            // The lock is asked for last, right before the notice goes to Windows.
-            match Toasts::start() {
-                Ok(t) if !unlocked(snip_win::session_lock, std::thread::sleep) => {
-                    drop(t);
-                    warn!("clip: save failed, the session may be locked");
-                }
-                Ok(t) if t.show(&xml, &tag).is_ok() => {
-                    info!("clip: told by a notification that a Save as failed");
-                }
-                _ => warn!("clip: save failed, notification unavailable"),
+            let last = || unlocked(snip_win::session_lock, std::thread::sleep);
+            match Toasts::start().and_then(|t| t.show(&xml, &tag, last)) {
+                Ok(true) => info!("clip: told by a notification that a Save as failed"),
+                Ok(false) => warn!("clip: save failed, the session may be locked"),
+                Err(_) => warn!("clip: save failed, notification unavailable"),
             }
             NOTICES.fetch_sub(1, Ordering::SeqCst);
         });

@@ -816,18 +816,22 @@ impl Worker {
             state = user_notification_state();
         }
         let waited_ms = ms_since(started) - built_ms;
-        let pass = self.gate.pass(locks, snip_win::session_lock);
-        if pass != Pass::Go {
-            info!(capture, ?pass, "notification: not shown");
-            let _ = std::fs::remove_file(&path);
-            if pass == Pass::Back {
-                (self.on_refused)(n);
-            }
-            return None;
-        }
+        let mut pass = Pass::Go;
+        let last = || {
+            pass = self.gate.pass(locks, snip_win::session_lock);
+            pass == Pass::Go
+        };
         let shown = Instant::now();
-        match toasts.show_kept(&xml, &n.capture.to_string()) {
-            Ok(kept) => {
+        match toasts.show_kept(&xml, &n.capture.to_string(), last) {
+            Ok(None) => {
+                info!(capture, ?pass, "notification: not shown");
+                let _ = std::fs::remove_file(&path);
+                if pass == Pass::Back {
+                    (self.on_refused)(n);
+                }
+                None
+            }
+            Ok(Some(kept)) => {
                 info!(
                     capture = n.capture,
                     built_ms,
