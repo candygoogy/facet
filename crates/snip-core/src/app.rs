@@ -3293,6 +3293,8 @@ impl App {
             }
             Command::Pause => self.set_paused(true),
             Command::Resume => self.set_paused(false),
+            // A scrolling capture under way is kept first, and Core stays ([`scroll`]).
+            Command::Quit if self.scroll_active() => self.keep_scroll_before_quit(),
             // Each modified editor asks first; Core quits once they are answered, and a
             // cancel keeps it running.
             Command::Quit => self.ask_unsaved_editors(true),
@@ -3920,6 +3922,12 @@ impl App {
     pub fn shutdown(&mut self) {
         // A recording under way is finished and kept (at most a few seconds' wait).
         self.recorder.finish_for_quit();
+        // A scrolling capture under way cannot be kept here: its picture would open in an
+        // editor that is about to go (a forced end, or the session's). The log says so.
+        if self.scroll_active() {
+            warn!("scroll: Core ends during a run; the joined part is not kept");
+            self.tell_scroll(crate::scroll_session::Control::Cancel);
+        }
         self.sync_display_hold();
         let unsaved = self.editors.iter().filter(|e| e.is_modified()).count();
         if unsaved > 0 {
@@ -9831,6 +9839,21 @@ mod tests {
         app.on_scroll_event(ended(FAILED));
         assert!(!app.busy());
         assert_eq!(app.toasts_said.last(), Some(&FAILED));
+
+        // Quit asked during a run: the run is told Done, so its picture is kept as Done
+        // keeps it, one line says so, and Core stays. Without a run, Quit quits.
+        let (running, heard) = scroll::Running::for_test(zone);
+        app.scroll = Some(running);
+        app.on_command(Command::Quit);
+        assert_eq!(heard.try_recv(), Ok(Control::Done));
+        assert!(!app.quit_requested());
+        assert_eq!(
+            app.toasts_said.last(),
+            Some(&crate::scroll_session::QUIT_HELD)
+        );
+        app.on_scroll_event(ended(HALTED));
+        app.on_command(Command::Quit);
+        assert!(app.quit_requested());
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

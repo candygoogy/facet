@@ -111,6 +111,22 @@ impl App {
         self.tell_scroll(Control::Halt);
     }
 
+    /// Quit was asked while a scrolling capture runs. Quitting would throw the joined part
+    /// away (its picture opens in an editor, and Core would be gone). So the run ends as
+    /// Done ends it, the picture opens, one line says what happened, and Core stays: Quit
+    /// again closes it.
+    pub(super) fn keep_scroll_before_quit(&mut self) {
+        let Some(area) = self.scroll.as_ref().map(|r| r.area) else {
+            return;
+        };
+        info!("scroll: quit asked during a run; the joined part is kept and Core stays");
+        self.tell_scroll(Control::Done);
+        self.show_toast(
+            area,
+            ToastSays::Say(ToastKind::Problem, crate::scroll_session::QUIT_HELD),
+        );
+    }
+
     /// Starts scrolling the part under the middle of `zone` (virtual-desktop pixels), with
     /// Facet scrolling first. One run at a time.
     pub(super) fn start_scroll(&mut self, zone: Rect) {
@@ -282,11 +298,17 @@ impl App {
                 }
             }
             ScrollEvent::Say(line) => {
+                if let Some(bar) = &running.bar {
+                    bar.say(line);
+                }
                 self.show_toast(area, ToastSays::Say(ToastKind::Problem, line));
             }
             ScrollEvent::Ended(outcome) => {
                 running.session = None;
                 if let Some(bar) = &running.bar {
+                    if let Some(line) = outcome.says {
+                        bar.say(line);
+                    }
                     bar.leave();
                 }
                 if let Some(border) = running.border.as_mut() {

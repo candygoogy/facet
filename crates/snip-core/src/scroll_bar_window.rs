@@ -107,11 +107,13 @@ pub(crate) fn state_speech(was: ScrollWho, now: ScrollWho) -> Option<&'static st
     if was == now {
         return None;
     }
-    Some(match now {
-        ScrollWho::Facet => "Facet is scrolling",
-        ScrollWho::Hand => "Scrolling by hand",
-        ScrollWho::Waiting => "Lost the place. Scroll back up a little to carry on",
-    })
+    match now {
+        ScrollWho::Facet => Some("Facet is scrolling"),
+        ScrollWho::Hand => Some("Scrolling by hand"),
+        // The run's line for it ("Lost the place. Scroll back up a little to carry on")
+        // is read out as every line of the run is ([`ScrollBar::say`]): not twice.
+        ScrollWho::Waiting => None,
+    }
 }
 
 /// The button under `p` for its tooltip and for Narrator; the height slot is none.
@@ -407,6 +409,14 @@ impl ScrollBar {
         }
         relay(&mut inner);
         changed(&mut inner, Instant::now());
+    }
+
+    /// Reads one of the run's lines out to Narrator (the toast shows it, and a toast is
+    /// not read by itself).
+    pub(crate) fn say(&self, line: &str) {
+        if announce::clients_listening() {
+            announce::announce(self.hwnd, line, Urgency::Polite);
+        }
     }
 
     /// Starts its leave; the window hides itself at the end ([`ScrollBar::is_open`]).
@@ -943,7 +953,8 @@ mod tests {
             state_speech(ScrollWho::Hand, ScrollWho::Facet),
             Some("Facet is scrolling")
         );
-        assert!(state_speech(ScrollWho::Hand, ScrollWho::Waiting).is_some());
+        // Waiting has its own line, read out with the run's other lines: nothing twice.
+        assert_eq!(state_speech(ScrollWho::Hand, ScrollWho::Waiting), None);
     }
 
     /// Every button has a tooltip and the slot has none; Cancel and Done name their keys.
