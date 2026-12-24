@@ -220,6 +220,11 @@ fn a_review_is_known_at_the_stop() {
         by_itself.opened(),
         RecState::Finished { opened: false, .. }
     ));
+    // No Core heard of it: its window opens all the same.
+    assert!(matches!(
+        by_itself.opened_unheard(),
+        RecState::Finished { opened: true, .. }
+    ));
 }
 
 /// Quiet game recordings suppress automatic post-Stop review (leaving `opened: false`)

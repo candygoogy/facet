@@ -2340,8 +2340,26 @@ impl App {
                 }
                 false
             }
-            EndStep::Exit => true,
+            EndStep::Exit => self.quit || !self.show_unheard_clip(),
         }
+    }
+
+    /// Opens the finished clip's window if no Core heard of it and nobody else would show it
+    /// ([`unheard_clip`]), whatever the review setting; true when it opened, and the helper
+    /// stays for it. Not as Facet quits: a window then would hold up an update or uninstall.
+    fn show_unheard_clip(&mut self) -> bool {
+        let heard = || link::flush(LAST_REPORT_WAIT);
+        let Some(path) = unheard_clip(self.session.state(), link::data_dir().as_deref(), heard)
+        else {
+            return false;
+        };
+        crate::clip_window::cut_temp_work(false);
+        let shown = matches!(self.open_clip(path), VideoReply::Ok);
+        warn!(shown, "no Core heard of a temporary clip; its window opens");
+        if shown {
+            link::report(&self.session.opened_unheard());
+        }
+        shown
     }
 
     /// Whether nothing can change without waking the loop, so it needs no look once a second
@@ -2495,6 +2513,24 @@ impl Quitting {
         } else {
             StopKind::Finish
         }
+    }
+}
+
+/// The finished clip that would be lost if the helper ended now: only in the temporary folder
+/// of `data` (automatic saving is off), not shown yet, and not `heard` of by Core, which is
+/// asked last, as it may wait.
+fn unheard_clip(
+    state: &RecState,
+    data: Option<&Path>,
+    heard: impl FnOnce() -> bool,
+) -> Option<PathBuf> {
+    match state {
+        RecState::Finished {
+            path,
+            opened: false,
+            ..
+        } if snip_ipc::is_temporary_clip(path, data?) && !heard() => Some(path.clone()),
+        _ => None,
     }
 }
 
@@ -2673,6 +2709,38 @@ mod tests {
         // No longer ready: the wait starts again next time.
         assert_eq!(end_step(false, 1, &mut since, t0 + TRIM_WAIT), Stay);
         assert_eq!(since, None);
+    }
+
+    /// A temporary clip no Core heard of opens before the helper ends, whatever stopped it;
+    /// a clip already open, a saved one or none at all is never waited for here.
+    #[test]
+    fn a_temporary_clip_core_never_heard_of_opens_once() {
+        let data = Path::new(r"C:\d");
+        let clip = snip_ipc::temporary_recordings_folder(data).join("a.mp4");
+        let finished = |path: &Path, stopped, opened| RecState::Finished {
+            path: path.to_path_buf(),
+            duration_ms: 4000,
+            stopped,
+            without_sound: false,
+            thumbnail: None,
+            opened,
+        };
+        for stopped in [StopReason::User, StopReason::DiskFull] {
+            let state = finished(&clip, stopped, false);
+            assert_eq!(unheard_clip(&state, Some(data), || true), None);
+            assert_eq!(
+                unheard_clip(&state, Some(data), || false),
+                Some(clip.clone())
+            );
+        }
+        let asked = || -> bool { panic!("Core was waited for") };
+        for state in [
+            finished(&clip, StopReason::User, true),
+            finished(Path::new(r"C:\v\a.mp4"), StopReason::User, false),
+            RecState::Discarded,
+        ] {
+            assert_eq!(unheard_clip(&state, Some(data), asked), None);
+        }
     }
 
     /// The prepare of a recording discarded during its countdown comes
