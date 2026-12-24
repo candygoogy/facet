@@ -96,6 +96,15 @@ const BEFORE_GAP: f32 = 0.5;
 /// What addresses are held together by.
 const HOLDS: &str = ":/.-_?=&@#%+~";
 
+/// Whether `s` begins with a link's scheme and `://`, which after `http` the recogniser may
+/// misread as other punctuation ("https:/[example.com"). A hyphen there is a word's.
+fn has_scheme(s: &str) -> bool {
+    let (name, rest) = s.split_at(s.find(|c: char| !c.is_alphanumeric()).unwrap_or(s.len()));
+    let web = name.eq_ignore_ascii_case("http") || name.eq_ignore_ascii_case("https");
+    let misread = web && !rest.starts_with('-') && rest.contains(char::is_alphanumeric);
+    rest.starts_with("://") || misread
+}
+
 /// Whether `s`, a word or the pieces of one, reads as an address: a link with its scheme or
 /// `www.`, an email address, or a host with a path.
 fn is_address(s: &str) -> bool {
@@ -105,6 +114,7 @@ fn is_address(s: &str) -> bool {
         end.is_some_and(|(_, e)| e.len() > 1 && e.chars().all(|c| c.is_ascii_alphabetic()))
     };
     s.contains("://")
+        || has_scheme(s.trim_start_matches(|c: char| !c.is_alphanumeric()))
         || s.contains("www.")
         || s.contains('@')
         || s.split_once('/').is_some_and(|(h, _)| host(h))
@@ -113,9 +123,7 @@ fn is_address(s: &str) -> bool {
 /// Whether address `s` is there from its beginning: nothing before it belongs to it.
 fn begins(s: &str) -> bool {
     let s = s.trim_start_matches(|c: char| !c.is_alphanumeric());
-    let scheme = s.split_once("://").map(|(scheme, _)| scheme);
-    s.to_ascii_lowercase().starts_with("www.")
-        || scheme.is_some_and(|s| s.chars().all(char::is_alphanumeric))
+    s.to_ascii_lowercase().starts_with("www.") || has_scheme(s)
 }
 
 /// Whether `w` may be a part of an address: something that holds one together is in it, not
@@ -207,8 +215,9 @@ impl<'a> Row<'a> {
 /// `from`, goes on in: the next one of its column, beginning under the row's beginning or the
 /// address's (or both rows in the middle), unless its first word had found room behind the
 /// address, as wide as the rows round there are, or begins an address of its own. No row is
-/// next to one that begins `reach` away.
-fn goes_on(rows: &[Row<'_>], reach: f32, at: usize, from: f32) -> Option<usize> {
+/// next to one that begins `reach` away. When row `at` ends in what is no address by itself
+/// (`half`: "anna.smith-"), the next one has to read as one.
+fn goes_on(rows: &[Row<'_>], reach: f32, at: usize, (from, half): (f32, bool)) -> Option<usize> {
     let next = |a: usize, b: usize, from: f32| {
         let (p, q) = (&rows[a].rect, &rows[b].rect);
         let tall = rows[a].tall.max(rows[b].tall);
@@ -228,7 +237,10 @@ fn goes_on(rows: &[Row<'_>], reach: f32, at: usize, from: f32) -> Option<usize> 
     let first = &words[..=joined.iter().take_while(|j| **j).count()];
     let text: String = first.iter().map(|w| w.text.as_str()).collect();
     let email = |w: &Word| w.text.contains('@');
-    if begins(&text) || rows[at].words.iter().any(email) && first.iter().any(email) {
+    if half && !is_address(&text)
+        || begins(&text)
+        || rows[at].words.iter().any(email) && first.iter().any(email)
+    {
         return None;
     }
     let mut above = (0..at).rev().take_while(|&b| close(at, b));
@@ -263,7 +275,12 @@ pub(crate) fn hidden_words(lines: &[Line], redacted: &[RectF]) -> Vec<Vec<bool>>
         let (joined, ends) = joined_words(row.words, rest[at]);
         let pairs = joined.iter().enumerate().filter(|(_, j)| **j);
         joins.extend(pairs.map(|(i, _)| ((row.line, i), (row.line, i + 1))));
-        if let Some(to) = ends.and_then(|from| goes_on(&rows, reach, at, from)) {
+        // A line may break inside an address before the part that shows it to be one.
+        let begun = joined.iter().rposition(|j| !j).map_or(0, |i| i + 1);
+        let held = row.words[joined.len()].text.ends_with(['-', '_', '+', '/']);
+        let half = held.then(|| (row.words[begun].rect.left, true));
+        let ends = ends.map(|from| (from, false)).or(half);
+        if let Some(to) = ends.and_then(|ends| goes_on(&rows, reach, at, ends)) {
             rest[to] = true;
             joins.push(((row.line, joined.len()), (rows[to].line, 0)));
         }
@@ -547,6 +564,56 @@ mod tests {
             let text = crate::all_text(&r, &[r.lines[1].words[0].rect]);
             assert!(!text.contains("example"), "{text:?}");
         }
+    }
+
+    /// An email address that breaks at its hyphen, and a link whose `://` was misread, are
+    /// hidden whole whichever line is covered. Where the next line is no address, a hyphen
+    /// joins nothing.
+    #[test]
+    fn an_address_that_does_not_read_as_one_in_its_first_line_is_hidden_whole() {
+        let cases: [&[Placed<'_>]; 4] = [
+            &[
+                (0.0, &[("Write", 40.0), ("to", 12.0), ("anna.smith-", 80.0)]),
+                (0.0, &[("jones@example.com", 130.0), ("or", 12.0)]),
+            ],
+            &[
+                (0.0, &[("See", 20.0), ("https:/[example.com/", 160.0)]),
+                (0.0, &[("reset?code=482139", 130.0), ("or", 12.0)]),
+            ],
+            &[
+                (0.0, &[("See", 20.0), ("https:\"example.com/", 160.0)]),
+                (0.0, &[("reset?code=482139", 130.0), ("or", 12.0)]),
+            ],
+            &[
+                (0.0, &[("See", 20.0), ("http;//example.com/", 160.0)]),
+                (0.0, &[("reset?code=482139", 130.0), ("or", 12.0)]),
+            ],
+        ];
+        for lines in cases {
+            let r = paragraph(lines);
+            for at in [r.lines[0].words.len() - 1, r.lines[0].words.len()] {
+                let line = usize::from(at == r.lines[0].words.len());
+                let word = if line == 0 { at } else { 0 };
+                let text = crate::all_text(&r, &[r.lines[line].words[word].rect]);
+                let shown = ["smith", "jones", "example", "482139"];
+                assert!(!shown.iter().any(|s| text.contains(s)), "{text:?}");
+            }
+        }
+        let r = paragraph(&[
+            (0.0, &[("a", 10.0), ("well-", 150.0)]),
+            (
+                0.0,
+                &[("known", 60.0), ("HTTP-Server", 80.0), ("https,", 40.0)],
+            ),
+        ]);
+        let over = |line: usize, word: usize| {
+            let text = crate::all_text(&r, &[r.lines[line].words[word].rect]);
+            text.replace("\r\n", " ")
+        };
+        assert_eq!(over(0, 1), "a [REDACTED] known HTTP-Server https,");
+        assert_eq!(over(1, 0), "a well- [REDACTED] HTTP-Server https,");
+        assert_eq!(over(1, 1), "a well- known [REDACTED] https,");
+        assert_eq!(over(1, 2), "a well- known HTTP-Server [REDACTED]");
     }
 
     /// The text after a link that ends before its line is full is copied, and so are a list's
