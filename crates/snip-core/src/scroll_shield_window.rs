@@ -181,7 +181,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         unsafe {
             let under = WindowFromPoint(at);
             if !under.is_invalid() && under != hwnd {
-                let _ = PostMessageW(Some(under), msg, wp, lp);
+                let posted = PostMessageW(Some(under), msg, wp, lp);
+                #[cfg(test)]
+                tests::HANDED_ON.set(Some((std::time::Instant::now(), under, posted.is_ok())));
+                let _ = posted;
             }
         }
     }
@@ -195,9 +198,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::time::Instant;
     use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_MOUSEMOVE};
+
+    thread_local! {
+        /// The last turn a shield on this thread handed on: when, to which window, and
+        /// whether Windows took the message.
+        pub(crate) static HANDED_ON: Cell<Option<(Instant, HWND, bool)>> = const { Cell::new(None) };
+    }
 
     /// The user's wheel turn takes over and is handed on; a press takes over and is not; a
     /// pointer that only moves or rests changes nothing (and the page never hears of it).
