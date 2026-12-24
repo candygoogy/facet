@@ -56,10 +56,11 @@ struct Fake {
     gone_from: Option<Instant>,
     /// Rows of the page a picture takes (columns 8 to 40), reported as an image.
     images: Vec<(usize, usize)>,
-    /// Another program's window comes over frame rows 255 to 295 at the moment the first
-    /// frame at the bottom is taken, and stays this long.
+    /// Another program's window lies over frame rows 255 to 295 for this long: from
+    /// `cover_since` when a test sets that, else from the moment the first frame at the
+    /// bottom is taken.
     cover_at_end: Option<Duration>,
-    /// When it came.
+    /// When it comes (or came).
     cover_since: Option<Instant>,
     /// Frames taken with it in them.
     covered_frames: usize,
@@ -111,7 +112,7 @@ impl Fake {
     fn cover_on(&self) -> bool {
         self.cover_at_end
             .zip(self.cover_since)
-            .is_some_and(|(stays, since)| self.now.get() < since + stays)
+            .is_some_and(|(stays, since)| (since..since + stays).contains(&self.now.get()))
     }
 
     fn extent(&self) -> f64 {
@@ -964,6 +965,130 @@ fn wheel_messages_go_to_the_parts_scroll_bar_first() {
     // A pick whose middle lies above the part: the first place stays on the part.
     let above = Point { x: 640, y: 10 };
     assert_eq!(wheel_points(part, above, 100)[0], Point { x: 1264, y: 76 });
+}
+
+// ---------------------------------------------------------------------------------------
+// The second look at 65bd11fb (`scroll-review.md`, top): its proofs, kept as tests.
+
+/// S2. A notification that comes at any moment of an automatic run and stays 1.5, 3 or 5
+/// seconds never ends the run, on either route: the time it hides the part is no time of
+/// the page's. (Before: after 3 s and more, a quarter of the runs on the exact route and a
+/// seventh on the wheel route ended with "The page kept moving", on a page that stood
+/// still.)
+#[test]
+fn a_window_over_the_part_at_any_moment_never_ends_the_run() {
+    for route in [3, 2010] {
+        for stays in [1500, 3000, 5000] {
+            for comes in (0..3000).step_by(40) {
+                let now = clock();
+                let mut page = Fake::new(3000, &now, route);
+                page.cover_since = Some(now.get() + Duration::from_millis(comes));
+                page.cover_at_end = Some(Duration::from_millis(stays));
+                let ran = go(&mut page, &[], true, 30_000);
+                let case = format!("route {route}, a window from {comes} ms for {stays} ms");
+                assert_eq!(ran.outcome.end, End::Bottom, "{case}");
+                assert_eq!(ran.outcome.says, None, "{case}");
+                assert_eq!(picture_of(ran, &page), 3000, "{case}");
+            }
+        }
+    }
+}
+
+/// S3. With wheel steps the user goes far down, before or after a notch's size is known,
+/// and presses Auto: Facet goes back in as many moves as it takes (one notch at a time
+/// while the size is unknown, forty at most in one move) and carries on. It used to send
+/// one move back and end with "Couldn't line up the next part".
+#[test]
+fn auto_from_far_below_with_wheel_steps_goes_back_in_as_many_moves_as_it_takes() {
+    let sent = first_wheel_step_at();
+    for (over, by) in [(sent + 325, 2000.0), (6000, 2000.0), (6000, 7000.0)] {
+        let now = clock();
+        let mut page = Fake::new(20_000, &now, 2010);
+        page.user = vec![(now.get() + Duration::from_millis(over + 500), by)];
+        let ran = go(
+            &mut page,
+            &[
+                (over, Control::UserScrolled),
+                (over + 2500, Control::ToggleAuto),
+                (over + 40_000, Control::Done),
+            ],
+            true,
+            30_000,
+        );
+        let case = format!("{by} px down, taken over at {over} ms");
+        assert!(
+            matches!(ran.outcome.end, End::Done | End::Bottom),
+            "{case}: {:?}",
+            ran.outcome.end
+        );
+        assert_eq!(ran.outcome.says, None, "{case}");
+        // Lost while the user was too far down, and back to Facet scrolling after that.
+        assert_eq!(
+            ran.modes.last(),
+            Some(&Mode::Auto),
+            "{case}: {:?}",
+            ran.modes
+        );
+        assert!(picture_of(ran, &page) > 5000, "{case}");
+    }
+}
+
+/// S4. An app that takes wheel messages and does nothing with them. Facet asks twice, then
+/// says that it cannot scroll this part and leaves the page to the user: the run goes on
+/// by hand and ends when the user says so. Pressed at the page's end after going there by
+/// hand, Auto cannot bring the page back either, and that is not "the bottom": the picture
+/// does not reach it. (Before: the run ended with "The page stopped moving", and in the
+/// second case as complete, with 300 of 3,000 rows and no line.)
+#[test]
+fn a_page_that_ignores_wheel_messages_is_handed_to_the_user() {
+    let now = clock();
+    let mut page = Fake::new(3000, &now, 2010);
+    page.per_notch = 0.0;
+    let ran = go(&mut page, &[(60_000, Control::Done)], true, 30_000);
+    assert_eq!(ran.outcome.end, End::Done);
+    assert_eq!(ran.events, [NO_ROUTE]);
+    assert_eq!(ran.modes, [Mode::Auto, Mode::Hand]);
+    assert_eq!(picture_of(ran, &page), H);
+
+    let now = clock();
+    let mut page = Fake::new(3000, &now, 2010);
+    page.per_notch = 0.0;
+    page.user = vec![(now.get() + Duration::from_millis(1200), 5000.0)];
+    let ran = go(
+        &mut page,
+        &[
+            (900, Control::UserScrolled),
+            (3500, Control::ToggleAuto),
+            (60_000, Control::Done),
+        ],
+        true,
+        30_000,
+    );
+    assert_eq!(
+        ran.outcome.end,
+        End::Done,
+        "not the bottom: the picture ends at 300"
+    );
+    // Too far down by hand; Facet cannot bring the page back and says so; and the view is
+    // still too far down, which the bar says again.
+    assert_eq!(ran.events, [HAND_LOST, NO_ROUTE, HAND_LOST]);
+    assert_eq!(ran.modes.last(), Some(&Mode::Waiting));
+    assert_eq!(picture_of(ran, &page), H);
+}
+
+/// A window that lies over the part from the start and stays: nothing is captured, and the
+/// line says why.
+#[test]
+fn a_window_over_the_part_from_the_start_says_why_nothing_was_captured() {
+    let now = clock();
+    let mut page = Fake::new(2000, &now, 3);
+    page.cover_since = Some(now.get());
+    page.cover_at_end = Some(Duration::from_secs(600));
+    let ran = go(&mut page, &[], true, 30_000);
+    assert_eq!(ran.outcome.end, End::Early(Why::Covered));
+    assert_eq!(ran.outcome.says, Some(COVERED_NOTHING));
+    assert!(ran.outcome.picture.is_none());
+    assert!(page.plans.is_empty());
 }
 
 /// A page on which something never stands still, from the first frame on: nothing is

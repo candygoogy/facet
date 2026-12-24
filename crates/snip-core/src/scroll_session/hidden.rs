@@ -35,8 +35,9 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, EnumWindows, FindWindowW, GetClassNameW, GetClientRect, GetWindowRect,
-    GetWindowTextW, IsWindowVisible, MSG, PM_REMOVE, PW_RENDERFULLCONTENT, PeekMessageW,
-    PostMessageW, TranslateMessage, WM_CLOSE,
+    GetWindowTextW, GetWindowThreadProcessId, HWND_TOP, IsWindowVisible, MSG, PM_REMOVE,
+    PW_RENDERFULLCONTENT, PeekMessageW, PostMessageW, SWP_NOACTIVATE, SetWindowPos,
+    TranslateMessage, WM_CLOSE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -716,6 +717,34 @@ fn a_real_page_scrolls_into_one_picture() {
         said_by_page.height,
         said_by_page.moving.len()
     );
+    // What UI Automation gives for the larger parts at chosen places of the page
+    // (`SCROLL_RECTS=<position>,...`), relative to the crop: for a part that a run stops at.
+    for position in setting("SCROLL_RECTS", "")
+        .split(',')
+        .filter_map(|p| p.trim().parse::<f64>().ok())
+    {
+        let at = put(&reader, &owner, position).expect("a position");
+        let report = reader
+            .read(&owner, Instant::now() + Duration::from_millis(250))
+            .expect("a report");
+        println!(
+            "{name}: rectangles at {at} px (crop {} x {}), parts of 100 px and taller:",
+            crop.width(),
+            crop.height()
+        );
+        for part in report.parts.iter().filter(|p| p.rect.height() >= 100) {
+            println!(
+                "{name}:   id {:016x} type {} media {}: left {} top {} right {} bottom {}",
+                part.id,
+                part.control,
+                part.media,
+                part.rect.left - crop.left,
+                part.rect.top - crop.top,
+                part.rect.right - crop.left,
+                part.rect.bottom - crop.top,
+            );
+        }
+    }
     let mut frames = WindowFrames { hwnd, crop };
     let stride = width * 4;
     let reach = f64::from(picture.size.h) - frame_h as f64;
@@ -1068,4 +1097,164 @@ fn a_tall_picture_opens_at_the_width_with_its_top() {
         picture.size.h,
         save("editor-tall", &picture).expect("saved").display()
     );
+}
+
+/// The browser's visible top-level windows on this desktop that show one of our pages.
+fn page_windows() -> Vec<HWND> {
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {
+        // SAFETY: `l` is the address of the vector below, alive during EnumWindows.
+        let found = unsafe { &mut *(l.0 as *mut Vec<isize>) };
+        let mut class = [0u16; 64];
+        // SAFETY: plain reads of a window that may vanish (then they fail).
+        unsafe {
+            let n = GetClassNameW(h, &mut class) as usize;
+            if IsWindowVisible(h).as_bool()
+                && String::from_utf16_lossy(&class[..n]) == "Chrome_WidgetWin_1"
+            {
+                found.push(h.0 as isize);
+            }
+        }
+        BOOL(1)
+    }
+    let mut found: Vec<isize> = Vec::new();
+    // SAFETY: the callback only touches `found`, alive for the call.
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&raw mut found as isize)) };
+    found
+        .into_iter()
+        .map(|h| HWND(h as *mut _))
+        .filter(|h| truth(*h).is_some())
+        .collect()
+}
+
+/// Two windows of the same browser, the second (700 x 700 at 1100, 100) in front of the
+/// first and over its scroll bar. The run picks the first window's part as far as `right`
+/// (screen pixels), or all of it. What the run ended with and said, and how far each page
+/// was scrolled by it: the picked one, the other one.
+fn with_a_second_window(name: &str, right: Option<i32>) -> (Outcome, Vec<&'static str>, i64, i64) {
+    safe_desktop().expect("a hidden desktop");
+    // SAFETY: plain calls at the start of the test, on its own thread.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let edge = Edge::start("text", "1", name).expect("Edge with the test page");
+    // The same profile: the browser that runs opens the window and this launch ends.
+    let url = format!("file:///{}/text.html", PAGES.replace('\\', "/"));
+    let _ = Command::new(EDGE)
+        .arg(format!("--user-data-dir={}", edge.profile.display()))
+        .args([
+            "--no-first-run",
+            "--proxy-server=127.0.0.1:9",
+            "--host-resolver-rules=MAP * ~NOTFOUND",
+            "--window-size=700,700",
+            "--window-position=1100,100",
+        ])
+        .arg(format!("--app={url}"))
+        .spawn()
+        .expect("the second window's launch")
+        .wait();
+    let waited = Instant::now();
+    let other = loop {
+        if let Some(h) = page_windows().into_iter().find(|h| h.0 != edge.hwnd.0) {
+            break h;
+        }
+        assert!(
+            waited.elapsed() < Duration::from_secs(15),
+            "no second window"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    // SAFETY: moves a window of the test's own browser to the front, without the focus.
+    unsafe {
+        let _ = SetWindowPos(other, Some(HWND_TOP), 1100, 100, 700, 700, SWP_NOACTIVATE);
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    let process = |h: HWND| {
+        let mut pid = 0u32;
+        // SAFETY: a plain query of a live window.
+        unsafe { GetWindowThreadProcessId(h, Some(&raw mut pid)) };
+        pid
+    };
+    assert_eq!(
+        process(edge.hwnd),
+        process(other),
+        "one program, two windows"
+    );
+    let client = edge.client().expect("the window's client area");
+    let zone = Rect {
+        right: right.unwrap_or(client.right),
+        ..client
+    };
+    let at = |h: HWND| truth(h).expect("the page's own word").sy;
+    let before = (at(edge.hwnd), at(other));
+    let (bar, controls) = channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(12));
+        let _ = bar.send(Control::Done);
+    });
+    let hwnd = edge.hwnd.0 as isize;
+    let began = Instant::now();
+    let said: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
+    let outcome = guarded(|| {
+        live_with(
+            zone,
+            100,
+            |crop| Some(WindowFrames { hwnd, crop }),
+            Options {
+                auto: true,
+                max_height: 30_000,
+            },
+            &controls,
+            &|event| match event {
+                ScrollEvent::Progress {
+                    height, mode, top, ..
+                } => println!(
+                    "{:>6} ms {height} px joined, {mode:?}, view at {top}",
+                    began.elapsed().as_millis()
+                ),
+                ScrollEvent::Say(line) => {
+                    println!("{:>6} ms says: {line}", began.elapsed().as_millis());
+                    said.borrow_mut().push(line);
+                }
+                ScrollEvent::Started { .. } | ScrollEvent::Ended(_) => {}
+            },
+        )
+    });
+    let after = (at(edge.hwnd), at(other));
+    println!(
+        "{name}: end {:?}, says {:?}; the picked page went {} to {}, the other {} to {}",
+        outcome.end, outcome.says, before.0, after.0, before.1, after.1
+    );
+    (
+        outcome,
+        said.into_inner(),
+        after.0 - before.0,
+        after.1 - before.1,
+    )
+}
+
+/// The second look's S1. Another window of the same browser lies over the picked part's
+/// scroll bar, where wheel messages are aimed first, and the pick is the part of the first
+/// window that nothing covers: only the picked page moves. (Before, the other page was
+/// scrolled by a notch and the picked one stood still for four seconds.)
+#[test]
+#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+fn a_second_window_of_the_same_program_is_never_scrolled() {
+    let (outcome, _, picked, other) = with_a_second_window("e2e-second-beside", Some(1080));
+    assert_eq!(other, 0, "a window the user did not pick was scrolled");
+    assert!(picked > 1000, "the picked page was scrolled {picked} px");
+    assert!(outcome.picture.is_some());
+}
+
+/// The second look's S5. The same two windows, and the pick reaches under the second one:
+/// it is a cover like any other program's window. The run looks at nothing, says what it
+/// waits for, ends with its line, and scrolls neither page.
+#[test]
+#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+fn a_second_window_of_the_same_program_over_the_part_is_a_cover() {
+    let (outcome, said, picked, other) = with_a_second_window("e2e-second-over", None);
+    assert_eq!((picked, other), (0, 0), "a page was scrolled under a cover");
+    assert_eq!(said, [COVER_WAITING]);
+    assert_eq!(outcome.end, End::Early(Why::Covered));
+    assert_eq!(outcome.says, Some(COVERED_NOTHING));
 }

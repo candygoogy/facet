@@ -28,7 +28,6 @@ pub(crate) const NEAR_LIMIT: &str = "Almost at the maximum height";
 pub(crate) const AT_LIMIT: &str = "Reached the maximum height";
 pub(crate) const LOST: &str = "Couldn\u{2019}t line up the next part. Kept the part before it";
 pub(crate) const CHANGED: &str = "The page changed while scrolling. Kept the part before it";
-pub(crate) const STUCK: &str = "The page stopped moving. Kept the part before it";
 pub(crate) const UNSETTLED: &str = "The page kept moving. Kept the part before it";
 pub(crate) const UNSETTLED_NOTHING: &str = "The page keeps moving. Nothing was captured";
 pub(crate) const HAND_LOST: &str = "Lost the place. Scroll back up a little to carry on";
@@ -38,10 +37,12 @@ pub(crate) const NOTHING: &str = "Nothing was captured";
 pub(crate) const TOO_SLOW: &str = "The app took too long to answer. Kept the part before it";
 pub(crate) const TOO_SLOW_NOTHING: &str = "The app took too long to answer";
 pub(crate) const HALTED: &str =
-    "Scrolling stopped: the screen was locked or changed. Kept the part before it";
+    "Scrolling stopped: the screen was locked, turned off or changed. Kept the part before it";
 pub(crate) const FAILED: &str = "Something went wrong while scrolling. Nothing was kept";
+pub(crate) const QUIT_HELD: &str = "Kept the scrolling capture. Quit again to close Facet";
 pub(crate) const COVER_WAITING: &str = "Another window is in the way. Waiting for it to go";
 pub(crate) const COVERED: &str = "Another window stayed in the way. Kept the part before it";
+pub(crate) const COVERED_NOTHING: &str = "Another window stayed in the way. Nothing was captured";
 pub(crate) const GONE: &str = "Couldn\u{2019}t read the part any more. Kept the part before it";
 pub(crate) const HELD_BACK: &str = "The last part was hidden or still loading and was left out";
 pub(crate) const SHORT_OF_MEMORY: &str =
@@ -171,7 +172,6 @@ fn says(end: End) -> Option<&'static str> {
         End::Limit => Some(AT_LIMIT),
         End::Early(Why::Lost) => Some(LOST),
         End::Early(Why::Changed) => Some(CHANGED),
-        End::Early(Why::Stuck) => Some(STUCK),
         End::Early(Why::Unsettled) => Some(UNSETTLED),
         End::Early(Why::Covered) => Some(COVERED),
     }
@@ -246,6 +246,56 @@ fn picture_with(
     )
 }
 
+/// The run's own time: the clock's, less the time another window lay over the part. That
+/// time is no time of the page's, so it counts against none of its waits: not the settle
+/// time, not a move's, not a blank picture's.
+fn run_time(clock: &dyn Clock, hidden: Duration) -> Instant {
+    let now = clock.now();
+    now.checked_sub(hidden).unwrap_or(now)
+}
+
+/// The line for a move Facet cannot make: the user scrolls from there.
+fn cannot_move(why: MoveError) -> &'static str {
+    if why == MoveError::Denied {
+        ADMIN
+    } else {
+        NO_ROUTE
+    }
+}
+
+/// One move of the page towards `target`, from where `sample` saw it. `measure`: Facet
+/// scrolls, so where the page stands now is where its last step settled (moves back in a
+/// row have no push between them to tell the mover).
+fn move_page(
+    page: &mut dyn Page,
+    mover: &mut Option<Mover>,
+    sample: Option<&Sample>,
+    target: f64,
+    height: u32,
+    measure: bool,
+) -> Result<(), MoveError> {
+    let sample = sample.ok_or(MoveError::NoRoute)?;
+    if mover.is_none() {
+        let routes = page.routes();
+        match choose(routes) {
+            Some(route) => {
+                info!(?route, "scroll: route chosen");
+                *mover = Some(Mover::new(route));
+            }
+            // The exact route is still being timed and nothing else moves this part: no
+            // move yet. The flow asks again.
+            None if routes.percent == Percent::Trying => return Ok(()),
+            None => return Err(MoveError::NoRoute),
+        }
+    }
+    let m = mover.as_mut().ok_or(MoveError::NoRoute)?;
+    if measure {
+        m.landed(sample.position, sample.extent - sample.position < 0.5);
+    }
+    let plan = m.plan(sample.position, target, f64::from(height))?;
+    page.scroll(&sample.report, plan)
+}
+
 /// Runs one scrolling capture to its end. `emit` gets the progress; the outcome is
 /// returned (and not emitted).
 pub(crate) fn run(
@@ -268,6 +318,11 @@ pub(crate) fn run(
     let Some(mut stitcher) = Stitcher::new(width as usize, height as usize, limit as usize) else {
         return none(End::Early(Why::Changed), Some(NOT_OFFERED));
     };
+    // How long another window has lain over the part so far ([`run_time`]).
+    let mut hidden = Duration::ZERO;
+    // A move that could not be sent because another window lay over every place of the
+    // picked window to aim at: sent as soon as one is free.
+    let mut held: Option<f64> = None;
     let mut flow = ScrollFlow::new(Policy::new(height), options.auto, clock.now());
     let mut mover: Option<Mover> = None;
     let mut last: Option<Sample> = None;
@@ -290,20 +345,27 @@ pub(crate) fn run(
     let mut origin: Option<f64> = None;
     let mut input = Input::Tick;
     let end = loop {
-        let mut command = flow.on(clock.now(), input);
+        let mut command = flow.on(run_time(clock, hidden), input);
         // The bar comes first, except before a push: the flow waits for that answer.
         if !matches!(command, Command::Push | Command::End(_))
             && let Ok(control) = controls.try_recv()
         {
             halted |= control == Control::Halt;
-            command = flow.on(clock.now(), control_input(control));
+            command = flow.on(run_time(clock, hidden), control_input(control));
+        }
+        // Facet could not go on moving a page that is still there: the user scrolls it.
+        if flow.take_handed_over() {
+            info!("scroll: no move of Facet's moves the page; by hand from here");
+            emit(ScrollEvent::Say(NO_ROUTE));
         }
         // A notch is measured only from a step that began and ended with Facet scrolling:
-        // once the user has the page, the step still under way says nothing.
-        if flow.phase() != Phase::Auto
-            && let Some(m) = mover.as_mut()
-        {
-            m.forget();
+        // once the user has the page, the step still under way says nothing, and a move
+        // still held back is not made.
+        if flow.phase() != Phase::Auto {
+            held = None;
+            if let Some(m) = mover.as_mut() {
+                m.forget();
+            }
         }
         let mode = match flow.phase() {
             Phase::Auto => Mode::Auto,
@@ -347,73 +409,95 @@ pub(crate) fn run(
                 }
                 None => Input::Tick,
             },
-            // No frame is looked at while another program's window lies over the part (a
-            // notification, a pop-up): it would be in the picture. The run waits for it to
-            // go, says so after a moment, and ends with what it has when it stays.
-            Command::Capture if page.covered() => {
-                let now = clock.now();
-                let waited = now.duration_since(*covered_since.get_or_insert(now));
-                if waited >= COVER_WAIT {
-                    break End::Early(Why::Covered);
-                }
-                if waited >= COVER_SAY && !told_cover {
-                    told_cover = true;
-                    emit(ScrollEvent::Say(COVER_WAITING));
-                }
-                match clock.wait(COVER_GAP, controls) {
-                    Some(control) => {
-                        halted |= control == Control::Halt;
-                        control_input(control)
-                    }
-                    None => Input::Tick,
-                }
-            }
             Command::Capture => {
-                let (sample, stable) = match capture(page) {
-                    Ok(captured) => captured,
-                    Err(fail) => {
-                        slow = fail == Fail::Slow;
-                        gone = fail == Fail::Gone;
-                        break End::Early(Why::Changed);
+                // A move that was held back goes first, when a place to aim at is free.
+                let mut blocked = false;
+                let mut refused = None;
+                if let Some(target) = held.take() {
+                    match move_page(page, &mut mover, last.as_ref(), target, height, true) {
+                        Ok(()) => {}
+                        Err(MoveError::Covered) => {
+                            held = Some(target);
+                            blocked = true;
+                        }
+                        Err(why) => refused = Some(why),
                     }
-                };
-                if page.covered() {
-                    // It came while the frame was taken: that frame is not looked at.
-                    Input::Tick
+                }
+                if let Some(why) = refused {
+                    // Facet can't move this part: the user can, and the run goes on.
+                    info!(?why, "scroll: no automatic move; by hand from here");
+                    emit(ScrollEvent::Say(cannot_move(why)));
+                    Input::UserScrolled
+                } else if blocked || page.covered() {
+                    // No frame is looked at while another window lies over the part (a
+                    // notification, a pop-up, another window of the same program): it would
+                    // be in the picture. The run waits for it to go, says so after a
+                    // moment, and ends with what it has when it stays.
+                    let now = clock.now();
+                    let waited = now.duration_since(*covered_since.get_or_insert(now));
+                    if waited >= COVER_WAIT {
+                        break End::Early(Why::Covered);
+                    }
+                    if waited >= COVER_SAY && !told_cover {
+                        told_cover = true;
+                        emit(ScrollEvent::Say(COVER_WAITING));
+                    }
+                    let heard = clock.wait(COVER_GAP, controls);
+                    hidden += clock.now().duration_since(now);
+                    match heard {
+                        Some(control) => {
+                            halted |= control == Control::Halt;
+                            control_input(control)
+                        }
+                        None => Input::Tick,
+                    }
                 } else {
-                    covered_since = None;
-                    told_cover = false;
-                    // The stitcher's own test: the same picture outside what may move.
-                    let mut still = last.as_ref().is_some_and(|l| {
-                        sample.report.guide(crop).is_some_and(|guide| {
-                            stitcher.same_content(&l.frame, &sample.frame, &guide)
-                        })
-                    });
-                    // A provider can report its new position before the window has painted
-                    // it: a frame that still shows the last joined picture is not this
-                    // position's.
-                    if taken.as_ref().is_some_and(|t| {
-                        (t.position - sample.position).abs() >= 0.5
-                            && stitcher.same_content(&t.frame, &sample.frame, &t.guide)
-                    }) {
-                        still = false;
-                    }
-                    // The faster pace is for plain text only: a whole, steady report with no
-                    // picture in it and nothing still loading.
-                    flow.set_plain_text(
-                        stable
-                            && !sample.report.truncated
-                            && !sample.report.parts.iter().any(|part| part.media)
-                            && stitcher.pending_media().is_empty(),
-                    );
-                    let seen = Seen {
-                        position: sample.position,
-                        extent: sample.extent,
-                        stable,
-                        still,
+                    let (sample, stable) = match capture(page) {
+                        Ok(captured) => captured,
+                        Err(fail) => {
+                            slow = fail == Fail::Slow;
+                            gone = fail == Fail::Gone;
+                            break End::Early(Why::Changed);
+                        }
                     };
-                    last = Some(sample);
-                    Input::Seen(seen)
+                    if page.covered() {
+                        // It came while the frame was taken: that frame is not looked at.
+                        Input::Tick
+                    } else {
+                        covered_since = None;
+                        told_cover = false;
+                        // The stitcher's own test: the same picture outside what may move.
+                        let mut still = last.as_ref().is_some_and(|l| {
+                            sample.report.guide(crop).is_some_and(|guide| {
+                                stitcher.same_content(&l.frame, &sample.frame, &guide)
+                            })
+                        });
+                        // A provider can report its new position before the window has painted
+                        // it: a frame that still shows the last joined picture is not this
+                        // position's.
+                        if taken.as_ref().is_some_and(|t| {
+                            (t.position - sample.position).abs() >= 0.5
+                                && stitcher.same_content(&t.frame, &sample.frame, &t.guide)
+                        }) {
+                            still = false;
+                        }
+                        // The faster pace is for plain text only: a whole, steady report with no
+                        // picture in it and nothing still loading.
+                        flow.set_plain_text(
+                            stable
+                                && !sample.report.truncated
+                                && !sample.report.parts.iter().any(|part| part.media)
+                                && stitcher.pending_media().is_empty(),
+                        );
+                        let seen = Seen {
+                            position: sample.position,
+                            extent: sample.extent,
+                            stable,
+                            still,
+                        };
+                        last = Some(sample);
+                        Input::Seen(seen)
+                    }
                 }
             }
             Command::Push => {
@@ -428,7 +512,7 @@ pub(crate) fn run(
                 let guide = sample.report.guide(crop);
                 // A picture that shows whole but blank may still be loading: it gets its
                 // time, by hand too, and is then taken as it is.
-                let now = clock.now();
+                let now = run_time(clock, hidden);
                 if blank_since.is_some_and(|since| now.duration_since(since) >= flow.pending_max())
                 {
                     stitcher.accept_pending();
@@ -514,34 +598,26 @@ pub(crate) fn run(
                 if !stitcher.pending_media().is_empty() {
                     stitcher.accept_pending();
                 }
-                let moved = last.as_ref().ok_or(MoveError::NoRoute).and_then(|sample| {
-                    if mover.is_none() {
-                        let routes = page.routes();
-                        match choose(routes) {
-                            Some(route) => {
-                                info!(?route, "scroll: route chosen");
-                                mover = Some(Mover::new(route));
-                            }
-                            // The exact route is still being timed and nothing else moves
-                            // this part: no move yet. The flow asks again.
-                            None if routes.percent == Percent::Trying => return Ok(()),
-                            None => return Err(MoveError::NoRoute),
-                        }
-                    }
-                    let m = mover.as_mut().ok_or(MoveError::NoRoute)?;
-                    let plan = m.plan(sample.position, target, f64::from(height))?;
-                    page.scroll(&sample.report, plan)
-                });
-                match moved {
+                match move_page(
+                    page,
+                    &mut mover,
+                    last.as_ref(),
+                    target,
+                    height,
+                    flow.phase() == Phase::Auto,
+                ) {
                     Ok(()) => Input::Tick,
+                    // Another window lies over every place of the picked window a wheel
+                    // message could go to: nothing is sent to anything else. Held until a
+                    // place is free; the capture step waits as for any cover.
+                    Err(MoveError::Covered) => {
+                        held = Some(target);
+                        Input::Tick
+                    }
                     Err(why) => {
                         // Facet can't move this part: the user can, and the run goes on.
                         info!(?why, "scroll: no automatic move; by hand from here");
-                        emit(ScrollEvent::Say(if why == MoveError::Denied {
-                            ADMIN
-                        } else {
-                            NO_ROUTE
-                        }));
+                        emit(ScrollEvent::Say(cannot_move(why)));
                         Input::UserScrolled
                     }
                 }
@@ -554,7 +630,9 @@ pub(crate) fn run(
     // A picture that showed whole and stayed blank has had its time when the run ends
     // without another push or move (it first showed whole at the page's end): taken as it
     // is, as it would be before a move.
-    if blank_since.is_some_and(|since| clock.now().duration_since(since) >= flow.pending_max()) {
+    if blank_since
+        .is_some_and(|since| run_time(clock, hidden).duration_since(since) >= flow.pending_max())
+    {
         stitcher.accept_pending();
     }
     // The rows' own memory ran out: that ended the run, not the maximum height.
@@ -595,11 +673,12 @@ pub(crate) fn run(
     Outcome {
         end,
         says: if picture.is_none() {
-            // Something on it never stood still, from the first frame on: say that.
-            Some(if end == End::Early(Why::Unsettled) {
-                UNSETTLED_NOTHING
-            } else {
-                NOTHING
+            // Why there is nothing, where the end tells: something on the page never stood
+            // still from the first frame on, or another window lay over the part all along.
+            Some(match end {
+                End::Early(Why::Unsettled) => UNSETTLED_NOTHING,
+                End::Early(Why::Covered) => COVERED_NOTHING,
+                _ => NOTHING,
             })
         } else if short || no_memory {
             Some(SHORT_OF_MEMORY)
@@ -732,8 +811,10 @@ struct LivePage<F> {
     /// Where wheel messages can go, best first ([`wheel_points`]), and the one in use.
     wheels: Vec<MessageWheel>,
     wheel_at: usize,
-    /// Where the part stood when the last notches were sent.
+    /// Where the part stood when the last notches were sent, and whether a report since
+    /// then has shown it anywhere else.
     wheel_from: Option<f64>,
+    wheel_moved: bool,
     /// The window that shows the part, to see what lies over it.
     window: Option<PartWindow>,
     percent: Percent,
@@ -743,10 +824,14 @@ struct LivePage<F> {
 
 impl<F: FrameSource> Page for LivePage<F> {
     fn read(&mut self) -> Result<ScrollReport, ReportError> {
-        self.reader.read(
+        let report = self.reader.read(
             &self.owner,
             Instant::now() + snip_capture::scroll_report::READ_DEADLINE,
-        )
+        )?;
+        if report.position() != self.wheel_from {
+            self.wheel_moved = true;
+        }
+        Ok(report)
     }
 
     fn frame(&mut self) -> Option<Vec<u8>> {
@@ -794,26 +879,39 @@ impl<F: FrameSource> Page for LivePage<F> {
                     .map_err(|_| MoveError::Gone)
             }
             Plan::Wheel(notches) => {
-                // The part still stands where the last notches were sent from: they went
-                // to something else under that place (a scrolling box inside the page).
-                // The next place, then.
-                let from = report.position();
-                if notches != 0
-                    && from.is_some()
-                    && from == self.wheel_from
-                    && self.wheels.len() > 1
-                {
-                    self.wheel_at = (self.wheel_at + 1) % self.wheels.len();
+                let places = self.wheels.len();
+                // No report since the last notches has shown the part anywhere else: they
+                // went to something else under that place (a scrolling box inside the
+                // page). The next place first, then.
+                if notches != 0 && self.wheel_from.is_some() && !self.wheel_moved && places > 1 {
+                    self.wheel_at = (self.wheel_at + 1) % places;
                     info!(
                         place = self.wheel_at,
                         "scroll: the notches moved nothing; another place"
                     );
                 }
-                self.wheel_from = from;
-                self.wheels
-                    .get_mut(self.wheel_at)
-                    .ok_or(MoveError::NoRoute)?
-                    .send(notches)
+                // The first place, from that one on, at which the picked window shows.
+                for k in 0..places {
+                    let at = (self.wheel_at + k) % places;
+                    let Some(wheel) = self.wheels.get_mut(at) else {
+                        continue;
+                    };
+                    match wheel.send(notches) {
+                        Err(MoveError::Covered) => {}
+                        sent => {
+                            if sent.is_ok() && notches != 0 {
+                                self.wheel_from = report.position();
+                                self.wheel_moved = false;
+                            }
+                            return sent;
+                        }
+                    }
+                }
+                Err(if places == 0 {
+                    MoveError::NoRoute
+                } else {
+                    MoveError::Covered
+                })
             }
         }
     }
@@ -1008,12 +1106,17 @@ fn live_with<F: FrameSource>(
     let Some(frames) = frames(crop) else {
         return refused;
     };
-    // Before any window of Facet's own goes over the part.
-    let wheels: Vec<MessageWheel> = wheel_points(first.rect, point, scale_percent)
-        .into_iter()
-        .filter_map(|at| MessageWheel::at(at, owner.pid))
-        .collect();
+    // Before any window of Facet's own goes over the part. The picked window is the one
+    // under the pick's middle; wheel messages only ever go to it.
     let window = PartWindow::at(point, owner.pid);
+    let wheels: Vec<MessageWheel> = window
+        .map(|window| {
+            wheel_points(first.rect, point, scale_percent)
+                .into_iter()
+                .filter_map(|at| MessageWheel::at(at, owner.pid, window))
+                .collect()
+        })
+        .unwrap_or_default();
     // The exact route is timed from here, with a request that moves nothing: by the first
     // move the run knows whether it is fast.
     let timing = Some(timed_scroll(point, owner.id, owner.pid));
@@ -1025,6 +1128,7 @@ fn live_with<F: FrameSource>(
         wheels,
         wheel_at: 0,
         wheel_from: None,
+        wheel_moved: false,
         window,
         percent: Percent::Trying,
         timing,
