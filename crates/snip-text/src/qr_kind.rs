@@ -181,6 +181,22 @@ fn encode_rest(rest: &str) -> String {
     out
 }
 
+/// `text` with its percent escapes (`%20`) taken back; `None` for a broken escape or one that
+/// gives no text. What comes out is checked like text written plainly.
+fn unescaped(text: &str) -> Option<String> {
+    let mut out = Vec::with_capacity(text.len());
+    let mut bytes = text.bytes();
+    while let Some(b) = bytes.next() {
+        if b != b'%' {
+            out.push(b);
+            continue;
+        }
+        let mut digit = || (bytes.next()? as char).to_digit(16);
+        out.push((digit()? * 16 + digit()?) as u8);
+    }
+    String::from_utf8(out).ok()
+}
+
 /// A link: `http://` or `https://`, a host that parses, no user name part. Its label shows
 /// the scheme, the whole host and as much of the rest as fits.
 fn link(text: &str) -> Option<QrTarget> {
@@ -240,7 +256,8 @@ fn link_label(prefix: &str, tail: &str) -> String {
     label
 }
 
-/// An email: `mailto:`, then one address whose domain parses. Any `?` headers (subject,
+/// An email: `mailto:`, then one address whose domain parses; the part before the `@` may
+/// be percent-encoded (`%2B` for a `+`). Any `?` headers (subject,
 /// body, other recipients, attachments) are left out of what opens: the chip shows the
 /// address alone, and Send email hands over the address alone.
 fn email(text: &str) -> Option<QrTarget> {
@@ -250,6 +267,7 @@ fn email(text: &str) -> Option<QrTarget> {
     }
     let address = rest.split('?').next().unwrap_or_default();
     let (local, domain) = address.split_once('@')?;
+    let local = unescaped(local)?;
     let local_ok = !local.is_empty()
         && local
             .bytes()
@@ -270,11 +288,11 @@ fn email(text: &str) -> Option<QrTarget> {
     })
 }
 
-/// A phone number: `tel:`, then an optional `+`, digits, `*` and `#` (also as `%23`), with
-/// spaces, dots, dashes and brackets between them, and an optional `;ext=` of digits. What
-/// opens is rebuilt from the digits alone.
+/// A phone number: `tel:`, then an optional `+`, digits, `*` and `#`, with spaces (no-break
+/// ones too), dots, dashes, slashes and brackets between them, and an optional `;ext=` of
+/// digits; any of it may be percent-encoded. What opens is rebuilt from the digits alone.
 fn phone(text: &str) -> Option<QrTarget> {
-    let rest = after_scheme(text, "tel:")?;
+    let rest = unescaped(after_scheme(text, "tel:")?)?.replace('\u{a0}', " ");
     if rest.chars().count() > PHONE_MAX {
         return None;
     }
@@ -284,17 +302,16 @@ fn phone(text: &str) -> Option<QrTarget> {
             let ok = !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_digit());
             (number, ok.then_some(ext)?)
         }
-        None => (rest, ""),
+        None => (rest.as_str(), ""),
     };
-    let number = number.trim_matches(' ');
+    let number = number.trim_matches([' ', '/']);
     let digits_part = number.strip_prefix('+').unwrap_or(number);
     let mut open = String::from("tel:");
     if digits_part.len() != number.len() {
         open.push('+');
     }
     let mut digits = 0usize;
-    let mut chars = digits_part.char_indices();
-    while let Some((i, c)) = chars.next() {
+    for c in digits_part.chars() {
         match c {
             '0'..='9' => {
                 digits += 1;
@@ -302,12 +319,7 @@ fn phone(text: &str) -> Option<QrTarget> {
             }
             '*' => open.push('*'),
             '#' => open.push_str("%23"),
-            '%' if digits_part[i..].starts_with("%23") => {
-                open.push_str("%23");
-                chars.next();
-                chars.next();
-            }
-            ' ' | '.' | '-' | '(' | ')' => {}
+            ' ' | '.' | '-' | '/' | '(' | ')' => {}
             _ => return None,
         }
     }
@@ -319,16 +331,15 @@ fn phone(text: &str) -> Option<QrTarget> {
         open.push_str(";ext=");
         open.push_str(ext);
     }
-    let shown = number.replace("%23", "#");
     let label = if ext.is_empty() {
-        shown.clone()
+        number.to_string()
     } else {
-        format!("{shown} ext. {ext}")
+        format!("{number} ext. {ext}")
     };
     Some(QrTarget {
         kind: QrKind::Phone,
         label,
-        copy: rest.trim_matches(' ').to_string(),
+        copy: rest.trim_matches([' ', '/']).to_string(),
         open: Some(open),
     })
 }
@@ -672,6 +683,60 @@ mod tests {
         let t = qr_target("TEL:*21*555%23;EXT=7");
         assert_eq!(t.open.as_deref(), Some("tel:*21*555%23;ext=7"));
         assert_eq!(t.label, "*21*555# ext. 7");
+    }
+
+    /// Codes as common makers write them, separators escaped or as slashes, are still
+    /// numbers and addresses; what opens is rebuilt all the same.
+    #[test]
+    fn ordinary_escapes_and_separators_still_open() {
+        for (text, open, label) in [
+            (
+                "tel:+1%20555%20010%209999",
+                "tel:+15550109999",
+                "+1 555 010 9999",
+            ),
+            (
+                "tel:%2B39%200905550142",
+                "tel:+390905550142",
+                "+39 0905550142",
+            ),
+            ("tel:+39/0905550142", "tel:+390905550142", "+39/0905550142"),
+            ("tel:0711/123456", "tel:0711123456", "0711/123456"),
+            ("tel://+390905550142", "tel:+390905550142", "+390905550142"),
+            (
+                "tel:+1\u{a0}555\u{a0}0109999",
+                "tel:+15550109999",
+                "+1 555 0109999",
+            ),
+            (
+                "mailto:anna%2Bx@example.com",
+                "mailto:anna+x@example.com",
+                "anna+x@example.com",
+            ),
+        ] {
+            let t = qr_target(text);
+            assert_eq!(t.open.as_deref(), Some(open), "{text}");
+            assert_eq!(
+                (t.label.as_str(), t.copy.as_str()),
+                (label, label),
+                "{text}"
+            );
+        }
+        // An escape is no way round the checks, and is taken back once only.
+        for text in [
+            "tel:555%22%20--a=1",
+            "tel:555%0A0142",
+            "tel:555%2",
+            "tel:555%250142",
+            "tel:555%FF0142",
+            "mailto:a%22b@example.com",
+            "mailto:a%0D%0Ab@example.com",
+            "mailto:a%2540b@example.com",
+            "mailto:a%2Cb@example.com",
+            "mailto:%E2%80%AEa@example.com",
+        ] {
+            assert_eq!(qr_target(text).open, None, "{text}");
+        }
     }
 
     #[test]
