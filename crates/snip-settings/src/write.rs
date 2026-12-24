@@ -7,7 +7,7 @@
 //! the other's keys. If both programs write the same key, the last write wins.
 
 use std::io::{ErrorKind, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
@@ -17,9 +17,10 @@ use toml::{Table, Value};
 use crate::schema::read;
 use crate::{Settings, remove_value, set_value};
 
-/// How many times a refused rename is tried again, 20 ms apart.
-const RENAME_RETRIES: u32 = 5;
-const RENAME_PAUSE: Duration = Duration::from_millis(20);
+/// How often a write is tried in all, 20 ms apart, each time on the file as it then is:
+/// another program may hold it for a moment, or be writing it.
+const TRIES: u32 = 6;
+const PAUSE: Duration = Duration::from_millis(20);
 
 /// One change to the settings file.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,9 +80,9 @@ pub enum WriteError {
 /// read just before writing (a missing file counts as empty), every other line, comment and
 /// unknown key stays, and the result must parse and satisfy `ok`, else nothing is written.
 /// A program that writes the file without the lock (an editor, a test harness) while the
-/// copy is flushed keeps its write: the file is read again before the rename, and if it
-/// changed the edits go onto what is there now (or nothing is written, if that would not
-/// read back, cannot be read, or goes on changing). Returns the settings as written.
+/// copy is flushed keeps its write: the file is read again before the rename, and one that
+/// changed is not replaced. A write that fails is tried [`TRIES`] times on what the file
+/// then says, and is over when this returns. Returns the settings as written.
 pub fn write_values(
     path: &Path,
     edits: &[Edit],
@@ -89,10 +90,6 @@ pub fn write_values(
 ) -> Result<Settings, WriteError> {
     write_values_with(path, edits, ok, || ())
 }
-
-/// How many times an outside write seen before the rename has the edits made again on it;
-/// past that, nothing is written ([`WriteError::Changed`]).
-const OUTSIDE_RETRIES: u32 = 3;
 
 /// [`write_values`], calling `flushed` each time the temporary copy is on disk, right
 /// before the file is read again (where a test writes it from outside).
@@ -103,60 +100,43 @@ fn write_values_with(
     mut flushed: impl FnMut(),
 ) -> Result<Settings, WriteError> {
     let _lock = crate::lock::take(path);
-    let (mut original, mut existed) = read_text(path)?;
-    let (mut text, mut settings) = edited(&original, edits, &ok)?;
+    let mut tries = 1;
+    loop {
+        match write_once(path, edits, &ok, &mut flushed) {
+            Err(e) if tries < TRIES && !matches!(e, WriteError::WouldNotRead) => {
+                tries += 1;
+                std::thread::sleep(PAUSE);
+            }
+            done => return done,
+        }
+    }
+}
+
+fn write_once(
+    path: &Path,
+    edits: &[Edit],
+    ok: &impl Fn(&Settings) -> bool,
+    flushed: &mut impl FnMut(),
+) -> Result<Settings, WriteError> {
+    let before = read_text(path)?;
+    let (text, settings) = edited(&before.0, edits, ok)?;
     // Skip temp-file creation, fsync, and atomic rename when the file already exists on disk
     // with identical bytes.
-    if existed && text == original {
+    if before.1 && text == before.0 {
         return Ok(settings);
     }
-
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).map_err(WriteError::Io)?;
     }
-
-    // The process and a count in the name: two writers never share a temporary file, even
-    // two threads of one program when the lock was not had.
-    static COUNT: AtomicU32 = AtomicU32::new(0);
-    let mut tmp_name = path.file_name().unwrap_or_default().to_owned();
-    tmp_name.push(format!(
-        ".{}-{}.tmp",
-        std::process::id(),
-        COUNT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let tmp = path.with_file_name(tmp_name);
-    let mut again = 0;
-    let result = loop {
-        if let Err(e) = write_flushed(&tmp, &text) {
-            break Err(WriteError::Io(e));
-        }
-        flushed();
-        // The fsync can take hundreds of milliseconds on a busy disk, long enough for a
-        // whole write by a program that does not take the lock to land in between.
-        let (now, there) = match rename_unchanged(&tmp, path, (&original, existed)) {
-            Ok(None) => break Ok(()),
-            Ok(Some(_)) if again == OUTSIDE_RETRIES => break Err(WriteError::Changed),
-            Ok(Some(now)) => now,
-            Err(e) => break Err(e),
-        };
-        again += 1;
-        match edited(&now, edits, &ok) {
-            Ok((t, s)) if there && t == now => {
-                // What is there now already holds the edits.
-                let _ = std::fs::remove_file(&tmp);
-                return Ok(s);
-            }
-            Ok((t, s)) => (text, settings, original, existed) = (t, s, now, there),
-            Err(e) => break Err(e),
-        }
-    };
-    match result {
-        Ok(()) => Ok(settings),
-        Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
-            Err(e)
-        }
+    let tmp = Temporary::beside(path, &text).map_err(WriteError::Io)?;
+    flushed();
+    // The fsync can take hundreds of milliseconds on a busy disk, long enough for a whole
+    // write by a program that does not take the lock to land in between.
+    if read_text(path)? != before {
+        return Err(WriteError::Changed);
     }
+    tmp.replace(path).map_err(WriteError::Io)?;
+    Ok(settings)
 }
 
 /// The settings file's text, and whether it exists (a missing file reads as empty).
@@ -325,37 +305,50 @@ fn in_place(text: &str, edit: &Edit) -> Option<String> {
     Some(out)
 }
 
-/// Writes `text` to a new file at `path` and flushes it to the disk before returning, so the
-/// rename that follows never puts an empty or half-written file in place after a power cut.
-fn write_flushed(path: &Path, text: &str) -> std::io::Result<()> {
-    let mut file = std::fs::File::create(path)?;
-    file.write_all(text.as_bytes())?;
-    file.sync_all()
+/// The new text in a file of this attempt's own beside the settings file, removed when
+/// dropped unless it took that file's place.
+struct Temporary {
+    path: PathBuf,
+    moved: bool,
 }
 
-/// Renames `from` over `to` if `to` still has the text (and exists or not) as in `seen`;
-/// else what it has now. A refusal (another program holds `to` open) is tried again, with
-/// `to` looked at again each time.
-fn rename_unchanged(
-    from: &Path,
-    to: &Path,
-    seen: (&str, bool),
-) -> Result<Option<(String, bool)>, WriteError> {
-    let mut tries = 0;
-    loop {
-        let refused = match read_text(to) {
-            Ok((text, there)) if (text.as_str(), there) != seen => return Ok(Some((text, there))),
-            Ok(_) => match std::fs::rename(from, to) {
-                Ok(()) => return Ok(None),
-                Err(e) => WriteError::Io(e),
-            },
-            Err(e) => e,
+impl Temporary {
+    /// Writes `text` to a new file beside `path` and flushes it to the disk before
+    /// returning, so the rename that follows never puts an empty or half-written file in
+    /// place after a power cut. A name that is taken, by whatever it may be, is left alone.
+    fn beside(path: &Path, text: &str) -> std::io::Result<Temporary> {
+        static COUNT: AtomicU32 = AtomicU32::new(0);
+        let (mut file, tmp) = loop {
+            let mut name = path.file_name().unwrap_or_default().to_owned();
+            let n = COUNT.fetch_add(1, Ordering::Relaxed);
+            name.push(format!(".{}-{n}.tmp", std::process::id()));
+            let tmp = path.with_file_name(name);
+            match std::fs::File::create_new(&tmp) {
+                Ok(file) => {
+                    let moved = false;
+                    break (file, Temporary { path: tmp, moved });
+                }
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
         };
-        if tries == RENAME_RETRIES {
-            return Err(refused);
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+        Ok(tmp)
+    }
+
+    fn replace(mut self, path: &Path) -> std::io::Result<()> {
+        std::fs::rename(&self.path, path)?;
+        self.moved = true;
+        Ok(())
+    }
+}
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        if !self.moved {
+            let _ = std::fs::remove_file(&self.path);
         }
-        tries += 1;
-        std::thread::sleep(RENAME_PAUSE);
     }
 }
 
@@ -953,6 +946,29 @@ mod tests {
         );
         // Identical settings produce no edits.
         assert!(edits_between(&new, &new).is_empty());
+    }
+
+    /// The writer's temporary never takes a file that is there already.
+    #[test]
+    fn a_temporary_name_that_is_taken_is_left_alone() {
+        let dir = scratch("taken");
+        let file = dir.join("settings.toml");
+        let theirs: Vec<PathBuf> = (0..100)
+            .map(|n| dir.join(format!("settings.toml.{}-{n}.tmp", std::process::id())))
+            .collect();
+        for t in &theirs {
+            std::fs::write(t, "theirs").expect("seed");
+        }
+        let edit = Edit::Set {
+            section: "screenshots",
+            key: "mode",
+            value: "\"window\"".into(),
+        };
+        write_values(&file, &[edit], |_| true).expect("written");
+        for t in &theirs {
+            assert_eq!(std::fs::read_to_string(t).ok().as_deref(), Some("theirs"));
+        }
+        assert_eq!(std::fs::read_dir(&dir).expect("list").count(), 101);
     }
 
     #[test]

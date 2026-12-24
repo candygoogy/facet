@@ -670,12 +670,10 @@ impl SettingsFound {
 impl SettingsReloader {
     /// Waits for pending Core writes (in steps of [`SETTINGS_FLUSH_WAIT`]), then reads and parses
     /// `settings.toml` with retries on transient I/O errors. The look tells Core's UI thread
-    /// whether a later `write_setting` or a later look overtook it; `None` when stopped. A
-    /// good file gets the writes it refused while it was not.
+    /// whether a later `write_setting` or a later look overtook it; `None` when stopped.
     pub(crate) fn load(&self, stop: Option<&AtomicBool>) -> Option<SettingsLook> {
         let mut gen_tries = 0u8;
         let mut io_retries = 0u8;
-        let mut retried = false;
         loop {
             if stop.is_some_and(|s| s.load(Ordering::Acquire)) {
                 return None;
@@ -698,10 +696,6 @@ impl SettingsReloader {
             match std::fs::read_to_string(&self.path) {
                 Ok(text) => match snip_settings::read(&text) {
                     Ok(reading) => {
-                        if !retried && self.flusher.retry() {
-                            retried = true;
-                            continue;
-                        }
                         if self.write_gen.load(Ordering::Acquire) != write_gen
                             && gen_tries < SETTINGS_GEN_RETRIES
                         {
@@ -2463,6 +2457,8 @@ pub struct App {
     settings_failing: bool,
     /// The user was told so, until a good read.
     unreadable_told: bool,
+    /// The user was told that a choice could not be saved, until a good read.
+    not_saved_told: bool,
     /// Pause or Resume was chosen while it could not be read.
     pause_chosen: bool,
     /// The wrong values of the settings file the user was told of last.
@@ -2684,10 +2680,13 @@ impl App {
             (None, None)
         };
 
-        let settings_writer = snip_settings::Writer::start(settings_path.clone());
+        let mb = mailbox.clone();
+        let settings_writer = snip_settings::Writer::start(settings_path.clone(), move || {
+            mb.send(Event::Call(Box::new(App::tell_not_saved)));
+        });
         let settings_write_gen = Arc::new(AtomicU64::new(0));
         let settings_looks = Arc::new(AtomicU64::new(1));
-        let watcher = settings_dir.as_deref().and_then(|dir| {
+        let watcher = {
             let mb = mailbox.clone();
             let reloader = SettingsReloader {
                 path: settings_path.clone(),
@@ -2695,18 +2694,17 @@ impl App {
                 write_gen: Arc::clone(&settings_write_gen),
                 looks: Arc::clone(&settings_looks),
             };
-            let w = SettingsWatcher::start(dir, move |stop| {
+            SettingsWatcher::start(&settings_path, move |stop| {
                 if let Some(look) = reloader.load(Some(stop))
                     && !stop.load(Ordering::Acquire)
                 {
                     mb.send(Event::SettingsLoaded(look));
                 }
-            });
-            if w.is_none() {
-                warn!("settings: the folder cannot be watched; changes need a restart");
-            }
-            w
-        });
+            })
+        };
+        if watcher.is_none() {
+            warn!("settings: the folder cannot be watched; changes need a restart");
+        }
 
         // Pause outlasts a restart: Core starts paused when it was paused as it ended.
         let paused = settings.general.paused;
@@ -2782,6 +2780,7 @@ impl App {
             settings_unreadable,
             settings_failing: false,
             unreadable_told: false,
+            not_saved_told: false,
             pause_chosen: false,
             wrong_told: Vec::new(),
             wrong_lines: Vec::new(),
@@ -8311,6 +8310,7 @@ impl App {
     /// at the start also brings what waited for it ([`App::apply_now`]).
     fn apply_reading(&mut self, reading: SettingsRead) {
         self.unreadable_told = false;
+        self.not_saved_told = false;
         if std::mem::take(&mut self.settings_failing) {
             self.stop_settings_timer();
         }
@@ -8364,6 +8364,15 @@ impl App {
             } else {
                 SETTINGS_STAY
             });
+        }
+    }
+
+    /// Tells the user that the settings file did not take a choice, once until it is read
+    /// again. The choice stays in use, and is not written any more: a later edit of the file
+    /// counts.
+    fn tell_not_saved(&mut self) {
+        if !std::mem::replace(&mut self.not_saved_told, true) {
+            self.settings_toast(SETTINGS_NOT_SAVED);
         }
     }
 
@@ -8667,7 +8676,10 @@ impl App {
         info!(paused, "pause");
         // Remembered in the settings file (`[general] paused`), so it outlasts a restart.
         self.remember(|s| s.general.paused = paused);
-        self.write_paused();
+        // Not while it cannot be read: its first good reading writes it.
+        if !self.settings_unreadable {
+            self.write_paused();
+        }
         if let Some(tray) = self.tray.as_mut() {
             tray.set_paused(paused);
         }
@@ -9083,6 +9095,10 @@ const SETTINGS_UNREADABLE: &str =
 const SETTINGS_STAY: &str =
     "Facet can\u{2019}t read settings.toml, so your last settings stay in use";
 
+/// What the user is told when it did not take a choice.
+const SETTINGS_NOT_SAVED: &str =
+    "Facet can\u{2019}t save to settings.toml, so your last choice isn\u{2019}t kept";
+
 /// What [`settings_at_start`] found.
 struct AtStart {
     settings: Settings,
@@ -9350,11 +9366,9 @@ fn flush_settings_for_session_end() -> bool {
         let Ok(slot) = cell.try_borrow() else {
             return false;
         };
-        let all = slot.as_ref().is_none_or(|f| {
-            // The last chance of what a broken file did not take.
-            f.retry();
-            f.flush_within(SESSION_END_SETTINGS_WAIT)
-        });
+        let all = slot
+            .as_ref()
+            .is_none_or(|f| f.flush_within(SESSION_END_SETTINGS_WAIT));
         if !all {
             warn!("session end: a setting may not be written in time");
         }
@@ -9768,6 +9782,59 @@ mod tests {
             drop(app);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// A choice the settings file does not take is said once, and stays in use; what the
+    /// file says after a later edit counts.
+    #[test]
+    fn a_choice_that_cannot_be_saved_is_said_once_and_stays_in_use() {
+        let dir = app_test_path("not-saved");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "recording = 1\n").unwrap();
+        let mut app = headless_app(&dir);
+        app.toasts_said.clear();
+        for microphone in [true, false, true] {
+            app.remember_record_sound((app.settings.recording.system_sound, microphone));
+            app.settings_writer.flush();
+            app.run_pending();
+        }
+        assert!(app.settings.recording.microphone);
+        let said = app.toasts_said.iter();
+        assert_eq!(said.filter(|t| t.contains("save")).count(), 1);
+        std::fs::write(&path, "[recording]\nmicrophone = false\n").unwrap();
+        app.on_settings_file_changed();
+        app.settings_writer.flush();
+        assert!(!app.settings.recording.microphone);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "[recording]\nmicrophone = false\n");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pause chosen while the settings file could not be read is written once it can be,
+    /// over what the file says; until then nothing is, and nobody is told it failed.
+    #[test]
+    fn a_pause_chosen_without_a_file_is_kept() {
+        let dir = app_test_path("pause-broken");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[general\n").unwrap();
+        let mut app = headless_app(&dir);
+        app.on_command(Command::Pause);
+        app.settings_writer.flush();
+        app.run_pending();
+        assert_eq!(app.toasts_said, [SETTINGS_UNREADABLE]);
+        std::fs::write(&path, "[general]\npaused = false\n").unwrap();
+        app.on_settings_file_changed();
+        app.settings_writer.flush();
+        assert!(app.is_paused());
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "[general]\npaused = true\n");
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The clipboard is held by another program as a clip ends: Core goes on (it hears of a
@@ -13495,7 +13562,7 @@ enabled = false
         let dir = scratch_dir("reloader");
         let path = dir.join("settings.toml");
         std::fs::write(&path, "").unwrap();
-        let writer = snip_settings::Writer::start(path.clone());
+        let writer = snip_settings::Writer::start(path.clone(), || ());
         let write_gen = Arc::new(AtomicU64::new(0));
         let reloader = SettingsReloader {
             path: path.clone(),

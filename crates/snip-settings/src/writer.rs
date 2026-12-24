@@ -2,13 +2,13 @@
 //! read-edit-flush-rename of [`write_values`] never runs on the thread that hands a capture to
 //! the clipboard. Edits are written in the order given, at once; the edits that arrive while
 //! a write is under way are written together next, a later value of a key replacing an
-//! earlier one. An edit the file does not take now (it is broken, held open or being
-//! changed) is kept and tried again: [`RETRY_AFTER`], with the next edit, when
-//! [`Flusher::retry`] says the file is good, and as the writer ends. [`Writer::flush`] waits
+//! earlier one. An edit the file does not take in the few tries of [`write_values`] (it is
+//! broken, held open or being changed) is given up, and the writer's owner is told: what the
+//! file says later is never replaced by an older choice. [`Writer::flush`] waits
 //! until every edit given is on disk or was refused; dropping the writer does the same. A
 //! [`Flusher`] waits for it from elsewhere, for at most a given time (the session's end).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -16,13 +16,8 @@ use std::time::{Duration, Instant};
 use crate::Settings;
 use crate::write::{Edit, WriteError, write_values};
 
-/// When refused edits are tried again by themselves, each wait after the last try; after
-/// these the thread sleeps until something asks.
-const RETRY_AFTER: [Duration; 3] = [
-    Duration::from_secs(1),
-    Duration::from_secs(5),
-    Duration::from_secs(30),
-];
+/// Told that an edit was given up.
+type Refused = Arc<dyn Fn() + Send + Sync>;
 
 /// The check an edit's written file must pass ([`write_values`]'s `ok`).
 type Check = Box<dyn Fn(&Settings) -> bool + Send>;
@@ -36,10 +31,6 @@ struct Queued {
 #[derive(Default)]
 struct State {
     queue: Vec<Queued>,
-    /// Edits the file did not take, oldest first.
-    refused: Vec<Queued>,
-    /// How many of [`RETRY_AFTER`]'s waits are over.
-    waited: usize,
     /// A batch is being written.
     busy: bool,
     /// The writer is dropped: the thread writes what is left and ends.
@@ -103,44 +94,34 @@ impl Flusher {
     pub fn flush_within(&self, cap: Duration) -> bool {
         self.0.wait_written(Some(cap))
     }
-
-    /// Queues the edits the file did not take once more, as it was just read well or this is
-    /// the last chance. Whether there were any.
-    pub fn retry(&self) -> bool {
-        let mut state = self.0.lock();
-        if state.refused.is_empty() || state.ended {
-            return false;
-        }
-        let newer = std::mem::take(&mut state.queue);
-        state.queue = std::mem::take(&mut state.refused);
-        state.queue.extend(newer);
-        self.0.changed.notify_all();
-        true
-    }
 }
 
 /// The settings file's background writer.
 pub struct Writer {
     path: PathBuf,
+    refused: Refused,
     shared: Arc<Shared>,
     /// `None` when the thread could not be started: each edit is then written at once.
     thread: Option<JoinHandle<()>>,
 }
 
 impl Writer {
-    /// Starts the writer of the settings file at `path`.
-    pub fn start(path: PathBuf) -> Writer {
+    /// Starts the writer of the settings file at `path`. `refused` is called, on the writer's
+    /// thread, once for each write that left an edit out, before [`Writer::flush`] returns.
+    pub fn start(path: PathBuf, refused: impl Fn() + Send + Sync + 'static) -> Writer {
+        let refused: Refused = Arc::new(refused);
         let shared = Arc::new(Shared {
             state: Mutex::new(State::default()),
             changed: Condvar::new(),
         });
         let thread = {
             let (shared, path) = (Arc::clone(&shared), path.clone());
+            let refused = Arc::clone(&refused);
             std::thread::Builder::new()
                 .name("snip-settings-write".into())
                 .spawn(move || {
                     let _ended = Ended(&shared);
-                    run(&shared, &path);
+                    run(&shared, &path, &refused);
                 })
         };
         let thread = match thread {
@@ -153,6 +134,7 @@ impl Writer {
         };
         Writer {
             path,
+            refused,
             shared,
             thread,
         }
@@ -162,13 +144,8 @@ impl Writer {
     /// `ok`; returns at once. A failure is logged with the key.
     pub fn write(&self, edit: Edit, ok: impl Fn(&Settings) -> bool + Send + 'static) {
         if self.thread.is_none() {
-            let _ = write_batch(
-                &self.path,
-                vec![Queued {
-                    edit,
-                    ok: Box::new(ok),
-                }],
-            );
+            let ok = Box::new(ok);
+            write_batch(&self.path, vec![Queued { edit, ok }], &self.refused);
             return;
         }
         self.shared.lock().queue.push(Queued {
@@ -201,59 +178,32 @@ impl Drop for Writer {
 }
 
 /// The writer thread: takes every edit waiting, writes them, and again, until closed.
-fn run(shared: &Shared, path: &std::path::Path) {
+fn run(shared: &Shared, path: &Path, refused: &Refused) {
     loop {
         let batch = {
             let mut state = shared.lock();
-            while state.queue.is_empty() && !state.closing {
-                let wait = RETRY_AFTER
-                    .get(state.waited)
-                    .filter(|_| !state.refused.is_empty());
-                let Some(wait) = wait else {
-                    state = shared
-                        .changed
-                        .wait(state)
-                        .unwrap_or_else(PoisonError::into_inner);
-                    continue;
-                };
-                let (woken, over) = shared
-                    .changed
-                    .wait_timeout(state, *wait)
-                    .unwrap_or_else(PoisonError::into_inner);
-                state = woken;
-                if over.timed_out() {
-                    state.waited += 1;
-                    break;
+            while state.queue.is_empty() {
+                if state.closing {
+                    return;
                 }
-            }
-            if !state.queue.is_empty() {
-                state.waited = 0;
-            }
-            // The refused ones first: a later value of a key replaces them.
-            let mut batch = std::mem::take(&mut state.refused);
-            batch.append(&mut state.queue);
-            if batch.is_empty() {
-                return;
+                state = shared
+                    .changed
+                    .wait(state)
+                    .unwrap_or_else(PoisonError::into_inner);
             }
             state.busy = true;
-            batch
+            std::mem::take(&mut state.queue)
         };
-        let refused = write_batch(path, batch);
-        let mut state = shared.lock();
-        state.busy = false;
-        if !state.closing {
-            state.refused = refused;
-        }
-        drop(state);
+        write_batch(path, batch, refused);
+        shared.lock().busy = false;
         shared.changed.notify_all();
     }
 }
 
 /// Writes `batch` in one go, a later edit of a key replacing an earlier one. When the
 /// whole does not read back, each edit is tried alone, so one refused edit loses no other.
-/// Returns those the file may take later; one that would not read back is dropped.
-fn write_batch(path: &std::path::Path, batch: Vec<Queued>) -> Vec<Queued> {
-    let mut batch = batch;
+/// `refused` hears of any left out.
+fn write_batch(path: &Path, mut batch: Vec<Queued>, refused: &Refused) {
     // Only the last value of each key stays.
     let mut i = 0;
     while i < batch.len() {
@@ -264,29 +214,27 @@ fn write_batch(path: &std::path::Path, batch: Vec<Queued>) -> Vec<Queued> {
             i += 1;
         }
     }
-    if batch.len() > 1 {
-        let edits: Vec<Edit> = batch.iter().map(|q| q.edit.clone()).collect();
-        match write_values(path, &edits, |s| batch.iter().all(|q| (q.ok)(s))) {
-            Ok(_) => return Vec::new(),
-            Err(WriteError::WouldNotRead) => {}
-            Err(e) => {
-                for q in &batch {
+    let edits: Vec<Edit> = batch.iter().map(|q| q.edit.clone()).collect();
+    let all = write_values(path, &edits, |s| batch.iter().all(|q| (q.ok)(s)));
+    let mut left_out = false;
+    match all {
+        Ok(_) => {}
+        Err(WriteError::WouldNotRead) if batch.len() > 1 => {
+            for q in &batch {
+                if let Err(e) = write_values(path, std::slice::from_ref(&q.edit), &q.ok) {
                     report(&q.edit, &e);
+                    left_out = true;
                 }
-                return batch;
             }
         }
+        Err(e) => {
+            edits.iter().for_each(|edit| report(edit, &e));
+            left_out = true;
+        }
     }
-    batch.retain(
-        |q| match write_values(path, std::slice::from_ref(&q.edit), &q.ok) {
-            Ok(_) => false,
-            Err(e) => {
-                report(&q.edit, &e);
-                !matches!(e, WriteError::WouldNotRead)
-            }
-        },
-    );
-    batch
+    if left_out {
+        refused();
+    }
 }
 
 fn key_of(edit: &Edit) -> (&'static str, &'static str) {
@@ -303,10 +251,10 @@ fn report(edit: &Edit, e: &WriteError) {
             "settings: not written: the file exists but cannot be read"
         ),
         WriteError::Broken => {
-            tracing::warn!(key, "settings: not written yet: the file is not valid TOML");
+            tracing::warn!(key, "settings: not written: the file is not valid TOML");
         }
         WriteError::Changed => {
-            tracing::warn!(key, "settings: not written yet: the file keeps changing");
+            tracing::warn!(key, "settings: not written: the file keeps changing");
         }
         WriteError::WouldNotRead => {
             tracing::warn!(key, "settings: not written: the file would not read back");
@@ -319,7 +267,7 @@ fn report(edit: &Edit, e: &WriteError) {
 mod tests {
     use super::*;
     use crate::ModeName;
-    use std::path::Path;
+    use std::sync::atomic::{AtomicU32, Ordering};
 
     fn scratch(tag: &str) -> PathBuf {
         let exe = std::env::current_exe().expect("test program path");
@@ -351,7 +299,7 @@ mod tests {
         let dir = scratch("flush");
         let file = dir.join("settings.toml");
         std::fs::write(&file, "# mine\n[screenshots]\nmode = \"rectangle\"\n").expect("seed");
-        let writer = Writer::start(file.clone());
+        let writer = Writer::start(file.clone(), || ());
         writer.write(mode("window"), |s| s.screenshots.mode == ModeName::Window);
         writer.write(mode("freeform"), |s| {
             s.screenshots.mode == ModeName::Freeform
@@ -391,31 +339,22 @@ mod tests {
         assert_eq!(names.len(), 1, "a temporary file was left");
     }
 
-    /// What a broken file does not take is written once it is good again: when asked, and as
-    /// the writer ends. The newest value of a key wins, and the file is never touched before.
+    /// A refused edit is given up: what the file says later stays, also as the writer ends.
     #[test]
-    fn an_edit_a_broken_file_refuses_is_written_once_it_is_good() {
-        let dir = scratch("refused");
+    fn a_refused_edit_never_overwrites_a_later_choice() {
+        let dir = scratch("later");
         let file = dir.join("settings.toml");
-        let broken = "[screenshots\nsound = false\n";
-        let good = "[screenshots]\nsound = false\n";
-        for at_the_end in [false, true] {
-            std::fs::write(&file, broken).expect("seed");
-            let writer = Writer::start(file.clone());
-            for value in ["window", "freeform"] {
-                writer.write(mode(value), |_| true);
-                writer.flush();
-            }
-            assert_eq!(std::fs::read_to_string(&file).expect("read"), broken);
-            std::fs::write(&file, good).expect("repaired");
-            if !at_the_end {
-                assert!(writer.flusher().retry());
-                writer.flush();
-                assert!(!writer.flusher().retry(), "nothing is left");
-            }
-            drop(writer);
-            let s = read(&file).screenshots;
-            assert_eq!((s.mode, s.sound), (ModeName::Freeform, false));
-        }
+        std::fs::write(&file, "[screenshots\n").expect("seed");
+        let told = Arc::new(AtomicU32::new(0));
+        let tell = Arc::clone(&told);
+        let writer = Writer::start(file.clone(), move || {
+            tell.fetch_add(1, Ordering::SeqCst);
+        });
+        writer.write(mode("window"), |_| true);
+        writer.flush();
+        std::fs::write(&file, "[screenshots]\nmode = \"freeform\"\n").expect("repaired");
+        drop(writer);
+        assert_eq!(read(&file).screenshots.mode, ModeName::Freeform);
+        assert_eq!(told.load(Ordering::SeqCst), 1);
     }
 }
