@@ -227,7 +227,7 @@ fn browser_window() -> Option<HWND> {
 }
 
 /// What our own test page says about itself in its title:
-/// `sy=<px>;sx=<px>;h=<px>;v=<top>:<bottom>:<left>:<right>,...`.
+/// `sy=<px>;sx=<px>;h=<px>;v=<top>:<bottom>:<left>:<right>,...;fx=<left>:<top>:<right>:<bottom>,...`.
 #[derive(Debug, Clone, Default)]
 struct Truth {
     /// Its true position, device pixels.
@@ -239,6 +239,9 @@ struct Truth {
     /// What keeps moving on it (videos, spinners), in the content's own coordinates:
     /// top, bottom, left, right.
     moving: Vec<(i64, i64, i64, i64)>,
+    /// What stays in place while it scrolls (pages that say it), in the view's own
+    /// coordinates, device pixels: left, top, right, bottom.
+    fixed: Vec<(i64, i64, i64, i64)>,
 }
 
 fn truth(h: HWND) -> Option<Truth> {
@@ -248,21 +251,24 @@ fn truth(h: HWND) -> Option<Truth> {
     let text = String::from_utf16_lossy(&buf[..n]);
     let field = |key: &str| text.split(';').find_map(|kv| kv.strip_prefix(key));
     let number = |key: &str| field(key).and_then(|v| v.parse::<i64>().ok());
-    let moving = field("v=")
-        .map(|v| {
-            v.split(',')
-                .filter_map(|b| {
-                    let n: Vec<i64> = b.split(':').filter_map(|x| x.parse().ok()).collect();
-                    (n.len() == 4).then(|| (n[0], n[1], n[2], n[3]))
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let boxes = |key: &str| -> Vec<(i64, i64, i64, i64)> {
+        field(key)
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|b| {
+                        let n: Vec<i64> = b.split(':').filter_map(|x| x.parse().ok()).collect();
+                        (n.len() == 4).then(|| (n[0], n[1], n[2], n[3]))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     Some(Truth {
         sy: number("sy=")?,
         sx: number("sx="),
         height: number("h=")?,
-        moving,
+        moving: boxes("v="),
+        fixed: boxes("fx="),
     })
 }
 
@@ -276,6 +282,12 @@ struct Edge {
 
 impl Edge {
     fn start(page: &str, scale: &str, name: &str) -> Result<Edge, String> {
+        Edge::start_at(page, "", scale, name)
+    }
+
+    /// [`Edge::start`] with `suffix` after the page's address (`#ref`: our pages then hide
+    /// their fixed parts).
+    fn start_at(page: &str, suffix: &str, scale: &str, name: &str) -> Result<Edge, String> {
         safe_desktop()?;
         let profile = Path::new(SCRATCH).join("profiles").join(name);
         if profile.exists() {
@@ -290,7 +302,7 @@ impl Edge {
         } else {
             PAGES.to_string()
         };
-        let url = format!("file:///{}/{page}.html", folder.replace('\\', "/"));
+        let url = format!("file:///{}/{page}.html{suffix}", folder.replace('\\', "/"));
         // A child started without a desktop of its own gets this process's: the hidden one.
         let child = Command::new(EDGE)
             .arg(format!("--user-data-dir={}", profile.display()))
@@ -439,6 +451,14 @@ fn part_at(reader: &ScrollReader, at: Point) -> Option<ScrollOwner> {
 /// Compared are the columns that scroll (a column that shows the same at two places is a
 /// side panel or blank) outside what the page says keeps moving, in the middle half of the
 /// view (clear of bars at its top and bottom).
+///
+/// `SCROLL_FIXED=1` (pages that say where their fixed parts are and hide them when opened
+/// with `#ref`): the whole picture is then compared, every row and column, with the page's
+/// own rows without its fixed parts. Left out are only the places a fixed part may show
+/// once (where the first view had it, or where the last view has it) and the columns of a
+/// fixed side panel. A fixed picture pasted anywhere else, or page rows hidden under one,
+/// differ. `SCROLL_COVER=1`: a window of another program comes over the part for three
+/// seconds during the run; the run waits for it, says so and still gives the page.
 #[test]
 #[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
 fn a_real_page_scrolls_into_one_picture() {
@@ -512,6 +532,28 @@ fn a_real_page_scrolls_into_one_picture() {
         std::thread::sleep(limit);
         let _ = bar.send(Control::Done);
     });
+    // Another program's window over the part, from about two seconds in, for three.
+    let cover = (setting("SCROLL_COVER", "0") == "1").then(|| {
+        let (x, y) = (zone.left + 200, zone.top + 150);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(1200));
+            let script = format!(
+                "Add-Type -AssemblyName System.Windows.Forms; \
+                 $f = New-Object Windows.Forms.Form; $f.Text = 'cover'; \
+                 $f.StartPosition = 'Manual'; $f.Left = {x}; $f.Top = {y}; \
+                 $f.Width = 500; $f.Height = 300; $f.TopMost = $true; \
+                 $t = New-Object Windows.Forms.Timer; $t.Interval = 3000; \
+                 $t.add_Tick({{ $f.Close() }}); $t.Start(); \
+                 [Windows.Forms.Application]::Run($f)"
+            );
+            let child = Command::new("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .spawn();
+            if let Ok(mut child) = child {
+                let _ = child.wait();
+            }
+        })
+    });
     let outcome = guarded(|| {
         live_with(
             zone,
@@ -551,6 +593,14 @@ fn a_real_page_scrolls_into_one_picture() {
         )
     });
     let took = began.elapsed();
+    if let Some(cover) = cover {
+        let _ = cover.join();
+        assert!(
+            said.borrow().contains(&COVER_WAITING),
+            "the run never saw the window over its part: {:?}",
+            said.borrow()
+        );
+    }
     let heights = heights.into_inner();
     let mut steps: Vec<u128> = heights
         .windows(2)
@@ -658,11 +708,104 @@ fn a_real_page_scrolls_into_one_picture() {
         );
         wrong_rows += differ;
     }
+    // A run that ended within its first screen has no second place to compare with.
     assert!(
-        columns * 4 > width,
+        columns * 4 > width || reach < frame_h as f64,
         "too few columns compared: {columns} of {width}"
     );
     assert_eq!(wrong_rows, 0, "rows of the picture differ from the page");
+    if setting("SCROLL_FIXED", "0") != "1" {
+        return;
+    }
+
+    // The page's own rows without its fixed parts, against the whole picture.
+    let (dx, dy) = (
+        i64::from(crop.left - client.left),
+        i64::from(crop.top - client.top),
+    );
+    let fixed: Vec<(i64, i64, i64, i64)> = said_by_page
+        .fixed
+        .iter()
+        .map(|b| (b.0 - dx, b.1 - dy, b.2 - dx, b.3 - dy))
+        .collect();
+    println!("{name}: fixed parts, in the crop: {fixed:?}");
+    drop(edge);
+    let reference =
+        Edge::start_at(&page, "#ref", &scale, &format!("{name}-ref")).expect("the reference");
+    let owner = part_at(&reader, middle).expect("the reference page");
+    let mut frames = WindowFrames {
+        hwnd: reference.hwnd.0 as isize,
+        crop,
+    };
+    let rows = picture.size.h as usize;
+    let last_view = (rows - frame_h) as i64;
+    // Where a fixed part may show: in a side panel's columns anywhere, else once where the
+    // first view had it or where the last view has it.
+    let may_show = |x: i64, row: i64| {
+        fixed.iter().any(|b| {
+            (b.0..b.2).contains(&x)
+                && ((b.3 - b.1) * 2 >= frame_h as i64
+                    || (b.1..b.3).contains(&row)
+                    || (b.1..b.3).contains(&(row - last_view)))
+        })
+    };
+    // A fixed side panel shows as the first view had it; below that its columns carry on
+    // unchanged row after row. Anything that comes again there (a logo pasted at every
+    // step) changes from one row to the next. The last view is left out: a panel's own
+    // lower edge may show there.
+    let panels: Vec<(i64, i64)> = fixed
+        .iter()
+        .filter(|b| (b.3 - b.1) * 2 >= frame_h as i64)
+        .map(|b| (b.0.max(0), b.2.min(width as i64)))
+        .collect();
+    let repeats = (frame_h + 1..rows.saturating_sub(frame_h))
+        .filter(|row| {
+            panels.iter().any(|(left, right)| {
+                let (from, to) = (*left as usize * 4, *right as usize * 4);
+                picture.bgra[row * stride + from..row * stride + to]
+                    != picture.bgra[(row - 1) * stride + from..(row - 1) * stride + to]
+            })
+        })
+        .count();
+    println!("{name}: {repeats} rows of a fixed side panel change below the first view");
+    assert_eq!(repeats, 0, "something of a fixed side panel comes again");
+    let (mut compared, mut differ, mut first_wrong) = (0usize, 0usize, None);
+    let mut at = 0usize;
+    while at < rows {
+        let target = origin + at as f64;
+        let position = put(&reader, &owner, target).expect("a position").round() as usize;
+        let frame = frames.frame().expect("a frame");
+        let offset = position - origin.round() as usize;
+        for y in 0..frame_h {
+            let row = offset + y;
+            if row < at || row >= rows {
+                continue;
+            }
+            compared += 1;
+            let wrong = (0..width).any(|x| {
+                let (in_frame, in_picture) = (y * stride + x * 4, row * stride + x * 4);
+                !may_show(x as i64, row as i64)
+                    && frame[in_frame..in_frame + 4] != picture.bgra[in_picture..in_picture + 4]
+            });
+            if wrong {
+                differ += 1;
+                first_wrong.get_or_insert(row);
+            }
+        }
+        if offset + frame_h <= at {
+            // The page did not go on: the count below tells.
+            break;
+        }
+        at = offset + frame_h;
+    }
+    println!(
+        "{name}: against the page without its fixed parts, {differ} of {compared} rows differ (first {first_wrong:?}); picture {rows} rows"
+    );
+    assert_eq!(compared, rows, "every row of the picture is compared");
+    assert_eq!(
+        differ, 0,
+        "the picture differs from the page's own rows outside its fixed parts"
+    );
 }
 
 /// A page that is scrolled sideways keeps its sideways place through a vertical move with
