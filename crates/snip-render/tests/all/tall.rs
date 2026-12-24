@@ -154,8 +154,10 @@ fn tile_edge_against_one_bitmap(
         let (first, last) = (on(from_row).ceil() as u32, on(to_row).floor() as u32);
         let mut sum = 0i64;
         let mut n = 0i64;
+        // The pixels the 64 rows (or columns) fill, the other way.
+        let sides = 1.5f32.ceil() as u32..(1.5 + 64.0 * zoom).floor() as u32;
         for k in first..last {
-            for side in 8..(48.0 * zoom) as u32 + 8 {
+            for side in sides.clone() {
                 let (x, y) = if across { (k, side) } else { (side, k) };
                 if let (Some(a), Some(b)) = (a.pixel(x, y), b.pixel(x, y))
                     && a[3] == 255
@@ -165,7 +167,11 @@ fn tile_edge_against_one_bitmap(
                 }
             }
         }
-        sum as f32 / n.max(1) as f32
+        assert!(
+            n > 0,
+            "nothing measured at {zoom}, rows {from_row} to {to_row}"
+        );
+        sum as f32 / n as f32
     };
     // The smooth grey rises 2 levels a row from 64 rows before the cut to 64 after it, and
     // falls as fast for 128 before and after those: a shift makes the one lighter and the
