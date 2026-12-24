@@ -26,6 +26,8 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PostMessageW, WM_CL
 
 const S: Ticks = TICKS_PER_SECOND;
 const FRAME: Ticks = TICKS_PER_SECOND / 60;
+/// One AAC packet, 1024 samples at 48 kHz: the sound track's length is a whole number of them.
+const AAC_PACKET: Ticks = 1024 * TICKS_PER_SECOND / 48_000;
 
 use crate::DESKTOP;
 
@@ -211,10 +213,18 @@ fn five_seconds_of_a_zone() {
     let r = inspect(&summary.path).unwrap();
     println!("{r:?}");
     let pattern_log = std::fs::read_to_string(&log).unwrap();
+    // The last picture may start right at Stop and lasts a frame; the sound is filled up to
+    // its end and then to a whole packet (5.0346 s for a Stop at 5.0001 s).
     assert!(
-        near(r.duration, 5 * S, 2 * FRAME),
-        "duration {}",
-        r.duration
+        near(summary.duration, 5 * S, 2 * FRAME),
+        "recorded {}",
+        summary.duration
+    );
+    assert!(
+        (summary.duration - FRAME..=summary.duration + FRAME + AAC_PACKET).contains(&r.duration),
+        "duration {} of a recording of {}",
+        r.duration,
+        summary.duration
     );
     // The pattern moves every frame, so frame 0 is at most a pattern frame older than the
     // start (the newest frame before it) or just after it; an older one would be the
