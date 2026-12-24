@@ -249,6 +249,57 @@ fn temporary_path(folder: &Path, name: &str) -> PathBuf {
     }
 }
 
+/// The process whose temporary `file_name` is, when it is exactly a name of
+/// [`temporary_path`]'s for a picture.
+fn temporary_owner(file_name: &str) -> Option<u32> {
+    let stem = file_name.strip_prefix('~')?.strip_suffix(".facet-tmp")?;
+    let tail = match stem.rsplit_once('.') {
+        None => stem,
+        Some((name, tail)) => {
+            format_of(Path::new(name))?;
+            tail
+        }
+    };
+    let (pid, n) = tail.split_once('-')?;
+    let number = |s: &str| {
+        s.bytes()
+            .all(|b| b.is_ascii_digit())
+            .then(|| s.parse().ok())?
+    };
+    number(n)?;
+    number(pid)
+}
+
+/// How long a temporary has gone unwritten before it counts as left over. On a folder other
+/// PCs use too, a process there may have the same id as one that ended here; a picture is
+/// written within seconds.
+const LEFTOVER_AGE: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
+
+/// Removes from `folder` the temporaries of saves whose process has ended (`ended` tells)
+/// without finishing them, once they are [`LEFTOVER_AGE`] old. Returns how many went.
+pub fn sweep_leftovers(folder: &Path, ended: &dyn Fn(u32) -> bool) -> usize {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return 0;
+    };
+    let leftover = |entry: &std::fs::DirEntry| {
+        let name = entry.file_name();
+        let Some(pid) = name.to_str().and_then(temporary_owner) else {
+            return false;
+        };
+        // The entry's own data: a link counts as a link, not as what it points to.
+        let old = entry.metadata().is_ok_and(|m| {
+            m.is_file()
+                && m.modified()
+                    .is_ok_and(|at| at.elapsed().is_ok_and(|age| age >= LEFTOVER_AGE))
+        });
+        old && ended(pid)
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter(|e| leftover(e) && std::fs::remove_file(e.path()).is_ok())
+        .count()
+}
+
 /// Writes `bytes` to a file that must not exist yet, and flushes it to the disk.
 fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut file = std::fs::File::create_new(path)?;
@@ -474,6 +525,48 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Of what lies in the screenshots folder, only the old temporaries of a save whose
+    /// process ended go: nothing young, nothing of a running process, no other name and no
+    /// folder.
+    #[test]
+    fn only_old_temporaries_of_ended_saves_are_swept() {
+        let dir = fresh_dir("sweep");
+        let old = std::time::SystemTime::now() - LEFTOVER_AGE - std::time::Duration::from_secs(60);
+        let gone = [
+            "~Screenshot 1.png.11-0.facet-tmp",
+            "~a.JPG.11-3.facet-tmp",
+            "~11-4.facet-tmp",
+        ];
+        let kept = [
+            "~Screenshot 1.png.22-0.facet-tmp",
+            "~Recording.mp4.11-0.facet-tmp",
+            "~Screenshot 1.png.11.facet-tmp",
+            "~Screenshot 1.png.+11-0.facet-tmp",
+            "~Screenshot 1.png.11-.facet-tmp",
+            "Screenshot 1.png.11-0.facet-tmp",
+            "~Screenshot 1.png.11-0.facet-tmp.png",
+            "~-.facet-tmp",
+            "Screenshot 1.png",
+        ];
+        for name in gone.iter().chain(&kept) {
+            let f = std::fs::File::create(dir.join(name)).unwrap();
+            f.set_modified(old).unwrap();
+        }
+        let young = "~young.png.11-0.facet-tmp";
+        std::fs::write(dir.join(young), b"x").unwrap();
+        std::fs::create_dir(dir.join("~folder.png.11-0.facet-tmp")).unwrap();
+        // Also what this very code names its temporaries is recognised.
+        let own = temporary_path(&dir, "Screenshot 2.png");
+        let own = own.file_name().unwrap().to_str().unwrap();
+        assert_eq!(temporary_owner(own), Some(std::process::id()));
+
+        assert_eq!(sweep_leftovers(&dir, &|pid| pid == 11), gone.len());
+        assert!(gone.iter().all(|n| !dir.join(n).exists()));
+        assert!(kept.iter().all(|n| dir.join(n).exists()));
+        assert!(dir.join(young).exists() && dir.join("~folder.png.11-0.facet-tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

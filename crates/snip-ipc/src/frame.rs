@@ -47,7 +47,7 @@ const REQUEST_TYPES: [&str; 12] = [
     "RecordingState",
 ];
 const REPLY_TYPES: [&str; 3] = ["Ok", "Status", "Refused"];
-const VIDEO_REQUEST_TYPES: [&str; 8] = [
+const VIDEO_REQUEST_TYPES: [&str; 9] = [
     "Start",
     "Stop",
     "PauseRecording",
@@ -56,6 +56,7 @@ const VIDEO_REQUEST_TYPES: [&str; 8] = [
     "SetSound",
     "OpenClip",
     "Finish",
+    "Report",
 ];
 const VIDEO_REPLY_TYPES: [&str; 3] = ["Ok", "State", "Refused"];
 

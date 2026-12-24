@@ -348,6 +348,10 @@ pub enum VideoRequest {
         /// Frames per second: 30 or 60.
         fps: u8,
     },
+    /// Where the recording is, answered with [`VideoReply::State`]; nothing changes. A Core
+    /// that starts asks the helper an earlier Core left recording. A helper from before this
+    /// request answers nothing and closes the connection.
+    Report,
 }
 
 /// The helper's answer.
