@@ -225,7 +225,8 @@ impl Mover {
             // Down: as many whole notches as fit, at least one. Up (a step back): enough
             // to pass the target, so the frame lands on rows already joined.
             Some(px) if distance > 0.0 => ((distance / px).floor() as i32).max(1),
-            Some(px) => ((-distance / px).ceil() as i32).max(1),
+            // Two notches of 266.99 px are not three because the last digits differ.
+            Some(px) => ((-distance / px - 0.01).ceil() as i32).max(1),
         }
         .min(MAX_NOTCHES);
         let signed = if distance > 0.0 { notches } else { -notches };
