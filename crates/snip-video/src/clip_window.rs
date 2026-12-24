@@ -40,11 +40,11 @@ use snip_render::window::{
 };
 use snip_render::{
     Appear, Appearing, BLEND, Backdrop, Bar, BarAnimations, BarToast, CLIP_ROW_DIP, Category,
-    ClipBarState, ClipLook, ControlId, ControlState, FLYOUT, ICON_FONT, Image, Motion, Painter,
-    Presence, Renderer, TIP, Target, TextAlign, TextStyle, TimelineBar, TimelineView, ToastAnchor,
-    ToastKind, ToastMessage, ToastSide, ToastText, Tooltip, VolumeFlyout, bar_toast,
-    bar_toast_rect, bar_toast_replaced, clip_bar, decelerate, decelerate_inverse, format_elapsed,
-    format_exact, measure_toast_text, paint_bar_toast, paint_bar_toast_replacing,
+    ClipBarState, ClipLook, ControlId, ControlState, DIALOG, FLYOUT, ICON_FONT, Image, Motion,
+    Painter, Presence, Renderer, TIP, Target, TextAlign, TextStyle, TimelineBar, TimelineView,
+    ToastAnchor, ToastKind, ToastMessage, ToastSide, ToastText, Tooltip, UNFOLD, VolumeFlyout,
+    bar_toast, bar_toast_rect, bar_toast_replaced, clip_bar, decelerate, decelerate_inverse,
+    format_elapsed, format_exact, measure_toast_text, paint_bar_toast, paint_bar_toast_replacing,
     paint_tooltip_with, replace_progress, timeline_bar, toast_gone, toast_leaves, toast_moving,
     tooltip_above, tooltip_for, volume_flyout,
 };
@@ -410,22 +410,13 @@ fn set_flyout_motion(m: &mut Motion, p: &Presence, now: Instant) {
     m.flyout_slide = a.map(|a| a.slide);
 }
 
-/// How far past its place a flyout's opening slide aims, as a share of the slide (4 of
-/// its `snip_render::FLYOUT_SLIDE_DIP`): [`SlideFlyout`].
-const FLYOUT_LAND: f32 = 0.5;
-
 /// A flyout that slides on whole pixels as it opens (the volume flyout, the GIF panel): a
-/// [`FLYOUT`] presence whose opening slide aims [`FLYOUT_LAND`] past its place and stops
-/// there, at a steady pace, as the overlay's bars land (`snip_render::BAR`). Eased all the
-/// way in, its last 1-pixel steps came 5 to 9 refreshes apart at 240 Hz, a tick into place
-/// 105 to 125 ms in on a flyout by then opaque; aimed past, they come at most 2 apart and
-/// it is in place about 35 ms in, early in its fade. Its opacity and its leave are the
-/// flyout's.
+/// [`FLYOUT`] presence, whose opening slide lands as every flyout's does (4 DIPs past its
+/// place, stopping there), in place about 35 ms in, early in its fade. The landing lives in
+/// the presence, so a flyout closed half-way leaves from the slide it showed.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct SlideFlyout {
     presence: Presence,
-    /// Its slide when it last began to open.
-    from: f32,
 }
 
 impl SlideFlyout {
@@ -433,7 +424,6 @@ impl SlideFlyout {
     pub(super) fn new(animate: bool) -> SlideFlyout {
         SlideFlyout {
             presence: Presence::new(FLYOUT, animate),
-            from: 0.0,
         }
     }
 
@@ -447,6 +437,11 @@ impl SlideFlyout {
         self.presence.shown()
     }
 
+    /// Windows' "Animation effects" turned `on` or off ([`Presence::set_enabled`]).
+    pub(super) fn set_enabled(&mut self, on: bool) {
+        self.presence.set_enabled(on);
+    }
+
     /// Whether it still moves at `now`.
     pub(super) fn running(&self, now: Instant) -> bool {
         self.presence.running(now)
@@ -454,32 +449,12 @@ impl SlideFlyout {
 
     /// It begins to open (`true`) or to close at `now`, from how it looks then.
     pub(super) fn set(&mut self, shown: bool, now: Instant) {
-        if shown && !self.presence.shown() {
-            self.from = appear_of(&self.presence, now).map_or(1.0, |a| a.slide);
-        }
         self.presence.set(shown, now);
-    }
-
-    /// How it looks at `now` ([`appear_of`]), its opening slide landed.
-    fn appear(&self, now: Instant) -> Option<Appear> {
-        let a = appear_of(&self.presence, now)?;
-        let way = 1.0 - self.from;
-        if !self.presence.shown() || way <= 0.0 {
-            return Some(a);
-        }
-        // What is left of the way, aimed `FLYOUT_LAND` past its place, stops there.
-        let left = ((1.0 - a.slide) / way * (way + FLYOUT_LAND) - FLYOUT_LAND).max(0.0);
-        Some(Appear {
-            slide: 1.0 - left,
-            ..a
-        })
     }
 
     /// Sets `m`'s flyout motion to how it looks at `now` ([`set_flyout_motion`]).
     pub(super) fn set_motion(&self, m: &mut Motion, now: Instant) {
-        let a = self.appear(now);
-        m.flyout_reveal = a.map(|a| a.opacity);
-        m.flyout_slide = a.map(|a| a.slide);
+        set_flyout_motion(m, &self.presence, now);
     }
 }
 
@@ -1059,6 +1034,8 @@ struct Moving {
     timeline: bool,
     mark: bool,
     image: bool,
+    strip: bool,
+    toast: bool,
 }
 
 /// An open clip window. Dropping it destroys the window and stops the player.
@@ -1714,7 +1691,7 @@ impl State {
             strip_cancel: None,
             strip_opening: false,
             strip_since: None,
-            trim_presence: Presence::new(FLYOUT, animate),
+            trim_presence: Presence::new(UNFOLD, animate),
             layout_k: 0.0,
             leaving: None,
             apply_queued: false,
@@ -2472,6 +2449,26 @@ impl State {
         self.tip = None;
     }
 
+    /// Windows' "Animation effects" is `on` (read again when a setting changed): turned
+    /// off, everything that moves is where it was going at once and nothing asks for
+    /// frames; turned on, nothing replays.
+    fn animations_changed(&mut self, on: bool) {
+        if on == self.animate {
+            return;
+        }
+        self.animate = on;
+        self.anims.set_enabled(on);
+        self.bar_swap.set_enabled(on);
+        self.busy_presence.set_enabled(on);
+        self.flyout_presence.set_enabled(on);
+        self.flyout_anims.set_enabled(on);
+        self.tip_presence.set_enabled(on);
+        self.trim_presence.set_enabled(on);
+        self.gif.set_enabled(on);
+        self.delete_ask.set_enabled(on);
+        self.whole = true;
+    }
+
     fn theme_changed(&mut self) {
         self.dark = snip_win::is_dark_mode();
         self.accent = snip_render::contrast::accent_for_theme(self.dark);
@@ -2505,6 +2502,9 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_SETTINGCHANGE | WM_SYSCOLORCHANGE | WM_THEMECHANGED => {
+                if msg == WM_SETTINGCHANGE {
+                    self.animations_changed(snip_win::animations_enabled());
+                }
                 let contrast = snip_render::contrast::heard(msg, &mut self.contrast_seen);
                 if contrast || snip_win::is_theme_change(msg, lp.0) {
                     self.theme_changed();
@@ -3371,11 +3371,12 @@ impl State {
             || self.moving.flyout
             || self.moving.timeline
             || self.moving.mark
-            || fade_due(
-                self.tip.as_ref().is_some_and(Layer::shown),
-                &[&self.tip_presence],
-                now,
-            )
+            || self.moving.strip
+            || self.moving.toast
+            || self
+                .tip
+                .as_ref()
+                .is_some_and(|tip| fade_due(tip.shown(), tip.whole(), &[&self.tip_presence], now))
             || self.tip_due(now)
             || self.tip_dirty
             || toast_moves
@@ -3443,6 +3444,7 @@ impl State {
         let timeline_moves = self.timeline_moving(now);
         let mark_moves = self.mark.running(now, self.animate);
         let image_moves = self.first_image.running(now, self.animate);
+        let strip_moves = self.strip_fading(now);
         if image_moves || self.moving.image {
             self.parts.push(self.layout.plate);
         }
@@ -3470,12 +3472,18 @@ impl State {
         if mark_moves || self.moving.mark {
             self.parts.push(self.mark_area());
         }
+        if strip_moves || self.moving.strip {
+            self.parts.push(self.timeline_area());
+        }
         self.moving = Moving {
             bar: bar_moves,
             flyout: flyout_moves,
             timeline: timeline_moves,
             mark: mark_moves,
             image: image_moves,
+            strip: strip_moves,
+            // [`State::toast_frame`]'s own.
+            toast: self.moving.toast,
         };
         if !self.busy_presence.shown() && !self.busy_presence.running(now) {
             self.busy_ghost = None;
@@ -3487,9 +3495,6 @@ impl State {
             if !self.flyout_presence.running(now) {
                 self.flyout = None;
             }
-        }
-        if self.strip_fading(now) {
-            self.parts.push(self.timeline_area());
         }
         self.gif_frame(now);
         self.delete_ask_frame(now);
@@ -3612,12 +3617,15 @@ impl State {
         )
     }
 
-    /// A toast that moves repaints its area; one that has gone, a last time.
+    /// A toast that moves repaints its area, and once more where it came to rest; one that
+    /// has gone, a last time.
     fn toast_frame(&mut self, now: Instant) {
+        let moved = std::mem::take(&mut self.moving.toast);
         let Some(t) = &self.toast else {
             return;
         };
         let (since, hold) = (now.saturating_duration_since(t.since), t.kind.hold());
+        let moves = toast_moving(since, hold, None, self.animate);
         let area = self.toast_shown(now).map(|t| t.area());
         match area {
             None => {
@@ -3640,9 +3648,10 @@ impl State {
                     {
                         t.replacing = None;
                     }
-                } else if toast_moving(since, hold, None, self.animate) {
+                } else if moves || moved {
                     self.parts.push(r);
                 }
+                self.moving.toast = moves;
             }
         }
     }
@@ -4382,20 +4391,20 @@ mod tests {
         );
     }
 
-    /// The volume flyout halfway through closing: half faded, its slide still under a fifth
-    /// of the way back (the slide leaves on accelerate, the fade evenly).
+    /// The volume flyout halfway through its fade out: half faded, its slide on its way back
+    /// but under a fifth of it (the slide leaves on accelerate, the fade evenly over 83 ms).
     #[test]
     fn a_closing_flyout_fades_evenly_and_slides_on_accelerate() {
         let now = Instant::now();
         let mut p = settled_presence(FLYOUT, true, now);
         p.set(false, now);
         let mut m = Motion::SETTLED;
-        set_flyout_motion(&mut m, &p, now + snip_render::CLOSE / 2);
+        set_flyout_motion(&mut m, &p, now + snip_render::MOVING_FADE / 2);
         let (opacity, slide) = (m.flyout_reveal.unwrap(), m.flyout_slide.unwrap());
         assert!((opacity - 0.5).abs() < 0.01, "{opacity}");
-        assert!(1.0 - slide < 0.2, "{slide}");
+        assert!(slide < 1.0 && 1.0 - slide < 0.2, "{slide}");
         // Gone: nothing painted.
-        set_flyout_motion(&mut m, &p, now + snip_render::CLOSE);
+        set_flyout_motion(&mut m, &p, now + snip_render::MOVING_FADE);
         assert_eq!((m.flyout_reveal, m.flyout_slide), (Some(0.0), Some(0.0)));
     }
 
@@ -4439,7 +4448,7 @@ mod tests {
         f.set(true, t0);
         let out = t0 + Duration::from_millis(400);
         f.set(false, out);
-        let back = out + snip_render::CLOSE / 2;
+        let back = out + snip_render::MOVING_FADE / 2;
         let before = slide_at(&f, back).unwrap();
         f.set(true, back);
         let after = slide_at(&f, back).unwrap();
@@ -4449,6 +4458,57 @@ mod tests {
             f.running(back + Duration::from_millis(60)),
             "still fading in"
         );
+    }
+
+    /// A flyout closed half-way through its opening leaves from the slide it showed, at
+    /// 60 and 240 Hz, whatever frame it turns at: no jump back to the slide's unlanded
+    /// value (at frame 10 of 240 Hz it jumped 2.48 DIPs, 4 pixels at 150 %). Opened again
+    /// half-way through its leave, it goes on from there too.
+    #[test]
+    fn a_flyout_turned_half_way_goes_on_from_the_slide_it_showed() {
+        let slide_at = |f: &SlideFlyout, at: Instant| {
+            let mut m = Motion::SETTLED;
+            f.set_motion(&mut m, at);
+            m.flyout_slide.unwrap_or(1.0)
+        };
+        for hz in [60u64, 240] {
+            let frame = Duration::from_nanos(1_000_000_000 / hz);
+            for turn in [1u32, 2, 4, 10] {
+                let t0 = Instant::now();
+                let mut f = SlideFlyout::new(true);
+                f.set(true, t0);
+                let at = t0 + frame * turn;
+                let before = slide_at(&f, at);
+                f.set(false, at);
+                let after = slide_at(&f, at);
+                assert!(
+                    (after - before).abs() < 1e-4,
+                    "{hz} Hz, closed at frame {turn}: {before} then {after}"
+                );
+                // Each frame of the leave goes back, never forward, from there.
+                let mut last = after;
+                for n in 1..=12u32 {
+                    let s = slide_at(&f, at + frame * n);
+                    assert!(s <= last + 1e-6, "{hz} Hz frame {n}: {last} then {s}");
+                    last = s;
+                }
+                let back = at + frame * 2;
+                let before = slide_at(&f, back);
+                f.set(true, back);
+                let after = slide_at(&f, back);
+                // A slide within a thousandth of its place is in place at once ([`Presence`]
+                // asks for no frames for less than a hundredth of a DIP): nothing on the
+                // whole pixels it is drawn at, 250 % included.
+                assert!(
+                    (after - before).abs() < 1e-3,
+                    "{hz} Hz, reopened: {before} then {after}"
+                );
+                let px = |s: f32| {
+                    ((1.0 - s) * dip_to_px(snip_render::FLYOUT_SLIDE_DIP, 250) as f32).round()
+                };
+                assert_eq!(px(after), px(before), "{hz} Hz, reopened on the screen");
+            }
+        }
     }
 
     /// Played, then paused: the player said frame 57 last, but the frame it made before the
@@ -4904,7 +4964,7 @@ mod tests {
     fn trim_mode_comes_and_goes_with_the_flyouts_motion() {
         let t0 = Instant::now();
         let at = |ms: u64| t0 + Duration::from_millis(ms);
-        let mut p = Presence::new(FLYOUT, true);
+        let mut p = Presence::new(UNFOLD, true);
         assert_eq!(trim_progress(&p, t0), 0.0);
         p.set(true, t0);
         assert_eq!(trim_progress(&p, t0), 0.0);
@@ -4917,7 +4977,19 @@ mod tests {
         // Accelerate: less than half the way back at half the time.
         assert!(out > 0.5 && out < 1.0, "{out}");
         assert_eq!(trim_progress(&p, at(467)), 0.0);
-        let mut off = Presence::new(FLYOUT, false);
+        // Frame by frame at 60 and 240 Hz it folds back the whole way: no step larger than
+        // the curve's own last ones, none left out at the end.
+        for hz in [60u64, 240] {
+            let frame = Duration::from_nanos(1_000_000_000 / hz);
+            for n in 0..=hz as u32 / 5 {
+                let e = frame * n;
+                let t = (e.as_secs_f32() / 0.167).min(1.0);
+                let k = trim_progress(&p, at(300) + e);
+                let want = 1.0 - snip_render::accelerate(t);
+                assert!((k - want).abs() < 2e-3, "{hz} Hz {n}: {k}, not {want}");
+            }
+        }
+        let mut off = Presence::new(UNFOLD, false);
         off.set(true, t0);
         assert_eq!(trim_progress(&off, t0), 1.0);
         off.set(false, t0);
@@ -5223,5 +5295,47 @@ mod tests {
         let summary = trace.frame(due);
         assert!(summary.is_some());
         assert_eq!(trace.due(), None);
+    }
+
+    /// A toast that comes in over a clip is painted whole before its frames stop: it stays
+    /// so for as long as it holds. The window stays hidden.
+    #[test]
+    fn a_toast_over_a_clip_comes_to_rest_whole() {
+        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let clip = PathBuf::from("no-such-clip.mp4");
+        let Ok(window) = ClipWindow::make(Rc::new(renderer), clip, Arc::new(|| {})) else {
+            panic!("no clip window");
+        };
+        snip_render::assert_last_frame_is_settled(
+            "the clip window's toast",
+            Duration::from_secs(1),
+            &(255, 0),
+            || {
+                let mut s = window.state.borrow_mut();
+                // As if on screen, at rest.
+                (s.shown, s.animate, s.whole) = (true, true, false);
+                s.toast = None;
+                s.show_toast(ToastKind::Note, "Saved");
+                s.parts.clear();
+                let since = s.toast.as_ref().map(|t| t.since);
+                ((255, i32::MAX), since.unwrap_or_else(Instant::now))
+            },
+            |drawn, now| {
+                let mut s = window.state.borrow_mut();
+                if !s.needs_frame(now) {
+                    return None;
+                }
+                s.toast_frame(now);
+                if !s.parts.is_empty()
+                    && let Some(t) = s.toast_shown(now)
+                {
+                    *drawn = (t.opacity, t.offset);
+                }
+                s.parts.clear();
+                Some(*drawn)
+            },
+        );
     }
 }

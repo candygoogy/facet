@@ -35,7 +35,7 @@ use super::paint::{
 };
 use super::{Bar, Control, ControlId, ControlState, Menu, Motion};
 use crate::controls::preview::Surface;
-use crate::easing::decelerate;
+use crate::easing::{decelerate, glide};
 use crate::painter::{ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, measure_width};
 use crate::renderer::{Dot, DotOpacity, pulse_opacity};
 
@@ -314,11 +314,11 @@ pub fn slot_fit_key(elapsed_ms: u64, paused: bool) -> usize {
 }
 
 /// How far the front slot's width has glided `since_ms` after the glide began: over
-/// [`SLOT_GLIDE_MS`] on [`decelerate`], at once with Windows' "Animation effects" off
+/// [`SLOT_GLIDE_MS`] on [`glide`], at once with Windows' "Animation effects" off
 /// (`animate` false).
 pub fn slot_glide_share(since_ms: u64, animate: bool) -> f32 {
     if animate {
-        decelerate(since_ms as f32 / SLOT_GLIDE_MS as f32)
+        glide(since_ms as f32 / SLOT_GLIDE_MS as f32)
     } else {
         1.0
     }

@@ -20,7 +20,7 @@ pub(super) const SCAN_GLOW_TIMER: usize = 0x534E_5347;
 impl State {
     /// A scan started: its glow shows if it still runs after [`SCAN_GLOW_DELAY`].
     pub(super) fn start_scan_glow(&mut self) {
-        self.scan_glow = Some((Instant::now(), None));
+        self.scan_glow = Some((self.frame_now(), None));
         // SAFETY: our window and timer; a failure only leaves the glow to the next frame.
         let _ = unsafe {
             SetTimer(
@@ -37,7 +37,7 @@ impl State {
     pub(super) fn end_scan_glow(&mut self) {
         // SAFETY: our window and timer; fails harmlessly when none is set.
         let _ = unsafe { KillTimer(Some(self.hwnd), SCAN_GLOW_TIMER) };
-        let now = Instant::now();
+        let now = self.frame_now();
         let Some((started, None)) = self.scan_glow else {
             return;
         };

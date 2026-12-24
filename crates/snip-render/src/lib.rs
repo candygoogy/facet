@@ -19,6 +19,8 @@ mod draw;
 mod drr;
 mod easing;
 mod flatten;
+#[cfg(any(test, feature = "test-support"))]
+mod last_frame;
 mod overlay;
 mod painter;
 #[cfg(feature = "test-support")]
@@ -61,29 +63,29 @@ pub use controls::{
     Appear, Appearing, BAR, BLEND, Bar, BarAnimations, BarResponse, Behind, Blend, CLOSE,
     COMMAND_MENU_OPEN, COMMAND_ROW_DIP, COPIED_GLYPH, COPIED_IN, COPIED_OUT, COPIED_SHOWS,
     COPIED_TIP, CaptionCommand, Category, Cells, Chip, ColorFormat, Control, ControlId,
-    ControlState, CopiedCheck, CopyFade, CopyFades, CropLook, CropMotion, Crumb, Entrance,
+    ControlState, CopiedCheck, CopyFade, CopyFades, CropLook, CropMotion, Crumb, DIALOG, Entrance,
     ExtractorGlow, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, Flyout, FlyoutKind, FormatAction,
     FormatBar, FormatMenu, GLOW_FADE, GLOW_TURN_DEG_PER_MS, GLOW_WIDEST_DIP, Highlights,
     HintOpacity, KeyMatch, KeyTip, KeyTips, LENS, LENS_SIDE_DIP, LENS_ZOOM, LOUPE, Lens, LensLook,
     LensMotion, LensView, LensZoom, LightFade, LineOpacity, MAGNIFIER_CELLS, MAGNIFIER_FLIP,
-    MARKS_EXIT_MS, MARKS_FADE, MARKS_GROW, MENU, MORPH, Magnifier, MagnifierGlide, MagnifierView,
-    MarksGhost, Menu, MenuKey, Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS, Readout,
-    RecordAction, RecordMorph, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations,
-    SelectionMotion, Slider, Spring, StripMorph, TEXT_LAYER_REACH_PX, TIP, TextMenuItem, TextTools,
-    ToolbarKind, Tooltip, WordLines, WordRange, ZOOM_SLIDER_END, ZoneLineView, access_keys,
-    appear_curves, appear_out_px, bar_appearing, bar_key_tips, capture_bar, cells_around,
-    chip_tooltip, color_picker_bar, color_picker_bar_for, command_row, command_row_dividers,
-    command_row_min_height, command_row_min_width, confirms_copy, conic_colour, crop_marks_reach,
-    crop_toolbar, editor_picker_bar, extractor_bar, extractor_glow, flyout, flyout_offset,
-    flyout_opening, format_hex, format_rgb, glow_colour, hint_at_zone, hint_beside,
-    hint_runs_width, hint_text_width, lens, magnifier, marks_leave, markup_toolbar,
+    MARKS_EXIT_MS, MARKS_FADE, MARKS_GROW, MENU, MORPH, MOVING_FADE, Magnifier, MagnifierGlide,
+    MagnifierView, MarksGhost, Menu, MenuKey, Morph, Motion, Presence, QUICK_LEAVE,
+    RECORD_MORPH_MS, Readout, RecordAction, RecordMorph, START_OVER_AGAIN_HINT, START_OVER_HINT,
+    SelectionAnimations, SelectionMotion, Slider, Spring, StripMorph, TEXT_LAYER_REACH_PX, TIP,
+    TextMenuItem, TextTools, ToolbarKind, Tooltip, UNFOLD, WordLines, WordRange, ZOOM_SLIDER_END,
+    ZoneLineView, access_keys, appear_curves, appear_out_px, bar_appearing, bar_key_tips,
+    capture_bar, cells_around, chip_tooltip, color_picker_bar, color_picker_bar_for, command_row,
+    command_row_dividers, command_row_min_height, command_row_min_width, confirms_copy,
+    conic_colour, crop_marks_reach, crop_toolbar, editor_picker_bar, extractor_bar, extractor_glow,
+    flyout, flyout_offset, flyout_opening, format_hex, format_rgb, glow_colour, hint_at_zone,
+    hint_beside, hint_runs_width, hint_text_width, lens, magnifier, marks_leave, markup_toolbar,
     markup_toolbar_with_pin, menu_keys, paint_bar, paint_bar_with, paint_canvas,
     paint_canvas_faded, paint_chip, paint_chip_with, paint_command_row, paint_crop,
     paint_crop_with, paint_flyout, paint_flyout_with, paint_key_tips, paint_magnifier,
     paint_picture_edge, paint_picture_edge_faded, paint_picture_shadow, paint_text_layer,
     paint_text_layer_faded, paint_tooltip, paint_tooltip_tabular, paint_tooltip_with,
     pin_rect_at_zone, place_qr_row, place_toolbar, position_text, prepare_hint, qr_chip,
-    quick_leave, selection_strip, text_menu, tooltip_above, tooltip_for,
+    quick_leave, record_morph_share, selection_strip, text_menu, tooltip_above, tooltip_for,
 };
 pub use controls::{
     BORDER_DIP, BORDER_FADE_MS, BORDER_REACH_PX, COUNTDOWN_DISC_DIP, COUNTDOWN_SECONDS,
@@ -95,8 +97,9 @@ pub use controls::{
     time_slot_repaint_ms,
 };
 pub use controls::{
-    BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE,
-    SEGMENT_GLIDE, ScalarBlend, button_pace, row_pace, same_flyout, segment_glide,
+    BUTTON_BLEND, BarLooks, FlyoutLooks, KNOB_MORPH, KNOB_SLIDE, Looks, Pace, RING_FADE, ROW_FADE,
+    SEGMENT_GLIDE, ScalarBlend, SwitchMotion, button_pace, row_pace, same_flyout, segment_glide,
+    thumb_centre_dip,
 };
 pub use controls::{
     CLIP_DELETE_FOR_GOOD, CLIP_ROW_DIP, ClipBarState, ClipLook, GIF_TOO_LONG_MESSAGE,
@@ -105,7 +108,7 @@ pub use controls::{
     paint_clip_bar, paint_gif_panel, paint_gif_too_long_dialog, paint_timeline_bar,
     paint_volume_flyout, timeline_bar, volume_flyout,
 };
-pub use controls::{DialogContent, content_dialog, paint_content_dialog};
+pub use controls::{DialogContent, SwitchLook, content_dialog, paint_content_dialog};
 pub use controls::{
     GAME_HUD_BADGE_DIP, GAME_HUD_INSET_DIP, GAME_HUD_LIVE_OPACITY, GAME_HUD_PILL_HEIGHT_DIP,
     GameHudClock, GameHudFrame, GameHudMetrics, GameHudOutcome, GameHudPhase, measure_game_hud,
@@ -123,7 +126,7 @@ pub use controls::{
 };
 pub use controls::{
     TRAY_MENU_GAP_DIP, TRAY_MENU_TITLE, TrayItem, TrayKey, TrayMenu, TrayMenuContent, TrayMenuView,
-    TrayResponse, paint_tray_menu, place_tray_menu, tray_menu,
+    TrayResponse, paint_tray_menu, pin_opacity_thumb_state, place_tray_menu, tray_menu,
 };
 pub use draw::{
     Backing, PaintList, ViewTransform, annotation_width, paint_caption_frame, paint_document,
@@ -132,13 +135,15 @@ pub use draw::{
 pub use drr::{ClockBoost, disable_vblank_virtualization};
 pub use easing::{
     CubicCurve, CubicPiece, accelerate, accelerate_curve, cubic_bezier, decelerate,
-    decelerate_inverse, move_curve, open, open_curve, open_inverse, snipping_dim,
-    snipping_dim_curve, snipping_reveal,
+    decelerate_inverse, glide, glide_inverse, move_curve, open, open_curve, open_inverse,
+    snipping_dim, snipping_dim_curve, snipping_reveal,
 };
 pub use flatten::{
     Flattening, flatten, flatten_image, flatten_parts, paint_capture, start_flatten_image,
     start_flatten_parts,
 };
+#[cfg(feature = "test-support")]
+pub use last_frame::assert_last_frame_is_settled;
 pub use overlay::{
     Changed, ChipsView, DrawingView, ExtractorView, FRAME_REACH_PX, Footprint, HandlesTemplate,
     LinePiece, LineTemplate, MarkupView, OverlayView, SelectionDashSpec, SelectionHandlePieces,

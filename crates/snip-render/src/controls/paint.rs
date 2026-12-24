@@ -1096,7 +1096,7 @@ pub(crate) fn paint_record_morph(
 }
 
 /// Paints a standing overlay toolbar morphing in place between Quick mark-up and the Start
-/// bar (`morph.t`: 0.0 at `morph.from` to 1.0 at `to`) on [`crate::MORPH`] (250 ms `open()`):
+/// bar (`morph.t`: 0.0 at `morph.from` to 1.0 at `to`) on [`crate::MORPH`] (250 ms `glide()`):
 /// interpolates a single acrylic pill using `morphing_panel` (one cached blur and split-half
 /// shadow over `from.rect.union(&to.rect)`), keeping both bars centred inside the morphing
 /// pill while cross-fading outgoing and incoming controls cleanly.
@@ -1928,20 +1928,64 @@ fn paint_focus_ring(p: &mut Painter<'_>, r: RectF, radius: f32, scale: u32, t: &
 /// The switch's track, in DIPs: WinUI's ToggleSwitch, 40 x 20.
 pub(crate) const SWITCH_TRACK_DIP: (f32, f32) = (40.0, 20.0);
 
-/// How a switch looks at a moment, each 0.0 to 1.0: how far it is on (where its knob is),
-/// how much it shows the pointer over it, how much it is pressed.
+/// How a switch looks at a moment, each 0.0 to 1.0: where its knob is (off to on), how far
+/// its on look has come in, how far it has swelled under the pointer, how far it is
+/// stretched by a press ([`crate::SwitchMotion`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub(crate) struct SwitchLook {
-    pub(crate) on: f32,
-    pub(crate) hover: f32,
-    pub(crate) press: f32,
+pub struct SwitchLook {
+    /// Where its knob is.
+    pub on: f32,
+    /// How far its on look (the lit track, the knob's colour) shows.
+    pub fill: f32,
+    /// How far its knob has swelled (12 to 14 DIPs).
+    pub hover: f32,
+    /// How far its knob is stretched (3 DIPs wider).
+    pub press: f32,
+}
+
+impl SwitchLook {
+    /// At rest: `on` or off, swelled while `hovered` or `pressed`, stretched while
+    /// `pressed`.
+    pub fn rest(on: bool, hovered: bool, pressed: bool) -> SwitchLook {
+        let w = |b: bool| if b { 1.0 } else { 0.0 };
+        SwitchLook {
+            on: w(on),
+            fill: w(on),
+            hover: w(hovered || pressed),
+            press: w(pressed),
+        }
+    }
+}
+
+/// The knob of a switch in `track` looking `look`, at scale `scale`: the windows'
+/// ToggleSwitch, 12 DIPs at rest off and on, 14 under the pointer, 17 x 14 pressed (kept
+/// 1.5 DIPs further inside the track).
+pub(crate) fn switch_knob(track: RectF, look: SwitchLook, scale: u32) -> RectF {
+    let dip = |d: f32| d * scale as f32 / 100.0;
+    let (on, hover, press) = (
+        look.on.clamp(0.0, 1.0),
+        look.hover.clamp(0.0, 1.0),
+        look.press.clamp(0.0, 1.0),
+    );
+    let half = (track.bottom - track.top) / 2.0;
+    let h = dip(12.0 + 2.0 * hover);
+    let knob_w = h + dip(3.0 * press);
+    let inset = dip(1.5 * press);
+    let cx = track.left + half + inset + (track.right - track.left - 2.0 * half - 2.0 * inset) * on;
+    let cy = (track.top + track.bottom) / 2.0;
+    RectF {
+        left: cx - knob_w / 2.0,
+        top: cy - h / 2.0,
+        right: cx + knob_w / 2.0,
+        bottom: cy + h / 2.0,
+    }
 }
 
 /// The Windows 11 switch in `track` (scale `scale`, [`SWITCH_TRACK_DIP`]), as the settings
 /// windows draw theirs. Off: an outlined track and a knob in the secondary ink. On: a track
 /// lit in `accent` (a vertical gradient with a faint shade inside its top) and a raised
-/// knob with a gradient and a small shadow. The knob is 12 DIPs off and 14 on, 1.5 DIPs
-/// taller under the pointer and 3 DIPs wider while pressed, kept inside the track.
+/// knob with a gradient and a small shadow ([`switch_knob`]). The looks cross-fade with
+/// `look.fill`; the knob's place follows `look.on`.
 pub(crate) fn paint_switch(
     p: &mut Painter<'_>,
     track: RectF,
@@ -1953,12 +1997,11 @@ pub(crate) fn paint_switch(
     let t = theme(dark);
     let dip = |d: f32| d * scale as f32 / 100.0;
     let w = (dip_to_px(1.0, scale) as f32).max(1.0);
-    let (on, hover, press) = (
-        look.on.clamp(0.0, 1.0),
-        look.hover.clamp(0.0, 1.0),
-        look.press.clamp(0.0, 1.0),
-    );
+    // The looks cross-fade with `fill`; the knob's place and size are [`switch_knob`]'s.
+    let on = look.fill.clamp(0.0, 1.0);
     let half = (track.bottom - track.top) / 2.0;
+    let knob = switch_knob(track, look, scale);
+    let h = knob.bottom - knob.top;
     if let Some(c) = t.contrast {
         // Off: a Window track with a WindowText edge and knob; on: Highlight with a
         // HighlightText knob.
@@ -1969,18 +2012,6 @@ pub(crate) fn paint_switch(
             w,
             mix(c.text, c.highlight, on),
         );
-        let h = dip(12.0 + 2.0 * on + 1.5 * hover);
-        let knob_w = h + dip(3.0 * press);
-        let inset = dip(1.5 * press);
-        let cx =
-            track.left + half + inset + (track.right - track.left - 2.0 * half - 2.0 * inset) * on;
-        let cy = (track.top + track.bottom) / 2.0;
-        let knob = RectF {
-            left: cx - knob_w / 2.0,
-            top: cy - h / 2.0,
-            right: cx + knob_w / 2.0,
-            bottom: cy + h / 2.0,
-        };
         p.fill_round_rect(knob, h / 2.0, mix(c.text, c.highlight_text, on));
         return;
     }
@@ -1994,17 +2025,6 @@ pub(crate) fn paint_switch(
         p.fill_round_rect_vertical(track, half, fade(top, on), fade(bottom, on));
         p.fill_round_band(track, half, w, fade(SWITCH_TRACK_SHADE, on));
     }
-    let h = dip(12.0 + 2.0 * on + 1.5 * hover);
-    let knob_w = h + dip(3.0 * press);
-    let inset = dip(1.5 * press);
-    let cx = track.left + half + inset + (track.right - track.left - 2.0 * half - 2.0 * inset) * on;
-    let cy = (track.top + track.bottom) / 2.0;
-    let knob = RectF {
-        left: cx - knob_w / 2.0,
-        top: cy - h / 2.0,
-        right: cx + knob_w / 2.0,
-        bottom: cy + h / 2.0,
-    };
     // The shadow comes with the light: a soft edge a DIP under the knob.
     if on > 0.0 {
         let shadow = RectF {

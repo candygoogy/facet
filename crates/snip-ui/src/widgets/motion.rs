@@ -522,6 +522,9 @@ pub const HOVER_FADE: Duration = Duration::from_millis(table::FASTER_MS);
 /// Fluent's "fast" (167 ms): a command menu opening, any menu closing, a switch's knob,
 /// keycaps dimming, a block folding in or out, a line of text fading in.
 pub const FAST: Duration = Duration::from_millis(table::FAST_MS);
+/// How long the opacity of something that also moves takes, evenly, either way: a command
+/// menu, the InfoBar, new keys dropping in.
+pub const MOVING_FADE: Duration = Duration::from_millis(table::MOVING_FADE_MS);
 /// A list revealed from its chosen row (204 ms), as the overlay's mode menu.
 pub const LIST: Duration = Duration::from_millis(table::LIST_MS);
 /// Fluent's "normal" (250 ms): something that moves or changes size.
@@ -575,11 +578,18 @@ pub fn move_curve() -> Easing {
     Easing::CubicBezier { x1, y1, x2, y2 }
 }
 
-/// How a value moves to a new target over `span`, as the renderer moves things: on
-/// [`decelerate`], so it is well under way in the first frames and lands exactly at the end.
+/// How a value moves to a new target over `span`, as the renderer glides things: on
+/// [`point`], so it is under way in the first frames and lands exactly at the end.
 /// A new target while it moves continues from where the value got to.
 pub fn glide(span: Duration) -> Transition {
-    Transition::new(span).easing(decelerate())
+    Transition::new(span).easing(point())
+}
+
+/// What glides in place (the table's `GLIDE`, Windows 11's point-to-point curve
+/// `cubic-bezier(0.55, 0.55, 0, 1)`): under way at once, then a soft landing.
+pub fn point() -> Easing {
+    let [x1, y1, x2, y2] = table::GLIDE;
+    Easing::CubicBezier { x1, y1, x2, y2 }
 }
 
 /// Fluent's decelerate curve, for what enters or opens.
@@ -606,10 +616,10 @@ pub fn decelerate_at(t: f32) -> f32 {
     decelerate().sample(t)
 }
 
-/// A value that settles to a new place in the page over `span` on [`open`] (a thumb, a
+/// A value that settles to a new place in the page over `span` on [`point`] (a thumb, a
 /// segment's width): under way at once, with a soft landing.
 pub fn settle(span: Duration) -> Transition {
-    Transition::new(span).easing(open())
+    Transition::new(span).easing(point())
 }
 
 /// [`open`] as a plain function, for GPUI's own `Animation`.
@@ -620,6 +630,13 @@ pub fn open_at(t: f32) -> f32 {
 /// [`move_curve`] as a plain function, for GPUI's own `Animation`.
 pub fn move_at(t: f32) -> f32 {
     move_curve().sample(t)
+}
+
+/// Something that comes in over `span`, `t` (0 to 1, even) of it gone: how opaque it is, all
+/// there after [`MOVING_FADE`], and what is left of its way on [`decelerate`].
+pub fn drop_in(t: f32, span: Duration) -> (f32, f32) {
+    let faded = t * span.as_secs_f32() / MOVING_FADE.as_secs_f32();
+    (faded.clamp(0.0, 1.0), 1.0 - decelerate_at(t))
 }
 
 /// [`accelerate`] as a plain function, for GPUI's own `Animation`.
@@ -947,11 +964,36 @@ mod tests {
         }
     }
 
+    /// What drops in or rises in (new keys, the Welcome page's rows) fades in evenly over 83
+    /// ms while its travel keeps its own time and curve, frame by frame at 60 and 240 Hz.
+    #[test]
+    fn what_comes_in_moving_fades_in_over_83_ms() {
+        use crate::widgets::drill::{STAGGER_RISE, STAGGER_SPAN, stagger};
+        for hz in [60_u32, 240] {
+            for n in 0..=hz / 6 {
+                let s = n as f32 / hz as f32;
+                let faded = (s / 0.083).min(1.0);
+                let (opacity, left) = drop_in((s / 0.167).min(1.0), FAST);
+                assert!((opacity - faded).abs() < 1e-3, "{hz} Hz {n}: {opacity}");
+                let want = 1.0 - decelerate_at((s / 0.167).min(1.0));
+                assert!((left - want).abs() < 1e-3, "{hz} Hz {n}: {left}");
+                let (opacity, rise) = stagger(0, Duration::from_secs_f32(s));
+                assert!((opacity - faded).abs() < 1e-3, "{hz} Hz {n}: row {opacity}");
+                let want = 1.0 - open_at((s / STAGGER_SPAN.as_secs_f32()).min(1.0));
+                assert!(
+                    (rise - STAGGER_RISE * want).abs() < 1e-2,
+                    "{hz} Hz {n}: {rise}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn ui_motion_reads_shared_design_table() {
         assert_eq!(FOLD_CLOSE, Duration::from_millis(table::FOLD_CLOSE_MS));
         assert_eq!(bezier_points(open()), Some(table::OPEN));
         assert_eq!(bezier_points(move_curve()), Some(table::MOVE));
+        assert_eq!(bezier_points(point()), Some(table::GLIDE));
         assert_eq!(open_at(0.0), 0.0);
         assert_eq!(open_at(1.0), 1.0);
         assert_eq!(move_at(0.0), 0.0);

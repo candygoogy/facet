@@ -53,7 +53,7 @@ use crate::controls::paint::{
     ShadowDip, glyph, label_rect, paint_label_panel, paint_passing_label, shadow_layers,
 };
 use crate::controls::{Tooltip, hint_beside, hint_text_width, on_accent, paint_tooltip_with};
-use crate::easing::{CubicCurve, CubicPiece, decelerate, linear_curve, open_curve};
+use crate::easing::{CubicCurve, CubicPiece, decelerate, glide_curve, linear_curve, open_curve};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle};
 use crate::pin_layer::{PinLayer, compositor_animation};
 use crate::renderer::{Renderer, SurfaceLayer, win};
@@ -748,6 +748,17 @@ pub(crate) fn through_colours(accent: [u8; 4]) -> ([u8; 4], [u8; 4]) {
     (fill, text_on_accent(fill))
 }
 
+/// Where one part goes from and to; `None` for one already there.
+type Way = Option<(f32, f32)>;
+
+/// Where a click-through turn takes the badge's opacity and its scale, each `(from, to)`
+/// from what shows (`alpha`, `scale`) to its rest (`target`, 1.0); `None` for one already
+/// there, which stays as it is.
+pub(crate) fn badge_turn(alpha: f32, scale: f32, target: f32) -> (Way, Way) {
+    let way = |from: f32, to: f32| ((from - to).abs() > 1e-3).then_some((from, to));
+    (way(alpha, target), way(scale, 1.0))
+}
+
 /// The badge's own opacity: whole, on a click-through pin too (dimmed by its colour,
 /// [`through_colours`], never made see-through), so with the ring's floor it never shows
 /// under [`crate::pin_layer::RING_FLOOR`] ([`badge_opacity`]).
@@ -1323,6 +1334,9 @@ pub struct PinChrome {
     badge_place: IDCompositionVisual,
     badge: Fade,
     badge_scale: IDCompositionScaleTransform,
+    /// The badge's landing scale the compositor plays, and since when, while one was sent:
+    /// a click-through turn goes on from what it shows.
+    badge_scale_curve: RefCell<Option<(CubicCurve, Instant)>>,
     /// The badge's (and its depth's) size change at the small-pin threshold, and the
     /// button's ([`PinChrome::morph`]).
     size_scale: IDCompositionScaleTransform,
@@ -1421,6 +1435,7 @@ impl Renderer {
             ring_painted: Cell::new(None),
             badge_place: b.badge_place,
             badge_scale: b.badge_scale,
+            badge_scale_curve: RefCell::new(None),
             size_scale: b.size_scale,
             button_scale: b.button_scale,
             badge_looks: RefCell::new(None),
@@ -1572,12 +1587,12 @@ impl PinChrome {
 
     /// The badge and the button change size at the small-pin threshold (`was` to `small`):
     /// each shows its new look at once, scaled from the old one's size to its own over
-    /// [`MORPH_MS`] on decelerate, so neither jumps; at once with animations off, or for the
+    /// [`MORPH_MS`] on the glide curve, so neither jumps; at once with animations off, or for the
     /// same size (a new pin).
     fn morph(&self, was: bool, small: bool) -> Result<(), WinError> {
         let animate = self.look.get().animate && was != small;
         let diameter = |s: bool| if s { SMALL_BADGE_DIP.0 } else { BADGE_DIP.0 };
-        let curve = decelerate_curve(MORPH_MS as f64 / 1000.0);
+        let curve = glide_curve(MORPH_MS as f64 / 1000.0);
         let (pin, scale) = (self.pin.get(), self.scale.get());
         let origin = self.around().origin;
         let (ox, oy) = (origin.x as f32, origin.y as f32);
@@ -1710,6 +1725,8 @@ impl PinChrome {
         self.lifted.set(false);
         self.hint.set_now(0.0)?;
         let scale_to = |curve: Option<&CubicCurve>| -> Result<(), WinError> {
+            self.badge_scale_curve
+                .replace(curve.map(|c| (c.clone(), Instant::now())));
             let run = || -> windows::core::Result<()> {
                 // SAFETY: plain calls on live objects of one device; the animation is copied.
                 unsafe {
@@ -1744,10 +1761,12 @@ impl PinChrome {
         scale_to(Some(&delayed(open.lerp(BADGE_FROM, 1.0), late)))
     }
 
-    /// The pin lets the mouse through (`on`) or takes it again: its badge lands again, as
-    /// on a new pin, with the click-through glyph on its dimmed, still solid colour
-    /// ([`through_colours`]), or with the Pin glyph on the accent, over [`LIFT_MS`] on the open curve, played by the
-    /// compositor from the next commit (at once with animations off).
+    /// The pin lets the mouse through (`on`) or takes it again: its badge shows the
+    /// click-through glyph on its dimmed, still solid colour ([`through_colours`]), or the
+    /// Pin glyph on the accent. Its opacity and scale go on from what they show to their
+    /// rest over [`LIFT_MS`] on the open curve ([`badge_turn`]): one still landing lands on,
+    /// one at rest stays there (only a new pin's badge lands from [`BADGE_FROM`]). Played by
+    /// the compositor from the next commit; at once with animations off.
     pub fn click_through(&self, on: bool) -> Result<(), WinError> {
         if self.through.replace(on) == on {
             return Ok(());
@@ -1771,13 +1790,77 @@ impl PinChrome {
         };
         if !self.look.get().animate {
             self.badge.set_now(target)?;
+            self.badge_scale_curve.replace(None);
             return run(None).map_err(win("render: pin badge"));
         }
+        let scale_now = match self.badge_scale_curve.borrow().as_ref() {
+            Some((c, since)) => c.at(since.elapsed().as_secs_f64()),
+            None => 1.0,
+        };
+        let (alpha, scale) = badge_turn(self.badge.now(), scale_now, target);
         let open = open_curve(LIFT_MS as f64 / 1000.0);
-        self.badge.play(&self.device, open.lerp(0.0, target))?;
-        let scale = compositor_animation(&self.device, &open.lerp(BADGE_FROM, 1.0))
+        if let Some((from, to)) = alpha {
+            self.badge.play(&self.device, open.lerp(from, to))?;
+        }
+        let Some((from, to)) = scale else {
+            return Ok(());
+        };
+        let curve = open.lerp(from, to);
+        let animation =
+            compositor_animation(&self.device, &curve).map_err(win("render: pin badge"))?;
+        self.badge_scale_curve
+            .replace(Some((curve, Instant::now())));
+        run(Some(animation)).map_err(win("render: pin badge"))
+    }
+
+    /// Windows' "Animation effects" turned `on` or off while the pin shows: turned off,
+    /// every fade, the badge's landing and the badge's and button's change of size are at
+    /// their end from the next commit and later changes are at once; turned on, nothing replays. The compositor plays them, so no
+    /// frame was asked for either way.
+    pub fn set_animate(&self, on: bool) -> Result<(), WinError> {
+        let look = self.look.get();
+        if look.animate == on {
+            return Ok(());
+        }
+        self.look.set(ChromeLook {
+            animate: on,
+            ..look
+        });
+        if on {
+            return Ok(());
+        }
+        for f in [
+            &self.rest_fade,
+            &self.up_fade,
+            &self.glow_fade,
+            &self.lift_fade,
+            &self.badge,
+            &self.button,
+            &self.hot,
+            &self.pressed,
+            &self.label,
+            &self.hint,
+        ] {
+            if f.left().is_some() {
+                f.set_now(f.target.get())?;
+            }
+        }
+        // The size changing at the small-pin threshold ([`PinChrome::morph`]) rests at 1.
+        for scale in [&self.size_scale, &self.button_scale] {
+            // SAFETY: plain values into a live transform.
+            unsafe { scale.SetScaleX2(1.0).and_then(|()| scale.SetScaleY2(1.0)) }
+                .map_err(win("render: pin chrome size"))?;
+        }
+        if self.badge_scale_curve.replace(None).is_some() {
+            // SAFETY: plain values into a live transform.
+            unsafe {
+                self.badge_scale
+                    .SetScaleX2(1.0)
+                    .and_then(|()| self.badge_scale.SetScaleY2(1.0))
+            }
             .map_err(win("render: pin badge"))?;
-        run(Some(scale)).map_err(win("render: pin badge"))
+        }
+        Ok(())
     }
 
     /// Which of the badge's four looks shows ([`PinChrome::paint_rings`]): the large or
@@ -1827,12 +1910,18 @@ impl PinChrome {
     }
 
     /// The pin closes: the button, label and hint fade out with it, over
-    /// [`motion::FAST_MS`] evenly, as the frame does ([`PinLayer::fade_out`]); at
+    /// [`motion::MOVING_FADE_MS`] evenly, as the frame does ([`PinLayer::fade_out`]); at
     /// once with animations off.
     pub fn close(&self) -> Result<(), WinError> {
         let animate = self.look.get().animate;
         for f in [&self.button, &self.label, &self.hint] {
-            f.to(&self.device, 0.0, motion::FAST_MS, Ease::Linear, animate)?;
+            f.to(
+                &self.device,
+                0.0,
+                motion::MOVING_FADE_MS,
+                Ease::Linear,
+                animate,
+            )?;
         }
         Ok(())
     }
@@ -2391,11 +2480,24 @@ impl PinChrome {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
+    /// A click-through turn never lands the badge again from 1.35 times its size: at rest
+    /// it stays (no bounce, no fade from nothing); still landing, it goes on from what
+    /// shows.
+    #[test]
+    fn a_click_through_turn_goes_on_from_what_the_badge_shows() {
+        let target = badge_fade(true);
+        assert_eq!(badge_turn(1.0, 1.0, target), (None, None));
+        assert_eq!(
+            badge_turn(0.4, 1.2, target),
+            (Some((0.4, target)), Some((1.2, 1.0)))
+        );
+    }
+
     /// A hidden window for the compositor's tests, never shown; destroyed with the thread.
-    fn hidden_window() -> isize {
+    pub(crate) fn hidden_window() -> isize {
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
         };

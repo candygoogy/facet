@@ -16,14 +16,16 @@ use std::time::{Duration, Instant};
 use snip_geometry::design::{keycap, motion as table};
 use snip_geometry::{PointF, Rect, RectF, Size, dip_to_px};
 
+use super::motion::landed_left;
 use super::paint::{
     BAR_RADIUS_DIP, SHADOW_REACH_DIP, fade, glyph, keycap_style, keycap_width, paint_keycap,
     shadow_layers, theme,
 };
 use super::toast::{
-    HEIGHT_DIP as TOAST_HEIGHT_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOVE, TOAST_LEAVE, ToastKind,
+    HEIGHT_DIP as TOAST_HEIGHT_DIP, TOAST_ENTER_FADE, TOAST_ENTER_MOTION, TOAST_ENTER_MOVE,
+    TOAST_LEAVE, ToastKind,
 };
-use crate::easing::{decelerate, open};
+use crate::easing::{decelerate, glide};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, measure_width};
 
 /// Distance from the recorded monitor's top and right edges, in DIPs (matches `Toast`).
@@ -39,7 +41,8 @@ pub const GAME_HUD_LIVE_OPACITY: f32 = 0.90;
 /// Start pill label.
 const START_LABEL: &str = "Recording";
 
-/// Gentle entrance drop-in travel from above, in DIPs.
+/// Gentle entrance drop-in travel from above, in DIPs, aimed the table's landing past its
+/// place and stopping there, as every message that slides in ([`landed_left`]).
 const ENTER_TRAVEL_DIP: f32 = 10.0;
 
 /// Horizontal optical rhythm of expanded `40 DIP` pills (Fluent Mini-Bar).
@@ -554,7 +557,7 @@ impl GameHudClock {
     ///   [`GameHudPhase::Gone`] if already hidden or `!animate`).
     /// - Any visible outcome called from [`GameHudPhase::HiddenLive`] (or [`GameHudPhase::Idle`])
     ///   enters cleanly like `Toast`.
-    /// - Any visible outcome called while visible morphs smoothly (`250 ms` on `open()`) from
+    /// - Any visible outcome called while visible morphs smoothly (`250 ms` on `glide()`) from
     ///   its current rect/opacity into the outcome pill, cross-fading the dot into the `Toast`
     ///   status icon over `83 ms` and fading the outcome text in cleanly.
     pub fn finish(&mut self, outcome: GameHudOutcome, now: Instant) {
@@ -691,10 +694,12 @@ impl GameHudClock {
     pub fn needs_frame(&self, now: Instant) -> bool {
         let phase = self.phase(now);
         match phase {
-            GameHudPhase::Enter
-            | GameHudPhase::Collapse
+            // In place and faded in before the entrance's time is over: nothing moves on.
+            GameHudPhase::Enter | GameHudPhase::FinishEnter => {
+                self.entering(now) || self.pause_animating(now)
+            }
+            GameHudPhase::Collapse
             | GameHudPhase::StartLeave
-            | GameHudPhase::FinishEnter
             | GameHudPhase::FinishMorph
             | GameHudPhase::Leave => true,
             GameHudPhase::StartHold | GameHudPhase::Live => self.pause_animating(now),
@@ -702,6 +707,16 @@ impl GameHudClock {
             | GameHudPhase::HiddenLive
             | GameHudPhase::FinishHold
             | GameHudPhase::Gone => false,
+        }
+    }
+
+    /// Whether a message coming in still fades or drops at `now` ([`TOAST_ENTER_MOTION`]).
+    fn entering(&self, now: Instant) -> bool {
+        match self.state {
+            ClockState::Started { since } | ClockState::FinishEnter { since, .. } => {
+                now.saturating_duration_since(since) < TOAST_ENTER_MOTION
+            }
+            _ => false,
         }
     }
 
@@ -807,7 +822,7 @@ impl GameHudClock {
             let move_t = decelerate(share(elapsed, TOAST_ENTER_MOVE));
             return Some(GameHudFrame {
                 pill_rect: metrics.start_rect(),
-                offset_y: -metrics.enter_travel * (1.0 - move_t),
+                offset_y: -metrics.enter_travel * landed_left(move_t, ENTER_TRAVEL_DIP),
                 opacity: fade_t,
                 dot_alpha: 1.0,
                 status_icon_alpha: 0.0,
@@ -841,7 +856,7 @@ impl GameHudClock {
         if self.keep_dot {
             if after_hold < COLLAPSE_DURATION {
                 let t = share(after_hold, COLLAPSE_DURATION);
-                let e = open(t);
+                let e = glide(t);
                 let w = lerp(metrics.start_width, metrics.badge_size, e);
                 let h = lerp(metrics.pill_height, metrics.badge_size, e);
                 let content_alpha = (1.0 - share(after_hold, FASTER_DURATION)).clamp(0.0, 1.0);
@@ -946,7 +961,7 @@ impl GameHudClock {
             let move_t = decelerate(share(elapsed, TOAST_ENTER_MOVE));
             return Some(GameHudFrame {
                 pill_rect: metrics.outcome_rect(outcome),
-                offset_y: -metrics.enter_travel * (1.0 - move_t),
+                offset_y: -metrics.enter_travel * landed_left(move_t, ENTER_TRAVEL_DIP),
                 opacity: fade_t,
                 dot_alpha: 0.0,
                 status_icon_alpha: 1.0,
@@ -990,7 +1005,7 @@ impl GameHudClock {
 
         if elapsed < MORPH_DURATION {
             let t = share(elapsed, MORPH_DURATION);
-            let e = open(t);
+            let e = glide(t);
             let (from_w, from_h, from_icon_x) = from.shape.resolve(metrics);
             let to_w = metrics.outcome_width(outcome);
             let to_h = metrics.pill_height;
@@ -1063,7 +1078,7 @@ impl GameHudClock {
                     return Some(CapturedState {
                         shape: ShapeSource::Start,
                         opacity: fade_t,
-                        offset_share: 1.0 - move_t,
+                        offset_share: landed_left(move_t, ENTER_TRAVEL_DIP),
                         start_content_alpha: 1.0,
                         paused_blend,
                     });
@@ -1083,7 +1098,7 @@ impl GameHudClock {
                 let after_hold = after_enter - START_HOLD;
                 if self.keep_dot {
                     if after_hold < COLLAPSE_DURATION {
-                        let e = open(share(after_hold, COLLAPSE_DURATION));
+                        let e = glide(share(after_hold, COLLAPSE_DURATION));
                         let content_alpha =
                             (1.0 - share(after_hold, FASTER_DURATION)).clamp(0.0, 1.0);
                         Some(CapturedState {
@@ -1145,7 +1160,10 @@ impl GameHudClock {
                 let (opacity, offset_share) = if elapsed < ENTER_DURATION {
                     (
                         share(elapsed, TOAST_ENTER_FADE),
-                        1.0 - decelerate(share(elapsed, TOAST_ENTER_MOVE)),
+                        landed_left(
+                            decelerate(share(elapsed, TOAST_ENTER_MOVE)),
+                            ENTER_TRAVEL_DIP,
+                        ),
                     )
                 } else if elapsed < ENTER_DURATION + hold {
                     (1.0, 0.0)
@@ -1185,7 +1203,7 @@ impl GameHudClock {
                     return None;
                 }
                 if elapsed < MORPH_DURATION {
-                    let e = open(share(elapsed, MORPH_DURATION));
+                    let e = glide(share(elapsed, MORPH_DURATION));
                     let icon_t = share(elapsed, FASTER_DURATION);
                     Some(CapturedState {
                         shape: ShapeSource::Outcome(outcome),
@@ -1786,7 +1804,7 @@ mod tests {
         assert_eq!(clock.next_due(t0), None);
         assert!(!clock.is_gone(t0));
 
-        // Start -> Enter (250 ms move, 167 ms fade).
+        // Start -> Enter (its 250 ms, in place and faded in after 83).
         clock.start(t0);
         assert_eq!(clock.phase(t0), GameHudPhase::Enter);
         assert!(clock.needs_frame(t0));
@@ -1797,9 +1815,40 @@ mod tests {
         assert_eq!(f0.pill_rect, m.start_rect());
         assert_eq!(f0.start_content_alpha, 1.0);
 
-        let f_mid_enter = clock.snapshot(&m, t0 + ms(100)).unwrap();
-        assert!(f_mid_enter.opacity > 0.5 && f_mid_enter.opacity < 0.7);
-        assert!(f_mid_enter.offset_y < 0.0 && f_mid_enter.offset_y > -m.enter_travel);
+        let half = clock.snapshot(&m, t0 + ms(41)).unwrap();
+        assert!((half.opacity - 0.5).abs() < 0.01, "{half:?}");
+        let f_mid_enter = clock.snapshot(&m, t0 + ms(75)).unwrap();
+        assert!(f_mid_enter.opacity > 0.85 && f_mid_enter.opacity < 1.0);
+        // All there from the fade's end: no frames until the hold's end wakes it.
+        assert!(clock.needs_frame(t0 + ms(82)) && !clock.needs_frame(t0 + ms(83)));
+        assert_eq!(
+            clock.snapshot(&m, t0 + ms(83)),
+            clock.snapshot(&m, t0 + ENTER_DURATION)
+        );
+        assert_eq!(
+            clock.next_due(t0 + ms(83)),
+            Some(t0 + ENTER_DURATION + START_HOLD)
+        );
+        // The drop lands like the bars': aimed 5 DIPs past, in place by 70 ms at 60 and
+        // 240 Hz, never back up, and still there while the fade goes on.
+        assert_eq!(f_mid_enter.offset_y, 0.0);
+        for hz in [60u64, 240] {
+            let frame = Duration::from_nanos(1_000_000_000 / hz);
+            let mut last = -m.enter_travel;
+            let mut landed = None;
+            for n in 0..=(hz as u32 / 6) {
+                let y = clock.snapshot(&m, t0 + frame * n).unwrap().offset_y;
+                assert!(y >= last && y <= 0.0, "{hz} Hz frame {n}: {last} then {y}");
+                if y == 0.0 && landed.is_none() {
+                    landed = Some(frame * n);
+                }
+                last = y;
+            }
+            assert!(
+                landed.is_some_and(|d| d <= ms(70)),
+                "{hz} Hz: in place at {landed:?}"
+            );
+        }
 
         // StartHold (250..1750 ms): 0 Hz static with exact wake-up timer.
         let t_hold = t0 + ms(250);
@@ -1948,10 +1997,28 @@ mod tests {
         let m = measure_game_hud(monitor_1080p(), 100, &shortcut);
         let t0 = Instant::now();
 
+        // Finished at any frame of the entrance (60 and 240 Hz): the morph starts from the
+        // place and opacity shown, never from where the unlanded slide would be.
+        for hz in [60u64, 240] {
+            for n in 0..=hz as u32 / 4 {
+                let mut c = GameHudClock::new(true, true);
+                c.start(t0);
+                let at = t0 + Duration::from_nanos(1_000_000_000 / hz) * n;
+                let before = c.snapshot(&m, at).unwrap();
+                c.finish(GameHudOutcome::Copied, at);
+                let after = c.snapshot(&m, at).unwrap();
+                assert!(
+                    (after.offset_y - before.offset_y).abs() < 1e-3
+                        && (after.opacity - before.opacity).abs() < 1e-3,
+                    "{hz} Hz frame {n}: {before:?} then {after:?}"
+                );
+            }
+        }
+
         // 1. Early finish(TooShort) mid-Enter -> morphs smoothly, holds 3000 ms.
         let mut c1 = GameHudClock::new(true, true);
         c1.start(t0);
-        let t_early = t0 + ms(80);
+        let t_early = t0 + ms(30);
         let before = c1.snapshot(&m, t_early).unwrap();
         c1.finish(GameHudOutcome::TooShort, t_early);
         assert_eq!(c1.phase(t_early), GameHudPhase::FinishMorph);

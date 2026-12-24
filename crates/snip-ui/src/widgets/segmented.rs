@@ -4,7 +4,7 @@
 //! move the choice, as in WinUI.
 //!
 //! A new choice opens to show its name while the last one closes to its icon, and the
-//! thumb slides between them over the motion table's 250 ms (on the open curve: under way at
+//! thumb slides between them over the motion table's 250 ms (on the point-to-point curve: under way at
 //! once, a soft landing; a name shows only once its segment is mostly open), as the capture bar's
 //! Photo/Video pill. Every width is known before layout (the names are measured),
 //! so the fill never waits a frame for the layout to report where a segment went.
