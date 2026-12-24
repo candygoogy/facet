@@ -560,7 +560,8 @@ impl ScrollFlow {
             Step::Invalid => self.end(End::Early(Why::Changed)),
             Step::Limit => self.end(End::Limit),
             Step::Accepted(_) => {
-                self.pushed_at = Some(seen.position);
+                // By hand too, what is still missing here is looked at again.
+                self.pushed_at = (!pending).then_some(seen.position);
                 if self.frontier.is_none_or(|f| seen.position > f + 0.5) {
                     self.frontier = Some(seen.position);
                     self.lost = 0;

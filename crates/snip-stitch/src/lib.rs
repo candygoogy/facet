@@ -143,7 +143,8 @@ pub struct Stitcher {
     /// Report's position of the first frame's top, as the last report has it.
     base: Option<f64>,
     /// The base before the pixels contradicted a report. If that report was only from
-    /// another moment than its frame, this one still holds.
+    /// another moment than its frame, this one still holds. Kept until a frame shows it,
+    /// or until [`Self::accept_pending`].
     before: Option<f64>,
     last: Option<View>,
     /// The last view's offset, and the row of it from which the output shows it.
@@ -193,8 +194,16 @@ impl Stitcher {
         &self.pending
     }
 
-    /// After the load deadline, take pictures that are still blank as they are.
+    /// The last joined frame shows another place than its report. A window that is late with
+    /// its picture shows the reported place soon; a page that changed its length never does.
+    pub fn late(&self) -> bool {
+        self.before.is_some()
+    }
+
+    /// After the load deadline, take pictures that are still blank as they are, and the
+    /// place that the pixels show.
     pub fn accept_pending(&mut self) {
+        self.before = None;
         self.accepted_blank
             .extend(self.pending.drain(..).map(|(id, _)| id));
     }
@@ -292,10 +301,11 @@ impl Stitcher {
                 let by = |base: f64| (at - base).round() as i64 - self.off as i64;
                 let mut reported = by(base);
                 let mut d = None;
-                if let Some(before) = self.before.take() {
+                // A window that has caught up shows another picture than before.
+                if let Some(before) = self.before.filter(|_| old.cells != new.cells) {
                     d = self.near(old, &new, by(before)).ok();
                     if d.is_some() {
-                        (reported, self.base) = (by(before), Some(before));
+                        (reported, self.base, self.before) = (by(before), Some(before), None);
                     }
                 }
                 let Some(d) = d.or_else(|| self.place(old, &new, reported)) else {
@@ -307,7 +317,7 @@ impl Stitcher {
                     if far {
                         // The report's parts are not where this frame shows them.
                         new.parts.clear();
-                        self.before = self.base;
+                        self.before = self.before.or(self.base);
                     }
                     self.base = Some(at - off as f64);
                 }
@@ -678,8 +688,10 @@ impl Stitcher {
     /// Columns beside the page that no report names: everything in them stood still.
     fn sides(&self, old: &View, new: &View, d: usize) -> Vec<Cover> {
         let n = self.cells;
-        // Bars at the view's edges are no columns: the seam goes past them.
-        let inner = self.height / 8..self.height - self.height / 8;
+        // Bars at the view's edges are no columns: the seam goes past them. And only where
+        // the old view shows the page's own row too, one that stood still is told from one
+        // that looks like it: sections as tall as the step all look alike.
+        let inner = self.height / 8..(self.height - self.height / 8).min(self.height - d);
         // For every column, how much detail stood still; nothing where anything else did not.
         let mut count = vec![Some(0u32); n];
         for r in 0..self.height {
@@ -691,7 +703,7 @@ impl Stitcher {
                     && a & 1 == 1
                     && inner.contains(&r)
                 {
-                    let along = r + d < self.height && (a ^ old.cells[(r + d) * n + k]) <= 1;
+                    let along = (a ^ old.cells[(r + d) * n + k]) <= 1;
                     *stood += u32::from(!along);
                 }
             }

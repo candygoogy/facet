@@ -606,6 +606,7 @@ pub(crate) fn run(
                 let again = taken.as_ref().filter(|t| {
                     (t.position - sample.position).abs() < 0.5
                         && stitcher.pending_media().is_empty()
+                        && !stitcher.late()
                 });
                 // Above where the picture ends there is nothing to add and nothing is
                 // lost, wherever the user looks.
@@ -623,7 +624,8 @@ pub(crate) fn run(
                 // What the stitcher waits for now, this frame included. Only a picture
                 // that shows whole is worth waiting for in place; one that is cut off by
                 // the view's end needs the next frames, not time.
-                let blank = whole_and_blank(&stitcher, guide.as_ref(), height);
+                // A window that still shows an earlier place gets the same time to catch up.
+                let blank = whole_and_blank(&stitcher, guide.as_ref(), height) || stitcher.late();
                 if blank {
                     blank_since.get_or_insert(now);
                 } else {
@@ -668,7 +670,7 @@ pub(crate) fn run(
             Command::ScrollTo(target) => {
                 // The flow moves on with pictures still blank only when their time is
                 // over: what showed whole is taken as it is before it leaves the view.
-                if !stitcher.pending_media().is_empty() {
+                if !stitcher.pending_media().is_empty() || stitcher.late() {
                     stitcher.accept_pending();
                 }
                 match move_page(

@@ -848,6 +848,18 @@ fn rv_blank_image_is_kept_once_the_wait_expires() {
 }
 
 #[test]
+fn sections_as_tall_as_the_step_keep_their_edges() {
+    let mut sheet = Sheet::new(900, 240);
+    // The edges of the same cards in every section of 220 rows.
+    fill(&mut sheet.body, 144..W, 0..900, 250);
+    for y in (0..900).step_by(20).filter(|y| y % 220 < 180) {
+        fill(&mut sheet.body, 150..152, y..y + 14, 9);
+    }
+    let picture = sheet.run(&[0, 220, 440, 660], |_, _, _| {});
+    assert!(picture == sheet.body);
+}
+
+#[test]
 fn a_page_that_grows_in_the_middle_keeps_its_rows_in_order() {
     // From the second view on, a picture at rows 150 to 160 is 60 rows taller.
     let (old, more) = (Sheet::new(400, 200), page(W, 800));
@@ -893,6 +905,28 @@ fn a_report_from_another_moment_does_not_blank_the_page() {
         assert_eq!(s.push(&sheet.view(off), Some(g)), Step::Accepted(off));
     }
     assert!(s.finish().concat() == sheet.body);
+}
+
+#[test]
+fn a_window_late_with_its_picture_is_waited_for() {
+    let sheet = Sheet::new(800, 240);
+    let mut s = Stitcher::new(W, 240, 5000).expect("a stitcher");
+    for (shows, said, late) in [
+        (0, 0, false),
+        (80, 80, false),
+        // It stands still while the page has gone on.
+        (82, 160, true),
+        (82, 160, true),
+        (160, 160, false),
+        (240, 240, false),
+    ] {
+        assert_eq!(
+            s.push(&sheet.view(shows), Some(reading(said))),
+            Step::Accepted(shows)
+        );
+        assert_eq!(s.late(), late, "{shows} at {said}");
+    }
+    assert!(s.finish().concat() == sheet.body[..480 * W * 4]);
 }
 
 #[test]

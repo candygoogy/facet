@@ -53,6 +53,8 @@ struct Rolled {
     rebuilds: Option<Vec<(u64, bool)>>,
     /// What the page shows from a moment on, when it changes.
     then: Option<(Instant, Vec<u8>)>,
+    /// While the window is late with its picture, and the place it shows then.
+    stall: Option<(Range<Instant>, usize)>,
 }
 
 fn put(rows: &mut [u8], f: &Floating) {
@@ -135,6 +137,7 @@ impl Rolled {
             hand,
             rebuilds: None,
             then: None,
+            stall: None,
         }
     }
 
@@ -226,7 +229,14 @@ impl Page for Rolled {
         if let Some((_, body)) = self.then.take_if(|t| t.0 <= self.now.get()) {
             self.body = body;
         }
-        let (at, stop) = self.place();
+        let (mut at, stop) = self.place();
+        if let Some((_, stands)) = self
+            .stall
+            .as_ref()
+            .filter(|s| s.0.contains(&self.now.get()))
+        {
+            at = *stands;
+        }
         let mut frame = self.body[at * VW * 4..][..VH * VW * 4].to_vec();
         for p in self.on_page.iter().filter(|p| !p.media && p.repaints) {
             let (top, bottom) = (p.y.start as i32 - at as i32, p.y.end as i32 - at as i32);
@@ -302,9 +312,8 @@ fn roll(seed: usize, hand: Hand) -> Rolling {
         auto: hand.auto,
         max_height: page.limit as u32,
     };
-    let outcome = run(&mut page, &mut clock, &rx, options, &mut |e| match e {
-        ScrollEvent::Say(line) => lost |= line == HAND_LOST,
-        _ => {}
+    let outcome = run(&mut page, &mut clock, &rx, options, &mut |e| {
+        lost |= matches!(e, ScrollEvent::Say(line) if line == HAND_LOST);
     });
     let rows = outcome.picture.expect("a picture").bgra;
     let count = rows.len() / (VW * 4);
@@ -344,6 +353,34 @@ fn what_floats_over_a_page_never_costs_a_row_of_it() {
             }
         }
     }
+}
+
+/// The PC is busy: for over a second the window shows the place two rows after the last one,
+/// while the page reports that it has moved on, to its end.
+#[test]
+fn a_window_that_is_late_with_its_picture_costs_no_rows() {
+    let hand = Hand {
+        auto: true,
+        glide: 0,
+    };
+    let mut page = Rolled::new(0, hand);
+    page.floating.clear();
+    page.on_page.clear();
+    page.limit = 1000;
+    let ms = Duration::from_millis;
+    page.stall = Some((page.start + ms(300)..page.start + ms(1500), 2));
+    let mut clock = Fixed {
+        now: Rc::clone(&page.now),
+        script: Vec::new(),
+    };
+    let (_tx, rx) = channel();
+    let options = Options {
+        auto: true,
+        max_height: 1000,
+    };
+    let outcome = run(&mut page, &mut clock, &rx, options, &mut |_| {});
+    assert_eq!(outcome.end, End::Bottom);
+    assert!(outcome.picture.expect("a picture").bgra == page.body);
 }
 
 /// A list of eight rows of 30, each with a text and an avatar; `rows` says which stand in it.
