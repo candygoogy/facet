@@ -9795,7 +9795,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // Process ids are multiples of four, so this one is never in use.
-        let leftover = dir.join("~Screenshot.png.4294967293-0.facet-tmp");
+        let leftover = dir.join("~Screenshot.png.4294967292-0.facet-tmp");
         let file = std::fs::File::create(&leftover).unwrap();
         file.set_modified(std::time::SystemTime::now() - Duration::from_secs(7 * 60 * 60))
             .unwrap();
