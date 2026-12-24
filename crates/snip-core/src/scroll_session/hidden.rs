@@ -1358,6 +1358,73 @@ fn the_shield_takes_the_pointers_place_and_hands_a_wheel_turn_on() {
     assert_eq!(under(), shield.hwnd(), "up again when Facet scrolls again");
 }
 
+/// The call that times the exact route finds its part again under the picked point, on a
+/// thread of its own. The moment the run says that it has started, Facet's shield goes up
+/// over the part, and the point is the shield's from then on. So the run must not say so
+/// before that thread has found its part: here the shield goes up the moment the timing is
+/// handed over, as the window thread does on "started", and the answer must still come.
+/// (A lookup that comes too late finds Facet's own window: no answer, and a part that
+/// nothing else moves is left with no way to move at all. Which of the two comes first is
+/// chance here; `the_shield_waits_until_the_timing_has_its_part` decides it.)
+#[test]
+#[ignore = "hidden desktop: starts Edge and shows Facet's shield; run under hidden.exe"]
+fn the_timing_call_has_its_part_before_the_shield_goes_up() {
+    safe_desktop().expect("a hidden desktop");
+    // SAFETY: plain calls at the start of the test, on its own thread.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let edge = Edge::start("text", "1", "e2e-timing").expect("Edge with the test page");
+    let client = edge.client().expect("the window's client area");
+    let at = Point {
+        x: client.left + (client.width() / 2) as i32,
+        y: client.top + (client.height() / 2) as i32,
+    };
+    let reader = ScrollReader::new().expect("a reader");
+    let owner = part_at(&reader, at).expect("the page");
+    let (_never, controls) = channel::<Control>();
+    let began = Instant::now();
+    let timing = timing_for(at, owner.id, owner.pid, &controls).expect("not ended");
+    let handed = began.elapsed();
+    let shield = crate::scroll_shield_window::ScrollShield::new(client, || {}).expect("the shield");
+    shield.set(true);
+    let up = began.elapsed();
+    // The window thread goes on with its messages; the call itself takes two seconds.
+    let mut took = None;
+    let mut gone = false;
+    while began.elapsed() < Duration::from_secs(6) && took.is_none() && !gone {
+        let mut msg = MSG::default();
+        // SAFETY: the standard message loop of this thread's own windows.
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        match timing.recv_timeout(Duration::from_millis(10)) {
+            Ok(Timing::Took(d)) => took = Some(d),
+            Ok(Timing::Found) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => gone = true,
+        }
+    }
+    println!(
+        "timing: handed over after {} ms, the shield up after {} ms; the call took {took:?}, \
+         the thread gave up: {gone} (after {} ms)",
+        handed.as_millis(),
+        up.as_millis(),
+        began.elapsed().as_millis()
+    );
+    assert!(
+        took.is_some(),
+        "no answer: the timing thread found the shield instead of its part"
+    );
+    assert!(
+        reader.owner_at(at).is_none(),
+        "with the shield up the part is no longer found by its place"
+    );
+}
+
 /// The browser's visible top-level windows on this desktop that show one of our pages.
 fn page_windows() -> Vec<HWND> {
     unsafe extern "system" fn each(h: HWND, l: LPARAM) -> BOOL {

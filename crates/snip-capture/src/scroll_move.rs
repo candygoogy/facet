@@ -25,7 +25,7 @@
 //! [`Mover`] holds the choice and the step sizes and is pure; the Windows calls sit behind
 //! [`Wheel`] so tests drive it with a fake.
 
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Point, Rect};
@@ -396,10 +396,15 @@ impl Wheel for InputWheel {
 /// later. The request scrolls by "no amount" ([`ScrollReader::scroll_nothing`]): a page at
 /// rest stays where it is, but the call is no secret to it (see the module's notes), so it
 /// is made only for a part that nothing else moves ([`times_the_exact_route`]), where no
-/// move of Facet's can be under way when it arrives. It cannot be called back. Nothing
-/// arrives when the part under the point is no longer that part or the call fails: the
-/// percent route is then not taken.
-pub fn timed_scroll(point: Point, id: u64, pid: u32) -> Receiver<Duration> {
+/// move of Facet's can be under way when it arrives. It cannot be called back.
+///
+/// The thread finds the part again under `point`, and says so ([`Timing::Found`]) before it
+/// reads and calls. Whoever is about to put a window of its own over the point (the run's
+/// shield) waits for that word first: afterwards the point would be that window's, the part
+/// would not be found, and no answer would ever come. Nothing more arrives when the part
+/// under the point is not the picked one or the call fails: the percent route is then not
+/// taken.
+pub fn timed_scroll(point: Point, id: u64, pid: u32) -> Receiver<Timing> {
     let (tx, rx) = channel();
     // Without a thread there is no answer, and the percent route is not taken.
     let _ = std::thread::Builder::new()
@@ -407,8 +412,8 @@ pub fn timed_scroll(point: Point, id: u64, pid: u32) -> Receiver<Duration> {
         .spawn(move || {
             // SAFETY: COM for this new thread, left again below when it was entered.
             let entered = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
-            if let Some(took) = time_scroll(point, id, pid) {
-                let _ = tx.send(took);
+            if let Some(took) = time_scroll(point, id, pid, &tx) {
+                let _ = tx.send(Timing::Took(took));
             }
             if entered {
                 // SAFETY: pairs with the successful CoInitializeEx above; every COM object
@@ -419,14 +424,25 @@ pub fn timed_scroll(point: Point, id: u64, pid: u32) -> Receiver<Duration> {
     rx
 }
 
+/// What the timing thread tells, in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Timing {
+    /// It has found the picked part under the point. From here on it needs the point no
+    /// more.
+    Found,
+    /// How long the call took.
+    Took(Duration),
+}
+
 /// How long a request to scroll by nothing takes on the vertically scrollable part under
-/// `point`, when that is still the picked one.
-fn time_scroll(point: Point, id: u64, pid: u32) -> Option<Duration> {
+/// `point`, when that is still the picked one. `found` is told as soon as it is.
+fn time_scroll(point: Point, id: u64, pid: u32, found: &Sender<Timing>) -> Option<Duration> {
     let reader = ScrollReader::new().ok()?;
     let owner = reader.owner_at(point)?;
     if !same_part((owner.id, owner.pid), (id, pid)) {
         return None;
     }
+    let _ = found.send(Timing::Found);
     // The report builds what the provider needs; without it the first call measures that.
     reader.read(&owner, Instant::now() + READ_DEADLINE).ok()?;
     let start = Instant::now();

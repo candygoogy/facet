@@ -6,13 +6,13 @@
 //! real screen ([`LivePage`]). Never a wrong picture: every doubt ends the run early with the
 //! rows joined so far, and the reason goes with them.
 
-use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
 use snip_capture::scroll_frames::MonitorFrames;
 use snip_capture::scroll_move::{
-    MessageWheel, MoveError, Mover, PartWindow, Percent, Plan, Routes, Wheel, choose, timed_scroll,
-    times_the_exact_route,
+    MessageWheel, MoveError, Mover, PartWindow, Percent, Plan, Routes, Timing, Wheel, choose,
+    timed_scroll, times_the_exact_route,
 };
 use snip_capture::scroll_report::{ReportError, ScrollOwner, ScrollReader, ScrollReport};
 use snip_geometry::{Bitmap, Monitor, Point, Rect, Size};
@@ -839,7 +839,7 @@ struct LivePage<F> {
     window: Option<PartWindow>,
     percent: Percent,
     /// The call that times the exact route, while it has not returned.
-    timing: Option<Receiver<Duration>>,
+    timing: Option<Receiver<Timing>>,
 }
 
 impl<F: FrameSource> Page for LivePage<F> {
@@ -865,7 +865,9 @@ impl<F: FrameSource> Page for LivePage<F> {
     fn routes(&mut self) -> Routes {
         if let Some(timing) = &self.timing {
             match timing.try_recv() {
-                Ok(took) => {
+                // Heard already, before the run said that it had started.
+                Ok(Timing::Found) => {}
+                Ok(Timing::Took(took)) => {
                     info!(
                         ms = took.as_millis() as u64,
                         "scroll: the exact route timed"
@@ -875,11 +877,11 @@ impl<F: FrameSource> Page for LivePage<F> {
                 }
                 // The call failed, or the part under the point was not the picked one:
                 // the exact route is not taken.
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err(TryRecvError::Disconnected) => {
                     self.percent = Percent::Took(Duration::MAX);
                     self.timing = None;
                 }
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(TryRecvError::Empty) => {}
             }
         }
         Routes {
@@ -955,6 +957,44 @@ pub(crate) fn wheel_points(part: Rect, middle: Point, scale_percent: u32) -> [Po
         },
         middle,
     ]
+}
+
+/// The longest the start waits for the timing thread to find its part, and how often it
+/// listens for Esc meanwhile.
+const FOUND_WAIT: Duration = Duration::from_secs(1);
+const FOUND_GAP: Duration = Duration::from_millis(25);
+
+/// Starts the call that times the exact route for the part `id` of process `pid` under
+/// `point` ([`timed_scroll`]). `None` when the run was ended meanwhile.
+fn timing_for(
+    point: Point,
+    id: u64,
+    pid: u32,
+    controls: &Receiver<Control>,
+) -> Option<Receiver<Timing>> {
+    let timing = timed_scroll(point, id, pid);
+    part_found(&timing, controls).then_some(timing)
+}
+
+/// Waits until the timing thread needs the picked point no more, which is when the run may
+/// say that it has started and the shield goes up over that point. A thread that gave up or
+/// stays silent for [`FOUND_WAIT`] is waited for no longer. `false` when the run was ended
+/// meanwhile.
+fn part_found(timing: &Receiver<Timing>, controls: &Receiver<Control>) -> bool {
+    let began = Instant::now();
+    while began.elapsed() < FOUND_WAIT {
+        match timing.recv_timeout(FOUND_GAP) {
+            Ok(_) | Err(RecvTimeoutError::Disconnected) => return true,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        match controls.try_recv() {
+            Err(TryRecvError::Empty) | Ok(Control::ToggleAuto | Control::UserScrolled) => {}
+            Ok(Control::Cancel | Control::Done | Control::Halt)
+            | Err(TryRecvError::Disconnected) => return false,
+        }
+    }
+    info!("scroll: the timing has not found its part in time");
+    true
 }
 
 /// The rectangle to capture: the scrolled part cut to the picked `zone`, without the
@@ -1143,8 +1183,18 @@ fn live_with<F: FrameSource>(
     // here, so that by the first move the run knows whether the exact route is fast. That
     // call cannot be called back: should the run end or the user take the page within its
     // two seconds, it still arrives (it moves nothing on a page at rest).
-    let timing =
-        times_the_exact_route(wheels.len()).then(|| timed_scroll(point, owner.id, owner.pid));
+    let timing = if times_the_exact_route(wheels.len()) {
+        let Some(timing) = timing_for(point, owner.id, owner.pid, controls) else {
+            return Outcome {
+                end: End::Cancelled,
+                picture: None,
+                says: None,
+            };
+        };
+        Some(timing)
+    } else {
+        None
+    };
     let mut page = LivePage {
         reader,
         owner,

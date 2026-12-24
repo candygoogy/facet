@@ -1213,3 +1213,40 @@ fn a_picture_that_does_not_fit_in_memory_keeps_its_first_rows() {
     let (none, short) = picture_with(one, 2, |_, _| false);
     assert!(none.is_none() && short);
 }
+
+/// The timing thread looks its part up by the picked point, and Facet's shield takes that
+/// point the moment the run has started. A lookup slower than the shield finds the shield
+/// and gives no answer, so the start waits for it.
+#[test]
+fn the_shield_waits_until_the_timing_has_its_part() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let shield = std::sync::Arc::new(AtomicBool::new(false));
+    let (tx, timing) = channel();
+    let (_open, controls) = channel();
+    let up = std::sync::Arc::clone(&shield);
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(100));
+        if !up.load(Ordering::SeqCst) {
+            let _ = tx.send(Timing::Found);
+            let _ = tx.send(Timing::Took(Duration::from_millis(5)));
+        }
+    });
+    assert!(part_found(&timing, &controls), "nobody ended the run");
+    shield.store(true, Ordering::SeqCst);
+    assert_eq!(
+        timing.recv_timeout(Duration::from_secs(5)),
+        Ok(Timing::Took(Duration::from_millis(5))),
+        "the timing thread found the shield"
+    );
+}
+
+/// The wait for the timing thread hears Esc, and a thread that gave up ends it.
+#[test]
+fn the_wait_for_the_timing_ends_with_esc_or_with_its_thread() {
+    let (tx, timing) = channel::<Timing>();
+    let (user, controls) = channel();
+    user.send(Control::Cancel).unwrap();
+    assert!(!part_found(&timing, &controls), "Esc was not heard");
+    drop(tx);
+    assert!(part_found(&timing, &controls), "the run goes on without it");
+}
