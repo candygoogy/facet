@@ -7,12 +7,12 @@
 
 use crate::common::{centre, default_accent, ids, inside, paint_offscreen, rect};
 use snip_draw::{Tool, default_style};
-use snip_geometry::{Point, PointF, Rect, RectF, Size};
+use snip_geometry::{Point, PointF, Rect, RectF, Size, dip_to_px};
 use snip_render::{
-    Backend, Bar, ControlId, ControlState, FlyoutKind, Motion, RecordAction, Renderer,
-    TextMenuItem, TextTools, ToolbarKind, ViewTransform, WordLines, assert_picture, chip_tooltip,
-    flyout, markup_toolbar, paint_bar, paint_chip, paint_flyout, paint_text_layer, qr_chip,
-    text_menu, tooltip_for,
+    Backend, Bar, ControlId, ControlState, FlyoutKind, Motion, RecordAction, Renderer, TextAlign,
+    TextMenuItem, TextStyle, TextTools, ToolbarKind, UI_FONT, ViewTransform, WordLines,
+    assert_picture, chip_tooltip, flyout, markup_toolbar, paint_bar, paint_chip, paint_flyout,
+    paint_text_layer, qr_chip, text_menu, tooltip_for,
 };
 use snip_text::{Line, QrKind, Recognised, Word, WordIndex, qr_label};
 
@@ -269,6 +269,88 @@ fn qr_chip_copy_has_its_tooltip_and_the_primary_s_height() {
     assert!(inside(tip.rect, bounds));
     assert_eq!(chip_tooltip(&chip, ControlId::QrPrimary(3), bounds), None);
     assert_eq!(chip_tooltip(&chip, ControlId::QrCopy(0), bounds), None);
+}
+
+/// How wide `text` is drawn in a chip at `scale` percent, in pixels.
+fn drawn_width(r: &Renderer, text: &str, scale: u32) -> f32 {
+    let style = TextStyle {
+        family: UI_FONT,
+        size: dip_to_px(14.0, scale) as f32,
+        weight: 400,
+        align: TextAlign::Start,
+    };
+    let mut width = 0.0;
+    paint_offscreen(r, Size { w: 8, h: 8 }, |p| {
+        width = p.text_width(text, &style)
+    });
+    width
+}
+
+/// What says where a chip's button leads is never cut, at any scale: a link's whole host, an
+/// email's whole domain and a phone number have the room they are drawn in, whichever
+/// characters they are made of.
+#[test]
+fn what_a_chip_opens_is_never_cut() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let bounds = rect(0, 0, 8000, 1000);
+    let code = rect(3000, 100, 3100, 200);
+    let mut cases = vec![
+        (
+            "mailto:support@accounts.example.com.session-verify.evil.example".to_owned(),
+            QrKind::Email,
+        ),
+        (
+            format!("mailto:{}@mail.example", "long.name.".repeat(12) + "x"),
+            QrKind::Email,
+        ),
+        (
+            "tel:(555) 010-9999-(555)-010-9999".to_owned(),
+            QrKind::Phone,
+        ),
+    ];
+    for c in ('a'..='z').chain('0'..='9').chain(['-', '_']) {
+        let host = format!("{}.example", c.to_string().repeat(60));
+        cases.push((format!("https://{host}/path"), QrKind::Link));
+        cases.push((format!("mailto:anna@{host}"), QrKind::Email));
+    }
+    for (text, kind) in cases {
+        let target = snip_text::qr_target(&text);
+        assert_eq!(target.kind, kind, "{text}");
+        for scale in [100, 125, 150, 175, 250] {
+            let px = |dip: f32| dip_to_px(dip, scale);
+            let c = qr_chip(code, bounds, scale, target.label.clone(), kind, 0);
+            // The label's box: after the glyph, up to the space before the button.
+            let room = c.primary.as_ref().unwrap().rect.left
+                - px(12.0)
+                - (c.rect.left + px(12.0) + px(16.0) + px(8.0));
+            let must_show = match kind {
+                // Up to the path, of which as much shows as fits.
+                QrKind::Link => &c.label[..text.len() - "/path".len()],
+                _ => c.label.as_str(),
+            };
+            let drawn = drawn_width(&r, must_show, scale);
+            assert!(
+                drawn <= room as f32,
+                "{must_show} at {scale} %: {drawn} px drawn in {room}"
+            );
+            if kind == QrKind::Email {
+                let domain = &target.label[target.label.rfind('@').unwrap()..];
+                assert!(c.label.ends_with(domain), "{:?} loses {domain}", c.label);
+                assert!(c.label.chars().count() <= target.label.chars().count());
+            }
+        }
+    }
+    // Only the part before the domain is cut, and says so; a short address is whole.
+    let label = |text: &str| {
+        let t = snip_text::qr_target(text);
+        qr_chip(code, bounds, 100, t.label, t.kind, 0).label
+    };
+    let long = label(&format!("mailto:{}@mail.example", "n".repeat(60)));
+    assert!(
+        long.starts_with("nnnn") && long.ends_with("…@mail.example"),
+        "{long}"
+    );
+    assert_eq!(label("mailto:anna@example.com"), "anna@example.com");
 }
 
 #[test]
