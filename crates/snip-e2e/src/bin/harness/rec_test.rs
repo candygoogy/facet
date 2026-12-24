@@ -1,7 +1,7 @@
 //! `harness rec-test` records the animated test
 //! pattern and reads each clip back with `snip_media::inspect`.
 //!
-//! Four recordings, each over a pattern of its own (`pattern.exe --video`, the still pattern
+//! Four recordings (`--only <name,...>`: some of them), each over a pattern of its own (`pattern.exe --video`, the still pattern
 //! on every monitor under it): the primary monitor full screen at 60 frames a second; the
 //! same at 30 (the pattern's stripe two frames long); a 1920 by 1080 zone at 60 (the animated
 //! window's client area); and a kill test, where the helper is ended at second 20 of a 30 s
@@ -122,6 +122,13 @@ fn runs(args: &Args, lines: &mut Vec<String>) -> Result<bool, String> {
              Run `cargo xtask rec-test` from your own terminal for numbers that count."
         );
     }
+    if chosen(&args.only).is_empty() {
+        let names: Vec<String> = chosen(&[]).into_iter().map(case_name).collect();
+        return Err(format!(
+            "--only matches no recording; they are: {}",
+            names.join(", ")
+        ));
+    }
     say(lines, sys::header());
     let refresh = primary_refresh_hz();
     let per_frame = default_interval(refresh);
@@ -146,7 +153,7 @@ fn runs(args: &Args, lines: &mut Vec<String>) -> Result<bool, String> {
     let pid = snip.pid();
     // The three recordings, then the kill test (`None`). A pattern kept on the screen ends
     // the run at once: no more cases, no key presses.
-    let cases = RecCase::ALL.map(Some).into_iter().chain([None]);
+    let cases = chosen(&args.only);
     let ran = run_until_halted(
         &ctx.halt,
         cases,
@@ -394,6 +401,26 @@ fn format_helper_timing(
     )
 }
 
+/// The recordings whose names contain one of `only` (`-` stands for a space), all without:
+/// the three of [`RecCase::ALL`], then the kill test (`None`).
+fn chosen(only: &[String]) -> Vec<Option<RecCase>> {
+    RecCase::ALL
+        .map(Some)
+        .into_iter()
+        .chain([None])
+        .filter(|&case| {
+            only.is_empty()
+                || only
+                    .iter()
+                    .any(|o| case_name(case).contains(&o.replace('-', " ").to_lowercase()))
+        })
+        .collect()
+}
+
+fn case_name(case: Option<RecCase>) -> String {
+    case.map_or_else(kill_name, |c| c.name().to_owned())
+}
+
 fn kill_name() -> String {
     format!(
         "kill test (helper ended at second {} of 30)",
@@ -435,6 +462,21 @@ fn kill_case(ctx: &Ctx, pid: u32) -> Result<(Vec<String>, bool), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_chooses_recordings_by_name_and_none_chooses_all() {
+        let pick =
+            |only: &[&str]| chosen(&only.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>());
+        let (full60, full30, zone) = (
+            Some(RecCase::Full60),
+            Some(RecCase::Full30),
+            Some(RecCase::Zone60),
+        );
+        assert_eq!(pick(&[]), [full60, full30, zone, None]);
+        assert_eq!(pick(&["full-screen-at-60", "zone"]), [full60, zone]);
+        assert_eq!(pick(&["kill"]), [None]);
+        assert_eq!(pick(&["window"]), []);
+    }
 
     #[test]
     fn helper_timing_line_extracts_reuse_and_stop_fields() {
