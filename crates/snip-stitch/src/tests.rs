@@ -868,6 +868,11 @@ fn generated(scale: usize, bits: usize, steps: &[usize]) -> (bool, usize) {
         fixed[0].y = px(13) as i32..h as i32 + i32::from(scale == 6);
         fixed.push(part(10, 2..8, 14..20, true));
     }
+    let shadow = bits & 2048 != 0;
+    let icons = bits & 4096 != 0;
+    if icons {
+        moving.push(part(11, 5..14, 244..255, true));
+    }
     for i in 0..13 {
         let y = 4 + i * 20;
         moving.push(part(100 + i as u64, 21..48, y..y + 15, false));
@@ -889,6 +894,21 @@ fn generated(scale: usize, bits: usize, steps: &[usize]) -> (bool, usize) {
     for p in &moving {
         paint(&mut body, p);
     }
+    if shadow {
+        for row in body.chunks_exact_mut(stride) {
+            row[px(32) * 4..].fill(240);
+        }
+    }
+    let paint_bubble = |buf: &mut [u8]| {
+        if shadow {
+            for y in px(68)..px(72) {
+                let radius = y - px(68) + 1;
+                let x = px(42) - radius..px(42) + radius;
+                buf[y * stride + x.start * 4..y * stride + x.end * 4].fill(240 - radius as u8);
+            }
+        }
+        paint(buf, &bubble);
+    };
     let decorate = |buf: &mut [u8]| {
         for p in &fixed {
             if p.id != 1 {
@@ -910,7 +930,7 @@ fn generated(scale: usize, bits: usize, steps: &[usize]) -> (bool, usize) {
         g.extent = (total - h) as f64;
         g.parts = fixed.clone();
         if floating(off) {
-            paint(&mut frame, &bubble);
+            paint_bubble(&mut frame);
             g.parts.push(bubble.clone());
         }
         for p in &moving {
@@ -941,8 +961,8 @@ fn generated(scale: usize, bits: usize, steps: &[usize]) -> (bool, usize) {
         i += 1;
     };
     let (rows, cut) = stitch.finish_with_cut();
-    if !rows.is_empty() && floating(rows.len() - h) {
-        paint(&mut truth[(rows.len() - h) * stride..], &bubble);
+    if !rows.is_empty() && floating(rows.len() + cut - h) {
+        paint_bubble(&mut truth[(rows.len() + cut - h) * stride..]);
     }
     let expected = total - if footer { px(12) } else { 0 };
     for (y, r) in rows.iter().enumerate() {
@@ -1101,4 +1121,168 @@ fn clipping_never_hides_a_conflict_beside_or_below_the_box() {
         }
         assert!(stitch.finish().is_empty());
     }
+}
+
+#[test]
+fn generated_shadows_and_footer_icons() {
+    let mut counts = [0; 3];
+    let mut verified = 0;
+    for scale in [4, 5, 6, 8] {
+        for (case, bits) in [2048, 4096, 2048 | 4096].into_iter().enumerate() {
+            for steps in [&[23][..], &[9, 30, 17, 27], &[27], &[28, 21, 12]] {
+                let (complete, n) = generated(scale, bits | 128, steps);
+                counts[case] += usize::from(complete);
+                verified += n;
+            }
+        }
+    }
+    println!("shadow, icons, both per 16 layouts {counts:?}, {verified} rows verified");
+    assert_eq!(counts, [16; 3]);
+}
+
+fn bubble_frame(off: usize) -> (Vec<u8>, Guide) {
+    let mut f = page(48, 240)[off * 192..(off + 80) * 192].to_vec();
+    let mut g = reading(off);
+    for row in &mut f.as_chunks_mut::<192>().0[60..70] {
+        row[38 * 4..46 * 4].fill(9);
+    }
+    g.parts.push(Part {
+        id: 1,
+        x: 38..46,
+        y: 60..70,
+        media: true,
+    });
+    (f, g)
+}
+
+#[test]
+fn an_icon_beside_a_bubble_may_load_but_a_covered_one_must_wait() {
+    for (left, solid) in [(4, false), (4, true), (36, false)] {
+        let Some(mut stitch) = Stitcher::new(48, 80, 240) else {
+            unreachable!()
+        };
+        let mut expected = Vec::new();
+        for off in [0, 27] {
+            let (mut f, mut g) = bubble_frame(off);
+            // The first exposure is incomplete. Only the second has the loaded picture.
+            let y = 45 + 27 - off..72 + 27 - off;
+            for r in y.start..y.end.min(80) {
+                if left == 4 {
+                    f[r * 192 + 16..r * 192 + 48].fill(if solid { 42 } else { r as u8 });
+                }
+            }
+            g.parts.push(Part {
+                id: 2,
+                x: left..left + 8,
+                y: y.start as i32..y.end as i32,
+                media: true,
+            });
+            assert_eq!(stitch.push(&f, Some(g)), Step::Accepted(off));
+            if off != 0 {
+                assert_eq!(stitch.pending_media().is_empty(), left == 4 && !solid);
+                expected = page(48, off);
+                expected.extend_from_slice(&f);
+            }
+        }
+        stitch.accept_pending();
+        assert_eq!(stitch.pending_media().is_empty(), left == 4);
+        let (rows, cut) = stitch.finish_with_cut();
+        assert_eq!(cut, if left == 4 { 0 } else { 35 });
+        assert!(rows.concat() == expected[..rows.len() * 192]);
+    }
+}
+
+#[test]
+fn a_new_bubble_cannot_split_a_box_leaving_the_top() {
+    let Some(mut stitch) = Stitcher::new(48, 80, 240) else {
+        unreachable!()
+    };
+    for off in [0, 24] {
+        let (mut f, mut g) = bubble_frame(off);
+        for y in 4_usize.saturating_sub(off)..75 - off {
+            f[y * 192 + 8..y * 192 + 136].fill(100 + off as u8);
+        }
+        g.parts.push(Part {
+            id: 5,
+            x: 2..34,
+            y: 4 - off as i32..76 - off as i32,
+            media: false,
+        });
+        assert_eq!(
+            stitch.push(&f, Some(g)),
+            if off == 0 {
+                Step::Accepted(0)
+            } else {
+                Step::Lost
+            }
+        );
+    }
+    assert!(stitch.finish().is_empty());
+}
+
+#[test]
+fn a_shadow_cannot_hide_a_contradiction() {
+    for x in [1, 31, 40] {
+        let Some(mut stitch) = Stitcher::new(48, 80, 240) else {
+            unreachable!()
+        };
+        for off in [0, 24] {
+            let (mut f, g) = bubble_frame(off);
+            for (r, row) in f.as_chunks_mut::<192>().0.iter_mut().enumerate() {
+                if r < 60 {
+                    row[28 * 4..].fill(250);
+                }
+                if (54..60).contains(&r) {
+                    row[36 * 4..47 * 4].fill(180);
+                }
+            }
+            if off != 0 {
+                f[(56 - off) * 192 + x * 4] ^= 1;
+            }
+            assert_eq!(
+                stitch.push(&f, Some(g)),
+                if off == 0 {
+                    Step::Accepted(0)
+                } else {
+                    Step::Lost
+                }
+            );
+        }
+        assert!(stitch.finish().is_empty());
+    }
+}
+
+#[test]
+fn neither_a_long_step_nor_an_image_can_repaint_a_clipped_box() {
+    let mut accepted = Vec::new();
+    for bottom in [70, 90] {
+        let Some(mut stitch) = Stitcher::new(48, 80, 240) else {
+            unreachable!()
+        };
+        for off in [0, 40] {
+            let mut f = page(48, 240)[off * 192..(off + 80) * 192].to_vec();
+            let mut g = reading(off);
+            g.parts.push(Part {
+                id: 1,
+                x: 2..30,
+                y: 30 - off as i32..bottom - off as i32,
+                media: false,
+            });
+            if bottom == 70 {
+                g.parts.push(Part {
+                    id: 2,
+                    x: 3..16,
+                    y: 55 - off as i32..75 - off as i32,
+                    media: true,
+                });
+            }
+            if off != 0 {
+                f[(bottom as usize - off - 3) * 192 + 16] ^= 1;
+                accepted.push(stitch.push(&f, Some(g)));
+            } else {
+                assert_eq!(stitch.push(&f, Some(g)), Step::Accepted(0));
+            }
+        }
+    }
+    assert_eq!(accepted, [Step::Lost; 2]);
 }

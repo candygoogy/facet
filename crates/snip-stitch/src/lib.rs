@@ -86,7 +86,9 @@ struct Band {
     top: usize,
     bottom: usize,
     sides: Vec<(Range<usize>, usize)>,
-    media: Vec<(Range<usize>, Range<i32>)>,
+    media: Vec<Part>,
+    // End of the visible page before reserving space for floating pictures.
+    media_bottom: usize,
     // Entirely in the overlap, kept from the preceding complete exposure.
     outgoing: Vec<Part>,
     // Media proven stationary since the first exposure, never replacement sources.
@@ -123,12 +125,28 @@ impl Band {
         self.fixed.iter().chain(&self.trailing).any(|p| p.id == id)
     }
 
+    // A picture beside a lower overlay can be fully visible even though
+    // some of its rows will be replaced on the next scroll.
+    fn complete(&self, p: &Part) -> bool {
+        p.y.start >= self.top as i32
+            && (p.y.end <= self.bottom as i32
+                || (!self.trailing.is_empty()
+                    && p.y.end <= self.media_bottom as i32
+                    && !self.trailing.iter().any(|q| {
+                        p.x.start < q.x.end
+                            && q.x.start < p.x.end
+                            && p.y.start < q.y.end
+                            && q.y.start < p.y.end
+                    })))
+    }
+
     fn plain(height: usize) -> Self {
         Self {
             top: 0,
             bottom: height,
             sides: Vec::new(),
             media: Vec::new(),
+            media_bottom: height,
             outgoing: Vec::new(),
             fixed: Vec::new(),
             trailing: Vec::new(),
@@ -181,12 +199,10 @@ impl Stitcher {
     /// A box that has never been fully visible cannot be accepted this way.
     pub fn accept_pending(&mut self) {
         let Some(g) = &self.anchor else { return };
-        let bottom = self.previous.bottom as i32;
         self.pending.retain(|&(id, y)| {
-            if g.parts
-                .iter()
-                .any(|p| p.id == id && p.y.end <= bottom && y + p.y.len() <= self.rows.len())
-            {
+            if g.parts.iter().any(|p| {
+                p.id == id && self.previous.complete(p) && y + p.y.len() <= self.rows.len()
+            }) {
                 self.accepted_blank.push(id);
                 false
             } else {
@@ -345,6 +361,12 @@ impl Stitcher {
                 self.verify_edges(last, pixels, &mut band, d);
                 check = self.compare(last, pixels, &band, d);
             }
+            if let Err(row) = check
+                && self.shadow(last, pixels, &band, d, row - last)
+            {
+                band.bottom = row - last;
+                check = self.compare(last, pixels, &band, d);
+            }
             match check {
                 Ok(true) if found.is_some() => return Step::Lost,
                 Ok(true) => found = Some((d, band)),
@@ -372,6 +394,11 @@ impl Stitcher {
         // has already disappeared, only an earlier exposure can supply it.
         // The first pair can also reveal a previously unknown footer.
         if let (Some(old), Some(new)) = (&self.anchor, &guide) {
+            // The first observation of a bubble can move the cut up.
+            // Neither that cut nor a media refresh may split a clipped box.
+            if !self.preserves_boxes(old, new, pixels, &band, d) {
+                return Step::Lost;
+            }
             let missing = new.parts.iter().filter(|p| {
                 p.media
                     && !band.is_fixed(p.id)
@@ -446,10 +473,9 @@ impl Stitcher {
         }
         // A whole moving exposure may neither contain a fixed overlay nor
         // replace its first copy in the output.
-        for (x, y) in &band.media {
-            if y.start < band.top as i32 || y.end > band.bottom as i32 {
-                continue;
-            }
+        for media in band.media.iter().filter(|p| band.complete(p)) {
+            let y = &media.y;
+            let x = self.span(media);
             let start = off + y.start as usize;
             let stop = off + y.end as usize;
             if (band.first_footer && start < self.height && stop > band.bottom)
@@ -495,11 +521,10 @@ impl Stitcher {
                 }
             }
         }
-        for (x, y) in &band.media {
-            if y.start >= band.top as i32
-                && y.end <= band.bottom as i32
-                && off + y.end as usize <= end
-            {
+        for media in band.media.iter().filter(|p| band.complete(p)) {
+            let y = &media.y;
+            let x = self.span(media);
+            if off + y.end as usize <= end {
                 for r in y.clone().map(|v| v as usize) {
                     self.rows[off + r][x.clone()]
                         .copy_from_slice(&pixels[r * stride + x.start..r * stride + x.end]);
@@ -516,6 +541,119 @@ impl Stitcher {
         } else {
             Step::Accepted(off)
         }
+    }
+
+    fn preserves_boxes(
+        &self,
+        old: &Guide,
+        new: &Guide,
+        pixels: &[u8],
+        band: &Band,
+        d: usize,
+    ) -> bool {
+        let stride = self.width * 4;
+        let off = self.rows.len() - self.height + d;
+        for p in &new.parts {
+            if p.media || p.y.start > 0 || p.y.end <= 0 {
+                continue;
+            }
+            let retained = band.outgoing.iter().any(|a| a.id == p.id);
+            // Wider wrappers extend outside the capture and can never
+            // supply an entire box. They still undergo normal pixel checks.
+            if !retained
+                && (p.y.start == 0
+                    || p.x.start < 0
+                    || p.x.end > self.width as i32
+                    || p.y.len() > self.height)
+            {
+                continue;
+            }
+            let Some(q) = old.parts.iter().find(|q| q.id == p.id) else {
+                continue;
+            };
+            if !retained
+                && (p.y == q.y || (i64::from(q.y.end) - i64::from(p.y.end) - d as i64).abs() > 1)
+            {
+                continue;
+            }
+            if (retained && q.y.end >= band.bottom as i32) || p.y.end as usize > band.bottom - d {
+                return false;
+            }
+            let x = self.span(p);
+            for m in band.media.iter().filter(|m| band.complete(m)) {
+                let mx = self.span(m);
+                let shared = mx.start.max(x.start)..mx.end.min(x.end);
+                if shared.is_empty() {
+                    continue;
+                }
+                for r in m.y.start as usize..m.y.end.min(p.y.end) as usize {
+                    if self.rows[off + r][shared.clone()]
+                        != pixels[r * stride + shared.start..r * stride + shared.end]
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    // Only extend the tail over a connected, stationary shadow on a
+    // flat background. Every newly revealed pixel must match that
+    // background. Everything beside the shadow must scroll exactly.
+    fn shadow(&self, last: usize, pixels: &[u8], band: &Band, d: usize, from: usize) -> bool {
+        let Some(p) = band
+            .trailing
+            .iter()
+            .find(|p| p.y.start as usize == band.bottom)
+        else {
+            return false;
+        };
+        if d == 0
+            || from <= d + band.top
+            || band.bottom - from > p.y.len()
+            || band.fixed.iter().any(|q| q.y.end as usize > from - d)
+        {
+            return false;
+        }
+        let stride = self.width * 4;
+        let row = |r: usize| &pixels[r * stride..(r + 1) * stride];
+        let image = self.span(p);
+        let pad = p.y.len() * 4;
+        let area = image.start.saturating_sub(pad)..(image.end + pad).min(stride);
+        let above = &self.rows[last + from - 1][area.clone()];
+        let bg = &above[..4];
+        if !above.as_chunks::<4>().0.iter().all(|px| px == bg) {
+            return false;
+        }
+        let mut attached = image;
+        for r in (from..band.bottom).rev() {
+            let old = &self.rows[last + r];
+            let scroll = row(r - d);
+            if old[..area.start] != scroll[..area.start]
+                || old[area.end..] != scroll[area.end..]
+                || old[area.clone()] != row(r)[area.clone()]
+                || (r - d < from
+                    && !scroll[area.clone()]
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|px| px == bg))
+            {
+                return false;
+            }
+            let mut ink = old[area.clone()].as_chunks::<4>().0.iter();
+            let Some(first) = ink.position(|px| px != bg) else {
+                return false;
+            };
+            let left = area.start + first * 4;
+            let right = left + 4 + ink.by_ref().take_while(|px| *px != bg).count() * 4;
+            if left >= attached.end || attached.start >= right || ink.any(|px| px != bg) {
+                return false;
+            }
+            attached = left..right;
+        }
+        true
     }
 
     // Try only the exact reported displacement, and only after the regular
@@ -710,7 +848,7 @@ impl Stitcher {
             }
             // A featureless centre can be a loading placeholder. Do not let it
             // scroll out of reach, even when the frame pair agrees perfectly.
-            if end > off + self.previous.bottom
+            if !self.previous.complete(p)
                 || end > self.rows.len()
                 || (!self.accepted_blank.contains(&p.id) && self.blank(y..end, x))
             {
@@ -803,6 +941,7 @@ impl Stitcher {
             band.edge = self.previous.edge;
             band.top = self.previous.top;
             band.bottom = self.previous.bottom;
+            band.media_bottom = self.previous.media_bottom;
             band.sides.clone_from(&self.previous.sides);
         }
         let previous = |p: &Part| old.parts.iter().find(|q| q.id == p.id);
@@ -857,7 +996,7 @@ impl Stitcher {
                 {
                     band.entered.push(p.id);
                 }
-                band.media.push((span, p.y.clone()));
+                band.media.push(p.clone());
                 continue;
             }
             let Some(q) = previous(p) else { continue };
@@ -943,6 +1082,9 @@ impl Stitcher {
                 band.fixed
                     .extract_if(.., |p| p.y.start as usize >= self.height / 2),
             );
+            if d != 0 {
+                band.media_bottom = band.bottom;
+            }
             for p in &band.trailing {
                 let x = self.span(p);
                 if band.sides.iter().any(|(side, bottom)| {
@@ -1038,8 +1180,8 @@ impl Stitcher {
             skip.extend(
                 band.media
                     .iter()
-                    .filter(|(_, y)| y.contains(&(r as i32)))
-                    .map(|(x, _)| x.clone()),
+                    .filter(|p| p.y.contains(&(r as i32)))
+                    .map(|p| self.span(p)),
             );
             skip.sort_unstable_by_key(|x| x.start);
             let mut start = 0;
