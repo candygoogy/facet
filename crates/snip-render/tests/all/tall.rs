@@ -502,6 +502,47 @@ fn a_blur_longer_than_one_bitmap_flattens_as_a_short_part_of_it_does() {
 }
 
 #[test]
+fn a_blur_along_the_whole_width_of_one_bitmap_is_as_a_short_part_of_it() {
+    // The strongest blur over a picture as long as one bitmap holds, and one a little
+    // shorter: with the whole blocks round it, its means may not ask for a larger one. Its
+    // ends and its middle are those of the same drawing over only the pixels round there.
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        for across in [true, false] {
+            for (long, from, to) in [
+                (16_384, 300, 16_100),
+                (16_380, 300, 16_100),
+                (16_384, 0, 16_384),
+            ] {
+                let picture = striped(long, across);
+                let b = lying(across, 6, 54, from, to);
+                let [left, top, right, bottom] =
+                    [b.left, b.top, b.right, b.bottom].map(|v| v as f32);
+                let mut d = Document::new(picture.size);
+                d.add(blur(BlurLook::Blur, 10, left, top, right, bottom));
+                let whole = Region::Rect(lying(across, 0, 64, 0, long as i32));
+                let flat = flatten(&r, &picture, &d, Point { x: 0, y: 0 }, &whole).unwrap();
+                for at in [200, 8000, 15_400] {
+                    let near = lying(across, 0, 64, at - 200, (at + 800).min(long as i32));
+                    let out = lying(across, 0, 64, at, at + 400);
+                    let origin = Point {
+                        x: near.left,
+                        y: near.top,
+                    };
+                    let few = part(&picture, near);
+                    let one = flatten(&r, &few, &d, origin, &Region::Rect(out)).unwrap();
+                    let (diff, i) = worst(&part(&flat, out), &one);
+                    assert!(
+                        diff <= 3,
+                        "{backend:?}, across {across}, {long}, {from} to {to}, at {at}: {diff} at pixel {i}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn every_pixel_of_a_long_pixelation_is_its_blocks_mean() {
     // The box reaches into its second column of blocks only, and over 19,000 rows: no block
     // may end a row late far down, nor one come out black for what lies past the box.
