@@ -27,6 +27,13 @@ fn rows(total: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
+struct GrowBelow {
+    trigger: f64,
+    delay: Duration,
+    since: Option<Instant>,
+    extra: Vec<Vec<u8>>,
+}
+
 struct Fake {
     now: Rc<Cell<Instant>>,
     rows: Vec<Vec<u8>>,
@@ -84,6 +91,12 @@ struct Fake {
     /// At `Instant`, `h` rows are inserted at the top of the page (above the view) and the
     /// browser scroll-anchors `position` by `+h`.
     anchor_insert: Option<(Instant, usize)>,
+    /// Once `position >= trigger` for `delay`, appends `extra` rows strictly below the
+    /// current page (same position, same pixels in view, longer extent).
+    grow_below: Option<GrowBelow>,
+    /// At `Instant`, inserts `h` rows inside the page at `at_row` (changing pixels in view
+    /// and growing `extent`, without moving `position`).
+    insert_inside: Option<(Instant, usize, usize)>,
 }
 
 impl Fake {
@@ -130,6 +143,8 @@ impl Fake {
             rect_shift: None,
             late_load: Vec::new(),
             anchor_insert: None,
+            grow_below: None,
+            insert_inside: None,
         }
     }
 
@@ -172,6 +187,22 @@ impl Fake {
                 *to += add as f64;
                 let _ = glide;
             }
+        }
+        if let Some(g) = self.grow_below.as_mut()
+            && self.position >= g.trigger
+            && now.duration_since(*g.since.get_or_insert(now)) >= g.delay
+            && let Some(g) = self.grow_below.take()
+        {
+            self.rows.extend(g.extra);
+        }
+        if let Some((at, at_row, add)) = self.insert_inside
+            && now >= at
+        {
+            self.insert_inside = None;
+            let mut extra = rows(add);
+            let tail = self.rows.split_off(at_row.min(self.rows.len()));
+            self.rows.append(&mut extra);
+            self.rows.extend(tail);
         }
         let before = self.position;
         while self.user.first().is_some_and(|u| u.0 <= now) {
@@ -1688,6 +1719,131 @@ fn done_right_after_a_scroll_never_drops_rows_without_a_word() {
         "only {} of 450 rows kept at Done with says={:?}",
         pic.size.h,
         ran.outcome.says
+    );
+}
+
+/// Endless feed in Auto: standing at what was the end of the page while the next batch loads
+/// strictly BELOW the view (same position, same pixels, longer extent) must accept the view
+/// and keep scrolling to the new bottom instead of ending early with `Why::Lost`.
+#[test]
+fn auto_continues_when_endless_feed_grows_below_the_view() {
+    let now = clock();
+    let mut all = rows(1200);
+    let extra = all.split_off(600);
+    let mut page = Fake::new(600, &now, 2010);
+    page.rows = all;
+    // Trigger 220 ms after Auto reaches the initial bottom (pos = 300): plain-text Auto joins
+    // pos = 300 around ~160 ms and stands in Wait::Bottom when the next batch arrives.
+    page.grow_below = Some(GrowBelow {
+        trigger: 299.5,
+        delay: Duration::from_millis(220),
+        since: None,
+        extra,
+    });
+    let ran = go(&mut page, &[(60_000, Control::Done)], true, 30_000);
+    assert_eq!(page.rows.len(), 1200, "feed must have grown during the run");
+    assert_eq!(
+        ran.outcome.end,
+        End::Bottom,
+        "Auto stopped early when feed grew below: {:?} {:?}",
+        ran.outcome.end,
+        ran.outcome.says
+    );
+    assert_eq!(ran.outcome.says, None);
+    let pic = ran.outcome.picture.expect("a picture");
+    assert_eq!(pic.size.h, 1200, "expected full 1200 rows after growth");
+    assert_eq!(pic.bgra, page.expected(1200));
+}
+
+/// By hand, returning to the last joined position after a loss when the feed grew strictly
+/// BELOW the view (same position, same pixels, longer extent) must clear `Mode::Waiting` on
+/// the bar back to `Mode::Hand` and allow carrying on cleanly.
+#[test]
+fn hand_clears_lost_when_returning_after_feed_grows_below_the_view() {
+    // Subcase 1: return to taken.position (0) and stop -> bar must already clear to Mode::Hand.
+    let now = clock();
+    let start = now.get();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut all = rows(1500);
+    let extra = all.split_off(900);
+    let mut page = Fake::new(900, &now, 2010);
+    page.rows = all;
+    page.user = vec![
+        // Scroll past H (300) -> Step::Lost (Mode::Waiting).
+        (at(800), 450.0),
+        // Scroll back to 0.0 after feed grew below the view.
+        (at(1800), -450.0),
+    ];
+    page.grow_below = Some(GrowBelow {
+        trigger: 400.0,
+        delay: Duration::from_millis(200),
+        since: None,
+        extra,
+    });
+    let ran = go(&mut page, &[(3000, Control::Done)], false, 30_000);
+    assert_eq!(ran.outcome.end, End::Done);
+    assert!(
+        ran.modes.contains(&Mode::Waiting),
+        "expected a loss first: {:?}",
+        ran.modes
+    );
+    assert_eq!(
+        ran.modes.last(),
+        Some(&Mode::Hand),
+        "Mode::Waiting stayed stuck on the bar after returning to the right place: {:?}",
+        ran.modes
+    );
+
+    // Subcase 2: returning to 0.0 and then scrolling down captures cleanly with no wrong rows.
+    let now = clock();
+    let start = now.get();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut all = rows(1500);
+    let extra = all.split_off(900);
+    let mut page = Fake::new(900, &now, 2010);
+    page.rows = all;
+    page.user = vec![
+        (at(800), 450.0),
+        (at(1800), -450.0),
+        (at(2800), 150.0),
+        (at(3800), 150.0),
+    ];
+    page.grow_below = Some(GrowBelow {
+        trigger: 400.0,
+        delay: Duration::from_millis(200),
+        since: None,
+        extra,
+    });
+    let ran = go(&mut page, &[(5000, Control::Done)], false, 30_000);
+    assert_eq!(ran.outcome.end, End::Done);
+    assert_eq!(ran.outcome.says, None);
+    let pic = ran.outcome.picture.expect("a picture");
+    assert_eq!(pic.size.h, 600);
+    assert_eq!(pic.bgra, page.expected(600));
+}
+
+/// Growth INSIDE the view at `taken.position` (pixels changed AND extent changed) must still
+/// be refused (`Mode::Waiting` stays active and `stitcher.extent` is never overwritten).
+#[test]
+fn in_view_growth_at_taken_position_is_still_refused() {
+    let now = clock();
+    let start = now.get();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut page = Fake::new(900, &now, 2010);
+    page.user = vec![
+        // Scroll past H (300) -> Step::Lost (Mode::Waiting).
+        (at(800), 450.0),
+        // Scroll back to 0.0 after a 120 px photo expanded inside view 0 (row 120).
+        (at(1800), -450.0),
+    ];
+    page.insert_inside = Some((at(1200), 120, 120));
+    let ran = go(&mut page, &[(3000, Control::Done)], false, 30_000);
+    assert_eq!(ran.outcome.end, End::Done);
+    assert_eq!(
+        ran.modes.last(),
+        Some(&Mode::Waiting),
+        "in-view growth at taken.position must not clear Mode::Waiting: {:?}",
+        ran.modes
     );
 }
 

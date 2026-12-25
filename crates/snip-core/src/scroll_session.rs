@@ -770,22 +770,41 @@ pub(crate) fn run(
                     guide.as_ref(),
                 );
                 // The stitcher takes a frame at an unchanged position only to fill in
-                // pictures that were loading: with none and an unchanged page length, the
-                // frame it already has stands. If the page grew at `taken.position` and
-                // `try_renew` rejected it (e.g. an unreserved photo expanded inside this
-                // view), do not falsely accept it or let a zero-move push overwrite the
-                // stitcher's noted extent.
+                // pictures that were loading. With none pending and nothing in doubt, the
+                // frame it already has stands if either the page length is unchanged or the
+                // pixels outside covers and all shared DOM parts at this view are still
+                // unchanged (the page grew strictly below the view, as in an endless feed).
+                // Returning `Step::Accepted(t.offset)` directly does not call `stitcher.push`,
+                // so the stitcher's noted `extent` is never overwritten (Opus's cause 3).
+                // Only a changed picture (or moved/resized DOM part) together with a changed
+                // length at `taken.position` is refused with `Step::Lost`.
+                let same_at_taken = |t: &Joined| {
+                    guide.as_ref().is_some_and(|g| {
+                        stitcher.same_content(&t.frame, &sample.frame, g)
+                            && !t.guide.parts.iter().any(|q| {
+                                g.parts.iter().any(|p| {
+                                    p.id == q.id
+                                        && ((p.y.start - q.y.start).abs() > 2
+                                            || (p.y.end - q.y.end).abs() > 2
+                                            || ((p.y.end - p.y.start) - (q.y.end - q.y.start))
+                                                .abs()
+                                                > 2)
+                                })
+                            })
+                    })
+                };
                 let again = taken.as_ref().filter(|t| {
                     (t.position - sample.position).abs() < 0.5
-                        && (t.extent - sample.extent).abs() <= 2.0
                         && stitcher.pending_media().is_empty()
                         && !stitcher.in_doubt()
+                        && ((t.extent - sample.extent).abs() <= 2.0 || same_at_taken(t))
                 });
                 let grown_at_taken = taken.as_ref().is_some_and(|t| {
                     (t.position - sample.position).abs() < 0.5
                         && (t.extent - sample.extent).abs() > 2.0
                         && stitcher.pending_media().is_empty()
                         && !stitcher.in_doubt()
+                        && !same_at_taken(t)
                 });
                 // Above where the picture ends there is nothing to add and nothing is
                 // lost, wherever the user looks.
