@@ -83,8 +83,58 @@ impl DefaultStripeScratch {
     }
 }
 
+/// Reusable per-thread row buffers for [`encode_fast_stripe_rows`].
+struct FastStripeScratch {
+    prev: Vec<u8>,
+    cur: Vec<u8>,
+    filtered: Vec<u8>,
+}
+
+impl FastStripeScratch {
+    fn new() -> Self {
+        Self {
+            prev: Vec::new(),
+            cur: Vec::new(),
+            filtered: Vec::new(),
+        }
+    }
+
+    fn trim_oversized(&mut self) {
+        for buf in [&mut self.prev, &mut self.cur, &mut self.filtered] {
+            if buf.capacity() > MAX_TLS_STRIPE_BUF {
+                buf.clear();
+                buf.shrink_to_fit();
+            }
+        }
+    }
+}
+
 thread_local! {
     static DEFAULT_STRIPE_SCRATCH: RefCell<Option<DefaultStripeScratch>> = const { RefCell::new(None) };
+    static FAST_STRIPE_SCRATCH: RefCell<Option<FastStripeScratch>> = const { RefCell::new(None) };
+}
+
+struct ReturnFastStripeScratch(Option<FastStripeScratch>);
+
+impl Drop for ReturnFastStripeScratch {
+    fn drop(&mut self) {
+        if let Some(mut state) = self.0.take() {
+            state.trim_oversized();
+            let _ = FAST_STRIPE_SCRATCH.try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut() {
+                    *slot = Some(state);
+                }
+            });
+        }
+    }
+}
+
+fn take_fast_stripe_scratch() -> ReturnFastStripeScratch {
+    let taken = FAST_STRIPE_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten();
+    ReturnFastStripeScratch(Some(taken.unwrap_or_else(FastStripeScratch::new)))
 }
 
 struct ReturnStripeScratch(Option<DefaultStripeScratch>);
@@ -652,18 +702,26 @@ fn encode_fast_stripe_rows(
     mut on_row: impl FnMut(usize),
 ) -> Result<Option<StripeOut>, ()> {
     let tables = fast_huff_tables();
-    let mut prev = vec![0u8; row_bytes];
-    let mut cur = vec![0u8; row_bytes];
+    let mut tls = take_fast_stripe_scratch();
+    let Some(state) = tls.0.as_mut() else {
+        return Err(());
+    };
+    state.prev.resize(row_bytes, 0);
+    state.cur.resize(row_bytes, 0);
+    state.filtered.resize(filtered_row, 0);
+    let stride = w * 4;
     if y0 > 0 {
-        let src = &b.bgra[(y0 - 1) * w * 4..y0 * w * 4];
+        let src = &b.bgra[(y0 - 1) * stride..y0 * stride];
         if rgb {
-            if !to_rgb(src, &mut prev) {
+            if !to_rgb(src, &mut state.prev) {
                 not_opaque.store(true, Ordering::Release);
                 return Ok(None);
             }
         } else {
-            to_rgba(src, &mut prev);
+            to_rgba(src, &mut state.prev);
         }
+    } else {
+        state.prev.fill(0);
     }
 
     let mut compressed = Vec::with_capacity(((y1 - y0) * filtered_row / 4).max(4096));
@@ -681,8 +739,7 @@ fn encode_fast_stripe_rows(
     );
     let mut adler = 1u32;
     let mut raw_len = 0usize;
-    let mut filtered = vec![0u8; filtered_row];
-    filtered[0] = 4; // PNG filter type 4 = Paeth.
+    state.filtered[0] = 4; // PNG filter type 4 = Paeth.
 
     for y in y0..y1 {
         if (y - y0).is_multiple_of(STOP_CHECK_ROWS)
@@ -691,20 +748,32 @@ fn encode_fast_stripe_rows(
         {
             return Ok(None);
         }
-        let src = &b.bgra[y * w * 4..(y + 1) * w * 4];
-        if rgb {
-            if !to_rgb(src, &mut cur) {
-                not_opaque.store(true, Ordering::Release);
-                return Ok(None);
+        let src = &b.bgra[y * stride..(y + 1) * stride];
+        if y > 0 && src == &b.bgra[(y - 1) * stride..y * stride] {
+            // Identical BGRA row: guaranteed opaque if `prev` was, and PNG Paeth (type 4) on
+            // identical rows is `[4, 0, ..., 0]` byte-for-byte, so skip colour conversion,
+            // filtering, and full-row checksum/bit-scan loops.
+            adler = adler32_paeth_zero_row(adler, row_bytes);
+            raw_len += filtered_row;
+            bw.write_bits(u64::from(tables.codes[4]), tables.lens[4]);
+            if row_bytes > 0 {
+                bw.write_zero_run(row_bytes, tables);
             }
         } else {
-            to_rgba(src, &mut cur);
+            if rgb {
+                if !to_rgb(src, &mut state.cur) {
+                    not_opaque.store(true, Ordering::Release);
+                    return Ok(None);
+                }
+            } else {
+                to_rgba(src, &mut state.cur);
+            }
+            filter_paeth(bpp, &state.prev, &state.cur, &mut state.filtered[1..]);
+            adler = adler32(adler, &state.filtered);
+            raw_len += filtered_row;
+            bw.write_data(&state.filtered, tables);
+            std::mem::swap(&mut state.prev, &mut state.cur);
         }
-        filter_paeth(bpp, &prev, &cur, &mut filtered[1..]);
-        adler = adler32(adler, &filtered);
-        raw_len += filtered_row;
-        bw.write_data(&filtered, tables);
-        std::mem::swap(&mut prev, &mut cur);
         on_row(y);
     }
     bw.finish(is_last, tables);
@@ -845,6 +914,23 @@ unsafe fn adler32_avx2(adler: u32, data: &[u8]) -> u32 {
         s1 %= ADLER_BASE;
         s2 %= ADLER_BASE;
     }
+    (s2 << 16) | s1
+}
+
+/// Updates `adler` for an identical Paeth-filtered row (`[4, 0, ..., 0]` with `row_bytes` zeros)
+/// in O(1) modular arithmetic.
+#[inline]
+fn adler32_paeth_zero_row(adler: u32, row_bytes: usize) -> u32 {
+    let mut s1 = (adler & 0xffff) + 4;
+    if s1 >= ADLER_BASE {
+        s1 -= ADLER_BASE;
+    }
+    let mut s2 = ((adler >> 16) & 0xffff) + s1;
+    if s2 >= ADLER_BASE {
+        s2 -= ADLER_BASE;
+    }
+    let rem = (row_bytes % ADLER_BASE as usize) as u64;
+    let s2 = ((u64::from(s2) + rem * u64::from(s1)) % u64::from(ADLER_BASE)) as u32;
     (s2 << 16) | s1
 }
 
@@ -2156,6 +2242,44 @@ mod tests {
         stop.store(true, Ordering::Release);
         for h in copy_threads {
             assert!(h.join().is_ok());
+        }
+    }
+
+    #[test]
+    fn fast_png_identical_rows_match_reference_adler_and_paeth() {
+        for start in [1u32, 0x0001_fffd, 0xfff0_ffef, 0x1234_5678] {
+            for row_bytes in [1usize, 3, 4, 7, 15, 16, 100, 65520, 65521, 65522] {
+                let mut row = vec![0u8; row_bytes + 1];
+                row[0] = 4;
+                assert_eq!(
+                    adler32_paeth_zero_row(start, row_bytes),
+                    adler32(start, &row),
+                    "adler mismatch for start={start:#x} row_bytes={row_bytes}"
+                );
+            }
+        }
+        // Opaque + semi-transparent bitmaps with runs of identical rows crossing stripe boundaries.
+        for alpha in [255u8, 128u8] {
+            let mut bmp = Bitmap::new(Size { w: 512, h: 520 });
+            for y in 0..520usize {
+                let band = y / 13;
+                let row = &mut bmp.bgra[y * 512 * 4..(y + 1) * 512 * 4];
+                for (x, px) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let v = ((x * 5 + band * 29) & 0xff) as u8;
+                    let a = if y == 400 && x == 17 { alpha } else { 255 };
+                    let premul = |c: u8| ((u16::from(c) * u16::from(a) + 127) / 255) as u8;
+                    *px = [
+                        premul(v),
+                        premul(v.wrapping_add(40)),
+                        premul(v.wrapping_add(80)),
+                        a,
+                    ];
+                }
+            }
+            let png = encode_png_fast(&bmp, || false).unwrap();
+            let dec = decode_png(&png).unwrap();
+            assert_eq!(dec.bgra, bmp.bgra, "alpha={alpha} decoded mismatch");
+            check_paeth(&png, bmp.size, if alpha == 255 { 3 } else { 4 });
         }
     }
 }
