@@ -422,3 +422,74 @@ fn measure_the_capture_screen_in_use() {
         o.close_for_tests();
     }
 }
+
+/// The graphics memory in use on the card of `overlay`'s device, in MB.
+fn graphics_mb(overlay: &mut Overlay) -> f64 {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIDevice,
+    };
+    use windows::core::Interface as _;
+    let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    let adapter: IDXGIAdapter3 = overlay
+        .device()
+        .unwrap()
+        .cast::<IDXGIDevice>()
+        // SAFETY: plain calls on live objects; `info` is a live local.
+        .and_then(|d| unsafe { d.GetAdapter() })
+        .and_then(|a| a.cast())
+        .unwrap();
+    // SAFETY: as above.
+    unsafe { adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info) }.unwrap();
+    info.CurrentUsage as f64 / 1_048_576.0
+}
+
+/// Captures in a row on one overlay, as Core has it: how long it takes to show, to its first
+/// settled frame and to close, and what the process and the card hold after each.
+#[test]
+#[ignore = "measure: run by hand in release with --run-ignored only"]
+fn measure_captures_in_a_row() {
+    CTRL_HELD.set(false);
+    let (mut o, layout) = hidden_overlay_on(four_k(), true);
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1000.0;
+    let (mut shown, mut closed, mut shown_kcyc, mut allocs) = (vec![], vec![], vec![], vec![]);
+    for n in 1..=50 {
+        let frozen = patterned(&mut o, &layout);
+        let (t, c, a) = (Instant::now(), cycles(), allocations());
+        o.show(frozen, Vec::new(), Mode::Rectangle, true).unwrap();
+        shown.push(ms(t));
+        shown_kcyc.push((cycles() - c) as f64 / 1000.0);
+        allocs.push((allocations() - a) as f64);
+        settle_frames(&mut o);
+        end_fades(&mut o);
+        selection(&mut o);
+        let t = Instant::now();
+        o.close_for_tests();
+        closed.push(ms(t));
+        turn(&mut o);
+        if matches!(n, 1 | 2 | 5 | 10 | 25 | 50) {
+            eprintln!(
+                "MEASURE captures {n:>2}: private {:.1} MB, card {:.1} MB",
+                crate::idle_trim::private_mb().unwrap(),
+                graphics_mb(&mut o)
+            );
+        }
+    }
+    eprintln!(
+        "MEASURE captures: first show {:.2} ms, later p50 {:.2} p95 {:.2} ms, {:.0} kcyc, {:.0} \
+         allocations; close p50 {:.2} p95 {:.2} ms",
+        shown[0],
+        pct(&shown[1..], 0.5),
+        pct(&shown[1..], 0.95),
+        pct(&shown_kcyc[1..], 0.5),
+        pct(&allocs[1..], 0.5),
+        pct(&closed, 0.5),
+        pct(&closed, 0.95),
+    );
+    o.trim_idle();
+    turn(&mut o);
+    eprintln!(
+        "MEASURE captures, trimmed: private {:.1} MB, card {:.1} MB",
+        crate::idle_trim::private_mb().unwrap(),
+        graphics_mb(&mut o)
+    );
+}
