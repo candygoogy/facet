@@ -1751,14 +1751,14 @@ mod tests {
         draft.caret = Some(2);
         draft.rect.right = 25.0;
         t.preview_text(&d, Some(id), draft.clone());
-        assert_eq!(t.changed_area(), Some(bounds(&original).grow(16.)));
+        assert_eq!(t.changed_area(), Some(bounds(&original)));
         assert_eq!(t.hidden(), Some(id));
         assert_eq!(t.in_progress(), Some(&Object::Text(draft.clone())));
         assert_eq!(d.get(id), Some(&original));
         t.end_text_preview();
         assert_eq!(t.hidden(), None);
         assert_eq!(t.in_progress(), None);
-        assert_eq!(t.changed_area(), Some(bounds(&original).grow(16.)));
+        assert_eq!(t.changed_area(), Some(bounds(&original)));
         assert!(!d.is_modified());
 
         assert!(d.replace(id, Object::Text(draft.clone())));
@@ -1788,7 +1788,10 @@ mod tests {
         t.on_input(&mut d, Input::Down(corner), NO);
         t.on_input(&mut d, Input::Move(p(11.0, 9.0)), NO);
         assert_eq!(t.hidden(), Some(id));
-        assert_eq!(t.in_progress().map(bounds), Some(r(11.0, 9.0, 51.0, 29.0)));
+        assert_eq!(
+            t.in_progress().map(bounds),
+            Some(r(11.0, 9.0, 51.0, 29.0).grow(16.0))
+        );
         assert_eq!(d.get(id), Some(&original));
         assert_eq!(
             t.on_input(&mut d, Input::Up(p(30.0, 5.0)), NO),
@@ -1808,7 +1811,10 @@ mod tests {
         let right = KeyEdit::Move { dx: 1.0, dy: 0.0 };
         assert_eq!(t.key_edit(&mut d, right, false), Effect::Changed);
         assert_eq!(t.key_edit(&mut d, right, true), Effect::Changed);
-        assert_eq!(d.get(id).map(bounds), Some(r(32.0, 5.0, 72.0, 25.0)));
+        assert_eq!(
+            d.get(id).map(bounds),
+            Some(r(32.0, 5.0, 72.0, 25.0).grow(16.0))
+        );
         t.undo(&mut d);
         assert_eq!(d.get(id), Some(&moved));
         t.undo(&mut d);

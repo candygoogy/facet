@@ -891,6 +891,9 @@ struct State {
     flyout_scene: Option<FlyoutScene>,
     // Keep two small acrylic samples when the menu is far from the strip.
     pinned_scene: Option<FlyoutScene>,
+    /// For tests: how many times a flyout or pinned format backdrop was sampled.
+    #[cfg(test)]
+    flyout_scenes: std::cell::Cell<usize>,
     /// The toast's acrylic: its blurred backdrop and its shadow, kept apart from the
     /// flyouts' (a flyout opening while the toast fades out reads another picture).
     toast_backdrop: snip_render::Backdrop,
@@ -956,7 +959,7 @@ struct FlyoutScene {
     target: Target,
     /// Where its top-left pixel is in the window.
     origin: Point,
-    /// What it shows ([`State::scene_key`], [`State::toast_scene_key`]).
+    /// What it shows ([`State::canvas_key`]).
     key: u64,
 }
 
@@ -1378,6 +1381,8 @@ impl Editor {
             acrylic_fixed: options.acrylic.is_some(),
             flyout_scene: None,
             pinned_scene: None,
+            #[cfg(test)]
+            flyout_scenes: std::cell::Cell::new(0),
             toast_backdrop: snip_render::Backdrop::new(0.0),
             toast_scene: None,
             #[cfg(test)]
@@ -5299,9 +5304,14 @@ impl State {
         if self.acrylic_fixed {
             return;
         }
-        let now = snip_win::acrylic_allowed();
+        self.set_acrylic(snip_win::acrylic_allowed());
+    }
+
+    fn set_acrylic(&mut self, now: bool) {
         if now != self.acrylic {
             self.acrylic = now;
+            // Made again with the next frame, if it needs one.
+            self.pinned_scene = None;
             self.make_flyout_scene();
             self.make_toast_scene();
             self.make_picker_scene();
@@ -6061,8 +6071,8 @@ impl State {
     }
 
     /// Computes what changed since [`State::last`] and appends the touched window rectangles
-    /// to [`State::parts`].
-    fn collect_changes(&mut self) {
+    /// to [`State::parts`]. Returns whether `flyout_scene` was rebuilt on this turn.
+    fn collect_changes(&mut self) -> bool {
         if self.markup.place_caption_controls(self.view(), None) {
             self.hide_tooltip();
         }
@@ -6081,29 +6091,21 @@ impl State {
             (Some(_), _) => true,
             (None, _) => false,
         };
-        if let Some(strip) = &now.pinned_format {
+        let pinned_rect = now.pinned_format.as_ref().map(|s| s.rect);
+        let flyout_rect = now.flyout.as_ref().map(|(f, _)| f.rect);
+        if pinned_rect.is_some() {
             if self.pinned_scene.is_none() && opened {
                 self.pinned_scene = self.flyout_scene.take();
-            }
-            let area = self.acrylic.then(|| self.sample_area(strip.rect)).flatten();
-            if area.map(|r| self.scene_key(r)) != self.pinned_scene.as_ref().map(|s| s.key) {
-                self.pinned_scene = area.and_then(|r| self.flyout_sample(r));
-                self.parts.push(grow(strip.rect, reach));
             }
         } else {
             self.pinned_scene = None;
         }
+        let mut flyout_rebuilt = false;
         if opened {
             // Any flyout or menu opening takes the toast's place (the Windows way).
             self.dismiss_toast();
             self.prepare_flyout();
-        } else if now.flyout.is_some() && self.scene_stale() {
-            // What lies under it changed (a drawing restyled by its slider): its acrylic
-            // is made again.
-            self.make_flyout_scene();
-            if let Some((f, _)) = &now.flyout {
-                self.parts.push(grow(f.rect, reach));
-            }
+            flyout_rebuilt = true;
         }
         let time = self.frame_now();
         self.flyout_motion
@@ -6205,8 +6207,26 @@ impl State {
                 self.parts.push(r);
             }
         }
-        // The toast's acrylic is made again only when the canvas under it changed; so is the
-        // picker's bar's.
+        // Each acrylic panel's backdrop is remade only when the view/theme changed or a
+        // canvas change in `under` intersects its sample area (leaving distant edits free of
+        // off-screen redraws and Gaussian re-blurs).
+        if self.acrylic {
+            if let Some(rect) = pinned_rect {
+                let area = self.sample_area(rect);
+                if self.canvas_scene_stale(area, self.pinned_scene.as_ref(), &under) {
+                    self.pinned_scene = area.and_then(|r| self.flyout_sample(r));
+                    self.parts.push(grow(rect, reach));
+                }
+            }
+            if !opened
+                && let Some(rect) = flyout_rect
+                && self.canvas_scene_stale(self.scene_area(), self.flyout_scene.as_ref(), &under)
+            {
+                self.make_flyout_scene();
+                self.parts.push(grow(rect, reach));
+                flyout_rebuilt = true;
+            }
+        }
         if self.toast_scene_stale(&under) {
             self.make_toast_scene();
             if let Some(t) = self.toast_shown() {
@@ -6221,6 +6241,7 @@ impl State {
                 self.parts.push(r);
             }
         }
+        flyout_rebuilt
     }
 
     /// Whether the pointer or the wheel drives the picture: a markup drag (a stroke, a
@@ -6307,15 +6328,18 @@ impl State {
         let immediate = std::mem::take(&mut self.present_immediate_next);
         let had_signal = took_signal || std::mem::take(&mut self.frame_in_hand);
         self.deferred = false;
-        if std::mem::take(&mut self.schedule_pending) {
-            self.collect_changes();
+        let flyout_rebuilt = if std::mem::take(&mut self.schedule_pending) {
+            let rebuilt = self.collect_changes();
             if !self.whole && self.parts.is_empty() {
                 // Keep the display's signal only if one was actually taken for this turn.
                 self.frame_in_hand = had_signal;
                 self.anim_boost = None;
                 return Ok(());
             }
-        }
+            rebuilt
+        } else {
+            false
+        };
         #[cfg(test)]
         {
             let (lose, tried) = &mut self.lose_paints;
@@ -6332,7 +6356,17 @@ impl State {
         // after.
         let caption_tick = self.markup.step_caption(Instant::now(), self.animations);
         if let Some((area, _)) = caption_tick {
-            self.parts.push(self.view().to_target(RectF::from(area)));
+            let r = self.view().to_target(RectF::from(area));
+            self.parts.push(r);
+            if !flyout_rebuilt
+                && self.acrylic
+                && let Some(rect) = self.markup.flyout.as_ref().map(|f| f.rect)
+                && self.canvas_scene_stale(self.scene_area(), self.flyout_scene.as_ref(), &[r])
+            {
+                let reach = self.px(SHADOW_REACH_DIP);
+                self.make_flyout_scene();
+                self.parts.push(grow(rect, reach));
+            }
         }
         let mut merged = std::mem::take(&mut self.merged);
         let by_parts = !self.whole && target.can_present_parts();
@@ -6711,45 +6745,8 @@ impl State {
         grow(rect, self.px(ACRYLIC_REACH_DIP)).intersect(&client)
     }
 
-    /// What decides the picture under the open flyout: where it is, the view, the drawing,
-    /// the crop and the theme.
-    fn scene_key(&self, area: Rect) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        area.hash(&mut h);
-        let v = self.view();
-        (
-            v.scale.to_bits(),
-            v.offset.x.to_bits(),
-            v.offset.y.to_bits(),
-        )
-            .hash(&mut h);
-        self.markup.revision().hash(&mut h);
-        self.crop.hash(&mut h);
-        (
-            self.shown_words().map(|_| self.scan.shared.revision),
-            self.chips_print().map(|c| c.hash),
-        )
-            .hash(&mut h);
-        (self.dark, self.mica, self.client.w, self.client.h).hash(&mut h);
-        self.wheeling.hash(&mut h);
-        h.finish()
-    }
-
-    /// Whether the acrylic flyout's picture of what is under it is out of date.
-    fn scene_stale(&self) -> bool {
-        if !self.acrylic || self.markup.flyout.is_none() {
-            return false;
-        }
-        match (self.scene_area(), &self.flyout_scene) {
-            (Some(area), Some(scene)) => scene.key != self.scene_key(area),
-            (Some(_), None) => true,
-            (None, _) => false,
-        }
-    }
-
-    /// Paints what the window shows under the open flyout (the canvas, on Mica's base
-    /// colour) off-screen, for its acrylic. None without acrylic.
+    /// Paints what the window shows under the open flyout (and round it, by the blur's reach),
+    /// for its acrylic. None without acrylic.
     fn make_flyout_scene(&mut self) {
         self.flyout_scene = None;
         if !self.acrylic {
@@ -6762,6 +6759,8 @@ impl State {
     }
 
     fn flyout_sample(&self, area: Rect) -> Option<FlyoutScene> {
+        #[cfg(test)]
+        self.flyout_scenes.set(self.flyout_scenes.get() + 1);
         match self.scene_under(area) {
             Ok(target) => Some(FlyoutScene {
                 target,
@@ -6769,7 +6768,7 @@ impl State {
                     x: area.left,
                     y: area.top,
                 },
-                key: self.scene_key(area),
+                key: self.canvas_key(area),
             }),
             Err(e) => {
                 warn!("editor: cannot paint under the flyout: {e}");
@@ -6788,7 +6787,7 @@ impl State {
                 let base = snip_render::window::mica_base(self.dark);
                 p.fill_rect(RectF::from(area), base);
                 // As it is once the highlights and chips have faded in or out.
-                self.paint_canvas_layer(p, None, None, None);
+                self.paint_canvas_layer(p, None, Some(area), None);
             });
             p.finish()?;
         }
@@ -9158,6 +9157,61 @@ mod tests {
         send(e, WM_LBUTTONDOWN, MK_LBUTTON, a);
         send(e, WM_MOUSEMOVE, MK_LBUTTON, b);
         send(e, WM_LBUTTONUP, 0, b);
+    }
+
+    #[test]
+    fn the_format_bar_s_acrylic_follows_what_is_under_it_and_ignores_the_rest() {
+        let e = acrylic_editor(pattern(1600, 2000), false);
+        // How often it was made; its picture of the canvas is always what a new one would be.
+        let made = |what: &str| {
+            let s = e.state.borrow();
+            let count = s.flyout_scenes.get();
+            let new = s.flyout_sample(s.scene_area().unwrap()).unwrap();
+            s.flyout_scenes.set(count);
+            let kept = s.flyout_scene.as_ref().unwrap();
+            assert_eq!(kept.area(), new.area(), "{what}");
+            assert!(
+                kept.target.read_back().unwrap().bgra == new.target.read_back().unwrap().bgra,
+                "the glass shows an old picture after {what}"
+            );
+            count
+        };
+        let write = |text: &str| {
+            for c in text.bytes() {
+                send(&e, WM_CHAR, usize::from(c), Point { x: 1, y: 0 });
+            }
+        };
+        click(&e, ControlId::AddText);
+        let (area, picture) = {
+            let s = e.state.borrow();
+            (s.scene_area().unwrap(), outer_px(s.shown()))
+        };
+        let far = Point {
+            x: (area.left + area.right) / 2,
+            y: picture.bottom - 80,
+        };
+        assert!(far.y > area.bottom + 80, "{area:?} {picture:?}");
+        click_at(&e, far);
+        write("ab");
+        let before = made("a caption far below");
+        assert!(before > 0);
+        write("cdef");
+        assert_eq!(made("typing far below"), before);
+        // Next to the bar, each letter shows in what the blur reads.
+        let y = area.bottom - 12;
+        click_at(&e, Point { y, ..far });
+        click_at(&e, Point { y, ..far });
+        write("ab");
+        let near = made("a caption next to the bar");
+        assert!(near > before);
+        write("MM");
+        assert!(made("typing next to the bar") > near);
+        // The bar held open under the caption's menu when Windows' transparency goes off.
+        let mut s = e.state.borrow_mut();
+        let area = s.scene_area().unwrap();
+        s.pinned_scene = s.flyout_sample(area);
+        s.set_acrylic(false);
+        assert!(s.pinned_scene.is_none() && s.flyout_scene.is_none());
     }
 
     #[test]

@@ -225,11 +225,12 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
     if root_clip.is_empty() || raw.is_empty() {
         return Vec::new();
     }
+    let rects: Vec<Rect> = raw.iter().map(|p| clamped(p.rect)).collect();
     let mut clips: Vec<Clip> = Vec::with_capacity(raw.len());
     let mut out: Vec<Zone> = Vec::with_capacity(raw.len());
-    // Per part: where it went in `out`, if it was emitted.
-    let mut at_out: Vec<Option<usize>> = Vec::with_capacity(raw.len());
-    let item = items_of(raw, scale);
+    // Per part: where it went in `out`, if it was emitted (`NONE` when omitted).
+    let mut at_out: Vec<u32> = Vec::with_capacity(raw.len());
+    let item = items_of(raw, &rects, scale);
     let none = Rect::default();
     // Per page (by its first index in `out`): the last dialog over all of it, how much of
     // `out` there was before that dialog, and its bounds. Only the last one decides what is
@@ -250,10 +251,10 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
             page: parent_clip.page,
             page_start: parent_clip.page_start,
         };
-        let raw_rect = clamped(part.rect);
+        let raw_rect = rects[i];
         if part.skip || pclip.is_empty() {
             clips.push(clip);
-            at_out.push(None);
+            at_out.push(NONE);
             continue;
         }
         if raw_rect.is_empty() {
@@ -263,7 +264,7 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
                 clip.rect = pclip;
             }
             clips.push(clip);
-            at_out.push(None);
+            at_out.push(NONE);
             continue;
         }
         let vis = raw_rect.intersect(&pclip);
@@ -302,7 +303,7 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
         if let Some(rect) = vis.filter(zone_large_enough) {
             clip.depth = parent_clip.depth.saturating_add(1);
             clip.rect = rect;
-            at_out.push(Some(out.len()));
+            at_out.push(out.len() as u32);
             out.push(Zone {
                 rect,
                 kind: ZoneKind::Part,
@@ -311,7 +312,7 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
                 control,
             });
         } else {
-            at_out.push(None);
+            at_out.push(NONE);
         }
         clips.push(clip);
     }
@@ -324,7 +325,9 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
         }
         let mut up = raw[dialog].parent.filter(|&q| q < dialog);
         while let Some(a) = up {
-            if let Some(k) = at_out[a] {
+            let k = at_out[a];
+            if k != NONE {
+                let k = k as usize;
                 if k < from {
                     break;
                 }
@@ -394,7 +397,7 @@ struct Clip {
 /// tall, so two columns are no items; or side by side in one row, as tall as each other
 /// whatever their widths (the cells of a grid with unequal columns), at most half as tall
 /// as the page. Every wrapper of an item is the item too.
-fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
+fn items_of(raw: &[RawPart], rects: &[Rect], scale: ZoneScale) -> Vec<bool> {
     if raw.iter().all(|p| p.control != 50_030) {
         return Vec::new();
     }
@@ -411,13 +414,13 @@ fn items_of(raw: &[RawPart], scale: ZoneScale) -> Vec<bool> {
         doc: u32,
         hidden: bool,
     }
-    let rect = |i: u32| clamped(raw[i as usize].rect);
+    let rect = |i: u32| rects[i as usize];
     let mut places: Vec<Place> = Vec::with_capacity(raw.len());
     let mut holds = vec![false; raw.len()];
     let mut cands: Vec<(u32, u32, u32)> = Vec::new();
     for (i, part) in raw.iter().enumerate() {
         let up = part.parent.filter(|&p| p < i).map(|p| places[p]);
-        let r = clamped(part.rect);
+        let r = rects[i];
         let doc = part.control == 50_030;
         let mut place = Place {
             solid: up.map_or(NO, |u| u.solid),
@@ -761,19 +764,27 @@ fn deepest(
     zones: &[Zone],
     order: &[u32],
     everywhere: &[u32],
-    links: &[(u32, usize)],
-    head: usize,
+    links: &[(u32, u32)],
+    head: u32,
     r: &Rect,
     from: u32,
     fits: impl Fn(usize) -> bool,
 ) -> usize {
     let mut parent = 0usize;
-    let mut best = None;
+    let mut found = false;
+    let mut best_depth = 0u16;
+    let mut best_order = 0u32;
     let mut consider = |c: usize| {
-        if holds(&zones[c].rect, r) && order[c] >= from && fits(c) {
-            let key = (zones[c].depth, order[c]);
-            if best.is_none_or(|b| key > b) {
-                best = Some(key);
+        let z = &zones[c];
+        if z.depth < best_depth {
+            return;
+        }
+        if holds(&z.rect, r) && order[c] >= from && fits(c) {
+            let ord = order[c];
+            if !found || z.depth > best_depth || ord > best_order {
+                found = true;
+                best_depth = z.depth;
+                best_order = ord;
                 parent = c;
             }
         }
@@ -782,7 +793,8 @@ fn deepest(
         consider(c as usize);
     }
     let mut l = head;
-    while let Some(&(c, next)) = links.get(l) {
+    while l != NONE {
+        let (c, next) = links[l as usize];
         consider(c as usize);
         l = next;
     }
@@ -922,20 +934,31 @@ impl ZoneTree {
         // so only the zones of that pixel's cell are candidates: the deepest that holds it
         // whole, the topmost among equals, else the window. Input orders are distinct, so
         // the order of the chain does not matter.
+        let any_covered = input.iter().any(|(_, z)| z.kind == ZoneKind::Covered);
         let grid = Grid::new(window, count);
-        let mut heads = vec![usize::MAX; grid.side * grid.side];
+        let mut heads = vec![NONE; grid.side * grid.side];
         // Zones that cover every cell are listed once here instead of in each cell.
         let mut everywhere: Vec<u32> = Vec::new();
-        let mut links: Vec<(u32, usize)> = Vec::with_capacity(count * 2);
+        let mut links: Vec<(u32, u32)> = Vec::with_capacity(count * 2);
         let mut wrapped_menus: Vec<usize> = Vec::new();
         // Per placed zone: itself, or for a covered one the zone it nests under that is not.
-        let mut anchor: Vec<u32> = Vec::with_capacity(count + 1);
-        anchor.push(0);
+        let mut anchor: Vec<u32> = if any_covered {
+            let mut a = Vec::with_capacity(count + 1);
+            a.push(0);
+            a
+        } else {
+            Vec::new()
+        };
         for (i, zone) in input {
             let r = &zone.rect;
             let cell = heads[grid.cell(r.left, r.top)];
-            let real = |c: usize| zones[c].kind != ZoneKind::Covered;
-            let mut parent = deepest(&zones, &order, &everywhere, &links, cell, r, 0, real);
+            let mut parent = if any_covered {
+                deepest(&zones, &order, &everywhere, &links, cell, r, 0, |c| {
+                    zones[c].kind != ZoneKind::Covered
+                })
+            } else {
+                deepest(&zones, &order, &everywhere, &links, cell, r, 0, |_| true)
+            };
             // A sidebar behind a popup menu can hold a part of the menu (a row, its text,
             // the header) but miss the menu by a few pixels. The part stays in the later
             // menu branch, which is on top: the deepest holder from the menu on.
@@ -947,23 +970,37 @@ impl ZoneTree {
                 })
                 .max_by_key(|&m| order[m])
             {
-                parent = deepest(
-                    &zones,
-                    &order,
-                    &everywhere,
-                    &links,
-                    cell,
-                    r,
-                    order[menu],
-                    real,
-                );
+                parent = if any_covered {
+                    deepest(
+                        &zones,
+                        &order,
+                        &everywhere,
+                        &links,
+                        cell,
+                        r,
+                        order[menu],
+                        |c| zones[c].kind != ZoneKind::Covered,
+                    )
+                } else {
+                    deepest(
+                        &zones,
+                        &order,
+                        &everywhere,
+                        &links,
+                        cell,
+                        r,
+                        order[menu],
+                        |_| true,
+                    )
+                };
             }
             // Nothing real nests in a covered zone, and a covered one goes under the deepest
             // real zone holding it, or a covered one there.
-            if zone.kind == ZoneKind::Covered {
+            if any_covered && zone.kind == ZoneKind::Covered {
                 let a = parent as u32;
-                let under = |c: usize| !real(c) && anchor[c] == a;
-                let c = deepest(&zones, &order, &everywhere, &links, cell, r, 0, under);
+                let c = deepest(&zones, &order, &everywhere, &links, cell, r, 0, |c| {
+                    zones[c].kind == ZoneKind::Covered && anchor[c] == a
+                });
                 if c != 0 {
                     parent = c;
                 }
@@ -991,11 +1028,13 @@ impl ZoneTree {
             });
             order.push(i as u32);
             parents.push(parent as u32);
-            anchor.push(if zone.kind == ZoneKind::Covered {
-                anchor[parent]
-            } else {
-                id
-            });
+            if any_covered {
+                anchor.push(if zone.kind == ZoneKind::Covered {
+                    anchor[parent]
+                } else {
+                    id
+                });
+            }
             let (c0, r0) = grid.col_row(r.left, r.top);
             let (c1, r1) = grid.col_row(r.right - 1, r.bottom - 1);
             if (c0, r0, c1, r1) == (0, 0, grid.side - 1, grid.side - 1) {
@@ -1004,8 +1043,10 @@ impl ZoneTree {
             }
             for row in r0..=r1 {
                 for head in &mut heads[row * grid.side + c0..=row * grid.side + c1] {
+                    let link_idx = links.len() as u32;
+                    debug_assert!(links.len() < NONE as usize);
                     links.push((id, *head));
-                    *head = links.len() - 1;
+                    *head = link_idx;
                 }
             }
         }
@@ -1046,7 +1087,7 @@ impl ZoneTree {
         let mut k = 0;
         // A node's covered children come after the others, each run in input order, so a
         // walk from the topmost meets them first and keeps the topmost real one it meets.
-        let any_covered = zones.iter().any(|z| z.kind == ZoneKind::Covered);
+        let any_covered = any_covered && zones.iter().any(|z| z.kind == ZoneKind::Covered);
         while k < nodes.len() {
             let id = nodes[k].first as usize;
             let start = nodes.len() as u32;

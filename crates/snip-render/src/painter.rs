@@ -241,6 +241,17 @@ pub(crate) struct RunDivider {
     pub(crate) bgra: [u8; 4],
 }
 
+/// Key for the cached DirectWrite text format of captions (no user text stored).
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct CaptionFormatKey {
+    family: &'static str,
+    size: u16,
+    /// The largest letters' size ([`snip_draw::TextBox::em`]), which spaces the lines.
+    em: f32,
+    bold: bool,
+    alignment: snip_draw::Alignment,
+}
+
 /// Device-independent DirectWrite formats/layouts and Direct2D stroke styles/geometries
 /// shared across all targets of one [`crate::Renderer`], so `warm_up` populates frame 1 of
 /// real overlay windows and multi-monitor windows share layouts.
@@ -251,6 +262,8 @@ pub(crate) struct SharedFormats {
     formats: Vec<(TextStyle, IDWriteTextFormat)>,
     /// Only the last annotation style. Picture font sizes may vary independently of DPI.
     annotation: Option<(TextStyle, IDWriteTextFormat)>,
+    /// Last caption format (paragraph near, emergency-break wrap, alignment, uniform line spacing).
+    caption: Option<(CaptionFormatKey, IDWriteTextFormat)>,
     /// Formats for [`Painter::text_lines`], which wrap and trim with an ellipsis.
     fitted: Vec<((TextStyle, Fit), IDWriteTextFormat)>,
     /// Stroke styles for [`Painter::polyline_dashed`].
@@ -275,6 +288,7 @@ impl SharedFormats {
             icon_font_installed: None,
             formats: Vec::new(),
             annotation: None,
+            caption: None,
             fitted: Vec::new(),
             dashed: Vec::new(),
             layouts: Vec::new(),
@@ -409,6 +423,66 @@ impl SharedFormats {
         self.make_layout(s, &format, f32::MAX, height, false)
     }
 
+    fn caption_layout(
+        &mut self,
+        t: &snip_draw::TextBox,
+        width: f32,
+    ) -> Result<(IDWriteTextLayout, u32), WinError> {
+        let key = CaptionFormatKey {
+            family: t.style.family,
+            size: t.style.size,
+            em: t.em(),
+            bold: t.style.bold,
+            alignment: t.alignment,
+        };
+        let format = match &self.caption {
+            Some((last, format)) if *last == key => format.clone(),
+            _ => {
+                let align = match t.alignment {
+                    snip_draw::Alignment::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                    snip_draw::Alignment::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                    snip_draw::Alignment::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+                };
+                let family = HSTRING::from(t.style.family);
+                let em = key.em;
+                // SAFETY: `family` lives through the call; all other arguments are plain values.
+                let format = unsafe {
+                    let f = self
+                        .dwrite
+                        .CreateTextFormat(
+                            &family,
+                            None,
+                            DWRITE_FONT_WEIGHT(if t.style.bold { 700 } else { 400 }),
+                            DWRITE_FONT_STYLE_NORMAL,
+                            DWRITE_FONT_STRETCH_NORMAL,
+                            f32::from(key.size),
+                            w!("en-us"),
+                        )
+                        .map_err(win("render: CreateTextFormat"))?;
+                    f.SetTextAlignment(align)
+                        .and_then(|()| f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR))
+                        .and_then(|()| {
+                            f.SetWordWrapping(
+                                windows::Win32::Graphics::DirectWrite::DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
+                            )
+                        })
+                        .and_then(|()| {
+                            f.SetLineSpacing(
+                                DWRITE_LINE_SPACING_METHOD_UNIFORM,
+                                em * 1.4,
+                                em * 1.05,
+                            )
+                        })
+                        .map_err(win("caption format"))?;
+                    f
+                };
+                self.caption = Some((key, format.clone()));
+                format
+            }
+        };
+        self.make_layout_counted(&t.text, &format, width.max(1.), f32::MAX, false)
+    }
+
     fn make_layout(
         &mut self,
         s: &str,
@@ -417,6 +491,18 @@ impl SharedFormats {
         max_h: f32,
         tabular: bool,
     ) -> Result<IDWriteTextLayout, WinError> {
+        self.make_layout_counted(s, format, max_w, max_h, tabular)
+            .map(|(layout, _)| layout)
+    }
+
+    fn make_layout_counted(
+        &mut self,
+        s: &str,
+        format: &IDWriteTextFormat,
+        max_w: f32,
+        max_h: f32,
+        tabular: bool,
+    ) -> Result<(IDWriteTextLayout, u32), WinError> {
         let mut stack_wide = [0u16; 128];
         let heap_wide: Vec<u16>;
         let wide: &[u16] = if s.len() <= stack_wide.len() {
@@ -430,6 +516,7 @@ impl SharedFormats {
             heap_wide = s.encode_utf16().collect();
             &heap_wide
         };
+        let wide_len = wide.len() as u32;
         // SAFETY: `wide` and `format` outlive the call that reads them.
         let layout = unsafe { self.dwrite.CreateTextLayout(wide, format, max_w, max_h) }
             .map_err(win("render: CreateTextLayout"))?;
@@ -455,13 +542,13 @@ impl SharedFormats {
             };
             let range = DWRITE_TEXT_RANGE {
                 startPosition: 0,
-                length: wide.len() as u32,
+                length: wide_len,
             };
             // SAFETY: `typography` lives until `SetTypography` retains its own reference.
             unsafe { layout.SetTypography(&typography, range) }
                 .map_err(win("render: tabular figures"))?;
         }
-        Ok(layout)
+        Ok((layout, wide_len))
     }
 
     fn layout_index(
@@ -2936,6 +3023,7 @@ impl<'a> Painter<'a> {
 // Acrylic panels and soft shadows. Declared after `vec2!`, which it uses.
 mod acrylic;
 mod caption;
+pub(crate) use caption::Caption;
 pub use caption::{
     CaptionCaret, CaptionHit, CaptionMove, caption_fonts, caption_hit, caption_move, caption_size,
 };
