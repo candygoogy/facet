@@ -44,12 +44,19 @@ pub(crate) struct Policy {
     pub still_captures: u8,
     /// The longest a page may keep changing after a move.
     pub settle_max: Duration,
+    /// The same by hand: the user does not wait for a picture that plays, and goes on.
+    pub settle_hand: Duration,
     /// The longest a move may take to start (a provider can block before it moves).
     pub move_max: Duration,
     /// The longest to wait for images that are still loading.
     pub pending_max: Duration,
     /// How long the end of a page that has grown must last.
     pub growth_max: Duration,
+    /// The longest to look at the end of a page that goes on changing its length there.
+    pub end_max: Duration,
+    /// The longest Facet scrolls without a single new row. Nothing the page does on its own
+    /// makes this longer.
+    pub idle_max: Duration,
 }
 
 impl Policy {
@@ -62,10 +69,13 @@ impl Policy {
             capture_gap: Duration::from_millis(50),
             still_captures: 3,
             settle_max: Duration::from_secs(2),
+            settle_hand: Duration::from_millis(600),
             // Edge on the hidden desktop moves 2.0 s after the call (part 1 of r1222).
             move_max: Duration::from_secs(4),
             pending_max: Duration::from_secs(2),
             growth_max: Duration::from_millis(1500),
+            end_max: Duration::from_secs(6),
+            idle_max: Duration::from_secs(15),
         }
     }
 }
@@ -159,6 +169,8 @@ pub(crate) struct Seen {
     pub extent: f64,
     /// The reports before and after the capture are identical.
     pub stable: bool,
+    /// They name different places: the frame belongs to neither.
+    pub moving: bool,
     /// The frame matches the previous capture outside media.
     pub still: bool,
 }
@@ -202,10 +214,22 @@ pub(crate) struct ScrollFlow {
     /// Last position change seen, and that position.
     changed_at: Instant,
     last_position: Option<f64>,
-    /// When the wait for a still picture that is going on began.
-    unsettled_since: Option<Instant>,
-    /// Matching captures in a row since the last change.
+    /// When the wait for a still picture that is going on began, and the captures since.
+    unsettled_since: Option<(Instant, u8)>,
+    /// When the position last changed: a page that only changes its length stands still.
+    moved_at: Instant,
+    /// Matching captures in a row since the last change, and when the first of them was.
     still: u8,
+    still_since: Option<Instant>,
+    /// The same, whatever the page's length did.
+    calm: u8,
+    /// Where Facet's last move began and was to end. The page may still be on its way
+    /// there when it has seemed to stand.
+    aim: Option<(f64, f64)>,
+    /// When the page's end was first reached, and how far the picture went then.
+    end_since: Option<(Instant, f64)>,
+    /// Since when Facet scrolls without a new row, and where the picture's last view began.
+    gain: (Option<Instant>, usize),
     /// Greatest accepted position.
     frontier: Option<f64>,
     /// Position of the last push, so a hand run pushes only what moved.
@@ -235,7 +259,13 @@ impl ScrollFlow {
             changed_at: now,
             last_position: None,
             unsettled_since: None,
+            moved_at: now,
             still: 0,
+            still_since: None,
+            calm: 0,
+            aim: None,
+            end_since: None,
+            gain: (None, 0),
             frontier: None,
             pushed_at: None,
             last_seen: None,
@@ -310,10 +340,11 @@ impl ScrollFlow {
                     self.enter_hand();
                 } else {
                     self.phase = Phase::Auto;
+                    self.gain.0 = None;
                     self.wait = Wait::Settle;
                     self.lost = 0;
                     self.stepped_back = false;
-                    self.still = 0;
+                    (self.still, self.still_since) = (0, None);
                     self.unsettled_since = None;
                 }
             }
@@ -328,7 +359,8 @@ impl ScrollFlow {
         if self.phase == Phase::Auto {
             self.phase = Phase::Hand;
             self.wait = Wait::Settle;
-            self.still = 0;
+            self.aim = None;
+            (self.still, self.still_since) = (0, None);
             self.unsettled_since = None;
         }
     }
@@ -354,10 +386,11 @@ impl ScrollFlow {
         let moved = self
             .last_position
             .is_none_or(|p| (p - seen.position).abs() >= 0.5);
+        let from = self.last_position;
         if moved {
-            self.changed_at = now;
+            (self.changed_at, self.moved_at) = (now, now);
             self.last_position = Some(seen.position);
-            self.still = 0;
+            (self.still, self.calm) = (0, 0);
             self.unsettled_since = None;
         }
         // The content grew or shrank. A browser may then move the page to keep what shows in
@@ -375,30 +408,70 @@ impl ScrollFlow {
         } else if !seen.stable || !seen.still {
             self.still = 0;
         }
+        if !seen.still || seen.moving {
+            self.calm = 0;
+        } else if !moved {
+            self.calm = self.calm.saturating_add(1);
+        }
         let quiet = if self.fast_step() {
             Duration::from_millis(150)
         } else {
             self.policy.quiet
         }
         .max(self.rest);
-        let settled = seen.stable
-            && self.still.saturating_add(1) >= self.policy.still_captures
-            && now.duration_since(self.changed_at) >= quiet;
+        // A page that goes on changing its length below the view shows the same picture.
+        let since = self.still_since.filter(|_| self.still > 0).unwrap_or(now);
+        self.still_since = Some(since);
+        // Where every look at the page takes long, two far enough apart say as much as three.
+        let apart = now.duration_since(since) >= self.policy.quiet * 4 / 5;
+        let settled = (seen.stable
+            && (self.still.saturating_add(1) >= self.policy.still_captures
+                || (self.still > 0 && apart))
+            && now.duration_since(self.changed_at) >= quiet)
+            || (self.calm > self.policy.still_captures * 2
+                && now.duration_since(self.moved_at) >= quiet * 3);
         if settled {
             self.unsettled_since = None;
         }
         match self.phase {
             Phase::Auto => {
-                let moved = had_position && moved && !resized;
-                self.seen_auto(now, seen, moved, settled && !resized, resized)
+                let since = *self.gain.0.get_or_insert(now);
+                if now.duration_since(since) >= self.policy.idle_max {
+                    return if seen.at_end() && self.joined_here(seen) {
+                        self.end(End::Bottom)
+                    } else {
+                        self.end(End::Early(Why::Changed))
+                    };
+                }
+                // A step that stalled well short of its end goes on when nobody expects it:
+                // still Facet's own.
+                let own = self.aim.zip(from).is_some_and(|((start, target), from)| {
+                    let toward = (target - start).signum();
+                    // The last few pixels of a glide that had seemed over are its own as well.
+                    ((target - from) * toward > self.policy.step / 4.0
+                        || (seen.position - from) * toward <= 6.0)
+                        && (seen.position - from) * toward > 0.0
+                        && (seen.position - target) * toward <= self.policy.step
+                });
+                let moved = had_position && moved && !resized && !own;
+                self.seen_auto(now, seen, moved, settled, resized)
             }
             Phase::Hand | Phase::Lost => {
                 let fresh = self
                     .pushed_at
                     .is_none_or(|p| (p - seen.position).abs() >= 0.5);
-                if fresh && self.wait != Wait::Push && (settled || self.settled_enough(now)) {
+                if fresh && self.wait != Wait::Push && (settled || self.settled_enough(now, seen)) {
                     self.wait = Wait::Push;
                     return Command::Push;
+                }
+                // Further than a frame can join: the user hears it at once.
+                if self.wait != Wait::Push
+                    && !seen.moving
+                    && self
+                        .frontier
+                        .is_some_and(|f| seen.position - f >= self.policy.clear_height)
+                {
+                    self.phase = Phase::Lost;
                 }
                 Command::Wait(self.policy.capture_gap)
             }
@@ -431,7 +504,7 @@ impl ScrollFlow {
                         self.enter_hand();
                         return Command::Wait(self.policy.capture_gap);
                     }
-                    if !settled && !self.settled_enough(now) {
+                    if !settled && !self.settled_enough(now, seen) {
                         return Command::Wait(self.policy.capture_gap);
                     }
                     // Two rows are the minimum for a vertical detail check.
@@ -492,7 +565,7 @@ impl ScrollFlow {
                 if resized && matches!(self.wait, Wait::Bottom { .. }) {
                     self.wait = Wait::Settle;
                 }
-                if !settled && !self.settled_enough(now) {
+                if !settled && !self.settled_enough(now, seen) {
                     return Command::Wait(self.policy.capture_gap);
                 }
                 match self.wait {
@@ -533,14 +606,33 @@ impl ScrollFlow {
 
     /// The page has not settled. Whether it stands in one place and only something on it
     /// keeps moving, for longer than any page needs to settle: then this view has to do.
-    fn settled_enough(&mut self, now: Instant) -> bool {
-        let since = *self.unsettled_since.get_or_insert(now);
-        now.duration_since(self.changed_at) > self.policy.settle_max
-            && now.duration_since(since) > self.policy.settle_max
+    /// Seen several times in that time: a PC that stood still itself has shown nothing.
+    fn settled_enough(&mut self, now: Instant, seen: Seen) -> bool {
+        let (since, looks) = self.unsettled_since.get_or_insert((now, 0));
+        *looks = looks.saturating_add(1);
+        let (times, most) = if self.phase == Phase::Auto {
+            (self.policy.still_captures * 2, self.policy.settle_max)
+        } else {
+            (self.policy.still_captures - 1, self.policy.settle_hand)
+        };
+        !seen.moving
+            && *looks > times
+            && now.duration_since(self.moved_at) > most
+            && now.duration_since(*since) > most * 3 / 4
     }
 
-    /// The page's end, and the picture reaches it: looked at twice more.
+    /// The page's end, and the picture reaches it: looked at twice more. A page that goes on
+    /// changing its length there, and shows nothing new, is not looked at for ever.
     fn at_bottom(&mut self, now: Instant) -> Command {
+        let frontier = self.frontier.unwrap_or(0.0);
+        match self.end_since {
+            Some((since, was)) if frontier - was < self.policy.step / 2.0 => {
+                if now.duration_since(since) >= self.policy.end_max {
+                    return self.end(End::Bottom);
+                }
+            }
+            _ => self.end_since = Some((now, frontier)),
+        }
         self.wait = Wait::Bottom {
             left: 2,
             since: now,
@@ -554,12 +646,19 @@ impl ScrollFlow {
         };
         let before = self.wait;
         self.wait = Wait::Settle;
-        self.still = 0;
+        (self.still, self.calm) = (0, 0);
         self.unsettled_since = None;
         match step {
+            Step::Wait => {
+                self.pushed_at = None;
+                Command::Wait(self.policy.capture_gap)
+            }
             Step::Invalid => self.end(End::Early(Why::Changed)),
             Step::Limit => self.end(End::Limit),
-            Step::Accepted(_) => {
+            Step::Accepted(offset) => {
+                if offset > self.gain.1 {
+                    self.gain = (Some(now), offset);
+                }
                 // By hand too, what is still missing here is looked at again.
                 self.pushed_at = (!pending).then_some(seen.position);
                 if self.frontier.is_none_or(|f| seen.position > f + 0.5) {
@@ -639,6 +738,7 @@ impl ScrollFlow {
 
     fn send_move(&mut self, now: Instant, from: f64, target: f64, back: bool) -> Command {
         self.unsettled_since = None;
+        self.aim = Some((from, target));
         self.wait = Wait::Move {
             from,
             target,
@@ -712,6 +812,7 @@ mod tests {
                             position: self.position,
                             extent: self.extent,
                             stable: true,
+                            moving: false,
                             still: true,
                         })
                     }
@@ -769,6 +870,7 @@ mod tests {
             position: 0.0,
             extent: 100.0,
             stable: true,
+            moving: false,
             still: true,
         };
         let ms = |n| start + Duration::from_millis(n);
@@ -911,6 +1013,7 @@ mod tests {
             position: p,
             extent: 9000.0,
             stable: true,
+            moving: false,
             still: true,
         };
         let mut t = start;
@@ -1013,6 +1116,7 @@ mod tests {
             position,
             extent: 5000.,
             stable: true,
+            moving: false,
             still: true,
         }
     }
@@ -1186,6 +1290,12 @@ mod tests {
             .step_by(50)
             .find(|ms| f.on(at(*ms), Input::Seen(moving)) == Command::Push);
         assert_eq!(pushed, Some(7050));
+        // By hand the user goes on sooner than that.
+        let mut f = ScrollFlow::new(policy(), false, start);
+        let pushed = (5000..7500)
+            .step_by(50)
+            .find(|ms| f.on(at(*ms), Input::Seen(moving)) == Command::Push);
+        assert_eq!(pushed, Some(5650));
     }
 
     /// Facet takes the page while the view is far from where the picture ends: its first
@@ -1322,6 +1432,79 @@ mod tests {
         assert!(matches!(cmd, Command::Wait(_)));
         assert_eq!(f.phase(), Phase::Hand);
         assert!(f.take_handed_over());
+    }
+
+    /// The PC stands still for seconds inside one capture, in the middle of Facet's step: the
+    /// report before the frame is not the frame's, and the rest of the step is not the user's.
+    #[test]
+    fn a_step_that_stalls_inside_a_capture_stays_facets_own() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut f = ScrollFlow::new(policy(), true, start);
+        for t in [0, 100, 200] {
+            f.on(ms(t), Input::Seen(sample(0.0)));
+        }
+        assert_eq!(f.on(ms(300), Input::Seen(sample(0.0))), Command::Push);
+        let joined = Input::Pushed {
+            step: Step::Accepted(0),
+            pending: false,
+        };
+        assert_eq!(f.on(ms(300), joined), Command::ScrollTo(300.0));
+        let torn = Seen {
+            stable: false,
+            moving: true,
+            still: false,
+            ..sample(1.0)
+        };
+        for (t, seen) in [(400, sample(1.0)), (3200, torn), (3300, sample(300.0))] {
+            let next = f.on(ms(t), Input::Seen(seen));
+            assert_eq!(next, Command::Wait(Duration::from_millis(50)), "{t}");
+        }
+        assert_eq!(f.phase(), Phase::Auto);
+        // Even when a frame of the place in between was offered and refused.
+        f.on(ms(3400), Input::Seen(sample(300.0)));
+        f.on(ms(3500), Input::Seen(sample(300.0)));
+        assert_eq!(f.on(ms(3600), Input::Seen(sample(300.0))), Command::Push);
+    }
+
+    /// On a page with thousands of parts every look takes a quarter of a second, and the user
+    /// scrolls on before a third one.
+    #[test]
+    fn by_hand_two_slow_looks_are_enough_and_a_place_out_of_reach_is_told() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut f = ScrollFlow::new(policy(), false, start);
+        f.on(ms(0), Input::Seen(sample(0.0)));
+        assert_eq!(f.on(ms(280), Input::Seen(sample(0.0))), Command::Push);
+        let joined = Input::Pushed {
+            step: Step::Accepted(0),
+            pending: false,
+        };
+        f.on(ms(300), joined);
+        f.on(ms(600), Input::Seen(sample(500.0)));
+        assert_eq!(f.phase(), Phase::Hand);
+        f.on(ms(900), Input::Seen(sample(1000.0)));
+        assert_eq!(f.phase(), Phase::Lost);
+    }
+
+    /// Something on the page changes its length again and again, and nothing in the view.
+    #[test]
+    fn a_page_that_keeps_changing_its_length_comes_to_its_end() {
+        let mut page = Page::new(2000.0);
+        page.delay = Duration::from_millis(100);
+        let mut flow = ScrollFlow::new(policy(), true, page.now);
+        let mut calls = 0;
+        let start = page.now;
+        let end = page.run(&mut flow, 10_000, |p, _| {
+            calls += 1;
+            p.extent = if calls % 4 < 2 { 2000.0 } else { 2020.0 };
+            p.position = p.position.min(p.extent);
+            None
+        });
+        assert_eq!(end, End::Bottom);
+        assert!(page.pushes.contains(&2000.0));
+        let took = page.now - start;
+        assert!(took < Duration::from_secs(20), "{took:?}");
     }
 
     #[test]

@@ -25,6 +25,17 @@ fn viewport_and_offset_units_can_differ() {
     }
 }
 
+/// Offers a frame, and again when the stitcher waits: the report has stood by then.
+fn offer(s: &mut Stitcher, pixels: &[u8], g: Guide) -> Step {
+    match s.push(pixels, Some(g.clone())) {
+        Step::Wait => {
+            s.stood(Stood::Long);
+            s.push(pixels, Some(g))
+        }
+        step => step,
+    }
+}
+
 fn page(w: usize, h: usize) -> Vec<u8> {
     (0..w * h)
         .flat_map(|i| (i as u32 * 37).to_le_bytes())
@@ -60,10 +71,8 @@ fn lost_frames_do_not_move_the_anchor() {
         unreachable!()
     };
     let mut offer = |actual: usize, reported: usize| {
-        s.push(
-            &data[actual * 16..(actual + 20) * 16],
-            Some(reading(reported)),
-        )
+        let frame = &data[actual * 16..(actual + 20) * 16];
+        offer(&mut s, frame, reading(reported))
     };
     assert_eq!(offer(0, 0), Step::Accepted(0));
     assert_eq!(offer(9, 9), Step::Accepted(9));
@@ -871,7 +880,7 @@ fn a_page_that_grows_in_the_middle_keeps_its_rows_in_order() {
     assert_eq!(s.push(&old.view(0), Some(reading(0))), Step::Accepted(0));
     for off in [60, 120, 180, 240, 260] {
         assert_eq!(
-            s.push(&new.view(off), Some(reading(off))),
+            offer(&mut s, &new.view(off), reading(off)),
             Step::Accepted(off)
         );
     }
@@ -902,42 +911,98 @@ fn a_report_from_another_moment_does_not_blank_the_page() {
             });
         }
         g.parts.retain(|p| p.y.end > 0 && p.y.start < 240);
-        assert_eq!(s.push(&sheet.view(off), Some(g)), Step::Accepted(off));
+        assert_eq!(offer(&mut s, &sheet.view(off), g), Step::Accepted(off));
     }
     assert!(s.finish().concat() == sheet.body);
 }
 
 #[test]
 fn a_window_late_with_its_picture_is_waited_for() {
-    let sheet = Sheet::new(800, 240);
-    let mut s = Stitcher::new(W, 240, 5000).expect("a stitcher");
-    for (shows, said, late) in [
-        (0, 0, false),
-        (80, 80, false),
-        // It stands still while the page has gone on.
-        (82, 160, true),
-        (82, 160, true),
-        (160, 160, false),
-        (240, 240, false),
-    ] {
-        assert_eq!(
-            s.push(&sheet.view(shows), Some(reading(said))),
-            Step::Accepted(shows)
-        );
-        assert_eq!(s.late(), late, "{shows} at {said}");
+    // Its cards all look alike; the last one is followed by something else.
+    let mut alike = Sheet::new(800, 240);
+    for row in 0..620 {
+        let of = alike.body[row % 40 * W * 4..][..W * 4].to_vec();
+        alike.body[row * W * 4..][..W * 4].copy_from_slice(&of);
     }
-    assert!(s.finish().concat() == sheet.body[..480 * W * 4]);
+    for (sheet, unique) in [(Sheet::new(800, 240), true), (alike, false)] {
+        let mut s = Stitcher::new(W, 240, 5000).expect("a stitcher");
+        for (shows, said) in [
+            (0, 0),
+            (80, 80),
+            // It stands still, or stops on its way, while the page has gone on.
+            (80, 160),
+            (120, 160),
+            (160, 160),
+            (240, 240),
+            (320, 320),
+            (360, 400),
+            (400, 400),
+            (440, 480),
+            (480, 480),
+        ] {
+            if shows == said {
+                assert_eq!(
+                    offer(&mut s, &sheet.view(shows), reading(said)),
+                    Step::Accepted(said)
+                );
+            } else {
+                // Rows that repeat may come in from a late frame: the next one shows them again.
+                let step = s.push(&sheet.view(shows), Some(reading(said)));
+                assert!(
+                    step == Step::Wait || !unique,
+                    "{shows} for {said}: {step:?}"
+                );
+            }
+        }
+        assert!(s.finish().concat() == sheet.body[..720 * W * 4]);
+    }
 }
 
 #[test]
 fn a_flat_stretch_taller_than_the_view_goes_by_the_report() {
     let mut sheet = Sheet::new(900, 200);
     fill(&mut sheet.body, 0..W, 250..650, 60);
-    let picture = sheet.run(
-        &[0, 70, 140, 210, 280, 350, 420, 490, 560, 630, 700],
-        |_, _, _| {},
-    );
-    assert!(picture == sheet.body);
+    let mut s = Stitcher::new(W, 200, 5000).expect("a stitcher");
+    let mut waits = 0;
+    for off in (0..=700).step_by(70) {
+        let mut step = s.push(&sheet.view(off), Some(reading(off)));
+        if step == Step::Wait {
+            // More than a view with nothing to go by: only while the window may be behind.
+            waits += 1;
+            step = offer(&mut s, &sheet.view(off), reading(off));
+        }
+        assert_eq!(step, Step::Accepted(off));
+    }
+    assert!(waits <= 3, "{waits}");
+    assert!(s.finish().concat() == sheet.body);
+}
+
+/// By hand nobody rests for long on a plain band of colour. What the views on it add stays
+/// in doubt until the page goes on below it as far as the report says.
+#[test]
+fn a_plain_band_taller_than_the_view_takes_a_rest() {
+    let mut sheet = Sheet::new(1400, 240);
+    fill(&mut sheet.body, 0..W, 250..890, 60);
+    let mut s = Stitcher::new(W, 240, 5000).expect("a stitcher");
+    let mut rests = 0;
+    for off in (0..=1120).step_by(80) {
+        let mut step = s.push(&sheet.view(off), Some(reading(off)));
+        if step == Step::Wait {
+            // Half a second does not tell a window that is held up from a plain page.
+            s.stood(Stood::Moment);
+            assert_ne!(
+                s.push(&sheet.view(off), Some(reading(off))),
+                Step::Accepted(off)
+            );
+            s.stood(Stood::Long);
+            step = s.push(&sheet.view(off), Some(reading(off)));
+            rests += 1;
+        }
+        assert_eq!(step, Step::Accepted(off));
+    }
+    assert!((1..=4).contains(&rests), "{rests}");
+    assert!(!s.in_doubt());
+    assert!(s.finish().concat() == sheet.body[..1360 * W * 4]);
 }
 
 #[test]
@@ -948,7 +1013,8 @@ fn text_over_a_background_that_stands_still_goes_by_the_report() {
         for (i, px) in f.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             // Rows of blocks for text, over a pattern of the view's own.
             let (x, y) = (i % W, i / W);
-            let ink = ((x / 8 + (y + off) / 12 * 31) as u32).wrapping_mul(2_654_435_761) >> 28 < 6;
+            let block = ((x / 8 + (y + off) / 12 * 31) as u32 + 1).wrapping_mul(2_654_435_761);
+            let ink = (block ^ block >> 15).wrapping_mul(0x85EB_CA6B) >> 28 < 6;
             let back = (x * 3 + y * 5) % 160 / 8;
             *px = [if ink { 30 } else { 200 } + back as u8; 4];
         }
@@ -965,12 +1031,55 @@ fn a_frame_from_before_the_move_is_not_joined() {
     let sheet = Sheet::new(700, 240);
     let mut s = Stitcher::new(W, 240, 5000).expect("a stitcher");
     s.push(&sheet.view(0), Some(reading(0)));
-    assert_eq!(s.push(&sheet.view(0), Some(reading(80))), Step::Lost);
+    assert_eq!(s.push(&sheet.view(0), Some(reading(80))), Step::Wait);
+    assert_eq!(offer(&mut s, &sheet.view(0), reading(80)), Step::Lost);
     assert_eq!(
         s.push(&sheet.view(80), Some(reading(80))),
         Step::Accepted(80)
     );
     assert!(s.finish().concat() == sheet.body[..320 * W * 4]);
+}
+
+/// Nothing in the overlap but a video that has gone on. The frame has its pictures where its
+/// report says, or it is behind the report.
+#[test]
+fn a_video_that_fills_the_overlap_goes_by_the_frames_own_report() {
+    let mut sheet = Sheet::new(900, 240);
+    fill(&mut sheet.body, 0..W, 0..900, 250);
+    let pictures = [(1, 60..230), (2, 270..330)];
+    let view = |shows: usize, plays: u32| {
+        let mut f = sheet.view(shows);
+        for (id, y) in &pictures {
+            for y in (y.start.max(shows)..y.end.min(shows + 240)).map(|y| y - shows) {
+                for x in 10..190 {
+                    let shade = ((x / 9 + (y + shows) / 7 * 31) as u32 + plays + id)
+                        .wrapping_mul(2_654_435_761)
+                        >> 25;
+                    f[(y * W + x) * 4..][..4].fill(shade as u8);
+                }
+            }
+        }
+        f
+    };
+    let guide = |off: usize| {
+        let mut g = reading(off);
+        for (id, y) in &pictures {
+            let y = y.start as i32 - off as i32..y.end as i32 - off as i32;
+            if y.end > 0 && y.start < 240 {
+                g.parts.push(Part {
+                    id: u64::from(*id),
+                    x: 10..190,
+                    y,
+                    media: true,
+                });
+            }
+        }
+        g
+    };
+    let mut s = Stitcher::new(W, 240, 5000).expect("a stitcher");
+    assert_eq!(s.push(&view(0, 0), Some(guide(0))), Step::Accepted(0));
+    assert_eq!(s.push(&view(120, 7), Some(guide(170))), Step::Wait);
+    assert_eq!(s.push(&view(170, 7), Some(guide(170))), Step::Accepted(170));
 }
 
 #[test]
@@ -995,4 +1104,380 @@ fn a_playing_picture_comes_whole_from_one_view() {
         .map(|at| picture[at])
         .collect();
     assert_eq!(shades.len(), 1, "{shades:?}");
+}
+
+/// Pseudorandom colours, the same for the same place of the same picture.
+fn speckle(picture: usize, x: usize, y: usize) -> [u8; 4] {
+    let mut h = (picture as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ ((y * 4096 + x) as u64);
+    h = (h ^ (h >> 31)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    let c = (h ^ (h >> 29)).to_le_bytes();
+    [c[0], c[1], c[2], 255]
+}
+
+fn draw(data: &mut [u8], w: usize, x: Range<usize>, y: Range<usize>, picture: usize) {
+    for (r, y) in y.clone().enumerate() {
+        for (q, x) in x.clone().enumerate() {
+            if let Some(px) = data.get_mut((y * w + x) * 4..(y * w + x) * 4 + 4) {
+                px.copy_from_slice(&speckle(picture, q, r));
+            }
+        }
+    }
+}
+
+fn assert_page(rows: &[Box<[u8]>], page: &[u8]) {
+    let stride = rows[0].len();
+    let wrong: Vec<usize> = (0..rows.len())
+        .filter(|&y| rows[y][..] != page[y * stride..(y + 1) * stride])
+        .collect();
+    assert!(
+        wrong.is_empty(),
+        "{} rows are not the page's, from {:?} to {:?}",
+        wrong.len(),
+        wrong.first(),
+        wrong.last()
+    );
+}
+
+/// An advert without a reserved height loads between two views and pushes what is below it
+/// down. The cards below did not stick to the view: they are the page's own. Their frames look
+/// alike and fit at every card's distance: what is above the advert is not outvoted by them.
+#[test]
+fn an_advert_that_loads_in_view_leaves_the_cards_below_whole() {
+    const W: usize = 320;
+    const H: usize = 400;
+    // Cards of 80 rows with a photo at the left and a line at the right; from `at` on they
+    // lie `slot` rows lower.
+    let page = |slot: usize| {
+        let mut data = vec![250; W * 4 * 1300];
+        let mut photos = Vec::new();
+        for card in 0..14 {
+            let y = card * 80 + if card >= 5 { slot } else { 0 };
+            draw(&mut data, W, 10..90, y + 10..y + 70, card);
+            draw(&mut data, W, 110..300, y + 20..y + 30, 100 + card);
+            draw(&mut data, W, 0..320, y..y + 4, 77);
+            draw(&mut data, W, 0..320, y + 73..y + 77, 78);
+            photos.push((card as u64, y as i32 + 10..y as i32 + 70));
+        }
+        if slot > 0 {
+            draw(&mut data, W, 10..310, 402..398 + slot, 99);
+        }
+        (data, photos)
+    };
+    let (before, after) = (page(0), page(50));
+    let Some(mut s) = Stitcher::new(W, H, 1300) else {
+        unreachable!()
+    };
+    for (n, at) in [0, 133, 266, 399].into_iter().enumerate() {
+        let (data, photos) = if n < 2 { &before } else { &after };
+        let mut g = reading(at);
+        g.extent = if n < 2 { 720. } else { 770. };
+        let shown = photos
+            .iter()
+            .filter(|(_, y)| y.end > at as i32 && y.start < (at + H) as i32);
+        g.parts = shown
+            .map(|(id, y)| Part {
+                id: *id,
+                x: 10..90,
+                y: y.start - at as i32..y.end - at as i32,
+                media: true,
+            })
+            .collect();
+        let step = s.push(&data[at * W * 4..(at + H) * W * 4], Some(g));
+        assert_eq!(step, Step::Accepted(at));
+    }
+    assert_page(&s.finish(), &after.0);
+}
+
+/// A jump of nearly a whole view while two pictures load, one above it and one below. The 16
+/// rows that both views show are the foot of a card, which every card has. A step back the
+/// cards rose by less than the report says: that alone does not make them stick to the view.
+#[test]
+fn a_card_border_names_no_place_on_a_page_that_grew() {
+    const W: usize = 320;
+    const H: usize = 400;
+    let page = |above: usize| {
+        let mut data = vec![250; W * 4 * 1500];
+        for card in 0..14 {
+            let y = card * 80 + if card >= 1 { above } else { 0 };
+            draw(&mut data, W, 10..90, y + 10..y + 60, card);
+            draw(&mut data, W, 0..320, y + 72..y + 76, 78);
+        }
+        data
+    };
+    let (before, after) = (page(0), page(160));
+    let Some(mut s) = Stitcher::new(W, H, 1500) else {
+        unreachable!()
+    };
+    let shown = |data: &[u8], at: usize| data[at * W * 4..(at + H) * W * 4].to_vec();
+    let report = |at: usize, above: usize| {
+        let mut g = reading(at);
+        g.extent += if above > 0 { 260. } else { 0. };
+        let top = |card: usize| card * 80 + if card >= 1 { above } else { 0 };
+        let shown = (0..14).filter(|c| top(*c) + 76 > at && top(*c) < at + H);
+        g.parts = shown
+            .map(|card| Part {
+                id: card as u64,
+                x: 0..320,
+                y: top(card) as i32 - at as i32..top(card) as i32 + 76 - at as i32,
+                media: false,
+            })
+            .collect();
+        g
+    };
+    let grown = |at: usize| report(at, 160);
+    assert_eq!(
+        s.push(&shown(&before, 0), Some(report(0, 0))),
+        Step::Accepted(0)
+    );
+    assert_eq!(
+        offer(&mut s, &shown(&after, 384), grown(384)),
+        Step::Lost,
+        "a card's foot fits anywhere"
+    );
+    // A step back shows two cards of the picture's again.
+    for (at, joined) in [(300, 140), (384, 224)] {
+        assert_eq!(
+            offer(&mut s, &shown(&after, at), grown(at)),
+            Step::Accepted(joined)
+        );
+    }
+    assert_page(&s.finish(), &before);
+}
+
+/// A picture without a size loads within a card while the user scrolls on to it: the card's
+/// top moved as the report says, and what is below it is further down now. The cards that the
+/// picture had there already show again below, and must not stay as well.
+#[test]
+fn a_picture_that_loads_at_the_views_top_doubles_no_card() {
+    const W: usize = 320;
+    const H: usize = 400;
+    // The fourth card's picture comes under its text.
+    let top = |card: usize, loaded: usize| card * 80 + if card > 3 { loaded } else { 0 };
+    let page = |loaded: usize| {
+        let mut data = vec![250; W * 4 * 1500];
+        for card in 0..12 {
+            let y = top(card, loaded);
+            draw(&mut data, W, 10..300, y + 10..y + 50, card);
+            draw(
+                &mut data,
+                W,
+                0..320,
+                top(card + 1, loaded) - 8..top(card + 1, loaded) - 4,
+                78,
+            );
+        }
+        draw(&mut data, W, 10..200, 300..300 + loaded, 90);
+        data
+    };
+    let (before, after) = (page(0), page(160));
+    let report = |at: usize, loaded: usize| {
+        let mut g = reading(at);
+        g.extent += if loaded > 0 { 260. } else { 0. };
+        let shown = (0..12).filter(|c| top(*c + 1, loaded) - 4 > at && top(*c, loaded) < at + H);
+        g.parts = shown
+            .map(|card| Part {
+                id: card as u64,
+                x: 0..320,
+                y: top(card, loaded) as i32 - at as i32
+                    ..top(card + 1, loaded) as i32 - 4 - at as i32,
+                media: false,
+            })
+            .collect();
+        g
+    };
+    let Some(mut s) = Stitcher::new(W, H, 1500) else {
+        unreachable!()
+    };
+    let view = |data: &[u8], at: usize| data[at * W * 4..(at + H) * W * 4].to_vec();
+    s.push(&view(&before, 0), Some(report(0, 0)));
+    let mut stops = vec![290];
+    if offer(&mut s, &view(&after, 290), report(290, 160)) == Step::Lost {
+        // Not known there: a step back shows it.
+        stops = vec![150, 290];
+    }
+    for at in stops {
+        let step = offer(&mut s, &view(&after, at), report(at, 160));
+        assert_eq!(step, Step::Accepted(at));
+    }
+    let rows = s.finish();
+    for y in 290..690 {
+        assert!(rows[y][..] == after[y * W * 4..(y + 1) * W * 4], "row {y}");
+    }
+}
+
+/// A page that snaps from section to section: all that two views share is a heading, which
+/// stands at the same height in both and differs in its number.
+#[test]
+fn a_heading_at_the_same_height_in_two_sections_speaks_for_the_report() {
+    const W: usize = 320;
+    const H: usize = 400;
+    let mut data = vec![250; W * 4 * 1600];
+    for section in 0..4 {
+        let y = section * 372;
+        draw(&mut data, W, 10..90, y + 8..y + 20, 500);
+        draw(&mut data, W, 90..98, y + 8..y + 20, 501 + section);
+        for card in 0..5 {
+            let y = y + 40 + card * 60;
+            draw(&mut data, W, 10..310, y..y + 10, 600);
+            draw(&mut data, W, 10..200, y + 15..y + 50, section * 5 + card);
+        }
+    }
+    let Some(mut s) = Stitcher::new(W, H, 1600) else {
+        unreachable!()
+    };
+    for at in [0, 372, 744, 1116] {
+        let frame = &data[at * W * 4..(at + H) * W * 4];
+        assert_eq!(s.push(frame, Some(reading(at))), Step::Accepted(at));
+    }
+    assert_page(&s.finish(), &data);
+}
+
+/// A picture comes in while the user scrolls nearly a view on. The few rows that the report
+/// leaves in common are the lower edge of a card, and every card has that.
+#[test]
+fn a_few_rows_that_fit_are_no_match_for_many_that_do() {
+    const W: usize = 320;
+    const H: usize = 400;
+    let mut data = vec![250; W * 4 * 1200];
+    for card in 0..15 {
+        let y = card * 80;
+        draw(&mut data, W, 10..310, y + 10..y + 60, card);
+        draw(&mut data, W, 0..W, y + 68..y + 72, 500);
+    }
+    let Some(mut s) = Stitcher::new(W, H, 1200) else {
+        unreachable!()
+    };
+    assert_eq!(
+        offer(&mut s, &data[..H * W * 4], reading(0)),
+        Step::Accepted(0)
+    );
+    let mut late = reading(384);
+    late.extent += 80.;
+    let step = offer(&mut s, &data[304 * W * 4..(304 + H) * W * 4], late);
+    assert_eq!(step, Step::Accepted(304));
+    assert_page(&s.finish(), &data);
+}
+
+/// A live list: rows that differ in a number only, and one more comes in at the top between
+/// two views. The browser moves the page on with it, so the report says one row too much.
+#[test]
+fn a_new_entry_at_the_top_doubles_no_row_of_the_list() {
+    const W: usize = 640;
+    const H: usize = 816;
+    let mut data = vec![250; W * 4 * 1600];
+    for row in 0..1600 / 64 {
+        let y = row * 64;
+        draw(&mut data, W, 0..W, y..y + 1, 500);
+        // Two digits of a number, then words that every row has.
+        draw(&mut data, W, 40..48, y + 26..y + 36, 200 + row / 10);
+        draw(&mut data, W, 48..56, y + 26..y + 36, 200 + row % 10);
+        draw(&mut data, W, 160..600, y + 26..y + 36, 300);
+    }
+    let Some(mut s) = Stitcher::new(W, H, 1600) else {
+        unreachable!()
+    };
+    for (at, came) in [(0, 0), (267, 0), (533, 64)] {
+        let mut g = reading(at + came);
+        g.extent += came as f64;
+        s.push(&data[at * W * 4..(at + H) * W * 4], Some(g));
+    }
+    assert_page(&s.finish(), &data);
+}
+
+/// Code repeats its lines, so little of it is there only once. A message that pops up over
+/// it covers a twentieth of the view: the report is exact and the rest agrees.
+#[test]
+fn code_with_a_message_over_it_is_not_lost() {
+    const W: usize = 640;
+    const H: usize = 816;
+    let mut data = vec![250; W * 4 * 1600];
+    for line in 0..1600 / 20 {
+        let which = speckle(700, line, 0)[0] as usize % 5;
+        let y = line * 20;
+        draw(
+            &mut data,
+            W,
+            40..100 + which * 60,
+            y + 5..y + 15,
+            800 + which,
+        );
+    }
+    let Some(mut s) = Stitcher::new(W, H, 1700) else {
+        unreachable!()
+    };
+    let mut lost = Vec::new();
+    for (n, at) in [0, 267, 533, 784].into_iter().enumerate() {
+        let mut view = data[at * W * 4..(at + H) * W * 4].to_vec();
+        if n % 2 == 1 {
+            draw(&mut view, W, 300..600, 200..260, 900);
+        }
+        if s.push(&view, Some(reading(at))) != Step::Accepted(at) {
+            lost.push(at);
+        }
+    }
+    assert!(lost.is_empty(), "not joined at {lost:?}");
+}
+
+/// A page under a header that stays, scrolled by nearly a view: what lay under the header
+/// was in no view. That is a lost place, never a picture with those rows wiped.
+#[test]
+fn rows_that_only_ever_lay_under_a_header_are_not_joined_over() {
+    const W: usize = 320;
+    const H: usize = 400;
+    let mut data = vec![250; W * 4 * 1200];
+    for line in 0..1200 / 20 {
+        draw(&mut data, W, 20..300, line * 20 + 4..line * 20 + 16, line);
+    }
+    let Some(mut s) = Stitcher::new(W, H, 1200) else {
+        unreachable!()
+    };
+    // 10 rows of overlap under a header of 56.
+    for at in [0, 390] {
+        let mut view = data[at * W * 4..(at + H) * W * 4].to_vec();
+        view[..56 * W * 4].fill(200);
+        draw(&mut view, W, 20..120, 20..36, 900);
+        let mut g = reading(at);
+        g.parts = vec![Part {
+            id: 1,
+            x: 0..W as i32,
+            y: 0..56,
+            media: false,
+        }];
+        if at > 0 {
+            assert_eq!(s.push(&view, Some(g)), Step::Lost);
+        } else {
+            assert_eq!(s.push(&view, Some(g)), Step::Accepted(0));
+        }
+    }
+}
+
+/// Sections of the same height that differ in their words only, under headings that
+/// stick, scrolled by nearly a view. The next section fits the last one, but the report says
+/// the page moved by a section more.
+#[test]
+fn sections_that_look_alike_are_not_left_out() {
+    const W: usize = 640;
+    const H: usize = 400;
+    let mut data = vec![250; W * 4 * 1600];
+    for section in 0..5 {
+        let top = section * 360;
+        draw(&mut data, W, 20..600, top..top + 40, 900);
+        for card in 0..4 {
+            let y = top + 40 + card * 80;
+            draw(&mut data, W, 20..600, y + 6..y + 8, 910 + card);
+            draw(&mut data, W, 60..260, y + 30..y + 40, section * 4 + card);
+        }
+    }
+    let Some(mut s) = Stitcher::new(W, H, 1600) else {
+        unreachable!()
+    };
+    for at in [0, 392] {
+        let mut view = data[at * W * 4..(at + H) * W * 4].to_vec();
+        draw(&mut view, W, 20..600, 0..40, 900);
+        let step = offer(&mut s, &view, reading(at));
+        assert!(
+            matches!(step, Step::Lost) || step == Step::Accepted(at),
+            "{at}: {step:?}"
+        );
+    }
 }
