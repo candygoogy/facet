@@ -11394,7 +11394,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = headless_app(&dir);
-        let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 3000, h: 2000 }));
+        let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 900, h: 600 }));
         let last = dir.join("2.png");
         for n in 0..3 {
             let sent = app.send_save(SaveJob {
