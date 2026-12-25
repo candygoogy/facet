@@ -1597,15 +1597,16 @@ fn remux_if_room(
             return Remux::Failed;
         }
     };
-    if crate::finish::already_plain(path) {
-        return Remux::Done;
-    }
     let room = |index: u64| free_bytes(folder) >= index.saturating_add(INDEX_MARGIN);
     match crate::remux::in_place(path, &room, cancelled) {
         InPlaceOutcome::Done(Ok(())) => return Remux::Done,
         InPlaceOutcome::Done(Err(MediaError::Cancelled)) => return Remux::Cancelled,
         InPlaceOutcome::Done(Err(_)) => return Remux::Failed,
-        InPlaceOutcome::Copy => {}
+        InPlaceOutcome::Copy => {
+            if crate::finish::already_plain(path) {
+                return Remux::Done;
+            }
+        }
     }
     let bytes = std::fs::metadata(path).map_or(0, |m| m.len());
     let free = free_bytes(folder);
