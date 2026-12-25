@@ -28,7 +28,15 @@ case "$1 $2" in
         shift
     done
     ;;
-"release upload") shift 3 && echo "$*" >>"$STUB/uploads" ;;
+"release upload")
+    shift 3
+    echo "$*" >>"$STUB/uploads"
+    for file in "$@"; do
+        case "$file" in
+        SHA256SUMS.txt|SHA256SUMS.txt.minisig) cp "$file" "$STUB/draft/" || exit 1 ;;
+        esac
+    done
+    ;;
 *) exit 9 ;;
 esac
 GH
@@ -53,6 +61,9 @@ check() {
         echo "FAILED: $1 (exit code $code)"
         printf '%s\n' "$out" | sed 's/^/    /'
         failed=1
+    elif [ "$code" = 0 ] && ! cmp -s "$work/draft/SHA256SUMS.txt" "$work/out/SHA256SUMS.txt"; then
+        echo "FAILED: $1 left different bytes on the draft than were signed"
+        failed=1
     else
         echo "ok: $1"
     fi
@@ -71,6 +82,12 @@ check "the installer built here is signed" 0 "$version is signed"
 draft
 (cd "$work/draft" && sha256sum -- "$setup" >SHA256SUMS.txt)
 check "a draft with the right list is signed again" 0 "$version is signed"
+
+for ending in '\r\n' '' '\n\n'; do
+    draft
+    printf '%s%b' "$(cd "$work/built" && sha256sum -- "$setup")" "$ending" >"$work/draft/SHA256SUMS.txt"
+    check "a different line ending ($ending) is refused" 1 "SHA256SUMS.txt doesn't list exactly"
+done
 
 draft
 echo "another installer" >"$work/draft/$setup"
