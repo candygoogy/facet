@@ -5348,6 +5348,46 @@ mod tests {
         assert_eq!(said(Ok(())).as_deref(), Some(COPIED));
     }
 
+    /// Trim left and entered again before the first strip's worker has stopped: its answer
+    /// asks for the frames once more, and a decode that fails by itself is not repeated.
+    /// The window stays hidden; the workers find no clip.
+    #[test]
+    fn a_strip_stopped_and_wanted_again_is_asked_for_once_more() {
+        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let clip = PathBuf::from("no-such-clip.mp4");
+        let Ok(window) = ClipWindow::make(Rc::new(renderer), clip.clone(), Arc::new(|| {})) else {
+            panic!("no clip window");
+        };
+        let mut s = window.state.borrow_mut();
+        let generation = s.renderer.generation();
+        let trim = Some(TrimEdit {
+            range: TrimRange { first: 0, last: 99 },
+            drag: None,
+        });
+        s.frames = 100;
+        s.trim = trim;
+        s.request_strip();
+        s.leave_trim(Instant::now());
+        s.trim = trim;
+        s.request_strip();
+        s.strip_loaded(Err("cancelled"), generation, &clip);
+        assert!(s.strip_opening, "asked for again");
+        s.strip_loaded(Err("disk"), generation, &clip);
+        assert!(!s.strip_opening, "a failed decode is not repeated");
+        // One worker each for the first request and the one after its answer.
+        let answered = |s: &State| s.rx.recv_timeout(Duration::from_secs(30)).is_ok();
+        assert!(answered(&s) && answered(&s));
+        // Left for good: nothing more is asked for.
+        s.request_strip();
+        s.leave_trim(Instant::now());
+        s.strip_loaded(Err("cancelled"), generation, &clip);
+        assert!(!s.strip_opening);
+        assert!(answered(&s));
+        assert!(s.rx.try_recv().is_err());
+    }
+
     /// A toast that comes in over a clip is painted whole before its frames stop: it stays
     /// so for as long as it holds. The window stays hidden.
     #[test]

@@ -752,8 +752,10 @@ impl State {
         path: &Path,
     ) {
         self.strip_opening = false;
-        self.strip_cancel = None;
-        let ours = self.trim.is_some() && path == self.path;
+        // [`Self::stop_strip`] takes the handle: none is left when this decode was stopped.
+        let stopped = self.strip_cancel.take().is_none();
+        let wanted = self.trim.is_some() && !self.closed;
+        let ours = wanted && path == self.path;
         match r {
             Ok(bitmaps) if ours && generation == self.renderer.generation() => {
                 self.thumbs.clear();
@@ -772,10 +774,10 @@ impl State {
                     self.parts.push(self.timeline_area());
                 }
             }
-            Ok(_) if ours => {
-                // Device reset while decoding: retry on the new renderer generation.
-                self.request_strip();
-            }
+            // Decoded for the device before a reset, or stopped while trim mode came back
+            // (left and entered again, a reset): that request waited for this answer. Not
+            // after a decode that failed by itself, which would fail again.
+            r if wanted && (stopped || r.is_ok()) => self.request_strip(),
             Ok(_) => {}
             Err(kind) if ours => warn!(kind, "clip: no frames for the trim strip"),
             Err(_) => {}
