@@ -780,6 +780,8 @@ pub struct SettingsWindow {
     /// Whether Settings is the active view in its window (`false` while pre-built ahead
     /// behind Home or after turning back to Home).
     shown: bool,
+    /// Core's state was asked for, starting Core if it did not answer.
+    asked: bool,
     /// The rise of the navigation and the page as Settings comes in: how far below their
     /// place they began, and when (`None`: held there, at rest once it is 0).
     rise: (f32, Option<Instant>),
@@ -878,6 +880,7 @@ impl SettingsWindow {
             back: None,
             own_title_bar: true,
             shown,
+            asked: shown,
             rise: (0.0, None),
             _subscriptions: vec![observe, activation],
         }
@@ -913,12 +916,14 @@ impl SettingsWindow {
     }
 
     /// The window turned to this view again: the settings file and Core's state are read
-    /// again, as on the window's activation, and the focus goes to the page's item.
+    /// again, as on the window's activation, and the focus goes to the page's item. The first
+    /// time it waits for a Core that is still starting, as a window opened here does.
     pub(crate) fn entered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.shown = true;
+        let first = !std::mem::replace(&mut self.asked, true);
         self.model.update(cx, |m, cx| {
             m.reload(cx);
-            m.ask_status(false, cx);
+            m.ask_status(first, cx);
             m.check_notified(cx);
         });
         self.focus_nav(window, cx);

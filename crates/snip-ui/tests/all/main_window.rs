@@ -1014,3 +1014,73 @@ fn opening_home_and_activating_only_asks_active_view(cx: &mut TestAppContext) {
     );
     assert_eq!(go_settings_page, 1, "go_settings_page should ask Core once");
 }
+
+/// Settings turned to while Facet is still starting waits for it, instead of saying that it
+/// isn't running.
+#[gpui::test]
+fn settings_waits_for_facet_that_is_still_starting(cx: &mut TestAppContext) {
+    use snip_ipc::IpcError;
+    use snip_ui::client::CoreLink;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// Answers once it was waited for after it was `ready`.
+    #[derive(Default)]
+    struct Starting {
+        ready: AtomicBool,
+        answers: AtomicBool,
+    }
+
+    impl CoreLink for Starting {
+        fn send(&self, request: Request) -> Result<Reply, IpcError> {
+            if !self.answers.load(Ordering::SeqCst) {
+                return Err(IpcError::NoServer);
+            }
+            Ok(match request {
+                Request::Status => Reply::Status {
+                    paused: false,
+                    recording: false,
+                    hook_alive: true,
+                    version: "test".into(),
+                    always: Always::Off,
+                    failed_shortcuts: vec![],
+                    first_run_done: true,
+                },
+                _ => Reply::Ok,
+            })
+        }
+
+        fn start_if_needed(&self) -> bool {
+            let ready = self.ready.load(Ordering::SeqCst);
+            self.answers.store(ready, Ordering::SeqCst);
+            ready
+        }
+    }
+
+    let (dir, path) = common::scratch("main", "still-starting", Some("# test settings\n"));
+    let core = Arc::new(Starting::default());
+    let link: Arc<dyn CoreLink> = Arc::clone(&core) as _;
+    let first = store(&path);
+    let (main, cx) = cx.add_window_view(|window, cx| {
+        let load = path.clone();
+        MainWindow::new(link, first, move || store(&load), Open::Home, window, cx)
+    });
+    cx.simulate_resize(View::Home.design_size());
+    draw(cx);
+    // Settings is built ahead, behind Home, after the first frame.
+    for _ in 0..2 {
+        let _ = cx.update(|window, cx| window.simulate_next_frame(cx));
+        cx.run_until_parked();
+    }
+    assert!(cx.update(|_, cx| main.read(cx).settings_view().is_some()));
+    core.ready.store(true, Ordering::SeqCst);
+    show(cx, &main, View::Settings);
+    settle(cx);
+    draw(cx);
+    assert!(
+        cx.debug_bounds("setting-general.summary.down").is_none(),
+        "says that Facet isn't running"
+    );
+    assert!(cx.debug_bounds("setting-general.summary.running").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
