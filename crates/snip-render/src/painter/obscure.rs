@@ -37,7 +37,7 @@ use snip_geometry::{Point, Rect, RectF, Size};
 use snip_win::WinError;
 use windows::Win32::Foundation::E_UNEXPECTED;
 use windows::Win32::Graphics::Direct2D::Common::{
-    D2D_RECT_F, D2D_SIZE_U, D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_CUBIC,
+    D2D_RECT_F, D2D_RECT_U, D2D_SIZE_U, D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_CUBIC,
     D2D1_2DAFFINETRANSFORM_INTERPOLATION_MODE_LINEAR, D2D1_ALPHA_MODE_PREMULTIPLIED,
     D2D1_BORDER_MODE_SOFT, D2D1_COLOR_F, D2D1_COLORMATRIX_ALPHA_MODE_PREMULTIPLIED,
     D2D1_COMPOSITE_MODE, D2D1_COMPOSITE_MODE_BOUNDED_SOURCE_COPY, D2D1_COMPOSITE_MODE_SOURCE_COPY,
@@ -48,7 +48,8 @@ use windows::Win32::Graphics::Direct2D::{
     CLSID_D2D1ColorMatrix, CLSID_D2D1ConvolveMatrix, CLSID_D2D1GaussianBlur,
     CLSID_D2D12DAffineTransform, D2D1_2DAFFINETRANSFORM_PROP_BORDER_MODE,
     D2D1_2DAFFINETRANSFORM_PROP_INTERPOLATION_MODE, D2D1_2DAFFINETRANSFORM_PROP_TRANSFORM_MATRIX,
-    D2D1_BITMAP_BRUSH_PROPERTIES1, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
+    D2D1_ANTIALIAS_MODE_ALIASED, D2D1_BITMAP_BRUSH_PROPERTIES1,
+    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1_BITMAP_OPTIONS_TARGET, D2D1_BITMAP_PROPERTIES1,
     D2D1_BRUSH_PROPERTIES, D2D1_BUFFER_PRECISION_16BPC_FLOAT, D2D1_COLORMATRIX_PROP_ALPHA_MODE,
     D2D1_COLORMATRIX_PROP_CLAMP_OUTPUT, D2D1_COLORMATRIX_PROP_COLOR_MATRIX,
     D2D1_CONVOLVEMATRIX_PROP_BORDER_MODE, D2D1_CONVOLVEMATRIX_PROP_DIVISOR,
@@ -61,13 +62,14 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_PROPERTY_TYPE_BOOL, D2D1_PROPERTY_TYPE_ENUM, D2D1_PROPERTY_TYPE_FLOAT,
     D2D1_PROPERTY_TYPE_MATRIX_3X2, D2D1_PROPERTY_TYPE_MATRIX_5X4, D2D1_PROPERTY_TYPE_UINT32,
     D2D1_PROPERTY_TYPE_UNKNOWN, D2D1_PROPERTY_TYPE_VECTOR2, D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES,
-    ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Brush, ID2D1DeviceContext, ID2D1Effect, ID2D1Image,
-    ID2D1LinearGradientBrush, ID2D1RadialGradientBrush, ID2D1RectangleGeometry, ID2D1RenderTarget,
+    D2D1_SPRITE_OPTIONS_CLAMP_TO_SOURCE_RECTANGLE, ID2D1Bitmap1, ID2D1BitmapBrush1, ID2D1Brush,
+    ID2D1DeviceContext, ID2D1DeviceContext3, ID2D1Effect, ID2D1Image, ID2D1LinearGradientBrush,
+    ID2D1RadialGradientBrush, ID2D1RectangleGeometry, ID2D1RenderTarget,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
 };
-use windows::core::GUID;
+use windows::core::{GUID, Interface};
 
 use super::{Painter, rect};
 use crate::renderer::tiles::{MAX_SIDE, within_one_bitmap};
@@ -1242,7 +1244,9 @@ impl Painter<'_> {
             Some((b, _)) => o.shown.intersect(&b),
             None => Some(o.shown),
         };
-        if let Some(inner) = inner {
+        if let Some(inner) = inner
+            && (one_to_one || !self.draw_to_the_edge(o, inner))
+        {
             self.draw_part_of(&bitmap, [inner.into(), o.dest.into(), src], mode);
         }
         if let Some((b, width)) = o.feather {
@@ -1251,6 +1255,56 @@ impl Painter<'_> {
                 self.fail(win("render: blur feather")(e));
             }
         }
+    }
+
+    /// Draws a scaled blur's result in `inner`, its outermost pixels as strong as the rest. An
+    /// ordinary bitmap drawing mixes them with the nothing past the bitmap's edge, and what
+    /// the blur hides shows through there: where the picture or the view cuts the blur off,
+    /// that is the last line seen. False when Windows could not.
+    fn draw_to_the_edge(&mut self, o: &Obscured, inner: Rect) -> bool {
+        let dest = rect(o.dest.into());
+        let src = D2D_RECT_U {
+            left: 0,
+            top: 0,
+            right: o.used.w,
+            bottom: o.used.h,
+        };
+        // SAFETY: one sprite, its rectangles read during the call.
+        let made = self
+            .target
+            .res
+            .ctx
+            .cast::<ID2D1DeviceContext3>()
+            .and_then(|ctx| unsafe {
+                let sprite = ctx.CreateSpriteBatch()?;
+                let sizes = (
+                    size_of::<D2D_RECT_F>() as u32,
+                    size_of::<D2D_RECT_U>() as u32,
+                );
+                sprite.AddSprites(1, &dest, Some(&src), None, None, sizes.0, sizes.1, 0, 0)?;
+                Ok((ctx, sprite))
+            });
+        let Ok((ctx, sprite)) = made else {
+            return false;
+        };
+        self.clip(inner.into(), |_| {
+            // SAFETY: drawing a bitmap of this device, not the target, between BeginDraw and
+            // EndDraw; sprites are only drawn aliased.
+            unsafe {
+                let smooth = ctx.GetAntialiasMode();
+                ctx.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                ctx.DrawSpriteBatch(
+                    &sprite,
+                    0,
+                    1,
+                    &o.bitmap,
+                    D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                    D2D1_SPRITE_OPTIONS_CLAMP_TO_SOURCE_RECTANGLE,
+                );
+                ctx.SetAntialiasMode(smooth);
+            }
+        });
+        true
     }
 
     /// Draws the part `src` of `bitmap` into `dest`, clipped (aliased) to `shown`.

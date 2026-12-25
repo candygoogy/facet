@@ -1219,3 +1219,75 @@ fn blur_pictures() {
         }
     }
 }
+
+/// A blur that the picture's edge or the view cuts off hides as much in the last line seen as
+/// inside it, however the picture is zoomed.
+#[test]
+fn a_blur_cut_off_hides_up_to_its_last_line_at_any_zoom() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 640, h: 401 };
+    let mut picture = Bitmap::new(size);
+    for (i, px) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (i as u32 % size.w, i as u32 / size.w);
+        let v = if (x / 8 + y / 8) % 2 == 0 { 255 } else { 0 };
+        *px = [v, v, v, 255];
+    }
+    let image = r.image(&picture).unwrap();
+    let backing = Backing {
+        image: &image,
+        origin: Point { x: 0, y: 0 },
+    };
+    let target = Size { w: 600, h: 420 };
+    let d = doc(
+        size,
+        vec![blur(rf(-50.0, -50.0, 700.0, 500.0), BlurLook::Blur, 10)],
+    );
+    let mut shows = Vec::new();
+    for (scale, x, y) in [
+        (1.0, 20.0, 10.0),
+        (0.5, 20.0, 10.0),
+        (0.73, 20.4, 10.7),
+        (0.9, 11.0, 9.0),
+        (1.3, -300.3, -180.6),
+        (2.0, -400.0, -200.0),
+    ] {
+        let at = rf(x, y, x + size.w as f32 * scale, y + size.h as f32 * scale);
+        let mut t = r.offscreen(target).unwrap();
+        let mut pt = t.begin().unwrap();
+        pt.clear([255; 4]);
+        pt.clip(at, |pt| {
+            pt.bitmap(&image, rect(0, 0, 640, 401), at);
+            let view = ViewTransform {
+                scale,
+                offset: p(x, y),
+            };
+            paint_document(pt, Some(&backing), &d, None, None, view);
+        });
+        pt.finish().unwrap();
+        let b = t.read_back().unwrap();
+        // The pixels whose middles the picture covers.
+        let ends = |a: f32, b: f32, most: u32| {
+            let first = (a.max(0.0) - 0.5).ceil() as u32;
+            (first, (b.min(most as f32) - 0.5).ceil() as u32 - 1)
+        };
+        let (left, right) = ends(at.left, at.right, target.w);
+        let (top, bottom) = ends(at.top, at.bottom, target.h);
+        let spread = |line: &mut dyn Iterator<Item = (u32, u32)>| {
+            let v: Vec<u8> = line.map(|(x, y)| b.pixel(x, y).unwrap()[1]).collect();
+            v.iter().max().unwrap() - v.iter().min().unwrap()
+        };
+        for (side, y) in [("top", top), ("bottom", bottom)] {
+            let n = spread(&mut (left + 30..right - 30).map(|x| (x, y)));
+            if n > 8 {
+                shows.push(format!("{side} at {scale}: {n}"));
+            }
+        }
+        for (side, x) in [("left", left), ("right", right)] {
+            let n = spread(&mut (top + 30..bottom - 30).map(|y| (x, y)));
+            if n > 8 {
+                shows.push(format!("{side} at {scale}: {n}"));
+            }
+        }
+    }
+    assert!(shows.is_empty(), "the picture shows through: {shows:?}");
+}
