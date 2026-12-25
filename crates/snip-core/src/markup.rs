@@ -1540,9 +1540,16 @@ impl Markup {
         if self.editing_label() && matches!(id, ControlId::Undo | ControlId::Redo) {
             return Some(self.label_history(id == ControlId::Redo));
         }
-        if id != ControlId::AddText {
-            self.finish_label(true);
-        }
+        let committed = if id != ControlId::AddText {
+            self.finish_label(true)
+        } else {
+            Effect::None
+        };
+        let combine = |e: Effect| match (committed, e) {
+            (Effect::Changed, _) | (_, Effect::Changed) => Effect::Changed,
+            (Effect::Redraw, _) | (_, Effect::Redraw) => Effect::Redraw,
+            (Effect::None, Effect::None) => Effect::None,
+        };
         let tool = match id {
             ControlId::Select => Tool::Select,
             ControlId::Pen => Tool::Pen,
@@ -1555,13 +1562,13 @@ impl Markup {
                 self.close_flyout();
                 let e = self.undo();
                 self.refresh_toolbar();
-                return Some(e);
+                return Some(combine(e));
             }
             ControlId::Redo => {
                 self.close_flyout();
                 let e = self.redo();
                 self.refresh_toolbar();
-                return Some(e);
+                return Some(combine(e));
             }
             // Quick redact's chevron: its options open, or close on a second click.
             ControlId::RedactOptions => {
@@ -1574,7 +1581,7 @@ impl Markup {
                 } else {
                     self.open_flyout(id, layout);
                 }
-                return Some(Effect::None);
+                return Some(combine(Effect::None));
             }
             _ => {
                 self.close_flyout();
@@ -1615,7 +1622,7 @@ impl Markup {
         if tool == Tool::Text && (!active || leaves_text) {
             self.open_format_bar(layout);
         }
-        Some(effect)
+        Some(combine(effect))
     }
 
     /// Ctrl+U: the blur tool becomes active (it stays so when it is; no flyout opens).
@@ -3665,5 +3672,60 @@ mod tests {
         assert!(m.choose_select(&lay).is_some());
         assert!(!m.scan_text_on());
         assert_eq!(m.tools.tool(), Tool::Select);
+    }
+
+    #[test]
+    fn click_toolbar_and_shortcuts_propagate_label_commit_effect() {
+        let sel = selected(at(100, 100), at(499, 399));
+        let lay = layout();
+        let type_draft = |m: &mut Markup| {
+            m.click_toolbar(ControlId::AddText, &lay);
+            m.route_pointer(&sel, at(220, 220), PointerKind::Down, NO);
+            m.route_pointer(&sel, at(220, 220), PointerKind::Up, NO);
+            for unit in "hello".encode_utf16() {
+                m.label_char(unit);
+            }
+            assert!(m.editing_label());
+        };
+
+        // Switching to Pen while editing a modified caption must report Effect::Changed.
+        let mut m = markup_for(&sel);
+        type_draft(&mut m);
+        assert_eq!(
+            m.click_toolbar(ControlId::Pen, &lay),
+            Some(Effect::Changed),
+            "click_toolbar(Pen) dropped Effect::Changed from finish_label(true)"
+        );
+        assert_eq!(m.doc.objects().count(), 1);
+
+        // Ctrl+U (choose_blur) and Ctrl+W (choose_select) must also report Effect::Changed.
+        let mut m = markup_for(&sel);
+        type_draft(&mut m);
+        assert_eq!(
+            m.choose_blur(&lay),
+            Some(Effect::Changed),
+            "choose_blur dropped Effect::Changed from finish_label(true)"
+        );
+        assert_eq!(m.doc.objects().count(), 1);
+
+        let mut m = markup_for(&sel);
+        type_draft(&mut m);
+        assert_eq!(
+            m.choose_select(&lay),
+            Some(Effect::Changed),
+            "choose_select dropped Effect::Changed from finish_label(true)"
+        );
+        assert_eq!(m.doc.objects().count(), 1);
+
+        // Opening RedactOptions while editing a caption must commit it and report Changed.
+        let mut m = markup_for(&sel);
+        m.set_text_tools(TextTools::Off);
+        type_draft(&mut m);
+        assert_eq!(
+            m.click_toolbar(ControlId::RedactOptions, &lay),
+            Some(Effect::Changed),
+            "click_toolbar(RedactOptions) dropped Effect::Changed from finish_label(true)"
+        );
+        assert_eq!(m.doc.objects().count(), 1);
     }
 }
