@@ -98,6 +98,10 @@ const PLENTY: u32 = 64;
 
 /// Cells whose brightness must have been compared before that alone is certain.
 const SHADES: u64 = 256;
+/// Rows that a line of text may have: fewer that agree prove little.
+const LINE: usize = 24;
+/// Rows with detail in a stretch that joins two views after the page changed its length.
+const LINES: usize = 8;
 
 /// One view as fingerprints: a hash for every [`CELL`] pixels of every row. Its lowest bit
 /// says that the cell differs from the one above it: a flat cell proves no place.
@@ -109,6 +113,8 @@ struct View {
     covers: Vec<Cover>,
     /// Parts seen moving with the page: they are its own.
     own: Vec<u64>,
+    /// The page changed its length, and the window may not have shown that yet.
+    early: bool,
 }
 
 /// A part that keeps its place in the view while the page moves under it.
@@ -172,11 +178,11 @@ struct Count {
 
 impl Count {
     fn add(&mut self, a: u64, b: u64) {
-        let detail = ((a | b) & 1) as u32;
         if (a ^ b) <= 1 {
-            self.same += detail;
+            // An edge in both. Blank paper below a line of text is like blank paper anywhere.
+            self.same += (a & b & 1) as u32;
         } else {
-            self.other += detail;
+            self.other += ((a | b) & 1) as u32;
             self.unlike += 1;
         }
     }
@@ -193,19 +199,24 @@ pub struct Stitcher {
     rows: Vec<Box<[u8]>>,
     /// Report's position of the first frame's top, as the last report has it.
     base: Option<f64>,
-    /// The page's length in the last joined report.
+    /// The page's length when the last view's rows were taken: while it is the same, the report
+    /// says where a view goes in the picture.
     extent: f64,
     /// How long the next frame's report has stood.
     stood: Option<Stood>,
     /// The first row that only looks right: the next view shows it and what follows again.
     doubt: Option<usize>,
-    /// A view that was not behind fitted nowhere: the page changed, and until a view fits
-    /// firmly the report alone names no place.
+    /// The report alone names no place, until a view fits firmly where it says. A view that was
+    /// not behind fitted nowhere, or the last one fitted where no report had it: the page moved
+    /// by itself, or that window was behind and `base` is off by as much.
     broken: bool,
     last: Option<View>,
     /// The last view's offset, and the row of it from which the output shows it.
     off: usize,
     seam: usize,
+    /// The output's first row that is from the page as it is at `extent`: above it something may
+    /// have come or gone since. A later view shows those rows no more, whatever it shows there.
+    since: usize,
     pending: Vec<(u64, usize)>,
     accepted_blank: Vec<u64>,
     allocation_failed: bool,
@@ -239,6 +250,7 @@ impl Stitcher {
             last: None,
             off: 0,
             seam: 0,
+            since: 0,
             pending: Vec::new(),
             accepted_blank: Vec::new(),
             allocation_failed: false,
@@ -528,6 +540,7 @@ impl Stitcher {
             parts: guide.map_or(Vec::new(), |g| g.parts),
             covers: Vec::new(),
             own: Vec::new(),
+            early: false,
         };
         let Some(old) = &self.last else {
             if !self.append(pixels) {
@@ -541,11 +554,11 @@ impl Stitcher {
         if position.is_some() != self.base.is_some() {
             return Step::Invalid;
         }
-        let (mut alike, mut grown) = (false, 0);
+        let (mut alike, mut grown, mut base, mut astray) = (false, 0, self.base, false);
         let d = match position.zip(self.base) {
-            Some((at, base)) => {
+            Some((at, from)) => {
                 let d;
-                let reported = (at - base).round() as i64 - self.off as i64;
+                let reported = (at - from).round() as i64 - self.off as i64;
                 grown = (extent - self.extent).round() as i64;
                 let long = stood == Some(Stood::Long);
                 let place = self.place(old, &new, reported, grown);
@@ -588,7 +601,9 @@ impl Stitcher {
                     Some(Place::Alike(d) | Place::Unsure(d) | Place::Plain(d)) if long => {
                         (d, false)
                     }
-                    Some(Place::Plain(d) | Place::Alike(d)) if again(d) => (d, true),
+                    Some(Place::Plain(d) | Place::Alike(d)) if again(d) && grown.abs() <= 2 => {
+                        (d, true)
+                    }
                     // Nothing that both views show: another frame changes nothing.
                     None if stood.is_some() || reported.abs() >= self.height as i64 => {
                         self.broken |= long && reported.abs() < self.height as i64;
@@ -596,21 +611,35 @@ impl Stitcher {
                     }
                     _ => return Step::Wait,
                 };
-                self.broken = false;
                 let off = self.off as i64 + d;
+                // The page moved by itself, or the window is behind and the report ahead: the
+                // rows are in their place, but the report's word alone is worth nothing until a
+                // view fits where it says.
+                astray = matches!(place, Some(Place::Found(_)));
                 if d != reported {
                     if (d - reported).abs() > 2 {
-                        // The report's parts are not where this frame shows them.
-                        new.parts.clear();
+                        // The report's parts need not be where this frame shows them, but for
+                        // those that stay in their place.
+                        new.parts.retain(|p| {
+                            let stays =
+                                |q: &Part| q.id == p.id && (q.y.start - p.y.start).abs() <= 2;
+                            let known = old.covers.iter().any(|c| c.id == p.id);
+                            (known || reported.abs() > 2) && old.parts.iter().any(stays)
+                        });
                     }
                     // A report a pixel or two behind catches up: the next ones count from
                     // where the first did.
                     if (d - reported).abs() > 2 {
-                        self.base = Some(at - off as f64);
+                        base = Some(at - off as f64);
                     }
                 }
-                self.extent = extent;
                 if d < 0 || (d == 0 && self.pending.is_empty() && self.doubt.is_none()) {
+                    // No row of it is taken: the picture is still from when it was, and the
+                    // place of its first row belongs to that length of the page.
+                    if old.cells == new.cells || grown.abs() <= 2 {
+                        (self.base, self.extent) = (base, extent);
+                    }
+                    self.broken = astray;
                     return Step::Accepted(off.max(0) as usize);
                 }
                 d as usize
@@ -638,14 +667,29 @@ impl Stitcher {
                         .any(|q| q.id == p.id && (q.y.start - p.y.start - d as i32).abs() <= 1))
         });
         new.own = own.map(|p| p.id).collect();
-        let mut seam = if d == 0 {
-            self.seam
+        new.early = (old.early || grown.abs() > 2)
+            && stood != Some(Stood::Long)
+            && !self.shows_report(&new, &new.covers);
+        let (mut seam, joins) = if d == 0 && grown.abs() <= 2 {
+            (self.seam, 0)
+        } else if let Some(seam) = self.seam(old, &new, d, grown) {
+            seam
         } else {
-            self.seam(old, &new, d, grown)
+            return Step::Lost;
         };
+        // Rows that only looked right and lie under this view's bars show nowhere again. They
+        // are right if those beside them are.
+        if !alike && !self.confirms(old, &new, d) {
+            return Step::Lost;
+        }
+        (self.base, self.extent, self.broken) = (base, extent, astray);
         // The rows this view adds come first: without the memory for them nothing changes.
         let off = self.off + d;
         let (before, end) = (self.rows.len(), (off + self.height).min(self.limit));
+        if grown.abs() > 2 {
+            self.since = self.since.max(off + joins);
+        }
+        seam = seam.max(self.since.saturating_sub(off));
         if let Some(doubt) = self.doubt {
             seam = seam.min(doubt.saturating_sub(off));
         }
@@ -665,7 +709,7 @@ impl Stitcher {
         let Some(old) = self.last.take() else {
             return Step::Invalid;
         };
-        self.lay(pixels, &old, &new, d, seam, before, doubted);
+        self.lay(pixels, (&old, &new), d, seam, before, doubted);
         (self.off, self.seam) = (off, seam);
         self.joined |= d > 0;
         self.track_blank(pixels, &new);
@@ -760,7 +804,14 @@ impl Stitcher {
     /// How far the page moved between two views, for a report that says `reported` and a page
     /// that became `grown` longer; `None` when the pixels fit no place that can be told.
     fn place(&self, old: &View, new: &View, reported: i64, grown: i64) -> Option<Place> {
-        let place = self.compare(old, new, reported, grown, self.doubt);
+        let compare = |doubt| {
+            if grown.abs() > 2 {
+                self.changed(old, new, reported, grown, doubt)
+            } else {
+                self.compare(old, new, reported, doubt)
+            }
+        };
+        let place = compare(self.doubt);
         // The page changed its length, and the few rows that both views show do not tell how
         // far it moved: no time makes that certain. A step back shows more.
         if grown.abs() > 2
@@ -786,19 +837,247 @@ impl Stitcher {
             let c = self.count((old, new), d, &bare, 1, u32::MAX);
             c.is_some_and(|c| c.same >= PLENTY && c.same >= 9 * c.other)
         };
-        match self.compare(old, new, reported, grown, None) {
+        match compare(None) {
             Some(Place::At(d)) if d > 2 && d == reported && plenty(d) => Some(Place::Proven(d)),
             _ => place,
         }
     }
 
-    /// The same, where nothing goes by the rows from `doubt` on.
-    fn compare(
+    /// The same on a page that became `grown` longer. The last view's rows are from before that,
+    /// and the report is not: only a stretch of rows that both views show alike joins them.
+    fn changed(
         &self,
         old: &View,
         new: &View,
         reported: i64,
         grown: i64,
+        doubt: Option<usize>,
+    ) -> Option<Place> {
+        let (h, n, views) = (self.height as i64, self.cells, (old, new));
+        if old.cells == new.cells && new.cells.iter().any(|c| c & 1 == 1) {
+            // Something came in or went above the view, and the browser held it in its place. Or
+            // nothing of it is in the view.
+            let held = reported == 0 || (reported - grown).abs() <= 2;
+            return held.then_some(Place::At(0));
+        }
+        // What says nothing at a distance: what is covered or in doubt, and what stands still.
+        let mute = |d: i64| {
+            let covers = self.covers(old, new, d.max(0) as usize, grown);
+            let mut mute = self.mute(&covers);
+            if self.gap(old, new, &covers, d) {
+                return None;
+            }
+            if let Some(doubt) = doubt {
+                mute.old[doubt.saturating_sub(self.off).min(self.height) * n..].fill(true);
+            }
+            if d != 0 {
+                let (still, backdrop) = self.still(views, &mute);
+                self.mute_still(views, d, (&still, backdrop), &mut mute);
+            }
+            self.mute_playing(views, d, &mut mute);
+            Some(mute)
+        };
+        let votes = {
+            let bare = self.mute(&[]);
+            let mut votes: Vec<(u32, i64)> = (self.votes(old, new, &bare).iter())
+                .zip(-h..h)
+                .filter(|(votes, _)| **votes >= PLENTY)
+                .map(|(votes, d)| (*votes, d))
+                .collect();
+            votes.sort_unstable_by_key(|(votes, d)| (std::cmp::Reverse(*votes), *d));
+            votes.truncate(3);
+            votes
+        };
+        let told = [reported, reported - grown];
+        let mut found: Vec<(i64, Range<usize>, Mute)> = Vec::new();
+        for way in told.into_iter().chain(votes.iter().map(|v| v.1)) {
+            if found.iter().any(|(d, ..)| (d - way).abs() <= 2) {
+                continue;
+            }
+            let near = self.near(way).chain((way == 0).then_some(0));
+            let best = near
+                .filter_map(|d| {
+                    let mute = mute(d)?;
+                    let (rows, cells) = self.stretch(views, d, &mute)?;
+                    // A bar that no report names stands still as well.
+                    let page = d != 0 || told.contains(&0) || rows.len() * 4 >= self.height;
+                    page.then_some((cells, d, rows, mute))
+                })
+                .max_by_key(|(cells, d, ..)| (*cells, std::cmp::Reverse((d - way).abs())));
+            found.extend(best.map(|(_, d, rows, mute)| (d, rows, mute)));
+        }
+        // Where something came in within the view, what is above it fits at one distance and
+        // what is below it at another. The first shows what came in.
+        found.sort_by_key(|(_, rows, _)| rows.start);
+        let mut perhaps = None;
+        for (d, rows, mut mute) in found {
+            // The rest of the view says nothing about the place of that stretch.
+            mute.new[..rows.start * n].fill(true);
+            mute.new[rows.end * n..].fill(true);
+            // Nobody told of that place: the window may be behind, and it has to be the only one
+            // that fits. A head that stands still speaks for no move at all, whatever is below.
+            let place = if told.iter().all(|t| (d - t).abs() > 2) {
+                let Some(Place::At(d)) = self.others(views, d, &mute) else {
+                    continue;
+                };
+                Place::Found(d)
+            } else if let Some(place) = self.rivals(views, d, &mute) {
+                place
+            } else {
+                continue;
+            };
+            if let Place::At(_) | Place::Found(_) = place {
+                return Some(place);
+            }
+            perhaps = perhaps.or(Some(place));
+        }
+        perhaps
+    }
+
+    /// The longest stretch of rows that fit at a distance and nearly nothing in them that does
+    /// not, with its cells, if that is worth the name of agreement. It begins and ends with
+    /// rows that say something: next to them may be what no view shows.
+    fn stretch(&self, views: (&View, &View), d: i64, mute: &Mute) -> Option<(Range<usize>, u32)> {
+        let (n, shared) = (self.cells, self.overlap(d));
+        // In a view of a few pixels, or a last row or two, there is not that much.
+        let enough = PLENTY.min((shared.len() * n).div_ceil(3).min(n * 2) as u32);
+        let mut best: Option<(Range<usize>, u32)> = None;
+        let (mut from, mut same, mut lines) = (shared.start, 0, 0);
+        for r in shared {
+            let c = self.row(views, d, r, mute);
+            if c.unlike * 4 > c.same {
+                (same, lines) = (0, 0);
+                continue;
+            }
+            if c.same == 0 {
+                continue;
+            }
+            if lines == 0 {
+                from = r;
+            }
+            (same, lines) = (same + c.same, lines + 1);
+            if same >= enough
+                && lines >= LINES.min(self.height / 8)
+                && best.as_ref().is_none_or(|(_, most)| same >= *most)
+            {
+                best = Some((from..r + 1, same));
+            }
+        }
+        best
+    }
+
+    /// How a row of the new view compares with the old one at a distance.
+    fn row(&self, (old, new): (&View, &View), d: i64, r: usize, mute: &Mute) -> Count {
+        let n = self.cells;
+        let (now, was) = (r * n, (r as i64 + d) as usize * n);
+        let mut c = Count::default();
+        for k in (0..n).filter(|k| !mute.new[now + k] && !mute.old[was + k]) {
+            c.add(new.cells[now + k], old.cells[was + k]);
+        }
+        c
+    }
+
+    /// Whether the new view agrees with the rows of the picture that only looked right, where
+    /// some of them lie under its bars and it can't show them.
+    fn confirms(&self, old: &View, new: &View, d: usize) -> bool {
+        let Some(doubt) = self.doubt else {
+            return true;
+        };
+        let from = doubt.saturating_sub(self.off + d);
+        let mut bars = new.covers.iter().filter(|c| !c.lower);
+        if !bars.any(|c| self.wide(&c.y, self.height).end > from && c.y.len() < self.height) {
+            return true;
+        }
+        let mute = self.mute(&new.covers);
+        let c = (from..self.height - d).fold(Count::default(), |mut sum, r| {
+            let c = self.row((old, new), d as i64, r, &mute);
+            (sum.same, sum.other) = (sum.same + c.same, sum.other + c.other);
+            sum
+        });
+        c.other < ENOUGH || c.same >= 9 * c.other
+    }
+
+    /// The cells that show the same at the same place in both views, and whether they are a
+    /// background that stands still behind the page.
+    fn still(
+        &self,
+        (old, new): (&View, &View),
+        mute: &Mute,
+    ) -> (HashSet<u64, BuildHasherDefault<Plain>>, bool) {
+        let still = new
+            .cells
+            .iter()
+            .zip(&old.cells)
+            .filter(|(a, b)| (**a ^ **b) <= 1 && **a & 1 == 1)
+            .map(|(a, _)| *a)
+            .collect();
+        // Behind the page, not a bar or a panel: in many rows and in most columns.
+        let (mut rows, mut columns) = (vec![false; self.height], vec![false; self.cells]);
+        for (i, (a, b)) in new.cells.iter().zip(&old.cells).enumerate() {
+            if (a ^ b) <= 1 && a & 1 == 1 && !mute.new[i] {
+                rows[i / self.cells] = true;
+                columns[i % self.cells] = true;
+            }
+        }
+        let many = |v: &[bool], share: usize| v.iter().filter(|s| **s).count() * share >= v.len();
+        (still, many(&rows, 4) && many(&columns, 2))
+    }
+
+    /// What stands still says nothing, wherever else it shows: a background that repeats fits
+    /// at its own distances. Where it is no background, a heading that stands at the same
+    /// height in two sections still speaks for a distance if it fits that too. And blank paper
+    /// stands still in every view: it is mute only within a bar that no report names, else it
+    /// says that a text is gone.
+    fn mute_still(
+        &self,
+        (old, new): (&View, &View),
+        d: i64,
+        (still, backdrop): (&HashSet<u64, BuildHasherDefault<Plain>>, bool),
+        mute: &mut Mute,
+    ) {
+        let bars = if backdrop {
+            Vec::new()
+        } else {
+            self.standing(old, new)
+        };
+        for (i, (cell, mute)) in new.cells.iter().zip(&mut mute.new).enumerate() {
+            let was = usize::try_from(i as i64 + d * self.cells as i64).ok();
+            let was = was.filter(|was| *was < old.cells.len());
+            *mute |= if backdrop {
+                still.contains(&(cell | 1))
+            } else {
+                let fits = was.is_some_and(|was| (cell ^ old.cells[was]) <= 1);
+                let bar = bars[i] || was.is_some_and(|was| bars[was]);
+                !fits && (bar || (cell & 1 == 1 && still.contains(cell)))
+            };
+        }
+    }
+
+    /// The cells of what reaches in from the top or the foot of the view and is the same in
+    /// both, as far as it shows anything.
+    fn standing(&self, old: &View, new: &View) -> Vec<bool> {
+        let (h, n) = (self.height, self.cells);
+        let mut bars = vec![false; new.cells.len()];
+        for k in 0..n {
+            let same = |r: &usize| (new.cells[r * n + k] ^ old.cells[r * n + k]) <= 1;
+            let shows = |r: &usize| new.cells[r * n + k] & old.cells[r * n + k] & 1 == 1;
+            let top = (0..h).take_while(same).filter(shows).last();
+            let foot = (0..h).rev().take_while(same).filter(shows).last();
+            let rows = (0..top.map_or(0, |r| r + 1)).chain(foot.unwrap_or(h)..h);
+            for r in rows {
+                bars[r * n + k] = true;
+            }
+        }
+        bars
+    }
+
+    /// How far the page moved, as long as it was at the last view. Nothing goes by the rows
+    /// from `doubt` on.
+    fn compare(
+        &self,
+        old: &View,
+        new: &View,
+        reported: i64,
         doubt: Option<usize>,
     ) -> Option<Place> {
         let (h, views) = (self.height as i64, (old, new));
@@ -808,7 +1087,7 @@ impl Stitcher {
         if reported == 0 && self.doubt.is_some() && old.cells == new.cells {
             return Some(Place::Alike(0));
         }
-        let covers = self.covers(old, new, reported.max(0) as usize, grown);
+        let covers = self.covers(old, new, reported.max(0) as usize, 0);
         // As good as the old picture under a new report: late, if rows look alike.
         let stands = reported != 0
             && self
@@ -822,10 +1101,6 @@ impl Stitcher {
         // The old picture under a new report: late, unless its rows repeat just so.
         let shows = |(cell, mute): (&u64, &bool)| cell & 1 == 1 && !mute;
         if reported != 0 && old.cells == new.cells && new.cells.iter().zip(&mute.new).any(shows) {
-            if grown.abs() > 2 && (reported - grown).abs() <= 2 {
-                // Something came in far above and the browser held the view in its place.
-                return Some(Place::At(0));
-            }
             let c = self.count(views, reported, &mute, 1, u32::MAX)?;
             return (c.other < ENOUGH).then_some(Place::Unsure(reported));
         }
@@ -833,28 +1108,10 @@ impl Stitcher {
             let from = doubt.saturating_sub(self.off).min(self.height);
             mute.old[from * self.cells..].fill(true);
         }
-        // What stands still says nothing, wherever else it shows: a background that repeats
-        // fits at its own distances.
         let mut backdrop = false;
         if reported != 0 {
-            let still: HashSet<u64, BuildHasherDefault<Plain>> = new
-                .cells
-                .iter()
-                .zip(&old.cells)
-                .filter(|(a, b)| (**a ^ **b) <= 1 && **a & 1 == 1)
-                .map(|(a, _)| *a)
-                .collect();
-            // Behind the page, not a bar or a panel: in many rows and in most columns.
-            let (mut rows, mut columns) = (vec![false; self.height], vec![false; self.cells]);
-            for (i, (a, b)) in new.cells.iter().zip(&old.cells).enumerate() {
-                if (a ^ b) <= 1 && a & 1 == 1 && !mute.new[i] {
-                    rows[i / self.cells] = true;
-                    columns[i % self.cells] = true;
-                }
-            }
-            let many =
-                |v: &[bool], share: usize| v.iter().filter(|s| **s).count() * share >= v.len();
-            backdrop = many(&rows, 4) && many(&columns, 2);
+            let (still, behind) = self.still(views, &mute);
+            backdrop = behind;
             // Slides of one layout look like that too. There all that both views show fits the
             // report, and not only what stands still.
             if backdrop && self.count(views, reported, &mute, 1, 0).is_some() {
@@ -864,106 +1121,68 @@ impl Stitcher {
                 });
                 backdrop = own.count() < ENOUGH as usize;
             }
-            // Where it is not, a heading that stands at the same height in two sections still
-            // speaks for the report if it fits that too.
-            for (i, (cell, mute)) in new.cells.iter().zip(&mut mute.new).enumerate() {
-                let was = i as i64 + reported * self.cells as i64;
-                let was = usize::try_from(was).ok().and_then(|i| old.cells.get(i));
-                let fits = was.is_some_and(|was| (cell ^ was) <= 1);
-                *mute |= still.contains(&(cell | 1)) && (backdrop || !fits);
-            }
+            self.mute_still(views, reported, (&still, backdrop), &mut mute);
         }
         let plays = self.mute_playing(views, reported, &mut mute);
-        // What came in above the view moved it down without the report, or the other way
-        // round where the browser held the view in its place.
         // Seen through the page such a background changes every cell of it a little, and
         // makes some fit where they don't belong: there only the brightness tells.
-        let seen = |mute: &Mute| self.alike(old, new, reported, backdrop && grown.abs() <= 2, mute);
+        let seen = |mute: &Mute| self.alike(old, new, reported, backdrop, mute);
         let through = if backdrop { seen(&mute) } else { None };
         if let Some((d, true)) = through {
             return Some(Place::At(d));
         }
-        let ways = [reported, reported - grown];
-        let ways = &ways[..if grown.abs() > 2 && self.doubt.is_none() {
-            2
-        } else {
-            1
-        }];
         let mut perhaps = None;
-        let mut found: Vec<(i64, i64, Count)> = Vec::new();
-        for &way in ways {
-            let mut best: Option<(i64, Count)> = None;
-            for d in self.near(way) {
-                let most = best.map_or(u32::MAX, |(_, c)| c.unlike.saturating_sub(1));
-                if best.is_none_or(|(_, c)| c.unlike > 0)
-                    && let Some(c) = self.count(views, d, &mute, 1, most)
-                {
-                    best = Some((d, c));
-                }
-            }
-            // The report is right to a pixel or two; what says otherwise must be plain.
-            let best = best.and_then(|(d, c)| {
-                let plain = || {
-                    let (here, there, open) = self.versus(views, d, way, &mute);
-                    let rows = self.overlap(d).len().min(self.overlap(way).len());
-                    let all = rows * self.cells;
-                    // A background that repeats has cells that fit beside the page's own place.
-                    let shade = |d| self.shade(views, d, &mute).0;
-                    here >= PLENTY.min(all.div_ceil(2) as u32)
-                        && (there + open) * 4 <= here
-                        && shade(d) * 2 <= shade(way)
-                };
-                if d == way || way.abs() >= h || plain() {
-                    return Some((d, c));
-                }
-                let c = self.count(views, way, &mute, 1, u32::MAX)?;
-                Some((way, c))
-            });
-            let best = best.filter(|(d, c)| self.sound(views, *d, *c, grown, &mute));
-            found.extend(best.map(|(d, c)| (way, d, c)));
-        }
-        // Both fit where something came in within the view: what is above it goes by the report,
-        // and what is below says nothing about the place.
-        // But a few rows that fit the report are no match for many, if those fit there as well.
-        if let [(_, a, c), (_, b, o)] = found[..] {
-            let lead = |d| self.lead(views, d, (a, b), &mute);
-            let ((above, end), (below, _)) = (lead(a), lead(b));
-            if above >= ENOUGH && above > below {
-                mute.new[end * self.cells..].fill(true);
-                return match self.rivals(views, a, &mute) {
-                    Some(Place::At(d)) if above >= PLENTY && !stands && !backdrop => {
-                        Some(Place::At(d))
-                    }
-                    _ => Some(Place::Unsure(a)),
-                };
-            } else if o.same > c.same && below > 0 {
-                found.swap(0, 1);
+        let mut best: Option<(i64, Count)> = None;
+        for d in self.near(reported) {
+            let most = best.map_or(u32::MAX, |(_, c)| c.unlike.saturating_sub(1));
+            if best.is_none_or(|(_, c)| c.unlike > 0)
+                && let Some(c) = self.count(views, d, &mute, 1, most)
+            {
+                best = Some((d, c));
             }
         }
-        // Where the page changed its length, what is above the view went only as far as the
-        // view's own first rows do.
-        found.retain(|(_, d, c)| {
-            grown.abs() <= 2 || c.same >= 9 * c.other || self.begins(views, *d, &mute)
+        // The report is right to a pixel or two; what says otherwise must be plain.
+        let best = best.and_then(|(d, c)| {
+            let plain = || {
+                let (here, there, open) = self.versus(views, d, reported, &mute);
+                let rows = self.overlap(d).len().min(self.overlap(reported).len());
+                let all = rows * self.cells;
+                // A background that repeats has cells that fit beside the page's own place.
+                let shade = |d| self.shade(views, d, &mute).0;
+                here >= PLENTY.min(all.div_ceil(2) as u32)
+                    && (there + open) * 4 <= here
+                    && shade(d) * 2 <= shade(reported)
+            };
+            if d == reported || reported.abs() >= h || plain() {
+                return Some((d, c));
+            }
+            let c = self.count(views, reported, &mute, 1, u32::MAX)?;
+            Some((reported, c))
         });
-        for (way, d, c) in found {
-            match self.rivals(views, d, &mute) {
-                Some(_) if backdrop => perhaps = perhaps.or(Some(Place::Unsure(way))),
-                // The page changed its length, and next to nothing says where.
-                Some(_) if ways.len() > 1 && c.same < PLENTY => {
-                    perhaps = perhaps.or(Some(Place::Unsure(d)));
-                }
-                // A little that fits next to nearly as much that does not.
-                Some(_) if c.same < PLENTY && c.same < 2 * c.other => {
-                    perhaps = perhaps.or(Some(Place::Unsure(d)));
-                }
-                // A last row or two of the old view: they look like many others.
-                Some(_) if c.same < PLENTY && self.overlap(d).len() * 16 < self.height => {
-                    perhaps = perhaps.or(Some(Place::Unsure(d)));
-                }
+        if let Some((d, c)) = best.filter(|(d, c)| self.sound(views, *d, *c, &mute)) {
+            let place = self.rivals(views, d, &mute);
+            // A last row or two of the old view, a line of text, or much next to nearly as much
+            // that does not fit: such rows look like many others. The first lines of two cards
+            // may be the same. There only what shows nowhere else is a proof.
+            let lines = (self.overlap(d))
+                .filter(|&r| self.row(views, d, r, &mute).same > 0)
+                .take(LINE);
+            let few = c.same < PLENTY || lines.count() < LINE;
+            let beside = c.same < 2 * c.other;
+            let shared = self.overlap(d).len();
+            let once = || {
+                let enough = ENOUGH.min((shared * self.cells).div_ceil(2) as u32);
+                self.votes(old, new, &mute)[(d + h) as usize] >= enough
+            };
+            let little =
+                (few && (beside || shared * 16 < self.height)) || ((few || beside) && !once());
+            perhaps = match place {
+                Some(_) if backdrop => Some(Place::Unsure(reported)),
+                Some(_) if little => Some(Place::Unsure(d)),
                 Some(Place::At(d)) => return Some(Place::At(d)),
-                Some(_) if stands => perhaps = perhaps.or(Some(Place::Unsure(d))),
-                place => perhaps = perhaps.or(place),
-            }
+                Some(_) if stands => Some(Place::Unsure(d)),
+                place => place,
+            };
         }
         if reported.abs() >= h {
             return None;
@@ -992,7 +1211,7 @@ impl Stitcher {
         {
             return Some(Place::At(d));
         }
-        if plays && c.other < ENOUGH && self.shows_report(new, &covers) {
+        if plays && c.other < ENOUGH && !self.broken && self.shows_report(new, &covers) {
             return Some(Place::At(reported));
         }
         if perhaps.is_some() {
@@ -1032,8 +1251,8 @@ impl Stitcher {
     }
 
     /// Whether what both views show at a distance is worth the name of agreement: nearly all
-    /// of it, or a stretch of rows without any difference, as above something that came in.
-    fn sound(&self, (old, new): (&View, &View), d: i64, c: Count, grown: i64, mute: &Mute) -> bool {
+    /// of it, or much of it in rows without any difference.
+    fn sound(&self, views: (&View, &View), d: i64, c: Count, mute: &Mute) -> bool {
         // In a view of a few pixels, or a last row or two, there is not that much.
         let all = self.overlap(d).len() * self.cells;
         if c.same < ENOUGH.min(all.div_ceil(2) as u32).max(1) {
@@ -1044,11 +1263,7 @@ impl Stitcher {
         }
         let (n, mut run, mut lines) = (self.cells, 0, 0);
         self.overlap(d).any(|r| {
-            let (now, was) = (r * n, (r as i64 + d) as usize * n);
-            let mut row = Count::default();
-            for k in (0..n).filter(|k| !mute.new[now + k] && !mute.old[was + k]) {
-                row.add(new.cells[now + k], old.cells[was + k]);
-            }
+            let row = self.row(views, d, r, mute);
             (run, lines) = if row.unlike == 0 {
                 (run + row.same, lines + usize::from(row.same > 0))
             } else {
@@ -1059,51 +1274,8 @@ impl Stitcher {
             let enough = PLENTY.min(all.div_ceil(3).min(n * 2) as u32);
             // Nor does a large picture that loaded outweigh the text beside it.
             let much = run * 3 >= c.same + c.other || lines * 6 >= self.overlap(d).len();
-            run >= enough && (grown.abs() > 2 || much)
+            run >= enough && much
         })
-    }
-
-    /// Whether most of the first rows of the new view that have something to show fit at a
-    /// distance.
-    fn begins(&self, (old, new): (&View, &View), d: i64, mute: &Mute) -> bool {
-        let (n, shared) = (self.cells, self.overlap(d));
-        let few = shared.start + shared.len() / 8;
-        let mut c = Count::default();
-        for r in shared {
-            let (now, was) = (r * n, (r as i64 + d) as usize * n);
-            for k in (0..n).filter(|k| !mute.new[now + k] && !mute.old[was + k]) {
-                c.add(new.cells[now + k], old.cells[was + k]);
-            }
-            if r >= few && c.same + c.other >= PLENTY {
-                break;
-            }
-        }
-        c.same > c.other
-    }
-
-    /// How much fits at a distance from the new view's top on, before the first row that has a
-    /// difference, in the rows that both of two distances show. And that row.
-    fn lead(
-        &self,
-        (old, new): (&View, &View),
-        d: i64,
-        both: (i64, i64),
-        mute: &Mute,
-    ) -> (u32, usize) {
-        let (n, a, b) = (self.cells, self.overlap(both.0), self.overlap(both.1));
-        let (mut lead, end) = (0, a.end.min(b.end));
-        for r in a.start.max(b.start)..end {
-            let (now, was) = (r * n, (r as i64 + d) as usize * n);
-            let mut row = Count::default();
-            for k in (0..n).filter(|k| !mute.new[now + k] && !mute.old[was + k]) {
-                row.add(new.cells[now + k], old.cells[was + k]);
-            }
-            if row.unlike > 0 {
-                return (lead, r);
-            }
-            lead += row.same;
-        }
-        (lead, end)
     }
 
     /// Whether rows of the page lay under something in every view so far: under a header now,
@@ -1152,6 +1324,11 @@ impl Stitcher {
         if d == 0 && self.doubt.is_none() {
             return Some(Place::At(d));
         }
+        self.others(views, d, mute)
+    }
+
+    /// The same, for no move at all as well.
+    fn others(&self, views: (&View, &View), d: i64, mute: &Mute) -> Option<Place> {
         let every = (self.height / 400).max(1);
         let c = self.count(views, d, mute, every, u32::MAX)?;
         let h = self.height as i64;
@@ -1243,13 +1420,18 @@ impl Stitcher {
     }
 
     /// A picture that both views have at the reported distance and that shows something else by
-    /// now says nothing about the place. Whether there is one.
+    /// now says nothing about the place. Whether there is one. A view that may be from before
+    /// its report had it proves none: what it shows there may be the page's text.
     fn mute_playing(&self, (old, new): (&View, &View), d: i64, mute: &mut Mute) -> bool {
         let (h, n) = (self.height as i32, self.cells);
         let mut found = false;
-        for p in new.parts.iter().filter(|p| p.media) {
+        for p in new.parts.iter().filter(|p| p.media && !old.early) {
+            // One that changed its size has moved what is below it: that says a lot.
             let same = |q: &&Part| {
-                q.media && q.id == p.id && (i64::from(q.y.start - p.y.start) - d).abs() <= 1
+                q.media
+                    && q.id == p.id
+                    && (i64::from(q.y.start - p.y.start) - d).abs() <= 1
+                    && q.y.len().abs_diff(p.y.len()) <= 1
             };
             if !old.parts.iter().any(|q| same(&q)) {
                 continue;
@@ -1448,7 +1630,7 @@ impl Stitcher {
                         let r = r as i64 + by;
                         (0..self.height as i64).contains(&r) && {
                             let b = old.cells[r as usize * self.cells + k];
-                            (a ^ b) <= 1 && (a | b) & 1 == 1
+                            (a ^ b) <= 1 && a & b & 1 == 1
                         }
                     };
                     stood += u32::from(like(rise));
@@ -1460,9 +1642,14 @@ impl Stitcher {
                 continue;
             }
             // One that rose by less than the page has stuck on its way up, or something came
-            // in above it and pushed it down with all that is around it.
-            if rise.abs() > 2 && self.pushed(old, new, (&x, &y), d as i64, rise, grown) {
-                continue;
+            // in above it and pushed it down with all that is around it. That may also have
+            // brought it back to where it was.
+            let changed = grown.abs() > 2;
+            if rise.abs() > 2 || (changed && !known(p)) {
+                let pushed = self.pushed(old, new, (&x, &y), d as i64, rise, changed);
+                if pushed.unwrap_or(changed && rise.abs() > 2) {
+                    continue;
+                }
             }
             found.push(Cover {
                 id: p.id,
@@ -1486,8 +1673,8 @@ impl Stitcher {
     }
 
     /// Whether what is around a part, below it or else beside it, rose with the part and not
-    /// with the page. Where nothing tells, the page's length does: one that became longer or
-    /// shorter has pushed the part, unless what is around it plainly moved on without it.
+    /// with the page, or `None` where nothing tells. A page that became longer or shorter has
+    /// pushed the part, unless what is around it plainly moved on without it.
     fn pushed(
         &self,
         old: &View,
@@ -1495,8 +1682,8 @@ impl Stitcher {
         (x, y): (&Range<usize>, &Range<usize>),
         d: i64,
         rise: i64,
-        grown: i64,
-    ) -> bool {
+        changed: bool,
+    ) -> Option<bool> {
         let (h, n) = (self.height, self.cells);
         // Its shadow goes with it.
         let x = self.wide(x, self.width);
@@ -1511,17 +1698,15 @@ impl Stitcher {
                 let a = new.cells[r * n + k];
                 let like = |by: i64| {
                     let b = old.cells.get((r as i64 + by) as usize * n + k);
-                    b.is_some_and(|b| (a ^ b) <= 1 && (a | b) & 1 == 1)
+                    b.is_some_and(|b| (a ^ b) <= 1 && a & b & 1 == 1)
                 };
                 with += u32::from(like(rise));
                 without += u32::from(like(d));
             }
-            let plain = if grown.abs() > 2 { 4 } else { 1 };
+            let plain = if changed { 4 } else { 1 };
             (with.max(without) >= ENOUGH && with != without).then_some(with * plain > without)
         };
-        around(below..(below + h / 4).min(h), true)
-            .or_else(|| around(y.clone(), false))
-            .unwrap_or(grown.abs() > 2)
+        around(below..(below + h / 4).min(h), true).or_else(|| around(y.clone(), false))
     }
 
     /// Columns beside the page that no report names: everything in them stood still.
@@ -1622,8 +1807,10 @@ impl Stitcher {
     }
 
     /// The row of the new view from which it takes over: near the middle of the two views,
-    /// after rows that both show alike, and not through anything that differs.
-    fn seam(&self, old: &View, new: &View, d: usize, grown: i64) -> usize {
+    /// after rows that both show alike, and not through anything that differs. With it the first
+    /// row of those that join them, where the page changed its length. `None` where no stretch
+    /// of rows does: the picture above would be from before that, and the view below from after.
+    fn seam(&self, old: &View, new: &View, d: usize, grown: i64) -> Option<(usize, usize)> {
         /// Rows with detail above the seam that are looked at.
         const ABOVE: usize = 16;
         let overlap = self.height - d;
@@ -1634,21 +1821,35 @@ impl Stitcher {
         let (same, other) = rows.iter().fold((0u64, 0u64), |(s, o), c| {
             (s + u64::from(c.same), o + u64::from(c.other))
         });
-        // Something loaded at the new view's top and moved all below it: what the output has
-        // there shows once more further down.
-        if grown.abs() > 2 && same < other {
-            return 0;
+        let (mut within, mut joins) = (0..overlap + 1, None);
+        // Where nothing at all fits, the brightness has told the place.
+        if grown.abs() > 2 && same >= u64::from(ENOUGH) {
+            let mut mute = self.mute(&new.covers);
+            if let Some(doubt) = self.doubt {
+                mute.old[doubt.saturating_sub(self.off).min(self.height) * self.cells..].fill(true);
+            }
+            self.mute_playing((old, new), d as i64, &mut mute);
+            let (rows, _) = self.stretch((old, new), d as i64, &mute)?;
+            // Its first rows alone are too little.
+            within = rows.start + rows.len().div_ceil(4)..rows.end + 1;
+            joins = Some(rows.start);
         }
         let mut above = VecDeque::new();
         let (mut s, mut o) = (0u64, 0u64);
         // Rows with detail in one piece above the seam that agree: below something that came
         // in or went, the page goes on only where they do.
         let mut clean = 0;
-        let mut best = (u64::MAX, overlap / 2);
+        let mut best = (
+            u64::MAX,
+            within.start.max((overlap / 2).min(within.end - 1)),
+        );
         for r in 0..=overlap {
             // Where the page's content moved by itself, nothing below that place agrees: a
             // seam there would drop rows or show them twice.
-            if same == 0 || above.is_empty() || (s > 0 && s * (same + other) * 2 >= same * (s + o))
+            if within.contains(&r)
+                && (same == 0
+                    || above.is_empty()
+                    || (s > 0 && s * (same + other) * 2 >= same * (s + o)))
             {
                 let cut = |r: Option<usize>| {
                     r.and_then(|r| rows.get(r))
@@ -1677,17 +1878,16 @@ impl Stitcher {
                 (s, o) = (s - a, o - b);
             }
         }
-        best.1
+        Some((best.1, joins.unwrap_or(best.1)))
     }
 
     /// Lays the new view over the output from its row `seam` down. The rows from `before`
-    /// on are its own already, those from `doubted` on it shows better in any case.
-    #[expect(clippy::too_many_arguments, reason = "one view and where it goes")]
+    /// on are its own already, those from `doubted` on it shows better. But what lies under its
+    /// own bars it does not show, and the output keeps what it has there.
     fn lay(
         &mut self,
         pixels: &[u8],
-        old: &View,
-        new: &View,
+        (old, new): (&View, &View),
         d: usize,
         seam: usize,
         before: usize,
@@ -1703,6 +1903,7 @@ impl Stitcher {
         let meet = |a: &Range<usize>, b: &Range<usize>| a.start < b.end && b.start < a.end;
         // Places where the output is better than the new view, and the other way round.
         let mut keep: Vec<(Range<usize>, Range<usize>)> = Vec::new();
+        let mut pictures: Vec<(Range<usize>, Range<usize>)> = Vec::new();
         let mut take: Vec<(Range<usize>, Range<usize>)> = Vec::new();
         for c in &new.covers {
             let (x, y) = (self.beside(c), self.wide(&c.y, self.height));
@@ -1765,17 +1966,32 @@ impl Stitcher {
             }
             if whole(&p.y, &new.covers) {
                 take.push((x, p.y.start as usize..end));
-            } else if p.y.start < seam as i32 && q.is_some_and(|q| whole(&q.y, &old.covers)) {
-                keep.push((x, seam..end));
+            } else if p.y.start < seam as i32
+                && !old.early
+                && q.is_some_and(|q| whole(&q.y, &old.covers))
+            {
+                pictures.push((x, seam..end));
             }
         }
+        let bars: Vec<_> = (new.covers.iter())
+            .filter(|c| !c.lower && c.y.len() * 2 <= self.height)
+            .map(|c| (c.x.clone(), c.y.clone()))
+            .collect();
+        // Rows from before something came or went are not where the view has them.
+        let since = self.since.saturating_sub(off);
+        for (_, y) in &mut take {
+            y.start = y.start.max(since);
+        }
+        take.retain(|(_, y)| !y.is_empty());
         let mut kept = Vec::new();
         for r in seam..before.saturating_sub(off).min(self.height) {
             let row = &mut self.rows[off + r];
             kept.clear();
             // At a fractional scale a view's last row is a mixture with what is below it.
-            let whole = off + r + 1 < before && off + r < doubted;
-            for (x, _) in keep.iter().filter(|(_, y)| whole && y.contains(&r)) {
+            let whole = off + r + 1 < before;
+            let better = pictures.iter().filter(|_| whole && off + r < doubted);
+            let keep = keep.iter().filter(|_| whole).chain(better);
+            for (x, _) in keep.filter(|(_, y)| y.contains(&r)) {
                 kept.push((x.start * 4, row[x.start * 4..x.end * 4].to_vec()));
             }
             row.copy_from_slice(&pixels[r * stride..(r + 1) * stride]);
@@ -1785,10 +2001,19 @@ impl Stitcher {
         }
         for (x, y) in &take {
             for r in y.clone() {
-                if let Some(row) = self.rows.get_mut(off + r) {
-                    let from = r * stride;
-                    row[x.start * 4..x.end * 4]
-                        .copy_from_slice(&pixels[from + x.start * 4..from + x.end * 4]);
+                let Some(row) = self.rows.get_mut(off + r) else {
+                    continue;
+                };
+                // Under a bar the new view shows no page to take.
+                kept.clear();
+                for (b, _) in bars.iter().filter(|(b, y)| y.contains(&r) && meet(b, x)) {
+                    kept.push((b.start * 4, row[b.start * 4..b.end * 4].to_vec()));
+                }
+                let from = r * stride;
+                row[x.start * 4..x.end * 4]
+                    .copy_from_slice(&pixels[from + x.start * 4..from + x.end * 4]);
+                for (x, was) in &kept {
+                    row[*x..x + was.len()].copy_from_slice(was);
                 }
             }
         }
@@ -1807,7 +2032,10 @@ impl Stitcher {
             }
             // The view's last row was not kept.
             let below = c.y.start.max(overlap.saturating_sub(1))..c.y.end;
-            let taken = take.iter().filter(|(x, y)| meet(x, &c.x) && meet(y, &c.y));
+            // A bar in that place is no panel.
+            let panel = c.y.len() * 2 > self.height;
+            let over = |(x, y): &&(Range<usize>, Range<usize>)| meet(x, &c.x) && meet(y, &c.y);
+            let taken = take.iter().filter(over).filter(|_| panel);
             for (x, y) in taken
                 .map(|(x, y)| (x.clone(), y.clone()))
                 .chain([(c.x.clone(), below.clone())])
