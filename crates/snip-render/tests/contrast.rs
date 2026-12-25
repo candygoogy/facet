@@ -15,12 +15,12 @@ use snip_draw::{ShapeKind, Tool, default_style};
 use snip_geometry::{Bitmap, Mode, Monitor, MonitorId, Point, Rect, Size};
 use snip_render::contrast::{self, Contrast, DESERT, NIGHT_SKY};
 use snip_render::{
-    Backend, Bar, ControlId, ControlState, FlyoutKind, Motion, PreviewNote, PreviewView, RecMic,
-    RecordAction, RecordBarState, RecordBarView, Renderer, Surface, TextTools, ToastKind,
-    ToastMessage, ToastView, ToolbarKind, assert_picture, capture_bar, command_row, flyout,
-    markup_toolbar, paint_bar, paint_canvas, paint_command_row, paint_flyout, paint_picture_edge,
-    paint_preview, paint_record_bar, paint_toast, preview_layout, preview_rect, record_bar,
-    toast_layout, toast_message_width, toast_rect,
+    Backend, Bar, ChromeLook, ControlId, ControlState, FlyoutKind, Motion, PIN_HINT, PinChrome,
+    PreviewNote, PreviewView, RecMic, RecordAction, RecordBarState, RecordBarView, Renderer,
+    Surface, TextTools, ToastKind, ToastMessage, ToastView, ToolbarKind, assert_picture,
+    capture_bar, command_row, flyout, markup_toolbar, paint_bar, paint_canvas, paint_command_row,
+    paint_flyout, paint_picture_edge, paint_preview, paint_record_bar, paint_toast, preview_layout,
+    preview_rect, record_bar, toast_layout, toast_message_width, toast_rect,
 };
 
 /// The palette is the process's: one test paints at a time.
@@ -381,6 +381,79 @@ fn record_bar_follows_the_contrast_theme() {
     });
     assert_eq!(on(&ACCENT, &shown), 0, "no accent in a contrast theme");
     assert_picture("contrast-record-bar-night-sky", &shown);
+}
+
+/// A hidden window for a pin's layer and its chrome's.
+fn hidden_window() -> isize {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_POPUP,
+    };
+    // SAFETY: a plain popup of the predefined STATIC class, without WS_VISIBLE.
+    unsafe {
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+            windows::core::w!("STATIC"),
+            windows::core::w!(""),
+            WS_POPUP,
+            0,
+            0,
+            100,
+            100,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+    .unwrap()
+    .0 as isize
+}
+
+/// A pin that shows as a contrast theme comes, changes or goes paints every part of its
+/// chrome again, its shadows and hint too, as a pin made then would.
+#[test]
+fn a_pin_s_chrome_follows_the_contrast_theme() {
+    let _one = ONE_AT_A_TIME.lock().unwrap();
+    contrast::set(None);
+    let r = Renderer::new(Backend::Software).unwrap();
+    let layer = r.for_pin_window(hidden_window()).unwrap();
+    let look = || {
+        let c = contrast::current();
+        ChromeLook {
+            dark: true,
+            accent: c.map_or(ACCENT, |c| c.highlight),
+            on_accent: c.map_or([0, 0, 0, 255], |c| c.highlight_text),
+            high_contrast: c.is_some(),
+            animate: false,
+        }
+    };
+    let show = |chrome: &PinChrome| {
+        let before = chrome.arts_painted();
+        let pin = Size { w: 400, h: 300 };
+        chrome.layout(Some(&r), pin, None, 100, look()).unwrap();
+        let monitor = rect(0, 0, 1920, 1080);
+        let at = Point { x: 40, y: 40 };
+        chrome.hint(&r, PIN_HINT, at, monitor).unwrap();
+        chrome.arts_painted() - before
+    };
+    let chrome = r.pin_chrome(&layer, hidden_window(), 100, look()).unwrap();
+    show(&chrome);
+    let all = chrome.arts_painted();
+    assert_eq!(show(&chrome), 0, "nothing changed");
+    contrast::set(Some(NIGHT_SKY));
+    assert_eq!(show(&chrome), all, "a contrast theme comes");
+    // The same Highlight: what shows only that stays (the ring, glow, lift and badge).
+    contrast::set(Some(Contrast {
+        highlight: NIGHT_SKY.highlight,
+        highlight_text: NIGHT_SKY.highlight_text,
+        ..DESERT
+    }));
+    assert!(
+        show(&chrome) >= 4,
+        "another one: the button's looks and the hint"
+    );
+    contrast::set(None);
+    assert_eq!(show(&chrome), all, "it goes");
 }
 
 /// Without a contrast theme the bars paint as before: the theme is only a cached check.
