@@ -397,8 +397,9 @@ fn rv_fixed_logo() {
 // the same decorations in viewport coordinates on every exposure.
 /// Scrolls a made-up page to its end. Every row must be there once and in its place. What
 /// stands over the page may show in it only as itself; returns how many pixels it covers
-/// besides its one place in the first view (upper half) or in the last (lower half).
-fn generated(scale: usize, bits: usize, steps: &[usize]) -> usize {
+/// besides its one place in the first view (upper half) or in the last (lower half), though
+/// some view showed them clear, and how many no view did.
+fn generated(scale: usize, bits: usize, steps: &[usize]) -> (usize, usize) {
     let px = |n: usize| n * scale / 4;
     let (w, h) = (px(48), px(80));
     let total = 3 * h + px(17);
@@ -510,6 +511,7 @@ fn generated(scale: usize, bits: usize, steps: &[usize]) -> usize {
     let Some(mut stitch) = Stitcher::new(w, h, total + 1) else {
         unreachable!()
     };
+    let mut clear = vec![false; w * total];
     let mut off = 0;
     let mut i = 0;
     loop {
@@ -540,6 +542,13 @@ fn generated(scale: usize, bits: usize, steps: &[usize]) -> usize {
         }
         let step = stitch.push(&frame, Some(g));
         assert_eq!(step, Step::Accepted(off), "layout {bits} steps {steps:?}");
+        for (i, (a, b)) in frame
+            .chunks(4)
+            .zip(body[off * stride..].chunks(4))
+            .enumerate()
+        {
+            clear[off * w + i] |= a == b;
+        }
         if off + h == total {
             break;
         }
@@ -554,9 +563,10 @@ fn generated(scale: usize, bits: usize, steps: &[usize]) -> usize {
     if floating(off) {
         paint_bubble(&mut truth[off * stride..]);
     }
-    let mut left = 0;
+    let mut left = (0, 0);
     for (y, (row, own)) in rows.iter().zip(truth.chunks_exact(stride)).enumerate() {
-        for (a, b) in row.as_chunks::<4>().0.iter().zip(own.as_chunks::<4>().0) {
+        let pixels = row.as_chunks::<4>().0.iter().zip(own.as_chunks::<4>().0);
+        for (x, (a, b)) in pixels.enumerate() {
             if a == b || (b[0] == 9 && a[1..] == b[1..]) {
                 continue;
             }
@@ -566,7 +576,11 @@ fn generated(scale: usize, bits: usize, steps: &[usize]) -> usize {
                 stands || floats,
                 "scale {scale}/4 layout {bits} steps {steps:?} row {y}: {a:?}, not {b:?}"
             );
-            left += 1;
+            if clear[y * w + x] {
+                left.0 += 1;
+            } else {
+                left.1 += 1;
+            }
         }
     }
     left
@@ -580,10 +594,55 @@ fn generated_layouts_keep_every_row_once() {
         for scale in [4, 5, 6, 8] {
             for (i, steps) in steps.iter().enumerate() {
                 let left = generated(scale, bits, steps);
-                // A step of a third of the view, as Facet's own, shows every place clear.
+                // What some view showed clear is clear, but for the icon that floats in the
+                // middle (layout 32): of that the longer steps may leave two. A step of a third
+                // of the view, as Facet's own, shows every place clear and leaves nothing.
+                let icon = (6 * scale / 4) * (8 * scale / 4);
+                let most = if bits & 32 != 0 { 2 * icon } else { 0 };
+                let at = format!("scale {scale}/4 layout {bits} steps {steps:?}");
+                assert!(left.0 <= most, "{at}: {left:?}");
                 if i == 0 {
-                    assert_eq!(left, 0, "scale {scale}/4 layout {bits}");
+                    assert_eq!(left, (0, 0), "{at}");
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_short_move_must_not_extend_the_footer_into_the_side_panel() {
+    for scale in [4, 5, 6, 8] {
+        assert_eq!(generated(scale, 1 | 4 | 64, &[9, 30, 17, 27]), (0, 0));
+    }
+}
+
+#[test]
+fn generated_floating_and_clipped_parts() {
+    for scale in [4, 5, 6, 8] {
+        for bits in [128, 256, 512, 1024 | 1 | 2 | 8] {
+            for steps in [&[23][..], &[9, 30, 17, 27], &[27], &[28, 21, 12]] {
+                let left = generated(scale, bits, steps);
+                assert_eq!(
+                    left,
+                    (0, 0),
+                    "scale {scale}/4 layout {bits} steps {steps:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn generated_shadows_and_footer_icons() {
+    for scale in [4, 5, 6, 8] {
+        for bits in [2048, 4096, 2048 | 4096] {
+            for steps in [&[23][..], &[9, 30, 17, 27], &[27], &[28, 21, 12]] {
+                let left = generated(scale, bits | 128, steps);
+                assert_eq!(
+                    left,
+                    (0, 0),
+                    "scale {scale}/4 layout {bits} steps {steps:?}"
+                );
             }
         }
     }
@@ -1188,9 +1247,10 @@ fn an_advert_that_loads_in_view_leaves_the_cards_below_whole() {
     assert_page(&s.finish(), &after.0);
 }
 
-/// A jump of nearly a whole view while two pictures load, one above it and one below. The 16
-/// rows that both views show are the foot of a card, which every card has. A step back the
-/// cards rose by less than the report says: that alone does not make them stick to the view.
+/// A jump of nearly a whole view while two pictures load, one above it and one below. Where the
+/// report has the page, the 16 rows that both views show are the foot of a card, which every
+/// card has. The two cards that both show tell the place. A step back the cards rose by less
+/// than the report says: that alone does not make them stick to the view.
 #[test]
 fn a_card_border_names_no_place_on_a_page_that_grew() {
     const W: usize = 320;
@@ -1231,7 +1291,7 @@ fn a_card_border_names_no_place_on_a_page_that_grew() {
     );
     assert_eq!(
         offer(&mut s, &shown(&after, 384), grown(384)),
-        Step::Lost,
+        Step::Accepted(224),
         "a card's foot fits anywhere"
     );
     // A step back shows two cards of the picture's again.
@@ -1594,4 +1654,465 @@ fn sections_that_look_alike_are_not_left_out() {
             "{at}: {step:?}"
         );
     }
+}
+
+/// Text, a wide gap, text, under a header, in two steps that make one view: the second text
+/// lies under the header in the last view. That header is not the page.
+#[test]
+fn a_header_is_never_laid_over_rows_that_only_looked_right() {
+    let (w, h) = (640, 1000);
+    let mut page = vec![250u8; w * 4 * 3000];
+    let rows = [120, 200, 300, 1020, 1040, 1600, 1700];
+    for (n, y) in rows.into_iter().enumerate() {
+        draw(&mut page, w, 60..500, y..y + 12, n + 1);
+    }
+    let frame = |at: usize| {
+        let mut f = page[at * w * 4..(at + h) * w * 4].to_vec();
+        f[..96 * w * 4].fill(200);
+        draw(&mut f, w, 20..200, 40..60, 90);
+        f
+    };
+    let guide = |at: usize| Guide {
+        position: at as f64,
+        extent: 2000.0,
+        parts: vec![Part {
+            id: 1,
+            x: 0..640,
+            y: 0..96,
+            media: false,
+        }],
+    };
+    let mut s = Stitcher::new(w, h, 3000).unwrap();
+    for at in [0, 500, 1000] {
+        assert_eq!(offer(&mut s, &frame(at), guide(at)), Step::Accepted(at));
+    }
+    let rows = s.finish();
+    assert!(rows.len() >= 1100);
+    for y in 96..1100 {
+        let own = &page[y * w * 4..(y + 1) * w * 4];
+        assert!(rows[y][..] == *own, "row {y} is not the page's");
+    }
+}
+
+/// A bubble stood close below where the head is one step later. The new view shows the page
+/// there, but over the rim, where a bubble may have its shadow, it has its own head.
+#[test]
+fn the_head_is_not_put_where_a_bubble_was() {
+    let (w, h) = (640, 400);
+    let mut page = vec![250u8; w * 4 * 1200];
+    for line in 0..60 {
+        draw(&mut page, w, 40..620, line * 20..line * 20 + 12, line + 1);
+    }
+    let part = |id, x, y| Part {
+        id,
+        x,
+        y,
+        media: false,
+    };
+    let mut s = Stitcher::new(w, h, 1200).unwrap();
+    for at in [0, 258, 516] {
+        let mut frame = page[at * w * 4..(at + h) * w * 4].to_vec();
+        frame[..48 * w * 4].fill(200);
+        for y in 310..370 {
+            frame[(y * w + 540) * 4..(y * w + 600) * 4].fill(30);
+        }
+        let guide = Guide {
+            position: at as f64,
+            extent: 800.0,
+            parts: vec![part(1, 0..640, 0..48), part(2, 540..600, 310..370)],
+        };
+        assert_eq!(offer(&mut s, &frame, guide), Step::Accepted(at));
+    }
+    let rows = s.finish();
+    for (y, row) in rows.iter().enumerate().skip(48).take(770) {
+        let own = page[y * w * 4..(y + 1) * w * 4].as_chunks::<4>().0;
+        for (x, (a, b)) in row.as_chunks::<4>().0.iter().zip(own).enumerate() {
+            assert!(a == b, "row {y}, column {x}: {a:?}");
+        }
+    }
+}
+
+/// A feed under a fixed head: posts of three lines, and pictures that take 20 rows until they
+/// load.
+struct Feed {
+    /// Behind which post, and how tall once loaded.
+    pictures: [(usize, usize); 2],
+    /// How bright the head, the page and an empty picture are.
+    paper: [u8; 3],
+    /// How many posts differ: those from there on look alike.
+    kinds: usize,
+}
+
+impl Feed {
+    const GREY: [u8; 3] = [200, 250, 240];
+    const WHITE: [u8; 3] = [255; 3];
+    const W: usize = 640;
+    const H: usize = 400;
+    const HEAD: usize = 40;
+    const POST: usize = 50;
+
+    /// The page with the pictures that have loaded, and where they are.
+    fn page(&self, loaded: [bool; 2]) -> (Vec<u8>, Vec<Range<usize>>) {
+        let (w, mut data, mut at) = (Self::W, Vec::new(), Vec::new());
+        for post in 0..40 {
+            let top = data.len() / w / 4;
+            data.resize(data.len() + w * 4 * Self::POST, self.paper[1]);
+            for line in 0..3 {
+                let y = top + 8 + line * 14;
+                draw(
+                    &mut data,
+                    w,
+                    60..400,
+                    y..y + 9,
+                    1 + post.min(self.kinds) * 3 + line,
+                );
+            }
+            for (i, (behind, tall)) in self.pictures.into_iter().enumerate() {
+                if behind == post {
+                    let top = data.len() / w / 4;
+                    let rows = top..top + if loaded[i] { tall } else { 20 };
+                    data.resize(rows.end * w * 4, self.paper[2]);
+                    if loaded[i] {
+                        draw(&mut data, w, 60..500, rows.clone(), 500 + i);
+                    }
+                    at.push(rows);
+                }
+            }
+        }
+        (data, at)
+    }
+
+    fn view(&self, loaded: [bool; 2], at: usize) -> (Vec<u8>, Guide) {
+        let (page, pictures) = self.page(loaded);
+        let stride = Self::W * 4;
+        let mut frame = page[at * stride..(at + Self::H) * stride].to_vec();
+        frame[..Self::HEAD * stride].fill(self.paper[0]);
+        frame[(Self::HEAD - 1) * stride..Self::HEAD * stride].fill(self.paper[0] - 30);
+        draw(&mut frame, Self::W, 20..200, 10..30, 900);
+        let part = |id, x, y: Range<i32>, media| Part { id, x, y, media };
+        let mut parts = vec![part(1, 0..Self::W as i32, 0..Self::HEAD as i32, false)];
+        for (i, rows) in pictures.iter().enumerate() {
+            let y = rows.start as i32 - at as i32..rows.end as i32 - at as i32;
+            if y.end > 0 && y.start < Self::H as i32 {
+                parts.push(part(10 + i as u64, 60..500, y, true));
+            }
+        }
+        let guide = Guide {
+            position: at as f64,
+            extent: (page.len() / stride - Self::H) as f64,
+            parts,
+        };
+        (frame, guide)
+    }
+
+    /// The posts of a picture from its second one on, in order; the first is under the head.
+    fn posts(rows: &[Box<[u8]>]) -> Vec<usize> {
+        let line = |post: usize| {
+            let own = (0..340).flat_map(|x| speckle(1 + post * 3, x, 0));
+            own.collect::<Vec<u8>>()
+        };
+        let lines: Vec<Vec<u8>> = (0..40).map(line).collect();
+        let post = |row: &[u8]| lines.iter().position(|l| row[60 * 4..400 * 4] == l[..]);
+        rows.iter().filter_map(|row| post(row)).collect()
+    }
+
+    fn joined(&self, views: &[([bool; 2], usize)]) -> Vec<usize> {
+        let mut s = Stitcher::new(Self::W, Self::H, 4000).unwrap();
+        for (loaded, at) in views {
+            let (frame, guide) = self.view(*loaded, *at);
+            let step = offer(&mut s, &frame, guide);
+            assert!(matches!(step, Step::Accepted(_)), "{at}: {step:?}");
+        }
+        let rows = s.finish();
+        let head = |row: &[u8]| row[..20 * 4].iter().all(|b| *b == 200);
+        let head = rows.iter().rposition(|row| head(row)).unwrap();
+        assert!(head < Self::HEAD, "the head is in row {head}");
+        Self::posts(&rows)
+    }
+}
+
+/// A picture loads between two views, and the second begins inside it. The report is right for
+/// the page as it is, but the posts below the picture are in the output already, where they were.
+#[test]
+fn a_view_that_begins_in_a_picture_that_came_doubles_no_post() {
+    let feed = Feed {
+        pictures: [(4, 220), (20, 320)],
+        paper: Feed::GREY,
+        kinds: 40,
+    };
+    // Post 5 was at 270, and is at 470 now.
+    let posts = feed.joined(&[([false; 2], 0), ([true; 2], 300), ([true; 2], 430)]);
+    assert_eq!(posts, (1..=posts.len()).collect::<Vec<_>>());
+    assert!(posts.len() >= 10, "{posts:?}");
+}
+
+/// The second view still shows a post above the picture: the cut is above the picture, and the
+/// output has it.
+#[test]
+fn a_picture_that_came_below_a_post_shows_whole() {
+    let feed = Feed {
+        pictures: [(4, 220), (20, 320)],
+        paper: Feed::GREY,
+        kinds: 40,
+    };
+    let views = [([false; 2], 0), ([true; 2], 140), ([true; 2], 300)];
+    let posts = feed.joined(&views);
+    assert_eq!(posts, (1..=posts.len()).collect::<Vec<_>>());
+    let mut s = Stitcher::new(Feed::W, Feed::H, 4000).unwrap();
+    for (loaded, at) in views {
+        let (frame, guide) = feed.view(loaded, at);
+        offer(&mut s, &frame, guide);
+    }
+    let picture = (60..500)
+        .flat_map(|x| speckle(500, x - 60, 100))
+        .collect::<Vec<u8>>();
+    let rows = s.finish();
+    assert!(rows.iter().any(|row| row[60 * 4..500 * 4] == picture[..]));
+}
+
+/// A picture loads above the view while the user scrolls on. The browser counts it into the
+/// position: by the report alone, the rows that both views show lie under the head.
+#[test]
+fn a_picture_that_came_above_the_view_is_no_gap() {
+    let feed = Feed {
+        pictures: [(1, 220), (20, 320)],
+        paper: Feed::GREY,
+        kinds: 40,
+    };
+    let mut s = Stitcher::new(Feed::W, Feed::H, 4000).unwrap();
+    let (one, two) = ([false; 2], [true, false]);
+    for (loaded, at, joined) in [(one, 0, 0), (one, 200, 200), (two, 570, 370)] {
+        let (frame, guide) = feed.view(loaded, at);
+        assert_eq!(offer(&mut s, &frame, guide), Step::Accepted(joined));
+    }
+    let posts = Feed::posts(&s.finish());
+    assert_eq!(posts, (1..=posts.len()).collect::<Vec<_>>());
+}
+
+/// One picture loads above the view, and one in it that pushes all below it out: what is
+/// above that one stands where it stood, though the report says that the page moved.
+#[test]
+fn pictures_that_came_above_and_within_leave_the_view_in_its_place() {
+    let feed = Feed {
+        pictures: [(1, 220), (8, 320)],
+        paper: Feed::GREY,
+        kinds: 40,
+    };
+    let mut s = Stitcher::new(Feed::W, Feed::H, 4000).unwrap();
+    let (none, both) = ([false; 2], [true; 2]);
+    let views = [
+        (none, 0, 0),
+        (none, 250, 250),
+        (both, 450, 250),
+        (both, 600, 400),
+    ];
+    for (loaded, at, joined) in views {
+        let (frame, guide) = feed.view(loaded, at);
+        assert_eq!(offer(&mut s, &frame, guide), Step::Accepted(joined));
+    }
+    let posts = Feed::posts(&s.finish());
+    assert_eq!(posts, (1..=posts.len()).collect::<Vec<_>>());
+}
+
+/// The page grows by just as much as the user scrolls: what is below the picture shows where
+/// it did before. That makes it no bar, and the picture is not cut into its place.
+#[test]
+fn a_post_pushed_back_to_where_it_was_is_no_bar() {
+    let feed = Feed {
+        pictures: [(8, 170), (20, 320)],
+        paper: Feed::GREY,
+        kinds: 40,
+    };
+    let mut s = Stitcher::new(Feed::W, Feed::H, 4000).unwrap();
+    for (loaded, at, joined) in [(false, 150, 0), (true, 300, 150), (true, 420, 270)] {
+        let (frame, mut guide) = feed.view([loaded, false], at);
+        let top = |post: usize| {
+            let above = if post > 8 && loaded { 170 } else { 20 };
+            post as i32 * 50 + if post > 8 { above } else { 0 } - at as i32
+        };
+        let posts = (0..40).filter(|p| top(*p) + 45 > 0 && top(*p) < Feed::H as i32);
+        guide.parts.extend(posts.map(|post| Part {
+            id: 100 + post as u64,
+            x: 20..620,
+            y: top(post) + 3..top(post) + 45,
+            media: false,
+        }));
+        assert_eq!(offer(&mut s, &frame, guide), Step::Accepted(joined));
+    }
+    let posts = Feed::posts(&s.finish());
+    assert!(posts.iter().copied().eq(4..4 + posts.len()), "{posts:?}");
+}
+
+/// The page grew, and the window shows the place before the one it reports. Its rows join where
+/// they fit, but where the next view lies nobody knows by that report: a picture that begins
+/// there and text that was there are no agreement.
+#[test]
+fn a_view_that_was_behind_names_no_place_for_the_next() {
+    for paper in [Feed::GREY, Feed::WHITE] {
+        let feed = Feed {
+            pictures: [(12, 320), (20, 320)],
+            paper,
+            kinds: 40,
+        };
+        let mut s = Stitcher::new(Feed::W, Feed::H, 4000).unwrap();
+        let (frame, guide) = feed.view([false; 2], 0);
+        assert_eq!(offer(&mut s, &frame, guide), Step::Accepted(0));
+        let ((late, _), (_, ahead)) = (feed.view([true; 2], 150), feed.view([true; 2], 280));
+        assert_eq!(offer(&mut s, &late, ahead), Step::Accepted(150));
+        let (frame, guide) = feed.view([true; 2], 610);
+        assert_eq!(offer(&mut s, &frame, guide), Step::Lost);
+        for at in [430, 610, 800] {
+            let (frame, guide) = feed.view([true; 2], at);
+            assert_eq!(offer(&mut s, &frame, guide), Step::Accepted(at));
+        }
+        let posts = Feed::posts(&s.finish());
+        assert!(posts.iter().copied().eq(1..=posts.len()), "{posts:?}");
+    }
+}
+
+/// Between the first view and the second a picture came, and the second adds no row: the output is
+/// from before the picture. By the third the page moved out of what the first shows. Its growth
+/// counted twice names a place where posts that look alike fit.
+#[test]
+fn a_view_that_adds_no_row_leaves_the_growth_to_the_next() {
+    let feed = Feed {
+        pictures: [(2, 220), (20, 320)],
+        paper: Feed::GREY,
+        kinds: 5,
+    };
+    let (none, one) = ([false; 2], [true, false]);
+    let mut s = Stitcher::new(Feed::W, Feed::H, 4000).unwrap();
+    for (loaded, at, step) in [
+        (none, 0, Step::Accepted(0)),
+        (one, 100, Step::Accepted(0)),
+        (one, 600, Step::Lost),
+    ] {
+        let (frame, guide) = feed.view(loaded, at);
+        assert_eq!(offer(&mut s, &frame, guide), step, "at {at}");
+    }
+}
+
+/// The report had the picture before the window did: that view still has posts there. The next
+/// one shows the picture, and that is not the same picture at a later moment.
+#[test]
+fn posts_where_only_the_report_had_a_picture_speak_against_it() {
+    for paper in [Feed::GREY, Feed::WHITE] {
+        let feed = Feed {
+            pictures: [(8, 380), (20, 320)],
+            paper,
+            kinds: 40,
+        };
+        let mut s = Stitcher::new(Feed::W, Feed::H, 4000).unwrap();
+        let (none, both) = ([false; 2], [true; 2]);
+        let (frame, guide) = feed.view(none, 0);
+        assert_eq!(offer(&mut s, &frame, guide), Step::Accepted(0));
+        let ((late, _), (_, ahead)) = (feed.view(none, 150), feed.view(both, 150));
+        s.stood(Stood::Moment);
+        assert_eq!(s.push(&late, Some(ahead)), Step::Accepted(150));
+        let (frame, guide) = feed.view(both, 420);
+        assert_eq!(offer(&mut s, &frame, guide), Step::Lost);
+        for at in [300, 420, 700] {
+            let (frame, guide) = feed.view(both, at);
+            assert_eq!(offer(&mut s, &frame, guide), Step::Accepted(at));
+        }
+        let posts = Feed::posts(&s.finish());
+        assert!(posts.iter().copied().eq(1..=posts.len()), "{posts:?}");
+    }
+}
+
+/// The report is behind the window, and the view shows nothing but blank paper where the last
+/// one had text. Blank paper is no agreement, and text that is gone speaks against the report,
+/// though the paper of the head stands still.
+#[test]
+fn blank_paper_where_text_was_is_no_agreement() {
+    let feed = Feed {
+        pictures: [(7, 900), (20, 320)],
+        paper: Feed::WHITE,
+        kinds: 40,
+    };
+    let (frame, guide) = feed.view([true, false], 0);
+    // The picture has its height, and nothing in it.
+    let bare = |at: usize| {
+        let (mut frame, mut guide) = feed.view([true, false], at);
+        let stride = Feed::W * 4;
+        let from = 400_usize.saturating_sub(at).max(Feed::HEAD);
+        frame[from.min(Feed::H) * stride..].fill(255);
+        guide.parts.truncate(1);
+        (frame, guide)
+    };
+    let mut s = Stitcher::new(Feed::W, Feed::H, 4000).unwrap();
+    assert_eq!(offer(&mut s, &frame, guide), Step::Accepted(0));
+    let ((ahead, _), (_, report)) = (bare(400), bare(200));
+    assert_eq!(offer(&mut s, &ahead, report), Step::Lost);
+}
+
+/// Any hand on any such feed: pictures load whenever they like, the user scrolls on and back.
+#[test]
+fn pictures_that_load_between_views_double_no_post() {
+    let set = std::env::var("FEEDS").ok().and_then(|n| n.parse().ok());
+    let (mut joined, mut lost, mut short, mut behind) = (0, 0, 0, 0);
+    for seed in 0..set.unwrap_or(40_u64) {
+        let mut state = (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut below = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) as usize % n
+        };
+        let feed = Feed {
+            pictures: [
+                (2 + below(8), 60 + below(400)),
+                (11 + below(9), 60 + below(400)),
+            ],
+            paper: [Feed::GREY, Feed::WHITE][below(2)],
+            kinds: 40,
+        };
+        let (mut loaded, mut at) = ([false; 2], 0);
+        let mut shown = (loaded, at);
+        let mut s = Stitcher::new(Feed::W, Feed::H, 6000).unwrap();
+        let mut reach = 0;
+        for step in 0..12 {
+            let (before, pictures) = feed.page(loaded);
+            for i in 0..2 {
+                let near = pictures[i].start < at + Feed::H + 100;
+                if !loaded[i] && near && below(3) == 0 {
+                    loaded[i] = true;
+                    // The browser holds the view in its place when something above it loads.
+                    if pictures[i].start < at && below(2) == 0 {
+                        at += feed.pictures[i].1 - 20;
+                    }
+                }
+            }
+            let most = before.len() / Feed::W / 4 - Feed::H;
+            let (frame, guide) = feed.view(loaded, at.min(most));
+            // A slow window still shows where it was, with what has loaded or without.
+            if step > 0 && below(4) == 0 {
+                let late = [loaded, shown.0][below(2)];
+                let (late, _) = feed.view(late, shown.1);
+                if below(2) == 0 {
+                    s.stood(Stood::Moment);
+                }
+                if let Step::Accepted(off) = s.push(&late, Some(guide.clone())) {
+                    (behind, reach) = (behind + 1, reach.max(off));
+                }
+            }
+            shown = (loaded, at.min(most));
+            match offer(&mut s, &frame, guide) {
+                Step::Accepted(off) => (joined, reach) = (joined + 1, reach.max(off)),
+                Step::Lost => lost += 1,
+                other => panic!("feed {seed} at {at}: {other:?}"),
+            }
+            at = if below(4) == 0 {
+                at.saturating_sub(40 + below(260))
+            } else {
+                (at + 30 + below(320)).min(most)
+            };
+        }
+        let posts = Feed::posts(&s.finish());
+        let whole = posts.iter().copied().eq(1..=posts.len());
+        assert!(whole, "feed {seed}: {posts:?}");
+        short += usize::from(posts.len() * Feed::POST + 200 < reach);
+    }
+    println!("{joined} views joined and {behind} late ones, {lost} lost, {short} short");
+    assert!(joined > lost);
 }
