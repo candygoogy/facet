@@ -389,13 +389,12 @@ fn ran(seed: usize, auto: bool, closes: bool, keep: Option<&std::path::Path>) ->
         let shows = Rc::clone(&page.shows);
         trace::start(dir, move || Some(shows.get() as i64));
     }
-    let outcome = run(&mut page, &mut clock, &rx, options, &mut |e| match e {
-        ScrollEvent::Progress { mode, .. } => {
+    let outcome = run(&mut page, &mut clock, &rx, options, &mut |e| {
+        if let ScrollEvent::Progress { mode, .. } = e {
             let waits = mode == Mode::Waiting;
             times += usize::from(waits && !lost.replace(waits));
             lost.set(waits);
         }
-        _ => {}
     });
     trace::finish(keep.is_some());
     let picture = outcome.picture.expect("a picture").bgra;
