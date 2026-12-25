@@ -29,15 +29,23 @@ use crate::encoder::{MfRuntime, attributes, mf, mf_write};
 use crate::finish::{InPlace, already_plain, finish_in_place};
 
 /// A temporary beside `path`, named as `snip-output` names its temporaries:
-/// `~<name>.<pid>-<n>.facet-tmp`.
+/// `~<name>.<pid>-<n>.facet-tmp`, falling back to `~facet.<pid>-<n>.facet-tmp` when the name
+/// is long, already a temporary, or would push the path near Windows' `MAX_PATH`.
 pub(crate) fn temporary_path(path: &Path) -> PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
     let name = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    path.with_file_name(format!("~{name}.{}-{n}.facet-tmp", std::process::id()))
+    if !name.is_empty() && name.len() <= 64 && !name.starts_with('~') {
+        let candidate = path.with_file_name(format!("~{name}.{pid}-{n}.facet-tmp"));
+        if candidate.as_os_str().len() <= 240 {
+            return candidate;
+        }
+    }
+    path.with_file_name(format!("~facet.{pid}-{n}.facet-tmp"))
 }
 
 /// Rewrites the fragmented MP4 at `fragmented` as a plain MP4, without re-encoding: in place
@@ -498,5 +506,66 @@ mod tests {
         // Malformed huge NAL length must not overflow or loop.
         let malformed = [0xff, 0xff, 0xff, 0xff, 9, 0x10, 0, 0, 0, 2, 0x65, 0x88];
         assert_eq!(first_slice_type(&malformed), None);
+    }
+
+    #[test]
+    fn temporary_path_stays_short_near_max_path_and_never_double_wraps() {
+        let pid = std::process::id();
+        // Normal short path keeps `~<name>.<pid>-<n>.facet-tmp`.
+        let short = std::path::PathBuf::from(r"D:\clips\Screen Recording 1.mp4");
+        let t_short = super::temporary_path(&short);
+        let short_name = t_short.file_name().unwrap().to_string_lossy();
+        assert!(
+            short_name.starts_with(&format!("~Screen Recording 1.mp4.{pid}-"))
+                && short_name.ends_with(".facet-tmp"),
+            "short temp name changed unexpectedly: {short_name}"
+        );
+
+        // A valid clip path below MAX_PATH (260) must keep its temporary below MAX_PATH.
+        let deep_dir = format!(
+            r"D:\{}\{}\{}",
+            "a".repeat(68),
+            "b".repeat(68),
+            "c".repeat(68)
+        );
+        let clip = std::path::Path::new(&deep_dir).join("Screen Recording 2026-12-25 123456.mp4");
+        assert!(clip.as_os_str().len() < 260);
+        let t_deep = super::temporary_path(&clip);
+        assert!(
+            t_deep.as_os_str().len() < 260,
+            "temporary path overflowed MAX_PATH ({} chars): {}",
+            t_deep.as_os_str().len(),
+            t_deep.display()
+        );
+        let deep_name = t_deep.file_name().unwrap().to_string_lossy();
+        assert!(
+            deep_name.starts_with('~') && deep_name.ends_with(".facet-tmp"),
+            "unexpected temp name: {deep_name}"
+        );
+        // Must still carry a dot before `<pid>-<n>` so `temp_owner` recognizes it.
+        let stem = deep_name
+            .strip_prefix('~')
+            .unwrap()
+            .strip_suffix(".facet-tmp")
+            .unwrap();
+        let (_, tail) = stem.rsplit_once('.').unwrap();
+        assert_eq!(tail.split_once('-').unwrap().0.parse::<u32>().unwrap(), pid);
+
+        // Chained temporaries (run_trim -> trim -> smart::head_path) must never double-wrap.
+        let trim_temp = clip.with_file_name(format!(
+            "~Screen Recording 2026-12-25 123456 (trimmed).mp4.{pid}-0.facet-trim"
+        ));
+        let t2 = super::temporary_path(&trim_temp);
+        let t3 = super::temporary_path(&t2);
+        for t in [&t2, &t3] {
+            let name = t.file_name().unwrap().to_string_lossy();
+            assert!(!name.starts_with("~~"), "double-wrapped temp name: {name}");
+            assert!(
+                t.as_os_str().len() < 260,
+                "chained temp path overflowed MAX_PATH ({} chars): {}",
+                t.as_os_str().len(),
+                t.display()
+            );
+        }
     }
 }

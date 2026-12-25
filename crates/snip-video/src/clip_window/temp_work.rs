@@ -255,6 +255,25 @@ pub(crate) fn say_not_saved(to: &Path) {
 /// asks whether to stop.
 const COPY_BLOCK: usize = 256 * 1024;
 
+/// Temporary file path beside `to` for a Save as copy, bounded below Windows' `MAX_PATH`
+/// while remaining recognizable to [`temp_owner`].
+fn save_temp_path(to: &Path) -> std::path::PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = to
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if !name.is_empty() && name.len() <= 64 && !name.starts_with('~') {
+        let candidate = to.with_file_name(format!("~{name}.{pid}-{n}.facet-tmp"));
+        if candidate.as_os_str().len() <= 240 {
+            return candidate;
+        }
+    }
+    to.with_file_name(format!("~facet.{pid}-{n}.facet-tmp"))
+}
+
 /// Save as from `src` to `to` through a temporary file in `to`'s folder, so a failed or
 /// cut copy leaves nothing half-written: in blocks, each told to `progressed`, stopping when
 /// `cut` says so; then synced and moved over `to` (the dialog asked before replacing a
@@ -265,13 +284,7 @@ pub(crate) fn copy_through_temp(
     cut: &dyn Fn() -> bool,
     progressed: &dyn Fn(),
 ) -> bool {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let name = to
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let temp = to.with_file_name(format!("~{name}.{}-{n}.facet-tmp", std::process::id()));
+    let temp = save_temp_path(to);
     let done = write_blocks(src, &temp, cut, progressed).and_then(|()| std::fs::rename(&temp, to));
     if let Err(e) = &done {
         warn!(code = e.raw_os_error(), "clip: cannot save copy");
@@ -432,8 +445,23 @@ not toml = = ="
         );
         assert_eq!(temp_owner("~Recording.mp4.17.facet-tmp"), Some(17));
         assert_eq!(temp_owner("~a (trimmed).mp4.99-3.facet-trim"), Some(99));
+        assert_eq!(temp_owner("~facet.4242-0.facet-tmp"), Some(4242));
+        assert_eq!(temp_owner("~facet.99-3.facet-trim"), Some(99));
         assert_eq!(temp_owner("Screen Recording 1.mp4"), None);
         assert_eq!(temp_owner("~notes.facet-tmp"), None);
+        let deep_dir = format!(
+            r"D:\{}\{}\{}",
+            "a".repeat(68),
+            "b".repeat(68),
+            "c".repeat(68)
+        );
+        let deep = Path::new(&deep_dir).join("Screen Recording 2026-12-25 123456.mp4");
+        let temp = save_temp_path(&deep);
+        assert!(temp.as_os_str().len() < 260, "{}", temp.display());
+        assert_eq!(
+            temp_owner(&temp.file_name().unwrap_or_default().to_string_lossy()),
+            Some(std::process::id())
+        );
         let dir = Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../target/tmp/snip-video"
