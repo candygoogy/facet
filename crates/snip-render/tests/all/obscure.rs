@@ -586,6 +586,62 @@ fn pixelate_blocks_scale_with_the_view() {
     }
 }
 
+/// Small pixelated boxes in a small picture show zoomed out what is saved. The first one was
+/// black with the picture scaled by the high-quality filter just before.
+#[test]
+fn small_pixelations_zoomed_out_show_what_is_saved() {
+    let size = Size { w: 420, h: 300 };
+    let base = varied(size);
+    let boxes = [rf(90.0, 50.0, 160.0, 110.0), rf(180.0, 130.0, 300.0, 230.0)];
+    let pixelated = boxes.map(|b| blur(b, BlurLook::Pixelate, 6));
+    let n = pixel_block(6) as f32;
+    let mark = line(p(100.0, 60.0), p(240.0, 180.0), RED, 6.0);
+    for backend in [Backend::Hardware, Backend::Software] {
+        let r = Renderer::new(backend).unwrap();
+        let image = r.image(&base).unwrap();
+        let backing = Backing {
+            image: &image,
+            origin: Point { x: 0, y: 0 },
+        };
+        for marked in [false, true] {
+            let mark = marked.then(|| mark.clone());
+            let d = doc(size, mark.into_iter().chain(pixelated.clone()).collect());
+            let saved = flat(&r, &base, &d);
+            for scale in [0.33, 0.4, 0.5, 0.57, 0.64, 0.67, 0.75] {
+                let view = ViewTransform {
+                    scale,
+                    offset: p(0.0, 0.0),
+                };
+                let target = Size {
+                    w: (420.0 * scale) as u32,
+                    h: (300.0 * scale) as u32,
+                };
+                let shown = paint_offscreen(&r, target, |pt| {
+                    let to = rf(0.0, 0.0, 420.0 * scale, 300.0 * scale);
+                    pt.bitmap(&image, rect(0, 0, 420, 300), to);
+                    paint_document(pt, Some(&backing), &d, None, None, view);
+                });
+                for b in &boxes {
+                    let middles = |from: f32, to: f32| {
+                        let blocks = ((to - from) / n) as u32;
+                        (0..blocks).map(move |i| from + (i as f32 + 0.5) * n)
+                    };
+                    for y in middles(b.top, b.bottom) {
+                        for x in middles(b.left, b.right) {
+                            let is = shown.pixel((x * scale) as u32, (y * scale) as u32);
+                            let want = saved.pixel(x as u32, y as u32);
+                            assert!(
+                                close(is.unwrap(), want.unwrap(), 1),
+                                "{backend:?}, marked {marked}, {scale}: {is:?} at {x},{y}, not {want:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_blur_with_nothing_changed_under_it_is_not_made_again() {
     // The result is kept between frames by what makes it (the

@@ -1329,6 +1329,9 @@ pub struct Painter<'a> {
     /// The size of the bitmap being painted into instead of the target, inside
     /// [`Painter::offscreen`]: what is skipped as unseen is measured against it.
     offscreen_size: Option<snip_geometry::Size>,
+    /// Whether a picture drawn scaled by the high-quality filter may still be waiting in
+    /// Direct2D's batch ([`Painter::settle_filtered`]).
+    filtered: bool,
 }
 
 impl<'a> Painter<'a> {
@@ -1374,6 +1377,7 @@ impl<'a> Painter<'a> {
             surface: surface.is_some(),
             band_of: None,
             offscreen_size: None,
+            filtered: false,
         }
     }
 
@@ -2200,6 +2204,7 @@ impl<'a> Painter<'a> {
         } else {
             scaled
         };
+        self.filtered |= mode == D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
         if let Some(tiles) = &image.tiles {
             self.draw_tiles(tiles, src, dest, mode);
             return;
