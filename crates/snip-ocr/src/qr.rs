@@ -1039,13 +1039,24 @@ fn threshold_both_parallel(
 /// Runs `rqrr` over the full-size binarised image `bits`. Feeding the full frame preserves
 /// `rqrr`'s perspective refinement (which scales adjustments by current translation terms, so
 /// cropping or shifting the origin can lose marginal codes or shift their bounds). `places` is
-/// how many places along its rows look like a finder, if they are counted: with few, `rqrr`
-/// can neither take many finders nor forget (and paint again) any region, whatever they are.
+/// how many places along its rows look like a finder, if they are counted: with fewer than 3
+/// no code can exist, and on large frames (or with many candidates) [`Regions`] checks both
+/// the lower bound (< 3 capstones: no QR grid can form) and the upper cap before allocating
+/// `rqrr`'s 1-byte-per-pixel [`PreparedImage`].
 fn detect_full(bits: &BitImage, w: usize, h: usize, places: Option<usize>) -> Vec<QrHit> {
-    let few = places.is_some_and(|n| n <= MAX_FINDERS);
-    if !few && !Regions::of(bits, w, h).cheap(w, h) {
-        tracing::info!("qr: far more finder patterns than codes could hold; not read");
+    if places.is_some_and(|n| n < 3) {
         return Vec::new();
+    }
+    let few = places.is_some_and(|n| n <= MAX_FINDERS);
+    if !few || w.saturating_mul(h) >= PARALLEL_PIXELS {
+        match Regions::of(bits, w, h).check(w, h) {
+            RegionsCheck::TooFew => return Vec::new(),
+            RegionsCheck::TooMany => {
+                tracing::info!("qr: far more finder patterns than codes could hold; not read");
+                return Vec::new();
+            }
+            RegionsCheck::Run => {}
+        }
     }
     #[cfg(test)]
     tests::handed_over(bits, w, h);
@@ -1173,6 +1184,18 @@ struct Work {
     painted: u64,
 }
 
+/// Outcome of the pre-`rqrr` capstone and paint-work check on [`Regions`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RegionsCheck {
+    /// Fewer than 3 distinct capstones passed `rqrr::is_capstone`, so `rqrr::detect_grids`
+    /// cannot form even one 3-capstone QR grid.
+    TooFew,
+    /// Within `[3, MAX_FINDERS]` capstones and within the paint-work budget: hand to `rqrr`.
+    Run,
+    /// Exceeds [`MAX_FINDERS`] or [`MAX_PAINTED`]: skip `rqrr` to avoid quadratic stalls.
+    TooMany,
+}
+
 impl Regions {
     /// The regions of `bits` (`w`×`h`), joined up, down, left and right.
     fn of(bits: &BitImage, w: usize, h: usize) -> Regions {
@@ -1247,14 +1270,50 @@ impl Regions {
         kept
     }
 
-    /// Whether `rqrr` reads the `w`×`h` picture within [`MAX_FINDERS`] and [`MAX_PAINTED`].
-    fn cheap(&mut self, w: usize, h: usize) -> bool {
+    /// Checks whether `rqrr` can find a QR code in the `w`×`h` picture within [`MAX_FINDERS`]
+    /// and [`MAX_PAINTED`]. Every QR grid requires 3 distinct capstones, and [`Regions::work`]
+    /// models `rqrr::is_capstone` (same 4-connected dark regions, ratio bounds `10 < r < 70`,
+    /// and ring claiming) so `rqrr::capstones_from_image` can never exceed `work.finders`.
+    fn check(&mut self, w: usize, h: usize) -> RegionsCheck {
+        if self.places.len() < 3 {
+            return RegionsCheck::TooFew;
+        }
+        // Fast lower-bound check without allocating `kept` or running the 251-entry LRU scan:
+        // `taken` and `work.finders` do not depend on `kept`, so if fewer than 3 distinct
+        // capstones exist across all `places`, `rqrr` cannot form any QR grid.
+        let mut found = [0u32; 3];
+        let mut count = 0usize;
+        for now in 0..self.places.len() {
+            let [left, stone, ring] = self.places[now].map(|r| self.root(r));
+            if left != ring
+                || ring == stone
+                || found[..count].contains(&ring)
+                || found[..count].contains(&stone)
+            {
+                continue;
+            }
+            let share = self.pixels[stone as usize] * 100 / self.pixels[ring as usize].max(1);
+            if share > 10 && share < 70 {
+                found[count] = ring;
+                count += 1;
+                if count == 3 {
+                    break;
+                }
+            }
+        }
+        if count < 3 {
+            return RegionsCheck::TooFew;
+        }
         let most = Work {
             finders: MAX_FINDERS,
             painted: MAX_PAINTED * (w * h) as u64,
         };
         let work = self.work(most);
-        work.finders <= most.finders && work.painted <= most.painted
+        if work.finders > most.finders || work.painted > most.painted {
+            RegionsCheck::TooMany
+        } else {
+            RegionsCheck::Run
+        }
     }
 
     /// What finding the finders costs `rqrr`, its own steps gone through on the regions
@@ -1264,6 +1323,9 @@ impl Regions {
             finders: 0,
             painted: 0,
         };
+        if self.places.is_empty() {
+            return work;
+        }
         // The regions remembered, each with when it was last looked at; those taken as a
         // finder's ring are never measured again.
         let mut kept: HashMap<u32, usize> = HashMap::new();
@@ -1956,5 +2018,30 @@ mod tests {
                 "{label}: parallel diverged from full-frame"
             );
         }
+    }
+
+    #[test]
+    fn fewer_than_three_capstones_are_not_handed_to_rqrr() {
+        use snip_geometry::Size;
+        // 640x517 >= PARALLEL_PIXELS with unique size for HANDED_OVER tracking.
+        let (w, h) = (640u32, 517u32);
+        let mut b = Bitmap {
+            size: Size { w, h },
+            bgra: [240, 240, 240, 255].repeat(w as usize * h as usize),
+        };
+        // Draw 20 isolated horizontal 1:1:3:1:1 stripes (zero real concentric capstones).
+        for k in 0..20usize {
+            let y = 40 + k * 20;
+            let x0 = 60 + (k % 4) * 120;
+            for &(dx, len) in &[(0usize, 2usize), (4, 6), (12, 2)] {
+                for x in (x0 + dx)..(x0 + dx + len) {
+                    let i = (y * w as usize + x) * 4;
+                    b.bgra[i..i + 3].fill(15);
+                }
+            }
+        }
+        let (hits, handed) = read_counted(b, 0).expect("must not hand <3 capstones to rqrr");
+        assert!(hits.is_empty());
+        assert_eq!(handed, 0);
     }
 }
