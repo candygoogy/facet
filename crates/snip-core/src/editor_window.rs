@@ -10675,8 +10675,11 @@ mod tests {
         }
         click(&e, ControlId::Crop);
         let mut s = e.state.borrow_mut();
-        s.paint_now().unwrap();
+        // The motion begins in this paint, which can take longer than the motion on a busy PC:
+        // looked at from before it and from after its end.
         let now = Instant::now();
+        s.paint_now().unwrap();
+        let painted = Instant::now();
         assert!(s.row_motion.live(now).is_some(), "the crop bar blends in");
         assert!(
             s.row_motion.ghost(now).is_some(),
@@ -10684,7 +10687,7 @@ mod tests {
         );
         assert!(
             !s.row_motion
-                .running(now + std::time::Duration::from_millis(83))
+                .running(painted + std::time::Duration::from_millis(83))
         );
     }
 
