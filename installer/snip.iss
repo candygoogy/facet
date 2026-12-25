@@ -77,7 +77,7 @@ RestartApplications=no
 ; The copy installed under the working name snip: its Start menu entry; then, when its folder
 ; is not this install's (HasLegacyDir), exactly the files its setup put there and the folder
 ; itself once that left it empty.
-Type: files; Name: "{autoprograms}\snip.lnk"
+Type: files; Name: "{autoprograms}\snip.lnk"; Check: IsLegacyShortcut
 Type: files; Name: "{code:LegacyDir}\snip.exe"; Check: HasLegacyDir
 Type: files; Name: "{code:LegacyDir}\snip-ui.exe"; Check: HasLegacyDir
 Type: files; Name: "{code:LegacyDir}\THIRD-PARTY.txt"; Check: HasLegacyDir
@@ -170,6 +170,27 @@ function HasLegacyDir(): Boolean;
 begin
   Result := (PreviousDir <> '') and SameText(ExtractFileName(PreviousDir), LegacyFolderName)
     and not PathSame(PreviousDir, ExpandConstant('{app}')) and DirExists(PreviousDir);
+end;
+
+{ The name alone is not ours. Read the link without saving it, and only at the
+  user's normal privilege level. If it cannot be identified, leave it alone. }
+function IsLegacyShortcut(): Boolean;
+var
+  Shell, Link: Variant;
+begin
+  Result := False;
+  if HandElevated() or not HasLegacyDir() then
+    Exit;
+  if not FileExists(ExpandConstant('{autoprograms}\snip.lnk')) then
+    Exit;
+  try
+    Shell := CreateOleObject('WScript.Shell');
+    Link := Shell.CreateShortcut(ExpandConstant('{autoprograms}\snip.lnk'));
+    Result := PathSame(Link.TargetPath, AddBackslash(PreviousDir) + 'snip-ui.exe')
+      and SameText(Link.Arguments, 'home');
+  except
+    Log('Could not read snip.lnk. Keeping it.');
+  end;
 end;
 
 { The code constant LegacyDir of [InstallDelete]: the old folder when HasLegacyDir is true,

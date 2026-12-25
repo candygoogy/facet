@@ -8,6 +8,18 @@ SCRIPT = Path(__file__).with_name("snip.iss").read_text(encoding="utf-8")
 
 
 class InstallerTests(unittest.TestCase):
+    def test_only_the_previous_installations_home_shortcut_is_removed(self):
+        shortcut = r'{autoprograms}\snip.lnk'
+        entries = [line for line in SCRIPT.splitlines() if line.startswith("Type:") and shortcut in line]
+        self.assertEqual(entries, [f'Type: files; Name: "{shortcut}"; Check: IsLegacyShortcut'])
+        check = SCRIPT.split("function IsLegacyShortcut(", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("if HandElevated() or not HasLegacyDir() then", check)
+        self.assertIn(f"Link := Shell.CreateShortcut(ExpandConstant('{shortcut}'));", check)
+        self.assertIn(r"PathSame(Link.TargetPath, AddBackslash(PreviousDir) + 'snip-ui.exe')", check)
+        self.assertIn("SameText(Link.Arguments, 'home')", check)
+        self.assertIn("except", check)
+        self.assertNotIn("Result := True", check)
+
     def test_missing_core_cannot_authorize_deleting_the_journal(self):
         cleanup = SCRIPT.split("function RunCleanup(", 1)[1].split("\nend;", 1)[0]
         # A missing file, a failed launch and a nonzero exit must all stop removal,
