@@ -89,6 +89,71 @@ opt-level = "z"
 opt-level = "z"
 [profile.release.package.rayon-core]
 opt-level = "z"
+# Further facet-ui.exe-only dead or cold dependencies (verified absent from facet.exe and
+# facet-video.exe): unused raster/ICC codecs (`image`/`moxcms`), SVG font/text shaping
+# (`usvg`/`resvg` are already `s` and snip-ui ships 5 path-only icons with no `<text>`),
+# GPUI's regex/HTTP/ICU/backtrace/chrono support. GPUI (`gpui-pre`, `gpui-pre-windows`),
+# `taffy`, `lyon_path` and `snip-ui` stay at `opt-level = 3`.
+[profile.release.package.moxcms]
+opt-level = "z"
+[profile.release.package.pxfm]
+opt-level = "z"
+[profile.release.package.image]
+opt-level = "z"
+[profile.release.package.fax]
+opt-level = "z"
+[profile.release.package.zune-core]
+opt-level = "z"
+[profile.release.package.half]
+opt-level = "z"
+[profile.release.package.lebe]
+opt-level = "z"
+[profile.release.package.harfrust]
+opt-level = "z"
+[profile.release.package.skrifa]
+opt-level = "z"
+[profile.release.package.read-fonts]
+opt-level = "z"
+[profile.release.package.fontdb]
+opt-level = "z"
+[profile.release.package.ttf-parser]
+opt-level = "z"
+[profile.release.package.roxmltree]
+opt-level = "z"
+[profile.release.package.simplecss]
+opt-level = "z"
+[profile.release.package.svgtypes]
+opt-level = "z"
+[profile.release.package.xmlwriter]
+opt-level = "z"
+[profile.release.package.tiny-skia]
+opt-level = "z"
+[profile.release.package.tiny-skia-path]
+opt-level = "z"
+[profile.release.package.regex]
+opt-level = "z"
+[profile.release.package.regex-automata]
+opt-level = "z"
+[profile.release.package.aho-corasick]
+opt-level = "z"
+[profile.release.package.backtrace]
+opt-level = "z"
+[profile.release.package.chrono]
+opt-level = "z"
+[profile.release.package.http]
+opt-level = "z"
+[profile.release.package.gpui-pre-http-client]
+opt-level = "z"
+[profile.release.package.icu_normalizer]
+opt-level = "z"
+[profile.release.package.icu_properties]
+opt-level = "z"
+[profile.release.package.icu_collections]
+opt-level = "z"
+[profile.release.package.icu_locale_core]
+opt-level = "z"
+[profile.release.package.icu_provider]
+opt-level = "z"
 
 # Keep workspace file and line numbers in test failures without linking full
 # debug symbols for every dependency into each test executable.
