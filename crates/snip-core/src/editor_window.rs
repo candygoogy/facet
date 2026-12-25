@@ -2136,7 +2136,6 @@ impl State {
         };
         self.zoom = zoom;
         self.fitted = false;
-        self.whole = false;
         // As far down as the picture's top may go: the canvas's top.
         self.pan.y = f32::MAX;
         self.clamp();
@@ -7613,6 +7612,17 @@ mod tests {
         s.paint_now().unwrap();
         s.show = false;
         assert_eq!(s.target.as_ref().unwrap().ink_chunk_counts().0, all);
+    }
+
+    /// A tall picture opens fitted to the width with its first frame painted before the window
+    /// shows, as any picture does, not left to the messages of its showing.
+    #[test]
+    fn a_picture_opened_at_its_width_is_painted_before_the_window_shows() {
+        let e = editor_with_text(Arc::new(Bitmap::new(Size { w: 128, h: 30_000 })));
+        let s = e.state.borrow();
+        assert!(!s.fitted, "opened at its width");
+        assert_eq!(s.presented, None, "the whole window, not parts of it");
+        assert_eq!(s.image.as_ref().unwrap().tiles_made(), 1);
     }
 
     /// Where opening an editor's time goes, step by step, for a 4K and a 3840 x 30,000
