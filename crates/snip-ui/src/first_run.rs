@@ -181,10 +181,18 @@ impl FirstRunPage {
         let done_focus = cx.focus_handle().tab_stop(true);
         done_focus.focus(window, cx);
         // The close button and Alt+F4 take the choices as they stand, as "Done" does.
+        // While Done's background write is already in flight, wait for it to finish instead
+        // of starting a second synchronous write or closing mid-write.
         let page = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
-            let _ = page.update(cx, |page, _| page.write_on_close());
-            true
+            page.update(cx, |page, _| {
+                if page.writing {
+                    return false;
+                }
+                page.write_on_close();
+                true
+            })
+            .unwrap_or(true)
         });
         let activation = cx.observe_window_activation(window, |_, _, cx| {
             cx.notify();
@@ -206,7 +214,7 @@ impl FirstRunPage {
     /// The window closes without "Done": the choices as they stand are written, as "Done"
     /// writes them. The window closes even when they can't be.
     fn write_on_close(&mut self) {
-        if self.written {
+        if self.written || self.writing {
             return;
         }
         let edits = self.edits();
@@ -494,6 +502,9 @@ impl Render for FirstRunPage {
             .on_key_down(cx.listener(|page, e: &KeyDownEvent, window, cx| {
                 if e.keystroke.key == "escape" && e.keystroke.modifiers == Modifiers::none() {
                     cx.stop_propagation();
+                    if page.writing {
+                        return;
+                    }
                     page.write_on_close();
                     window.remove_window();
                 }
