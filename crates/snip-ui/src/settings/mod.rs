@@ -777,6 +777,9 @@ pub struct SettingsWindow {
     /// `MainWindow` sets this to `false` because `MainWindow` hosts the fixed TitleBar above
     /// the drill-in content box.
     own_title_bar: bool,
+    /// Whether Settings is the active view in its window (`false` while pre-built ahead
+    /// behind Home or after turning back to Home).
+    shown: bool,
     /// The rise of the navigation and the page as Settings comes in: how far below their
     /// place they began, and when (`None`: held there, at rest once it is 0).
     rise: (f32, Option<Instant>),
@@ -817,25 +820,51 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> SettingsWindow {
+        Self::new_with_shown(core, store, page, true, window, cx)
+    }
+
+    /// Pre-builds Settings hidden behind Home (`MainWindow::settings_ahead` or `show_page`
+    /// before `show`): warms the folder paths off the UI thread, and defers Core status and
+    /// registry/PowerToys checks until [`SettingsWindow::entered`].
+    pub(crate) fn new_hidden(
+        core: Arc<dyn CoreLink>,
+        store: SettingsStore,
+        page: Option<Page>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SettingsWindow {
+        Self::new_with_shown(core, store, page, false, window, cx)
+    }
+
+    fn new_with_shown(
+        core: Arc<dyn CoreLink>,
+        store: SettingsStore,
+        page: Option<Page>,
+        shown: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> SettingsWindow {
         let model = cx.new(|_| Model::new(core, store));
         let observe = cx.observe_in(&model, window, |_, _, _, cx| {
             cx.notify();
         });
         let activation = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
+            if !window.is_window_active() {
+                // The recorder takes the whole keyboard: never while the user is elsewhere.
+                this.model.update(cx, |m, cx| m.stop_recording(cx));
+            } else if this.shown {
                 this.model.update(cx, |m, cx| {
                     m.reload(cx);
                     m.ask_status(false, cx);
                     m.check_notified(cx);
                 });
-            } else {
-                // The recorder takes the whole keyboard: never while the user is elsewhere.
-                this.model.update(cx, |m, cx| m.stop_recording(cx));
             }
         });
         model.update(cx, |m, cx| {
-            m.ask_status(true, cx);
-            m.check_notified(cx);
+            if shown {
+                m.ask_status(true, cx);
+                m.check_notified(cx);
+            }
             m.warm_folders(cx);
         });
         SettingsWindow {
@@ -848,6 +877,7 @@ impl SettingsWindow {
             nav_focus: shown_pages().map(|_| cx.focus_handle()).collect(),
             back: None,
             own_title_bar: true,
+            shown,
             rise: (0.0, None),
             _subscriptions: vec![observe, activation],
         }
@@ -885,6 +915,7 @@ impl SettingsWindow {
     /// The window turned to this view again: the settings file and Core's state are read
     /// again, as on the window's activation, and the focus goes to the page's item.
     pub(crate) fn entered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shown = true;
         self.model.update(cx, |m, cx| {
             m.reload(cx);
             m.ask_status(false, cx);
@@ -938,6 +969,7 @@ impl SettingsWindow {
     /// The window turns away from this view: a shortcut being recorded stops, and the
     /// navigation and the page stay where they are while Settings fades away.
     pub(crate) fn left(&mut self, cx: &mut Context<Self>) {
+        self.shown = false;
         let now = cx.background_executor().now();
         self.rise = (self.rise_at(now), None);
         self.model.update(cx, |m, cx| m.stop_recording(cx));

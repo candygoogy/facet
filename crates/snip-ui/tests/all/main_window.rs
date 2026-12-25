@@ -902,3 +902,115 @@ fn animation_effects_turned_off_mid_motion_land_at_once(cx: &mut TestAppContext)
     assert!(!cx.update(|_, cx| main.read(cx).turning()));
     assert_eq!(idle_frames(cx), 0);
 }
+
+/// Opening Home (including pre-building Settings ahead), activating the window on Home or
+/// Settings, and drilling straight into a Settings page each ask Core for its status once
+/// instead of waking the hidden sibling view.
+#[gpui::test]
+fn opening_home_and_activating_only_asks_active_view(cx: &mut TestAppContext) {
+    use snip_ipc::IpcError;
+    use snip_ui::client::CoreLink;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingLink {
+        status_calls: Arc<AtomicUsize>,
+    }
+
+    impl CoreLink for CountingLink {
+        fn send(&self, request: Request) -> Result<Reply, IpcError> {
+            if matches!(request, Request::Status) {
+                self.status_calls.fetch_add(1, Ordering::SeqCst);
+                return Ok(Reply::Status {
+                    paused: false,
+                    recording: false,
+                    hook_alive: true,
+                    version: "test".into(),
+                    always: Always::Off,
+                    failed_shortcuts: vec![],
+                    first_run_done: true,
+                });
+            }
+            Ok(Reply::Ok)
+        }
+
+        fn start_if_needed(&self) -> bool {
+            true
+        }
+    }
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let (dir, path) = common::scratch("main", "ipc-count", Some("# test settings\n"));
+    let link: Arc<dyn CoreLink> = Arc::new(CountingLink {
+        status_calls: Arc::clone(&calls),
+    });
+    let first = store(&path);
+    let (main, cx_v) = cx.add_window_view(|window, cx| {
+        let load = path.clone();
+        MainWindow::new(link, first, move || store(&load), Open::Home, window, cx)
+    });
+    cx_v.simulate_resize(View::Home.design_size());
+    draw(cx_v);
+    // Let `settings_ahead` create the hidden Settings view after the first frame.
+    for _ in 0..2 {
+        let _ = cx_v.update(|window, cx| window.simulate_next_frame(cx));
+        cx_v.run_until_parked();
+    }
+    assert!(
+        cx_v.update(|_, cx| main.read(cx).settings_view().is_some()),
+        "settings_ahead built Settings"
+    );
+    let open_home = calls.swap(0, Ordering::SeqCst);
+
+    // Alt-Tab away and back while Home is shown.
+    cx_v.deactivate_window();
+    cx_v.update(|window, _| window.activate_window());
+    cx_v.run_until_parked();
+    let activate_home = calls.swap(0, Ordering::SeqCst);
+
+    // Switch to Settings (entering asks once), then Alt-Tab away and back while Settings shows.
+    show(cx_v, &main, View::Settings);
+    settle(cx_v);
+    let enter_settings = calls.swap(0, Ordering::SeqCst);
+
+    cx_v.deactivate_window();
+    cx_v.update(|window, _| window.activate_window());
+    cx_v.run_until_parked();
+    let activate_settings = calls.swap(0, Ordering::SeqCst);
+
+    // Also check `go(Open::Settings(Some(page)))` from Home before Settings is built.
+    cx_v.update(|window, _| window.remove_window());
+    cx_v.run_until_parked();
+    let link2: Arc<dyn CoreLink> = Arc::new(CountingLink {
+        status_calls: Arc::clone(&calls),
+    });
+    let first2 = store(&path);
+    let (main2, cx2) = cx.add_window_view(|window, cx| {
+        let load = path.clone();
+        MainWindow::new(link2, first2, move || store(&load), Open::Home, window, cx)
+    });
+    draw(cx2);
+    calls.store(0, Ordering::SeqCst);
+    cx2.update(|window, cx| {
+        main2.update(cx, |m, cx| {
+            m.go(Open::Settings(Some(Page::Shortcuts)), window, cx)
+        });
+    });
+    settle(cx2);
+    let go_settings_page = calls.swap(0, Ordering::SeqCst);
+
+    let _ = std::fs::remove_dir_all(&dir);
+    eprintln!(
+        "status_calls: open_home={open_home} activate_home={activate_home} \
+         enter_settings={enter_settings} activate_settings={activate_settings} \
+         go_settings_page={go_settings_page}"
+    );
+    assert_eq!(open_home, 1, "open_home should ask Core once");
+    assert_eq!(activate_home, 1, "activate_home should ask Core once");
+    assert_eq!(enter_settings, 1, "enter_settings should ask Core once");
+    assert_eq!(
+        activate_settings, 1,
+        "activate_settings should ask Core once"
+    );
+    assert_eq!(go_settings_page, 1, "go_settings_page should ask Core once");
+}

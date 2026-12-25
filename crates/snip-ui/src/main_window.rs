@@ -207,7 +207,7 @@ impl MainWindow {
                 Self::settings_ahead(window, cx);
             }
             View::Settings => {
-                let settings = this.settings(window, cx);
+                let settings = this.settings(true, window, cx);
                 settings.update(cx, |s, cx| {
                     if let Open::Settings(Some(page)) = open {
                         s.show_page(page, cx);
@@ -322,8 +322,14 @@ impl MainWindow {
         home
     }
 
-    /// Settings, made the first time it is asked for.
-    fn settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<SettingsWindow> {
+    /// Settings, made the first time it is asked for (`shown` = `false` when pre-built
+    /// hidden behind Home so Core status and registry/PowerToys checks wait for `entered`).
+    fn settings(
+        &mut self,
+        shown: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<SettingsWindow> {
         if let Some(settings) = &self.settings {
             return settings.clone();
         }
@@ -335,7 +341,11 @@ impl MainWindow {
         let core = Arc::clone(&self.core);
         let me = cx.weak_entity();
         let settings = cx.new(|cx| {
-            let mut s = SettingsWindow::new(core, store, None, window, cx);
+            let mut s = if shown {
+                SettingsWindow::new(core, store, None, window, cx)
+            } else {
+                SettingsWindow::new_hidden(core, store, None, window, cx)
+            };
             s.set_own_title_bar(false);
             s.on_back(move |window, cx| {
                 let _ = me.update(cx, |this, cx| this.show(View::Home, window, cx));
@@ -360,7 +370,7 @@ impl MainWindow {
                 window
                     .spawn(cx, async move |cx| {
                         let _ = me.update_in(cx, |this, window, cx| {
-                            this.settings(window, cx);
+                            this.settings(false, window, cx);
                         });
                     })
                     .detach();
@@ -380,7 +390,8 @@ impl MainWindow {
 
     /// Settings' `page`, Settings made first if need be.
     fn show_page(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
-        let settings = self.settings(window, cx);
+        let shown = self.view == View::Settings;
+        let settings = self.settings(shown, window, cx);
         settings.update(cx, |s, cx| s.show_page(page, cx));
     }
 
@@ -432,7 +443,7 @@ impl MainWindow {
             }
             View::Settings => {
                 let made = self.settings.is_some();
-                let settings = self.settings(window, cx);
+                let settings = self.settings(true, window, cx);
                 let rise = motion.then(|| views.rise_start());
                 settings.update(cx, |s, cx| {
                     if made {
