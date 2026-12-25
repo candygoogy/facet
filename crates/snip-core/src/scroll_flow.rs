@@ -314,6 +314,17 @@ impl ScrollFlow {
         self.policy.pending_max
     }
 
+    /// Updates `frontier` and `pushed_at` when browser scroll anchoring shifts the last
+    /// joined view's reported position from `from` to `to` while its pixels stay the same.
+    pub(crate) fn anchored(&mut self, from: f64, to: f64) {
+        if self.frontier.is_some_and(|f| (f - from).abs() < 0.5) {
+            self.frontier = Some(to);
+        }
+        if self.pushed_at.is_some_and(|p| (p - from).abs() < 0.5) {
+            self.pushed_at = Some(to);
+        }
+    }
+
     fn fast_step(&self) -> bool {
         self.plain_text
             && self.phase == Phase::Auto
@@ -688,6 +699,9 @@ impl ScrollFlow {
             Step::Lost => match self.phase {
                 Phase::Hand | Phase::Lost => {
                     self.phase = Phase::Lost;
+                    // Returning to the last joined position after a loss must offer the view
+                    // again so newly-loaded pictures there can renew the stitcher's reference.
+                    self.pushed_at = None;
                     Command::Wait(self.policy.capture_gap)
                 }
                 _ => {
@@ -1532,5 +1546,66 @@ mod tests {
             f.on(start + Duration::from_secs(2), Input::Seen(sample(0.))),
             Command::ScrollTo(300.)
         );
+    }
+
+    /// Finding 3: a `Step::Lost` in hand mode clears `pushed_at` so scrolling back to the last
+    /// joined position offers the view again (letting `renew` refresh late pictures).
+    #[test]
+    fn hand_lost_clears_pushed_at_so_returning_reoffers_the_view() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut f = ScrollFlow::new(policy(), false, start);
+        for t in [0, 100, 200, 300] {
+            if f.on(ms(t), Input::Seen(sample(0.))) == Command::Push {
+                break;
+            }
+        }
+        f.on(
+            ms(310),
+            Input::Pushed {
+                step: Step::Accepted(0),
+                pending: false,
+            },
+        );
+        // Move to 500, settle, push, get Lost.
+        for t in [400, 500, 600, 700] {
+            if f.on(ms(t), Input::Seen(sample(500.))) == Command::Push {
+                break;
+            }
+        }
+        f.on(
+            ms(710),
+            Input::Pushed {
+                step: Step::Lost,
+                pending: false,
+            },
+        );
+        assert_eq!(f.phase(), Phase::Lost);
+        // Return to 0.0: must push again instead of being suppressed by `pushed_at == Some(0.0)`.
+        let mut pushed = false;
+        for t in [800, 900, 1000, 1100, 1200] {
+            if f.on(ms(t), Input::Seen(sample(0.))) == Command::Push {
+                pushed = true;
+                break;
+            }
+        }
+        assert!(pushed, "returning to 0.0 after Lost must offer a Push");
+    }
+
+    /// Scroll anchoring shifts `frontier` and `pushed_at` with the anchored position so a
+    /// normal step afterwards does not trip the premature `Phase::Lost` check.
+    #[test]
+    fn anchored_moves_frontier_and_pushed_at() {
+        let start = Instant::now();
+        let ms = |n| start + Duration::from_millis(n);
+        let mut f = ScrollFlow::new(policy(), false, start);
+        f.frontier = Some(300.0);
+        f.pushed_at = Some(300.0);
+        f.anchored(300.0, 600.0);
+        // Scrolling to 1200 (600 past anchored 600, < clear_height 900) stays Phase::Hand,
+        // whereas 1200 - 300 >= 900 would have flipped to Phase::Lost.
+        let cmd = f.on(ms(100), Input::Seen(sample(1200.0)));
+        assert!(matches!(cmd, Command::Wait(_)));
+        assert_eq!(f.phase(), Phase::Hand);
     }
 }

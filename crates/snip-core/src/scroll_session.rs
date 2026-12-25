@@ -31,7 +31,9 @@ pub(crate) const BEFORE_LIMIT: &str =
     "Stopped before the maximum height: the next part would not fit";
 pub(crate) const LOST: &str = "Couldn\u{2019}t line up the next part. Kept the part before it";
 pub(crate) const CHANGED: &str = "The page changed while scrolling. Kept the part before it";
-pub(crate) const HAND_LOST: &str = "Lost the place. Scroll back up a little to carry on";
+pub(crate) const HAND_LOST: &str =
+    "Lost the place. Pause a moment or scroll back up a little to carry on";
+pub(crate) const HELD_BACK: &str = "The last part was hidden or still loading and was left out";
 pub(crate) const ADMIN: &str = "This window runs as administrator. Scroll it yourself";
 pub(crate) const NO_ROUTE: &str = "Facet can\u{2019}t scroll this part. Scroll it yourself";
 pub(crate) const NOTHING: &str = "Nothing was captured";
@@ -198,6 +200,7 @@ struct Sample {
 /// The last capture the stitcher took.
 struct Joined {
     position: f64,
+    extent: f64,
     /// Its offset from the first frame, as the stitcher gave it.
     offset: usize,
     frame: Vec<u8>,
@@ -209,6 +212,8 @@ struct Joined {
 enum Fail {
     /// The app did not answer a report in time, twice.
     Slow,
+    /// The part moved or changed size while a frame was being taken.
+    Changed,
     /// The part is gone, stopped scrolling or gave no picture.
     Gone,
 }
@@ -312,6 +317,48 @@ fn move_page(
     sent
 }
 
+/// Offers `sample` to [`Stitcher::renew`] when the page still stands at the last joined
+/// view (pictures loaded in place) or scroll-anchored the exact same pixels after content
+/// loaded above the view. Updates `taken`, `origin`, and `flow` on success.
+fn try_renew(
+    stitcher: &mut Stitcher,
+    flow: &mut ScrollFlow,
+    taken: &mut Option<Joined>,
+    origin: &mut Option<f64>,
+    sample: &Sample,
+    guide: Option<&Guide>,
+) -> bool {
+    let (Some(t), Some(g)) = (taken.as_mut(), guide) else {
+        return false;
+    };
+    if !stitcher.pending_media().is_empty() || stitcher.in_doubt() {
+        return false;
+    }
+    let same_place = (t.position - sample.position).abs() < 0.5
+        && (t.extent - sample.extent).abs() <= 2.0
+        && t.frame != sample.frame;
+    let anchored = (sample.extent - t.extent).abs() > 2.0
+        && ((sample.position - t.position) - (sample.extent - t.extent)).abs() <= 2.5;
+    if !same_place && !anchored {
+        return false;
+    }
+    if !stitcher.renew(&sample.frame, g) {
+        return false;
+    }
+    let old_pos = t.position;
+    t.frame = sample.frame.clone();
+    t.guide = g.clone();
+    t.extent = sample.extent;
+    if (old_pos - sample.position).abs() >= 0.5 {
+        flow.anchored(old_pos, sample.position);
+        if let Some(o) = origin.as_mut() {
+            *o += sample.position - old_pos;
+        }
+        t.position = sample.position;
+    }
+    true
+}
+
 /// Runs one scrolling capture to its end. `emit` gets the progress; the outcome is
 /// returned (and not emitted).
 pub(crate) fn run(
@@ -369,17 +416,42 @@ pub(crate) fn run(
     let mut shown = (0u32, Mode::Auto, 0u32, 0u32);
     // Where on the page the first frame was taken.
     let mut origin: Option<f64> = None;
+    // Where the scrolled part stood when the run began: moving or resizing it ends the run.
+    let mut stands_at: Option<Rect> = None;
+    // Consecutive stable, non-moving captures at the same position and extent with matching
+    // frames: used to renew the stitcher's reference after late pictures finish loading.
+    let mut still_here: u8 = 0;
+    // Consecutive stable, non-moving captures at the same position and extent (even while an
+    // in-view canvas animates): prevents scroll anchoring from firing on a single stale frame.
+    let mut same_spot_here: u8 = 0;
+    // Whether Facet was scrolling when the user pressed Done or the run ended.
+    let mut was_auto = options.auto;
     let mut input = Input::Tick;
-    // Since when a run that shall end looks once more at rows that only look right.
+    // Since when a run that shall end looks once more at rows that only look right or at a
+    // just-stopped hand view that has not been pushed yet.
     let mut leaving: Option<Instant> = None;
     let end = loop {
         let now = run_time(clock, hidden);
+        if leaving.is_none() && !matches!(flow.phase(), Phase::Ended(_)) {
+            was_auto = flow.phase() == Phase::Auto;
+        }
+        let unjoined_hand = flow.phase() == Phase::Hand
+            && covered_since.is_none()
+            && last.as_ref().zip(taken.as_ref()).is_some_and(|(l, t)| {
+                l.position > t.position + 0.5 && l.position - t.position < f64::from(height)
+            });
         let mut leave = |input: Input, halted: bool| {
-            if input == Input::Done && !halted && stitcher.in_doubt() && leaving.is_none() {
+            if input == Input::Done
+                && !halted
+                && (stitcher.in_doubt() || unjoined_hand)
+                && leaving.is_none()
+            {
                 leaving = Some(now);
                 return Input::UserScrolled;
             }
-            let over = |since| !stitcher.in_doubt() || now - since >= SHOWN_AFTER * 5 / 4;
+            let over = |since| {
+                (!stitcher.in_doubt() && !unjoined_hand) || now - since >= SHOWN_AFTER * 5 / 4
+            };
             // Whatever ends that look, Done was said: the picture is kept. (The bar may be gone
             // by then, which reads as Cancel.)
             if leaving.is_some_and(|since| input == Input::Cancel || over(since)) {
@@ -553,6 +625,11 @@ pub(crate) fn run(
                         }
                     };
                     silent_since = None;
+                    if *stands_at.get_or_insert(sample.report.rect) != sample.report.rect
+                        || crop.intersect(&sample.report.rect) != Some(crop)
+                    {
+                        break End::Early(Why::Changed);
+                    }
                     // The report has caught up with a window that was ahead of it: this is
                     // the place where the last frame was joined, and that frame is right.
                     if let (Some(t), Some(origin)) = (taken.as_mut(), origin)
@@ -564,16 +641,58 @@ pub(crate) fn run(
                     }
                     if page.covered() {
                         // It came while the frame was taken: that frame is not looked at.
+                        still_here = 0;
+                        same_spot_here = 0;
                         Input::Tick
                     } else {
                         covered_since = None;
                         told_cover = false;
+                        let guide = sample.report.guide(crop);
                         // The stitcher's own test: the same picture outside what may move.
                         let still = last.as_ref().is_some_and(|l| {
-                            sample.report.guide(crop).is_some_and(|guide| {
-                                stitcher.same_content(&l.frame, &sample.frame, &guide)
+                            guide.as_ref().is_some_and(|guide| {
+                                stitcher.same_content(&l.frame, &sample.frame, guide)
                             })
                         });
+                        let same_spot = last.as_ref().is_some_and(|l| {
+                            (l.position - sample.position).abs() < 0.5
+                                && (l.extent - sample.extent).abs() <= 0.5
+                        });
+                        if stable && !moving {
+                            if same_spot {
+                                same_spot_here = same_spot_here.saturating_add(1);
+                                still_here = if still {
+                                    still_here.saturating_add(1)
+                                } else {
+                                    1
+                                };
+                            } else {
+                                same_spot_here = 1;
+                                still_here = 1;
+                            }
+                        } else {
+                            same_spot_here = 0;
+                            still_here = 0;
+                        }
+                        let can_anchor = stable
+                            && !moving
+                            && same_spot_here >= 2
+                            && taken.as_ref().is_some_and(|t| {
+                                (sample.extent - t.extent).abs() > 2.0
+                                    && ((sample.position - t.position) - (sample.extent - t.extent))
+                                        .abs()
+                                        <= 2.5
+                            });
+                        if still_here >= 2 || can_anchor {
+                            try_renew(
+                                &mut stitcher,
+                                &mut flow,
+                                &mut taken,
+                                &mut origin,
+                                &sample,
+                                guide.as_ref(),
+                            );
+                        }
                         // The faster pace is for plain text only: a whole, steady report with no
                         // picture in it and nothing still loading.
                         flow.set_plain_text(
@@ -642,10 +761,29 @@ pub(crate) fn run(
                     stitcher.accept_pending();
                     blank_since = None;
                 }
+                try_renew(
+                    &mut stitcher,
+                    &mut flow,
+                    &mut taken,
+                    &mut origin,
+                    sample,
+                    guide.as_ref(),
+                );
                 // The stitcher takes a frame at an unchanged position only to fill in
-                // pictures that were loading: with none, the frame it already has stands.
+                // pictures that were loading: with none and an unchanged page length, the
+                // frame it already has stands. If the page grew at `taken.position` and
+                // `try_renew` rejected it (e.g. an unreserved photo expanded inside this
+                // view), do not falsely accept it or let a zero-move push overwrite the
+                // stitcher's noted extent.
                 let again = taken.as_ref().filter(|t| {
                     (t.position - sample.position).abs() < 0.5
+                        && (t.extent - sample.extent).abs() <= 2.0
+                        && stitcher.pending_media().is_empty()
+                        && !stitcher.in_doubt()
+                });
+                let grown_at_taken = taken.as_ref().is_some_and(|t| {
+                    (t.position - sample.position).abs() < 0.5
+                        && (t.extent - sample.extent).abs() > 2.0
                         && stitcher.pending_media().is_empty()
                         && !stitcher.in_doubt()
                 });
@@ -663,12 +801,13 @@ pub(crate) fn run(
                     }
                     _ => {}
                 }
-                let step = match (again.or(behind), &guide) {
-                    (Some(t), _) => Step::Accepted(t.offset),
-                    (None, None) => Step::Invalid,
-                    (None, Some(guide)) => stitcher.push(&sample.frame, Some(guide.clone())),
+                let step = match (again.or(behind), grown_at_taken, &guide) {
+                    (Some(t), _, _) => Step::Accepted(t.offset),
+                    (None, true, _) => Step::Lost,
+                    (None, false, None) => Step::Invalid,
+                    (None, false, Some(guide)) => stitcher.push(&sample.frame, Some(guide.clone())),
                 };
-                let new = again.is_none() && behind.is_none();
+                let new = again.is_none() && behind.is_none() && !grown_at_taken;
                 #[cfg(test)]
                 trace::pushed(guide.as_ref(), step, new);
                 // What the stitcher waits for now, this frame included. Only a picture
@@ -697,6 +836,7 @@ pub(crate) fn run(
                         if new && let Some(guide) = guide {
                             taken = Some(Joined {
                                 position: sample.position,
+                                extent: sample.extent,
                                 offset,
                                 frame: sample.frame.clone(),
                                 guide,
@@ -767,7 +907,15 @@ pub(crate) fn run(
         })
     {
         stitcher.stood(Stood::Long);
-        stitcher.push(&sample.frame, Some(guide));
+        if let Step::Accepted(offset) = stitcher.push(&sample.frame, Some(guide.clone())) {
+            taken = Some(Joined {
+                position: sample.position,
+                extent: sample.extent,
+                offset,
+                frame: sample.frame.clone(),
+                guide,
+            });
+        }
     }
     // A picture that showed whole and stayed blank has had its time when the run ends
     // without another push or move (it first showed whole at the page's end): taken as it
@@ -779,7 +927,13 @@ pub(crate) fn run(
     }
     // The rows' own memory ran out: that ended the run, not the maximum height.
     let no_memory = stitcher.allocation_failed();
-    let rows = stitcher.finish();
+    let (rows, cut) = stitcher.finish_with_cut();
+    let left_out = cut > 0
+        || (!was_auto
+            && last
+                .as_ref()
+                .zip(taken.as_ref())
+                .is_some_and(|(l, t)| l.position > t.position + 0.5));
     if slow {
         // Only what was joined and checked is kept; with nothing joined, nothing is.
         let (picture, _) = picture(rows, width);
@@ -826,7 +980,7 @@ pub(crate) fn run(
         } else if end == End::Limit {
             Some(limit_line(picture.as_ref().map_or(0, |p| p.size.h), limit))
         } else {
-            says(end)
+            says(end).or(left_out.then_some(HELD_BACK))
         },
         picture,
     }
@@ -883,6 +1037,9 @@ fn capture(page: &mut dyn Page) -> Result<(Sample, bool, bool), Fail> {
     let before = read(page)?;
     let frame = page.frame().ok_or(Fail::Gone)?;
     let after = read(page)?;
+    if before.rect != after.rect {
+        return Err(Fail::Changed);
+    }
     let (Some(position), Some(extent)) = (before.position(), before.extent()) else {
         return Err(Fail::Gone);
     };

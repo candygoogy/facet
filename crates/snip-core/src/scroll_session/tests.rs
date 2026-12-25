@@ -76,6 +76,14 @@ struct Fake {
     silent: Option<(Instant, Instant)>,
     /// The report stands one row short of the end for this long, the window at the end.
     late_end: Duration,
+    /// At `Instant`, the part's rectangle on screen changes to `Rect` (moved, shrunk or grown).
+    rect_shift: Option<(Instant, Rect)>,
+    /// Rows `a..b` start as a flat grey placeholder (not reported as `media`) and reveal the
+    /// true page pixels at `Instant` (after the view has already been joined).
+    late_load: Vec<(Instant, usize, usize)>,
+    /// At `Instant`, `h` rows are inserted at the top of the page (above the view) and the
+    /// browser scroll-anchors `position` by `+h`.
+    anchor_insert: Option<(Instant, usize)>,
 }
 
 impl Fake {
@@ -119,6 +127,9 @@ impl Fake {
             stalled: None,
             silent: None,
             late_end: Duration::ZERO,
+            rect_shift: None,
+            late_load: Vec::new(),
+            anchor_insert: None,
         }
     }
 
@@ -147,6 +158,21 @@ impl Fake {
 
     fn settle(&mut self) {
         let now = self.now.get();
+        if let Some((at, add)) = self.anchor_insert
+            && now >= at
+        {
+            self.anchor_insert = None;
+            let mut extra = rows(add);
+            extra.append(&mut self.rows);
+            self.rows = extra;
+            self.position += add as f64;
+            if let Some((t, from, to, glide)) = &mut self.moving {
+                let _ = t;
+                *from += add as f64;
+                *to += add as f64;
+                let _ = glide;
+            }
+        }
         let before = self.position;
         while self.user.first().is_some_and(|u| u.0 <= now) {
             let (_, by) = self.user.remove(0);
@@ -201,6 +227,10 @@ impl Page for Fake {
                 .is_some_and(|(at, _)| self.now.get() < at + self.late_end);
         let said = if late { said - 1.0 } else { said };
         let crop = self.crop();
+        let report_rect = match self.rect_shift {
+            Some((at, rect)) if now >= at => rect,
+            _ => crop,
+        };
         let top = said as i32;
         let parts = self
             .images
@@ -209,21 +239,23 @@ impl Page for Fake {
             .map(|(i, (a, b))| snip_capture::scroll_report::ReportPart {
                 id: 10 + i as u64,
                 rect: Rect {
-                    left: crop.left + 8,
-                    right: crop.left + 40,
-                    top: crop.top + *a as i32 - top,
-                    bottom: crop.top + *b as i32 - top,
+                    left: report_rect.left + 8,
+                    right: report_rect.left + 40,
+                    top: report_rect.top + *a as i32 - top,
+                    bottom: report_rect.top + *b as i32 - top,
                 },
                 media: true,
                 control: 50_006,
             })
-            .filter(|part| part.rect.intersect(&crop).is_some())
+            .filter(|part| part.rect.intersect(&report_rect).is_some())
             .collect();
+        let view_h = f64::from(report_rect.height());
+        let extent = (self.rows.len() as f64 - view_h).max(1.0);
         Ok(ScrollReport {
             owner: 1,
-            rect: crop,
-            percent: said / self.extent() * 100.0,
-            view: H as f64 / total * 100.0,
+            rect: report_rect,
+            percent: (said / extent * 100.0).clamp(0.0, 100.0),
+            view: (view_h / total * 100.0).clamp(0.01, 99.99),
             parts,
             truncated: false,
         })
@@ -243,6 +275,44 @@ impl Page for Fake {
             .map_or(painted, |s| s.2);
         let top = painted as usize;
         let mut frame = self.rows[top..top + H].concat();
+        // Pictures not yet loaded show flat grey over columns 4..44.
+        let now = self.now.get();
+        for &(at, a, b) in &self.late_load {
+            if now < at {
+                for row in a.max(top)..b.min(top + H) {
+                    let y = row - top;
+                    for px in frame[y * W * 4 + 4 * 4..y * W * 4 + 44 * 4]
+                        .as_chunks_mut::<4>()
+                        .0
+                    {
+                        *px = [0x27, 0x27, 0x27, 0xff];
+                    }
+                }
+            }
+        }
+        // If the window moved or shrank, rows of the fixed crop outside the window show
+        // foreign screen pixels (desktop / another window).
+        if let Some((at, rect)) = self.rect_shift
+            && now >= at
+        {
+            let crop = self.crop();
+            let mut screen = vec![0u8; W * H * 4];
+            for y in 0..H {
+                let sy = crop.top + y as i32;
+                let dst = &mut screen[y * W * 4..(y + 1) * W * 4];
+                if sy >= rect.top && sy < rect.bottom {
+                    let src_row = (sy - rect.top) as usize;
+                    if top + src_row < self.rows.len() {
+                        dst.copy_from_slice(&self.rows[top + src_row]);
+                    }
+                } else {
+                    for px in dst.as_chunks_mut::<4>().0 {
+                        *px = [0xde, 0xad, 0xbe, 0xff];
+                    }
+                }
+            }
+            frame = screen;
+        }
         if self.cover_at_end.is_some()
             && self.cover_since.is_none()
             && self.position >= self.extent()
@@ -1372,5 +1442,255 @@ fn a_report_that_reaches_the_end_after_the_picture_did_ends_at_the_bottom() {
     }
 }
 
+/// Finding 3: pictures load in place after a view was joined by hand (not reported as
+/// `media`, like YouTube thumbnails or fade-in cards). Resting at the view renews the
+/// stitcher's matching reference so the next scroll lines up cleanly without losing the place.
+#[test]
+fn late_pictures_by_hand_do_not_lose_the_place() {
+    let now = clock();
+    let start = now.get();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut page = Fake::new(1300, &now, 2010);
+    // Large late-loading thumbnails inside each view: still grey when the view settles at
+    // ~250 ms, then finish loading ~450 ms after the view stopped.
+    page.late_load = vec![
+        (at(550), 110, 290),
+        (at(1550), 310, 490),
+        (at(2550), 510, 690),
+        (at(3550), 710, 890),
+        (at(4550), 910, 1090),
+    ];
+    // Hand scrolls 200 px every 1,000 ms (overlap 100 px, almost all of which was grey when
+    // the previous view was first joined).
+    page.user = vec![
+        (at(1000), 200.0),
+        (at(2000), 200.0),
+        (at(3000), 200.0),
+        (at(4000), 200.0),
+        (at(5000), 200.0),
+    ];
+    let ran = go(&mut page, &[(6200, Control::Done)], false, 30_000);
+    assert_eq!(ran.outcome.end, End::Done);
+    assert_eq!(ran.outcome.says, None);
+    assert!(
+        !ran.events.iter().any(|e| e == HAND_LOST),
+        "lost the place on late pictures: {:?}",
+        ran.events
+    );
+    let pic = ran.outcome.picture.expect("a picture");
+    assert_eq!(
+        pic.size.h, 1300,
+        "picture cut short at {} of 1300",
+        pic.size.h
+    );
+}
+
+/// Finding 3: the user scrolls away BEFORE pictures finish loading, gets Lost, then scrolls
+/// back to the last joined position (where pictures have now loaded) and carries on.
+#[test]
+fn late_pictures_after_scrolling_away_recover_when_scrolling_back() {
+    let now = clock();
+    let start = now.get();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut page = Fake::new(900, &now, 2010);
+    // Rows 150..295 of view 0 stay grey until t = 1100 ms, AFTER the user already scrolled
+    // away at t = 600 ms.
+    page.late_load = vec![(at(1100), 150, 295)];
+    page.user = vec![
+        // Scroll down 150 px at 600 ms (overlap 150..300 is almost all loaded at 1100 ms ->
+        // Lost when pushed at 1200+ ms, or at 1400 ms after loading).
+        (at(1200), 150.0),
+        // Scroll back to 0 at 2600 ms so the renewed view 0 is seen.
+        (at(2600), -150.0),
+        // Scroll down again to 150, 350, 600.
+        (at(4000), 150.0),
+        (at(5200), 200.0),
+        (at(6400), 250.0),
+    ];
+    let ran = go(&mut page, &[(7800, Control::Done)], false, 30_000);
+    assert_eq!(ran.outcome.end, End::Done);
+    let pic = ran.outcome.picture.expect("a picture");
+    assert_eq!(
+        pic.size.h, 900,
+        "stuck after scrolling back: {}",
+        pic.size.h
+    );
+}
+
+/// Finding 3 (scroll anchoring, like reddit): an advert loads above the view while the user
+/// rests, shifting both `position` and `extent` by +150 px while the viewport pixels stay the
+/// same. Even if the user scrolls again only 150 ms later (before a quiet push would fire),
+/// renewing the anchored coordinates keeps the place instead of treating the jump as Lost.
+#[test]
+fn scroll_anchoring_from_an_advert_above_the_view_keeps_the_place() {
+    let now = clock();
+    let start = now.get();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut page = Fake::new(1200, &now, 2010);
+    // View 0 joins at y = 0, view 1 joins at y = 200 (around t = 1250 ms).
+    // At t = 1600 ms, a 150 px advert loads above the view -> position jumps 200 -> 350,
+    // extent grows by +150, viewport shows the exact same pixels.
+    page.anchor_insert = Some((at(1600), 150));
+    page.user = vec![
+        (at(900), 200.0),
+        // At t = 1750 ms (only 150 ms after the anchor insert, shorter than quiet=250 ms!),
+        // user scrolls +200 px from 350 to 550 (350 px past old 200 >= H = 300 if anchoring
+        // wasn't tracked!).
+        (at(1750), 200.0),
+        (at(2950), 200.0),
+    ];
+    let ran = go(&mut page, &[(4400, Control::Done)], false, 30_000);
+    assert_eq!(ran.outcome.end, End::Done);
+    assert!(
+        !ran.events.iter().any(|e| e == HAND_LOST),
+        "lost the place after scroll anchoring: {:?}",
+        ran.events
+    );
+    let pic = ran.outcome.picture.expect("a picture");
+    // 0..200 + 200..600 + H = 900 rows (from original view 0 through 200+200+200+300).
+    assert_eq!(pic.size.h, 900, "got {} rows", pic.size.h);
+}
+
+/// Question 5: in Auto mode, if late pictures load at the last joined view right before the
+/// next step (making it lose the place and step back to the frontier), renewing the view at
+/// the frontier lets Auto recover and reach the bottom instead of stopping early.
+#[test]
+fn auto_recovers_when_late_pictures_load_at_the_last_view() {
+    let now = clock();
+    let start = now.get();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut page = Fake::new(1200, &now, 2010);
+    // View 0 settles around ~250 ms; at 320 ms (right as Auto moves to step 1), rows 130..295
+    // finish loading. Step 1 (at 133) compares against grey view 0 -> Lost -> Auto steps back
+    // to 0, renews view 0, and continues to the bottom.
+    page.late_load = vec![(at(320), 130, 295)];
+    let ran = go(&mut page, &[(60_000, Control::Done)], true, 30_000);
+    assert_eq!(
+        ran.outcome.end,
+        End::Bottom,
+        "Auto stopped early: {:?} {:?}",
+        ran.outcome.end,
+        ran.outcome.says
+    );
+    let pic = ran.outcome.picture.expect("a picture");
+    assert_eq!(pic.size.h, 1200);
+}
+
+/// Finding 4: if the window shrinks, grows, or moves during a run (Auto or by hand), the run
+/// stops promptly with `CHANGED`, keeps only the clean rows joined before the change, and
+/// never leaks foreign pixels into the picture.
+#[test]
+fn a_window_that_shrinks_or_moves_ends_the_run_cleanly() {
+    let base = Rect {
+        left: 100,
+        top: 200,
+        right: 100 + W as i32,
+        bottom: 200 + H as i32,
+    };
+    let cases = [
+        (
+            "shrink-auto",
+            true,
+            Rect {
+                bottom: base.bottom - 60,
+                ..base
+            },
+        ),
+        (
+            "move-down-auto",
+            true,
+            Rect {
+                top: base.top + 60,
+                bottom: base.bottom + 60,
+                ..base
+            },
+        ),
+        (
+            "grow-auto",
+            true,
+            Rect {
+                bottom: base.bottom + 60,
+                ..base
+            },
+        ),
+        (
+            "shrink-hand",
+            false,
+            Rect {
+                bottom: base.bottom - 60,
+                ..base
+            },
+        ),
+    ];
+    for (name, auto, shifted) in cases {
+        let now = clock();
+        let start = now.get();
+        let mut page = Fake::new(3000, &now, 3);
+        page.rect_shift = Some((start + Duration::from_millis(1200), shifted));
+        if !auto {
+            page.user = vec![
+                (start + Duration::from_millis(600), 100.0),
+                (start + Duration::from_millis(1800), 100.0),
+            ];
+        }
+        let ran = go(&mut page, &[(15_000, Control::Done)], auto, 30_000);
+        assert_eq!(
+            ran.outcome.end,
+            End::Early(Why::Changed),
+            "{name}: expected Early(Changed), got {:?} (took {:?})",
+            ran.outcome.end,
+            ran.took
+        );
+        assert_eq!(ran.outcome.says, Some(CHANGED), "{name}");
+        assert!(
+            ran.took < Duration::from_secs(5),
+            "{name}: hung for {:?}",
+            ran.took
+        );
+        let pic = ran.outcome.picture.expect("kept part");
+        let h = pic.size.h as usize;
+        assert!(
+            pic.bgra == page.expected(h),
+            "{name}: foreign or wrong rows leaked into picture"
+        );
+    }
+}
+
+/// Finding 5: pressing Done right after a scroll by hand never drops the last part silently:
+/// either the just-stopped view finishes joining, or the user is told with `HELD_BACK`.
+#[test]
+fn done_right_after_a_scroll_never_drops_rows_without_a_word() {
+    // Case 1: user scrolls too far (Lost) and presses Done -> rows are missing, must say why.
+    let now = clock();
+    let start = now.get();
+    let mut page = Fake::new(1500, &now, 3);
+    page.user = vec![(start + Duration::from_millis(600), 800.0)];
+    let ran = go(&mut page, &[(1400, Control::Done)], false, 30_000);
+    assert_eq!(ran.outcome.end, End::Done);
+    let pic = ran.outcome.picture.expect("a picture");
+    assert!(pic.size.h < 1100);
+    assert!(
+        ran.outcome.says.is_some(),
+        "dropped rows at Done without telling the user"
+    );
+
+    // Case 2: user scrolls 150 px and presses Done only 50 ms later while still settling ->
+    // either all 450 rows are joined cleanly, or `says` is Some.
+    let now = clock();
+    let start = now.get();
+    let mut page = Fake::new(1500, &now, 3);
+    page.user = vec![(start + Duration::from_millis(600), 150.0)];
+    let ran = go(&mut page, &[(650, Control::Done)], false, 30_000);
+    assert_eq!(ran.outcome.end, End::Done);
+    let pic = ran.outcome.picture.expect("a picture");
+    assert!(
+        pic.size.h == 450 || ran.outcome.says.is_some(),
+        "only {} of 450 rows kept at Done with says={:?}",
+        pic.size.h,
+        ran.outcome.says
+    );
+}
+
+mod feeds;
 mod late;
 mod vanish;

@@ -330,6 +330,185 @@ impl Stitcher {
         true
     }
 
+    /// Refreshes the matching reference (`last`) when the page still stands at the last joined
+    /// view and changed in place (late-loading pictures or fade-ins), or when the browser
+    /// scroll-anchored the exact same pixels after content loaded above the view.
+    ///
+    /// Guarantees: never overwrites any confirmed row in `self.rows` and never moves
+    /// `self.off`. An in-place refresh requires `reported == 0`, `grown.abs() <= 2` (so a
+    /// length change is never hidden from later joins), and strict pixel proof of `d == 0`
+    /// with no competing shift `e != 0` (including `+/-1, +/-2` and shifted backdrops).
+    /// Returns `true` only when the reference (or scroll-anchored coordinate base) was updated.
+    pub fn renew(&mut self, pixels: &[u8], guide: &Guide) -> bool {
+        if pixels.len() != self.width * 4 * self.height
+            || !guide.valid()
+            || self.doubt.is_some()
+            || !self.pending.is_empty()
+            || self.allocation_failed
+            || self.rows.len() == self.limit
+        {
+            return false;
+        }
+        let (Some(old), Some(base)) = (&self.last, self.base) else {
+            return false;
+        };
+        let reported = (guide.position - base).round() as i64 - self.off as i64;
+        let grown = (guide.extent - self.extent).round() as i64;
+        let anchored = grown.abs() > 2 && (reported - grown).abs() <= 2;
+        if reported != 0 && !anchored {
+            return false;
+        }
+        // Reject when shared non-cover DOM parts contradict an in-place or anchored refresh:
+        // - on scroll anchoring (content added strictly above the view), visible parts keep
+        //   their exact screen Y, so any moved/resized part (e.g. a real scroll while the
+        //   window frame was stale) or zero confirmed parts rejects;
+        // - on an in-place visual refresh, any resized media part (an unreserved photo
+        //   expanding before `extent` updated) or a majority of moved parts rejects, while
+        //   allowing a revealing card (`translateY(60px) -> 0`) to finish sliding in when the
+        //   rest of the view stands still.
+        let non_cover = |p: &Part| !old.covers.iter().any(|c| c.id == p.id);
+        let (mut confirmed_parts, mut moved_parts) = (0usize, 0usize);
+        for q in old.parts.iter().filter(|p| non_cover(p)) {
+            if let Some(p) = guide.parts.iter().find(|p| p.id == q.id) {
+                let resized = ((p.y.end - p.y.start) - (q.y.end - q.y.start)).abs() > 2;
+                let moved = (p.y.start - q.y.start).abs() > 2 || (p.y.end - q.y.end).abs() > 2;
+                if resized && (anchored || p.media || q.media) {
+                    return false;
+                }
+                if moved {
+                    if anchored {
+                        return false;
+                    }
+                    moved_parts += 1;
+                } else {
+                    confirmed_parts += 1;
+                }
+            }
+        }
+        if anchored
+            && old.parts.iter().any(&non_cover)
+            && guide.parts.iter().any(&non_cover)
+            && confirmed_parts == 0
+        {
+            return false;
+        }
+        if !anchored && moved_parts > 0 && moved_parts > confirmed_parts {
+            return false;
+        }
+        let (cells, tone) = self.fingerprint(pixels);
+        let mute = self.mute(&old.covers);
+        let same_unmuted = cells
+            .iter()
+            .zip(&old.cells)
+            .zip(&mute.new)
+            .all(|((a, b), m)| *m || a == b);
+        if same_unmuted {
+            let has_detail = cells.iter().zip(&mute.new).any(|(c, m)| *c & 1 == 1 && !*m);
+            if anchored && has_detail {
+                self.base = Some(guide.position - self.off as f64);
+                self.extent = guide.extent;
+                if let Some(last) = self.last.as_mut() {
+                    last.parts = guide.parts.clone();
+                }
+                return true;
+            }
+            return false;
+        }
+        // An in-place visual refresh never hides an unanchored page-length change.
+        if !anchored && (reported != 0 || grown.abs() > 2) {
+            return false;
+        }
+        let new = View {
+            cells,
+            tone,
+            parts: guide.parts.clone(),
+            covers: old.covers.clone(),
+            own: old.own.clone(),
+        };
+        let votes = self.votes(old, &new, &mute);
+        let here = votes[self.height];
+        let other = votes
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != self.height)
+            .map(|(_, &v)| v)
+            .max()
+            .unwrap_or(0);
+        if here < PLENTY || other.saturating_mul(8) > here {
+            return false;
+        }
+        let every = (self.height / 400).max(1);
+        let Some(c0) = self.count((old, &new), 0, &mute, every, u32::MAX) else {
+            return false;
+        };
+        if c0.same < PLENTY / every as u32 || c0.unlike == 0 {
+            return false;
+        }
+        // Reject if the changed detailed pixels came from another row (an unannounced scroll,
+        // a shifted card list behind a fixed backdrop, or an unreserved layout shift) rather
+        // than arriving in place.
+        let mut changed_new: Vec<(usize, usize, u64)> = Vec::new();
+        let mut changed_old: Vec<(usize, usize, u64)> = Vec::new();
+        for y in (0..self.height).step_by(every) {
+            for x in 0..self.cells {
+                let i = y * self.cells + x;
+                if mute.new[i] || mute.old[i] || old.cells[i] == new.cells[i] {
+                    continue;
+                }
+                if new.cells[i] & 1 == 1 {
+                    changed_new.push((y, x, new.cells[i]));
+                }
+                if old.cells[i] & 1 == 1 {
+                    changed_old.push((y, x, old.cells[i]));
+                }
+            }
+        }
+        let sample_cap = 256usize;
+        let step_new = (changed_new.len() / sample_cap).max(1);
+        let sampled_new: Vec<_> = changed_new.iter().step_by(step_new).copied().collect();
+        let step_old = (changed_old.len() / sample_cap).max(1);
+        let sampled_old: Vec<_> = changed_old.iter().step_by(step_old).copied().collect();
+        let h = self.height as i64;
+        for e in (-(h - 1)..h).filter(|&e| e != 0) {
+            if !sampled_new.is_empty() {
+                let moved = sampled_new
+                    .iter()
+                    .filter(|&&(y, x, val)| {
+                        let oy = y as i64 + e;
+                        (0..h).contains(&oy) && old.cells[oy as usize * self.cells + x] == val
+                    })
+                    .count();
+                if moved >= ENOUGH as usize && moved.saturating_mul(4) >= sampled_new.len() {
+                    return false;
+                }
+            }
+            if !sampled_old.is_empty() {
+                let moved = sampled_old
+                    .iter()
+                    .filter(|&&(y, x, val)| {
+                        let ny = y as i64 - e;
+                        (0..h).contains(&ny) && new.cells[ny as usize * self.cells + x] == val
+                    })
+                    .count();
+                if moved >= ENOUGH as usize && moved.saturating_mul(4) >= sampled_old.len() {
+                    return false;
+                }
+            }
+            if votes[(e + h) as usize] >= ENOUGH {
+                let (here_v, there_v, _) = self.versus((old, &new), 0, e, &mute);
+                if there_v >= ENOUGH && there_v.saturating_mul(4) >= here_v {
+                    return false;
+                }
+            }
+        }
+        if anchored {
+            self.base = Some(guide.position - self.off as f64);
+            self.extent = guide.extent;
+        }
+        self.last = Some(new);
+        true
+    }
+
     /// Offer a packed frame. On a lost place, another frame can still bridge the gap.
     pub fn push(&mut self, pixels: &[u8], guide: Option<Guide>) -> Step {
         let stride = self.width * 4;
@@ -1762,3 +1941,5 @@ impl Hasher for Plain {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_renew;
