@@ -33,7 +33,7 @@ use snip_media::{
     MediaError, Player, TICKS_PER_SECOND, TOO_SHORT, TrimRange, clip_is_fragmented, media_device,
     remux_unless, strip_thumbnails, time_of, trim, trimmed_name,
 };
-use snip_output::{ClipTicket, unique_path};
+use snip_output::{ClipError, ClipTicket, unique_path};
 use snip_render::window::transient::work_area_for;
 use snip_render::window::{
     frame_client_size, frame_outer_for, frame_scale, mica_or_solid, register_frame_class,
@@ -884,8 +884,8 @@ enum Done {
     Remuxing,
     /// The player (on the renderer's device of that generation), or why there is none.
     Loaded(Result<Player, String>, Option<Resume>, u64),
-    /// The file is on the clipboard (or not).
-    Copied(bool),
+    /// The file is on the clipboard, or why not.
+    Copied(Result<(), ClipError>),
     /// Save as: `None` when cancelled.
     Saved(Option<bool>),
     /// Explorer opened on the file (or not).
@@ -3113,14 +3113,14 @@ impl State {
     }
 
     /// Puts `path` on the clipboard as a file, its copy asked for at `ticket`; the toast says
-    /// how it went.
+    /// how it went; nothing when something copied since stays.
     pub(super) fn copy_file(&mut self, path: PathBuf, ticket: ClipTicket) {
         let _ = self.spawn("facet-clip-copy", move || {
             let r = snip_output::copy_files_asked(&[path], ticket);
             if let Err(e) = &r {
                 warn!("clip: cannot copy the file: {e}");
             }
-            Done::Copied(r.is_ok())
+            Done::Copied(r)
         });
     }
 
@@ -3309,8 +3309,9 @@ impl State {
                     self.show_window();
                 }
                 Done::Loaded(r, resume, generation) => self.loaded(r, resume, generation, now),
-                Done::Copied(true) => self.show_toast(ToastKind::Done, COPIED),
-                Done::Copied(false) => self.show_toast(ToastKind::Problem, COPY_FAILED),
+                Done::Copied(Ok(())) => self.show_toast(ToastKind::Done, COPIED),
+                Done::Copied(Err(ClipError::Newer)) => {}
+                Done::Copied(Err(_)) => self.show_toast(ToastKind::Problem, COPY_FAILED),
                 Done::Saved(Some(true)) => {
                     self.saving = false;
                     self.relayout_bar();
@@ -5322,6 +5323,29 @@ mod tests {
         let summary = trace.frame(due);
         assert!(summary.is_some());
         assert_eq!(trace.due(), None);
+    }
+
+    /// Something copied since the clip's copy was asked for stays on the clipboard: the clip
+    /// is not on it, and nothing failed, so the window says neither. The window stays hidden.
+    #[test]
+    fn a_newer_copy_is_no_failed_copy() {
+        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let clip = PathBuf::from("no-such-clip.mp4");
+        let Ok(window) = ClipWindow::make(Rc::new(renderer), clip, Arc::new(|| {})) else {
+            panic!("no clip window");
+        };
+        let said = |copy| {
+            let mut s = window.state.borrow_mut();
+            s.toast = None;
+            assert!(s.tx.send(Done::Copied(copy)).is_ok());
+            s.turn(Instant::now());
+            s.toast.take().map(|t| t.text)
+        };
+        assert_eq!(said(Err(ClipError::Newer)), None);
+        assert_eq!(said(Err(ClipError::Busy)).as_deref(), Some(COPY_FAILED));
+        assert_eq!(said(Ok(())).as_deref(), Some(COPIED));
     }
 
     /// A toast that comes in over a clip is painted whole before its frames stop: it stays
