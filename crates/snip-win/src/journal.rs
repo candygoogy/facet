@@ -408,6 +408,41 @@ impl Journal {
         })
     }
 
+    /// Save a feature's originals together before its first write. After a crash the
+    /// journal can include values not reached yet. Putting their originals back is
+    /// harmless for a group of distinct values owned by that feature.
+    pub(crate) fn record_originals<'a>(
+        &mut self,
+        store: &dyn Store,
+        targets: impl IntoIterator<Item = (&'a str, &'a str, &'a str)>,
+    ) -> Result<(), WinError> {
+        let before = self.entries.len();
+        for (id, key, value) in targets {
+            match self.recorded(id) {
+                Some(target) if target != (key, value) => {
+                    self.entries.truncate(before);
+                    return Err(WinError::failed(
+                        "journal: the id is recorded for another setting",
+                    ));
+                }
+                Some(_) => {}
+                None => self.entries.push(Entry {
+                    id: id.to_string(),
+                    key: key.to_string(),
+                    value: value.to_string(),
+                    old: store.read(key, value),
+                }),
+            }
+        }
+        if self.entries.len() != before
+            && let Err(e) = self.save()
+        {
+            self.entries.truncate(before);
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Changes `value` under `key` to `new` (`None` deletes it) and records the change as
     /// `id`. The first change of an id records the old data and saves the journal before
     /// the store is touched; later changes of the same id keep that first old data.
@@ -423,26 +458,7 @@ impl Journal {
         value: &str,
         new: Option<&str>,
     ) -> Result<(), WinError> {
-        match self.entries.iter().find(|e| e.id == id) {
-            Some(e) if e.key != key || e.value != value => {
-                return Err(WinError::failed(
-                    "journal: the id is recorded for another setting",
-                ));
-            }
-            Some(_) => {}
-            None => {
-                self.entries.push(Entry {
-                    id: id.to_string(),
-                    key: key.to_string(),
-                    value: value.to_string(),
-                    old: store.read(key, value),
-                });
-                if let Err(e) = self.save() {
-                    self.entries.pop();
-                    return Err(e);
-                }
-            }
-        }
+        self.record_originals(store, [(id, key, value)])?;
         store.write(key, value, new);
         if store.read(key, value).as_deref() != new {
             return Err(WinError::failed("journal: the new value did not take"));
