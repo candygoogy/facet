@@ -293,7 +293,9 @@ fn in_place(text: &str, edit: &Edit) -> Option<String> {
         .find(|(k, _)| k.get_ref() == key)
         .map(|(k, v)| (k.span(), v.span()));
     let inline = text.get(table.span())?.starts_with('{');
-    let line_start = |at: usize| Some(text.get(..at)?.rfind('\n').map_or(0, |n| n + 1));
+    // The first line begins after a byte order mark, which has to stay first in the file.
+    let first = text.len() - text.trim_start_matches('\u{FEFF}').len();
+    let line_start = |at: usize| Some(text.get(..at)?.rfind('\n').map_or(first, |n| n + 1));
     let line_end = |at: usize| {
         Some(
             text.get(at..)?
@@ -662,6 +664,15 @@ mod tests {
                     "[\"shortcuts\"] # mine\nrecord = \"Ctrl+F9\"\n\"extra_record\" = \"Ctrl+F7\"\n",
                     "[\"shortcuts\"] # mine\nrecord = \"Ctrl+F8\"\n\"extra_record\" = \"Ctrl+F7\"\ntake_text_key = false\n",
                     "[\"shortcuts\"] # mine\nrecord = \"Ctrl+F8\"\n",
+                ],
+            ),
+            // A byte order mark stays the first thing in the file.
+            (
+                "\u{FEFF}shortcuts.extra_record = \"Ctrl+F7\"\nshortcuts.record = \"Ctrl+F8\"\n",
+                [
+                    "\u{FEFF}shortcuts.extra_record = \"Ctrl+F7\"\nshortcuts.record = \"Ctrl+F9\"\n",
+                    "\u{FEFF}shortcuts.take_text_key = false\nshortcuts.extra_record = \"Ctrl+F7\"\nshortcuts.record = \"Ctrl+F8\"\n",
+                    "\u{FEFF}shortcuts.record = \"Ctrl+F8\"\n",
                 ],
             ),
         ];

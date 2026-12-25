@@ -549,6 +549,7 @@ pub(crate) fn paint_obscured(
     let out = out.intersect(&paint_rect(b)?)?;
     let input = input_area(b, rect, out)?;
     let fx = p.effects()?;
+    p.settle_filtered()?;
     let made = match b.look {
         BlurLook::Blur => blurred(p, &fx, under, at, b, input, out, keep).map(|o| {
             o.map(|mut o| {
@@ -1822,6 +1823,28 @@ impl Painter<'_> {
             };
             if let Some(i) = (0..free.len()).min_by_key(|&i| area(&free[i])) {
                 free.swap_remove(i);
+            }
+        }
+    }
+
+    /// Has Direct2D draw what waits in its batch if a picture scaled by the high-quality
+    /// filter may be among it: before a blur is worked out, once a painting and not for each
+    /// blur. `None` when it could not (reported by [`Painter::finish`]).
+    ///
+    /// With a small picture scaled down so still waiting, the first pixelation worked out
+    /// after it came out black, on graphics cards and on the software renderer. It never did
+    /// with the picture scaled another way, or once that was drawn. What goes wrong inside
+    /// Direct2D isn't known; both drawings need temporary bitmaps of its own.
+    fn settle_filtered(&mut self) -> Option<()> {
+        if !std::mem::take(&mut self.filtered) {
+            return Some(());
+        }
+        // SAFETY: a plain call on a context that is drawing.
+        match unsafe { self.target.res.ctx.Flush(None, None) } {
+            Ok(()) => Some(()),
+            Err(e) => {
+                self.fail(win("render: Flush")(e));
+                None
             }
         }
     }
