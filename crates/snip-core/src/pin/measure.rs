@@ -98,3 +98,53 @@ fn measure_pin_steps() {
         }
     }
 }
+
+/// Many pins at once: what each one more takes to make, and holds in the process.
+#[test]
+#[ignore = "measure: run by hand on the graphics card"]
+fn measure_many_pins() {
+    snip_win::set_dpi_awareness().unwrap();
+    let renderer = Renderer::new(Backend::Hardware).unwrap();
+    let mut b = Bitmap::new(Size { w: 800, h: 600 });
+    for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        px.copy_from_slice(&[(i % 256) as u8, 0x40, 0x80, 0xff]);
+    }
+    for _ in 0..3 {
+        let mut pins = PinManager::new(PinOptions {
+            show: false,
+            animate: Some(true),
+        });
+        pins.prepare_spare(&renderer);
+        let mut before = crate::idle_trim::private_mb().unwrap();
+        let mut made = Vec::new();
+        for n in 1..=40 {
+            let at = Point {
+                x: 20 * n,
+                y: 15 * n,
+            };
+            let t = Instant::now();
+            let id = pins.pin_bitmap(&renderer, &b, at).unwrap();
+            made.push(t.elapsed().as_secs_f64() * 1000.0);
+            if n % 10 == 0 {
+                let hwnd = HWND(pins.hwnd(id).unwrap() as *mut core::ffi::c_void);
+                let grab = Point { x: 40, y: 30 };
+                timed(hwnd, WM_LBUTTONDOWN, 1, grab);
+                let moves = (1..=200)
+                    .map(|i| {
+                        let p = Point {
+                            x: grab.x + (i * 4) % 400,
+                            y: grab.y + (i * 3) % 300,
+                        };
+                        timed(hwnd, WM_MOUSEMOVE, 1, p)
+                    })
+                    .collect();
+                timed(hwnd, WM_LBUTTONUP, 0, grab);
+                report(&format!("{n} pins, drag one"), moves);
+                let now = crate::idle_trim::private_mb().unwrap();
+                eprintln!("MEASURE pins {n}: {:.2} MB each", (now - before) / 10.0);
+                before = now;
+                report(&format!("{n} pins, made"), std::mem::take(&mut made));
+            }
+        }
+    }
+}

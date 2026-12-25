@@ -39,7 +39,7 @@ use snip_capture::{
 };
 use snip_draw::Document;
 use snip_geometry::{Bitmap, Layout, Mode, Point, Rect, Region};
-use snip_output::{Kind, LocalTime, SaveOutcome, file_name, unique_path};
+use snip_output::{Kind, LocalTime, SaveOutcome, file_name};
 use snip_render::window::transient::{HostSlot, primary_work_area};
 use snip_render::window::{ShowSteps, StagedToast, Toast};
 use snip_render::{
@@ -1376,10 +1376,12 @@ fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> Save
         SavePicture::PinPng(png) => (Arc::clone(png), ImageFormat::Png),
     };
     // Save as replaces the file the user chose (its dialog asked); an automatic save never
-    // replaces one, also one that appears after its name was picked.
-    let (path, replace) = match &job.target {
-        SaveTarget::Auto { folder, name } => (unique_path(folder, name, Path::exists), false),
-        SaveTarget::Exact(path) => (path.clone(), true),
+    // replaces one: it takes the next free name, also when another save is just taking one.
+    let path = match &job.target {
+        SaveTarget::Auto { folder, name } => {
+            return snip_output::save_encoded(&bytes, folder, name, format);
+        }
+        SaveTarget::Exact(path) => path,
     };
     let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
         return SaveOutcome::NeedsOtherFolder {
@@ -1389,12 +1391,7 @@ fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> Save
             kind: SaveFailure::Other,
         };
     };
-    let name = name.to_string_lossy();
-    if replace {
-        snip_output::save_encoded_replacing(&bytes, folder, &name, format)
-    } else {
-        snip_output::save_encoded(&bytes, folder, &name, format)
-    }
+    snip_output::save_encoded_replacing(&bytes, folder, &name.to_string_lossy(), format)
 }
 
 /// The auto-save of pinned capture `capture`, into `folder` as `name`: a PNG save makes
@@ -14972,5 +14969,68 @@ enabled = false
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Automatic saves in one second take `(2)`, `(3)` and so on; none is numbered twice.
+    #[test]
+    fn concurrent_auto_saves_in_same_second_do_not_double_number() {
+        let dir = app_test_path("same-second-race");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let when = LocalTime {
+            year: 2026,
+            month: 10,
+            day: 25,
+            hour: 2,
+            minute: 30,
+            second: 0,
+        };
+        let base_name = file_name(Kind::Screenshot, when, "png");
+        // Pre-occupy the unnumbered file so every concurrent save races for `(2)`.
+        std::fs::write(dir.join(&base_name), b"first").unwrap();
+
+        let barrier = Arc::new(std::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for i in 0..4u8 {
+            let dir = dir.clone();
+            let base_name = base_name.clone();
+            let barrier = Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                let job = SaveJob {
+                    capture: u64::from(i) + 1,
+                    picture: SavePicture::Encode(
+                        Arc::new(filled(4, 4, [i, 10, 20, 255])),
+                        ImageFormat::Png,
+                    ),
+                    target: SaveTarget::Auto {
+                        folder: dir,
+                        name: base_name,
+                    },
+                    pin: Some(PinId(u64::from(i) + 1)),
+                };
+                save(&job, |_, _, _| {
+                    barrier.wait();
+                })
+            }));
+        }
+
+        let mut names: Vec<String> = handles
+            .into_iter()
+            .map(|h| match h.join().unwrap() {
+                SaveOutcome::Saved(p) => p.file_name().unwrap().to_string_lossy().into_owned(),
+                other => panic!("not saved: {other:?}"),
+            })
+            .collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            names,
+            vec![
+                "Screenshot 2026-10-25 023000 (2).png",
+                "Screenshot 2026-10-25 023000 (3).png",
+                "Screenshot 2026-10-25 023000 (4).png",
+                "Screenshot 2026-10-25 023000 (5).png",
+            ]
+        );
     }
 }

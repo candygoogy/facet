@@ -257,6 +257,8 @@ struct Shown {
     input: Rect,
     /// For a piece, the part of the blur it draws ([`pieces`]).
     cut: Option<Rect>,
+    /// Its result is kept for the next frames: it has a key ([`blur_keys`]).
+    kept: bool,
 }
 
 /// Paints `objects` back to front in the painter's coordinates (picture pixels), skipping
@@ -270,7 +272,7 @@ fn paint_objects(
 ) {
     let reaches =
         |p: &mut Painter<'_>, d: Drawn<'_>| cull.is_none_or(|a| touches(bounds_of(p, d), a));
-    let shown = shown_blurs(p, objects);
+    let mut shown = shown_blurs(p, objects);
     if shown.is_empty() {
         // The last blur is gone: so are the averages of the picture, and the hold on it.
         if !objects.iter().any(|d| matches!(d.object, Object::Blur(_))) {
@@ -288,6 +290,9 @@ fn paint_objects(
     // earlier blurs.
     let under = backing.map(|b| b.image.bitmap.clone());
     let keys = blur_keys(objects, &shown, backing);
+    for (s, key) in shown.iter_mut().zip(&keys) {
+        s.kept = key.is_some();
+    }
     let mut results: Vec<Option<Obscured>> = Vec::with_capacity(shown.len());
     let mut from_cache: Vec<bool> = Vec::with_capacity(shown.len());
     let mut any_missing = false;
@@ -345,7 +350,7 @@ fn paint_objects(
                     Some(&img),
                     at,
                     blur,
-                    s.out,
+                    (s.out, s.kept),
                     Some(&Averaged::plain(&tile, at)),
                 )
                 .map(|r| r.cut_to(s.cut));
@@ -373,8 +378,15 @@ fn paint_objects(
                         }
                     },
                 };
-                results[j] = paint_obscured(p, Some(img), b.origin, blur, s.out, plain.as_ref())
-                    .map(|r| r.cut_to(s.cut));
+                results[j] = paint_obscured(
+                    p,
+                    Some(img),
+                    b.origin,
+                    blur,
+                    (s.out, s.kept),
+                    plain.as_ref(),
+                )
+                .map(|r| r.cut_to(s.cut));
             }
         }
         if let Some(b) = backing {
@@ -460,8 +472,8 @@ fn moved_blurs(
         }
         let Some(area) = p.means_missing(&of, blur, s.input) else {
             let at = Point { x: 0, y: 0 };
-            results[j] =
-                paint_obscured(p, None, at, blur, s.out, Some(&of)).map(|r| r.cut_to(s.cut));
+            results[j] = paint_obscured(p, None, at, blur, (s.out, s.kept), Some(&of))
+                .map(|r| r.cut_to(s.cut));
             continue;
         };
         with_under(p, area, |p, image, at| {
@@ -473,8 +485,8 @@ fn moved_blurs(
                     paint_in_picture(p, d);
                 }
             }
-            results[j] =
-                paint_obscured(p, Some(image), at, blur, s.out, Some(&of)).map(|r| r.cut_to(s.cut));
+            results[j] = paint_obscured(p, Some(image), at, blur, (s.out, s.kept), Some(&of))
+                .map(|r| r.cut_to(s.cut));
         });
     }
 }
@@ -614,6 +626,7 @@ fn shown_blurs(p: &Painter<'_>, objects: &[Drawn<'_>]) -> Vec<Shown> {
                 out,
                 input,
                 cut: None,
+                kept: false,
             });
             continue;
         }
@@ -627,6 +640,7 @@ fn shown_blurs(p: &Painter<'_>, objects: &[Drawn<'_>]) -> Vec<Shown> {
                     out,
                     input,
                     cut: Some(cut),
+                    kept: false,
                 });
             }
         }
@@ -702,7 +716,7 @@ fn under_pass_of(
                 // All its pieces before any is drawn: none reads another's result.
                 for (j, s) in shown.iter().enumerate().take(to).skip(from) {
                     if j <= last_j && results[j].is_none() {
-                        results[j] = paint_obscured(p, Some(under), at, b, s.out, None)
+                        results[j] = paint_obscured(p, Some(under), at, b, (s.out, s.kept), None)
                             .map(|r| r.cut_to(s.cut));
                     }
                 }

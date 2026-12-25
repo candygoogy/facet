@@ -32,6 +32,8 @@ use crate::mp4box::{Malformed, Reader, children, for_each_child, header_timescal
 /// Why the pass did not finish the file.
 #[derive(Debug)]
 pub(crate) enum InPlace {
+    /// Already a plain MP4 (one `moov` without `mvex`, no `moof`); untouched.
+    AlreadyPlain,
     /// Not a file this pass knows; untouched.
     Refused(String),
     /// The disk lacks room for the index (its bytes); untouched.
@@ -55,6 +57,7 @@ impl From<Malformed> for InPlace {
 impl std::fmt::Display for InPlace {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            InPlace::AlreadyPlain => write!(f, "already a plain MP4"),
             InPlace::Refused(why) => write!(f, "refused: {why}"),
             InPlace::NoRoom(n) => write!(f, "no room for the {n} byte index"),
             InPlace::Cancelled => write!(f, "cancelled"),
@@ -68,6 +71,25 @@ impl std::fmt::Display for InPlace {
 /// `FILE_SHARE_READ`.
 const FILE_SHARE_READ: u32 = 0x1;
 
+/// Whether `tops` of `f` describe a plain MP4 already (one `moov` without `mvex`, no `moof`).
+fn is_plain(f: &File, tops: &[Top]) -> bool {
+    if tops.iter().any(|t| t.kind == *b"moof") {
+        return false;
+    }
+    let mut moovs = tops.iter().filter(|t| t.kind == *b"moov");
+    let (Some(moov), None) = (moovs.next(), moovs.next()) else {
+        return false;
+    };
+    read_box(f, *moov)
+        .ok()
+        .and_then(|b| {
+            children(&b[moov.header_len()..])
+                .ok()
+                .map(|k| !k.iter().any(|c| c.kind == *b"mvex"))
+        })
+        .unwrap_or(false)
+}
+
 /// Whether the file at `path` is a plain MP4 already (one `moov` without `mvex`, no `moof`),
 /// as a pass that ran while this caller waited for the remux lock leaves it.
 pub(crate) fn already_plain(path: &Path) -> bool {
@@ -80,21 +102,7 @@ pub(crate) fn already_plain(path: &Path) -> bool {
     let Ok(tops) = scan(&f, len) else {
         return false;
     };
-    let mut moovs = tops.iter().filter(|t| t.kind == *b"moov");
-    let (Some(moov), None) = (moovs.next(), moovs.next()) else {
-        return false;
-    };
-    if tops.iter().any(|t| t.kind == *b"moof") {
-        return false;
-    }
-    read_box(&f, *moov)
-        .ok()
-        .and_then(|b| {
-            children(&b[moov.header_len()..])
-                .ok()
-                .map(|k| !k.iter().any(|c| c.kind == *b"mvex"))
-        })
-        .unwrap_or(false)
+    is_plain(&f, &tops)
 }
 
 /// How far a test lets the pass go (the crash-order test stops it after each step).
@@ -152,6 +160,9 @@ fn finish_until(
         .map_err(|e| InPlace::Refused(format!("cannot read: {e}")))?
         .len();
     let tops = scan(&f, len)?;
+    if is_plain(&f, &tops) {
+        return Err(InPlace::AlreadyPlain);
+    }
     let Layout {
         commit,
         moov: frag_moov,
@@ -1742,6 +1753,14 @@ mod tests {
         assert!(!already_plain(&path));
         finish_in_place(&path, &|_| true, &|| false).unwrap();
         assert!(already_plain(&path));
+        // A second pass on the already-plain file reports `AlreadyPlain` from its single scan
+        // without altering the file.
+        let plain_bytes = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            finish_in_place(&path, &|_| true, &|| false),
+            Err(InPlace::AlreadyPlain)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), plain_bytes);
         let tables = plain_tables(&path).unwrap();
         assert_eq!(tables.len(), 1);
         let syncs: Vec<bool> = tables[0].samples.iter().map(|s| s.sync).collect();

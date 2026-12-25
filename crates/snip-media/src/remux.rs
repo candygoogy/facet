@@ -67,11 +67,13 @@ pub fn remux_unless(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), MediaError> {
     let _lock = RemuxLock::take(fragmented, lock_wait(timeout), cancelled)?;
-    if already_plain(fragmented) {
-        return Ok(());
-    }
     match in_place(fragmented, &|_| true, cancelled) {
-        InPlaceOutcome::Copy => copy_unless(fragmented, timeout, cancelled),
+        InPlaceOutcome::Copy => {
+            if already_plain(fragmented) {
+                return Ok(());
+            }
+            copy_unless(fragmented, timeout, cancelled)
+        }
         InPlaceOutcome::Done(r) => r,
     }
 }
@@ -182,7 +184,7 @@ pub(crate) fn in_place(
     cancelled: &dyn Fn() -> bool,
 ) -> InPlaceOutcome {
     match finish_in_place(path, room, cancelled) {
-        Ok(()) => InPlaceOutcome::Done(Ok(())),
+        Ok(()) | Err(InPlace::AlreadyPlain) => InPlaceOutcome::Done(Ok(())),
         Err(InPlace::Cancelled) => InPlaceOutcome::Done(Err(MediaError::Cancelled)),
         Err(InPlace::Failed {
             error,

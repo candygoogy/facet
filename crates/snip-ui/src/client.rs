@@ -268,7 +268,8 @@ pub struct SettingsStore {
     current: Settings,
     /// The file as last read or written.
     saved: Settings,
-    /// Metadata stamp of the file as last read or written (`None` if unreadable/unparsed).
+    /// Metadata stamp of the file as last read. `None` when that failed, and after a write:
+    /// Core may have written since, which the next [`SettingsStore::reload`] must see.
     stamp: Option<FileStamp>,
     core: Arc<dyn Tell>,
 }
@@ -365,7 +366,7 @@ impl SettingsStore {
     pub fn settle(&mut self, written: Option<Settings>, pending: &[Change]) {
         if let Some(written) = written {
             self.saved = written;
-            self.stamp = self.path.as_deref().and_then(file_stamp);
+            self.stamp = None;
         } else {
             let (fresh, stamp) = read_with_stamp(self.path.as_deref());
             if let Some(fresh) = fresh {
@@ -392,7 +393,7 @@ impl SettingsStore {
     /// Reads the file again, for changes made elsewhere (Core writes the last mode used, the
     /// last tool and the Text extractor's switches). True when the settings changed; a file
     /// that can't be read or parsed keeps the last good settings. Skips reading and parsing
-    /// when the file's `(len, modified)` metadata matches the last read or write.
+    /// when the file's `(len, modified)` metadata matches the last read.
     pub fn reload(&mut self) -> bool {
         let Some(path) = self.path.as_deref() else {
             return false;
@@ -424,7 +425,7 @@ impl SettingsStore {
         let (written, wrote) = change_file(path, self.current.clone(), f)?;
         self.saved = written.clone();
         self.current = written;
-        self.stamp = file_stamp(path);
+        self.stamp = None;
         if wrote {
             self.core.tell(Request::SettingsChanged);
         }
@@ -444,7 +445,7 @@ impl SettingsStore {
         };
         self.current = write_values(path, edits, ok)?;
         self.saved = self.current.clone();
-        self.stamp = file_stamp(path);
+        self.stamp = None;
         self.core.tell(Request::SettingsChanged);
         Ok(())
     }
@@ -638,6 +639,29 @@ mod tests {
         assert!(!cloned.reload());
         cloned.tell_changed();
         assert_eq!(*core.0.lock().unwrap(), vec![Request::SettingsChanged]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reload_sees_what_core_wrote_right_after_a_write_of_ours() {
+        let dir = scratch("reload-after-write");
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[recording]\nfps = 60\n").unwrap();
+        let mut store = SettingsStore::open(Some(path.clone()), Box::new(FakeCore::default()));
+        // Our write ended with the tray icon off; Core wrote the sound before we heard of it.
+        let mut written = store.saved.clone();
+        written.general.tray_icon = false;
+        std::fs::write(
+            &path,
+            "[general]\ntray_icon = false\n[recording]\nfps = 60\n[screenshots]\nsound = false\n",
+        )
+        .unwrap();
+        assert!(store.get().screenshots.sound);
+        store.settle(Some(written), &[]);
+        assert!(store.reload());
+        assert!(!store.get().screenshots.sound);
+        assert!(store.stamp.is_some());
+        assert!(!store.reload());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

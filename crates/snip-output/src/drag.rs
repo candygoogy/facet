@@ -39,12 +39,17 @@ const MAX_DRAG_RECIP_COUNT: u64 = 8_000_000;
 const DRAG_SPLIT_MIN_PIXELS: u64 = 512 * 1024;
 
 #[inline]
-fn drag_div_channel(sum: u64, n: u64) -> u8 {
-    if (1..=MAX_DRAG_RECIP_COUNT).contains(&n) {
-        let recip = (1u64 << 54).div_ceil(n);
-        ((sum * recip) >> 54) as u8
-    } else {
-        (sum / n.max(1)) as u8
+fn drag_recip(n: u64) -> Option<u64> {
+    (1..=MAX_DRAG_RECIP_COUNT)
+        .contains(&n)
+        .then(|| (1u64 << 54).div_ceil(n))
+}
+
+#[inline]
+fn drag_div_channel(sum: u64, n: u64, recip: Option<u64>) -> u8 {
+    match recip {
+        Some(r) => ((sum * r) >> 54) as u8,
+        None => (sum / n.max(1)) as u8,
     }
 }
 
@@ -73,6 +78,7 @@ pub fn drag_thumbnail(picture: &Bitmap) -> Bitmap {
         from as usize..to.min(of) as usize
     };
     let cols: Vec<std::ops::Range<usize>> = (0..size.w).map(|x| span(x, size.w, w)).collect();
+    let base_cw = (w / size.w) as usize;
     let out_stride = cols.len() * 4;
 
     let render_band = |band: &mut [u8], first_y: usize| {
@@ -88,6 +94,26 @@ pub fn drag_thumbnail(picture: &Bitmap) -> Bitmap {
             for row in picture.bgra[rows.start * stride..rows.end * stride].chunks_exact(stride) {
                 row_ptrs.push(row);
             }
+            // `span` widths along a row lie in `base_cw..=base_cw + 2`: precompute up to 3
+            // reciprocals per row instead of dividing 4 times per output pixel.
+            let n0 = ((ry * base_cw) as u64).max(1);
+            let n1 = ((ry * (base_cw + 1)) as u64).max(1);
+            let n2 = ((ry * (base_cw + 2)) as u64).max(1);
+            let r0 = drag_recip(n0);
+            let r1 = drag_recip(n1);
+            let r2 = drag_recip(n2);
+            let row_div = |cw: usize| -> (u64, Option<u64>) {
+                if cw == base_cw {
+                    (n0, r0)
+                } else if cw == base_cw + 1 {
+                    (n1, r1)
+                } else if cw == base_cw + 2 {
+                    (n2, r2)
+                } else {
+                    let n = ((ry * cw) as u64).max(1);
+                    (n, drag_recip(n))
+                }
+            };
             if row_ptrs.len() <= 255 {
                 sum_rows_u16(&row_ptrs, &mut columns_u16);
                 for (d, col) in out_row.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
@@ -98,8 +124,8 @@ pub fn drag_thumbnail(picture: &Bitmap) -> Bitmap {
                         sum[2] += u32::from(px[2]);
                         sum[3] += u32::from(px[3]);
                     }
-                    let n = ((ry * col.len()) as u64).max(1);
-                    *d = sum.map(|s| drag_div_channel(u64::from(s), n));
+                    let (n, recip) = row_div(col.len());
+                    *d = sum.map(|s| drag_div_channel(u64::from(s), n, recip));
                 }
             } else {
                 columns_u32.resize(stride, 0);
@@ -118,8 +144,8 @@ pub fn drag_thumbnail(picture: &Bitmap) -> Bitmap {
                         sum[2] += u64::from(px[2]);
                         sum[3] += u64::from(px[3]);
                     }
-                    let n = ((ry * col.len()) as u64).max(1);
-                    *d = sum.map(|s| drag_div_channel(s, n));
+                    let (n, recip) = row_div(col.len());
+                    *d = sum.map(|s| drag_div_channel(s, n, recip));
                 }
             }
         }

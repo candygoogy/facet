@@ -891,6 +891,13 @@ struct State {
     flyout_scene: Option<FlyoutScene>,
     // Keep two small acrylic samples when the menu is far from the strip.
     pinned_scene: Option<FlyoutScene>,
+    /// The held-open format bar's blurred backdrop, apart from its menu's: a [`Backdrop`]
+    /// keeps one picture's, and both paint in one frame.
+    ///
+    /// [`Backdrop`]: snip_render::Backdrop
+    pinned_backdrop: snip_render::Backdrop,
+    /// Where the canvas changed (window pixels) since [`State::refresh_glass`] last looked.
+    under: Vec<Rect>,
     /// For tests: how many times a flyout or pinned format backdrop was sampled.
     #[cfg(test)]
     flyout_scenes: std::cell::Cell<usize>,
@@ -961,6 +968,8 @@ struct FlyoutScene {
     origin: Point,
     /// What it shows ([`State::canvas_key`]).
     key: u64,
+    /// How many of [`State::under`]'s changes it shows already.
+    seen: usize,
 }
 
 impl FlyoutScene {
@@ -1381,6 +1390,8 @@ impl Editor {
             acrylic_fixed: options.acrylic.is_some(),
             flyout_scene: None,
             pinned_scene: None,
+            pinned_backdrop: snip_render::Backdrop::new(0.0),
+            under: Vec::new(),
             #[cfg(test)]
             flyout_scenes: std::cell::Cell::new(0),
             toast_backdrop: snip_render::Backdrop::new(0.0),
@@ -4042,6 +4053,7 @@ impl State {
                             y: area.top,
                         },
                         key: self.canvas_key(area),
+                        seen: self.under.len(),
                     });
                 }
                 Err(e) => warn!("editor: cannot paint under the colour picker's bar: {e}"),
@@ -5354,9 +5366,9 @@ impl State {
     }
 
     fn theme_changed(&mut self) {
-        self.acrylic_changed();
         self.dark = snip_win::is_dark_mode();
         self.accent = snip_render::contrast::accent_for_theme(self.dark);
+        self.acrylic_changed();
         snip_win::set_dark_frame(self.hwnd.0 as isize, self.dark);
         self.whole = true;
     }
@@ -5488,9 +5500,9 @@ impl State {
         grow(t.rest, self.px(ACRYLIC_REACH_DIP)).intersect(&client)
     }
 
-    /// What decides the picture of the canvas in `area` under the toast or the picker's bar,
-    /// besides the drawing, Scan text's words and chips, which [`State::schedule`] tells by
-    /// where they changed: where it is, the view, the crop and the theme.
+    /// What decides the picture of the canvas in `area` under a panel, besides the drawing,
+    /// Scan text's words and chips, which [`State::under`] tells by where they changed: where
+    /// it is, the view, the crop, the scale, the theme and the accent.
     fn canvas_key(&self, area: Rect) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -5504,22 +5516,15 @@ impl State {
             .hash(&mut h);
         (self.visible(), self.crop).hash(&mut h);
         (self.dark, self.mica, self.client.w, self.client.h).hash(&mut h);
+        (self.accent, snip_render::contrast::generation(), self.scale).hash(&mut h);
         self.wheeling.hash(&mut h);
         h.finish()
     }
 
-    /// Whether the toast's picture of what is under it is out of date: the view, the crop
-    /// or the theme changed, or one of `changed` (window pixels where the canvas changed:
-    /// an edit, Scan text's highlights or chips) lies under it. Other repaints leave it.
-    fn toast_scene_stale(&self, changed: &[Rect]) -> bool {
-        self.acrylic
-            && self.toast.is_some()
-            && self.canvas_scene_stale(self.toast_scene_area(), self.toast_scene.as_ref(), changed)
-    }
-
-    /// Whether `scene`, the picture of the canvas in `area` (the toast's, the picker's
-    /// bar's), is out of date: the view, the crop or the theme changed, or one of `changed`
-    /// lies under it.
+    /// Whether `scene`, the picture of the canvas in `area` under a panel, is out of date:
+    /// what its key holds changed, or one of `changed` (window pixels where the canvas
+    /// changed: an edit, Scan text's highlights or chips) that it does not show yet lies
+    /// under it. Other repaints leave it.
     fn canvas_scene_stale(
         &self,
         area: Option<Rect>,
@@ -5529,7 +5534,10 @@ impl State {
         match (area, scene) {
             (Some(area), Some(scene)) => {
                 scene.key != self.canvas_key(area)
-                    || changed.iter().any(|c| c.intersect(&scene.area()).is_some())
+                    || changed
+                        .iter()
+                        .skip(scene.seen)
+                        .any(|c| c.intersect(&scene.area()).is_some())
             }
             (Some(_), None) => true,
             (None, _) => false,
@@ -5588,6 +5596,7 @@ impl State {
                         y: area.top,
                     },
                     key: self.canvas_key(area),
+                    seen: self.under.len(),
                 });
             }
             Err(e) => warn!("editor: cannot paint under the colour picker's bar: {e}"),
@@ -5617,6 +5626,7 @@ impl State {
                             y: area.top,
                         },
                         key: self.canvas_key(area),
+                        seen: self.under.len(),
                     });
                 }
                 Err(e) => warn!("editor: cannot paint under the toast: {e}"),
@@ -6071,8 +6081,8 @@ impl State {
     }
 
     /// Computes what changed since [`State::last`] and appends the touched window rectangles
-    /// to [`State::parts`]. Returns whether `flyout_scene` was rebuilt on this turn.
-    fn collect_changes(&mut self) -> bool {
+    /// to [`State::parts`], those where the canvas changed to [`State::under`] too.
+    fn collect_changes(&mut self) {
         if self.markup.place_caption_controls(self.view(), None) {
             self.hide_tooltip();
         }
@@ -6081,8 +6091,6 @@ impl State {
         self.mark_copied();
         let now = self.shown_now();
         let reach = self.px(SHADOW_REACH_DIP);
-        // Where the canvas changed this time (window pixels), for the toast's acrylic.
-        let mut under: Vec<Rect> = Vec::new();
         // A flyout that appears (or replaces another kind) opens; one that goes fades out
         // over its acrylic, kept until it has. Its frames need their resources first, so
         // its opening starts after.
@@ -6091,21 +6099,17 @@ impl State {
             (Some(_), _) => true,
             (None, _) => false,
         };
-        let pinned_rect = now.pinned_format.as_ref().map(|s| s.rect);
-        let flyout_rect = now.flyout.as_ref().map(|(f, _)| f.rect);
-        if pinned_rect.is_some() {
+        if now.pinned_format.is_some() {
             if self.pinned_scene.is_none() && opened {
                 self.pinned_scene = self.flyout_scene.take();
             }
         } else {
             self.pinned_scene = None;
         }
-        let mut flyout_rebuilt = false;
         if opened {
             // Any flyout or menu opening takes the toast's place (the Windows way).
             self.dismiss_toast();
             self.prepare_flyout();
-            flyout_rebuilt = true;
         }
         let time = self.frame_now();
         self.flyout_motion
@@ -6155,12 +6159,12 @@ impl State {
             }
             if now.words != last.words {
                 let changed = self.words_parts(last.words, now.words);
-                under.extend(&changed);
+                self.under.extend(&changed);
                 self.parts.extend(changed);
             }
             if now.chips != last.chips {
                 for c in [&now.chips, &last.chips].into_iter().flatten() {
-                    under.push(c.rect);
+                    self.under.push(c.rect);
                     self.parts.push(c.rect);
                 }
             }
@@ -6180,13 +6184,13 @@ impl State {
                     // A crop moved: its marks and the dim between where it was and is.
                     (Some(a), Some(b)) => {
                         let bands = crop_bands(a, b, reach);
-                        under.extend(bands);
+                        self.under.extend(bands);
                         self.parts.extend(bands);
                     }
                     // The crop tool on or off: the dim over the whole picture.
                     _ => {
                         let r = grow(outer_px(self.shown()), reach);
-                        under.push(r);
+                        self.under.push(r);
                         self.parts.push(r);
                     }
                 }
@@ -6203,45 +6207,69 @@ impl State {
         for d in self.markup.take_dirty_parts() {
             let r = view.to_target(RectF::from(d));
             if let Some(r) = r.intersect(&canvas) {
-                under.push(r);
+                self.under.push(r);
                 self.parts.push(r);
             }
         }
-        // Each acrylic panel's backdrop is remade only when the view/theme changed or a
-        // canvas change in `under` intersects its sample area (leaving distant edits free of
-        // off-screen redraws and Gaussian re-blurs).
+        // A flyout made ready above shows all of this already.
+        if opened && let Some(scene) = &mut self.flyout_scene {
+            scene.seen = self.under.len();
+        }
+    }
+
+    /// Before a frame: each panel's picture of the canvas under it is made again when it is
+    /// out of date, the panel then painted again. Once a frame, however many changes came
+    /// since the last; a change clear of a panel leaves its picture and its blur as they are.
+    fn refresh_glass(&mut self) {
+        let mut under = std::mem::take(&mut self.under);
+        let reach = self.px(SHADOW_REACH_DIP);
         if self.acrylic {
-            if let Some(rect) = pinned_rect {
+            if let Some(rect) = self.markup.pinned_format().map(|f| f.rect) {
                 let area = self.sample_area(rect);
                 if self.canvas_scene_stale(area, self.pinned_scene.as_ref(), &under) {
                     self.pinned_scene = area.and_then(|r| self.flyout_sample(r));
                     self.parts.push(grow(rect, reach));
                 }
             }
-            if !opened
-                && let Some(rect) = flyout_rect
+            if let Some(rect) = self.markup.flyout.as_ref().map(|f| f.rect)
                 && self.canvas_scene_stale(self.scene_area(), self.flyout_scene.as_ref(), &under)
             {
                 self.make_flyout_scene();
                 self.parts.push(grow(rect, reach));
-                flyout_rebuilt = true;
+            }
+            if self.toast.is_some()
+                && self.canvas_scene_stale(
+                    self.toast_scene_area(),
+                    self.toast_scene.as_ref(),
+                    &under,
+                )
+            {
+                self.make_toast_scene();
+                if let Some(t) = self.toast_shown() {
+                    self.parts.push(t.area());
+                }
+            }
+            if self.canvas_scene_stale(self.picker_scene_area(), self.picker_scene.as_ref(), &under)
+            {
+                self.make_picker_scene();
+                if let Some(r) = self.picker_area() {
+                    self.parts.push(r);
+                }
             }
         }
-        if self.toast_scene_stale(&under) {
-            self.make_toast_scene();
-            if let Some(t) = self.toast_shown() {
-                self.parts.push(t.area());
-            }
-        }
-        if self.acrylic
-            && self.canvas_scene_stale(self.picker_scene_area(), self.picker_scene.as_ref(), &under)
+        under.clear();
+        self.under = under;
+        for scene in [
+            &mut self.pinned_scene,
+            &mut self.flyout_scene,
+            &mut self.toast_scene,
+            &mut self.picker_scene,
+        ]
+        .into_iter()
+        .flatten()
         {
-            self.make_picker_scene();
-            if let Some(r) = self.picker_area() {
-                self.parts.push(r);
-            }
+            scene.seen = 0;
         }
-        flyout_rebuilt
     }
 
     /// Whether the pointer or the wheel drives the picture: a markup drag (a stroke, a
@@ -6298,6 +6326,7 @@ impl State {
                 self.image = Some(i);
                 self.whole = true;
                 self.backdrop = snip_render::Backdrop::new(0.0);
+                self.pinned_backdrop = snip_render::Backdrop::new(0.0);
                 self.toast_backdrop = snip_render::Backdrop::new(0.0);
                 self.picker_backdrop = snip_render::Backdrop::new(0.0);
                 self.picker_ready = None;
@@ -6328,18 +6357,15 @@ impl State {
         let immediate = std::mem::take(&mut self.present_immediate_next);
         let had_signal = took_signal || std::mem::take(&mut self.frame_in_hand);
         self.deferred = false;
-        let flyout_rebuilt = if std::mem::take(&mut self.schedule_pending) {
-            let rebuilt = self.collect_changes();
+        if std::mem::take(&mut self.schedule_pending) {
+            self.collect_changes();
             if !self.whole && self.parts.is_empty() {
                 // Keep the display's signal only if one was actually taken for this turn.
                 self.frame_in_hand = had_signal;
                 self.anim_boost = None;
                 return Ok(());
             }
-            rebuilt
-        } else {
-            false
-        };
+        }
         #[cfg(test)]
         {
             let (lose, tried) = &mut self.lose_paints;
@@ -6349,25 +6375,21 @@ impl State {
                 self.renderer.simulate_device_lost();
             }
         }
+        if self.target.is_none() {
+            return Ok(());
+        }
+        let caption_tick = self.markup.step_caption(self.frame_now(), self.animations);
+        if let Some((area, _)) = caption_tick {
+            let r = self.view().to_target(RectF::from(area));
+            self.under.push(r);
+            self.parts.push(r);
+        }
+        self.refresh_glass();
+        // Taken out while the frame paints (`self` is borrowed mutably meanwhile), put back
+        // after.
         let Some(mut target) = self.target.take() else {
             return Ok(());
         };
-        // Taken out while the frame paints (`self` is borrowed mutably meanwhile), put back
-        // after.
-        let caption_tick = self.markup.step_caption(Instant::now(), self.animations);
-        if let Some((area, _)) = caption_tick {
-            let r = self.view().to_target(RectF::from(area));
-            self.parts.push(r);
-            if !flyout_rebuilt
-                && self.acrylic
-                && let Some(rect) = self.markup.flyout.as_ref().map(|f| f.rect)
-                && self.canvas_scene_stale(self.scene_area(), self.flyout_scene.as_ref(), &[r])
-            {
-                let reach = self.px(SHADOW_REACH_DIP);
-                self.make_flyout_scene();
-                self.parts.push(grow(rect, reach));
-            }
-        }
         let mut merged = std::mem::take(&mut self.merged);
         let by_parts = !self.whole && target.can_present_parts();
         if by_parts {
@@ -6769,6 +6791,7 @@ impl State {
                     y: area.top,
                 },
                 key: self.canvas_key(area),
+                seen: self.under.len(),
             }),
             Err(e) => {
                 warn!("editor: cannot paint under the flyout: {e}");
@@ -7023,8 +7046,9 @@ impl State {
         // The picture's part `part` with its drawing, shown at `shown`.
         let paint_part = |p: &mut Painter<'_>, part: Rect, shown: RectF| {
             if let Some(image) = &self.image {
-                // A wheel burst, or a zoom gliding: the quick interpolation until it settles.
-                if self.wheeling || self.zoom_glide.is_some() {
+                // A wheel burst, or a zoom gliding: the quick interpolation until it settles
+                // (a panel's glass shows where the zoom lands from its start).
+                if self.wheeling || (at.is_some() && self.zoom_glide.is_some()) {
                     p.bitmap_quick(image, part, shown);
                 } else {
                     p.bitmap(image, part, shown);
@@ -7198,7 +7222,7 @@ impl State {
                 self.accent,
                 None,
                 &Motion::SETTLED,
-                &self.backdrop,
+                &self.pinned_backdrop,
                 behind,
             );
         }
@@ -9212,6 +9236,136 @@ mod tests {
         s.pinned_scene = s.flyout_sample(area);
         s.set_acrylic(false);
         assert!(s.pinned_scene.is_none() && s.flyout_scene.is_none());
+    }
+
+    /// Each panel's glass kept shows what a new one would, and a panel that shows has one.
+    fn assert_glass_fresh(s: &State, what: &str) {
+        let pinned = s.markup.pinned_format().and_then(|f| s.sample_area(f.rect));
+        for (panel, area, kept) in [
+            ("flyout", s.scene_area(), &s.flyout_scene),
+            ("format bar", pinned, &s.pinned_scene),
+            ("toast", s.toast_scene_area(), &s.toast_scene),
+            ("picker", s.picker_scene_area(), &s.picker_scene),
+        ] {
+            let Some(area) = area else { continue };
+            let kept = kept
+                .as_ref()
+                .unwrap_or_else(|| panic!("{what}: no glass for the {panel}"));
+            assert_eq!(kept.area(), area, "{what}: the {panel}'s glass");
+            let new = s.scene_under(area).unwrap().read_back().unwrap();
+            assert!(
+                kept.target.read_back().unwrap().bgra == new.bgra,
+                "{what}: the {panel}'s glass shows an old picture"
+            );
+        }
+    }
+
+    /// Opens the caption tool and writes `text` in a new caption at `at`.
+    fn write_at(e: &Editor, at: Point, text: &str) {
+        click_at(e, at);
+        for c in text.bytes() {
+            send(e, WM_CHAR, usize::from(c), Point { x: 1, y: 0 });
+        }
+        assert!(e.state.borrow().markup.editing_label());
+    }
+
+    /// A caption under the format bar, its text selected; where it was clicked.
+    fn selected_caption(e: &Editor) -> Point {
+        click(e, ControlId::AddText);
+        let bar = e.state.borrow().scene_area().unwrap();
+        let near = Point {
+            x: (bar.left + bar.right) / 2,
+            y: bar.bottom - 12,
+        };
+        write_at(e, near, "hello");
+        let mut s = e.state.borrow_mut();
+        let _ = s.markup.label_key(0x41, true, false, false);
+        s.schedule();
+        near
+    }
+
+    #[test]
+    fn the_glass_follows_the_accent() {
+        let e = acrylic_editor(pattern(1600, 2000), false);
+        selected_caption(&e);
+        let mut s = e.state.borrow_mut();
+        assert!(s.scene_area().is_some());
+        assert_glass_fresh(&s, "text selected next to the bar");
+        s.accent = [0, 0, 255, 255];
+        s.whole = true;
+        s.schedule();
+        assert_glass_fresh(&s, "another accent colour");
+    }
+
+    #[test]
+    fn the_toast_s_glass_follows_a_caption_s_frame_fading_out() {
+        let e = acrylic_editor(pattern(800, 2000), true);
+        let started = Instant::now();
+        let at = |ms| {
+            let mut s = e.state.borrow_mut();
+            s.frame_clock = Some(started + Duration::from_millis(ms));
+            s.paint_now().unwrap();
+        };
+        at(0);
+        selected_caption(&e);
+        for (ms, what) in [(50, "the frame fading in"), (1000, "the frame in")] {
+            at(ms);
+            assert_glass_fresh(&e.state.borrow(), what);
+        }
+        // The caption done as a message comes over it.
+        {
+            let mut s = e.state.borrow_mut();
+            s.markup.finish_label(true);
+            s.markup.close_flyout();
+            s.show_toast(ToastKind::Note, "Copied to clipboard".into());
+            s.schedule();
+            assert!(s.markup.caption_frame().is_some());
+        }
+        for (ms, what) in [(1060, "the frame fading out"), (1500, "the frame gone")] {
+            at(ms);
+            assert_glass_fresh(&e.state.borrow(), what);
+        }
+        assert!(e.state.borrow().markup.caption_frame().is_none());
+    }
+
+    /// An editor with a caption's menu open, which holds the format bar open.
+    fn caption_menu_editor() -> Editor {
+        let e = acrylic_editor(pattern(1600, 2000), false);
+        let near = selected_caption(&e);
+        let inside = Point {
+            x: near.x + 4,
+            y: near.y + 8,
+        };
+        send(&e, WM_RBUTTONUP, 0, inside);
+        assert!(e.state.borrow().markup.pinned_format().is_some());
+        e
+    }
+
+    #[test]
+    fn the_format_bar_held_open_keeps_its_glass_through_a_graphics_reset() {
+        let e = caption_menu_editor();
+        let mut s = e.state.borrow_mut();
+        assert_glass_fresh(&s, "the menu open");
+        s.lose_paints.0 = 1;
+        s.whole = true;
+        s.paint_logged(false);
+        assert_eq!(s.lose_paints.0, 0);
+        assert_glass_fresh(&s, "after a graphics reset");
+    }
+
+    #[test]
+    fn a_menu_and_the_format_bar_it_holds_open_blur_once() {
+        let e = caption_menu_editor();
+        let mut s = e.state.borrow_mut();
+        let mut paint = || {
+            s.whole = true;
+            s.paint_now().unwrap();
+            s.backdrop.made() + s.pinned_backdrop.made()
+        };
+        let made = paint();
+        for _ in 0..3 {
+            assert_eq!(paint(), made, "blurred again with nothing changed");
+        }
     }
 
     #[test]

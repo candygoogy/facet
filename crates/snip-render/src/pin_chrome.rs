@@ -1317,8 +1317,8 @@ pub struct PinChrome {
     /// The deeper shadow over it while the pin is dragged.
     up_fade: Fade,
     up: Nine,
-    /// The scale the shadows were painted for.
-    shadow_painted: Cell<Option<u32>>,
+    /// The scale the shadows were painted for, and whether in High Contrast (it has none).
+    shadow_painted: Cell<Option<(u32, bool)>>,
     /// The glow round the ring, while the pin is hovered, focused or dragged.
     glow_fade: Fade,
     glow: Nine,
@@ -1372,11 +1372,14 @@ pub struct PinChrome {
     /// The label's surface, painted again in place while a new text keeps its size (each
     /// zoom or opacity notch changes the text).
     label_surface: RefCell<Option<IDCompositionSurface>>,
-    /// The hint, painted on first use for a scale, theme and text, with its text's width and
+    /// The hint, painted on first use for a scale, theme, contrast theme and text, with its text's width and
     /// its shadow's room in pixels.
     hint: Fade,
-    hint_painted: Cell<Option<(u32, bool, &'static str)>>,
+    hint_painted: Cell<Option<(u32, bool, u32, &'static str)>>,
     hint_metrics: Cell<(f32, i32)>,
+    /// How many pictures of its parts were painted.
+    #[cfg(any(test, feature = "test-support"))]
+    arts: Cell<usize>,
     /// The pin's size, the margin and the scale the chrome is laid out for, and whether its
     /// badge and button are the small ones ([`pin_small`]).
     pin: Cell<Size>,
@@ -1386,8 +1389,8 @@ pub struct PinChrome {
     window: Cell<Option<Rect>>,
     scale: Cell<u32>,
     small: Cell<bool>,
-    /// The scale, look and button size the button was painted for.
-    painted: Cell<Option<(u32, ChromeLook, bool)>>,
+    /// The scale, look, contrast theme and button size the button was painted for.
+    painted: Cell<Option<(u32, ChromeLook, u32, bool)>>,
     look: Cell<ChromeLook>,
     /// The whole chrome while a capture's overlay comes over the pin ([`PinChrome::cover`]):
     /// made the first time, so a chrome never covered keeps no effect on its root.
@@ -1455,6 +1458,8 @@ impl Renderer {
             label_surface: RefCell::new(None),
             hint_painted: Cell::new(None),
             hint_metrics: Cell::new((0.0, 0)),
+            #[cfg(any(test, feature = "test-support"))]
+            arts: Cell::new(0),
             pin: Cell::new(Size::default()),
             margin: Cell::new(pin_chrome_margin(scale_percent)),
             window: Cell::new(None),
@@ -1469,9 +1474,12 @@ impl Renderer {
         unsafe { chrome.depth.SetEffect(&chrome.badge.effect) }
             .map_err(win("render: pin badge depth"))?;
         chrome.paint_button(self)?;
-        chrome
-            .painted
-            .set(Some((scale_percent, look, chrome.small.get())));
+        chrome.painted.set(Some((
+            scale_percent,
+            look,
+            crate::contrast::generation(),
+            chrome.small.get(),
+        )));
         chrome.paint_shadows(self)?;
         chrome.paint_rings(self)?;
         // At rest until a pin comes ([`PinChrome::pinned`]).
@@ -1497,6 +1505,12 @@ impl PinChrome {
     /// Whether the label was last shown with `text` ([`PinChrome::label`]).
     pub fn label_shows(&self, text: &str) -> bool {
         *self.label_text.borrow() == text
+    }
+
+    /// How many pictures of its parts it has painted, for tests that check when it does.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn arts_painted(&self) -> usize {
+        self.arts.get()
     }
 
     /// Where the pin is in the chrome's window, as last laid out.
@@ -1558,14 +1572,14 @@ impl PinChrome {
         let small = pin_small(pin, scale_percent, was && !fresh);
         self.small.set(small);
         if let Some(r) = renderer {
-            if self.shadow_painted.get() != Some(scale_percent) {
+            if self.shadow_painted.get() != Some((scale_percent, look.high_contrast)) {
                 self.paint_shadows(r)?;
             }
             if self.ring_painted.get() != Some((scale_percent, look.ring_key())) {
                 self.paint_rings(r)?;
             }
         }
-        let key = (scale_percent, look, small);
+        let key = (scale_percent, look, crate::contrast::generation(), small);
         if hover
             && self.painted.get() != Some(key)
             && let Some(r) = renderer
@@ -2007,7 +2021,8 @@ impl PinChrome {
         pointer: Point,
         bounds: Rect,
     ) -> Result<(), WinError> {
-        let key = (self.scale.get(), self.look.get().dark, text);
+        let contrast = crate::contrast::generation();
+        let key = (self.scale.get(), self.look.get().dark, contrast, text);
         if self.hint_painted.get() != Some(key) {
             self.paint_hint(renderer, text)?;
             self.hint_painted.set(Some(key));
@@ -2194,6 +2209,8 @@ impl PinChrome {
         size: Size,
         paint: impl FnOnce(&mut Painter<'_>),
     ) -> Result<(), WinError> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.arts.set(self.arts.get() + 1);
         let ctx = renderer.context()?;
         let mut target = renderer.surface_target(
             ctx,
@@ -2226,6 +2243,8 @@ impl PinChrome {
         size: Size,
         paint: impl FnOnce(&mut Painter<'_>),
     ) -> Result<(), WinError> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.arts.set(self.arts.get() + 1);
         let ctx = renderer.context()?;
         let mut target = renderer.surface_target(
             ctx,
@@ -2301,7 +2320,8 @@ impl PinChrome {
                 paint_shadow_art(p, art, layers, scale);
             })?;
         }
-        self.shadow_painted.set(Some(scale));
+        let contrast = self.look.get().high_contrast;
+        self.shadow_painted.set(Some((scale, contrast)));
         Ok(())
     }
 
