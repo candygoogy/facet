@@ -369,8 +369,11 @@ impl Edge {
                 // Nothing may leave the machine.
                 "--proxy-server=127.0.0.1:9",
                 "--host-resolver-rules=MAP * ~NOTFOUND",
-                "--window-size=1280,900",
             ])
+            .arg(format!(
+                "--window-size={}",
+                setting("SCROLL_WINDOW", "1280,900")
+            ))
             .arg(format!(
                 "--window-position={}",
                 setting("SCROLL_WINDOW_AT", "0,0")

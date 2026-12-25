@@ -85,8 +85,9 @@ fn wheel(at: Point, pid: u32) -> MessageWheel {
 }
 
 /// The user scrolls a page to its end in one way (`HAND_WAY`: a name of [`WAYS`]), resting
-/// 700 ms after each scroll; told that the place is lost, they turn back one notch. Prints
-/// how often that was and what the session saw of each scroll; saves the picture.
+/// 700 ms after each scroll; told that the place is lost, they turn back notch by notch until
+/// it is found. Prints how often that was and what the session saw of each scroll; saves the
+/// picture, and with `SCROLL_KEEP` what the session saw.
 #[test]
 #[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
 fn a_page_scrolled_by_hand() {
@@ -118,9 +119,9 @@ fn a_page_scrolled_by_hand() {
         std::thread::sleep(Duration::from_millis(900));
         let at = || truth(HWND(hwnd as *mut _)).map_or(0, |t| t.sy);
         let (began, mut scrolls, mut ends) = (Instant::now(), 0, 0);
-        while ends < 2 && began.elapsed() < Duration::from_secs(45) {
+        while ends < 2 && began.elapsed() < Duration::from_secs(70) {
             let from = at();
-            let back = waiting.swap(false, Ordering::Relaxed);
+            let back = waiting.load(Ordering::Relaxed);
             for _ in 0..if back { 1 } else { turns } {
                 hand.send(if back { -1 } else { 1 }).expect("a turn");
                 let _ = bar.send(Control::UserScrolled);
@@ -128,7 +129,7 @@ fn a_page_scrolled_by_hand() {
             }
             std::thread::sleep(Duration::from_millis(900));
             scrolls += 1;
-            ends = if at() == from { ends + 1 } else { 0 };
+            ends = if at() == from && !back { ends + 1 } else { 0 };
         }
         let _ = bar.send(Control::Done);
         scrolls
@@ -136,6 +137,10 @@ fn a_page_scrolled_by_hand() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let began = Instant::now();
     let _log = tracing::subscriber::set_default(Lines);
+    let keep = std::env::var_os("SCROLL_KEEP").map(PathBuf::from);
+    if let Some(dir) = &keep {
+        trace::start(dir, move || truth(HWND(hwnd as *mut _)).map(|t| t.sy));
+    }
     let outcome = live_with(
         zone,
         (scale.parse::<f64>().unwrap() * 100.) as u32,
@@ -158,14 +163,15 @@ fn a_page_scrolled_by_hand() {
             ScrollEvent::Started { .. } => started.store(true, Ordering::Relaxed),
             ScrollEvent::Say(line) => {
                 println!("{:>6} ms says: {line}", began.elapsed().as_millis());
-                if line == HAND_LOST {
-                    told.fetch_add(1, Ordering::Relaxed);
-                    lost.store(true, Ordering::Relaxed);
-                }
+                told.fetch_add(usize::from(line == HAND_LOST), Ordering::Relaxed);
+            }
+            ScrollEvent::Progress { mode, .. } => {
+                lost.store(mode == Mode::Waiting, Ordering::Relaxed);
             }
             _ => {}
         },
     );
+    trace::finish(keep.is_some());
     let scrolls = user.join().expect("the user");
     // Each scroll: how far, how long, and how far on each frame on the way was.
     let seen = seen.lock().unwrap();
