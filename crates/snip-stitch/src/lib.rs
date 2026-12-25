@@ -436,6 +436,7 @@ impl Stitcher {
             parts: guide.parts.clone(),
             covers: old.covers.clone(),
             own: old.own.clone(),
+            early: old.early,
         };
         let votes = self.votes(old, &new, &mute);
         let here = votes[self.height];
