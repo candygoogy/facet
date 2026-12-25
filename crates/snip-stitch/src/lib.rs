@@ -1710,13 +1710,15 @@ impl Stitcher {
         around(below..(below + h / 4).min(h), true).or_else(|| around(y.clone(), false))
     }
 
-    /// Columns beside the page that no report names: everything in them stood still.
+    /// Columns beside the page that no report names: everything in them stood still. A part that
+    /// one names is no proof of that, neither where it is nor in the page's own rows under it.
     fn sides(&self, old: &View, new: &View, d: usize) -> Vec<Cover> {
         let n = self.cells;
         // Bars at the view's edges are no columns: the seam goes past them. And only where
         // the old view shows the page's own row too, one that stood still is told from one
         // that looks like it: sections as tall as the step all look alike.
         let inner = self.height / 8..(self.height - self.height / 8).min(self.height - d);
+        let named = self.mute(&new.covers);
         // For every column, how much detail stood still; nothing where anything else did not.
         let mut count = vec![Some(0u32); n];
         for r in 0..self.height {
@@ -1727,6 +1729,8 @@ impl Stitcher {
                 } else if let Some(stood) = stood
                     && a & 1 == 1
                     && inner.contains(&r)
+                    && !named.new[r * n + k]
+                    && !named.old[(r + d) * n + k]
                 {
                     let along = (a ^ old.cells[(r + d) * n + k]) <= 1;
                     *stood += u32::from(!along);
