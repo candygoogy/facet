@@ -1249,24 +1249,26 @@ fn a_card_border_names_no_place_on_a_page_that_grew() {
 /// picture had there already show again below, and must not stay as well.
 #[test]
 fn a_picture_that_loads_at_the_views_top_doubles_no_card() {
-    const W: usize = 320;
-    const H: usize = 400;
+    const W: usize = 960;
+    const H: usize = 600;
     // The fourth card's picture comes under its text.
     let top = |card: usize, loaded: usize| card * 80 + if card > 3 { loaded } else { 0 };
     let page = |loaded: usize| {
         let mut data = vec![250; W * 4 * 1500];
         for card in 0..12 {
             let y = top(card, loaded);
-            draw(&mut data, W, 10..300, y + 10..y + 50, card);
+            // The ones below get theirs as well: only their edges look like before.
+            let look = if card > 3 { card + loaded } else { card };
+            draw(&mut data, W, 10..900, y + 10..y + 50, look);
             draw(
                 &mut data,
                 W,
-                0..320,
+                0..960,
                 top(card + 1, loaded) - 8..top(card + 1, loaded) - 4,
                 78,
             );
         }
-        draw(&mut data, W, 10..200, 300..300 + loaded, 90);
+        draw(&mut data, W, 10..500, 300..300 + loaded, 90);
         data
     };
     let (before, after) = (page(0), page(160));
@@ -1277,7 +1279,7 @@ fn a_picture_that_loads_at_the_views_top_doubles_no_card() {
         g.parts = shown
             .map(|card| Part {
                 id: card as u64,
-                x: 0..320,
+                x: 0..960,
                 y: top(card, loaded) as i32 - at as i32
                     ..top(card + 1, loaded) as i32 - 4 - at as i32,
                 media: false,
@@ -1285,23 +1287,135 @@ fn a_picture_that_loads_at_the_views_top_doubles_no_card() {
             .collect();
         g
     };
-    let Some(mut s) = Stitcher::new(W, H, 1500) else {
+    let view = |data: &[u8], at: usize| data[at * W * 4..(at + H) * W * 4].to_vec();
+    // At the view's top, and half above it: no view has shown that half yet.
+    for next in [290, 380] {
+        let Some(mut s) = Stitcher::new(W, H, 1500) else {
+            unreachable!()
+        };
+        s.push(&view(&before, 0), Some(report(0, 0)));
+        let mut stops = vec![next];
+        if offer(&mut s, &view(&after, next), report(next, 160)) == Step::Lost {
+            // Not known there: a step back shows it.
+            stops = vec![150, next];
+        }
+        for at in stops {
+            let step = offer(&mut s, &view(&after, at), report(at, 160));
+            assert_eq!(step, Step::Accepted(at));
+        }
+        let rows = s.finish();
+        for (y, row) in rows.iter().enumerate() {
+            assert!(
+                row[..] == after[y * W * 4..(y + 1) * W * 4],
+                "row {y}, {next}"
+            );
+        }
+    }
+}
+
+/// A panel beside the page rises with it and sticks on its way. Its own shadow is not what it
+/// rose with.
+#[test]
+fn a_panel_with_a_shadow_that_sticks_on_its_way_hides_no_place() {
+    const W: usize = 640;
+    const H: usize = 400;
+    let mut page = vec![250; W * 4 * 1200];
+    for row in 0..14 {
+        let y = row * 80 + 10;
+        draw(&mut page, W, 208..620, y..y + 50, row);
+    }
+    let view = |at: usize| {
+        let mut data = page[at * W * 4..(at + H) * W * 4].to_vec();
+        let top = 200usize.saturating_sub(at).max(20);
+        draw(&mut data, W, 0..144, top..top + 140, 90);
+        for (y, row) in data.chunks_mut(W * 4).enumerate().skip(top + 140).take(8) {
+            row[..144 * 4].fill(240 + (y - top - 140) as u8);
+        }
+        let mut g = reading(at);
+        g.parts = vec![Part {
+            id: 1,
+            x: 0..144,
+            y: top as i32..top as i32 + 140,
+            media: false,
+        }];
+        (data, g)
+    };
+    let Some(mut s) = Stitcher::new(W, H, 1200) else {
         unreachable!()
     };
-    let view = |data: &[u8], at: usize| data[at * W * 4..(at + H) * W * 4].to_vec();
-    s.push(&view(&before, 0), Some(report(0, 0)));
-    let mut stops = vec![290];
-    if offer(&mut s, &view(&after, 290), report(290, 160)) == Step::Lost {
-        // Not known there: a step back shows it.
-        stops = vec![150, 290];
+    for at in [0, 250, 500, 750] {
+        let (data, g) = view(at);
+        assert_eq!(s.push(&data, Some(g)), Step::Accepted(at));
     }
-    for at in stops {
-        let step = offer(&mut s, &view(&after, at), report(at, 160));
+    let rows = s.finish();
+    for (y, row) in rows.iter().enumerate() {
+        let own = &page[y * W * 4..(y + 1) * W * 4];
+        assert!(row[208 * 4..] == own[208 * 4..], "row {y}");
+    }
+}
+
+/// Rows that differ in a small mark only, and a message that lies over some of them in one view
+/// and is gone in the next: what it hid is no sign for the place one row further on.
+#[test]
+fn a_message_over_rows_that_look_alike_hides_no_place() {
+    const W: usize = 960;
+    const H: usize = 600;
+    let mut page = vec![250; W * 4 * 2400];
+    for row in 0..21 {
+        let y = row * 110 + 12;
+        draw(&mut page, W, 16..32, y..y + 28, 100 + row);
+        draw(&mut page, W, 48..900, y..y + 40, 7);
+    }
+    let Some(mut s) = Stitcher::new(W, H, 2400) else {
+        unreachable!()
+    };
+    for (i, at) in (0..=1600).step_by(200).enumerate() {
+        let mut view = page[at * W * 4..(at + H) * W * 4].to_vec();
+        if i % 2 == 0 {
+            draw(&mut view, W, 600..900, 330..390, 500 + i);
+        }
+        let step = offer(&mut s, &view, reading(at));
         assert_eq!(step, Step::Accepted(at));
     }
     let rows = s.finish();
-    for y in 290..690 {
-        assert!(rows[y][..] == after[y * W * 4..(y + 1) * W * 4], "row {y}");
+    for (y, row) in rows.iter().enumerate() {
+        let own = &page[y * W * 4..(y + 1) * W * 4];
+        assert!(row[..600 * 4] == own[..600 * 4], "row {y}");
+    }
+}
+
+/// A large photo loads between two views, below a few narrow lines of text. The text alone says
+/// where the page is, however little it is next to the photo.
+#[test]
+fn a_large_photo_that_loads_does_not_outweigh_the_text_above_it() {
+    const W: usize = 960;
+    const H: usize = 600;
+    let page = |photo: u8| {
+        let mut data = vec![250; W * 4 * 1400];
+        for line in 0..21 {
+            draw(&mut data, W, 20..220, line * 20..line * 20 + 12, line);
+        }
+        if photo == 0 {
+            data[430 * W * 4..1000 * W * 4].fill(230);
+        } else {
+            for y in 43..100 {
+                draw(&mut data, W, 0..W, y * 10..y * 10 + 10, 100 + y);
+            }
+        }
+        data
+    };
+    let (before, after) = (page(0), page(1));
+    let Some(mut s) = Stitcher::new(W, H, 1400) else {
+        unreachable!()
+    };
+    let view = |data: &[u8], at: usize| data[at * W * 4..(at + H) * W * 4].to_vec();
+    s.push(&view(&before, 0), Some(reading(0)));
+    for at in [200, 400] {
+        let step = offer(&mut s, &view(&after, at), reading(at));
+        assert_eq!(step, Step::Accepted(at));
+    }
+    for (y, row) in s.finish().iter().enumerate().take(430) {
+        assert!(row[..] == after[y * W * 4..(y + 1) * W * 4], "row {y}");
     }
 }
 

@@ -96,6 +96,9 @@ const ENOUGH: u32 = 8;
 /// The same, for a place the report does not name.
 const PLENTY: u32 = 64;
 
+/// Cells whose brightness must have been compared before that alone is certain.
+const SHADES: u64 = 256;
+
 /// One view as fingerprints: a hash for every [`CELL`] pixels of every row. Its lowest bit
 /// says that the cell differs from the one above it: a flat cell proves no place.
 struct View {
@@ -722,13 +725,13 @@ impl Stitcher {
             // The report is right to a pixel or two; what says otherwise must be plain.
             let best = best.and_then(|(d, c)| {
                 let plain = || {
-                    let (here, there) = self.versus(views, d, way, &mute);
+                    let (here, there, open) = self.versus(views, d, way, &mute);
                     let rows = self.overlap(d).len().min(self.overlap(way).len());
                     let all = rows * self.cells;
                     // A background that repeats has cells that fit beside the page's own place.
                     let shade = |d| self.shade(views, d, &mute).0;
                     here >= PLENTY.min(all.div_ceil(2) as u32)
-                        && there * 4 <= here
+                        && (there + open) * 4 <= here
                         && shade(d) * 2 <= shade(way)
                 };
                 if d == way || way.abs() >= h || plain() {
@@ -758,11 +761,20 @@ impl Stitcher {
                 found.swap(0, 1);
             }
         }
+        // Where the page changed its length, what is above the view went only as far as the
+        // view's own first rows do.
+        found.retain(|(_, d, c)| {
+            grown.abs() <= 2 || c.same >= 9 * c.other || self.begins(views, *d, &mute)
+        });
         for (way, d, c) in found {
             match self.rivals(views, d, &mute) {
                 Some(_) if backdrop => perhaps = perhaps.or(Some(Place::Unsure(way))),
                 // The page changed its length, and next to nothing says where.
                 Some(_) if ways.len() > 1 && c.same < PLENTY => {
+                    perhaps = perhaps.or(Some(Place::Unsure(d)));
+                }
+                // A little that fits next to nearly as much that does not.
+                Some(_) if c.same < PLENTY && c.same < 2 * c.other => {
                     perhaps = perhaps.or(Some(Place::Unsure(d)));
                 }
                 // A last row or two of the old view: they look like many others.
@@ -793,10 +805,14 @@ impl Stitcher {
         } else {
             None
         };
-        if let Some((d, true)) = bright {
+        // It says nothing new where the same pixels were in doubt, or are next to nothing.
+        let c = self.count(views, reported, &mute, 1, u32::MAX)?;
+        if perhaps.is_none()
+            && c.other >= ENOUGH
+            && let Some((d, true)) = bright
+        {
             return Some(Place::At(d));
         }
-        let c = self.count(views, reported, &mute, 1, u32::MAX)?;
         if plays && c.other < ENOUGH && self.shows_report(new, &covers) {
             return Some(Place::At(reported));
         }
@@ -847,19 +863,43 @@ impl Stitcher {
         if c.same >= 9 * c.other {
             return true;
         }
-        let (n, mut run) = (self.cells, 0);
+        let (n, mut run, mut lines) = (self.cells, 0, 0);
         self.overlap(d).any(|r| {
             let (now, was) = (r * n, (r as i64 + d) as usize * n);
             let mut row = Count::default();
             for k in (0..n).filter(|k| !mute.new[now + k] && !mute.old[was + k]) {
                 row.add(new.cells[now + k], old.cells[was + k]);
             }
-            run = if row.unlike == 0 { run + row.same } else { 0 };
+            (run, lines) = if row.unlike == 0 {
+                (run + row.same, lines + usize::from(row.same > 0))
+            } else {
+                (0, 0)
+            };
             // A narrow view has as much in a line of text as it can. Not one line of many: a
             // list whose pictures all changed has clean lines between them, and its length.
             let enough = PLENTY.min(all.div_ceil(3).min(n * 2) as u32);
-            run >= enough && (grown.abs() > 2 || run * 3 >= c.same + c.other)
+            // Nor does a large picture that loaded outweigh the text beside it.
+            let much = run * 3 >= c.same + c.other || lines * 6 >= self.overlap(d).len();
+            run >= enough && (grown.abs() > 2 || much)
         })
+    }
+
+    /// Whether most of the first rows of the new view that have something to show fit at a
+    /// distance.
+    fn begins(&self, (old, new): (&View, &View), d: i64, mute: &Mute) -> bool {
+        let (n, shared) = (self.cells, self.overlap(d));
+        let few = shared.start + shared.len() / 8;
+        let mut c = Count::default();
+        for r in shared {
+            let (now, was) = (r * n, (r as i64 + d) as usize * n);
+            for k in (0..n).filter(|k| !mute.new[now + k] && !mute.old[was + k]) {
+                c.add(new.cells[now + k], old.cells[was + k]);
+            }
+            if r >= few && c.same + c.other >= PLENTY {
+                break;
+            }
+        }
+        c.same > c.other
     }
 
     /// How much fits at a distance from the new view's top on, before the first row that has a
@@ -938,7 +978,7 @@ impl Stitcher {
         let h = self.height as i64;
         let far = (h * 3 / 4).max(d + h / 8).min(h - 1);
         let few = ENOUGH.min(c.same.div_ceil(4)).max(1);
-        let mut place = Place::At(d);
+        let (mut place, mut unsure) = (Place::At(d), false);
         for e in (-h / 2..=far).filter(|e| *e != d) {
             let Some(o) = self.count(views, e, mute, every, c.unlike + 2) else {
                 continue;
@@ -946,10 +986,11 @@ impl Stitcher {
             if o.same * 4 < c.same {
                 continue;
             }
-            let (here, there) = self.versus(views, d, e, mute);
+            let (here, there, open) = self.versus(views, d, e, mute);
             if there >= few && there > 2 * here {
                 return None;
             }
+            unsure |= there + open >= few && there + open > 2 * here;
             // Nor do a few rows that would fit at both count for as much as all the others.
             if here < few && o.unlike <= c.unlike && o.same >= 4 * c.same {
                 return None;
@@ -963,14 +1004,16 @@ impl Stitcher {
                 return Some(Place::Unsure(d));
             }
         }
-        Some(place)
+        Some(if unsure { Place::Unsure(d) } else { place })
     }
 
     /// Cells of the new view that fit the old one at the first distance and not at the
-    /// second, and the other way round.
-    fn versus(&self, (old, new): (&View, &View), d: i64, e: i64, mute: &Mute) -> (u32, u32) {
+    /// second, and the other way round. Where the one that does not fit was something that
+    /// only the old view shows, as a message is that went away, that says nothing. Last, those
+    /// for the second that may be such: the new view no longer shows where that would be.
+    fn versus(&self, (old, new): (&View, &View), d: i64, e: i64, mute: &Mute) -> (u32, u32, u32) {
         let (n, a, b) = (self.cells, self.overlap(d), self.overlap(e));
-        let (mut here, mut there) = (0, 0);
+        let (mut here, mut there, mut open) = (0, 0, 0);
         for r in a.start.max(b.start)..a.end.min(b.end) {
             let row = |d: i64| (r as i64 + d) as usize * n;
             let (at, by) = (row(d), row(e));
@@ -980,14 +1023,26 @@ impl Stitcher {
                 }
                 let cell = new.cells[r * n + k];
                 let fits = |i: usize| (cell ^ old.cells[i + k]) <= 1;
+                // Whether what the old view has in a row shows in the new one after `way`:
+                // nobody knows above the view. Below it is only what lies on the other side of
+                // the last one.
+                let shows = |row: i64, way: i64| {
+                    let now = usize::try_from(row - way).ok()? * n + k;
+                    let was = old.cells[row as usize * n + k];
+                    let cell = new.cells.get(now);
+                    Some(cell.is_some_and(|c| mute.new[now] || (was ^ c) <= 1))
+                };
                 match (fits(at), fits(by)) {
-                    (true, false) => here += 1,
-                    (false, true) => there += 1,
+                    (true, false) => here += u32::from(shows(r as i64 + e, d) != Some(false)),
+                    (false, true) => match shows(r as i64 + d, e) {
+                        Some(shown) => there += u32::from(shown),
+                        None => open += 1,
+                    },
                     _ => {}
                 }
             }
         }
-        (here, there)
+        (here, there, open)
     }
 
     /// Whether the rows that a view adds are the same if the page moved by `d` and if it moved
@@ -1117,7 +1172,7 @@ impl Stitcher {
         let median = around[around.len() / 2];
         ((here * 4 <= *best * 5 && here * 3 < median * 2)
             || (here * 12 < median && here <= *best * 3))
-            .then_some((at, here * 5 < *best * 4))
+            .then_some((at, here * 2 < *best && count >= SHADES))
     }
 
     /// How far the brightness of two views is apart at a distance, on average and in
@@ -1264,7 +1319,10 @@ impl Stitcher {
         grown: i64,
     ) -> bool {
         let (h, n) = (self.height, self.cells);
+        // Its shadow goes with it.
+        let x = self.wide(x, self.width);
         let own = x.start / CELL..x.end.div_ceil(CELL).min(n);
+        let below = y.end + self.reach();
         let around = |rows: Range<usize>, inside: bool| {
             let (mut with, mut without) = (0, 0);
             for (r, k) in rows.flat_map(|r| (0..n).map(move |k| (r, k))) {
@@ -1282,7 +1340,7 @@ impl Stitcher {
             let plain = if grown.abs() > 2 { 4 } else { 1 };
             (with.max(without) >= ENOUGH && with != without).then_some(with * plain > without)
         };
-        around(y.end..(y.end + h / 4).min(h), true)
+        around(below..(below + h / 4).min(h), true)
             .or_else(|| around(y.clone(), false))
             .unwrap_or(grown.abs() > 2)
     }
