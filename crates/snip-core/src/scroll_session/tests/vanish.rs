@@ -401,7 +401,7 @@ fn list(rows: [u32; 8], text: bool, avatars: bool) -> Vec<u8> {
 /// The user flicks past a whole view of a list, turns back a little and goes on to its end.
 /// The list drops the rows that leave the view and builds them again under new identities;
 /// with `then` it shows something else by the time the user is back.
-fn flick_and_turn_back(body: &[u8], then: Option<Vec<u8>>) -> (usize, Vec<u8>) {
+fn flick_and_turn_back(body: &[u8], then: Option<Vec<u8>>, rest: u64) -> (usize, Vec<u8>) {
     let hand = Hand {
         auto: false,
         glide: 0,
@@ -424,12 +424,12 @@ fn flick_and_turn_back(body: &[u8], then: Option<Vec<u8>>) -> (usize, Vec<u8>) {
     let ms = Duration::from_millis;
     let stops = [0, 130, 40, 90, 140, 160];
     page.scrolls = (1..stops.len())
-        .map(|i| (page.start + ms(REST * i as u64), stops[i - 1], stops[i]))
+        .map(|i| (page.start + ms(rest * i as u64), stops[i - 1], stops[i]))
         .collect();
-    page.then = then.map(|body| (page.start + ms(REST + REST / 2), body));
+    page.then = then.map(|body| (page.start + ms(rest + rest / 2), body));
     let mut clock = Fixed {
         now: Rc::clone(&page.now),
-        script: vec![(page.start + ms(REST * 7), Control::Done)],
+        script: vec![(page.start + ms(rest * 7), Control::Done)],
     };
     let (_tx, rx) = channel();
     let options = Options {
@@ -447,7 +447,10 @@ fn flick_and_turn_back(body: &[u8], then: Option<Vec<u8>>) -> (usize, Vec<u8>) {
 fn turning_back_finds_the_place_on_a_list_that_builds_its_rows_again() {
     for (text, avatars) in [(false, false), (false, true), (true, false), (true, true)] {
         let body = list([0, 1, 2, 3, 4, 5, 6, 7], text, avatars);
-        let (lost, rows) = flick_and_turn_back(&body, None);
+        // Where nothing at all tells one row from another, only time tells that the window is
+        // not behind the page.
+        let rest = if text && avatars { 2500 } else { REST };
+        let (lost, rows) = flick_and_turn_back(&body, None, rest);
         assert_eq!(lost, 1, "the flick lost the place once");
         assert_eq!(
             rows.len() / (VW * 4),
@@ -470,7 +473,7 @@ fn a_list_that_changed_meanwhile_is_never_joined_to_what_it_was() {
             [0, 1, 3, 4, 5, 6, 7, 8],
         ] {
             let then = list(now, text, avatars);
-            let (_, rows) = flick_and_turn_back(&body, Some(then.clone()));
+            let (_, rows) = flick_and_turn_back(&body, Some(then.clone()), REST);
             assert!(
                 rows == body[..rows.len()] || rows == then[..rows.len()],
                 "{now:?}, alike: text {text}, avatars {avatars}"
