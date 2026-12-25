@@ -3,11 +3,18 @@
 //! behind the page's report for a while, or the report behind the window.
 
 use std::ops::Range;
+use std::sync::OnceLock;
 
 use super::*;
 
-const VW: usize = 64;
 const VH: usize = 120;
+/// The view's width: 64, or another multiple of it with `LATE_W`.
+fn vw() -> usize {
+    static WIDTH: OnceLock<usize> = OnceLock::new();
+    let set = || std::env::var("LATE_W").ok()?.parse().ok();
+    *WIDTH.get_or_init(|| set().unwrap_or(64))
+}
+
 /// The background's own period, both ways.
 const TILE: usize = 40;
 
@@ -44,19 +51,26 @@ struct Sheet {
 
 impl Sheet {
     fn grow(&mut self, rows: usize, with: u8) {
-        for _ in 0..rows * VW {
+        for _ in 0..rows * vw() {
             self.rows.extend([240, 240, 240, with]);
         }
     }
 
-    /// A character, 6 by 8, at a place counted from the page's top.
+    /// A character, 6 by 8, at a place counted from the page's top, and others like it in
+    /// every other 64 columns.
     fn put(&mut self, char: usize, x: usize, y: usize) {
+        for k in 0..vw() / 64 {
+            self.one(char + k * 1000, x + k * 64, y);
+        }
+    }
+
+    fn one(&mut self, char: usize, x: usize, y: usize) {
         let ink = (char as u64 + 1)
             .wrapping_mul(0xD6E8_FEB8_6659_FD93)
             .rotate_left(17);
         for i in (0..48).filter(|i| ink >> i & 1 == 1) {
-            let at = ((y + i / 6) * VW + x + i % 6) * 4;
-            if let Some(px) = self.rows.get_mut(at..at + 4).filter(|_| x + i % 6 < VW) {
+            let at = ((y + i / 6) * vw() + x + i % 6) * 4;
+            if let Some(px) = self.rows.get_mut(at..at + 4).filter(|_| x + i % 6 < vw()) {
                 px[..3].fill(30);
             }
         }
@@ -64,9 +78,9 @@ impl Sheet {
 
     /// Rows of their own, as a heading or a picture is.
     fn block(&mut self, rows: usize, r: &mut Random) {
-        let top = self.rows.len() / (VW * 4);
+        let top = self.rows.len() / (vw() * 4);
         self.grow(rows, SOLID);
-        for i in top * VW..(top + rows) * VW {
+        for i in top * vw()..(top + rows) * vw() {
             let c = r.below(200) as u8;
             self.rows[i * 4..i * 4 + 3].fill(c);
         }
@@ -90,7 +104,7 @@ impl Sheet {
         let own = [0, 1, 3, 8][r.below(4)];
         let count = 6 + r.below(24);
         for i in 0..count {
-            let top = sheet.rows.len() / (VW * 4);
+            let top = sheet.rows.len() / (vw() * 4);
             if r.below(12) == 0 {
                 let rows = 6 + r.below(40);
                 sheet.block(rows, &mut r);
@@ -130,13 +144,13 @@ impl Sheet {
     }
 
     fn total(&self) -> usize {
-        self.rows.len() / (VW * 4)
+        self.rows.len() / (vw() * 4)
     }
 }
 
 /// What stands still behind the page at a place of the view.
 fn behind(i: usize) -> u8 {
-    let (x, y) = (i % VW % TILE, i / VW % TILE);
+    let (x, y) = (i % vw() % TILE, i / vw() % TILE);
     ((x * 7 + y * 13 + x * y) % 250) as u8
 }
 
@@ -235,13 +249,13 @@ impl Late {
     }
 
     fn wrong(&self, picture: &[u8]) -> Vec<usize> {
-        let own = self.sheet.rows.chunks(VW * 4);
+        let own = self.sheet.rows.chunks(vw() * 4);
         let differs = |(a, b): (&[u8; 4], &[u8; 4])| match b[3] {
             SOLID => a[..3] != b[..3],
             GLASS => !(b[0] - b[0] / 8..=b[0] - b[0] / 8 + 31).contains(&a[0]),
             _ => false,
         };
-        let rows = picture.chunks(VW * 4).zip(own).enumerate();
+        let rows = picture.chunks(vw() * 4).zip(own).enumerate();
         rows.filter(|(_, (a, b))| {
             a.as_chunks::<4>()
                 .0
@@ -272,7 +286,7 @@ impl Page for Late {
         self.pass(20);
         let at = self.seen_by(Behind::Window);
         self.shows.set(at);
-        let mut frame = self.sheet.rows[at * VW * 4..][..VH * VW * 4].to_vec();
+        let mut frame = self.sheet.rows[at * vw() * 4..][..VH * vw() * 4].to_vec();
         for (i, px) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let back = if self.backdrop { behind(i) } else { 0 };
             let shade = match px[3] {
@@ -289,7 +303,7 @@ impl Page for Late {
         Rect {
             left: 100,
             top: 200,
-            right: 100 + VW as i32,
+            right: 100 + vw() as i32,
             bottom: 200 + VH as i32,
         }
     }
@@ -315,14 +329,14 @@ impl Page for Late {
     }
 }
 
-struct Time {
-    now: Rc<Cell<Instant>>,
-    done: Rc<Cell<bool>>,
+pub(super) struct Time {
+    pub(super) now: Rc<Cell<Instant>>,
+    pub(super) done: Rc<Cell<bool>>,
     /// Somebody presses Done at last on a run that would never end.
-    until: Instant,
+    pub(super) until: Instant,
     /// The bar goes away with Done, and whether it has.
-    closes: bool,
-    closed: bool,
+    pub(super) closes: bool,
+    pub(super) closed: bool,
 }
 
 impl Clock for Time {
@@ -410,7 +424,10 @@ fn ran(seed: usize, auto: bool, closes: bool, keep: Option<&std::path::Path>) ->
     Ending {
         end: outcome.end,
         wrong: page.wrong(&picture),
-        missing: page.sheet.total().saturating_sub(picture.len() / (VW * 4)),
+        missing: page
+            .sheet
+            .total()
+            .saturating_sub(picture.len() / (vw() * 4)),
         lost: times,
         told,
         took: clock.now().duration_since(start),
@@ -446,7 +463,7 @@ fn a_bar_that_goes_with_done_takes_no_picture_along() {
     }
 }
 
-/// Many more of them, for a change to the joining (`LATE_COUNT`, `LATE_AUTO`).
+/// Many more of them, for a change to the joining (`LATE_COUNT`, `LATE_AUTO`, `LATE_W`).
 #[test]
 #[ignore = "a minute of work: 30,000 random pages"]
 fn random_pages_on_a_busy_pc() {
