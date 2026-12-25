@@ -1992,6 +1992,36 @@ fn a_view_that_adds_no_row_leaves_the_growth_to_the_next() {
     }
 }
 
+/// The lines of a table stand where they stood when a step is as long as some rows, and beside
+/// the text there is nothing but them and a bubble that the report names. That is no panel: it
+/// would show once, and the lines would end at the text from then on.
+#[test]
+fn a_bubble_over_the_lines_of_a_table_is_no_panel() {
+    const W: usize = 640;
+    const H: usize = 400;
+    let mut page = vec![250; W * 4 * 1200];
+    for row in 0..30 {
+        draw(&mut page, W, 60..420, row * 40 + 10..row * 40 + 22, row);
+        page[(row * 40 + 39) * W * 4..][60 * 4..600 * 4].fill(120);
+    }
+    let mut s = Stitcher::new(W, H, 4000).unwrap();
+    for at in (0..=720).step_by(120) {
+        let mut frame = page[at * W * 4..(at + H) * W * 4].to_vec();
+        draw(&mut frame, W, 560..620, 300..370, 500);
+        let mut guide = reading(at);
+        guide.parts.push(Part {
+            id: 1,
+            x: 560..620,
+            y: 300..370,
+            media: false,
+        });
+        assert_eq!(offer(&mut s, &frame, guide), Step::Accepted(at));
+    }
+    // The bubble stays where the last view has it.
+    let rows = s.finish();
+    assert_page(&rows[..720 + 280], &page);
+}
+
 /// The report had the picture before the window did: that view still has posts there. The next
 /// one shows the picture, and that is not the same picture at a later moment.
 #[test]
