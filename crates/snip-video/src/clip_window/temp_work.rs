@@ -271,7 +271,8 @@ fn save_temp_path(to: &Path) -> std::path::PathBuf {
             return candidate;
         }
     }
-    to.with_file_name(format!("~facet.{pid}-{n}.facet-tmp"))
+    // Not the name snip-media falls back to: both count for themselves.
+    to.with_file_name(format!("~facet-copy.{pid}-{n}.facet-tmp"))
 }
 
 /// Save as from `src` to `to` through a temporary file in `to`'s folder, so a failed or
@@ -446,6 +447,7 @@ not toml = = ="
         assert_eq!(temp_owner("~Recording.mp4.17.facet-tmp"), Some(17));
         assert_eq!(temp_owner("~a (trimmed).mp4.99-3.facet-trim"), Some(99));
         assert_eq!(temp_owner("~facet.4242-0.facet-tmp"), Some(4242));
+        assert_eq!(temp_owner("~facet-copy.7-0.facet-tmp"), Some(7));
         assert_eq!(temp_owner("~facet.99-3.facet-trim"), Some(99));
         assert_eq!(temp_owner("Screen Recording 1.mp4"), None);
         assert_eq!(temp_owner("~notes.facet-tmp"), None);
