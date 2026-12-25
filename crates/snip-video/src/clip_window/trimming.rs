@@ -712,7 +712,7 @@ impl State {
     /// D3D11 device (`media_device`, `strip_thumbnails`), then uploaded once onto the UI
     /// renderer.
     pub(super) fn request_strip(&mut self) {
-        if self.thumbs.len() == STRIP_CELLS || self.strip_opening {
+        if self.thumbs.len() == STRIP_CELLS || self.strip_job.is_some() {
             return;
         }
         self.thumbs.clear();
@@ -720,15 +720,15 @@ impl State {
         let path = self.path.clone();
         let wanted = strip_frames(self.frames.max(1));
         let height = self.px(STRIP_DIP).max(1) as u32;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancelled = Arc::clone(&cancel);
+        let job = Arc::new(StripJob::default());
+        let worker = Arc::clone(&job);
         let closing = Arc::clone(&self.closing);
         let spawned = self.spawn("facet-clip-strip", move || {
             let t0 = Instant::now();
             let r = media_device()
                 .and_then(|media| {
                     strip_thumbnails(&path, media.device(), &wanted, height, &|| {
-                        cancelled.load(Ordering::Acquire) || closing.load(Ordering::Acquire)
+                        worker.stop.load(Ordering::Acquire) || closing.load(Ordering::Acquire)
                     })
                 })
                 .map_err(|e| e.category());
@@ -740,8 +740,7 @@ impl State {
             Done::StripLoaded(r, generation, path)
         });
         if spawned {
-            self.strip_opening = true;
-            self.strip_cancel = Some(cancel);
+            self.strip_job = Some(job);
         }
     }
 
@@ -751,9 +750,8 @@ impl State {
         generation: u64,
         path: &Path,
     ) {
-        self.strip_opening = false;
-        // [`Self::stop_strip`] takes the handle: none is left when this decode was stopped.
-        let stopped = self.strip_cancel.take().is_none();
+        let job = self.strip_job.take();
+        let stopped = job.is_some_and(|j| j.stop.load(Ordering::Acquire));
         let wanted = self.trim.is_some() && !self.closed;
         let ours = wanted && path == self.path;
         match r {
@@ -805,8 +803,8 @@ impl State {
 
     /// Cancels any in-flight trim-strip decode; partial frames are cleared (all or none show).
     pub(super) fn stop_strip(&mut self) {
-        if let Some(c) = self.strip_cancel.take() {
-            c.store(true, Ordering::Release);
+        if let Some(j) = &self.strip_job {
+            j.stop.store(true, Ordering::Release);
         }
         if self.thumbs.len() < STRIP_CELLS {
             self.thumbs.clear();
