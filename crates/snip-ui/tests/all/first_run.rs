@@ -9,7 +9,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use gpui::{Modifiers, TestAppContext, VisualTestContext, px, size};
+use gpui::{
+    KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, PlatformInput, TestAppContext,
+    VisualTestContext, px, size,
+};
 use snip_geometry::design::motion as table;
 use snip_ipc::Request;
 use snip_settings::Settings;
@@ -361,4 +364,66 @@ fn closing_writes_what_done_writes(cx: &mut TestAppContext) {
     assert!(done.contains("first_run_done = true\n"), "{done:?}");
     assert_eq!(closed, done);
     assert_eq!(esc, done);
+}
+
+/// Pressing Esc or clicking Close while Done's background write is still running must not
+/// start a second synchronous write or close the window before the in-flight write settles.
+#[gpui::test]
+fn close_and_escape_during_done_write_do_not_double_write(cx: &mut TestAppContext) {
+    for (tag, action) in [("close-mid-write", "close"), ("esc-mid-write", "esc")] {
+        let core = Told::default();
+        let (dir, path) = scratch(tag, FRESH);
+        let cx = open(cx, &path, &core);
+
+        // Trigger Done via its focused Enter key directly without calling `run_until_parked()`,
+        // leaving Done's background settings write in flight (`writing == true`).
+        cx.update(|window, cx| {
+            let enter = Keystroke::parse("enter").unwrap();
+            let _ = window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: enter.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            let _ =
+                window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke: enter }), cx);
+        });
+
+        // Close or Esc arrives before Done's background write completes.
+        if action == "close" {
+            assert!(
+                !cx.simulate_close(),
+                "{tag}: close must wait for the in-flight Done write"
+            );
+        } else {
+            cx.update(|window, cx| {
+                let _ = window.dispatch_event(
+                    PlatformInput::KeyDown(KeyDownEvent {
+                        keystroke: Keystroke::parse("escape").unwrap(),
+                        is_held: false,
+                        prefer_character_input: false,
+                    }),
+                    cx,
+                );
+            });
+        }
+        assert!(
+            !cx.windows().is_empty(),
+            "{tag}: window stays open until Done finishes"
+        );
+        assert_eq!(
+            core.requests(),
+            [],
+            "{tag}: no duplicate synchronous write while Done is running"
+        );
+
+        // Once Done's background write finishes, Core is told once and the window closes.
+        cx.run_until_parked();
+        assert!(cx.windows().is_empty(), "{tag}: Done closed the window");
+        assert_eq!(core.requests(), [Request::SettingsChanged], "{tag}");
+        assert!(read(&path).general.first_run_done, "{tag}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

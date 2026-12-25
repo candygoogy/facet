@@ -479,12 +479,12 @@ impl ToolState {
 
     /// Cancels an action in progress, or else undoes the document's last step.
     pub fn undo(&mut self, doc: &mut Document) -> Effect {
-        self.history_step(doc, Document::undo)
+        self.history_step(doc, Document::undo_onto)
     }
 
     /// Cancels an action in progress, or else redoes the document's last undone step.
     pub fn redo(&mut self, doc: &mut Document) -> Effect {
-        self.history_step(doc, Document::redo)
+        self.history_step(doc, Document::redo_onto)
     }
 
     /// Picture pixels touched since the last call, for partial presents. `None` if none.
@@ -498,18 +498,19 @@ impl ToolState {
         self.changed.drain(..)
     }
 
-    fn history_step(&mut self, doc: &mut Document, step: fn(&mut Document) -> bool) -> Effect {
+    fn history_step(
+        &mut self,
+        doc: &mut Document,
+        step: fn(&mut Document, &mut Vec<RectF>) -> bool,
+    ) -> Effect {
         self.key_run = None;
         let effect = match self.active {
             Some(Active::Ignored) | None => {
-                if step(doc) {
-                    let c = doc.canvas();
-                    self.mark(RectF {
-                        left: 0.0,
-                        top: 0.0,
-                        right: c.w as f32,
-                        bottom: c.h as f32,
-                    });
+                let mut changed = Vec::new();
+                if step(doc, &mut changed) {
+                    for area in changed {
+                        self.mark(area);
+                    }
                     Effect::Changed
                 } else {
                     Effect::None
@@ -2042,11 +2043,23 @@ mod tests {
     }
 
     #[test]
-    fn changed_area_after_undo_covers_the_canvas() {
+    fn undo_and_redo_change_only_what_their_step_drew() {
         let (mut t, mut d) = setup(Tool::Pen);
         t.on_input(&mut d, Input::Down(p(10.0, 10.0)), NO);
         t.on_input(&mut d, Input::Up(p(20.0, 10.0)), NO);
-        let _ = t.changed_area();
+        let drawn = t.changed_area();
+        assert!(drawn.is_some_and(|a| a.right < 40.0 && a.bottom < 40.0));
+        t.undo(&mut d);
+        assert_eq!(t.changed_area(), drawn);
+        t.redo(&mut d);
+        assert_eq!(t.changed_area(), drawn);
+        // A crop changes what shows of the whole picture.
+        d.set_crop(Some(snip_geometry::Rect {
+            left: 0,
+            top: 0,
+            right: 50,
+            bottom: 50,
+        }));
         t.undo(&mut d);
         let a = t.changed_area().unwrap_or_default();
         assert_eq!((a.left, a.top, a.right, a.bottom), (0.0, 0.0, 100.0, 100.0));

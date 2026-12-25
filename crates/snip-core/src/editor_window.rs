@@ -85,18 +85,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetForegroundWindow,
     GetWindowLongPtrW, HCURSOR, HTCLIENT, IDC_ARROW, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindowVisible, KillTimer, LoadCursorW,
-    MINMAXINFO, PostMessageW, SHOW_WINDOW_CMD, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW,
+    MINMAXINFO, PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW,
     WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::app::CopyEnd;
 use crate::compositor_stats;
 use crate::editor::{
     ArrowMods, AutoCopy, EditorKey, MAX_ZOOM, ZOOM_STEP, Zoom, canvas_area, centred, clamp_pan,
@@ -257,6 +258,9 @@ const ZOOM_CHIP_ABOVE_DIP: f32 = 16.0;
 const TOAST_TIMER: usize = 0x534E_4341;
 /// The check's timer: a copy button's check goes back to Copy's glyph.
 const CHECK_TIMER: usize = 0x534E_434B;
+/// While the window is hidden until its save ends ([`State::closing`]): looks whether the
+/// save's thread ended without its answer coming.
+const CLOSING_TIMER: usize = 0x534E_434C;
 /// The wheel's timer: no wheel message for [`WHEEL_SETTLE`], the picture is painted with
 /// its fine interpolation again.
 const WHEEL_TIMER: usize = 0x534E_5748;
@@ -269,9 +273,13 @@ const AUTO_COPY_TIMER: usize = 0x534E_4148;
 /// flattens, reads back and encodes once, not once per stroke (a 4K picture costs several
 /// ms of this thread and a 33 MB copy each time). A new step restarts the wait; losing the
 /// activation (before any paste elsewhere) and closing copy at once.
-const AUTO_COPY_HOLD: Duration = Duration::from_millis(200);
+pub const AUTO_COPY_HOLD: Duration = Duration::from_millis(200);
 /// How long after the last wheel message a burst of them is over.
 const WHEEL_SETTLE: Duration = Duration::from_millis(120);
+/// How many ink chunks each frame after a zoom makes for its new scale, until all shown are
+/// made. The zoom's own frames make none: even a few cost 6 to 20 ms a frame at 4K, most of
+/// it the graphics driver making room for them (measured 2026-12-24).
+const INK_ONCE_SETTLED: usize = 8;
 /// How long a zoom from the buttons, their keys or Fit takes to glide to where it lands,
 /// on [`snip_render::glide`]: the wheel and the slider stay at once.
 const ZOOM_GLIDE: Duration = Duration::from_millis(snip_geometry::design::motion::FAST_MS);
@@ -485,8 +493,8 @@ struct Answers {
     /// Set by worker threads before posting `WM_EDITOR_WAKE`, avoiding two mutex locks on
     /// every Win32 message (1-8 kHz `WM_MOUSEMOVE` / `WM_SETCURSOR`) when idle.
     pending: AtomicBool,
-    /// `(by_hand, copied)` for each answer not yet read.
-    list: Mutex<Vec<(bool, bool)>>,
+    /// `(by_hand, how it ended)` for each answer not yet read.
+    list: Mutex<Vec<(bool, CopyEnd)>>,
     /// The recognitions finished and not yet read ([`State::text_sink`]).
     texts: Mutex<Vec<Done>>,
     /// The saves done in the background and not yet read, oldest first, each with the
@@ -758,6 +766,11 @@ struct State {
     /// A burst of wheel messages (zoom or scroll) goes on: the picture is drawn with
     /// linear interpolation until it settles ([`WHEEL_TIMER`]).
     wheeling: bool,
+    /// Some ink on the canvas is drawn as made for another zoom
+    /// ([`snip_render::Target::limit_ink`]): frames follow until none is.
+    ink_stands_in: bool,
+    /// The zoom the last frame showed.
+    painted_zoom: f32,
     /// While the pen or the highlighter draws on a shown window: the pointer's path taken
     /// so far, so a fast stroke gets every position, not only the move messages'.
     ink: Option<InkTrail>,
@@ -797,6 +810,11 @@ struct State {
     saving_to: Option<PathBuf>,
     /// The background saves whose answer is not read yet.
     saves_out: usize,
+    /// The drawing the newest background save took ([`State::drawing_key`]).
+    saving_drawing: u64,
+    /// The user closed the window while a save of its drawing as it is still ran: it is
+    /// hidden, and closes once the file is written ([`State::finish_closing`]).
+    closing: bool,
     /// Where the open's time went, for its log line: since `opened`, the window made, its
     /// target made, the picture on the device, the first frame painted (ms).
     open_steps: [f64; 4],
@@ -807,6 +825,9 @@ struct State {
     /// For tests: making the flattened picture fails, as a graphics error makes it.
     #[cfg(test)]
     fail_flatten: bool,
+    /// For tests: a picture on its way back from the graphics card is not ready yet.
+    #[cfg(test)]
+    hold_read_back: bool,
     /// For tests: a background save waits for this before it encodes.
     #[cfg(test)]
     save_gate: Option<std::sync::mpsc::Receiver<()>>,
@@ -1282,6 +1303,8 @@ impl Editor {
             frame_in_hand: false,
             wheeled: false,
             wheeling: false,
+            ink_stands_in: false,
+            painted_zoom: 0.0,
             ink: None,
             auto: AutoCopy::default(),
             auto_ticket: ClipTicket::now(),
@@ -1303,11 +1326,15 @@ impl Editor {
             save_running: None,
             saving_to: None,
             saves_out: 0,
+            saving_drawing: 0,
+            closing: false,
             open_steps: [window_ms, target_ms, image_ms, 0.0],
             #[cfg(test)]
             lose_paints: (0, 0),
             #[cfg(test)]
             fail_flatten: false,
+            #[cfg(test)]
+            hold_read_back: false,
             #[cfg(test)]
             save_gate: None,
             #[cfg(test)]
@@ -1399,6 +1426,11 @@ impl Editor {
         };
         if s.closed {
             return true;
+        }
+        if s.closing {
+            // Core quits or the session ends: the file is waited for.
+            s.finish_closing(true);
+            return s.closed;
         }
         if s.show {
             let fs_before = (s.fg_hooks.full_screen_app)();
@@ -1602,7 +1634,8 @@ impl Editor {
     }
 
     /// The window rectangle (client pixels) of command-row, flyout or colour picker's bar
-    /// button `id`, or of the picker's open menu's item `id`.
+    /// button `id`, of the picker's open menu's item `id`, or of the unsaved question's
+    /// button `id` while it asks.
     pub fn control_rect(&self, id: ControlId) -> Option<Rect> {
         let s = self.state.try_borrow().ok()?;
         let bar = s
@@ -1618,7 +1651,11 @@ impl Editor {
             let items = k.bar.menu.items.iter().filter(|_| k.bar.menu_open());
             k.bar.controls.iter().chain(items).find(|c| c.id == id)
         });
-        bar.or(flyout).or(picker).map(|c| c.rect)
+        let question = s
+            .question
+            .as_ref()
+            .and_then(|q| q.bar.controls.iter().find(|c| c.id == id));
+        bar.or(flyout).or(picker).or(question).map(|c| c.rect)
     }
 
     /// The colour picker's bar, while the picker is the tool.
@@ -2272,6 +2309,10 @@ impl State {
         }
         self.sync_handle_scale();
         self.read_answers(msg == WM_EDITOR_WAKE);
+        if self.closed {
+            // Its save's answer closed the window: nothing of it is left to act on.
+            return Some(LRESULT(0));
+        }
         self.poll_copy();
         // Losing the activation comes before any paste in another window: a held copy goes
         // now. Before the unsaved question, which takes most messages while it asks.
@@ -2442,6 +2483,13 @@ impl State {
             }
             // Polled above.
             WM_TIMER if wp.0 == COPY_TIMER => Some(LRESULT(0)),
+            WM_TIMER if wp.0 == CLOSING_TIMER => {
+                let ended = |t: &std::thread::JoinHandle<()>| t.is_finished();
+                if self.closing && self.save_running.as_ref().is_none_or(ended) {
+                    self.finish_closing(true);
+                }
+                Some(LRESULT(0))
+            }
             WM_CHAR if self.markup.editing_label() || self.markup.format_field() => {
                 self.markup.label_char(wp.0 as u16);
                 Some(LRESULT(0))
@@ -4525,6 +4573,10 @@ impl State {
     /// Takes the automatic copy's picture once the graphics card has copied it back, never
     /// waiting, and hands it to the clipboard's thread.
     fn poll_copy(&mut self) {
+        #[cfg(test)]
+        if self.hold_read_back {
+            return;
+        }
         let Some(f) = &mut self.copy_back else {
             return;
         };
@@ -4576,7 +4628,7 @@ impl State {
                     .list
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push((by_hand, result.is_ok()));
+                    .push((by_hand, CopyEnd::from(&result)));
                 answers.pending.store(true, Ordering::Release);
                 // SAFETY: posting to a window handle is safe from any thread; a window gone
                 // meanwhile only makes the call fail.
@@ -4618,7 +4670,8 @@ impl State {
     }
 
     /// Takes the clipboard's answers: a copy by hand asks for the toast ("Copied to
-    /// clipboard", or [`COPY_FAILED`] when it failed); an automatic one lets the newest
+    /// clipboard", or [`COPY_FAILED`] when it failed; nothing when something newer was copied
+    /// meanwhile, which stays); an automatic one lets the newest
     /// wanted copy go. Finished recognitions go to the text state, which keeps only the one
     /// still running.
     fn read_answers(&mut self, force: bool) {
@@ -4638,8 +4691,14 @@ impl State {
         for done in texts {
             self.text_done(done);
         }
-        self.read_saves();
-        let answers: Vec<(bool, bool)> = std::mem::take(
+        let all = self.read_saves();
+        if self.closing && (!all || self.saves_out == 0) {
+            self.finish_closing(all);
+            if self.closed {
+                return;
+            }
+        }
+        let answers: Vec<(bool, CopyEnd)> = std::mem::take(
             &mut *self
                 .answers
                 .list
@@ -4648,10 +4707,12 @@ impl State {
         );
         for (by_hand, copied) in answers {
             if by_hand {
-                if copied {
-                    self.show_toast(ToastKind::Done, "Copied to clipboard".into());
-                } else {
-                    self.show_toast(ToastKind::Problem, COPY_FAILED.into());
+                match copied {
+                    CopyEnd::Copied => {
+                        self.show_toast(ToastKind::Done, "Copied to clipboard".into());
+                    }
+                    CopyEnd::Newer => {}
+                    CopyEnd::Failed => self.show_toast(ToastKind::Problem, COPY_FAILED.into()),
                 }
             } else if self.auto.answered() {
                 if self.auto_copy {
@@ -4802,6 +4863,7 @@ impl State {
                 Ok(running) => {
                     self.save_running = Some(running);
                     self.saving_to = Some(path);
+                    self.saving_drawing = drawing;
                     self.saves_out += 1;
                     return true;
                 }
@@ -4867,10 +4929,11 @@ impl State {
 
     /// The window's close button, Alt+F4: with unsaved changes, asks first (the question in
     /// the window, Windows' task dialog when its swap chain is lost); Save without a file
-    /// is Save as. A save still running is waited for first; should it fail, the window stays
-    /// open and says so.
+    /// is Save as. While a save of the drawing as it is still runs, the window only hides, and
+    /// closes once the file is written; should that fail, it comes back and says so. A save of
+    /// an older drawing is waited for first: the question comes after it.
     fn close_asked(&mut self) {
-        if self.asking() || !self.finish_saves() {
+        if self.asking() || self.closing || self.close_after_save() || !self.finish_saves() {
             return;
         }
         self.auto.note(self.markup.finish_label(true));
@@ -4891,6 +4954,61 @@ impl State {
             }
         }
         self.close_now();
+    }
+
+    /// Hides the window until the save of its drawing as it is ends, if one still runs;
+    /// whether it did.
+    fn close_after_save(&mut self) -> bool {
+        let running = self.save_running.as_ref().is_some_and(|t| !t.is_finished());
+        if !running || self.markup.label_modified() || self.drawing_key() != self.saving_drawing {
+            return false;
+        }
+        // SAFETY: our window, on its thread; closing it ends the timer.
+        if unsafe { SetTimer(Some(self.hwnd), CLOSING_TIMER, 250, None) } == 0 {
+            return false;
+        }
+        self.closing = true;
+        self.cancel_foreground_helper();
+        // As when another window takes over: a held copy goes now.
+        self.fire_held_copy(true);
+        self.hide_tooltip();
+        if self.show {
+            (self.fg_hooks.show_window)(self.hwnd, SW_HIDE);
+        }
+        info!("editor: hidden, closes once its save ends");
+        true
+    }
+
+    /// The hidden window's save ended, `saved` false when it failed (or it is waited for
+    /// here): the window closes only with its drawing in the file. Otherwise it comes back:
+    /// with the failure's message, or asking as any close does.
+    fn finish_closing(&mut self, saved: bool) {
+        self.closing = false;
+        // SAFETY: our window and timer.
+        let _ = unsafe { KillTimer(Some(self.hwnd), CLOSING_TIMER) };
+        let saved = saved && self.finish_saves();
+        if saved && !self.markup.doc.is_modified() {
+            self.close_now();
+            return;
+        }
+        warn!("editor: back, its save failed");
+        if self.show {
+            // Never over a full-screen game: there it only shows again behind it.
+            let (game, minimized) = (
+                (self.fg_hooks.full_screen_app)().is_some(),
+                (self.fg_hooks.is_iconic)(self.hwnd),
+            );
+            let how = match (game, minimized) {
+                (true, _) => SW_SHOWNA,
+                (false, true) => SW_RESTORE,
+                (false, false) => SW_SHOW,
+            };
+            (self.fg_hooks.show_window)(self.hwnd, how);
+        }
+        self.whole = true;
+        if saved {
+            self.close_asked();
+        }
     }
 
     /// Cancels any queued or retrying helper-thread foreground request for this window.
@@ -6280,6 +6398,16 @@ impl State {
         } else {
             self.zoom_glide = None;
         }
+        // A zoom past a power of two needs every stroke shown made again: a few a frame once
+        // it has settled.
+        // (Never on a window that does not show: no frame follows there.)
+        let factor = std::mem::replace(&mut self.painted_zoom, self.zoom.factor);
+        let zooming = self.show && (self.wheeling || gliding || factor != self.zoom.factor);
+        target.limit_ink(if zooming {
+            Some(0)
+        } else {
+            self.ink_stands_in.then_some(INK_ONCE_SETTLED)
+        });
         #[cfg(test)]
         let paint_t = Instant::now();
         let painted = self.paint_into(&mut target, parts);
@@ -6370,10 +6498,23 @@ impl State {
                 "editor: colour picker's first frame"
             );
         }
+        let canvas = self.canvas();
+        let all_ink = parts.is_none_or(|p| p.iter().any(|r| r.intersect(&canvas) == Some(canvas)));
+        if target.ink_stood_in() {
+            self.ink_stands_in = true;
+        } else if all_ink {
+            self.ink_stands_in = false;
+        }
         self.target = Some(target);
         self.merged = merged;
         self.parts.clear();
         self.whole = false;
+        // The ink a zoom left as it was: more of it at the display's next frame. The wheel's
+        // timer and a glide bring their own.
+        if self.ink_stands_in && !self.wheeling && !gliding {
+            self.parts.push(canvas);
+            self.deferred = true;
+        }
         if let Some((area, true)) = caption_tick {
             self.parts.push(self.view().to_target(RectF::from(area)));
             self.deferred = true;
@@ -7352,6 +7493,105 @@ mod tests {
         }
     }
 
+    /// A zoom past a power of two makes no stroke again while it moves; once it settles,
+    /// frames follow that make a few each until all are made for the new zoom.
+    #[test]
+    fn strokes_are_made_for_a_new_zoom_a_few_a_frame_once_it_settles() {
+        let e = animated_editor_with_text(false);
+        let (mine, at) = {
+            let mut s = e.state.borrow_mut();
+            for k in 0..30 {
+                let points = (0..100)
+                    .map(|i| PointF {
+                        x: 500.0 + i as f32,
+                        y: 300.0 + k as f32 * 5.0 + 6.0 * (i as f32 * 0.1).sin(),
+                    })
+                    .collect::<Vec<_>>();
+                s.markup
+                    .doc
+                    .add(snip_draw::Object::Stroke(snip_draw::Stroke {
+                        points: points.into(),
+                        color: snip_draw::Color {
+                            r: 255,
+                            g: 0,
+                            b: 0,
+                            a: 255,
+                        },
+                        width: 4.0,
+                        highlighter: false,
+                    }));
+            }
+            s.whole = true;
+            s.paint_now().unwrap();
+            s.show = true;
+            let c = s.canvas();
+            let mut at = POINT {
+                x: (c.left + c.right) / 2,
+                y: (c.top + c.bottom) / 2,
+            };
+            // SAFETY: our own window; `at` is a live local.
+            let _ = unsafe { ClientToScreen(s.hwnd, &mut at) };
+            (s.target.as_ref().and_then(Target::frame_waitable), at)
+        };
+        let made = |e: &Editor| {
+            let s = e.state.borrow();
+            s.target.as_ref().unwrap().ink_chunk_counts().0
+        };
+        let mut before = made(&e);
+        assert_eq!(before, 30);
+        // What was made since the last call.
+        let mut more = |e: &Editor| {
+            let now = made(e);
+            now - std::mem::replace(&mut before, now)
+        };
+        let ctrl_notch = (120 << 16) | 0x8;
+        for k in 0.. {
+            assert!(k < 12, "no power of two passed");
+            send(&e, WM_MOUSEWHEEL, ctrl_notch, Point { x: at.x, y: at.y });
+            e.on_frame(mine);
+            assert_eq!(more(&e), 0, "notch {k}");
+            if e.state.borrow().ink_stands_in {
+                break;
+            }
+        }
+        let mut settle = |e: &Editor| {
+            for k in 0.. {
+                let n = more(e);
+                assert!(n <= INK_ONCE_SETTLED, "settled frame {k} made {n}");
+                if !e.state.borrow().ink_stands_in {
+                    break;
+                }
+                assert!(k < 30, "never done");
+                e.on_frame(mine);
+            }
+        };
+        send(&e, WM_TIMER, WHEEL_TIMER, Point { x: 0, y: 0 });
+        settle(&e);
+        assert_eq!(made(&e), 60, "each stroke once for each of the two scales");
+        // The slider's step: no timer follows it.
+        {
+            let mut s = e.state.borrow_mut();
+            let c = s.canvas();
+            let middle = PointF {
+                x: c.width() as f32 / 2.0,
+                y: c.height() as f32 / 2.0,
+            };
+            s.zoom_by(8, middle);
+            s.parts.push(c);
+            s.paint_now().unwrap();
+            assert!(s.ink_stands_in);
+        }
+        settle(&e);
+        // All of it exact: a whole frame has nothing left to make.
+        let all = made(&e);
+        assert!(all > 60);
+        let mut s = e.state.borrow_mut();
+        s.whole = true;
+        s.paint_now().unwrap();
+        s.show = false;
+        assert_eq!(s.target.as_ref().unwrap().ink_chunk_counts().0, all);
+    }
+
     /// Where opening an editor's time goes, step by step, for a 4K and a 3840 x 30,000
     /// picture, the window never shown: run by hand, provisional. The first open of a
     /// process also makes the renderer.
@@ -7478,7 +7718,7 @@ mod tests {
             },
         )
         .unwrap();
-        let answer = |by_hand: bool, copied: bool| {
+        let answer = |by_hand: bool, copied: CopyEnd| {
             let (hwnd, answers) = {
                 let s = e.state.borrow();
                 (s.hwnd, Arc::clone(&s.answers))
@@ -7487,15 +7727,17 @@ mod tests {
             // SAFETY: our own window, on its thread.
             unsafe { SendMessageW(hwnd, WM_EDITOR_WAKE, Some(WPARAM(0)), Some(LPARAM(0))) };
         };
-        answer(false, true);
+        answer(false, CopyEnd::Copied);
         assert_eq!(e.toast(), None, "an automatic copy says nothing");
-        answer(true, false);
+        answer(true, CopyEnd::Newer);
+        assert_eq!(e.toast(), None, "something newer was copied and stays");
+        answer(true, CopyEnd::Failed);
         assert_eq!(
             e.toast().as_deref(),
             Some("Couldn\u{2019}t copy that image")
         );
         assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
-        answer(true, true);
+        answer(true, CopyEnd::Copied);
         assert_eq!(e.toast().as_deref(), Some("Copied to clipboard"));
         assert!(
             e.take_requests().is_empty(),
@@ -7719,45 +7961,131 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Closing right after Save waits for the file instead of asking about edits already on
-    /// their way to it, and a save that fails keeps the window open; an editor dropped as
-    /// Core ends waits for its save too.
+    /// Closing right after Save hides the window at once, with no question about edits
+    /// already on their way to the file, and closes it once the file is written. A save that
+    /// fails, or ends without an answer, brings it back. Quitting waits for the file, and so
+    /// does an editor dropped as Core ends.
     #[test]
-    fn closing_waits_for_the_save_still_running() {
+    fn closing_right_after_a_save_hides_the_window_until_the_file_is_written() {
+        thread_local! {
+            static SHOWN: std::cell::RefCell<Vec<SHOW_WINDOW_CMD>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")
             .join(format!("snip-core-save-close-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        // An editor whose save is held until the sender it comes with lets it go (or 5 s are
+        // up, so that waiting for it fails instead of hanging).
         let saving = |file: &Path| {
             let e = plain_editor(Some(file.to_path_buf()), false);
             e.mark_modified_for_tests();
-            let (release, gate) = std::sync::mpsc::channel();
-            e.state.borrow_mut().save_gate = Some(gate);
-            assert!(e.state.borrow_mut().save_over_file(Saving::Background));
+            let (release, held) = std::sync::mpsc::channel();
+            let (open, gate) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(100));
-                let _ = release.send(());
+                let _ = held.recv_timeout(Duration::from_secs(5));
+                let _ = open.send(());
             });
-            e
+            let mut s = e.state.borrow_mut();
+            s.save_gate = Some(gate);
+            assert!(s.save_over_file(Saving::Background));
+            s.fg_hooks.show_window = |_, how| SHOWN.with_borrow_mut(|l| l.push(how));
+            s.fg_hooks.full_screen_app = || None;
+            drop(s);
+            (e, release)
         };
+        let close = |e: &Editor| {
+            // As a shown window for the calls that hide it; the window itself stays hidden.
+            e.state.borrow_mut().show = true;
+            e.state.borrow_mut().close_asked();
+            e.state.borrow_mut().show = false;
+        };
+        let answered = |e: &Editor| {
+            let running = e.state.borrow_mut().save_running.take();
+            running.unwrap().join().unwrap();
+            e.state.borrow_mut().show = true;
+            e.state.borrow_mut().read_answers(true);
+            if e.is_open() {
+                e.state.borrow_mut().show = false;
+            }
+        };
+        let shown = || SHOWN.with_borrow_mut(std::mem::take);
+
         let closed = dir.join("closed.png");
-        let e = saving(&closed);
+        let (e, release) = saving(&closed);
+        close(&e);
+        assert!(!closed.exists(), "nothing waited for the file");
+        assert_eq!(shown(), [SW_HIDE]);
+        assert!(
+            e.is_open() && !e.asking() && e.is_modified(),
+            "not let go yet"
+        );
         send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
-        assert!(!e.is_open(), "closed with no question");
-        assert!(closed.exists());
-        let dropped = dir.join("dropped.png");
-        drop(saving(&dropped));
-        assert!(dropped.exists(), "written before Core ends");
+        send(&e, WM_TIMER, CLOSING_TIMER, Point { x: 0, y: 0 });
+        assert!(e.is_open(), "still being written");
+        release.send(()).unwrap();
+        answered(&e);
+        assert!(!e.is_open() && closed.exists());
+        assert_eq!(shown(), []);
+
         // A file where the folder should be: the save fails.
-        let e = saving(&closed.join("never.png"));
-        send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
+        let (e, release) = saving(&closed.join("never.png"));
+        close(&e);
+        release.send(()).unwrap();
+        answered(&e);
+        assert_eq!(shown(), [SW_HIDE, SW_SHOW], "back");
         assert!(e.is_open() && !e.asking() && e.is_modified());
         assert_eq!(
             e.toast().as_deref(),
             Some("Couldn\u{2019}t save that image")
         );
         drop(e);
+
+        // The save's thread is gone and never answered: the window asks again.
+        let (e, release) = saving(&dir.join("unanswered.png"));
+        close(&e);
+        release.send(()).unwrap();
+        let running = e.state.borrow_mut().save_running.take();
+        running.unwrap().join().unwrap();
+        e.state.borrow().answers.saves.lock().unwrap().clear();
+        e.state
+            .borrow()
+            .answers
+            .pending
+            .store(false, Ordering::Release);
+        send(&e, WM_TIMER, CLOSING_TIMER, Point { x: 0, y: 0 });
+        assert!(e.is_open() && e.asking() && e.is_modified());
+        drop(e);
+
+        // Quitting asks each editor to close: this one waits for its file.
+        let later = |release: std::sync::mpsc::Sender<()>| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                let _ = release.send(());
+            });
+        };
+        let quit = dir.join("quit.png");
+        let (e, release) = saving(&quit);
+        close(&e);
+        later(release);
+        assert!(e.ask_close() && quit.exists());
+        // Changed after the save took it: asked about once the file is written.
+        let (e, release) = saving(&quit);
+        e.mark_modified_for_tests();
+        later(release);
+        close(&e);
+        assert!(e.is_open() && e.asking());
+        drop(e);
+        for hidden in [false, true] {
+            let dropped = dir.join(format!("dropped-{hidden}.png"));
+            let (e, release) = saving(&dropped);
+            if hidden {
+                close(&e);
+            }
+            later(release);
+            drop(e);
+            assert!(dropped.exists(), "written before Core ends");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9067,6 +9395,8 @@ mod tests {
                 if readback {
                     s.fire_held_copy(true);
                     assert!(s.copy_back.is_some());
+                    // Not ready before the text is copied: it would rightly go out first.
+                    s.hold_read_back = true;
                 }
                 s.markup.copy_caption = record_copy;
                 s.auto.note(Effect::Changed);
@@ -9074,6 +9404,7 @@ mod tests {
             ctrl(if readback { 0x58 } else { 0x43 });
             assert_eq!(copied(), ["A"]);
             let mut s = e.state.borrow_mut();
+            s.hold_read_back = false;
             s.fire_held_copy(true);
             s.poll_copy();
             assert!(!s.copy_due && s.copy_back.is_none() && pictures().is_empty());
@@ -9537,7 +9868,9 @@ mod tests {
         let hwnd = e.state.borrow().hwnd;
         // SAFETY: a plain query on our window.
         let now = unsafe { GetDpiForWindow(hwnd) };
-        let dpi = if now == 192 { 144 } else { 192 };
+        // A larger scale: the frame keeps the present one's size here, and at a smaller scale
+        // that would take a few pixels of the least size.
+        let dpi = now + 48;
         // Far smaller than the least size.
         let mut suggested = RECT {
             left: 0,
@@ -10342,8 +10675,11 @@ mod tests {
         }
         click(&e, ControlId::Crop);
         let mut s = e.state.borrow_mut();
-        s.paint_now().unwrap();
+        // The motion begins in this paint, which can take longer than the motion on a busy PC:
+        // looked at from before it and from after its end.
         let now = Instant::now();
+        s.paint_now().unwrap();
+        let painted = Instant::now();
         assert!(s.row_motion.live(now).is_some(), "the crop bar blends in");
         assert!(
             s.row_motion.ghost(now).is_some(),
@@ -10351,7 +10687,7 @@ mod tests {
         );
         assert!(
             !s.row_motion
-                .running(now + std::time::Duration::from_millis(83))
+                .running(painted + std::time::Duration::from_millis(83))
         );
     }
 

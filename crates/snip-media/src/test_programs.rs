@@ -24,6 +24,18 @@ use windows::core::BOOL;
 /// The title of the window `pattern.exe --video --size WxH` shows.
 pub const VIDEO_PATTERN_TITLE: &str = "Facet video pattern";
 
+/// The line `pattern.exe --video --log` writes once the display turns out to give no refresh
+/// clock (its frame statistics count presents, but no refresh): the pattern can't tell then
+/// whether its frames came evenly. A virtual display does this.
+pub const NO_REFRESH_CLOCK: &str = "no refresh clock";
+
+/// Whether the pattern that wrote `log` had no refresh clock to judge its own frames by, so
+/// that frame numbers missing from a recording of it say nothing about the recorder. A log
+/// with a measured refresh rate, or without either line, is not excused.
+pub fn pattern_had_no_clock(log: &str) -> bool {
+    log.lines().any(|l| l == NO_REFRESH_CLOCK) && !log.lines().any(|l| l.starts_with("refresh "))
+}
+
 /// The top-level windows of process `pid` titled `title` (shown or not), or with no title
 /// every shown one, in z-order. Waits up to 5 s for at least one; empty if none came.
 pub fn windows_of(pid: u32, title: Option<&str>) -> Vec<HWND> {
@@ -106,6 +118,16 @@ fn profile_dir(exe: &Path) -> Option<&Path> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_display_without_a_clock_excuses_missing_frames() {
+        assert!(pattern_had_no_clock(
+            "no refresh clock\ntone 5\nstripe 0 7\n"
+        ));
+        assert!(!pattern_had_no_clock("settled 2.60\nrefresh 239.9\n"));
+        assert!(!pattern_had_no_clock("no refresh clock\nrefresh 239.9\n"));
+        assert!(!pattern_had_no_clock(""), "a log that says nothing");
+    }
 
     #[test]
     fn the_profile_folder_is_found_from_both_test_layouts() {

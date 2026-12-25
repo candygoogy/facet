@@ -112,8 +112,18 @@ fn ended(child: &mut Child) -> bool {
     matches!(child.try_wait(), Ok(Some(_)))
 }
 
-/// Quits the Core the settings window may have started for `dir` (it stays running
-/// otherwise), before the folder goes.
+/// Quits the Core the settings window may have started for `dir` and deletes the folder when
+/// dropped, so a failed test leaves no program running either. Made before the copies'
+/// [`KillOnDrop`], so they end first and start no other Core.
+struct TestFolder(PathBuf);
+
+impl Drop for TestFolder {
+    fn drop(&mut self) {
+        quit_core(&self.0);
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 fn quit_core(dir: &Path) {
     let core = Path::new(EXE).with_file_name("facet.exe");
     // Missing, or one that would ask the user's own Core to quit: left alone.
@@ -143,8 +153,9 @@ impl Drop for KillOnDrop {
 #[test]
 #[ignore = "desktop: shows a window; run with --ignored when the user is away"]
 fn settings_window_opens_once_and_closing_it_ends_the_program() {
-    let dir = data_dir("settings");
-    let mut first = KillOnDrop(start(&dir, &["settings"]));
+    let folder = TestFolder(data_dir("settings"));
+    let dir = &folder.0;
+    let mut first = KillOnDrop(start(dir, &["settings"]));
     let pid = first.0.id();
 
     assert!(
@@ -154,12 +165,12 @@ fn settings_window_opens_once_and_closing_it_ends_the_program() {
     let hwnd = windows_of(&[pid], TITLE)[0];
     assert_eq!(
         snip_win::backdrop_type(hwnd),
-        Some(snip_win::MICA_BACKDROP),
-        "Mica behind the window"
+        Some(snip_win::MICA_ALT_BACKDROP),
+        "Mica Alt behind the window"
     );
 
     // A second launch hands its words to the first copy and ends; no second window.
-    let mut second = KillOnDrop(start(&dir, &["settings"]));
+    let mut second = KillOnDrop(start(dir, &["settings"]));
     let second_pid = second.0.id();
     assert!(
         within_wait(|| ended(&mut second.0)),
@@ -180,8 +191,6 @@ fn settings_window_opens_once_and_closing_it_ends_the_program() {
         "the program ends within 2 s of its window closing"
     );
     assert!(first.0.wait().unwrap().success());
-    quit_core(&dir);
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The soak's case: home, then settings through a second launch, which turns
@@ -191,15 +200,16 @@ fn settings_window_opens_once_and_closing_it_ends_the_program() {
 #[test]
 #[ignore = "desktop: shows a window; run with --ignored when the user is away"]
 fn closing_home_and_settings_ends_the_program() {
-    let dir = data_dir("home-settings");
-    let mut first = KillOnDrop(start(&dir, &["home"]));
+    let folder = TestFolder(data_dir("home-settings"));
+    let dir = &folder.0;
+    let mut first = KillOnDrop(start(dir, &["home"]));
     let pid = first.0.id();
     assert!(
         within_wait(|| windows_of(&[pid], "Facet").len() == 1),
         "the home window within 2 s"
     );
     let home = windows_of(&[pid], "Facet")[0];
-    let mut second = KillOnDrop(start(&dir, &["settings"]));
+    let mut second = KillOnDrop(start(dir, &["settings"]));
     assert!(
         within_wait(|| ended(&mut second.0)),
         "the second launch ends"
@@ -218,6 +228,4 @@ fn closing_home_and_settings_ends_the_program() {
         "the program ends within 2 s of its window closing"
     );
     assert!(first.0.wait().unwrap().success());
-    quit_core(&dir);
-    let _ = std::fs::remove_dir_all(&dir);
 }

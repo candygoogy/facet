@@ -31,3 +31,9 @@ filter = '''
     | test(=pin::a_new_pins_chrome_is_directly_above_it)
 '''
 threads-required = 'num-test-threads'
+
+# On a display without a refresh clock (a virtual one) these two pass with a part left out and
+# say so ("NOT JUDGED"): their output is shown even then.
+[[profile.default.overrides]]
+filter = 'test(=recorder::five_seconds_of_a_zone) | test(=video_pattern::smoke_six_seconds)'
+success-output = "final"

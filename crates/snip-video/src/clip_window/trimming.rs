@@ -188,6 +188,25 @@ pub fn entry_focus(from_keys: bool) -> Option<ControlId> {
     from_keys.then_some(ControlId::TrimStart)
 }
 
+/// Temporary file path beside `src` for a trim job, bounded below Windows' `MAX_PATH` while
+/// remaining recognizable to [`super::temp_work::temp_owner`].
+fn trim_temp_path(src: &Path) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let name = src
+        .file_name()
+        .map(|f| trimmed_name(&f.to_string_lossy()))
+        .unwrap_or_default();
+    if !name.is_empty() && name.len() <= 64 && !name.starts_with('~') {
+        let candidate = src.with_file_name(format!("~{name}.{pid}-{n}.facet-trim"));
+        if candidate.as_os_str().len() <= 240 {
+            return candidate;
+        }
+    }
+    src.with_file_name(format!("~facet.{pid}-{n}.facet-trim"))
+}
+
 /// The trim job, as the window's worker runs it: frames `range` of `src` into a temporary
 /// file beside it, then placed as "<name> (trimmed).mp4" ([`place_trimmed`]);
 /// `percent` is told each time the whole percent done changes; `cancel` stops it. A
@@ -198,13 +217,7 @@ pub fn run_trim(
     cancel: &AtomicBool,
     percent: &dyn Fn(u32),
 ) -> Result<PathBuf, MediaError> {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let n = NEXT.fetch_add(1, Ordering::Relaxed);
-    let name = src
-        .file_name()
-        .map(|f| trimmed_name(&f.to_string_lossy()))
-        .unwrap_or_default();
-    let temp = src.with_file_name(format!("~{name}.{}-{n}.facet-trim", std::process::id()));
+    let temp = trim_temp_path(src);
     let told = std::cell::Cell::new(0u32);
     trim(src, range, &temp, |share| {
         if cancel.load(Ordering::Relaxed) {
@@ -258,13 +271,26 @@ pub fn place_trimmed(
 /// replacing a file at `to`.
 fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     let (from_w, to_w) = (
-        HSTRING::from(from.as_os_str()),
-        HSTRING::from(to.as_os_str()),
+        HSTRING::from(long_form(from).as_os_str()),
+        HSTRING::from(long_form(to).as_os_str()),
     );
     // SAFETY: both strings are NUL-terminated and live through the call. Without
     // MOVEFILE_REPLACE_EXISTING the move fails when `to` exists.
     unsafe { MoveFileExW(&from_w, &to_w, MOVEFILE_WRITE_THROUGH) }
         .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
+}
+
+/// `path` in Windows' extended-length form (`\\?\...`) near or past `MAX_PATH`, which plain
+/// Win32 calls such as `MoveFileExW` need; shorter paths as they are.
+fn long_form(path: &Path) -> PathBuf {
+    const SHORT: usize = 240;
+    if path.as_os_str().len() < SHORT {
+        return path.to_path_buf();
+    }
+    match (path.parent().map(std::fs::canonicalize), path.file_name()) {
+        (Some(Ok(folder)), Some(name)) => folder.join(name),
+        _ => path.to_path_buf(),
+    }
 }
 
 /// Reports trim result `r` with `send` (false: no window is left to take it). A copy that
@@ -783,5 +809,53 @@ impl State {
         if self.thumbs.len() < STRIP_CELLS {
             self.thumbs.clear();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    /// Placing a trimmed copy in a deep folder whose destination crosses Windows' 260-char
+    /// `MAX_PATH` succeeds without `MoveFileExW` failing on the non-prefixed path.
+    #[test]
+    fn place_trimmed_succeeds_past_max_path() {
+        let base = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ))
+        .join(format!("trim-long-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut deep = base.clone();
+        while deep.as_os_str().len() < 235 {
+            deep = deep.join("segment_0123456789abcdef");
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let original = deep.join("Screen Recording 2026-12-25 123456.mp4");
+        let temp = deep.join(format!("~facet.{}-0.facet-trim", std::process::id()));
+        std::fs::write(&temp, b"trimmed").unwrap();
+        let placed = place_trimmed(&temp, &original, Path::exists);
+        let ok = placed
+            .as_ref()
+            .is_ok_and(|p| p.exists() && std::fs::read(p).ok().as_deref() == Some(b"trimmed"));
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(ok, "place_trimmed failed past MAX_PATH: {placed:?}");
+    }
+
+    #[test]
+    fn trim_temp_path_stays_short_near_max_path_and_matches_temp_owner() {
+        let pid = std::process::id();
+        let deep_dir = format!(
+            r"D:\{}\{}\{}",
+            "a".repeat(65),
+            "b".repeat(65),
+            "c".repeat(65)
+        );
+        let clip = Path::new(&deep_dir).join("Screen Recording 2026-12-25 123456.mp4");
+        let temp = trim_temp_path(&clip);
+        assert!(temp.as_os_str().len() < 260, "{}", temp.display());
+        let name = temp.file_name().unwrap().to_string_lossy();
+        assert_eq!(super::super::temp_work::temp_owner(&name), Some(pid));
     }
 }

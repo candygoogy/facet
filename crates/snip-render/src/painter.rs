@@ -1329,6 +1329,9 @@ pub struct Painter<'a> {
     /// The size of the bitmap being painted into instead of the target, inside
     /// [`Painter::offscreen`]: what is skipped as unseen is measured against it.
     offscreen_size: Option<snip_geometry::Size>,
+    /// Whether a picture drawn scaled by the high-quality filter may still be waiting in
+    /// Direct2D's batch ([`Painter::settle_filtered`]).
+    filtered: bool,
 }
 
 impl<'a> Painter<'a> {
@@ -1374,6 +1377,7 @@ impl<'a> Painter<'a> {
             surface: surface.is_some(),
             band_of: None,
             offscreen_size: None,
+            filtered: false,
         }
     }
 
@@ -2200,6 +2204,7 @@ impl<'a> Painter<'a> {
         } else {
             scaled
         };
+        self.filtered |= mode == D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC;
         if let Some(tiles) = &image.tiles {
             self.draw_tiles(tiles, src, dest, mode);
             return;
@@ -2462,16 +2467,13 @@ impl<'a> Painter<'a> {
 
     /// Paints with `f`, keeping only what falls inside `r` (pixel-aligned, no smoothing).
     pub fn clip(&mut self, r: RectF, f: impl FnOnce(&mut Painter<'a>)) {
-        let mut on_target = self.to_target(r);
-        if let Some(outer) = self.clips.last() {
-            on_target = RectF {
-                left: on_target.left.max(outer.left),
-                top: on_target.top.max(outer.top),
-                right: on_target.right.min(outer.right),
-                bottom: on_target.bottom.min(outer.bottom),
-            };
-        }
-        self.clips.push(on_target);
+        let (on_target, outer) = (self.to_target(r), self.seen());
+        self.clips.push(RectF {
+            left: on_target.left.max(outer.left),
+            top: on_target.top.max(outer.top),
+            right: on_target.right.min(outer.right),
+            bottom: on_target.bottom.min(outer.bottom),
+        });
         // SAFETY: pushed and popped around `f`, between BeginDraw and EndDraw.
         unsafe {
             self.target

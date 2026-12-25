@@ -354,6 +354,34 @@ fn sample_table<'a, T>(
     (0..count).map(|_| entry(&mut r).ok()).collect()
 }
 
+/// The last sample (counted from 1) before the first one that is `late`, by its time: the sum
+/// of the durations before it in `stts`, runs of (count, duration). Every sample after a late
+/// one is late too, so a run is searched and not walked, however many samples it claims.
+/// `None` for none, or when `late` cannot tell for the sample after it.
+fn last_sample_until(stts: &[(u32, u32)], late: impl Fn(u64) -> Option<bool>) -> Option<u64> {
+    let (mut before, mut start) = (0u64, 0u64);
+    for &(count, delta) in stts {
+        let time = |i: u32| start.checked_add(u64::from(i) * u64::from(delta));
+        let is_late = |i: u32| late(time(i)?);
+        let (mut from, mut to) = (0, count);
+        while from < to {
+            let i = from + (to - from) / 2;
+            if is_late(i) == Some(false) {
+                from = i + 1;
+            } else {
+                to = i;
+            }
+        }
+        before = before.checked_add(u64::from(from))?;
+        if from < count {
+            is_late(from)?;
+            break;
+        }
+        start = time(count)?;
+    }
+    (before > 0).then_some(before)
+}
+
 fn check_video_trak(trak: &[u8], frame: u64) -> Option<bool> {
     let trak = children(trak).ok()?;
     let mdia = children(first(&trak, b"mdia")?).ok()?;
@@ -390,8 +418,7 @@ fn check_video_trak(trak: &[u8], frame: u64) -> Option<bool> {
         total_samples = total_samples.checked_add(u64::from(count))?;
         total_dur = total_dur.checked_add(u64::from(count).checked_mul(u64::from(delta))?)?;
     }
-    // The walk below visits each sample up to the cut: fail open for a table claiming more
-    // than any clip Facet keeps (a damaged count).
+    // Fail open for a table claiming more than any clip Facet keeps (a damaged count).
     if total_samples == 0 || total_dur == 0 || total_samples > 1 << 26 {
         return Some(true);
     }
@@ -412,26 +439,15 @@ fn check_video_trak(trak: &[u8], frame: u64) -> Option<bool> {
     {
         return Some(true);
     }
-    // Walk `stts` for the frame shown at `frame`: the last sample whose time is numbered at
-    // most `frame` (a key frame stored a little after its slot, or before frames left out,
-    // is still the one shown there). It must be a sync sample.
-    let mut shown: Option<u64> = None;
-    let mut sample_1based = 1u64;
-    let mut pts_units = 0u64;
-    'walk: for &(count, delta) in &stts {
-        for _ in 0..count {
-            let ticks = (i128::from(pts_units) * i128::from(TICKS_PER_SECOND)
-                + i128::from(timescale) / 2)
-                / i128::from(timescale);
-            let t = Ticks::try_from(ticks).ok()?;
-            if nearest_frame(t, fps) > frame {
-                break 'walk;
-            }
-            shown = Some(sample_1based);
-            sample_1based = sample_1based.checked_add(1)?;
-            pts_units = pts_units.checked_add(u64::from(delta))?;
-        }
-    }
+    // The frame shown at `frame` is the last sample whose time is numbered at most `frame` (a
+    // key frame stored a little after its slot, or before frames left out, is still the one
+    // shown there). It must be a sync sample.
+    let shown = last_sample_until(&stts, |pts_units| {
+        let ticks = (i128::from(pts_units) * i128::from(TICKS_PER_SECOND)
+            + i128::from(timescale) / 2)
+            / i128::from(timescale);
+        Some(nearest_frame(Ticks::try_from(ticks).ok()?, fps) > frame)
+    });
     let shown = u32::try_from(shown?).ok()?;
     Some(stss.binary_search(&shown).is_ok())
 }
@@ -1806,12 +1822,41 @@ mod tests {
         assert_eq!(check(37), Some(true));
         assert_eq!(check(38), Some(false));
         assert_eq!(check(28), Some(false));
-        // A count no clip has fails open instead of walking it.
+        // A count no clip has fails open.
         let huge = synthetic_mp4_timed(&[(u32::MAX, 1)], Some(&[1]), false);
         assert_eq!(
             mp4_reader_might_have_keyframe_at(&mut Cursor::new(&huge), huge.len() as u64, 30),
             Some(true)
         );
+    }
+
+    /// A run of samples is searched, however many a damaged file claims, and gives the sample
+    /// that walking them one by one does.
+    #[test]
+    fn the_sample_shown_is_found_without_visiting_each() {
+        let asked = std::cell::Cell::new(0);
+        let count = 1 << 24;
+        let shown = last_sample_until(&[(count, 3), (count, 1)], |t| {
+            asked.set(asked.get() + 1);
+            Some(t > 3 * u64::from(count) + 1000)
+        });
+        assert_eq!(shown, Some(u64::from(count) + 1001));
+        assert!(asked.get() < 100, "{} samples asked for", asked.get());
+
+        let runs = [(3, 5), (0, 9), (1, 40), (4, 0), (1, 7), (6, 2)];
+        for until in 0..90 {
+            let (mut walked, mut time) = (0, 0);
+            for (count, delta) in runs {
+                for _ in 0..count {
+                    walked += u64::from(time <= until);
+                    time += u64::from(delta);
+                }
+            }
+            let found = last_sample_until(&runs, |t| Some(t > until));
+            assert_eq!(found, Some(walked), "until {until}");
+        }
+        assert_eq!(last_sample_until(&runs, |_| Some(true)), None);
+        assert_eq!(last_sample_until(&runs, |t| (t < 5).then_some(false)), None);
     }
 
     #[test]

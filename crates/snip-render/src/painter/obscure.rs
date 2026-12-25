@@ -138,6 +138,11 @@ pub(crate) struct Scratch {
     made: usize,
     /// How many scratch bitmaps were made: for tests.
     created: usize,
+    /// How many drawings blew pixelations up: for tests.
+    blown_up: usize,
+    /// Whether pixelations are blown up by way of a strip, whatever is cheaper.
+    #[cfg(test)]
+    pub(crate) by_strip: Option<bool>,
 }
 
 /// A blur's result kept between frames: `key` names the blur and everything under it
@@ -258,6 +263,18 @@ impl Scratch {
         self.created
     }
 
+    /// How many pictures' block means are kept.
+    #[cfg(test)]
+    pub(crate) fn means_kept(&self) -> usize {
+        self.means.len()
+    }
+
+    /// How many drawings blew pixelations up.
+    #[cfg(test)]
+    pub(crate) fn blown_up(&self) -> usize {
+        self.blown_up
+    }
+
     /// How many scratch bitmaps (free pool + cached blur results and block means + pixelate
     /// intermediate) are kept.
     #[cfg(feature = "test-support")]
@@ -360,35 +377,76 @@ impl Obscured {
 /// rounding of a step adds up to half a pixel and a block ends a row late.
 const STRETCH: i32 = 1024;
 
-/// The drawings that blow `used` pixels, one a block, up over `dest`, for the part `inner`:
-/// what each shows, where it goes and from which pixels, all in whole blocks. Each reaches a
-/// block past what it shows, so that no edge is drawn softened at a zoom.
-fn stretches(dest: Rect, used: Size, inner: Rect) -> Vec<(Rect, D2D_RECT_F, D2D_RECT_F)> {
-    let n = (dest.width() / used.w.max(1)).max(1) as i32;
-    let step = (STRETCH / n).max(1);
-    let (cols, rows) = (used.w as i32, used.h as i32);
+/// The most target pixels of one drawing where the pixels' centres are not all half a pixel
+/// from the blocks' edges (at a zoom, or moved by part of a pixel), for the same reason.
+const STRETCH_ZOOMED: f32 = 512.0;
+
+/// How near a pixel's centre may come to a block's edge, in blocks, before the renderer can
+/// take the block past it: a graphics card finds its place in a bitmap to 1/256 of a pixel,
+/// and the software renderer strays as far over [`STRETCH_ZOOMED`].
+const NEAR_EDGE: f64 = 1.0 / 256.0;
+
+/// Part of a row or column of blocks blown up by one drawing: what it shows and where it
+/// goes, in picture pixels, and the blocks it takes, each from and to.
+type Span = [(f32, f32); 3];
+
+/// The drawings that blow the `count` blocks of side `n` from `start` on up along one axis,
+/// for the part `inner`, the target at `scale` and `offset`. Each reaches a block past what
+/// it shows, so that no edge is drawn softened at a zoom, and is moved by [`NEAR_EDGE`] when
+/// that keeps all pixels' centres clear of its edges. When it does not, those pixels come
+/// after it, each from its own block alone, as do the ones along the outer edges, which
+/// nothing past them keeps from being drawn softened.
+fn spans(
+    (start, n, count): (i32, i32, i32),
+    inner: (i32, i32),
+    (scale, offset): (f32, f32),
+) -> Vec<Span> {
+    // Then no edge can be drawn softened either.
+    let on_pixels = scale == 1.0 && offset.fract() == 0.0;
+    let long = if on_pixels {
+        STRETCH
+    } else {
+        STRETCH.min((STRETCH_ZOOMED / scale) as i32)
+    };
+    let step = (long / n).max(1);
+    let (scale, offset) = (f64::from(scale), f64::from(offset));
+    let near = NEAR_EDGE * f64::from(n) * scale;
+    let place = |block: i32| (start + block * n) as f32;
+    let picture = |target: i32| ((f64::from(target) - offset) / scale) as f32;
+    // Where an edge is, counted from the centre of the target's first pixel; and the pixels
+    // whose centres are within `reach` of a place.
+    let at = |edge: i32| f64::from(start + edge * n) * scale + offset - 0.5;
+    let close = |at: f64, reach: f64| (at - reach).ceil() as i32..=(at + reach).floor() as i32;
     let mut out = Vec::new();
-    for row in (0..rows).step_by(step as usize) {
-        for col in (0..cols).step_by(step as usize) {
-            let place = |c0: i32, r0: i32, c1: i32, r1: i32| Rect {
-                left: dest.left + c0 * n,
-                top: dest.top + r0 * n,
-                right: dest.left + c1 * n,
-                bottom: dest.top + r1 * n,
+    for first in (0..count).step_by(step as usize) {
+        let end = (first + step).min(count);
+        let shown = |from: f32, to: f32| {
+            let from = from.max(place(first)).max(inner.0 as f32);
+            let to = to.min(place(end)).min(inner.1 as f32);
+            (from < to).then_some((from, to))
+        };
+        let Some(all) = shown(f32::MIN, f32::MAX) else {
+            continue;
+        };
+        let clear = [0.0, -1.001 * near, 1.001 * near].into_iter().find(|by| {
+            (first.max(1)..=end.min(count - 1)).all(|e| close(at(e) + by, near).is_empty())
+        });
+        let by = (clear.unwrap_or(0.0) / scale) as f32;
+        let (a, b) = ((first - 1).max(0), (end + 1).min(count));
+        out.push([all, (place(a) + by, place(b) + by), (a as f32, b as f32)]);
+        for edge in first..=end {
+            let reach = match (edge == 0 || edge == count, clear) {
+                (true, _) if !on_pixels => 0.5 + near,
+                (_, None) => near,
+                (_, Some(_)) => continue,
             };
-            let (c1, r1) = ((col + step).min(cols), (row + step).min(rows));
-            let Some(shown) = place(col, row, c1, r1).intersect(&inner) else {
-                continue;
-            };
-            let (c0, r0) = ((col - 1).max(0), (row - 1).max(0));
-            let (c1, r1) = ((c1 + 1).min(cols), (r1 + 1).min(rows));
-            let src = D2D_RECT_F {
-                left: c0 as f32,
-                top: r0 as f32,
-                right: c1 as f32,
-                bottom: r1 as f32,
-            };
-            out.push((shown, rect(RectF::from(place(c0, r0, c1, r1))), src));
+            for px in close(at(edge), reach) {
+                let block = (edge - i32::from(f64::from(px) < at(edge))).clamp(0, count - 1);
+                if let Some(shown) = shown(picture(px), picture(px + 1)) {
+                    let dest = (picture(px - 1), picture(px + 2));
+                    out.push([shown, dest, (block as f32, (block + 1) as f32)]);
+                }
+            }
         }
     }
     out
@@ -491,6 +549,7 @@ pub(crate) fn paint_obscured(
     let out = out.intersect(&paint_rect(b)?)?;
     let input = input_area(b, rect, out)?;
     let fx = p.effects()?;
+    p.settle_filtered()?;
     let made = match b.look {
         BlurLook::Blur => blurred(p, &fx, under, at, b, input, out, keep).map(|o| {
             o.map(|mut o| {
@@ -557,6 +616,51 @@ fn put_back(p: &mut Painter<'_>, fx: &Effects, own: ID2D1Bitmap1) {
     p.give_back(own);
 }
 
+/// The part of `fx.blur`'s output that `fx.enlarge` reads for the pixels `part` (counted
+/// from the first mean's block of side `n`), as `fx.enlarge`'s input from a cleared bitmap;
+/// and `part` counted from that bitmap's first block. `None` when it could not be made
+/// (reported by [`Painter::finish`]).
+///
+/// Read straight from the blur, a sample past what Direct2D works out of it comes from the
+/// rest of Direct2D's own temporary bitmap. Its software renderer does not clear that: now
+/// and then it held values that are not numbers, and the blur came out black there.
+fn blur_alone(
+    p: &mut Painter<'_>,
+    fx: &Effects,
+    n: i32,
+    part: Rect,
+) -> windows::core::Result<Option<Rect>> {
+    /// Blocks more each way than `part` lies on: `fx.enlarge` reads up to three of them, and
+    /// the blur's own last one may be wrong for the same reason.
+    const ROUND: i32 = 6;
+    let read = Rect {
+        left: part.left.div_euclid(n) - ROUND,
+        top: part.top.div_euclid(n) - ROUND,
+        right: (part.right - 1).div_euclid(n) + 1 + ROUND,
+        bottom: (part.bottom - 1).div_euclid(n) + 1 + ROUND,
+    };
+    let Some(own) = p.scratch_f16(read.size()) else {
+        return Ok(None);
+    };
+    // SAFETY: a plain call on a live effect.
+    let blur = unsafe { fx.blur.GetOutput()? };
+    // Not as [`draw_part`]: a part that begins outside the image is put down moved.
+    let drawn = p.offscreen(&own, out_origin(read), |p| {
+        p.clip(RectF::from(read), |p| {
+            let ctx = &p.target.res.ctx;
+            draw_image(ctx, &blur, Point { x: 0, y: 0 }, out_origin(read));
+        });
+    });
+    // Without the flush `fx.enlarge` reads the bitmap before the blur is in it.
+    // SAFETY: plain calls on a context that is drawing and on a live effect with a bitmap of
+    // its device, detached after the drawing.
+    unsafe {
+        p.target.res.ctx.Flush(None, None)?;
+        fx.enlarge.SetInput(0, &own, false);
+    }
+    Ok(drawn.then(|| part.translate(-read.left * n, -read.top * n)))
+}
+
 /// Blur `b` for the pixels `out`: the blocks of `input` (whole blocks of the picture's grid)
 /// averaged, those means blurred, then blown up smoothly to the blocks' size into `out`. Only the block means reach the result. With `keep` they are kept.
 #[allow(clippy::too_many_arguments, reason = "one blur's full description")]
@@ -611,10 +715,16 @@ fn blurred(
         fx.opaque.GetOutput()?
     };
     let used = out.size();
+    let part = out.translate(-from.x, -from.y);
+    let part = if p.target.dev.software {
+        blur_alone(p, fx, n, part)
+    } else {
+        Ok(Some(part))
+    };
     let bitmap = p.scratch(used);
-    let drawn = bitmap.as_ref().is_some_and(|bitmap| {
+    let read = part.as_ref().ok().copied().flatten();
+    let drawn = bitmap.as_ref().zip(read).is_some_and(|(bitmap, part)| {
         p.paint_bitmap(bitmap, Point { x: 0, y: 0 }, |ctx| {
-            let part = out.translate(-from.x, -from.y);
             draw_part(
                 ctx,
                 &image,
@@ -624,17 +734,20 @@ fn blurred(
             );
         })
     });
-    // SAFETY: detach the means so the effect graph does not keep the bitmap.
-    unsafe { fx.blur.SetInput(0, None::<&ID2D1Image>, false) };
+    // SAFETY: detach the bitmaps so the effect graph does not keep them.
+    unsafe {
+        fx.blur.SetInput(0, None::<&ID2D1Image>, false);
+        fx.enlarge.SetInput(0, None::<&ID2D1Image>, false);
+    }
     if keep.is_none() {
         p.give_back(means);
     }
     let Some(bitmap) = bitmap else {
-        return Ok(None);
+        return part.and(Ok(None));
     };
     if !drawn {
         p.give_back(bitmap);
-        return Ok(None);
+        return part.and(Ok(None));
     }
     Ok(Some(Obscured {
         bitmap,
@@ -1103,41 +1216,29 @@ impl Painter<'_> {
 
     /// [`Painter::draw_obscured`], a piece without its cuts.
     fn draw_whole(&mut self, o: &Obscured) {
+        if o.blocks {
+            return self.draw_blocks(o);
+        }
         let m = self.transform;
         let one_to_one = (m[0] - 1.0).abs() < 1e-6 && (m[3] - 1.0).abs() < 1e-6;
-        let mode: D2D1_INTERPOLATION_MODE = if o.blocks || one_to_one {
+        let mode: D2D1_INTERPOLATION_MODE = if one_to_one {
             D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
         } else {
             D2D1_INTERPOLATION_MODE_LINEAR
         };
-        let src = D2D_RECT_F {
+        let src = RectF {
             left: 0.0,
             top: 0.0,
             right: o.used.w as f32,
             bottom: o.used.h as f32,
         };
-        let dest = rect(RectF::from(o.dest));
         let bitmap = o.bitmap.clone();
         let inner = match o.feather {
             Some((b, _)) => o.shown.intersect(&b),
             None => Some(o.shown),
         };
-        let stretches = match inner {
-            Some(inner) if o.blocks => stretches(o.dest, o.used, inner),
-            Some(inner) => vec![(inner, dest, src)],
-            None => Vec::new(),
-        };
-        for (shown, dest, src) in stretches {
-            self.clip(RectF::from(shown), |p| {
-                // SAFETY: drawing a bitmap of this device, not the target, between BeginDraw
-                // and EndDraw.
-                unsafe {
-                    p.target
-                        .res
-                        .ctx
-                        .DrawBitmap(&bitmap, Some(&dest), 1.0, mode, Some(&src), None)
-                };
-            });
+        if let Some(inner) = inner {
+            self.draw_part_of(&bitmap, [inner.into(), o.dest.into(), src], mode);
         }
         if let Some((b, width)) = o.feather {
             let drawn = self.feather_band(o, b, width, mode);
@@ -1145,6 +1246,104 @@ impl Painter<'_> {
                 self.fail(win("render: blur feather")(e));
             }
         }
+    }
+
+    /// Draws the part `src` of `bitmap` into `dest`, clipped (aliased) to `shown`.
+    fn draw_part_of(
+        &mut self,
+        bitmap: &ID2D1Bitmap1,
+        [shown, dest, src]: [RectF; 3],
+        mode: D2D1_INTERPOLATION_MODE,
+    ) {
+        let (dest, src) = (rect(dest), rect(src));
+        self.clip(shown, |p| {
+            let ctx = &p.target.res.ctx;
+            // SAFETY: drawing a bitmap of this device, not the target, between BeginDraw and
+            // EndDraw.
+            unsafe { ctx.DrawBitmap(bitmap, Some(&dest), 1.0, mode, Some(&src), None) };
+        });
+    }
+
+    /// Draws a pixelation's result, one bitmap pixel a block, blown up to the blocks' size by
+    /// the drawings of [`spans`] each way. Where one drawing for each two of them would be
+    /// many, the rows of blocks are first blown up across, into a strip a pixel a block high
+    /// whose columns are the target's, and the strip is then blown up down: each target pixel
+    /// comes from the same block, with as many drawings as there are spans.
+    fn draw_blocks(&mut self, o: &Obscured) {
+        /// About how many drawings the strip costs.
+        const STRIP: usize = 16;
+        let (m, (w, h)) = (self.transform, (o.used.w as f32, o.used.h as f32));
+        let n = (o.dest.width() / o.used.w.max(1)).max(1) as i32;
+        let (dest, shown) = (o.dest, o.shown);
+        let across = (dest.left, n, w as i32);
+        let across = spans(across, (shown.left, shown.right), (m[0], m[4]));
+        let down = (dest.top, n, h as i32);
+        let down = spans(down, (shown.top, shown.bottom), (m[3], m[5]));
+        let both = |x: (f32, f32), y: (f32, f32)| RectF {
+            left: x.0,
+            top: y.0,
+            right: x.1,
+            bottom: y.1,
+        };
+        // The target's columns that show, and the shown part's edges counted from them.
+        let seen = self.seen();
+        let [from, to] = [shown.left, shown.right].map(|x| x as f32 * m[0] + m[4]);
+        let left = from.max(seen.left).floor();
+        let wide = to.min(seen.right).ceil() - left;
+        if wide < 1.0 {
+            return;
+        }
+        let strip = Size {
+            w: wide as u32,
+            h: o.used.h,
+        };
+        let few = across.len() * down.len() <= across.len() + down.len() + STRIP
+            || self.layers > 0
+            || strip.w > MAX_SIDE;
+        #[cfg(test)]
+        let few = self.target.res.scratch.by_strip.map_or(few, |strip| !strip);
+        self.target.res.scratch.blown_up += if few {
+            across.len() * down.len()
+        } else {
+            across.len() + down.len()
+        };
+        let mode = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
+        if few {
+            for y in &down {
+                for x in &across {
+                    self.draw_part_of(&o.bitmap, [0, 1, 2].map(|i| both(x[i], y[i])), mode);
+                }
+            }
+            return;
+        }
+        let Some(bitmap) = self.scratch(strip) else {
+            return;
+        };
+        let drawn = self.offscreen(&bitmap, Point { x: 0, y: 0 }, |p| {
+            p.set_transform([m[0], 0.0, 0.0, 1.0, m[4] - left, 0.0]);
+            // A pixel further than what shows: which pixel is the outermost is decided once,
+            // when the strip is drawn. The sums round otherwise here than there.
+            let (first, last, px) = (shown.left as f32, shown.right as f32, 1.0 / m[0]);
+            for &[(a, b), dest, src] in &across {
+                let a = if a == first { a - px } else { a };
+                let b = if b == last { b + px } else { b };
+                p.draw_part_of(
+                    &o.bitmap,
+                    [(a, b), dest, src].map(|x| both(x, (0.0, h))),
+                    mode,
+                );
+            }
+        });
+        if drawn {
+            self.set_transform([1.0, 0.0, 0.0, m[3], left, m[5]]);
+            let whole = (0.0, wide);
+            for &[shown, dest, src] in &down {
+                let shown = both((from - left, to - left), shown);
+                self.draw_part_of(&bitmap, [shown, both(whole, dest), both(whole, src)], mode);
+            }
+            self.set_transform(m);
+        }
+        self.give_back(bitmap);
     }
 
     /// The feather band of `o` around its box `b`, `width` wide: the blurred result laid
@@ -1545,6 +1744,11 @@ impl Painter<'_> {
         }
     }
 
+    /// Lets go of the block means kept, and of the pictures they are of.
+    pub(crate) fn drop_means(&mut self) {
+        self.target.res.scratch.means.clear();
+    }
+
     /// The kept result of the blur `key` over `under`, if it shows at least `out` (picture
     /// pixels): to draw showing `out`. A result's pixels do not depend on the part asked
     /// for (inputs are aligned, [`input_area`]), so a kept one serves any part inside it.
@@ -1619,6 +1823,28 @@ impl Painter<'_> {
             };
             if let Some(i) = (0..free.len()).min_by_key(|&i| area(&free[i])) {
                 free.swap_remove(i);
+            }
+        }
+    }
+
+    /// Has Direct2D draw what waits in its batch if a picture scaled by the high-quality
+    /// filter may be among it: before a blur is worked out, once a painting and not for each
+    /// blur. `None` when it could not (reported by [`Painter::finish`]).
+    ///
+    /// With a small picture scaled down so still waiting, the first pixelation worked out
+    /// after it came out black, on graphics cards and on the software renderer. It never did
+    /// with the picture scaled another way, or once that was drawn. What goes wrong inside
+    /// Direct2D isn't known; both drawings need temporary bitmaps of its own.
+    fn settle_filtered(&mut self) -> Option<()> {
+        if !std::mem::take(&mut self.filtered) {
+            return Some(());
+        }
+        // SAFETY: a plain call on a context that is drawing.
+        match unsafe { self.target.res.ctx.Flush(None, None) } {
+            Ok(()) => Some(()),
+            Err(e) => {
+                self.fail(win("render: Flush")(e));
+                None
             }
         }
     }

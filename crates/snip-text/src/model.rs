@@ -96,21 +96,43 @@ const BEFORE_GAP: f32 = 0.5;
 /// What addresses are held together by.
 const HOLDS: &str = ":/.-_?=&@#%+~";
 
+/// Whether `s`, in small letters, begins with a link's `http://` or `https://` as the
+/// recogniser often misreads it: a colon with more punctuation or a host right behind it, or
+/// two slashes ("https:/[example.com", "https:Vexample.com", "https-//example.com"). What
+/// stands in ordinary text is none: "HTTP/1.1", "http(s)", "http_proxy", "http:80".
+fn has_misread_scheme(s: &str) -> bool {
+    let s = s.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let Some(s) = s.strip_prefix("http") else {
+        return false;
+    };
+    let s = s.strip_prefix('s').unwrap_or(s);
+    let (marks, host) = s.split_at(s.find(char::is_alphanumeric).unwrap_or(s.len()));
+    let colon = match marks.strip_prefix([':', ';']) {
+        Some("") => host.starts_with(char::is_alphabetic) && host.contains('.'),
+        Some(more) => !more.starts_with(':') && !host.is_empty(),
+        None => false,
+    };
+    colon || marks.contains("//") && !host.is_empty()
+}
+
 /// Whether `s`, a word or the pieces of one, reads as an address: a link with its scheme or
-/// `www.`, an email address, or a host with a path.
-fn is_address(s: &str) -> bool {
+/// `www.`, an email address, or a host with a path; with `misread` also a link whose scheme the
+/// recogniser misread.
+fn is_address(s: &str, misread: bool) -> bool {
     let s = s.to_ascii_lowercase();
     let host = |h: &str| {
         let end = h.split(':').next().and_then(|h| h.rsplit_once('.'));
         end.is_some_and(|(_, e)| e.len() > 1 && e.chars().all(|c| c.is_ascii_alphabetic()))
     };
     s.contains("://")
+        || misread && has_misread_scheme(&s)
         || s.contains("www.")
         || s.contains('@')
         || s.split_once('/').is_some_and(|(h, _)| host(h))
 }
 
-/// Whether address `s` is there from its beginning: nothing before it belongs to it.
+/// Whether address `s` is there from its beginning: nothing before it belongs to it. Only a
+/// scheme read right counts: a wrong yes would leave a part of an address uncovered.
 fn begins(s: &str) -> bool {
     let s = s.trim_start_matches(|c: char| !c.is_alphanumeric());
     let scheme = s.split_once("://").map(|(scheme, _)| scheme);
@@ -128,8 +150,8 @@ fn is_part(w: &Word) -> bool {
 /// Which of the `words` of a line are one piece with the word after them: pieces of the same
 /// link, address or number the recogniser took apart, by the gaps between them. With `rest`
 /// the first word goes on with an address of the line before. And where the address begins
-/// that the line ends in.
-fn joined_words(words: &[Word], rest: bool) -> (Vec<bool>, Option<f32>) {
+/// that the line ends in. `misread` as for [`is_address`].
+fn joined_words(words: &[Word], rest: bool, misread: bool) -> (Vec<bool>, Option<f32>) {
     let tallest = tallest(words);
     let near = |i: usize, most: f32| {
         let gap = words[i + 1].rect.left - words[i].rect.right;
@@ -154,7 +176,7 @@ fn joined_words(words: &[Word], rest: bool) -> (Vec<bool>, Option<f32>) {
     while from < words.len() {
         let to = (from..last).find(|&i| !joined[i]).unwrap_or(last);
         let text: String = words[from..=to].iter().map(|w| w.text.as_str()).collect();
-        if is_address(&text) || rest && from == 0 {
+        if is_address(&text, misread) || rest && from == 0 {
             let mut i = to;
             while i < last && (i == to && near(i, LINK_GAP) || more(i, LINK_GAP, &joined)) {
                 joined[i] = true;
@@ -207,8 +229,15 @@ impl<'a> Row<'a> {
 /// `from`, goes on in: the next one of its column, beginning under the row's beginning or the
 /// address's (or both rows in the middle), unless its first word had found room behind the
 /// address, as wide as the rows round there are, or begins an address of its own. No row is
-/// next to one that begins `reach` away.
-fn goes_on(rows: &[Row<'_>], reach: f32, at: usize, from: f32) -> Option<usize> {
+/// next to one that begins `reach` away. With `misread` ([`is_address`]) row `at` may also end
+/// in what is no address by itself (`half`: "anna.smith-"): the next one has to read as one.
+fn goes_on(
+    rows: &[Row<'_>],
+    reach: f32,
+    at: usize,
+    (from, half): (f32, bool),
+    misread: bool,
+) -> Option<usize> {
     let next = |a: usize, b: usize, from: f32| {
         let (p, q) = (&rows[a].rect, &rows[b].rect);
         let tall = rows[a].tall.max(rows[b].tall);
@@ -224,11 +253,18 @@ fn goes_on(rows: &[Row<'_>], reach: f32, at: usize, from: f32) -> Option<usize> 
     };
     let to = after(at, from)?;
     let words = rows[to].words;
-    let (joined, _) = joined_words(words, false);
+    let (joined, _) = joined_words(words, false, misread);
     let first = &words[..=joined.iter().take_while(|j| **j).count()];
     let text: String = first.iter().map(|w| w.text.as_str()).collect();
     let email = |w: &Word| w.text.contains('@');
-    if begins(&text) || rows[at].words.iter().any(email) && first.iter().any(email) {
+    let mut ending = rows[at]
+        .words
+        .iter()
+        .filter(|w| !half || w.rect.left >= from);
+    if half && !is_address(&text, misread)
+        || begins(&text)
+        || ending.any(email) && first.iter().any(email)
+    {
         return None;
     }
     let mut above = (0..at).rev().take_while(|&b| close(at, b));
@@ -257,22 +293,33 @@ pub(crate) fn hidden_words(lines: &[Line], redacted: &[RectF]) -> Vec<Vec<bool>>
         .map(|r| r.rect.bottom - r.rect.top)
         .fold(0.0, f32::max)
         * 2.5;
-    let mut rest = vec![false; rows.len()];
     let mut joins = Vec::new();
-    for (at, row) in rows.iter().enumerate() {
-        let (joined, ends) = joined_words(row.words, rest[at]);
-        let pairs = joined.iter().enumerate().filter(|(_, j)| **j);
-        joins.extend(pairs.map(|(i, _)| ((row.line, i), (row.line, i + 1))));
-        if let Some(to) = ends.and_then(|from| goes_on(&rows, reach, at, from)) {
-            rest[to] = true;
-            joins.push(((row.line, joined.len()), (rows[to].line, 0)));
+    // As the text reads, and then with addresses the recogniser misread: these only ever hide
+    // more, whatever they change in the words round them.
+    for misread in [false, true] {
+        let mut rest = vec![false; rows.len()];
+        for (at, row) in rows.iter().enumerate() {
+            let (joined, ends) = joined_words(row.words, rest[at], misread);
+            let pairs = joined.iter().enumerate().filter(|(_, j)| **j);
+            joins.extend(pairs.map(|(i, _)| ((at, i), (at, i + 1))));
+            // A line may break inside an address before the part that shows it to be one.
+            let begun = joined.iter().rposition(|j| !j).map_or(0, |i| i + 1);
+            let held = misread && row.words[joined.len()].text.ends_with(['-', '_', '+', '/']);
+            let half = held.then(|| (row.words[begun].rect.left, true));
+            let ends = ends.map(|from| (from, false)).or(half);
+            if let Some(to) = ends.and_then(|ends| goes_on(&rows, reach, at, ends, misread)) {
+                rest[to] = true;
+                joins.push(((at, joined.len()), (to, 0)));
+            }
         }
     }
+    // In the order of the text: hidden spreads down through one join after the other, then up.
+    joins.sort_unstable();
     for &((a, i), (b, j)) in &joins {
-        hidden[b][j] |= hidden[a][i];
+        hidden[rows[b].line][j] |= hidden[rows[a].line][i];
     }
     for &((a, i), (b, j)) in joins.iter().rev() {
-        hidden[a][i] |= hidden[b][j];
+        hidden[rows[a].line][i] |= hidden[rows[b].line][j];
     }
     hidden
 }
@@ -546,6 +593,150 @@ mod tests {
             let r = paragraph(lines);
             let text = crate::all_text(&r, &[r.lines[1].words[0].rect]);
             assert!(!text.contains("example"), "{text:?}");
+        }
+    }
+
+    /// An email address that breaks at its hyphen, and a link whose `://` was misread, are
+    /// hidden whole whichever line is covered. Where the next line is no address, a hyphen
+    /// joins nothing.
+    #[test]
+    fn an_address_that_does_not_read_as_one_in_its_first_line_is_hidden_whole() {
+        let cases: [&[Placed<'_>]; 5] = [
+            &[
+                (0.0, &[("Write", 40.0), ("to", 12.0), ("anna.smith-", 80.0)]),
+                (0.0, &[("jones@example.com", 130.0), ("or", 12.0)]),
+            ],
+            &[
+                (
+                    0.0,
+                    &[
+                        ("From", 40.0),
+                        ("me@example.org,", 110.0),
+                        ("copy", 40.0),
+                        ("to", 12.0),
+                        ("anna.smith-", 80.0),
+                    ],
+                ),
+                (0.0, &[("jones@example.com", 130.0), ("or", 12.0)]),
+            ],
+            &[
+                (0.0, &[("See", 20.0), ("https:/[example.com/", 160.0)]),
+                (0.0, &[("reset?code=482139", 130.0), ("or", 12.0)]),
+            ],
+            &[
+                (0.0, &[("See", 20.0), ("https:\"example.com/", 160.0)]),
+                (0.0, &[("reset?code=482139", 130.0), ("or", 12.0)]),
+            ],
+            &[
+                (0.0, &[("See", 20.0), ("http;//example.com/", 160.0)]),
+                (0.0, &[("reset?code=482139", 130.0), ("or", 12.0)]),
+            ],
+        ];
+        for lines in cases {
+            let r = paragraph(lines);
+            for at in [r.lines[0].words.len() - 1, r.lines[0].words.len()] {
+                let line = usize::from(at == r.lines[0].words.len());
+                let word = if line == 0 { at } else { 0 };
+                let text = crate::all_text(&r, &[r.lines[line].words[word].rect]);
+                let shown = ["smith", "jones", "example.com", "482139"];
+                assert!(!shown.iter().any(|s| text.contains(s)), "{text:?}");
+            }
+        }
+        let r = paragraph(&[
+            (0.0, &[("a", 10.0), ("well-", 150.0)]),
+            (
+                0.0,
+                &[("known", 60.0), ("HTTP-Server", 80.0), ("https,", 40.0)],
+            ),
+        ]);
+        let over = |line: usize, word: usize| {
+            let text = crate::all_text(&r, &[r.lines[line].words[word].rect]);
+            text.replace("\r\n", " ")
+        };
+        assert_eq!(over(0, 1), "a [REDACTED] known HTTP-Server https,");
+        assert_eq!(over(1, 0), "a well- [REDACTED] HTTP-Server https,");
+        assert_eq!(over(1, 1), "a well- known [REDACTED] https,");
+        assert_eq!(over(1, 2), "a well- known HTTP-Server [REDACTED]");
+    }
+
+    /// An address goes on over a line's end into what only looks like a link's beginning, and
+    /// takes the piece before one with it.
+    #[test]
+    fn a_part_of_an_address_that_begins_with_http_is_hidden_with_it() {
+        for next in [
+            "http_redirect=1&token=SECRET",
+            "https_only=true&code=SECRET",
+            "http/callback?secret=SECRET",
+            "https.verify?key=SECRET",
+            "https:/[SECRET.example",
+        ] {
+            let r = paragraph(&[
+                (
+                    0.0,
+                    &[("See", 20.0), ("https://example.com/auth?next=", 190.0)],
+                ),
+                (0.0, &[(next, 180.0), ("now", 20.0)]),
+            ]);
+            let text = crate::all_text(&r, &[r.lines[0].words[1].rect]);
+            assert!(!text.contains("SECRET"), "{text:?}");
+            let text = crate::all_text(&r, &[r.lines[1].words[0].rect]);
+            assert!(!text.contains("example"), "{text:?}");
+        }
+        let r = spaced(&[("anna", 40.0, 5.0), ("http_user@example.com", 150.0, 20.0)]);
+        assert_eq!(copied(&r, 0), "[REDACTED]");
+        assert_eq!(copied(&r, 1), "[REDACTED]");
+    }
+
+    /// A misread address further on in the next line takes nothing away from what is hidden
+    /// without it, here by looking like a second email address.
+    #[test]
+    fn a_misread_address_only_adds_to_what_is_hidden() {
+        let mut r = paragraph(&[
+            (0.0, &[("Write", 40.0), ("anna@example.com", 260.0)]),
+            (
+                0.0,
+                &[
+                    ("&token=SECRET", 100.0),
+                    ("https;//example.org", 120.0),
+                    ("bo@example.net", 90.0),
+                ],
+            ),
+        ]);
+        r.lines[1].words[2].rect.left += 3.0;
+        let text = crate::all_text(&r, &[r.lines[0].words[1].rect]);
+        assert!(!text.contains("SECRET"), "{text:?}");
+        let text = crate::all_text(&r, &[r.lines[1].words[0].rect]);
+        assert!(!text.contains("anna"), "{text:?}");
+    }
+
+    /// What has "http" in it and is no link is a word like others: covered, it hides nothing
+    /// beside it or in the next line, and nothing beside it hides it.
+    #[test]
+    fn ordinary_words_with_http_in_them_are_no_addresses() {
+        for word in [
+            "HTTP/1.1",
+            "HTTP/2",
+            "http(s)",
+            "HTTP's",
+            "http_proxy",
+            "http.server",
+            "http::StatusCode",
+            "http:80",
+            "http,https",
+            "http+tls",
+            "\"http\":80",
+            "HTTP:",
+        ] {
+            let r = paragraph(&[
+                (0.0, &[("Enable", 60.0), (word, 80.0)]),
+                (0.0, &[("requests", 70.0), ("today", 50.0)]),
+            ]);
+            let over = |line: usize, at: usize| {
+                crate::all_text(&r, &[r.lines[line].words[at].rect]).replace("\r\n", " ")
+            };
+            assert_eq!(over(0, 0), format!("[REDACTED] {word} requests today"));
+            assert_eq!(over(0, 1), "Enable [REDACTED] requests today");
+            assert_eq!(over(1, 0), format!("Enable {word} [REDACTED] today"));
         }
     }
 

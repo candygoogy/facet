@@ -9,7 +9,7 @@ use snip_draw::{
 };
 use snip_geometry::{Bitmap, Point, PointF, Rect, RectF, Region, Size};
 use snip_render::{
-    Backend, Renderer, ViewTransform, assert_picture, flatten, paint_document,
+    Backend, Backing, Renderer, ViewTransform, assert_picture, flatten, paint_document,
     paint_selection_frame,
 };
 
@@ -446,6 +446,75 @@ fn zooming_within_a_power_of_two_keeps_the_ink_chunks() {
     assert_eq!(at(&mut t, 1.8), 2 * chunks, "made again at 1.8");
 }
 
+/// A frame that follows a zoom past a power of two makes only the few chunks it is told to
+/// and draws the others as it kept them; once none stands in, the pixels are those of a
+/// target that never saw another scale. Counted, not timed: all made in one frame, 100
+/// chunks held the window's thread for 30 ms.
+#[test]
+fn a_zoom_past_a_power_of_two_makes_a_few_ink_chunks_a_frame() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 400, h: 300 };
+    let wave = |k: usize| {
+        let at = |i: usize| {
+            let a = i as f32 * 0.12;
+            p(10.0 + i as f32 * 0.7, 8.0 + k as f32 * 6.0 + 5.0 * a.sin())
+        };
+        stroke((0..150).map(at).collect(), RED, 3.0, k % 3 == 1)
+    };
+    let mut d = doc(size, (0..20).map(wave).collect());
+    let paint_at = |t: &mut snip_render::Target, d: &Document, scale: f32| {
+        let mut pt = t.begin().unwrap();
+        pt.clear(WHITE);
+        let offset = p(0.0, 0.0);
+        paint_document(
+            &mut pt,
+            None,
+            d,
+            None,
+            None,
+            ViewTransform { scale, offset },
+        );
+        pt.finish().unwrap();
+        t.ink_chunk_counts().0
+    };
+    let mut t = r.offscreen(size).unwrap();
+    let mut made = paint_at(&mut t, &d, 2.0);
+    let chunks = made;
+    assert!(chunks >= 20, "{chunks} chunks");
+    // A blur whose result is kept: what it reads must not be a stand-in.
+    d.add(Object::Blur(Blur {
+        rect: RectF {
+            left: 20.0,
+            top: 20.0,
+            right: 60.0,
+            bottom: 50.0,
+        },
+        look: BlurLook::Blur,
+        strength: 3,
+    }));
+    paint_at(&mut t, &d, 2.0);
+    made = t.ink_chunk_counts().0;
+    let mut frames = 0;
+    loop {
+        t.limit_ink(Some(3));
+        let now = paint_at(&mut t, &d, 2.2);
+        assert!(now - made <= 3, "frame {frames} made {}", now - made);
+        made = now;
+        frames += 1;
+        if !t.ink_stood_in() {
+            break;
+        }
+        assert!(frames <= chunks, "never done");
+    }
+    assert_eq!(frames, chunks.div_ceil(3), "as few frames as that takes");
+    let mut fresh = r.offscreen(size).unwrap();
+    paint_at(&mut fresh, &d, 2.2);
+    assert!(
+        t.read_back().unwrap() == fresh.read_back().unwrap(),
+        "not the pixels of ink made for this scale"
+    );
+}
+
 #[test]
 fn a_drawn_stroke_s_points_are_read_once_however_often_it_is_painted() {
     // A frame's cost does not grow with the points drawn.
@@ -567,6 +636,109 @@ fn partial_paint_matches_full_paint() {
             "{tool:?}: {} pixels differ from the whole painting, first {:?}",
             diffs.len(),
             &diffs[..diffs.len().min(6)]
+        );
+    }
+}
+
+/// An undo or redo repaints what its step drew and the blurs that show it, not the whole
+/// picture: painted over the frame before, those parts give the whole painting's pixels, and
+/// strokes elsewhere are not drawn. Counted, not timed: redrawing 200 strokes for one small
+/// blur undone took about 30 ms when the graphics driver had to make room for them.
+#[test]
+fn undo_and_redo_repaint_only_what_their_step_changed() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 640, h: 400 };
+    let mut picture = Bitmap::new(size);
+    for (i, px) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let (x, y) = (i as u32 % size.w, i as u32 / size.w);
+        *px = [(x * 7) as u8, (y * 5) as u8, (x * y) as u8, 255];
+    }
+    let image = r.image(&picture).unwrap();
+    let show = |pt: &mut snip_render::Painter<'_>, d: &Document, area: RectF| {
+        pt.clip(area, |pt| {
+            let all = Rect {
+                left: 0,
+                top: 0,
+                right: size.w as i32,
+                bottom: size.h as i32,
+            };
+            pt.bitmap(&image, all, RectF::from(all));
+            let backing = Backing {
+                image: &image,
+                origin: Point { x: 0, y: 0 },
+            };
+            paint_document(pt, Some(&backing), d, None, None, ViewTransform::IDENTITY);
+        });
+    };
+    let everything = RectF {
+        left: 0.0,
+        top: 0.0,
+        right: size.w as f32,
+        bottom: size.h as f32,
+    };
+    let line = |x: f32, y: f32| stroke(zigzag(x, y, 40, 3.0, 12.0), RED, 4.0, false);
+    let blur = |look, x: f32, y: f32| {
+        Object::Blur(Blur {
+            rect: RectF {
+                left: x,
+                top: y,
+                right: x + 90.0,
+                bottom: y + 50.0,
+            },
+            look,
+            strength: 5,
+        })
+    };
+    // Far from every step below: never to be drawn again.
+    let far: Vec<Object> = (0..12)
+        .map(|i| line(500.0, 20.0 + i as f32 * 30.0))
+        .collect();
+    let mut d = doc(size, far);
+    let under = d.add(line(30.0, 40.0));
+    let front = d.add(blur(BlurLook::Blur, 60.0, 30.0));
+    d.add(blur(BlurLook::Pixelate, 130.0, 50.0));
+    d.replace(under, line(40.0, 60.0));
+    d.reorder(front, true);
+    let two = d.add_many([line(20.0, 200.0), line(200.0, 300.0)]);
+    d.remove(under);
+    d.remove_many(&two);
+    let steps = 8;
+
+    let mut tools = ToolState::new(default_style());
+    let mut t = r.offscreen(size).unwrap();
+    let mut pt = t.begin().unwrap();
+    show(&mut pt, &d, everything);
+    pt.finish().unwrap();
+    for (k, back) in std::iter::repeat_n(true, steps)
+        .chain(std::iter::repeat_n(false, steps))
+        .enumerate()
+    {
+        let effect = if back {
+            tools.undo(&mut d)
+        } else {
+            tools.redo(&mut d)
+        };
+        assert_eq!(effect, snip_draw::Effect::Changed, "step {k}");
+        let parts: Vec<RectF> = tools
+            .changed_areas()
+            .map(|a| RectF::from(ViewTransform::IDENTITY.to_target(a)))
+            .collect();
+        let before = t.ink_chunk_counts().1;
+        for part in parts {
+            assert!(part.right < 480.0, "step {k} repaints {part:?}");
+            let mut pt = t.begin().unwrap();
+            show(&mut pt, &d, part);
+            pt.finish().unwrap();
+        }
+        let drawn = t.ink_chunk_counts().1 - before;
+        assert!(drawn <= 8, "step {k} drew {drawn} chunks");
+        let mut whole = r.offscreen(size).unwrap();
+        let mut pt = whole.begin().unwrap();
+        show(&mut pt, &d, everything);
+        pt.finish().unwrap();
+        assert!(
+            t.read_back().unwrap() == whole.read_back().unwrap(),
+            "step {k}: its parts do not give the whole painting"
         );
     }
 }

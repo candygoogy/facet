@@ -483,6 +483,43 @@ fn a_step_after_playing_and_pausing_shows_the_next_frame() {
     );
 }
 
+/// Paused from playing, every picture the player gives is the frame it says, and it stays put:
+/// the clip window's desktop test found the picture one frame ahead of the playhead
+/// (2026-12-24), for half a second after about every second pause.
+#[test]
+#[ignore = "media: needs the GPU's video engine"]
+fn a_pause_never_shows_another_frame_than_it_says() {
+    let device = GraphicsDevice::new().unwrap();
+    let clip = make_clip(&device, true);
+    let mut wrong = Vec::new();
+    for run in 0..12 {
+        let mut p = Player::open(&clip.0, &device).unwrap();
+        p.set_muted(true);
+        let first = counter(&device, &next_frame(&mut p));
+        p.play();
+        // A different moment of a frame each time.
+        pump(&mut p, &device, Duration::from_millis(300 + run * 3), first);
+        p.pause();
+        let paused = Instant::now();
+        while paused.elapsed() < Duration::from_millis(700) {
+            if let Some(t) = p.frame() {
+                let t = t.clone();
+                let (picture, says) = (counter(&device, &t), p.frame_shown());
+                if picture != says {
+                    wrong.push((run, paused.elapsed().as_millis(), picture, says));
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(p.frame_shown(), Some(p.position_frame()), "run {run}");
+        assert!(!p.frame_is_provisional(), "run {run}: not settled");
+    }
+    assert!(
+        wrong.is_empty(),
+        "(run, ms after the pause, picture, the frame it was given as): {wrong:?}"
+    );
+}
+
 #[test]
 #[ignore = "media: needs the GPU's video engine"]
 fn open_isolated_delivers_frames_to_separate_display_device() {

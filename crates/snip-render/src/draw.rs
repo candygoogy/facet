@@ -255,6 +255,10 @@ pub(crate) fn paint_objects(
         |p: &mut Painter<'_>, d: Drawn<'_>| cull.is_none_or(|a| touches(bounds_of(p, d), a));
     let shown = shown_blurs(p, objects);
     if shown.is_empty() {
+        // The last blur is gone: so are the averages of the picture, and the hold on it.
+        if !objects.iter().any(|d| matches!(d.object, Object::Blur(_))) {
+            p.drop_means();
+        }
         for &d in objects {
             if reaches(p, d) {
                 paint_in_picture(p, d);
@@ -503,7 +507,10 @@ fn with_under(
         x: area.left,
         y: area.top,
     };
-    p.offscreen(&bitmap, at, |p| paint(p, &under, at));
+    // A blur's result is kept, so what it reads is exact.
+    p.exact_ink(|p| {
+        p.offscreen(&bitmap, at, |p| paint(p, &under, at));
+    });
     p.give_back(bitmap);
 }
 
@@ -1223,7 +1230,7 @@ fn paint_in_picture(p: &mut Painter<'_>, d: Drawn<'_>) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use crate::renderer::{Backend, Renderer};
+    use crate::renderer::{Backend, Renderer, Target};
     use snip_draw::{Blur, BlurLook, Stroke};
     use snip_geometry::{Bitmap, Size};
 
@@ -1666,6 +1673,217 @@ mod tests {
         assert!((0..20).all(|y| frame.pixel(100, y) == Some([0; 4])));
     }
 
+    /// A pixelation over a 4K view takes few drawings at any zoom.
+    #[test]
+    fn a_zoomed_pixelation_takes_few_drawings() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let size = Size { w: 3840, h: 2160 };
+        let bg = Bitmap::new(size);
+        let image = r.image(&bg).unwrap();
+        let backing = Backing {
+            image: &image,
+            origin: Point { x: 0, y: 0 },
+        };
+        let mut target = r.offscreen(size).unwrap();
+        for strength in [1, 6, 10] {
+            let mut doc = Document::new(size);
+            doc.add(Object::Blur(Blur {
+                rect: RectF {
+                    left: 21.0,
+                    top: 40.0,
+                    right: 3820.0,
+                    bottom: 2140.0,
+                },
+                look: BlurLook::Pixelate,
+                strength,
+            }));
+            for (zoom, most) in [
+                (1.0, 12),
+                (0.637, 120),
+                (1.01, 120),
+                (1.33, 120),
+                (2.5, 120),
+                (4.0, 120),
+                (8.0, 120),
+            ] {
+                let part = if zoom == 1.0 { 0.0 } else { 0.13 };
+                let view = ViewTransform {
+                    scale: zoom,
+                    offset: PointF { x: part, y: part },
+                };
+                let before = target.res.scratch.blown_up();
+                let mut p = target.begin().unwrap();
+                paint_document(&mut p, Some(&backing), &doc, None, None, view);
+                p.finish().unwrap();
+                let drawings = target.res.scratch.blown_up() - before;
+                assert!(
+                    (1..=most).contains(&drawings),
+                    "strength {strength} at {zoom}: {drawings} drawings"
+                );
+            }
+        }
+    }
+
+    /// `doc` painted with its pixelations by way of the strip, and with a drawing for each two
+    /// spans.
+    fn both_ways(
+        target: &mut Target,
+        image: &Image,
+        doc: &Document,
+        v: ViewTransform,
+    ) -> [Bitmap; 2] {
+        let backing = Backing {
+            image,
+            origin: Point { x: 0, y: 0 },
+        };
+        [true, false].map(|strip| {
+            target.res.scratch.by_strip = Some(strip);
+            let mut p = target.begin().unwrap();
+            p.clear([0, 0, 0, 255]);
+            let size = image.size();
+            let to = RectF {
+                left: v.offset.x,
+                top: v.offset.y,
+                right: v.offset.x + size.w as f32 * v.scale,
+                bottom: v.offset.y + size.h as f32 * v.scale,
+            };
+            let all = Rect {
+                left: 0,
+                top: 0,
+                right: size.w as i32,
+                bottom: size.h as i32,
+            };
+            p.bitmap_quick(image, all, to);
+            paint_document(&mut p, Some(&backing), doc, None, None, v);
+            p.finish().unwrap();
+            target.read_back().unwrap()
+        })
+    }
+
+    /// The first pixel two paintings of one size differ in.
+    fn first_difference([a, b]: &[Bitmap; 2]) -> Option<usize> {
+        let (a, b) = (a.bgra.as_chunks::<4>().0, b.bgra.as_chunks::<4>().0);
+        a.iter().zip(b).position(|(a, b)| a != b)
+    }
+
+    /// A pixelation's outer column is covered where the box's edge falls on the middle of a
+    /// pixel, at a place where rounding once left the picture there.
+    #[test]
+    fn a_pixelations_outer_column_is_covered_at_a_zoom() {
+        let size = Size { w: 2200, h: 1400 };
+        let mut picture = Bitmap::new(size);
+        for (i, px) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i as u32 % size.w, i as u32 / size.w);
+            let inside = (21..621).contains(&x) && (20..1320).contains(&y);
+            let edge = inside && (x == 21 || x == 620 || y == 20 || y == 1319);
+            *px = match (inside, edge) {
+                (_, true) => [0, 0, 255, 255],
+                (true, _) => [20, 20, 20, 255],
+                _ => [255, 0, 0, 255],
+            };
+        }
+        let mut doc = Document::new(size);
+        doc.add(pixelate((21.0, 20.0, 621.0, 1320.0), 1));
+        for backend in [Backend::Hardware, Backend::Software] {
+            let r = Renderer::new(backend).unwrap();
+            let image = r.image(&picture).unwrap();
+            let mut target = r.offscreen(Size { w: 2000, h: 1200 }).unwrap();
+            for (left, column) in [(472.57, 500usize), (972.57, 1000)] {
+                let view = ViewTransform {
+                    scale: 1.33,
+                    offset: PointF { x: left, y: 0.13 },
+                };
+                let ways = both_ways(&mut target, &image, &doc, view);
+                // The blocks' means are nearly the box's dark inside; the picture there is a
+                // red line half covered by blue.
+                for y in 27..1200usize {
+                    let px = &ways[0].bgra[(y * 2000 + column) * 4..][..3];
+                    let dark = px.iter().all(|c| *c < 60);
+                    assert!(dark, "{backend:?} at {left}: {px:?} at {column},{y}");
+                }
+                assert_eq!(first_difference(&ways), None, "{backend:?} at {left}");
+            }
+        }
+    }
+
+    /// The strip shows what a drawing for each two spans shows, to the last pixel, wherever
+    /// the box's edges fall: on the middle of a pixel, a rounding beside it, and anywhere.
+    #[test]
+    fn a_pixelation_by_way_of_the_strip_is_as_drawn_directly() {
+        let size = Size { w: 640, h: 130 };
+        let mut picture = Bitmap::new(size);
+        for (i, px) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i as u32 % size.w, i as u32 / size.w);
+            let white = ((x + y) % 2) as u8 * 200;
+            *px = [white + (y / 3) as u8, white + (x / 12) as u8, white, 255];
+        }
+        let (across, down) = ([21.0f32, 621.0], [20.0f32, 116.0]);
+        let view = Size { w: 1100, h: 260 };
+        let mut views = Vec::new();
+        for scale in [0.37f32, 0.637, 1.0, 1.01, 1.33, 1.5, 2.7, 4.0, 7.9] {
+            for (at, pixel) in [3.0f32, 130.0, 500.0, 1000.0].into_iter().enumerate() {
+                for edge in 0..2 {
+                    for ulps in -2..=2 {
+                        let put = |pixel: f32, edge: f32| {
+                            let offset = pixel + 0.5 - edge * scale;
+                            f32::from_bits(offset.to_bits().wrapping_add_signed(ulps))
+                        };
+                        let row = [2.0, 60.0, 130.0, 250.0][at];
+                        let offset = PointF {
+                            x: put(pixel, across[edge]),
+                            y: put(row, down[edge]),
+                        };
+                        views.push(ViewTransform { scale, offset });
+                    }
+                }
+            }
+        }
+        // A fixed run of pseudo-random numbers in 0..1.
+        let mut seed = 0x9e37_79b9_u32;
+        let mut any = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as f32 / 16_777_216.0
+        };
+        for _ in 0..200 {
+            let scale = 0.2 + 7.8 * any() * any();
+            let offset = PointF {
+                x: 1100.0 * any() - 300.0 * scale * any(),
+                y: 260.0 * any() - 60.0 * scale * any(),
+            };
+            views.push(ViewTransform { scale, offset });
+        }
+        for backend in [Backend::Hardware, Backend::Software] {
+            let r = Renderer::new(backend).unwrap();
+            let image = r.image(&picture).unwrap();
+            let mut target = r.offscreen(view).unwrap();
+            let docs = [1, 10].map(|strength| {
+                let mut doc = Document::new(size);
+                doc.add(pixelate((across[0], down[0], across[1], down[1]), strength));
+                doc
+            });
+            for (v, doc) in views.iter().zip(docs.iter().cycle()) {
+                let differs = first_difference(&both_ways(&mut target, &image, doc, *v));
+                let at = differs.map(|i| (i % view.w as usize, i / view.w as usize));
+                assert_eq!(at, None, "{backend:?} at {v:?}");
+            }
+        }
+    }
+
+    fn pixelate((left, top, right, bottom): (f32, f32, f32, f32), strength: u8) -> Object {
+        Object::Blur(Blur {
+            rect: RectF {
+                left,
+                top,
+                right,
+                bottom,
+            },
+            look: BlurLook::Pixelate,
+            strength,
+        })
+    }
+
     #[test]
     fn disjoint_blurs_skip_union_scratch_and_keep_first_blur_cached_while_dragging_second() {
         let r = Renderer::new(Backend::Software).unwrap();
@@ -1703,6 +1921,26 @@ mod tests {
         let mut fresh1 = r.offscreen(bg.size).unwrap();
         let frame1_fresh = render_doc(&r, &mut fresh1, &bg_img, &doc, None, None);
         assert_eq!(frame1.bgra, frame1_fresh.bgra);
+    }
+
+    /// The picture's block means are kept while the drawing has a blur, on show or not, and
+    /// go with the last one.
+    #[test]
+    fn the_block_means_go_with_the_last_blur() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let bg = patterned_bitmap(320, 240);
+        let bg_img = r.image(&bg).unwrap();
+        let mut target = r.offscreen(bg.size).unwrap();
+        let mut doc = Document::new(bg.size);
+        let blur = doc.add(blur_obj(20.0, 20.0, 120.0, 100.0, BlurLook::Blur));
+        render_doc(&r, &mut target, &bg_img, &doc, None, None);
+        assert_eq!(target.res.scratch.means_kept(), 1);
+        let away = blur_obj(900.0, 900.0, 990.0, 990.0, BlurLook::Blur);
+        render_doc(&r, &mut target, &bg_img, &doc, Some(&away), Some(blur));
+        assert_eq!(target.res.scratch.means_kept(), 1, "dragged out of view");
+        doc.remove(blur);
+        render_doc(&r, &mut target, &bg_img, &doc, None, None);
+        assert_eq!(target.res.scratch.means_kept(), 0);
     }
 
     #[test]

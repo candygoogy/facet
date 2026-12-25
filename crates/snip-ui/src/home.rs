@@ -376,7 +376,7 @@ impl Home {
         new_focus.focus(window, cx);
         let scene = cx.new(|cx| SelectionScene::new(window, cx));
         let activation = cx.observe_window_activation(window, |home, window, cx| {
-            if window.is_window_active() {
+            if window.is_window_active() && home.shown {
                 home.refresh(cx);
             }
         });

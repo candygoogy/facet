@@ -34,7 +34,7 @@ const VK_E: u16 = 0x45;
 /// Export's Save dialog: owner window, suggested name, folder; the path chosen.
 pub type SaveDialog = Arc<dyn Fn(isize, &str, &Path) -> Option<PathBuf> + Send + Sync>;
 /// Puts files on the clipboard.
-pub type Clipboard = Arc<dyn Fn(&[PathBuf]) -> Result<(), String> + Send + Sync>;
+pub type Clipboard = Arc<dyn Fn(&[PathBuf]) -> Result<(), ClipError> + Send + Sync>;
 
 /// What the GIF panel's workers call outside the process: the real ones by default; tests
 /// put their own in ([`ClipWindow::set_gif_seams`]).
@@ -54,9 +54,7 @@ impl Default for GifSeams {
             save_dialog: Arc::new(snip_output::save_gif_dialog),
             // Its place on the clipboard counts from here, not from the click: the user asked
             // for exactly this GIF, and the window says when it is there.
-            clipboard: Arc::new(|files: &[PathBuf]| {
-                snip_output::copy_files(files).map_err(|e| e.to_string())
-            }),
+            clipboard: Arc::new(snip_output::copy_files),
             copy_folder: None,
         }
     }
@@ -71,6 +69,9 @@ pub(crate) enum GifEnd {
     /// Copied and on the clipboard: done for good. Nothing removes this GIF, whatever
     /// comes after (a cancel, a closed window, a stale end): the clipboard points to it.
     Copied(PathBuf),
+    /// Written, but something copied meanwhile stays on the clipboard: no file, and no
+    /// failure either.
+    Newer,
     /// Cancelled (or Export's dialog closed): no file.
     Cancelled,
     /// Failed: no file.
@@ -84,6 +85,7 @@ fn log_gif_end(t0: Instant, copying: bool, end: &GifEnd) {
         outcome = match end {
             GifEnd::Done(_) => "exported",
             GifEnd::Copied(_) => "copied",
+            GifEnd::Newer => "newer copy",
             GifEnd::Cancelled => "cancelled",
             GifEnd::Failed => "failed",
         },
@@ -800,12 +802,12 @@ impl State {
                 self.show_toast(ToastKind::Problem, crate::clip_window::COPY_FAILED)
             }
             GifEnd::Failed => self.show_toast(ToastKind::Problem, GIF_FAILED),
-            GifEnd::Cancelled => {}
+            GifEnd::Newer | GifEnd::Cancelled => {}
         }
         self.gif_work_goes(shown, now);
     }
 
-    /// The work stopped (cancelled, failed): the progress row `shown` fades back into the
+    /// The work stopped (cancelled, failed, a newer copy kept): the progress row `shown` fades back into the
     /// buttons; the estimate goes on.
     fn gif_work_goes(&mut self, shown: Option<(bool, u8)>, now: Instant) {
         if shown.is_some() {
@@ -1238,7 +1240,11 @@ pub(super) fn finish_copy(
         Err(e) => {
             warn!("clip: cannot put the GIF on the clipboard: {e}");
             let _ = std::fs::remove_file(&to);
-            GifEnd::Failed
+            if e == ClipError::Newer {
+                GifEnd::Newer
+            } else {
+                GifEnd::Failed
+            }
         }
     }
 }
@@ -1365,6 +1371,29 @@ mod tests {
             (faded, last) = (o, s);
         }
         assert_eq!(faded, 0.0, "gone once faded out");
+    }
+
+    /// A GIF that did not go on the clipboard is removed; that something newer stays there
+    /// is no failure.
+    #[test]
+    fn a_gif_overtaken_by_a_newer_copy_did_not_fail() {
+        let dir = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../target/tmp/snip-video"
+        ))
+        .join(format!("gif-newer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let to = dir.join("g.gif");
+        let ended = |e: ClipError| {
+            assert!(std::fs::write(&to, b"GIF89a").is_ok());
+            let clipboard: Clipboard = Arc::new(move |_: &[PathBuf]| Err(e));
+            let end = finish_copy(to.clone(), &dir, &AtomicBool::new(false), &clipboard);
+            (end, to.exists())
+        };
+        let ends = [ended(ClipError::Newer), ended(ClipError::Busy)];
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(ends, [(GifEnd::Newer, false), (GifEnd::Failed, false)]);
     }
 
     /// A GIF job cancelled as it finishes leaves nothing: a Copy cancelled before its
