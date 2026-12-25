@@ -517,11 +517,20 @@ fn replay_matches_walk(text: &str) -> Result<usize, String> {
         &0usize,
         None,
         |&i| Some(kids[i].iter().map(|&k| Some(k))),
-        |&i| {
+        |&i, check_offscreen| {
             visits.set(visits.get() + 1);
-            (!offscreen(i) && rows[i][1] != 50_022).then_some((rows[i][1] as u16, Rect::default()))
+            if offscreen(i) {
+                if check_offscreen && rows[i][1] == 50_026 {
+                    crate::uia::ReadPart::OffscreenGroup
+                } else {
+                    crate::uia::ReadPart::Skip
+                }
+            } else if rows[i][1] == 50_022 {
+                crate::uia::ReadPart::Skip
+            } else {
+                crate::uia::ReadPart::Visible(rows[i][1] as u16, Rect::default())
+            }
         },
-        |&i| offscreen(i).then_some(rows[i][1] as u16),
         |&k| {
             visits.set(visits.get() + 1);
             on_screen(&rows[k])
@@ -586,12 +595,19 @@ fn walked(parts: &[Made], scale: u32) -> (ZoneTree, usize) {
             let own = if i == top { &[0][..] } else { &kids[i][..] };
             Some(own.iter().map(|&k| Some(k)))
         },
-        |&i| {
+        |&i, check_offscreen| {
             visits.set(visits.get() + 1);
             let (_, control, rect, off) = parts[i];
-            (!off).then(|| (control, bounds(rect)))
+            if off {
+                if check_offscreen && control == 50_026 {
+                    crate::uia::ReadPart::OffscreenGroup
+                } else {
+                    crate::uia::ReadPart::Skip
+                }
+            } else {
+                crate::uia::ReadPart::Visible(control, bounds(rect))
+            }
         },
-        |&i| parts[i].3.then_some(parts[i].1),
         |&i| {
             visits.set(visits.get() + 1);
             !parts[i].3 && parts[i].2 != [0; 4]
