@@ -146,9 +146,8 @@ enum Place {
     /// Not where the report says: much that both views show fits there and nowhere else. The
     /// page moved by itself, or the window is behind and shows an earlier place.
     Found(i64),
-    /// Nothing shows in what both have, as in a plain band of colour, and whether nothing
-    /// shows in the rows that come in either.
-    Plain(i64, bool),
+    /// Nothing shows in what both have, as in a plain band of colour.
+    Plain(i64),
     /// Some rows were never shown: nothing can be joined here.
     Gap,
 }
@@ -377,7 +376,7 @@ impl Stitcher {
                 let again = |d: i64| doubt.unwrap_or(end) as i64 >= self.off as i64 + 2 * d;
                 (d, alike) = match place {
                     Some(Place::Gap) => return Step::Lost,
-                    Some(Place::Alike(_) | Place::Unsure(_) | Place::Plain(..)) if self.broken => {
+                    Some(Place::Alike(_) | Place::Unsure(_) | Place::Plain(_)) if self.broken => {
                         return if stood.is_some() {
                             Step::Lost
                         } else {
@@ -391,7 +390,7 @@ impl Stitcher {
                         | Place::Alike(d)
                         | Place::Unsure(d)
                         | Place::Found(d)
-                        | Place::Plain(d, _),
+                        | Place::Plain(d),
                     ) if !shown(d) => {
                         return if stood.is_some() {
                             Step::Lost
@@ -404,10 +403,10 @@ impl Stitcher {
                     Some(Place::Found(d)) if long || (stood.is_some() && grown.abs() > 2) => {
                         (d, false)
                     }
-                    Some(Place::Alike(d) | Place::Unsure(d) | Place::Plain(d, _)) if long => {
+                    Some(Place::Alike(d) | Place::Unsure(d) | Place::Plain(d)) if long => {
                         (d, false)
                     }
-                    Some(Place::Plain(d, _) | Place::Alike(d)) if again(d) => (d, true),
+                    Some(Place::Plain(d) | Place::Alike(d)) if again(d) => (d, true),
                     // Nothing that both views show: another frame changes nothing.
                     None if stood.is_some() || reported.abs() >= self.height as i64 => {
                         self.broken |= long && reported.abs() < self.height as i64;
@@ -697,8 +696,9 @@ impl Stitcher {
         // round where the browser held the view in its place.
         // Seen through the page such a background changes every cell of it a little, and
         // makes some fit where they don't belong: there only the brightness tells.
-        let bright = self.alike(old, new, reported, backdrop && grown.abs() <= 2, &mute);
-        if backdrop && let Some((d, true)) = bright {
+        let seen = |mute: &Mute| self.alike(old, new, reported, backdrop && grown.abs() <= 2, mute);
+        let through = if backdrop { seen(&mute) } else { None };
+        if let Some((d, true)) = through {
             return Some(Place::At(d));
         }
         let ways = [reported, reported - grown];
@@ -786,7 +786,13 @@ impl Stitcher {
             .filter(|&d| at(d) >= PLENTY && !backdrop);
         // Text on something see-through over a background that stands still is never the
         // same twice, but nearly.
-        let bright = bright.filter(|_| elsewhere.is_none());
+        let bright = if backdrop {
+            through
+        } else if elsewhere.is_none() {
+            seen(&mute)
+        } else {
+            None
+        };
         if let Some((d, true)) = bright {
             return Some(Place::At(d));
         }
@@ -803,8 +809,7 @@ impl Stitcher {
             let detail = |i: usize| new.cells[i] & 1 == 1 && !hide[i];
             let shared = self.overlap(reported);
             if !(shared.start * self.cells..shared.end * self.cells).any(detail) {
-                let all = !(0..new.cells.len()).any(detail);
-                return Some(Place::Plain(reported, all));
+                return Some(Place::Plain(reported));
             }
             if bright.is_none() {
                 return self
