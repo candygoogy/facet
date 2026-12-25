@@ -22,7 +22,7 @@ use windows::core::Interface;
 
 use crate::controls::paint::{fade, paint_passing_label, theme};
 use crate::painter::{
-    Averaged, Obscured, Painter, TextAlign, TextStyle, annotation_advance, cells_around,
+    Averaged, Caption, Obscured, Painter, TextAlign, TextStyle, annotation_advance, cells_around,
     fits_one_bitmap, input_area, paint_obscured, paint_rect, pieces, pixel_rect,
 };
 use crate::renderer::{Image, win};
@@ -146,14 +146,32 @@ pub fn paint_document_list(
     dark: bool,
     opacity: f32,
 ) {
+    // Share one transient DirectWrite layout between painting the active draft's glyphs
+    // and hit-testing its caret/selection in this frame; dropped before returning.
+    let editing_caption = list.editing.and_then(|(text, _)| {
+        cull.is_none_or(|area| touches(text.edit_bounds(), area))
+            .then(|| p.make_caption(text))
+            .flatten()
+            .map(|c| (text, c))
+    });
+    let shared = editing_caption.as_ref().map(|(t, c)| (*t, c));
     p.scaled(view.scale, view.offset.x, view.offset.y, |p| {
-        paint_objects(p, backing, &list.objects, cull);
+        paint_objects(p, backing, &list.objects, cull, shared);
     });
     // Keep the draft frame and caret out of both blur inputs and flattened documents.
     if let Some((text, offset)) = list.editing
         && cull.is_none_or(|area| touches(text.edit_bounds(), area))
     {
-        paint_text_edit(p, text, offset, view, accent, dark, opacity);
+        paint_text_edit(
+            p,
+            text,
+            offset,
+            view,
+            accent,
+            dark,
+            opacity,
+            editing_caption.as_ref().map(|(_, c)| c),
+        );
     }
 }
 
@@ -243,11 +261,12 @@ struct Shown {
 
 /// Paints `objects` back to front in the painter's coordinates (picture pixels), skipping
 /// those wholly outside `cull`; blurs as the module documentation says.
-pub(crate) fn paint_objects(
+fn paint_objects(
     p: &mut Painter<'_>,
     backing: Option<&Backing<'_>>,
     objects: &[Drawn<'_>],
     cull: Option<RectF>,
+    shared: Option<(&TextBox, &Caption)>,
 ) {
     let reaches =
         |p: &mut Painter<'_>, d: Drawn<'_>| cull.is_none_or(|a| touches(bounds_of(p, d), a));
@@ -259,7 +278,7 @@ pub(crate) fn paint_objects(
         }
         for &d in objects {
             if reaches(p, d) {
-                paint_in_picture(p, d);
+                paint_in_picture_with(p, d, shared);
             }
         }
         return;
@@ -381,7 +400,7 @@ pub(crate) fn paint_objects(
             }
         }
         if !blurred && !matches!(d.object, Object::Blur(_)) && reaches(p, d) {
-            paint_in_picture(p, d);
+            paint_in_picture_with(p, d, shared);
         }
     }
 }
@@ -841,10 +860,16 @@ pub fn annotation_width(text: &str, size: f32) -> f32 {
         .fold(0.0, f32::max)
 }
 
-fn paint_annotation(p: &mut Painter<'_>, text: &TextBox) {
-    p.rotated(text.angle, text.frame().centre(), |p| p.caption(text));
+fn paint_annotation(p: &mut Painter<'_>, text: &TextBox, prebuilt: Option<&Caption>) {
+    p.rotated(text.angle, text.frame().centre(), |p| {
+        p.caption_with(text, prebuilt)
+    });
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "draft text edit overlay parameters"
+)]
 fn paint_text_edit(
     p: &mut Painter<'_>,
     text: &TextBox,
@@ -853,12 +878,13 @@ fn paint_text_edit(
     accent: [u8; 4],
     dark: bool,
     opacity: f32,
+    prebuilt: Option<&Caption>,
 ) {
     let accent = crate::contrast::accent(accent);
     // Keep selection and insertion feedback immediate, even on the first frame.
     p.scaled(view.scale, view.offset.x, view.offset.y, |p| {
         p.rotated(text.angle, text.frame().centre(), |p| {
-            p.caption_edit(text, offset, view.scale, accent)
+            p.caption_edit_with(text, offset, view.scale, accent, prebuilt)
         });
     });
     draw_caption_frame(p, text, view, accent, dark, opacity, text.feedback);
@@ -1173,6 +1199,10 @@ fn upright_box(p: &mut Painter<'_>, s: &Shape, r: RectF, outline: [u8; 4]) {
 }
 
 fn paint_in_picture(p: &mut Painter<'_>, d: Drawn<'_>) {
+    paint_in_picture_with(p, d, None);
+}
+
+fn paint_in_picture_with(p: &mut Painter<'_>, d: Drawn<'_>, shared: Option<(&TextBox, &Caption)>) {
     match d.object {
         Object::Stroke(s) => p.ink_stamped(
             d.stamp,
@@ -1216,7 +1246,10 @@ fn paint_in_picture(p: &mut Painter<'_>, d: Drawn<'_>) {
                 }
             }
         }
-        Object::Text(text) => paint_annotation(p, text),
+        Object::Text(text) => {
+            let prebuilt = shared.and_then(|(t, c)| std::ptr::eq(t, text).then_some(c));
+            paint_annotation(p, text, prebuilt);
+        }
         // Whole pixels: none at its edge shows a part of what is under it.
         Object::Redaction(r) => p.fill_rect(r.rect.whole_pixels().into(), [0, 0, 0, 255]),
         // Painted from what is under it, by `paint_objects`.
@@ -1369,6 +1402,31 @@ mod tests {
         let exported = crate::flatten(&r, &base, &doc, Point { x: 0, y: 0 }, &out).unwrap();
         assert_eq!(exported.bgra, preview.bgra);
         assert_eq!(r.cached_layout_counts(), (0, 0));
+    }
+
+    #[test]
+    fn caption_with_a_larger_run_keeps_the_size_of_the_rest() {
+        let plain = |text: &str, size| {
+            let mut t = TextBox {
+                text: text.into(),
+                ..Default::default()
+            };
+            t.style.size = size;
+            t
+        };
+        let small = crate::caption_size(&plain("small words ", 20), 4000.).0;
+        let large = crate::caption_size(&plain("W", 80), 4000.).0;
+        let mut mixed = plain("small words W", 20);
+        mixed.format(12..13, |s| s.size = 80);
+        let (width, height) = crate::caption_size(&mixed, 4000.);
+        assert!(
+            width <= small + large,
+            "{width} for {small} and {large}: the small words grew with the large letter"
+        );
+        // The same letters without a larger one, measured right after it.
+        let (again, line) = crate::caption_size(&plain("small words ", 20), 4000.);
+        assert_eq!(again, small);
+        assert_eq!((line, height), (28., 112.));
     }
 
     #[test]
@@ -1726,7 +1784,7 @@ mod tests {
                 };
                 let mut p = target.begin().unwrap();
                 p.clear([0; 4]);
-                paint_text_edit(&mut p, &text, 0, view, [245, 140, 38, 255], false, 1.);
+                paint_text_edit(&mut p, &text, 0, view, [245, 140, 38, 255], false, 1., None);
                 p.finish().unwrap();
                 let image = target.read_back().unwrap();
                 let pad = (8. * density) as u32;

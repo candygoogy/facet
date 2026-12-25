@@ -1,10 +1,9 @@
 //! One transient DirectWrite layout for shaping, line breaks, hits and export.
 //! User text must never enter the interface's string caches.
 use super::*;
-use snip_draw::{Alignment, LetterStyle, TextBox};
+use snip_draw::{LetterStyle, TextBox};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_STYLE_ITALIC, DWRITE_HIT_TEST_METRICS, DWRITE_LINE_METRICS, DWRITE_TEXT_METRICS,
-    DWRITE_WORD_WRAPPING_EMERGENCY_BREAK,
 };
 
 /// Installed font families, collected once when the font list first opens.
@@ -73,89 +72,83 @@ fn byte(s: &str, pos: u32) -> usize {
     s.len()
 }
 
-struct Caption {
+pub(crate) struct Caption {
     layout: IDWriteTextLayout,
     runs: Vec<(DWRITE_TEXT_RANGE, LetterStyle)>,
 }
 
 impl Caption {
     fn new(formats: &mut SharedFormats, t: &TextBox, width: f32) -> Result<Self, WinError> {
-        let base = TextStyle {
-            family: t.style.family,
-            size: f32::from(t.style.size),
-            weight: if t.style.bold { 700 } else { 400 },
-            align: TextAlign::Start,
-        };
-        let layout = formats.annotation_layout(&t.text, &base, f32::MAX)?;
-        let mut runs = Vec::with_capacity(t.changes.len() + 1);
-        let mut start = 0;
+        let (layout, total_units) = formats.caption_layout(t, width)?;
+        let mut runs = Vec::new();
         // SAFETY: all ranges count UTF-16 units of this layout's string. The
         // layout copies the font family, and never mutates the cached format.
         unsafe {
-            layout
-                .SetMaxWidth(width.max(1.))
-                .map_err(win("caption width"))?;
-            layout
-                .SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR)
-                .map_err(win("caption origin"))?;
-            layout
-                .SetWordWrapping(DWRITE_WORD_WRAPPING_EMERGENCY_BREAK)
-                .map_err(win("caption wrap"))?;
-            layout
-                .SetTextAlignment(match t.alignment {
-                    Alignment::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
-                    Alignment::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                    Alignment::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
-                })
-                .map_err(win("caption alignment"))?;
-            layout
-                .SetLineSpacing(
-                    DWRITE_LINE_SPACING_METHOD_UNIFORM,
-                    t.em() * 1.4,
-                    t.em() * 1.05,
-                )
-                .map_err(win("caption spacing"))?;
-            for (bytes, style) in t.runs() {
-                let Some(content) = t.text.get(bytes) else {
-                    continue;
-                };
-                if content.is_empty() {
-                    continue;
+            if t.changes.is_empty() {
+                if total_units > 0 {
+                    let range = DWRITE_TEXT_RANGE {
+                        startPosition: 0,
+                        length: total_units,
+                    };
+                    if t.style.italic {
+                        layout
+                            .SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range)
+                            .map_err(win("caption italic"))?;
+                    }
+                    if t.style.underline {
+                        layout
+                            .SetUnderline(true, range)
+                            .map_err(win("caption underline"))?;
+                    }
+                    if t.style.highlight.is_some() {
+                        runs.push((range, t.style));
+                    }
                 }
-                let range = DWRITE_TEXT_RANGE {
-                    startPosition: start,
-                    length: units(content),
-                };
-                start += range.length;
-                if style.family != base.family {
-                    layout
-                        .SetFontFamilyName(&HSTRING::from(style.family), range)
-                        .map_err(win("caption font"))?;
+            } else {
+                runs.reserve(t.changes.len() + 1);
+                let mut start = 0;
+                for (bytes, style) in t.runs() {
+                    let Some(content) = t.text.get(bytes) else {
+                        continue;
+                    };
+                    if content.is_empty() {
+                        continue;
+                    }
+                    let range = DWRITE_TEXT_RANGE {
+                        startPosition: start,
+                        length: units(content),
+                    };
+                    start += range.length;
+                    if style.family != t.style.family {
+                        layout
+                            .SetFontFamilyName(&HSTRING::from(style.family), range)
+                            .map_err(win("caption font"))?;
+                    }
+                    if style.size != t.style.size {
+                        layout
+                            .SetFontSize(f32::from(style.size), range)
+                            .map_err(win("caption size"))?;
+                    }
+                    if style.bold != t.style.bold {
+                        layout
+                            .SetFontWeight(
+                                DWRITE_FONT_WEIGHT(if style.bold { 700 } else { 400 }),
+                                range,
+                            )
+                            .map_err(win("caption weight"))?;
+                    }
+                    if style.italic {
+                        layout
+                            .SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range)
+                            .map_err(win("caption italic"))?;
+                    }
+                    if style.underline {
+                        layout
+                            .SetUnderline(true, range)
+                            .map_err(win("caption underline"))?;
+                    }
+                    runs.push((range, style));
                 }
-                if style.size != t.style.size {
-                    layout
-                        .SetFontSize(f32::from(style.size), range)
-                        .map_err(win("caption size"))?;
-                }
-                if style.bold != t.style.bold {
-                    layout
-                        .SetFontWeight(
-                            DWRITE_FONT_WEIGHT(if style.bold { 700 } else { 400 }),
-                            range,
-                        )
-                        .map_err(win("caption weight"))?;
-                }
-                if style.italic {
-                    layout
-                        .SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range)
-                        .map_err(win("caption italic"))?;
-                }
-                if style.underline {
-                    layout
-                        .SetUnderline(true, range)
-                        .map_err(win("caption underline"))?;
-                }
-                runs.push((range, style));
             }
         }
         Ok(Self { layout, runs })
@@ -413,18 +406,38 @@ fn outline(s: LetterStyle) -> [u8; 4] {
 }
 
 impl Painter<'_> {
-    pub(crate) fn caption(&mut self, t: &TextBox) {
-        if t.text.is_empty() {
-            return;
-        }
+    /// Builds one transient layout for `t` on this target's shared DirectWrite factory, to
+    /// reuse across painting and edit-overlay hit-testing within the same frame without
+    /// entering any cache.
+    pub(crate) fn make_caption(&mut self, t: &TextBox) -> Option<Caption> {
         let made = Caption::new(
             &mut self.target.res.formats.shared.borrow_mut(),
             t,
             t.rect.right - t.rect.left,
         );
-        let c = match made {
-            Ok(c) => c,
-            Err(e) => return self.fail(e),
+        match made {
+            Ok(c) => Some(c),
+            Err(e) => {
+                self.fail(e);
+                None
+            }
+        }
+    }
+
+    pub(crate) fn caption_with(&mut self, t: &TextBox, prebuilt: Option<&Caption>) {
+        if t.text.is_empty() {
+            return;
+        }
+        let owned;
+        let c = match prebuilt {
+            Some(c) => c,
+            None => match self.make_caption(t) {
+                Some(c) => {
+                    owned = c;
+                    &owned
+                }
+                None => return,
+            },
         };
         let origin = PointF {
             x: t.rect.left,
@@ -474,13 +487,29 @@ impl Painter<'_> {
         self.paint_layout(&c.layout, origin.x, origin.y, ink(t.style));
     }
 
-    pub(crate) fn caption_edit(&mut self, t: &TextBox, offset: usize, scale: f32, accent: [u8; 4]) {
+    pub(crate) fn caption_edit_with(
+        &mut self,
+        t: &TextBox,
+        offset: usize,
+        scale: f32,
+        accent: [u8; 4],
+        prebuilt: Option<&Caption>,
+    ) {
         let Some(before) = t.text.get(..offset) else {
             return;
         };
-        let Some(c) = with_measuring(|cache| Caption::new(cache, t, t.rect.right - t.rect.left))
-        else {
-            return;
+        let owned;
+        let c = match prebuilt {
+            Some(c) => c,
+            None => {
+                match with_measuring(|cache| Caption::new(cache, t, t.rect.right - t.rect.left)) {
+                    Some(c) => {
+                        owned = c;
+                        &owned
+                    }
+                    None => return,
+                }
+            }
         };
         let pos = units(before);
         let em = t.em();
