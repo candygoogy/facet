@@ -535,14 +535,14 @@ fn grid(rect: Rect, out: Rect, n: i32) -> Rect {
 /// pixels `out` (picture pixels): the result, to draw with [`Painter::draw_obscured`].
 /// `under` must hold the pixels [`input_area`] names, or with `keep`, what the block means
 /// kept from frame to frame are of, those [`Painter::means_missing`] names (`None` when it
-/// names none). `None` when there is nothing to
-/// show, or on an error (reported by [`Painter::finish`]).
+/// names none). With `out`: whether the result is kept ([`Painter::keep_blur`]). `None` when
+/// there is nothing to show, or on an error (reported by [`Painter::finish`]).
 pub(crate) fn paint_obscured(
     p: &mut Painter<'_>,
     under: Option<&ID2D1Image>,
     at: Point,
     b: &Blur,
-    out: Rect,
+    (out, kept): (Rect, bool),
     keep: Option<&Averaged>,
 ) -> Option<Obscured> {
     let rect = pixel_rect(b)?;
@@ -551,14 +551,14 @@ pub(crate) fn paint_obscured(
     let fx = p.effects()?;
     p.settle_filtered()?;
     let made = match b.look {
-        BlurLook::Blur => blurred(p, &fx, under, at, b, input, out, keep).map(|o| {
+        BlurLook::Blur => blurred(p, &fx, under, at, b, input, (out, kept), keep).map(|o| {
             o.map(|mut o| {
                 o.feather = Some((rect, blur_feather(b.strength)));
                 o
             })
         }),
         BlurLook::Pixelate => match under {
-            Some(under) => pixelated(p, &fx, under, at, block(b), rect, input, out),
+            Some(under) => pixelated(p, &fx, under, at, block(b), rect, input, (out, kept)),
             None => Err(E_UNEXPECTED.into()),
         },
     };
@@ -671,7 +671,7 @@ fn blurred(
     at: Point,
     b: &Blur,
     input: Rect,
-    out: Rect,
+    (out, kept): (Rect, bool),
     keep: Option<&Averaged>,
 ) -> windows::core::Result<Option<Obscured>> {
     let n = blur_block_side(b);
@@ -721,7 +721,7 @@ fn blurred(
     } else {
         Ok(Some(part))
     };
-    let bitmap = p.scratch(used);
+    let bitmap = p.scratch_for_result(used, kept);
     let read = part.as_ref().ok().copied().flatten();
     let drawn = bitmap.as_ref().zip(read).is_some_and(|(bitmap, part)| {
         p.paint_bitmap(bitmap, Point { x: 0, y: 0 }, |ctx| {
@@ -884,7 +884,7 @@ fn pixelated(
     n: i32,
     rect: Rect,
     input: Rect,
-    out: Rect,
+    (out, kept): (Rect, bool),
 ) -> windows::core::Result<Option<Obscured>> {
     set_windows(fx, n)?;
     let g = grid(rect, out, n);
@@ -926,7 +926,7 @@ fn pixelated(
             return Ok(None);
         };
         let small = if drawn {
-            p.scratch(Size { w: bw, h: bh })
+            p.scratch_for_result(Size { w: bw, h: bh }, kept)
         } else {
             None
         };
@@ -977,7 +977,7 @@ fn pixelated(
         }));
     }
 
-    let Some(small) = p.scratch(Size { w: bw, h: bh }) else {
+    let Some(small) = p.scratch_for_result(Size { w: bw, h: bh }, kept) else {
         return Ok(None);
     };
     if !strip_means(p, fx, (under, at), n, input, g, false, &small, None)? {
@@ -1203,6 +1203,11 @@ fn draw_image(ctx: &ID2D1DeviceContext, image: &ID2D1Image, at: Point, origin: P
             D2D1_COMPOSITE_MODE_SOURCE_COPY,
         );
     }
+}
+
+/// The side of a scratch bitmap that holds `v` pixels: whole [`STEP`]s.
+fn in_steps(v: u32) -> u32 {
+    v.max(1).div_ceil(STEP).saturating_mul(STEP)
 }
 
 impl Painter<'_> {
@@ -1727,10 +1732,35 @@ impl Painter<'_> {
             at_least.min(MAX_SIDE).max(v)
         };
         let (w, h) = (side(w, largest.0), side(h, largest.1));
-        let up = |v: u32| v.div_ceil(STEP).saturating_mul(STEP);
+        self.new_scratch(Size { w, h })
+    }
+
+    /// [`Painter::scratch`] for a blur's result. One that is `kept` holds its bitmap for as
+    /// long as the drawing stays as it is, so it takes none much larger than itself: a few
+    /// small results in bitmaps left from dragging a large blur would fill
+    /// [`KEEP_RESULT_PIXELS`], and every frame would make all blurs again.
+    fn scratch_for_result(&mut self, size: Size, kept: bool) -> Option<ID2D1Bitmap1> {
+        if !kept {
+            return self.scratch(size);
+        }
+        let most = 2 * in_steps(size.w) * in_steps(size.h);
+        let free = &mut self.target.res.scratch.free;
+        let near = free.iter().position(|b| {
+            // SAFETY: a plain query on a live bitmap.
+            let s = unsafe { b.GetPixelSize() };
+            s.width >= size.w && s.height >= size.h && s.width * s.height <= most
+        });
+        match near {
+            Some(i) => Some(free.swap_remove(i)),
+            None => self.new_scratch(size),
+        }
+    }
+
+    /// A new scratch bitmap of at least `size`.
+    fn new_scratch(&mut self, size: Size) -> Option<ID2D1Bitmap1> {
         let size = D2D_SIZE_U {
-            width: up(w),
-            height: up(h),
+            width: in_steps(size.w),
+            height: in_steps(size.h),
         };
         match create_target_bitmap(&self.target.res.ctx, size, DXGI_FORMAT_B8G8R8A8_UNORM) {
             Ok(b) => {

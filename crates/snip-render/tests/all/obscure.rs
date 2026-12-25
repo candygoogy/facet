@@ -714,6 +714,50 @@ fn a_drawing_with_many_blurs_repaints_from_the_blurs_kept() {
     }
 }
 
+/// Bitmaps left from dragging a large blur don't end up under small finished ones, where a
+/// few of them filled the room for kept results: every frame then made all blurs again.
+#[test]
+fn small_blurs_stay_kept_after_a_large_one_was_dragged() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let size = Size { w: 3840, h: 2160 };
+    let image = r.image(&varied(size)).unwrap();
+    let backing = Backing {
+        image: &image,
+        origin: Point { x: 0, y: 0 },
+    };
+    let mut t = r.offscreen(size).unwrap();
+    let mut paint = |d: &Document, dragged: Option<&Object>| {
+        let mut pt = t.begin().unwrap();
+        paint_document(
+            &mut pt,
+            Some(&backing),
+            d,
+            dragged,
+            None,
+            ViewTransform::IDENTITY,
+        );
+        pt.finish().unwrap();
+        t.blurs_made()
+    };
+    let mark = line(p(100.0, 100.0), p(3700.0, 2000.0), RED, 9.0);
+    for look in [BlurLook::Blur, BlurLook::Pixelate] {
+        let large = blur(rf(20.0, 20.0, 3820.0, 2140.0), look, 4);
+        paint(&doc(size, vec![mark.clone()]), Some(&large));
+    }
+    let small = (0..12).map(|i| {
+        let x = i as f32 * 300.0 + 20.0;
+        let look = if i % 2 == 0 {
+            BlurLook::Blur
+        } else {
+            BlurLook::Pixelate
+        };
+        blur(rf(x, 200.0, x + 160.0, 290.0), look, 4)
+    });
+    let d = doc(size, small.collect());
+    let made = paint(&d, None);
+    assert_eq!(paint(&d, None), made, "made again");
+}
+
 #[test]
 fn each_blur_depends_on_objects_through_its_own_position() {
     let renderer = Renderer::new(Backend::Software).unwrap();
