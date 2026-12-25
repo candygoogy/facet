@@ -300,7 +300,7 @@ var
   Code: Integer;
 begin
   Exe := ExpandConstant('{app}\facet.exe');
-  Result := True;
+  Result := False;
   if not FileExists(Exe) then
     Exit;
   Result := Exec(Exe, 'uninstall-cleanup', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
@@ -394,12 +394,11 @@ begin
     usUninstall:
       if not RunCleanup() then
       begin
+        Log('Cleanup failed. Uninstall stopped before removing any files.');
         if not UninstallSilent() then
-          MsgBox('Facet could not put back every Windows setting it changed. Its record of them stays in ' + JournalDir() + '; installing Facet again and uninstalling it tries again.', mbError, MB_OK);
-        { Only the settings files go: the record of the old values stays. }
-        if DeleteSettings then
-          DeleteSettingsFolders();
-        DeleteSettings := False;
+          MsgBox('Facet could not restore all Windows settings. Uninstall stopped. The record stays in ' + JournalDir() + '. Install Facet again and retry the uninstall.', mbError, MB_OK);
+        { Abort here still stops Uninstall. By usPostUninstall the program is gone. }
+        Abort;
       end;
     usPostUninstall:
       begin
