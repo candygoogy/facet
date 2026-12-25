@@ -10977,6 +10977,8 @@ mod tests {
         };
         std::fs::write(&path, good).unwrap();
         let mut app = headless_app(&dir);
+        // Its own look at each write, whenever that comes, would set the timer again.
+        app.watcher = None;
 
         // Half-written, whole again before the second is over, or just at the second look.
         write(&mut app, "[general]\nfirst_run_do");
