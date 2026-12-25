@@ -31,7 +31,7 @@ pub fn bounds(o: &Object) -> RectF {
                 line
             }
         }
-        Object::Text(t) => t.bounds(),
+        Object::Text(t) => t.bounds().grow(t.em()),
         Object::Redaction(r) => r.rect.whole_pixels().into(),
         // A blur paints its feather band too, outside its box.
         Object::Blur(b) => RectF::from(b.rect.whole_pixels()).grow(feather(b)),

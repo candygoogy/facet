@@ -227,8 +227,6 @@ pub(crate) fn in_order<'a>(
 fn bounds_of(p: &mut Painter<'_>, d: Drawn<'_>) -> RectF {
     match (d.object, d.stamp) {
         (Object::Stroke(s), Some(stamp)) => p.ink_summary(stamp, &s.points, s.width).bounds,
-        // As in the painter, allow for glyph overhangs and the contrasting outline.
-        (Object::Text(t), _) => snip_draw::bounds(d.object).grow(t.em()),
         (o, _) => snip_draw::bounds(o),
     }
 }
@@ -1524,6 +1522,108 @@ mod tests {
                     }
                 }
                 previous = full;
+            }
+        }
+    }
+
+    #[test]
+    fn annotation_undo_and_erase_damage_covers_overhang_and_adjacent_pixelate() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let base = patterned_bitmap(300, 260);
+        let image = r.image(&base).unwrap();
+        let mut target = r.offscreen(base.size).unwrap();
+
+        let mut doc = Document::new(base.size);
+        let mut tools = snip_draw::ToolState::new(snip_draw::default_style());
+        let label = TextBox {
+            rect: RectF {
+                left: 52.,
+                top: 60.,
+                right: 99.,
+                bottom: 160.,
+            },
+            text: "f".into(),
+            style: snip_draw::LetterStyle {
+                family: "Georgia",
+                size: 72,
+                italic: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let id = doc.add(Object::Text(label));
+        doc.add(Object::Blur(Blur {
+            rect: RectF {
+                left: 100.,
+                top: 60.,
+                right: 260.,
+                bottom: 220.,
+            },
+            look: BlurLook::Pixelate,
+            strength: 10,
+        }));
+        let before = render_doc(&r, &mut target, &image, &doc, None, None);
+        assert_eq!(
+            tools.set_tool(snip_draw::Tool::Eraser),
+            snip_draw::Effect::None
+        );
+        assert_eq!(
+            tools.on_input(
+                &mut doc,
+                snip_draw::Input::Down(PointF { x: 75., y: 110. }),
+                snip_draw::Mods::default(),
+            ),
+            snip_draw::Effect::Changed
+        );
+        tools.on_input(
+            &mut doc,
+            snip_draw::Input::Up(PointF { x: 75., y: 110. }),
+            snip_draw::Mods::default(),
+        );
+        assert!(doc.get(id).is_none());
+        let erase_area = tools.changed_area().unwrap().grow(12.);
+        let after_erase = render_doc(&r, &mut target, &image, &doc, None, None);
+        assert_ne!(before.bgra, after_erase.bgra);
+        for (i, (a, b)) in before
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(after_erase.bgra.as_chunks::<4>().0)
+            .enumerate()
+        {
+            if a != b {
+                let (x, y) = ((i % 300) as f32, (i / 300) as f32);
+                assert!(
+                    x >= erase_area.left
+                        && x < erase_area.right
+                        && y >= erase_area.top
+                        && y < erase_area.bottom,
+                    "erase stale ({x},{y}) outside {erase_area:?}"
+                );
+            }
+        }
+        assert_eq!(tools.undo(&mut doc), snip_draw::Effect::Changed);
+        let undo_area = tools.changed_area().unwrap().grow(12.);
+        let after_undo = render_doc(&r, &mut target, &image, &doc, None, None);
+        assert_eq!(before.bgra, after_undo.bgra);
+        for (i, (a, b)) in after_erase
+            .bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(after_undo.bgra.as_chunks::<4>().0)
+            .enumerate()
+        {
+            if a != b {
+                let (x, y) = ((i % 300) as f32, (i / 300) as f32);
+                assert!(
+                    x >= undo_area.left
+                        && x < undo_area.right
+                        && y >= undo_area.top
+                        && y < undo_area.bottom,
+                    "undo stale ({x},{y}) outside {undo_area:?}"
+                );
             }
         }
     }
