@@ -891,6 +891,11 @@ struct State {
     flyout_scene: Option<FlyoutScene>,
     // Keep two small acrylic samples when the menu is far from the strip.
     pinned_scene: Option<FlyoutScene>,
+    /// The held-open format bar's blurred backdrop, apart from its menu's: a [`Backdrop`]
+    /// keeps one picture's, and both paint in one frame.
+    ///
+    /// [`Backdrop`]: snip_render::Backdrop
+    pinned_backdrop: snip_render::Backdrop,
     /// Where the canvas changed (window pixels) since [`State::refresh_glass`] last looked.
     under: Vec<Rect>,
     /// For tests: how many times a flyout or pinned format backdrop was sampled.
@@ -1385,6 +1390,7 @@ impl Editor {
             acrylic_fixed: options.acrylic.is_some(),
             flyout_scene: None,
             pinned_scene: None,
+            pinned_backdrop: snip_render::Backdrop::new(0.0),
             under: Vec::new(),
             #[cfg(test)]
             flyout_scenes: std::cell::Cell::new(0),
@@ -6320,6 +6326,7 @@ impl State {
                 self.image = Some(i);
                 self.whole = true;
                 self.backdrop = snip_render::Backdrop::new(0.0);
+                self.pinned_backdrop = snip_render::Backdrop::new(0.0);
                 self.toast_backdrop = snip_render::Backdrop::new(0.0);
                 self.picker_backdrop = snip_render::Backdrop::new(0.0);
                 self.picker_ready = None;
@@ -7215,7 +7222,7 @@ impl State {
                 self.accent,
                 None,
                 &Motion::SETTLED,
-                &self.backdrop,
+                &self.pinned_backdrop,
                 behind,
             );
         }
@@ -9344,6 +9351,21 @@ mod tests {
         s.paint_logged(false);
         assert_eq!(s.lose_paints.0, 0);
         assert_glass_fresh(&s, "after a graphics reset");
+    }
+
+    #[test]
+    fn a_menu_and_the_format_bar_it_holds_open_blur_once() {
+        let e = caption_menu_editor();
+        let mut s = e.state.borrow_mut();
+        let mut paint = || {
+            s.whole = true;
+            s.paint_now().unwrap();
+            s.backdrop.made() + s.pinned_backdrop.made()
+        };
+        let made = paint();
+        for _ in 0..3 {
+            assert_eq!(paint(), made, "blurred again with nothing changed");
+        }
     }
 
     #[test]
