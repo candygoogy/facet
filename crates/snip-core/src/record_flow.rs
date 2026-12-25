@@ -82,7 +82,8 @@ pub(crate) const AUDIO_FAILED_TITLE: &str = "Problem with recording audio";
 pub(crate) const COPY_FAILED_TITLE: &str = "Couldn\u{2019}t copy to clipboard";
 pub(crate) const COPY_FAILED: &str =
     "Automatic save is turned off. Try Copy again, or open it and use Save as.";
-/// A temporary clip whose recording ended before this Core heard of it: told of, not copied.
+/// A temporary clip whose recording ended before this Core heard of it, or after which
+/// something newer was copied: told of, not copied.
 const EARLIER_TITLE: &str = "Your last recording is still here";
 const EARLIER: &str = "Automatic save is turned off. Open it or copy it within a day.";
 /// Top toasts.
@@ -327,6 +328,9 @@ pub(crate) struct Recorder {
     told: Option<PathBuf>,
     /// The temporary recordings folder of the data folder: a clip finished in it was made with auto-save off and goes on the clipboard.
     temporary: Option<PathBuf>,
+    /// The note of the file [`clip_path`] made for the recording under way, for the next
+    /// Core should this one end before the recording does ([`note_clip`]).
+    note: Option<PathBuf>,
     /// The last start had auto-save off: its file was going to the temporary folder.
     copying: bool,
     /// The last start saved to the recordings folder (`game_always_save`) while `auto_save`
@@ -348,11 +352,13 @@ impl Recorder {
         sink: Arc<dyn Fn(VideoEvent) + Send + Sync>,
     ) -> Recorder {
         // Where a clip an earlier Core started with auto-save off is finished.
-        let temporary = helper_folders
+        let data = helper_folders
             .iter()
             .position(|a| a == snip_ipc::HELPER_DATA_ARG)
             .and_then(|i| helper_folders.get(i + 1))
-            .map(|data| snip_ipc::temporary_recordings_folder(Path::new(data)));
+            .map(Path::new);
+        let temporary = data.map(snip_ipc::temporary_recordings_folder);
+        let note = data.map(|d| d.join(CLIP_NOTE));
         Recorder {
             launcher: Arc::from(launcher),
             core_pipe,
@@ -378,6 +384,7 @@ impl Recorder {
             other_ended: false,
             told: None,
             temporary,
+            note,
             copying: false,
             copy_saved: false,
             quiet_game: false,
@@ -419,7 +426,10 @@ impl Recorder {
         }
         let mut shown = Vec::new();
         match reply {
-            Err(IpcError::NoServer) => return shown,
+            Err(IpcError::NoServer) => {
+                self.settle_note();
+                return shown;
+            }
             Ok(VideoReply::State { state }) => {
                 let live = matches!(
                     state,
@@ -429,6 +439,7 @@ impl Recorder {
                         | RecState::Finishing
                 );
                 if !live {
+                    self.settle_note();
                     return shown;
                 }
                 info!("record: a recording of an earlier run is under way; taken over");
@@ -752,7 +763,11 @@ impl Recorder {
         self.taken = Some(job.out_path.clone());
         self.resent = false;
         self.other_ended = false;
+        let made = job.out_path.clone();
         self.send(VideoRequest::Start { job });
+        let note = data_dir.join(CLIP_NOTE);
+        note_clip(&note, &made);
+        self.note = Some(note);
         // Let the helper start while we check the temporary folder and launch
         // its cleanup thread. Only files over a day old are eligible.
         sweep_temporary_soon(data_dir);
@@ -872,6 +887,10 @@ impl Recorder {
                 let (mut asked, mut copy_saved) = (None, false);
                 if !earlier {
                     self.taken = None;
+                    // The file is the clip's from here on.
+                    if let Some(note) = &self.note {
+                        let _ = std::fs::remove_file(note);
+                    }
                     asked = self.thumbnail.take();
                     copy_saved = std::mem::take(&mut self.copy_saved);
                     self.quiet_game = false;
@@ -905,7 +924,7 @@ impl Recorder {
                 });
                 let warning = warning.or_else(|| {
                     let untold = temporary && !opened && earlier;
-                    untold.then(|| ClipWarning::new(EARLIER_TITLE, EARLIER))
+                    untold.then(still_here)
                 });
                 if copied || (!opened && !temporary && copy_saved) {
                     shown.push(Ending::Copy {
@@ -1133,6 +1152,26 @@ impl Recorder {
         if let Some(path) = self.taken.take() {
             let_go_of_clip(&path);
         }
+        self.settle_note();
+    }
+
+    /// No recording is under way: the file noted for one ([`note_clip`]) goes if it is still
+    /// the empty one Core made, and so does the note.
+    fn settle_note(&self) {
+        let Some(note) = &self.note else { return };
+        let Ok(text) = std::fs::read_to_string(note) else {
+            return;
+        };
+        if let Some((made, path)) = text.split_once('\n') {
+            let path = Path::new(path);
+            // Another file of the same name was not made by Core.
+            if path.extension().is_some_and(|e| e == "mp4")
+                && created(path).is_some_and(|c| c.to_string() == made)
+            {
+                let_go_of_clip(path);
+            }
+        }
+        let _ = std::fs::remove_file(note);
     }
 
     /// Watches the helper last reached on the pipe as Core's own, while Core has none. One
@@ -1210,6 +1249,29 @@ pub(crate) fn clip_path(folder: &Path, when: LocalTime) -> PathBuf {
     let name = file_name(Kind::Recording, when, "mp4");
     snip_output::write_unique(folder, &name, &[])
         .unwrap_or_else(|_| unique_path(folder, &name, Path::exists))
+}
+
+/// The note [`note_clip`] writes, in the data folder.
+const CLIP_NOTE: &str = "unfinished-recording.txt";
+
+/// When the file `path` was made, as Windows counts it.
+fn created(path: &Path) -> Option<u64> {
+    use std::os::windows::fs::MetadataExt;
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|m| m.creation_time())
+}
+
+/// Notes the file `made` for a recording in `note`: when it was made, and where. A Core that
+/// ends before the recording does leaves the note, and the next one removes the file if
+/// nothing was recorded to it ([`Recorder::settle_note`]).
+fn note_clip(note: &Path, made: &Path) {
+    let (Some(when), Some(path)) = (created(made), made.to_str()) else {
+        return;
+    };
+    if let Err(e) = std::fs::write(note, format!("{when}\n{path}")) {
+        warn!("record: the recording's file is not noted: {e}");
+    }
 }
 
 /// Gives back the name [`clip_path`] took for a recording that made no clip: the file goes
@@ -1402,7 +1464,12 @@ fn finished_warning(stopped: StopReason, without_sound: bool, copied: bool) -> O
     stop.or(no_sound)
 }
 
-/// `w` for a clip whose copy to the clipboard failed (auto-save off): a warning that says
+/// The notice of a temporary clip that is not on the clipboard though nothing failed.
+pub(crate) fn still_here() -> ClipWarning {
+    ClipWarning::new(EARLIER_TITLE, EARLIER)
+}
+
+/// `w` for a clip that is not on the clipboard after all (auto-save off): a warning that says
 /// the clip was copied says only what went wrong while it recorded; others stay.
 pub(crate) fn not_copied(w: ClipWarning) -> ClipWarning {
     if w.line == PROGRESS_COPIED {
@@ -2097,6 +2164,82 @@ mod tests {
                 assert_eq!(job.out_path.exists(), written, "{what}");
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Core that ended while its recording had no picture yet leaves an empty file: the next
+    /// one removes it once no helper records, and only that file. One with something in it, or
+    /// another empty one in its place, stays.
+    #[test]
+    fn the_next_core_removes_the_empty_file_of_an_unfinished_recording() {
+        use std::os::windows::fs::FileTimesExt;
+        let dir = record_path("left-empty");
+        let _ = std::fs::remove_dir_all(&dir);
+        let data = dir.join("data");
+        let mut settings = Settings::default();
+        settings.recording.auto_save = false;
+        let left = || {
+            let mut a = Ahead::new("left-empty");
+            a.start_zone(&settings, &data);
+            let VideoRequest::Start { job } = a.next_request() else {
+                panic!("no job sent");
+            };
+            assert!(job.out_path.exists() && data.join(CLIP_NOTE).exists());
+            job.out_path
+        };
+        let next = || {
+            let folders = vec![
+                snip_ipc::HELPER_DATA_ARG.to_owned(),
+                data.to_str().unwrap().to_owned(),
+            ];
+            let launcher = Box::new(|_: &[&str]| Err(snip_win::WinError::new("none", 1)));
+            let mut r = Recorder::new(launcher, "pipe".into(), folders, Arc::new(|_| {}));
+            r.asked = true;
+            r
+        };
+        let state = |state| Ok(VideoReply::State { state });
+
+        let clip = left();
+        let _ = next().on_found(Err(IpcError::NoServer), None);
+        assert!(!clip.exists(), "no helper: the empty file goes");
+        assert!(!data.join(CLIP_NOTE).exists());
+        let clip = left();
+        let _ = next().on_found(state(RecState::Idle), None);
+        assert!(!clip.exists(), "a helper that records nothing");
+
+        // A helper that still records, or can't say, keeps it.
+        let clip = left();
+        let _ = next().on_found(Err(IpcError::Truncated), None);
+        let mut r = next();
+        let _ = r.on_found(state(RecState::Finishing), None);
+        assert!(clip.exists() && data.join(CLIP_NOTE).exists());
+        let _ = r.on_state(RecState::Discarded);
+        assert!(!clip.exists(), "until that recording ends without a clip");
+
+        // A clip reported is never touched, whatever is in its file.
+        let clip = left();
+        let mut r = next();
+        let _ = r.on_found(state(RecState::Finishing), None);
+        let mut report = finished(StopReason::User, false, false);
+        if let RecState::Finished { path, .. } = &mut report {
+            path.clone_from(&clip);
+        }
+        let _ = r.on_state(report);
+        assert!(clip.exists() && !data.join(CLIP_NOTE).exists());
+
+        let clip = left();
+        std::fs::write(&clip, b"a clip").unwrap();
+        let _ = next().on_found(Err(IpcError::NoServer), None);
+        assert!(clip.exists(), "something was recorded");
+        assert!(!data.join(CLIP_NOTE).exists());
+
+        let clip = left();
+        let other = std::fs::File::options().write(true).open(&clip).unwrap();
+        let times = std::fs::FileTimes::new().set_created(SystemTime::UNIX_EPOCH);
+        other.set_times(times).unwrap();
+        drop(other);
+        let _ = next().on_found(Err(IpcError::NoServer), None);
+        assert!(clip.exists(), "not the file Core made");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

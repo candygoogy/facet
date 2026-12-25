@@ -263,6 +263,12 @@ impl Scratch {
         self.created
     }
 
+    /// How many pictures' block means are kept.
+    #[cfg(test)]
+    pub(crate) fn means_kept(&self) -> usize {
+        self.means.len()
+    }
+
     /// How many drawings blew pixelations up.
     #[cfg(test)]
     pub(crate) fn blown_up(&self) -> usize {
@@ -1735,6 +1741,11 @@ impl Painter<'_> {
                 None
             }
         }
+    }
+
+    /// Lets go of the block means kept, and of the pictures they are of.
+    pub(crate) fn drop_means(&mut self) {
+        self.target.res.scratch.means.clear();
     }
 
     /// The kept result of the blur `key` over `under`, if it shows at least `out` (picture

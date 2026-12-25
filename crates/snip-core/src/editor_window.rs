@@ -85,18 +85,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
     ClipCursor, CreateWindowExW, DefWindowProcW, DestroyWindow, GWLP_USERDATA, GetForegroundWindow,
     GetWindowLongPtrW, HCURSOR, HTCLIENT, IDC_ARROW, IDC_IBEAM, IDC_SIZEALL, IDC_SIZENESW,
     IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindowVisible, KillTimer, LoadCursorW,
-    MINMAXINFO, PostMessageW, SHOW_WINDOW_CMD, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE,
-    SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WA_INACTIVE, WM_ACTIVATE, WM_APP,
-    WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT,
-    WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_SIZE,
-    WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW,
+    MINMAXINFO, PostMessageW, SHOW_WINDOW_CMD, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA,
+    SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOZORDER, SetCursor, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, USER_TIMER_MINIMUM, WA_INACTIVE,
+    WM_ACTIVATE, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_CLOSE, WM_CONTEXTMENU, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT, WM_POWERBROADCAST, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE,
+    WM_SIZE, WM_SYSCOLORCHANGE, WM_SYSKEYDOWN, WM_THEMECHANGED, WM_TIMER, WS_EX_APPWINDOW,
     WS_EX_NOREDIRECTIONBITMAP, WS_OVERLAPPEDWINDOW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
+use crate::app::CopyEnd;
 use crate::compositor_stats;
 use crate::editor::{
     ArrowMods, AutoCopy, EditorKey, MAX_ZOOM, ZOOM_STEP, Zoom, canvas_area, centred, clamp_pan,
@@ -257,6 +258,9 @@ const ZOOM_CHIP_ABOVE_DIP: f32 = 16.0;
 const TOAST_TIMER: usize = 0x534E_4341;
 /// The check's timer: a copy button's check goes back to Copy's glyph.
 const CHECK_TIMER: usize = 0x534E_434B;
+/// While the window is hidden until its save ends ([`State::closing`]): looks whether the
+/// save's thread ended without its answer coming.
+const CLOSING_TIMER: usize = 0x534E_434C;
 /// The wheel's timer: no wheel message for [`WHEEL_SETTLE`], the picture is painted with
 /// its fine interpolation again.
 const WHEEL_TIMER: usize = 0x534E_5748;
@@ -489,8 +493,8 @@ struct Answers {
     /// Set by worker threads before posting `WM_EDITOR_WAKE`, avoiding two mutex locks on
     /// every Win32 message (1-8 kHz `WM_MOUSEMOVE` / `WM_SETCURSOR`) when idle.
     pending: AtomicBool,
-    /// `(by_hand, copied)` for each answer not yet read.
-    list: Mutex<Vec<(bool, bool)>>,
+    /// `(by_hand, how it ended)` for each answer not yet read.
+    list: Mutex<Vec<(bool, CopyEnd)>>,
     /// The recognitions finished and not yet read ([`State::text_sink`]).
     texts: Mutex<Vec<Done>>,
     /// The saves done in the background and not yet read, oldest first, each with the
@@ -806,6 +810,11 @@ struct State {
     saving_to: Option<PathBuf>,
     /// The background saves whose answer is not read yet.
     saves_out: usize,
+    /// The drawing the newest background save took ([`State::drawing_key`]).
+    saving_drawing: u64,
+    /// The user closed the window while a save of its drawing as it is still ran: it is
+    /// hidden, and closes once the file is written ([`State::finish_closing`]).
+    closing: bool,
     /// Where the open's time went, for its log line: since `opened`, the window made, its
     /// target made, the picture on the device, the first frame painted (ms).
     open_steps: [f64; 4],
@@ -1317,6 +1326,8 @@ impl Editor {
             save_running: None,
             saving_to: None,
             saves_out: 0,
+            saving_drawing: 0,
+            closing: false,
             open_steps: [window_ms, target_ms, image_ms, 0.0],
             #[cfg(test)]
             lose_paints: (0, 0),
@@ -1415,6 +1426,11 @@ impl Editor {
         };
         if s.closed {
             return true;
+        }
+        if s.closing {
+            // Core quits or the session ends: the file is waited for.
+            s.finish_closing(true);
+            return s.closed;
         }
         if s.show {
             let fs_before = (s.fg_hooks.full_screen_app)();
@@ -2293,6 +2309,10 @@ impl State {
         }
         self.sync_handle_scale();
         self.read_answers(msg == WM_EDITOR_WAKE);
+        if self.closed {
+            // Its save's answer closed the window: nothing of it is left to act on.
+            return Some(LRESULT(0));
+        }
         self.poll_copy();
         // Losing the activation comes before any paste in another window: a held copy goes
         // now. Before the unsaved question, which takes most messages while it asks.
@@ -2463,6 +2483,13 @@ impl State {
             }
             // Polled above.
             WM_TIMER if wp.0 == COPY_TIMER => Some(LRESULT(0)),
+            WM_TIMER if wp.0 == CLOSING_TIMER => {
+                let ended = |t: &std::thread::JoinHandle<()>| t.is_finished();
+                if self.closing && self.save_running.as_ref().is_none_or(ended) {
+                    self.finish_closing(true);
+                }
+                Some(LRESULT(0))
+            }
             WM_CHAR if self.markup.editing_label() || self.markup.format_field() => {
                 self.markup.label_char(wp.0 as u16);
                 Some(LRESULT(0))
@@ -4601,7 +4628,7 @@ impl State {
                     .list
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push((by_hand, result.is_ok()));
+                    .push((by_hand, CopyEnd::from(&result)));
                 answers.pending.store(true, Ordering::Release);
                 // SAFETY: posting to a window handle is safe from any thread; a window gone
                 // meanwhile only makes the call fail.
@@ -4643,7 +4670,8 @@ impl State {
     }
 
     /// Takes the clipboard's answers: a copy by hand asks for the toast ("Copied to
-    /// clipboard", or [`COPY_FAILED`] when it failed); an automatic one lets the newest
+    /// clipboard", or [`COPY_FAILED`] when it failed; nothing when something newer was copied
+    /// meanwhile, which stays); an automatic one lets the newest
     /// wanted copy go. Finished recognitions go to the text state, which keeps only the one
     /// still running.
     fn read_answers(&mut self, force: bool) {
@@ -4663,8 +4691,14 @@ impl State {
         for done in texts {
             self.text_done(done);
         }
-        self.read_saves();
-        let answers: Vec<(bool, bool)> = std::mem::take(
+        let all = self.read_saves();
+        if self.closing && (!all || self.saves_out == 0) {
+            self.finish_closing(all);
+            if self.closed {
+                return;
+            }
+        }
+        let answers: Vec<(bool, CopyEnd)> = std::mem::take(
             &mut *self
                 .answers
                 .list
@@ -4673,10 +4707,12 @@ impl State {
         );
         for (by_hand, copied) in answers {
             if by_hand {
-                if copied {
-                    self.show_toast(ToastKind::Done, "Copied to clipboard".into());
-                } else {
-                    self.show_toast(ToastKind::Problem, COPY_FAILED.into());
+                match copied {
+                    CopyEnd::Copied => {
+                        self.show_toast(ToastKind::Done, "Copied to clipboard".into());
+                    }
+                    CopyEnd::Newer => {}
+                    CopyEnd::Failed => self.show_toast(ToastKind::Problem, COPY_FAILED.into()),
                 }
             } else if self.auto.answered() {
                 if self.auto_copy {
@@ -4827,6 +4863,7 @@ impl State {
                 Ok(running) => {
                     self.save_running = Some(running);
                     self.saving_to = Some(path);
+                    self.saving_drawing = drawing;
                     self.saves_out += 1;
                     return true;
                 }
@@ -4892,10 +4929,11 @@ impl State {
 
     /// The window's close button, Alt+F4: with unsaved changes, asks first (the question in
     /// the window, Windows' task dialog when its swap chain is lost); Save without a file
-    /// is Save as. A save still running is waited for first; should it fail, the window stays
-    /// open and says so.
+    /// is Save as. While a save of the drawing as it is still runs, the window only hides, and
+    /// closes once the file is written; should that fail, it comes back and says so. A save of
+    /// an older drawing is waited for first: the question comes after it.
     fn close_asked(&mut self) {
-        if self.asking() || !self.finish_saves() {
+        if self.asking() || self.closing || self.close_after_save() || !self.finish_saves() {
             return;
         }
         self.auto.note(self.markup.finish_label(true));
@@ -4916,6 +4954,61 @@ impl State {
             }
         }
         self.close_now();
+    }
+
+    /// Hides the window until the save of its drawing as it is ends, if one still runs;
+    /// whether it did.
+    fn close_after_save(&mut self) -> bool {
+        let running = self.save_running.as_ref().is_some_and(|t| !t.is_finished());
+        if !running || self.markup.label_modified() || self.drawing_key() != self.saving_drawing {
+            return false;
+        }
+        // SAFETY: our window, on its thread; closing it ends the timer.
+        if unsafe { SetTimer(Some(self.hwnd), CLOSING_TIMER, 250, None) } == 0 {
+            return false;
+        }
+        self.closing = true;
+        self.cancel_foreground_helper();
+        // As when another window takes over: a held copy goes now.
+        self.fire_held_copy(true);
+        self.hide_tooltip();
+        if self.show {
+            (self.fg_hooks.show_window)(self.hwnd, SW_HIDE);
+        }
+        info!("editor: hidden, closes once its save ends");
+        true
+    }
+
+    /// The hidden window's save ended, `saved` false when it failed (or it is waited for
+    /// here): the window closes only with its drawing in the file. Otherwise it comes back:
+    /// with the failure's message, or asking as any close does.
+    fn finish_closing(&mut self, saved: bool) {
+        self.closing = false;
+        // SAFETY: our window and timer.
+        let _ = unsafe { KillTimer(Some(self.hwnd), CLOSING_TIMER) };
+        let saved = saved && self.finish_saves();
+        if saved && !self.markup.doc.is_modified() {
+            self.close_now();
+            return;
+        }
+        warn!("editor: back, its save failed");
+        if self.show {
+            // Never over a full-screen game: there it only shows again behind it.
+            let (game, minimized) = (
+                (self.fg_hooks.full_screen_app)().is_some(),
+                (self.fg_hooks.is_iconic)(self.hwnd),
+            );
+            let how = match (game, minimized) {
+                (true, _) => SW_SHOWNA,
+                (false, true) => SW_RESTORE,
+                (false, false) => SW_SHOW,
+            };
+            (self.fg_hooks.show_window)(self.hwnd, how);
+        }
+        self.whole = true;
+        if saved {
+            self.close_asked();
+        }
     }
 
     /// Cancels any queued or retrying helper-thread foreground request for this window.
@@ -7625,7 +7718,7 @@ mod tests {
             },
         )
         .unwrap();
-        let answer = |by_hand: bool, copied: bool| {
+        let answer = |by_hand: bool, copied: CopyEnd| {
             let (hwnd, answers) = {
                 let s = e.state.borrow();
                 (s.hwnd, Arc::clone(&s.answers))
@@ -7634,15 +7727,17 @@ mod tests {
             // SAFETY: our own window, on its thread.
             unsafe { SendMessageW(hwnd, WM_EDITOR_WAKE, Some(WPARAM(0)), Some(LPARAM(0))) };
         };
-        answer(false, true);
+        answer(false, CopyEnd::Copied);
         assert_eq!(e.toast(), None, "an automatic copy says nothing");
-        answer(true, false);
+        answer(true, CopyEnd::Newer);
+        assert_eq!(e.toast(), None, "something newer was copied and stays");
+        answer(true, CopyEnd::Failed);
         assert_eq!(
             e.toast().as_deref(),
             Some("Couldn\u{2019}t copy that image")
         );
         assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
-        answer(true, true);
+        answer(true, CopyEnd::Copied);
         assert_eq!(e.toast().as_deref(), Some("Copied to clipboard"));
         assert!(
             e.take_requests().is_empty(),
@@ -7866,45 +7961,131 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Closing right after Save waits for the file instead of asking about edits already on
-    /// their way to it, and a save that fails keeps the window open; an editor dropped as
-    /// Core ends waits for its save too.
+    /// Closing right after Save hides the window at once, with no question about edits
+    /// already on their way to the file, and closes it once the file is written. A save that
+    /// fails, or ends without an answer, brings it back. Quitting waits for the file, and so
+    /// does an editor dropped as Core ends.
     #[test]
-    fn closing_waits_for_the_save_still_running() {
+    fn closing_right_after_a_save_hides_the_window_until_the_file_is_written() {
+        thread_local! {
+            static SHOWN: std::cell::RefCell<Vec<SHOW_WINDOW_CMD>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")
             .join(format!("snip-core-save-close-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        // An editor whose save is held until the sender it comes with lets it go (or 5 s are
+        // up, so that waiting for it fails instead of hanging).
         let saving = |file: &Path| {
             let e = plain_editor(Some(file.to_path_buf()), false);
             e.mark_modified_for_tests();
-            let (release, gate) = std::sync::mpsc::channel();
-            e.state.borrow_mut().save_gate = Some(gate);
-            assert!(e.state.borrow_mut().save_over_file(Saving::Background));
+            let (release, held) = std::sync::mpsc::channel();
+            let (open, gate) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(100));
-                let _ = release.send(());
+                let _ = held.recv_timeout(Duration::from_secs(5));
+                let _ = open.send(());
             });
-            e
+            let mut s = e.state.borrow_mut();
+            s.save_gate = Some(gate);
+            assert!(s.save_over_file(Saving::Background));
+            s.fg_hooks.show_window = |_, how| SHOWN.with_borrow_mut(|l| l.push(how));
+            s.fg_hooks.full_screen_app = || None;
+            drop(s);
+            (e, release)
         };
+        let close = |e: &Editor| {
+            // As a shown window for the calls that hide it; the window itself stays hidden.
+            e.state.borrow_mut().show = true;
+            e.state.borrow_mut().close_asked();
+            e.state.borrow_mut().show = false;
+        };
+        let answered = |e: &Editor| {
+            let running = e.state.borrow_mut().save_running.take();
+            running.unwrap().join().unwrap();
+            e.state.borrow_mut().show = true;
+            e.state.borrow_mut().read_answers(true);
+            if e.is_open() {
+                e.state.borrow_mut().show = false;
+            }
+        };
+        let shown = || SHOWN.with_borrow_mut(std::mem::take);
+
         let closed = dir.join("closed.png");
-        let e = saving(&closed);
+        let (e, release) = saving(&closed);
+        close(&e);
+        assert!(!closed.exists(), "nothing waited for the file");
+        assert_eq!(shown(), [SW_HIDE]);
+        assert!(
+            e.is_open() && !e.asking() && e.is_modified(),
+            "not let go yet"
+        );
         send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
-        assert!(!e.is_open(), "closed with no question");
-        assert!(closed.exists());
-        let dropped = dir.join("dropped.png");
-        drop(saving(&dropped));
-        assert!(dropped.exists(), "written before Core ends");
+        send(&e, WM_TIMER, CLOSING_TIMER, Point { x: 0, y: 0 });
+        assert!(e.is_open(), "still being written");
+        release.send(()).unwrap();
+        answered(&e);
+        assert!(!e.is_open() && closed.exists());
+        assert_eq!(shown(), []);
+
         // A file where the folder should be: the save fails.
-        let e = saving(&closed.join("never.png"));
-        send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
+        let (e, release) = saving(&closed.join("never.png"));
+        close(&e);
+        release.send(()).unwrap();
+        answered(&e);
+        assert_eq!(shown(), [SW_HIDE, SW_SHOW], "back");
         assert!(e.is_open() && !e.asking() && e.is_modified());
         assert_eq!(
             e.toast().as_deref(),
             Some("Couldn\u{2019}t save that image")
         );
         drop(e);
+
+        // The save's thread is gone and never answered: the window asks again.
+        let (e, release) = saving(&dir.join("unanswered.png"));
+        close(&e);
+        release.send(()).unwrap();
+        let running = e.state.borrow_mut().save_running.take();
+        running.unwrap().join().unwrap();
+        e.state.borrow().answers.saves.lock().unwrap().clear();
+        e.state
+            .borrow()
+            .answers
+            .pending
+            .store(false, Ordering::Release);
+        send(&e, WM_TIMER, CLOSING_TIMER, Point { x: 0, y: 0 });
+        assert!(e.is_open() && e.asking() && e.is_modified());
+        drop(e);
+
+        // Quitting asks each editor to close: this one waits for its file.
+        let later = |release: std::sync::mpsc::Sender<()>| {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(100));
+                let _ = release.send(());
+            });
+        };
+        let quit = dir.join("quit.png");
+        let (e, release) = saving(&quit);
+        close(&e);
+        later(release);
+        assert!(e.ask_close() && quit.exists());
+        // Changed after the save took it: asked about once the file is written.
+        let (e, release) = saving(&quit);
+        e.mark_modified_for_tests();
+        later(release);
+        close(&e);
+        assert!(e.is_open() && e.asking());
+        drop(e);
+        for hidden in [false, true] {
+            let dropped = dir.join(format!("dropped-{hidden}.png"));
+            let (e, release) = saving(&dropped);
+            if hidden {
+                close(&e);
+            }
+            later(release);
+            drop(e);
+            assert!(dropped.exists(), "written before Core ends");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

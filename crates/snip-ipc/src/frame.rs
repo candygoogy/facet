@@ -47,7 +47,7 @@ const REQUEST_TYPES: [&str; 12] = [
     "RecordingState",
 ];
 const REPLY_TYPES: [&str; 3] = ["Ok", "Status", "Refused"];
-const VIDEO_REQUEST_TYPES: [&str; 9] = [
+const VIDEO_REQUEST_TYPES: [&str; 10] = [
     "Start",
     "Stop",
     "PauseRecording",
@@ -55,6 +55,7 @@ const VIDEO_REQUEST_TYPES: [&str; 9] = [
     "Discard",
     "SetSound",
     "OpenClip",
+    "Expect",
     "Finish",
     "Report",
 ];
@@ -369,6 +370,15 @@ mod tests {
         assert_eq!(
             VideoProtocol::decode_request(br#"{"type":"Status"}"#),
             Err(IpcError::UnknownMessage)
+        );
+    }
+
+    /// A message the helper knows, sent without its fields, is blamed on them.
+    #[test]
+    fn an_expect_without_its_fields_is_a_known_message() {
+        assert_eq!(
+            VideoProtocol::decode_request(br#"{"type":"Expect"}"#),
+            Err(IpcError::InvalidField("fields"))
         );
     }
 
