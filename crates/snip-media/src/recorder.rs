@@ -1541,10 +1541,13 @@ fn downscale_rgb(p: &Picture, to: Size) -> Vec<u8> {
 fn write_thumbnail(p: &Picture, path: &Path) -> Result<(), String> {
     let size = fit_inside(p.size, THUMBNAIL_MAX);
     let rgb = downscale_rgb(p, size);
-    let mut png_bytes = Vec::new();
+    let mut png_bytes = Vec::with_capacity(rgb.len() / 2);
     let mut encoder = png::Encoder::new(&mut png_bytes, size.w, size.h);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
+    // Internal notification/card thumbnail: fast fdeflate + Paeth matches `notify.rs::hero_png`.
+    encoder.set_deflate_compression(png::DeflateCompression::FdeflateUltraFast);
+    encoder.set_filter(png::Filter::Paeth);
     let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
     writer.write_image_data(&rgb).map_err(|e| e.to_string())?;
     writer.finish().map_err(|e| e.to_string())?;
@@ -3877,6 +3880,20 @@ mod tests {
         assert_eq!(
             downscale_rgb(&exact, sz(2, 2)),
             vec![30, 20, 10, 60, 50, 40, 90, 80, 70, 120, 110, 100]
+        );
+        let dir = clip_dir();
+        let out = dir.join(format!("thumb-roundtrip-{}.png", std::process::id()));
+        write_thumbnail(&exact, &out).unwrap();
+        let bytes = std::fs::read(&out).unwrap();
+        let _ = std::fs::remove_file(&out);
+        let decoder = png::Decoder::new(std::io::Cursor::new(bytes));
+        let mut reader = decoder.read_info().unwrap();
+        let mut buf = vec![0u8; reader.output_buffer_size().unwrap()];
+        let info = reader.next_frame(&mut buf).unwrap();
+        assert_eq!((info.width, info.height), (2, 2));
+        assert_eq!(
+            &buf[..info.buffer_size()],
+            &[30, 20, 10, 60, 50, 40, 90, 80, 70, 120, 110, 100]
         );
     }
 
