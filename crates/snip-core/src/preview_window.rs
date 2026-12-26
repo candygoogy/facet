@@ -532,7 +532,7 @@ impl Preview {
             fresh.dark,
         )?;
         let hwnd = host.hwnd();
-        old.dy = (top - card.top) as f32;
+        old.dy += (top - card.top) as f32;
         let shared = Rc::new(Shared {
             inner: RefCell::new(Inner {
                 host: Some(host),
@@ -614,16 +614,22 @@ impl Preview {
             if gone || inner.scale != scale || inner.host.is_none() || inner.broken {
                 return None;
             }
-            let old = Replaced {
-                layout: inner.layout.clone(),
-                note: inner.note.clone(),
-                auto_save: inner.auto_save,
-                thumb: inner.thumb.take(),
-                dark: inner.dark,
-                accent: inner.accent,
-                dy: 0.0,
-                since: None,
-            };
+            // Until the blend begins only the previous card has been painted. Another
+            // capture in that interval must carry it on, including its vertical offset.
+            let old = inner
+                .replacing
+                .take()
+                .filter(|r| r.since.is_none())
+                .unwrap_or_else(|| Replaced {
+                    layout: inner.layout.clone(),
+                    note: inner.note.clone(),
+                    auto_save: inner.auto_save,
+                    thumb: inner.thumb.take(),
+                    dark: inner.dark,
+                    accent: inner.accent,
+                    dy: 0.0,
+                    since: None,
+                });
             (
                 inner.origin.y,
                 inner.offset,
@@ -1701,6 +1707,71 @@ mod tests {
             done: Cell::new(false),
         });
         (shared, got)
+    }
+
+    fn replace_hidden(first: Preview, animate: bool, top: i32) -> Preview {
+        let carry = first.give_up(100).unwrap();
+        let layout = preview_layout(carry.old.layout.card, 100, &PreviewNote::None);
+        let card = layout.card.translate(0, top);
+        let fresh = Fresh {
+            thumb: None,
+            coming: None,
+            layout,
+            note: PreviewNote::None,
+            auto_save: false,
+            dark: false,
+            stay: Duration::from_secs(4),
+        };
+        Preview::take_place(
+            carry,
+            fresh,
+            card,
+            100,
+            NAME,
+            animate,
+            &HostSlot::default(),
+            Box::new(|_| {}),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_third_card_keeps_the_picture_still_on_screen() {
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let (shared, _) = hidden_card(true, Some(&renderer));
+        let media = shared.inner.borrow().layout.media;
+        let mut picture = Bitmap::new(media.size());
+        picture.bgra.fill(255);
+        shared.inner.borrow_mut().thumb = Some(renderer.image(&picture).unwrap());
+        let second = replace_hidden(Preview::of(shared), true, 12);
+        let (_tx, rx) = mpsc::sync_channel(1);
+        second.shared.inner.borrow_mut().coming = Some(rx);
+        let third = replace_hidden(second, true, 20);
+        let inner = third.shared.inner.borrow();
+        let old = inner.replacing.as_ref().unwrap();
+        let mut target = renderer.offscreen(inner.layout.card.size()).unwrap();
+        let mut painter = target.begin().unwrap();
+        painter.clear([0, 0, 0, 255]);
+        let view = PreviewView {
+            layout: &old.layout,
+            note: &old.note,
+            auto_save: old.auto_save,
+            thumb: old.thumb.as_ref(),
+            dark: old.dark,
+            accent: old.accent,
+            surface: Surface::Solid,
+            hover: None,
+            pressed: None,
+            blends: &[],
+        };
+        paint_preview_replacing(&mut painter, &view, old.dy, &view, 0.0);
+        painter.finish().unwrap();
+        let painted = target.read_back().unwrap();
+        let middle = ((media.top + media.bottom) / 2 - 20) as usize * painted.size.w as usize
+            + ((media.left + media.right) / 2) as usize;
+        assert_eq!(&painted.bgra[4 * middle..4 * middle + 4], &[255; 4]);
+        assert_eq!(old.dy, -20.0);
+        assert!(old.since.is_none());
     }
 
     /// Whether the pointer goes through `hwnd`.
