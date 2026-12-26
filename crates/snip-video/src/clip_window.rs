@@ -913,6 +913,8 @@ enum Done {
     Loaded(Result<Player, String>, Option<Resume>, u64),
     /// The file is on the clipboard, or why not.
     Copied(Result<(), ClipError>),
+    /// The clip no longer exists at the path Copy would publish.
+    Missing,
     /// Save as: `None` when cancelled.
     Saved(Option<bool>),
     /// Explorer opened on the file (or not).
@@ -3146,11 +3148,7 @@ impl State {
     /// how it went; nothing when something copied since stays.
     pub(super) fn copy_file(&mut self, path: PathBuf, ticket: ClipTicket) {
         let _ = self.spawn("facet-clip-copy", move || {
-            let r = snip_output::copy_files_asked(&[path], ticket);
-            if let Err(e) = &r {
-                warn!("clip: cannot copy the file: {e}");
-            }
-            Done::Copied(r)
+            copy_to_clipboard(path, |paths| snip_output::copy_files_asked(paths, ticket))
         });
     }
 
@@ -3342,6 +3340,7 @@ impl State {
                 Done::Copied(Ok(())) => self.show_toast(ToastKind::Done, COPIED),
                 Done::Copied(Err(ClipError::Newer)) => {}
                 Done::Copied(Err(_)) => self.show_toast(ToastKind::Problem, COPY_FAILED),
+                Done::Missing => self.show_toast(ToastKind::Problem, OPEN_FAILED),
                 Done::Saved(Some(true)) => {
                     self.saving = false;
                     self.relayout_bar();
@@ -4279,6 +4278,21 @@ fn merge(parts: &mut Vec<Rect>, client: &Rect) {
         n += 1;
     }
     parts.truncate(n);
+}
+
+fn copy_to_clipboard(
+    path: PathBuf,
+    publish: impl FnOnce(&[PathBuf]) -> Result<(), ClipError>,
+) -> Done {
+    // CF_HDROP accepts even a missing path and would replace a usable clipboard.
+    if !path.is_file() {
+        return Done::Missing;
+    }
+    let r = publish(&[path]);
+    if let Err(e) = &r {
+        warn!("clip: cannot copy the file: {e}");
+    }
+    Done::Copied(r)
 }
 
 /// Save as: the clip copied to `to` as it is (no re-encode), through a temporary file in
@@ -5398,6 +5412,36 @@ mod tests {
         let summary = trace.frame(due);
         assert!(summary.is_some());
         assert_eq!(trace.due(), None);
+    }
+
+    #[test]
+    fn a_moved_clip_never_replaces_the_clipboard_with_a_dead_path() -> std::io::Result<()> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp/snip-video")
+            .join(format!("copy-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let clip = dir.join("clip.mp4");
+        let moved = dir.join("moved.mp4");
+        std::fs::write(&clip, b"recording")?;
+        let mut published = Vec::new();
+        let mut copy = || {
+            copy_to_clipboard(clip.clone(), |paths| {
+                published.extend_from_slice(paths);
+                Ok(())
+            })
+        };
+        let present = copy();
+        std::fs::rename(&clip, &moved)?;
+        let absent = copy();
+        std::fs::create_dir(&clip)?;
+        let folder = copy();
+        std::fs::remove_dir_all(&dir)?;
+        assert_eq!(published, [clip]);
+        assert!(matches!(present, Done::Copied(Ok(()))));
+        for result in [absent, folder] {
+            assert!(matches!(result, Done::Missing));
+        }
+        Ok(())
     }
 
     /// Something copied since the clip's copy was asked for stays on the clipboard: the clip
