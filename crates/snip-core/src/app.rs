@@ -39,6 +39,7 @@ use snip_capture::{
 };
 use snip_draw::Document;
 use snip_geometry::{Bitmap, Layout, Mode, Point, Rect, Region};
+use snip_output::save::Replacement;
 use snip_output::{Kind, LocalTime, SaveOutcome, file_name};
 use snip_render::window::transient::{HostSlot, primary_work_area};
 use snip_render::window::{ShowSteps, StagedToast, Toast};
@@ -1141,7 +1142,7 @@ enum SaveTarget {
     /// In `folder`, under `name` or the first free numbered form of it.
     Auto { folder: PathBuf, name: String },
     /// Exactly here, replacing a file (the Save as dialog asked first).
-    Exact(PathBuf),
+    Exact(Replacement),
 }
 
 struct SaveJob {
@@ -1377,21 +1378,12 @@ fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> Save
     };
     // Save as replaces the file the user chose (its dialog asked); an automatic save never
     // replaces one: it takes the next free name, also when another save is just taking one.
-    let path = match &job.target {
+    match &job.target {
         SaveTarget::Auto { folder, name } => {
-            return snip_output::save_encoded(&bytes, folder, name, format);
+            snip_output::save_encoded(&bytes, folder, name, format)
         }
-        SaveTarget::Exact(path) => path,
-    };
-    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
-        return SaveOutcome::NeedsOtherFolder {
-            reason: format!("{} is not a file path", path.display()),
-            stage: snip_output::SaveStage::Folder,
-            code: None,
-            kind: SaveFailure::Other,
-        };
-    };
-    snip_output::save_encoded_replacing(&bytes, folder, &name.to_string_lossy(), format)
+        SaveTarget::Exact(request) => request.write(&bytes, format),
+    }
 }
 
 /// The auto-save of pinned capture `capture`, into `folder` as `name`: a PNG save makes
@@ -6738,7 +6730,7 @@ impl App {
         if ask_where {
             let suggested = file_name(Kind::Screenshot, local_now(), extension(format));
             if let Some((path, format)) = snip_output::save_as_dialog(0, &suggested) {
-                self.queue_save(id, SaveTarget::Exact(path), format);
+                self.queue_save(id, SaveTarget::Exact(Replacement::new(path)), format);
             }
         }
         self.show_preview();
@@ -7421,7 +7413,7 @@ impl App {
             extension(self.settings.screenshots.format),
         );
         if let Some((path, format)) = snip_output::save_as_dialog(0, &suggested) {
-            self.queue_save(capture, SaveTarget::Exact(path), format);
+            self.queue_save(capture, SaveTarget::Exact(Replacement::new(path)), format);
         }
     }
 
@@ -8037,27 +8029,28 @@ impl App {
     }
 
     fn save_pin_to(&mut self, png: Arc<Vec<u8>>, path: PathBuf, format: ImageFormat, area: Rect) {
+        let request = Replacement::new(path);
         // Even clipboard pins hold a fresh file-quality PNG from encode_pin_png.
         // Only a different file format needs the pixels back.
         match format {
             ImageFormat::Png if png.is_empty() => warn!("pin: cannot read its picture back"),
-            ImageFormat::Png => self.save_pin_job(SavePicture::PinPng(png), path, area),
+            ImageFormat::Png => self.save_pin_job(SavePicture::PinPng(png), request, area),
             ImageFormat::Jpg => self.decode_pin(png, move |app, bitmap| {
-                app.save_pin_job(SavePicture::Encode(bitmap, format), path, area);
+                app.save_pin_job(SavePicture::Encode(bitmap, format), request, area);
             }),
         }
     }
 
     /// A pin's own save goes through the same worker as captures. A failure shows
     /// the toast at `area` ([`App::on_pin_saved`]).
-    fn save_pin_job(&mut self, picture: SavePicture, path: PathBuf, area: Rect) {
+    fn save_pin_job(&mut self, picture: SavePicture, request: Replacement, area: Rect) {
         let capture = PIN_SAVE | self.next_pin_save;
         self.next_pin_save += 1;
         self.pin_saves.push((capture, area));
         let sent = self.send_save(SaveJob {
             capture,
             picture,
-            target: SaveTarget::Exact(path),
+            target: SaveTarget::Exact(request),
             pin: None,
         });
         if !sent {
@@ -11399,7 +11392,7 @@ mod tests {
             let sent = app.send_save(SaveJob {
                 capture: 100 + n,
                 picture: SavePicture::Encode(Arc::clone(&picture), ImageFormat::Png),
-                target: SaveTarget::Exact(dir.join(format!("{n}.png"))),
+                target: SaveTarget::Exact(Replacement::new(dir.join(format!("{n}.png")))),
                 pin: None,
             });
             assert!(sent);
@@ -13613,7 +13606,7 @@ mod tests {
                     jobs.send(SaveJob {
                         capture: kept.id,
                         picture,
-                        target: SaveTarget::Exact(path.clone()),
+                        target: SaveTarget::Exact(Replacement::new(path.clone())),
                         pin: None,
                     })
                     .unwrap();
@@ -13649,6 +13642,47 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_pin_save_cannot_replace_a_newer_editor_save() {
+        let dir = app_test_path("late-pin-save");
+        let path = dir.join("picture.png");
+        let job = SaveJob {
+            capture: PIN_SAVE,
+            picture: SavePicture::PinPng(Arc::new(vec![1])),
+            target: SaveTarget::Exact(Replacement::new(path.clone())),
+            pin: None,
+        };
+        let newer = Replacement::new(path.clone());
+        assert_eq!(
+            newer.write(b"masked", ImageFormat::Png),
+            SaveOutcome::Saved(path.clone())
+        );
+        drop(newer);
+        assert!(matches!(
+            save(&job, |_, _, _| unreachable!()),
+            SaveOutcome::NeedsOtherFolder {
+                stage: snip_output::SaveStage::Superseded,
+                ..
+            }
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), b"masked");
+        // A failed newer attempt has placed nothing, so an earlier write can still land.
+        let earlier = Replacement::new(path.clone());
+        assert!(matches!(
+            Replacement::new(path.clone()).write(&[], ImageFormat::Png),
+            SaveOutcome::NeedsOtherFolder {
+                stage: snip_output::SaveStage::Encode,
+                ..
+            }
+        ));
+        assert_eq!(
+            earlier.write(b"complete", ImageFormat::Png),
+            SaveOutcome::Saved(path.clone())
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"complete");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_missing_notification_picture_reports_failure_without_overwriting() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")
@@ -13667,7 +13701,7 @@ mod tests {
         let job = SaveJob {
             capture: 1,
             picture: SavePicture::notification(kept.get(1).unwrap(), ImageFormat::Png),
-            target: SaveTarget::Exact(target.clone()),
+            target: SaveTarget::Exact(Replacement::new(target.clone())),
             pin: None,
         };
         let check = |job: &SaveJob, stage| {
@@ -13689,7 +13723,7 @@ mod tests {
         job.picture = SavePicture::PinPng(Arc::new(vec![1]));
         let sub = dir.join("cannot-replace-directory");
         std::fs::create_dir_all(&sub).unwrap();
-        job.target = SaveTarget::Exact(sub);
+        job.target = SaveTarget::Exact(Replacement::new(sub));
         check(&job, SaveStage::Replace);
         assert_eq!(std::fs::read(target).unwrap(), b"keep");
         let _ = std::fs::remove_dir_all(dir);

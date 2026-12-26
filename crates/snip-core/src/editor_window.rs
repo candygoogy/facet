@@ -48,6 +48,7 @@ use snip_geometry::{
     Bitmap, Handle, Layout, Monitor, MonitorId, Point, PointF, Rect, RectF, Region, Size, dip_to_px,
 };
 use snip_ocr::Done;
+use snip_output::save::Replacement;
 use snip_output::{ClipError, ClipTicket, Kind, SaveOutcome};
 use snip_render::window::transient::{primary_work_area, work_area_for};
 use snip_render::window::{
@@ -498,7 +499,7 @@ struct Answers {
     /// The recognitions finished and not yet read ([`State::text_sink`]).
     texts: Mutex<Vec<Done>>,
     /// The saves done in the background and not yet read, oldest first, each with the
-    /// drawing it saved ([`State::drawing_key`]).
+    /// drawing it saved ([`snip_draw::Document::revision`]).
     saves: Mutex<Vec<(u64, SaveOutcome)>>,
 }
 
@@ -783,6 +784,9 @@ struct State {
     copy_back: Option<Flattening>,
     /// An automatic copy is held until [`AUTO_COPY_TIMER`] fires ([`State::auto_copy_soon`]).
     copy_due: bool,
+    /// A pending automatic copy can share the pixels already flattened for Save,
+    /// even if the device is lost before the hold ends.
+    saved_copy: Option<(u64, Arc<Bitmap>)>,
     /// How long it is held: [`AUTO_COPY_HOLD`]; zero copies at once (tests).
     copy_hold: Duration,
     answers: Arc<Answers>,
@@ -810,7 +814,7 @@ struct State {
     saving_to: Option<PathBuf>,
     /// The background saves whose answer is not read yet.
     saves_out: usize,
-    /// The drawing the newest background save took ([`State::drawing_key`]).
+    /// The drawing the newest background save took ([`snip_draw::Document::revision`]).
     saving_drawing: u64,
     /// The user closed the window while a save of its drawing as it is still ran: it is
     /// hidden, and closes once the file is written ([`State::finish_closing`]).
@@ -1323,6 +1327,7 @@ impl Editor {
             auto_copy: options.auto_copy,
             copy_back: None,
             copy_due: false,
+            saved_copy: None,
             copy_hold: AUTO_COPY_HOLD,
             answers: Arc::new(Answers::default()),
             text: TextActions::new(options.text),
@@ -1424,11 +1429,12 @@ impl Editor {
         Ok(editor)
     }
 
-    /// Whether the drawing differs from what was last saved (or from the plain picture).
+    /// Quit must consult this editor while a save can still change its clean point,
+    /// even if Undo has taken it back to the previous one.
     pub fn is_modified(&self) -> bool {
-        self.state
-            .try_borrow()
-            .is_ok_and(|s| s.markup.doc.is_modified() || s.markup.label_modified())
+        self.state.try_borrow().is_ok_and(|s| {
+            s.saves_out != 0 || s.markup.doc.is_modified() || s.markup.label_modified()
+        })
     }
 
     /// Brings the window forward and asks to close it, as its close button does: with
@@ -1930,6 +1936,11 @@ impl Drop for Editor {
         let (hwnd, closed) = {
             let mut s = self.state.borrow_mut();
             s.cancel_foreground_helper();
+            // Quit drops a clean editor directly. Its save may have answered
+            // before the automatic copy's hold ended.
+            if !s.closed && s.saved_copy.is_some() {
+                s.flush_closing_copy();
+            }
             // Core may end next: a file asked for is written first.
             if let Some(running) = s.save_running.take() {
                 let _ = running.join();
@@ -2625,6 +2636,13 @@ impl State {
         go |= self.copy_due && self.auto != before;
         if go || self.auto != before {
             self.auto_ticket = ClipTicket::now();
+            if self
+                .saved_copy
+                .as_ref()
+                .is_some_and(|(revision, _)| *revision != self.markup.doc.revision())
+            {
+                self.saved_copy = None;
+            }
         }
         if go {
             self.auto_copy_soon();
@@ -4426,6 +4444,10 @@ impl State {
     // A newer copy by hand, of the picture or of text, supersedes both the hold timer and GPU readback.
     // Leave an already submitted copy in flight until its answer arrives.
     fn cancel_pending_picture(&mut self) {
+        self.saved_copy = None;
+        if self.auto.wanted() {
+            self.auto.copied_by_hand();
+        }
         let held = self.cancel_held_copy();
         if self.drop_copy_back() || held {
             self.auto.not_copied();
@@ -4509,11 +4531,36 @@ impl State {
         true
     }
 
+    fn take_saved_copy(&mut self) -> Option<Arc<Bitmap>> {
+        let (revision, pixels) = self.saved_copy.take()?;
+        (revision == self.markup.doc.revision()).then_some(pixels)
+    }
+
+    /// Both hiding for Save and closing can be the last turn of this window.
+    /// Hand off the final edit now, with its own ticket, before losing the window.
+    fn flush_closing_copy(&mut self) {
+        if !(self.cancel_held_copy() || self.auto.wanted()) || !self.auto_copy {
+            return;
+        }
+        self.auto.held_copy_starts();
+        match self.take_saved_copy().or_else(|| self.flattened()) {
+            Some(b) => self.send_copy(b, self.auto_ticket, false),
+            None => {
+                self.auto.not_copied();
+                warn!("editor: the last edits not copied: the picture could not be flattened");
+            }
+        }
+    }
+
     /// The automatic copy: the picture is flattened now and read back from the graphics
     /// card without waiting for it ([`State::poll_copy`]), through a staging texture made
     /// for it and dropped once its pixels are delivered (a 4K one holds ~33 MB). A copy
     /// still on its way is replaced, in its texture: it never comes.
     fn start_auto_copy(&mut self) {
+        if let Some(b) = self.take_saved_copy() {
+            self.send_copy(b, self.auto_ticket, false);
+            return;
+        }
         let original = self.image.is_some() && uses_original_pixels(&self.markup.doc);
         #[cfg(test)]
         let original = original && !self.fail_flatten;
@@ -4770,6 +4817,9 @@ impl State {
         }
         let all = self.read_saves();
         // None runs any more, also when one ended without an answer.
+        if self.saves_out != 0 {
+            self.markup.doc.mark_saved_revision(None);
+        }
         (self.saving_to, self.saves_out) = (None, 0);
         all
     }
@@ -4821,12 +4871,20 @@ impl State {
             self.save_failed();
             return false;
         };
-        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        if path.file_name().is_none() {
             self.save_failed();
             return false;
-        };
-        let (folder, name) = (folder.to_path_buf(), name.to_string_lossy().into_owned());
-        let drawing = self.drawing_key();
+        }
+        let request = Replacement::new(path.clone());
+        let drawing = self.markup.doc.revision();
+        if self.auto_copy {
+            if self.drop_copy_back() {
+                // The hold already ended. No reason to wait for the same pixels twice.
+                self.send_copy(Arc::clone(&b), self.auto_ticket, false);
+            } else if self.copy_due || self.auto.wanted() {
+                self.saved_copy = Some((drawing, Arc::clone(&b)));
+            }
+        }
         if how == Saving::Background {
             let answers = Arc::clone(&self.answers);
             let hwnd = self.hwnd.0 as isize;
@@ -4837,6 +4895,8 @@ impl State {
             let earlier = Arc::clone(&before);
             // The session's end waits for it.
             let counted = crate::app::CountedSave::new();
+            let background = request.clone();
+            let pixels = Arc::clone(&b);
             let job = move || {
                 let _counted = counted;
                 let earlier = earlier
@@ -4851,7 +4911,7 @@ impl State {
                     let _ = gate.recv();
                 }
                 let started = Instant::now();
-                let outcome = write_over(&b, &folder, &name, format);
+                let outcome = write_over(&pixels, &background, format);
                 info!(
                     ms = started.elapsed().as_secs_f64() * 1000.0,
                     "editor: encoded and written in the background"
@@ -4888,44 +4948,32 @@ impl State {
                 Err(e) => warn!("editor: no thread to save on, saving here: {e}"),
             }
             self.save_running = before.lock().unwrap_or_else(PoisonError::into_inner).take();
-            return self.save_to(path, format, Saving::Wait);
         }
         self.finish_saves();
-        let outcome = write_over(&b, &folder, &name, format);
+        let outcome = write_over(&b, &request, format);
         self.saved(drawing, outcome)
     }
 
-    /// A number naming the drawing's content: each object (by its stamp, which names its
-    /// content) in order, and the crop.
-    fn drawing_key(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        for (id, stamp, _) in self.markup.doc.stamped() {
-            (id, stamp).hash(&mut h);
-        }
-        self.markup
-            .doc
-            .crop()
-            .map(|r| (r.left, r.top, r.right, r.bottom))
-            .hash(&mut h);
-        h.finish()
-    }
-
-    /// A save's answer: "File saved", the window's file and title, and the drawing marked
-    /// saved if it is still `drawing`, the one the save took; or the failure's toast.
+    /// A successful write moves the clean point to its own revision, wherever
+    /// Undo or Redo took the drawing while it ran. A failure leaves it alone.
     fn saved(&mut self, drawing: u64, outcome: SaveOutcome) -> bool {
         match outcome {
             SaveOutcome::Saved(saved) => {
                 info!("editor: saved");
                 self.show_toast(ToastKind::Done, "File saved".into());
-                if self.drawing_key() == drawing {
-                    self.markup.doc.mark_saved();
-                }
+                self.markup.doc.mark_saved_revision(Some(drawing));
                 self.file = Some(saved);
                 let title = HSTRING::from(window_title(self.file.as_deref()));
                 // SAFETY: our window; the string lives through the call.
                 let _ = unsafe { SetWindowTextW(self.hwnd, &title) };
                 true
+            }
+            SaveOutcome::NeedsOtherFolder {
+                stage: snip_output::SaveStage::Superseded,
+                ..
+            } => {
+                self.show_toast(ToastKind::Problem, "A newer save replaced this file".into());
+                false
             }
             SaveOutcome::NeedsOtherFolder { kind, .. } => {
                 warn!(?kind, "editor: not saved");
@@ -4977,7 +5025,10 @@ impl State {
     /// whether it did.
     fn close_after_save(&mut self) -> bool {
         let running = self.save_running.as_ref().is_some_and(|t| !t.is_finished());
-        if !running || self.markup.label_modified() || self.drawing_key() != self.saving_drawing {
+        if !running
+            || self.markup.label_modified()
+            || self.markup.doc.revision() != self.saving_drawing
+        {
             return false;
         }
         // SAFETY: our window, on its thread; closing it ends the timer.
@@ -4986,8 +5037,7 @@ impl State {
         }
         self.closing = true;
         self.cancel_foreground_helper();
-        // As when another window takes over: a held copy goes now.
-        self.fire_held_copy(true);
+        self.flush_closing_copy();
         self.hide_tooltip();
         if self.show {
             (self.fg_hooks.show_window)(self.hwnd, SW_HIDE);
@@ -5200,16 +5250,7 @@ impl State {
         self.cancel_scan();
         // So is an automatic copy still on the graphics card.
         self.drop_copy_back();
-        // A held one goes now, flattened and read back at once: the last edits reach the
-        // clipboard as they did when each step copied at once.
-        if self.cancel_held_copy() && self.auto_copy {
-            match self.flattened() {
-                Some(b) => self.send_copy(b, self.auto_ticket, false),
-                None => {
-                    warn!("editor: the last edits not copied: the picture could not be flattened")
-                }
-            }
-        }
+        self.flush_closing_copy();
         if let Some(trace) = &mut self.trace {
             trace.flush();
         }
@@ -7420,11 +7461,10 @@ fn merge_into(parts: &[Rect], out: &mut Vec<Rect>) {
     }
 }
 
-/// Writes `b` as `folder\name`, over the file that is there: every save of the editor goes to
-/// the file it has open or to one the user chose in Save as.
-fn write_over(b: &Bitmap, folder: &Path, name: &str, format: ImageFormat) -> SaveOutcome {
+/// Every editor save replaces the open file or the one chosen in Save as.
+fn write_over(b: &Bitmap, request: &Replacement, format: ImageFormat) -> SaveOutcome {
     let bytes = snip_output::encode_for_file(b, format);
-    snip_output::save_encoded_replacing(&bytes, folder, name, format)
+    request.write(&bytes, format)
 }
 
 #[cfg(test)]
@@ -7867,6 +7907,97 @@ mod tests {
         assert!(e.is_modified(), "changed after the save took it");
         drop(e);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_during_save_moves_the_clean_point_to_the_drawing_written() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-save-undo-{}", std::process::id()));
+        for save_as in [false, true] {
+            let e = plain_editor(Some(dir.join("first.png")), false);
+            e.mark_modified_for_tests();
+            let (release, gate) = std::sync::mpsc::channel();
+            {
+                let mut s = e.state.borrow_mut();
+                assert!(s.save_over_file(Saving::Wait));
+                assert!(s.markup.doc.clear());
+                s.save_gate = Some(gate);
+                let to = dir.join(if save_as { "second.png" } else { "first.png" });
+                assert!(s.save_to(to, ImageFormat::Png, Saving::Background));
+                assert!(s.markup.doc.undo());
+            }
+            let pending = e.is_modified();
+            release.send(()).unwrap();
+            assert!(e.state.borrow_mut().finish_saves());
+            assert!(e.is_modified(), "the file no longer contains the redaction");
+            assert!(
+                pending,
+                "Quit must consult the editor before the answer too"
+            );
+            assert!(e.state.borrow_mut().markup.doc.redo());
+            assert!(!e.is_modified(), "the removal is what was written");
+            assert!(e.state.borrow_mut().markup.doc.undo());
+            e.state.borrow_mut().close_asked();
+            assert!(e.is_open() && e.asking());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_answer_cannot_mark_a_new_branch_at_the_same_depth_clean() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-save-branch-{}", std::process::id()));
+        let e = plain_editor(Some(dir.join("picture.png")), false);
+        e.mark_modified_for_tests();
+        let mut s = e.state.borrow_mut();
+        assert!(s.save_over_file(Saving::Wait));
+        let (release, gate) = std::sync::mpsc::channel();
+        assert!(s.markup.doc.clear());
+        s.save_gate = Some(gate);
+        assert!(s.save_over_file(Saving::Background));
+        assert!(s.markup.doc.undo());
+        assert!(s.markup.doc.set_crop(Some(rect(5, 5, 80, 80))));
+        release.send(()).unwrap();
+        assert!(s.finish_saves());
+        assert!(s.markup.doc.is_modified());
+        assert!(s.markup.doc.undo());
+        assert!(s.markup.doc.is_modified(), "the old clean point is gone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_editors_keep_the_newer_save_even_with_different_path_case() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-save-two-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Picture.png");
+        for how in [Saving::Wait, Saving::Background] {
+            std::fs::write(&path, b"before").unwrap();
+            let a = plain_editor(None, false);
+            let b = plain_editor(Some(dir.join("PICTURE.PNG")), false);
+            b.mark_modified_for_tests();
+            let (release, gate) = std::sync::mpsc::channel();
+            a.state.borrow_mut().save_gate = Some(gate);
+            assert!(a.state.borrow_mut().save_to(
+                path.clone(),
+                ImageFormat::Png,
+                Saving::Background
+            ));
+            assert!(b.state.borrow_mut().save_over_file(how));
+            assert!(b.state.borrow_mut().finish_saves());
+            let masked = std::fs::read(&path).unwrap();
+            release.send(()).unwrap();
+            let first = a.state.borrow_mut().finish_saves();
+            assert!(
+                std::fs::read(&path).unwrap() == masked,
+                "an older save landed last"
+            );
+            assert!(!first && toast_kind(&a) == Some(ToastKind::Problem));
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Saves of one window are written in the order they were asked for: an earlier, slower
@@ -8342,6 +8473,77 @@ mod tests {
         let sent = pictures();
         assert_eq!(sent.len(), 1, "the held copy went as the window closed");
         assert_eq!(sent[0].pixel(130, 40), Some([0, 0, 0, 0xff]));
+    }
+
+    #[test]
+    fn closing_during_save_sends_the_held_mask_once_with_its_original_ticket() {
+        thread_local! {
+            static TICKETS: RefCell<Vec<ClipTicket>> = const { RefCell::new(Vec::new()) };
+        }
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-save-held-{}", std::process::id()));
+        let e = held_auto_copying();
+        let mut s = e.state.borrow_mut();
+        s.copy_image = |b, ticket, done| {
+            TICKETS.with_borrow_mut(|tickets| tickets.push(ticket));
+            keep_image(b, ticket, done);
+        };
+        redact_step(&mut s, redaction(120.0));
+        let ticket = s.auto_ticket;
+        let (release, gate) = std::sync::mpsc::channel();
+        s.save_gate = Some(gate);
+        s.hold_read_back = true;
+        assert!(s.save_to(
+            dir.join("picture.png"),
+            ImageFormat::Png,
+            Saving::Background
+        ));
+        s.close_asked();
+        assert!(s.closing);
+        release.send(()).unwrap();
+        s.save_running.take().unwrap().join().unwrap();
+        s.read_answers(true);
+        assert!(s.closed);
+        let sent = pictures();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].pixel(130, 40), Some([0, 0, 0, 0xff]));
+        assert_eq!(TICKETS.with_borrow_mut(std::mem::take), [ticket]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn save_pixels_survive_device_loss_but_give_way_to_newer_copy_requests() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-save-copy-{}", std::process::id()));
+        for cancel in [false, true] {
+            let e = held_auto_copying();
+            let mut s = e.state.borrow_mut();
+            // The clipboard has not answered the prior edit. The latest one
+            // must still go on close unless the user chose another copy.
+            redact_step(&mut s, redaction(20.0));
+            s.fire_held_copy(true);
+            poll_until_sent(&mut s);
+            assert_eq!(pictures().len(), 1);
+            redact_step(&mut s, redaction(120.0));
+            assert!(s.auto.wanted());
+            assert!(s.save_to(dir.join("picture.png"), ImageFormat::Png, Saving::Wait));
+            if cancel {
+                s.copy_text = |_| true;
+                s.copy_words("newer");
+            }
+            s.renderer.simulate_device_lost();
+            assert!(s.recover());
+            s.fail_flatten = true;
+            s.close_asked();
+            let sent = pictures();
+            assert_eq!(sent.len(), usize::from(!cancel));
+            if !cancel {
+                assert_eq!(sent[0].pixel(130, 40), Some([0, 0, 0, 0xff]));
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A finished step: a redaction over `rect`, then the end of its message.

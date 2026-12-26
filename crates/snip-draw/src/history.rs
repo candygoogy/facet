@@ -34,13 +34,20 @@ pub(crate) enum Step {
     Group(Vec<Step>),
 }
 
-/// Undo and redo stacks, plus where in them the drawing was last saved.
+/// A step carries the revision it produced, even while undone. A new branch or
+/// another slider position at the same depth gets a new number.
+fn next_revision() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Undo and redo stacks, plus the revision most recently written.
 #[derive(Debug, Clone)]
 pub(crate) struct History {
-    pub(crate) done: Vec<Step>,
-    pub(crate) undone: Vec<Step>,
-    /// The length of `done` when last saved; `None` once that state can't come back.
-    saved_at: Option<usize>,
+    pub(crate) done: Vec<(Step, u64)>,
+    pub(crate) undone: Vec<(Step, u64)>,
+    pub(crate) saved: Option<u64>,
 }
 
 impl History {
@@ -48,35 +55,36 @@ impl History {
         History {
             done: Vec::new(),
             undone: Vec::new(),
-            saved_at: Some(0),
+            saved: Some(0),
         }
     }
 
-    /// Records a new step: the redo steps are gone, and a save among them can't come back.
+    /// Records a new step. No later save answer can revive a discarded revision.
     pub(crate) fn push(&mut self, step: Step) {
         self.undone.clear();
-        if self.saved_at.is_some_and(|s| s > self.done.len()) {
-            self.saved_at = None;
-        }
-        self.done.push(step);
+        self.done.push((step, next_revision()));
         debug_assert!(self.undone.is_empty());
-        debug_assert!(
-            self.saved_at.is_none_or(|s| s <= self.done.len()),
-            "saved_at cursor must not exceed done.len() after push"
-        );
+        debug_assert!(self.is_modified());
     }
 
-    pub(crate) fn mark_saved(&mut self) {
-        self.saved_at = Some(self.done.len());
-        debug_assert!(self.saved_at == Some(self.done.len()));
+    /// A slider may amend the last replace, except across a saved point.
+    pub(crate) fn amend_replace(&mut self, index: usize) -> bool {
+        if self.undone.is_empty()
+            && self.is_modified()
+            && let Some((Step::Replace { index: i, .. }, revision)) = self.done.last_mut()
+            && *i == index
+        {
+            *revision = next_revision();
+            return true;
+        }
+        false
+    }
+
+    pub(crate) fn revision(&self) -> u64 {
+        self.done.last().map_or(0, |(_, revision)| *revision)
     }
 
     pub(crate) fn is_modified(&self) -> bool {
-        debug_assert!(
-            self.saved_at
-                .is_none_or(|s| s <= self.done.len() + self.undone.len()),
-            "saved_at cursor exceeds total undo/redo history length"
-        );
-        self.saved_at != Some(self.done.len())
+        self.saved != Some(self.revision())
     }
 }

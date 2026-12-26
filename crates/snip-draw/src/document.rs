@@ -217,11 +217,7 @@ impl Document {
         let Some(index) = self.index_of(id) else {
             return false;
         };
-        // Not over a saved state either: the change must show as unsaved.
-        let amends = self.history.undone.is_empty()
-            && self.history.is_modified()
-            && matches!(self.history.done.last(), Some(Step::Replace { index: i, .. }) if *i == index);
-        if amends {
+        if self.history.amend_replace(index) {
             self.objects[index].1 = stamp(o);
             true
         } else {
@@ -264,7 +260,7 @@ impl Document {
         let Some(mut step) = self.history.done.pop() else {
             return false;
         };
-        self.toggle(&mut step, changed);
+        self.toggle(&mut step.0, changed);
         self.history.undone.push(step);
         true
     }
@@ -279,7 +275,7 @@ impl Document {
         let Some(mut step) = self.history.undone.pop() else {
             return false;
         };
-        self.toggle(&mut step, changed);
+        self.toggle(&mut step.0, changed);
         self.history.done.push(step);
         true
     }
@@ -301,7 +297,19 @@ impl Document {
 
     /// Records the current state as saved.
     pub fn mark_saved(&mut self) {
-        self.history.mark_saved();
+        self.mark_saved_revision(Some(self.revision()));
+        debug_assert!(!self.is_modified());
+    }
+
+    /// Identifies this state across undo and redo, including while a save runs.
+    pub fn revision(&self) -> u64 {
+        self.history.revision()
+    }
+
+    /// Records the revision taken by a successful save, or `None` if a worker
+    /// ended without saying which drawing is in the file.
+    pub fn mark_saved_revision(&mut self, revision: Option<u64>) {
+        self.history.saved = revision;
     }
 
     fn index_of(&self, id: ObjectId) -> Option<usize> {
@@ -464,7 +472,13 @@ mod tests {
         let mut d = doc();
         let id = d.add(dot(1.0, 4.0));
         assert!(d.replace_again(id, dot(1.0, 5.0)));
+        let saving = d.revision();
         assert!(d.replace_again(id, dot(1.0, 6.0)));
+        d.mark_saved_revision(Some(saving));
+        assert!(
+            d.is_modified(),
+            "a late answer for the first slider position"
+        );
         assert_eq!(d.get(id), Some(&dot(1.0, 6.0)));
         // One step for both: the first was a replace, the second amended it.
         assert!(d.undo());
