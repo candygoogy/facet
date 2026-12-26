@@ -4542,32 +4542,37 @@ impl App {
         self.serve_editors();
     }
 
-    /// The round of questions goes on: nothing while an editor asks, or closes as soon as
-    /// its save has ended; when an editor asked
+    /// The round of questions goes on: nothing while an editor asks; when an editor asked
     /// is still modified (the user cancelled, a save failed) the round ends there;
     /// otherwise the next modified editor asks. Once none is left to ask, Core quits if the
-    /// round was for that and no edits are left unsaved.
+    /// round was for that and no edits are left unsaved. Quitting waits here for the saves
+    /// still running, so no answer can change under the questions, and ends when one fails:
+    /// even a picture without edits may be nowhere else.
     fn advance_unsaved(&mut self) {
         let Some(mut round) = self.unsaved_round.take() else {
             return;
         };
         loop {
-            if self
-                .editors
-                .iter()
-                .any(|e| e.is_open() && (e.asking() || e.is_closing()))
-            {
+            if self.editors.iter().any(|e| e.is_open() && e.asking()) {
                 self.unsaved_round = Some(round);
                 return;
             }
+            if round.quit && !self.editors.iter().all(Editor::settle_saves) {
+                info!("quit: cancelled, a save failed");
+                return;
+            }
+            // One that only waits for its save closes by itself (the session's end).
+            let modified = |e: &&Editor| e.is_open() && !e.is_closing() && e.is_modified();
             let kept = self
                 .editors
                 .iter()
-                .any(|e| e.is_open() && e.is_modified() && round.asked.contains(&e.hwnd()));
+                .filter(modified)
+                .any(|e| round.asked.contains(&e.hwnd()));
             let next = self
                 .editors
                 .iter()
-                .find(|e| e.is_open() && e.is_modified() && !round.asked.contains(&e.hwnd()));
+                .filter(modified)
+                .find(|e| !round.asked.contains(&e.hwnd()));
             match next {
                 Some(e) if !kept => {
                     round.asked.push(e.hwnd());
@@ -6801,6 +6806,7 @@ impl App {
             let (stage, code) = match e {
                 snip_output::ClipError::Busy => ("open", None),
                 snip_output::ClipError::Newer => ("newer copy", None),
+                snip_output::ClipError::Unknown => ("no answer in time", None),
                 snip_output::ClipError::Win(error) => (error.context, Some(error.code)),
             };
             warn!(
@@ -13779,48 +13785,92 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Quit while an editor's save still runs: the window closes and Core quits once the
-    /// file is written. A save that fails brings the window back and Core stays.
+    /// Quit first waits for a save still running, in a window left open or closed already.
+    /// One that fails brings the window back and Core stays, also when the picture had no
+    /// edits: that file would have been its only copy.
     #[test]
-    fn quit_goes_on_after_the_save_it_found_running() {
+    fn quit_waits_for_a_running_save_and_stays_when_it_fails() {
         let dir = app_test_path("quit-saving");
-        for lands in [true, false] {
+        for (lands, closed, edited) in [
+            (true, false, true),
+            (true, true, true),
+            (true, true, false),
+            (false, false, true),
+            (false, true, true),
+            (false, false, false),
+            (false, true, false),
+        ] {
             let _ = std::fs::remove_dir_all(&dir);
             std::fs::create_dir_all(&dir).unwrap();
             let mut app = headless_app(&dir);
             let path = dir.join("saved.png");
-            let editor = Editor::open_with(
-                Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
-                Some(path.clone()),
-                EditorOptions {
-                    show: false,
-                    auto_copy: false,
-                    ..EditorOptions::default()
-                },
-            )
-            .unwrap();
-            editor.mark_modified_for_tests();
             if !lands {
                 // A folder in the file's place.
                 std::fs::create_dir(&path).unwrap();
             }
+            let editor = quit_editor(edited);
             let (release, gate) = mpsc::channel();
-            editor.save_slowly_for_tests(gate);
+            editor.save_slowly_for_tests(&path, gate);
+            if closed {
+                assert!(!editor.ask_close() && editor.is_closing());
+            }
             app.editors.push(editor);
-            app.on_command(Command::Quit);
-            assert!(
-                !app.quit && app.editors[0].is_open(),
-                "the file comes first"
-            );
             release.send(()).unwrap();
-            app.editors[0].save_answered_for_tests();
-            app.serve_editors();
-            assert_eq!(app.quit, lands);
-            assert_eq!(app.editors.is_empty(), lands);
+            app.on_command(Command::Quit);
+            assert_eq!(app.quit, lands, "{closed} {edited}");
+            assert_eq!(path.is_file(), lands);
             assert!(app.unsaved_round.is_none());
-            drop(app);
+            assert!(lands || !app.editors[0].is_closing(), "back");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Cancel ends the round there and then, whatever another editor saves meanwhile: no
+    /// later save makes Core quit.
+    #[test]
+    fn cancel_ends_the_quit_whatever_is_saved_later() {
+        let dir = app_test_path("quit-cancel");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = headless_app(&dir);
+        app.editors.push(quit_editor(true));
+        app.editors.push(quit_editor(true));
+        app.on_command(Command::Quit);
+        assert!(app.editors[0].asking() && !app.editors[1].asking());
+        // The other window is saved and closed while the first asks.
+        let (release, gate) = mpsc::channel();
+        app.editors[1].save_slowly_for_tests(&dir.join("b.png"), gate);
+        assert!(!app.editors[1].ask_close() && app.editors[1].is_closing());
+        release.send(()).unwrap();
+        app.editors[0].cancel_question_for_tests();
+        app.serve_editors();
+        assert!(!app.quit && app.unsaved_round.is_none());
+        // The first one's edits saved by hand later.
+        let (release, gate) = mpsc::channel();
+        app.editors[0].save_slowly_for_tests(&dir.join("a.png"), gate);
+        release.send(()).unwrap();
+        app.editors[0].settle_saves();
+        app.serve_editors();
+        assert!(!app.quit && app.editors.len() == 1);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn quit_editor(edited: bool) -> Editor {
+        let editor = Editor::open_with(
+            Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: false,
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        if edited {
+            editor.mark_modified_for_tests();
+        }
+        editor
     }
 
     #[test]

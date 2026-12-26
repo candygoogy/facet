@@ -58,6 +58,14 @@ fn choice_of(id: ControlId) -> CloseChoice {
     }
 }
 
+#[cfg(test)]
+impl super::Editor {
+    /// Cancel in the unsaved question.
+    pub(crate) fn cancel_question_for_tests(&self) {
+        self.state.borrow_mut().answer(CloseChoice::Cancel);
+    }
+}
+
 impl State {
     /// Whether the question can be painted in the window: its swap chain is there and on
     /// a live device (made again first after a graphics reset).
