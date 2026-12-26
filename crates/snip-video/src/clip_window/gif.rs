@@ -84,6 +84,9 @@ pub(crate) enum GifEnd {
     Failed,
 }
 
+/// The user copied something else while the GIF was made: that stays on the clipboard.
+const NEWER_KEPT: &str = "GIF not copied, you copied something newer";
+
 fn log_gif_end(t0: Instant, copying: bool, end: &GifEnd) {
     info!(
         ms = t0.elapsed().as_millis() as u64,
@@ -801,7 +804,8 @@ impl State {
                 self.show_toast(ToastKind::Problem, crate::clip_window::COPY_FAILED)
             }
             GifEnd::Failed => self.show_toast(ToastKind::Problem, GIF_FAILED),
-            GifEnd::Newer | GifEnd::Cancelled => {}
+            GifEnd::Newer => self.show_toast(ToastKind::Problem, NEWER_KEPT),
+            GifEnd::Cancelled => {}
         }
         self.gif_work_goes(shown, now);
     }

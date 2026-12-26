@@ -356,7 +356,6 @@ mod tests {
             .unwrap();
         let tiles = image.tiles.as_ref().unwrap();
         image.prepare_row(0);
-        image.prepare_row(2 * STEP);
         tiles.bitmap(&image.dev, 0, 1).unwrap();
         assert_eq!(tiles.pending.borrow().as_ref().unwrap().row, 0);
         tiles.bitmap(&image.dev, 0, 0).unwrap();

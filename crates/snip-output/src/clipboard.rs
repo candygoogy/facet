@@ -1310,7 +1310,10 @@ fn place(
             unsafe { EmptyClipboard() }.map_err(|e| win("EmptyClipboard", &e))?;
             ticket.placed();
             put(u32::from(CF_HDROP.0), files)?;
-            put(drop_effect_format(), effect)?;
+            // The files are on the clipboard from here: a paste copies them without it too.
+            if let Err(e) = put(drop_effect_format(), effect) {
+                tracing::warn!("clipboard: files placed without their drop effect: {e}");
+            }
         }
     }
     Ok(())
