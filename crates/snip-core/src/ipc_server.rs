@@ -250,6 +250,25 @@ pub fn answer(app: &AppHandle, request: Request) -> Reply {
             Some(false) => refused("Windows notifications are unavailable"),
             None => refused(CLOSING),
         },
+        Request::SettingsStatus {
+            microphone,
+            system_sound,
+        } => {
+            for _ in 0..SETTINGS_GEN_RETRIES {
+                let Some(look) = app.reload_settings_off_thread() else {
+                    return refused(CLOSING);
+                };
+                match app.call(move |a| {
+                    a.apply_settings_status(look, microphone, system_sound)
+                        .then(|| settings_status(a))
+                }) {
+                    Some(Some(reply)) => return reply,
+                    Some(None) => {}
+                    None => break,
+                }
+            }
+            refused(CLOSING)
+        }
         Request::Status => app
             .call(|a| {
                 a.retry_failed_keys();
@@ -265,8 +284,17 @@ fn refused(reason: &str) -> Reply {
     }
 }
 
-fn status(app: &App) -> Reply {
+pub(crate) fn settings_status(app: &App) -> Reply {
+    let mut reply = status(app);
+    if let Reply::Status { audio, .. } = &mut reply {
+        *audio = app.recording_audio();
+    }
+    reply
+}
+
+pub(crate) fn status(app: &App) -> Reply {
     Reply::Status {
+        audio: None,
         paused: app.is_paused(),
         recording: app.recording(),
         hook_alive: app.hook_alive(),

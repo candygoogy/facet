@@ -32,7 +32,7 @@ pub enum IpcError {
     Windows(i32),
 }
 
-const REQUEST_TYPES: [&str; 12] = [
+const REQUEST_TYPES: [&str; 13] = [
     "Capture",
     "TextExtractor",
     "PinClipboard",
@@ -41,6 +41,7 @@ const REQUEST_TYPES: [&str; 12] = [
     "Resume",
     "Quit",
     "SettingsChanged",
+    "SettingsStatus",
     "Screenclip",
     "Status",
     "FirstNotification",
@@ -398,6 +399,7 @@ mod tests {
         );
 
         let large_reply = Reply::Status {
+            audio: None,
             paused: false,
             recording: false,
             hook_alive: true,

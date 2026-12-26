@@ -71,6 +71,7 @@ pub enum Cmd {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Session {
     state: RecState,
+    job_id: Option<String>,
     /// The recorder is prepared (the countdown may end).
     prepared: bool,
     /// Why the recording is finishing.
@@ -92,6 +93,7 @@ impl Session {
     pub fn new() -> Session {
         Session {
             state: RecState::Idle,
+            job_id: None,
             prepared: false,
             stopped: StopReason::User,
             first_mic: MicState::Off,
@@ -111,6 +113,7 @@ impl Session {
         use RecState as S;
         let next = match (c, &self.state) {
             (Cmd::Start(job), S::Idle) => {
+                self.job_id = snip_ipc::video::recording_id(&job.thumbnail_path).map(str::to_owned);
                 self.prepared = false;
                 self.stopped = StopReason::User;
                 self.review = job.review && !job.quiet_game;
@@ -153,6 +156,7 @@ impl Session {
             }
             (Cmd::Progress { elapsed_ms, mic }, S::Paused { .. }) => S::Paused { elapsed_ms, mic },
             (Cmd::Finished(summary), S::Finishing) => S::Finished {
+                job_id: self.job_id.take(),
                 path: summary.path,
                 duration_ms: u64::try_from(summary.duration / (TICKS_PER_SECOND / 1000))
                     .unwrap_or(0),

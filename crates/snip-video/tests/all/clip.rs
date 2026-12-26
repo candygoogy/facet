@@ -458,7 +458,7 @@ fn ctrl_g_exports_a_gif_and_says_done() {
             assert!(name.ends_with(".gif"), "{name}");
             Some(to.clone())
         }),
-        clipboard: Arc::new(|_: &[PathBuf]| panic!("Export touched the clipboard")),
+        clipboard: Arc::new(|| panic!("Export asked for a clipboard ticket")),
         copy_folder: None,
     });
     ctrl_key(&w, b'G');

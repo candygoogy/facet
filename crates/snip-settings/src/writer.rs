@@ -13,7 +13,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use toml::Value;
+use toml::{Table, Value};
 
 use crate::write::{Edit, Key, WriteError, write_values_with};
 use crate::{Reading, Settings};
@@ -30,6 +30,13 @@ struct Queued {
     ok: Check,
 }
 
+/// Missing keys are known absences. With no readable file at all the first good
+/// read establishes a baseline without silently undoing the session choice.
+enum Baseline {
+    Unknown,
+    Known(Option<Value>),
+}
+
 #[derive(Default)]
 struct State {
     queue: Vec<Queued>,
@@ -40,7 +47,10 @@ struct State {
     /// The thread has ended (or never started): nothing more gets written.
     ended: bool,
     /// The choices the file did not take, with what it said for each before.
-    refused: Vec<(Key, Option<Value>)>,
+    refused: Vec<(Key, Baseline)>,
+    /// Last file Core applied and later individual keys this writer has seen.
+    last: Option<Table>,
+    recent: std::collections::HashMap<Key, Option<Value>>,
 }
 
 struct Shared {
@@ -160,14 +170,56 @@ impl Writer {
         self.shared.changed.notify_all();
     }
 
+    /// Keep the raw values read at startup, including which keys were absent.
+    pub fn observed(&self, reading: Reading) {
+        self.shared.lock().last = Some(reading.says);
+    }
+
+    /// Settings explicitly saved an audio switch. A matching, valid value on disk
+    /// now supersedes a refused session choice even when the file bytes did not change.
+    pub fn confirm_audio(
+        &self,
+        reading: &Reading,
+        microphone: Option<bool>,
+        system_sound: Option<bool>,
+    ) {
+        self.shared.lock().refused.retain(|(key, _)| {
+            let choice = match key {
+                ("recording", "microphone") => microphone,
+                ("recording", "system_sound") => system_sound,
+                _ => None,
+            };
+            !choice.is_some_and(|v| reading.says(*key).and_then(Value::as_bool) == Some(v))
+        });
+    }
+
     /// The settings to use once the file reads as `reading`: that, but a wrong value leaves
     /// what `current` has, and so does a choice the file did not take, as long as the file
     /// says for it what it said then.
     pub fn keeping(&self, mut reading: Reading, current: &Settings) -> Settings {
-        let refused = &mut self.shared.lock().refused;
-        refused.retain(|(key, said)| reading.says(*key) == said.as_ref());
-        let held = refused.iter().map(|((s, k), _)| format!("{s}.{k}"));
+        let mut state = self.shared.lock();
+        state.refused.retain_mut(|(key, baseline)| {
+            if reading
+                .wrong
+                .iter()
+                .any(|w| w == key.0 || w.split_once('.') == Some(*key))
+            {
+                return true;
+            }
+            let now = reading.says(*key);
+            match baseline {
+                Baseline::Known(said) => now == said.as_ref(),
+                Baseline::Unknown => {
+                    *baseline = Baseline::Known(now.cloned());
+                    true
+                }
+            }
+        });
+        let held = state.refused.iter().map(|((s, k), _)| format!("{s}.{k}"));
         reading.wrong.extend(held);
+        state.last = Some(std::mem::take(&mut reading.says));
+        state.recent.clear();
+        drop(state);
         reading.keeping(current)
     }
 
@@ -241,12 +293,33 @@ fn write_batch(shared: &Shared, path: &Path, mut batch: Vec<Queued>, refused: &R
         let one = std::slice::from_ref(&q.edit);
         let alone = split.then(|| write_values_with(path, one, &q.ok, &mut said, || ()));
         let key = q.edit.key();
-        let choices = &mut shared.lock().refused;
-        choices.retain(|(k, _)| *k != key);
+        let mut state = shared.lock();
+        state.refused.retain(|(k, _)| *k != key);
         if let Err(e) = alone.as_ref().unwrap_or(&all) {
             report(key.1, e);
             left_out = true;
-            choices.extend(said.into_iter().flatten().map(|v| (key, v)));
+            if let Some(value) = said.and_then(|mut values| values.pop()) {
+                state.recent.insert(key, value);
+            }
+            let known = state.recent.get(&key).cloned().or_else(|| {
+                state
+                    .last
+                    .as_ref()
+                    .map(|file| file.get(key.0)?.get(key.1).cloned())
+            });
+            state
+                .refused
+                .push((key, known.map_or(Baseline::Unknown, Baseline::Known)));
+        } else {
+            // A second choice can fail before the watcher sees this successful write.
+            let value = match &q.edit {
+                Edit::Remove { .. } => None,
+                Edit::Set { value, .. } => format!("v = {value}")
+                    .parse::<Table>()
+                    .ok()
+                    .and_then(|mut t| t.remove("v")),
+            };
+            state.recent.insert(key, value);
         }
     }
     if left_out {
@@ -379,6 +452,29 @@ mod tests {
         assert_eq!(read(&file).screenshots.mode, ModeName::Window);
         let names: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(names.len(), 1, "a temporary file was left");
+    }
+
+    #[test]
+    fn a_refusal_before_any_read_keeps_the_first_recovered_value_as_baseline() {
+        let dir = scratch("never-read");
+        let file = dir.join("settings.toml");
+        std::fs::write(&file, "[").unwrap();
+        let writer = Writer::start(file, || {});
+        writer.write(mode("window"), |_| true);
+        writer.flush();
+        let mut current = Settings::default();
+        current.screenshots.mode = ModeName::Window;
+        for text in ["", "[screenshots]\nsound = false\n"] {
+            current = writer.keeping(crate::read(text).unwrap(), &current);
+            assert_eq!(current.screenshots.mode, ModeName::Window);
+        }
+        let next = writer.keeping(
+            crate::read("[screenshots]\nmode = 'freeform'").unwrap(),
+            &current,
+        );
+        assert_eq!(next.screenshots.mode, ModeName::Freeform);
+        drop(writer);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A refused edit is given up: what the file says later stays, also as the writer ends.

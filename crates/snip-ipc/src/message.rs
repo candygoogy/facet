@@ -41,6 +41,14 @@ pub enum Request {
     },
     /// Ask for Core's state.
     Status,
+    /// Settings asks for the audio in use after reloading the file. Only a switch
+    /// explicitly written by Settings can supersede an unsaved overlay choice.
+    SettingsStatus {
+        /// Microphone choice just saved, if any.
+        microphone: Option<bool>,
+        /// System sound choice just saved, if any.
+        system_sound: Option<bool>,
+    },
     /// Show one plain notification if Windows has never had one from Facet, so Windows
     /// lists Facet in its notification settings; answered `Ok` once it is handed to
     /// Windows, `Refused` when Core can't show notifications.
@@ -52,6 +60,16 @@ pub enum Request {
     },
 }
 
+/// The defaults Core would use for the next recording.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RecordingAudio {
+    /// Record the microphone.
+    pub microphone: bool,
+    /// Record system audio.
+    pub system_sound: bool,
+}
+
 /// Core's answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, tag = "type")]
@@ -60,6 +78,9 @@ pub enum Reply {
     Ok,
     /// Core's state.
     Status {
+        /// Live defaults, only for SettingsStatus. Older clients reject extra fields.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audio: Option<RecordingAudio>,
         /// Shortcuts are paused.
         paused: bool,
         /// A recording is running.

@@ -136,8 +136,32 @@ fn v013_core_requests_decode_to_expected_values() {
 }
 
 #[test]
+fn settings_status_negotiates_audio_and_keeps_old_status_unchanged() {
+    let old = r#"{"type":"Status","paused":false,"recording":false,"hook_alive":true,"version":"0.5.0","always":{"state":"Off"},"failed_shortcuts":[],"first_run_done":true}"#;
+    let mut reply = decode_reply(old.as_bytes()).unwrap();
+    assert!(matches!(reply, Reply::Status { audio: None, .. }));
+    check_core_frame(&encode_reply(&reply), old);
+    let request = Request::SettingsStatus {
+        microphone: Some(false),
+        system_sound: None,
+    };
+    assert_eq!(
+        decode_request(&read_one(&encode_request(&request))),
+        Ok(request)
+    );
+    if let Reply::Status { audio, .. } = &mut reply {
+        *audio = Some(snip_ipc::RecordingAudio {
+            microphone: true,
+            system_sound: false,
+        });
+    }
+    assert_eq!(decode_reply(&read_one(&encode_reply(&reply))), Ok(reply));
+}
+
+#[test]
 fn v013_core_replies_decode_to_expected_values() {
     let ready = |always| Reply::Status {
+        audio: None,
         paused: false,
         recording: false,
         hook_alive: true,
@@ -161,6 +185,7 @@ fn v013_core_replies_decode_to_expected_values() {
         (
             r#"{"type":"Status","paused":true,"recording":true,"hook_alive":false,"version":"0.1.3","always":{"state":"On"},"failed_shortcuts":["Win+Shift+S"],"first_run_done":false}"#,
             Reply::Status {
+                audio: None,
                 paused: true,
                 recording: true,
                 hook_alive: false,
@@ -358,6 +383,29 @@ fn v013_video_requests_decode_to_expected_values() {
 }
 
 #[test]
+fn recording_reports_keep_the_old_shape_unless_the_job_requested_an_id() {
+    let old = r#"{"type":"RecordingState","state":{"type":"Finished","path":"clip.mp4","duration_ms":1000,"stopped":"User","without_sound":false,"thumbnail":null,"opened":false}}"#;
+    let mut request = decode_request(old.as_bytes()).unwrap();
+    assert!(matches!(
+        request,
+        Request::RecordingState {
+            state: RecState::Finished { job_id: None, .. }
+        }
+    ));
+    check_core_frame(&encode_request(&request), old);
+    if let Request::RecordingState {
+        state: RecState::Finished { job_id, .. },
+    } = &mut request
+    {
+        *job_id = Some("session-clip-id-2".into());
+    }
+    assert_eq!(
+        decode_request(&read_one(&encode_request(&request))),
+        Ok(request)
+    );
+}
+
+#[test]
 fn v013_video_replies_decode_to_expected_values() {
     let cases: [(&str, VideoReply); 13] = [
         (r#"{"type":"Ok"}"#, VideoReply::Ok),
@@ -417,6 +465,7 @@ fn v013_video_replies_decode_to_expected_values() {
             r#"{"type":"State","state":{"type":"Finished","path":"D:\\v\\a.mp4","duration_ms":5000,"stopped":"User","without_sound":false,"thumbnail":"D:\\d\\t.png","opened":true}}"#,
             VideoReply::State {
                 state: RecState::Finished {
+                    job_id: None,
                     path: PathBuf::from(r"D:\v\a.mp4"),
                     duration_ms: 5000,
                     stopped: StopReason::User,
@@ -431,6 +480,7 @@ fn v013_video_replies_decode_to_expected_values() {
             r#"{"type":"State","state":{"type":"Finished","path":"D:\\v\\b.mp4","duration_ms":1000,"stopped":"DiskFull","without_sound":true,"thumbnail":null}}"#,
             VideoReply::State {
                 state: RecState::Finished {
+                    job_id: None,
                     path: PathBuf::from(r"D:\v\b.mp4"),
                     duration_ms: 1000,
                     stopped: StopReason::DiskFull,

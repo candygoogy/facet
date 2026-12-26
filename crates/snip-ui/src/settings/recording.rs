@@ -137,29 +137,38 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     .icon(glyph::VIDEO)
     .description(m.recording_enabled_description());
 
-    // `RecordingWithSystemAudioByDefault`, `RecordingWithMicrophoneByDefault`.
-    let system_sound = switch_card_disabled(
-        model,
+    let audio = m.confirmed_audio();
+    let audio_card =
+        |key, title, on: Option<bool>, change: fn(bool) -> crate::client::Change, description| {
+            let card = SettingsCard::new(key, title);
+            let Some(on) = on else {
+                return card
+                    .disabled(true)
+                    .description("Recording setting unavailable");
+            };
+            let model = model.clone();
+            card.disabled(off)
+                .description(description)
+                .child(super::switch(key, title, on, off, move |v, cx| {
+                    model.update(cx, |m, cx| m.queue(change(v), cx));
+                }))
+        };
+    let system_sound = audio_card(
         "recording.system_sound",
         "System audio",
-        |s| s.recording.system_sound,
-        |s, v| s.recording.system_sound = v,
-        off,
-        cx,
+        audio.map(|a| a.system_sound),
+        crate::client::Change::SystemSound,
+        "Record system audio by default",
     )
-    .icon(glyph::VOLUME)
-    .description("Record system audio by default");
-    let microphone = switch_card_disabled(
-        model,
+    .icon(glyph::VOLUME);
+    let microphone = audio_card(
         "recording.microphone",
         "Microphone",
-        |s| s.recording.microphone,
-        |s, v| s.recording.microphone = v,
-        off,
-        cx,
+        audio.map(|a| a.microphone),
+        crate::client::Change::Microphone,
+        "Record microphone audio by default",
     )
-    .icon(glyph::MICROPHONE)
-    .description("Record microphone audio by default");
+    .icon(glyph::MICROPHONE);
 
     let frame_rate = SettingsCard::new("recording.fps.card", "Frame rate")
         .icon(glyph::SPEED)

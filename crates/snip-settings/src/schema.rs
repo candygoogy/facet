@@ -940,7 +940,7 @@ pub struct Reading {
     /// the whole section is something else), in the file's order. Never a value.
     pub wrong: Vec<String>,
     /// What the text says, as it says it.
-    says: Table,
+    pub(crate) says: Table,
 }
 
 impl From<Settings> for Reading {
@@ -968,7 +968,7 @@ impl Reading {
 
     /// The settings, with what `current` has for each wrong key in place of the default: a
     /// slip in the file changes nothing that is in use.
-    pub(crate) fn keeping(self, current: &Settings) -> Settings {
+    pub fn keeping(self, current: &Settings) -> Settings {
         let tables = (Table::try_from(&self.settings), Table::try_from(current));
         let (Ok(mut table), Ok(now)) = tables else {
             return self.settings;

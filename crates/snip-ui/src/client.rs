@@ -111,6 +111,14 @@ pub trait CoreLink: Send + Sync {
     /// True when Core answers, after starting it if it did not.
     fn start_if_needed(&self) -> bool;
 
+    /// Settings asks for the values in use as well as the ordinary status.
+    fn settings_status(&self, _audio: AudioChanges, changed: bool) -> Option<Reply> {
+        if changed {
+            let _ = self.send(Request::SettingsChanged);
+        }
+        self.status()
+    }
+
     /// Core's state, or `None` when no Core answers (or it answers with something else).
     fn status(&self) -> Option<Reply> {
         match self.send(Request::Status) {
@@ -200,6 +208,23 @@ impl CoreClient {
 }
 
 impl CoreLink for CoreClient {
+    fn settings_status(&self, audio: AudioChanges, changed: bool) -> Option<Reply> {
+        match self.send(Request::SettingsStatus {
+            microphone: audio.microphone,
+            system_sound: audio.system_sound,
+        }) {
+            Ok(reply @ Reply::Status { .. }) => Some(reply),
+            // An older Core rejects unknown messages. Ordinary status still works,
+            // but the audio defaults are unknown.
+            _ => {
+                if changed {
+                    let _ = self.send(Request::SettingsChanged);
+                }
+                self.status()
+            }
+        }
+    }
+
     fn send(&self, request: Request) -> Result<Reply, IpcError> {
         CoreClient::send(self, request)
     }
@@ -239,18 +264,49 @@ fn core_path() -> Option<PathBuf> {
 
 /// A change to the settings: applied at once to what the window shows, then again on the
 /// file as read just before it is written, off the UI thread ([`write_changes`]).
-pub type Change = Arc<dyn Fn(&mut Settings) + Send + Sync>;
-
-/// Metadata fingerprint of the settings file as last read or written, used by
-/// [`SettingsStore::reload`] to skip redundant disk reads and TOML parses on Alt-Tab.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FileStamp {
-    Missing,
-    Present {
-        len: u64,
-        modified: Option<std::time::SystemTime>,
-    },
+#[derive(Clone)]
+pub enum Change {
+    /// An ordinary setting.
+    Other(Arc<dyn Fn(&mut Settings) + Send + Sync>),
+    /// An explicit setting, even when the file holds a wrong value or a refused choice.
+    Microphone(bool),
+    /// Record the PC's sound.
+    SystemSound(bool),
 }
+
+impl Change {
+    pub(crate) fn apply(&self, s: &mut Settings) {
+        match self {
+            Self::Other(f) => f(s),
+            Self::Microphone(v) => s.recording.microphone = *v,
+            Self::SystemSound(v) => s.recording.system_sound = *v,
+        }
+    }
+}
+
+/// The audio switches explicitly chosen in one batch.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub struct AudioChanges {
+    microphone: Option<bool>,
+    system_sound: Option<bool>,
+}
+
+impl AudioChanges {
+    pub(crate) fn in_batch(changes: &[Change]) -> Self {
+        let mut audio = Self::default();
+        for change in changes {
+            match change {
+                Change::Microphone(v) => audio.microphone = Some(*v),
+                Change::SystemSound(v) => audio.system_sound = Some(*v),
+                Change::Other(_) => {}
+            }
+        }
+        audio
+    }
+}
+
+/// The exact bytes parsed. Restoring a file can preserve both its length and time.
+type FileStamp = Arc<str>;
 
 /// The settings file found and read off the UI thread ([`SettingsStore::read_ahead`]).
 pub struct SettingsRead {
@@ -268,7 +324,7 @@ pub struct SettingsStore {
     current: Settings,
     /// The file as last read or written.
     saved: Settings,
-    /// Metadata stamp of the file as last read. `None` when that failed, and after a write:
+    /// Text of the file as last read. `None` when that failed, and after a write:
     /// Core may have written since, which the next [`SettingsStore::reload`] must see.
     stamp: Option<FileStamp>,
     core: Arc<dyn Tell>,
@@ -340,7 +396,7 @@ impl SettingsStore {
             path: self.path.clone(),
             current: self.current.clone(),
             saved: self.saved.clone(),
-            stamp: self.stamp,
+            stamp: self.stamp.clone(),
             core: Arc::clone(&self.core),
         }
     }
@@ -356,8 +412,8 @@ impl SettingsStore {
     }
 
     /// Shows `change` at once, before it is written.
-    pub fn show(&mut self, change: &(dyn Fn(&mut Settings) + Send + Sync)) {
-        change(&mut self.current);
+    pub fn show(&mut self, change: &Change) {
+        change.apply(&mut self.current);
     }
 
     /// A write ended: `written` holds the file's settings after it, `None` when it failed
@@ -368,7 +424,7 @@ impl SettingsStore {
             self.saved = written;
             self.stamp = None;
         } else {
-            let (fresh, stamp) = read_with_stamp(self.path.as_deref());
+            let (fresh, stamp) = read_with_fallback(self.path.as_deref(), Some(&self.saved));
             if let Some(fresh) = fresh {
                 self.saved = fresh;
                 self.stamp = stamp;
@@ -376,7 +432,7 @@ impl SettingsStore {
         }
         self.current = self.saved.clone();
         for change in pending {
-            change(&mut self.current);
+            change.apply(&mut self.current);
         }
     }
 
@@ -392,20 +448,20 @@ impl SettingsStore {
 
     /// Reads the file again, for changes made elsewhere (Core writes the last mode used, the
     /// last tool and the Text extractor's switches). True when the settings changed; a file
-    /// that can't be read or parsed keeps the last good settings. Skips reading and parsing
-    /// when the file's `(len, modified)` metadata matches the last read.
+    /// that cannot be read or parsed keeps the last good settings. Only an exact
+    /// match skips parsing, just as in Core's file watcher.
     pub fn reload(&mut self) -> bool {
-        let Some(path) = self.path.as_deref() else {
+        let Some(text) = self.path.as_deref().and_then(file_text) else {
             return false;
         };
-        let stamp = file_stamp(path);
-        if stamp.is_some() && stamp == self.stamp {
+        if self.stamp.as_deref() == Some(&text) {
             return false;
         }
-        let Some(fresh) = read(path) else {
+        let Ok(reading) = snip_settings::read(&text) else {
             return false;
         };
-        self.stamp = stamp;
+        let fresh = settings_from(reading, Some(&self.saved));
+        self.stamp = Some(text.into());
         self.saved = fresh.clone();
         if fresh == self.current {
             return false;
@@ -422,7 +478,7 @@ impl SettingsStore {
         let Some(path) = &self.path else {
             return Err(unknown_folder());
         };
-        let (written, wrote) = change_file(path, self.current.clone(), f)?;
+        let (written, wrote) = change_file(path, self.current.clone(), AudioChanges::default(), f)?;
         self.saved = written.clone();
         self.current = written;
         self.stamp = None;
@@ -459,12 +515,33 @@ impl SettingsStore {
 fn change_file(
     path: &Path,
     fallback: Settings,
+    audio: AudioChanges,
     f: impl FnOnce(&mut Settings),
 ) -> Result<(Settings, bool), WriteError> {
-    let old = read(path).unwrap_or(fallback);
+    let old = read_with_fallback(Some(path), Some(&fallback))
+        .0
+        .unwrap_or(fallback);
     let mut new = old.clone();
     f(&mut new);
-    let edits = edits_between(&old, &new);
+    let mut edits = edits_between(&old, &new);
+    // A switch can differ from Core but equal the on-disk default. An explicit
+    // click must also correct an invalid key or supersede an unsaved choice.
+    for (key, choice, before) in [
+        ("microphone", audio.microphone, old.recording.microphone),
+        (
+            "system_sound",
+            audio.system_sound,
+            old.recording.system_sound,
+        ),
+    ] {
+        if choice == Some(before) {
+            edits.push(Edit::Set {
+                section: "recording",
+                key,
+                value: before.to_string(),
+            });
+        }
+    }
     if edits.is_empty() {
         return Ok((old, false));
     }
@@ -477,9 +554,9 @@ pub fn write_changes(
     changes: &[Change],
     fallback: Settings,
 ) -> Result<(Settings, bool), WriteError> {
-    change_file(path, fallback, |s| {
+    change_file(path, fallback, AudioChanges::in_batch(changes), |s| {
         for change in changes {
-            change(s);
+            change.apply(s);
         }
     })
 }
@@ -492,37 +569,38 @@ pub(crate) fn unknown_folder() -> WriteError {
     ))
 }
 
-/// Metadata stamp of `path` (`None` on I/O errors other than `NotFound`).
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    match std::fs::metadata(path) {
-        Ok(meta) => Some(FileStamp::Present {
-            len: meta.len(),
-            modified: meta.modified().ok(),
-        }),
-        Err(e) if e.kind() == ErrorKind::NotFound => Some(FileStamp::Missing),
-        Err(_) => None,
-    }
-}
-
-/// Reads `path` and captures its pre-read metadata stamp (kept only when the read parsed).
-fn read_with_stamp(path: Option<&Path>) -> (Option<Settings>, Option<FileStamp>) {
-    let Some(path) = path else {
-        return (None, None);
-    };
-    let stamp = file_stamp(path);
-    let settings = read(path);
-    let kept = settings.is_some().then_some(stamp).flatten();
-    (settings, kept)
-}
-
-/// The settings in the file at `path`: the defaults when it does not exist or for a value
-/// that is wrong, `None` when it cannot be read or is no TOML.
-fn read(path: &Path) -> Option<Settings> {
+fn file_text(path: &Path) -> Option<String> {
     match std::fs::read_to_string(path) {
-        Ok(text) => snip_settings::read(&text).ok().map(|r| r.settings),
-        Err(e) if e.kind() == ErrorKind::NotFound => Some(Settings::default()),
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == ErrorKind::NotFound => Some(String::new()),
         Err(_) => None,
     }
+}
+
+fn settings_from(reading: snip_settings::Reading, current: Option<&Settings>) -> Settings {
+    if !reading.wrong.is_empty()
+        && let Some(current) = current
+    {
+        reading.keeping(current)
+    } else {
+        reading.settings
+    }
+}
+
+fn read_with_stamp(path: Option<&Path>) -> (Option<Settings>, Option<FileStamp>) {
+    read_with_fallback(path, None)
+}
+
+fn read_with_fallback(
+    path: Option<&Path>,
+    current: Option<&Settings>,
+) -> (Option<Settings>, Option<FileStamp>) {
+    if let Some(text) = path.and_then(file_text)
+        && let Ok(reading) = snip_settings::read(&text)
+    {
+        return (Some(settings_from(reading, current)), Some(text.into()));
+    }
+    (None, None)
 }
 
 #[cfg(test)]
@@ -595,19 +673,64 @@ mod tests {
     }
 
     #[test]
+    fn microphone_reload_keeps_a_wrong_key_and_reads_other_keys() {
+        let dir = scratch("audio-wrong");
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[recording]\nmicrophone = true\n").unwrap();
+        let mut store = SettingsStore::open(Some(path.clone()), Box::new(FakeCore::default()));
+        std::fs::write(
+            &path,
+            "[recording]\nmicrophone = 'off'\nsystem_sound = false\n",
+        )
+        .unwrap();
+        store.reload();
+        assert!(store.get().recording.microphone);
+        assert!(!store.get().recording.system_sound);
+        let (written, wrote) =
+            write_changes(&path, &[Change::Microphone(false)], store.saved().clone()).unwrap();
+        assert!(wrote && !written.recording.microphone);
+        assert!(
+            snip_settings::read(&std::fs::read_to_string(&path).unwrap())
+                .unwrap()
+                .wrong
+                .is_empty()
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn microphone_reload_reads_changes_with_the_same_length_and_time() {
+        let dir = scratch("audio-time");
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[recording]\nmicrophone = false\n").unwrap();
+        let mut store = SettingsStore::open(Some(path.clone()), Box::new(FakeCore::default()));
+        let time = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, "[recording]\nmicrophone = true \n").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(time)
+            .unwrap();
+        assert!(store.reload());
+        assert!(store.get().recording.microphone);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn reload_skips_unchanged_file_and_detects_external_changes() {
         let dir = scratch("reload-stamp");
         let path = dir.join("settings.toml");
         let mut store = SettingsStore::open(Some(path.clone()), Box::new(FakeCore::default()));
-        // Missing file stays cached as Missing: reload returns false.
+        // A missing file still means the defaults.
         assert!(!store.reload());
         assert!(!store.get().general.tray_icon);
 
-        // External creation changes stamp Missing -> Present and reloads.
+        // Creating the file with different values reloads.
         std::fs::write(&path, "[general]\ntray_icon = true\n").unwrap();
         assert!(store.reload());
         assert!(store.get().general.tray_icon);
-        // Immediate re-check with unchanged metadata short-circuits cleanly.
+        // Immediate re-check with unchanged bytes short-circuits cleanly.
         assert!(!store.reload());
 
         // External edit with different size reloads immediately.
@@ -635,7 +758,7 @@ mod tests {
         assert_eq!(cloned.get(), store.get());
         assert_eq!(cloned.saved(), store.saved());
         assert_eq!(cloned.path(), store.path());
-        // The cloned store keeps the same FileStamp so an immediate reload skips disk reads.
+        // The cloned store keeps the parsed text so an immediate reload skips parsing.
         assert!(!cloned.reload());
         cloned.tell_changed();
         assert_eq!(*core.0.lock().unwrap(), vec![Request::SettingsChanged]);

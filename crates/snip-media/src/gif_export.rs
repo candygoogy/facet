@@ -55,7 +55,7 @@ use windows::core::{GUID, HSTRING, Interface};
 
 use crate::device::{GraphicsDevice, MediaError, dev_err};
 use crate::encoder::{MfRuntime, attributes, mf};
-use crate::remux::temporary_path;
+use crate::remux::{reserve_temporary, temporary_path};
 use crate::timeline::{
     FALLBACK_FPS, GIF_DEFAULT_QUALITY, GIF_DEFAULT_WIDTH, GIF_MAX_SECONDS, GifQuality, Ticks,
     TrimRange, fps_from_ratio, frame_count, frame_duration, gif_delays, gif_frames, gif_size,
@@ -109,11 +109,9 @@ pub fn export_gif(
     dst: &Path,
     progress: impl Fn(f32) -> bool,
 ) -> Result<(), MediaError> {
-    let temp = temporary_path(dst);
-    let disk = |e: std::io::Error| MediaError::Disk(format!("{}: {e}", dst.display()));
-    let result = (|| {
-        let write = |kept| {
-            let file = std::fs::File::create(&temp).map_err(disk)?;
+    place_gif(dst, |mut file| {
+        let disk = |e: std::io::Error| MediaError::Disk(format!("{}: {e}", dst.display()));
+        let write = |kept, file| {
             let sink = BufWriter::with_capacity(64 * 1024, file);
             encode(src, range, opts, 1, sink, &progress, kept)
         };
@@ -121,13 +119,16 @@ pub fn export_gif(
         let reused = kept.reused;
         // A failure on a device kept from an earlier run (gone with a graphics reset) is
         // tried once more on a new one; a cancel or a disk error is not.
-        let done = match write(kept) {
+        let done = match write(kept, file.try_clone().map_err(disk)?) {
             Err(e) if reused && !matches!(e, MediaError::Cancelled | MediaError::Disk(_)) => {
                 tracing::warn!(
                     kind = e.category(),
                     "GIF: export failed on the kept device, retrying"
                 );
-                write(KeptDevice::new()?)?
+                use std::io::Seek;
+                file.set_len(0).map_err(disk)?;
+                file.rewind().map_err(disk)?;
+                write(KeptDevice::new()?, file)?
             }
             r => r?,
         };
@@ -137,8 +138,17 @@ pub fn export_gif(
         if !progress(1.0) {
             return Err(MediaError::Cancelled);
         }
-        std::fs::rename(&temp, dst).map_err(disk)
-    })();
+        Ok(())
+    })
+}
+
+fn place_gif(
+    dst: &Path,
+    write: impl FnOnce(std::fs::File) -> Result<(), MediaError>,
+) -> Result<(), MediaError> {
+    let disk = |e: std::io::Error| MediaError::Disk(format!("{}: {e}", dst.display()));
+    let (temp, file) = reserve_temporary(|| temporary_path(dst)).map_err(disk)?;
+    let result = write(file).and_then(|()| std::fs::rename(&temp, dst).map_err(disk));
     if result.is_err() {
         let _ = std::fs::remove_file(&temp);
     }
@@ -1601,6 +1611,35 @@ fn gpu_surface(s: &IMFSample) -> Option<(ID3D11Texture2D, u32)> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn occupied_gif_temporaries_survive_an_export() -> std::io::Result<()> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("gif-collision-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        for name in ["clip.gif".to_owned(), format!("{}.gif", "v".repeat(70))] {
+            let to = dir.join(name);
+            let sample = temporary_path(&to);
+            let text = sample.to_string_lossy();
+            let (prefix, tail) = text
+                .trim_end_matches(".facet-tmp")
+                .rsplit_once('-')
+                .unwrap();
+            let n = tail.parse::<u32>().unwrap();
+            let occupied = format!("{prefix}-{}.facet-tmp", n + 1);
+            std::fs::write(&occupied, b"someone else")?;
+            std::fs::write(&to, b"original")?;
+            let result = place_gif(&to, |mut file| {
+                file.write_all(b"partial").unwrap();
+                Err(MediaError::Cancelled)
+            });
+            assert!(matches!(result, Err(MediaError::Cancelled)));
+            assert_eq!(std::fs::read(&to)?, b"original");
+            assert_eq!(std::fs::read(occupied)?, b"someone else");
+        }
+        std::fs::remove_dir_all(dir)
+    }
 
     fn kept() -> bool {
         KEPT.lock().unwrap().kept.is_some()

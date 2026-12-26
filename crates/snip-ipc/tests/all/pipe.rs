@@ -31,6 +31,7 @@ fn random_name() -> String {
 
 fn status() -> Reply {
     Reply::Status {
+        audio: None,
         paused: false,
         recording: false,
         hook_alive: true,

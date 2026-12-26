@@ -2702,6 +2702,7 @@ impl App {
         };
 
         let AtStart {
+            baseline,
             settings,
             first_run_done,
             last_tool,
@@ -2770,6 +2771,9 @@ impl App {
         let settings_writer = snip_settings::Writer::start(settings_path.clone(), move || {
             mb.send(Event::Call(Box::new(App::tell_not_saved)));
         });
+        if let Some(reading) = baseline {
+            settings_writer.observed(reading);
+        }
         let settings_write_gen = Arc::new(AtomicU64::new(0));
         let settings_looks = Arc::new(AtomicU64::new(1));
         let watcher = {
@@ -8394,6 +8398,41 @@ impl App {
         true
     }
 
+    /// Settings may choose the very value already on disk after an overlay write
+    /// failed. Only release that refusal if this fresh read confirms the choice.
+    pub(crate) fn apply_settings_status(
+        &mut self,
+        look: SettingsLook,
+        microphone: Option<bool>,
+        system_sound: Option<bool>,
+    ) -> bool {
+        if !self.is_newest_look(look.order)
+            || look.write_gen != self.settings_write_gen.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if let SettingsFound::Good(reading) = &look.found {
+            self.settings_writer
+                .confirm_audio(reading, microphone, system_sound);
+        }
+        self.apply_reloaded_settings(look);
+        true
+    }
+
+    /// During an overlay a file change may be deferred. Show neither switch as
+    /// settled until the two sources agree.
+    pub(crate) fn recording_audio(&self) -> Option<snip_ipc::RecordingAudio> {
+        let audio = |s: &Settings| snip_ipc::RecordingAudio {
+            microphone: s.recording.microphone,
+            system_sound: s.recording.system_sound,
+        };
+        let live = audio(&self.settings);
+        self.deferred
+            .as_ref()
+            .is_none_or(|s| audio(s) == live)
+            .then_some(live)
+    }
+
     /// Whether no look begun after the one numbered `order` was used: what an older one
     /// found is out of date.
     fn is_newest_look(&self, order: u64) -> bool {
@@ -9338,6 +9377,7 @@ const SETTINGS_NOT_SAVED: &str =
 
 /// What [`settings_at_start`] found.
 struct AtStart {
+    baseline: Option<SettingsRead>,
     settings: Settings,
     first_run_done: bool,
     /// The one the file names, if it does.
@@ -9364,6 +9404,7 @@ fn unreadable_settings(why: Unreadable) -> AtStart {
     settings.recording.auto_save = false;
     settings.recording.game_always_save = false;
     AtStart {
+        baseline: None,
         settings,
         first_run_done: true,
         last_tool: None,
@@ -9392,7 +9433,7 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
             return unreadable_settings(Unreadable::Refused);
         }
     };
-    let reading = match text.as_deref().map(snip_settings::read) {
+    let mut reading = match text.as_deref().map(snip_settings::read) {
         None => SettingsRead::default(),
         Some(Ok(r)) => r,
         Some(Err(e)) => {
@@ -9404,9 +9445,8 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
         }
     };
     let last_tool = reading.last_tool();
-    let SettingsRead {
-        settings, wrong, ..
-    } = reading;
+    let settings = std::mem::take(&mut reading.settings);
+    let wrong = std::mem::take(&mut reading.wrong);
     let (settings, first_run_done) = match snip_settings::first_run(text.as_deref(), ran_before) {
         FirstRun::Done => (settings, true),
         FirstRun::NotDone => {
@@ -9425,6 +9465,7 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
         }
     };
     AtStart {
+        baseline: Some(reading),
         settings,
         first_run_done,
         last_tool,
@@ -10006,6 +10047,7 @@ mod tests {
             app.show_preview();
             for clip in ["a.mp4", "b.mp4"] {
                 app.on_recording_state(RecState::Finished {
+                    job_id: None,
                     path: dir.join(clip),
                     duration_ms: 30_000,
                     stopped: StopReason::User,
@@ -10205,6 +10247,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn settings_status_confirms_the_next_recordings_audio_even_after_recovery() {
+        use snip_ipc::Reply;
+        let dir = scratch_dir("audio-status");
+        let path = dir.join("settings.toml");
+        let file = |value| {
+            format!(
+                "[general]\nfirst_run_done = true\n[recording]\nmicrophone = {value}\nsystem_sound = false\n"
+            )
+        };
+        std::fs::write(&path, file("true")).unwrap();
+        let mut app = headless_app(&dir);
+        assert!(matches!(
+            crate::ipc_server::status(&app),
+            Reply::Status { audio: None, .. }
+        ));
+        let refresh = |app: &mut App, choice| {
+            let look = app.settings_reloader().load(None).unwrap();
+            assert!(app.apply_settings_status(look, choice, None));
+            let Reply::Status { audio, .. } = crate::ipc_server::settings_status(app) else {
+                panic!("no status");
+            };
+            let next = crate::record_flow::tests::next_job_audio(app.settings(), &dir.join("jobs"));
+            assert_eq!(audio, Some(next));
+            audio.unwrap().microphone
+        };
+        std::fs::write(&path, file("false")).unwrap();
+        assert!(!refresh(&mut app, None));
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, file("true ")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert!(refresh(&mut app, None));
+        std::fs::write(&path, file("'off'")).unwrap();
+        assert!(refresh(&mut app, None));
+        std::fs::write(&path, file("true")).unwrap();
+        assert!(refresh(&mut app, None));
+        std::fs::write(&path, "[").unwrap();
+        app.remember_record_sound((false, false));
+        app.settings_writer.flush();
+        std::fs::write(&path, file("true")).unwrap();
+        assert!(!refresh(&mut app, None));
+        assert!(
+            refresh(&mut app, Some(true)),
+            "explicit switch back to the saved value"
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A choice the settings file does not take is said once, and stays in use; what the
     /// file says after a later edit counts.
     #[test]
@@ -10290,7 +10386,7 @@ mod tests {
         }
         assert!(app.settings.recording.microphone, "a later edit");
 
-        // Nobody could read what the file said at the refusal: the next good read counts.
+        // The file was unreadable throughout the write. Only a change to this key counts.
         let held = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
@@ -10301,7 +10397,15 @@ mod tests {
         drop(held);
         assert!(!app.settings.recording.microphone);
         app.on_settings_file_changed();
-        assert!(app.settings.recording.microphone, "nothing to compare with");
+        assert!(!app.settings.recording.microphone, "the last known file");
+        std::fs::write(&path, format!("{}fps = 30\n", file(true))).unwrap();
+        app.on_settings_file_changed();
+        assert!(!app.settings.recording.microphone, "an unrelated edit");
+        for microphone in [false, true] {
+            std::fs::write(&path, file(microphone)).unwrap();
+            app.on_settings_file_changed();
+        }
+        assert!(app.settings.recording.microphone, "a later microphone edit");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10527,6 +10631,7 @@ mod tests {
             }
             let folder = snip_ipc::temporary_recordings_folder(&dir.join("data"));
             app.on_recording_state(RecState::Finished {
+                job_id: None,
                 path: folder.join("Screen Recording 2026-12-01 101112.mp4"),
                 duration_ms: 4000,
                 stopped: StopReason::User,
