@@ -208,6 +208,15 @@ Each release lists the SHA256 hash of its installer in `SHA256SUMS.txt`, signed 
 
 If the release notes say a release was signed with the backup key, use [`packaging/keys/release-backup.pub`](packaging/keys/release-backup.pub) instead.
 
+From 0.6.0 on, the [GitHub CLI](https://cli.github.com/) can also check that Facet's CI built your installer on `main` from the tagged commit. Replace `0.6.0` with your version.
+
+```powershell
+$version = '0.6.0'
+$commit = gh api "repos/candygoogy/facet/commits/tags/v$version" --jq .sha
+if ($LASTEXITCODE -ne 0) { throw 'Could not find the release tag' }
+gh attestation verify "facet-setup-$version.exe" --repo candygoogy/facet --signer-workflow candygoogy/facet/.github/workflows/ci.yml --source-ref refs/heads/main --source-digest $commit
+```
+
 ## Build from source
 
 You need Windows 11, [rustup](https://rustup.rs) and the MSVC build tools (Visual Studio Build Tools with the "Desktop development with C++" workload). `rust-toolchain.toml` pins Rust 1.100.0, which rustup installs on the first build.
