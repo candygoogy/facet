@@ -566,8 +566,10 @@ struct PickerBar {
     focus: Option<ControlId>,
     /// The tool chosen before the picker, which Back (and Esc) returns to.
     back: Tool,
-    /// The main button went down on the bar: it acts on release ([`Bar::click`]).
+    /// The main button went down on the bar: it acts on release ([`Bar::click`]), over the
+    /// button it went down on.
     pressed: bool,
+    pressed_on: Option<ControlId>,
     /// Its buttons' blends and its menu's reveal, as on the overlay.
     motion: BarAnimations,
 }
@@ -2827,7 +2829,8 @@ impl State {
             && let Some(k) = &mut self.picker
             && over_bar(&k.bar, p)
         {
-            if let Some(id) = k.bar.hit(p)
+            k.pressed_on = k.bar.hit(p);
+            if let Some(id) = k.pressed_on
                 && let Some(c) = k.bar.controls.iter_mut().find(|c| c.id == id)
                 && c.state != ControlState::Checked
             {
@@ -3078,7 +3081,11 @@ impl State {
                     c.state = ControlState::Normal;
                 }
             }
-            let response = k.bar.click(p);
+            let response = if k.bar.hit(p) == k.pressed_on {
+                k.bar.click(p)
+            } else {
+                BarResponse::Ignored
+            };
             k.bar.hover(Some(p));
             self.release();
             if let BarResponse::Activated(id) = response {
@@ -4117,6 +4124,7 @@ impl State {
             focus: None,
             back,
             pressed: false,
+            pressed_on: None,
             motion: self
                 .picker_leaving
                 .take()
@@ -9877,6 +9885,31 @@ mod tests {
 
     fn picker_bar(e: &Editor) -> Bar {
         e.picker_bar().expect("the picker's bar shows")
+    }
+
+    #[test]
+    fn picker_slip_keeps_the_copy_preference() {
+        let e = picker_editor(false, PickerCopyFormat::Last);
+        click(&e, ControlId::ColorPick);
+        e.take_requests();
+        let format = e.control_rect(ControlId::ColorFormat).unwrap();
+        let toggle = e.control_rect(ControlId::CopyOnClick).unwrap();
+        let y = centre(format).y;
+        let a = Point {
+            x: format.right - 1,
+            y,
+        };
+        let b = Point {
+            x: toggle.left + 1,
+            y,
+        };
+        assert_eq!(picker_bar(&e).hit(a), Some(ControlId::ColorFormat));
+        assert_eq!(picker_bar(&e).hit(b), Some(ControlId::CopyOnClick));
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, a);
+        send(&e, WM_MOUSEMOVE, MK_LBUTTON, b);
+        send(&e, WM_LBUTTONUP, 0, b);
+        let requests = e.take_requests();
+        assert!(requests.is_empty(), "{a:?} to {b:?} sent {requests:?}");
     }
 
     fn state_of(bar: &Bar, id: ControlId) -> Option<ControlState> {
