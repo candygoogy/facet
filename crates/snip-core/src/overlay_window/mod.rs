@@ -1538,8 +1538,8 @@ fn latch_window(
 /// Where the main button went down.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Press {
-    /// On the capture bar or its menu: they act on release.
-    Controls,
+    /// On the capture bar or its menu. Only the pressed control can act on release.
+    Controls(Option<ControlId>),
     /// Quick markup's: the drawing tool, the toolbar or a flyout ([`Markup::route_pointer`]
     /// routes the rest of the drag).
     Markup,
@@ -9978,7 +9978,7 @@ impl State {
         hover_changed |= s.scan.shared.hover(&self.text, word_at);
         let to_selection = match s.press {
             Some(Press::Selection) => true,
-            Some(Press::Controls | Press::Swallowed | Press::Markup | Press::Chip(_)) => false,
+            Some(Press::Controls(_) | Press::Swallowed | Press::Markup | Press::Chip(_)) => false,
             None => !over_controls(s, p),
         };
         // Rectangle mode's zone under the pointer, before the selection takes the move: a
@@ -10125,8 +10125,9 @@ impl State {
         // protected selection. Markup consumes outside presses to dismiss it.
         let caption_menu = s.markup.caption_menu_open();
         if !caption_menu && over_capture_bar(s, p) {
-            s.press = Some(Press::Controls);
-            if let Some(id) = s.bar.hit(p) {
+            let hit = s.bar.hit(p);
+            s.press = Some(Press::Controls(hit));
+            if let Some(id) = hit {
                 press_look(&mut s.bar, id);
             }
             self.redraw();
@@ -10310,8 +10311,12 @@ impl State {
             flush_trace(&mut s.trace);
         }
         match press {
-            Some(Press::Controls) => {
+            Some(Press::Controls(pressed)) => {
                 release_looks(&mut s.bar);
+                if s.bar.hit(p) != pressed {
+                    self.redraw();
+                    return;
+                }
                 let response = s.bar.click(p);
                 self.respond(response);
             }
@@ -11116,7 +11121,7 @@ impl State {
                 return;
             }
             None if !s.bar.menu_open() && !over_controls(s, p) => {}
-            Some(Press::Controls | Press::Swallowed | Press::Chip(_)) | None => return,
+            Some(Press::Controls(_) | Press::Swallowed | Press::Chip(_)) | None => return,
         }
         // In Scan text mode, on a redaction or a word it opens the text menu;
         // elsewhere it starts over as below.
@@ -11222,7 +11227,7 @@ impl State {
             flush_trace(&mut s.trace);
         }
         match press {
-            Some(Press::Controls) => {
+            Some(Press::Controls(_)) => {
                 release_looks(&mut s.bar);
                 self.redraw();
             }

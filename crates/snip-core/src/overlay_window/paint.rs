@@ -2278,7 +2278,7 @@ fn trace_kind(press: Press) -> TraceKind {
     match press {
         Press::Selection => TraceKind::Select,
         Press::Markup => TraceKind::Markup,
-        Press::Controls | Press::Swallowed | Press::Chip(_) => TraceKind::Other,
+        Press::Controls(_) | Press::Swallowed | Press::Chip(_) => TraceKind::Other,
     }
 }
 

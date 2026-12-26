@@ -2,6 +2,38 @@
 
 use super::*;
 
+#[test]
+fn releasing_over_another_capture_button_never_activates_it() {
+    let (mut overlay, _) = overlay_with_the_pen();
+    draw_a_line(&mut overlay);
+    let before = drawing_state(&overlay);
+    let more = bar_point(&overlay, ControlId::MoreTools);
+    let close = bar_point(&overlay, ControlId::Close);
+    pointer_drag(&overlay, more, close);
+    assert!(overlay.is_open() && overlay.take_result().is_none());
+    assert_eq!(drawing_state(&overlay), before);
+
+    let menu = bar_point(&overlay, ControlId::ModeMenu);
+    click_at(&mut overlay, menu);
+    let window = bar_point(&overlay, ControlId::ModeWindow);
+    let full = bar_point(&overlay, ControlId::ModeFullScreen);
+    pointer_drag(&overlay, window, full);
+    assert_eq!(drawing_state(&overlay), before);
+    let menu_open = |o: &Overlay| o.state.borrow().session.as_ref().unwrap().bar.menu_open();
+    assert!(menu_open(&overlay));
+    click_at(&mut overlay, menu);
+    assert!(!menu_open(&overlay));
+
+    // Leaving the button and coming back is still a click.
+    overlay.state.borrow_mut().on_down(close);
+    overlay.state.borrow_mut().on_move(more, true);
+    overlay.state.borrow_mut().on_up(close);
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Cancelled, _))
+    ));
+}
+
 /// Rectangle mode, Quick markup and animations on, the entrance over.
 fn bar_overlay() -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
