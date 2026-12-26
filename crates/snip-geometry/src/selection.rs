@@ -915,10 +915,7 @@ impl Selection {
             path.push(current);
             (path, grow_to(Some(bounds), current))
         });
-        if let Pointer::Up(_) = ev {
-            self.phase = Phase::Selected;
-            return Outcome::None;
-        }
+        let released = matches!(ev, Pointer::Up(_));
         let min = MIN_DRAG_PX.unsigned_abs();
         let counts = match &path {
             None => anchor.x.abs_diff(current.x) >= min && anchor.y.abs_diff(current.y) >= min,
@@ -927,7 +924,11 @@ impl Selection {
             }
         };
         if !counts {
-            self.phase = Phase::Restarting { anchor, path };
+            self.phase = if released {
+                Phase::Selected
+            } else {
+                Phase::Restarting { anchor, path }
+            };
             return Outcome::None;
         }
         self.region = None;
@@ -938,6 +939,10 @@ impl Selection {
                 Phase::Drawing(path)
             }
         };
+        // A drag so quick that no move came before its release still selects.
+        if released {
+            return self.pointer_event(ev);
+        }
         Outcome::Redraw
     }
 
@@ -1568,6 +1573,20 @@ mod tests {
             Outcome::Selected(Region::Path(_))
         ));
         s
+    }
+
+    #[test]
+    fn a_quick_drag_without_a_move_replaces_the_selection() {
+        let mut s = with_selection();
+        s.on_pointer(Pointer::Down(p(1000, 800)));
+        assert_eq!(
+            s.on_pointer(Pointer::Up(p(1200, 900))),
+            Outcome::Selected(Region::Rect(r(1000, 800, 1201, 901)))
+        );
+        // Too short to select anything: the old one stays.
+        s.on_pointer(Pointer::Down(p(700, 500)));
+        assert_eq!(s.on_pointer(Pointer::Up(p(702, 600))), Outcome::None);
+        assert_eq!(selected_rect(&s), Some(r(1000, 800, 1201, 901)));
     }
 
     #[test]
