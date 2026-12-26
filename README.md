@@ -14,7 +14,7 @@ Facet is a free, open source replacement for Windows 11's Snipping Tool. It take
 
 What I like about Snipping Tool is that it does what I ask and nothing else. What annoys me is that it is sometimes slow. So I made the same simple tool without the wait, and tried to do a little better where Snipping Tool falls short.
 
-- **It's fast.** On the test PC, the capture screen of Facet 0.5.0 was up 7.3 ms after Win+Shift+S. Snipping Tool's took 302 ms ([measurements](#speed)).
+- **It's fast.** On the test PC, Facet's capture screen was up 7.3 ms after Win+Shift+S. Snipping Tool's took 302 ms ([measurements](#speed)).
 - **You already know it.** The keys and the quick editing are the ones you're used to. You choose which keys Facet takes over, and Snipping Tool stays installed.
 - **It catches what's on screen.** The picture freezes at the key press, so open menus, tooltips and notifications stay in the shot.
 - **It finds the edges for you.** Point at a window, a panel or a card on a web page and click to capture just that part.
@@ -129,7 +129,7 @@ Facet stays loaded in the background with its capture windows already made, so a
 | **Win+Shift+S → capture screen visible** (after 15 s idle, 30 presses) | **6.6 ms** *(p95 9.3 ms)* | 318 ms *(p95 326 ms)* |
 | **Confirm selection → image on clipboard** (warm / after 15 s idle) | **1.15 ms** / **1.14 ms** *(p95 1.57 / 1.52 ms)* | 48.5 ms / 47.3 ms *(p95 49.7 / 48.8 ms)* |
 
-These are medians; 95% of the runs were at or below the p95 value. "Warm" means one capture right after another. Another PC will give other numbers.
+These are medians; 95% of the runs were at or below the p95 value. "Warm" means one capture right after another. Another PC will give other numbers. The table was measured with Facet 0.5.0. Measured side by side later, 0.6.0 showed [no clear difference](docs/speed.md#060-compared-with-050) in the warm times.
 
 <details>
 <summary>How this was measured</summary>
