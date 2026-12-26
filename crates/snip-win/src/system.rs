@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use snip_geometry::{Layout, Monitor, MonitorId, Rect};
 use windows::Foundation::TypedEventHandler;
@@ -35,7 +35,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Console::{
     ATTACH_PARENT_PROCESS, AttachConsole, FreeConsole, GetStdHandle, STD_OUTPUT_HANDLE,
 };
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::System::StationsAndDesktops::{
@@ -77,7 +77,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TranslateMessage, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_SETTINGCHANGE, WNDCLASSW, WNDPROC,
     WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
-use windows::core::{BOOL, GUID, HSTRING, IInspectable, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, GUID, HSTRING, IInspectable, PCWSTR, PWSTR, s, w};
 
 use crate::WinError;
 
@@ -3011,6 +3011,50 @@ pub fn opt_out_of_power_throttling() -> Result<(), WinError> {
     .map_err(|e| WinError::from_win("SetProcessInformation(ProcessPowerThrottling)", &e))
 }
 
+type NtSetTimerResolutionFn = unsafe extern "system" fn(u32, u8, *mut u32) -> i32;
+
+fn nt_set_timer_resolution() -> Option<NtSetTimerResolutionFn> {
+    static F: OnceLock<Option<NtSetTimerResolutionFn>> = OnceLock::new();
+    *F.get_or_init(|| {
+        // SAFETY: `ntdll.dll` stays loaded for the lifetime of every Windows process.
+        let module = unsafe { GetModuleHandleW(w!("ntdll.dll")) }.ok()?;
+        // SAFETY: `module` is a live module handle and `"NtSetTimerResolution"` is NUL-terminated.
+        let proc = unsafe { GetProcAddress(module, s!("NtSetTimerResolution")) }?;
+        // SAFETY: ntdll exports
+        // `NTSTATUS NtSetTimerResolution(ULONG DesiredResolution, BOOLEAN SetResolution, PULONG CurrentResolution)`.
+        Some(unsafe {
+            std::mem::transmute::<unsafe extern "system" fn() -> isize, NtSetTimerResolutionFn>(
+                proc,
+            )
+        })
+    })
+}
+
+/// Workaround for a graphics-driver timer-resolution leak (not a fix to the driver itself):
+/// clears any outstanding per-process global timer-resolution request left behind in this
+/// process, such as Intel `igd10umt64xe.dll` (`32.0.101.9150`) requesting `0.500 ms`
+/// (`5000` × 100 ns) via `NtSetTimerResolution` after DirectComposition surface and swap-chain
+/// `Present` and never releasing it.
+///
+/// Core itself uses `CREATE_WAITABLE_TIMER_HIGH_RESOLUTION` waitable timers rather than
+/// raising the platform tick, so releasing this process's request while idle lets Windows
+/// return to its default tick. Note that `NtSetTimerResolution(0, 0, ...)` clears *any*
+/// `NtSetTimerResolution` / `timeBeginPeriod` request held by this process (including DLLs
+/// loaded into it), so callers should only invoke this while idle. It only affects the
+/// current process's request and leaves other processes untouched.
+///
+/// Returns `true` when Windows cleared an active request (`STATUS_SUCCESS`), or `false` when
+/// none was set (`STATUS_TIMER_RESOLUTION_NOT_SET`) or the export is unavailable.
+pub fn release_timer_resolution() -> bool {
+    let Some(f) = nt_set_timer_resolution() else {
+        return false;
+    };
+    let mut current = 0u32;
+    // SAFETY: `current` is a live local; passing `SetResolution = 0` (FALSE) only clears this
+    // process's own timer-resolution request and leaves other processes untouched.
+    unsafe { f(0, 0, &mut current) == 0 }
+}
+
 /// Raises the process to Above Normal and the calling thread to Highest, so the overlay's
 /// frames are not held up behind a busy full-screen game. Neither needs a privilege. A
 /// process already above Above Normal (or a thread already at Highest or above) is left
@@ -3249,6 +3293,18 @@ mod tests {
     fn windows_takes_the_power_throttling_opt_out() {
         // A refusal would mean the structure or its size is wrong.
         opt_out_of_power_throttling().unwrap();
+    }
+
+    #[test]
+    fn release_timer_resolution_clears_a_process_request_and_is_idempotent() {
+        let f = nt_set_timer_resolution().expect("ntdll exports NtSetTimerResolution");
+        let mut current = 0u32;
+        // Start clean in case a graphics driver already raised this test process's tick.
+        let _ = release_timer_resolution();
+        // SAFETY: `current` is a live local; `SetResolution = 1` sets this process's request.
+        assert_eq!(unsafe { f(5000, 1, &mut current) }, 0);
+        assert!(release_timer_resolution());
+        assert!(!release_timer_resolution());
     }
 
     #[test]
