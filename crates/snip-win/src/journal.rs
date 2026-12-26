@@ -7,7 +7,9 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use windows::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_SUCCESS};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_MORE_DATA, ERROR_SUCCESS,
+};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_QWORD, REG_SZ, REG_VALUE_TYPE,
     RRF_NOEXPAND, RRF_RT_ANY, RegCloseKey, RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW,
@@ -22,6 +24,11 @@ use crate::system::wide;
 pub trait Store {
     /// The data of `value` under `key`, or `None` if it is absent.
     fn read(&self, key: &str, value: &str) -> Option<String>;
+    /// Reads an original for a group of text registrations. Only a missing value may
+    /// give `Ok(None)`. Stores with fallible reads or non-text values must override this.
+    fn read_registration(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
+        Ok(self.read(key, value))
+    }
     /// Sets the data of `value` under `key`; `None` deletes the value.
     fn write(&mut self, key: &str, value: &str, data: Option<&str>);
     /// Deletes `key` itself if it holds no value and no subkey, so a key a feature created
@@ -49,6 +56,30 @@ pub trait Store {
 pub struct RegistryStore;
 
 impl Store for RegistryStore {
+    fn read_registration(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
+        let invalid = WinError::failed("journal: cannot preserve registration value");
+        let Some((ty, bytes)) = reg_read_checked(hkcu_subkey(key).ok_or(invalid)?, value)? else {
+            return Ok(None);
+        };
+        // Writing a command over even a DWORD would turn it into REG_SZ. The journal
+        // stores text, so it could not put that original type back.
+        if !matches!(ty, REG_SZ | REG_EXPAND_SZ) || !bytes.len().is_multiple_of(2) {
+            return Err(invalid);
+        }
+        let units: Vec<_> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        let text = units.strip_suffix(&[0]).ok_or(invalid)?;
+        if text.contains(&0) {
+            return Err(invalid);
+        }
+        String::from_utf16(text).map(Some).map_err(|_| invalid)
+    }
+
     fn read(&self, key: &str, value: &str) -> Option<String> {
         let (ty, bytes) = reg_read(hkcu_subkey(key)?, value)?;
         match ty {
@@ -229,6 +260,13 @@ impl TestRegistryStore {
 }
 
 impl Store for TestRegistryStore {
+    fn read_registration(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
+        let mapped = self
+            .map(key)
+            .ok_or_else(|| WinError::failed("invalid test key"))?;
+        RegistryStore.read_registration(&mapped, value)
+    }
+
     fn read(&self, key: &str, value: &str) -> Option<String> {
         RegistryStore.read(&self.map(key)?, value)
     }
@@ -314,11 +352,17 @@ fn utf16_bytes(text: &str) -> Vec<u8> {
     wide(text).iter().flat_map(|u| u.to_le_bytes()).collect()
 }
 
+type RawValue = (REG_VALUE_TYPE, Vec<u8>);
+
 /// The type and raw bytes of a value under HKEY_CURRENT_USER.
-pub(crate) fn reg_read(subkey: &str, value: &str) -> Option<(REG_VALUE_TYPE, Vec<u8>)> {
+pub(crate) fn reg_read(subkey: &str, value: &str) -> Option<RawValue> {
+    reg_read_checked(subkey, value).ok().flatten()
+}
+
+fn reg_read_checked(subkey: &str, value: &str) -> Result<Option<RawValue>, WinError> {
     let (subkey, value) = (wide(subkey), wide(value));
     // The value may grow between the size query and the read; try a few times.
-    for _ in 0..3 {
+    for attempt in 0..3 {
         let mut ty = REG_VALUE_TYPE(0);
         let mut size = 0u32;
         // SAFETY: both names are NUL-terminated; with no buffer, only the type and size are
@@ -334,8 +378,11 @@ pub(crate) fn reg_read(subkey: &str, value: &str) -> Option<(REG_VALUE_TYPE, Vec
                 Some(&mut size),
             )
         };
+        if status == ERROR_FILE_NOT_FOUND && attempt == 0 {
+            return Ok(None);
+        }
         if status != ERROR_SUCCESS {
-            return None;
+            return Err(WinError::from_win32("RegGetValueW: size", status));
         }
         let mut buf = vec![0u8; size as usize];
         // SAFETY: as above; the buffer holds `size` bytes, which RegGetValueW is told.
@@ -352,10 +399,13 @@ pub(crate) fn reg_read(subkey: &str, value: &str) -> Option<(REG_VALUE_TYPE, Vec
         };
         if status == ERROR_SUCCESS {
             buf.truncate(size as usize);
-            return Some((ty, buf));
+            return Ok(Some((ty, buf)));
+        }
+        if status != ERROR_MORE_DATA {
+            return Err(WinError::from_win32("RegGetValueW: data", status));
         }
     }
-    None
+    Err(WinError::from_win32("RegGetValueW: data", ERROR_MORE_DATA))
 }
 
 /// One changed setting and what it was before.
@@ -408,6 +458,40 @@ impl Journal {
         })
     }
 
+    /// Save a feature's originals together before its first write. After a crash the
+    /// journal can include values not reached yet. Putting their originals back is
+    /// harmless for a group of distinct values owned by that feature.
+    pub(crate) fn record_originals<'a>(
+        &mut self,
+        targets: impl IntoIterator<Item = (&'a str, &'a str, &'a str, Option<String>)>,
+    ) -> Result<(), WinError> {
+        let before = self.entries.len();
+        for (id, key, value, old) in targets {
+            match self.recorded(id) {
+                Some(target) if target != (key, value) => {
+                    self.entries.truncate(before);
+                    return Err(WinError::failed(
+                        "journal: the id is recorded for another setting",
+                    ));
+                }
+                Some(_) => {}
+                None => self.entries.push(Entry {
+                    id: id.to_string(),
+                    key: key.to_string(),
+                    value: value.to_string(),
+                    old,
+                }),
+            }
+        }
+        if self.entries.len() != before
+            && let Err(e) = self.save()
+        {
+            self.entries.truncate(before);
+            return Err(e);
+        }
+        Ok(())
+    }
+
     /// Changes `value` under `key` to `new` (`None` deletes it) and records the change as
     /// `id`. The first change of an id records the old data and saves the journal before
     /// the store is touched; later changes of the same id keep that first old data.
@@ -423,26 +507,12 @@ impl Journal {
         value: &str,
         new: Option<&str>,
     ) -> Result<(), WinError> {
-        match self.entries.iter().find(|e| e.id == id) {
-            Some(e) if e.key != key || e.value != value => {
-                return Err(WinError::failed(
-                    "journal: the id is recorded for another setting",
-                ));
-            }
-            Some(_) => {}
-            None => {
-                self.entries.push(Entry {
-                    id: id.to_string(),
-                    key: key.to_string(),
-                    value: value.to_string(),
-                    old: store.read(key, value),
-                });
-                if let Err(e) = self.save() {
-                    self.entries.pop();
-                    return Err(e);
-                }
-            }
-        }
+        let old = if self.recorded(id).is_none() {
+            store.read(key, value)
+        } else {
+            None
+        };
+        self.record_originals([(id, key, value, old)])?;
         store.write(key, value, new);
         if store.read(key, value).as_deref() != new {
             return Err(WinError::failed("journal: the new value did not take"));

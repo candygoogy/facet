@@ -21,8 +21,16 @@ pub const DATA_DIR_VAR: &str = "SNIP_DATA_DIR";
 const REQUEST_TIMEOUT_MS: u32 = 2000;
 /// How long [`CoreClient::start_core_if_needed`] waits for a Core it started to answer.
 const CORE_START_WAIT: Duration = Duration::from_secs(5);
-/// How often it asks meanwhile.
-const CORE_START_POLL: Duration = Duration::from_millis(100);
+/// Ask more often around the usual ~100 ms start, then back off for a slow start.
+fn core_start_poll(elapsed: Duration) -> Duration {
+    let quick = Duration::from_millis(200);
+    if elapsed < quick {
+        // The extra pipe opens and sleeps must not push the 200 ms check back.
+        Duration::from_millis(20).min(quick - elapsed)
+    } else {
+        Duration::from_millis(100)
+    }
+}
 /// Core's file name, beside facet-ui.exe.
 const CORE_EXE: &str = "facet.exe";
 
@@ -213,12 +221,12 @@ impl CoreClient {
             return false;
         }
         info!("core: started");
-        let end = Instant::now() + CORE_START_WAIT;
-        while Instant::now() < end {
+        let started = Instant::now();
+        while started.elapsed() < CORE_START_WAIT {
             if self.status().is_some() {
                 return true;
             }
-            std::thread::sleep(CORE_START_POLL);
+            std::thread::sleep(core_start_poll(started.elapsed()));
         }
         warn!("core: started but did not answer");
         false
@@ -643,6 +651,21 @@ fn read_with_fallback(
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn a_starting_core_is_polled_quickly_only_for_the_first_200_ms() {
+        for (ms, expected) in [
+            (0, 20),
+            (100, 20),
+            (180, 20),
+            (199, 1),
+            (200, 100),
+            (4_999, 100),
+        ] {
+            let interval = core_start_poll(Duration::from_millis(ms));
+            assert_eq!(interval.as_millis(), expected);
+        }
+    }
 
     /// A Core that only counts what it was told.
     #[derive(Clone, Default)]
