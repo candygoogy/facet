@@ -142,7 +142,10 @@ fn settings_status_negotiates_audio_and_keeps_old_status_unchanged() {
     assert!(matches!(reply, Reply::Status { audio: None, .. }));
     check_core_frame(&encode_reply(&reply), old);
     let request = Request::SettingsStatus {
-        microphone: Some(false),
+        microphone: Some(snip_ipc::AudioChoice {
+            value: false,
+            revision: Some(u64::MAX),
+        }),
         system_sound: None,
     };
     assert_eq!(
@@ -151,6 +154,7 @@ fn settings_status_negotiates_audio_and_keeps_old_status_unchanged() {
     );
     if let Reply::Status { audio, .. } = &mut reply {
         *audio = Some(snip_ipc::RecordingAudio {
+            revision: u64::MAX,
             microphone: true,
             system_sound: false,
         });

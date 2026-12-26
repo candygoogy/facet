@@ -30,14 +30,15 @@ use gpui::{
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     div, px,
 };
-use snip_ipc::{Always, Reply, Request};
+use snip_ipc::{Always, AudioChoice, Reply, Request};
 use snip_settings::{Settings, Shortcut};
 use snip_win::RegistryStore;
 use tracing::warn;
 
 use crate::Page;
 use crate::client::{
-    AudioChanges, Change, CoreLink, SettingsStatus, SettingsStore, unknown_folder, write_changes,
+    AudioChanges, Change, CoreLink, SettingsStatus, SettingsStore, ShownAudio, unknown_folder,
+    write_changes,
 };
 use crate::home::pause_shortcuts;
 use crate::theme::{TypeRamp as _, palette};
@@ -502,17 +503,23 @@ impl Model {
 
     /// Keep a stable switch throughout reads and writes. Overlay only the keys
     /// actually clicked, since the other live value may differ from the file.
-    fn shown_audio(&self) -> Option<snip_ipc::RecordingAudio> {
+    fn shown_audio(&self) -> Option<ShownAudio> {
         if self.audio_unavailable {
             return None;
         }
         if let Some(live) = self.confirmed_audio() {
-            return Some(live);
+            return Some(live.into());
         }
         let file = &self.settings().recording;
-        let base = self.audio.unwrap_or(snip_ipc::RecordingAudio {
-            microphone: file.microphone,
-            system_sound: file.system_sound,
+        let base = self.audio.map(ShownAudio::from).unwrap_or(ShownAudio {
+            microphone: AudioChoice {
+                value: file.microphone,
+                revision: None,
+            },
+            system_sound: AudioChoice {
+                value: file.system_sound,
+                revision: None,
+            },
         });
         let changes = self
             .confirming_audio
@@ -1538,6 +1545,7 @@ fn confirmed_audio_never_guesses_or_shows_a_write_not_applied_yet() {
     let mut model = Model::new(core, store);
     assert_eq!(model.confirmed_audio(), None);
     let live = snip_ipc::RecordingAudio {
+        revision: 42,
         microphone: true,
         system_sound: false,
     };
@@ -1547,12 +1555,15 @@ fn confirmed_audio_never_guesses_or_shows_a_write_not_applied_yet() {
     model.confirming_audio = Some(AudioChanges::default());
     assert_eq!(model.confirmed_audio(), None);
     model.confirming_audio = None;
-    model.queued.push(Change::Microphone(false));
+    model.queued.push(Change::Microphone(AudioChoice {
+        value: false,
+        revision: Some(live.revision),
+    }));
     assert_eq!(model.confirmed_audio(), None);
-    let shown = snip_ipc::RecordingAudio {
+    let shown = ShownAudio::from(snip_ipc::RecordingAudio {
         microphone: false,
-        system_sound: false,
-    };
+        ..live
+    });
     assert_eq!(
         model.shown_audio(),
         Some(shown),
@@ -1561,6 +1572,30 @@ fn confirmed_audio_never_guesses_or_shows_a_write_not_applied_yet() {
     model.writing = Some(std::mem::take(&mut model.queued));
     assert_eq!(model.confirmed_audio(), None);
     assert_eq!(model.shown_audio(), Some(shown));
+
+    // A reply arriving during the write may refresh the other switch only.
+    model.audio = Some(snip_ipc::RecordingAudio {
+        revision: 43,
+        ..live
+    });
+    let updated = ShownAudio {
+        microphone: shown.microphone,
+        system_sound: AudioChoice {
+            value: false,
+            revision: Some(43),
+        },
+    };
+    assert_eq!(model.shown_audio(), Some(updated));
+    let batch = AudioChanges::in_batch(model.writing.as_deref().unwrap_or_default()).then(
+        AudioChanges::in_batch(&[Change::SystemSound(AudioChoice {
+            value: true,
+            ..updated.system_sound
+        })]),
+    );
+    let merged = batch.over(ShownAudio::from(live));
+    assert_eq!(merged.microphone, shown.microphone);
+    assert!(merged.system_sound.value);
+    assert_eq!(merged.system_sound.revision, Some(43));
 }
 
 #[cfg(test)]
@@ -1580,6 +1615,7 @@ mod audio_tests {
         fn send(&self, _: Request) -> Result<Reply, IpcError> {
             Ok(Reply::Status {
                 audio: Some(RecordingAudio {
+                    revision: 17,
                     microphone: false,
                     system_sound: true,
                 }),
@@ -1725,6 +1761,17 @@ mod audio_tests {
         cx.simulate_click(at, Modifiers::default());
         frame(cx, 0);
         let moving = frame(cx, 16);
+        let pending = cx.read(|cx| {
+            let m = model.read(cx);
+            m.confirming_audio.unwrap().over(m.audio.unwrap().into())
+        });
+        assert_eq!(
+            pending.microphone,
+            AudioChoice {
+                value: true,
+                revision: Some(17)
+            }
+        );
         let mut on = moving;
         for _ in 0..16 {
             on = frame(cx, 16);

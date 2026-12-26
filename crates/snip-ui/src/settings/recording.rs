@@ -7,6 +7,7 @@
 //! Facet's.
 
 use gpui::{AnyElement, App, Entity, IntoElement as _, ParentElement as _, SharedString};
+use snip_ipc::AudioChoice;
 use snip_settings::{AfterStop, GameHudMode, Settings, Shortcuts};
 
 use super::screenshots::{AUTO_SAVE_OFF, FolderCard, folder_card, select_control};
@@ -138,21 +139,30 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     .description(m.recording_enabled_description());
 
     let audio = m.shown_audio();
-    let audio_card =
-        |key, title, on: Option<bool>, change: fn(bool) -> crate::client::Change, description| {
-            let card = SettingsCard::new(key, title);
-            let Some(on) = on else {
-                return card
-                    .disabled(true)
-                    .description("Recording setting unavailable");
-            };
-            let model = model.clone();
-            card.disabled(off)
-                .description(description)
-                .child(super::switch(key, title, on, off, move |v, cx| {
-                    model.update(cx, |m, cx| m.queue(change(v), cx));
-                }))
+    let audio_card = |key,
+                      title,
+                      on: Option<AudioChoice>,
+                      change: fn(AudioChoice) -> crate::client::Change,
+                      description| {
+        let card = SettingsCard::new(key, title);
+        let Some(on) = on else {
+            return card
+                .disabled(true)
+                .description("Recording setting unavailable");
         };
+        let model = model.clone();
+        card.disabled(off)
+            .description(description)
+            .child(super::switch(
+                key,
+                title,
+                on.value,
+                off,
+                move |value, cx| {
+                    model.update(cx, |m, cx| m.queue(change(AudioChoice { value, ..on }), cx));
+                },
+            ))
+    };
     let system_sound = audio_card(
         "recording.system_sound",
         "System audio",
