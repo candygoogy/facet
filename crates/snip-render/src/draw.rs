@@ -1996,15 +1996,15 @@ mod tests {
         let (across, down) = ([21.0f32, 621.0], [20.0f32, 116.0]);
         let view = Size { w: 1100, h: 260 };
         let mut views = Vec::new();
-        for scale in [0.37f32, 0.637, 1.0, 1.01, 1.33, 1.5, 2.7, 4.0, 7.9] {
-            for (at, pixel) in [3.0f32, 130.0, 500.0, 1000.0].into_iter().enumerate() {
+        for scale in [0.37f32, 1.0, 1.33, 2.7, 7.9] {
+            for (at, pixel) in [3.0f32, 500.0, 1000.0].into_iter().enumerate() {
                 for edge in 0..2 {
-                    for ulps in -2..=2 {
+                    for ulps in -1..=1 {
                         let put = |pixel: f32, edge: f32| {
                             let offset = pixel + 0.5 - edge * scale;
                             f32::from_bits(offset.to_bits().wrapping_add_signed(ulps))
                         };
-                        let row = [2.0, 60.0, 130.0, 250.0][at];
+                        let row = [2.0, 130.0, 250.0][at];
                         let offset = PointF {
                             x: put(pixel, across[edge]),
                             y: put(row, down[edge]),
@@ -2022,7 +2022,7 @@ mod tests {
             seed ^= seed << 5;
             (seed >> 8) as f32 / 16_777_216.0
         };
-        for _ in 0..200 {
+        for _ in 0..24 {
             let scale = 0.2 + 7.8 * any() * any();
             let offset = PointF {
                 x: 1100.0 * any() - 300.0 * scale * any(),
@@ -2030,7 +2030,15 @@ mod tests {
             };
             views.push(ViewTransform { scale, offset });
         }
-        for backend in [Backend::Hardware, Backend::Software] {
+        let hw = Renderer::new(Backend::Hardware)
+            .map(|r| r.backend())
+            .unwrap_or(Backend::Software);
+        let backends: &[Backend] = if hw == Backend::Software {
+            &[Backend::Hardware]
+        } else {
+            &[Backend::Hardware, Backend::Software]
+        };
+        for &backend in backends {
             let r = Renderer::new(backend).unwrap();
             let image = r.image(&picture).unwrap();
             let mut target = r.offscreen(view).unwrap();

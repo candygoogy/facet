@@ -4,7 +4,20 @@
 #![allow(clippy::unwrap_used)]
 
 use snip_geometry::{Bitmap, Monitor, MonitorId, Point, PointF, Rect, Size};
-use snip_render::{Bar, ControlId, Painter, Renderer};
+use snip_render::{Backend, Bar, ControlId, Painter, Renderer};
+
+/// Backends to test: hardware and software, skipping software when hardware already fell
+/// back to it (such as a GPU-less CI runner) so identical work is not run twice.
+pub fn backends() -> Vec<Backend> {
+    let hw = Renderer::new(Backend::Hardware)
+        .map(|r| r.backend())
+        .unwrap_or(Backend::Software);
+    if hw == Backend::Software {
+        vec![Backend::Hardware]
+    } else {
+        vec![Backend::Hardware, Backend::Software]
+    }
+}
 
 /// Paint once on a fresh target. Tests of incremental painting manage their own targets.
 #[track_caller]

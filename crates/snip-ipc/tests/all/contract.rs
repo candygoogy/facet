@@ -270,7 +270,7 @@ fn v013_video_requests_decode_to_expected_values() {
         }
     }"#;
 
-    let cases: [(&str, VideoRequest); 10] = [
+    let cases: [(&str, VideoRequest); 11] = [
         (
             v013_start_zone,
             VideoRequest::Start {
@@ -371,6 +371,7 @@ fn v013_video_requests_decode_to_expected_values() {
                 fps: 60,
             },
         ),
+        (r#"{"type":"CancelExpect"}"#, VideoRequest::CancelExpect),
     ];
 
     for (raw, expected) in cases {
@@ -381,6 +382,11 @@ fn v013_video_requests_decode_to_expected_values() {
             VideoProtocol::decode_request(raw.as_bytes()),
             Ok(expected),
             "VideoProtocol::decode_request failed for {raw}"
+        );
+        assert_eq!(
+            decode_request(raw.as_bytes()),
+            Err(IpcError::UnknownMessage),
+            "core decoder must reject video request {raw}"
         );
     }
 }

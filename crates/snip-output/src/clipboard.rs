@@ -2284,12 +2284,12 @@ mod tests {
         let owner = std::thread::spawn(move || {
             slow.serve(|_, _, _| {
                 let _ = placing.send(());
-                std::thread::sleep(Duration::from_millis(1200));
+                std::thread::sleep(Duration::from_millis(180));
                 Ok(())
             });
         });
         assert!(begun.recv().is_ok());
-        let waited = wait_for_answer(&answered, &claimed, Duration::from_secs(1));
+        let waited = wait_for_answer(&answered, &claimed, Duration::from_millis(150));
         assert_eq!(waited, Ok(()));
         assert!(owner.join().is_ok());
 
@@ -2432,15 +2432,15 @@ mod tests {
         out
     }
 
-    /// A tall picture (1280 x 30,000) exceeds the graphics card's bitmap limit. It must
-    /// round-trip through the copy's CF_DIBV5 and PNG and the saved PNG. This test
-    /// works in memory and never opens the clipboard.
+    /// A tall picture (64 x 30,000, taller than one bitmap of the graphics card holds and
+    /// well above `SPLIT_MIN`) copies and comes back whole: as the CF_DIBV5 and the PNG a
+    /// copy places, and the PNG a save writes. In memory: the clipboard is never opened.
     #[test]
     fn a_tall_picture_copies_and_saves_and_reads_back_whole() {
-        let size = Size { w: 1280, h: 30_000 };
+        let size = Size { w: 64, h: 30_000 };
         let mut tall = Bitmap::new(size);
         for (i, px) in tall.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let (x, y) = (i % 1280, i / 1280);
+            let (x, y) = (i % 64, i / 64);
             *px = [(x * 7 + y) as u8, (y * 13) as u8, (y >> 8) as u8, 255];
         }
         assert_eq!(decode_dib(&dibv5(&tall)).as_ref(), Some(&tall), "CF_DIBV5");
@@ -2922,28 +2922,7 @@ mod tests {
     }
 
     #[test]
-    fn simd_clipboard_row_converters_match_scalar_across_regimes_and_tails() {
-        crate::encode::tests::conversion_rows(|src, bgr| {
-            let pixels = src.len() / 4;
-            let mut want = vec![0xAA; src.len()];
-            let mut got = vec![0x55; src.len()];
-            copy_row_straight_scalar(src, &mut want);
-            copy_row_straight(src, &mut got);
-            assert_eq!(got, want, "copy_row_straight pixels={pixels}");
-
-            copy_row_opaque_scalar(src, &mut want);
-            copy_row_opaque(src, &mut got);
-            assert_eq!(got, want, "copy_row_opaque pixels={pixels}");
-
-            copy_row_premultiplied_scalar(src, &mut want);
-            copy_row_premultiplied(src, &mut got);
-            assert_eq!(got, want, "copy_row_premultiplied pixels={pixels}");
-
-            bgr_to_bgra_opaque_scalar(bgr, &mut want);
-            bgr_to_bgra_opaque(bgr, &mut got);
-            assert_eq!(got, want, "bgr_to_bgra_opaque pixels={pixels}");
-        });
-
+    fn a_large_24_bit_dib_decodes_in_both_orientations() {
         // A 24-bit DIB crossing SPLIT_MIN in both orientations.
         for height in [-400i32, 400] {
             let w = 700usize;

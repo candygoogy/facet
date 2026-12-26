@@ -4979,7 +4979,6 @@ version = "0.6.0"
 dependencies = [
  "qrcodegen",
  "rqrr",
- "snip-e2e",
  "snip-geometry",
  "snip-render",
  "snip-text",

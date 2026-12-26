@@ -132,11 +132,16 @@ fn reads_a_word_touching_the_bottom_edge() {
     }
 }
 
-/// `text` on a wide white picture, each column moved down by `slope` times its distance from
-/// the left edge.
-fn sloping(text: &str, family: &'static str, px: f32, slope: f32) -> Bitmap {
-    let size = Size { w: 1900, h: 240 };
-    let r = Renderer::new(Backend::Software).unwrap();
+/// `text` on a white picture, each column moved down by `slope` times its distance from
+/// the left edge. Level text uses a compact canvas; tilted lines use a wide one so the
+/// recogniser's angle is clear.
+fn sloping(r: &Renderer, text: &str, family: &'static str, px: f32, slope: f32) -> Bitmap {
+    let size = if slope == 0.0 {
+        Size { w: 280, h: 120 }
+    } else {
+        Size { w: 1900, h: 240 }
+    };
+    let top = if slope == 0.0 { 24.0 } else { 90.0 };
     let mut t = r.offscreen(size).unwrap();
     let mut p = t.begin().unwrap();
     p.clear([255; 4]);
@@ -147,14 +152,17 @@ fn sloping(text: &str, family: &'static str, px: f32, slope: f32) -> Bitmap {
         align: TextAlign::Start,
     };
     let rect = RectF {
-        left: 40.0,
-        top: 90.0,
-        right: 1880.0,
-        bottom: 90.0 + 2.0 * px,
+        left: 20.0,
+        top,
+        right: size.w as f32 - 20.0,
+        bottom: top + 2.0 * px,
     };
     p.text(text, rect, &style, [0, 0, 0, 255]);
     p.finish().unwrap();
     let level = t.read_back().unwrap();
+    if slope == 0.0 {
+        return level;
+    }
     let mut b = white(size);
     for y in 0..size.h {
         for x in 0..size.w {
@@ -173,6 +181,7 @@ fn sloping(text: &str, family: &'static str, px: f32, slope: f32) -> Bitmap {
 /// recogniser takes some of the short level words for tilted ones, and the long lines are.
 #[test]
 fn a_words_box_is_where_its_ink_is() {
+    let r = Renderer::new(Backend::Software).unwrap();
     let line = "Quiet maple orchards hum softly beside the harbour";
     let mut cases = vec![(line, UI_FONT, 24.0, 0.06), (line, UI_FONT, 24.0, -0.04)];
     for px in [14.0, 16.0, 20.0, 24.0, 32.0] {
@@ -182,28 +191,24 @@ fn a_words_box_is_where_its_ink_is() {
         }
     }
     for (text, family, px, slope) in cases {
-        let b = sloping(text, family, px, slope);
+        let b = sloping(&r, text, family, px, slope);
         let found = snip_ocr::recognise(&b).unwrap();
         assert!(!found.is_empty(), "{text} {family} {px}: nothing read");
         let words: Vec<_> = found.lines.iter().flat_map(|l| &l.words).collect();
-        for y in 0..b.size.h {
-            for x in 0..b.size.w {
-                if b.pixel(x, y).unwrap()[1] > 128 {
-                    continue;
-                }
-                let (x, y) = (x as f32, y as f32);
-                assert!(
-                    words.iter().any(|w| {
-                        let r = &w.rect;
-                        x > r.left - 3.0
-                            && x < r.right + 3.0
-                            && y > r.top - 3.0
-                            && y < r.bottom + 3.0
-                    }),
-                    "{text} {family} {px} {slope}: ink at {x},{y}, boxes {:?}",
-                    words.iter().map(|w| w.rect).collect::<Vec<_>>()
-                );
+        let w_px = b.size.w as usize;
+        for (idx, px_bgra) in b.bgra.as_chunks::<4>().0.iter().enumerate() {
+            if px_bgra[1] > 128 {
+                continue;
             }
+            let (x, y) = ((idx % w_px) as f32, (idx / w_px) as f32);
+            assert!(
+                words.iter().any(|w| {
+                    let r = &w.rect;
+                    x > r.left - 3.0 && x < r.right + 3.0 && y > r.top - 3.0 && y < r.bottom + 3.0
+                }),
+                "{text} {family} {px} {slope}: ink at {x},{y}, boxes {:?}",
+                words.iter().map(|w| w.rect).collect::<Vec<_>>()
+            );
         }
     }
 }

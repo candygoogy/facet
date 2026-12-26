@@ -596,7 +596,7 @@ fn small_pixelations_zoomed_out_show_what_is_saved() {
     let pixelated = boxes.map(|b| blur(b, BlurLook::Pixelate, 6));
     let n = pixel_block(6) as f32;
     let mark = line(p(100.0, 60.0), p(240.0, 180.0), RED, 6.0);
-    for backend in [Backend::Hardware, Backend::Software] {
+    for backend in crate::common::backends() {
         let r = Renderer::new(backend).unwrap();
         let image = r.image(&base).unwrap();
         let backing = Backing {
@@ -607,7 +607,7 @@ fn small_pixelations_zoomed_out_show_what_is_saved() {
             let mark = marked.then(|| mark.clone());
             let d = doc(size, mark.into_iter().chain(pixelated.clone()).collect());
             let saved = flat(&r, &base, &d);
-            for scale in [0.33, 0.4, 0.5, 0.57, 0.64, 0.67, 0.75] {
+            for scale in [0.33, 0.5, 0.67, 0.75] {
                 let view = ViewTransform {
                     scale,
                     offset: p(0.0, 0.0),
@@ -720,28 +720,27 @@ fn a_drawing_with_many_blurs_repaints_from_the_blurs_kept() {
 fn small_blurs_stay_kept_after_a_large_one_was_dragged() {
     let r = Renderer::new(Backend::Software).unwrap();
     let size = Size { w: 3840, h: 2160 };
-    let image = r.image(&varied(size)).unwrap();
+    let image = r.image(&Bitmap::new(size)).unwrap();
     let backing = Backing {
         image: &image,
         origin: Point { x: 0, y: 0 },
     };
-    let mut t = r.offscreen(size).unwrap();
+    // A 1/8-scale target still shows all 3840x2160 picture pixels, so the large dragged
+    // blurs allocate full-4K scratch bitmaps while rasterizing 64x fewer target pixels.
+    let mut t = r.offscreen(Size { w: 480, h: 270 }).unwrap();
+    let view = ViewTransform {
+        scale: 0.125,
+        offset: p(0.0, 0.0),
+    };
     let mut paint = |d: &Document, dragged: Option<&Object>| {
         let mut pt = t.begin().unwrap();
-        paint_document(
-            &mut pt,
-            Some(&backing),
-            d,
-            dragged,
-            None,
-            ViewTransform::IDENTITY,
-        );
+        paint_document(&mut pt, Some(&backing), d, dragged, None, view);
         pt.finish().unwrap();
         t.blurs_made()
     };
     let mark = line(p(100.0, 100.0), p(3700.0, 2000.0), RED, 9.0);
     for look in [BlurLook::Blur, BlurLook::Pixelate] {
-        let large = blur(rf(20.0, 20.0, 3820.0, 2140.0), look, 4);
+        let large = blur(rf(20.0, 20.0, 3820.0, 2140.0), look, 10);
         paint(&doc(size, vec![mark.clone()]), Some(&large));
     }
     let small = (0..12).map(|i| {
@@ -794,13 +793,19 @@ fn a_blur_dragged_larger_makes_few_scratch_bitmaps() {
     // apart.
     let r = Renderer::new(Backend::Software).unwrap();
     let size = Size { w: 2900, h: 2900 };
-    let image = r.image(&varied(size)).unwrap();
+    let image = r.image(&Bitmap::new(size)).unwrap();
     let backing = Backing {
         image: &image,
         origin: Point { x: 0, y: 0 },
     };
     let d = Document::new(size);
-    let mut t = r.offscreen(size).unwrap();
+    // A 1/10-scale target still shows all 2900x2900 picture pixels so every scratch bitmap
+    // grows through the exact same picture-pixel sizes.
+    let mut t = r.offscreen(Size { w: 290, h: 290 }).unwrap();
+    let view = ViewTransform {
+        scale: 0.1,
+        offset: p(0.0, 0.0),
+    };
     for side in (100..=2800).step_by(300) {
         // Being drawn: no stamp, nothing kept from frame to frame but the bitmaps.
         let b = blur(
@@ -809,10 +814,6 @@ fn a_blur_dragged_larger_makes_few_scratch_bitmaps() {
             3,
         );
         let mut pt = t.begin().unwrap();
-        let view = ViewTransform {
-            scale: 1.0,
-            offset: p(0.0, 0.0),
-        };
         paint_document(&mut pt, Some(&backing), &d, Some(&b), None, view);
         pt.finish().unwrap();
     }

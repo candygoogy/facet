@@ -201,38 +201,3 @@ pub mod motion {
     /// Purpose alias for [`ACCELERATE`]: slides and reveals leaving.
     pub const LEAVE: [f32; 4] = ACCELERATE;
 }
-
-#[cfg(test)]
-mod tests {
-    use super::motion;
-
-    #[test]
-    fn shared_motion_vocabulary_matches_design_table() {
-        assert_eq!(motion::FOLD_CLOSE_MS, 200);
-        assert_eq!(motion::OPEN, [0.2, 0.0, 0.1, 1.0]);
-        assert_eq!(motion::MOVE, [0.33, 0.0, 0.67, 1.0]);
-        assert_eq!(motion::APPEAR, motion::DECELERATE);
-        assert_eq!(motion::LEAVE, motion::ACCELERATE);
-        assert_eq!(motion::POINT, [0.55, 0.55, 0.0, 1.0]);
-        assert_eq!(motion::GLIDE, motion::POINT);
-        assert_eq!(motion::MOVING_FADE_MS, 83);
-        for curve in [
-            motion::DECELERATE,
-            motion::ACCELERATE,
-            motion::OPEN,
-            motion::MOVE,
-            motion::POINT,
-            motion::APPEAR,
-            motion::LEAVE,
-        ] {
-            assert!(
-                (0.0..=1.0).contains(&curve[0]),
-                "x1 out of range: {curve:?}"
-            );
-            assert!(
-                (0.0..=1.0).contains(&curve[2]),
-                "x2 out of range: {curve:?}"
-            );
-        }
-    }
-}

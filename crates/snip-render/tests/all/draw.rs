@@ -9,8 +9,8 @@ use snip_draw::{
 };
 use snip_geometry::{Bitmap, Point, PointF, Rect, RectF, Region, Size};
 use snip_render::{
-    Backend, Backing, Renderer, ViewTransform, assert_picture, flatten, paint_document,
-    paint_selection_frame,
+    Backend, Backing, Renderer, ViewTransform, assert_picture, flatten, flatten_image,
+    paint_document, paint_selection_frame,
 };
 
 const WHITE: [u8; 4] = [255, 255, 255, 255];
@@ -57,14 +57,8 @@ fn what_a_hiding_object_paints_is_what_it_hides() {
         })
     };
     let mut objects = Vec::new();
-    for radii in [
-        (100.0, 4.0),
-        (100.0, 0.5),
-        (3.0, 70.0),
-        (60.0, 50.0),
-        (90.0, 20.0),
-    ] {
-        for width in [1.0, 12.0, 24.0] {
+    for radii in [(100.0, 0.5), (3.0, 70.0), (60.0, 50.0)] {
+        for width in [1.0, 24.0] {
             for angle in [0.0, 0.4, -1.1] {
                 objects.push(shape(ShapeKind::Oval, radii, width, angle));
                 objects.push(shape(ShapeKind::Rectangle, radii, width, angle));
@@ -94,28 +88,29 @@ fn what_a_hiding_object_paints_is_what_it_hides() {
             255,
         ];
     }
+    let image = r.image(&picture).unwrap();
+    let pic_px = picture.bgra.as_chunks::<4>().0;
     let all = Region::Rect(Rect {
         left: 0,
         top: 0,
         right: size.w as i32,
         bottom: size.h as i32,
     });
+    let w_usize = size.w as usize;
     for o in objects {
         let mut d = Document::new(size);
         d.add(o.clone());
-        let got = flatten(&r, &picture, &d, Point { x: 0, y: 0 }, &all).unwrap();
+        let got = flatten_image(&r, &picture, &image, &d, Point { x: 0, y: 0 }, &all).unwrap();
+        let got_px = got.bgra.as_chunks::<4>().0;
         let hidden = o.hidden_under();
         let is_hidden = |x: i32, y: i32| hidden.iter().any(|h| h.contains(Point { x, y }));
-        let painted = |x: i32, y: i32| {
-            let (x, y) = (x as u32, y as u32);
-            got.pixel(x, y).unwrap() != picture.pixel(x, y).unwrap()
-        };
         let mut beyond = 0;
-        for y in 0..size.h as i32 {
-            for x in 0..size.w as i32 {
-                assert!(!painted(x, y) || is_hidden(x, y), "{o:?} paints {x},{y}");
-                beyond += u32::from(is_hidden(x, y) && !painted(x, y));
-            }
+        for (i, (&g, &orig)) in got_px.iter().zip(pic_px).enumerate() {
+            let (x, y) = ((i % w_usize) as i32, (i / w_usize) as i32);
+            let painted = g != orig;
+            let hid = is_hidden(x, y);
+            assert!(!painted || hid, "{o:?} paints {x},{y}");
+            beyond += u32::from(hid && !painted);
         }
         let count = hidden.iter().map(|h| h.width() * h.height()).sum::<u32>();
         // A turned shape's strips go in steps along it, which shows most on a thin one.

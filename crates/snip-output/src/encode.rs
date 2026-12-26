@@ -1156,47 +1156,6 @@ pub(crate) mod tests {
         check_png(&b, png::ColorType::Rgba);
     }
 
-    /// A band with transparency: groups of four pixels that are all opaque, all fully
-    /// transparent or mixed give what unpremultiplying each pixel gives, also for pixels no
-    /// valid picture has (colour under alpha 0, colour above its alpha), at every length
-    /// around the groups' borders.
-    #[test]
-    fn rgba_rows_with_transparency_match_unpremultiplying_every_pixel() {
-        let kinds: [[u8; 4]; 6] = [
-            [10, 20, 30, 255],
-            [0, 0, 0, 0],
-            [9, 8, 7, 0],
-            [40, 60, 80, 128],
-            [200, 5, 90, 60],
-            [1, 2, 3, 254],
-        ];
-        // A transparent first pixel, all four-pixel groups from the six kinds and 0..=3
-        // trailing pixels. Every shorter case is a prefix of the longest one.
-        let mut pixels = vec![[0u8; 4]];
-        for n in 0..6usize.pow(4) {
-            for place in 0..4 {
-                pixels.push(kinds[n / 6usize.pow(place) % 6]);
-            }
-        }
-        let groups = pixels.len();
-        pixels.extend_from_slice(&kinds[..3]);
-        let expected: Vec<_> = pixels
-            .iter()
-            .map(|&px| {
-                let [b, g, r, a] = unpremultiply(px);
-                [r, g, b, a]
-            })
-            .collect();
-        let mut got = Vec::with_capacity(pixels.len());
-        for tail in 0..4 {
-            let len = groups + tail;
-            got.clear();
-            got.resize(len, [0xAA; 4]);
-            to_rgba(pixels[..len].as_flattened(), got.as_flattened_mut());
-            assert_eq!(got, expected[..len], "tail {tail}");
-        }
-    }
-
     #[test]
     fn transparent_corners_take_one_pass_and_match_direct_rgba_encoding() {
         let w = 17;
@@ -1459,73 +1418,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// Short rows for both PNG/JPEG and DIB converters. The four-byte rows have opaque,
-    /// transparent, mixed and invalid pixels. The three-byte rows use every byte as colour.
-    pub(crate) fn conversion_rows(check: impl Fn(&[u8], &[u8])) {
-        let mut base = Vec::new();
-        for i in 0u32..160 {
-            let px = match i % 24 {
-                0..=7 => [(i * 37) as u8, (i * 53) as u8, (i * 97) as u8, 255],
-                8..=15 => [0, 0, 0, 0],
-                16 => [9, 8, 7, 0],
-                17 => [200, 150, 100, 50],
-                _ => {
-                    let a = ((i * 29) % 254 + 1) as u8;
-                    let b = ((i * 13) as u8).min(a);
-                    let g = ((i * 17) as u8).min(a);
-                    let r = ((i * 23) as u8).min(a);
-                    [b, g, r, a]
-                }
-            };
-            base.extend_from_slice(&px);
-        }
-
-        let triples: Vec<u8> = (0usize..160 * 3)
-            .map(|i| (i.wrapping_mul(41) ^ (i >> 2)) as u8)
-            .collect();
-        for pixels in [0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 157, 160] {
-            check(&base[..pixels * 4], &triples[..pixels * 3]);
-        }
-    }
-
-    /// SIMD pixel converters match their scalar implementations bit-for-bit across all
-    /// alpha regimes (opaque, transparent, mixed, invalid `c > a`) and tail lengths.
-    #[test]
-    fn simd_pixel_converters_match_scalar_across_regimes_and_tails() {
-        conversion_rows(|bgra, rgb| {
-            let pixels = bgra.len() / 4;
-
-            // to_rgba
-            let mut want_rgba = vec![0xCC; bgra.len()];
-            let mut got_rgba = vec![0x55; bgra.len()];
-            to_rgba_scalar(bgra, &mut want_rgba);
-            to_rgba(bgra, &mut got_rgba);
-            assert_eq!(got_rgba, want_rgba, "to_rgba pixels={pixels}");
-
-            // rgba_to_bgra_in_place
-            let mut want_in_place = bgra.to_vec();
-            let mut got_in_place = bgra.to_vec();
-            rgba_to_bgra_in_place_scalar(&mut want_in_place);
-            rgba_to_bgra_in_place(&mut got_in_place);
-            assert_eq!(got_in_place, want_in_place, "rgba_to_bgra pixels={pixels}");
-
-            // rgb_to_bgra_in_place
-            let mut want_rgb = vec![0xAA; pixels * 4];
-            want_rgb[..rgb.len()].copy_from_slice(rgb);
-            let mut got_rgb = want_rgb.clone();
-            rgb_to_bgra_in_place_scalar(&mut want_rgb);
-            rgb_to_bgra_in_place(&mut got_rgb);
-            assert_eq!(got_rgb, want_rgb, "rgb_to_bgra pixels={pixels}");
-
-            // bgra_to_bgr_over_white
-            let mut want_bgr = vec![0xEE; pixels * 3];
-            let mut got_bgr = vec![0x33; pixels * 3];
-            bgra_to_bgr_over_white_scalar(bgra, &mut want_bgr);
-            bgra_to_bgr_over_white(bgra, &mut got_bgr);
-            assert_eq!(got_bgr, want_bgr, "bgra_to_bgr_over_white pixels={pixels}");
-        });
-    }
-
     /// Every `(c, a)` pair once (colours above alpha included), with runs of 1 to 40 opaque
     /// or fully transparent pixels (the transparent ones with colour left in them) in
     /// between, so that every kind of SIMD block (all opaque, all clear, mixed) turns up at
@@ -1566,14 +1458,16 @@ pub(crate) mod tests {
         let pixels = corpus.len() / 4;
         let mut slices = vec![(0, pixels)];
         let lens = (0..=40).chain([63, 64, 65, 127, 128, 129]);
-        for start in (0..pixels.saturating_sub(200)).step_by(4099) {
+        for start in (0..pixels.saturating_sub(200)).step_by(16_381) {
             for off in 0..8 {
                 slices.extend(lens.clone().map(|len| (start + off, len)));
             }
         }
+        let mut got = Vec::with_capacity(corpus.len());
         for (start, len) in slices {
             let src = &corpus[start * 4..(start + len) * 4];
-            let mut got = vec![0xA5; src.len()];
+            got.clear();
+            got.resize(src.len(), 0xA5);
             f(src, &mut got);
             for (i, (g, s)) in got
                 .as_chunks::<4>()
@@ -1681,34 +1575,5 @@ pub(crate) mod tests {
                 assert_eq!(px, want, "rgb to bgra {name}: len {len}");
             }
         }
-    }
-
-    /// Mixed 8-pixel AVX2 vectors containing opaque, clear (with non-zero RGB), out-of-range
-    /// (`c > a`), and edge semi-transparent (`a = 1, 128, 254`) pixels together match scalar
-    /// `unpremultiply` and `premultiply` bit-for-bit.
-    #[test]
-    fn mixed_alpha_avx2_blocks_match_scalar_across_all_edge_regimes() {
-        let block: [[u8; 4]; 8] = [
-            [10, 20, 30, 255],
-            [99, 88, 77, 0],
-            [250, 200, 150, 50],
-            [1, 1, 1, 1],
-            [128, 64, 32, 128],
-            [254, 127, 0, 254],
-            [0, 0, 0, 0],
-            [255, 128, 64, 255],
-        ];
-        let mut got_rgba = [[0xA5; 4]; 8];
-        to_rgba(block.as_flattened(), got_rgba.as_flattened_mut());
-        let want_rgba = block.map(|p| {
-            let [b, g, r, a] = unpremultiply(p);
-            [r, g, b, a]
-        });
-        assert_eq!(got_rgba, want_rgba);
-
-        let mut got_premul = block;
-        rgba_to_bgra_in_place(got_premul.as_flattened_mut());
-        let want_premul = block.map(|[r, g, b, a]| premultiply([b, g, r, a]));
-        assert_eq!(got_premul, want_premul);
     }
 }

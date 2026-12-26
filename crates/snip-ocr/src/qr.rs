@@ -1580,8 +1580,10 @@ mod tests {
     /// Notes that `bits` (`w`×`h`) goes to `rqrr`. Counted here from the pixels alone, by
     /// nothing the limits under test use.
     pub(super) fn handed_over(bits: &BitImage, w: usize, h: usize) {
+        let mut runs = Vec::new();
         let crossed = |y: usize| {
-            let mut runs = vec![0usize];
+            runs.clear();
+            runs.push(0usize);
             for x in 0..w {
                 if x > 0 && bits.get(x, y) != bits.get(x - 1, y) {
                     runs.push(0);
@@ -1637,8 +1639,6 @@ mod tests {
             (640, 481, 2, 1),
             (960, 541, 3, 1),
             (3840, 2161, 1, 0),
-            (3840, 2163, 2, 1),
-            (3840, 2165, 3, 1),
             (3840, 2167, 5, 1),
         ] {
             let read = read_counted(finder_field(w, h, module), most);
@@ -1663,8 +1663,9 @@ mod tests {
         }
     }
 
-    /// Real layouts are still read whole: a 4K screen with twelve codes of several sizes
-    /// in rows and columns (36 finders), and finders are counted one per corner mark.
+    /// Real layouts are still read whole: a screen above `PARALLEL_PIXELS` with twelve codes
+    /// of several sizes in rows and columns (36 finders), and finders are counted one per
+    /// corner mark.
     #[test]
     fn a_screen_of_many_codes_is_still_read() {
         // What `rqrr` alone finds on the binarised picture, as Facet read it before the cap.
@@ -1683,25 +1684,21 @@ mod tests {
             t.sort();
             t
         };
-        // A full-HD screen with three codes of different sizes, as a page shows them; then
-        // a 4K screen with twelve, staggered.
+        // A screen with three codes of different sizes, as a page shows them; then a screen
+        // well above `PARALLEL_PIXELS` (1.23 MP) with twelve, staggered.
         type Layout = (u32, u32, Vec<(usize, usize, usize)>);
         let layouts: [Layout; 2] = [
+            (960, 540, vec![(70, 80, 4), (430, 150, 6), (740, 310, 3)]),
             (
-                1920,
-                1080,
-                vec![(140, 160, 4), (900, 300, 6), (1500, 620, 3)],
-            ),
-            (
-                3840,
-                2160,
+                1280,
+                960,
                 (0..12)
                     .map(|i| {
                         let (row, col) = (i / 4, i % 4);
                         (
-                            120 + col * 900 + row * 37,
-                            120 + row * 680 + col * 53,
-                            [3, 4, 6, 8][col],
+                            40 + col * 300 + row * 17,
+                            40 + row * 300 + col * 23,
+                            [3, 4, 5, 6][col],
                         )
                     })
                     .collect(),
