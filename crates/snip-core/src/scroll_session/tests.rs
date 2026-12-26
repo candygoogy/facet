@@ -1847,6 +1847,7 @@ fn in_view_growth_at_taken_position_is_still_refused() {
     );
 }
 
+mod changes;
 mod feeds;
 mod late;
 mod real;

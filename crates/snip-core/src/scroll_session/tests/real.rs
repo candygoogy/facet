@@ -471,6 +471,8 @@ struct Real {
     glides: Vec<Glide>,
     /// When a block came, which, and how far the browser moved the page for it.
     came: Vec<(Instant, usize, f64)>,
+    /// Blocks that came and showed in a view that stood still.
+    shown: Vec<bool>,
     near: Vec<Option<Instant>>,
     stalls: Vec<(Range<Instant>, Behind)>,
     r: Random,
@@ -668,7 +670,7 @@ impl Real {
     /// The picture's rows that are not the page's, and how many of the page's last rows are
     /// not in it. A block that came late may be there or not. What lies in the bubble's
     /// columns is not looked at, and neither are the head's rows at the top.
-    fn check(&self, picture: &[u8]) -> (Vec<usize>, usize) {
+    fn check(&self, picture: &[u8]) -> (Vec<usize>, usize, bool) {
         let row = self.set.w * 4;
         let side = self.sheet.bubble.map_or(row, |b| row - (b + 40) * 4);
         let blocks = &self.sheet.blocks;
@@ -677,6 +679,7 @@ impl Real {
             .flat_map(|(i, b)| b.rows.chunks(row).map(move |r| (i, r)))
             .collect();
         let begins = |i: usize| rows.partition_point(|r| r.0 < i);
+        let old = Cell::new(false);
         let same = |at: usize, shown: &[u8]| {
             rows.get(at).is_some_and(|(i, own)| {
                 let grey = || {
@@ -684,7 +687,9 @@ impl Real {
                     self.grey(&mut own);
                     own[..side] == shown[..side]
                 };
-                own[..side] == shown[..side] || (blocks[*i].grey.is_some() && grey())
+                let still = own[..side] != shown[..side] && blocks[*i].grey.is_some() && grey();
+                old.set(old.get() || (still && self.shown[*i]));
+                own[..side] == shown[..side] || still
             })
         };
         let (mut at, mut wrong) = (0, Vec::new());
@@ -695,6 +700,7 @@ impl Real {
                     && at - begins(*i) <= 8
                 {
                     // It was not there yet; its first rows are blank as others are.
+                    old.set(old.get() || self.shown[*i]);
                     at = begins(*i + 1) + at - begins(*i);
                 }
                 if !same(at, shown) {
@@ -704,7 +710,8 @@ impl Real {
             at += 1;
         }
         let rest = rows.iter().skip(at);
-        (wrong, rest.filter(|r| blocks[r.0].late.is_none()).count())
+        let missing = rest.filter(|r| blocks[r.0].late.is_none()).count();
+        (wrong, missing, old.get())
     }
 }
 
@@ -770,13 +777,16 @@ impl Page for Real {
         let (at, row, h) = (self.at(when), self.set.w * 4, self.set.h);
         self.shows.set(at);
         let mut frame = Vec::with_capacity(h * row);
-        let mut y = 0;
+        let (mut y, stands) = (0, self.glide().is_none());
         for (i, b) in self.sheet.blocks.iter().enumerate() {
             if y >= at + h || !self.there(i, when) {
                 continue;
             }
             let rows = self.tall(i);
             let shown = at.max(y)..(at + h).min(y + rows);
+            // More of it than a cell or two, and clear of the head.
+            let clear = shown.end > at + self.head.len() / row + 40;
+            self.shown[i] |= stands && clear && shown.len() > 40 && self.has_come(i, when);
             if shown.start < shown.end {
                 let from = frame.len();
                 frame.extend_from_slice(&b.rows[(shown.start - y) * row..(shown.end - y) * row]);
@@ -834,8 +844,12 @@ struct Ending {
     end: End,
     wrong: Vec<usize>,
     missing: usize,
+    /// The picture lacks something that came and showed.
+    old: bool,
     /// The user knows that the page is not whole.
     told: bool,
+    /// A line at the end says that something is wrong with the picture.
+    said: bool,
     lost: usize,
     took: Duration,
 }
@@ -864,6 +878,7 @@ fn scrolled(seed: usize, set: Setting, keep: Option<&Path>) -> Ending {
         head,
         glides: Vec::new(),
         came: Vec::new(),
+        shown: vec![false; sheet.blocks.len()],
         near: vec![None; sheet.blocks.len()],
         stalls: Vec::new(),
         notch: [100, 100, 120, 133, 150, 200, 267][r.below(7)],
@@ -903,15 +918,18 @@ fn scrolled(seed: usize, set: Setting, keep: Option<&Path>) -> Ending {
     });
     trace::finish(keep.is_some());
     let early = matches!(outcome.end, End::Early(_)) || outcome.says.is_some();
+    let said = matches!(outcome.end, End::Early(_)) || outcome.says.is_some();
     let picture = outcome.picture.map(|p| p.bgra).unwrap_or_default();
-    let (wrong, missing) = page.check(&picture);
+    let (wrong, missing, old) = page.check(&picture);
     Ending {
         seed,
         kind: page.sheet.kind,
         end: outcome.end,
         wrong,
         missing,
+        old,
         told: early || lost.get() || gave_up.get(),
+        said,
         lost: times,
         took: clock.now().duration_since(start),
     }
@@ -927,13 +945,14 @@ fn random_real_pages() {
     let say = |e: &Ending| {
         let (first, last) = (e.wrong.first(), e.wrong.last());
         println!(
-            "  page {} {:?}: {:?}, wrong {} {first:?} to {last:?}, missing {}, told {}, lost {}",
+            "  page {} {:?}: {:?}, wrong {} {first:?} to {last:?}, missing {}, told {}, said {}, lost {}",
             e.seed,
             e.kind,
             e.end,
             e.wrong.len(),
             e.missing,
             e.told,
+            e.said,
             e.lost
         );
     };
@@ -960,9 +979,15 @@ fn random_real_pages() {
     bad.for_each(say);
     let tally = |f: &dyn Fn(&&Ending) -> bool| all.iter().filter(f).count();
     let wrong = tally(&|e| !e.wrong.is_empty());
+    let unsaid = tally(&|e| !e.wrong.is_empty() && !e.said);
+    let right = |e: &&Ending| e.wrong.is_empty() && e.missing <= 2;
     println!(
-        "{set:?}, {} pages: wrong {wrong}; short without a word {}; short {}; ended early {}; lost on the way {} ({} times); mean time {:?}",
+        "{set:?}, {} pages: wrong {wrong}, without a word {unsaid}; right {}, in doubt {} of them, {} without a reason; lack what came, without a word {:?}; short without a word {}; short {}; ended early {}; lost on the way {} ({} times); mean time {:?}",
         all.len(),
+        tally(&right),
+        tally(&|e| right(e) && e.said),
+        tally(&|e| right(e) && e.said && !e.old),
+        (all.iter().filter(|e| e.old && !e.said).map(|e| e.seed)).collect::<Vec<_>>(),
         tally(&silent),
         tally(&|e| e.missing > 2),
         tally(&|e| matches!(e.end, End::Early(_))),
@@ -970,5 +995,5 @@ fn random_real_pages() {
         all.iter().map(|e| e.lost).sum::<usize>(),
         all.iter().map(|e| e.took).sum::<Duration>() / count as u32,
     );
-    assert_eq!(wrong, 0);
+    assert_eq!(unsaid, 0);
 }

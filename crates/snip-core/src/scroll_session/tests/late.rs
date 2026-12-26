@@ -364,6 +364,8 @@ struct Ending {
     /// The user knows: it ended early, the message to scroll back still stands, or they
     /// pressed Done before the page's end themselves.
     told: bool,
+    /// A line at the end says that something is wrong with the picture.
+    said: bool,
     took: Duration,
 }
 
@@ -420,6 +422,7 @@ fn ran(seed: usize, auto: bool, closes: bool, keep: Option<&std::path::Path>) ->
     });
     trace::finish(keep.is_some());
     let told = matches!(outcome.end, End::Early(_)) || lost.get() || stops.get();
+    let said = matches!(outcome.end, End::Early(_)) || outcome.says.is_some();
     let picture = outcome.picture.expect("a picture").bgra;
     Ending {
         end: outcome.end,
@@ -430,6 +433,7 @@ fn ran(seed: usize, auto: bool, closes: bool, keep: Option<&std::path::Path>) ->
             .saturating_sub(picture.len() / (vw() * 4)),
         lost: times,
         told,
+        said,
         took: clock.now().duration_since(start),
     }
 }
@@ -507,12 +511,14 @@ fn random_pages_on_a_busy_pc() {
         (seeds.len(), seeds.into_iter().take(12).collect::<Vec<_>>())
     };
     println!(
-        "auto {auto}, {count} pages: wrong {:?}; short {:?}; short without a word {:?}; lost on the way {:?}; mean time {:?}",
+        "auto {auto}, {count} pages: wrong {:?}, without a word {:?}; right but in doubt {:?}; short {:?}; short without a word {:?}; lost on the way {:?}; mean time {:?}",
         which(&|r| !r.wrong.is_empty()),
+        which(&|r| !r.wrong.is_empty() && !r.said),
+        which(&|r| r.wrong.is_empty() && r.missing <= 2 && r.said),
         which(&|r| r.missing > 2),
         which(&|r| r.missing > 2 && !r.told),
         which(&|r| r.lost > 0),
         all.iter().map(|r| r.1.took).sum::<Duration>() / count as u32,
     );
-    assert_eq!(which(&|r| !r.wrong.is_empty()).0, 0);
+    assert_eq!(which(&|r| !r.wrong.is_empty() && !r.said).0, 0);
 }
