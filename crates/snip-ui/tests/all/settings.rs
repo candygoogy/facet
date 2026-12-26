@@ -196,6 +196,41 @@ fn show_tray_icon_writes_the_file_and_tells_core(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[gpui::test]
+fn settings_file_problems_keep_hand_edits_until_an_explicit_retry(cx: &mut TestAppContext) {
+    use snip_ui::settings::{PROBLEM_SELECTOR, RETRY_SELECTOR};
+
+    let core = FakeCore::start();
+    let (dir, path) = scratch("retry", Some("[general]\ntray_icon = false\n"));
+    let (_, cx) = open(cx, &core, &path, None);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(snip_ui::main_window::min_size());
+    draw(cx);
+    std::fs::write(&path, "[broken").unwrap();
+    click(cx, &setting_selector("general.tray_icon"));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[broken");
+    let retry = cx.debug_bounds(RETRY_SELECTOR).expect("retry action");
+    let bar = cx.debug_bounds(PROBLEM_SELECTOR).expect("write failure");
+    assert!(retry.right() <= bar.right() && retry.bottom() <= bar.bottom());
+
+    cx.deactivate_window();
+    let repaired = "# hand edit\n[general]\nstart_at_sign_in = false\n";
+    std::fs::write(&path, repaired).unwrap();
+    cx.update(|window, _| window.activate_window());
+    draw(cx);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), repaired);
+    click(cx, RETRY_SELECTOR);
+    assert!(cx.debug_bounds(PROBLEM_SELECTOR).is_none());
+    assert!(read(&path).general.tray_icon);
+    assert!(!read(&path).general.start_at_sign_in);
+    assert!(
+        std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("# hand edit")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The page reads the file again before it writes, so a key Core wrote while
 /// the window was open stays as Core wrote it.
 #[gpui::test]

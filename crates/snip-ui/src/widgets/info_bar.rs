@@ -67,15 +67,18 @@ pub const DISK_FULL: &str = "The disk is full.";
 /// What a settings write that failed says (Settings, Welcome): one sentence per cause.
 pub fn settings_not_written(title: &'static str, e: &snip_settings::WriteError) -> Problem {
     use snip_settings::WriteError;
-    let cause = match e {
-        WriteError::Unreadable(e) | WriteError::Io(e) => Cause::of(e),
-        WriteError::Broken | WriteError::Changed | WriteError::WouldNotRead => Cause::Unknown,
-    };
-    let message = match cause {
-        Cause::NoAccess => "Facet can\u{2019}t write its settings file.",
-        Cause::DiskFull => DISK_FULL,
-        Cause::InUse => "Another program has the settings file open.",
-        Cause::Unknown => SEE_THE_LOG,
+    let message = match e {
+        WriteError::Broken => "Fix the errors in settings.toml, then try again.",
+        WriteError::Changed => {
+            "Another app changed settings.toml. Check the new settings before trying again."
+        }
+        WriteError::WouldNotRead => SEE_THE_LOG,
+        WriteError::Unreadable(e) | WriteError::Io(e) => match Cause::of(e) {
+            Cause::NoAccess => "Facet can\u{2019}t write its settings file.",
+            Cause::DiskFull => DISK_FULL,
+            Cause::InUse => "Another program has the settings file open.",
+            Cause::Unknown => SEE_THE_LOG,
+        },
     };
     Problem { title, message }
 }
@@ -279,6 +282,22 @@ mod tests {
             SEE_THE_LOG
         );
         assert_eq!(said(WriteError::WouldNotRead), SEE_THE_LOG);
+    }
+
+    #[test]
+    fn settings_file_problems_explain_how_to_recover() {
+        use super::settings_not_written;
+        use snip_settings::WriteError;
+
+        let said = |e| settings_not_written("T", &e).message;
+        assert_eq!(
+            said(WriteError::Broken),
+            "Fix the errors in settings.toml, then try again."
+        );
+        assert_eq!(
+            said(WriteError::Changed),
+            "Another app changed settings.toml. Check the new settings before trying again."
+        );
     }
 
     /// In a contrast theme the bar is Window with its glyph in WindowText, whatever the
