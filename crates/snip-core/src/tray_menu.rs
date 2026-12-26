@@ -1477,7 +1477,7 @@ mod tests {
             right: menu.size.w as i32,
             bottom: menu.size.h as i32,
         };
-        let host = new_host(renderer, rect).unwrap();
+        let host = Host::take_or_new(slot, renderer, |r| new_host(r, rect)).unwrap();
         let hwnd = host.hwnd();
         let now = Instant::now();
         let inner = Inner {
