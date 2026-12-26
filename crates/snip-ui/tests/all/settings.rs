@@ -1450,16 +1450,87 @@ fn text_summary_card_reflects_enabled_state(cx: &mut TestAppContext) {
     );
 }
 
-/// Text recognition has the switch for words under pen lines, on by default; off writes
-/// `pen_hides_words = false`, and it folds away with text recognition.
+/// The pen switch belongs to Scan text. It comes before the two Text extractor
+/// switches, in the same folding group and in Tab order.
+#[gpui::test]
+fn the_pen_lines_switch_precedes_the_extractor_pair(cx: &mut TestAppContext) {
+    use snip_ui::widgets::motion::{FOLD_CLOSE, FOLD_OPEN};
+
+    cx.update(snip_ui::init_keyboard);
+    let core = FakeCore::start();
+    let (_dir, path) = scratch("text-order", None);
+    let cx = open_tall(cx, &core, &path, Page::Text);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    let rows = [
+        "text.pen_hides_words",
+        "text.extractor_auto_copy",
+        "text.extractor_remove_line_breaks",
+    ];
+    let positions =
+        |cx: &mut VisualTestContext| rows.map(|key| setting_bounds(cx, key).unwrap().center().y);
+    let rest = positions(cx);
+    assert!(rest[0] < rest[1] && rest[1] < rest[2], "{rest:?}");
+    // The focus ring's selector uses the switch's accessibility name.
+    for _ in 0..16 {
+        cx.simulate_keystrokes("tab");
+        draw(cx);
+        if cx.debug_bounds("switch-focus-Text recognition").is_some() {
+            break;
+        }
+    }
+    assert!(cx.debug_bounds("switch-focus-Text recognition").is_some());
+    cx.simulate_keystrokes("tab");
+    draw(cx);
+    let ring = cx
+        .debug_bounds("switch-focus-Hide words under pen lines")
+        .unwrap();
+    assert_eq!(ring.center(), setting_bounds(cx, rows[0]).unwrap().center());
+    crate::home::press(cx, "space");
+    draw(cx);
+    assert!(!read(&path).text.pen_hides_words);
+
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    click(cx, setting_selector("text.enabled"));
+    cx.executor().advance_clock(FOLD_CLOSE / 2);
+    draw(cx);
+    let moving = positions(cx);
+    let travel = rest[0] - moving[0];
+    assert!(travel > px(0.));
+    for i in [1, 2] {
+        assert!((f32::from(rest[i] - moving[i] - travel)).abs() <= 1.);
+    }
+    cx.executor().advance_clock(FOLD_CLOSE);
+    draw(cx);
+    assert!(rows.iter().all(|key| setting_bounds(cx, key).is_none()));
+    click(cx, setting_selector("text.enabled"));
+    cx.executor().advance_clock(FOLD_OPEN);
+    draw(cx);
+    assert_eq!(positions(cx), rest);
+    assert!(!read(&path).text.pen_hides_words);
+}
+
+/// Text recognition has the switch for words under pen lines, on by default;
+/// off writes `pen_hides_words = false`. Folding it away and back with
+/// animations off restores the switch in its saved position immediately.
 #[gpui::test]
 fn the_pen_lines_switch_writes_pen_hides_words(cx: &mut TestAppContext) {
     let core = FakeCore::start();
-    let (_dir, path) = scratch("pen-hides-words", None);
+    let (_dir, path) = scratch("pen-hides-words", Some(""));
     let cx = open_tall(cx, &core, &path, Page::Text);
-    click(cx, setting_selector("text.pen_hides_words"));
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    let key = "text.pen_hides_words";
+    assert!(read(&path).text.pen_hides_words);
+    let on = knob_x(cx, key);
+    click(cx, setting_selector(key));
     assert!(!read(&path).text.pen_hides_words);
-    click(cx, setting_selector("text.pen_hides_words"));
+    let off = knob_x(cx, key);
+    assert!(off < on);
+    click(cx, setting_selector("text.enabled"));
+    assert!(setting_bounds(cx, key).is_none());
+    click(cx, setting_selector("text.enabled"));
+    assert_eq!(knob_x(cx, key), off);
+    assert!(!read(&path).text.pen_hides_words);
+    click(cx, setting_selector(key));
     assert!(read(&path).text.pen_hides_words);
 }
 

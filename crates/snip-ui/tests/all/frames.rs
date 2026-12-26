@@ -181,6 +181,24 @@ fn narrow_settings_keep_room_for_instructions() {
                     crate::common::draw(cx);
                     let title = bounds(cx, page_selector(page));
                     assert!(title.right() <= px(width));
+                    if page == Page::Text {
+                        // The long pen description wraps at minimum width. Its
+                        // switch and its neighbour move apart to fit the extra line.
+                        let pen = bounds(cx, setting_selector("text.pen_hides_words"));
+                        let auto = bounds(cx, setting_selector("text.extractor_auto_copy"));
+                        let join =
+                            bounds(cx, setting_selector("text.extractor_remove_line_breaks"));
+                        let gap = auto.center().y - pen.center().y;
+                        let normal = join.center().y - auto.center().y;
+                        assert!(gap > px(0.) && normal > px(0.));
+                        assert_eq!(
+                            gap > normal + px(1.),
+                            width == 660.,
+                            "{width}: {gap:?}, {normal:?}"
+                        );
+                        assert_eq!(pen.right(), auto.right());
+                        assert_eq!(auto.right(), join.right());
+                    }
                     let key = match page {
                         Page::General => "screenshots.notification",
                         Page::Screenshots => "screenshots.selection_magnifier",

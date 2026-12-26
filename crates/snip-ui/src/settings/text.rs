@@ -1,6 +1,6 @@
 //! Text recognition: a summary card with status, installed languages and Windows' language
-//! settings, then the switch for text recognition with the Text extractor's two switches
-//! (the same keys its capture bar writes) and the pen lines' one hanging from it.
+//! settings, then the switch for text recognition with Scan text's pen setting
+//! and the Text extractor's two switches (the same keys its capture bar writes).
 
 use gpui::{
     AnyElement, App, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _,
@@ -85,9 +85,25 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 cx,
             )
             .icon(glyph::FONT)
-            .description("Read text in screenshots with Windows OCR"),
+            .wrap_description()
+            .description("Use Windows OCR for screenshots"),
         )
         // These mean nothing while recognition is off: they fold away.
+        .row_if(
+            switch_card_disabled(
+                model,
+                "text.pen_hides_words",
+                "Hide words under pen lines",
+                |s| s.text.pen_hides_words,
+                |s, v| s.text.pen_hides_words = v,
+                !enabled,
+                cx,
+            )
+            .dependent()
+            .wrap_description()
+            .description("Scan text: thick, solid lines hide words and QR\u{a0}codes"),
+            enabled,
+        )
         .row_if(
             switch_card_disabled(
                 model,
@@ -99,7 +115,8 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 cx,
             )
             .dependent()
-            .description("Text extractor: copy all the text at once"),
+            .wrap_description()
+            .description("Text extractor: copy all text at once"),
             enabled,
         )
         .row_if(
@@ -113,21 +130,8 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 cx,
             )
             .dependent()
-            .description("Text extractor: join copied lines into one"),
-            enabled,
-        )
-        .row_if(
-            switch_card_disabled(
-                model,
-                "text.pen_hides_words",
-                "Hide words under pen lines",
-                |s| s.text.pen_hides_words,
-                |s, v| s.text.pen_hides_words = v,
-                !enabled,
-                cx,
-            )
-            .dependent()
-            .description("Words under a thick, solid line copy as [REDACTED]"),
+            .wrap_description()
+            .description("Text extractor: copy as one line"),
             enabled,
         );
     vec![summary(m, enabled), recognition.into_any_element()]

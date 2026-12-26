@@ -544,7 +544,12 @@ impl RenderOnce for Toggle {
                         )
                     }),
             )
-            .when(show_ring, |this| this.child(focus_ring(TRACK_H / 2.0, &p)));
+            .when(show_ring, |this| {
+                this.child(
+                    focus_ring(TRACK_H / 2.0, &p)
+                        .debug_selector(|| format!("switch-focus-{}", self.label)),
+                )
+            });
 
         // Entire Toggle root (including the "Off"/"On" label) is clickable & hoverable.
         div()
