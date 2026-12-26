@@ -264,11 +264,10 @@ impl Lane {
         }
     }
 
-    fn close(&mut self) {
+    fn close(&mut self, keep: usize) {
         self.stream = None;
         self.next = None;
-        self.buf.clear();
-        self.head = 0;
+        self.buf.truncate(self.head.saturating_add(keep));
         self.changed_at = None;
         self.state = AudioSourceState::Silent(Silent::Off);
     }
@@ -400,6 +399,10 @@ impl AudioCapture {
 
     /// The record bar's switches, live: opens a source turned on, closes one turned off.
     pub fn set_enabled(&mut self, system_sound: bool, microphone: bool) {
+        self.set_enabled_at(system_sound, microphone, self.endpoints.now());
+    }
+
+    pub(crate) fn set_enabled_at(&mut self, system_sound: bool, microphone: bool, at: Ticks) {
         let open_both =
             system_sound && !self.lanes[0].wanted && microphone && !self.lanes[1].wanted;
         if open_both {
@@ -410,7 +413,8 @@ impl AudioCapture {
             let _ = self.lanes[0].install(sys, now);
             let _ = self.lanes[1].install(mic, now);
         } else {
-            for (lane, want) in self.lanes.iter_mut().zip([system_sound, microphone]) {
+            for (i, want) in [system_sound, microphone].into_iter().enumerate() {
+                let lane = &mut self.lanes[i];
                 if lane.wanted == want {
                     continue;
                 }
@@ -418,7 +422,7 @@ impl AudioCapture {
                 if want {
                     let _ = lane.open(self.endpoints.as_mut());
                 } else {
-                    lane.close();
+                    self.mute(i, at);
                 }
             }
         }
@@ -426,6 +430,30 @@ impl AudioCapture {
             self.mic_level.set(0.0);
         }
         self.note_lost();
+    }
+
+    // The mixer runs READ_BEHIND late. Keep the samples before the click, including
+    // timestamped packets already waiting on the stream. Never reopen on this path.
+    fn mute(&mut self, i: usize, at: Ticks) {
+        let end = self.frame_of(at);
+        let keep = |from: i64| {
+            usize::try_from(end.saturating_sub(from))
+                .unwrap_or(0)
+                .saturating_mul(usize::from(CHANNELS))
+        };
+        if let Some(stream) = self.lanes[i].stream.as_mut() {
+            let _ = stream.take(&mut self.scratch);
+            let mut packets = std::mem::take(&mut self.scratch);
+            for mut p in packets.drain(..) {
+                if let Some(time) = p.time {
+                    let pos = self.frame_of(time);
+                    p.samples.truncate(keep(pos));
+                    self.lanes[i].place(&p, Some(pos), self.base);
+                }
+            }
+            self.scratch = packets;
+        }
+        self.lanes[i].close(keep(self.base));
     }
 
     /// Mixed 48 kHz stereo covering exactly the time from the last read (or the open) to
@@ -1674,6 +1702,52 @@ mod tests {
         assert_eq!(level.peak(), 0.3);
         a.set_enabled(true, false);
         assert_eq!(level.peak(), 0.0);
+    }
+
+    #[test]
+    fn mute_keeps_unmixed_samples_only_up_to_the_click() {
+        for mute_mic in [true, false] {
+            let (mut a, script) = working_sources(true, true);
+            // The mixer is 300 ms behind. Both sources have more waiting than we read.
+            let delta = i64::from(RATE) * 3 / 10;
+            let click = 480 + delta;
+            for (feed, value) in [(&script.feed, 0.25), (&script.mic_feed, 0.5)] {
+                feed.lock()
+                    .unwrap()
+                    .push_back(packet(0, click as usize + 480, value));
+            }
+            assert_eq!(read_at(&mut a, &script, at(480)), vec![0.75; 960]);
+            script.clock.store(at(click), Ordering::SeqCst);
+            a.set_enabled(mute_mic, !mute_mic);
+            let mixed = read_at(&mut a, &script, at(click + 480));
+            let (before, after) = mixed.split_at(delta as usize * 2);
+            assert!(
+                before.iter().all(|&x| x == 0.75),
+                "lost the end of the word"
+            );
+            let remaining = if mute_mic { 0.25 } else { 0.5 };
+            assert_eq!(after, vec![remaining; 960]);
+        }
+    }
+
+    #[test]
+    fn a_delayed_mute_cuts_queued_packets_and_leaves_a_gap_until_unmute() {
+        let (mut a, script) = working_sources(false, true);
+        send_mic(&script, packet(0, 480, 0.25));
+        assert!(a.read(0).is_empty());
+        send_mic(&script, packet(480, 480, 0.5));
+        send_mic(&script, packet(960, 480, 1.0));
+        script.clock.store(at(1440), Ordering::SeqCst);
+        a.set_enabled_at(false, false, at(720));
+        assert_eq!(a.microphone_state(), AudioSourceState::Silent(Silent::Off));
+        a.set_enabled(false, true);
+        send_mic(&script, packet(1440, 480, 0.125));
+        let samples = read_at(&mut a, &script, at(1920));
+        assert_eq!(samples.len(), 3840);
+        assert!(samples[..960].iter().all(|&x| x == 0.25));
+        assert!(samples[960..1440].iter().all(|&x| x == 0.5));
+        assert!(samples[1440..2880].iter().all(|&x| x == 0.0));
+        assert!(samples[2880..].iter().all(|&x| x == 0.125));
     }
 
     #[test]

@@ -169,7 +169,7 @@ enum ToSound {
     Start(Ticks),
     Pause(Ticks),
     Resume(Ticks),
-    SetSound(bool, bool),
+    SetSound(bool, bool, Ticks),
     Stop(Ticks),
     Discard,
 }
@@ -372,7 +372,9 @@ fn sound_thread(
                 }
                 ToSound::Pause(at) => st.iter_mut().for_each(|s| s.push(at, Toggle::Pause)),
                 ToSound::Resume(at) => st.iter_mut().for_each(|s| s.push(at, Toggle::Resume)),
-                ToSound::SetSound(system, microphone) => capture.set_enabled(system, microphone),
+                ToSound::SetSound(system, microphone, at) => {
+                    capture.set_enabled_at(system, microphone, at)
+                }
                 ToSound::Stop(at) => stop_at = Some(stop_at.map_or(at, |s: Ticks| s.min(at))),
                 ToSound::Discard => return,
             }
@@ -2158,7 +2160,9 @@ impl Recorder {
     /// so this never blocks.
     pub fn set_sound(&mut self, system_sound: bool, microphone: bool) {
         if let Some(l) = &self.link {
-            let _ = l.sound.send(ToSound::SetSound(system_sound, microphone));
+            let _ = l
+                .sound
+                .send(ToSound::SetSound(system_sound, microphone, audio::now()));
         }
     }
 
