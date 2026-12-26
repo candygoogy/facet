@@ -1075,7 +1075,14 @@ pub(crate) fn run(
         } else if end == End::Limit {
             Some(limit_line(picture.as_ref().map_or(0, |p| p.size.h), limit))
         } else {
-            let last_uncertain = need_final_view || turn_from.is_some();
+            // After a collapse, even a smaller position can show new rows
+            // nearer the end. A confirmed anchor or join already updated t.
+            let collapsed = last.as_ref().zip(taken.as_ref()).is_some_and(|(l, t)| {
+                t.extent - l.extent > 2.0
+                    && (l.report.at_end() || t.extent - t.position > l.extent - l.position + 2.0)
+                    && t.frame != l.frame
+            });
+            let last_uncertain = need_final_view || turn_from.is_some() || collapsed;
             let missing = match (missed_start, left_out, last_uncertain) {
                 (true, true, _) | (true, _, true) => {
                     Some("The first and last parts may be missing")
@@ -1196,6 +1203,7 @@ mod boundaries {
         Cover,
         Timeout,
         EarlierRows,
+        Collapse,
     }
 
     struct Turn<'a> {
@@ -1236,6 +1244,8 @@ mod boundaries {
             }
             let (top, extent) = if self.change == Change::EarlierRows && self.ms.get() >= 1200 {
                 (330., 630.)
+            } else if self.change == Change::Collapse && self.ms.get() >= 1200 {
+                (100., 100.)
             } else if self.ms.get() >= self.at {
                 (150., 600.)
             } else {
@@ -1253,6 +1263,8 @@ mod boundaries {
         fn frame(&mut self) -> Option<Vec<u8>> {
             let top = if self.change == Change::EarlierRows && self.ms.get() >= 1200 {
                 90
+            } else if self.change == Change::Collapse && self.ms.get() >= 1200 {
+                600
             } else if self.ms.get() >= self.at {
                 150
             } else {
@@ -1348,6 +1360,14 @@ mod boundaries {
         assert!(finish(600, 620, None, Change::Cover).1.is_some());
         assert!(finish(600, 620, None, Change::Timeout).1.is_some());
         assert_eq!(finish(9000, 620, None, Change::None), (300, None));
+    }
+
+    #[test]
+    fn a_collapse_can_move_the_end_behind_the_last_joined_position() {
+        // The last 300 rows now start at 100. We only have rows 0..450
+        // of the old page, so the end is missing despite 150 > 100.
+        let (rows, line) = finish(600, 3800, None, Change::Collapse);
+        assert!(line.is_some(), "only {rows} rows after the collapse");
     }
 
     #[test]
