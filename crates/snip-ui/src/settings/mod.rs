@@ -286,7 +286,7 @@ pub(crate) struct Model {
 }
 
 impl Model {
-    fn new(core: Arc<dyn CoreLink>, store: SettingsStore) -> Model {
+    pub(crate) fn new(core: Arc<dyn CoreLink>, store: SettingsStore) -> Model {
         Model {
             store,
             core,
@@ -365,12 +365,19 @@ impl Model {
         let batch = std::mem::take(&mut self.queued);
         self.writing = Some(batch.clone());
         let fallback = self.store.saved().clone();
-        cx.spawn(async move |model, cx| {
+        // Keep the queue alive even if its window closes during this write.
+        let model = cx.entity();
+        crate::app::write_started(cx);
+        cx.spawn(async move |_, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { write_changes(&path, &batch, fallback) })
                 .await;
-            let _ = model.update(cx, |m, cx| m.written(result, cx));
+            model.update(cx, |m, cx| {
+                let saved = result.is_ok();
+                m.written(result, cx);
+                crate::app::write_finished(saved, cx);
+            });
         })
         .detach();
     }

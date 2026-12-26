@@ -80,8 +80,12 @@ struct State {
     cooling: Option<Task<()>>,
     /// The count to the program's end while no window is open; dropping it stops it.
     idle: Option<Task<()>>,
-    /// The count ran out: the program is ending.
+    /// The idle count ran out or cleanup asked the program to end.
     ending: bool,
+    /// Settings and Welcome write off the UI thread. A queued batch starts
+    /// before the previous batch reports completion here.
+    writes: usize,
+    quit_after_writes: bool,
     /// Waiting for a newly opened main window's initial `core.status()` reply to decide
     /// whether to show Welcome (avoids issuing a duplicate `Request::Status` pipe call).
     check_welcome_on_status: bool,
@@ -215,7 +219,7 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
         Ask::Open(_) => false,
         Ask::Warm => !warm_ahead,
         // Not started for (`main` ends first); nothing to hold the GPU for.
-        Ask::Cool => true,
+        Ask::Cool | Ask::Uninstall => true,
     };
     let app = if headless {
         app.with_windowing(WindowingRequest::Headless)
@@ -239,6 +243,7 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
             Ask::Open(open) => show(open, measure, reads.settings, cx),
             // The GPU stays for the count: the window it is warm for may come any moment.
             Ask::Warm | Ask::Cool => count_down(WARM_LINGER, cx),
+            Ask::Uninstall => quit(cx),
         }
         spawn_event_loop(watch, rx, measure, cx);
     });
@@ -340,6 +345,8 @@ fn install(
         cooling: None,
         idle: None,
         ending: false,
+        writes: 0,
+        quit_after_writes: false,
         check_welcome_on_status: false,
         colour_watch: None,
         colour_watch_alive: false,
@@ -435,12 +442,38 @@ fn end_if_idle(cx: &mut App) {
     }
 }
 
+/// Views in isolation (tests) have no application state.
+pub(crate) fn write_started(cx: &mut App) {
+    if cx.has_global::<State>() {
+        cx.global_mut::<State>().writes += 1;
+    }
+}
+
+pub(crate) fn write_finished(saved: bool, cx: &mut App) {
+    if !cx.has_global::<State>() {
+        return;
+    }
+    let state = cx.global_mut::<State>();
+    state.writes -= 1;
+    // Keep the error and the option to try again in the open window.
+    if !saved {
+        state.quit_after_writes = false;
+    }
+    if state.writes == 0 && state.quit_after_writes {
+        quit(cx);
+    }
+}
+
 /// Ends the program. The colour watch goes first, here on the UI thread while COM still
 /// runs: left to GPUI's teardown, its unsubscribe ran after COM had shut down on this
 /// thread, into a `UISettings` whose code Windows may have unloaded by then (an access
 /// violation in `ColourWatch`'s drop, facet-ui 0.4.0, 2026-12-15).
 pub(crate) fn quit(cx: &mut App) {
     let state = cx.global_mut::<State>();
+    if state.writes != 0 {
+        state.quit_after_writes = true;
+        return;
+    }
     state.ending = true;
     state.colour_watch_alive = false;
     drop(state.colour_watch.take());
@@ -461,6 +494,10 @@ fn take_ask(ask: Ask, cx: &mut App) -> Option<(Open, Option<Task<gpui::Result<()
             let_gpu_go(cx);
             None
         }
+        Ask::Uninstall => {
+            quit(cx);
+            None
+        }
         Ask::Open(open) => Some((open, wake(cx))),
     }
 }
@@ -470,6 +507,7 @@ fn take_ask(ask: Ask, cx: &mut App) -> Option<(Open, Option<Task<gpui::Result<()
 fn wake(cx: &mut App) -> Option<Task<gpui::Result<()>>> {
     let state = cx.global_mut::<State>();
     state.idle = None;
+    state.quit_after_writes = false;
     // The GPU stays for the window; it goes once the last window has closed.
     state.cooling = None;
     if std::mem::replace(&mut state.windowed, true) {
@@ -946,6 +984,88 @@ mod tests {
         // Open already: nothing to take back.
         let again = cx.update(|cx| take_ask(Ask::Open(Open::Home), cx)).unwrap();
         assert!(again.1.is_none());
+    }
+
+    #[gpui::test]
+    fn uninstall_ends_an_idle_helper_without_waiting_for_linger(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            install(
+                Theme::standard(false, [0; 3]),
+                test_core(),
+                STAY,
+                false,
+                false,
+                cx,
+            );
+            count_down(STAY, cx);
+            take_ask(parse_ask(&["uninstall".to_owned()]).unwrap(), cx);
+        });
+        assert!(state(cx).2);
+    }
+
+    #[gpui::test]
+    fn uninstall_keeps_the_helper_alive_on_write_failure_and_can_retry(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            install(
+                Theme::standard(false, [0; 3]),
+                test_core(),
+                STAY,
+                false,
+                false,
+                cx,
+            );
+            write_started(cx);
+            take_ask(Ask::Uninstall, cx);
+            write_finished(false, cx);
+            assert!(!cx.global::<State>().ending);
+            write_started(cx);
+            write_finished(true, cx);
+            assert!(!cx.global::<State>().ending);
+            take_ask(Ask::Uninstall, cx);
+        });
+        assert!(state(cx).2);
+    }
+
+    #[gpui::test]
+    fn uninstall_drains_a_write_and_the_edits_queued_behind_it(cx: &mut TestAppContext) {
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("uninstall-writes-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(
+            &path,
+            "[general]\ntray_icon = false\n[recording]\nmicrophone = false\n",
+        )
+        .unwrap();
+        let store = SettingsStore::open(Some(path.clone()), Box::new((*test_core()).clone()));
+        cx.update(|cx| {
+            install(
+                Theme::standard(false, [0; 3]),
+                test_core(),
+                STAY,
+                false,
+                false,
+                cx,
+            );
+            let model = cx.new(|_| crate::settings::Model::new(test_core(), store));
+            model.update(cx, |m, cx| {
+                m.set(|s| s.general.tray_icon = true, cx);
+                m.set(|s| s.recording.microphone = true, cx);
+            });
+            // Both writes have been requested in one tick. Closing the window
+            // drops its model before the first write can report completion.
+            drop(model);
+            take_ask(parse_ask(&["uninstall".to_owned()]).unwrap(), cx);
+            assert!(!cx.global::<State>().ending);
+        });
+        cx.run_until_parked();
+        let saved = snip_settings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(saved.general.tray_icon && saved.recording.microphone);
+        assert!(state(cx).2);
     }
 
     #[gpui::test]

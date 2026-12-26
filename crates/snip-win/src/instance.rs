@@ -256,7 +256,7 @@ const MAX_WINDOWS: usize = 64;
 /// The message window of the copy that holds the instance of class `class`, if it is there:
 /// the first of that class whose process may be handed a command
 /// (`snip_names::process_takes_commands`). Others are passed over. For handing on, waiting
-/// for and ending that copy only: nothing it says is taken in.
+/// for that copy only: nothing it says is taken in.
 fn instance_window(class: &[u16]) -> Option<HWND> {
     let mut after = None;
     for _ in 0..MAX_WINDOWS {
@@ -340,16 +340,14 @@ fn mutex_free(mutex_name: &[u16]) -> bool {
     }
 }
 
-/// How long [`end_instance`] waits for a process it terminated to be gone.
-const TERMINATED_WAIT: Duration = Duration::from_secs(2);
+/// How long to allow for Windows to release the mutex of an exiting process.
+const EXIT_SETTLE: Duration = Duration::from_secs(2);
 
-/// Ends the copy that holds the instance `name` (asked to quit beforehand, through the pipe
-/// or the command line): waits up to `wait` for it to end by itself, then ends its process.
-/// True once no copy holds the instance; at once when none did.
+/// Waits for the copy asked to quit through the pipe or the command line.
+/// A timeout or refusal leaves that copy running and returns false.
 ///
-/// The process is the one that owns the instance's message window, and it is ended only when
-/// its program file has one of the names in `images` (`facet.exe`, and `snip.exe` for the
-/// copy installed under the working name), never when it is this process itself.
+/// Only wait for a process with one of the names in `images` (`facet.exe`, and
+/// `snip.exe` for the copy installed under the working name).
 pub fn end_instance(name: &str, images: &[&str], wait: Duration) -> bool {
     let class = Names::of(name).class;
     let end = Instant::now() + wait;
@@ -362,13 +360,11 @@ pub fn end_instance(name: &str, images: &[&str], wait: Duration) -> bool {
             match process::image_is_one_of(&copy, images) {
                 Some(true) => {}
                 Some(false) => return false,
-                // Ending (it answered the quit a moment ago): waited for, never ended, since
-                // whose it is can no longer be told.
-                None => return wait_for_instance_free(name, left.max(TERMINATED_WAIT)),
+                // Windows stops reporting the image as a process exits.
+                None => return wait_for_instance_free(name, left.max(EXIT_SETTLE)),
             }
-            process::end(&copy, left, TERMINATED_WAIT);
-            // The kernel frees the instance's mutex with the process, a moment later.
-            return wait_for_instance_free(name, TERMINATED_WAIT);
+            return process::exited_within(&copy, left)
+                && wait_for_instance_free(name, EXIT_SETTLE);
         }
         // Held, but its window is not there (yet): a copy that is starting or ending.
         if Instant::now() >= end {
@@ -378,14 +374,17 @@ pub fn end_instance(name: &str, images: &[&str], wait: Duration) -> bool {
     }
 }
 
-/// The process that owns the instance window of class `class`, opened to look at, wait for
-/// and end; `None` when there is no such window or it is this process's own.
+/// The process that owns the instance window of class `class`, opened only to query
+/// and wait for; `None` when there is no such window or it is this process's own.
 fn instance_process(class: &[u16]) -> Option<OwnedHandle> {
     let hwnd = instance_window(class)?;
     let mut pid = 0u32;
     // SAFETY: `pid` is a live local; a window gone meanwhile leaves it 0.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
-    process::open(pid)
+    if pid == std::process::id() {
+        return None;
+    }
+    process::open_to_wait(pid)
 }
 
 impl InstanceGuard {
@@ -607,6 +606,55 @@ fn decode(bytes: &[u8]) -> Vec<String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    /// Acknowledging Quit is not permission to end the process. The editor may
+    /// still be asking, or its user may already have cancelled.
+    #[test]
+    fn uninstall_leaves_a_copy_that_accepted_quit_but_stayed_open() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+
+        const CHILD: &str = "SNIP_TEST_CANCEL_QUIT_INSTANCE";
+        if let Ok(name) = std::env::var(CHILD) {
+            let Launch::First(guard) = single_instance(&name, &[]).unwrap() else {
+                panic!("the test's instance is taken");
+            };
+            guard.on_args(|args| {
+                assert_eq!(args, ["quit"]);
+                println!("accepted quit");
+            });
+            println!("copy ready");
+            std::io::stdin().read_line(&mut String::new()).unwrap();
+            return;
+        }
+
+        let name = format!("cancel-quit-test-{}", std::process::id());
+        let exe = std::env::current_exe().unwrap();
+        let mut child = Command::new(&exe)
+            .args([
+                "--exact",
+                "instance::tests::uninstall_leaves_a_copy_that_accepted_quit_but_stayed_open",
+                "--nocapture",
+            ])
+            .env(CHILD, &name)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(lines.any(|l| l.unwrap().contains("copy ready")));
+        assert!(forward_to_running(&name, &["quit".to_owned()]).unwrap());
+        assert!(lines.any(|l| l.unwrap().contains("accepted quit")));
+        let image = exe.file_name().unwrap().to_str().unwrap();
+        let removed = end_instance(&name, &[image], Duration::ZERO);
+        let still_open = child.try_wait().unwrap().is_none();
+        drop(child.stdin.take());
+        let status = child.wait().unwrap();
+        assert!(
+            !removed && still_open && status.success(),
+            "removed={removed}, {status}"
+        );
+    }
 
     /// The race behind the flaky `uninstall-cleanup` test (2026-12-02): Core answered the
     /// quit request and was ending between the window lookup and the look at its program
