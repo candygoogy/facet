@@ -4,17 +4,17 @@
 //! worked around.
 
 use snip_geometry::Rect;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
-};
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowDisplayAffinity, GetWindowLongW,
-    GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, WDA_EXCLUDEFROMCAPTURE, WS_EX_TRANSPARENT,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    WDA_EXCLUDEFROMCAPTURE, WS_EX_TRANSPARENT,
 };
 use windows::core::BOOL;
+
+use crate::cloak::is_cloaked;
+use crate::frame::{extended_frame, window_rect};
 
 /// How a window hides itself from captures.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -255,23 +255,15 @@ fn shown(h: HWND, target_union: Option<Rect>) -> Option<Shown> {
     if !visible {
         return None;
     }
-    let mut raw = RECT::default();
-    // SAFETY: `raw` is a valid out pointer; fast win32k read that rejects empty and
-    // disjoint windows before any DWM RPC (`DwmGetWindowAttribute`) or affinity query.
-    unsafe { GetWindowRect(h, &mut raw) }.ok()?;
-    let raw_bounds = Rect {
-        left: raw.left,
-        top: raw.top,
-        right: raw.right,
-        bottom: raw.bottom,
-    };
+    // Reject empty and disjoint windows before any DWM or affinity query.
+    let raw_bounds = window_rect(h)?;
     if !raw_rect_may_overlap(raw_bounds, target_union) {
         return None;
     }
     if is_cloaked(h) {
         return None;
     }
-    let bounds = frame_bounds(h, raw_bounds);
+    let bounds = extended_frame(h).unwrap_or(raw_bounds);
     if !raw_rect_may_overlap(bounds, target_union) {
         return None;
     }
@@ -291,43 +283,6 @@ fn shown(h: HWND, target_union: Option<Rect>) -> Option<Shown> {
         affinity,
         see_through: ex_style & WS_EX_TRANSPARENT.0 != 0,
     })
-}
-
-fn is_cloaked(h: HWND) -> bool {
-    let mut cloaked = 0u32;
-    // SAFETY: DWMWA_CLOAKED writes one u32 to the pointer, whose size is given.
-    let read = unsafe {
-        DwmGetWindowAttribute(
-            h,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            size_of::<u32>() as u32,
-        )
-    };
-    read.is_ok() && cloaked != 0
-}
-
-fn frame_bounds(h: HWND, fallback: Rect) -> Rect {
-    let mut r = RECT::default();
-    // SAFETY: DWMWA_EXTENDED_FRAME_BOUNDS writes one RECT to the pointer, whose size is given.
-    let dwm = unsafe {
-        DwmGetWindowAttribute(
-            h,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut r).cast(),
-            size_of::<RECT>() as u32,
-        )
-    };
-    if dwm.is_ok() {
-        Rect {
-            left: r.left,
-            top: r.top,
-            right: r.right,
-            bottom: r.bottom,
-        }
-    } else {
-        fallback
-    }
 }
 
 /// The most of a window's title read, in UTF-16 units: more than any message shows, and

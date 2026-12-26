@@ -3,18 +3,15 @@
 //! closing animation to wait out; one compositor pass (`DwmFlush`) later it is off the screen.
 
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmFlush, DwmSetWindowAttribute};
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CLOAK, DWMWA_CLOAKED, DwmFlush, DwmGetWindowAttribute, DwmSetWindowAttribute,
+};
 use windows::core::BOOL;
 
 /// Cloaks the window `hwnd`: DWM stops drawing it, though it stays open. True when it
 /// worked.
 pub fn cloak_window(hwnd: isize) -> bool {
-    set_cloak(hwnd, true)
-}
-
-/// Sets or clears `DWMWA_CLOAK` on `hwnd`. True when it worked.
-fn set_cloak(hwnd: isize, cloak: bool) -> bool {
-    let value = BOOL::from(cloak);
+    let value = BOOL::from(true);
     // SAFETY: `value` is a live local BOOL, passed with its size, as `DWMWA_CLOAK` expects.
     // A stale or foreign handle only makes the call fail.
     unsafe {
@@ -26,6 +23,21 @@ fn set_cloak(hwnd: isize, cloak: bool) -> bool {
         )
     }
     .is_ok()
+}
+
+/// Whether DWM hides the window. A failed query counts as visible.
+pub(crate) fn is_cloaked(h: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: DWMWA_CLOAKED writes one u32 to the pointer, whose size is given.
+    let read = unsafe {
+        DwmGetWindowAttribute(
+            h,
+            DWMWA_CLOAKED,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    read.is_ok() && cloaked != 0
 }
 
 /// Waits for DWM's next composition pass (`DwmFlush`), so a change just made (a cloak) is on

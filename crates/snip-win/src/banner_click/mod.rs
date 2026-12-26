@@ -27,8 +27,7 @@ use std::time::{Duration, Instant};
 
 use snip_geometry::{Point, Rect};
 use tracing::{info, warn};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
@@ -38,14 +37,15 @@ use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWi
 use windows::Win32::UI::WindowsAndMessaging::{
     CHILDID_SELF, CallNextHookEx, DispatchMessageW, EVENT_OBJECT_CLOAKED, EVENT_OBJECT_DESTROY,
     EVENT_OBJECT_HIDE, EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_UNCLOAKED, FindWindowExW,
-    GetMessageW, GetWindowRect, GetWindowThreadProcessId, HC_ACTION, HHOOK, IsWindowVisible, MSG,
-    MSLLHOOKSTRUCT, OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
+    GetMessageW, GetWindowThreadProcessId, HC_ACTION, HHOOK, IsWindowVisible, MSG, MSLLHOOKSTRUCT,
+    OBJID_WINDOW, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW, SetWindowsHookExW,
+    TranslateMessage, UnhookWindowsHookEx, WH_MOUSE_LL, WINEVENT_OUTOFCONTEXT,
     WINEVENT_SKIPOWNPROCESS, WM_APP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_QUIT, WM_USER,
 };
 use windows::core::{PCWSTR, w};
 
 use crate::WinError;
+use crate::cloak::is_cloaked;
 use gate::{Gate, MouseEv, Verdict};
 
 /// The banner host's window class (Windows 11 24H2 to 26300, measured 2026-12-12).
@@ -110,7 +110,7 @@ fn banner_of(h: HWND) -> Option<BannerWindow> {
     if !unsafe { IsWindowVisible(h) }.as_bool() {
         return None;
     }
-    let rect = window_rect(h)?;
+    let rect = banner_rect(h)?;
     if is_cloaked(h) {
         return None;
     }
@@ -139,31 +139,8 @@ fn banner_of(h: HWND) -> Option<BannerWindow> {
 
 /// The window's rectangle when it has one; `None` when the call fails or it is empty (the
 /// banner host keeps a height of 0 while no banner shows).
-fn window_rect(h: HWND) -> Option<Rect> {
-    let mut r = RECT::default();
-    // SAFETY: `r` is a live local.
-    unsafe { GetWindowRect(h, &raw mut r) }.ok()?;
-    let rect = Rect {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    };
-    (!rect.is_empty()).then_some(rect)
-}
-
-fn is_cloaked(h: HWND) -> bool {
-    let mut cloaked = 0u32;
-    // SAFETY: DWMWA_CLOAKED writes one u32 to the pointer, whose size is given.
-    let read = unsafe {
-        DwmGetWindowAttribute(
-            h,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            size_of::<u32>() as u32,
-        )
-    };
-    read.is_ok() && cloaked != 0
+fn banner_rect(h: HWND) -> Option<Rect> {
+    crate::frame::window_rect(h).filter(|r| !r.is_empty())
 }
 
 /// Where the banner is now, if it still shows: two queries.
@@ -172,7 +149,7 @@ fn banner_now(h: HWND) -> Option<Rect> {
     if !unsafe { IsWindowVisible(h) }.as_bool() || is_cloaked(h) {
         return None;
     }
-    window_rect(h)
+    banner_rect(h)
 }
 
 /// The messages the hook posts to the overlay's window. Each press and release carries its
