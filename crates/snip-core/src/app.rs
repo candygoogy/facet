@@ -3042,7 +3042,7 @@ impl App {
         match t {
             // During a recording the key stops it (the helper turns a stop during the
             // countdown into a discard).
-            Trigger::Record if self.recorder.active() => {
+            Trigger::Record if !self.paused && self.recorder.active() => {
                 self.drop_warm(DropReason::Unused);
                 info!("record key: stop");
                 self.recorder.send(snip_ipc::VideoRequest::Stop);
@@ -3521,6 +3521,9 @@ impl App {
     /// would have, under the same rules (nothing while paused). A link soon after a key the
     /// hook took is that same press, and is dropped, so one press never opens two overlays.
     fn on_link(&mut self, request: ClipRequest, now: Instant) {
+        if self.paused {
+            return;
+        }
         if link_is_echo(self.last_hook_trigger, now) {
             info!(?request.kind, "link: the keyboard hook already took this press");
             return;
@@ -3530,7 +3533,6 @@ impl App {
             ClipKind::Screenshot if request.mode.is_none() && request.delay_seconds == 0 => {
                 self.on_trigger(Trigger::Screenshot);
             }
-            ClipKind::Screenshot if self.paused => self.drop_warm(DropReason::Unused),
             // A link that names a mode or a delay is no key: it waits for a selection.
             ClipKind::Screenshot => self.on_command(Command::Capture {
                 mode: Some(link_mode(
@@ -14286,6 +14288,54 @@ mod tests {
             save(&jpg, |_, _, _| panic!("a JPEG is no pin's PNG")),
             SaveOutcome::Saved(_)
         ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_paused_record_link_neither_stops_a_recording_nor_shows_a_toast() {
+        use snip_ipc::{MicState, RecState, VideoReply, VideoRequest};
+        let dir = app_test_path("link-paused");
+        let mut options = Options::headless(Box::new(Values::default()));
+        options.core_pipe = format!(r"\\.\pipe\snip-core-unit-{}-paused", std::process::id());
+        let (sent, asked) = mpsc::channel();
+        let _helper = snip_ipc::Server::listen_as::<snip_ipc::VideoProtocol>(
+            &snip_ipc::video_pipe_name(&options.core_pipe),
+            move |r| {
+                let _ = sent.send(r);
+                VideoReply::State {
+                    state: RecState::Idle,
+                }
+            },
+        )
+        .unwrap();
+        let mut app =
+            App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap();
+        let wait = Duration::from_secs(5);
+        assert_eq!(asked.recv_timeout(wait), Ok(VideoRequest::Report));
+        let link = Command::Link(ClipRequest {
+            kind: ClipKind::Recording,
+            mode: None,
+            delay_seconds: 0,
+        });
+        app.on_command(Command::Pause);
+        app.settings.recording.enabled = false;
+        app.on_command(link);
+        app.settings.recording.enabled = true;
+        app.on_recording_state(RecState::Recording {
+            elapsed_ms: 1000,
+            mic: MicState::On,
+        });
+        app.on_command(link);
+        app.on_trigger(Trigger::Record); // Already queued when Pause released the keys.
+        // The helper sees requests in order. Only the link after Resume can stop it.
+        app.recorder.send(VideoRequest::Report);
+        app.on_command(Command::Resume);
+        app.on_command(link);
+        let got = [asked.recv_timeout(wait), asked.recv_timeout(wait)];
+        app.on_recording_state(RecState::Idle);
+        assert_eq!(got, [Ok(VideoRequest::Report), Ok(VideoRequest::Stop)]);
+        assert!(app.toasts_said.is_empty());
+        drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
