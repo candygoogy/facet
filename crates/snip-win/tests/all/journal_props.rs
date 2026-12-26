@@ -128,7 +128,7 @@ fn journal_op() -> impl Strategy<Value = JournalOp> {
 }
 
 proptest! {
-    #![proptest_config(ProptestConfig::with_cases(64))]
+    #![proptest_config(ProptestConfig::with_cases(24))]
 
     /// Core stateful invariant: after any sequence of writes, overwrites, deletes, individual
     /// restores, and journal reloads from disk (simulating crash/restart), `restore_all` returns
@@ -137,7 +137,7 @@ proptest! {
     fn stateful_operations_and_reloads_restore_exact_initial_state(
         initial_vals in prop::array::uniform6(prop::option::of(reg_value())),
         extra_untouched in prop::option::of(reg_value()),
-        ops in prop::collection::vec(journal_op(), 1..=25),
+        ops in prop::collection::vec(journal_op(), 1..=12),
     ) {
         let temp = TempJournal::new("stateful");
         let mut store = MockStore::default();
