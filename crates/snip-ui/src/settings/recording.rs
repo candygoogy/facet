@@ -141,7 +141,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     let audio = m.shown_audio();
     let audio_card = |key,
                       title,
-                      on: Option<AudioChoice>,
+                      on: Option<bool>,
                       change: fn(AudioChoice) -> crate::client::Change,
                       description| {
         let card = SettingsCard::new(key, title);
@@ -153,15 +153,9 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         let model = model.clone();
         card.disabled(off)
             .description(description)
-            .child(super::switch(
-                key,
-                title,
-                on.value,
-                off,
-                move |value, cx| {
-                    model.update(cx, |m, cx| m.queue(change(AudioChoice { value, ..on }), cx));
-                },
-            ))
+            .child(super::switch(key, title, on, off, move |value, cx| {
+                model.update(cx, |m, cx| m.queue(change(AudioChoice::now(value)), cx));
+            }))
     };
     let system_sound = audio_card(
         "recording.system_sound",

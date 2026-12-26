@@ -41,14 +41,8 @@ pub enum Request {
     },
     /// Ask for Core's state.
     Status,
-    /// Settings asks for the audio in use after reloading the file. Only a switch
-    /// explicitly written by Settings can supersede an unsaved overlay choice.
-    SettingsStatus {
-        /// Microphone choice just saved, if any.
-        microphone: Option<AudioChoice>,
-        /// System sound choice just saved, if any.
-        system_sound: Option<AudioChoice>,
-    },
+    /// Apply any explicit Settings clicks and report the live defaults.
+    SettingsStatus(AudioChanges),
     /// Show one plain notification if Windows has never had one from Facet, so Windows
     /// lists Facet in its notification settings; answered `Ok` once it is handed to
     /// Windows, `Refused` when Core can't show notifications.
@@ -60,22 +54,41 @@ pub enum Request {
     },
 }
 
-/// A Settings click and the Core state displayed when it was made.
+/// Only the switches actually clicked, the last click of each.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioChanges {
+    /// Record the microphone.
+    pub microphone: Option<AudioChoice>,
+    /// Record system audio.
+    pub system_sound: Option<AudioChoice>,
+}
+
+/// A switch click. Settings can be waiting on a write or its very first reply,
+/// and the overlay holds its choices until it closes. Date the click at source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AudioChoice {
     /// The new position of the switch.
     pub value: bool,
-    /// Absent when the switch showed only the file, before Core answered.
-    pub revision: Option<u64>,
+    /// Performance counter ticks, on the same clock in both processes.
+    pub at: i64,
+}
+
+impl AudioChoice {
+    /// Capture the order before handing the click to a worker.
+    pub fn now(value: bool) -> Self {
+        let mut at = 0;
+        // SAFETY: at is a live local. On failure zero cannot beat a live choice.
+        let _ = unsafe { windows::Win32::System::Performance::QueryPerformanceCounter(&mut at) };
+        Self { value, at }
+    }
 }
 
 /// The defaults Core would use for the next recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordingAudio {
-    /// Changes with each overlay audio choice and on a new run of Core.
-    pub revision: u64,
     /// Record the microphone.
     pub microphone: bool,
     /// Record system audio.

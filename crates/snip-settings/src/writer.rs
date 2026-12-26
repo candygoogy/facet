@@ -175,24 +175,6 @@ impl Writer {
         self.shared.lock().last = Some(reading.says);
     }
 
-    /// Settings explicitly saved an audio switch. A matching, valid value on disk
-    /// now supersedes a refused session choice even when the file bytes did not change.
-    pub fn confirm_audio(
-        &self,
-        reading: &Reading,
-        microphone: Option<bool>,
-        system_sound: Option<bool>,
-    ) {
-        self.shared.lock().refused.retain(|(key, _)| {
-            let choice = match key {
-                ("recording", "microphone") => microphone,
-                ("recording", "system_sound") => system_sound,
-                _ => None,
-            };
-            !choice.is_some_and(|v| reading.says(*key).and_then(Value::as_bool) == Some(v))
-        });
-    }
-
     /// The settings to use once the file reads as `reading`: that, but a wrong value leaves
     /// what `current` has, and so does a choice the file did not take, as long as the file
     /// says for it what it said then.

@@ -251,14 +251,16 @@ impl State {
     /// Start records with it, and Core writes it to the settings
     /// ([`super::Overlay::take_record_sound_change`]).
     pub(super) fn toggle_record_sound(&mut self, id: ControlId) {
-        let (mut system_sound, mut microphone) = self.record_sound;
-        match id {
-            ControlId::RecSystemSound => system_sound = !system_sound,
-            ControlId::RecMicrophone => microphone = !microphone,
+        let mut changed = self.record_sound_changed.unwrap_or_default();
+        let (on, choice) = match id {
+            ControlId::RecSystemSound => (&mut self.record_sound.0, &mut changed.system_sound),
+            ControlId::RecMicrophone => (&mut self.record_sound.1, &mut changed.microphone),
             _ => return,
-        }
-        self.record_sound = (system_sound, microphone);
-        self.record_sound_changed = Some(self.record_sound);
+        };
+        *on = !*on;
+        *choice = Some(snip_ipc::AudioChoice::now(*on));
+        self.record_sound_changed = Some(changed);
+        let (system_sound, microphone) = self.record_sound;
         if let Some(s) = &mut self.session {
             s.markup.set_record_sound(system_sound, microphone);
         }

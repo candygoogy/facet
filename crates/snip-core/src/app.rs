@@ -25,7 +25,6 @@
 //! watch timer finds another window in front of it (`overlay_window::watch_step`).
 
 use std::cell::{Cell, RefCell};
-use std::hash::{BuildHasher as _, RandomState};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -40,6 +39,7 @@ use snip_capture::{
 };
 use snip_draw::Document;
 use snip_geometry::{Bitmap, Layout, Mode, Point, Rect, Region};
+use snip_ipc::{AudioChanges, AudioChoice};
 use snip_output::save::Replacement;
 use snip_output::{Kind, LocalTime, SaveOutcome, file_name};
 use snip_render::window::transient::{HostSlot, primary_work_area};
@@ -2406,8 +2406,9 @@ pub struct App {
     /// Writes Core's remembered choices into the settings file off this thread
     /// ([`App::write_setting`]).
     settings_writer: snip_settings::Writer,
-    /// A delayed Settings click must not undo a later overlay choice, even after a restart.
-    audio_revision: u64,
+    /// Latest click per switch, initially the start of this Core session.
+    microphone_at: i64,
+    system_sound_at: i64,
     /// Incremented after each [`App::write_setting`] enqueue so off-thread reloads never
     /// overwrite a newer in-memory Core write with a stale snapshot from disk.
     settings_write_gen: Arc<AtomicU64>,
@@ -2693,6 +2694,7 @@ impl App {
         };
 
         let session = session_name();
+        let audio_start = crate::vblank_guard::qpc_now();
         let video_mailbox = mailbox.clone();
         let notifier = {
             let (mb, refused) = (mailbox.clone(), mailbox.clone());
@@ -2810,7 +2812,8 @@ impl App {
             ),
             tool_due: None,
             settings_writer,
-            audio_revision: RandomState::new().hash_one(&session),
+            microphone_at: audio_start,
+            system_sound_at: audio_start,
             settings_write_gen,
             settings_looks,
             settings_look: 0,
@@ -6027,7 +6030,7 @@ impl App {
         choices: Option<(Mode, bool)>,
         copy_on_click: Option<bool>,
         extractor: Option<ExtractorOptions>,
-        record_sound: Option<(bool, bool)>,
+        record_sound: Option<AudioChanges>,
         magnifier_hint: Option<u8>,
         zones_hint: Option<u8>,
     ) {
@@ -6115,26 +6118,27 @@ impl App {
         }
     }
 
-    /// The Start bar's sound switches changed: each one that did is remembered in the
-    /// settings file (`[recording] system_sound`, `microphone`), as
-    /// [`App::remember_extractor`] writes its own.
-    fn remember_record_sound(&mut self, (system_sound, microphone): (bool, bool)) {
-        let current = &self.settings.recording;
-        if (current.system_sound, current.microphone) == (system_sound, microphone) {
-            return;
-        }
-        self.audio_revision = self.audio_revision.wrapping_add(1);
+    /// Both Settings and the Start bar send only their explicit choices here.
+    /// Write even a repeated value to repair a wrong key or retry a refused save.
+    pub(crate) fn remember_record_sound(&mut self, audio: AudioChanges) {
+        let now = crate::vblank_guard::qpc_now();
+        let newer = |choice: &AudioChoice, last| choice.at > last && choice.at <= now;
         let value = |on: bool| if on { "true" } else { "false" };
-        if self.settings.recording.system_sound != system_sound {
-            self.remember(|s| s.recording.system_sound = system_sound);
-            self.write_setting("recording", "system_sound", value(system_sound), move |s| {
-                s.recording.system_sound == system_sound
+        if let Some(click) = audio
+            .system_sound
+            .filter(|c| newer(c, self.system_sound_at))
+        {
+            self.system_sound_at = click.at;
+            self.remember(|s| s.recording.system_sound = click.value);
+            self.write_setting("recording", "system_sound", value(click.value), move |s| {
+                s.recording.system_sound == click.value
             });
         }
-        if self.settings.recording.microphone != microphone {
-            self.remember(|s| s.recording.microphone = microphone);
-            self.write_setting("recording", "microphone", value(microphone), move |s| {
-                s.recording.microphone == microphone
+        if let Some(click) = audio.microphone.filter(|c| newer(c, self.microphone_at)) {
+            self.microphone_at = click.at;
+            self.remember(|s| s.recording.microphone = click.value);
+            self.write_setting("recording", "microphone", value(click.value), move |s| {
+                s.recording.microphone == click.value
             });
         }
     }
@@ -8412,37 +8416,10 @@ impl App {
         true
     }
 
-    /// Settings may choose the very value already on disk after an overlay write
-    /// failed. A fresh read dates the file, not the click. Check both independently.
-    pub(crate) fn apply_settings_status(
-        &mut self,
-        look: SettingsLook,
-        microphone: Option<snip_ipc::AudioChoice>,
-        system_sound: Option<snip_ipc::AudioChoice>,
-    ) -> bool {
-        if !self.is_newest_look(look.order)
-            || look.write_gen != self.settings_write_gen.load(Ordering::Acquire)
-        {
-            return false;
-        }
-        if let SettingsFound::Good(reading) = &look.found {
-            let current = |choice: Option<snip_ipc::AudioChoice>| {
-                choice
-                    .filter(|c| c.revision == Some(self.audio_revision))
-                    .map(|c| c.value)
-            };
-            self.settings_writer
-                .confirm_audio(reading, current(microphone), current(system_sound));
-        }
-        self.apply_reloaded_settings(look);
-        true
-    }
-
     /// During an overlay a file change may be deferred. Show neither switch as
     /// settled until the two sources agree.
     pub(crate) fn recording_audio(&self) -> Option<snip_ipc::RecordingAudio> {
         let audio = |s: &Settings| snip_ipc::RecordingAudio {
-            revision: self.audio_revision,
             microphone: s.recording.microphone,
             system_sound: s.recording.system_sound,
         };
@@ -10267,77 +10244,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn mic(value: bool) -> AudioChanges {
+        AudioChanges {
+            microphone: Some(AudioChoice::now(value)),
+            system_sound: None,
+        }
+    }
+
+    #[test]
+    fn settings_status_queued_before_overlay_off_leaves_the_microphone_off() {
+        let dir = scratch_dir("queued-audio");
+        let path = dir.join("settings.toml");
+        std::fs::write(
+            &path,
+            "[general]\nfirst_run_done = true\n[recording]\nmicrophone = true\n",
+        )
+        .unwrap();
+        let mut app = headless_app(&dir);
+        let check = |app: &App, on| {
+            app.settings_writer.flush();
+            let saved = snip_settings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved.recording.microphone, on);
+            assert_eq!(app.recording_audio().unwrap().microphone, on);
+        };
+        check(&app, true);
+        // The last Settings click waits behind another write while the overlay saves off.
+        let queued = mic(true);
+        app.remember_record_sound(mic(false));
+        check(&app, false);
+        app.on_settings_file_changed();
+        app.remember_record_sound(queued);
+        check(&app, false);
+
+        // A Settings click before the first reply also beats an earlier overlay click.
+        let late_overlay = mic(false);
+        app.remember_record_sound(mic(true));
+        app.remember_record_sound(late_overlay);
+        check(&app, true);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn settings_status_cannot_reverse_a_newer_overlay_audio_choice() {
-        use snip_ipc::AudioChoice;
         use std::os::windows::fs::OpenOptionsExt;
-
         let dir = scratch_dir("late-audio-choice");
         let path = dir.join("settings.toml");
-        let file = |value| {
-            format!(
-                "[general]\nfirst_run_done = true\n[recording]\nmicrophone = {value}\nsystem_sound = true\n"
-            )
-        };
-        std::fs::write(&path, file(false)).unwrap();
+        std::fs::write(&path, "[general]\nfirst_run_done = true\n[recording]\nmicrophone = true\nsystem_sound = true\n").unwrap();
         let mut app = headless_app(&dir);
-        let first = app.recording_audio().unwrap().revision;
-        // The watcher sees the Settings write before the click reaches Core.
-        std::fs::write(&path, file(true)).unwrap();
-        app.on_settings_file_changed();
-        assert!(app.settings.recording.microphone);
+        let earlier = mic(true);
         let held = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
             .open(&path)
             .unwrap();
-        app.remember_record_sound((true, false));
+        app.remember_record_sound(AudioChanges {
+            system_sound: Some(AudioChoice::now(false)),
+            ..mic(false)
+        });
         app.settings_writer.flush();
         drop(held);
         let off = app.recording_audio().unwrap();
-        assert!(!off.microphone);
-        assert_ne!(off.revision, first);
-        for revision in [Some(first), None] {
-            let look = app.settings_reloader().load(None).unwrap();
-            let click = AudioChoice {
-                value: true,
-                revision,
-            };
-            assert!(app.apply_settings_status(look, Some(click), None));
-            assert_eq!(
-                app.recording_audio(),
-                Some(off),
-                "a late click re-enabled the microphone"
-            );
+        assert!(!off.microphone && !off.system_sound);
+        for at in [earlier.microphone.unwrap().at, 0, i64::MAX] {
+            app.on_settings_file_changed();
+            app.remember_record_sound(AudioChanges {
+                microphone: Some(AudioChoice { value: true, at }),
+                system_sound: None,
+            });
+            assert_eq!(app.recording_audio(), Some(off));
         }
-
-        // A system audio choice alone must invalidate older clicks too.
-        let held = std::fs::OpenOptions::new()
-            .read(true)
-            .share_mode(0)
-            .open(&path)
-            .unwrap();
-        app.remember_record_sound((false, false));
-        app.settings_writer.flush();
-        drop(held);
-        let both_off = app.recording_audio().unwrap();
-        assert!(!both_off.system_sound);
-        assert_ne!(both_off.revision, off.revision);
-        let stale = AudioChoice {
-            value: true,
-            revision: Some(off.revision),
-        };
-        let current = AudioChoice {
-            value: true,
-            revision: Some(both_off.revision),
-        };
-        let look = app.settings_reloader().load(None).unwrap();
-        assert!(app.apply_settings_status(look, Some(stale), Some(current)));
+        // A fresh system audio click and a stale microphone click in one batch.
+        app.remember_record_sound(AudioChanges {
+            system_sound: Some(AudioChoice::now(true)),
+            ..earlier
+        });
         let audio = app.recording_audio().unwrap();
         assert!(!audio.microphone && audio.system_sound);
+        let late = mic(false);
         drop(app);
-        let restarted = headless_app(&dir);
-        assert_ne!(restarted.recording_audio().unwrap().revision, first);
+        let mut restarted = headless_app(&dir);
+        restarted.remember_record_sound(late);
+        assert!(restarted.recording_audio().unwrap().microphone);
         drop(restarted);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -10359,12 +10347,11 @@ mod tests {
             Reply::Status { audio: None, .. }
         ));
         let refresh = |app: &mut App, choice: Option<bool>| {
-            let choice = choice.map(|value| snip_ipc::AudioChoice {
-                value,
-                revision: Some(app.recording_audio().unwrap().revision),
-            });
             let look = app.settings_reloader().load(None).unwrap();
-            assert!(app.apply_settings_status(look, choice, None));
+            app.apply_reloaded_settings(look);
+            if let Some(value) = choice {
+                app.remember_record_sound(mic(value));
+            }
             let Reply::Status { audio, .. } = crate::ipc_server::settings_status(app) else {
                 panic!("no status");
             };
@@ -10388,13 +10375,22 @@ mod tests {
         std::fs::write(&path, file("true")).unwrap();
         assert!(refresh(&mut app, None));
         std::fs::write(&path, "[").unwrap();
-        app.remember_record_sound((false, false));
+        app.remember_record_sound(mic(false));
         app.settings_writer.flush();
         std::fs::write(&path, file("true")).unwrap();
         assert!(!refresh(&mut app, None));
         assert!(
             refresh(&mut app, Some(true)),
             "explicit switch back to the saved value"
+        );
+        app.settings_writer.flush();
+        std::fs::write(&path, file("'off'")).unwrap();
+        assert!(!refresh(&mut app, Some(false)));
+        app.settings_writer.flush();
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("microphone = false")
         );
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
@@ -10412,7 +10408,7 @@ mod tests {
         let mut app = headless_app(&dir);
         app.toasts_said.clear();
         for microphone in [true, false, true] {
-            app.remember_record_sound((app.settings.recording.system_sound, microphone));
+            app.remember_record_sound(mic(microphone));
             app.settings_writer.flush();
             app.run_pending();
         }
@@ -10453,7 +10449,7 @@ mod tests {
             .share_mode(3)
             .open(&path)
             .unwrap();
-        app.remember_record_sound((app.settings.recording.system_sound, false));
+        app.remember_record_sound(mic(false));
         app.settings_writer.flush();
         drop(held);
         app.handle_event(late);
@@ -10491,7 +10487,7 @@ mod tests {
             .share_mode(0)
             .open(&path)
             .unwrap();
-        app.remember_record_sound((app.settings.recording.system_sound, false));
+        app.remember_record_sound(mic(false));
         app.settings_writer.flush();
         drop(held);
         assert!(!app.settings.recording.microphone);
@@ -10553,7 +10549,10 @@ mod tests {
             )
             .unwrap();
             let mut app = headless_app(&dir);
-            app.remember_record_sound((false, app.settings.recording.microphone));
+            app.remember_record_sound(AudioChanges {
+                system_sound: Some(AudioChoice::now(false)),
+                microphone: None,
+            });
             app.settings_writer.flush();
             if saw_the_write {
                 app.on_settings_file_changed();
