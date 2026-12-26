@@ -335,13 +335,19 @@ impl Edge {
             std::fs::remove_dir_all(&profile).map_err(|e| e.to_string())?;
         }
         std::fs::create_dir_all(&profile).map_err(|e| e.to_string())?;
-        let own = Path::new(SCRATCH)
-            .join("pages")
-            .join(format!("{page}.html"));
-        let folder = if own.exists() {
-            format!("{SCRATCH}\\pages")
+        let folder = if let Ok(dir) = std::env::var("SCROLL_PAGES_DIR")
+            && Path::new(&dir).join(format!("{page}.html")).exists()
+        {
+            dir
         } else {
-            PAGES.to_string()
+            let own = Path::new(SCRATCH)
+                .join("pages")
+                .join(format!("{page}.html"));
+            if own.exists() {
+                format!("{SCRATCH}\\pages")
+            } else {
+                PAGES.to_string()
+            }
         };
         let url = format!("file:///{}/{page}.html{suffix}", folder.replace('\\', "/"));
         // A child started without a desktop of its own gets this process's: the hidden one.
@@ -369,8 +375,11 @@ impl Edge {
                 // Nothing may leave the machine.
                 "--proxy-server=127.0.0.1:9",
                 "--host-resolver-rules=MAP * ~NOTFOUND",
-                "--window-size=1280,900",
             ])
+            .arg(format!(
+                "--window-size={}",
+                setting("SCROLL_WINDOW", "1280,900")
+            ))
             .arg(format!(
                 "--window-position={}",
                 setting("SCROLL_WINDOW_AT", "0,0")
@@ -730,19 +739,10 @@ fn a_real_page_scrolls_into_one_picture() {
     let extent = last.extent().expect("a range");
     if outcome.end == End::Bottom {
         let whole = (extent - origin).round() as usize + frame_h;
-        if outcome.says == Some(HELD_BACK) {
-            // Rows the run said it left out (behind a fixed bar to the last).
-            println!(
-                "{name}: {} rows left out at the end, as said",
-                whole.saturating_sub(picture.size.h as usize)
-            );
-            assert!((picture.size.h as usize) < whole, "nothing was left out");
-        } else {
-            assert_eq!(
-                picture.size.h as usize, whole,
-                "the picture is as tall as the page from where the run began"
-            );
-        }
+        assert_eq!(
+            picture.size.h as usize, whole,
+            "the picture is as tall as the page from where the run began"
+        );
     }
     let said_by_page = truth(edge.hwnd).expect("the page's own word");
     println!(
@@ -1669,3 +1669,86 @@ fn a_second_window_of_the_same_program_over_the_part_is_a_cover() {
     assert_eq!(outcome.end, End::Early(Why::Covered));
     assert_eq!(outcome.says, Some(COVERED_NOTHING));
 }
+
+/// Minor (review finding 6): an inner scroll box (`overflow-y: auto`) without `tabindex=0`
+/// must still be found and scrolled in Auto mode instead of being refused with `NOT_OFFERED`.
+#[test]
+#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+fn a_scroll_box_without_tabindex_is_found_and_scrolled() {
+    safe_desktop().expect("a hidden desktop");
+    // SAFETY: plain calls at the start of the test, on its own thread.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let dir = Path::new(SCRATCH).join("nofocus-pages");
+    std::fs::create_dir_all(&dir).expect("pages dir");
+    let mut rows_html = String::new();
+    for i in 1..=70 {
+        rows_html.push_str(&format!(
+            "<div style='padding:12px 16px;border-bottom:1px solid #ddd'><b>Row {i:02}</b> - \
+             Inner scroll box without tabindex item {i} with unique text #{}.</div>",
+            i * 37 + 11
+        ));
+    }
+    let html = format!(
+        "<!doctype html><meta charset=utf-8><style>\
+         *{{box-sizing:border-box}}body{{margin:0;height:100vh;display:flex;flex-direction:column;\
+         overflow:hidden;font:15px/1.45 'Segoe UI',sans-serif}}\
+         #t{{height:56px;background:#0f172a;color:#fff;padding:16px;flex:none}}\
+         #s{{flex:1;overflow-y:auto;background:#fff}}\
+         </style><div id=t>App Header</div><div id=s>{rows_html}</div>\
+         <script>const s=document.getElementById('s');\
+         function tt(){{const d=devicePixelRatio;document.title='sy='+Math.round(s.scrollTop*d)+\
+         ';h='+Math.round((s.scrollHeight+innerHeight-s.clientHeight)*d)+';'}}\
+         s.addEventListener('scroll',tt,{{passive:true}});setInterval(tt,200);tt();</script>"
+    );
+    std::fs::write(dir.join("nofocus-box.html"), html).expect("write page");
+    // SAFETY: single-threaded test setup before launching Edge.
+    unsafe {
+        std::env::set_var("SCROLL_PAGES_DIR", &dir);
+    }
+    let edge = Edge::start("nofocus-box", "1", "e2e-nofocus-box").expect("Edge");
+    let client = edge.client().expect("client area");
+    let middle = Point {
+        x: client.left + (client.width() / 2) as i32,
+        y: client.top + (client.height() / 2) as i32,
+    };
+    let reader = ScrollReader::new().expect("reader");
+    let found = part_at(&reader, middle);
+    println!("nofocus-box: owner_at({middle:?}) = {}", found.is_some());
+    assert!(
+        found.is_some(),
+        "non-focusable inner scroll box was not found by UIA"
+    );
+    let (bar, controls) = channel();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(45));
+        let _ = bar.send(Control::Done);
+    });
+    let hwnd = edge.hwnd.0 as isize;
+    let outcome = guarded(|| {
+        live_with(
+            client,
+            100,
+            |crop| Some(WindowFrames { hwnd, crop }),
+            Options {
+                auto: true,
+                max_height: 30_000,
+            },
+            &controls,
+            &|_| {},
+        )
+    });
+    println!(
+        "nofocus-box: end={:?} says={:?} rows={:?}",
+        outcome.end,
+        outcome.says,
+        outcome.picture.as_ref().map(|p| p.size.h)
+    );
+    assert_eq!(outcome.end, End::Bottom, "says={:?}", outcome.says);
+    let pic = outcome.picture.expect("a picture");
+    assert!(pic.size.h > 2500, "too short: {}", pic.size.h);
+}
+
+mod hand;
