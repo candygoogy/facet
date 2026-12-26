@@ -16,7 +16,7 @@ use crate::overlay_window::{CloseReason, Overlay};
 use crate::scroll_bar_window::{BarAction, ScrollBar};
 use crate::scroll_border_window::ScrollBorder;
 use crate::scroll_session::{
-    self, Control, FAILED, Mode, NOT_OFFERED, Options, Pick, ScrollEvent, Session,
+    self, Control, FAILED, NOT_OFFERED, Options, Pick, ScrollEvent, Session,
 };
 use crate::scroll_shield_window::ScrollShield;
 
@@ -73,17 +73,9 @@ impl Running {
     }
 }
 
-/// What the bar shows for `height` rows joined while `mode` moves the page.
-fn bar_state(height: u32, mode: Mode, max_height: u32) -> snip_render::ScrollBarState {
-    snip_render::ScrollBarState {
-        height,
-        who: match mode {
-            Mode::Auto => snip_render::ScrollWho::Facet,
-            Mode::Hand => snip_render::ScrollWho::Hand,
-            Mode::Waiting => snip_render::ScrollWho::Waiting,
-        },
-        max_height,
-    }
+/// What the bar shows for the rows joined so far.
+fn bar_state(height: u32, max_height: u32) -> snip_render::ScrollBarState {
+    snip_render::ScrollBarState { height, max_height }
 }
 
 /// What follows a run that Quit ended: the line to show when it kept a picture (Core then
@@ -91,6 +83,20 @@ fn bar_state(height: u32, mode: Mode, max_height: u32) -> snip_render::ScrollBar
 /// line may say that something was kept).
 pub(super) fn after_quit_asked(kept: bool) -> Option<&'static str> {
     kept.then_some(crate::scroll_session::QUIT_HELD)
+}
+
+/// One toast replaces the previous one. When Quit ends the run, keep the
+/// picture's warning in the same line, also for the bar's announcement.
+fn end_line(says: Option<&'static str>, quit: bool, kept: bool) -> Option<&'static str> {
+    if !quit || !kept {
+        return says;
+    }
+    match says {
+        Some(line) => Some(
+            snip_render::kept_line(format!("{line}. Quit again to close Facet")).unwrap_or(line),
+        ),
+        None => after_quit_asked(kept),
+    }
 }
 
 /// The middle of `r`.
@@ -162,7 +168,6 @@ impl App {
             })));
         };
         let options = Options {
-            auto: true,
             max_height: self.settings.screenshots.scroll_max_height,
         };
         let pick = Pick {
@@ -242,29 +247,22 @@ impl App {
             .map_err(|e| warn!("scroll: no pointer shield: {e}"))
             .ok();
         let tell = session.teller();
-        match ScrollBar::show(
-            &renderer,
-            crop,
-            bar_state(0, Mode::Auto, max_height),
-            move |action| {
-                tell(match action {
-                    BarAction::ToggleAuto => Control::ToggleAuto,
-                    BarAction::Done => Control::Done,
-                    BarAction::Cancel => Control::Cancel,
-                    BarAction::UserScrolled => Control::UserScrolled,
-                });
-            },
-        ) {
+        match ScrollBar::show(&renderer, crop, bar_state(0, max_height), move |action| {
+            tell(match action {
+                BarAction::Done => Control::Done,
+                BarAction::Cancel => Control::Cancel,
+                BarAction::UserScrolled => Control::UserScrolled,
+            });
+        }) {
             Ok(bar) => {
                 running.bar = Some(bar);
-                // Up from the start: Facet scrolls first.
                 if let Some(shield) = &shield {
-                    shield.set(true);
+                    shield.show();
                 }
                 running.shield = shield;
             }
             Err(e) => {
-                // Without its bar a run could not be seen, paused or finished by the
+                // Without its bar a run could not be seen or finished by the
                 // mouse: it ends here, and says so.
                 warn!("scroll: cannot show the bar: {e}");
                 session.tell(Control::Cancel);
@@ -305,18 +303,14 @@ impl App {
             }
             ScrollEvent::Progress {
                 height,
-                mode,
+
                 from,
                 top,
                 total,
             } => {
-                debug!(height, ?mode, top, total, "scroll: progress");
-                // The page does not see the pointer while Facet scrolls; by hand it does.
-                if let Some(shield) = &running.shield {
-                    shield.set(mode == Mode::Auto);
-                }
+                debug!(height, top, total, "scroll: progress");
                 if let Some(bar) = &running.bar {
-                    bar.update(bar_state(height, mode, max_height));
+                    bar.update(bar_state(height, max_height));
                 }
                 if let Some(border) = running.border.as_mut() {
                     border.set_rail(snip_render::ScrollRail {
@@ -325,7 +319,6 @@ impl App {
                         joined: height,
                         view_top: top,
                         view_height: area.height(),
-                        waiting: mode == Mode::Waiting,
                     });
                 }
             }
@@ -339,8 +332,10 @@ impl App {
                 running.session = None;
                 running.shield = None;
                 let quit_asked = std::mem::take(&mut running.quit_asked);
+                let kept = outcome.picture.is_some();
+                let line = end_line(outcome.says, quit_asked, kept);
                 if let Some(bar) = &running.bar {
-                    if let Some(line) = outcome.says {
+                    if let Some(line) = line {
                         bar.say(line);
                     }
                     bar.leave();
@@ -352,25 +347,29 @@ impl App {
                     self.scroll = None;
                 }
                 self.sync_key_routing();
-                info!(end = ?outcome.end, kept = outcome.picture.is_some(), "scroll: over");
-                if let Some(line) = outcome.says {
+                info!(end = ?outcome.end, kept, "scroll: over");
+                if let Some(line) = line {
                     self.show_toast(area, ToastSays::Say(ToastKind::Problem, line));
                 }
-                let kept = outcome.picture.is_some();
                 if let Some(picture) = outcome.picture
                     && let Err(e) = self.open_editor(Arc::new(picture), None, Some(area))
                 {
                     warn!("scroll: cannot open the editor: {e}");
                 }
-                if quit_asked {
-                    match after_quit_asked(kept) {
-                        Some(line) => {
-                            self.show_toast(area, ToastSays::Say(ToastKind::Problem, line));
-                        }
-                        None => self.ask_unsaved_editors(true),
-                    }
+                if quit_asked && !kept {
+                    self.ask_unsaved_editors(true);
                 }
             }
         }
     }
+}
+
+#[test]
+fn quitting_does_not_replace_the_scroll_warning() {
+    let warning = crate::scroll_session::HELD_BACK;
+    let line = end_line(Some(warning), true, true).unwrap();
+    assert!(line.starts_with(warning));
+    assert!(line.ends_with("Quit again to close Facet"));
+    assert_eq!(end_line(Some(warning), false, true), Some(warning));
+    assert_eq!(end_line(None, true, false), None);
 }

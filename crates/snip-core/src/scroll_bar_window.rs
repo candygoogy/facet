@@ -6,8 +6,8 @@
 //!
 //! It enters and leaves with the bars' popup motion ([`BAR`]: a fade and an 8 DIP slide from
 //! the part's side), by moving and fading the window on the compositor's clock, never
-//! repainting for it. It is painted whole whenever what it shows changes (the height, who
-//! scrolls), and its buttons look as the record bar's do: a hover blends in and out
+//! repainting for it. It is painted whole whenever the height changes. As on the
+//! record bar, a hover blends in and out
 //! ([`BarAnimations`]) and a button shows pressed while the mouse button is down on it.
 //!
 //! While it shows it also hears the mouse wheel (raw input, wherever the focus is): a turn
@@ -16,7 +16,7 @@
 //!
 //! As on the record bar, a button's tooltip shows in a layer of its own once the pointer
 //! has rested on it for Windows' hover time, and Narrator is told the bar's name, the button
-//! the pointer reaches (with the Auto switch's state) and each change of who scrolls. The
+//! the pointer reaches and any message from the run. The
 //! bar has no keyboard focus of its own: Esc and Enter are the run's wherever the focus is.
 
 use std::cell::RefCell;
@@ -28,17 +28,15 @@ use snip_render::contrast::accent_for_theme;
 use snip_render::window::transient::{self, Frame, Host, Placement};
 use snip_render::{
     BAR, Backdrop, Bar, BarAnimations, BarResponse, ControlId, ControlState, Presence, Renderer,
-    SCROLL_BAR_NAME, ScrollBarState, ScrollBarView, ScrollWho, Surface, TIP, TOOLBAR_SLIDE_DIP,
-    Tooltip, paint_scroll_bar, paint_tooltip_with, scroll_bar, tooltip_for,
+    SCROLL_BAR_NAME, ScrollBarState, ScrollBarView, Surface, TIP, TOOLBAR_SLIDE_DIP, Tooltip,
+    paint_scroll_bar, paint_tooltip_with, scroll_bar, tooltip_for,
 };
 use snip_win::announce::{self, Description, Urgency};
 use snip_win::{WinError, animations_enabled, is_dark_mode};
 use tracing::warn;
 use windows::Win32::Foundation::POINT;
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::Accessibility::{
-    ROLE_SYSTEM_CHECKBUTTON, ROLE_SYSTEM_PUSHBUTTON, ROLE_SYSTEM_TOOLBAR,
-};
+use windows::Win32::UI::Accessibility::{ROLE_SYSTEM_PUSHBUTTON, ROLE_SYSTEM_TOOLBAR};
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
 use windows::Win32::UI::Input::{
@@ -47,8 +45,8 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, EVENT_OBJECT_NAMECHANGE, GWLP_USERDATA, GetCursorPos, GetWindowLongPtrW,
-    KillTimer, STATE_SYSTEM_CHECKED, SetTimer, SetWindowLongPtrW, WM_INPUT, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCDESTROY, WM_TIMER,
+    KillTimer, SetTimer, SetWindowLongPtrW, WM_INPUT, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_NCDESTROY, WM_TIMER,
 };
 use windows::core::{PCWSTR, w};
 
@@ -72,26 +70,14 @@ pub(crate) struct Described {
     pub state: u32,
 }
 
-/// What Narrator is told with the pointer on the button `over`, while the bar shows
-/// `state`: the button's name, which follows who scrolls for the Auto switch (a check box,
-/// checked while Facet scrolls). With the pointer on no button, the toolbar itself.
-pub(crate) fn described(state: &ScrollBarState, over: Option<ControlId>) -> Described {
+/// Narrator hears the button under the pointer, or the toolbar itself.
+pub(crate) fn described(over: Option<ControlId>) -> Described {
     let button = |name| Described {
         name,
         role: ROLE_SYSTEM_PUSHBUTTON,
         state: 0,
     };
     match over {
-        Some(ControlId::ScrollAuto) if state.who == ScrollWho::Facet => Described {
-            name: "Pause scrolling",
-            role: ROLE_SYSTEM_CHECKBUTTON,
-            state: STATE_SYSTEM_CHECKED,
-        },
-        Some(ControlId::ScrollAuto) => Described {
-            name: "Let Facet scroll",
-            role: ROLE_SYSTEM_CHECKBUTTON,
-            state: 0,
-        },
         Some(ControlId::ScrollDone) => button("Done"),
         Some(ControlId::Close) => button("Cancel"),
         _ => Described {
@@ -99,20 +85,6 @@ pub(crate) fn described(state: &ScrollBarState, over: Option<ControlId>) -> Desc
             role: ROLE_SYSTEM_TOOLBAR,
             state: 0,
         },
-    }
-}
-
-/// What Narrator says when who scrolls turns from `was` to `now`; nothing when it stays.
-pub(crate) fn state_speech(was: ScrollWho, now: ScrollWho) -> Option<&'static str> {
-    if was == now {
-        return None;
-    }
-    match now {
-        ScrollWho::Facet => Some("Facet is scrolling"),
-        ScrollWho::Hand => Some("Scrolling by hand"),
-        // The run's line for it ("Lost the place. Scroll back up a little to carry on")
-        // is read out as every line of the run is ([`ScrollBar::say`]): not twice.
-        ScrollWho::Waiting => None,
     }
 }
 
@@ -131,8 +103,6 @@ const NAME: PCWSTR = w!("Scrolling capture toolbar");
 /// What a click on the bar asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BarAction {
-    /// The Auto switch.
-    ToggleAuto,
     /// Done.
     Done,
     /// The cross.
@@ -194,7 +164,6 @@ fn pointer_over(zone: Rect) -> bool {
 /// The action of a bar button, if it has one.
 pub(crate) fn action_of(id: ControlId) -> Option<BarAction> {
     match id {
-        ControlId::ScrollAuto => Some(BarAction::ToggleAuto),
         ControlId::ScrollDone => Some(BarAction::Done),
         ControlId::Close => Some(BarAction::Cancel),
         _ => None,
@@ -250,8 +219,6 @@ struct Inner {
     pointer: Option<Point>,
     /// The button the left button went down on: it shows pressed.
     pressed: Option<ControlId>,
-    /// Whether that button was switched on, to give it back on release.
-    pressed_checked: bool,
     /// The buttons' blends from one look to the next.
     anims: BarAnimations,
     /// A blend ran at the last frame: one more paint shows its end.
@@ -339,7 +306,6 @@ impl ScrollBar {
                 tracking: false,
                 pointer: None,
                 pressed: None,
-                pressed_checked: false,
                 anims,
                 blending: false,
                 presence,
@@ -376,7 +342,7 @@ impl ScrollBar {
         }
         transient::show(hwnd);
         if announce::clients_listening() {
-            let d = described(&state, None);
+            let d = described(None);
             announce::describe(hwnd, &description(&d), None);
         }
         // The user's wheel from here on, wherever the focus is. Without it the run still
@@ -389,7 +355,7 @@ impl ScrollBar {
         Ok(bar)
     }
 
-    /// Shows `state`: the height so far and who scrolls. The bar keeps its place and size.
+    /// Shows `state`: the height so far. The bar keeps its place and size.
     pub(crate) fn update(&self, state: ScrollBarState) {
         let Ok(mut inner) = self.shared.inner.try_borrow_mut() else {
             return;
@@ -397,16 +363,7 @@ impl ScrollBar {
         if inner.state == state {
             return;
         }
-        let said = state_speech(inner.state.who, state.who);
         inner.state = state;
-        if let Some(text) = said
-            && announce::clients_listening()
-        {
-            // The button under the pointer may have a new name and state, too.
-            let d = described(&state, inner.rest);
-            announce::describe(self.hwnd, &description(&d), Some(EVENT_OBJECT_NAMECHANGE));
-            announce::announce(self.hwnd, text, Urgency::Polite);
-        }
         relay(&mut inner);
         changed(&mut inner, Instant::now());
     }
@@ -538,7 +495,7 @@ fn rest_on(inner: &mut Inner, hwnd: HWND, over: Option<ControlId>, now: Instant)
         };
     }
     if announce::clients_listening() {
-        let d = described(&inner.state, over);
+        let d = described(over);
         announce::describe(hwnd, &description(&d), Some(EVENT_OBJECT_NAMECHANGE));
     }
 }
@@ -647,36 +604,28 @@ fn relay(inner: &mut Inner) {
     let at = inner.pointer;
     inner.bar.hover(at);
     if let Some(id) = inner.pressed {
-        inner.pressed_checked = press_look(&mut inner.bar, id);
+        press_look(&mut inner.bar, id);
     }
 }
 
-/// Shows the button `id` pressed, as the record bar does while the mouse button is down on
-/// one. Whether it was switched on: [`release_look`] gives that back.
-fn press_look(bar: &mut Bar, id: ControlId) -> bool {
+/// Shows the button pressed while the mouse button is down on it.
+fn press_look(bar: &mut Bar, id: ControlId) {
     let Some(c) = bar
         .controls
         .iter_mut()
         .find(|c| c.id == id && c.state != ControlState::Disabled)
     else {
-        return false;
+        return;
     };
-    let checked = c.state == ControlState::Checked;
     c.state = ControlState::Pressed;
-    checked
 }
 
-/// The pressed button `id` is let go: switched on again if it was (`checked`), else plain
-/// or under the pointer `at`.
-fn release_look(bar: &mut Bar, id: ControlId, checked: bool, at: Option<Point>) {
+/// Lets the button go, restoring hover if the pointer is still on it.
+fn release_look(bar: &mut Bar, id: ControlId, at: Option<Point>) {
     if let Some(c) = bar.controls.iter_mut().find(|c| c.id == id)
         && c.state == ControlState::Pressed
     {
-        c.state = if checked {
-            ControlState::Checked
-        } else {
-            ControlState::Normal
-        };
+        c.state = ControlState::Normal;
     }
     bar.hover(at);
 }
@@ -685,7 +634,7 @@ fn release_look(bar: &mut Bar, id: ControlId, checked: bool, at: Option<Point>) 
 fn release(inner: &mut Inner) -> Option<ControlId> {
     let id = inner.pressed.take()?;
     let at = inner.pointer;
-    release_look(&mut inner.bar, id, inner.pressed_checked, at);
+    release_look(&mut inner.bar, id, at);
     changed(inner, Instant::now());
     Some(id)
 }
@@ -840,7 +789,7 @@ fn handle(
             release(&mut inner);
             inner.pressed = button_at(&inner.bar, client_point(lp));
             if let Some(id) = inner.pressed {
-                inner.pressed_checked = press_look(&mut inner.bar, id);
+                press_look(&mut inner.bar, id);
                 changed(&mut inner, Instant::now());
             }
             // A press takes the tooltip away, as on every bar; Narrator keeps the button.
@@ -866,13 +815,12 @@ fn handle(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use snip_render::{Motion, ScrollWho};
+    use snip_render::Motion;
     use std::time::Duration;
 
-    fn state(height: u32, who: ScrollWho) -> ScrollBarState {
+    fn state(height: u32) -> ScrollBarState {
         ScrollBarState {
             height,
-            who,
             max_height: 30_000,
         }
     }
@@ -893,7 +841,7 @@ mod tests {
             right: 1920,
             bottom: 1040,
         };
-        let (bar, rect) = layout(zone, area, 100, &state(1200, ScrollWho::Facet));
+        let (bar, rect) = layout(zone, area, 100, &state(1200));
         assert_eq!((bar.rect.left, bar.rect.top), (0, 0));
         assert_eq!(bar.rect.size(), rect.size());
         assert_eq!(area.intersect(&rect), Some(rect));
@@ -909,52 +857,19 @@ mod tests {
                 .and_then(|p| button_at(&bar, p))
                 .and_then(action_of)
         };
-        assert_eq!(at(ControlId::ScrollAuto), Some(BarAction::ToggleAuto));
         assert_eq!(at(ControlId::ScrollDone), Some(BarAction::Done));
         assert_eq!(at(ControlId::Close), Some(BarAction::Cancel));
         assert_eq!(at(ControlId::ScrollHeight), None);
     }
 
-    /// Narrator hears the button under the pointer by its name, the Auto switch as a check
-    /// box that is checked while Facet scrolls, the bar itself otherwise; and every change
-    /// of who scrolls, once.
     #[test]
-    fn narrator_is_told_the_buttons_and_who_scrolls() {
-        let auto = state(1200, ScrollWho::Facet);
-        let hand = state(1200, ScrollWho::Hand);
-        assert_eq!(
-            described(&auto, Some(ControlId::ScrollAuto)),
-            Described {
-                name: "Pause scrolling",
-                role: ROLE_SYSTEM_CHECKBUTTON,
-                state: STATE_SYSTEM_CHECKED
-            }
-        );
-        assert_eq!(
-            described(&hand, Some(ControlId::ScrollAuto)),
-            Described {
-                name: "Let Facet scroll",
-                role: ROLE_SYSTEM_CHECKBUTTON,
-                state: 0
-            }
-        );
-        assert_eq!(described(&auto, Some(ControlId::ScrollDone)).name, "Done");
-        assert_eq!(described(&auto, Some(ControlId::Close)).name, "Cancel");
+    fn narrator_is_told_the_buttons_and_the_toolbar() {
+        assert_eq!(described(Some(ControlId::ScrollDone)).name, "Done");
+        assert_eq!(described(Some(ControlId::Close)).name, "Cancel");
         for over in [None, Some(ControlId::ScrollHeight)] {
-            let d = described(&auto, over);
+            let d = described(over);
             assert_eq!((d.name, d.role), (SCROLL_BAR_NAME, ROLE_SYSTEM_TOOLBAR));
         }
-        assert_eq!(state_speech(ScrollWho::Facet, ScrollWho::Facet), None);
-        assert_eq!(
-            state_speech(ScrollWho::Facet, ScrollWho::Hand),
-            Some("Scrolling by hand")
-        );
-        assert_eq!(
-            state_speech(ScrollWho::Hand, ScrollWho::Facet),
-            Some("Facet is scrolling")
-        );
-        // Waiting has its own line, read out with the run's other lines: nothing twice.
-        assert_eq!(state_speech(ScrollWho::Hand, ScrollWho::Waiting), None);
     }
 
     /// Every button has a tooltip and the slot has none; Cancel and Done name their keys.
@@ -972,7 +887,7 @@ mod tests {
             right: 1920,
             bottom: 1040,
         };
-        let (bar, rect) = layout(zone, area, 100, &state(1200, ScrollWho::Facet));
+        let (bar, rect) = layout(zone, area, 100, &state(1200));
         let on_screen = bar.translate(rect.left, rect.top);
         let centre = |id| {
             let r = bar.controls.iter().find(|c| c.id == id).map(|c| c.rect);
@@ -987,10 +902,6 @@ mod tests {
                 .and_then(|id| tooltip_for(&on_screen, id, area))
                 .map(|t| t.text.into_owned())
         };
-        assert_eq!(
-            tip(ControlId::ScrollAuto).as_deref(),
-            Some("Pause scrolling")
-        );
         assert_eq!(tip(ControlId::Close).as_deref(), Some("Cancel (Esc)"));
         assert_eq!(tip(ControlId::ScrollDone).as_deref(), Some("Done (Enter)"));
         assert_eq!(tip(ControlId::ScrollHeight), None);
@@ -1025,7 +936,7 @@ mod tests {
     }
 
     /// As on the record bar: a button shows pressed while the mouse button is down on it
-    /// and goes back to what it was (the Auto switch to switched on), and a change of look
+    /// and goes back to what it was on release. A change of look
     /// blends instead of jumping.
     #[test]
     fn a_button_shows_pressed_and_its_look_blends() {
@@ -1041,19 +952,8 @@ mod tests {
             right: 1920,
             bottom: 1040,
         };
-        let (mut bar, _) = layout(zone, area, 100, &state(1200, ScrollWho::Facet));
+        let (mut bar, _) = layout(zone, area, 100, &state(1200));
         let look = |bar: &Bar, id| bar.controls.iter().find(|c| c.id == id).map(|c| c.state);
-        // Facet scrolls: the Auto switch is on. Pressed, then on again.
-        let auto = look(&bar, ControlId::ScrollAuto);
-        assert_eq!(auto, Some(ControlState::Checked));
-        let was_on = press_look(&mut bar, ControlId::ScrollAuto);
-        assert!(was_on);
-        assert_eq!(
-            look(&bar, ControlId::ScrollAuto),
-            Some(ControlState::Pressed)
-        );
-        release_look(&mut bar, ControlId::ScrollAuto, was_on, None);
-        assert_eq!(look(&bar, ControlId::ScrollAuto), auto);
         // Done is a plain button: pressed, then under the pointer that is still on it.
         let centre = bar
             .controls
@@ -1063,13 +963,12 @@ mod tests {
                 x: (c.rect.left + c.rect.right) / 2,
                 y: (c.rect.top + c.rect.bottom) / 2,
             });
-        let was_on = press_look(&mut bar, ControlId::ScrollDone);
-        assert!(!was_on);
+        press_look(&mut bar, ControlId::ScrollDone);
         assert_eq!(
             look(&bar, ControlId::ScrollDone),
             Some(ControlState::Pressed)
         );
-        release_look(&mut bar, ControlId::ScrollDone, was_on, centre);
+        release_look(&mut bar, ControlId::ScrollDone, centre);
         assert_eq!(
             look(&bar, ControlId::ScrollDone),
             Some(ControlState::Hovered)

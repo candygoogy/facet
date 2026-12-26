@@ -121,8 +121,8 @@ pub use record_bar::{
 };
 pub use record_bar::{
     SCROLL_BAR_NAME, SCROLL_RAIL_DIP, SCROLL_RAIL_GAP_DIP, ScrollBarState, ScrollBarView,
-    ScrollRail, ScrollWho, paint_scroll_bar, paint_scroll_rail, scroll_bar, scroll_rail_spans,
-    scroll_slot_px, scroll_slot_text,
+    ScrollRail, paint_scroll_bar, paint_scroll_rail, scroll_bar, scroll_rail_spans, scroll_slot_px,
+    scroll_slot_text,
 };
 pub use record_bar::{
     SLOT_GLIDE_MS, glide_slot_px, record_bar_counting, record_bar_with_slot, record_slot_px,
@@ -341,8 +341,6 @@ pub enum ControlId {
     /// The scroll bar's front slot: the picture's height so far and who scrolls. Not a
     /// button; `paint_scroll_bar` paints it.
     ScrollHeight,
-    /// The scroll bar's Auto switch: on while Facet scrolls the page.
-    ScrollAuto,
     /// "Done", on the scroll bar: keep the picture.
     ScrollDone,
     /// The record bar's system sound switch.

@@ -225,7 +225,8 @@ impl Mover {
             // Down: as many whole notches as fit, at least one. Up (a step back): enough
             // to pass the target, so the frame lands on rows already joined.
             Some(px) if distance > 0.0 => ((distance / px).floor() as i32).max(1),
-            Some(px) => ((-distance / px).ceil() as i32).max(1),
+            // Two notches of 266.99 px are not three because the last digits differ.
+            Some(px) => ((-distance / px - 0.01).ceil() as i32).max(1),
         }
         .min(MAX_NOTCHES);
         let signed = if distance > 0.0 { notches } else { -notches };
@@ -263,12 +264,6 @@ impl Mover {
         self.per_notch
             .or(self.measured)
             .is_some_and(|px| moved + NOTCH_AGREES + count < px * count)
-    }
-
-    /// Forgets the step that is still to be measured: somebody else has moved the part
-    /// since it was sent, so where it settles says nothing about a notch.
-    pub fn forget(&mut self) {
-        self.sent = None;
     }
 
     /// Tells where the part settled after the last wheel step; `at_end` when that is the
@@ -737,23 +732,6 @@ mod tests {
         assert!(same_part((7, 100), (7, 100)));
         assert!(!same_part((8, 100), (7, 100)));
         assert!(!same_part((7, 101), (7, 100)));
-    }
-
-    /// A step the user's own scrolling got into teaches nothing about a notch.
-    #[test]
-    fn a_forgotten_step_is_not_measured() {
-        let mut m = Mover::new(Route::WheelMessage);
-        assert_eq!(m.plan(0.0, 300.0, 900.0), Ok(Plan::Wheel(1)));
-        m.forget();
-        // The user went back up; the notch had moved 133.
-        m.landed(3.0, false);
-        assert_eq!(m.plan(3.0, 303.0, 900.0), Ok(Plan::Wheel(1)));
-        m.landed(136.0, false);
-        // One clean step so far: what the user left of the first never counted.
-        assert_eq!(m.per_notch(), None);
-        assert_eq!(m.plan(136.0, 436.0, 900.0), Ok(Plan::Wheel(1)));
-        m.landed(269.0, false);
-        assert_eq!(m.per_notch(), Some(133.0));
     }
 
     /// An auto-hidden taskbar's sliver at the screen's edge is no cover; a taskbar that

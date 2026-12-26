@@ -13,10 +13,7 @@
 //! The user's own wheel turn over it takes the page over, as everywhere: the shield goes
 //! at once, the turn is handed on to the window under it (the same message, nothing made
 //! up), and the run is told. A mouse button pressed on it does the same, without the
-//! press: the next one reaches the page. By hand the shield stays away; what the page then
-//! shows under the pointer is caught by the cover rule
-//! (`snip_capture::scroll_move::PartWindow::covered`), which is the safety net for the
-//! moment before the shield is up as well.
+//! press: the next one reaches the page. Either action ends the capture.
 
 use snip_geometry::Rect;
 use snip_win::WinError;
@@ -118,24 +115,19 @@ impl ScrollShield {
         Ok(ScrollShield { hwnd, on_user })
     }
 
-    /// Up while Facet scrolls, away while the user does. It keeps its place in the window
-    /// order (under the bar) and never takes the focus.
-    pub(crate) fn set(&self, up: bool) {
+    /// Show under the bar without taking the focus.
+    pub(crate) fn show(&self) {
         // SAFETY: our own window, on its thread.
         unsafe {
-            if up {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    None,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                );
-            } else {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
         }
     }
 

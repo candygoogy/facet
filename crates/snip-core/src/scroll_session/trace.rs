@@ -159,9 +159,13 @@ fn a_kept_run_is_given_to_the_stitcher_again() {
         let height = pixels.len() / 4 / width;
         let stitcher =
             stitcher.get_or_insert_with(|| Stitcher::new(width, height, 60_000).unwrap());
+        // The run waited: its next push says how that went.
+        if then.starts_with("Accepted") {
+            stitcher.stood(snip_stitch::Stood::Long);
+        }
         let step = stitcher.push(&pixels, Some(guide));
         println!("frame {frame} at {position}: {step:?} (in the run {then})");
-        if step != Step::Lost && !matches!(step, Step::Accepted(_)) {
+        if !matches!(step, Step::Accepted(_) | Step::Lost | Step::Wait) {
             break;
         }
     }

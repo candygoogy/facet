@@ -27,6 +27,13 @@ fn rows(total: usize) -> Vec<Vec<u8>> {
         .collect()
 }
 
+struct GrowBelow {
+    trigger: f64,
+    delay: Duration,
+    since: Option<Instant>,
+    extra: Vec<Vec<u8>>,
+}
+
 struct Fake {
     now: Rc<Cell<Instant>>,
     rows: Vec<Vec<u8>>,
@@ -76,6 +83,14 @@ struct Fake {
     silent: Option<(Instant, Instant)>,
     /// The report stands one row short of the end for this long, the window at the end.
     late_end: Duration,
+    /// At `Instant`, the part's rectangle on screen changes to `Rect` (moved, shrunk or grown).
+    rect_shift: Option<(Instant, Rect)>,
+    /// Rows `a..b` start as a flat grey placeholder (not reported as `media`) and reveal the
+    /// true page pixels at `Instant` (after the view has already been joined).
+    late_load: Vec<(Instant, usize, usize)>,
+    /// Once `position >= trigger` for `delay`, appends `extra` rows strictly below the
+    /// current page (same position, same pixels in view, longer extent).
+    grow_below: Option<GrowBelow>,
 }
 
 impl Fake {
@@ -119,6 +134,9 @@ impl Fake {
             stalled: None,
             silent: None,
             late_end: Duration::ZERO,
+            rect_shift: None,
+            late_load: Vec::new(),
+            grow_below: None,
         }
     }
 
@@ -147,6 +165,13 @@ impl Fake {
 
     fn settle(&mut self) {
         let now = self.now.get();
+        if let Some(g) = self.grow_below.as_mut()
+            && self.position >= g.trigger
+            && now.duration_since(*g.since.get_or_insert(now)) >= g.delay
+            && let Some(g) = self.grow_below.take()
+        {
+            self.rows.extend(g.extra);
+        }
         let before = self.position;
         while self.user.first().is_some_and(|u| u.0 <= now) {
             let (_, by) = self.user.remove(0);
@@ -201,6 +226,10 @@ impl Page for Fake {
                 .is_some_and(|(at, _)| self.now.get() < at + self.late_end);
         let said = if late { said - 1.0 } else { said };
         let crop = self.crop();
+        let report_rect = match self.rect_shift {
+            Some((at, rect)) if now >= at => rect,
+            _ => crop,
+        };
         let top = said as i32;
         let parts = self
             .images
@@ -209,21 +238,23 @@ impl Page for Fake {
             .map(|(i, (a, b))| snip_capture::scroll_report::ReportPart {
                 id: 10 + i as u64,
                 rect: Rect {
-                    left: crop.left + 8,
-                    right: crop.left + 40,
-                    top: crop.top + *a as i32 - top,
-                    bottom: crop.top + *b as i32 - top,
+                    left: report_rect.left + 8,
+                    right: report_rect.left + 40,
+                    top: report_rect.top + *a as i32 - top,
+                    bottom: report_rect.top + *b as i32 - top,
                 },
                 media: true,
                 control: 50_006,
             })
-            .filter(|part| part.rect.intersect(&crop).is_some())
+            .filter(|part| part.rect.intersect(&report_rect).is_some())
             .collect();
+        let view_h = f64::from(report_rect.height());
+        let extent = (self.rows.len() as f64 - view_h).max(1.0);
         Ok(ScrollReport {
             owner: 1,
-            rect: crop,
-            percent: said / self.extent() * 100.0,
-            view: H as f64 / total * 100.0,
+            rect: report_rect,
+            percent: (said / extent * 100.0).clamp(0.0, 100.0),
+            view: (view_h / total * 100.0).clamp(0.01, 99.99),
             parts,
             truncated: false,
         })
@@ -243,6 +274,44 @@ impl Page for Fake {
             .map_or(painted, |s| s.2);
         let top = painted as usize;
         let mut frame = self.rows[top..top + H].concat();
+        // Pictures not yet loaded show flat grey over columns 4..44.
+        let now = self.now.get();
+        for &(at, a, b) in &self.late_load {
+            if now < at {
+                for row in a.max(top)..b.min(top + H) {
+                    let y = row - top;
+                    for px in frame[y * W * 4 + 4 * 4..y * W * 4 + 44 * 4]
+                        .as_chunks_mut::<4>()
+                        .0
+                    {
+                        *px = [0x27, 0x27, 0x27, 0xff];
+                    }
+                }
+            }
+        }
+        // If the window moved or shrank, rows of the fixed crop outside the window show
+        // foreign screen pixels (desktop / another window).
+        if let Some((at, rect)) = self.rect_shift
+            && now >= at
+        {
+            let crop = self.crop();
+            let mut screen = vec![0u8; W * H * 4];
+            for y in 0..H {
+                let sy = crop.top + y as i32;
+                let dst = &mut screen[y * W * 4..(y + 1) * W * 4];
+                if sy >= rect.top && sy < rect.bottom {
+                    let src_row = (sy - rect.top) as usize;
+                    if top + src_row < self.rows.len() {
+                        dst.copy_from_slice(&self.rows[top + src_row]);
+                    }
+                } else {
+                    for px in dst.as_chunks_mut::<4>().0 {
+                        *px = [0xde, 0xad, 0xbe, 0xff];
+                    }
+                }
+            }
+            frame = screen;
+        }
         if self.cover_at_end.is_some()
             && self.cover_since.is_none()
             && self.position >= self.extent()
@@ -351,11 +420,10 @@ struct Ran {
     place: (u32, u32, u32),
     outcome: Outcome,
     events: Vec<String>,
-    modes: Vec<Mode>,
     took: Duration,
 }
 
-fn go(page: &mut Fake, script: &[(u64, Control)], auto: bool, max_height: u32) -> Ran {
+fn go(page: &mut Fake, script: &[(u64, Control)], max_height: u32) -> Ran {
     let start = page.now.get();
     let mut clock = Fixed {
         now: Rc::clone(&page.now),
@@ -365,26 +433,19 @@ fn go(page: &mut Fake, script: &[(u64, Control)], auto: bool, max_height: u32) -
             .collect(),
     };
     let (_tx, rx) = channel();
-    let (mut events, mut modes) = (Vec::new(), Vec::new());
+    let mut events = Vec::new();
     let mut place = (0, 0, 0);
     let outcome = run(
         page,
         &mut clock,
         &rx,
-        Options { auto, max_height },
+        Options { max_height },
         &mut |e| match e {
             ScrollEvent::Say(line) => events.push(line.to_string()),
             ScrollEvent::Progress {
-                mode,
-                from,
-                top,
-                total,
-                ..
+                from, top, total, ..
             } => {
                 place = (from, top, total);
-                if modes.last() != Some(&mode) {
-                    modes.push(mode);
-                }
             }
             ScrollEvent::Started { .. } | ScrollEvent::Ended(_) => {}
         },
@@ -393,7 +454,6 @@ fn go(page: &mut Fake, script: &[(u64, Control)], auto: bool, max_height: u32) -
         place,
         outcome,
         events,
-        modes,
         took: page.now.get().duration_since(start),
     }
 }
@@ -402,12 +462,42 @@ fn clock() -> Rc<Cell<Instant>> {
     Rc::new(Cell::new(Instant::now()))
 }
 
+#[test]
+fn a_turn_reported_as_the_picture_grows_prevents_the_next_step() {
+    let now = clock();
+    let mut page = Fake::new(3000, &now, 2010);
+    let mut clock = Fixed {
+        now,
+        script: Vec::new(),
+    };
+    let (bar, rx) = channel();
+    let outcome = run(
+        &mut page,
+        &mut clock,
+        &rx,
+        Options { max_height: 30_000 },
+        &mut |event| {
+            if let ScrollEvent::Progress { height, .. } = event
+                && height > H as u32
+            {
+                bar.send(Control::UserScrolled).unwrap();
+            }
+        },
+    );
+    assert_eq!(outcome.end, End::Early(Why::UserScrolled));
+    assert_eq!(outcome.says, Some(USER_SCROLLED));
+    assert_eq!(page.plans.len(), 1);
+    let picture = outcome.picture.unwrap();
+    assert!(picture.size.h > H as u32);
+    assert!(picture.bgra == page.expected(picture.size.h as usize));
+}
+
 /// Facet scrolls to the bottom with exact moves: the picture is the page, row for row.
 #[test]
 fn an_automatic_run_with_exact_moves_gives_the_whole_page() {
     let now = clock();
     let mut page = Fake::new(2000, &now, 3);
-    let ran = go(&mut page, &[], true, 30_000);
+    let ran = go(&mut page, &[], 30_000);
     assert_eq!(ran.outcome.end, End::Bottom);
     assert_eq!(ran.outcome.says, None);
     let picture = ran.outcome.picture.expect("a picture");
@@ -419,7 +509,6 @@ fn an_automatic_run_with_exact_moves_gives_the_whole_page() {
     // The exact route was timed before the first move and came back at once: every move
     // is exact.
     assert!(page.plans.iter().all(|p| matches!(p.1, Plan::Percent(_))));
-    assert_eq!(ran.modes, [Mode::Auto]);
     // The preview rail's place at the end: the picture began at the page's top, the view
     // is at the bottom, and the page is as tall as it is.
     assert_eq!(ran.place, (0, 2000 - H as u32, 2000));
@@ -438,7 +527,7 @@ fn an_automatic_run_with_exact_moves_gives_the_whole_page() {
 fn a_slow_percent_route_falls_back_to_wheel_steps_and_still_gives_the_whole_page() {
     let now = clock();
     let mut page = Fake::new(2000, &now, 2010);
-    let ran = go(&mut page, &[], true, 30_000);
+    let ran = go(&mut page, &[], 30_000);
     assert_eq!(ran.outcome.end, End::Bottom);
     let picture = ran.outcome.picture.expect("a picture");
     assert_eq!(picture.size.h, 2000);
@@ -455,77 +544,22 @@ fn a_slow_percent_route_falls_back_to_wheel_steps_and_still_gives_the_whole_page
             .iter()
             .all(|p| matches!(p.1, Plan::Wheel(n) if n >= 1))
     );
-    assert_eq!(
-        ran.modes,
-        [Mode::Auto],
-        "an animated step is not the user's hand"
-    );
 }
 
-/// The user's own scroll stops Facet's moves at once; what the user scrolls past is joined,
-/// and Done keeps it.
 #[test]
-fn the_users_scroll_takes_over_and_done_keeps_what_was_joined() {
-    let now = clock();
-    let mut page = Fake::new(3000, &now, 3);
-    let start = now.get();
-    let at = |ms| start + Duration::from_millis(ms);
-    page.user = vec![(at(2000), 90.0), (at(3000), 120.0), (at(4000), 60.0)];
-    let ran = go(
-        &mut page,
-        &[(1500, Control::UserScrolled), (6000, Control::Done)],
-        true,
-        30_000,
-    );
-    assert_eq!(ran.outcome.end, End::Done);
-    assert_eq!(ran.modes, [Mode::Auto, Mode::Hand]);
-    assert!(
-        page.plans.iter().all(|p| p.0 < Duration::from_millis(1500)),
-        "Facet moved the page in hand mode"
-    );
-    let picture = ran.outcome.picture.expect("a picture");
-    let height = page.position as usize + H;
-    assert_eq!(picture.size.h as usize, height);
-    assert!(
-        picture.bgra == page.expected(height),
-        "rows differ from the page"
-    );
-}
-
-/// Only the bar's Auto button hands the page back to Facet: it then scrolls on from where
-/// the user left it, to the bottom, and the picture is still the page.
-#[test]
-fn the_auto_button_resumes_facets_scrolling_after_the_user_took_over() {
-    let now = clock();
-    let mut page = Fake::new(2400, &now, 3);
-    let start = now.get();
-    page.user = vec![(start + Duration::from_millis(2000), 70.0)];
-    let ran = go(
-        &mut page,
-        &[(1500, Control::UserScrolled), (3500, Control::ToggleAuto)],
-        true,
-        30_000,
-    );
-    assert_eq!(ran.outcome.end, End::Bottom);
-    assert_eq!(ran.modes, [Mode::Auto, Mode::Hand, Mode::Auto]);
-    assert!(
-        !page
-            .plans
-            .iter()
-            .any(|p| (Duration::from_millis(1500)..Duration::from_millis(3500)).contains(&p.0)),
-        "Facet moved the page while the user had it"
-    );
-    assert!(
-        page.plans
-            .iter()
-            .any(|p| p.0 >= Duration::from_millis(3500))
-    );
-    let picture = ran.outcome.picture.expect("a picture");
-    assert_eq!(picture.size.h, 2400);
-    assert!(
-        picture.bgra == page.expected(2400),
-        "rows differ from the page"
-    );
+fn one_wheel_turn_while_a_step_settles_keeps_only_the_joined_rows() {
+    let sent = first_wheel_step_at();
+    for after in [20, 150, 300] {
+        let now = clock();
+        let mut page = Fake::new(20_000, &now, 2010);
+        let turn = sent + after;
+        let ran = go(&mut page, &[(turn, Control::UserScrolled)], 30_000);
+        assert_eq!(ran.outcome.end, End::Early(Why::UserScrolled));
+        assert_eq!(ran.outcome.says, Some(USER_SCROLLED));
+        assert!(ran.events.is_empty());
+        assert_eq!(page.plans.len(), 1);
+        assert_eq!(picture_of(ran, &page), H);
+    }
 }
 
 /// The run stops at the maximum height, keeps exactly that much and says so; shortly before
@@ -534,7 +568,7 @@ fn the_auto_button_resumes_facets_scrolling_after_the_user_took_over() {
 fn the_maximum_height_ends_the_run_with_exactly_that_many_rows() {
     let now = clock();
     let mut page = Fake::new(3000, &now, 3);
-    let ran = go(&mut page, &[], true, 1000);
+    let ran = go(&mut page, &[], 1000);
     assert_eq!(ran.outcome.end, End::Limit);
     assert_eq!(ran.outcome.says, Some(AT_LIMIT));
     let picture = ran.outcome.picture.expect("a picture");
@@ -550,31 +584,23 @@ fn the_maximum_height_ends_the_run_with_exactly_that_many_rows() {
 fn cancel_throws_the_picture_away() {
     let now = clock();
     let mut page = Fake::new(2000, &now, 3);
-    let ran = go(&mut page, &[(900, Control::Cancel)], true, 30_000);
+    let ran = go(&mut page, &[(900, Control::Cancel)], 30_000);
     assert_eq!(ran.outcome.end, End::Cancelled);
     assert!(ran.outcome.picture.is_none());
     assert_eq!(ran.outcome.says, None);
 }
 
-/// A window that takes no messages from Facet (it runs as administrator), where the exact
-/// route is slow: the wheel is refused, the run says so and goes on by hand, and Done keeps
-/// what the user scrolled past.
 #[test]
-fn a_part_facet_may_not_move_goes_on_by_hand() {
+fn a_window_that_refuses_the_wheel_keeps_the_first_view() {
     let now = clock();
     let mut page = Fake::new(2000, &now, 2010);
     page.deny = true;
-    page.user = vec![(now.get() + Duration::from_millis(3000), 120.0)];
-    let ran = go(&mut page, &[(6000, Control::Done)], true, 30_000);
-    assert_eq!(ran.events, [ADMIN]);
-    assert_eq!(ran.modes, [Mode::Auto, Mode::Hand]);
-    assert_eq!(ran.outcome.end, End::Done);
+    let ran = go(&mut page, &[], 30_000);
+    assert!(ran.events.is_empty());
+    assert_eq!(ran.outcome.says, Some(NO_ROUTE));
+    assert_eq!(ran.outcome.end, End::Early(Why::CannotScroll));
     assert!(page.plans.is_empty(), "no move of Facet's reached the page");
-    let picture = ran.outcome.picture.expect("the joined part");
-    let height = page.position as usize + H;
-    assert!(height > H);
-    assert_eq!(picture.size.h as usize, height);
-    assert!(picture.bgra == page.expected(height));
+    assert_eq!(picture_of(ran, &page), H);
 }
 
 #[test]
@@ -648,7 +674,7 @@ fn a_page_that_paints_after_its_report_is_not_joined_early() {
     let now = clock();
     let mut page = Fake::new(2000, &now, 3);
     page.paint_lag = Duration::from_millis(180);
-    let ran = go(&mut page, &[], true, 30_000);
+    let ran = go(&mut page, &[], 30_000);
     assert_eq!(ran.outcome.end, End::Bottom);
     let picture = ran.outcome.picture.expect("a picture");
     assert_eq!(picture.size.h, 2000);
@@ -665,7 +691,7 @@ fn an_app_that_answers_too_slowly_ends_the_run_with_the_joined_part() {
     let now = clock();
     let mut page = Fake::new(3000, &now, 3);
     page.silent_from = Some(now.get() + Duration::from_millis(2500));
-    let ran = go(&mut page, &[], true, 30_000);
+    let ran = go(&mut page, &[], 30_000);
     assert_eq!(ran.outcome.says, Some(TOO_SLOW));
     let picture = ran.outcome.picture.expect("the joined part");
     let height = picture.size.h as usize;
@@ -682,7 +708,7 @@ fn an_app_that_never_answers_in_time_keeps_nothing() {
     let now = clock();
     let mut page = Fake::new(3000, &now, 3);
     page.silent_from = Some(now.get());
-    let ran = go(&mut page, &[], true, 30_000);
+    let ran = go(&mut page, &[], 30_000);
     assert_eq!(ran.outcome.says, Some(TOO_SLOW_NOTHING));
     assert!(ran.outcome.picture.is_none());
 }
@@ -693,7 +719,7 @@ fn an_app_that_never_answers_in_time_keeps_nothing() {
 fn a_lock_or_a_changed_screen_ends_the_run_with_the_joined_part_and_says_so() {
     let now = clock();
     let mut page = Fake::new(3000, &now, 3);
-    let ran = go(&mut page, &[(2500, Control::Halt)], true, 30_000);
+    let ran = go(&mut page, &[(2500, Control::Halt)], 30_000);
     assert_eq!(ran.outcome.end, End::Done);
     assert_eq!(ran.outcome.says, Some(HALTED));
     let picture = ran.outcome.picture.expect("the joined part");
@@ -712,7 +738,7 @@ fn a_panic_in_the_run_still_ends_it_with_nothing_kept() {
     let now = clock();
     let mut page = Fake::new(3000, &now, 3);
     page.breaks_from = Some(now.get() + Duration::from_millis(1500));
-    let outcome = guarded(|| go(&mut page, &[], true, 30_000).outcome);
+    let outcome = guarded(|| go(&mut page, &[], 30_000).outcome);
     assert_eq!(outcome.says, Some(FAILED));
     assert!(outcome.picture.is_none());
 }
@@ -724,7 +750,7 @@ fn a_panic_in_the_run_still_ends_it_with_nothing_kept() {
 fn first_wheel_step_at() -> u64 {
     let now = clock();
     let mut dry = Fake::new(20_000, &now, 2010);
-    go(&mut dry, &[(3000, Control::Cancel)], true, 30_000);
+    go(&mut dry, &[(3000, Control::Cancel)], 30_000);
     dry.plans[0].0.as_millis() as u64
 }
 
@@ -738,41 +764,6 @@ fn picture_of(ran: Ran, page: &Fake) -> usize {
     height
 }
 
-/// F3. Auto pressed after the page has rested by hand, however long: Facet carries on. The
-/// wait for a still picture counted from the last time the page had moved, so after two
-/// and a quarter seconds of rest the run ended with "the page kept moving".
-#[test]
-fn auto_after_a_pause_of_any_length_carries_on() {
-    for idle in [1000, 2000, 2500, 5000] {
-        let now = clock();
-        let mut page = Fake::new(20_000, &now, 3);
-        page.user = vec![(now.get() + Duration::from_millis(3010), 60.0)];
-        let ran = go(
-            &mut page,
-            &[
-                (3000, Control::UserScrolled),
-                (3010 + idle, Control::ToggleAuto),
-                (3010 + idle + 4000, Control::Done),
-            ],
-            true,
-            30_000,
-        );
-        assert_eq!(
-            ran.outcome.end,
-            End::Done,
-            "Auto {idle} ms after the scroll"
-        );
-        assert_eq!(ran.outcome.says, None, "Auto {idle} ms after the scroll");
-        assert_eq!(ran.modes, [Mode::Auto, Mode::Hand, Mode::Auto]);
-        // Four more seconds of Facet's steps were joined after the button.
-        let height = picture_of(ran, &page);
-        assert!(
-            height > 3500,
-            "{height} rows, Auto {idle} ms after the scroll"
-        );
-    }
-}
-
 /// F10. Another program's window comes over the last rows as they come into view (a
 /// notification): the frame it got into is not looked at, the run waits for it to go, and
 /// the picture is the page.
@@ -781,7 +772,7 @@ fn a_window_over_the_last_step_is_waited_out_and_never_in_the_picture() {
     let now = clock();
     let mut page = Fake::new(2000, &now, 3);
     page.cover_at_end = Some(Duration::from_millis(600));
-    let ran = go(&mut page, &[], true, 30_000);
+    let ran = go(&mut page, &[], 30_000);
     assert_eq!(ran.outcome.end, End::Bottom);
     assert_eq!(ran.outcome.says, None);
     assert!(ran.events.is_empty(), "{:?}", ran.events);
@@ -799,160 +790,12 @@ fn a_window_that_stays_over_the_part_ends_the_run_with_what_it_has() {
     let now = clock();
     let mut page = Fake::new(2000, &now, 3);
     page.cover_at_end = Some(Duration::from_secs(600));
-    let ran = go(&mut page, &[], true, 30_000);
+    let ran = go(&mut page, &[], 30_000);
     assert_eq!(ran.outcome.end, End::Early(Why::Covered));
     assert_eq!(ran.outcome.says, Some(COVERED));
     assert_eq!(ran.events, [COVER_WAITING]);
     let height = picture_of(ran, &page);
     assert!((H..2000).contains(&height), "{height}");
-}
-
-/// F5. With wheel steps the user moves the page just after a notch has landed and before
-/// it was measured, then hands the page back. What was left of the notch used to be taken
-/// for its size (130 px back: forty notches at once).
-#[test]
-fn the_users_own_scroll_never_sets_the_size_of_a_notch() {
-    let sent = first_wheel_step_at();
-    for by in [-130.0, -100.0, 60.0] {
-        let now = clock();
-        let mut page = Fake::new(20_000, &now, 2010);
-        page.user = vec![(now.get() + Duration::from_millis(sent + 330), by)];
-        let ran = go(
-            &mut page,
-            &[
-                (sent + 325, Control::UserScrolled),
-                (sent + 1500, Control::ToggleAuto),
-                (sent + 9000, Control::Done),
-            ],
-            true,
-            30_000,
-        );
-        assert_eq!(ran.outcome.end, End::Done, "the user moved {by}");
-        assert!(
-            page.plans
-                .iter()
-                .all(|p| matches!(p.1, Plan::Wheel(n) if n.abs() <= 3)),
-            "the user moved {by}: {:?}",
-            page.plans
-        );
-        assert!(!ran.events.iter().any(|line| line == NO_ROUTE));
-        assert!(picture_of(ran, &page) > 2 * H, "the user moved {by}");
-    }
-}
-
-/// F5, F6. The user takes the page while a notch is still under way, scrolls back up or
-/// too far down and back, and hands it back: Facet carries on either way.
-#[test]
-fn taking_over_during_a_wheel_step_and_handing_back_carries_on() {
-    let sent = first_wheel_step_at();
-    for by in [-130.0, 400.0] {
-        let now = clock();
-        let mut page = Fake::new(20_000, &now, 2010);
-        let at = |ms: u64| now.get() + Duration::from_millis(ms);
-        page.user = vec![(at(sent + 225), by)];
-        if by > 0.0 {
-            // Too far; back to where it lines up again.
-            page.user.push((at(sent + 1500), -300.0));
-        }
-        let ran = go(
-            &mut page,
-            &[
-                (sent + 222, Control::UserScrolled),
-                (
-                    sent + if by > 0.0 { 2900 } else { 1800 },
-                    Control::ToggleAuto,
-                ),
-                (sent + 9000, Control::Done),
-            ],
-            true,
-            30_000,
-        );
-        assert_eq!(ran.outcome.end, End::Done, "the user moved {by}");
-        assert!(!ran.events.iter().any(|line| line == NO_ROUTE));
-        assert!(picture_of(ran, &page) > 2 * H, "the user moved {by}");
-    }
-}
-
-/// F6, F7. The user looks more than a screen away and presses Auto: Facet goes back to the
-/// last joined part and carries on from there (the step back used to be refused for being
-/// longer than a frame). Further down the place is lost until someone goes back, and the
-/// bar says so; further up nothing is lost and nothing is said.
-#[test]
-fn auto_from_more_than_a_screen_away_goes_back_to_the_last_joined_part() {
-    for by in [700.0, -700.0] {
-        let now = clock();
-        let mut page = Fake::new(20_000, &now, 3);
-        // After the step that was under way has landed and been joined by hand.
-        page.user = vec![(now.get() + Duration::from_millis(5500), by)];
-        let ran = go(
-            &mut page,
-            &[
-                (5000, Control::UserScrolled),
-                (7000, Control::ToggleAuto),
-                (12_000, Control::Done),
-            ],
-            true,
-            30_000,
-        );
-        assert_eq!(ran.outcome.end, End::Done, "after {by}");
-        assert_eq!(ran.outcome.says, None, "after {by}");
-        assert_eq!(
-            ran.events.iter().any(|line| line == HAND_LOST),
-            by > 0.0,
-            "after {by}: {:?}",
-            ran.events
-        );
-        assert_eq!(ran.modes.contains(&Mode::Waiting), by > 0.0, "after {by}");
-        assert!(picture_of(ran, &page) > 4500, "after {by}");
-    }
-}
-
-/// F6, F7 with wheel steps: the user looks a little further up and presses Auto. Whole
-/// notches coming back down stop short of the last joined part, which used to count as
-/// lost; now the next notch passes it and joins.
-#[test]
-fn auto_from_above_with_wheel_steps_carries_on() {
-    for by in [-60.0, -200.0] {
-        let now = clock();
-        let mut page = Fake::new(20_000, &now, 2010);
-        page.user = vec![(now.get() + Duration::from_millis(6500), by)];
-        let ran = go(
-            &mut page,
-            &[
-                (6000, Control::UserScrolled),
-                (7200, Control::ToggleAuto),
-                (15_000, Control::Done),
-            ],
-            true,
-            30_000,
-        );
-        assert_eq!(ran.outcome.end, End::Done, "after {by}");
-        assert!(ran.events.is_empty(), "after {by}: {:?}", ran.events);
-        assert_eq!(ran.modes, [Mode::Auto, Mode::Hand, Mode::Auto]);
-        assert!(picture_of(ran, &page) > 2500, "after {by}");
-    }
-}
-
-/// F7. Scrolling up by hand, a little or far, is not "lost": nothing is said, the bar
-/// stays on "by hand", and the picture keeps what it had.
-#[test]
-fn scrolling_up_by_hand_is_never_lost() {
-    for by in [-40.0, -200.0, -700.0] {
-        let now = clock();
-        let mut page = Fake::new(20_000, &now, 3);
-        // After the step that was under way has landed and been joined by hand.
-        page.user = vec![(now.get() + Duration::from_millis(3500), by)];
-        let ran = go(
-            &mut page,
-            &[(3000, Control::UserScrolled), (6000, Control::Done)],
-            true,
-            30_000,
-        );
-        assert_eq!(ran.outcome.end, End::Done, "{by} px");
-        assert!(ran.events.is_empty(), "{by} px: {:?}", ran.events);
-        assert_eq!(ran.modes, [Mode::Auto, Mode::Hand], "{by} px");
-        assert!(picture_of(ran, &page) > 1000, "{by} px");
-    }
 }
 
 /// With the exact route held for two seconds inside UI Automation, nothing Facet asked for
@@ -967,10 +810,9 @@ fn nothing_facet_asked_for_moves_the_page_after_the_user_took_it() {
     let ran = go(
         &mut page,
         &[(690, Control::UserScrolled), (5000, Control::Done)],
-        true,
         30_000,
     );
-    assert_eq!(ran.outcome.end, End::Done);
+    assert_eq!(ran.outcome.end, End::Early(Why::UserScrolled));
     assert!(
         page.plans
             .iter()
@@ -978,9 +820,7 @@ fn nothing_facet_asked_for_moves_the_page_after_the_user_took_it() {
         "{:?}",
         page.plans
     );
-    // The page is where the user's two scrolls left it, and all of that is in the picture.
-    let height = page.position as usize + H;
-    assert_eq!(picture_of(ran, &page), height);
+    assert!(picture_of(ran, &page) >= H);
 }
 
 /// A part that can no longer be read (its window closed) says that, not that the page
@@ -990,7 +830,7 @@ fn a_part_that_can_no_longer_be_read_says_so_and_keeps_the_joined_part() {
     let now = clock();
     let mut page = Fake::new(3000, &now, 3);
     page.gone_from = Some(now.get() + Duration::from_millis(2500));
-    let ran = go(&mut page, &[], true, 30_000);
+    let ran = go(&mut page, &[], 30_000);
     assert_eq!(ran.outcome.says, Some(GONE));
     let height = picture_of(ran, &page);
     assert!(height > H && height < 3000, "{height}");
@@ -1039,7 +879,7 @@ fn a_window_over_the_part_at_any_moment_never_ends_the_run() {
                 let mut page = Fake::new(3000, &now, route);
                 page.cover_since = Some(now.get() + Duration::from_millis(comes));
                 page.cover_at_end = Some(Duration::from_millis(stays));
-                let ran = go(&mut page, &[], true, 30_000);
+                let ran = go(&mut page, &[], 30_000);
                 let case = format!("route {route}, a window from {comes} ms for {stays} ms");
                 assert_eq!(ran.outcome.end, End::Bottom, "{case}");
                 assert_eq!(ran.outcome.says, None, "{case}");
@@ -1049,107 +889,17 @@ fn a_window_over_the_part_at_any_moment_never_ends_the_run() {
     }
 }
 
-/// S3. With wheel steps the user goes far down, before or after a notch's size is known,
-/// and presses Auto: Facet goes back in as many moves as it takes (one notch at a time
-/// while the size is unknown, forty at most in one move) and carries on. It used to send
-/// one move back and end with "Couldn't line up the next part".
 #[test]
-fn auto_from_far_below_with_wheel_steps_goes_back_in_as_many_moves_as_it_takes() {
-    let sent = first_wheel_step_at();
-    for (over, by) in [(sent + 325, 2000.0), (6000, 2000.0), (6000, 7000.0)] {
-        let now = clock();
-        let mut page = Fake::new(20_000, &now, 2010);
-        page.user = vec![(now.get() + Duration::from_millis(over + 500), by)];
-        let ran = go(
-            &mut page,
-            &[
-                (over, Control::UserScrolled),
-                (over + 2500, Control::ToggleAuto),
-                (over + 40_000, Control::Done),
-            ],
-            true,
-            30_000,
-        );
-        let case = format!("{by} px down, taken over at {over} ms");
-        assert!(
-            matches!(ran.outcome.end, End::Done | End::Bottom),
-            "{case}: {:?}",
-            ran.outcome.end
-        );
-        assert_eq!(ran.outcome.says, None, "{case}");
-        // Lost while the user was too far down, and back to Facet scrolling after that.
-        assert_eq!(
-            ran.modes.last(),
-            Some(&Mode::Auto),
-            "{case}: {:?}",
-            ran.modes
-        );
-        assert!(picture_of(ran, &page) > 5000, "{case}");
-    }
-}
-
-/// S4. An app that takes wheel messages and does nothing with them. Facet asks twice, then
-/// says that it cannot scroll this part and leaves the page to the user: the run goes on
-/// by hand and ends when the user says so. Pressed at the page's end after going there by
-/// hand, Auto cannot bring the page back either, and that is not "the bottom": the picture
-/// does not reach it. (Before: the run ended with "The page stopped moving", and in the
-/// second case as complete, with 300 of 3,000 rows and no line.)
-#[test]
-fn a_page_that_ignores_wheel_messages_is_handed_to_the_user() {
+fn a_page_that_ignores_wheel_messages_stops_with_the_first_view() {
     let now = clock();
     let mut page = Fake::new(3000, &now, 2010);
     page.per_notch = 0.0;
-    let ran = go(&mut page, &[(60_000, Control::Done)], true, 30_000);
-    assert_eq!(ran.outcome.end, End::Done);
-    assert_eq!(ran.events, [NO_ROUTE]);
-    assert_eq!(ran.modes, [Mode::Auto, Mode::Hand]);
+    let ran = go(&mut page, &[(60_000, Control::Done)], 30_000);
+    assert_eq!(ran.outcome.end, End::Early(Why::CannotScroll));
+    assert_eq!(ran.outcome.says, Some(NO_ROUTE));
+    assert_eq!(page.plans.len(), 2);
+    assert!(ran.events.is_empty());
     assert_eq!(picture_of(ran, &page), H);
-
-    let now = clock();
-    let mut page = Fake::new(3000, &now, 2010);
-    page.per_notch = 0.0;
-    page.user = vec![(now.get() + Duration::from_millis(1200), 5000.0)];
-    let ran = go(
-        &mut page,
-        &[
-            (900, Control::UserScrolled),
-            (3500, Control::ToggleAuto),
-            (60_000, Control::Done),
-        ],
-        true,
-        30_000,
-    );
-    assert_eq!(
-        ran.outcome.end,
-        End::Done,
-        "not the bottom: the picture ends at 300"
-    );
-    // Too far down by hand; Facet cannot bring the page back and says so; and the view is
-    // still too far down, which the bar says again.
-    assert_eq!(ran.events, [HAND_LOST, NO_ROUTE, HAND_LOST]);
-    assert_eq!(ran.modes.last(), Some(&Mode::Waiting));
-    assert_eq!(picture_of(ran, &page), H);
-}
-
-/// By hand a cover never ends the run: the pointer is the user's, and what the page shows
-/// under it (a link's address bubble) goes when they move it. The run says what it waits
-/// for and waits until the user ends it.
-#[test]
-fn by_hand_a_cover_is_waited_out_however_long_it_stays() {
-    let now = clock();
-    let mut page = Fake::new(3000, &now, 3);
-    page.cover_since = Some(now.get() + Duration::from_millis(1500));
-    page.cover_at_end = Some(Duration::from_secs(600));
-    let ran = go(
-        &mut page,
-        &[(1000, Control::UserScrolled), (30_000, Control::Done)],
-        true,
-        30_000,
-    );
-    assert_eq!(ran.outcome.end, End::Done);
-    assert_eq!(ran.events, [COVER_WAITING]);
-    assert_eq!(ran.modes, [Mode::Auto, Mode::Hand]);
-    assert!(picture_of(ran, &page) > H);
 }
 
 /// A window that lies over the part from the start and stays: nothing is captured, and the
@@ -1160,25 +910,24 @@ fn a_window_over_the_part_from_the_start_says_why_nothing_was_captured() {
     let mut page = Fake::new(2000, &now, 3);
     page.cover_since = Some(now.get());
     page.cover_at_end = Some(Duration::from_secs(600));
-    let ran = go(&mut page, &[], true, 30_000);
+    let ran = go(&mut page, &[], 30_000);
     assert_eq!(ran.outcome.end, End::Early(Why::Covered));
     assert_eq!(ran.outcome.says, Some(COVERED_NOTHING));
     assert!(ran.outcome.picture.is_none());
     assert!(page.plans.is_empty());
 }
 
-/// A page on which something never stands still, from the first frame on: nothing is
-/// captured, and the line says why.
+/// A page on which something never stands still, from the first frame on: every view gets
+/// its time and is then joined as it is, to the bottom.
 #[test]
-fn a_page_that_never_stands_still_says_so() {
+fn a_page_that_never_stands_still_is_captured_as_it_is() {
     let now = clock();
     let mut page = Fake::new(2000, &now, 3);
     page.restless = true;
-    let ran = go(&mut page, &[], true, 30_000);
-    assert_eq!(ran.outcome.end, End::Early(Why::Unsettled));
-    assert_eq!(ran.outcome.says, Some(UNSETTLED_NOTHING));
-    assert!(ran.outcome.picture.is_none());
-    assert!(page.plans.is_empty(), "the page was moved");
+    let ran = go(&mut page, &[], 30_000);
+    assert_eq!(ran.outcome.end, End::Bottom);
+    assert_eq!(ran.outcome.says, None);
+    assert_eq!(ran.outcome.picture.expect("a picture").size.h, 2000);
 }
 
 /// A part taller than the maximum height is not refused: its first screen is the picture,
@@ -1187,25 +936,25 @@ fn a_page_that_never_stands_still_says_so() {
 fn a_part_taller_than_the_maximum_gives_its_first_screen() {
     let now = clock();
     let mut page = Fake::new(2000, &now, 3);
-    let ran = go(&mut page, &[], true, 200);
+    let ran = go(&mut page, &[], 200);
     assert_eq!(ran.outcome.end, End::Limit);
     assert_eq!(ran.outcome.says, Some(AT_LIMIT));
     assert_eq!(picture_of(ran, &page), H);
 }
 
-/// Done while a picture that just came into view is still blank: the stitcher holds its
-/// rows back, the picture ends above it, and the run says that something was left out.
+/// Done while a picture that just came into view is still blank: what was joined stays,
+/// the blank picture too.
 #[test]
-fn rows_held_back_at_the_end_are_said() {
+fn done_while_a_picture_is_blank_keeps_what_was_joined() {
     let now = clock();
     let mut page = Fake::new(2000, &now, 3);
     page.solid(500, 550);
     // It shows whole from the third frame (rows 300 to 600), about three quarters of a
     // second in, and is waited for from then.
-    let ran = go(&mut page, &[(1500, Control::Done)], true, 30_000);
+    let ran = go(&mut page, &[(1500, Control::Done)], 30_000);
     assert_eq!(ran.outcome.end, End::Done);
-    assert_eq!(ran.outcome.says, Some(HELD_BACK));
-    assert_eq!(picture_of(ran, &page), 500);
+    assert_eq!(ran.outcome.says, None);
+    assert!(picture_of(ran, &page) >= 550);
 }
 
 /// F4. A picture of one flat colour (or one that never loads), in the middle of the page or
@@ -1219,7 +968,7 @@ fn a_picture_that_stays_blank_does_not_end_the_run() {
         let now = clock();
         let mut page = Fake::new(2000, &now, 3);
         page.solid(a, b);
-        let ran = go(&mut page, &[], true, 30_000);
+        let ran = go(&mut page, &[], 30_000);
         assert_eq!(ran.outcome.end, End::Bottom, "a blank picture at {a}");
         assert_eq!(ran.outcome.says, None, "a blank picture at {a}");
         assert_eq!(picture_of(ran, &page), 2000, "a blank picture at {a}");
@@ -1309,11 +1058,10 @@ fn a_key_that_changes_the_wheel_is_waited_out_however_long_it_is_held() {
     let held = now.get() + Duration::from_millis(1500);
     page.ctrl = Some((held, held + Duration::from_secs(20)));
     // Done only for a run that would otherwise wait for the user for ever.
-    let ran = go(&mut page, &[(90_000, Control::Done)], true, 30_000);
+    let ran = go(&mut page, &[(90_000, Control::Done)], 30_000);
     assert_eq!(ran.outcome.end, End::Bottom);
     assert_eq!(ran.outcome.says, None);
     assert_eq!(ran.events, [KEY_WAITING]);
-    assert_eq!(ran.modes, [Mode::Auto], "the page stays Facet's to scroll");
     assert_eq!(picture_of(ran, &page), 2000);
 }
 
@@ -1328,14 +1076,8 @@ fn a_step_that_stalls_part_of_the_way_is_waited_for() {
         let now = clock();
         let mut page = Fake::new(2000, &now, 2000);
         page.stall = Some((step, Duration::from_millis(700)));
-        // Done only for a run that would otherwise wait for the user for ever.
-        let ran = go(&mut page, &[(90_000, Control::Done)], true, 30_000);
+        let ran = go(&mut page, &[(90_000, Control::Done)], 30_000);
         assert_eq!(ran.outcome.end, End::Bottom, "step {step}");
-        assert_eq!(
-            ran.modes,
-            [Mode::Auto],
-            "step {step}: nobody took the page over"
-        );
         assert!(ran.events.is_empty(), "step {step}: {:?}", ran.events);
         assert_eq!(picture_of(ran, &page), 2000, "step {step}");
     }
@@ -1351,9 +1093,8 @@ fn an_app_that_answers_nothing_for_a_moment_is_waited_for() {
         let mut page = Fake::new(2000, &now, 2000);
         let at = now.get() + Duration::from_millis(from);
         page.silent = Some((at, at + Duration::from_millis(1200)));
-        let ran = go(&mut page, &[(90_000, Control::Done)], true, 30_000);
+        let ran = go(&mut page, &[(90_000, Control::Done)], 30_000);
         assert_eq!(ran.outcome.end, End::Bottom, "silent from {from} ms");
-        assert_eq!(ran.modes, [Mode::Auto], "silent from {from} ms");
         assert_eq!(picture_of(ran, &page), 2000, "silent from {from} ms");
     }
 }
@@ -1367,8 +1108,135 @@ fn a_report_that_reaches_the_end_after_the_picture_did_ends_at_the_bottom() {
         let now = clock();
         let mut page = Fake::new(2000, &now, 2000);
         page.late_end = Duration::from_millis(late);
-        let ran = go(&mut page, &[(90_000, Control::Done)], true, 30_000);
+        let ran = go(&mut page, &[(90_000, Control::Done)], 30_000);
         assert_eq!(ran.outcome.end, End::Bottom, "{late} ms late");
         assert_eq!(picture_of(ran, &page), 2000, "{late} ms late");
     }
 }
+
+/// Question 5: in Auto mode, if late pictures load at the last joined view right before the
+/// next step (making it lose the place and step back to the frontier), renewing the view at
+/// the frontier lets Auto recover and reach the bottom instead of stopping early.
+#[test]
+fn auto_recovers_when_late_pictures_load_at_the_last_view() {
+    let now = clock();
+    let start = now.get();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut page = Fake::new(1200, &now, 2010);
+    // View 0 settles around ~250 ms; at 320 ms (right as Auto moves to step 1), rows 130..295
+    // finish loading. Step 1 (at 133) compares against grey view 0 -> Lost -> Auto steps back
+    // to 0, renews view 0, and continues to the bottom.
+    page.late_load = vec![(at(320), 130, 295)];
+    let ran = go(&mut page, &[(60_000, Control::Done)], 30_000);
+    assert_eq!(
+        ran.outcome.end,
+        End::Bottom,
+        "Auto stopped early: {:?} {:?}",
+        ran.outcome.end,
+        ran.outcome.says
+    );
+    let pic = ran.outcome.picture.expect("a picture");
+    assert_eq!(pic.size.h, 1200);
+}
+
+/// Finding 4: if the window shrinks, grows, or moves during a run, the run
+/// stops promptly with `CHANGED`, keeps only the clean rows joined before the change, and
+/// never leaks foreign pixels into the picture.
+#[test]
+fn a_window_that_shrinks_or_moves_ends_the_run_cleanly() {
+    let base = Rect {
+        left: 100,
+        top: 200,
+        right: 100 + W as i32,
+        bottom: 200 + H as i32,
+    };
+    let cases = [
+        (
+            "shrink-auto",
+            Rect {
+                bottom: base.bottom - 60,
+                ..base
+            },
+        ),
+        (
+            "move-down-auto",
+            Rect {
+                top: base.top + 60,
+                bottom: base.bottom + 60,
+                ..base
+            },
+        ),
+        (
+            "grow-auto",
+            Rect {
+                bottom: base.bottom + 60,
+                ..base
+            },
+        ),
+    ];
+    for (name, shifted) in cases {
+        let now = clock();
+        let start = now.get();
+        let mut page = Fake::new(3000, &now, 3);
+        page.rect_shift = Some((start + Duration::from_millis(1200), shifted));
+        let ran = go(&mut page, &[(15_000, Control::Done)], 30_000);
+        assert_eq!(
+            ran.outcome.end,
+            End::Early(Why::Changed),
+            "{name}: expected Early(Changed), got {:?} (took {:?})",
+            ran.outcome.end,
+            ran.took
+        );
+        assert_eq!(ran.outcome.says, Some(CHANGED), "{name}");
+        assert!(
+            ran.took < Duration::from_secs(5),
+            "{name}: hung for {:?}",
+            ran.took
+        );
+        let pic = ran.outcome.picture.expect("kept part");
+        let h = pic.size.h as usize;
+        assert!(
+            pic.bgra == page.expected(h),
+            "{name}: foreign or wrong rows leaked into picture"
+        );
+    }
+}
+
+/// Endless feed in Auto: standing at what was the end of the page while the next batch loads
+/// strictly BELOW the view (same position, same pixels, longer extent) must accept the view
+/// and keep scrolling to the new bottom instead of ending early with `Why::Lost`.
+#[test]
+fn auto_continues_when_endless_feed_grows_below_the_view() {
+    let now = clock();
+    let mut all = rows(1200);
+    let extra = all.split_off(600);
+    let mut page = Fake::new(600, &now, 2010);
+    page.rows = all;
+    // Trigger 220 ms after Auto reaches the initial bottom (pos = 300): plain-text Auto joins
+    // pos = 300 around ~160 ms and stands in Wait::Bottom when the next batch arrives.
+    page.grow_below = Some(GrowBelow {
+        trigger: 299.5,
+        delay: Duration::from_millis(220),
+        since: None,
+        extra,
+    });
+    let ran = go(&mut page, &[(60_000, Control::Done)], 30_000);
+    assert_eq!(page.rows.len(), 1200, "feed must have grown during the run");
+    assert_eq!(
+        ran.outcome.end,
+        End::Bottom,
+        "Auto stopped early when feed grew below: {:?} {:?}",
+        ran.outcome.end,
+        ran.outcome.says
+    );
+    assert_eq!(ran.outcome.says, None);
+    let pic = ran.outcome.picture.expect("a picture");
+    assert_eq!(pic.size.h, 1200, "expected full 1200 rows after growth");
+    assert_eq!(pic.bgra, page.expected(1200));
+}
+
+mod changes;
+mod feeds;
+mod late;
+mod real;
+mod vanish;

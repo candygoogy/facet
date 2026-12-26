@@ -1065,9 +1065,10 @@ fn collect_steps(
             next.report.parts.iter().filter(|p| p.media).count(),
             npos - pos
         );
-        if result == Step::Lost {
+        if matches!(result, Step::Lost | Step::Wait) {
             // Policy step 4: reread and resubmit a settled frame once.
             if let Some(again) = s.settle(st, Instant::now(), &mut trace)? {
+                st.stood(snip_stitch::Stood::Long);
                 result = st.push(&again.frame, again.report.guide(crop));
                 next = again;
                 let _ = writeln!(log, "  resubmitted -> {result:?}");
@@ -1078,7 +1079,7 @@ fn collect_steps(
         }
         match result {
             Step::Accepted(_) => {}
-            Step::Lost => {
+            Step::Lost | Step::Wait => {
                 outcome = format!("stop: lost at frame {frame_no}");
                 break;
             }

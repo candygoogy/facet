@@ -104,7 +104,8 @@ impl ScrollReport {
         let extent = self.extent()?;
         (0.0..=100.0)
             .contains(&self.percent)
-            .then(|| extent * self.percent / 100.0)
+            // For some page heights 100 percent comes out a last digit past the end.
+            .then(|| (extent * self.percent / 100.0).min(extent))
     }
 
     /// The percent that brings this physical position to the top of the view.
@@ -182,10 +183,14 @@ pub struct ScrollOwner {
     pub id: u64,
     /// Process that shows the part.
     pub pid: u32,
-    /// Client area, on screen, of that process's window under the picked point. The part's
-    /// bounds are cut to it: above 100% Edge reports one more row at the bottom than the page
-    /// draws, and that row is its window edge, which never scrolls.
+    /// Client area, on screen, of that process's window under the picked point at start.
+    /// The part's bounds are cut to the window's live client area (falling back to this):
+    /// above 100% Edge reports one more row at the bottom than the page draws, and that row
+    /// is its window edge, which never scrolls.
     pub clip: Option<Rect>,
+    /// Window handle for live client-area queries so growing or moving the window is never
+    /// masked by the startup `clip`.
+    hwnd: Option<isize>,
 }
 
 /// A UI Automation client for scroll reports. Made once on a worker thread inside COM's
@@ -244,35 +249,102 @@ impl ScrollReader {
 
     /// The innermost part under `point` (physical screen pixels) that scrolls vertically: the
     /// one the wheel would move. `None` when nothing there offers the Scroll pattern.
+    ///
+    /// Uses the raw UIA tree so scroll boxes that cannot take focus (`overflow-y: auto` without
+    /// `tabindex=0`, where Chromium sets `IsControlElement = false`) are found both when
+    /// walking up from a child element and when `ElementFromPoint` skips the non-control box
+    /// and lands on its ancestor `Document`.
     pub fn owner_at(&self, point: Point) -> Option<ScrollOwner> {
+        const MAX_DESCENDANTS: usize = 256;
         // SAFETY: plain COM calls on the thread that made the client.
         unsafe {
-            let mut element = self.uia.ElementFromPoint(POINT {
-                x: point.x,
-                y: point.y,
-            });
-            let walker = self.uia.ControlViewWalker().ok()?;
+            let start = self
+                .uia
+                .ElementFromPoint(POINT {
+                    x: point.x,
+                    y: point.y,
+                })
+                .ok()?;
+            let walker = self.uia.RawViewWalker().ok()?;
+            // 1. Walk up through the raw tree (finds non-control scrollable ancestors too).
+            let mut cur = Ok(start.clone());
             for _ in 0..MAX_ANCESTORS {
-                let e = element.ok()?;
-                if let Ok(scroll) =
-                    e.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
-                    && scroll
-                        .CurrentVerticallyScrollable()
-                        .is_ok_and(|b| b.as_bool())
-                {
-                    let id = e.GetRuntimeId().ok().map(runtime_hash)?;
-                    let pid = e.CurrentProcessId().ok()? as u32;
-                    return Some(ScrollOwner {
-                        element: e,
-                        scroll,
-                        id,
-                        pid,
-                        clip: client_on_screen(point, pid),
-                    });
+                let Ok(e) = cur else { break };
+                if let Some(owner) = self.scrollable_owner(e.clone(), point) {
+                    return Some(owner);
                 }
-                element = walker.GetParentElement(&e);
+                cur = walker.GetParentElement(&e);
             }
-            None
+            // 2. If `ElementFromPoint` skipped a non-control scroll box and landed on its
+            // ancestor (e.g. `Document`), walk down the raw tree into children covering
+            // `point` to find the innermost vertically scrollable box.
+            let mut deepest: Option<ScrollOwner> = None;
+            let mut stack = vec![start];
+            let mut visits = 0usize;
+            while let Some(parent) = stack.pop() {
+                if visits >= MAX_DESCENDANTS {
+                    break;
+                }
+                let Ok(mut child) = walker.GetFirstChildElement(&parent) else {
+                    continue;
+                };
+                while visits < MAX_DESCENDANTS {
+                    visits += 1;
+                    let offscreen = child.CurrentIsOffscreen().is_ok_and(|b| b.as_bool());
+                    let contains = !offscreen
+                        && child.CurrentBoundingRectangle().is_ok_and(|r| {
+                            point.x >= r.left
+                                && point.x < r.right
+                                && point.y >= r.top
+                                && point.y < r.bottom
+                        });
+                    if contains {
+                        if let Some(owner) = self.scrollable_owner(child.clone(), point) {
+                            deepest = Some(owner);
+                        }
+                        stack.push(child.clone());
+                    }
+                    match walker.GetNextSiblingElement(&child) {
+                        Ok(next) => child = next,
+                        Err(_) => break,
+                    }
+                }
+            }
+            deepest
+        }
+    }
+
+    /// Returns `Some(ScrollOwner)` if `e` exposes a vertically scrollable `ScrollPattern`.
+    ///
+    /// # Safety
+    /// Call on the thread that made the client.
+    unsafe fn scrollable_owner(
+        &self,
+        e: IUIAutomationElement,
+        point: Point,
+    ) -> Option<ScrollOwner> {
+        // SAFETY: plain COM calls on the thread that made the client.
+        unsafe {
+            let scroll = e
+                .GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                .ok()?;
+            if !scroll
+                .CurrentVerticallyScrollable()
+                .is_ok_and(|b| b.as_bool())
+            {
+                return None;
+            }
+            let id = e.GetRuntimeId().ok().map(runtime_hash)?;
+            let pid = e.CurrentProcessId().ok()? as u32;
+            let (hwnd, clip) = window_client_at(point, pid);
+            Some(ScrollOwner {
+                element: e,
+                scroll,
+                id,
+                pid,
+                clip,
+                hwnd,
+            })
         }
     }
 
@@ -313,7 +385,11 @@ impl ScrollReader {
             right: rect.right,
             bottom: rect.bottom,
         };
-        let rect = owner.clip.and_then(|c| rect.intersect(&c)).unwrap_or(rect);
+        let live_clip = owner
+            .hwnd
+            .and_then(|h| client_rect_of(HWND(h as *mut _), owner.pid))
+            .or(owner.clip);
+        let rect = live_clip.and_then(|c| rect.intersect(&c)).unwrap_or(rect);
         let (parts, truncated) = walk(&root, rect, deadline)?;
         if Instant::now() >= deadline {
             return Err(ReportError::TimedOut);
@@ -372,14 +448,26 @@ fn sideways_for(read: Option<f64>) -> f64 {
         .unwrap_or(NO_SCROLL)
 }
 
-/// The client area, on screen, of the window under `point` when `pid` owns it.
-fn client_on_screen(point: Point, pid: u32) -> Option<Rect> {
-    // SAFETY: plain window queries; a window that closes in between makes them fail.
-    unsafe {
-        let hwnd: HWND = WindowFromPoint(POINT {
+/// The handle and client area, on screen, of the window under `point` when `pid` owns it.
+fn window_client_at(point: Point, pid: u32) -> (Option<isize>, Option<Rect>) {
+    // SAFETY: plain window query; a window that closes in between makes it fail.
+    let hwnd: HWND = unsafe {
+        WindowFromPoint(POINT {
             x: point.x,
             y: point.y,
-        });
+        })
+    };
+    if hwnd.is_invalid() {
+        return (None, None);
+    }
+    let clip = client_rect_of(hwnd, pid);
+    (clip.map(|_| hwnd.0 as isize), clip)
+}
+
+/// The live client area, on screen, of `hwnd` when `pid` still owns it.
+fn client_rect_of(hwnd: HWND, pid: u32) -> Option<Rect> {
+    // SAFETY: plain window queries; a window that closes in between makes them fail.
+    unsafe {
         if hwnd.is_invalid() {
             return None;
         }
@@ -620,6 +708,17 @@ mod tests {
         assert_eq!(report(50.0, 100.0).extent(), None);
         assert_eq!(report(50.0, 0.0).extent(), None);
         assert_eq!(report(101.0, 25.0).position(), None);
+    }
+
+    #[test]
+    fn the_end_of_a_page_is_never_past_its_end() {
+        for total in 901..3000 {
+            let end = report(100.0, 900.0 / f64::from(total) * 100.0);
+            assert!(
+                end.position().unwrap() <= end.extent().unwrap(),
+                "{total} rows"
+            );
+        }
     }
 
     #[test]

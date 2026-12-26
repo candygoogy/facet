@@ -194,11 +194,8 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::RecStop => ("Stop recording", '\u{EE95}'),
         // `DiscardRecordingButtonToolTip`; Delete, as Discard screenshot.
         ControlId::RecDiscard => ("Discard recording", '\u{E74D}'),
-        // The scroll bar (Facet's own). Its slot is not a button; `scroll_bar` gives Auto
-        // its other face while the user scrolls; Done is an accent button as Stop, its
-        // label "Done" (CheckMark).
+        // The scroll bar's height slot is not a button. Done uses the CheckMark glyph.
         ControlId::ScrollHeight => ("", '\u{0}'),
-        ControlId::ScrollAuto => ("Pause scrolling", PAUSE_GLYPH),
         ControlId::ScrollDone => ("Done (Enter)", '\u{E73E}'),
         // `UnmutedSystemAudioButtonLabel`; Volume. `record_bar` gives the muted face.
         ControlId::RecSystemSound => ("Mute system audio", '\u{E767}'),
