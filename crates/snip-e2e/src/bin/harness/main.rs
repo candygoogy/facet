@@ -1452,7 +1452,8 @@ fn run_pointer_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
     let freeze = &["overlay freeze monitor=", "pointer_drawn_here=true"];
     let freezes_before = ctx.log.mark();
     let p = ctx.primary().bounds;
-    let cursor = (p.left + 100, p.top + 100);
+    // Room for the pointer's part inside the selection up to 300 % (124 px every way).
+    let cursor = (p.left + 160, p.top + 160);
     trigger_at(ctx, pid, true, cursor)?;
     let sel = Rect {
         left: p.left + 20,
@@ -2256,9 +2257,15 @@ fn reach_editor(ctx: &Ctx, h: isize) -> Result<(), String> {
             return Err("the editor could not be raised".to_owned());
         }
     }
-    let after = sys::window_at(x, y);
-    if after != h {
-        return Err(format!("{} covers the editor", under(after)));
+    // The editor may still be in the middle of showing itself: the raise counts once it is
+    // done with that.
+    let raised = Instant::now();
+    if !sys::wait_for(wait::LIMIT, || sys::window_at(x, y) == h) {
+        return Err(format!("{} covers the editor", under(sys::window_at(x, y))));
+    }
+    if before != h {
+        let ms = raised.elapsed().as_secs_f64() * 1000.0;
+        println!("     on top {ms:.0} ms after the raise");
     }
     Ok(())
 }
