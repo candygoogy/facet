@@ -47,7 +47,8 @@ pub(crate) const ALIGN: u32 = 1024;
 /// How far apart tiles start along a side that is cut: four times [`ALIGN`]. A tile is
 /// made the first time it is drawn ([`super::Renderer::image_of`]); one of 4096 rows of a
 /// 3840-pixel-wide picture (64 MB) takes about 6 ms to make, so a painting that shows one
-/// not made yet waits that long, unless [`super::Image::prepare_row`] started it (measured: a tile of 15,360 rows took 24 ms, all of a 3840 x 30,000 picture 32 ms
+/// not made yet waits that long, unless [`super::Image::prepare_row`] started it
+/// (measured: a tile of 15,360 rows took 24 ms, all of a 3840 x 30,000 picture 32 ms
 /// before its first frame). The overlaps add 3 % to the picture's memory on the card.
 pub(crate) const STEP: u32 = 4 * ALIGN;
 
@@ -199,19 +200,24 @@ impl Tiles {
 
 impl super::Image {
     /// Starts making the tile that draws picture row `y` on a thread, for a shared picture
-    /// one tile across; nothing while another is on its way or when it is made already. The
-    /// painting that needs it waits for it, and makes any other tile, or one the thread
-    /// could not make, itself: what is painted is the same either way.
+    /// one tile across; nothing when it is made already or on its way. The painting that
+    /// needs it waits for it, and makes any other tile, or one the thread could not make,
+    /// itself: what is painted is the same either way.
+    ///
+    /// Never two at a time: a tile made ahead waits for the painting that needs it, until
+    /// another is asked for, which takes its place once its thread is done (nothing before).
     pub fn prepare_row(&self, y: u32) {
         let Some(tiles) = &self.tiles else { return };
-        if tiles.cols.len() != 1 || tiles.pending.borrow().is_some() {
+        if tiles.cols.len() != 1 {
             return;
         }
         let j = tiles.rows.partition_point(|r| r.core.1 <= y);
         let Some(&row) = tiles.rows.get(j) else {
             return;
         };
-        if tiles.bitmaps.borrow()[j].is_some() {
+        let waits = |job: &Upload| job.row == j || !job.task.is_finished();
+        if tiles.bitmaps.borrow()[j].is_some() || tiles.pending.borrow().as_ref().is_some_and(waits)
+        {
             return;
         }
         let Some(b) = tiles.source.borrow().clone() else {
@@ -224,6 +230,8 @@ impl super::Image {
             return;
         }
         let d3d = self.dev.d3d.clone();
+        // The one no painting needed goes before this one is made.
+        tiles.pending.borrow_mut().take();
         if let Ok(task) = Builder::new()
             .name("snip-tile".into())
             .spawn(move || texture(&d3d, &b, col, row).ok())
@@ -232,12 +240,15 @@ impl super::Image {
         }
     }
 
-    /// Lets go of a tile made ahead ([`Image::prepare_row`]) that no painting needed. A
-    /// thread still at it finishes and lets go by itself.
-    pub fn discard_prepared_row(&self) {
-        if let Some(tiles) = &self.tiles {
-            tiles.pending.borrow_mut().take();
-        }
+    /// The row of tiles made ahead for no painting yet, for tests.
+    #[cfg(feature = "test-support")]
+    pub fn row_ahead(&self) -> Option<usize> {
+        self.tiles
+            .as_ref()?
+            .pending
+            .borrow()
+            .as_ref()
+            .map(|job| job.row)
     }
 }
 
@@ -352,14 +363,48 @@ mod tests {
         assert!(tiles.pending.borrow().is_none());
         image.prepare_row(0);
         assert!(tiles.pending.borrow().is_none());
-        // Let go unused: the tiles made stay, and that one is made when it is drawn.
-        image.prepare_row(3 * STEP);
-        assert!(tiles.pending.borrow().is_some());
-        image.discard_prepared_row();
-        assert!(tiles.pending.borrow().is_none());
         assert_eq!(tiles.made(), 2);
-        tiles.bitmap(&image.dev, 0, 2).unwrap();
-        assert_eq!(tiles.made(), 3);
+    }
+
+    /// Asked for while an earlier one is still being made, or while its result waits, a tile
+    /// ahead never adds a second: the same row keeps it, another takes its place after it.
+    #[test]
+    fn only_one_tile_is_ever_made_ahead() {
+        use std::sync::mpsc;
+        let r = crate::Renderer::new(crate::Backend::Software).unwrap();
+        let image = r
+            .image_of(&Arc::new(Bitmap::new(Size { w: 64, h: 20_000 })))
+            .unwrap();
+        let tiles = image.tiles.as_ref().unwrap();
+        let ahead = || {
+            let pending = tiles.pending.borrow();
+            pending
+                .as_ref()
+                .map(|job| (job.row, job.task.thread().id()))
+        };
+        let done = || {
+            while !tiles.pending.borrow().as_ref().unwrap().task.is_finished() {
+                std::thread::yield_now();
+            }
+        };
+        // An upload held up for as long as the test wants.
+        let (release, held) = mpsc::channel::<()>();
+        let task = std::thread::spawn(move || {
+            let _ = held.recv();
+            None
+        });
+        *tiles.pending.borrow_mut() = Some(Upload { row: 1, task });
+        let first = ahead();
+        image.prepare_row(STEP + OVERLAP);
+        image.prepare_row(2 * STEP + OVERLAP);
+        assert_eq!(ahead(), first, "still being made: nothing else starts");
+        drop(release);
+        done();
+        image.prepare_row(STEP + OVERLAP);
+        assert_eq!(ahead(), first, "the same row keeps it");
+        image.prepare_row(2 * STEP + OVERLAP);
+        assert_eq!(ahead().unwrap().0, 2, "another row takes its place");
+        assert_eq!(tiles.made(), 0);
     }
 
     #[test]

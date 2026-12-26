@@ -1451,10 +1451,6 @@ impl Editor {
             s.sync_handle_scale();
             // The first frame, before the window shows: it opens with its content.
             s.paint_now()?;
-            // Not needed after all, should the window have come out another size.
-            if let Some(image) = &s.image {
-                image.discard_prepared_row();
-            }
             s.first_frame = Some(s.opened.elapsed());
             s.open_steps[3] = s.opened.elapsed().as_secs_f64() * 1000.0;
         }
@@ -2548,9 +2544,6 @@ impl State {
                 // SAFETY: our window and timer.
                 let _ = unsafe { KillTimer(Some(self.hwnd), WHEEL_TIMER) };
                 if std::mem::take(&mut self.wheeling) {
-                    if let Some(image) = &self.image {
-                        image.discard_prepared_row();
-                    }
                     // The settled frame: the picture with its fine interpolation.
                     self.parts.push(self.canvas());
                 }
@@ -3253,7 +3246,7 @@ impl State {
         };
         self.set_view(self.zoom, pan);
         // The tile three notches ahead, made by the time it shows. One at a time and up to
-        // 4096 pixels wide: 66 MiB. Let go when the wheel stops short of it.
+        // 4096 pixels wide: 66 MiB. Kept when the wheel stops short of it, for going on.
         if !sideways
             && step != 0.0
             && let Some(image) = &self.image
@@ -7758,6 +7751,43 @@ mod tests {
         assert!(!s.fitted, "opened at its width");
         assert_eq!(s.presented, None, "the whole window, not parts of it");
         assert_eq!(s.image.as_ref().unwrap().tiles_made(), 1);
+    }
+
+    /// The tile made ahead stays when the wheel stops short of it: going on makes no second
+    /// one, and the frame that reaches it takes it.
+    #[test]
+    fn a_tile_made_ahead_waits_for_the_wheel_to_go_on() {
+        let e = editor_with_text(Arc::new(Bitmap::new(Size { w: 128, h: 30_000 })));
+        let mine = {
+            let mut s = e.state.borrow_mut();
+            s.show = true;
+            // The window's lower edge two notches and a half short of the second tile's rows.
+            let zoom = s.zoom;
+            let y = s.canvas().bottom as f32 + 2.5 * s.px(SCROLL_DIP) as f32 - 4160.0 * zoom.factor;
+            let x = s.pan.x;
+            s.set_view(zoom, PointF { x, y });
+            s.paint_now().unwrap();
+            s.target.as_ref().and_then(Target::frame_waitable)
+        };
+        let look = |e: &Editor| {
+            let s = e.state.borrow();
+            let image = s.image.as_ref().unwrap();
+            (image.row_ahead(), image.tiles_made())
+        };
+        let at = Point { x: 0, y: 0 };
+        let down = usize::from(-120i16 as u16) << 16;
+        for step in 0..2 {
+            send(&e, WM_MOUSEWHEEL, down, at);
+            e.on_frame(mine);
+            assert_eq!(look(&e), (Some(1), 1), "step {step}, short of the tile");
+            send(&e, WM_TIMER, WHEEL_TIMER, at);
+            e.on_frame(mine);
+            assert_eq!(look(&e), (Some(1), 1), "settled after step {step}");
+        }
+        send(&e, WM_MOUSEWHEEL, down, at);
+        e.on_frame(mine);
+        assert_eq!(look(&e), (None, 2), "reached");
+        e.state.borrow_mut().show = false;
     }
 
     /// Where opening an editor's time goes, step by step, for a 4K and a 3840 x 30,000
