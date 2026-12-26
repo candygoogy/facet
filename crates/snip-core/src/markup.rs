@@ -277,9 +277,8 @@ pub struct Markup {
     /// The shape the Shapes button draws.
     shape: ShapeKind,
     held: Option<Held>,
-    /// Where the tool's drag last went (its press or its last move), drawing coordinates:
-    /// a drag finished by a key ends there ([`Markup::finish_drag`]).
-    held_at: PointF,
+    /// A drag finished by a key keeps the last preview's point and Shift constraint.
+    held_at: (PointF, Mods),
     /// The selected blur was restyled by the slider during this press: further changes
     /// of the same drag amend that undo step.
     restyled: bool,
@@ -436,7 +435,7 @@ impl Markup {
             canvas,
             shape: ShapeKind::default(),
             held: None,
-            held_at: PointF { x: 0.0, y: 0.0 },
+            held_at: Default::default(),
             restyled: false,
             dirty: Vec::new(),
             revision: 0,
@@ -872,7 +871,7 @@ impl Markup {
             PointerKind::Move => match self.held {
                 Some(Held::Label) => Route::ToTool(self.drag_label(at, mods.shift, false)),
                 Some(Held::Tool) => {
-                    self.held_at = at;
+                    self.held_at = (at, mods);
                     Route::ToTool(self.input(Input::Move(at), mods))
                 }
                 Some(Held::Selection) | None => Route::ToSelection,
@@ -968,7 +967,7 @@ impl Markup {
         match press {
             Press::Tool => {
                 self.held = Some(Held::Tool);
-                self.held_at = at;
+                self.held_at = (at, mods);
                 Route::ToTool(self.input(Input::Down(at), mods))
             }
             Press::Text => {
@@ -1002,7 +1001,8 @@ impl Markup {
         match self.held {
             Some(Held::Tool) => {
                 self.held = Some(Held::Swallowed);
-                self.input(Input::Up(self.held_at), Mods::default())
+                let (at, mods) = self.held_at;
+                self.input(Input::Up(at), mods)
             }
             _ => Effect::None,
         }
@@ -2950,6 +2950,31 @@ mod tests {
             Route::ToSelection
         );
         assert!(m.doc.objects().next().is_none());
+    }
+
+    #[test]
+    fn finishing_a_drag_for_copy_keeps_the_last_shift_preview() {
+        for kind in [
+            ShapeKind::Rectangle,
+            ShapeKind::Oval,
+            ShapeKind::Line,
+            ShapeKind::Arrow,
+        ] {
+            let mut m = Markup::for_editor(MONITOR, default_style(), 100, 1600);
+            m.choose_tool(Tool::Shape(kind));
+            let a = at(300, 200);
+            let b = at(400, 269);
+            m.route_canvas(a, centre(a), true, PointerKind::Down, NO);
+            m.route_canvas(b, centre(b), true, PointerKind::Move, Mods { shift: true });
+            let preview = m.tools.in_progress().unwrap().clone();
+            assert_eq!(m.finish_drag(), Effect::Changed);
+            m.route_canvas(b, centre(b), true, PointerKind::Up, NO);
+            assert_eq!(m.selected_object(), Some(&preview), "{kind:?}");
+            assert_eq!(m.undo(), Effect::Changed);
+            assert!(m.doc.objects().next().is_none());
+            assert_eq!(m.redo(), Effect::Changed);
+            assert_eq!(m.doc.objects().next().unwrap().1, &preview);
+        }
     }
 
     #[test]
