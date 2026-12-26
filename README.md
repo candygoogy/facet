@@ -81,7 +81,7 @@ Medians of 3× interleaved `--release` runs on the same PC (peak memory is proce
 
 </details>
 
-Not in Facet yet: scrolling capture that follows your own scrolling, and languages other than English. Some of these may come, and ideas and pull requests are welcome under [Issues](https://github.com/candygoogy/facet/issues) (see [CONTRIBUTING.md](CONTRIBUTING.md)). A few things stay out for good, because Facet never goes online: no telemetry, no cloud upload or sharing, no AI services and no automatic updates.
+Not in Facet yet: scrolling capture, and languages other than English. Some of these may come, and ideas and pull requests are welcome under [Issues](https://github.com/candygoogy/facet/issues) (see [CONTRIBUTING.md](CONTRIBUTING.md)). A few things stay out for good, because Facet never goes online: no telemetry, no cloud upload or sharing, no AI services and no automatic updates.
 
 ## Install
 
@@ -130,8 +130,6 @@ The animations were filmed by `cargo xtask demo` over a made-up desktop it draws
 ### Screenshots
 
 Capture a rectangle, a window, a whole screen or a freeform shape. In Rectangle mode, the window or the part of a window under the pointer (a panel, a sidebar, a button, a card on a web page) lights up before you press: click to take it, drag to draw your own rectangle, or scroll to pick a larger or smaller part (a small breadcrumb beside it names the part and its size). With a part lit, Ctrl+C, Ctrl+S and Ctrl+T copy, save or pin it straight away, and Space lights the part under the pointer when nothing is lit. A rectangle has resize handles and a size label, and holding Ctrl brings up a magnifier (×4, ×6 or ×10) on the exact pixel under the corner you are placing (Settings also offers opt-in border snapping and a combined capture mode that lets you select an area first, then copy, mark up, scan text or start recording it without switching modes). The capture goes to the clipboard and, unless you turn that off, to your Screenshots folder as PNG or JPEG. A Windows notification follows, or a card in the corner of the screen if you prefer. From the Home window you can delay a capture by 3, 5 or 10 seconds.
-
-**Scrolling capture:** choose Scrolling in the mode menu and click a page. Facet scrolls down by itself and joins what it sees into one tall picture. Enter keeps the picture so far, Esc throws it away, and scrolling the page yourself stops there and keeps it. Facet stops early when it can't join the next part cleanly, and tells you when a page that changed while scrolling may have left a fault.
 
 <p align="center">
   <picture>
