@@ -17,6 +17,7 @@ use super::super::zones::{
 };
 use super::*;
 
+#[derive(Default)]
 struct FakeZones {
     windows_requested: Rc<Cell<bool>>,
     list_pending: bool,
@@ -215,29 +216,39 @@ fn zones_shown_with(
     source: FakeZones,
 ) -> Overlay {
     overlay.set_magnetic_edges(magnetic);
-    overlay.set_zones_light(light);
-    {
-        let mut state = overlay.state.borrow_mut();
-        state.rectangle_zones = setting;
-        state.zone_source = Some(Box::new(source));
-    }
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with_lazy_windows(frozen, Mode::Rectangle, quick_markup, Activation::Focused)
-        .unwrap();
-    settle_frames(&mut overlay);
+    overlay.set_rectangle_zones(setting);
+    show_zone_session(&mut overlay, &layout, quick_markup, light, source);
     overlay
 }
 
-/// The app's tree: the window, the pane, and the button when `button`.
-fn app_tree(button: bool) -> ZoneTree {
-    let zone = |rect, kind, control| Zone {
+fn show_zone_session(
+    overlay: &mut Overlay,
+    layout: &Layout,
+    quick_markup: bool,
+    light: ZonesLight,
+    source: FakeZones,
+) {
+    overlay.set_zones_light(light);
+    overlay.set_zone_source(Box::new(source));
+    let frozen = grey_frozen(overlay, layout);
+    overlay
+        .show_with_lazy_windows(frozen, Mode::Rectangle, quick_markup, Activation::Focused)
+        .unwrap();
+    settle_frames(overlay);
+}
+
+fn zone(rect: Rect, kind: ZoneKind, control: u16) -> Zone {
+    Zone {
         rect,
         kind,
         depth: 0,
         raw_depth: 0,
         control,
-    };
+    }
+}
+
+/// The app's tree: the window, the pane, and the button when `button`.
+fn app_tree(button: bool) -> ZoneTree {
     let pane = zone(pane(), ZoneKind::Child, 0);
     // UIA_ImageControlTypeId: not a leaf control, large enough to be the default.
     let part = zone(self::button(), ZoneKind::Part, 50_006);
@@ -252,30 +263,20 @@ fn app_tree(button: bool) -> ZoneTree {
 /// `later` delivered at the next poll.
 fn app_zones(tree: ZoneTree, later: Option<ZoneTree>) -> FakeZones {
     FakeZones {
-        windows_requested: Rc::default(),
-        list_pending: false,
         windows: vec![
             WindowInfo {
-                id: 77,
-                bounds: window(),
                 title: "App".into(),
+                ..zone_window(77, window())
             },
             WindowInfo {
-                id: DESKTOP,
-                bounds: rect(0, 0, 1280, 720),
                 title: "Program Manager".into(),
+                ..zone_window(DESKTOP, rect(0, 0, 1280, 720))
             },
         ],
         trees: HashMap::from([(77, tree)]),
         desktop: vec![DESKTOP],
-        desktop_checks: None,
         later: later.map(|t| (77, t)),
-        moves: None,
-        ahead: Rc::default(),
-        lists_ahead: Rc::default(),
-        requests: Rc::default(),
-        panels: Rc::default(),
-        card: None,
+        ..Default::default()
     }
 }
 
@@ -445,13 +446,7 @@ fn zone_drag_past_the_threshold_draws_a_rectangle_from_the_press() {
 #[test]
 fn deferred_windows_keep_zone_targets_after_the_monitors_until_the_next_tree() {
     let monitor = rect(0, 0, 1280, 720);
-    let layout = Layout::new(vec![Monitor {
-        id: MonitorId(1),
-        bounds: monitor,
-        scale_percent: 100,
-        hdr: false,
-    }])
-    .unwrap();
+    let layout = single_monitor(monitor);
     let mut magnetic = MagneticState::for_windows(&[], &layout, true);
     magnetic.set_zone_rects([pane(), button()].into_iter());
     magnetic.set_window_rects(vec![window()], &layout);
@@ -508,20 +503,6 @@ fn zone_bare_desktop_lights_nothing_and_a_click_takes_nothing() {
     assert_eq!(lit(&overlay), None, "the shell's desktop is never a zone");
     click_at(&mut overlay, bare);
     assert!(overlay.take_result().is_none());
-}
-
-#[test]
-fn zone_wheel_steps_one_level_larger_and_back() {
-    let overlay = overlay_with_zones(false, RectangleZones::Parts);
-    overlay.state.borrow_mut().on_move(ON_BUTTON, false);
-    assert!(overlay.state.borrow_mut().zone_wheel(120));
-    assert_eq!(lit(&overlay), Some(pane()));
-    assert!(overlay.state.borrow_mut().zone_wheel(120));
-    assert_eq!(lit(&overlay), Some(window()));
-    assert!(overlay.state.borrow_mut().zone_wheel(120));
-    assert_eq!(lit(&overlay), Some(window()), "the window is the largest");
-    assert!(overlay.state.borrow_mut().zone_wheel(-240));
-    assert_eq!(lit(&overlay), Some(button()));
 }
 
 #[test]
@@ -893,6 +874,16 @@ fn hint(overlay: &Overlay) -> Option<(String, Option<String>)> {
     Some((t.text.to_string(), bold))
 }
 
+fn breadcrumb_chain(controls: &[u16]) -> Vec<Zone> {
+    let mut chain = vec![zone(window(), ZoneKind::Window, 0)];
+    chain.extend(
+        controls
+            .iter()
+            .map(|&id| zone(window(), ZoneKind::Part, id)),
+    );
+    chain
+}
+
 #[test]
 fn zone_wheel_step_shows_the_chain_as_a_breadcrumb_with_the_picked_level_bold() {
     let overlay = overlay_with_zones(false, RectangleZones::Parts);
@@ -907,19 +898,8 @@ fn zone_wheel_step_shows_the_chain_as_a_breadcrumb_with_the_picked_level_bold() 
     );
     // A long chain keeps the window, the picked level with its neighbours and the
     // smallest; the rest is left out.
-    let level = |control| Zone {
-        rect: window(),
-        kind: ZoneKind::Part,
-        depth: 0,
-        raw_depth: 0,
-        control,
-    };
-    let mut chain = vec![Zone {
-        kind: ZoneKind::Window,
-        ..level(0)
-    }];
     // Pane, Group, List, List item, Text, Image.
-    chain.extend([50_033, 50_026, 50_008, 50_007, 50_020, 50_006].map(level));
+    let chain = breadcrumb_chain(&[50_033, 50_026, 50_008, 50_007, 50_020, 50_006]);
     let (text, crumb) = breadcrumb(
         &chain,
         3,
@@ -941,19 +921,8 @@ fn zone_wheel_step_shows_the_chain_as_a_breadcrumb_with_the_picked_level_bold() 
 /// page in a browser and content elsewhere.
 #[test]
 fn zone_breadcrumb_repeats_plain_names_and_says_page_only_in_a_browser() {
-    let level = |control| Zone {
-        rect: window(),
-        kind: ZoneKind::Part,
-        depth: 0,
-        raw_depth: 0,
-        control,
-    };
-    let mut chain = vec![Zone {
-        kind: ZoneKind::Window,
-        ..level(0)
-    }];
     // Document, Group, Group, Group, Image.
-    chain.extend([50_030, 50_026, 50_026, 50_026, 50_006].map(level));
+    let chain = breadcrumb_chain(&[50_030, 50_026, 50_026, 50_026, 50_006]);
     let (text, crumb) = breadcrumb(&chain, 4, "News - Google Chrome", (640, 360));
     assert_eq!(
         text,
@@ -989,13 +958,7 @@ fn zone_breadcrumb_repeats_plain_names_and_says_page_only_in_a_browser() {
 /// "Window" otherwise (a title of only a folder's or a mail box's name).
 #[test]
 fn zone_breadcrumb_names_the_window_by_its_app() {
-    let chain = [Zone {
-        rect: window(),
-        kind: ZoneKind::Window,
-        depth: 0,
-        raw_depth: 0,
-        control: 0,
-    }];
+    let chain = [zone(window(), ZoneKind::Window, 0)];
     let first = |title: &str| {
         let (text, crumb) = breadcrumb(&chain, 0, title, (1, 1));
         text[usize::from(crumb.picked.0)..usize::from(crumb.picked.1)].to_owned()
@@ -1096,16 +1059,25 @@ fn corner_cover() -> FakeZones {
 
 #[test]
 fn popup_refinement_revealing_an_ancestor_does_not_clear_the_wheel_choice() {
-    check_revealed_parent(rect(160, 160, 360, 450), button(), 230, 600, false);
+    check_revealed_parent(
+        &mut zone_fixture(),
+        rect(160, 160, 360, 450),
+        button(),
+        230,
+        600,
+        false,
+    );
 }
 
 #[test]
 fn popup_refinement_keeps_a_parent_merged_into_the_revealed_ancestor() {
     // At 405 the window's bottom strip crosses both panes. At 600 all
     // strips nest already. Both paths must agree on collapsed levels.
+    let mut fixture = zone_fixture();
     for bottom in [405, 600] {
         for inset in [0, 1] {
             check_revealed_parent(
+                &mut fixture,
                 rect(150 + inset, 150 + inset, 360, 500 - inset),
                 rect(200, 260, 320, 460),
                 430,
@@ -1116,7 +1088,14 @@ fn popup_refinement_keeps_a_parent_merged_into_the_revealed_ancestor() {
     }
 }
 
-fn check_revealed_parent(inner: Rect, image: Rect, y: i32, bottom: i32, merged: bool) {
+fn check_revealed_parent(
+    fixture: &mut (Overlay, Layout),
+    inner: Rect,
+    image: Rect,
+    y: i32,
+    bottom: i32,
+    merged: bool,
+) {
     let point = at(220, y);
     let next = at(221, y);
     let visible = |r: Rect, right| Rect { right, ..r };
@@ -1142,6 +1121,7 @@ fn check_revealed_parent(inner: Rect, image: Rect, y: i32, bottom: i32, merged: 
     for light in [ZonesLight::Always, ZonesLight::Settled] {
         for (moved, step_down) in [(true, false), (false, false), (true, true), (false, true)] {
             let (overlay, _) = covered_app(
+                fixture,
                 light,
                 tree.clone(),
                 tree.clone(),
@@ -1149,18 +1129,18 @@ fn check_revealed_parent(inner: Rect, image: Rect, y: i32, bottom: i32, merged: 
                 rect(270, 100, 850, bottom),
                 point,
             );
-            assert_eq!(lit(&overlay), Some(visible(image, 260)));
+            assert_eq!(lit(overlay), Some(visible(image, 260)));
             assert!(overlay.state.borrow_mut().zone_wheel(120));
-            assert_eq!(lit(&overlay), Some(visible(inner, 260)));
+            assert_eq!(lit(overlay), Some(visible(inner, 260)));
             // The outer pane now clears the one-third threshold. It can
             // shift the held pane to a new slot or absorb it altogether.
             overlay.state.borrow_mut().take_zones();
             let parent = visible(if merged { pane() } else { inner }, 270);
-            assert_eq!(lit(&overlay), Some(parent));
+            assert_eq!(lit(overlay), Some(parent));
             if moved {
                 overlay.state.borrow_mut().on_move(next, false);
                 assert_eq!(
-                    lit(&overlay),
+                    lit(overlay),
                     Some(parent),
                     "lost the held parent on a one-pixel move"
                 );
@@ -1171,7 +1151,7 @@ fn check_revealed_parent(inner: Rect, image: Rect, y: i32, bottom: i32, merged: 
             } else {
                 parent
             };
-            check_zone_click(&overlay, if moved { next } else { point }, expected);
+            check_zone_click(overlay, if moved { next } else { point }, expected);
         }
     }
 }
@@ -1275,15 +1255,27 @@ fn wheel_parent_contains_the_whole_pane_under_a_corner_cover() {
     assert_eq!(lit(&overlay), Some(rect(0, 550, 1000, 800)));
 }
 
+fn covered_chat(front: Rect, chat: ZoneTree) -> Overlay {
+    let (overlay, layout) = zone_fixture();
+    let mut source = app_zones(chat, None);
+    source.windows[0].title = "Chat".into();
+    source.windows.insert(
+        0,
+        WindowInfo {
+            title: "Front".into(),
+            ..zone_window(99, front)
+        },
+    );
+    source.trees.insert(99, ZoneTree::new(front, []));
+    show_parts(overlay, layout, ZonesLight::Always, source)
+}
+
 #[test]
 fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
-    let (mut overlay, layout) = zone_fixture();
-    overlay.set_zones_light(ZonesLight::Always);
-    let back = rect(100, 100, 900, 600);
     let front = rect(500, 50, 1100, 650);
     let row = rect(150, 200, 850, 260);
     let back_tree = ZoneTree::new(
-        back,
+        window(),
         [Zone {
             rect: row,
             kind: ZoneKind::Part,
@@ -1292,47 +1284,7 @@ fn zone_part_under_covering_window_is_trimmed_to_uncovered_side() {
             control: 50_007,
         }],
     );
-    let front_tree = ZoneTree::new(front, []);
-    {
-        let mut state = overlay.state.borrow_mut();
-        state.rectangle_zones = RectangleZones::Parts;
-        state.zone_source = Some(Box::new(FakeZones {
-            windows_requested: Rc::default(),
-            list_pending: false,
-            windows: vec![
-                WindowInfo {
-                    id: 99,
-                    bounds: front,
-                    title: "Front".into(),
-                },
-                WindowInfo {
-                    id: 77,
-                    bounds: back,
-                    title: "Chat".into(),
-                },
-                WindowInfo {
-                    id: DESKTOP,
-                    bounds: rect(0, 0, 1280, 720),
-                    title: "Program Manager".into(),
-                },
-            ],
-            trees: HashMap::from([(99, front_tree), (77, back_tree)]),
-            desktop: vec![DESKTOP],
-            desktop_checks: None,
-            later: None,
-            moves: None,
-            ahead: Rc::default(),
-            lists_ahead: Rc::default(),
-            requests: Rc::default(),
-            panels: Rc::default(),
-            card: None,
-        }));
-    }
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with_lazy_windows(frozen, Mode::Rectangle, false, Activation::Focused)
-        .unwrap();
-    settle_frames(&mut overlay);
+    let overlay = covered_chat(front, back_tree);
 
     // Over the uncovered left side of the message row: trimmed cleanly at the front window's edge.
     overlay.state.borrow_mut().on_move(at(250, 230), false);
@@ -1520,18 +1472,26 @@ fn a_cover_narrowed_by_the_hug_trims_zones_by_what_it_shows() {
 /// list to the hit test) trims the zones where it went.
 #[test]
 fn a_delivery_with_a_cover_moved_in_place_trims_zones_where_it_went() {
+    let mut fixture = zone_fixture();
     for light in [ZonesLight::Settled, ZonesLight::Always] {
         for wheel in [false, true] {
-            check_cover_refinement(light, wheel, None, false);
+            check_cover_refinement(&mut fixture, light, wheel, None, false);
         }
     }
 }
 
 #[test]
 fn a_delivery_with_a_cover_and_late_parts_respects_the_original_deadline() {
+    let mut fixture = zone_fixture();
     for move_again in [false, true] {
         for delay in [120, 300] {
-            check_cover_refinement(ZonesLight::Settled, false, Some(delay), move_again);
+            check_cover_refinement(
+                &mut fixture,
+                ZonesLight::Settled,
+                false,
+                Some(delay),
+                move_again,
+            );
         }
     }
 }
@@ -1540,6 +1500,7 @@ fn a_delivery_with_a_cover_and_late_parts_respects_the_original_deadline() {
 /// popup to the strip above it. Neither strip contains the other.
 #[test]
 fn a_delivery_with_a_cover_changing_the_winning_strip_keeps_the_level() {
+    let mut fixture = zone_fixture();
     let p = at(220, 205);
     let top = rect(100, 100, 900, 210);
     let left = rect(100, 100, 270, 600);
@@ -1566,6 +1527,7 @@ fn a_delivery_with_a_cover_changing_the_winning_strip_keeps_the_level() {
     ] {
         let wheel = initial.len() > 1;
         let (overlay, lit_at) = covered_app(
+            &mut fixture,
             light,
             initial,
             app_tree(true),
@@ -1576,17 +1538,17 @@ fn a_delivery_with_a_cover_changing_the_winning_strip_keeps_the_level() {
         if wheel {
             assert!(overlay.state.borrow_mut().zone_wheel(120));
         }
-        assert_eq!(lit(&overlay), Some(rect(100, 100, 240, 600)));
+        assert_eq!(lit(overlay), Some(rect(100, 100, 240, 600)));
         overlay
             .state
             .borrow_mut()
             .take_zones_at(lit_at + Duration::from_millis(delay));
         assert_eq!(
-            lit(&overlay),
+            lit(overlay),
             Some(expected),
             "{light:?}, wheel {wheel}, delay {delay}"
         );
-        check_zone_click(&overlay, p, expected);
+        check_zone_click(overlay, p, expected);
     }
 }
 
@@ -1594,6 +1556,7 @@ fn a_delivery_with_a_cover_changing_the_winning_strip_keeps_the_level() {
 /// the popup margin changes. Its clipped bounds and type both change.
 #[test]
 fn a_delivery_with_a_cover_keeps_a_native_pane_after_uia_merges_it() {
+    let mut fixture = zone_fixture();
     let p = at(220, 230);
     let native = |rect| Zone {
         rect,
@@ -1635,6 +1598,7 @@ fn a_delivery_with_a_cover_keeps_a_native_pane_after_uia_merges_it() {
             },
         ];
         let (overlay, lit_at) = covered_app(
+            &mut fixture,
             light,
             ZoneTree::new(window(), children.iter().copied()),
             ZoneTree::new(window(), children.iter().copied().chain(controls)),
@@ -1646,7 +1610,7 @@ fn a_delivery_with_a_cover_keeps_a_native_pane_after_uia_merges_it() {
             assert!(overlay.state.borrow_mut().zone_wheel(120));
         }
         assert_eq!(
-            lit(&overlay),
+            lit(overlay),
             Some(rect(150, 150, (300 + offset).min(500), 500))
         );
         overlay
@@ -1655,7 +1619,7 @@ fn a_delivery_with_a_cover_keeps_a_native_pane_after_uia_merges_it() {
             .take_zones_at(lit_at + Duration::from_millis(120));
         let expanded = rect(150, 150, (330 + offset).min(500), 500);
         assert_eq!(
-            lit(&overlay),
+            lit(overlay),
             Some(expanded),
             "{light:?}, wheel {wheel}, {uia:?}"
         );
@@ -1664,12 +1628,18 @@ fn a_delivery_with_a_cover_keeps_a_native_pane_after_uia_merges_it() {
             overlay.state.borrow_mut().on_move(at_click, false);
         }
         let expected = if moved && !wheel { button() } else { expanded };
-        assert_eq!(lit(&overlay), Some(expected));
-        check_zone_click(&overlay, at_click, expected);
+        assert_eq!(lit(overlay), Some(expected));
+        check_zone_click(overlay, at_click, expected);
     }
 }
 
-fn check_cover_refinement(light: ZonesLight, wheel: bool, late_ms: Option<u64>, move_again: bool) {
+fn check_cover_refinement(
+    fixture: &mut (Overlay, Layout),
+    light: ZonesLight,
+    wheel: bool,
+    late_ms: Option<u64>,
+    move_again: bool,
+) {
     let initial = if late_ms.is_some() {
         ZoneTree::new(window(), [])
     } else {
@@ -1677,6 +1647,7 @@ fn check_cover_refinement(light: ZonesLight, wheel: bool, late_ms: Option<u64>, 
     };
     let p = at(220, 230);
     let (overlay, lit_at) = covered_app(
+        fixture,
         light,
         initial,
         app_tree(true),
@@ -1689,7 +1660,7 @@ fn check_cover_refinement(light: ZonesLight, wheel: bool, late_ms: Option<u64>, 
     } else {
         rect(200, 200, 240, 310)
     };
-    assert_eq!(lit(&overlay), Some(before));
+    assert_eq!(lit(overlay), Some(before));
     if wheel {
         assert!(overlay.state.borrow_mut().zone_wheel(120));
     }
@@ -1704,42 +1675,38 @@ fn check_cover_refinement(light: ZonesLight, wheel: bool, late_ms: Option<u64>, 
         button
     };
     assert_eq!(
-        lit(&overlay),
+        lit(overlay),
         Some(expected),
         "{light:?}, wheel {wheel}, late {late_ms:?}"
     );
     let (p, expected) = if move_again {
         let next = at(221, 230);
         overlay.state.borrow_mut().on_move(next, false);
-        assert_eq!(lit(&overlay), Some(button));
+        assert_eq!(lit(overlay), Some(button));
         (next, button)
     } else {
         (p, expected)
     };
-    check_zone_click(&overlay, p, expected);
+    check_zone_click(overlay, p, expected);
 }
 
+/// Reopen the hidden windows with a fresh session and provider for each table row.
 fn covered_app(
+    fixture: &mut (Overlay, Layout),
     light: ZonesLight,
     initial: ZoneTree,
     later: ZoneTree,
     cover: Rect,
     refined: Rect,
     p: Point,
-) -> (Overlay, Instant) {
-    let (overlay, layout) = zone_fixture();
+) -> (&Overlay, Instant) {
+    let (overlay, layout) = fixture;
+    overlay.state.borrow_mut().close();
+    overlay.set_rectangle_zones(RectangleZones::Parts);
     let mut source = app_zones(initial, Some(later));
     source.windows.insert(0, zone_window(99, cover));
     source.moves = Some((0, refined));
-    let overlay = zones_shown_with(
-        overlay,
-        layout,
-        true,
-        RectangleZones::Parts,
-        false,
-        light,
-        source,
-    );
+    show_zone_session(overlay, layout, true, light, source);
     overlay.state.borrow_mut().on_move(p, false);
     let lit_at = Instant::now() + Duration::from_secs(1);
     overlay.state.borrow_mut().on_loupe_timer(lit_at);
@@ -1789,13 +1756,6 @@ fn a_shell_panel_lights_only_as_its_card() {
 fn a_delivery_keeps_the_occlusion_of_a_window_whose_covers_stayed() {
     let (overlay, layout) = zone_fixture();
     // A second image beside the button, in the pane.
-    let zone = |rect, kind, control| Zone {
-        rect,
-        kind,
-        depth: 0,
-        raw_depth: 0,
-        control,
-    };
     let image = rect(340, 200, 460, 310);
     let tree = || {
         ZoneTree::new(
@@ -1900,17 +1860,14 @@ fn a_part_crossing_monitors_is_clipped_again_on_each_side() {
 
 #[test]
 fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
-    let (mut overlay, layout) = zone_fixture();
-    overlay.set_zones_light(ZonesLight::Always);
-    let back = rect(100, 100, 900, 600);
-    // Covers x = 300..900 of `back`, leaving only 200/800 (25% < 1/3) uncovered on the left.
+    // Covers x = 300..900 of the chat window, leaving only 200/800 (25% < 1/3) uncovered on the left.
     let front = rect(300, 50, 1100, 650);
     // Wide row: only 150/700 (21% < 1/3) uncovered -> dropped.
     let wide_row = rect(150, 200, 850, 260);
     // Small image entirely in the uncovered left strip -> kept.
     let small_btn = rect(120, 300, 280, 400);
     let back_tree = ZoneTree::new(
-        back,
+        window(),
         [
             Zone {
                 rect: wide_row,
@@ -1928,47 +1885,7 @@ fn zone_mostly_covered_part_is_dropped_but_the_window_level_stays() {
             },
         ],
     );
-    let front_tree = ZoneTree::new(front, []);
-    {
-        let mut state = overlay.state.borrow_mut();
-        state.rectangle_zones = RectangleZones::Parts;
-        state.zone_source = Some(Box::new(FakeZones {
-            windows_requested: Rc::default(),
-            list_pending: false,
-            windows: vec![
-                WindowInfo {
-                    id: 99,
-                    bounds: front,
-                    title: "Front".into(),
-                },
-                WindowInfo {
-                    id: 77,
-                    bounds: back,
-                    title: "Chat".into(),
-                },
-                WindowInfo {
-                    id: DESKTOP,
-                    bounds: rect(0, 0, 1280, 720),
-                    title: "Program Manager".into(),
-                },
-            ],
-            trees: HashMap::from([(99, front_tree), (77, back_tree)]),
-            desktop: vec![DESKTOP],
-            desktop_checks: None,
-            later: None,
-            moves: None,
-            ahead: Rc::default(),
-            lists_ahead: Rc::default(),
-            requests: Rc::default(),
-            panels: Rc::default(),
-            card: None,
-        }));
-    }
-    let frozen = grey_frozen(&mut overlay, &layout);
-    overlay
-        .show_with_lazy_windows(frozen, Mode::Rectangle, false, Activation::Focused)
-        .unwrap();
-    settle_frames(&mut overlay);
+    let overlay = covered_chat(front, back_tree);
 
     // Over the mostly-covered row: the row goes, and the window's level, though only a
     // quarter of it shows, stays as its uncovered strip.
@@ -2240,13 +2157,6 @@ fn wide_pane() -> Rect {
 /// A following overlay over [`left_part`] and [`right_part`] in [`wide_pane`], warm, the
 /// left part lit by a crawl that ends at `t0` + 152 ms at x = 269.
 fn two_parts_lit(t0: Instant) -> Overlay {
-    let zone = |rect, kind, control| Zone {
-        rect,
-        kind,
-        depth: 0,
-        raw_depth: 0,
-        control,
-    };
     let tree = ZoneTree::new(
         window(),
         [
@@ -2412,29 +2322,24 @@ fn hover_and_pointer_prefetch_precede_other_windows() {
 
 #[test]
 fn zone_parts_are_asked_for_ahead_once_front_to_back_for_windows_worth_it() {
-    let window = |id: u64, bounds: Rect| WindowInfo {
-        id,
-        bounds,
-        title: String::new(),
-    };
     let mut source = app_zones(app_tree(true), Some(app_tree(true)));
     // Wholly under the app, too small, and one beside it.
     source
         .windows
-        .insert(1, window(78, rect(200, 200, 400, 400)));
+        .insert(1, zone_window(78, rect(200, 200, 400, 400)));
     source
         .windows
-        .insert(2, window(79, rect(950, 100, 989, 139)));
+        .insert(2, zone_window(79, rect(950, 100, 989, 139)));
     source
         .windows
-        .insert(3, window(80, rect(950, 150, 1250, 500)));
+        .insert(3, zone_window(80, rect(950, 150, 1250, 500)));
     // Inside the already covered window, then partly exposed beside the app.
     source
         .windows
-        .insert(4, window(81, rect(220, 220, 350, 350)));
+        .insert(4, zone_window(81, rect(220, 220, 350, 350)));
     source
         .windows
-        .insert(5, window(82, rect(850, 200, 980, 340)));
+        .insert(5, zone_window(82, rect(850, 200, 980, 340)));
     let checks = Rc::default();
     source.desktop_checks = Some(Rc::clone(&checks));
     let ahead = Rc::clone(&source.ahead);
@@ -2479,18 +2384,13 @@ fn the_window_list_is_asked_for_at_the_key_press_and_never_while_the_overlay_is_
 #[test]
 fn the_taskbar_at_100_percent_is_asked_for_ahead() {
     // The taskbar is 48 px tall at 100 % and 60 px at 125 %. A 39 px sliver stays out.
-    let window = |id: u64, bounds: Rect| WindowInfo {
-        id,
-        bounds,
-        title: String::new(),
-    };
     let mut source = app_zones(app_tree(true), None);
     source
         .windows
-        .insert(1, window(90, rect(0, 672, 1280, 720)));
+        .insert(1, zone_window(90, rect(0, 672, 1280, 720)));
     source
         .windows
-        .insert(2, window(91, rect(950, 100, 989, 400)));
+        .insert(2, zone_window(91, rect(950, 100, 989, 400)));
     let ahead = Rc::clone(&source.ahead);
     let (overlay, layout) = zone_fixture();
     let _overlay = show_parts(overlay, layout, ZonesLight::Settled, source);
@@ -2881,13 +2781,6 @@ fn off_screen_window_steps_cleanly_by_wheel_and_never_self_holds() {
     let visible = rect(0, 100, 900, 600);
     let inner_pane = rect(0, 150, 500, 500);
     let btn = button();
-    let zone = |r, kind, control| Zone {
-        rect: r,
-        kind,
-        depth: 0,
-        raw_depth: 0,
-        control,
-    };
     let tree = ZoneTree::new(
         off,
         [
@@ -3773,6 +3666,16 @@ fn space_with_nothing_lit_lights_the_zone_under_the_pointer_then_mutes() {
     assert_eq!(lit(&overlay), Some(button()), "and the next brings it back");
 }
 
+fn hint_expiry(overlay: &Overlay) -> Instant {
+    overlay
+        .state
+        .borrow()
+        .session
+        .as_ref()
+        .and_then(|s| s.hint.as_ref().map(|(_, until)| *until))
+        .unwrap()
+}
+
 #[test]
 fn wheel_past_chain_end_and_early_lens_clock_do_not_trigger_redundant_paints() {
     let overlay = overlay_with_zones(false, RectangleZones::Parts);
@@ -3786,13 +3689,7 @@ fn wheel_past_chain_end_and_early_lens_clock_do_not_trigger_redundant_paints() {
     assert_eq!(lit(&overlay), Some(window()));
     let at_top = paints(&overlay);
     let hint_paints_at_top = overlay.state.borrow().windows[0].hint.paints();
-    let expiry_before = overlay
-        .state
-        .borrow()
-        .session
-        .as_ref()
-        .and_then(|s| s.hint.as_ref().map(|(_, until)| *until))
-        .unwrap();
+    let expiry_before = hint_expiry(&overlay);
 
     // Scrolling further up at the top of the chain keeps the same breadcrumb and extends
     // its timer without repainting either marks or the hint layer.
@@ -3808,14 +3705,12 @@ fn wheel_past_chain_end_and_early_lens_clock_do_not_trigger_redundant_paints() {
         hint_paints_at_top,
         "no hint repaint past top of chain"
     );
-    let expiry_after = overlay
-        .state
-        .borrow()
-        .session
-        .as_ref()
-        .and_then(|s| s.hint.as_ref().map(|(_, until)| *until))
-        .unwrap();
+    let expiry_after = hint_expiry(&overlay);
     assert!(expiry_after >= expiry_before);
+
+    // Both notches count when the wheel reverses at the top.
+    assert!(overlay.state.borrow_mut().zone_wheel(-240));
+    assert_eq!(lit(&overlay), Some(button()));
 
     // An early lens clock firing during pointer travel (nothing settled) skips redraw.
     let settled = settled_overlay(false);
@@ -3936,13 +3831,7 @@ fn breadcrumb_wheel_steps_and_fades_never_paint_marks_layer() {
     settles_on(&mut overlay, "at window", Some(window()));
     let marks_settled = paints(&overlay);
     let hint_settled = overlay.state.borrow().windows[0].hint.paints();
-    let expiry = overlay
-        .state
-        .borrow()
-        .session
-        .as_ref()
-        .and_then(|s| s.hint.as_ref().map(|(_, until)| *until))
-        .unwrap();
+    let expiry = hint_expiry(&overlay);
     overlay.state.borrow_mut().expire_hint(expiry);
     assert_eq!(
         paints(&overlay),
@@ -3968,6 +3857,17 @@ fn breadcrumb_wheel_steps_and_fades_never_paint_marks_layer() {
     }
 }
 
+fn bar_scale(overlay: &Overlay) -> u32 {
+    overlay
+        .state
+        .borrow()
+        .session
+        .as_ref()
+        .unwrap()
+        .bar
+        .scale_percent
+}
+
 /// The active hint's virtual-desktop panel rectangle, if any.
 fn hint_rect(overlay: &Overlay) -> Option<Rect> {
     overlay
@@ -3981,14 +3881,7 @@ fn hint_rect(overlay: &Overlay) -> Option<Rect> {
 #[test]
 fn breadcrumb_glides_with_zone_line_and_lands_at_size_label_position_without_repainting() {
     let mut overlay = button_lit();
-    let scale = overlay
-        .state
-        .borrow()
-        .session
-        .as_ref()
-        .unwrap()
-        .bar
-        .scale_percent;
+    let scale = bar_scale(&overlay);
     let marks_before = paints(&overlay);
     let hint_before = overlay.state.borrow().windows[0].hint.paints();
 
@@ -4107,44 +4000,24 @@ fn breadcrumb_flips_inside_at_top_edge_clamps_right_edge_and_stays_inside_full_m
             },
         ],
     );
-    let mut windows = HashMap::new();
-    windows.insert(2, tree);
     let source = FakeZones {
-        windows_requested: Rc::new(Cell::new(false)),
-        list_pending: false,
         windows: vec![
             WindowInfo {
-                id: 2,
-                bounds: full,
                 title: "EdgeApp".into(),
+                ..zone_window(2, full)
             },
             WindowInfo {
-                id: DESKTOP,
-                bounds: full,
                 title: "Program Manager".into(),
+                ..zone_window(DESKTOP, full)
             },
         ],
-        trees: windows,
+        trees: HashMap::from([(2, tree)]),
         desktop: vec![DESKTOP],
-        desktop_checks: None,
-        later: None,
-        moves: None,
-        ahead: Rc::new(RefCell::new(Vec::new())),
-        lists_ahead: Rc::new(Cell::new(0)),
-        requests: Rc::new(RefCell::new(Vec::new())),
-        panels: Rc::new(RefCell::new(Vec::new())),
-        card: None,
+        ..Default::default()
     };
     let (overlay, layout) = hidden_overlay(screen, false);
     let overlay = show_parts(overlay, layout, ZonesLight::Always, source);
-    let scale = overlay
-        .state
-        .borrow()
-        .session
-        .as_ref()
-        .unwrap()
-        .bar
-        .scale_percent;
+    let scale = bar_scale(&overlay);
 
     // Hover right_part, wheel up -> top_panel (no room above -> flips inside), wheel up -> full
     // monitor (sits inside top-left corner), wheel down x2 -> right_part (clamped to right edge).
@@ -4192,14 +4065,7 @@ fn breadcrumb_flips_inside_at_top_edge_clamps_right_edge_and_stays_inside_full_m
 fn breadcrumb_jumps_with_zone_line_when_animations_off_while_other_hints_stay_beside_pointer() {
     let mut overlay = overlay_with_zones(false, RectangleZones::Parts);
     overlay.set_zones_hint_shown(0);
-    let scale = overlay
-        .state
-        .borrow()
-        .session
-        .as_ref()
-        .unwrap()
-        .bar
-        .scale_percent;
+    let scale = bar_scale(&overlay);
     overlay.state.borrow_mut().on_move(ON_BUTTON, false);
 
     // Non-crumb hint ("Scroll to pick a larger or smaller part") stays beside the pointer.

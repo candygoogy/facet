@@ -205,14 +205,17 @@ fn decide(
 // nothing is shown and nothing is captured (the pictures are grey).
 
 fn hidden_overlay(bounds: Rect, animations: bool) -> (Overlay, Layout) {
-    let layout = Layout::new(vec![Monitor {
+    hidden_overlay_on(single_monitor(bounds), animations)
+}
+
+fn single_monitor(bounds: Rect) -> Layout {
+    Layout::new(vec![Monitor {
         id: MonitorId(1),
         bounds,
         scale_percent: 100,
         hdr: false,
     }])
-    .unwrap();
-    hidden_overlay_on(layout, animations)
+    .unwrap()
 }
 
 /// For Core's own tests (`app::tests`), on the overlay Core made.
