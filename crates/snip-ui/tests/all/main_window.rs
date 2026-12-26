@@ -24,6 +24,7 @@ fn fake_core() -> (Server, String) {
     let pipe = common::random_name("snip-ui-main-test");
     let server = Server::listen(&pipe, |r| match r {
         Request::Status => Reply::Status {
+            audio: None,
             paused: false,
             recording: false,
             hook_alive: true,
@@ -922,6 +923,7 @@ fn opening_home_and_activating_only_asks_active_view(cx: &mut TestAppContext) {
             if matches!(request, Request::Status) {
                 self.status_calls.fetch_add(1, Ordering::SeqCst);
                 return Ok(Reply::Status {
+                    audio: None,
                     paused: false,
                     recording: false,
                     hook_alive: true,
@@ -1038,6 +1040,7 @@ fn settings_waits_for_facet_that_is_still_starting(cx: &mut TestAppContext) {
             }
             Ok(match request {
                 Request::Status => Reply::Status {
+                    audio: None,
                     paused: false,
                     recording: false,
                     hook_alive: true,

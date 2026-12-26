@@ -44,6 +44,7 @@ impl FakeCore {
         let done = Arc::clone(&setup_done);
         let server = Server::listen(&pipe, move |r| match r {
             Request::Status => Reply::Status {
+                audio: None,
                 paused: says.load(Ordering::Relaxed),
                 recording: false,
                 hook_alive: true,
@@ -456,6 +457,7 @@ fn try_again_starts_facet_and_the_bar_goes(cx: &mut TestAppContext) {
             }
             Ok(match request {
                 Request::Status => Reply::Status {
+                    audio: None,
                     paused: false,
                     recording: false,
                     hook_alive: true,
@@ -922,6 +924,7 @@ impl CoreLink for GoingAway {
     fn send(&self, request: Request) -> Result<Reply, IpcError> {
         match request {
             Request::Status if !self.gone.load(Ordering::Relaxed) => Ok(Reply::Status {
+                audio: None,
                 paused: true,
                 recording: false,
                 hook_alive: true,

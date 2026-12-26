@@ -36,7 +36,7 @@ use snip_win::RegistryStore;
 use tracing::warn;
 
 use crate::Page;
-use crate::client::{Change, CoreLink, SettingsStore, unknown_folder, write_changes};
+use crate::client::{AudioChanges, Change, CoreLink, SettingsStore, unknown_folder, write_changes};
 use crate::home::{pause_shortcuts, reach};
 use crate::theme::{TypeRamp as _, palette};
 use crate::widgets::card::{CARD_GAP, SettingsCard};
@@ -213,6 +213,12 @@ type RecordKeyCache = RefCell<
 pub(crate) struct Model {
     store: SettingsStore,
     core: Arc<dyn CoreLink>,
+    /// Confirmed by Core, never inferred from a missing or invalid file value.
+    audio: Option<snip_ipc::RecordingAudio>,
+    audio_request: u64,
+    /// An activation can overtake the explicit acknowledgement of a switch. Until
+    /// Core answers it, even a more recent status can still contain the old value.
+    confirming_audio: Option<u64>,
     /// Core's shortcuts are paused, as Core last said (or as just asked); `None` until it
     /// answers.
     paused: Option<bool>,
@@ -284,6 +290,9 @@ impl Model {
         Model {
             store,
             core,
+            audio: None,
+            audio_request: 0,
+            confirming_audio: None,
             paused: None,
             answered: false,
             core_down: false,
@@ -332,8 +341,11 @@ impl Model {
         f: impl Fn(&mut Settings) + Send + Sync + 'static,
         cx: &mut Context<Self>,
     ) {
-        let change: Change = Arc::new(f);
-        self.store.show(&*change);
+        self.queue(Change::Other(Arc::new(f)), cx);
+    }
+
+    fn queue(&mut self, change: Change, cx: &mut Context<Self>) {
+        self.store.show(&change);
         self.queued.push(change);
         self.write_queued(cx);
         cx.notify();
@@ -376,11 +388,13 @@ impl Model {
                 self.store.settle(Some(settings), &self.queued);
                 self.problem = None;
                 self.retry = None;
-                self.status_after_change(wrote, cx);
+                let audio = AudioChanges::in_batch(batch.as_deref().unwrap_or_default());
+                self.status_after_change(wrote, audio, cx);
             }
             Err(e) => {
                 self.store.settle(None, &self.queued);
                 self.not_written(&e, batch);
+                self.ask_status(false, cx);
             }
         }
         self.write_queued(cx);
@@ -403,10 +417,10 @@ impl Model {
             return;
         };
         for change in &batch {
-            self.store.show(&**change);
+            self.store.show(change);
         }
         for change in &self.queued {
-            self.store.show(&**change);
+            self.store.show(change);
         }
         batch.append(&mut self.queued);
         self.queued = batch;
@@ -414,22 +428,26 @@ impl Model {
         cx.notify();
     }
 
-    /// Tells Core the settings changed (once, only when the write actually modified the file)
-    /// and asks its state after, off the UI thread on GPUI's background pool (no extra OS
-    /// thread spawn or redundant `SettingsChanged` pipe round-trip).
-    fn status_after_change(&mut self, notify_core: bool, cx: &mut Context<Self>) {
+    /// Ask Core to reload and report the resulting settings in one round trip,
+    /// off the UI thread. Older Cores still need a separate change notification.
+    fn status_after_change(
+        &mut self,
+        notify_core: bool,
+        audio: AudioChanges,
+        cx: &mut Context<Self>,
+    ) {
+        let confirm = audio != AudioChanges::default();
+        let request = self.begin_status(confirm, cx);
+        if confirm {
+            self.confirming_audio = Some(request);
+        }
         let core = Arc::clone(&self.core);
         cx.spawn(async move |model, cx| {
             let status = cx
                 .background_executor()
-                .spawn(async move {
-                    if notify_core {
-                        let _ = core.send(Request::SettingsChanged);
-                    }
-                    core.status()
-                })
+                .spawn(async move { core.settings_status(audio, notify_core) })
                 .await;
-            let _ = model.update(cx, |m, cx| m.show_status(status, cx));
+            let _ = model.update(cx, |m, cx| m.receive_status(request, status, cx));
         })
         .detach();
     }
@@ -439,22 +457,64 @@ impl Model {
         let before = self.store.get().clone();
         self.store.reload();
         for change in self.writing.iter().flatten().chain(&self.queued) {
-            self.store.show(&**change);
+            self.store.show(change);
         }
         if *self.store.get() != before {
             cx.notify();
         }
     }
 
+    fn begin_status(&mut self, reset: bool, cx: &mut Context<Self>) -> u64 {
+        self.audio_request += 1;
+        if reset && self.audio.take().is_some() {
+            cx.notify();
+        }
+        self.audio_request
+    }
+
+    fn receive_status(&mut self, request: u64, status: Option<Reply>, cx: &mut Context<Self>) {
+        if self.confirming_audio == Some(request) {
+            self.confirming_audio = None;
+            if request != self.audio_request {
+                self.ask_status(false, cx);
+                return;
+            }
+        }
+        if request != self.audio_request {
+            return;
+        }
+        let audio = match &status {
+            Some(Reply::Status { audio, .. }) => *audio,
+            _ => None,
+        };
+        if self.audio != audio {
+            self.audio = audio;
+            cx.notify();
+        }
+        self.show_status(status, cx);
+    }
+
+    fn confirmed_audio(&self) -> Option<snip_ipc::RecordingAudio> {
+        let mut pending = self.writing.iter().flatten().chain(&self.queued);
+        if self.confirming_audio.is_some() || pending.any(|c| !matches!(c, Change::Other(_))) {
+            return None;
+        }
+        self.audio
+    }
+
     /// Asks Core's state; `start` starts Core first if it does not answer.
     fn ask_status(&mut self, start: bool, cx: &mut Context<Self>) {
+        let request = self.begin_status(true, cx);
         let core = Arc::clone(&self.core);
         cx.spawn(async move |model, cx| {
             let status = cx
                 .background_executor()
-                .spawn(async move { if start { reach(&*core) } else { core.status() } })
+                .spawn(async move {
+                    let ask = || core.settings_status(AudioChanges::default(), false);
+                    ask().or_else(|| (start && core.start_if_needed()).then(ask).flatten())
+                })
                 .await;
-            let _ = model.update(cx, |m, cx| m.show_status(status, cx));
+            let _ = model.update(cx, |m, cx| m.receive_status(request, status, cx));
         })
         .detach();
     }
@@ -466,16 +526,19 @@ impl Model {
             return;
         }
         self.starting = true;
+        let request = self.begin_status(true, cx);
         cx.notify();
         let core = Arc::clone(&self.core);
         cx.spawn(async move |model, cx| {
             let status = cx
                 .background_executor()
-                .spawn(async move { reach(&*core) })
+                .spawn(async move {
+                    reach(&*core).and_then(|_| core.settings_status(AudioChanges::default(), false))
+                })
                 .await;
             let _ = model.update(cx, |m, cx| {
                 m.starting = false;
-                m.show_status(status, cx);
+                m.receive_status(request, status, cx);
                 cx.notify();
             });
         })
@@ -1014,6 +1077,9 @@ impl SettingsWindow {
                 (turn, scroll)
             });
             self.page_ix = ix;
+            if shown_pages().nth(ix) == Some(Page::Recording) {
+                self.model.update(cx, |m, cx| m.ask_status(false, cx));
+            }
             self.page_switches += 1;
             self.page_scroll.set_offset(gpui::point(px(0.0), top));
             // A shortcut being recorded belongs to the page left (an open menu goes with it).
@@ -1420,6 +1486,29 @@ fn switch_opt(
         Some(d) => toggle.disabled(d),
         None => toggle,
     }
+}
+
+#[test]
+fn confirmed_audio_never_guesses_or_shows_a_write_not_applied_yet() {
+    let core = crate::client::CoreClient::on_pipe("unused".into());
+    let store = SettingsStore::open(None, Box::new(core));
+    let core = Arc::new(crate::client::CoreClient::on_pipe("unused".into()));
+    let mut model = Model::new(core, store);
+    assert_eq!(model.confirmed_audio(), None);
+    let live = snip_ipc::RecordingAudio {
+        microphone: true,
+        system_sound: false,
+    };
+    model.audio = Some(live);
+    assert!(!model.settings().recording.microphone);
+    assert_eq!(model.confirmed_audio(), Some(live));
+    model.confirming_audio = Some(1);
+    assert_eq!(model.confirmed_audio(), None);
+    model.confirming_audio = None;
+    model.queued.push(Change::Microphone(false));
+    assert_eq!(model.confirmed_audio(), None);
+    model.writing = Some(std::mem::take(&mut model.queued));
+    assert_eq!(model.confirmed_audio(), None);
 }
 
 #[cfg(test)]

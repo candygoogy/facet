@@ -51,6 +51,10 @@ impl FakeCore {
         let is_paused = Arc::clone(&paused);
         let server = Server::listen(&pipe, move |r| match r {
             Request::Status => Reply::Status {
+                audio: Some(snip_ipc::RecordingAudio {
+                    microphone: false,
+                    system_sound: true,
+                }),
                 paused: is_paused.load(Ordering::Relaxed),
                 recording: false,
                 hook_alive: true,

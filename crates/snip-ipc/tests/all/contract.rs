@@ -136,8 +136,32 @@ fn v013_core_requests_decode_to_expected_values() {
 }
 
 #[test]
+fn settings_status_negotiates_audio_and_keeps_old_status_unchanged() {
+    let old = r#"{"type":"Status","paused":false,"recording":false,"hook_alive":true,"version":"0.5.0","always":{"state":"Off"},"failed_shortcuts":[],"first_run_done":true}"#;
+    let mut reply = decode_reply(old.as_bytes()).unwrap();
+    assert!(matches!(reply, Reply::Status { audio: None, .. }));
+    check_core_frame(&encode_reply(&reply), old);
+    let request = Request::SettingsStatus {
+        microphone: Some(false),
+        system_sound: None,
+    };
+    assert_eq!(
+        decode_request(&read_one(&encode_request(&request))),
+        Ok(request)
+    );
+    if let Reply::Status { audio, .. } = &mut reply {
+        *audio = Some(snip_ipc::RecordingAudio {
+            microphone: true,
+            system_sound: false,
+        });
+    }
+    assert_eq!(decode_reply(&read_one(&encode_reply(&reply))), Ok(reply));
+}
+
+#[test]
 fn v013_core_replies_decode_to_expected_values() {
     let ready = |always| Reply::Status {
+        audio: None,
         paused: false,
         recording: false,
         hook_alive: true,
@@ -161,6 +185,7 @@ fn v013_core_replies_decode_to_expected_values() {
         (
             r#"{"type":"Status","paused":true,"recording":true,"hook_alive":false,"version":"0.1.3","always":{"state":"On"},"failed_shortcuts":["Win+Shift+S"],"first_run_done":false}"#,
             Reply::Status {
+                audio: None,
                 paused: true,
                 recording: true,
                 hook_alive: false,

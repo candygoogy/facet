@@ -8405,6 +8405,41 @@ impl App {
         true
     }
 
+    /// Settings may choose the very value already on disk after an overlay write
+    /// failed. Only release that refusal if this fresh read confirms the choice.
+    pub(crate) fn apply_settings_status(
+        &mut self,
+        look: SettingsLook,
+        microphone: Option<bool>,
+        system_sound: Option<bool>,
+    ) -> bool {
+        if !self.is_newest_look(look.order)
+            || look.write_gen != self.settings_write_gen.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if let SettingsFound::Good(reading) = &look.found {
+            self.settings_writer
+                .confirm_audio(reading, microphone, system_sound);
+        }
+        self.apply_reloaded_settings(look);
+        true
+    }
+
+    /// During an overlay a file change may be deferred. Show neither switch as
+    /// settled until the two sources agree.
+    pub(crate) fn recording_audio(&self) -> Option<snip_ipc::RecordingAudio> {
+        let audio = |s: &Settings| snip_ipc::RecordingAudio {
+            microphone: s.recording.microphone,
+            system_sound: s.recording.system_sound,
+        };
+        let live = audio(&self.settings);
+        self.deferred
+            .as_ref()
+            .is_none_or(|s| audio(s) == live)
+            .then_some(live)
+    }
+
     /// Whether no look begun after the one numbered `order` was used: what an older one
     /// found is out of date.
     fn is_newest_look(&self, order: u64) -> bool {
@@ -10216,6 +10251,60 @@ mod tests {
         app.shutdown();
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_status_confirms_the_next_recordings_audio_even_after_recovery() {
+        use snip_ipc::Reply;
+        let dir = scratch_dir("audio-status");
+        let path = dir.join("settings.toml");
+        let file = |value| {
+            format!(
+                "[general]\nfirst_run_done = true\n[recording]\nmicrophone = {value}\nsystem_sound = false\n"
+            )
+        };
+        std::fs::write(&path, file("true")).unwrap();
+        let mut app = headless_app(&dir);
+        assert!(matches!(
+            crate::ipc_server::status(&app),
+            Reply::Status { audio: None, .. }
+        ));
+        let refresh = |app: &mut App, choice| {
+            let look = app.settings_reloader().load(None).unwrap();
+            assert!(app.apply_settings_status(look, choice, None));
+            let Reply::Status { audio, .. } = crate::ipc_server::settings_status(app) else {
+                panic!("no status");
+            };
+            let next = crate::record_flow::tests::next_job_audio(app.settings(), &dir.join("jobs"));
+            assert_eq!(audio, Some(next));
+            audio.unwrap().microphone
+        };
+        std::fs::write(&path, file("false")).unwrap();
+        assert!(!refresh(&mut app, None));
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, file("true ")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert!(refresh(&mut app, None));
+        std::fs::write(&path, file("'off'")).unwrap();
+        assert!(refresh(&mut app, None));
+        std::fs::write(&path, file("true")).unwrap();
+        assert!(refresh(&mut app, None));
+        std::fs::write(&path, "[").unwrap();
+        app.remember_record_sound((false, false));
+        app.settings_writer.flush();
+        std::fs::write(&path, file("true")).unwrap();
+        assert!(!refresh(&mut app, None));
+        assert!(
+            refresh(&mut app, Some(true)),
+            "explicit switch back to the saved value"
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A choice the settings file does not take is said once, and stays in use; what the

@@ -1508,7 +1508,7 @@ pub(crate) fn failed_line(reason: StopReason, copying: bool) -> &'static str {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// Each message a recording can end with fits the corner card's room,
@@ -2252,6 +2252,22 @@ mod tests {
         requests: mpsc::Receiver<VideoRequest>,
         _exits: Arc<std::sync::Mutex<Vec<mpsc::Sender<u32>>>>,
         _server: snip_ipc::Server,
+    }
+
+    /// Only the simulated helper sees the job. No desktop or audio capture.
+    pub(crate) fn next_job_audio(settings: &Settings, data: &Path) -> snip_ipc::RecordingAudio {
+        let mut a = Ahead::new("settings-audio");
+        let mut settings = settings.clone();
+        settings.recording.auto_save = false;
+        a.start_zone(&settings, data);
+        let VideoRequest::Start { job } = a.next_request() else {
+            panic!("no job sent");
+        };
+        let _ = a.recorder.on_state(RecState::Discarded);
+        snip_ipc::RecordingAudio {
+            microphone: job.microphone,
+            system_sound: job.system_sound,
+        }
     }
 
     impl Ahead {
