@@ -360,6 +360,7 @@ fn access_key_text(keys: &str) -> Option<&'static str> {
         "C" => Some("Alt, C"),
         "ER" => Some("Alt, E, R"),
         "H" => Some("Alt, H"),
+        "I" => Some("Alt, I"),
         "M" => Some("Alt, M"),
         "P" => Some("Alt, P"),
         "Q" => Some("Alt, Q"),
@@ -380,7 +381,22 @@ fn access_key_text(keys: &str) -> Option<&'static str> {
 fn element(c: &Control, group: Group, parent: usize, video: bool, bar: &Bar) -> Element {
     let dropdown = group == Group::Bar && bar.is_dropdown(c.id);
     let (role, checked) = role_of(c, group, dropdown);
-    let (name, accelerator) = spoken(c, video);
+    let (mut name, accelerator) = spoken(c, video);
+    if matches!(c.id, ControlId::HexValue | ControlId::RgbValue)
+        && c.state != ControlState::Disabled
+        && let Some((_, color)) = bar.ink.iter().find(|(id, _)| *id == c.id)
+        && let Some(format) = snip_render::ColorFormat::of(c.id)
+    {
+        name = format!("{name} {}", format.write(*color, &mut [0; 24])).into();
+    } else if c.id == ControlId::ColorFormat
+        && let Some(item) = bar
+            .menu
+            .items
+            .iter()
+            .find(|i| i.state == ControlState::Checked)
+    {
+        name = format!("{name}, {}", item.tooltip).into();
+    }
     let key = Key::Control(group, c.id);
     let expanded = matches!(role, Role::ComboBox | Role::MenuButton)
         .then(|| bar.menu.open && bar.menu.button == c.id);
@@ -392,7 +408,7 @@ fn element(c: &Control, group: Group, parent: usize, video: bool, bar: &Bar) -> 
         // `LiveAnnotationButton/AutomationProperties/Hint`.
         help: (c.id == ControlId::QuickMarkup).then_some("Use shortcut"),
         accelerator,
-        access_key: (group != Group::Menu)
+        access_key: (group != Group::Menu && bar.menu.button != ControlId::ColorFormat)
             .then(|| access_keys(c.id).and_then(access_key_text))
             .flatten(),
         role,
@@ -1476,6 +1492,32 @@ mod tests {
     }
 
     #[test]
+    fn accessibility_picker_reads_the_displayed_colour_and_format() {
+        use snip_render::{ColorFormat, color_picker_bar};
+        for (format, value, label) in [
+            (
+                ColorFormat::Hex,
+                "Copy #123456",
+                "Default colour format, HEX",
+            ),
+            (
+                ColorFormat::Rgb,
+                "Copy rgb(18, 52, 86)",
+                "Default colour format, RGB",
+            ),
+        ] {
+            let bar = color_picker_bar(&monitor(), [86, 52, 18, 255], format, false);
+            let t = tree(&inputs(Some(&bar), None, false));
+            assert!(names(&t).contains(&value), "{:?}", names(&t));
+            assert_eq!(get(&t, label).expanded, Some(false));
+            assert_eq!(get(&t, "Close").access_key, None);
+            let live = color_picker_bar(&monitor(), [0; 4], format, false);
+            let t = tree(&inputs(Some(&live), None, false));
+            assert!(!get(&t, "Copy").enabled);
+        }
+    }
+
+    #[test]
     fn flyout_focus_reports_the_current_value_and_switch_state() {
         use snip_render::{FlyoutKind, flyout};
         let bounds = monitor().bounds;
@@ -1640,6 +1682,7 @@ mod tests {
         let pen = get(&t, "Ballpoint pen");
         assert_eq!((pen.role, pen.checked), (Role::Toggle, Some(true)));
         assert_eq!(pen.access_key, Some("Alt, B"));
+        assert_eq!(get(&t, "Pin to screen").access_key, Some("Alt, I"));
         assert_eq!(get(&t, "Eraser").access_key, Some("Alt, E, R"));
         let add_text = get(&t, "Add text");
         assert_eq!(
