@@ -8380,6 +8380,16 @@ impl State {
     /// confirming the bound game owned foreground throughout with nothing foreign seen,
     /// immediately revalidated by one fresh UI read.
     fn finish_promote_refused(&mut self, refusal: RefusalToken) {
+        // Something selected or drawn already: the keys still work, so nothing goes out
+        // unasked or without the drawing.
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.is_snip() && (s.selection.region().is_some() || has_work(s)))
+        {
+            self.recover_unfocused_after_uncertain_promote();
+            return;
+        }
         self.pending_game_pointer = None;
         let Some((bar_window, is_screenshot, is_video, fs_monitor)) = self
             .session
@@ -11991,6 +12001,12 @@ impl State {
             .mode()
             .or((id == ControlId::ModeScrolling).then_some(Mode::Rectangle));
         if let Some(mode) = picked {
+            if s.press == Some(Press::Markup) {
+                s.ink = None;
+            }
+            let effect = s.markup.leave_drawing();
+            self.drawn(effect, false);
+            let Some(s) = &mut self.session else { return };
             // After a keyboard choice, Enter starts or confirms the selection.
             if id.mode().is_some() && s.is_snip() {
                 s.focus = None;

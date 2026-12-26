@@ -477,6 +477,12 @@ impl ToolState {
         self.selected
     }
 
+    /// Lets go of the selected object.
+    pub fn deselect(&mut self) {
+        self.selected = None;
+        self.key_run = None;
+    }
+
     /// Cancels an action in progress, or else undoes the document's last step.
     pub fn undo(&mut self, doc: &mut Document) -> Effect {
         self.history_step(doc, Document::undo_onto)

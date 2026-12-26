@@ -390,6 +390,254 @@ fn save_pin_and_enter_keep_redactions_on_refusal_and_retry() {
 }
 
 #[test]
+fn uia_full_screen_preserves_an_active_caption() {
+    let mut o = overlay_with_a_rectangle();
+    assert!(key(&o, b'E'.into(), CTRL));
+    click_button(&mut o, ControlId::AddText);
+    click_at(&mut o, at(370, 320));
+    {
+        let mut st = o.state.borrow_mut();
+        let hwnd = st.windows[0].hwnd;
+        for c in "Caption".encode_utf16() {
+            st.handle_message(hwnd, WM_CHAR, WPARAM(c as usize), LPARAM(1));
+        }
+    }
+    settle_frames(&mut o);
+    assert!(
+        o.state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .markup
+            .editing_label()
+    );
+    uia_message(&o, Act::Expand, Group::Bar, ControlId::ModeMenu);
+    settle_frames(&mut o);
+    assert!(o.state.borrow().windows[0].stack.underlay_clip().is_some());
+    assert!(
+        matches!(o.state.borrow().session.as_ref().unwrap().markup.tools.in_progress(),Some(Object::Text(t)) if t.text=="Caption")
+    );
+    uia_message(&o, Act::Press, Group::Menu, ControlId::ModeFullScreen);
+    let r = o.take_result().map(|(r, _)| r);
+    assert!(
+        !matches!(r, Some(OverlayResult::Copy(_, None))),
+        "visible caption omitted, got {r:?}"
+    );
+}
+
+#[test]
+fn game_refusal_after_a_drawing_must_not_copy_the_bare_monitor() {
+    thread_local! {
+        static REQUESTS: RefCell<Vec<snip_win::ForegroundRequest>> = const { RefCell::new(Vec::new()) };
+    }
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut o, layout) = hidden_overlay(bounds, false);
+    {
+        let mut state = o.state.borrow_mut();
+        state.text = TextActions::with_submit(true, keep_job);
+        state.text_sink = Some(TextSink::new(|_| {}));
+        state.foreground = || GAME;
+        state.full_screen_check = || Some(GAME);
+        state.pointer_now = || Some(at(640, 360));
+        state.take_foreground_on_helper = |req| {
+            REQUESTS.with(|q| q.borrow_mut().push(req));
+            true
+        };
+    }
+    o.set_full_screen_open_check(Some((GAME, true)));
+    o.set_full_screen_game(Some(Some(bounds)));
+    o.set_full_screen_app(Some(Some(bounds)));
+    show_grey_rectangle(&mut o, &layout, true, Activation::Unfocused);
+    settle_frames(&mut o);
+    pointer_drag(&o, at(200, 200), at(800, 600));
+    settle_frames(&mut o);
+    take_jobs();
+    redact_mail(&mut o);
+    o.on_hook_key(hooked_key(b'E'.into(), CTRL));
+    settle_frames(&mut o);
+    let masks = redactions_of(&o);
+    assert_eq!(masks.len(), 1);
+    assert!(!o.state.borrow().session.as_ref().unwrap().quick_markup());
+    assert!(o.state.borrow().windows[0].stack.underlay_clip().is_some());
+    assert_eq!(o.activation(), Some(Activation::Unfocused));
+    assert!(REQUESTS.with(|q| q.borrow().is_empty()));
+    // A game regains its mouse lock while its window still owns foreground.
+    let now = Instant::now();
+    for i in 0..5 {
+        o.state.borrow_mut().on_cursor_trap_raw_delta(
+            12,
+            0,
+            at(640, 360),
+            now + Duration::from_millis(i * 20),
+        );
+    }
+    let mut replies = 0;
+    while let Some(req) = REQUESTS.with(|q| q.borrow_mut().pop()) {
+        replies += 1;
+        assert!(replies <= 20);
+        let mut ops = RefusingForeground::game();
+        let (set, post, _) = snip_win::run_foreground_helper_for_test(&req, &mut ops);
+        assert!(!set && post);
+        o.state.borrow_mut().on_foreground_done(req.wparam, set);
+    }
+    assert!(replies > 0);
+    let r = o.take_result().map(|(r, _)| r);
+    assert!(
+        !matches!(r, Some(OverlayResult::Copy(_, None))),
+        "old visible mask={masks:?}, refused {replies} attempts, result={r:?}"
+    );
+}
+
+#[test]
+fn keyboard_selection_cannot_move_a_hidden_redaction() {
+    let mut o = overlay_with_text(Mode::Rectangle, &[at(100, 200), at(850, 600)]);
+    redact_mail(&mut o);
+    assert!(key(&o, b'E'.into(), CTRL));
+    assert!(key(&o, b'W'.into(), CTRL));
+    click_at(&mut o, at(190, 220));
+    settle_frames(&mut o);
+    let masks = redactions_of(&o);
+    assert!(matches!(
+        o.state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .markup
+            .selected_object(),
+        Some(Object::Redaction(_))
+    ));
+    click_bar(&mut o, ControlId::ModeMenu);
+    click_bar(&mut o, ControlId::ModeRectangle);
+    assert!(key(&o, VK_RETURN.0, NO_MODS));
+    settle_frames(&mut o);
+    let keyboard = || {
+        o.state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .selection
+            .keyboard_rect()
+    };
+    let before = keyboard().unwrap();
+    assert!(masks[0].right < before.left as f32);
+    assert!(key(&o, VK_DOWN.0, CTRL));
+    let after = keyboard();
+    let now = redactions_of(&o);
+    assert!(
+        after == Some(before.translate(0, 10)) && masks == now,
+        "keyboard {before:?} -> {after:?}, redaction {masks:?} -> {now:?}"
+    );
+}
+
+#[test]
+fn keyboard_selection_after_blur_moves_the_rectangle() {
+    let mut o = overlay_with_a_rectangle();
+    click_button(&mut o, ControlId::Blur);
+    pointer_drag(&o, at(230, 260), at(300, 300));
+    settle_frames(&mut o);
+    assert!(key(&o, b'E'.into(), CTRL));
+    click_bar(&mut o, ControlId::ModeMenu);
+    click_bar(&mut o, ControlId::ModeRectangle);
+    assert!(key(&o, VK_RETURN.0, NO_MODS));
+    settle_frames(&mut o);
+    let view = || {
+        let st = o.state.borrow();
+        let s = st.session.as_ref().unwrap();
+        let Some((_, Object::Blur(b))) = s.markup.doc.objects().next() else {
+            panic!("blur missing")
+        };
+        (s.selection.keyboard_rect().unwrap(), b.rect)
+    };
+    let (area, blur) = view();
+    assert!(blur.right < area.left as f32);
+    assert!(key(&o, VK_DOWN.0, CTRL));
+    assert_eq!(view(), (area.translate(0, 10), blur));
+}
+
+#[test]
+fn changing_mode_while_drawing_a_first_black_box() {
+    let mut o = overlay_with_a_rectangle();
+    click_button(&mut o, ControlId::Blur);
+    click_button(&mut o, ControlId::Blur);
+    let black = {
+        let state = o.state.borrow();
+        let f = state
+            .session
+            .as_ref()
+            .unwrap()
+            .markup
+            .flyout
+            .as_ref()
+            .unwrap();
+        centre_of(
+            f.controls
+                .iter()
+                .find(|c| c.id == ControlId::BlurLookBlackBox)
+                .unwrap()
+                .rect,
+        )
+    };
+    click_at(&mut o, black);
+    if o.state
+        .borrow()
+        .session
+        .as_ref()
+        .unwrap()
+        .markup
+        .flyout
+        .is_some()
+    {
+        assert!(key(&o, VK_ESCAPE.0, NO_MODS));
+    }
+    assert!(key(&o, b'E'.into(), CTRL));
+    o.state.borrow_mut().on_down(at(270, 250));
+    o.state.borrow_mut().on_move(at(420, 300), true);
+    turn(&mut o);
+    assert!(matches!(
+        o.state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .markup
+            .tools
+            .in_progress(),
+        Some(Object::Redaction(_))
+    ));
+    for _ in 0..10 {
+        if o.state.borrow().session.as_ref().unwrap().focus == Some(ControlId::ModeMenu) {
+            break;
+        }
+        assert!(key(&o, VK_TAB.0, NO_MODS));
+    }
+    for k in [VK_RETURN, VK_DOWN, VK_DOWN] {
+        assert!(key(&o, k.0, NO_MODS));
+    }
+    turn(&mut o);
+    assert_eq!(
+        o.state
+            .borrow()
+            .session
+            .as_ref()
+            .unwrap()
+            .bar
+            .menu
+            .highlight,
+        Some(ControlId::ModeFullScreen)
+    );
+    assert!(o.state.borrow().windows[0].stack.underlay_clip().is_some());
+    assert!(key(&o, VK_RETURN.0, NO_MODS));
+    let r = o.take_result().map(|(r, _)| r);
+    assert!(
+        !matches!(r, Some(OverlayResult::Copy(_, None))),
+        "box still visible and held, got {r:?}"
+    );
+}
+
+#[test]
 fn blur_slider_uses_release_position() {
     let mut o = overlay_with_a_rectangle();
     click_button(&mut o, ControlId::Blur);

@@ -991,6 +991,22 @@ impl Markup {
         }
     }
 
+    /// The selection is about to change under the drawing (another mode): what is under way
+    /// ends as it shows, and the selected shape is let go, or keys would still change it
+    /// unseen.
+    pub(crate) fn leave_drawing(&mut self) -> Effect {
+        let ended = self.finish_drag();
+        let before = self.frame_area();
+        self.tools.deselect();
+        let let_go = if before.is_some() {
+            Effect::Redraw
+        } else {
+            Effect::None
+        };
+        let let_go = self.absorb(let_go, before);
+        if ended == Effect::None { let_go } else { ended }
+    }
+
     /// A key that copies or saves came during a tool's drag: the
     /// stroke, shape or blur ends where the drag last went, as its release would end it
     /// (one undo step), so the output holds it. The rest of the press does nothing.
