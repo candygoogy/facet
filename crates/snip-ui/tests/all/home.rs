@@ -160,7 +160,7 @@ fn the_first_frame_runs_no_animation(cx: &mut TestAppContext) {
 }
 
 /// Presses and releases `key` (GPUI's buttons act on the release).
-fn press(cx: &mut VisualTestContext, key: &'static str) {
+pub(super) fn press(cx: &mut VisualTestContext, key: &'static str) {
     let keystroke = Keystroke::parse(key).unwrap();
     cx.simulate_event(KeyDownEvent {
         keystroke: keystroke.clone(),

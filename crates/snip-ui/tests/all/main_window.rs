@@ -137,11 +137,11 @@ fn the_gear_turns_the_same_window_to_settings_and_back(cx: &mut TestAppContext) 
 }
 
 /// Entering Settings puts the focus on its page's item in the navigation; coming back puts
-/// it on Home's "…" button.
+/// it on the gear, Home's only route to Settings.
 #[gpui::test]
-fn the_focus_follows_the_turn(cx: &mut TestAppContext) {
+fn keyboard_focus_returns_to_the_gear(cx: &mut TestAppContext) {
     let (main, cx, _core) = open(cx, "focus", Open::Home);
-    show(cx, &main, View::Settings);
+    click(cx, home::SETTINGS_SELECTOR.into());
     settle(cx);
     // The arrows move from the focused item: General's.
     cx.simulate_keystrokes("down");
@@ -154,11 +154,40 @@ fn the_focus_follows_the_turn(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("escape");
     settle(cx);
     assert_eq!(view(cx, &main), View::Home);
-    cx.simulate_keystrokes("enter");
+    crate::home::press(cx, "enter");
     settle(cx);
-    assert!(
-        present(cx, home::SHORTCUTS_SELECTOR.into()),
-        "Enter opened the … menu: the focus was on it"
+    assert_eq!(view(cx, &main), View::Settings, "Enter reopened Settings");
+}
+
+#[gpui::test]
+fn keyboard_tab_leaves_a_list_from_its_field(cx: &mut TestAppContext) {
+    cx.update(snip_ui::init_keyboard);
+    let (main, cx, _core) = open(cx, "tab-list", Open::Home);
+    click(cx, home::DELAY_SELECTOR.into());
+    settle(cx);
+    let list = format!("{}-list", home::DELAY_SELECTOR);
+    assert!(present(cx, list.clone()));
+    cx.simulate_keystrokes("down tab");
+    settle(cx);
+    assert!(!present(cx, list), "Tab left the list open");
+    crate::home::press(cx, "enter");
+    settle(cx);
+    assert_eq!(view(cx, &main), View::Settings, "Tab reached the gear");
+
+    cx.simulate_keystrokes("escape");
+    settle(cx);
+    click(cx, home::MORE_SELECTOR.into());
+    settle(cx);
+    assert!(present(cx, home::SHORTCUTS_SELECTOR.into()));
+    cx.simulate_keystrokes("shift-tab");
+    settle(cx);
+    assert!(!present(cx, home::SHORTCUTS_SELECTOR.into()));
+    crate::home::press(cx, "enter");
+    settle(cx);
+    assert_eq!(
+        view(cx, &main),
+        View::Settings,
+        "Shift+Tab reached the gear"
     );
 }
 

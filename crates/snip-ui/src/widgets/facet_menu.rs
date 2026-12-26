@@ -977,8 +977,17 @@ pub(crate) fn render_surface(
                 .on_key_down(move |e: &KeyDownEvent, window, cx| {
                     // (forward, from the start or the end rather than the focused row)
                     let step = match e.keystroke.key.as_str() {
-                        "escape" => {
-                            cx.stop_propagation();
+                        "escape" | "tab" => {
+                            // Leave Tab to the window so it steps from the field, in either
+                            // direction. Neither key picks the highlighted row.
+                            if e.keystroke.key == "escape" {
+                                cx.stop_propagation();
+                            } else {
+                                let m = e.keystroke.modifiers;
+                                if m.control || m.alt || m.platform || m.function {
+                                    return;
+                                }
+                            }
                             slot_keys.update(cx, |s, _| s.close());
                             trigger_focus.focus(window, cx);
                             window.refresh();

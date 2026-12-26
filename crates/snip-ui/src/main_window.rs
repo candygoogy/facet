@@ -438,7 +438,7 @@ impl MainWindow {
                     if made {
                         h.refresh(cx);
                     }
-                    h.focus_more(window, cx);
+                    h.focus_settings(window, cx);
                 });
             }
             View::Settings => {

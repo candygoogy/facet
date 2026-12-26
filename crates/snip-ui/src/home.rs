@@ -316,8 +316,8 @@ pub struct Home {
     /// The keys New's options show beside each action.
     menu_keys: Rc<MenuKeys>,
     new_focus: FocusHandle,
-    /// The "…" button's focus, which the window gives back when Settings returns here.
-    more_focus: FocusHandle,
+    /// Kept across the turn so Back can return to the gear.
+    settings_focus: FocusHandle,
     /// The window shows this view (Settings shares the window): Ctrl+N works only then.
     shown: bool,
     /// Chosen delay index into [`DELAYS`].
@@ -407,7 +407,7 @@ impl Home {
             clipboard: Rc::new(snip_win::clipboard_has_picture),
             menu_keys: Rc::default(),
             new_focus,
-            more_focus: cx.focus_handle().tab_stop(true),
+            settings_focus: cx.focus_handle().tab_stop(true),
             shown: true,
             delay_ix: 0,
             remembered: ModeName::Rectangle,
@@ -483,9 +483,9 @@ impl Home {
         self.scene.read(cx).is_ticking()
     }
 
-    /// Puts the keyboard focus on the "…" button (coming back from Settings, opened there).
-    pub(crate) fn focus_more(&self, window: &mut Window, cx: &mut App) {
-        window.focus(&self.more_focus, cx);
+    /// Returns keyboard focus to the button that opens Settings.
+    pub(crate) fn focus_settings(&self, window: &mut Window, cx: &mut App) {
+        window.focus(&self.settings_focus, cx);
     }
 
     /// The window became the active one, or came back from Settings: the settings and
@@ -833,6 +833,7 @@ impl Home {
             .tooltip_show_delay(tip_delay_in(cx))
             .child(
                 PushButton::new(SETTINGS_SELECTOR)
+                    .focus(&self.settings_focus)
                     .kind(ButtonKind::Subtle)
                     .icon(glyph::SETTINGS)
                     .accessible_label(SETTINGS)
@@ -986,7 +987,7 @@ impl Home {
         let home = cx.entity().downgrade();
         let paused = self.paused;
         let core = Arc::clone(&self.core);
-        let mut btn = MenuButton::new("more", MORE, MORE_NAME).focus(&self.more_focus);
+        let mut btn = MenuButton::new("more", MORE, MORE_NAME);
         if in_title_bar {
             btn = btn.compact().dim_when_inactive();
         }
