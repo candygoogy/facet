@@ -10,34 +10,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use gpui::{Entity, Modifiers, Pixels, Size, TestAppContext, VisualTestContext, px, size};
-use snip_ipc::{Always, Reply, Request, Server};
+use snip_ipc::{Reply, Request};
 use snip_ui::client::SettingsStore;
 use snip_ui::main_window::{MainWindow, View};
 use snip_ui::settings::{BACK_SELECTOR, nav_selector, page_selector, setting_selector};
 use snip_ui::widgets::drill::{self, Drill, Pose};
 use snip_ui::{Open, Page, home};
 
-use crate::common::{self, Quiet, draw};
-
-/// A fake Core: answers `Status` (not paused) and everything else with `Ok`.
-fn fake_core() -> (Server, String) {
-    let pipe = common::random_name("snip-ui-main-test");
-    let server = Server::listen(&pipe, |r| match r {
-        Request::Status => Reply::Status {
-            audio: None,
-            paused: false,
-            recording: false,
-            hook_alive: true,
-            version: "test".into(),
-            always: Always::Off,
-            failed_shortcuts: vec![],
-            first_run_done: true,
-        },
-        _ => Reply::Ok,
-    })
-    .unwrap();
-    (server, pipe)
-}
+use crate::common::{self, FakeCore, Quiet, click, draw, leak, status};
 
 fn store(path: &Path) -> SettingsStore {
     SettingsStore::open(Some(path.to_owned()), Box::new(Quiet))
@@ -49,10 +29,11 @@ fn open<'a>(
     cx: &'a mut TestAppContext,
     tag: &str,
     open: Open,
-) -> (Entity<MainWindow>, &'a mut VisualTestContext, Server) {
-    let (server, pipe) = fake_core();
-    let (_, path) = common::scratch("main", tag, Some("# test settings\n"));
-    let link = common::link(pipe);
+) -> (Entity<MainWindow>, &'a mut VisualTestContext, FakeCore) {
+    let core = FakeCore::start();
+    let (dir, path) = common::scratch("main", tag, Some("# test settings\n"));
+    std::mem::forget(dir);
+    let link = core.link();
     let first = store(&path);
     let (view, cx) = cx.add_window_view(|window, cx| {
         let load = path.clone();
@@ -61,7 +42,7 @@ fn open<'a>(
     cx.update(|_, cx| cx.set_reduce_motion(false));
     cx.simulate_resize(View::of(open).design_size());
     draw(cx);
-    (view, cx, server)
+    (view, cx, core)
 }
 
 /// Lets every turn and glide run out.
@@ -71,20 +52,8 @@ fn settle(cx: &mut VisualTestContext) {
     draw(cx);
 }
 
-fn leak(name: String) -> &'static str {
-    Box::leak(name.into_boxed_str())
-}
-
 fn present(cx: &mut VisualTestContext, selector: String) -> bool {
     cx.debug_bounds(leak(selector)).is_some()
-}
-
-fn click(cx: &mut VisualTestContext, selector: String) {
-    let bounds = cx
-        .debug_bounds(leak(selector.clone()))
-        .unwrap_or_else(|| panic!("no {selector} in the window"));
-    cx.simulate_click(bounds.center(), Modifiers::default());
-    draw(cx);
 }
 
 fn show(cx: &mut VisualTestContext, main: &Entity<MainWindow>, view: View) {
@@ -107,7 +76,7 @@ fn the_gear_turns_the_same_window_to_settings_and_back(cx: &mut TestAppContext) 
     let windows = cx.update(|_, cx| cx.windows().len());
     assert!(present(cx, home::MORE_SELECTOR.into()));
 
-    click(cx, home::SETTINGS_SELECTOR.into());
+    click(cx, home::SETTINGS_SELECTOR);
     draw(cx);
     settle(cx);
     assert_eq!(view(cx, &main), View::Settings);
@@ -120,7 +89,7 @@ fn the_gear_turns_the_same_window_to_settings_and_back(cx: &mut TestAppContext) 
     assert!(!present(cx, home::MORE_SELECTOR.into()), "Home has gone");
     assert_eq!(cx.window_title().as_deref(), Some("Facet Settings"));
 
-    click(cx, BACK_SELECTOR.into());
+    click(cx, BACK_SELECTOR);
     settle(cx);
     assert_eq!(view(cx, &main), View::Home);
     assert!(present(cx, home::MORE_SELECTOR.into()));
@@ -141,7 +110,7 @@ fn the_gear_turns_the_same_window_to_settings_and_back(cx: &mut TestAppContext) 
 #[gpui::test]
 fn keyboard_focus_returns_to_the_gear(cx: &mut TestAppContext) {
     let (main, cx, _core) = open(cx, "focus", Open::Home);
-    click(cx, home::SETTINGS_SELECTOR.into());
+    click(cx, home::SETTINGS_SELECTOR);
     settle(cx);
     // The arrows move from the focused item: General's.
     cx.simulate_keystrokes("down");
@@ -163,7 +132,7 @@ fn keyboard_focus_returns_to_the_gear(cx: &mut TestAppContext) {
 fn keyboard_tab_leaves_a_list_from_its_field(cx: &mut TestAppContext) {
     cx.update(snip_ui::init_keyboard);
     let (main, cx, _core) = open(cx, "tab-list", Open::Home);
-    click(cx, home::DELAY_SELECTOR.into());
+    click(cx, home::DELAY_SELECTOR);
     settle(cx);
     let list = format!("{}-list", home::DELAY_SELECTOR);
     assert!(present(cx, list.clone()));
@@ -176,7 +145,7 @@ fn keyboard_tab_leaves_a_list_from_its_field(cx: &mut TestAppContext) {
 
     cx.simulate_keystrokes("escape");
     settle(cx);
-    click(cx, home::MORE_SELECTOR.into());
+    click(cx, home::MORE_SELECTOR);
     settle(cx);
     assert!(present(cx, home::SHORTCUTS_SELECTOR.into()));
     cx.simulate_keystrokes("shift-tab");
@@ -222,7 +191,7 @@ fn the_settings_word_turns_the_open_window(cx: &mut TestAppContext) {
         "Home is made later"
     );
 
-    click(cx, BACK_SELECTOR.into());
+    click(cx, BACK_SELECTOR);
     settle(cx);
     assert_eq!(view(cx, &main), View::Home);
     assert!(
@@ -642,7 +611,7 @@ fn title_bar_morphs_continuously_and_reverses_mid_flight(cx: &mut TestAppContext
     draw(cx);
     let t_before_back = morph(cx);
     assert!(t_before_back > 0.4 && t_before_back < 0.95);
-    click(cx, BACK_SELECTOR.into());
+    click(cx, BACK_SELECTOR);
     assert_eq!(view(cx, &main), View::Home);
     cx.executor().advance_clock(Duration::from_millis(35));
     draw(cx);
@@ -722,7 +691,7 @@ fn settings_is_made_once_homes_first_frame_is_shown(cx: &mut TestAppContext) {
     next_frame(cx);
     assert!(made(cx), "made once the second frame has begun");
 
-    click(cx, home::SETTINGS_SELECTOR.into());
+    click(cx, home::SETTINGS_SELECTOR);
     settle(cx);
     assert_eq!(view(cx, &main), View::Settings);
     assert!(present(cx, nav_selector(Page::General)));
@@ -951,16 +920,7 @@ fn opening_home_and_activating_only_asks_active_view(cx: &mut TestAppContext) {
         fn send(&self, request: Request) -> Result<Reply, IpcError> {
             if matches!(request, Request::Status) {
                 self.status_calls.fetch_add(1, Ordering::SeqCst);
-                return Ok(Reply::Status {
-                    audio: None,
-                    paused: false,
-                    recording: false,
-                    hook_alive: true,
-                    version: "test".into(),
-                    always: Always::Off,
-                    failed_shortcuts: vec![],
-                    first_run_done: true,
-                });
+                return Ok(status(false, true));
             }
             Ok(Reply::Ok)
         }
@@ -971,7 +931,7 @@ fn opening_home_and_activating_only_asks_active_view(cx: &mut TestAppContext) {
     }
 
     let calls = Arc::new(AtomicUsize::new(0));
-    let (dir, path) = common::scratch("main", "ipc-count", Some("# test settings\n"));
+    let (_dir, path) = common::scratch("main", "ipc-count", Some("# test settings\n"));
     let link: Arc<dyn CoreLink> = Arc::new(CountingLink {
         status_calls: Arc::clone(&calls),
     });
@@ -1030,7 +990,6 @@ fn opening_home_and_activating_only_asks_active_view(cx: &mut TestAppContext) {
     settle(cx2);
     let go_settings_page = calls.swap(0, Ordering::SeqCst);
 
-    let _ = std::fs::remove_dir_all(&dir);
     eprintln!(
         "status_calls: open_home={open_home} activate_home={activate_home} \
          enter_settings={enter_settings} activate_settings={activate_settings} \
@@ -1068,16 +1027,7 @@ fn settings_waits_for_facet_that_is_still_starting(cx: &mut TestAppContext) {
                 return Err(IpcError::NoServer);
             }
             Ok(match request {
-                Request::Status => Reply::Status {
-                    audio: None,
-                    paused: false,
-                    recording: false,
-                    hook_alive: true,
-                    version: "test".into(),
-                    always: Always::Off,
-                    failed_shortcuts: vec![],
-                    first_run_done: true,
-                },
+                Request::Status => status(false, true),
                 _ => Reply::Ok,
             })
         }
@@ -1089,7 +1039,7 @@ fn settings_waits_for_facet_that_is_still_starting(cx: &mut TestAppContext) {
         }
     }
 
-    let (dir, path) = common::scratch("main", "still-starting", Some("# test settings\n"));
+    let (_dir, path) = common::scratch("main", "still-starting", Some("# test settings\n"));
     let core = Arc::new(Starting::default());
     let link: Arc<dyn CoreLink> = Arc::clone(&core) as _;
     let first = store(&path);
@@ -1114,5 +1064,4 @@ fn settings_waits_for_facet_that_is_still_starting(cx: &mut TestAppContext) {
         "says that Facet isn't running"
     );
     assert!(cx.debug_bounds("setting-general.summary.running").is_some());
-    let _ = std::fs::remove_dir_all(&dir);
 }

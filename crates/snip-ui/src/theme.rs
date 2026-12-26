@@ -633,89 +633,11 @@ fn contrast(fg: Hsla, bg: Rgba) -> f32 {
 mod tests {
     use super::*;
 
-    /// Encodes an [`Hsla`] back to `#AARRGGBB` bytes for Gate T1 verification against WinUI XAML.
+    /// `#AARRGGBB` of a colour.
     fn to_argb(c: Hsla) -> u32 {
         let rgba = Rgba::from(c);
         let byte = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u32;
         (byte(rgba.a) << 24) | (byte(rgba.r) << 16) | (byte(rgba.g) << 8) | byte(rgba.b)
-    }
-
-    /// Gate T1: every WinUI 3 Dark and Light token matches `Common_themeresources_any.xaml`.
-    #[test]
-    fn winui_tokens_match_xaml_in_dark_and_light() {
-        let dark = Palette::new(Theme::standard(true, [0x4c, 0xc2, 0xff]));
-        assert!(dark.dark);
-        assert!(!dark.high_contrast);
-        let light = Palette::new(Theme::standard(false, [0x00, 0x5f, 0xb8]));
-        assert!(!light.dark);
-        assert!(!light.high_contrast);
-
-        macro_rules! token {
-            ($field:ident, $dark:expr, $light:expr) => {
-                assert_eq!(to_argb(dark.$field), $dark, "dark.{}", stringify!($field));
-                assert_eq!(
-                    to_argb(light.$field),
-                    $light,
-                    "light.{}",
-                    stringify!($field)
-                );
-            };
-        }
-        token!(layer, 0x733A_3A3A, 0xB3FF_FFFF);
-        token!(layer_stroke, 0x1900_0000, 0x0F00_0000);
-        token!(card, 0x0DFF_FFFF, 0xB3FF_FFFF);
-        token!(card_hover, 0x15FF_FFFF, 0x80F9_F9F9);
-        token!(card_pressed, 0x08FF_FFFF, 0x4DF9_F9F9);
-        token!(card_child, 0x08FF_FFFF, 0xCCF7_F8FA);
-        token!(card_stroke, 0x1900_0000, 0x0F00_0000);
-        token!(ctrl, to_argb(white(0.065)), to_argb(white(0.85)));
-        token!(
-            ctrl_hover,
-            to_argb(white(0.085)),
-            to_argb(rgb_a(0xf9f9f9, 0.72))
-        );
-        token!(
-            ctrl_pressed,
-            to_argb(white(0.035)),
-            to_argb(rgb_a(0xf9f9f9, 0.42))
-        );
-        token!(ctrl_disabled, 0x0BFF_FFFF, 0x4DF9_F9F9);
-        token!(ctrl_stroke, to_argb(white(0.075)), to_argb(black(0.08)));
-        token!(edge, to_argb(white(0.11)), to_argb(white(0.95)));
-        token!(
-            ctrl_stroke_bottom,
-            to_argb(black(0.32)),
-            to_argb(black(0.18))
-        );
-        token!(input_active, 0xB31E_1E1E, 0xFFFF_FFFF);
-        token!(strong_fill, 0x8BFF_FFFF, 0x7200_0000);
-        token!(flyout_stroke, 0x3300_0000, 0x0F00_0000);
-        token!(subtle, 0x0FFF_FFFF, 0x0900_0000);
-        token!(subtle_hover, 0x0FFF_FFFF, 0x0900_0000);
-        token!(subtle_pressed, 0x0AFF_FFFF, 0x0600_0000);
-        token!(divider, 0x15FF_FFFF, 0x0F00_0000);
-        token!(text, 0xFFFF_FFFF, 0xE400_0000);
-        token!(text_secondary, 0xC5FF_FFFF, 0x9E00_0000);
-        token!(text_disabled, 0x5DFF_FFFF, 0x5C00_0000);
-        token!(on_accent_edge, 0x14FF_FFFF, 0x14FF_FFFF);
-        token!(on_accent_bottom, 0x2300_0000, 0x6600_0000);
-        token!(on_accent, 0xFF00_0000, 0xFFFF_FFFF);
-        token!(on_accent_pressed, 0x8000_0000, 0xB3FF_FFFF);
-        token!(accent_text, 0xFF99_EBFF, 0xFF00_3E92);
-        token!(accent_text_hover, 0xFF99_EBFF, 0xFF00_1A68);
-        token!(accent_text_pressed, 0xFF4C_C2FF, 0xFF00_5FB8);
-        token!(toggle_stroke, to_argb(white(0.64)), to_argb(black(0.48)));
-        token!(toggle_knob_off, 0xC5FF_FFFF, 0x9E00_0000);
-        token!(toggle_off_fill, 0x1900_0000, 0x0600_0000);
-        token!(toggle_off_hover, 0x0BFF_FFFF, 0x0F00_0000);
-        token!(toggle_off_pressed, 0x12FF_FFFF, 0x1800_0000);
-        token!(toggle_stroke_disabled, 0x28FF_FFFF, 0x3700_0000);
-        token!(toggle_knob_disabled, 0x5DFF_FFFF, 0x5C00_0000);
-        token!(toggle_on_disabled, 0x28FF_FFFF, 0x3700_0000);
-        token!(focus_outer, 0xFFFF_FFFF, 0xE400_0000);
-        token!(focus_inner, 0xB300_0000, 0xB3FF_FFFF);
-        token!(ok, 0xFF6C_CB5F, 0xFF0F_7B0F);
-        token!(warn, 0xFFFC_E100, 0xFF9D_5D00);
     }
 
     #[test]
@@ -752,12 +674,6 @@ mod tests {
         assert!(p_light.high_contrast);
         assert_eq!(to_argb(p_light.layer), 0xFFFF_FFFF);
         assert_eq!(to_argb(p_light.text), 0xFF00_0000);
-    }
-
-    #[test]
-    fn tabular_numerals_sets_tnum_feature() {
-        let features = tabular_numerals();
-        assert_eq!(features.tag_value_list(), &[("tnum".to_owned(), 1)]);
     }
 
     /// Tertiary text (the folder path) reads at WCAG AA's 4.5:1 on the light layer

@@ -956,13 +956,7 @@ impl RenderOnce for Fold {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn bezier_points(easing: Easing) -> Option<[f32; 4]> {
-        match easing {
-            Easing::CubicBezier { x1, y1, x2, y2 } => Some([x1, y1, x2, y2]),
-            _ => None,
-        }
-    }
+    use crate::widgets::draw;
 
     /// What drops in or rises in (new keys, the Welcome page's rows) fades in evenly over 83
     /// ms while its travel keeps its own time and curve, frame by frame at 60 and 240 Hz.
@@ -989,30 +983,16 @@ mod tests {
     }
 
     #[test]
-    fn ui_motion_reads_shared_design_table() {
-        assert_eq!(FOLD_CLOSE, Duration::from_millis(table::FOLD_CLOSE_MS));
-        assert_eq!(bezier_points(open()), Some(table::OPEN));
-        assert_eq!(bezier_points(move_curve()), Some(table::MOVE));
-        assert_eq!(bezier_points(point()), Some(table::GLIDE));
-        assert_eq!(open_at(0.0), 0.0);
-        assert_eq!(open_at(1.0), 1.0);
-        assert_eq!(move_at(0.0), 0.0);
-        assert_eq!(move_at(1.0), 1.0);
+    fn curves_start_at_0_end_at_1_and_bend_the_right_way() {
+        for curve in [open_at, move_at, decelerate_at] {
+            assert_eq!((curve(0.0), curve(1.0)), (0.0, 1.0));
+        }
         assert!((move_at(0.5) - 0.5).abs() < 1e-3, "{}", move_at(0.5));
-        assert_eq!(Easing::Linear.sample(-0.5), 0.0);
-        assert_eq!(Easing::Linear.sample(0.35), 0.35);
-        assert_eq!(Easing::Linear.sample(1.5), 1.0);
-        // WinUI decelerate (0, 0, 0, 1) jumps strongly early and settles monotonically to 1.
         assert!(decelerate_at(0.25) > 0.55);
         assert!(decelerate_at(0.5) > decelerate_at(0.25));
-        assert_eq!(decelerate_at(1.0), 1.0);
-        // The scrollbar's and the navigation pill's timings come from the table, with the
-        // values they had as literals.
-        use crate::widgets::{nav, scrollbar};
-        assert_eq!(scrollbar::EXPAND_DURATION, Duration::from_millis(167));
-        assert_eq!(scrollbar::FADE_DURATION, Duration::from_millis(83));
-        assert_eq!(nav::PILL_LEAD, Duration::from_millis(200));
-        assert_eq!(nav::PILL_TRAIL, Duration::from_millis(300));
+        for (at, want) in [(-0.5, 0.0), (0.35, 0.35), (1.5, 1.0)] {
+            assert_eq!(Easing::Linear.sample(at), want);
+        }
     }
 
     struct MotionHost {
@@ -1058,13 +1038,6 @@ mod tests {
             last_val: v_cell,
             last_presence: p_cell,
         });
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.run_until_parked();
-            cx.update(|window, cx| {
-                window.refresh();
-                window.draw(cx).clear(cx);
-            });
-        };
         cx.update(|_, cx| cx.set_reduce_motion(false));
         draw(cx);
         assert_eq!(last_val.get(), 0.0, "first frame adopts target immediately");

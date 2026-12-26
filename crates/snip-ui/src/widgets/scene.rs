@@ -936,10 +936,11 @@ impl Render for SelectionScene {
 mod tests {
     use std::time::Duration;
 
-    use gpui::{Modifiers, TestAppContext, VisualTestContext, point, px};
+    use gpui::{Modifiers, TestAppContext, point, px};
     use snip_settings::ModeName;
 
     use super::{IDLE, PERIOD, STEP, SelectionScene, cached_freeform_paths, freeform_cache_builds};
+    use crate::widgets::draw;
 
     /// A scene shown for one second: the dashes march with Windows' "Animation effects" on,
     /// and hold still with them off.
@@ -1112,13 +1113,5 @@ mod tests {
             !scene.read_with(cx, |s, _| s.is_ticking()),
             "inactive window hover must not wake resting SelectionScene"
         );
-    }
-
-    fn draw(cx: &mut VisualTestContext) {
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-        });
     }
 }

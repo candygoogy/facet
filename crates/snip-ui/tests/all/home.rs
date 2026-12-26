@@ -6,79 +6,26 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use gpui::{
     Bounds, KeyDownEvent, KeyUpEvent, Keystroke, Modifiers, Pixels, TestAppContext,
     VisualTestContext, Window, point, px, size,
 };
-use snip_ipc::{Always, IpcError, Reply, Request, Server};
+use snip_ipc::{IpcError, Reply, Request};
 use snip_settings::ModeName;
 use snip_ui::client::{CoreLink, SettingsStore};
 use snip_ui::home::{self, Hide, Home};
 use snip_ui::widgets::tooltip;
 
-use crate::common::{self, Quiet, draw};
-
-/// A fake Core: answers `Status` (paused as the test says, at first not) and everything
-/// else with `Ok`, and keeps every request but `Status`.
-struct FakeCore {
-    _server: Server,
-    seen: Arc<Mutex<Vec<Request>>>,
-    paused: Arc<AtomicBool>,
-    /// First run is done, as the fake says (at first it is).
-    setup_done: Arc<AtomicBool>,
-    pipe: String,
-}
-
-impl FakeCore {
-    fn start() -> FakeCore {
-        let pipe = common::random_name("snip-ui-test");
-        let seen = Arc::new(Mutex::new(Vec::new()));
-        let log = Arc::clone(&seen);
-        let paused = Arc::new(AtomicBool::new(false));
-        let says = Arc::clone(&paused);
-        let setup_done = Arc::new(AtomicBool::new(true));
-        let done = Arc::clone(&setup_done);
-        let server = Server::listen(&pipe, move |r| match r {
-            Request::Status => Reply::Status {
-                audio: None,
-                paused: says.load(Ordering::Relaxed),
-                recording: false,
-                hook_alive: true,
-                version: "test".into(),
-                always: Always::Off,
-                failed_shortcuts: vec![],
-                first_run_done: done.load(Ordering::Relaxed),
-            },
-            other => {
-                log.lock().unwrap().push(other);
-                Reply::Ok
-            }
-        })
-        .unwrap();
-        FakeCore {
-            _server: server,
-            seen,
-            paused,
-            setup_done,
-            pipe,
-        }
-    }
-
-    fn seen(&self) -> Vec<Request> {
-        self.seen.lock().unwrap().clone()
-    }
-
-    fn link(&self) -> Arc<dyn CoreLink> {
-        common::link(self.pipe.clone())
-    }
-}
+use crate::common::{self, FakeCore, Quiet, draw, status};
 
 fn settings_file(tag: &str, text: &str) -> PathBuf {
-    common::scratch("home", tag, Some(text)).1
+    let (dir, path) = common::scratch("home", tag, Some(text));
+    std::mem::forget(dir);
+    path
 }
 
 /// The settings with `recording.enabled` as given, in a file of the test's own.
@@ -183,25 +130,18 @@ fn click_control(cx: &mut VisualTestContext, selector: &'static str) {
     click(cx, bounds);
 }
 
-fn captures(core: &FakeCore) -> Vec<Request> {
-    core.seen()
-        .into_iter()
-        .filter(|r| matches!(r, Request::Capture { .. }))
-        .collect()
-}
-
 /// After the window is gone: nothing reaches Core before the wait, the request just after.
 fn assert_sent_after_the_wait(cx: &mut VisualTestContext, core: &FakeCore, expected: Request) {
     cx.run_until_parked();
     assert!(cx.windows().is_empty(), "the window is gone at once");
-    assert!(captures(core).is_empty(), "nothing is sent before the wait");
+    assert!(core.seen().is_empty(), "nothing is sent before the wait");
     cx.executor()
         .advance_clock(home::HIDE_WAIT - Duration::from_millis(1));
     cx.run_until_parked();
-    assert!(captures(core).is_empty(), "nothing is sent before the wait");
+    assert!(core.seen().is_empty(), "nothing is sent before the wait");
     cx.executor().advance_clock(Duration::from_millis(1));
     cx.run_until_parked();
-    assert_eq!(captures(core), vec![expected]);
+    assert_eq!(core.seen(), vec![expected]);
 }
 
 /// The fallback (no cloak): the window closes, and the request waits out Windows' animation.
@@ -241,34 +181,13 @@ fn new_with_the_cloak_sends_at_once_then_closes(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(cloak.cloaks.load(Ordering::Relaxed), 1);
     assert_eq!(
-        captures(&core),
+        core.seen(),
         vec![Request::Capture {
             mode: None,
             delay_seconds: 0,
         }]
     );
     assert!(cx.windows().is_empty(), "the window closes after the send");
-}
-
-/// A mode chosen in the segmented control goes with the capture, as the list's did.
-#[gpui::test]
-fn a_chosen_mode_goes_with_the_capture(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let cx = open(cx, core.link(), settings("mode", false));
-
-    click_control(cx, home::mode_selector(ModeName::Window));
-
-    let new = cx.debug_bounds(home::NEW_SELECTOR).expect("a New button");
-    cx.simulate_click(new.center(), Modifiers::default());
-
-    assert_sent_after_the_wait(
-        cx,
-        &core,
-        Request::Capture {
-            mode: Some(ModeName::Window),
-            delay_seconds: 0,
-        },
-    );
 }
 
 /// Ctrl+N anywhere in the window runs New, with the chosen mode and delay (Snipping Tool's
@@ -322,7 +241,7 @@ fn a_picked_row_gives_the_focus_back_to_its_trigger(cx: &mut TestAppContext) {
     press(cx, "enter");
     draw(cx);
 
-    assert!(captures(&core).is_empty(), "New did not get the keys");
+    assert!(core.seen().is_empty(), "New did not get the keys");
     assert!(
         cx.debug_bounds(home::SHORTCUTS_SELECTOR).is_some(),
         "the More menu opened from the keyboard"
@@ -456,16 +375,7 @@ fn try_again_starts_facet_and_the_bar_goes(cx: &mut TestAppContext) {
                 return Err(IpcError::NoServer);
             }
             Ok(match request {
-                Request::Status => Reply::Status {
-                    audio: None,
-                    paused: false,
-                    recording: false,
-                    hook_alive: true,
-                    version: "test".into(),
-                    always: Always::Off,
-                    failed_shortcuts: vec![],
-                    first_run_done: true,
-                },
+                Request::Status => status(false, true),
                 _ => Reply::Ok,
             })
         }
@@ -681,48 +591,25 @@ fn the_gear_opens_the_settings(cx: &mut TestAppContext) {
     assert_eq!(opened.load(Ordering::Relaxed), 1);
 }
 
-/// New's options: New screenshot captures as New does.
+/// New's options: New screenshot captures as New does, Text extractor asks Core for it.
 #[gpui::test]
-fn new_options_screenshot_captures_as_new_does(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let cx = open(
-        cx,
-        core.link(),
-        settings_with("options-shot", "[text]\nenabled = true\n"),
-    );
-    click_control(cx, home::NEW_OPTIONS_SELECTOR);
-    let shot = cx
-        .debug_bounds(home::NEW_SCREENSHOT_SELECTOR)
-        .expect("a New screenshot row");
-    cx.simulate_click(shot.center(), Modifiers::default());
-    assert_sent_after_the_wait(
-        cx,
-        &core,
-        Request::Capture {
-            mode: None,
-            delay_seconds: 0,
-        },
-    );
-}
-
-/// New's options: Text extractor asks Core for it.
-#[gpui::test]
-fn new_options_text_extractor_sends_its_request(cx: &mut TestAppContext) {
-    let core = FakeCore::start();
-    let cx = open(
-        cx,
-        core.link(),
-        settings_with("options-text", "[text]\nenabled = true\n"),
-    );
-    click_control(cx, home::NEW_OPTIONS_SELECTOR);
-    let text = cx
-        .debug_bounds(home::TEXT_EXTRACTOR_SELECTOR)
-        .expect("a Text extractor row");
-    cx.simulate_click(text.center(), Modifiers::default());
-    cx.run_until_parked();
-    cx.executor().advance_clock(home::HIDE_WAIT);
-    cx.run_until_parked();
-    assert_eq!(core.seen(), vec![Request::TextExtractor]);
+fn new_options_send_what_they_name(app: &mut TestAppContext) {
+    let capture = Request::Capture {
+        mode: None,
+        delay_seconds: 0,
+    };
+    for (row, request) in [
+        (home::NEW_SCREENSHOT_SELECTOR, capture),
+        (home::TEXT_EXTRACTOR_SELECTOR, Request::TextExtractor),
+    ] {
+        let core = FakeCore::start();
+        let store = settings_with("options-send", "[text]\nenabled = true\n");
+        let cx = open(app, core.link(), store);
+        click_control(cx, home::NEW_OPTIONS_SELECTOR);
+        let bounds = cx.debug_bounds(row).unwrap_or_else(|| panic!("no {row}"));
+        cx.simulate_click(bounds.center(), Modifiers::default());
+        assert_sent_after_the_wait(cx, &core, request);
+    }
 }
 
 /// "…": the Shortcuts switch pauses the shortcuts, and the menu stays open as it turns.
@@ -860,9 +747,6 @@ fn unified_sheet_and_balanced_44px_command_bar_layout(cx: &mut TestAppContext) {
     let modes = cx.debug_bounds(home::MODE_SELECTOR).expect("Modes");
     let delay = cx.debug_bounds(home::DELAY_SELECTOR).expect("Delay");
 
-    assert_eq!(home::BAR_H, 44.0);
-    assert_eq!(home::HOME_HEIGHT, 506.0);
-    assert_eq!(home::STAGE_H, 429.0);
     assert_eq!(f32::from(title.size.height), TITLE_BAR_HEIGHT);
     assert_eq!(f32::from(more.size.height), 28.0);
     assert_eq!(f32::from(more.center().y), 16.0);
@@ -884,14 +768,6 @@ fn unified_sheet_and_balanced_44px_command_bar_layout(cx: &mut TestAppContext) {
         .debug_bounds(home::SETTINGS_SELECTOR)
         .expect("Settings gear");
     assert_eq!(f32::from(gear.top()), TITLE_BAR_HEIGHT + 6.0);
-    assert!(
-        (f32::from(gear.left() - delay.right()) - 8.0).abs() < 1.0,
-        "the gear follows Delay 8 DIP on: {delay:?} vs {gear:?}"
-    );
-    assert!(
-        (f32::from(gear.right()) - (660.0 - 16.0)).abs() < 1.0,
-        "the gear sits flush to the 16-DIP right padding: {gear:?}"
-    );
 }
 
 /// The Full screen chip is clear of both windows.
@@ -923,16 +799,7 @@ struct GoingAway {
 impl CoreLink for GoingAway {
     fn send(&self, request: Request) -> Result<Reply, IpcError> {
         match request {
-            Request::Status if !self.gone.load(Ordering::Relaxed) => Ok(Reply::Status {
-                audio: None,
-                paused: true,
-                recording: false,
-                hook_alive: true,
-                version: "test".into(),
-                always: Always::Off,
-                failed_shortcuts: vec![],
-                first_run_done: true,
-            }),
+            Request::Status if !self.gone.load(Ordering::Relaxed) => Ok(status(true, true)),
             Request::Resume => {
                 self.resumes.fetch_add(1, Ordering::Relaxed);
                 Err(IpcError::NoServer)

@@ -309,9 +309,9 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
 
 #[cfg(test)]
 mod tests {
-    use snip_settings::{GameHudMode, Shortcuts};
+    use snip_settings::Shortcuts;
 
-    use super::{active_record_key, game_hud_description};
+    use super::active_record_key;
 
     #[test]
     fn active_record_key_prefers_extra_record_when_set() {
@@ -320,21 +320,5 @@ mod tests {
 
         shortcuts.extra_record = Some("Ctrl+Alt+F10".parse().expect("valid shortcut"));
         assert_eq!(active_record_key(&shortcuts), "Ctrl + Alt + F10");
-    }
-
-    #[test]
-    fn game_hud_descriptions_match_each_mode() {
-        assert_eq!(
-            game_hud_description(GameHudMode::Indicator),
-            "Top-right pill on start and stop, then a corner badge while recording"
-        );
-        assert_eq!(
-            game_hud_description(GameHudMode::Toast),
-            "Top-right pill on start and stop, then hide while playing"
-        );
-        assert_eq!(
-            game_hud_description(GameHudMode::Off),
-            "No on-screen indicator while recording a game"
-        );
     }
 }

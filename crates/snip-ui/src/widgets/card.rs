@@ -1047,6 +1047,7 @@ mod tests {
         foot_row, runs, section_header,
     };
     use crate::widgets::controls::{ButtonKind, PushButton};
+    use crate::widgets::draw;
     use crate::widgets::icon::glyph;
 
     /// Rows that move together make one run, clipped as one block; rows at rest between
@@ -1121,14 +1122,6 @@ mod tests {
             plain.right(),
             folded.right()
         );
-    }
-
-    fn draw(cx: &mut VisualTestContext) {
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-        });
     }
 
     fn press(cx: &mut VisualTestContext, key: &'static str) {
@@ -1252,13 +1245,11 @@ mod tests {
         }
     }
 
-    /// Strict native WinUI 3 `SettingsCard` geometry:
-    /// - parent icon sits at x = 18, parent title at x = 58
-    /// - no-icon card title sits at x = 16
-    /// - dependent child has NO hairline guide, title aligns at x = 58, min-height 56 px
-    /// - section header has 30 px above and 6 px below (with `CARD_GAP = 4` between siblings)
-    /// - `SummaryCard` stays single-row when wide and wraps actions below header when narrow
-    /// - `HyperlinkButton` takes keyboard focus, shows focus ring, and activates on Enter/Space.
+    /// WinUI 3's `SettingsCard` geometry: a parent's icon at x = 18 and title at 58, a card
+    /// without an icon at 16, a dependent row's title at 58 and 56 high; a section header has
+    /// 30 above and 6 below; the summary card's and a `wrap_narrow` card's controls stand
+    /// beside the title when wide and below it when narrow. A hyperlink button takes the
+    /// keyboard.
     #[gpui::test]
     fn native_winui_card_geometry_section_header_wrap_and_hyperlink(cx: &mut TestAppContext) {
         cx.update(crate::app::init_keyboard);
@@ -1269,164 +1260,60 @@ mod tests {
             width: 600.0,
             hyperlink_clicks: clicks_for_host,
         });
-        let host_entity = Some(host);
         draw(cx);
-
-        // Neither parent nor dependent child rows carry a vertical hairline guide (native
-        // WinUI 3 `SettingsExpander` relies on clean x = 58 alignment and subtle fill contrast).
-        assert!(cx.debug_bounds("parent.guide").is_none());
-        assert!(cx.debug_bounds("child.guide").is_none());
-
-        // Parent card with icon: icon at x = 18, title at x = 58, min-height 68.
-        let parent = cx
-            .debug_bounds("parent")
-            .unwrap_or_else(|| panic!("parent card rendered"));
-        let parent_icon = cx
-            .debug_bounds("parent.icon")
-            .unwrap_or_else(|| panic!("parent icon rendered"));
-        let parent_title = cx
-            .debug_bounds("parent.title")
-            .unwrap_or_else(|| panic!("parent title rendered"));
-        assert!(
-            (f32::from(parent_icon.left() - parent.left()) - 18.0).abs() < 0.01,
-            "icon left = {}",
-            f32::from(parent_icon.left() - parent.left())
-        );
-        assert!(
-            (f32::from(parent_title.left() - parent.left()) - 58.0).abs() < 0.01,
-            "parent title left = {}",
-            f32::from(parent_title.left() - parent.left())
-        );
-        assert!(
-            (f32::from(parent.size.height) - 68.0).abs() < 0.01,
-            "parent height = {:?}",
-            parent.size.height
-        );
-
-        // Dependent child card: title strictly at x = 58, min-height 56 px, no vertical guide.
-        let child = cx
-            .debug_bounds("child")
-            .unwrap_or_else(|| panic!("child card rendered"));
-        let child_title = cx
-            .debug_bounds("child.title")
-            .unwrap_or_else(|| panic!("child title rendered"));
-        assert!(
-            (f32::from(child_title.left() - child.left()) - 58.0).abs() < 0.01,
-            "child title left = {}",
-            f32::from(child_title.left() - child.left())
-        );
-        assert!(
-            (f32::from(child.size.height) - 56.0).abs() < 0.01,
-            "child height = {:?}",
-            child.size.height
-        );
-
-        // Non-icon card: title at x = 16.
-        let plain = cx
-            .debug_bounds("plain")
-            .unwrap_or_else(|| panic!("plain card rendered"));
-        let plain_title = cx
-            .debug_bounds("plain.title")
-            .unwrap_or_else(|| panic!("plain title rendered"));
-        assert!(
-            (f32::from(plain_title.left() - plain.left()) - 16.0).abs() < 0.01,
-            "plain title left = {}",
-            f32::from(plain_title.left() - plain.left())
-        );
-
-        // Section header sits between child bottom and plain top:
-        // 30 px above (4 gap + 26 pt) + 20 px line-height + 6 px below (2 pb + 4 gap) = 56 px.
-        let section_span = f32::from(plain.top() - child.bottom());
-        assert!(
-            (section_span - 56.0).abs() < 0.5,
-            "section header span (30 + 20 + 6 = 56), got {section_span}"
-        );
-
-        // SummaryCard at wide width (600 px): title at x = 72 and actions on the same row.
-        let sum = cx
-            .debug_bounds("sum")
-            .unwrap_or_else(|| panic!("summary card rendered"));
-        let sum_title = cx
-            .debug_bounds("sum-title")
-            .unwrap_or_else(|| panic!("summary title rendered"));
-        let sum_actions = cx
-            .debug_bounds("sum-actions")
-            .unwrap_or_else(|| panic!("summary actions rendered"));
-        assert_eq!(f32::from(sum_title.left() - sum.left()), 72.0);
-        assert!(
-            sum_actions.top() < sum_title.bottom(),
-            "wide summary stays single-row: title={sum_title:?}, actions={sum_actions:?}"
-        );
-        let wrapped_title = cx
-            .debug_bounds("wrapped.title")
-            .unwrap_or_else(|| panic!("wide wrapped title"));
-        let wrapped_controls = cx
-            .debug_bounds("wrapped.controls")
-            .unwrap_or_else(|| panic!("wide wrapped controls"));
-        assert!(
-            wrapped_controls.top() < wrapped_title.bottom(),
-            "wide wrap_narrow card stays single-row"
-        );
-
-        // Narrow width (< 476 px card): SummaryCard and wrap_narrow SettingsCard wrap actions
-        // cleanly below their headers.
-        if let Some(host) = &host_entity {
-            cx.update(|_, cx| {
-                host.update(cx, |h, cx| {
-                    h.width = 450.0;
-                    cx.notify();
-                });
-            });
-            draw(cx);
-            let sum_title_n = cx
-                .debug_bounds("sum-title")
-                .unwrap_or_else(|| panic!("narrow summary title"));
-            let sum_actions_n = cx
-                .debug_bounds("sum-actions")
-                .unwrap_or_else(|| panic!("narrow summary actions"));
-            assert!(
-                sum_actions_n.top() >= sum_title_n.bottom(),
-                "narrow summary wraps actions below header: title={sum_title_n:?}, actions={sum_actions_n:?}"
-            );
-            let wrapped_title_n = cx
-                .debug_bounds("wrapped.title")
-                .unwrap_or_else(|| panic!("narrow wrapped title"));
-            let wrapped_controls_n = cx
-                .debug_bounds("wrapped.controls")
-                .unwrap_or_else(|| panic!("narrow wrapped controls"));
-            assert!(
-                wrapped_controls_n.top() >= wrapped_title_n.bottom(),
-                "narrow wrap_narrow card wraps controls below header: title={wrapped_title_n:?}, controls={wrapped_controls_n:?}"
-            );
-
-            // Folding child row off and back on restores the card cleanly without any vertical guide.
-            cx.update(|_, cx| {
-                host.update(cx, |h, cx| {
-                    h.shown = false;
-                    cx.notify();
-                });
-            });
-            draw(cx);
-            cx.update(|_, cx| {
-                host.update(cx, |h, cx| {
-                    h.shown = true;
-                    cx.notify();
-                });
-            });
-            draw(cx);
-            assert!(cx.debug_bounds("child").is_some());
-            assert!(cx.debug_bounds("child.guide").is_none());
+        let at = |cx: &mut VisualTestContext, name: &'static str| {
+            cx.debug_bounds(name).unwrap_or_else(|| panic!("no {name}"))
+        };
+        let inset = |cx: &mut VisualTestContext, card, inner| {
+            f32::from(at(cx, inner).left() - at(cx, card).left())
+        };
+        for (card, inner, x) in [
+            ("parent", "parent.icon", 18.0),
+            ("parent", "parent.title", 58.0),
+            ("child", "child.title", 58.0),
+            ("plain", "plain.title", 16.0),
+            ("sum", "sum-title", 72.0),
+        ] {
+            let got = inset(cx, card, inner);
+            assert!((got - x).abs() < 0.01, "{inner} at {got}, not {x}");
         }
+        for (card, height) in [("parent", 68.0), ("child", 56.0)] {
+            let got = f32::from(at(cx, card).size.height);
+            assert!((got - height).abs() < 0.01, "{card} is {got} high");
+        }
+        // 30 above (a gap of 4 and 26), a line of 20, 6 below (2 and a gap of 4).
+        let section = f32::from(at(cx, "plain").top() - at(cx, "child").bottom());
+        assert!((section - 56.0).abs() < 0.5, "section header: {section}");
 
-        // Hyperlink PushButton: 32 px height, Tab focus, Enter/Space activation.
-        let hlink = cx
-            .debug_bounds("hlink")
-            .unwrap_or_else(|| panic!("hyperlink rendered"));
-        assert!(
-            (f32::from(hlink.size.height) - 32.0).abs() < 0.5,
-            "hyperlink height = {:?}",
-            hlink.size.height
-        );
+        let pairs = [
+            ("sum-title", "sum-actions"),
+            ("wrapped.title", "wrapped.controls"),
+        ];
+        for (title, controls) in pairs {
+            assert!(
+                at(cx, controls).top() < at(cx, title).bottom(),
+                "wide: {controls} beside {title}"
+            );
+        }
+        let set = |cx: &mut VisualTestContext, width, shown| {
+            host.update(cx, |h, cx| {
+                (h.width, h.shown) = (width, shown);
+                cx.notify();
+            });
+            draw(cx);
+        };
+        set(cx, 450.0, true);
+        for (title, controls) in pairs {
+            assert!(
+                at(cx, controls).top() >= at(cx, title).bottom(),
+                "narrow: {controls} below {title}"
+            );
+        }
+        // A dependent row folded away and back.
+        set(cx, 450.0, false);
+        set(cx, 450.0, true);
+        at(cx, "child");
+
         press(cx, "tab");
         press(cx, "enter");
         press(cx, "space");

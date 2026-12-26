@@ -325,14 +325,15 @@ mod tests {
     use std::time::Duration;
 
     use gpui::{
-        Context, FocusHandle, IntoElement, Modifiers, Render, TestAppContext, VisualTestContext,
-        Window, div, prelude::*, px,
+        Context, FocusHandle, IntoElement, Modifiers, Render, TestAppContext, Window, div,
+        prelude::*, px,
     };
 
     use super::{
         NAV_ITEM_GAP, NavItem, NavPill, NavSelection, PILL_LEAD, PILL_TRAIL, item_top,
         nav_bar_durations,
     };
+    use crate::widgets::draw;
     use crate::widgets::icon::Tile;
 
     #[test]
@@ -375,14 +376,6 @@ mod tests {
                     .child(NavPill::new(self.selected).test_selector("nav-pill")),
             )
         }
-    }
-
-    fn draw(cx: &mut VisualTestContext) {
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-        });
     }
 
     #[gpui::test]

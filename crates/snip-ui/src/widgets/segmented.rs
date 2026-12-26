@@ -356,11 +356,10 @@ fn label_opacity(open: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use gpui::{
-        Context, IntoElement, Render, TestAppContext, VisualTestContext, Window, div, prelude::*,
-    };
+    use gpui::{Context, IntoElement, Render, TestAppContext, Window, div, prelude::*};
 
     use super::{MOVE, Segment, Segmented, THUMB_SELECTOR, label_opacity};
+    use crate::widgets::draw;
 
     /// A name is hidden while its segment is cut to less than 60 %, whole when open.
     #[test]
@@ -391,14 +390,6 @@ mod tests {
             }
             div().p_4().child(control)
         }
-    }
-
-    fn draw(cx: &mut VisualTestContext) {
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-        });
     }
 
     /// A new choice: once its glide is over the thumb sits exactly on the chosen segment

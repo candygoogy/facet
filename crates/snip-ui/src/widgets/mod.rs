@@ -83,3 +83,13 @@ impl DebugSelector {
         }
     }
 }
+
+/// Draws the test's window until nothing more waits to be done.
+#[cfg(test)]
+fn draw(cx: &mut gpui::VisualTestContext) {
+    cx.run_until_parked();
+    cx.update(|window, cx| {
+        window.refresh();
+        window.draw(cx).clear(cx);
+    });
+}

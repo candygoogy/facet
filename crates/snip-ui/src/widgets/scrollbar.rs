@@ -1082,6 +1082,7 @@ impl RenderOnce for ScrollBar {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::widgets::draw;
 
     #[test]
     fn panning_shows_on_scroll_rests_without_frames_and_hides_after_2s() {
@@ -1266,7 +1267,7 @@ mod tests {
 
     #[gpui::test]
     fn scrollbar_drag_arrow_and_track_clicks_move_scroll_handle(cx: &mut gpui::TestAppContext) {
-        use gpui::{Context, Modifiers, Render, VisualTestContext, prelude::*, size};
+        use gpui::{Context, Modifiers, Render, prelude::*, size};
 
         struct ScrollHost {
             handle: ScrollHandle,
@@ -1288,14 +1289,6 @@ mod tests {
                     )
                     .child(ScrollBar::vertical("host-sb", &self.handle).test_selector("host-sb"))
             }
-        }
-
-        fn draw(cx: &mut VisualTestContext) {
-            cx.run_until_parked();
-            cx.update(|window, cx| {
-                window.refresh();
-                window.draw(cx).clear(cx);
-            });
         }
 
         cx.update(|cx| cx.set_reduce_motion(false));
