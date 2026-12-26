@@ -4538,7 +4538,8 @@ impl App {
         self.serve_editors();
     }
 
-    /// The round of questions goes on: nothing while an editor asks; when an editor asked
+    /// The round of questions goes on: nothing while an editor asks, or closes as soon as
+    /// its save has ended; when an editor asked
     /// is still modified (the user cancelled, a save failed) the round ends there;
     /// otherwise the next modified editor asks. Once none is left to ask, Core quits if the
     /// round was for that and no edits are left unsaved.
@@ -4547,7 +4548,11 @@ impl App {
             return;
         };
         loop {
-            if self.editors.iter().any(|e| e.is_open() && e.asking()) {
+            if self
+                .editors
+                .iter()
+                .any(|e| e.is_open() && (e.asking() || e.is_closing()))
+            {
                 self.unsaved_round = Some(round);
                 return;
             }
@@ -13677,6 +13682,50 @@ mod tests {
         assert!(app.editors[0].is_open() && !app.editors[0].asking());
         assert!(!app.quit && app.unsaved_round.is_none(), "cancelled");
         drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Quit while an editor's save still runs: the window closes and Core quits once the
+    /// file is written. A save that fails brings the window back and Core stays.
+    #[test]
+    fn quit_goes_on_after_the_save_it_found_running() {
+        let dir = app_test_path("quit-saving");
+        for lands in [true, false] {
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let mut app = headless_app(&dir);
+            let path = dir.join("saved.png");
+            let editor = Editor::open_with(
+                Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
+                Some(path.clone()),
+                EditorOptions {
+                    show: false,
+                    auto_copy: false,
+                    ..EditorOptions::default()
+                },
+            )
+            .unwrap();
+            editor.mark_modified_for_tests();
+            if !lands {
+                // A folder in the file's place.
+                std::fs::create_dir(&path).unwrap();
+            }
+            let (release, gate) = mpsc::channel();
+            editor.save_slowly_for_tests(gate);
+            app.editors.push(editor);
+            app.on_command(Command::Quit);
+            assert!(
+                !app.quit && app.editors[0].is_open(),
+                "the file comes first"
+            );
+            release.send(()).unwrap();
+            app.editors[0].save_answered_for_tests();
+            app.serve_editors();
+            assert_eq!(app.quit, lands);
+            assert_eq!(app.editors.is_empty(), lands);
+            assert!(app.unsaved_round.is_none());
+            drop(app);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -1533,6 +1533,14 @@ impl Editor {
         self.state.try_borrow().map_or(true, |s| s.asking())
     }
 
+    /// Whether the window, hidden already, only waits for its save to close. It comes back
+    /// when that save fails.
+    pub fn is_closing(&self) -> bool {
+        self.state
+            .try_borrow()
+            .is_ok_and(|s| s.closing && !s.closed)
+    }
+
     /// Whether the window is still open (the user has not closed it).
     pub fn is_open(&self) -> bool {
         self.state.try_borrow().map_or(true, |s| !s.closed)
@@ -1672,6 +1680,22 @@ impl Editor {
     /// The zoom: screen pixels per picture pixel.
     pub fn zoom(&self) -> f32 {
         self.state.try_borrow().map_or(1.0, |s| s.zoom.factor)
+    }
+
+    /// For tests: the drawing is saved over its file in the background, once `gate` says so.
+    #[cfg(test)]
+    pub(crate) fn save_slowly_for_tests(&self, gate: std::sync::mpsc::Receiver<()>) {
+        let mut s = self.state.borrow_mut();
+        s.save_gate = Some(gate);
+        assert!(s.save_over_file(Saving::Background));
+    }
+
+    /// For tests: the save on its way is waited for and its answer read.
+    #[cfg(test)]
+    pub(crate) fn save_answered_for_tests(&self) {
+        let mut s = self.state.borrow_mut();
+        let _ = s.save_running.take().map(std::thread::JoinHandle::join);
+        s.read_answers(true);
     }
 
     /// For tests: the drawing gets an unsaved redaction.
