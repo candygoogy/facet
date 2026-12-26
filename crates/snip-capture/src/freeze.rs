@@ -6,8 +6,8 @@
 //! is converted once, here.
 //!
 //! When Desktop Duplication's picture may hold the pointer, the next methods run on a worker
-//! thread ([`crate::clean`]): [`freeze_quick`] returns with that picture, and the pointer-free
-//! one replaces it when it arrives ([`Frozen::take_clean`], [`Frozen::settle`]).
+//! thread ([`crate::clean`]) if allowed. [`freeze_quick_with_defer`] returns with that picture
+//! and the pointer-free one replaces it when it arrives ([`Frozen::take_clean`], [`Frozen::settle`]).
 
 use std::fmt;
 use std::rc::Rc;
@@ -393,7 +393,7 @@ impl Frozen {
             .collect()
     }
 
-    /// Some monitor's pointer-free picture is still being fetched ([`freeze_quick`]): until
+    /// Some monitor's pointer-free picture is still being fetched. Until
     /// it is in, that monitor's picture may hold the pointer. Take it with
     /// [`Frozen::take_clean`] while it is only shown, and [`Frozen::settle`] before anything
     /// is read back. Meanwhile the worker captures the live screen, so a window put over it
@@ -699,11 +699,15 @@ pub fn freeze_with(
     Ok(frozen)
 }
 
-/// [`freeze`] without waiting for pointer-free pictures: where Desktop Duplication's
-/// picture may hold the pointer (its frames carry no pointer information, or a software
-/// pointer is drawn into the image), that picture is kept and the next methods run on a
-/// worker thread ([`Frozen::clean_pending`]). The possible pointer in it sits exactly under
-/// the real one, so it can be shown at once; [`Frozen::settle`] before anything is read back.
+/// [`freeze`] without waiting for pointer-free pictures. With `defer_clean` set, if Desktop
+/// Duplication's picture may hold the pointer, keep that picture and try Graphics Capture
+/// and screen copy on a worker when possible ([`Frozen::clean_pending`]). The possible
+/// pointer sits under the real one, so the picture can be shown at once. Call
+/// [`Frozen::settle`] before reading it back.
+///
+/// Pass `false` over a full-screen game so Desktop Duplication's immediate frame stays
+/// final, without recapturing after focus changes, toggling `WDA_EXCLUDEFROMCAPTURE`
+/// or blocking [`Frozen::settle`] for [`CLEAN_WAIT`].
 ///
 /// `device`'s immediate context must be protected for use from more than one thread
 /// (`ID3D11Multithread::SetMultithreadProtected`), as the renderer's is: the worker copies
@@ -712,19 +716,6 @@ pub fn freeze_with(
 /// `warm`, Desktop Duplication sessions made ahead on `device` ([`WarmDuplication::make`]),
 /// spares making them: a monitor with one only acquires its frame. A session made ahead
 /// that fails is dropped and a new one made, as without it; those not used end here.
-pub fn freeze_quick(
-    device: &ID3D11Device,
-    layout: &Layout,
-    warm: Option<WarmDuplication>,
-) -> Result<Frozen, CaptureError> {
-    freeze_quick_with_defer(device, layout, warm, true)
-}
-
-/// Like [`freeze_quick`], with `defer_clean` controlling whether a picture that may hold
-/// the pointer is replaced by a later live-screen capture (Graphics Capture / screen copy,
-/// on the worker or inline). Pass `false` over a full-screen game so Desktop Duplication's
-/// immediate frame is kept final: never overwritten after focus changes, never toggling
-/// `WDA_EXCLUDEFROMCAPTURE`, and never blocking [`Frozen::settle`] for [`CLEAN_WAIT`].
 pub fn freeze_quick_with_defer(
     device: &ID3D11Device,
     layout: &Layout,
@@ -1154,7 +1145,7 @@ impl FreezeNote {
     }
 
     /// Whether the first picture, which may hold the pointer, waits for a pointer-free one
-    /// from the worker, and what came of it ([`freeze_quick`]).
+    /// from the worker, and what came of it ([`freeze_quick_with_defer`]).
     pub fn clean(&self) -> CleanPicture {
         self.clean
     }

@@ -69,8 +69,8 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CURSOR_SHOWING, CURSOR_SUPPRESSED, CURSORINFO, CreateWindowExW, DispatchMessageW,
     GUITHREADINFO, GetClipCursor, GetCursorInfo, GetForegroundWindow, GetGUIThreadInfo,
-    GetMessageW, GetSystemMetrics, GetWindowRect, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic,
-    IsWindow, IsWindowVisible, MSG, PostMessageW, RegisterClassW, SM_CMONITORS, SM_CXVIRTUALSCREEN,
+    GetMessageW, GetSystemMetrics, GetWindowThreadProcessId, HWND_MESSAGE, IsIconic, IsWindow,
+    IsWindowVisible, MSG, PostMessageW, RegisterClassW, SM_CMONITORS, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPI_GETCLIENTAREAANIMATION,
     SPI_GETHIGHCONTRAST, SPI_GETMOUSEHOVERTIME, SPI_SETWORKAREA, SW_RESTORE, SW_SHOWNORMAL,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetForegroundWindow, ShowWindow, SystemParametersInfoW,
@@ -1181,17 +1181,7 @@ fn foreground_window_monitor_and_cover() -> (HWND, Option<Rect>, bool) {
         return (foreground, None, false);
     }
     let monitor = monitor_of(foreground);
-    let mut r = RECT::default();
-    // SAFETY: `r` is a live local; a vanished window makes the call fail, which is
-    // checked.
-    let window = unsafe { GetWindowRect(foreground, &mut r) }
-        .ok()
-        .map(|()| Rect {
-            left: r.left,
-            top: r.top,
-            right: r.right,
-            bottom: r.bottom,
-        });
+    let window = crate::frame::window_rect(foreground);
     let covered = matches!((window, monitor), (Some(w), Some(m)) if covers(w, m));
     (foreground, monitor, covered)
 }

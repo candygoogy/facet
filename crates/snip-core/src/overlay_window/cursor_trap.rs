@@ -214,15 +214,9 @@ impl CursorTrap {
         self.snapped_back
     }
 
-    /// Clears all accumulated snap-back and raw-motion state.
-    #[allow(
-        dead_code,
-        reason = "part of the CursorTrap API for explicit resets and tests"
-    )]
-    pub(super) fn reset(&mut self) {
-        self.snap = None;
-        self.raw = None;
-        self.snapped_back = false;
+    #[cfg(test)]
+    fn reset(&mut self) {
+        *self = Self::default();
     }
 }
 

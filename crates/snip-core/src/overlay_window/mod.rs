@@ -1734,6 +1734,23 @@ impl MagneticState {
         }
     }
 
+    fn ensure_window_rects(
+        &mut self,
+        layout: &Layout,
+        test_mode: bool,
+        snapshot_windows: fn() -> Vec<WindowInfo>,
+    ) {
+        if !self.rects_deferred {
+            return;
+        }
+        let rects = if test_mode {
+            snapshot_windows().into_iter().map(|w| w.bounds).collect()
+        } else {
+            window_rects_snapshot()
+        };
+        self.set_window_rects(rects, layout);
+    }
+
     fn set_window_rects(&mut self, mut rects: Vec<Rect>, layout: &Layout) {
         let zones = self
             .zone_start
@@ -1823,6 +1840,65 @@ impl MagneticState {
         match &self.pixels {
             MagneticPixels::Ready(g) => Some(g),
             MagneticPixels::Idle | MagneticPixels::Reading(_) | MagneticPixels::Failed => None,
+        }
+    }
+
+    /// Hover and mouse-down must agree on the start corner. Keep each axis inside its
+    /// release distance and probe for the other from the held edge.
+    fn start_guides(&self, raw: Point, scale: u32, acquire_px: i32) -> SnapGuides {
+        let release_px = dip_to_px(START_SNAP_RELEASE_DIP, scale).max(acquire_px);
+        let sample_len_px = dip_to_px(SAMPLE_LEN_DIP, scale).max(1);
+        let prev_hover = self.guides.filter(|g| g.is_point());
+        let keep_x = prev_hover
+            .and_then(|g| g.x.map(|x| (x, g.dir[0])))
+            .filter(|&(x, _)| x.abs_diff(raw.x) <= release_px.unsigned_abs());
+        let keep_y = prev_hover
+            .and_then(|g| g.y.map(|y| (y, g.dir[1])))
+            .filter(|&(y, _)| y.abs_diff(raw.y) <= release_px.unsigned_abs());
+
+        let (sx, sy, dir_x, dir_y) = if let (Some((x, dx)), Some((y, dy))) = (keep_x, keep_y) {
+            (Some(x), Some(y), dx, dy)
+        } else {
+            let probe = Point {
+                x: keep_x.map_or(raw.x, |(x, _)| x),
+                y: keep_y.map_or(raw.y, |(y, _)| y),
+            };
+            let origin = self.origin;
+            let luma = self.ready_luma();
+            let result = snap_start_point(
+                probe,
+                acquire_px,
+                sample_len_px,
+                &self.window_rects,
+                |x, y| {
+                    let g = luma?;
+                    g.sample(x.checked_sub(origin.x)?, y.checked_sub(origin.y)?)
+                },
+            );
+            let (sx, dir_x) = match keep_x {
+                Some((x, dx)) => (Some(x), if dx != 0 { dx } else { result.dir_x }),
+                None => (result.x, result.dir_x),
+            };
+            let (sy, dir_y) = match keep_y {
+                Some((y, dy)) => (Some(y), if dy != 0 { dy } else { result.dir_y }),
+                None => (result.y, result.dir_y),
+            };
+            (sx, sy, dir_x, dir_y)
+        };
+        let snapped_pt = Point {
+            x: sx.unwrap_or(raw.x),
+            y: sy.unwrap_or(raw.y),
+        };
+        SnapGuides {
+            corner: snapped_pt,
+            anchor: snapped_pt,
+            x: sx,
+            y: sy,
+            pulse: 0,
+            fade: 255,
+            pos_qpx: None,
+            dir: [dir_x, dir_y],
+            tether: None,
         }
     }
 
@@ -5697,20 +5773,12 @@ impl State {
 
     /// Populates deferred magnetic window rectangles once, skipping window-title queries.
     fn ensure_magnetic_rects(&mut self) {
-        let test_mode = self.test_mode;
-        let Some(s) = &mut self.session else { return };
-        if !self.magnetic_edges || !s.magnetic.rects_deferred {
-            return;
+        if self.magnetic_edges
+            && let Some(s) = &mut self.session
+        {
+            s.magnetic
+                .ensure_window_rects(&self.layout, self.test_mode, self.snapshot_windows);
         }
-        let rects = if test_mode {
-            (self.snapshot_windows)()
-                .into_iter()
-                .map(|w| w.bounds)
-                .collect()
-        } else {
-            window_rects_snapshot()
-        };
-        s.magnetic.set_window_rects(rects, &self.layout);
     }
 
     /// What the scan for windows that hide themselves `found`: the notice under the capture
@@ -10569,17 +10637,8 @@ impl State {
             (None, None)
         } else {
             // Ensure pixel read-back is started lazily if not yet initiated.
-            if s.magnetic.rects_deferred {
-                let rects = if test_mode {
-                    (self.snapshot_windows)()
-                        .into_iter()
-                        .map(|w| w.bounds)
-                        .collect()
-                } else {
-                    window_rects_snapshot()
-                };
-                s.magnetic.set_window_rects(rects, &self.layout);
-            }
+            s.magnetic
+                .ensure_window_rects(&self.layout, test_mode, self.snapshot_windows);
             if let Some(frozen) = s.frozen.as_ref() {
                 s.magnetic.start_pixels(frozen, bounds);
             }
@@ -10766,76 +10825,17 @@ impl State {
             return had_lock;
         }
 
-        if s.magnetic.rects_deferred {
-            let rects = if test_mode {
-                (self.snapshot_windows)()
-                    .into_iter()
-                    .map(|w| w.bounds)
-                    .collect()
-            } else {
-                window_rects_snapshot()
-            };
-            s.magnetic.set_window_rects(rects, &self.layout);
-        }
+        s.magnetic
+            .ensure_window_rects(&self.layout, test_mode, self.snapshot_windows);
         if let Some(frozen) = s.frozen.as_ref() {
             s.magnetic.start_pixels(frozen, bounds);
         }
         s.magnetic.poll_pixels(test_mode);
         let acquire_px = dip_to_px(START_SNAP_REACH_DIP, scale).max(1);
-        let release_px = dip_to_px(START_SNAP_RELEASE_DIP, scale).max(acquire_px);
-        let sample_len_px = dip_to_px(SAMPLE_LEN_DIP, scale).max(1);
-        let prev_hover = s.magnetic.guides.filter(|g| g.is_point());
-        let keep_x = prev_hover
-            .and_then(|g| g.x.map(|x| (x, g.dir[0])))
-            .filter(|&(x, _)| x.abs_diff(raw.x) <= release_px.unsigned_abs());
-        let keep_y = prev_hover
-            .and_then(|g| g.y.map(|y| (y, g.dir[1])))
-            .filter(|&(y, _)| y.abs_diff(raw.y) <= release_px.unsigned_abs());
-
-        let (sx, sy, dir_x, dir_y) = if let (Some((x, dx)), Some((y, dy))) = (keep_x, keep_y) {
-            (Some(x), Some(y), dx, dy)
-        } else {
-            let probe = Point {
-                x: keep_x.map_or(raw.x, |(x, _)| x),
-                y: keep_y.map_or(raw.y, |(y, _)| y),
-            };
-            let origin = s.magnetic.origin;
-            let luma = s.magnetic.ready_luma();
-            let result = snap_start_point(
-                probe,
-                acquire_px,
-                sample_len_px,
-                &s.magnetic.window_rects,
-                |x, y| {
-                    let g = luma?;
-                    g.sample(x.checked_sub(origin.x)?, y.checked_sub(origin.y)?)
-                },
-            );
-            let (sx, dir_x) = match keep_x {
-                Some((x, dx)) => (Some(x), if dx != 0 { dx } else { result.dir_x }),
-                None => (result.x, result.dir_x),
-            };
-            let (sy, dir_y) = match keep_y {
-                Some((y, dy)) => (Some(y), if dy != 0 { dy } else { result.dir_y }),
-                None => (result.y, result.dir_y),
-            };
-            (sx, sy, dir_x, dir_y)
-        };
-        let snapped_pt = Point {
-            x: sx.unwrap_or(raw.x),
-            y: sy.unwrap_or(raw.y),
-        };
-        let new_guides = (sx.is_some() || sy.is_some()).then_some(SnapGuides {
-            corner: snapped_pt,
-            anchor: snapped_pt,
-            x: sx,
-            y: sy,
-            pulse: 0,
-            fade: 255,
-            pos_qpx: None,
-            dir: [dir_x, dir_y],
-            tether: None,
-        });
+        let guides = s.magnetic.start_guides(raw, scale, acquire_px);
+        let (sx, sy) = (guides.x, guides.y);
+        let snapped_pt = guides.corner;
+        let new_guides = (sx.is_some() || sy.is_some()).then_some(guides);
         let snapped_now = (sx, sy);
         let newly_locked = (snapped_now.0.is_some() && snapped_now.0 != s.magnetic.last_snapped.0)
             || (snapped_now.1.is_some() && snapped_now.1 != s.magnetic.last_snapped.1);
@@ -10940,17 +10940,8 @@ impl State {
         s.magnetic.drag_visual = None;
         s.magnetic.synthetic_move = None;
         s.magnetic.hover_gate.end_drag();
-        if s.magnetic.rects_deferred {
-            let rects = if test_mode {
-                (self.snapshot_windows)()
-                    .into_iter()
-                    .map(|w| w.bounds)
-                    .collect()
-            } else {
-                window_rects_snapshot()
-            };
-            s.magnetic.set_window_rects(rects, &self.layout);
-        }
+        s.magnetic
+            .ensure_window_rects(&self.layout, test_mode, self.snapshot_windows);
         if let Some(frozen) = s.frozen.as_ref() {
             s.magnetic.start_pixels(frozen, bounds);
         }
@@ -10965,61 +10956,11 @@ impl State {
             // pointer hovered first); wait synchronously only in deterministic tests.
             s.magnetic.poll_pixels(test_mode);
             let acquire_px = dip_to_px(START_SNAP_REACH_DIP, scale).max(1);
-            let release_px = dip_to_px(START_SNAP_RELEASE_DIP, scale).max(acquire_px);
-            let sample_len_px = dip_to_px(SAMPLE_LEN_DIP, scale).max(1);
-            let prev_hover = s.magnetic.guides.filter(|g| g.is_point());
-            let keep_x = prev_hover
-                .and_then(|g| g.x.map(|x| (x, g.dir[0])))
-                .filter(|&(x, _)| x.abs_diff(raw.x) <= release_px.unsigned_abs());
-            let keep_y = prev_hover
-                .and_then(|g| g.y.map(|y| (y, g.dir[1])))
-                .filter(|&(y, _)| y.abs_diff(raw.y) <= release_px.unsigned_abs());
-            let (sx, sy, dir_x, dir_y) = if let (Some((x, dx)), Some((y, dy))) = (keep_x, keep_y) {
-                (Some(x), Some(y), dx, dy)
-            } else {
-                let probe = Point {
-                    x: keep_x.map_or(raw.x, |(x, _)| x),
-                    y: keep_y.map_or(raw.y, |(y, _)| y),
-                };
-                let origin = s.magnetic.origin;
-                let luma = s.magnetic.ready_luma();
-                let result = snap_start_point(
-                    probe,
-                    acquire_px,
-                    sample_len_px,
-                    &s.magnetic.window_rects,
-                    |x, y| {
-                        let g = luma?;
-                        g.sample(x.checked_sub(origin.x)?, y.checked_sub(origin.y)?)
-                    },
-                );
-                let (sx, dir_x) = match keep_x {
-                    Some((x, dx)) => (Some(x), if dx != 0 { dx } else { result.dir_x }),
-                    None => (result.x, result.dir_x),
-                };
-                let (sy, dir_y) = match keep_y {
-                    Some((y, dy)) => (Some(y), if dy != 0 { dy } else { result.dir_y }),
-                    None => (result.y, result.dir_y),
-                };
-                (sx, sy, dir_x, dir_y)
-            };
-            let pt = Point {
-                x: sx.unwrap_or(raw.x),
-                y: sy.unwrap_or(raw.y),
-            };
-            s.magnetic.guides = (sx.is_some() || sy.is_some()).then_some(SnapGuides {
-                corner: pt,
-                anchor: pt,
-                x: sx,
-                y: sy,
-                pulse: 0,
-                fade: 255,
-                pos_qpx: None,
-                dir: [dir_x, dir_y],
-                tether: None,
-            });
+            let guides = s.magnetic.start_guides(raw, scale, acquire_px);
+            let (sx, sy) = (guides.x, guides.y);
+            s.magnetic.guides = (sx.is_some() || sy.is_some()).then_some(guides);
             s.magnetic.last_snapped = (sx, sy);
-            pt
+            guides.corner
         }
     }
 

@@ -15,20 +15,20 @@
 //! its entrance is composed. A window the show brought to the front (every other way an
 //! editor opens) is left as it is, with no call added. Nothing is watched or done later.
 
-use windows::Win32::Foundation::{CloseHandle, HWND, RECT};
-use windows::Win32::Graphics::Dwm::{
-    DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
-};
+use snip_geometry::Rect;
+use windows::Win32::Foundation::{CloseHandle, HWND};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GW_HWNDPREV, GWL_EXSTYLE, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongW,
-    GetWindowRect, GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindowVisible, SWP_NOMOVE,
-    SWP_NOSIZE, SetWindowPos, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+    GetWindowThreadProcessId, HWND_TOP, IsIconic, IsWindowVisible, SWP_NOMOVE, SWP_NOSIZE,
+    SetWindowPos, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
 };
 
 use crate::ForegroundTry;
+use crate::cloak::is_cloaked;
+use crate::frame::{extended_frame, window_rect};
 
 /// How a window just shown got to the front ([`bring_shown`]), for the log.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,43 +142,14 @@ fn covering(window: HWND) -> Vec<String> {
 }
 
 /// Whether two rectangles share any area.
-fn overlap(a: &RECT, b: &RECT) -> bool {
+fn overlap(a: &Rect, b: &Rect) -> bool {
     a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
 }
 
 /// The visible frame of `h` (without the invisible resize borders), its window rectangle
 /// when DWM cannot tell.
-fn frame(h: HWND) -> Option<RECT> {
-    let mut r = RECT::default();
-    // SAFETY: DWMWA_EXTENDED_FRAME_BOUNDS writes one RECT to the pointer, whose size is
-    // given.
-    let dwm = unsafe {
-        DwmGetWindowAttribute(
-            h,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut r).cast(),
-            size_of::<RECT>() as u32,
-        )
-    };
-    if dwm.is_ok() {
-        return Some(r);
-    }
-    // SAFETY: `r` is a live local.
-    unsafe { GetWindowRect(h, &mut r) }.ok().map(|()| r)
-}
-
-fn is_cloaked(h: HWND) -> bool {
-    let mut cloaked = 0u32;
-    // SAFETY: DWMWA_CLOAKED writes one u32 to the pointer, whose size is given.
-    let read = unsafe {
-        DwmGetWindowAttribute(
-            h,
-            DWMWA_CLOAKED,
-            (&raw mut cloaked).cast(),
-            size_of::<u32>() as u32,
-        )
-    };
-    read.is_ok() && cloaked != 0
+fn frame(h: HWND) -> Option<Rect> {
+    extended_frame(h).or_else(|| window_rect(h))
 }
 
 /// `hwnd` as "class exe", for the log; "none" for no window.

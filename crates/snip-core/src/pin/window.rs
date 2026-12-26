@@ -200,7 +200,7 @@ pub(super) struct PinState {
     /// It lets the mouse through to the windows under it ([`click_through`]).
     pub(super) through: Cell<bool>,
     /// A window of the pin's chrome that moves and sizes with it, in the same window call,
-    /// `margin` pixels larger each side ([`super::PinManager::set_follower`]).
+    /// `margin` pixels larger each side.
     pub(super) follower: Cell<Option<(HWND, i32)>>,
     /// It is closing (or closed): it takes no more input.
     pub(super) closing: Cell<bool>,

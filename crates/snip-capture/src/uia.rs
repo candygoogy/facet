@@ -26,10 +26,10 @@ use windows::core::Interface;
 
 /// The longest a snapshot may take; a later one is dropped, and the window keeps its
 /// child-window zones.
-pub const DEADLINE: Duration = Duration::from_millis(150);
+pub(crate) const DEADLINE: Duration = Duration::from_millis(150);
 
 /// At most this many raw parts are kept from one snapshot.
-pub const MAX_ELEMENTS: i32 = 4000;
+pub(crate) const MAX_ELEMENTS: i32 = 4000;
 
 // Allow skipped siblings without letting a mostly offscreen list run unbounded.
 pub(crate) const MAX_VISITS: usize = 2 * MAX_ELEMENTS as usize;
@@ -41,9 +41,6 @@ pub(crate) struct Snapshot<T> {
     /// A budget stopped the walk. A short prefix is no evidence of a cold provider.
     pub truncated: bool,
 }
-
-/// The smallest part offered, in pixels on each side.
-pub const MIN_PART_PX: u32 = snip_geometry::MIN_ZONE_SIDE_PX;
 
 /// Which parts a snapshot needs. A browser upgrade already has the page.
 pub(crate) enum View {

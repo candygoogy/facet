@@ -6,8 +6,7 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use snip_geometry::Rect;
-use windows::Win32::Foundation::{HWND, POINT, RECT};
-use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{BITMAP, GetObjectW, HBITMAP};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, GetClipboardData, GetClipboardOwner,
@@ -16,10 +15,11 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId,
+    GetCursorPos, GetForegroundWindow, GetWindowThreadProcessId,
 };
 
 use crate::WinError;
+use crate::frame::{extended_frame, window_rect};
 use crate::keys::foreground_is_elevated;
 
 /// `CF_BITMAP`: what Windows' own PrtScn and Alt+PrtScn place.
@@ -108,31 +108,8 @@ pub fn elevated_window_copy() -> Option<Rect> {
     }
     // SAFETY: plain call.
     let foreground = unsafe { GetForegroundWindow() };
-    let mut r = RECT::default();
-    // SAFETY: `r` is a live local; a vanished window makes the call fail, which is checked.
-    unsafe { GetWindowRect(foreground, &mut r) }.ok()?;
-    let window = Rect {
-        left: r.left,
-        top: r.top,
-        right: r.right,
-        bottom: r.bottom,
-    };
-    let mut f = RECT::default();
-    // SAFETY: DWMWA_EXTENDED_FRAME_BOUNDS writes one RECT to the pointer, whose size is given.
-    let frame = unsafe {
-        DwmGetWindowAttribute(
-            foreground,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            (&raw mut f).cast(),
-            size_of::<RECT>() as u32,
-        )
-    }
-    .map_or(window, |()| Rect {
-        left: f.left,
-        top: f.top,
-        right: f.right,
-        bottom: f.bottom,
-    });
+    let window = window_rect(foreground)?;
+    let frame = extended_frame(foreground).unwrap_or(window);
     let size = clipboard_bitmap_size()?;
     copy_fits_window(size, window, frame).then_some(window)
 }
@@ -177,16 +154,10 @@ fn copy_fits_window(size: (i32, i32), window: Rect, frame: Rect) -> bool {
 pub fn active_window_area() -> Option<Rect> {
     // SAFETY: plain call.
     let foreground = unsafe { GetForegroundWindow() };
-    let mut r = RECT::default();
-    // SAFETY: `r` is a live local; a null or vanished window makes the call fail, which is
-    // checked.
-    if !foreground.is_invalid() && unsafe { GetWindowRect(foreground, &mut r) }.is_ok() {
-        return Some(Rect {
-            left: r.left,
-            top: r.top,
-            right: r.right,
-            bottom: r.bottom,
-        });
+    if !foreground.is_invalid()
+        && let Some(area) = window_rect(foreground)
+    {
+        return Some(area);
     }
     let mut p = POINT::default();
     // SAFETY: `p` is a live local.

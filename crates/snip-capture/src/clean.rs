@@ -1,7 +1,7 @@
 //! Fetching a monitor's pointer-free picture off the UI thread.
 //!
-//! When Desktop Duplication's picture may hold the pointer, [`crate::freeze_quick`] keeps it
-//! to show at once and hands the next methods (Graphics Capture, then the screen copy) to a
+//! When Desktop Duplication's picture may hold the pointer, [`crate::freeze_quick_with_defer`]
+//! can show it at once and hand the next methods (Graphics Capture, then the screen copy) to a
 //! worker thread, which puts what they deliver in a [`Slot`]. The worker uses the caller's
 //! device: the renderer makes it with its immediate context protected for use from more than
 //! one thread (`ID3D11Multithread::SetMultithreadProtected`), so the worker's copies and the

@@ -3,7 +3,9 @@
 //! same step), kept within its monitor's work area; and the first show of a window made
 //! hidden.
 
+use snip_geometry::Rect;
 use windows::Win32::Foundation::{HWND, POINT, RECT};
+use windows::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTOPRIMARY,
     MONITORINFO, MonitorFromPoint, MonitorFromWindow,
@@ -40,15 +42,47 @@ fn handle(hwnd: isize) -> HWND {
     HWND(hwnd as *mut core::ffi::c_void)
 }
 
+fn rect(r: RECT) -> Rect {
+    Rect {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+    }
+}
+
+/// The whole window, including any invisible resize borders. An empty rectangle is valid.
+pub(crate) fn window_rect(hwnd: HWND) -> Option<Rect> {
+    let mut r = RECT::default();
+    // SAFETY: `r` is a live local. A vanished window makes the call fail.
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+    Some(rect(r))
+}
+
+/// The visible frame without resize borders. Callers choose a fallback if DWM cannot tell.
+pub(crate) fn extended_frame(hwnd: HWND) -> Option<Rect> {
+    let mut r = RECT::default();
+    // SAFETY: DWMWA_EXTENDED_FRAME_BOUNDS writes one RECT, passed with its size.
+    unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            (&raw mut r).cast(),
+            size_of::<RECT>() as u32,
+        )
+    }
+    .ok()?;
+    Some(rect(r))
+}
+
 /// The window's client area and its frame's edges, as they are now.
 fn measure(hwnd: isize) -> Option<(ClientRect, FrameEdges)> {
     let hwnd = handle(hwnd);
-    let mut outer = RECT::default();
+    let outer = window_rect(hwnd)?;
     let mut client = RECT::default();
     let mut origin = POINT::default();
     // SAFETY: plain queries into live locals; a stale handle only makes them fail.
     unsafe {
-        GetWindowRect(hwnd, &mut outer).ok()?;
         GetClientRect(hwnd, &mut client).ok()?;
         if !ClientToScreen(hwnd, &mut origin).as_bool() {
             return None;

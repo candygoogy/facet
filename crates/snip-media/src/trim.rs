@@ -1542,23 +1542,7 @@ impl Writer {
             let w = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &a)
                 .map_err(mf_write("MFCreateSinkWriterFromURL"))?;
             let video = w.AddStream(native_video).map_err(mf("AddStream video"))?;
-            let audio = match audio {
-                Some(a) => {
-                    let aac = MFCreateMediaType().map_err(mf("MFCreateMediaType"))?;
-                    let set = |r: windows::core::Result<()>| r.map_err(mf("AAC type"));
-                    set(aac.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio))?;
-                    set(aac.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC))?;
-                    set(aac.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, a.rate))?;
-                    set(aac.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, (a.block / 2) as u32))?;
-                    set(aac.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16))?;
-                    set(aac.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, a.aac_bytes))?;
-                    let s = w.AddStream(&aac).map_err(mf("AddStream audio"))?;
-                    w.SetInputMediaType(s, &a.pcm, None)
-                        .map_err(mf("SetInputMediaType audio"))?;
-                    Some(s)
-                }
-                None => None,
-            };
+            let audio = Self::add_audio(&w, audio)?;
             w.BeginWriting().map_err(mf_write("BeginWriting"))?;
             Ok(Writer {
                 writer: w,
@@ -1627,23 +1611,7 @@ impl Writer {
             w.SetInputMediaType(video, &video_type(&MFVideoFormat_NV12, size, fps)?, &params)
                 .map_err(mf("SetInputMediaType video"))?;
 
-            let audio = match audio {
-                Some(a) => {
-                    let aac = MFCreateMediaType().map_err(mf("MFCreateMediaType"))?;
-                    let set = |r: windows::core::Result<()>| r.map_err(mf("AAC type"));
-                    set(aac.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio))?;
-                    set(aac.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC))?;
-                    set(aac.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, a.rate))?;
-                    set(aac.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, (a.block / 2) as u32))?;
-                    set(aac.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16))?;
-                    set(aac.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, a.aac_bytes))?;
-                    let s = w.AddStream(&aac).map_err(mf("AddStream audio"))?;
-                    w.SetInputMediaType(s, &a.pcm, None)
-                        .map_err(mf("SetInputMediaType audio"))?;
-                    Some(s)
-                }
-                None => None,
-            };
+            let audio = Self::add_audio(&w, audio)?;
             w.BeginWriting().map_err(mf_write("BeginWriting"))?;
             let hardware = loaded_hardware_encoder(&w, video);
             tracing::info!(
@@ -1659,6 +1627,32 @@ impl Writer {
                 hardware,
                 failed: false,
             })
+        }
+    }
+
+    /// Both video paths feed the same trimmed PCM samples to the AAC encoder.
+    fn add_audio(
+        writer: &IMFSinkWriter,
+        audio: Option<&AudioIn>,
+    ) -> Result<Option<u32>, MediaError> {
+        let Some(a) = audio else {
+            return Ok(None);
+        };
+        // SAFETY: the writer and both media types are live for the calls.
+        unsafe {
+            let aac = MFCreateMediaType().map_err(mf("MFCreateMediaType"))?;
+            let set = |r: windows::core::Result<()>| r.map_err(mf("AAC type"));
+            set(aac.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio))?;
+            set(aac.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC))?;
+            set(aac.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, a.rate))?;
+            set(aac.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, (a.block / 2) as u32))?;
+            set(aac.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 16))?;
+            set(aac.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, a.aac_bytes))?;
+            let s = writer.AddStream(&aac).map_err(mf("AddStream audio"))?;
+            writer
+                .SetInputMediaType(s, &a.pcm, None)
+                .map_err(mf("SetInputMediaType audio"))?;
+            Ok(Some(s))
         }
     }
 
