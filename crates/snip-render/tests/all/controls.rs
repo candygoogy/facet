@@ -73,7 +73,7 @@ fn bar_is_centred_and_scaled() {
     assert_eq!(stage_1.rect.width(), 233);
     assert_eq!(stage_1.menu.rect.left, stage_1.rect.left);
     assert_eq!(stage_1.menu.rect.width(), 200);
-    assert_eq!(stage_1.menu.rect.height(), 4 + 5 * 36 + 4 * 2 + 4);
+    assert_eq!(stage_1.menu.rect.height(), 4 + 4 * 36 + 3 * 2 + 4);
     use ControlId::*;
     assert_eq!(
         ids(&bar),
