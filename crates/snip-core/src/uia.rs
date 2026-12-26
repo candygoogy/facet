@@ -195,6 +195,8 @@ pub(crate) struct Tree {
     /// Parents before their children; siblings in Tab order.
     pub elements: Vec<Element>,
     pub focus: Option<usize>,
+    /// Keyboard focus inside the toolbar flyout, announced while its owner keeps focus.
+    flyout_item: Option<Cow<'static, str>>,
 }
 
 fn centre(r: Rect) -> Point {
@@ -205,6 +207,40 @@ fn centre(r: Rect) -> Point {
 }
 
 impl Tree {
+    pub(crate) fn flyout(&mut self, f: &snip_render::Flyout, focus: Option<ControlId>) {
+        use snip_draw::BlurToolLook;
+        let owner = crate::markup::flyout_owner(f.kind);
+        if owner == ControlId::RedactOptions
+            && let Some(i) = self.find(Key::Control(Group::Toolbar, owner))
+        {
+            self.elements[i].expanded = Some(true);
+        }
+        let Some(c) = f.controls.iter().find(|c| Some(c.id) == focus) else {
+            return;
+        };
+        let (name, _) = spoken(c, false);
+        self.flyout_item = Some(if let Some(on) = f.switch(c.id) {
+            format!("{name}, {}", if on { "on" } else { "off" }).into()
+        } else if let Some(slider) = f.slider
+            && c.id == f.slider_id()
+        {
+            let value = slider.value.round() as i32;
+            match c.id {
+                ControlId::Thickness if value == 1 => format!("{name}, 1 pixel"),
+                ControlId::Thickness => format!("{name}, {value} pixels"),
+                ControlId::BlurStrength if f.style.blur.look == BlurToolLook::Pixelate => {
+                    format!("Pixel size, {value}")
+                }
+                _ => format!("{name}, {value}"),
+            }
+            .into()
+        } else if c.state == ControlState::Checked {
+            format!("{name}, selected").into()
+        } else {
+            name
+        });
+    }
+
     pub(crate) fn find(&self, key: Key) -> Option<usize> {
         self.elements.iter().position(|e| e.key == key)
     }
@@ -446,6 +482,7 @@ pub(crate) fn tree(inputs: &Inputs<'_>) -> Tree {
     let tree = Tree {
         elements,
         focus: None,
+        flyout_item: None,
     };
     let menu = inputs.bar.filter(|b| b.menu.open);
     let focus = match (menu.and_then(|b| b.menu.highlight), inputs.focus) {
@@ -1222,10 +1259,11 @@ impl Uia {
             keyboard,
             video,
         } = view;
+        let in_flyout = tree.flyout_item.is_some();
         // Swap the model and compute event diffs in a single lock acquisition; release the
         // mutex before raising any UIA event (callbacks may re-enter providers on this thread).
         let any_root = self.roots.first().map(|&(h, _)| h);
-        let (focus, changed, main) = {
+        let (focus, changed, main, item) = {
             let Ok(mut m) = self.shared.lock() else {
                 return;
             };
@@ -1271,7 +1309,12 @@ impl Uia {
                 .iter()
                 .find(|(h, _)| self.roots.iter().any(|(r, _)| r == h))
                 .map_or(any_root, |(h, _)| *h);
-            (focus, changed, main)
+            let item = t
+                .flyout_item
+                .as_ref()
+                .filter(|_| t.flyout_item != old.flyout_item)
+                .cloned();
+            (focus, changed, main, item)
         };
         let Some(any_root) = any_root else {
             return;
@@ -1289,7 +1332,21 @@ impl Uia {
             raise_property(&simple, c.property, variant_i4(c.before), variant_i4(c.now));
         }
         let focus_key = focus.map(|(k, _, _)| k);
-        if focus_key != self.said.focus {
+        if in_flyout {
+            // The ring moves inside the flyout. Announce its owner again on return.
+            self.said.focus = None;
+            if let Some(text) = item
+                && let Some(r) = note_root(main)
+            {
+                notify(
+                    &r,
+                    &text,
+                    NotificationKind_Other,
+                    NotificationProcessing_MostRecent,
+                    "FlyoutItem",
+                );
+            }
+        } else if focus_key != self.said.focus {
             self.said.focus = focus_key;
             let simple: Option<IRawElementProviderSimple> = match focus {
                 Some((_, uid, w)) => Some(node(&self.shared, w, uid).into()),
@@ -1416,6 +1473,31 @@ mod tests {
 
     fn get<'a>(t: &'a Tree, name: &str) -> &'a Element {
         t.elements.iter().find(|e| e.name == name).unwrap()
+    }
+
+    #[test]
+    fn flyout_focus_reports_the_current_value_and_switch_state() {
+        use snip_render::{FlyoutKind, flyout};
+        let bounds = monitor().bounds;
+        let make = |kind| flyout(kind, Rect::default(), bounds, 100, &default_style());
+        let mut t = Tree::default();
+        let mut pen = make(FlyoutKind::Pen);
+        pen.slider.as_mut().unwrap().value = 7.;
+        t.flyout(&pen, Some(ControlId::Thickness));
+        assert_eq!(t.flyout_item.as_deref(), Some("Thickness, 7 pixels"));
+        let mut redact = make(FlyoutKind::Redact {
+            emails: true,
+            phones: false,
+        });
+        let id = ControlId::RedactEmails;
+        t.flyout(&redact, Some(id));
+        assert_eq!(t.flyout_item.as_deref(), Some("Redact email addresses, on"));
+        assert_eq!(redact.toggle(id), Some(false));
+        t.flyout(&redact, Some(id));
+        assert_eq!(
+            t.flyout_item.as_deref(),
+            Some("Redact email addresses, off")
+        );
     }
 
     #[test]

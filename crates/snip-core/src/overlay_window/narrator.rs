@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use snip_geometry::{Mode, Region, Selection};
-use snip_render::MenuKey;
+use snip_render::{ControlId, MenuKey};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 
 use super::misclick::bar_away;
@@ -78,8 +78,14 @@ impl State {
                     focus: s.focus,
                     window,
                 };
+                let mut tree = tree(&inputs);
+                if !s.bar.menu_open()
+                    && let Some(f) = &s.markup.flyout
+                {
+                    tree.flyout(f, s.flyout_focus);
+                }
                 View {
-                    tree: tree(&inputs),
+                    tree,
                     windows,
                     size: selection_size(&s.selection),
                     keyboard: s.selection.keyboard_rect().is_some(),
@@ -184,6 +190,16 @@ impl State {
                     self.redraw();
                 } else if act == Act::Press {
                     self.press_toolbar(id);
+                } else if id == ControlId::RedactOptions {
+                    let open = s
+                        .markup
+                        .flyout
+                        .as_ref()
+                        .is_some_and(|f| crate::markup::flyout_owner(f.kind) == id);
+                    if open != (act == Act::Expand) {
+                        s.focus = Some(id);
+                        self.press_toolbar(id);
+                    }
                 }
             }
             Key::Bar(_) | Key::Window(_) => {}
@@ -197,7 +213,6 @@ mod tests {
 
     use snip_capture::Frozen;
     use snip_geometry::{Bitmap, Layout, Monitor, MonitorId, Rect};
-    use snip_render::ControlId;
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_TAB};
 
     use super::super::{Mods, Overlay};
@@ -234,15 +249,21 @@ mod tests {
     // Populate the model without a live UIA client or events.
     fn act(state: &mut State, action: Act, group: Group, id: ControlId) {
         let s = state.session.as_ref().unwrap();
-        let tree = tree(&Inputs {
+        let mut tree = tree(&Inputs {
             bar: Some(&s.bar),
             toolbar: s.markup.shown_toolbar(),
             video: false,
             focus: s.focus,
             window: None,
         });
+        if let Some(f) = &s.markup.flyout {
+            tree.flyout(f, s.flyout_focus);
+        }
         let uid = Key::Control(group, id).uid();
-        assert!(tree.by_uid(uid).is_some());
+        let target = &tree.elements[tree.by_uid(uid).unwrap()];
+        if id == ControlId::RedactOptions {
+            assert_eq!(target.expanded, Some(s.markup.flyout.is_some()));
+        }
         state.uia.update(
             View {
                 tree,
@@ -298,6 +319,26 @@ mod tests {
         assert!(overlay.is_open());
         assert!(overlay.press_for_tests(VK_RETURN.0));
         assert!(overlay.keyboard_selecting());
+    }
+
+    #[test]
+    fn accessibility_redact_options_expand_and_collapse_are_idempotent() {
+        let mut overlay = overlay();
+        assert!(overlay.press_for_tests(VK_RETURN.0));
+        assert!(overlay.press_for_tests(VK_RETURN.0));
+        let mut state = overlay.state.borrow_mut();
+        state
+            .session
+            .as_mut()
+            .unwrap()
+            .markup
+            .set_text_tools(snip_render::TextTools::On);
+        for action in [Act::Expand, Act::Expand, Act::Collapse, Act::Collapse] {
+            act(&mut state, action, Group::Toolbar, ControlId::RedactOptions);
+            let s = state.session.as_ref().unwrap();
+            assert_eq!(s.markup.flyout.is_some(), action == Act::Expand);
+            assert_eq!(s.flyout_focus.is_some(), action == Act::Expand);
+        }
     }
 
     #[test]
