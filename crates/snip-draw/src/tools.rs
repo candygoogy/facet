@@ -208,6 +208,8 @@ pub struct ToolState {
     changed: Vec<RectF>,
     /// Picture pixels to a DIP where the drawing shows, which places the rotation handle.
     px_per_dip: f32,
+    /// Unlike the rotation stem, the painted corner rings have a fixed screen radius.
+    handle_zoom: f32,
     /// The object the last input changed by a key ([`ToolState::key_edit`]): a key held
     /// on it adds to that undo step. Any other input ends it.
     key_run: Option<ObjectId>,
@@ -309,6 +311,7 @@ impl ToolState {
             selected_kind: Picked::Shape,
             changed: Vec::new(),
             px_per_dip: 1.0,
+            handle_zoom: 1.0,
             key_run: None,
         }
     }
@@ -319,6 +322,13 @@ impl ToolState {
     pub fn set_handle_scale(&mut self, picture_px_per_dip: f32) {
         if picture_px_per_dip > 0.0 && picture_px_per_dip.is_finite() {
             self.px_per_dip = picture_px_per_dip;
+        }
+    }
+
+    /// Screen pixels per picture pixel for hit testing the selection handles.
+    pub fn set_handle_zoom(&mut self, zoom: f32) {
+        if zoom > 0.0 && zoom.is_finite() {
+            self.handle_zoom = zoom;
         }
     }
 
@@ -849,7 +859,8 @@ impl ToolState {
             // The rotation handle first: it stands outside the shape.
             if let Object::Shape(s) = o {
                 let (handle, _) = rotation_handle(s, self.px_per_dip);
-                let reach = HIT_TOLERANCE + ROTATION_HANDLE_REACH_DIP * self.px_per_dip;
+                let reach =
+                    HIT_TOLERANCE / self.handle_zoom + ROTATION_HANDLE_REACH_DIP * self.px_per_dip;
                 if distance(handle, p) <= reach {
                     return Some((id, o, Grab::Rotate));
                 }
@@ -859,11 +870,10 @@ impl ToolState {
                 Object::Shape(s) if s.carries_angle() => (s.centre(), s.angle),
                 _ => (p, 0.0),
             };
-            let (a, b, reach, corners): (PointF, PointF, f32, &[(bool, bool)]) = match o {
+            let (a, b, corners): (PointF, PointF, &[(bool, bool)]) = match o {
                 Object::Shape(s) => (
                     s.a,
                     s.b,
-                    HIT_TOLERANCE + s.width / 2.0,
                     match s.kind {
                         ShapeKind::Line | ShapeKind::Arrow => &[(true, true), (false, false)],
                         ShapeKind::Rectangle | ShapeKind::Oval => &FOUR_CORNERS,
@@ -880,12 +890,14 @@ impl ToolState {
                             x: r.right,
                             y: r.bottom,
                         },
-                        HIT_TOLERANCE + BLUR_HANDLE_REACH,
                         &FOUR_CORNERS,
                     )
                 }
-                _ => (p, p, 0.0, &[]),
+                _ => (p, p, &[]),
             };
+            // Overlapping rings on small shapes: take the one closest to the press.
+            let mut nearest = None;
+            let mut reach = CORNER_RADIUS_PX / self.handle_zoom;
             for &(x_from_a, y_from_a) in corners {
                 let c = PointF {
                     x: if x_from_a { a.x } else { b.x },
@@ -896,9 +908,14 @@ impl ToolState {
                 } else {
                     rotate_about(c, centre, angle)
                 };
-                if distance(c, p) <= reach {
-                    return Some((id, o, Grab::Corner { x_from_a, y_from_a }));
+                let d = distance(c, p);
+                if d <= reach {
+                    nearest = Some(Grab::Corner { x_from_a, y_from_a });
+                    reach = d;
                 }
+            }
+            if let Some(handle) = nearest {
+                return Some((id, o, handle));
             }
         }
         let id = hit_test(doc, p, HIT_TOLERANCE)?;
@@ -971,9 +988,8 @@ impl ToolState {
 const FOUR_CORNERS: [(bool, bool); 4] =
     [(true, true), (false, true), (false, false), (true, false)];
 
-/// How far past [`HIT_TOLERANCE`] a blur's corner handle reaches, in picture pixels: a
-/// blur has no outline width to add.
-const BLUR_HANDLE_REACH: f32 = 2.0;
+/// The 5 px handle and the outer half of its 2 px ring in snip-render's paint_handle.
+const CORNER_RADIUS_PX: f32 = 6.0;
 
 /// Whether a new shape, blur or black box is worth keeping: a shape dragged at least
 /// [`MIN_SHAPE_DRAG`], a blur or black box at least that wide and high.
@@ -1424,6 +1440,21 @@ mod tests {
         assert_eq!(t.selected(), id);
         t.undo(&mut d);
         assert_eq!(shape(&d).a, p(10.0, 10.0));
+    }
+
+    #[test]
+    fn a_short_arrow_resizes_from_the_nearer_end() {
+        let (mut t, mut d) = setup(Tool::Shape(ShapeKind::Arrow));
+        let a = p(30.0, 30.0);
+        let b = p(34.0, 30.0);
+        let to = p(65.0, 40.0);
+        t.on_input(&mut d, Input::Down(a), NO);
+        t.on_input(&mut d, Input::Up(b), NO);
+        t.on_input(&mut d, Input::Down(b), NO);
+        t.on_input(&mut d, Input::Up(to), NO);
+        assert_eq!((shape(&d).a, shape(&d).b), (a, to));
+        t.undo(&mut d);
+        assert_eq!((shape(&d).a, shape(&d).b), (a, b));
     }
 
     #[test]

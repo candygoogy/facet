@@ -2693,6 +2693,7 @@ impl State {
     /// and the monitor's scale make.
     fn sync_handle_scale(&mut self) {
         let per_dip = self.scale as f32 / 100.0 / self.zoom.factor.max(f32::EPSILON);
+        self.markup.tools.set_handle_zoom(self.zoom.factor);
         self.markup.update_handle_scale(per_dip);
     }
 
@@ -11280,6 +11281,59 @@ mod tests {
         match e.document().objects().next() {
             Some((_, snip_draw::Object::Shape(s))) => *s,
             other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_short_arrow_resizes_only_at_its_ends_when_zoomed_in() {
+        let e = animated_editor(false);
+        {
+            let mut s = e.state.borrow_mut();
+            s.markup
+                .choose_tool(Tool::Shape(snip_draw::ShapeKind::Arrow));
+            s.zoom_slider_to(MAX_ZOOM);
+        }
+        let a = over(&e, 198., 150.);
+        let b = over(&e, 202., 150.);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, a);
+        send(&e, WM_LBUTTONUP, 0, b);
+        let original = only_shape(&e);
+        let mut mid = over(&e, 200., 150.);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, mid);
+        mid.y += 16;
+        send(&e, WM_LBUTTONUP, 0, mid);
+        let moved = only_shape(&e);
+        assert_eq!(
+            (moved.a.y, moved.b.y),
+            (original.a.y + 2., original.b.y + 2.)
+        );
+    }
+
+    #[test]
+    fn a_zoomed_out_handle_resizes_from_inside_its_painted_ring() {
+        for tool in [ControlId::Shapes, ControlId::Blur] {
+            let e = animated_editor(false);
+            click(&e, tool);
+            send(&e, WM_LBUTTONDOWN, MK_LBUTTON, over(&e, 50., 50.));
+            send(&e, WM_LBUTTONUP, 0, over(&e, 350., 250.));
+            let before = e.document();
+            e.state.borrow_mut().zoom_slider_to(0.1);
+            let mut p = over(&e, 350., 250.);
+            p.x += 3;
+            send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p);
+            p.x -= 8;
+            send(&e, WM_LBUTTONUP, 0, p);
+            let s = e.state.borrow();
+            assert_eq!(s.markup.doc.objects().count(), 1);
+            let right = match s.markup.selected_object() {
+                Some(snip_draw::Object::Shape(shape)) => shape.b.x,
+                Some(snip_draw::Object::Blur(blur)) => blur.rect.right,
+                other => panic!("missed the {tool:?} handle: {other:?}"),
+            };
+            assert!((right - 270.5).abs() < 0.01, "{tool:?}: {right}");
+            drop(s);
+            key(&e, EditorKey::Undo);
+            assert!(e.document().objects().eq(before.objects()));
         }
     }
 
