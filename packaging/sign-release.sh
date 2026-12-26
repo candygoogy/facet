@@ -1,163 +1,176 @@
 #!/usr/bin/env bash
-# Run from the release commit (RELEASING.md). --download gets and verifies the CI
-# installer before drafting. Signing checks the tag and verifies the draft afresh.
-# --dry-run checks files already in <folder> and signs there, with no uploads.
+# Run from the release commit. Only the signing step needs the secret key (RELEASING.md).
 set -euo pipefail
 
+fail() { echo "sign-release: $*" >&2; exit 1; }
 mode=sign
 case ${1:-} in
-    --download|--dry-run) mode=$1; shift ;;
+    --download|--dry-run|--publish) mode=$1; shift ;;
 esac
-usage="usage: sign-release.sh --download X.Y.Z | sign-release.sh [--dry-run] X.Y.Z <folder>"
+usage="usage: sign-release.sh --download X.Y.Z [folder] | sign-release.sh [--dry-run|--publish] X.Y.Z <folder>"
 version=${1:?$usage}
-[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-    echo "sign-release: $version isn't X.Y.Z" >&2
-    exit 2
-}
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "$version isn't X.Y.Z"
+[[ $# = 2 || ($mode = --download && $# = 1) ]] || fail "$usage"
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+export GH_HOST=github.com
 repo=candygoogy/facet
+[ "${FACET_REPO:-$repo}" = "$repo" ] || fail "Facet releases require $repo"
 tag=v$version
 installer=facet-setup-$version.exe
 commit=$(git -C "$here" rev-parse --verify HEAD)
-
-fail() {
-    echo "sign-release: $1" >&2
-    exit 1
-}
-
-# Never let an old repository override silently redirect a release.
-[ "${FACET_REPO:-$repo}" = "$repo" ] || fail "Facet releases require $repo"
-
-verify_installer() {
-    [ -f "$1" ] && [ ! -L "$1" ] || fail "missing or invalid $1"
-    gh attestation verify "$1" --repo "$repo" --signer-workflow "$repo/.github/workflows/ci.yml" \
-        --source-ref refs/heads/main --source-digest "$commit" --deny-self-hosted-runners ||
-        fail "cannot verify $installer against $repo CI on main at $commit (see gh above)"
-}
-
-# Paths stay right after the `cd` into the folder below.
-abs() {
-    case $1 in
-    /* | [A-Za-z]:*) echo "$1" ;;
-    *) echo "$PWD/$1" ;;
-    esac
-}
-built=$(abs "${FACET_BUILT:-$here/../target/ci-release/$tag}")
-
-if [ "$mode" = --download ]; then
-    [ "$#" = 1 ] || fail "$usage"
-    run=$(gh run list --repo "$repo" --workflow ci.yml --branch main --commit "$commit" \
-        --status success --json databaseId,event \
-        --jq 'map(select(.event == "push" or .event == "workflow_dispatch")) | .[0].databaseId // empty') ||
-        fail "cannot look up CI for $commit"
-    run=${run%$'\r'}
-    [[ $run =~ ^[0-9]+$ ]] || fail "no successful main CI run for $commit"
-    mkdir -p "$built"
-    [ -z "$(ls -A "$built")" ] || fail "$built isn't empty"
-    # Keep an unverified download out of the path used for the draft.
-    tmp=$(mktemp -d "$built/.download.XXXXXX")
-    trap 'rm -rf -- "$tmp"' EXIT
-    gh run download "$run" --repo "$repo" --name facet-setup --dir "$tmp" ||
-        fail "cannot download facet-setup from run $run (artifacts expire after 14 days)"
-    verify_installer "$tmp/$installer"
-    mv -- "$tmp/$installer" "$built/"
-    echo "sign-release: verified $built/$installer from run $run at $commit"
-    exit 0
-fi
-
-[ "$#" = 2 ] || fail "$usage"
-folder=${2:?$usage}
+folder=${2:-$here/../target/ci-release/$tag}
 minisign=${MINISIGN:-minisign}
-[ -n "${FACET_SIGN_KEY:-}" ] || {
-    echo "sign-release: set FACET_SIGN_KEY to the secret key file" >&2
-    exit 2
+read -r pub _ <<<"${FACET_RELEASE_KEYS:-}"
+pub=${pub:-$here/keys/release.pub}
+key=${FACET_SIGN_KEY:-}
+# Keep relative paths valid after changing to the signing directory.
+case $pub in /*|[A-Za-z]:*) ;; *) pub=$PWD/$pub ;; esac
+case $key in ''|/*|[A-Za-z]:*) ;; *) key=$PWD/$key ;; esac
+
+# A rerun keeps its ID but changes the attempt. Check the source too, since
+# --publish takes its run ID from the signing folder.
+check_run() {
+    local state expected
+    state=$(gh api "repos/$repo/actions/runs/$run" --jq 'select(.event == "push" or .event == "workflow_dispatch")
+        | [.path,.head_branch,.head_sha,.run_attempt,.status,.conclusion] | @tsv') || fail "cannot read run $run"
+    expected=$(printf '.github/workflows/ci.yml\tmain\t%s\t%s\tcompleted\tsuccess' "$commit" "$attempt")
+    [[ ${state%$'\r'} = "$expected" ]] || fail "run $run changed or is not successful main CI at $commit"
 }
-key=$(abs "$FACET_SIGN_KEY")
-main_pub=$here/keys/release.pub
-if [ -n "${FACET_RELEASE_KEYS:-}" ]; then
-    read -r -a pubs <<<"$FACET_RELEASE_KEYS"
-    main_pub=$(abs "${pubs[0]}")
-fi
 
-[ -x "$minisign" ] || command -v "$minisign" >/dev/null || fail "no minisign at $minisign"
-[ -f "$main_pub" ] ||
-    fail "no public key at $main_pub; create the key pair first (packaging/keys/README.md)"
-[ -f "$key" ] || fail "no secret key at $key"
-[ -f "$built/$installer" ] && [ ! -L "$built/$installer" ] ||
-    fail "no $installer in $built. Run sign-release.sh --download $version first"
-
-# Resolve the actual remote tag. A draft's targetCommitish can just be a branch.
-tag_commit=$(gh api "repos/$repo/commits/tags/$tag" --jq .sha) || fail "cannot resolve tag $tag"
-[ "${tag_commit%$'\r'}" = "$commit" ] || fail "$tag points to $tag_commit, expected $commit"
-
-# 1. The draft's files.
-if [ "$mode" = sign ]; then
-    draft=$(gh release view "$tag" --repo "$repo" --json isDraft --jq .isDraft) || fail "no release $tag"
-    [ "${draft%$'\r'}" = true ] || fail "$tag is published already. Only a draft is signed"
-    mkdir -p "$folder"
-    [ -z "$(ls -A "$folder")" ] || fail "$folder isn't empty"
-    gh release download "$tag" --repo "$repo" --dir "$folder"
-fi
-cd "$folder"
-
-# 2. Compare with the CI download, then verify the draft itself before using the key.
-sums=$(cd "$built" && sha256sum -- "$installer")
-refused=0
-refuse() {
-    echo "sign-release: $1" >&2
-    refused=1
+# Pin the numeric ID, even if a draft is later recreated under the same tag.
+read_draft() {
+    local sha current_tag draft
+    sha=$(gh api "repos/$repo/commits/tags/$tag" --jq .sha) || fail "cannot resolve tag $tag"
+    [[ ${sha%$'\r'} = "$commit" ]] || fail "$tag points to $sha, expected $commit"
+    remote=$(gh release view "$tag" --repo "$repo" --json databaseId,tagName,isDraft,assets \
+        --jq '[.databaseId,.tagName,.isDraft,(.assets | sort_by(.name)[] | .name,.state,.digest)] | @tsv') ||
+        fail "cannot read draft $tag"
+    remote=${remote%$'\r'}
+    IFS=$'\t' read -r current_id current_tag draft _ <<<"$remote"
+    [[ $current_id =~ ^[1-9][0-9]*$ && $current_tag = "$tag" ]] || fail "invalid release ID or tag"
+    [[ $draft = true ]] || fail "$tag is published already or missing its draft status"
 }
-unset GLOBIGNORE
-shopt -s nullglob dotglob
-for f in *; do
-    case $f in
-    "$installer")
-        if [[ ! -f $f || -L $f ]] || ! cmp -s -- "$f" "$built/$installer"; then
-            refuse "$f differs from the CI download ($built)"
-        fi
-        ;;
-    SHA256SUMS.txt)
-        # The draft keeps this file. Even a different line ending invalidates the signature.
-        if [[ ! -f $f || -L $f ]] || ! printf '%s\n' "$sums" | cmp -s - "$f"; then
-            refuse "$f doesn't list exactly the CI installer with one LF ending"
-        fi
-        ;;
-    # Replaced below.
-    SHA256SUMS.txt.minisig) ;;
-    *) refuse "$f doesn't belong in the release" ;;
-    esac
-done
-[ -e "$installer" ] || refuse "$installer is missing"
-[ $refused = 0 ] || fail "$tag differs from the CI download. Nothing is signed"
-verify_installer "$installer"
-[ "$(sha256sum -- "$installer")" = "$sums" ] || fail "$installer changed during verification"
 
-wrote_sums=0
-if [ ! -f SHA256SUMS.txt ]; then
-    printf '%s\n' "$sums" >SHA256SUMS.txt
-    wrote_sums=1
+# Compare exactly the expected names, upload states and digests. A missing digest fails too.
+check_draft() {
+    local expected file hash
+    expected="$id"$'\t'"$tag"$'\ttrue'
+    for file in "$@" "$installer"; do
+        [[ -f $file && ! -L $file ]] || fail "missing or invalid $file"
+        hash=$(sha256sum -- "$file")
+        expected+=$'\t'"$file"$'\tuploaded\tsha256:'"${hash%% *}"
+    done
+    check_run
+    read_draft
+    [[ $remote = "$expected" ]] || fail "draft $id changed or has missing or mismatched asset digests"
+}
+
+upload() {
+    gh api "https://uploads.github.com/repos/$repo/releases/$id/assets?name=$1" \
+        --method POST --header 'Content-Type: application/octet-stream' --input "$1" --silent
+}
+
+if [[ $mode = sign || $mode = --download ]]; then
+    mkdir -p -- "$folder"
+    [[ -z $(ls -A -- "$folder") ]] || fail "$folder isn't empty"
 fi
-echo "sign-release: the draft matches the verified CI installer for $commit"
+target=${CARGO_TARGET_DIR:-$here/../target}
+mkdir -p -- "$target"
+tmp=$(mktemp -d "$(cd "$target" && pwd)/facet-ci.XXXXXX")
+trap 'rm -rf -- "$tmp"' EXIT
 
-# 3. The signature. minisign reads the key and takes its password.
-comment="facet $tag"
-rm -f SHA256SUMS.txt.minisig
-"$minisign" -S -s "$key" -t "$comment" -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig ||
-    fail "signing failed"
+if [[ $mode != --download ]]; then
+    read_draft
+    id=$current_id
+    initial=$remote
+    if [[ $mode = sign ]]; then
+        gh release download "$tag" --repo "$repo" --dir "$folder"
+    fi
+fi
 
-# 4. It verifies with the main public key, for this version. -Q prints only the trusted
-# comment, once the signature and the comment check out.
-signed_for=$("$minisign" -V -H -Q -p "$main_pub" -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig) ||
-    fail "the new signature doesn't verify with $main_pub"
-[ "${signed_for%$'\r'}" = "$comment" ] || fail "the new signature is for \"$signed_for\", not \"$comment\""
-echo "sign-release: SHA256SUMS.txt is signed for \"$comment\" and verifies with $(basename "$main_pub")"
+if [[ $mode = --publish ]]; then
+    [[ -f $folder/.release && ! -L $folder/.release ]] || fail "missing signing receipt"
+    read -r saved_id saved_commit run attempt <"$folder/.release" || fail "invalid signing receipt"
+    [[ $saved_id = "$id" && $saved_commit = "$commit" ]] || fail "release or commit changed since signing"
+else
+    selection=$(gh run list --repo "$repo" --workflow ci.yml --branch main --commit "$commit" \
+        --status success --json databaseId,attempt,event \
+        --jq 'map(select(.event == "push" or .event == "workflow_dispatch")) | .[0] | select(.) | [.databaseId,.attempt] | @tsv') ||
+        fail "cannot look up CI for $commit"
+    IFS=$'\t' read -r run attempt <<<"${selection%$'\r'}"
+fi
+[[ $run =~ ^[1-9][0-9]*$ && $attempt =~ ^[1-9][0-9]*$ ]] || fail "no successful main CI run for $commit"
+if [[ $mode = --publish ]]; then check_run; fi
 
-# 5. Onto the draft.
-uploads=(SHA256SUMS.txt.minisig)
-[ $wrote_sums = 0 ] || uploads=(SHA256SUMS.txt "${uploads[@]}")
-if [ "$mode" = --dry-run ]; then
-    echo "sign-release: dry run: would upload ${uploads[*]} from $folder to $tag"
+# Fetch the named file afresh. An attestation alone proves neither its original
+# filename nor that the run completed successfully.
+gh run download "$run" --repo "$repo" --name facet-setup --dir "$tmp" ||
+    fail "cannot download facet-setup from run $run (artifacts expire after 14 days)"
+[[ -f $tmp/$installer && ! -L $tmp/$installer ]] || fail "missing or invalid $installer in run $run"
+gh attestation verify "$tmp/$installer" --repo "$repo" --signer-workflow "$repo/.github/workflows/ci.yml" \
+    --source-ref refs/heads/main --source-digest "$commit" --deny-self-hosted-runners ||
+    fail "cannot verify $installer against $repo CI on main at $commit (see gh above)"
+if [[ $mode = --download ]]; then
+    check_run
+    mv -- "$tmp/$installer" "$folder/"
+    echo "sign-release: verified $folder/$installer from run $run at $commit"
     exit 0
 fi
-gh release upload "$tag" --repo "$repo" "${uploads[@]}" --clobber
-echo "sign-release: $tag is signed. Check the draft's files on GitHub before publishing."
+
+cd -- "$folder"
+sums=$(cd "$tmp" && sha256sum -- "$installer")
+check_files() {
+    local file
+    [[ -f $installer && ! -L $installer ]] || fail "$installer is missing"
+    if [[ -e SHA256SUMS.txt || -L SHA256SUMS.txt ]]; then
+        if [[ ! -f SHA256SUMS.txt || -L SHA256SUMS.txt ]] || ! printf '%s\n' "$sums" | cmp -s - SHA256SUMS.txt; then
+            fail "SHA256SUMS.txt doesn't list exactly the CI installer with one LF ending"
+        fi
+    fi
+    cmp -s -- "$installer" "$tmp/$installer" || fail "$installer differs from the CI download"
+    unset GLOBIGNORE
+    shopt -s dotglob
+    for file in *; do
+        case $file in
+            "$installer"|SHA256SUMS.txt|SHA256SUMS.txt.minisig) ;;
+            .release) [[ $mode = --publish ]] || fail "unexpected release receipt" ;;
+            *) fail "$file doesn't belong in the release" ;;
+        esac
+    done
+}
+
+check_files
+if [[ $mode != --publish ]]; then
+    [[ -f $key ]] || fail "set FACET_SIGN_KEY to the secret key file"
+    [[ ! -e SHA256SUMS.txt.minisig && ! -L SHA256SUMS.txt.minisig ]] || fail "signature already present. Check the original signing folder"
+    existing=()
+    if [[ -f SHA256SUMS.txt ]]; then existing=(SHA256SUMS.txt); fi
+    check_draft "${existing[@]}"
+    [[ $remote = "$initial" ]] || fail "draft changed during download"
+    if [[ ${#existing[@]} = 0 ]]; then printf '%s\n' "$sums" >SHA256SUMS.txt; fi
+    "$minisign" -S -s "$key" -t "facet $tag" -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig || fail "signing failed"
+    check_files
+fi
+
+signed_for=$("$minisign" -V -H -Q -p "$pub" -m SHA256SUMS.txt -x SHA256SUMS.txt.minisig) ||
+    fail "the signature doesn't verify with $pub"
+[[ ${signed_for%$'\r'} = "facet $tag" ]] || fail "signature is for a different version"
+
+if [[ $mode = --publish ]]; then
+    check_draft SHA256SUMS.txt SHA256SUMS.txt.minisig
+    [[ $remote = "$initial" ]] || fail "draft changed during verification"
+    gh api "repos/$repo/releases/$id" --method PATCH --field draft=false --silent
+    echo "sign-release: published $tag"
+elif [[ $mode = --dry-run ]]; then
+    echo "sign-release: dry run. Signed locally, nothing uploaded."
+else
+    if [[ ${#existing[@]} = 0 ]]; then
+        check_draft
+        upload SHA256SUMS.txt
+    fi
+    check_draft SHA256SUMS.txt
+    printf '%s\n' "$id $commit $run $attempt" >.release
+    upload SHA256SUMS.txt.minisig
+    check_draft SHA256SUMS.txt SHA256SUMS.txt.minisig
+    echo "sign-release: $tag is signed. Keep this folder for --publish."
+fi
