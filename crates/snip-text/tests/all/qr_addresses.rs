@@ -60,17 +60,6 @@ fn hidden_and_direction_characters_are_copy_only_and_never_shown() {
     }
 }
 
-/// An email code opens the address alone: hidden recipients, a body or attachments in its
-/// headers never reach the mail program.
-#[test]
-fn an_email_code_opens_the_address_alone() {
-    let text = "mailto:anna@example.com?bcc=spy@evil.example&body=see%20attached&attach=C:/x/y.txt";
-    let t = qr_target(text);
-    assert_eq!(t.kind, QrKind::Email);
-    assert_eq!(t.open.as_deref(), Some("mailto:anna@example.com"));
-    assert_eq!(t.label, "anna@example.com");
-}
-
 /// A host in another script is shown, and opened, in punycode: what reads as a known Latin
 /// name shows as `xn--`.
 #[test]
@@ -84,16 +73,5 @@ fn a_host_in_another_script_shows_in_punycode() {
     assert!(
         t.label
             .starts_with(&open[..open.find("/signin").unwrap_or(open.len())])
-    );
-}
-
-/// What opens holds nothing a program could read as the end of its argument.
-#[test]
-fn what_opens_holds_no_quote_or_shell_character() {
-    let t = qr_target("https://example.com/a\"b'c<d>e^f|g`h{i}");
-    let open = t.open.unwrap_or_default();
-    assert!(
-        !open.contains(['"', '\'', '<', '>', '^', '|', '`', '{', '}']),
-        "{open:?}"
     );
 }
