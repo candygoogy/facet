@@ -37,7 +37,9 @@ const UNCONFIRMED: &str = "Couldn\u{2019}t check the last part. It may be missin
 const DOUBTFUL: &str = "The page changed while scrolling. Some parts may look wrong";
 pub(crate) const NO_ROUTE: &str = "Facet can\u{2019}t scroll this part";
 const STOPPED: &str = "Facet couldn\u{2019}t scroll any further. Kept the part before it";
-const USER_SCROLLED: &str = "Facet stopped because you scrolled the page";
+/// Also when the page jumped by itself: the two can look the same.
+const USER_SCROLLED: &str = "The page was scrolled. Kept the part before it";
+const SCROLLED_NOTHING: &str = "The page was scrolled. Nothing was captured";
 pub(crate) const NOTHING: &str = "Nothing was captured";
 pub(crate) const TOO_SLOW: &str = "The app took too long to answer. Kept the part before it";
 pub(crate) const TOO_SLOW_NOTHING: &str = "The app took too long to answer";
@@ -946,7 +948,7 @@ pub(crate) fn run(
             // Why there is nothing, where the end tells: something on the page never stood
             // still from the first frame on, or another window lay over the part all along.
             Some(match end {
-                End::Early(Why::UserScrolled) => USER_SCROLLED,
+                End::Early(Why::UserScrolled) => SCROLLED_NOTHING,
                 End::Early(Why::Covered) => COVERED_NOTHING,
                 _ => NOTHING,
             })
