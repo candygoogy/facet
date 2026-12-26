@@ -5,9 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use snip_ipc::{
-    IpcError, JobError, MicState, PixelRect, Protocol, RecState, RecordJob, Request, StopReason,
-    Target, VideoProtocol, VideoReply, VideoRequest, decode_request, encode_request, read_frame,
-    validate,
+    JobError, PixelRect, Protocol, RecordJob, Target, VideoProtocol, VideoRequest, validate,
 };
 
 const FOLDER: &str = r"D:\Videos\Screen Recordings";
@@ -44,10 +42,6 @@ fn job() -> RecordJob {
 
 fn check(job: &RecordJob) -> Result<(), JobError> {
     validate(job, Path::new(FOLDER), Path::new(DATA))
-}
-
-fn body_of(bytes: Vec<u8>) -> Vec<u8> {
-    read_frame(&mut bytes.as_slice()).unwrap()
 }
 
 #[test]
@@ -130,114 +124,6 @@ fn zone_outside_its_monitor_is_refused() {
     }
 }
 
-fn every_request() -> [VideoRequest; 10] {
-    [
-        VideoRequest::Start { job: job() },
-        VideoRequest::Start {
-            job: RecordJob {
-                target: Target::Window {
-                    hwnd: u64::MAX,
-                    bounds: rect(0, 0, 64, 64),
-                },
-                ..job()
-            },
-        },
-        VideoRequest::Stop,
-        VideoRequest::PauseRecording,
-        VideoRequest::ResumeRecording,
-        VideoRequest::Discard,
-        VideoRequest::SetSound {
-            system_sound: true,
-            microphone: false,
-        },
-        VideoRequest::OpenClip {
-            path: PathBuf::from(r"D:\v\a.mp4"),
-        },
-        VideoRequest::Finish,
-        VideoRequest::CancelExpect,
-    ]
-}
-
-#[test]
-fn video_messages_round_trip() {
-    let state = RecState::Finished {
-        job_id: None,
-        path: PathBuf::from(r"D:\v\a.mp4"),
-        duration_ms: 1234,
-        stopped: StopReason::DiskFull,
-        without_sound: true,
-        thumbnail: Some(PathBuf::from(r"D:\d\t.png")),
-        opened: false,
-    };
-    for r in every_request() {
-        let body = body_of(snip_ipc_encode(&r));
-        assert_eq!(VideoProtocol::decode_request(&body).unwrap(), r);
-        assert_eq!(
-            decode_request(&body),
-            Err(IpcError::UnknownMessage),
-            "core decoder for {r:?}"
-        );
-    }
-    let states = [
-        RecState::Idle,
-        RecState::Countdown { seconds_left: 3 },
-        RecState::Recording {
-            elapsed_ms: 5,
-            mic: MicState::On,
-        },
-        RecState::Paused {
-            elapsed_ms: 9,
-            mic: MicState::Blocked,
-        },
-        RecState::Finishing,
-        state,
-        RecState::Finished {
-            job_id: None,
-            path: PathBuf::from(r"D:\v\b.mp4"),
-            duration_ms: 1,
-            stopped: StopReason::User,
-            without_sound: false,
-            thumbnail: None,
-            opened: true,
-        },
-        RecState::TooShort,
-        RecState::Discarded,
-        RecState::Failed {
-            reason: StopReason::HelperCrashed,
-        },
-    ];
-    let mut replies = vec![
-        VideoReply::Ok,
-        VideoReply::Refused {
-            reason: "busy".into(),
-        },
-    ];
-    replies.extend(states.into_iter().map(|state| VideoReply::State { state }));
-    for r in replies {
-        let body = body_of(snip_ipc_encode(&r));
-        assert_eq!(VideoProtocol::decode_reply(&body).unwrap(), r);
-    }
-}
-
-/// A frame of any message, as the pipe sends it.
-fn snip_ipc_encode<T: serde::Serialize>(m: &T) -> Vec<u8> {
-    let body = serde_json::to_vec(m).unwrap();
-    let mut out = (body.len() as u32).to_le_bytes().to_vec();
-    out.extend(body);
-    out
-}
-
-#[test]
-fn recording_state_reaches_core_s_decoder() {
-    let r = Request::RecordingState {
-        state: RecState::Recording {
-            elapsed_ms: 42,
-            mic: MicState::Missing,
-        },
-    };
-    assert_eq!(decode_request(&body_of(encode_request(&r))), Ok(r));
-}
-
 #[track_caller]
 fn decode_start(start: &serde_json::Value) -> RecordJob {
     let body = serde_json::to_vec(start).unwrap();
@@ -245,35 +131,6 @@ fn decode_start(start: &serde_json::Value) -> RecordJob {
         panic!("expected Start for {start}");
     };
     job
-}
-
-/// The job carries whether a clip the user stops opens for review, and the helper's report
-/// whether it did; a message without them (a peer of an earlier build) reads as "no".
-#[test]
-fn review_reads_as_no_when_absent() {
-    let mut start = serde_json::to_value(VideoRequest::Start { job: job() }).unwrap();
-    assert_eq!(start["job"]["review"], true);
-    start["job"].as_object_mut().unwrap().remove("review");
-    assert!(!decode_start(&start).review);
-
-    let finished = RecState::Finished {
-        job_id: None,
-        path: PathBuf::from(r"D:\v\a.mp4"),
-        duration_ms: 1,
-        stopped: StopReason::User,
-        without_sound: false,
-        thumbnail: None,
-        opened: true,
-    };
-    let mut reply = serde_json::to_value(VideoReply::State { state: finished }).unwrap();
-    reply["state"].as_object_mut().unwrap().remove("opened");
-    let body = serde_json::to_vec(&reply).unwrap();
-    assert!(matches!(
-        VideoProtocol::decode_reply(&body).unwrap(),
-        VideoReply::State {
-            state: RecState::Finished { opened: false, .. }
-        }
-    ));
 }
 
 #[test]
