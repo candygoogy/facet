@@ -388,6 +388,73 @@ fn motion_at(overlay: &Overlay, at: Instant) -> snip_render::Motion {
     state.session.as_ref().unwrap().motion.motion(at)
 }
 
+/// One scan survives leaving Scan text to draw. Reopening it, undo, redo
+/// and switching the pen rule must use the current drawing, without a rescan.
+#[test]
+fn covered_chips_follow_edits_to_a_kept_scan() {
+    let code = rect(75, 12, 91, 28);
+    for pen in [true, false] {
+        let mut overlay = overlay_with_a_rectangle();
+        let job = scan(&mut overlay);
+        overlay.text_done(snip_ocr::Done {
+            token: job.token,
+            text: Ok(mail_words()),
+            qr: vec![
+                snip_ocr::QrHit {
+                    text: "one".into(),
+                    rect: code,
+                },
+                snip_ocr::QrHit {
+                    text: "two".into(),
+                    rect: rect(145, 12, 161, 28),
+                },
+            ],
+        });
+        let ids = |o: &Overlay| {
+            chips_of(o)
+                .into_iter()
+                .map(|c| c.copy.id)
+                .collect::<Vec<_>>()
+        };
+        let both = [ControlId::QrCopy(0), ControlId::QrCopy(1)];
+        assert_eq!(ids(&overlay), both);
+        if pen {
+            click_button(&mut overlay, ControlId::ScanText);
+            let line = Object::Stroke(snip_draw::Stroke {
+                points: vec![PointF { x: 265., y: 220. }, PointF { x: 325., y: 220. }].into(),
+                color: snip_draw::Color {
+                    a: 255,
+                    ..Default::default()
+                },
+                width: 12.,
+                highlighter: false,
+            });
+            let mut s = overlay.state.borrow_mut();
+            let (_, effect) = s
+                .session
+                .as_mut()
+                .unwrap()
+                .markup
+                .edit_drawing(|d| d.add(line));
+            s.drawn(effect, true);
+            drop(s);
+            click_button(&mut overlay, ControlId::ScanText);
+        } else {
+            click_button(&mut overlay, ControlId::QuickRedact);
+        }
+        assert_eq!(ids(&overlay), both[1..]);
+        assert!(key(&overlay, u16::from(b'Z'), CTRL));
+        assert_eq!(ids(&overlay), both);
+        assert!(key(&overlay, u16::from(b'Y'), CTRL));
+        assert_eq!(ids(&overlay), both[1..]);
+        overlay.set_pen_hides(false);
+        assert_eq!(ids(&overlay), if pen { &both[..] } else { &both[1..] });
+        overlay.set_pen_hides(true);
+        assert_eq!(ids(&overlay), both[1..]);
+        assert!(take_jobs().is_empty());
+    }
+}
+
 #[test]
 fn scan_text_s_highlights_and_qr_chips_fade_in_and_out_as_tooltips() {
     // They appear when the scan is done and go when Scan text turns off, each

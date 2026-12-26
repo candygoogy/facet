@@ -1563,6 +1563,8 @@ struct Scan {
     chips: Vec<Chip>,
     /// Each chip's code, on the screen.
     codes: Vec<Rect>,
+    /// Drawing and pen setting the current scan's chips were made for.
+    chips_for: Option<(u64, bool)>,
     /// The chip under the pointer, by its place in `chips`: its code is outlined.
     chip_over: Option<usize>,
     /// The scan found words: a press outside the selection is held back, as after drawing.
@@ -4058,7 +4060,11 @@ impl Overlay {
     /// Whether solid lines over a word hide it in a copy, from the settings (`[text]
     /// pen_hides_words`).
     pub fn set_pen_hides(&mut self, on: bool) {
-        self.state.borrow_mut().text.set_pen_hides(on);
+        let mut s = self.state.borrow_mut();
+        s.text.set_pen_hides(on);
+        if s.session.is_some() && !s.text.qr().is_empty() {
+            s.redraw();
+        }
     }
 
     /// The Text extractor's switches, from the settings (`[text] extractor_auto_copy`,

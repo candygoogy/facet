@@ -1710,6 +1710,7 @@ impl State {
     }
 
     pub(super) fn redraw_from(&mut self, taker: Taker) {
+        self.refresh_chips();
         if !self.cursor_fresh.replace(false) {
             self.refresh_cursor();
         }

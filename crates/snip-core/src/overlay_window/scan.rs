@@ -204,9 +204,22 @@ impl State {
         }
     }
 
+    /// A scan survives drawing, undo and redo. Refresh before hit testing and
+    /// painting, only when its visible chips could have changed.
+    pub(super) fn refresh_chips(&mut self) {
+        if let Some(s) = &self.session
+            && s.markup.scan_text_on()
+            && !self.text.qr().is_empty()
+            && s.scan.chips_for != Some(self.text.codes_key(&s.markup.doc))
+        {
+            self.make_chips();
+        }
+    }
+
     /// Gives each QR code found its chip, words or not, in a row by the toolbar.
     fn make_chips(&mut self) {
         let Some(s) = &mut self.session else { return };
+        s.scan.chips_for = Some(self.text.codes_key(&s.markup.doc));
         (s.scan.chips, s.scan.codes) = s
             .scan
             .shared
@@ -218,7 +231,11 @@ impl State {
             .unwrap_or_default();
         place_chips(s, &self.layout);
         s.scan.chip_over = None;
+        s.scan.shared.chip_hover = None;
         prepare_chips(s, &mut self.windows);
+        if matches!(s.tip.over, Some(super::TipTarget::Chip(_))) {
+            self.track_tip(None);
+        }
     }
 
     /// Drops the selection's words and a scan under way, its pixels still coming or its

@@ -216,6 +216,12 @@ impl TextActions {
         self.pen_hides
     }
 
+    /// What can change which of the same scan's codes the drawing hides.
+    /// Checking this never walks the pen strokes on a frame of a fade.
+    pub(crate) fn codes_key(&self, doc: &Document) -> (u64, bool) {
+        (doc.revision(), self.pen_hides)
+    }
+
     /// Whether scans may run (`[text] enabled`).
     pub fn enabled(&self) -> bool {
         self.enabled
