@@ -755,6 +755,28 @@ fn bands_around(monitor: Rect, hole: Option<Rect>) -> [Rect; 4] {
     ]
 }
 
+fn paint_cutout_shadow(
+    p: &mut Painter<'_>,
+    window: Rect,
+    scale_percent: u32,
+    dim: f32,
+    dark: bool,
+) {
+    if dim <= 0.0 {
+        return;
+    }
+    let shadow_opacity = (dim / dim_for_theme(dark)).clamp(0.0, 1.0);
+    if shadow_opacity > 0.0 {
+        p.glow_around_rect(
+            window,
+            dip_to_px(CUTOUT_SHADOW_REACH_DIP, scale_percent),
+            &CUTOUT_SHADOW_STOPS,
+            DIM_RGB,
+            shadow_opacity,
+        );
+    }
+}
+
 /// The line over the window under the pointer, `window`, at its final look, with its
 /// shadow (at `scale_percent`, over a dim of `dim`, `dark` the theme's): what the
 /// compositor's zone line ([`crate::ZoneLine`]) shows, cut from this painted once round its
@@ -773,20 +795,7 @@ pub fn paint_highlight(
         halo: px(HALO_DIP).max(1.0),
         dashes: OUTLINE_DASHES,
     };
-    let shadow_opacity = if dim > 0.0 {
-        (dim / dim_for_theme(dark)).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    if shadow_opacity > 0.0 {
-        p.glow_around_rect(
-            window,
-            dip_to_px(CUTOUT_SHADOW_REACH_DIP, scale_percent),
-            &CUTOUT_SHADOW_STOPS,
-            DIM_RGB,
-            shadow_opacity,
-        );
-    }
+    paint_cutout_shadow(p, window, scale_percent, dim, dark);
     let look = Outline {
         gap: 0.0,
         step: 0.0,
@@ -813,24 +822,30 @@ pub struct LineTemplate {
     pub size: i32,
 }
 
+impl LineTemplate {
+    fn from_reaches(out: i32, inner: i32) -> LineTemplate {
+        // Each edge keeps this many pixels the same between its corners.
+        const RUN: i32 = 8;
+        let side = 2 * inner + 2 * RUN;
+        LineTemplate {
+            out,
+            inner,
+            window: Rect {
+                left: out,
+                top: out,
+                right: out + side,
+                bottom: out + side,
+            },
+            size: 2 * out + side,
+        }
+    }
+}
+
 /// [`LineTemplate`] at `scale_percent`.
 pub fn line_template(scale_percent: u32) -> LineTemplate {
     let out = marks_reach(scale_percent).max(dip_to_px(CUTOUT_SHADOW_REACH_DIP, scale_percent)) + 2;
     let inner = marks_inner_reach(scale_percent) + 2;
-    // Each edge keeps this many pixels the same between its corners.
-    const RUN: i32 = 8;
-    let side = 2 * inner + 2 * RUN;
-    LineTemplate {
-        out,
-        inner,
-        window: Rect {
-            left: out,
-            top: out,
-            right: out + side,
-            bottom: out + side,
-        },
-        size: 2 * out + side,
-    }
+    LineTemplate::from_reaches(out, inner)
 }
 
 /// One piece of the zone line ([`line_pieces`]): the part `clip` of the template (its
@@ -1202,19 +1217,7 @@ pub fn selection_base_template(scale_percent: u32, thin: bool) -> LineTemplate {
     } else {
         ((marks.width + marks.halo) as i32).max(1) + 2
     };
-    const RUN: i32 = 8;
-    let side = 2 * inner + 2 * RUN;
-    LineTemplate {
-        out,
-        inner,
-        window: Rect {
-            left: out,
-            top: out,
-            right: out + side,
-            bottom: out + side,
-        },
-        size: 2 * out + side,
-    }
+    LineTemplate::from_reaches(out, inner)
 }
 
 /// Paints the selection line's uniform base layer (cutout lift shadow and solid outline
@@ -1234,19 +1237,8 @@ pub fn paint_selection_base(
     outline_opacity: f32,
 ) {
     let marks = selection_marks_style(scale_percent, thin);
-    let shadow_opacity = if shadow && dim > 0.0 {
-        (dim / dim_for_theme(dark)).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    if shadow_opacity > 0.0 {
-        p.glow_around_rect(
-            window,
-            dip_to_px(CUTOUT_SHADOW_REACH_DIP, scale_percent),
-            &CUTOUT_SHADOW_STOPS,
-            DIM_RGB,
-            shadow_opacity,
-        );
+    if shadow {
+        paint_cutout_shadow(p, window, scale_percent, dim, dark);
     }
     if outline_opacity > 0.0 {
         let line = selection_outline_line(window, marks.width, thin);
@@ -3587,6 +3579,30 @@ fn paint_drawing(
     }
 }
 
+/// An empty clip rect used by `prepare_*` passes to warm cached backdrops and shadows
+/// without drawing anything visible.
+const NOWHERE: RectF = RectF {
+    left: 0.0,
+    top: 0.0,
+    right: 0.0,
+    bottom: 0.0,
+};
+
+fn with_under(frozen_part: &Image, view: &OverlayView<'_>, f: impl FnOnce(Option<&Under<'_>>)) {
+    let hole = Shape::of(view.selection).hole();
+    let under = Under {
+        image: frozen_part,
+        origin: Point {
+            x: view.monitor.left,
+            y: view.monitor.top,
+        },
+        backdrop: view.backdrop,
+        dim: view.dim,
+        hole: hole.points(),
+    };
+    f(view.transparency.then_some(&under));
+}
+
 /// Makes, ahead of time, what the bars' first frames would otherwise make while the user
 /// waits: the mode menu's and the More tools menu's blurred backdrops and shadows (for the
 /// bar of `view`, with each menu open), the shadows of the Quick markup toolbar, at each
@@ -3635,118 +3651,13 @@ pub fn prepare_overlay_with(
         );
         toolbar.translate(at.x, at.y)
     });
-    let hole = Shape::of(view.selection).hole();
-    let under = Under {
-        image: frozen_part,
-        origin: Point {
-            x: view.monitor.left,
-            y: view.monitor.top,
-        },
-        backdrop: view.backdrop,
-        dim: view.dim,
-        hole: hole.points(),
-    };
-    let under = view.transparency.then_some(&under);
-    let nowhere = RectF {
-        left: 0.0,
-        top: 0.0,
-        right: 0.0,
-        bottom: 0.0,
-    };
-    // Clipped to nothing: the pictures are made, nothing is drawn.
-    p.clip(nowhere, |p| {
-        let settled = Motion::SETTLED;
-        paint_bar_moving(
-            p,
-            &bar,
-            view.dark,
-            view.accent,
-            None,
-            &settled,
-            view.backdrop,
-            under,
-        );
-        for strip in &strips {
+    with_under(frozen_part, view, |under| {
+        // Clipped to nothing: the pictures are made, nothing is drawn.
+        p.clip(NOWHERE, |p| {
+            let settled = Motion::SETTLED;
             paint_bar_moving(
                 p,
-                strip,
-                view.dark,
-                view.accent,
-                None,
-                &settled,
-                view.backdrop,
-                None,
-            );
-        }
-        // The magnifier while selecting shows from the opening on: its shadow.
-        crate::controls::prepare_magnifier(p, monitor.scale_percent, view.dark, view.backdrop);
-        // The lens while selecting shows from the opening on (Ctrl held): its shadow.
-        crate::controls::prepare_lens(p, monitor.scale_percent, view.dark, view.backdrop);
-        // Hints, tooltips, and zone breadcrumbs all share one horizontal 3-slice shadow.
-        crate::controls::prepare_hint(p, monitor.scale_percent, view.dark, view.backdrop);
-        // The colour picker's bar, with its format menu, over the undimmed screen it shows
-        // on: its first frame (entering while the capture bar fades out) then makes nothing.
-        let mut picker = crate::controls::color_picker_bar(
-            &monitor,
-            [0, 0, 0, 0xff],
-            crate::controls::ColorFormat::Hex,
-            true,
-        );
-        picker.menu.open = true;
-        let clear = Under {
-            image: frozen_part,
-            origin: Point {
-                x: view.monitor.left,
-                y: view.monitor.top,
-            },
-            backdrop: view.backdrop,
-            dim: 0.0,
-            hole: &[],
-        };
-        paint_bar_moving(
-            p,
-            &picker,
-            view.dark,
-            view.accent,
-            None,
-            &settled,
-            view.backdrop,
-            view.transparency.then_some(&clear),
-        );
-    });
-    // Its entrance is painted in a layer, faded: one at its place, fully transparent, so
-    // Direct2D has the layer's surface before the first frame needs it. Nothing shows.
-    let reach = dip_to_px(BAR_REACH_DIP, monitor.scale_percent);
-    p.clip(RectF::from(grow_px(picker_rect(&monitor), reach)), |p| {
-        let picker = crate::controls::color_picker_bar(
-            &monitor,
-            [0, 0, 0, 0xff],
-            crate::controls::ColorFormat::Hex,
-            true,
-        );
-        p.opacity(0.0, |p| {
-            paint_bar_moving(
-                p,
-                &picker,
-                view.dark,
-                view.accent,
-                None,
-                &Motion::SETTLED,
-                view.backdrop,
-                None,
-            );
-        });
-    });
-    p.clip(nowhere, |p| {
-        let settled = Motion::SETTLED;
-        // The More tools menu too: it takes the mode menu's place while open.
-        if let Some(mut more) = view.bar.menu_aside.clone() {
-            more.open = true;
-            let mut with_more = view.bar.clone();
-            with_more.menu = more;
-            paint_bar_moving(
-                p,
-                &with_more,
+                &bar,
                 view.dark,
                 view.accent,
                 None,
@@ -3754,7 +3665,96 @@ pub fn prepare_overlay_with(
                 view.backdrop,
                 under,
             );
-        }
+            for strip in &strips {
+                paint_bar_moving(
+                    p,
+                    strip,
+                    view.dark,
+                    view.accent,
+                    None,
+                    &settled,
+                    view.backdrop,
+                    None,
+                );
+            }
+            // The magnifier while selecting shows from the opening on: its shadow.
+            crate::controls::prepare_magnifier(p, monitor.scale_percent, view.dark, view.backdrop);
+            // The lens while selecting shows from the opening on (Ctrl held): its shadow.
+            crate::controls::prepare_lens(p, monitor.scale_percent, view.dark, view.backdrop);
+            // Hints, tooltips, and zone breadcrumbs all share one horizontal 3-slice shadow.
+            crate::controls::prepare_hint(p, monitor.scale_percent, view.dark, view.backdrop);
+            // The colour picker's bar, with its format menu, over the undimmed screen it shows
+            // on: its first frame (entering while the capture bar fades out) then makes nothing.
+            let mut picker = crate::controls::color_picker_bar(
+                &monitor,
+                [0, 0, 0, 0xff],
+                crate::controls::ColorFormat::Hex,
+                true,
+            );
+            picker.menu.open = true;
+            let clear = Under {
+                image: frozen_part,
+                origin: Point {
+                    x: view.monitor.left,
+                    y: view.monitor.top,
+                },
+                backdrop: view.backdrop,
+                dim: 0.0,
+                hole: &[],
+            };
+            paint_bar_moving(
+                p,
+                &picker,
+                view.dark,
+                view.accent,
+                None,
+                &settled,
+                view.backdrop,
+                view.transparency.then_some(&clear),
+            );
+        });
+        // Its entrance is painted in a layer, faded: one at its place, fully transparent, so
+        // Direct2D has the layer's surface before the first frame needs it. Nothing shows.
+        let reach = dip_to_px(BAR_REACH_DIP, monitor.scale_percent);
+        p.clip(RectF::from(grow_px(picker_rect(&monitor), reach)), |p| {
+            let picker = crate::controls::color_picker_bar(
+                &monitor,
+                [0, 0, 0, 0xff],
+                crate::controls::ColorFormat::Hex,
+                true,
+            );
+            p.opacity(0.0, |p| {
+                paint_bar_moving(
+                    p,
+                    &picker,
+                    view.dark,
+                    view.accent,
+                    None,
+                    &Motion::SETTLED,
+                    view.backdrop,
+                    None,
+                );
+            });
+        });
+        p.clip(NOWHERE, |p| {
+            let settled = Motion::SETTLED;
+            // The More tools menu too: it takes the mode menu's place while open.
+            if let Some(mut more) = view.bar.menu_aside.clone() {
+                more.open = true;
+                let mut with_more = view.bar.clone();
+                with_more.menu = more;
+                paint_bar_moving(
+                    p,
+                    &with_more,
+                    view.dark,
+                    view.accent,
+                    None,
+                    &settled,
+                    view.backdrop,
+                    under,
+                );
+            }
+        });
     });
 }
 
@@ -3775,13 +3775,7 @@ pub fn prepare_picker_overlay(p: &mut Painter<'_>, frozen_part: &Image, view: &O
         dim: 0.0,
         hole: &[],
     };
-    let nowhere = RectF {
-        left: 0.0,
-        top: 0.0,
-        right: 0.0,
-        bottom: 0.0,
-    };
-    p.clip(nowhere, |p| {
+    p.clip(NOWHERE, |p| {
         let settled = Motion::SETTLED;
         paint_bar_moving(
             p,
@@ -3807,26 +3801,16 @@ pub fn prepare_chips(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayVie
     let Some(c) = view.markup.chips.filter(|c| !c.chips.is_empty()) else {
         return;
     };
-    let hole = Shape::of(view.selection).hole();
-    let under = Under {
-        image: frozen_part,
-        origin: Point {
-            x: view.monitor.left,
-            y: view.monitor.top,
-        },
-        backdrop: view.backdrop,
-        dim: view.dim,
-        hole: hole.points(),
-    };
-    let under = view.transparency.then_some(&under);
     let (dark, accent) = (view.dark, view.accent);
-    for chip in c.chips {
-        p.clip(RectF::from(chip_area(chip)), |p| {
-            p.opacity(0.0, |p| {
-                paint_chip_in(p, chip, None, dark, accent, view.backdrop, under, &[]);
+    with_under(frozen_part, view, |under| {
+        for chip in c.chips {
+            p.clip(RectF::from(chip_area(chip)), |p| {
+                p.opacity(0.0, |p| {
+                    paint_chip_in(p, chip, None, dark, accent, view.backdrop, under, &[]);
+                });
             });
-        });
-    }
+        }
+    });
 }
 
 /// Makes, before the first frame of the toast of `view` ([`MarkupView::toast`]) and of
@@ -3843,28 +3827,12 @@ pub fn prepare_toast(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayVie
     if toasts.is_empty() {
         return;
     }
-    let hole = Shape::of(view.selection).hole();
-    let under = Under {
-        image: frozen_part,
-        origin: Point {
-            x: view.monitor.left,
-            y: view.monitor.top,
-        },
-        backdrop: view.backdrop,
-        dim: view.dim,
-        hole: hole.points(),
-    };
-    let under = view.transparency.then_some(&under);
-    let nowhere = RectF {
-        left: 0.0,
-        top: 0.0,
-        right: 0.0,
-        bottom: 0.0,
-    };
-    p.clip(nowhere, |p| {
-        for toast in &toasts {
-            paint_bar_toast_in(p, toast, view.dark, view.backdrop, under);
-        }
+    with_under(frozen_part, view, |under| {
+        p.clip(NOWHERE, |p| {
+            for toast in &toasts {
+                paint_bar_toast_in(p, toast, view.dark, view.backdrop, under);
+            }
+        });
     });
 }
 
@@ -3876,35 +3844,19 @@ pub fn prepare_flyout(p: &mut Painter<'_>, frozen_part: &Image, view: &OverlayVi
     let Some(f) = view.markup.flyout else {
         return;
     };
-    let hole = Shape::of(view.selection).hole();
-    let under = Under {
-        image: frozen_part,
-        origin: Point {
-            x: view.monitor.left,
-            y: view.monitor.top,
-        },
-        backdrop: view.backdrop,
-        dim: view.dim,
-        hole: hole.points(),
-    };
-    let under = view.transparency.then_some(&under);
-    let nowhere = RectF {
-        left: 0.0,
-        top: 0.0,
-        right: 0.0,
-        bottom: 0.0,
-    };
-    p.clip(nowhere, |p| {
-        paint_flyout_in(
-            p,
-            f,
-            view.dark,
-            view.accent,
-            None,
-            &Motion::SETTLED,
-            view.backdrop,
-            under,
-        );
+    with_under(frozen_part, view, |under| {
+        p.clip(NOWHERE, |p| {
+            paint_flyout_in(
+                p,
+                f,
+                view.dark,
+                view.accent,
+                None,
+                &Motion::SETTLED,
+                view.backdrop,
+                under,
+            );
+        });
     });
 }
 
@@ -4091,11 +4043,6 @@ struct ExtractorPrint {
 }
 
 impl Footprint {
-    /// Whether the frame shows the start-over hint.
-    pub fn shows_hint(&self) -> bool {
-        self.hint.is_some()
-    }
-
     /// Whether the frame shows the selection's outline pulse (at a strength above 0).
     pub fn shows_flash(&self) -> bool {
         self.flash.is_some()

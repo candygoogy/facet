@@ -1002,6 +1002,73 @@ fn switch_span(controls: &[Control]) -> Option<(&Control, &Control)> {
     Some((first, last))
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "renders a shared morphing acrylic panel"
+)]
+fn paint_morph_panel(
+    p: &mut Painter<'_>,
+    from: &Bar,
+    to: &Bar,
+    panel: RectF,
+    dark: bool,
+    accent: [u8; 4],
+    backdrop: &Backdrop,
+    under: Option<&Under<'_>>,
+) -> f32 {
+    let wide = from.rect.union(&to.rect);
+    let wide_bar = if from.rect.width() >= to.rect.width() {
+        from.rect
+    } else {
+        to.rect
+    };
+    let painter = Painting {
+        bar: to,
+        t: theme(dark),
+        accent: crate::contrast::accent(accent),
+        focus: None,
+        motion: &Motion::SETTLED,
+        backdrop,
+        under,
+        with_panel: true,
+        clusters_only: false,
+        glyph_fade: None,
+        mark_reach: None,
+    };
+    painter.morphing_panel(p, panel, wide, (wide_bar.width(), wide_bar.height()));
+    painter.px(SHADOW_REACH_DIP)
+}
+
+fn paint_faded_bar(
+    p: &mut Painter<'_>,
+    rect: Rect,
+    shadow_reach: f32,
+    dx: f32,
+    dy: f32,
+    alpha: f32,
+    draw: impl FnOnce(&mut Painter<'_>),
+) {
+    if alpha <= 0.0 {
+        return;
+    }
+    let reach = RectF::from(rect).grow(shadow_reach);
+    p.translate(dx, dy, |p| {
+        if alpha >= 1.0 {
+            draw(p);
+        } else {
+            p.opacity_within(reach, alpha, draw);
+        }
+    });
+}
+
+fn morph_alphas(t: f32) -> (f32, f32) {
+    let t = t.clamp(0.0, 1.0);
+    (
+        (1.0 - t * 2.1).clamp(0.0, 1.0),
+        ((t - 0.28) / 0.72).clamp(0.0, 1.0),
+    )
+}
+
 /// Paints a standing overlay toolbar (Quick mark-up toolbar in combined capture mode, or
 /// the dedicated Start bar in standard mode) morphing smoothly into the counting record bar
 /// (`morph.t`: 0.0 at `morph.from` to 1.0 at `morph.to`): the acrylic pill interpolates its
@@ -1023,26 +1090,7 @@ pub(crate) fn paint_record_morph(
     let from = &*morph.from;
     let to = &*morph.to;
     let panel = morph.panel();
-    let wide = from.rect.union(&to.rect);
-    let wide_bar = if from.rect.width() >= to.rect.width() {
-        from.rect
-    } else {
-        to.rect
-    };
-    let painter = Painting {
-        bar: to,
-        t: theme(dark),
-        accent: crate::contrast::accent(accent),
-        focus: None,
-        motion: &Motion::SETTLED,
-        backdrop,
-        under,
-        with_panel: true,
-        clusters_only: false,
-        glyph_fade: None,
-        mark_reach: None,
-    };
-    painter.morphing_panel(p, panel, wide, (wide_bar.width(), wide_bar.height()));
+    let shadow_reach = paint_morph_panel(p, from, to, panel, dark, accent, backdrop, under);
 
     let t = morph.t.clamp(0.0, 1.0);
     let from_start_bar = from.controls.iter().any(|c| c.id == ControlId::RecStart);
@@ -1055,8 +1103,7 @@ pub(crate) fn paint_record_morph(
         }
         // Outgoing mark-up controls fade cleanly over the first half; incoming record controls
         // emerge smoothly over the second half, reaching full opacity on landing.
-        let out_alpha = (1.0 - t * 2.1).clamp(0.0, 1.0);
-        let in_alpha = ((t - 0.28) / 0.72).clamp(0.0, 1.0);
+        let (out_alpha, in_alpha) = morph_alphas(t);
         let from_dx = panel.right - from.rect.right as f32;
         let from_dy = panel.top - from.rect.top as f32;
         let to_dx = panel.right - to.rect.right as f32;
@@ -1071,26 +1118,20 @@ pub(crate) fn paint_record_morph(
             mark_reach: None,
         };
 
-        if out_alpha > 0.0 {
-            let reach = RectF::from(from.rect).grow(painter.px(SHADOW_REACH_DIP));
-            p.translate(from_dx, from_dy, |p| {
-                p.opacity_within(reach, out_alpha, |p| {
-                    paint_bar_insides(p, from, &from_look);
-                });
-            });
-        }
-        if in_alpha > 0.0 {
-            let reach = RectF::from(to.rect).grow(painter.px(SHADOW_REACH_DIP));
-            p.translate(to_dx, to_dy, |p| {
-                if in_alpha >= 1.0 {
-                    paint_record_bar_insides(p, to, &morph.state, dark, accent);
-                } else {
-                    p.opacity_within(reach, in_alpha, |p| {
-                        paint_record_bar_insides(p, to, &morph.state, dark, accent);
-                    });
-                }
-            });
-        }
+        paint_faded_bar(
+            p,
+            from.rect,
+            shadow_reach,
+            from_dx,
+            from_dy,
+            out_alpha,
+            |p| {
+                paint_bar_insides(p, from, &from_look);
+            },
+        );
+        paint_faded_bar(p, to.rect, shadow_reach, to_dx, to_dy, in_alpha, |p| {
+            paint_record_bar_insides(p, to, &morph.state, dark, accent);
+        });
     });
 }
 
@@ -1114,30 +1155,9 @@ pub(crate) fn paint_strip_morph(
 ) {
     let from = &*morph.from;
     let panel = morph.panel(to);
-    let wide = from.rect.union(&to.rect);
-    let wide_bar = if from.rect.width() >= to.rect.width() {
-        from.rect
-    } else {
-        to.rect
-    };
-    let painter = Painting {
-        bar: to,
-        t: theme(dark),
-        accent: crate::contrast::accent(accent),
-        focus: None,
-        motion: &Motion::SETTLED,
-        backdrop,
-        under,
-        with_panel: true,
-        clusters_only: false,
-        glyph_fade: None,
-        mark_reach: None,
-    };
-    painter.morphing_panel(p, panel, wide, (wide_bar.width(), wide_bar.height()));
+    let shadow_reach = paint_morph_panel(p, from, to, panel, dark, accent, backdrop, under);
 
-    let t = morph.t.clamp(0.0, 1.0);
-    let out_alpha = (1.0 - t * 2.1).clamp(0.0, 1.0);
-    let in_alpha = ((t - 0.28) / 0.72).clamp(0.0, 1.0);
+    let (out_alpha, in_alpha) = morph_alphas(morph.t);
     let panel_cx = (panel.left + panel.right) / 2.0;
     let from_cx = (from.rect.left + from.rect.right) as f32 / 2.0;
     let to_cx = (to.rect.left + to.rect.right) as f32 / 2.0;
@@ -1156,30 +1176,20 @@ pub(crate) fn paint_strip_morph(
     };
 
     p.clip(panel, |p| {
-        if out_alpha > 0.0 {
-            let reach = RectF::from(from.rect).grow(painter.px(SHADOW_REACH_DIP));
-            p.translate(from_dx, from_dy, |p| {
-                if out_alpha >= 1.0 {
-                    paint_bar_insides(p, from, &look);
-                } else {
-                    p.opacity_within(reach, out_alpha, |p| {
-                        paint_bar_insides(p, from, &look);
-                    });
-                }
-            });
-        }
-        if in_alpha > 0.0 {
-            let reach = RectF::from(to.rect).grow(painter.px(SHADOW_REACH_DIP));
-            p.translate(to_dx, to_dy, |p| {
-                if in_alpha >= 1.0 {
-                    paint_bar_insides(p, to, &look);
-                } else {
-                    p.opacity_within(reach, in_alpha, |p| {
-                        paint_bar_insides(p, to, &look);
-                    });
-                }
-            });
-        }
+        paint_faded_bar(
+            p,
+            from.rect,
+            shadow_reach,
+            from_dx,
+            from_dy,
+            out_alpha,
+            |p| {
+                paint_bar_insides(p, from, &look);
+            },
+        );
+        paint_faded_bar(p, to.rect, shadow_reach, to_dx, to_dy, in_alpha, |p| {
+            paint_bar_insides(p, to, &look);
+        });
     });
 }
 
