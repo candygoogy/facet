@@ -743,6 +743,39 @@ fn undo_and_redo_repaint_only_what_their_step_changed() {
     }
 }
 
+/// The corner handles grow with the display's scale, whatever the zoom.
+#[test]
+fn selection_handles_follow_the_display_scale() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let accent = [0xd4, 0x78, 0x00, 255];
+    for (zoom, scale, radius) in [(1.0, 1.0, 5), (1.0, 2.0, 10), (2.0, 1.0, 5), (0.5, 2.0, 10)] {
+        let at = |v: f32| v / zoom;
+        let o = shape(
+            ShapeKind::Rectangle,
+            p(at(40.0), at(80.0)),
+            p(at(120.0), at(130.0)),
+            None,
+        );
+        let mut t = r.offscreen(Size { w: 160, h: 160 }).unwrap();
+        let mut pt = t.begin().unwrap();
+        pt.clear(WHITE);
+        let view = ViewTransform {
+            scale: zoom,
+            ..ViewTransform::IDENTITY
+        };
+        paint_selection_frame(&mut pt, &o, view, accent, scale / zoom);
+        pt.finish().unwrap();
+        let shown = t.read_back().unwrap();
+        // Along the row of the top left corner: the ring's middle, and white well past it.
+        assert_eq!(shown.pixel(40 - radius, 80), Some(accent), "{zoom} {scale}");
+        assert_eq!(
+            shown.pixel(40 - radius - 4, 80),
+            Some(WHITE),
+            "{zoom} {scale}"
+        );
+    }
+}
+
 #[test]
 fn selection_frame() {
     let r = Renderer::new(Backend::Software).unwrap();

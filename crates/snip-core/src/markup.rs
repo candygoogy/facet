@@ -722,8 +722,8 @@ impl Markup {
     }
 
     /// How far, in picture pixels, a selected shape's frame and handles reach past its
-    /// bounds: [`FRAME_REACH_PX`] screen pixels, more where a picture pixel is smaller than
-    /// a DIP (the editor zoomed out).
+    /// bounds: [`FRAME_REACH_PX`] DIPs, or as many picture pixels where a DIP is smaller
+    /// than one (the editor zoomed in).
     fn frame_reach(&self) -> f32 {
         FRAME_REACH_PX * self.tools.handle_scale().max(1.0)
     }

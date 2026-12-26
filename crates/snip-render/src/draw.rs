@@ -744,14 +744,14 @@ fn touches(a: RectF, area: RectF) -> bool {
         && a.bottom + 1.0 > area.top
 }
 
-/// Handle radius and frame width on screen, in target pixels.
+/// Handle radius and ring width on screen, in DIPs.
 const HANDLE_RADIUS: f32 = 5.0;
 const HANDLE_RING: f32 = 2.0;
 /// How far the frame stands off the shape's outline, in target pixels.
 const FRAME_GAP: f32 = 3.0;
 
-/// The selected shape's or blur's frame and handles, in the accent colour, a fixed size on
-/// screen: a thin frame round a rectangle, oval or blur with a handle at each corner, and a
+/// The selected shape's or blur's frame and handles, in the accent colour, the same size on
+/// screen at every zoom: a thin frame round a rectangle, oval or blur with a handle at each corner, and a
 /// handle at each end of a line or arrow; a shape's frame and corners turn with it. A
 /// shape also has its rotation handle ([`snip_draw::rotation_handle`], placed with
 /// `px_per_dip` picture pixels to a DIP, as the tools place it), joined to the frame by a
@@ -785,6 +785,9 @@ pub fn paint_selection_frame(
         },
         _ => return,
     };
+    // Target pixels to a DIP: the handles grow with the display's scale.
+    let dip = px_per_dip * view.scale;
+    let radius = HANDLE_RADIUS * dip;
     // How far the frame stands off the outline's centre, on screen.
     let g = s.width * view.scale / 2.0 + FRAME_GAP;
     let mut handles_buf = [PointF::default(); 4];
@@ -825,28 +828,29 @@ pub fn paint_selection_frame(
         let (h, f) = (view.point(handle), view.point(foot));
         let (dx, dy) = (h.x - f.x, h.y - f.y);
         let len = (dx * dx + dy * dy).sqrt();
-        if len > g + HANDLE_RADIUS {
+        if len > g + radius {
             let (ux, uy) = (dx / len, dy / len);
             let from = PointF {
                 x: f.x + ux * g,
                 y: f.y + uy * g,
             };
             let to = PointF {
-                x: h.x - ux * HANDLE_RADIUS,
-                y: h.y - uy * HANDLE_RADIUS,
+                x: h.x - ux * radius,
+                y: h.y - uy * radius,
             };
             p.line(from, to, 1.0, accent);
         }
-        paint_handle(p, h, accent);
+        paint_handle(p, h, accent, dip);
     }
     for &h in &handles_buf[..handles_len] {
-        paint_handle(p, h, accent);
+        paint_handle(p, h, accent, dip);
     }
 }
 
-fn paint_handle(p: &mut Painter<'_>, at: PointF, accent: [u8; 4]) {
-    p.fill_ellipse(at, HANDLE_RADIUS, HANDLE_RADIUS, [255, 255, 255, 255]);
-    p.stroke_ellipse(at, HANDLE_RADIUS, HANDLE_RADIUS, HANDLE_RING, accent);
+fn paint_handle(p: &mut Painter<'_>, at: PointF, accent: [u8; 4], dip: f32) {
+    let radius = HANDLE_RADIUS * dip;
+    p.fill_ellipse(at, radius, radius, [255, 255, 255, 255]);
+    p.stroke_ellipse(at, radius, radius, HANDLE_RING * dip, accent);
 }
 
 fn bgra(c: Color) -> [u8; 4] {

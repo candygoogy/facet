@@ -264,8 +264,8 @@ pub struct DrawingView<'a> {
     pub dirty: Option<&'a [Rect]>,
 }
 
-/// How far a selected shape's frame and handles reach past its bounds, in pixels, with
-/// room ([`paint_selection_frame`]: a 3 px gap, handles 5 px round with a 2 px ring).
+/// How far a selected shape's frame and handles reach past its bounds, in DIPs, with
+/// room ([`paint_selection_frame`]: a 3 px gap, handles 5 DIPs round with a 2 DIP ring).
 pub const FRAME_REACH_PX: f32 = 12.0;
 
 // The selection's look follows Snipping Tool's "Selection look" row

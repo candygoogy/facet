@@ -2694,7 +2694,6 @@ impl State {
     /// and the monitor's scale make.
     fn sync_handle_scale(&mut self) {
         let per_dip = self.scale as f32 / 100.0 / self.zoom.factor.max(f32::EPSILON);
-        self.markup.tools.set_handle_zoom(self.zoom.factor);
         self.markup.update_handle_scale(per_dip);
     }
 
