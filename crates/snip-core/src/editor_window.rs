@@ -1084,6 +1084,25 @@ impl Editor {
             right: at.right,
             bottom: at.bottom,
         };
+        // A tall picture opens with its top showing ([`State::open_at_width`]): the first of
+        // its tiles is made while the window and its swap chain are.
+        let generation = renderer.generation();
+        let early = if picture.size.h > 16_384
+            && Zoom::fit_width(
+                picture.size,
+                fit_viewport(
+                    canvas_area(client.size(), dip_to_px(COMMAND_ROW_DIP, scale)),
+                    scale,
+                ),
+            )
+            .is_some()
+        {
+            let image = renderer.image_of(&picture)?;
+            image.prepare_row(0);
+            Some(image)
+        } else {
+            None
+        };
         let outer = frame_outer_for(client, scale * 96 / 100);
         let name = HSTRING::from(window_title(file.as_deref()));
         // SAFETY: the class is registered; the strings live through the call. The window
@@ -1105,7 +1124,17 @@ impl Editor {
             )
         }
         .map_err(win("editor: CreateWindowExW"))?;
-        let made = Editor::finish_open(hwnd, renderer, picture, file, &options, opened, fg_hooks);
+        // Not one on a device that another window's message replaced meanwhile.
+        let early = early.filter(|_| generation == renderer.generation());
+        let made = Editor::finish_open(
+            hwnd,
+            renderer,
+            (picture, early),
+            file,
+            &options,
+            opened,
+            fg_hooks,
+        );
         let editor = match made {
             Ok(e) => e,
             Err(e) => {
@@ -1208,7 +1237,7 @@ impl Editor {
     fn finish_open(
         hwnd: HWND,
         renderer: Rc<Renderer>,
-        picture: Arc<Bitmap>,
+        (picture, early): (Arc<Bitmap>, Option<Image>),
         file: Option<PathBuf>,
         options: &EditorOptions,
         opened: Instant,
@@ -1223,8 +1252,11 @@ impl Editor {
         let target = renderer.for_paced_window(hwnd.0 as isize, true)?;
         let target_ms = since(Instant::now());
         // A picture taller or wider than one bitmap of the graphics card is held in tiles,
-        // each made from `picture` (kept, not copied) when first painted.
-        let image = renderer.image_of(&picture)?;
+        // each made from `picture` (kept, not copied) as it is needed.
+        let image = match early {
+            Some(image) => image,
+            None => renderer.image_of(&picture)?,
+        };
         let image_ms = since(Instant::now());
         let full = Rect {
             left: 0,
@@ -1419,6 +1451,10 @@ impl Editor {
             s.sync_handle_scale();
             // The first frame, before the window shows: it opens with its content.
             s.paint_now()?;
+            // Not needed after all, should the window have come out another size.
+            if let Some(image) = &s.image {
+                image.discard_prepared_row();
+            }
             s.first_frame = Some(s.opened.elapsed());
             s.open_steps[3] = s.opened.elapsed().as_secs_f64() * 1000.0;
         }
@@ -2147,7 +2183,6 @@ impl State {
         };
         self.zoom = zoom;
         self.fitted = false;
-        self.whole = false;
         // As far down as the picture's top may go: the canvas's top.
         self.pan.y = f32::MAX;
         self.clamp();
@@ -2484,6 +2519,9 @@ impl State {
                 // SAFETY: our window and timer.
                 let _ = unsafe { KillTimer(Some(self.hwnd), WHEEL_TIMER) };
                 if std::mem::take(&mut self.wheeling) {
+                    if let Some(image) = &self.image {
+                        image.discard_prepared_row();
+                    }
                     // The settled frame: the picture with its fine interpolation.
                     self.parts.push(self.canvas());
                 }
@@ -3185,6 +3223,33 @@ impl State {
             }
         };
         self.set_view(self.zoom, pan);
+        // The tile three notches ahead, made by the time it shows. One at a time and up to
+        // 4096 pixels wide: 66 MiB. Let go when the wheel stops short of it.
+        if !sideways
+            && step != 0.0
+            && let Some(image) = &self.image
+            && image.is_tiled()
+            && image.size().w <= 4096
+        {
+            let canvas = self.canvas();
+            let lead = 3 * self.px(SCROLL_DIP);
+            let edge = if step < 0.0 {
+                canvas.bottom + lead
+            } else {
+                canvas.top - lead
+            };
+            let y = self
+                .view()
+                .to_picture(PointF {
+                    x: 0.0,
+                    y: edge as f32,
+                })
+                .y;
+            let part = self.visible();
+            if (part.top as f32..part.bottom as f32).contains(&y) {
+                image.prepare_row(y as u32);
+            }
+        }
     }
 
     fn key(&mut self, k: EditorKey) {
@@ -7653,6 +7718,17 @@ mod tests {
         s.paint_now().unwrap();
         s.show = false;
         assert_eq!(s.target.as_ref().unwrap().ink_chunk_counts().0, all);
+    }
+
+    /// A tall picture opens fitted to the width with its first frame painted before the window
+    /// shows, as any picture does, not left to the messages of its showing.
+    #[test]
+    fn a_picture_opened_at_its_width_is_painted_before_the_window_shows() {
+        let e = editor_with_text(Arc::new(Bitmap::new(Size { w: 128, h: 30_000 })));
+        let s = e.state.borrow();
+        assert!(!s.fitted, "opened at its width");
+        assert_eq!(s.presented, None, "the whole window, not parts of it");
+        assert_eq!(s.image.as_ref().unwrap().tiles_made(), 1);
     }
 
     /// Where opening an editor's time goes, step by step, for a 4K and a 3840 x 30,000
