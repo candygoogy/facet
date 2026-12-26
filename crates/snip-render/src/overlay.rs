@@ -3138,8 +3138,8 @@ fn paint_overlay_in(
         .filter(|_| hint_area(view).is_some_and(touches));
     let hint_opacity = view.motion.hint_fade.unwrap_or(1.0);
     // QR chips that went fade out ([`crate::TIP`]), under those shown.
-    if let Some((ghost, opacity)) = &view.motion.chips_ghost {
-        for chip in ghost.iter().filter(|chip| touches(chip_area(chip))) {
+    for (chip, opacity) in &view.motion.chips_ghost {
+        if touches(chip_area(chip)) {
             let bounds = RectF::from(chip_area(chip));
             p.opacity_within(bounds, *opacity, |p| {
                 let fades = &view.motion.copy_fades;
@@ -3157,9 +3157,9 @@ fn paint_overlay_in(
             let w = px(CODE_OUTLINE_DIP).max(1.0);
             p.stroke_rect(RectF::from(code).grow(w / 2.0), w, accent);
         }
-        // They fade in as a whole, each in a layer, opaque once in.
-        let fade = view.motion.chips_fade;
+        // A returning chip fades in on its own. Its neighbours stay opaque.
         for chip in c.chips.iter().filter(|chip| touches(chip_area(chip))) {
+            let fade = chip_opacity(view.motion, chip);
             let paint = |p: &mut Painter<'_>| {
                 let fades = &view.motion.copy_fades;
                 let (dark, backdrop) = (view.dark, view.backdrop);
@@ -3992,11 +3992,8 @@ pub struct Footprint {
     text: Option<TextPrint>,
     /// Highlights that went and still fade out.
     text_ghost: Option<TextPrint>,
-    /// A hash of Scan text's QR chips and their hover, and where each paints, shadow
-    /// included.
-    chips: Option<(u64, Vec<Rect>)>,
-    /// A hash of chips that went and still fade out, and where they paint.
-    chips_ghost: Option<(u64, Rect)>,
+    /// Each QR chip in paint order (ghosts first), and its area including shadow.
+    chips: Vec<(u64, Rect)>,
     /// Where the outline round the hovered chip's code paints.
     outline: Option<Rect>,
     /// A hash of the size label's text, and its area, shadow included.
@@ -4570,6 +4567,13 @@ fn chip_area(c: &Chip) -> Rect {
     grow_px(c.rect, dip_to_px(BAR_REACH_DIP, c.scale_percent))
 }
 
+fn chip_opacity(m: &Motion, chip: &Chip) -> Option<f32> {
+    m.chips_fade
+        .iter()
+        .find(|(id, _)| *id == chip.copy.id)
+        .map(|(_, o)| *o)
+}
+
 /// Where the outline round a hovered chip's `code` paints at `scale`, a pixel to spare.
 fn outline_area(code: Rect, scale: u32) -> Rect {
     grow_px(code, dip_to_px(CODE_OUTLINE_DIP, scale).max(1) + 1)
@@ -4945,11 +4949,12 @@ pub fn scan_motion_hash(m: &Motion, h: &mut DefaultHasher) {
 /// How far Scan text's QR chips are in their fading in or out, into `h` (the part owned by
 /// `marks` when `Layers::underlay` owns word highlights).
 pub fn chips_motion_hash(m: &Motion, h: &mut DefaultHasher) {
-    m.chips_fade.map(f32::to_bits).hash(h);
-    m.chips_ghost
-        .as_ref()
-        .map(|(c, o)| (&**c, o.to_bits()))
-        .hash(h);
+    for (id, o) in &m.chips_fade {
+        (id, o.to_bits()).hash(h);
+    }
+    for (chip, o) in &m.chips_ghost {
+        (chip, o.to_bits()).hash(h);
+    }
 }
 
 /// The copy buttons' cross-fades of `motion` into `h`: the bar's and the chips'.
@@ -5049,24 +5054,21 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
                 opacity: opacity.to_bits(),
             })
         });
-    let chips = view
-        .markup
-        .chips
-        .filter(|c| !view.exiting && !c.chips.is_empty())
-        .map(|c| {
-            let mut h = DefaultHasher::new();
-            (c.chips, c.hovered).hash(&mut h);
-            copy_fades_hash(m, &mut h);
-            m.chips_fade.map(f32::to_bits).hash(&mut h);
-            (h.finish(), c.chips.iter().map(chip_area).collect())
-        });
-    let chips_ghost = m.chips_ghost.as_ref().and_then(|(c, opacity)| {
-        let area = c.iter().map(chip_area).reduce(|a, b| a.union(&b))?;
+    let mut chips = Vec::new();
+    let mut remember = |chip: &Chip, hovered: Option<ControlId>, opacity: Option<f32>| {
         let mut h = DefaultHasher::new();
-        (&**c, opacity.to_bits()).hash(&mut h);
+        (chip, hovered, opacity.map(f32::to_bits)).hash(&mut h);
         copy_fades_hash(m, &mut h);
-        Some((h.finish(), area))
-    });
+        chips.push((h.finish(), chip_area(chip)));
+    };
+    for (chip, o) in &m.chips_ghost {
+        remember(chip, None, Some(*o));
+    }
+    if let Some(c) = view.markup.chips.filter(|_| !view.exiting) {
+        for chip in c.chips {
+            remember(chip, c.hovered, chip_opacity(m, chip));
+        }
+    }
     let outline = view
         .markup
         .chips
@@ -5120,7 +5122,6 @@ pub fn footprint(view: &OverlayView<'_>) -> Footprint {
         text,
         text_ghost,
         chips,
-        chips_ghost,
         outline,
         label,
         magnifier: view.markup.magnifier.map(|m| {
@@ -5248,14 +5249,11 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
                     parts.push(*r);
                 }
             }
-            for (_, rs) in before.chips.iter().chain(&now.chips) {
-                parts.extend(rs.iter().copied());
-            }
             parts.extend(
                 before
-                    .chips_ghost
+                    .chips
                     .iter()
-                    .chain(&now.chips_ghost)
+                    .chain(&now.chips)
                     .chain(&before.toast)
                     .chain(&now.toast)
                     .chain(&before.notice)
@@ -5315,23 +5313,12 @@ pub fn changed_parts(before: Option<&Footprint>, now: &Footprint) -> Changed {
         now.text_ghost.as_ref(),
         &mut parts,
     );
-    if before.chips_ghost != now.chips_ghost {
-        parts.extend(
-            before
-                .chips_ghost
-                .iter()
-                .chain(&now.chips_ghost)
-                .map(|(_, r)| *r),
-        );
-    }
-    if before.chips != now.chips {
-        parts.extend(
-            before
-                .chips
-                .iter()
-                .chain(&now.chips)
-                .flat_map(|(_, r)| r.iter().copied()),
-        );
+    for (a, b) in [(&before.chips, &now.chips), (&now.chips, &before.chips)] {
+        for (i, chip) in a.iter().enumerate() {
+            if b.get(i) != Some(chip) {
+                parts.push(chip.1);
+            }
+        }
     }
     if before.outline != now.outline {
         parts.extend(before.outline.iter().chain(&now.outline));

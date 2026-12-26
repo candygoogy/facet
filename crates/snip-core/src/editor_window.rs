@@ -911,7 +911,7 @@ struct State {
     zoom_chip_motion: Appearing<Tooltip>,
     /// Scan text's highlights and its QR chips, fading in and out ([`snip_render::TIP`]).
     words_motion: Appearing<Highlights>,
-    chips_motion: Appearing<Vec<Chip>>,
+    chips_motion: snip_render::ChipAnimations,
     /// Flyouts are acrylic, over what the window shows under them.
     acrylic: bool,
     /// The acrylic was fixed by [`EditorOptions::acrylic`]: Windows' changes leave it.
@@ -1443,7 +1443,7 @@ impl Editor {
             tip_motion: Appearing::new(snip_render::TIP, animations, |_, _| true),
             zoom_chip_motion: Appearing::new(snip_render::TIP, animations, |_, _| true),
             words_motion: Appearing::new(snip_render::TIP, animations, Highlights::same_scan),
-            chips_motion: Appearing::new(snip_render::TIP, animations, |_, _| true),
+            chips_motion: snip_render::ChipAnimations::new(animations),
             row_motion: Appearing::new(snip_render::BLEND, animations, |a, b| {
                 a.controls.len() == b.controls.len()
                     && a.controls
@@ -3771,15 +3771,6 @@ impl State {
         grow(r, TEXT_LAYER_REACH_PX + 1).intersect(&self.canvas())
     }
 
-    /// Where `chips` paint, shadows included, in window pixels.
-    fn chips_area(&self, chips: &[Chip]) -> Option<Rect> {
-        let reach = self.px(SHADOW_REACH_DIP);
-        chips
-            .iter()
-            .map(|c| grow(c.rect, reach))
-            .reduce(|a, b| a.union(&b))
-    }
-
     /// A press (`start`) or a drag to `p` in Scan text mode: the press selects the word
     /// under it (none off the words); the drag selects the words from the press's to the
     /// pointer's, in reading order.
@@ -3945,10 +3936,7 @@ impl State {
             .hash(&mut h);
         // Hover and selection change the highlights, never the positions of words.
         (self.canvas(), self.scale).hash(&mut h);
-        let hidden = self.hidden_rects();
-        for hit in self.text.qr() {
-            qr_hidden(hit, &hidden).hash(&mut h);
-        }
+        self.text.codes_key(&self.markup.doc).hash(&mut h);
         h.finish()
     }
 
@@ -3996,13 +3984,13 @@ impl State {
         // shows in none. Rebuilt when that changes ([`State::chips_key`]).
         let shown: Vec<bool> = hits.iter().map(|hit| !qr_hidden(hit, &hidden)).collect();
         let kept = |i: usize| shown.get(i).copied().unwrap_or(false);
-        if scan.chips.len() != shown.iter().filter(|s| **s).count()
+        let changed = scan.chips.len() != shown.iter().filter(|s| **s).count()
             || scan
                 .chips
                 .first()
                 .is_some_and(|chip| chip.scale_percent != self.scale)
-            || scan.chips.iter().any(|c| !kept(chip_index(c)))
-        {
+            || scan.chips.iter().any(|c| !kept(chip_index(c)));
+        if changed {
             scan.chips = (0..u8::MAX)
                 .zip(hits)
                 .filter(|(index, _)| kept(usize::from(*index)))
@@ -4029,6 +4017,12 @@ impl State {
             words,
         );
         scan.chips_overflow = clear < scan.chips.len();
+        if changed {
+            scan.shared.chip_hover = None;
+            if matches!(self.resting, Some(TipTarget::Chip(_))) {
+                self.hide_tooltip();
+            }
+        }
         if let Some(id) = self.scan.chip_press {
             self.chip_look(id, ControlState::Pressed);
         }
@@ -6628,10 +6622,9 @@ impl State {
             &[]
         };
         self.chip_copies.update_chips(chips, now);
+        self.chips_motion.update(chips, now);
         let highlights = self.shown_highlights();
         self.words_motion.update(highlights.as_ref(), now);
-        let chips = Some(&self.scan.chips).filter(|c| !c.is_empty() && self.chips_shown());
-        self.chips_motion.update(chips, now);
         let painting = Instant::now();
         // A zoom gliding: this frame paints where it has got to; everything else keeps
         // where it lands.
@@ -6871,11 +6864,15 @@ impl State {
             self.deferred = true;
         }
         if self.chips_motion.running(now) {
-            let ghost = self.chips_motion.ghost(now);
-            let ghost = ghost.and_then(|(c, _)| self.chips_area(&c));
-            let live = self.chips_motion.live(now);
-            let live = live.and_then(|_| self.chips_area(self.shown_chips()));
-            self.parts.extend([ghost, live].into_iter().flatten());
+            let reach = self.px(SHADOW_REACH_DIP);
+            for (c, _) in self.chips_motion.ghosts(now) {
+                self.parts.push(grow(c.rect, reach));
+            }
+            for c in &self.scan.chips {
+                if self.chips_motion.live(c, now).is_some() {
+                    self.parts.push(grow(c.rect, reach));
+                }
+            }
             self.deferred = true;
         }
         // The same for the chips while a copy button's glyph cross-fades.
@@ -7207,12 +7204,6 @@ impl State {
         let words_fade = at
             .and_then(|now| self.words_motion.live(now))
             .map(|a| a.opacity);
-        let chips_ghost = at
-            .and_then(|now| self.chips_motion.ghost(now))
-            .map(|(c, a)| (c, a.opacity));
-        let chips_fade = at
-            .and_then(|now| self.chips_motion.live(now))
-            .map(|a| a.opacity);
         let canvas = self.canvas();
         let view = self.view();
         let crop = self.crop_painted(at);
@@ -7371,14 +7362,14 @@ impl State {
             };
             // Each layer no larger than its chip paints (`chip_layer`), not the canvas.
             let reach = self.px(SHADOW_REACH_DIP);
-            if let Some((ghost, opacity)) = &chips_ghost {
-                for c in ghost.iter() {
-                    p.opacity_within(chip_layer(c, reach), *opacity, |p| chip(p, c, None));
+            if let Some(now) = at {
+                for (c, opacity) in self.chips_motion.ghosts(now) {
+                    p.opacity_within(chip_layer(&c, reach), opacity, |p| chip(p, &c, None));
                 }
             }
             for c in self.shown_chips() {
                 let hovered = self.scan.shared.chip_hover;
-                match chips_fade {
+                match at.and_then(|now| self.chips_motion.live(c, now)) {
                     Some(o) if o <= 0.0 => {}
                     Some(o) if o < 1.0 => {
                         p.opacity_within(chip_layer(c, reach), o, |p| chip(p, c, hovered));
@@ -9257,22 +9248,25 @@ mod tests {
         assert!(e.is_open());
     }
 
+    fn line_over_mail() -> snip_draw::Object {
+        snip_draw::Object::Stroke(snip_draw::Stroke {
+            points: vec![PointF { x: 65.0, y: 20.0 }, PointF { x: 125.0, y: 20.0 }].into(),
+            color: snip_draw::Color {
+                a: 255,
+                ..snip_draw::Color::default()
+            },
+            width: 12.0,
+            highlighter: false,
+        })
+    }
+
     /// A thick pen line hides the word and the code under it, until the settings' switch is
     /// turned off in the open window; a black box hides them either way.
     #[test]
     fn the_pen_lines_switch_works_in_an_open_editor() {
         let e = editor_with_text(pattern(400, 300));
         let (job, reply) = scan(&e);
-        let line = snip_draw::Object::Stroke(snip_draw::Stroke {
-            points: vec![PointF { x: 65.0, y: 20.0 }, PointF { x: 125.0, y: 20.0 }].into(),
-            color: snip_draw::Color {
-                a: 255,
-                ..snip_draw::Color::default()
-            },
-            width: 18.0,
-            highlighter: false,
-        });
-        e.state.borrow_mut().markup.doc.add(line);
+        e.state.borrow_mut().markup.doc.add(line_over_mail());
         let code = snip_ocr::QrHit {
             text: "https://example.com/".into(),
             rect: rect(75, 12, 91, 28),
@@ -10643,6 +10637,68 @@ mod tests {
         e
     }
 
+    /// Covering a code with a pen or a black box fades just its chip, even
+    /// while a second code keeps the row visible.
+    #[test]
+    fn covered_chips_fade_independently_in_the_editor() {
+        for on in [true, false] {
+            let e = animated_editor_with_text(on);
+            e.set_pen_hides(false);
+            e.state.borrow_mut().markup.doc.add(line_over_mail());
+            let (job, reply) = scan(&e);
+            let t = Instant::now();
+            e.state.borrow_mut().frame_clock = Some(t);
+            answer(
+                &job,
+                reply,
+                mail_words(),
+                vec![
+                    QrHit {
+                        text: "one".into(),
+                        rect: rect(75, 12, 91, 28),
+                    },
+                    QrHit {
+                        text: "two".into(),
+                        rect: rect(345, 12, 361, 28),
+                    },
+                ],
+            );
+            let step = |at| e.state.borrow_mut().frame_clock = Some(at);
+            let frame = |at, count| {
+                let mut s = e.state.borrow_mut();
+                s.paint_now().unwrap();
+                assert_eq!(s.shown_chips().len(), count);
+                assert_eq!(s.chips_motion.running(at + snip_render::CLOSE / 2), on);
+                assert!(!s.chips_motion.running(at + snip_render::CLOSE));
+                if count == 1 {
+                    assert_eq!(s.shown_chips()[0].copy.id, ControlId::QrCopy(1));
+                    assert_eq!(
+                        s.chips_motion.ghosts(at).next().map(|(c, _)| c.copy.id),
+                        on.then_some(ControlId::QrCopy(0))
+                    );
+                }
+            };
+            frame(t, 2);
+            let mut at = t;
+            for hide in [true, false] {
+                at += snip_render::CLOSE;
+                step(at);
+                e.set_pen_hides(hide);
+                frame(at, if hide { 1 } else { 2 });
+            }
+            for (id, count) in [
+                (ControlId::QuickRedact, 1),
+                (ControlId::Undo, 2),
+                (ControlId::Redo, 1),
+            ] {
+                at += snip_render::CLOSE;
+                step(at);
+                click(&e, id);
+                frame(at, count);
+            }
+        }
+    }
+
     /// Scan text's highlights and QR chips fade in when the scan is done and out when
     /// Scan text turns off, as tooltips do, their frames repainting round them
     /// only; at once with Windows' "Animation effects" off.
@@ -10665,7 +10721,10 @@ mod tests {
             let mut s = e.state.borrow_mut();
             s.paint_now().unwrap();
             assert_eq!(s.words_motion.live(answered).is_some(), on);
-            assert_eq!(s.chips_motion.live(answered).is_some(), on);
+            assert_eq!(
+                s.chips_motion.live(&s.scan.chips[0], answered).is_some(),
+                on
+            );
             // The next frames repaint round the words and the chip, not the canvas.
             let canvas = s.canvas();
             let area = |r: &Rect| u64::from(r.width()) * u64::from(r.height());
@@ -10683,7 +10742,7 @@ mod tests {
             s.paint_now().unwrap();
             let now = Instant::now();
             assert_eq!(s.words_motion.ghost(turned_off).is_some(), on);
-            assert_eq!(s.chips_motion.ghost(turned_off).is_some(), on);
+            assert_eq!(s.chips_motion.ghosts(turned_off).next().is_some(), on);
             assert!(!s.words_motion.running(now + snip_render::CLOSE));
             assert!(!s.chips_motion.running(now + snip_render::CLOSE));
         }

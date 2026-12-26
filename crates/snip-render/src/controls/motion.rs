@@ -607,6 +607,86 @@ impl<T: Clone + PartialEq> Appearing<T> {
     }
 }
 
+/// Each QR code keeps its own tooltip fade. Chip rows are in scan order,
+/// with gaps where the drawing hides a code. A gap keeps its slot until
+/// the fade ends, so undo can turn the same fade round.
+#[derive(Debug, Clone)]
+pub struct ChipAnimations {
+    enabled: bool,
+    slots: Vec<Appearing<Chip>>,
+}
+
+impl ChipAnimations {
+    /// No scan yet. Follow Windows' "Animation effects".
+    pub fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            slots: Vec::new(),
+        }
+    }
+
+    /// Turning animations off settles live chips and drops ghosts at once.
+    pub fn set_enabled(&mut self, on: bool) {
+        self.enabled = on;
+        for slot in &mut self.slots {
+            slot.set_enabled(on);
+        }
+    }
+
+    /// The chips shown this frame, in code order.
+    pub fn update(&mut self, chips: &[Chip], now: Instant) {
+        if chips.is_empty() && self.slots.is_empty() {
+            return;
+        }
+        let mut shown = [false; 256];
+        for chip in chips {
+            let ControlId::QrCopy(index) = chip.copy.id else {
+                continue;
+            };
+            let index = usize::from(index);
+            while self.slots.len() <= index {
+                // Another scan's code in the same place is another chip.
+                let same = |a: &Chip, b: &Chip| (a.kind, &a.label) == (b.kind, &b.label);
+                self.slots.push(Appearing::new(TIP, self.enabled, same));
+            }
+            shown[index] = true;
+            self.slots[index].update(Some(chip), now);
+        }
+        for (slot, &shown) in self.slots.iter_mut().zip(&shown) {
+            if !shown {
+                slot.update(None, now);
+            }
+        }
+        while self
+            .slots
+            .last()
+            .is_some_and(|s| !s.showing() && s.ghost.is_none())
+        {
+            self.slots.pop();
+        }
+    }
+
+    /// The opacity of a chip coming in, or `None` if it is in place.
+    pub fn live(&self, chip: &Chip, now: Instant) -> Option<f32> {
+        let ControlId::QrCopy(i) = chip.copy.id else {
+            return None;
+        };
+        Some(self.slots.get(usize::from(i))?.live(now)?.opacity)
+    }
+
+    /// Chips that have left for input and are still fading out.
+    pub fn ghosts(&self, now: Instant) -> impl Iterator<Item = (Arc<Chip>, f32)> + '_ {
+        self.slots
+            .iter()
+            .filter_map(move |s| s.ghost(now).map(|(c, a)| (c, a.opacity)))
+    }
+
+    /// Whether a chip still needs another frame.
+    pub fn running(&self, now: Instant) -> bool {
+        self.slots.iter().any(|s| s.running(now))
+    }
+}
+
 /// How far a bar's entrance or leaving is.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Entrance {
@@ -1005,11 +1085,10 @@ pub struct Motion {
     /// Highlights that went (Scan text turned off, or replaced by a new scan's) and still
     /// fade out, and their opacity.
     pub words_ghost: Option<(Arc<Highlights>, f32)>,
-    /// The QR chips' opacity while they fade in ([`TIP`], as a toast or a tooltip does);
-    /// `None`: opaque.
-    pub chips_fade: Option<f32>,
+    /// Opacity of each QR chip coming in, keyed by its Copy button. The rest are opaque.
+    pub chips_fade: Vec<(ControlId, f32)>,
     /// Chips that went and still fade out, and their opacity.
-    pub chips_ghost: Option<(Arc<Vec<Chip>>, f32)>,
+    pub chips_ghost: Vec<(Arc<Chip>, f32)>,
     /// How strongly the selection's outline glows, 0.0 to 1.0, while it pulses; `None`
     /// when it does not.
     pub border_flash: Option<f32>,
@@ -1077,8 +1156,8 @@ impl Motion {
         key_tips_ghost: None,
         words_fade: None,
         words_ghost: None,
-        chips_fade: None,
-        chips_ghost: None,
+        chips_fade: Vec::new(),
+        chips_ghost: Vec::new(),
         border_flash: None,
         hint_fade: None,
         copy_fades: Vec::new(),
@@ -1340,7 +1419,7 @@ pub struct BarAnimations {
     key_tips: Appearing<KeyTips>,
     /// Scan text's highlights and its QR chips.
     words: Appearing<Highlights>,
-    chips: Appearing<Vec<Chip>>,
+    chips: ChipAnimations,
     /// When the selection's outline last began to pulse.
     flashed: Option<Instant>,
     /// When the hint beside the pointer appeared, while it shows.
@@ -1427,7 +1506,7 @@ impl BarAnimations {
             tip: Appearing::new(TIP, enabled, |_, _| true),
             key_tips: Appearing::new(TIP, enabled, |_, _| true),
             words: Appearing::new(TIP, enabled, Highlights::same_scan),
-            chips: Appearing::new(TIP, enabled, |_, _| true),
+            chips: ChipAnimations::new(enabled),
             flashed: None,
             hint_shown: None,
             hint_hidden: None,
@@ -1632,7 +1711,7 @@ impl BarAnimations {
     /// The QR chips shown at `now` (none when empty): they fade in when they appear and out
     /// when they go.
     pub fn set_chips(&mut self, chips: Option<&Vec<Chip>>, now: Instant) {
-        self.chips.update(chips.filter(|c| !c.is_empty()), now);
+        self.chips.update(chips.map_or(&[], Vec::as_slice), now);
     }
 
     /// The bar that went and still fades out at `now`, and how far it still is in.
@@ -1872,8 +1951,13 @@ impl BarAnimations {
             key_tips_ghost: self.key_tips.ghost(now).map(|(t, a)| (t, a.opacity)),
             words_fade: self.words.live(now).map(|a| a.opacity),
             words_ghost: self.words.ghost(now).map(|(w, a)| (w, a.opacity)),
-            chips_fade: self.chips.live(now).map(|a| a.opacity),
-            chips_ghost: self.chips.ghost(now).map(|(c, a)| (c, a.opacity)),
+            chips_fade: self
+                .chips
+                .slots
+                .iter()
+                .filter_map(|s| Some((s.shown.as_ref()?.copy.id, s.live(now)?.opacity)))
+                .collect(),
+            chips_ghost: self.chips.ghosts(now).collect(),
             border_flash: self.border_flash(now),
             hint_fade: self.hint_fade(now),
             copy_fades: [&self.copies, &self.chip_copies]
@@ -3258,6 +3342,55 @@ mod tests {
     }
 
     #[test]
+    fn a_covered_chip_fades_while_its_neighbour_stays() {
+        let now = Instant::now();
+        let mut a = settled(&bar(), now);
+        let chips: Vec<_> = (0..2)
+            .map(|id| {
+                crate::qr_chip(
+                    monitor().bounds,
+                    monitor().bounds,
+                    100,
+                    format!("code {id}"),
+                    snip_text::QrKind::Link,
+                    id,
+                )
+            })
+            .collect();
+        a.set_chips(Some(&chips), now);
+        let hide = now + HINT_FADE;
+        assert!(!a.running(hide));
+        let kept = vec![chips[1].clone()];
+        a.set_chips(Some(&kept), hide);
+        let back = hide + HINT_FADE / 2;
+        assert!(a.running(back));
+        let half = a.motion(back);
+        assert!(half.chips_fade.is_empty());
+        assert_eq!(half.chips_ghost.len(), 1);
+        let (leaving, opacity) = &half.chips_ghost[0];
+        assert_eq!(**leaving, chips[0]);
+        assert!((*opacity - 0.5).abs() < 0.001);
+        a.set_chips(Some(&chips), back);
+        assert!(a.running(back));
+        let returning = a.motion(back);
+        assert!(returning.chips_ghost.is_empty());
+        assert_eq!(returning.chips_fade, [(chips[0].copy.id, *opacity)]);
+        // Another scan's code in its place meanwhile comes in on its own.
+        let mut other = a.clone();
+        let mut new = chips.clone();
+        new[0].label = "another code".into();
+        other.set_chips(None, back);
+        other.set_chips(Some(&new), back);
+        let m = other.motion(back);
+        assert!(m.chips_fade.contains(&(new[0].copy.id, 0.0)));
+        assert!(!a.running(back + HINT_FADE));
+        a.set_enabled(false);
+        a.set_chips(Some(&kept), back + HINT_FADE);
+        assert!(a.motion(back + HINT_FADE).chips_ghost.is_empty());
+        assert!(!a.running(back + HINT_FADE));
+    }
+
+    #[test]
     fn scan_highlights_and_qr_chips_fade_in_and_out_as_tips() {
         // They appear and go with a tooltip's fade, 167 ms linear, and turn
         // back from where they got to.
@@ -3282,15 +3415,20 @@ mod tests {
         a.set_words(Some(&words), now);
         a.set_chips(Some(&chips), now);
         let m = at(&a, 0);
-        assert_eq!((m.words_fade, m.chips_fade), (Some(0.0), Some(0.0)));
+        assert_eq!(m.words_fade, Some(0.0));
+        assert_eq!(m.chips_fade, [(ControlId::QrCopy(0), 0.0)]);
         let half = at(&a, 83);
         assert!(
             half.words_fade
                 .is_some_and(|o| (o - 83.0 / 167.0).abs() < 0.01)
         );
-        assert_eq!(half.chips_fade, half.words_fade);
+        assert_eq!(
+            half.chips_fade,
+            [(ControlId::QrCopy(0), half.words_fade.unwrap())]
+        );
         let m = at(&a, 167);
-        assert_eq!((m.words_fade, m.chips_fade), (None, None));
+        assert_eq!(m.words_fade, None);
+        assert!(m.chips_fade.is_empty());
         assert!(!a.running(now + HINT_FADE));
         // A new selection of the same words is no new appearance.
         let mut selected = words.clone();
@@ -3310,8 +3448,8 @@ mod tests {
             ghost.is_some_and(|(s, o)| s == selected.selected && (o - 125.0 / 167.0).abs() < 0.01),
             "{ghost:?}"
         );
-        let chip_ghost = m.chips_ghost.as_ref().map(|(c, o)| (c.len(), *o));
-        assert_eq!(chip_ghost, ghost.map(|(_, o)| (1, o)));
+        assert_eq!(m.chips_ghost.len(), 1);
+        assert_eq!(Some(m.chips_ghost[0].1), ghost.map(|(_, o)| o));
         // Back on halfway: they come back from where they got to, no ghost.
         let back = off + Duration::from_millis(42);
         a.set_words(Some(&selected), back);

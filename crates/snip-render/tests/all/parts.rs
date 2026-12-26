@@ -101,8 +101,8 @@ struct Frame {
     /// The highlights' and the chips' fades in, and what went and still fades out.
     words_fade: Option<f32>,
     words_ghost: Option<(Arc<Highlights>, f32)>,
-    chips_fade: Option<f32>,
-    chips_ghost: Option<(Arc<Vec<Chip>>, f32)>,
+    chips_fade: Vec<(ControlId, f32)>,
+    chips_ghost: Vec<(Arc<Chip>, f32)>,
     /// The lens while selecting, and the size label's fade as it steps aside.
     lens: Option<LensView>,
     label_fade: Option<f32>,
@@ -143,8 +143,8 @@ impl Frame {
             text_revision: 0,
             words_fade: None,
             words_ghost: None,
-            chips_fade: None,
-            chips_ghost: None,
+            chips_fade: Vec::new(),
+            chips_ghost: Vec::new(),
             lens: None,
             label_fade: None,
             snap_guides: None,
@@ -192,7 +192,7 @@ impl Frame {
             hint_fade: self.hint_fade,
             words_fade: self.words_fade,
             words_ghost: self.words_ghost.clone(),
-            chips_fade: self.chips_fade,
+            chips_fade: self.chips_fade.clone(),
             chips_ghost: self.chips_ghost.clone(),
             flyout_blends: self.flyout_blends.clone(),
             knobs: self.knobs.clone(),
@@ -790,12 +790,12 @@ fn chips_fading_in_and_out_repaint_only_round_them() {
     let mut shown = none.clone();
     shown.chips = vec![chip.clone()];
     let fade_in = |o: f32| Frame {
-        chips_fade: Some(o),
+        chips_fade: vec![(chip.copy.id, o)],
         ..shown.clone()
     };
-    let ghost = Arc::new(vec![chip.clone()]);
+    let ghost = Arc::new(chip.clone());
     let fade_out = |o: f32| Frame {
-        chips_ghost: Some((Arc::clone(&ghost), o)),
+        chips_ghost: vec![(Arc::clone(&ghost), o)],
         ..none.clone()
     };
     // The chip and its shadow (48 DIPs at 125 %), no more.
@@ -819,6 +819,30 @@ fn chips_fading_in_and_out_repaint_only_round_them() {
         for r in parts(&changed) {
             assert!(r.intersect(&round) == Some(*r), "{r:?} outside {round:?}");
         }
+    }
+}
+
+#[test]
+fn a_returning_chip_does_not_repaint_its_neighbour() {
+    let scene = Scene::new();
+    let mut frame = selected_with_a_drawing();
+    frame.dirty = None;
+    for (i, x) in [(0, 150), (1, 960)] {
+        frame.chips.push(qr_chip(
+            rect(x, 300, x + 80, 380),
+            MONITOR,
+            125,
+            format!("code {i}"),
+            snip_text::QrKind::Text,
+            i,
+        ));
+    }
+    let mut fading = frame.clone();
+    fading.chips_fade.push((ControlId::QrCopy(0), 0.5));
+    let changed = scene.marks(&fading, &frame);
+    assert!(covered(&changed) > 0);
+    for r in parts(&changed) {
+        assert!(r.intersect(&frame.chips[1].rect).is_none(), "{changed:?}");
     }
 }
 

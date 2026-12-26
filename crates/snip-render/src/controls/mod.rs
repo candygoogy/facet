@@ -101,10 +101,10 @@ pub use marks_motion::{
 pub use menu::{BarResponse, CaptionCommand, Menu, MenuKey, TextMenuItem, text_menu};
 pub use motion::{
     Appear, Appearing, BAR, BLEND, BarAnimations, Blend, CLOSE, COMMAND_MENU_OPEN, Category,
-    DIALOG, Entrance, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, HintOpacity, LENS, LOUPE,
-    MARKS_EXIT_MS, MENU, MORPH, MOVING_FADE, Morph, Motion, Presence, QUICK_LEAVE, RECORD_MORPH_MS,
-    RecordMorph, StripMorph, TIP, TOOLBAR_SLIDE_DIP, UNFOLD, flyout_opening, quick_leave,
-    record_morph_share, same_flyout,
+    ChipAnimations, DIALOG, Entrance, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, HintOpacity, LENS,
+    LOUPE, MARKS_EXIT_MS, MENU, MORPH, MOVING_FADE, Morph, Motion, Presence, QUICK_LEAVE,
+    RECORD_MORPH_MS, RecordMorph, StripMorph, TIP, TOOLBAR_SLIDE_DIP, UNFOLD, flyout_opening,
+    quick_leave, record_morph_share, same_flyout,
 };
 pub use paint::bar_appearing;
 pub(crate) use paint::{

@@ -474,18 +474,18 @@ fn scan_text_s_highlights_and_qr_chips_fade_in_and_out_as_tooltips() {
         let shown = Instant::now();
         let m = motion_at(&overlay, shown);
         assert_eq!(m.words_fade.is_some(), animations, "{m:?}");
-        assert_eq!(m.chips_fade.is_some(), animations, "{m:?}");
+        assert_eq!(!m.chips_fade.is_empty(), animations, "{m:?}");
         let later = motion_at(&overlay, shown + snip_render::CLOSE);
-        assert_eq!((later.words_fade, later.chips_fade), (None, None));
+        assert!(later.words_fade.is_none() && later.chips_fade.is_empty());
         // Scan text off: gone for input at once, fading out as ghosts.
         click_button(&mut overlay, ControlId::ScanText);
         assert!(!scan_text_on(&overlay));
         let off = Instant::now();
         let m = motion_at(&overlay, off);
         assert_eq!(m.words_ghost.is_some(), animations, "{m:?}");
-        assert_eq!(m.chips_ghost.is_some(), animations, "{m:?}");
+        assert_eq!(!m.chips_ghost.is_empty(), animations, "{m:?}");
         let gone = motion_at(&overlay, off + snip_render::CLOSE);
-        assert!(gone.words_ghost.is_none() && gone.chips_ghost.is_none());
+        assert!(gone.words_ghost.is_none() && gone.chips_ghost.is_empty());
         settle_frames(&mut overlay);
     }
 }
