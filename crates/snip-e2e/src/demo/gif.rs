@@ -73,7 +73,7 @@ mod tests {
     fn clip(dir: &Path, w: u32, h: u32) -> std::path::PathBuf {
         let path = dir.join(format!("clip-{w}x{h}.mp4"));
         let device = snip_media::GraphicsDevice::new().unwrap();
-        snip_media::write_pattern_clip(&path, snip_geometry::Size { w, h }, 30, 45, &device)
+        snip_media::write_pattern_clip(&path, snip_geometry::Size { w, h }, 30, 15, &device)
             .unwrap();
         path
     }
@@ -110,8 +110,8 @@ mod tests {
         assert_eq!(made.options.width, 800);
         let (w, h, frames, loops) = read(&gif);
         assert_eq!((w, h), (800, 448));
-        // 1.5 s at 24 frames a second.
-        assert!((34..=38).contains(&frames), "{frames}");
+        // Half a second at 24 frames a second.
+        assert!((11..=13).contains(&frames), "{frames}");
         assert!(loops);
         // A cap the first tries miss: narrower, then fewer frames; a cap nothing meets
         // keeps the last try, marked.
