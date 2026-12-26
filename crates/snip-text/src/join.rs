@@ -3,13 +3,14 @@
 use std::ops::Range;
 
 use crate::model::{Line, Recognised, hidden_words};
-use crate::sensitive::split_emails;
+use crate::sensitive::{one_address, split_emails};
 use snip_geometry::RectF;
 
 /// What a run of redacted words becomes.
 const MARKER: &str = "[REDACTED]";
 
-/// All the text: words joined by one space (none within an email), lines by `"\r\n"`.
+/// All the text: words joined by one space (none within an email that is one only when
+/// joined), lines by `"\r\n"`.
 /// A run of words on one line hidden by a `redacted` rectangle (a black box, a blur
 /// or a filled shape over any part of them) becomes one `"[REDACTED]"`.
 pub fn all_text(r: &Recognised, redacted: &[RectF]) -> String {
@@ -56,7 +57,7 @@ pub(crate) fn join_lines(
         let hidden = &hidden[line];
         let mut emails = split_emails(words)
             .into_iter()
-            .filter(|r| !hidden[r.clone()].contains(&true))
+            .filter(|r| !hidden[r.clone()].contains(&true) && one_address(&words[r.clone()]))
             .peekable();
         let start = range.start;
         for j in range {
@@ -105,29 +106,43 @@ mod tests {
         let r = Recognised {
             lines: vec![line(&[
                 "To:",
-                "anna",
-                ".",
-                "smith-jones@accounts",
-                ".",
+                "anna.smith-jones",
+                "@",
                 "example",
                 ".",
                 "com",
                 "today",
             ])],
         };
-        assert_eq!(
-            all_text(&r, &[]),
-            "To: anna.smith-jones@accounts.example.com today"
-        );
+        assert_eq!(all_text(&r, &[]), "To: anna.smith-jones@example.com today");
         let at = |word| crate::WordIndex { line: 0, word };
         assert_eq!(
-            crate::text_of(&r, (at(1), at(7)), &[]),
-            "anna.smith-jones@accounts.example.com"
+            crate::text_of(&r, (at(1), at(5)), &[]),
+            "anna.smith-jones@example.com"
         );
-        for w in &r.lines[0].words[1..8] {
+        for w in &r.lines[0].words[1..6] {
             let copied = all_text(&r, &[w.rect]);
             assert!(copied.contains(MARKER), "{copied}");
             assert!(!copied.contains("smith-jones"), "{copied}");
+        }
+    }
+
+    /// The words around a whole address may be ordinary text: nothing is glued to it.
+    #[test]
+    fn copy_adds_nothing_to_an_address_that_is_whole() {
+        for text in [
+            "Dr. rossi@example.com",
+            "Email - anna@example.com",
+            "info@acme.com - www.acme.com",
+            "info@acme.com . fax",
+            "Dr. rossi@example . com",
+            "anna@example . co . uk",
+        ] {
+            let words: Vec<&str> = text.split(' ').collect();
+            let r = Recognised {
+                lines: vec![line(&words)],
+            };
+            assert_eq!(all_text(&r, &[]), text);
         }
     }
 
@@ -162,7 +177,7 @@ mod tests {
         };
         assert_eq!(
             all_text(&r, &[]),
-            "1. anna.rossi+news@example.co.uk or mary.smith@example.com. Next\r\nالبريد a@b.org 電話 +81 3 5555 0142"
+            "1. anna. rossi+news@example.co.uk or mary. smith@example.com. Next\r\nالبريد a@b.org 電話 +81 3 5555 0142"
         );
     }
 
