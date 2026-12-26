@@ -298,6 +298,50 @@ fn closing_without_done_writes_nothing(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[gpui::test]
+fn keyboard_focus_reveals_the_last_choice_on_a_short_screen(cx: &mut TestAppContext) {
+    cx.update(snip_ui::init_keyboard);
+    let (dir, path) = scratch("keyboard-scroll", FRESH);
+    let cx = open(cx, &path, &Told::default());
+    cx.update(|_, cx| cx.set_reduce_motion(false));
+    cx.simulate_resize(size(px(660.0), px(506.0)));
+    cx.executor().advance_clock(drill::stagger_end());
+    draw(cx);
+    let body = cx.debug_bounds(BODY_SELECTOR).unwrap();
+    let last = leak(setting_selector("shortcuts.always_win_shift_s"));
+    let start = cx.debug_bounds(last).unwrap().bottom();
+    assert!(start > body.bottom());
+    cx.simulate_keystrokes("shift-tab");
+    draw(cx);
+    let mut previous = start;
+    for frame in 0..30 {
+        cx.executor().advance_clock(Duration::from_millis(16));
+        draw(cx);
+        let current = cx.debug_bounds(last).unwrap().bottom();
+        if frame == 0 {
+            assert!(
+                current < start && current > body.bottom(),
+                "eases into view"
+            );
+        }
+        assert!(current <= previous);
+        previous = current;
+    }
+    let end = cx.debug_bounds(last).unwrap().bottom();
+    assert!(
+        end < body.bottom(),
+        "last switch at {end:?}, body ends at {:?}",
+        body.bottom()
+    );
+    crate::home::press(cx, "space");
+    cx.simulate_keystrokes("tab");
+    crate::home::press(cx, "enter");
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+    assert!(!read(&path).shortcuts.always_win_shift_s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// W1: the page fits its window without scrolling, with the offer's hint folded out, both
 /// with recording's key row and without it.
 #[gpui::test]

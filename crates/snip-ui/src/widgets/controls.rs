@@ -36,6 +36,11 @@ pub fn focus_ring(radius: f32, p: &Palette) -> Div {
         .rounded(px(radius + 3.0))
         .border_2()
         .border_color(p.focus_outer)
+        .on_children_prepainted(|bounds, window, _| {
+            if let Some(inner) = bounds.first() {
+                window.request_autoscroll(*inner);
+            }
+        })
         .child(
             div()
                 .absolute()

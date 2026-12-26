@@ -436,6 +436,11 @@ pub(crate) enum Opening {
     },
 }
 
+/// A selection past the first screen opens on the last fully visible row.
+fn visible_top(row_top: f32, metrics: MenuMetrics) -> f32 {
+    row_top.min(MAX_LIST_H - metrics.row_h())
+}
+
 /// The band of a list shown `shown` of the way through its reveal, from the top and bottom
 /// of the chosen row (whose top is `row_top`) to the whole list of `content_h` (as tall as
 /// it shows, scrolling past [`MAX_LIST_H`]); `None` once it is fully open, so that no clip
@@ -896,6 +901,13 @@ pub(crate) fn render_surface(
     let show_kb_ring = shows_focus(&menu_focus, window);
     let listbox = matches!(opening, Opening::List { .. });
     let (item_tops, content_h) = measure_entries(&entries, metrics);
+    if open
+        && !before.open
+        && let Opening::List { chosen } = opening
+    {
+        let top = item_tops.get(chosen).copied().unwrap_or_default();
+        menu_scroll.set_offset(point(px(0.), px(visible_top(top, metrics) - top)));
+    }
 
     // What the keyboard needs of each item: disabled, how a pick leaves the menu, its action.
     let item_meta: Vec<(bool, OnPick, Option<MenuAction>)> = entries
@@ -1066,7 +1078,8 @@ pub(crate) fn render_surface(
             .opacity(pose.alpha)
             .child(body),
         Opening::List { chosen } => {
-            let row_top = item_tops.get(chosen).copied().unwrap_or(0.0) + metrics.pad_y();
+            let top = item_tops.get(chosen).copied().unwrap_or_default();
+            let row_top = visible_top(top, metrics) + metrics.pad_y();
             match reveal_band(pose.reveal, row_top, content_h, metrics) {
                 // Fully open: nothing clips the surface, so its shadows show.
                 None => div().opacity(pose.alpha).child(body),
@@ -1556,7 +1569,7 @@ impl RenderOnce for FacetSelect {
                     .collect();
                 let (tops, _) = measure_entries(&entries, metrics);
                 // The chosen row lies over the field, centred vertically over the 32 px trigger.
-                let row_top = tops.get(chosen).copied().unwrap_or(0.0);
+                let row_top = visible_top(tops.get(chosen).copied().unwrap_or_default(), metrics);
                 let anchor_y =
                     b.origin.y - px(metrics.pad_y() + row_top + (metrics.row_h() - FIELD_H) / 2.0);
                 let anchor_x = match self.anchor {
@@ -1697,7 +1710,11 @@ mod tests {
                 .map(|i| {
                     let entity = entity.clone();
                     let picks = Rc::clone(&picks);
-                    MenuItem::new(format!("Option {i}")).on_select(move |_, cx| {
+                    let mut item = MenuItem::new(format!("Option {i}"));
+                    if i == 17 {
+                        item = item.test_selector("last-option");
+                    }
+                    item.on_select(move |_, cx| {
                         picks.set(picks.get() + 1);
                         entity.update(cx, |this, cx| {
                             this.selected = i;
@@ -1713,6 +1730,46 @@ mod tests {
                     .test_selector("scroll-combo"),
             )
         }
+    }
+
+    #[gpui::test]
+    fn keyboard_and_pointer_reveal_the_chosen_option(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| cx.set_reduce_motion(true));
+        let (_, cx) = cx.add_window_view(|_, _| ScrollSelectHost {
+            selected: 0,
+            picks: Rc::default(),
+        });
+        let draw = |cx: &mut gpui::VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| {
+                window.refresh();
+                window.draw(cx).clear(cx);
+            });
+        };
+        draw(cx);
+        let field = cx.debug_bounds("scroll-combo").expect("field");
+        cx.simulate_click(field.center(), gpui::Modifiers::default());
+        draw(cx);
+        let list = cx.debug_bounds("scroll-combo-list").expect("list");
+        let last = |cx: &mut gpui::VisualTestContext| cx.debug_bounds("last-option").expect("last");
+        assert!(last(cx).bottom() > list.bottom());
+        for key in ["end", "home", "up"] {
+            cx.simulate_keystrokes(key);
+            draw(cx);
+            draw(cx);
+            assert_eq!(
+                last(cx).bottom() < list.bottom(),
+                key != "home",
+                "{key}: {:?} in {list:?}",
+                last(cx)
+            );
+        }
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        cx.simulate_click(field.center(), gpui::Modifiers::default());
+        draw(cx);
+        let list = cx.debug_bounds("scroll-combo-list").expect("reopened");
+        assert!(last(cx).bottom() < list.bottom(), "selected row on reopen");
     }
 
     /// Clicking the overlay scrollbar on a scrollable Settings `FacetSelect` must NOT bleed

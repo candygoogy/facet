@@ -810,6 +810,42 @@ fn the_navigation_matches_fixed_220_sidebar_and_title_bar(cx: &mut TestAppContex
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[gpui::test]
+fn keyboard_tab_scrolls_a_long_page_in_both_directions(cx: &mut TestAppContext) {
+    cx.update(snip_ui::init_keyboard);
+    let core = FakeCore::start();
+    let (dir, path) = scratch("tab-page", None);
+    let (_, cx) = open(cx, &core, &path, Some(Page::Screenshots));
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    cx.simulate_resize(snip_ui::main_window::min_size());
+    draw(cx);
+    let first = "screenshots.quick_markup";
+    let last = "screenshots.picker_copy_on_click";
+    let bottom = snip_ui::main_window::min_size().height;
+    let top = cx
+        .debug_bounds(leak(page_selector(Page::Screenshots)))
+        .unwrap()
+        .bottom();
+    assert!(setting_bounds(cx, last).unwrap().bottom() > bottom);
+    for (key, row) in [("tab", last), ("shift-tab", first)] {
+        for _ in 0..40 {
+            cx.simulate_keystrokes(key);
+            draw(cx);
+            draw(cx);
+            let bounds = setting_bounds(cx, row).unwrap();
+            if bounds.bottom() < bottom && bounds.top() >= top {
+                break;
+            }
+        }
+        let bounds = setting_bounds(cx, row).unwrap();
+        assert!(
+            bounds.bottom() < bottom && bounds.top() >= top,
+            "{key}: {bounds:?}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The overlay scrollbar stays hidden at rest, shows a 2-DIP panning thumb while scrolling,
 /// expands to a 12-DIP track with a 6-DIP thumb after a 400 ms hover, and rests with zero
 /// animation frames after hiding.

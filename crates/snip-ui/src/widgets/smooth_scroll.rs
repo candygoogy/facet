@@ -364,6 +364,9 @@ fn owns_scroll(hitbox: HitboxId, cx: &App) -> bool {
 struct SmoothScrollState {
     animator: ScrollAnimator,
     last_written: Option<f32>,
+    /// Ring position in the content, independent of scrolling. A wheel can still
+    /// move away from a focused row until the keyboard moves the ring again.
+    focus: Option<(Pixels, Pixels)>,
 }
 
 impl SmoothScrollState {
@@ -475,8 +478,14 @@ impl Element for SmoothScroll {
             }
         }
 
+        // Only a ring inside this scroll area should move it (never the navigation,
+        // title bar or footer). Leave an enclosing area's request as it was.
+        let outside = window.take_autoscroll();
         self.child.prepaint(window, cx);
-
+        let ring = window.take_autoscroll();
+        if let Some(outside) = outside {
+            window.request_autoscroll(outside);
+        }
         {
             let mut s = state.borrow_mut();
             let after = self.handle.offset().y.as_f32();
@@ -490,6 +499,35 @@ impl Element for SmoothScroll {
                 s.last_written = Some(after);
             } else if s.animator.is_active() {
                 s.animator.clamp_bounds(fresh_max);
+            }
+            let focus = ring.map(|r| {
+                (
+                    (r.top() - bounds.top() - px(after)).round(),
+                    bounds.size.height,
+                )
+            });
+            if focus != s.focus {
+                s.focus = focus;
+                if let Some(r) = ring {
+                    // Leave room for the double border and the row's label. Aim relative
+                    // to the current destination so repeated Tab presses don't overshoot.
+                    let pad = px(16.).min(((bounds.size.height - r.size.height) / 2.).max(px(0.)));
+                    let target = s.animator.target();
+                    let shift = px(target - after);
+                    let above = bounds.top() + pad - r.top() - shift;
+                    let below = bounds.bottom() - pad - r.bottom() - shift;
+                    let delta = above.max(px(0.)) + below.min(px(0.));
+                    if delta.abs() > px(SETTLE_EPSILON)
+                        && s.animator
+                            .add_wheel_delta(delta.as_f32(), fresh_max, now, reduced)
+                    {
+                        let mut offset = self.handle.offset();
+                        offset.y = px(s.animator.position());
+                        self.handle.set_offset(offset);
+                        s.last_written = Some(offset.y.as_f32());
+                        window.request_animation_frame();
+                    }
+                }
             }
         }
 
