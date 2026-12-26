@@ -323,8 +323,12 @@ impl FirstRunPage {
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let page = cx.entity();
-        switch(key, title, get(&self.choices), false, move |on, cx| {
+        switch(key, title, get(&self.choices), self.busy, move |on, cx| {
             page.update(cx, |p, cx| {
+                // Done may have taken its snapshot since the last frame.
+                if p.writing {
+                    return;
+                }
                 set(&mut p.choices, on);
                 cx.notify();
             });

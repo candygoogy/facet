@@ -410,6 +410,55 @@ fn closing_writes_what_done_writes(cx: &mut TestAppContext) {
     assert_eq!(esc, done);
 }
 
+#[gpui::test]
+fn keyboard_cannot_change_choices_after_done_until_the_write_fails(cx: &mut TestAppContext) {
+    cx.update(snip_ui::init_keyboard);
+    let core = Told::default();
+    let (dir, path) = scratch("saving-choices", FRESH);
+    let cx = open(cx, &path, &core);
+    cx.update(|_, cx| cx.set_reduce_motion(true));
+    draw(cx);
+    std::fs::write(&path, "[broken").unwrap();
+    // Keep the worker parked. A slow disk leaves time to reach the last switch from Done.
+    cx.update(|window, cx| {
+        for key in ["enter", "shift-tab", "space"] {
+            let keystroke = Keystroke::parse(key).unwrap();
+            let _ = window.dispatch_event(
+                PlatformInput::KeyDown(KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: false,
+                    prefer_character_input: false,
+                }),
+                cx,
+            );
+            let _ = window.dispatch_event(PlatformInput::KeyUp(KeyUpEvent { keystroke }), cx);
+            window.refresh();
+            window.draw(cx).clear(cx);
+        }
+    });
+    draw(cx);
+    assert!(
+        cx.debug_bounds(snip_ui::first_run::PROBLEM_SELECTOR)
+            .is_some()
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "[broken");
+    assert!(core.requests().is_empty());
+    std::fs::write(&path, FRESH).unwrap();
+    click(cx, &setting_selector("general.start_at_sign_in"));
+    press_done(cx);
+    let saved = read(&path);
+    assert!(
+        saved.shortcuts.always_win_shift_s,
+        "a late key changed a submitted choice"
+    );
+    assert!(
+        !saved.general.start_at_sign_in,
+        "the failed form is editable again"
+    );
+    assert_eq!(core.requests(), [Request::SettingsChanged]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Pressing Esc or clicking Close while Done's background write is still running must not
 /// start a second synchronous write or close the window before the in-flight write settles.
 #[gpui::test]
