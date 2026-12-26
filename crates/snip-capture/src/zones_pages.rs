@@ -19,14 +19,28 @@ pub(super) struct Part {
     pub row: usize,
 }
 
+fn recorded_rect(v: &[i64]) -> [i32; 4] {
+    if v[4] >= v[6] || v[5] >= v[7] {
+        return [0; 4];
+    }
+    let down = |h: i64| (h as f64 / 100.0).floor() as i32;
+    let up = |h: i64| (h as f64 / 100.0).ceil() as i32;
+    [
+        down(v[4]),
+        down(v[5]) + RENDERER[1],
+        up(v[6]),
+        up(v[7]) + RENDERER[1],
+    ]
+}
+
 /// The recording `text` as a document node for [`edge`], and its parts, read as the page
-/// reader's walk reads it ([`crate::uia`]): offscreen parts and tooltips left out with
+/// reader's walk reads it ([`crate::uia`]): offscreen parts, tiny boxes and tooltips left out with
 /// their subtrees, at most [`crate::uia::MAX_ELEMENTS`] parts and
 /// [`crate::uia::MAX_VISITS`] visits. With `peek`, an offscreen Group under a Document or
 /// under another such wrapper, one of whose first [`crate::uia::PEEK`] children is on screen
 /// with bounds, stays as a wrapper without bounds or type (a body one viewport tall whose
 /// content overflows it), each child looked at a visit, [`crate::uia::PEEKS`] in all.
-pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
+pub(super) fn document_of(text: &str, peek: bool, scale: u32) -> (N, Vec<Part>) {
     use crate::uia::{MAX_ELEMENTS, MAX_VISITS, PEEK, PEEKS};
     let rows: Vec<Vec<i64>> = text
         .lines()
@@ -91,23 +105,16 @@ pub(super) fn document_of(text: &str, peek: bool) -> (N, Vec<Part>) {
             kept.push(None);
             continue;
         }
-        let dip = |h: i64, up: bool| {
-            if up {
-                (h as f64 / 100.0).ceil() as i32
-            } else {
-                (h as f64 / 100.0).floor() as i32
-            }
-        };
-        let rect = if structure || v[4] >= v[6] || v[5] >= v[7] {
-            [0, 0, 0, 0]
-        } else {
-            [
-                dip(v[4], false),
-                dip(v[5], false) + RENDERER[1],
-                dip(v[6], true),
-                dip(v[7], true) + RENDERER[1],
-            ]
-        };
+        let rect = if structure { [0; 4] } else { recorded_rect(v) };
+        let bounds = to_rect(rect, scale);
+        if i > 0
+            && control != PANE
+            && !bounds.is_empty()
+            && !snip_geometry::zone_large_enough(&bounds)
+        {
+            kept.push(None);
+            continue;
+        }
         let group = if control == 50_026 && flags & 4 != 0 {
             Group::Article
         } else if control == 50_026 && flags & 2 != 0 {
@@ -154,13 +161,13 @@ fn on_screen(row: &[i64]) -> bool {
     row[2] & 1 == 0 && row[4] < row[6] && row[5] < row[7]
 }
 
-pub(super) fn layout_of(name: &'static str, text: &str) -> Layout {
+pub(super) fn layout_of(name: &'static str, text: &str, scale: u32) -> Layout {
     let peek = std::env::var_os("SNIP_ZONE_WALK").is_some_and(|v| v == "peek");
-    layout_with(name, text, peek)
+    layout_with(name, text, peek, scale)
 }
 
-fn layout_with(name: &'static str, text: &str, peek: bool) -> Layout {
-    let (doc, _) = document_of(text, peek);
+fn layout_with(name: &'static str, text: &str, peek: bool, scale: u32) -> Layout {
+    let (doc, _) = document_of(text, peek, scale);
     Layout {
         name,
         size: [1600, 1000],
@@ -217,8 +224,8 @@ fn zone_pages() {
         let text = std::fs::read_to_string(&path).unwrap();
         let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
         let name: &'static str = Box::leak(stem.clone().into_boxed_str());
-        let layout = layout_of(name, &text);
         for scale in [100, 150, 200] {
+            let layout = layout_of(name, &text, scale);
             let raw = raw_of(&layout, scale);
             // Detection: both readers' trees from the raw parts, best of 5.
             let mut best = u128::MAX;
@@ -333,8 +340,8 @@ const RECORDED: [Recorded; 5] = [
 fn recorded_pages_light_what_a_person_would_capture_at_every_scale() {
     let mut misses = String::new();
     for (name, text, checks) in RECORDED {
-        let layout = layout_with(name, text, true);
         for scale in [100, 150, 200] {
+            let layout = layout_with(name, text, true, scale);
             let raw = raw_of(&layout, scale);
             // As the app does: the whole window when the page reader finds no page.
             let tree = page_tree_of(&layout, &raw, scale)
@@ -457,11 +464,18 @@ fn zone_pages_reach_what_is_painted() {
         let text = std::fs::read_to_string(&path).unwrap();
         let stem = path.file_stem().unwrap().to_string_lossy().into_owned();
         let name: &'static str = Box::leak(stem.clone().into_boxed_str());
-        match replay_matches_walk(&text) {
-            Ok(n) => visits += n,
-            Err(e) => {
-                replay += 1;
-                let _ = writeln!(out, "{stem}: the replay differs from the walk: {e}");
+        for scale in [100, 150, 200] {
+            match replay_matches_walk(&text, scale) {
+                // Keep the visit total comparable with the original 100% walk.
+                Ok(n) if scale == 100 => visits += n,
+                Ok(_) => {}
+                Err(e) => {
+                    replay += 1;
+                    let _ = writeln!(
+                        out,
+                        "{stem} {scale}%: the replay differs from the walk: {e}"
+                    );
+                }
             }
         }
         let Ok(hits) = std::fs::read_to_string(path.with_extension("hit")) else {
@@ -471,9 +485,13 @@ fn zone_pages_reach_what_is_painted() {
             .lines()
             .map(|l| l.split_whitespace().map(|s| s.parse().unwrap()).collect())
             .collect();
-        let rows: Vec<usize> = document_of(&text, true).1.iter().map(|p| p.row).collect();
-        let layout = layout_with(name, &text, true);
         for scale in [100, 150, 200] {
+            let rows: Vec<usize> = document_of(&text, true, scale)
+                .1
+                .iter()
+                .map(|p| p.row)
+                .collect();
+            let layout = layout_with(name, &text, true, scale);
             let raw = raw_of(&layout, scale).page;
             assert_eq!(rows.len(), raw.len(), "{stem}");
             let clip = to_rect(layout.children[0], scale);
@@ -499,7 +517,7 @@ fn zone_pages_reach_what_is_painted() {
 /// Whether [`document_of`] keeps what the page reader's walk keeps from the recording
 /// `text`, read through a cache that answers as Edge did: the same parts in the same order
 /// with the same parents and types. Gives the walk's visits.
-fn replay_matches_walk(text: &str) -> Result<usize, String> {
+fn replay_matches_walk(text: &str, scale: u32) -> Result<usize, String> {
     let rows: Vec<Vec<i64>> = text
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -528,7 +546,7 @@ fn replay_matches_walk(text: &str) -> Result<usize, String> {
             } else if rows[i][1] == 50_022 {
                 crate::uia::ReadPart::Skip
             } else {
-                crate::uia::ReadPart::Visible(rows[i][1] as u16, Rect::default())
+                crate::uia::web_part(rows[i][1] as u16, to_rect(recorded_rect(&rows[i]), scale))
             }
         },
         |&k| {
@@ -543,7 +561,7 @@ fn replay_matches_walk(text: &str) -> Result<usize, String> {
         .iter()
         .map(|p| (p.parent.map_or(0, |q| q as i32 + 1), p.control))
         .collect();
-    let (_, parts) = document_of(text, true);
+    let (_, parts) = document_of(text, true, scale);
     let replayed: Vec<(i32, u16)> = parts[1..].iter().map(|p| (p.parent, p.control)).collect();
     match walked.iter().zip(&replayed).position(|(a, b)| a != b) {
         None if walked.len() == replayed.len() => Ok(visits.get()),
@@ -558,8 +576,10 @@ fn replay_matches_walk(text: &str) -> Result<usize, String> {
 #[test]
 fn the_replay_keeps_what_the_walk_keeps_in_the_recorded_pages() {
     for (name, text, _) in RECORDED {
-        if let Err(e) = replay_matches_walk(text) {
-            panic!("{name}: {e}");
+        for scale in [100, 150, 200] {
+            if let Err(e) = replay_matches_walk(text, scale) {
+                panic!("{name} {scale}%: {e}");
+            }
         }
     }
 }
@@ -605,7 +625,7 @@ fn walked(parts: &[Made], scale: u32) -> (ZoneTree, usize) {
                     crate::uia::ReadPart::Skip
                 }
             } else {
-                crate::uia::ReadPart::Visible(control, bounds(rect))
+                crate::uia::web_part(control, bounds(rect))
             }
         },
         |&i| {
@@ -619,6 +639,55 @@ fn walked(parts: &[Made], scale: u32) -> (ZoneTree, usize) {
     let zones = parts_from_raw(&mut read.parts, area, &[], scale, true);
     let tree = ZoneTree::at_scale(area, zones, ZoneScale::new(scale));
     (tree, visits.get())
+}
+
+#[test]
+fn a_tiny_label_in_an_empty_section_cannot_turn_its_neighbour_into_a_post() {
+    let panel = [330, 220, 800, 310];
+    let section = [300, 160, 900, 440];
+    let mut parts = vec![
+        (None, DOCUMENT, RENDERER, false),
+        (Some(0), snip_geometry::LAYOUT_GROUP, section, false),
+        (Some(1), snip_geometry::LAYOUT_GROUP, panel, false),
+        (Some(2), TEXT, [350, 230, 680, 250], false),
+        (
+            Some(0),
+            snip_geometry::LAYOUT_GROUP,
+            [300, 460, 900, 740],
+            false,
+        ),
+    ];
+    for scale in [100, 150, 200] {
+        let lit =
+            |parts: &[Made]| pick_at(&walked(parts, scale).0, to_point([510, 270], scale), scale).0;
+        assert_eq!(lit(&parts), Some(to_rect(panel, scale)));
+        parts.push((Some(4), TEXT, [310, 470, 312, 472], false));
+        assert_eq!(lit(&parts), Some(to_rect(panel, scale)));
+        // A second section with real content still makes a pair.
+        parts[5].2 = [310, 470, 610, 490];
+        assert_eq!(lit(&parts), Some(to_rect(section, scale)));
+        parts.pop();
+    }
+}
+
+#[test]
+fn tiny_web_parts_leave_room_for_a_link_and_its_clipped_label() {
+    let link = [330, 220, 612, 262];
+    let mut parts = vec![(None, DOCUMENT, RENDERER, false)];
+    for _ in 0..crate::uia::MAX_ELEMENTS {
+        parts.push((Some(0), BUTTON, [310, 470, 312, 472], false));
+    }
+    let wrapper = parts.len();
+    parts.push((Some(0), 50_026, [0; 4], false));
+    parts.push((Some(wrapper), LINK, link, false));
+    parts.push((Some(wrapper + 1), TEXT, [350, 230, 680, 250], false));
+    for scale in [100, 150, 200] {
+        let (tree, visits) = walked(&parts, scale);
+        assert_eq!(visits, parts.len());
+        let (lit, levels) = pick_at(&tree, to_point([510, 240], scale), scale);
+        assert_eq!(lit, Some(to_rect(link, scale)));
+        assert!(levels.contains(&to_rect([350, 230, 612, 250], scale)));
+    }
 }
 
 /// `rows` rows of 8 links, 30 DIP a row, scrolled until row `first` is at the page's top,

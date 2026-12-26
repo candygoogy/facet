@@ -322,7 +322,7 @@ pub(crate) enum ReadPart {
     Visible(u16, Rect),
     /// Offscreen Group returned only when `check_offscreen_group` was requested.
     OffscreenGroup,
-    /// Offscreen non-group, offscreen without peek, or tooltip: skip its subtree.
+    /// The element and its subtree cannot contribute zones.
     Skip,
 }
 
@@ -486,7 +486,23 @@ fn cached_part(elem: &IUIAutomationElement, groups: bool, check_offscreen_group:
         },
         Err(_) => Rect::default(),
     };
-    ReadPart::Visible(control, rect)
+    if groups {
+        web_part(control, rect)
+    } else {
+        ReadPart::Visible(control, rect)
+    }
+}
+
+/// A nonempty box below the worker floor clips everything inside it away. Drop it
+/// before it spends a part slot or makes an empty sibling look like a list item.
+/// A wrapper without bounds passes its children through, and a root pane may still
+/// be enlarged by `correct_host_bounds`.
+pub(crate) fn web_part(control: u16, rect: Rect) -> ReadPart {
+    if control != 50_033 && !rect.is_empty() && !snip_geometry::zone_large_enough(&rect) {
+        ReadPart::Skip
+    } else {
+        ReadPart::Visible(control, rect)
+    }
 }
 
 /// What a snapshot makes of the raw parts it read: host bounds corrected, every part
