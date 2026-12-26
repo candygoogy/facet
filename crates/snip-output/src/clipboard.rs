@@ -54,6 +54,10 @@ pub enum ClipError {
     /// Something was copied after this copy was asked for ([`ClipTicket`]); it stays.
     #[error("something newer is on the clipboard")]
     Newer,
+    /// Windows was still placing it when the wait ended: it may be on the clipboard yet, so
+    /// a file it names has to stay.
+    #[error("the clipboard did not answer in time")]
+    Unknown,
     /// A Windows call failed.
     #[error(transparent)]
     Win(#[from] WinError),
@@ -416,7 +420,7 @@ pub enum PasteFailure {
 pub fn paste_result() -> Result<(Bitmap, &'static str), PasteFailure> {
     let open = open_clipboard(None).map_err(|e| match e {
         ClipError::Busy => PasteFailure::Busy,
-        ClipError::Win(_) | ClipError::Newer => PasteFailure::Read,
+        ClipError::Win(_) | ClipError::Newer | ClipError::Unknown => PasteFailure::Read,
     })?;
     let read = |format| {
         if let Some(bytes) = open.bytes(format) {
@@ -978,22 +982,22 @@ fn send_asked(content: Content, ticket: ClipTicket) -> Result<(), ClipError> {
 }
 
 /// The answer to a copy, or an error after `timeout`: then the copy never comes, and a file
-/// made for it may go. One being placed by then gets that time once more to say how it went.
+/// made for it may go. One being placed by then gets that time once more to say how it went;
+/// after that nobody knows ([`ClipError::Unknown`]).
 fn wait_for_answer(
     answered: &Receiver<Result<(), ClipError>>,
     claimed: &AtomicBool,
     timeout: Duration,
 ) -> Result<(), ClipError> {
+    if let Ok(result) = answered.recv_timeout(timeout) {
+        return result;
+    }
+    if !claimed.swap(true, Ordering::AcqRel) {
+        return Err(WinError::new("clipboard: owner thread did not answer", E_FAIL.0).into());
+    }
     answered
         .recv_timeout(timeout)
-        .or_else(|e| {
-            if claimed.swap(true, Ordering::AcqRel) {
-                answered.recv_timeout(timeout)
-            } else {
-                Err(e)
-            }
-        })
-        .map_err(|_| WinError::new("clipboard: owner thread did not answer", E_FAIL.0))?
+        .unwrap_or(Err(ClipError::Unknown))
 }
 
 /// Hands `content` to the owner thread (starting it if needed) without waiting; `answer`
@@ -2284,6 +2288,24 @@ mod tests {
         assert!(begun.recv().is_ok());
         let waited = wait_for_answer(&answered, &claimed, Duration::from_secs(1));
         assert_eq!(waited, Ok(()));
+        assert!(owner.join().is_ok());
+
+        let (answer, answered) = mpsc::channel();
+        let claimed = Arc::new(AtomicBool::new(false));
+        let stuck = request(&claimed, answer);
+        let (placing, begun) = mpsc::channel();
+        let (release, gate) = mpsc::channel::<()>();
+        let owner = std::thread::spawn(move || {
+            stuck.serve(|_, _, _| {
+                let _ = placing.send(());
+                let _ = gate.recv();
+                Ok(())
+            });
+        });
+        assert!(begun.recv().is_ok());
+        let waited = wait_for_answer(&answered, &claimed, Duration::from_millis(5));
+        assert_eq!(waited, Err(ClipError::Unknown), "it may still come");
+        drop(release);
         assert!(owner.join().is_ok());
     }
 

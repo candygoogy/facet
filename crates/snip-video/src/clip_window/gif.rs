@@ -1264,7 +1264,9 @@ fn finish_copy(to: PathBuf, folder: &Path, cancel: &AtomicBool, clipboard: &Clip
         }
         Err(e) => {
             warn!("clip: cannot put the GIF on the clipboard: {e}");
-            let _ = std::fs::remove_file(&to);
+            if e != ClipError::Unknown {
+                let _ = std::fs::remove_file(&to);
+            }
             if e == ClipError::Newer {
                 GifEnd::Newer
             } else {
@@ -1461,9 +1463,17 @@ mod tests {
             let end = finish_copy(to.clone(), &dir, &AtomicBool::new(false), &clipboard);
             (end, to.exists())
         };
-        let ends = [ended(ClipError::Newer), ended(ClipError::Busy)];
+        let ends = [ClipError::Newer, ClipError::Busy, ClipError::Unknown].map(ended);
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(ends, [(GifEnd::Newer, false), (GifEnd::Failed, false)]);
+        // Unknown: it may still land on the clipboard, so its file stays.
+        assert_eq!(
+            ends,
+            [
+                (GifEnd::Newer, false),
+                (GifEnd::Failed, false),
+                (GifEnd::Failed, true)
+            ]
+        );
     }
 
     /// Cancel stops a private copy. Once exported or published, the file must survive
