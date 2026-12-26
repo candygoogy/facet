@@ -1761,7 +1761,7 @@ mod tests {
             draw_code(&mut b, "https://example.com", 40, 40, 3);
             draw_code(&mut b, "tel:+390905550142", 260, 40, 3);
             for row in b.bgra.chunks_exact_mut(w as usize * 4) {
-                for pixel in row[200 * 4..].chunks_exact_mut(4) {
+                for pixel in row[200 * 4..].as_chunks_mut::<4>().0 {
                     for c in &mut pixel[..3] {
                         *c = 255 - *c;
                     }
