@@ -51,7 +51,7 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
+    GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, SetFocus, TME_LEAVE, TRACKMOUSEEVENT,
     TrackMouseEvent, VIRTUAL_KEY, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LBUTTON, VK_LEFT,
     VK_MBUTTON, VK_RBUTTON, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
@@ -413,6 +413,16 @@ impl Inner {
             from_opacity: self.opacity,
             from_offset: self.offset,
         };
+        if self.menu.dragging
+            && let Some(host) = &self.host
+        {
+            // SAFETY: Esc can close a pin menu mid-drag. Release only this window's capture.
+            unsafe {
+                if GetCapture() == host.hwnd() {
+                    let _ = ReleaseCapture();
+                }
+            }
+        }
     }
 
     /// What Narrator should be told now.
@@ -943,11 +953,9 @@ fn finish(shared: &Shared) {
 }
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // A click on the menu may give it the activation (should it not have the foreground).
-    if msg == WM_MOUSEACTIVATE {
-        return LRESULT(MA_ACTIVATE as isize);
-    }
-    if let Some(r) = transient::frame_message(hwnd, msg) {
+    if msg != WM_MOUSEACTIVATE
+        && let Some(r) = transient::frame_message(hwnd, msg)
+    {
         return r;
     }
     // SAFETY: our window, on its own thread.
@@ -1049,6 +1057,21 @@ fn handle(shared: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Outc
         return out;
     }
     let handled = Some(LRESULT(0));
+    if msg == WM_MOUSEACTIVATE {
+        out.result = if matches!(inner.phase, Phase::Leaving { .. }) {
+            transient::frame_message(hwnd, msg)
+        } else {
+            Some(LRESULT(MA_ACTIVATE as isize))
+        };
+        return out;
+    }
+    // A menu leaves for 167 ms. A second click or key must not pick another command.
+    if matches!(inner.phase, Phase::Leaving { .. }) && msg != WM_PAINT {
+        if matches!(msg, WM_CLOSE | WM_SYSKEYDOWN | WM_KEYDOWN) {
+            out.result = handled;
+        }
+        return out;
+    }
     let response = match msg {
         WM_ACTIVATE => {
             if (wp.0 & 0xffff) as u32 == WA_INACTIVE {
@@ -1070,6 +1093,9 @@ fn handle(shared: &Shared, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Outc
         WM_KEYDOWN => {
             out.result = handled;
             match menu_key(wp.0 as u16) {
+                Some(TrayKey::Enter | TrayKey::Space) if lp.0 & (1 << 30) != 0 => {
+                    TrayResponse::None
+                }
                 Some(k) => inner.menu.key(k),
                 None => TrayResponse::None,
             }
@@ -1490,6 +1516,52 @@ mod tests {
             }),
             under: RefCell::new(None),
         }
+    }
+
+    #[test]
+    fn a_held_menu_key_moves_on_but_switches_shortcuts_only_once() {
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let window = hidden_menu(&renderer, &HostSlot::default());
+        let shared = &window.shared;
+        shared.inner.borrow_mut().menu = tray_menu(TrayMenuContent::default(), 100);
+        let key = |vk: VIRTUAL_KEY, repeat: bool| {
+            let lp = LPARAM(1 | if repeat { 1 << 30 } else { 0 });
+            handle(
+                shared,
+                shared.hwnd.get().unwrap(),
+                WM_KEYDOWN,
+                WPARAM(vk.0.into()),
+                lp,
+            )
+            .picked
+        };
+        key(VK_HOME, false);
+        for vk in [VK_SPACE, VK_RETURN] {
+            assert_eq!(key(vk, false), Some((TrayItem::Shortcuts, None)));
+            assert_eq!(key(vk, true), None);
+        }
+        assert!(!shared.inner.borrow().menu.content.paused);
+        key(VK_DOWN, false);
+        let first = shared.inner.borrow().menu.highlight;
+        key(VK_DOWN, true);
+        assert_ne!(shared.inner.borrow().menu.highlight, first);
+    }
+
+    #[test]
+    fn a_dismissed_menu_takes_no_click_or_key_during_its_leave() {
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let window = hidden_menu(&renderer, &HostSlot::default());
+        let shared = &window.shared;
+        let hwnd = shared.hwnd.get().unwrap();
+        let key =
+            |vk: VIRTUAL_KEY| handle(shared, hwnd, WM_KEYDOWN, WPARAM(vk.0.into()), LPARAM(1));
+        let row = shared.inner.borrow().menu.row(TrayItem::PinClose).unwrap();
+        let at = LPARAM(((row.top + 1) as isize) << 16 | (row.left + 1) as isize);
+        handle(shared, hwnd, WM_LBUTTONDOWN, WPARAM(0), at);
+        key(VK_ESCAPE);
+        let click = handle(shared, hwnd, WM_LBUTTONUP, WPARAM(0), at);
+        let enter = key(VK_RETURN);
+        assert_eq!((click.picked, enter.picked), (None, None));
     }
 
     /// Told to leave (a pin closing or hidden under it), the menu plays its leave and ends
