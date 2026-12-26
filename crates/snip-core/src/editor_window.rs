@@ -2218,9 +2218,8 @@ impl State {
         self.sync_zoom_slider();
     }
 
-    /// A tall picture (a scrolling capture) opens fitted to the window's width with its top
-    /// at the canvas's top, not as a thin strip ([`Zoom::fit_width`]). "Best fit" stays
-    /// what it is.
+    /// A tall picture opens fitted to the window's width with its top at the canvas's
+    /// top ([`Zoom::fit_width`]). "Best fit" stays what it is.
     fn open_at_width(&mut self) {
         let Some(zoom) = Zoom::fit_width(
             self.visible().size(),

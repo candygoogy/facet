@@ -120,11 +120,6 @@ pub use record_bar::{
     start_bar, start_size, time_slot_repaint_ms,
 };
 pub use record_bar::{
-    SCROLL_BAR_NAME, SCROLL_RAIL_DIP, SCROLL_RAIL_GAP_DIP, ScrollBarState, ScrollBarView,
-    ScrollRail, paint_scroll_bar, paint_scroll_rail, scroll_bar, scroll_rail_spans, scroll_slot_px,
-    scroll_slot_text,
-};
-pub use record_bar::{
     SLOT_GLIDE_MS, glide_slot_px, record_bar_counting, record_bar_with_slot, record_slot_px,
     slot_fit_key, slot_glide_share, start_bar_with_slot, start_slot_px,
 };
@@ -163,9 +158,6 @@ pub enum ControlId {
     ModeFullScreen,
     /// Freeform mode (a menu item).
     ModeFreeform,
-    /// Scrolling capture (a menu item): a part picked as in Rectangle mode is scrolled and
-    /// joined into one tall picture.
-    ModeScrolling,
     /// The photo side of the photo and video switch.
     Photo,
     /// The video side of the photo and video switch.
@@ -338,11 +330,6 @@ pub enum ControlId {
     RecStop,
     /// "Discard recording", on the record bar.
     RecDiscard,
-    /// The scroll bar's front slot: the picture's height so far and who scrolls. Not a
-    /// button; `paint_scroll_bar` paints it.
-    ScrollHeight,
-    /// "Done", on the scroll bar: keep the picture.
-    ScrollDone,
     /// The record bar's system sound switch.
     RecSystemSound,
     /// The record bar's microphone switch.

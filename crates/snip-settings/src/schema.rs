@@ -212,15 +212,7 @@ pub struct Screenshots {
     /// the editor's "Pin to screen", "Pin from clipboard" and the pin rows of the tray menu.
     /// Default on; off hides them all and closes the pins that are open.
     pub pins: bool,
-    /// The tallest picture a scrolling capture takes, in pixels; it stops there and keeps
-    /// what it has. Default 30,000; values outside 2,000 to 100,000 are clamped.
-    pub scroll_max_height: u32,
 }
-
-/// The default and the range of `[screenshots] scroll_max_height`.
-pub const SCROLL_MAX_HEIGHT: u32 = 30_000;
-/// See [`SCROLL_MAX_HEIGHT`].
-pub const SCROLL_MAX_HEIGHT_RANGE: std::ops::RangeInclusive<u32> = 2_000..=100_000;
 
 impl Default for Screenshots {
     fn default() -> Self {
@@ -251,7 +243,6 @@ impl Default for Screenshots {
             zones_hint_shown: 0,
             pin_hint_shown: 0,
             pins: true,
-            scroll_max_height: SCROLL_MAX_HEIGHT,
         }
     }
 }
@@ -1039,10 +1030,6 @@ fn validate(mut settings: Settings) -> Result<Settings, SettingsError> {
         });
     }
     settings.screenshots.preview_seconds = settings.screenshots.preview_seconds.clamp(1, 30);
-    settings.screenshots.scroll_max_height = settings.screenshots.scroll_max_height.clamp(
-        *SCROLL_MAX_HEIGHT_RANGE.start(),
-        *SCROLL_MAX_HEIGHT_RANGE.end(),
-    );
     Ok(settings)
 }
 
@@ -1341,15 +1328,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn scroll_max_height_defaults_to_30000_and_is_clamped() {
-        assert_eq!(Settings::default().screenshots.scroll_max_height, 30_000);
-        let read = |v: &str| parse(&format!("[screenshots]\nscroll_max_height = {v}\n")).unwrap();
-        assert_eq!(read("12000").screenshots.scroll_max_height, 12_000);
-        assert_eq!(read("10").screenshots.scroll_max_height, 2_000);
-        assert_eq!(read("5000000").screenshots.scroll_max_height, 100_000);
-    }
-
     /// The file format: each key is read by its name into its own field, and every key the
     /// file leaves out keeps its default (an older file has fewer keys).
     #[test]
@@ -1495,6 +1473,7 @@ mod read_tests {
         let mut want = Settings::default();
         want.general.paused = true;
         want.screenshots.auto_save = false;
+        want.screenshots.mode = ModeName::Rectangle;
         want.recording.auto_save = false;
         assert_eq!(r.settings, want);
 

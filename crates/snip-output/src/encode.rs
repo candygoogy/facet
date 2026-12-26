@@ -517,10 +517,9 @@ pub fn decodable(w: u32, h: u32) -> bool {
     w > 0 && h > 0 && bytes.is_some_and(|n| n <= MAX_DECODED_BYTES)
 }
 
-/// The most pixels a picture pasted from outside (the clipboard) may have: Facet's own
-/// tallest picture, a scrolling capture's 30,000 rows, at the width of a 5K monitor
-/// (153.6 million pixels, 614 MB decoded). Checked from the header, before anything is
-/// allocated or decoded: a small file cannot make Facet fill a gibibyte.
+/// A picture pasted from the clipboard may have up to 30,000 rows at the width of a
+/// 5K monitor (153.6 million pixels, 614 MB decoded). Check the header before allocating
+/// or decoding so a small file cannot make Facet fill a gibibyte.
 pub const MAX_PASTED_PIXELS: u64 = 5_120 * 30_000;
 
 /// Whether a picture of `w` by `h` pixels pasted from outside may be decoded: it is
