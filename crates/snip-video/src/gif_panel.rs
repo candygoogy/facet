@@ -460,6 +460,56 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn the_gif_panel_fits_the_shortest_clip_window() {
+        use snip_render::{Backdrop, Backend, ClipLook, Motion, Renderer, paint_gif_panel};
+
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let view = panel(FHD).view(1.0, 0.0);
+        for scale in [100, 125, 150, 175, 200, 250, 300] {
+            let px = |dip| snip_geometry::dip_to_px(dip, scale);
+            let client = crate::clip_window::client_for(
+                Size { w: 240, h: 48 },
+                Size { w: 1920, h: 1080 },
+                scale,
+            );
+            let anchor = crate::clip_window::clip_layout(client, scale).bar;
+            let bar = panel_bar(anchor, scale, &view, FHD.w);
+            let mut target = renderer.offscreen(client).unwrap();
+            let mut p = target.begin().unwrap();
+            p.clear([0x20, 0x20, 0x20, 0xff]);
+            paint_gif_panel(
+                &mut p,
+                &bar,
+                &view,
+                &ClipLook {
+                    dark: true,
+                    accent: [0xff, 0xcc, 0x33, 0xff],
+                    focus: Some(ControlId::GifHigh),
+                    motion: &Motion::SETTLED,
+                    backdrop: &Backdrop::new(0.0),
+                    behind: None,
+                },
+            );
+            p.finish().unwrap();
+            let image = target.read_back().unwrap();
+            assert!(bar.rect.top >= px(4.0), "{scale}%: {:?}", bar.rect);
+            assert!(bar.rect.bottom < anchor.top);
+            for c in &bar.controls {
+                assert_eq!(c.rect.intersect(&bar.rect), Some(c.rect));
+            }
+            let first = bar.controls[0].rect;
+            let ink = |y: i32| {
+                (bar.rect.left..bar.rect.right)
+                    .any(|x| image.pixel(x as u32, y as u32).is_some_and(|p| p[0] > 160))
+            };
+            assert!(
+                (bar.rect.top..first.top - px(4.0)).any(ink),
+                "missing header"
+            );
+        }
+    }
+
     /// High and 640 by default; a clip 700 px wide greys out 800 and keeps 640; one
     /// 600 px wide greys out 640 and 800 and takes 480.
     #[test]

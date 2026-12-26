@@ -109,6 +109,7 @@ struct Rows {
     quality_label: i32,
     high: i32,
     low: i32,
+    card_height: i32,
     width_label: i32,
     widths: i32,
     info: i32,
@@ -116,7 +117,7 @@ struct Rows {
     height: i32,
 }
 
-fn rows(scale: u32) -> Rows {
+fn rows(scale: u32, bottom: i32) -> Rows {
     let px = |dip: f32| dip_to_px(dip, scale);
     let header = px(PAD_DIP);
     let section = |after: i32| after + px(SECTION_GAP_DIP);
@@ -130,16 +131,22 @@ fn rows(scale: u32) -> Rows {
     let info = section(widths + px(SEGMENT_DIP));
     let actions = info + px(INFO_LINE_DIP) + px(ACTIONS_GAP_DIP);
     let height = actions + px(BUTTON_DIP.1 + PAD_DIP);
+    // At the minimum window height only 284 DIPs fit above the trim bar. Share
+    // the shortfall across the two outer pads, three section gaps, two cards
+    // and the gap above the buttons. Round cumulative offsets so the top stays put.
+    let short = (height + px(4.0) - bottom).clamp(0, px(80.0));
+    let cut = |n: i32| (short * n + 4) / 8;
     Rows {
-        header,
-        quality_label,
-        high,
-        low,
-        width_label,
-        widths,
-        info,
-        actions,
-        height,
+        header: header - cut(1),
+        quality_label: quality_label - cut(2),
+        high: high - cut(2),
+        low: low - cut(3),
+        card_height: px(CARD_DIP) - cut(1),
+        width_label: width_label - cut(5),
+        widths: widths - cut(5),
+        info: info - cut(6),
+        actions: actions - cut(7),
+        height: height - short,
     }
 }
 
@@ -148,9 +155,9 @@ fn rows(scale: u32) -> Rows {
 /// works, the choices are disabled and Copy and Export are gone.
 pub fn gif_panel(anchor: Rect, scale_percent: u32, state: &GifPanelState) -> Bar {
     let px = |dip: f32| dip_to_px(dip, scale_percent);
-    let r = rows(scale_percent);
     let w = px(PANEL_DIP);
     let bottom = anchor.top - px(OPEN_GAP_DIP);
+    let r = rows(scale_percent, bottom);
     let rect = Rect {
         left: anchor.right - w,
         top: bottom - r.height,
@@ -177,7 +184,7 @@ pub fn gif_panel(anchor: Rect, scale_percent: u32, state: &GifPanelState) -> Bar
             left: inner_left,
             top: rect.top + top,
             right: inner_right,
-            bottom: rect.top + top + px(CARD_DIP),
+            bottom: rect.top + top + r.card_height,
         };
         controls.push(c);
     }
@@ -211,7 +218,7 @@ pub fn gif_panel(anchor: Rect, scale_percent: u32, state: &GifPanelState) -> Bar
 fn action_buttons(rect: Rect, scale: u32) -> [super::Control; 2] {
     let px = |dip: f32| dip_to_px(dip, scale);
     let (bw, bh) = (px(BUTTON_DIP.0), px(BUTTON_DIP.1));
-    let top = rect.top + rows(scale).actions;
+    let top = rect.top + rows(scale, rect.bottom).actions;
     let export_left = rect.right - px(PAD_DIP) - bw;
     let copy_left = export_left - px(BUTTON_GAP_DIP) - bw;
     [
@@ -282,7 +289,7 @@ fn paint_gif_panel_now(
     let scale = bar.scale_percent;
     let t = theme(look.dark);
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
-    let r = rows(scale);
+    let r = rows(scale, bar.rect.bottom);
     // While work starts or stops the choices dim with the buttons' cross-fade.
     let dim = if state.progress.is_some() {
         state.work_fade.clamp(0.0, 1.0)
