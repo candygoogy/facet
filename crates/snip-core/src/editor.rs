@@ -264,7 +264,7 @@ pub fn crop_handle_at(crop: Rect, p: Point, reach: i32) -> Option<Handle> {
 
 /// The crop rectangle `original` (picture pixels) dragged by `handle` by `dx`, `dy` picture
 /// pixels: the inside moves it within `bounds`; an edge or corner moves that edge, within
-/// `bounds` and leaving at least [`MIN_CROP_PX`] each way.
+/// `bounds` and leaving at least [`MIN_CROP_PX`] each way, or the whole side if smaller.
 pub fn drag_crop(original: Rect, handle: Handle, dx: i32, dy: i32, bounds: Rect) -> Rect {
     let o = original;
     if handle == Handle::Body {
@@ -290,16 +290,16 @@ pub fn drag_crop(original: Rect, handle: Handle, dx: i32, dy: i32, bounds: Rect)
     };
     let mut r = o;
     if left {
-        r.left = (o.left + dx).max(bounds.left).min(o.right - MIN_CROP_PX);
+        r.left = (o.left + dx).min(o.right - MIN_CROP_PX).max(bounds.left);
     }
     if right {
-        r.right = (o.right + dx).min(bounds.right).max(o.left + MIN_CROP_PX);
+        r.right = (o.right + dx).max(o.left + MIN_CROP_PX).min(bounds.right);
     }
     if top {
-        r.top = (o.top + dy).max(bounds.top).min(o.bottom - MIN_CROP_PX);
+        r.top = (o.top + dy).min(o.bottom - MIN_CROP_PX).max(bounds.top);
     }
     if bottom {
-        r.bottom = (o.bottom + dy).min(bounds.bottom).max(o.top + MIN_CROP_PX);
+        r.bottom = (o.bottom + dy).max(o.top + MIN_CROP_PX).min(bounds.bottom);
     }
     r
 }
@@ -720,6 +720,30 @@ mod tests {
                 crop_handle_at(crop, Point { x, y }, 8),
                 expected,
                 "at ({x}, {y})"
+            );
+        }
+    }
+
+    #[test]
+    fn crop_handles_cannot_enlarge_a_picture_smaller_than_the_minimum() {
+        for side in 1..MIN_CROP_PX {
+            let narrow = rect(0, 0, side, 80);
+            let short = rect(0, 0, 80, side);
+            assert_eq!(
+                drag_crop(narrow, Handle::NW, 1, 5, narrow),
+                rect(0, 5, side, 80)
+            );
+            assert_eq!(
+                drag_crop(narrow, Handle::SE, -1, -5, narrow),
+                rect(0, 0, side, 75)
+            );
+            assert_eq!(
+                drag_crop(short, Handle::NW, 5, 1, short),
+                rect(5, 0, 80, side)
+            );
+            assert_eq!(
+                drag_crop(short, Handle::SE, -5, -1, short),
+                rect(0, 0, 75, side)
             );
         }
     }
