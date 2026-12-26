@@ -9,9 +9,6 @@ use std::path::{Path, PathBuf};
 
 use crate::e2e;
 
-/// The scratch folder for the active soak's Facet data and captures; deleted afterwards.
-pub const DEFAULT_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), r"\..\target\snip-soak");
-
 /// What `--help` prints.
 pub const USAGE: &str = "\
 usage: cargo xtask soak --active|--passive --hours N [--interval-minutes M]
@@ -92,7 +89,9 @@ pub fn soak(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), String
         return Ok(());
     }
     let programs = e2e::build(cargo, root, !o.debug)?;
-    let dir = PathBuf::from(o.dir.as_deref().unwrap_or(DEFAULT_DIR));
+    let dir = o
+        .dir
+        .map_or_else(|| e2e::default_dir("-soak"), PathBuf::from);
     let extra: Vec<OsString> = o.harness.iter().map(OsString::from).collect();
     e2e::run_harness(&programs, "soak", &dir, &extra)
 }
