@@ -564,6 +564,29 @@ fn the_magnifier_repaints_only_around_itself() {
     settle_frames(&mut overlay);
 }
 
+#[test]
+fn tab_leaves_the_open_format_menu_from_its_button() {
+    for shift in [false, true] {
+        let mut overlay = picker_overlay(true, false);
+        let format = bar_point(&overlay, ControlId::ColorFormat);
+        click_at(&mut overlay, format);
+        let before = {
+            let state = overlay.state.borrow();
+            let bar = &state.session.as_ref().unwrap().bar;
+            assert!(bar.menu_open());
+            bar.controls.clone()
+        };
+        let mods = Mods { shift, ..NO_MODS };
+        assert!(key(&overlay, VK_TAB.0, mods));
+        let state = overlay.state.borrow();
+        let s = state.session.as_ref().unwrap();
+        assert!(!s.bar.menu_open());
+        let next = s.bar.next_focus(Some(ControlId::ColorFormat), shift);
+        assert_eq!(s.focus, Some(next));
+        assert!(before.iter().any(|c| c.id == next), "on the bar itself");
+    }
+}
+
 /// With the picker's format drop-down open, a click on the screen only closes the menu:
 /// nothing is copied, no check shows. A check showing stays while the menu opens: it is
 /// on the bar, never under the menu.

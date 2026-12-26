@@ -646,6 +646,11 @@ pub(crate) fn bar_key(
             BarKey::Used
         }
         v if v == VK_TAB.0 => {
+            // Tab leaves an open menu from its button, picking nothing.
+            if menu_open {
+                *focus = Some(bar.menu.button);
+                bar.close_menu();
+            }
             *focus = Some(bar.next_focus(*focus, shift));
             BarKey::Used
         }
