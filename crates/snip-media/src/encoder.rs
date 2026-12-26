@@ -502,6 +502,18 @@ impl<T> WarmCell<T> {
         }
     }
 
+    /// Cancelled selection. A subsequent selection can warm again, unless a
+    /// recording has already taken or closed the slot.
+    fn release_ready(&self) -> Option<T> {
+        let mut slot = self.lock();
+        if matches!(*slot, WarmSlot::Ready(_))
+            && let WarmSlot::Ready(writer) = std::mem::replace(&mut *slot, WarmSlot::Open)
+        {
+            return Some(writer);
+        }
+        None
+    }
+
     /// [`WarmCell::take`] without waiting.
     fn close(&self) -> Option<T> {
         match std::mem::replace(&mut *self.lock(), WarmSlot::Closed) {
@@ -638,6 +650,12 @@ fn take_warm(
         return None;
     }
     Some((warm.writer.clone(), warm.video, warm.audio))
+}
+
+/// Release a speculative writer on the warm-up thread, after any in-flight
+/// creation has returned. A later selection can still warm on this device.
+pub fn release_warm_encoder() {
+    drop(WARM.release_ready());
 }
 
 /// Lets any kept writer go and closes the slot so a late warm-up does not keep one.
@@ -1794,6 +1812,20 @@ mod tests {
         assert_eq!(cell.waited.load(Ordering::SeqCst), 0);
         assert_eq!(cell.finish(Some(1)), Some(1));
         // Closed for good: no later warm-up begins.
+        assert_eq!(cell.begin_again(KEY, Instant::now(), |_| KEY), None);
+    }
+
+    #[test]
+    fn cancelling_a_selection_releases_one_writer_and_keeps_the_slot_reusable() {
+        let cell = WarmCell::<u32>::new();
+        assert_eq!(cell.begin_again(KEY, Instant::now(), |_| KEY), Some(None));
+        assert_eq!(cell.finish(Some(1)), None);
+        assert_eq!(cell.release_ready(), Some(1));
+        assert_eq!(cell.release_ready(), None);
+        assert_eq!(cell.begin_again(KEY, Instant::now(), |_| KEY), Some(None));
+        assert_eq!(cell.finish(Some(2)), None);
+        assert_eq!(cell.take(KEY, NO_LIMIT), Some(2));
+        assert_eq!(cell.release_ready(), None);
         assert_eq!(cell.begin_again(KEY, Instant::now(), |_| KEY), None);
     }
 

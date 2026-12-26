@@ -31,6 +31,7 @@ pub use device::{
 };
 pub use encoder::{
     AUDIO_CHANNELS, AUDIO_RATE, EncoderKind, FRAME_TIMING, FrameTiming, VideoWriter,
+    release_warm_encoder,
 };
 #[doc(hidden)]
 pub use finish::{FinishStep, TableSample, TableTrack, finish_in_place_until, plain_tables};

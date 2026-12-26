@@ -700,7 +700,7 @@ fn drop_elsewhere<T: Send + 'static>(name: &str, value: T) {
 #[derive(Default)]
 struct StripJob {
     stop: AtomicBool,
-    give_back: OnceLock<fn()>,
+    give_back: OnceLock<Wake>,
 }
 
 impl Drop for StripJob {
@@ -711,19 +711,18 @@ impl Drop for StripJob {
     }
 }
 
-/// A closed window's player and the strip still being decoded for it, and how the media
-/// device gives its memory back once both are gone (`None`: it does not). Neither waits for
-/// the other.
+/// A closed window's player and strip. The last decoder notifies the helper,
+/// which decides when the media device can give memory back.
 struct Closing {
     player: Option<Player>,
     strip: Option<Arc<StripJob>>,
-    give_back: Option<fn()>,
+    give_back: Option<Wake>,
 }
 
 impl Drop for Closing {
     fn drop(&mut self) {
         drop(self.player.take());
-        match (self.give_back, self.strip.take()) {
+        match (self.give_back.take(), self.strip.take()) {
             (Some(give_back), None) => give_back(),
             // Run by whichever goes last: this reference, now, or the strip's worker.
             (Some(give_back), Some(strip)) => {
@@ -1179,9 +1178,8 @@ struct State {
     deleting: bool,
     /// The window has closed: its workers' results have nowhere to show.
     closing: Arc<AtomicBool>,
-    /// Once its player is gone, the media device gives back the memory it keeps
-    /// ([`ClipWindow::give_back_memory`]).
-    give_back: bool,
+    /// Notify the helper once both decoders are gone.
+    give_back: Option<Wake>,
     /// Trim mode, when on.
     trim: Option<TrimEdit>,
     /// The trim running (or, cancelled, winding down), and the next job's number.
@@ -1374,11 +1372,10 @@ impl ClipWindow {
         self.state.try_borrow().is_ok_and(|s| s.closed)
     }
 
-    /// Asks a closed window to give back, as it drops, the memory its clip leaves on the
-    /// shared media device: the process stays, for another clip.
-    pub fn give_back_memory(&self) {
+    /// Tell the helper when the last decoder has let go of this closed clip.
+    pub(crate) fn after_decoders(&self, ready: Wake) {
         if let Ok(mut s) = self.state.try_borrow_mut() {
-            s.give_back = true;
+            s.give_back = Some(ready);
         }
     }
 
@@ -1519,13 +1516,11 @@ impl Drop for ClipWindow {
         let mut s = self.state.borrow_mut();
         s.stop_strip();
         // The player's drop waits for its thread: not on this one.
-        if let Some(p) = s.player.take() {
+        if s.player.is_some() || s.strip_job.is_some() {
             let closing = Closing {
-                player: Some(p),
+                player: s.player.take(),
                 strip: s.strip_job.take(),
-                give_back: s
-                    .give_back
-                    .then_some(snip_media::give_back_idle_media_memory),
+                give_back: s.give_back.take(),
             };
             drop_elsewhere("facet-clip-close", closing);
         }
@@ -1741,7 +1736,7 @@ impl State {
             saving: false,
             deleting: false,
             closing: Arc::new(AtomicBool::new(false)),
-            give_back: false,
+            give_back: None,
             trim: None,
             trim_job: None,
             jobs: 0,
@@ -4305,6 +4300,19 @@ fn copy_clip(from: &Path, to: &Path, cut: &dyn Fn() -> bool, progressed: &dyn Fn
 }
 
 #[cfg(test)]
+pub(crate) fn hold_cancelled_strip(give_back: Option<Wake>) -> impl FnOnce() {
+    let worker = Arc::new(StripJob::default());
+    worker.stop.store(true, Ordering::Release);
+    // The player shutdown has finished. The thumbnail worker is still in a read.
+    drop(Closing {
+        player: None,
+        strip: Some(Arc::clone(&worker)),
+        give_back,
+    });
+    move || drop(worker)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -5434,7 +5442,7 @@ mod tests {
         let closing = |strip: Option<&Arc<StripJob>>, asked: bool| Closing {
             player: None,
             strip: strip.map(Arc::clone),
-            give_back: asked.then_some(give_back),
+            give_back: asked.then(|| Arc::new(give_back) as Wake),
         };
 
         // The player goes first: the stopped strip still holds its decoder.
@@ -5454,7 +5462,7 @@ mod tests {
         drop(closing(None, true));
         assert_eq!(given(), 1);
 
-        // The last window, or a recording runs.
+        // The last window in an idle helper.
         let worker = Arc::new(StripJob::default());
         drop(closing(Some(&worker), false));
         drop(worker);
