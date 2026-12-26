@@ -136,29 +136,32 @@ fn save(
             reason: format!("the picture could not be encoded as {format:?}"),
         });
     }
-    let mut target = folder.join(name);
-    let temp = temporary_path(folder, name);
-    let written = write_new(&temp, bytes)
-        .map_err(|e| (SaveStage::Write, e))
+    let target = folder.join(name);
+    let failure = |stage, e: std::io::Error| SaveOutcome::NeedsOtherFolder {
+        kind: SaveFailure::of(&e),
+        reason: format!("cannot write {}: {e}", target.display()),
+        stage,
+        code: e.raw_os_error(),
+    };
+    // Only a successful exclusive create gives us a file to clean up.
+    let (temp, mut file) =
+        create_temporary(folder, name).map_err(|e| failure(SaveStage::Write, e))?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    drop(file);
+    let placed = written
+        .map_err(|e| failure(SaveStage::Write, e))
         .and_then(|()| {
             if replace {
-                std::fs::rename(&temp, &target)
+                std::fs::rename(&temp, &target).map(|()| target.clone())
             } else {
-                move_to_free_name(&temp, folder, name).map(|placed| target = placed)
+                move_to_free_name(&temp, folder, name)
             }
-            .map_err(|e| (SaveStage::Replace, e))
+            .map_err(|e| failure(SaveStage::Replace, e))
         });
-    if let Err((stage, e)) = written {
-        let _ = std::fs::remove_file(&temp);
-        let reason = format!("cannot write {}: {e}", target.display());
-        return Err(SaveOutcome::NeedsOtherFolder {
-            kind: SaveFailure::of(&e),
-            reason,
-            stage,
-            code: e.raw_os_error(),
-        });
+    if placed.is_err() {
+        let _ = std::fs::remove_file(temp);
     }
-    Ok(target)
+    placed
 }
 
 /// How many taken names a save passes over before it gives up.
@@ -301,11 +304,19 @@ pub fn sweep_leftovers(folder: &Path, ended: &dyn Fn(u32) -> bool) -> usize {
         .count()
 }
 
-/// Writes `bytes` to a file that must not exist yet, and flushes it to the disk.
-fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = std::fs::File::create_new(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+/// A crashed save or another PC on a share can have the same PID and counter.
+fn create_temporary(folder: &Path, name: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
+    let mut tried = 0;
+    loop {
+        let path = temporary_path(folder, name);
+        match std::fs::File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tried < MAX_TRIES => {
+                tried += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// Shows the Save as dialog over the window `owner` (0 for none) with `suggested` as the file
@@ -659,6 +670,38 @@ mod tests {
             matches!(outcome, SaveOutcome::NeedsOtherFolder { .. }),
             "{outcome:?}"
         );
+    }
+
+    #[test]
+    fn occupied_screenshot_temporaries_survive_and_the_save_tries_another_name() {
+        let dir = fresh_dir("occupied");
+        let long = format!("{}.png", "x".repeat(90));
+        for (name, replace) in [("shot.png", true), (long.as_str(), false)] {
+            let previous = temporary_path(&dir, name);
+            let stem = previous.file_stem().unwrap().to_str().unwrap();
+            let last: u32 = stem.rsplit_once('-').unwrap().1.parse().unwrap();
+            // Leave room for other tests sharing the process counter under cargo test.
+            let occupied: Vec<_> = (last + 1..=last + 64)
+                .map(|n| {
+                    let path = dir.join(temporary_name(Some(name), std::process::id(), n));
+                    std::fs::write(&path, b"theirs").unwrap();
+                    path
+                })
+                .collect();
+            let outcome = if replace {
+                save_encoded_replacing(b"ours", &dir, name, ImageFormat::Png)
+            } else {
+                save_encoded(b"ours", &dir, name, ImageFormat::Png)
+            };
+            assert!(
+                occupied
+                    .iter()
+                    .all(|p| std::fs::read(p).is_ok_and(|v| v == b"theirs"))
+            );
+            assert_eq!(outcome, SaveOutcome::Saved(dir.join(name)));
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"ours");
+        }
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
