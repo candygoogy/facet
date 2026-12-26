@@ -881,6 +881,50 @@ fn keyboard_tab_scrolls_a_long_page_in_both_directions(cx: &mut TestAppContext) 
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// After scrolling away, Tab shows the control it goes to, also when that one stands beside
+/// the last ("Change" and "…" on the folder card).
+#[gpui::test]
+fn tab_after_scrolling_away_always_shows_its_control(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollEvent, point};
+    cx.update(snip_ui::init_keyboard);
+    for (page, row) in [
+        (Page::Screenshots, "screenshots.quick_markup"),
+        (Page::Recording, "recording.enabled"),
+    ] {
+        let core = FakeCore::start();
+        let (dir, path) = scratch("tab-beside", None);
+        let (_, cx) = open(cx, &core, &path, Some(page));
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        cx.simulate_resize(snip_ui::main_window::min_size());
+        draw(cx);
+        let at = point(px(500.0), px(400.0));
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        let y = |cx: &mut VisualTestContext| setting_bounds(cx, row).unwrap().top();
+        // '#' where Tab moved the page up from its end: once per control of the upper part.
+        let mut moves = String::new();
+        for _ in 0..24 {
+            cx.simulate_event(ScrollEvent {
+                position: at,
+                delta: ScrollDelta::Pixels(point(px(0.0), px(-8000.0))),
+                ..Default::default()
+            });
+            draw(cx);
+            draw(cx);
+            let end = y(cx);
+            cx.simulate_keystrokes("tab");
+            draw(cx);
+            draw(cx);
+            moves.push(if y(cx) > end { '#' } else { '.' });
+        }
+        let upper = moves.trim_matches('.');
+        assert!(
+            upper.len() > 5 && !upper.contains('.'),
+            "{page:?}: a control stayed out of sight: {moves}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
 /// The overlay scrollbar stays hidden at rest, shows a 2-DIP panning thumb while scrolling,
 /// expands to a 12-DIP track with a 6-DIP thumb after a 400 ms hover, and rests with zero
 /// animation frames after hiding.
@@ -1658,50 +1702,68 @@ fn text_extractor_take_over_toggle_is_disabled_while_text_is_off(cx: &mut TestAp
 /// from a control that shows the keyboard's ring, at every display scale.
 #[gpui::test]
 fn a_touchpad_scrolls_away_from_the_focused_row(cx: &mut TestAppContext) {
+    touchpad_leaves_the_focused_row(cx, false);
+}
+
+#[gpui::test]
+fn a_touchpad_scrolls_away_from_the_focused_row_without_animations(cx: &mut TestAppContext) {
+    touchpad_leaves_the_focused_row(cx, true);
+}
+
+fn touchpad_leaves_the_focused_row(cx: &mut TestAppContext, reduce: bool) {
     use gpui::{ScrollDelta, ScrollEvent, point};
     cx.update(snip_ui::init_keyboard);
     let mut wrong = Vec::new();
-    for reduce in [false, true] {
-        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
-            let core = FakeCore::start();
-            let (dir, path) = scratch("review-b-ring", None);
-            let (_, cx) = open(cx, &core, &path, Some(Page::Screenshots));
-            cx.update(|_, cx| cx.set_reduce_motion(reduce));
-            cx.simulate_resize(snip_ui::main_window::min_size());
-            cx.simulate_scale_factor_change(scale);
+    for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+        let core = FakeCore::start();
+        let (dir, path) = scratch(
+            if reduce {
+                "touchpad-ring-still"
+            } else {
+                "touchpad-ring"
+            },
+            None,
+        );
+        let (_, cx) = open(cx, &core, &path, Some(Page::Screenshots));
+        cx.update(|_, cx| cx.set_reduce_motion(reduce));
+        cx.simulate_resize(snip_ui::main_window::min_size());
+        cx.simulate_scale_factor_change(scale);
+        draw(cx);
+        let at = point(px(500.0), px(400.0));
+        cx.simulate_mouse_move(at, None, Modifiers::default());
+        let row = leak(setting_selector("screenshots.quick_markup"));
+        let y = |cx: &mut VisualTestContext| f32::from(cx.debug_bounds(row).unwrap().origin.y);
+        // Eight rows down the page, so the ring stands inside it.
+        for _ in 0..8 {
+            cx.simulate_keystrokes("tab");
             draw(cx);
-            let at = point(px(500.0), px(400.0));
-            cx.simulate_mouse_move(at, None, Modifiers::default());
-            let row = leak(setting_selector("screenshots.quick_markup"));
-            let y = |cx: &mut VisualTestContext| f32::from(cx.debug_bounds(row).unwrap().origin.y);
-            // Eight rows down the page, so the ring stands inside it.
-            for _ in 0..8 {
-                cx.simulate_keystrokes("tab");
-                for _ in 0..30 {
-                    cx.executor().advance_clock(Duration::from_millis(16));
-                    draw(cx);
-                }
-            }
-            let start = y(cx);
-            let mut before = start;
-            let mut worst = 0.0_f32;
-            for _ in 0..120 {
-                cx.simulate_event(ScrollEvent {
-                    position: at,
-                    delta: ScrollDelta::Pixels(point(px(0.0), px(-5.3))),
-                    ..Default::default()
-                });
-                cx.executor().advance_clock(Duration::from_millis(8));
-                draw(cx);
-                let now = y(cx);
-                worst = worst.max(now - before);
-                before = now;
-            }
-            if worst > 1.0 {
-                wrong.push((reduce, scale, start, before, worst));
-            }
-            let _ = std::fs::remove_dir_all(&dir);
+            draw(cx);
         }
+        for _ in 0..4 {
+            cx.executor().advance_clock(Duration::from_millis(200));
+            draw(cx);
+        }
+        let start = y(cx);
+        let mut before = start;
+        let mut worst = 0.0_f32;
+        // One long stroke takes the ring out of sight; the small steps after it must not
+        // bring it back.
+        for step in std::iter::once(-500.0).chain([-5.3; 24]) {
+            cx.simulate_event(ScrollEvent {
+                position: at,
+                delta: ScrollDelta::Pixels(point(px(0.0), px(step))),
+                ..Default::default()
+            });
+            cx.executor().advance_clock(Duration::from_millis(8));
+            draw(cx);
+            let now = y(cx);
+            worst = worst.max(now - before);
+            before = now;
+        }
+        if worst > 1.0 {
+            wrong.push((reduce, scale, start, before, worst));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
     assert!(wrong.is_empty(), "the page jumped back: {wrong:?}");
 }

@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use gpui::{
     AnyElement, App, Bounds, DispatchPhase, Element, ElementId, Global, GlobalElementId, Hitbox,
-    HitboxBehavior, HitboxId, InspectorElementId, IntoElement, LayoutId, Pixels, ScrollEvent,
-    ScrollHandle, SpringConfig, SpringState, Window, px,
+    HitboxBehavior, HitboxId, InspectorElementId, IntoElement, LayoutId, Pixels, Point,
+    ScrollEvent, ScrollHandle, SpringConfig, SpringState, Window, point, px,
 };
 
 use crate::widgets::motion::NORMAL;
@@ -364,9 +364,9 @@ fn owns_scroll(hitbox: HitboxId, cx: &App) -> bool {
 struct SmoothScrollState {
     animator: ScrollAnimator,
     last_written: Option<f32>,
-    /// Ring position in the content, independent of scrolling. A wheel can still
-    /// move away from a focused row until the keyboard moves the ring again.
-    focus: Option<(Pixels, Pixels)>,
+    /// Ring position in the content, independent of scrolling, and the area's height. A
+    /// wheel can still move away from a focused row until the keyboard moves the ring again.
+    focus: Option<(Point<Pixels>, Pixels)>,
 }
 
 impl SmoothScrollState {
@@ -500,12 +500,17 @@ impl Element for SmoothScroll {
             } else if s.animator.is_active() {
                 s.animator.clamp_bounds(fresh_max);
             }
-            let focus = ring.map(|r| (r.top() - bounds.top() - px(after), bounds.size.height));
+            let focus = ring.map(|r| {
+                let place = r.origin - bounds.origin - point(px(0.), px(after));
+                (place, bounds.size.height)
+            });
             // Rows snap to whole pixels and the offset doesn't: scrolling alone shifts the
             // place by up to a DIP or so. The next control is far more than that away.
             let moved = match (focus, s.focus) {
-                (Some((top, height)), Some((old, before))) => {
-                    (top - old).abs() > px(2.) || height != before
+                (Some((place, height)), Some((old, before))) => {
+                    (place.y - old.y).abs() > px(2.)
+                        || (place.x - old.x).abs() > px(2.)
+                        || height != before
                 }
                 (now, before) => now != before,
             };
