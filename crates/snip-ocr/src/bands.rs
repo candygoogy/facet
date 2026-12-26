@@ -279,6 +279,7 @@ mod tests {
         Line {
             words: vec![Word {
                 text: text.to_string(),
+                height: None,
                 rect: RectF {
                     left,
                     top,
@@ -390,6 +391,7 @@ mod tests {
     fn two_words(top: f32) -> Line {
         let word = |text: &str, left: f32, top: f32| Word {
             text: text.to_string(),
+            height: None,
             rect: RectF {
                 left,
                 top,

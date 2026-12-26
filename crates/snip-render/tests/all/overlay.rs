@@ -1180,6 +1180,7 @@ fn quick_markup_and_text_highlights_sit_under_the_selection_frame() {
             lines: vec![Line {
                 words: vec![Word {
                     text: "Edge".into(),
+                    height: None,
                     rect: Rect {
                         left: 0,
                         top: 0,
@@ -1400,6 +1401,7 @@ fn cutout_lift_shadow_paints_outside_selection_and_leaves_inside_untouched() {
 fn extractor_words() -> snip_text::Recognised {
     let word = |text: &str, left: f32, top: f32, w: f32| snip_text::Word {
         text: text.into(),
+        height: None,
         rect: snip_geometry::RectF {
             left,
             top,

@@ -521,6 +521,7 @@ pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
         enabled => toml_bool,
         extractor_auto_copy => toml_bool,
         extractor_remove_line_breaks => toml_bool,
+        pen_hides_words => toml_bool,
     );
     edits
 }
@@ -1038,6 +1039,7 @@ mod tests {
         new.text.enabled = !old.text.enabled;
         new.text.extractor_auto_copy = !old.text.extractor_auto_copy;
         new.text.extractor_remove_line_breaks = !old.text.extractor_remove_line_breaks;
+        new.text.pen_hides_words = !old.text.pen_hides_words;
 
         let table = toml::Table::try_from(&new).expect("table");
         let edits = edits_between(&old, &new);

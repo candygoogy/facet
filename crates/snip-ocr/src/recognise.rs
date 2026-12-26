@@ -405,6 +405,7 @@ fn read_result(result: &OcrResult, bitmap: &SoftwareBitmap) -> windows::core::Re
             let r = w.BoundingRect()?;
             words.push(Word {
                 text: w.Text()?.to_string_lossy(),
+                height: (angle != 0.0).then_some(r.Height),
                 rect: turned(
                     RectF {
                         left: r.X,

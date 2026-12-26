@@ -4055,6 +4055,12 @@ impl Overlay {
         s.text_sink = Some(sink);
     }
 
+    /// Whether solid lines over a word hide it in a copy, from the settings (`[text]
+    /// pen_hides_words`).
+    pub fn set_pen_hides(&mut self, on: bool) {
+        self.state.borrow_mut().text.set_pen_hides(on);
+    }
+
     /// The Text extractor's switches, from the settings (`[text] extractor_auto_copy`,
     /// `extractor_remove_line_breaks`), used when Text extractor is opened from the capture
     /// bar.

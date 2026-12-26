@@ -111,7 +111,7 @@ use crate::picker::{BarKey, bar_again, bar_key, copy_format, show_colour};
 use crate::scan_state::{self, AfterScan, QuickRedact, ScanState, remove_redactions_at};
 use crate::text_actions::{
     DRAG_TO_SELECT, QrClick, TextActions, TextSink, TextState, chip_of, message_text, qr_click,
-    qr_hidden, redacted_rects, redaction_kind, remove_all_redactions, status_kind,
+    qr_hidden, redaction_kind, remove_all_redactions, status_kind,
 };
 use crate::tool_memory::ToolMemory;
 use crate::vblank_guard;
@@ -413,6 +413,9 @@ pub struct EditorOptions {
     /// `[text] enabled`: text recognition may run in this window. Off by default, so a
     /// window opened without the settings never starts it.
     pub text: bool,
+    /// `[text] pen_hides_words`: solid lines over a word hide it in a copy. On by default,
+    /// as the setting.
+    pub pen_hides: bool,
     /// The renderer to paint with: Core's, which the overlay shares, so no window makes a
     /// graphics device of its own. `None`: one the editors opened without it share.
     pub renderer: Option<Rc<Renderer>>,
@@ -438,6 +441,7 @@ impl Default for EditorOptions {
             acrylic: None,
             tools: None,
             text: false,
+            pen_hides: true,
             renderer: None,
             picker_copy_on_click: false,
             picker_copy_format: PickerCopyFormat::Last,
@@ -1290,6 +1294,8 @@ impl Editor {
         let mut markup = Markup::for_editor(full, style, scale, client.w as i32);
         markup.start_from(&options.tools.clone().unwrap_or_default());
         markup.set_text_tools(text_tools_for(options.text));
+        let mut text = TextActions::new(options.text);
+        text.set_pen_hides(options.pen_hides);
         let animations = options
             .animations
             .unwrap_or_else(snip_win::animations_enabled);
@@ -1384,7 +1390,7 @@ impl Editor {
             saved_copy: None,
             copy_hold: AUTO_COPY_HOLD,
             answers: Arc::new(Answers::default()),
-            text: TextActions::new(options.text),
+            text,
             scan: Scan::default(),
             copy_text: |t| copy_text_now("editor", t),
             open_address: |a| open_address_now("editor", a),
@@ -1847,6 +1853,20 @@ impl Editor {
                 s.cancel_pending_picture();
             }
         }
+    }
+
+    /// Whether solid lines over a word or a code hide it (`[text] pen_hides_words` changed):
+    /// the codes' chips show again, or go.
+    pub fn set_pen_hides(&self, on: bool) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            s.text.set_pen_hides(on);
+            s.schedule();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pen_hides(&self) -> bool {
+        self.state.borrow().text.pen_hides()
     }
 
     /// The colour picker's "Copy on click" and its format, from the settings (they changed,
@@ -3901,13 +3921,13 @@ impl State {
         }
     }
 
-    /// The drawing's hiding objects in the read picture's pixels ([`redacted_rects`]);
+    /// What hides the read picture's codes, in its pixels ([`TextActions::hidden_codes`]);
     /// none before a scan.
     fn hidden_rects(&self) -> Vec<RectF> {
         self.scan
             .shared
             .origin
-            .map(|origin| redacted_rects(&self.markup.doc, origin))
+            .map(|origin| self.text.hidden_codes(&self.markup.doc, origin))
             .unwrap_or_default()
     }
 
@@ -8993,6 +9013,7 @@ mod tests {
                     .iter()
                     .map(|&(text, x, y)| snip_text::Word {
                         text: text.to_owned(),
+                        height: None,
                         rect: RectF {
                             left: x,
                             top: y,
@@ -9188,7 +9209,7 @@ mod tests {
 
     /// The drawing's redactions, in picture pixels.
     fn redactions(e: &Editor) -> Vec<RectF> {
-        redacted_rects(&e.state.borrow().markup.doc, Point { x: 0, y: 0 })
+        crate::text_actions::redacted_rects(&e.state.borrow().markup.doc, Point { x: 0, y: 0 })
     }
 
     #[test]
@@ -9234,6 +9255,44 @@ mod tests {
         assert_eq!(e.toast(), Some(as_toast(snip_text::ALL_REDACTIONS_REMOVED)));
         assert_eq!(e.flyout(), None);
         assert!(e.is_open());
+    }
+
+    /// A thick pen line hides the word and the code under it, until the settings' switch is
+    /// turned off in the open window; a black box hides them either way.
+    #[test]
+    fn the_pen_lines_switch_works_in_an_open_editor() {
+        let e = editor_with_text(pattern(400, 300));
+        let (job, reply) = scan(&e);
+        let line = snip_draw::Object::Stroke(snip_draw::Stroke {
+            points: vec![PointF { x: 65.0, y: 20.0 }, PointF { x: 125.0, y: 20.0 }].into(),
+            color: snip_draw::Color {
+                a: 255,
+                ..snip_draw::Color::default()
+            },
+            width: 18.0,
+            highlighter: false,
+        });
+        e.state.borrow_mut().markup.doc.add(line);
+        let code = snip_ocr::QrHit {
+            text: "https://example.com/".into(),
+            rect: rect(75, 12, 91, 28),
+        };
+        answer(&job, reply, mail_words(), vec![code]);
+        let copies = |want: &str, chips: usize| {
+            click(&e, ControlId::CopyAllText);
+            assert_eq!(copied(), vec![want.to_owned()]);
+            let mut s = e.state.borrow_mut();
+            s.place_chips();
+            assert_eq!(s.scan.chips.len(), chips, "{want}");
+        };
+        copies("Mail [REDACTED]", 0);
+        e.set_pen_hides(false);
+        copies("Mail anna@example.com", 1);
+        e.set_pen_hides(true);
+        copies("Mail [REDACTED]", 0);
+        e.set_pen_hides(false);
+        click(&e, ControlId::QuickRedact);
+        copies("Mail [REDACTED]", 0);
     }
 
     fn mail_words() -> snip_text::Recognised {

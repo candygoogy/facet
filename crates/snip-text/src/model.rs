@@ -9,6 +9,26 @@ pub struct Word {
     pub text: String,
     /// The word's bounding box, in the picture's pixels.
     pub rect: RectF,
+    /// How tall it is across its own direction where it stands tilted, in the picture's
+    /// pixels: its box is taller. `None` where it is level or not known to be tilted.
+    pub height: Option<f32>,
+}
+
+impl Word {
+    /// How tall the letters are at most. The recogniser finds one tilt for all it reads, so
+    /// a tilted word among level ones comes with only a box: one far too tall for that many
+    /// letters.
+    pub fn letter_height(&self) -> f32 {
+        let (w, h) = (
+            self.rect.right - self.rect.left,
+            self.rect.bottom - self.rect.top,
+        );
+        let h = self.height.map_or(h, |level| level.min(h));
+        match self.text.chars().count() {
+            0..=3 => h,
+            n => h.min(2.5 * w / n as f32),
+        }
+    }
 }
 
 /// One line of words, left to right in reading order.
@@ -329,6 +349,34 @@ mod tests {
     use super::*;
     use crate::test_util::line;
 
+    /// A level word's letters are as tall as its box, a tilted one's are not: with its height
+    /// as read, or without.
+    #[test]
+    fn a_tilted_word_s_letters_are_not_as_tall_as_its_box() {
+        let word = |text: &str, w: f32, h: f32, height| {
+            let rect = RectF {
+                left: 5.0,
+                top: 7.0,
+                right: 5.0 + w,
+                bottom: 7.0 + h,
+            };
+            let text = text.to_owned();
+            Word { text, rect, height }.letter_height()
+        };
+        // As Segoe UI 20 px is read.
+        for (text, w, h) in [
+            ("little", 37.0, 15.0),
+            ("Page", 43.0, 19.0),
+            ("I", 2.0, 14.0),
+        ] {
+            assert_eq!(word(text, w, h, None), h, "{text}");
+        }
+        assert_eq!(word("1234567890123456", 120.0, 32.0, Some(15.0)), 15.0);
+        // 26 digits 11 px tall, turned by 12 degrees on a page of level text.
+        let letters = word("23456789023456789023456789", 200.0, 50.0, None);
+        assert!((11.0..20.0).contains(&letters), "{letters}");
+    }
+
     /// A word under a box, or partly under it, is hidden; one a box only touches is not.
     #[test]
     fn a_word_partly_covered_is_hidden() {
@@ -371,6 +419,7 @@ mod tests {
                 lines: vec![Line {
                     words: vec![Word {
                         text: text.to_owned(),
+                        height: None,
                         rect: RectF {
                             left: 0.0,
                             top: 0.0,
@@ -420,6 +469,7 @@ mod tests {
         .map(|(text, wide, gap)| {
             let w = Word {
                 text: text.to_owned(),
+                height: None,
                 rect: RectF {
                     left,
                     top: 0.0,
@@ -460,7 +510,11 @@ mod tests {
             };
             left = rect.right + gap;
             let text = text.to_owned();
-            Word { text, rect }
+            Word {
+                text,
+                rect,
+                height: None,
+            }
         });
         Recognised {
             lines: vec![Line {

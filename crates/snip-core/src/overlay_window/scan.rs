@@ -22,7 +22,7 @@ use super::{Cancel, Session, State, TEXT_COPIED, region_bounds};
 use crate::scan_state::{self, AfterScan, QuickRedact, remove_redactions_at};
 use crate::text_actions::{
     DRAG_TO_SELECT, QrClick, ScanMask, TextActions, TextState, chip_of, qr_click, qr_hidden,
-    redacted_rects, redaction_kind, status_kind,
+    redaction_kind, status_kind,
 };
 
 impl State {
@@ -212,7 +212,7 @@ impl State {
             .shared
             .origin
             .map(|origin| {
-                let hidden = redacted_rects(&s.markup.doc, origin);
+                let hidden = self.text.hidden_codes(&s.markup.doc, origin);
                 qr_chips(self.text.qr(), origin, &self.layout, &hidden)
             })
             .unwrap_or_default();
@@ -385,7 +385,7 @@ impl State {
         let hidden = self
             .session
             .as_ref()
-            .and_then(|s| Some(redacted_rects(&s.markup.doc, s.scan.shared.origin?)))
+            .and_then(|s| Some(self.text.hidden_codes(&s.markup.doc, s.scan.shared.origin?)))
             .unwrap_or_default();
         match qr_click(self.text.qr(), id, &hidden) {
             // The chip shows what it copies: its copy button confirms it with the check.
@@ -445,7 +445,7 @@ fn scan_toast_on(extractor: bool) -> ToastOn {
 /// `origin`), at most 255, laid out at the scale of each code's monitor ([`place_chips`]
 /// places them), and their codes on the screen. An email's or a phone number's label
 /// leaves out its scheme. None for the codes under a hiding object of the drawing
-/// (`hidden`, [`redacted_rects`]): what the user hid shows in no chip.
+/// (`hidden`, [`TextActions::hidden_codes`]): what the user hid shows in no chip.
 fn qr_chips(
     hits: &[snip_ocr::QrHit],
     origin: Point,

@@ -195,6 +195,12 @@ fn a_words_box_is_where_its_ink_is() {
         let found = snip_ocr::recognise(&b).unwrap();
         assert!(!found.is_empty(), "{text} {family} {px}: nothing read");
         let words: Vec<_> = found.lines.iter().flat_map(|l| &l.words).collect();
+        // A tilted word also says how tall its letters are: its box is taller.
+        let tilted = |w: &&snip_text::Word| {
+            let box_h = w.rect.bottom - w.rect.top;
+            w.height.is_some_and(|h| h < box_h && h < 1.5 * px)
+        };
+        assert!(slope == 0.0 || words.iter().all(tilted), "{words:?}");
         let w_px = b.size.w as usize;
         for (idx, px_bgra) in b.bgra.as_chunks::<4>().0.iter().enumerate() {
             if px_bgra[1] > 128 {

@@ -253,10 +253,10 @@ pub fn settings() -> impl Strategy<Value = Settings> {
         shortcuts(),
         screenshots(),
         recording(),
-        any::<[bool; 3]>(),
+        any::<[bool; 4]>(),
     )
         .prop_map(
-            |(general, shortcuts, screenshots, recording, [enabled, auto_copy, one_line])| {
+            |(general, shortcuts, screenshots, recording, [enabled, auto_copy, one_line, pen])| {
                 Settings {
                     general,
                     shortcuts,
@@ -266,6 +266,7 @@ pub fn settings() -> impl Strategy<Value = Settings> {
                         enabled,
                         extractor_auto_copy: auto_copy,
                         extractor_remove_line_breaks: one_line,
+                        pen_hides_words: pen,
                     },
                 }
             },

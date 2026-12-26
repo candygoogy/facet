@@ -419,6 +419,7 @@ pub(crate) fn to_picture(mut w: Word, tile: &Tile) -> Word {
         right: dx + w.rect.right / s,
         bottom: dy + w.rect.bottom / s,
     };
+    w.height = w.height.map(|h| h / s);
     w
 }
 
@@ -443,6 +444,7 @@ mod tests {
     fn word(text: &str, left: f32, top: f32, right: f32, bottom: f32) -> Word {
         Word {
             text: text.to_string(),
+            height: None,
             rect: RectF {
                 left,
                 top,
@@ -450,6 +452,23 @@ mod tests {
                 bottom,
             },
         }
+    }
+
+    #[test]
+    fn a_tilted_word_keeps_its_height_in_the_picture_s_pixels() {
+        let tile = Tile {
+            source: Rect {
+                left: 0,
+                top: 0,
+                right: 200,
+                bottom: 100,
+            },
+            scale: 2.0,
+        };
+        let mut w = word("tilted", 20.0, 40.0, 220.0, 100.0);
+        assert_eq!(to_picture(w.clone(), &tile).height, None);
+        w.height = Some(30.0);
+        assert_eq!(to_picture(w, &tile).height, Some(15.0));
     }
 
     fn lines(rows: impl IntoIterator<Item = Vec<Word>>) -> Recognised {

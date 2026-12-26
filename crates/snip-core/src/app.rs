@@ -1577,12 +1577,12 @@ fn copy_failed_toast() -> ToastSays {
     )
 }
 
-/// Whether `o` hides what lies under it: a blur, a redaction, a filled shape.
+/// Whether `o` hides what lies under it: a blur, a redaction, a filled shape, a solid line.
 fn hides_part(o: &snip_draw::Object) -> bool {
     match o {
         snip_draw::Object::Blur(_) | snip_draw::Object::Redaction(_) => true,
-        snip_draw::Object::Shape(s) => s.fill.is_some(),
-        _ => false,
+        snip_draw::Object::Shape(s) if s.fill.is_some() => true,
+        _ => snip_draw::solid_line(o),
     }
 }
 
@@ -4441,6 +4441,7 @@ impl App {
             acrylic: None,
             tools: Some(self.tools.clone()),
             text: self.settings.text.enabled,
+            pen_hides: self.settings.text.pen_hides_words,
             renderer: self.renderer.clone(),
             picker_copy_on_click: self.settings.screenshots.picker_copy_on_click,
             picker_copy_format: self.settings.screenshots.picker_copy_format,
@@ -5759,6 +5760,7 @@ impl App {
         overlay.set_pins(s.pins);
         overlay.set_zones_hint_shown(s.zones_hint_shown);
         overlay.set_text(t.enabled, self.mailbox.text_sink());
+        overlay.set_pen_hides(t.pen_hides_words);
         overlay.set_extractor_options(ExtractorOptions {
             auto_copy: t.extractor_auto_copy,
             remove_line_breaks: t.extractor_remove_line_breaks,
@@ -8643,8 +8645,8 @@ impl App {
     /// Applies `new`, the settings file read again; only what changed is touched. Keys are
     /// registered again only where their binding or switch changed; a key another program
     /// holds is left out and reported, the others apply. While a capture is under way
-    /// ([`App::capture_in_progress`]) nothing is touched: the settings are kept and applied
-    /// when it ends, and the report says `deferred`.
+    /// ([`App::capture_in_progress`]) nothing is touched but `[text] pen_hides_words`: the
+    /// settings are kept and applied when it ends, and the report says `deferred`.
     pub fn apply(&mut self, mut new: Settings) -> Applied {
         // Once done, first run stays done while Core runs: a file written again without the
         // key (by hand, by a test harness) changes nothing.
@@ -8654,6 +8656,15 @@ impl App {
         // Pause is Core's own state, written by Pause and Resume: the file's key only says
         // how Core starts, so a file written again without it changes nothing.
         new.general.paused = self.paused;
+        // What stays out of copied text changes in the editors at once, also during a
+        // recording: a capture has nothing to do with it.
+        let pen_hides = new.text.pen_hides_words;
+        if self.settings.text.pen_hides_words != pen_hides {
+            self.settings.text.pen_hides_words = pen_hides;
+            for e in &self.editors {
+                e.set_pen_hides(pen_hides);
+            }
+        }
         if self.capture_in_progress() {
             // Settings the same as in use replace any that waited: the change was undone.
             // The first good file counts whatever it says ([`App::apply_now`]).
@@ -11820,7 +11831,7 @@ mod tests {
             width: 4.0,
             highlighter: false,
         }));
-        assert!(!hides(&d));
+        assert!(!hides(&d), "see-through");
         d.add(snip_draw::Object::Redaction(snip_draw::Redaction {
             rect: rf(0.0, 0.0, 5.0, 5.0),
         }));
@@ -11915,20 +11926,38 @@ mod tests {
                 .iter()
                 .all(|px| *px != [10, 20, 30, 255])
         );
-        let mut d = Document::new(snip_geometry::Size { w: 4000, h: 3000 });
-        d.add(snip_draw::Object::Blur(snip_draw::Blur {
-            rect: rf(102.5, 201.0, 104.2, 202.5),
-            look: snip_draw::BlurLook::Pixelate,
-            strength: 5,
-        }));
-        let card = masked(plain, &d, Point { x: 100, y: 200 });
-        for y in 0..6 {
-            for x in 0..8 {
-                let covered = (2..5).contains(&x) && (1..3).contains(&y);
-                let px = card.pixel(x, y).unwrap();
-                assert_eq!(px != [10, 20, 30, 255], covered, "at {x},{y}: {px:?}");
-                if covered {
-                    assert_eq!(px[3], 255, "opaque");
+        // A pen line too, over the same pixels.
+        for object in [
+            snip_draw::Object::Blur(snip_draw::Blur {
+                rect: rf(102.5, 201.0, 104.2, 202.5),
+                look: snip_draw::BlurLook::Pixelate,
+                strength: 5,
+            }),
+            snip_draw::Object::Stroke(snip_draw::Stroke {
+                points: vec![
+                    snip_geometry::PointF { x: 103.0, y: 202.0 },
+                    snip_geometry::PointF { x: 104.0, y: 202.0 },
+                ]
+                .into(),
+                color: snip_draw::Color {
+                    a: 255,
+                    ..snip_draw::Color::default()
+                },
+                width: 1.8,
+                highlighter: false,
+            }),
+        ] {
+            let mut d = Document::new(snip_geometry::Size { w: 4000, h: 3000 });
+            d.add(object);
+            let card = masked(plain.clone(), &d, Point { x: 100, y: 200 });
+            for y in 0..6 {
+                for x in 0..8 {
+                    let covered = (2..5).contains(&x) && (1..3).contains(&y);
+                    let px = card.pixel(x, y).unwrap();
+                    assert_eq!(px != [10, 20, 30, 255], covered, "at {x},{y}: {px:?}");
+                    if covered {
+                        assert_eq!(px[3], 255, "opaque");
+                    }
                 }
             }
         }
@@ -12639,6 +12668,48 @@ mod tests {
             app.editors[0].toast().as_deref(),
             Some("Couldn\u{2019}t pin that image")
         );
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// "Hide words under pen lines" reaches an open editor at once, a recording or not; the
+    /// other settings wait for the recording's end.
+    #[test]
+    fn the_pen_lines_switch_reaches_editors_during_a_recording() {
+        use snip_ipc::{MicState, RecState};
+        let dir = app_test_path("pen-hides-recording");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = headless_app(&dir);
+        let editor = Editor::open_with(
+            Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
+            None,
+            EditorOptions {
+                show: false,
+                auto_copy: false,
+                ..EditorOptions::default()
+            },
+        )
+        .unwrap();
+        app.editors.push(editor);
+        let mut new = app.settings().clone();
+        new.text.pen_hides_words = false;
+        assert!(!app.apply(new.clone()).deferred);
+        assert!(!app.editors[0].pen_hides());
+        app.on_recording_state(RecState::Recording {
+            elapsed_ms: 1000,
+            mic: MicState::On,
+        });
+        new.text.pen_hides_words = true;
+        assert!(!app.apply(new.clone()).deferred, "nothing else changed");
+        assert!(app.editors[0].pen_hides() && app.settings().text.pen_hides_words);
+        new.text.pen_hides_words = false;
+        new.screenshots.preview_seconds += 1;
+        assert!(app.apply(new.clone()).deferred);
+        assert!(!app.editors[0].pen_hides());
+        assert_ne!(app.settings(), &new);
+        app.on_recording_state(RecState::Discarded);
+        app.run_pending();
+        assert_eq!(app.settings(), &new);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

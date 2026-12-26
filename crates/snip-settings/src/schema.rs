@@ -323,6 +323,9 @@ pub struct TextRecognition {
     /// The Text extractor's "Remove line breaks": the text it copies is one line, the lines
     /// joined by spaces. Default on; the switch on its capture bar writes it.
     pub extractor_remove_line_breaks: bool,
+    /// Words and QR codes a thick, solid pen line covers stay out of copied text, as those
+    /// under a black box always do. Default on.
+    pub pen_hides_words: bool,
 }
 
 impl Default for TextRecognition {
@@ -331,6 +334,7 @@ impl Default for TextRecognition {
             enabled: true,
             extractor_auto_copy: false,
             extractor_remove_line_breaks: true,
+            pen_hides_words: true,
         }
     }
 }
@@ -1247,6 +1251,7 @@ mod tests {
         assert!(
             s.text.enabled && !s.text.extractor_auto_copy && s.text.extractor_remove_line_breaks
         );
+        assert!(s.text.pen_hides_words);
         assert!(
             s.screenshots.quick_markup
                 && s.screenshots.auto_save
@@ -1344,6 +1349,7 @@ mod tests {
              take_pin_clipboard_key = true\n\
              [recording]\nfps = 30\nafter_stop = \"notify\"\nauto_save = false\n\
              [text]\nextractor_auto_copy = true\nextractor_remove_line_breaks = false\n\
+             pen_hides_words = false\n\
              [general]\npaused = true\n",
         );
         let mut want = Settings::default();
@@ -1376,6 +1382,7 @@ mod tests {
         want.recording.auto_save = false;
         want.text.extractor_auto_copy = true;
         want.text.extractor_remove_line_breaks = false;
+        want.text.pen_hides_words = false;
         want.general.paused = true;
         assert_eq!(s, Ok(want));
     }

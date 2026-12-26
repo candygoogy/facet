@@ -150,6 +150,7 @@ extractor_remove_line_breaks = false
             enabled: true,
             extractor_auto_copy: true,
             extractor_remove_line_breaks: false,
+            pen_hides_words: true,
         },
     };
 

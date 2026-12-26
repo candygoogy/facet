@@ -26,6 +26,7 @@ fn screen_of_words() -> Recognised {
                         let top = 4.0 + line as f32 * 18.0;
                         Word {
                             text: "word".into(),
+                            height: None,
                             rect: RectF {
                                 left,
                                 top,

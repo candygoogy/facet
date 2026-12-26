@@ -3238,6 +3238,7 @@ mod tests {
             lines: vec![snip_text::Line {
                 words: vec![snip_text::Word {
                     text: "Hello".to_owned(),
+                    height: None,
                     rect: snip_geometry::RectF {
                         left: 0.0,
                         top: 0.0,

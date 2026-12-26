@@ -1,6 +1,6 @@
 //! Text recognition: a summary card with status, installed languages and Windows' language
 //! settings, then the switch for text recognition with the Text extractor's two switches
-//! hanging from it (the same keys its capture bar writes).
+//! (the same keys its capture bar writes) and the pen lines' one hanging from it.
 
 use gpui::{
     AnyElement, App, Entity, InteractiveElement as _, IntoElement as _, ParentElement as _,
@@ -87,7 +87,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             .icon(glyph::FONT)
             .description("Read text in screenshots with Windows OCR"),
         )
-        // The extractor's switches mean nothing while recognition is off: they fold away.
+        // These mean nothing while recognition is off: they fold away.
         .row_if(
             switch_card_disabled(
                 model,
@@ -114,6 +114,20 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             )
             .dependent()
             .description("Text extractor: join copied lines into one"),
+            enabled,
+        )
+        .row_if(
+            switch_card_disabled(
+                model,
+                "text.pen_hides_words",
+                "Hide words under pen lines",
+                |s| s.text.pen_hides_words,
+                |s, v| s.text.pen_hides_words = v,
+                !enabled,
+                cx,
+            )
+            .dependent()
+            .description("Words under a thick, solid line copy as [REDACTED]"),
             enabled,
         );
     vec![summary(m, enabled), recognition.into_any_element()]

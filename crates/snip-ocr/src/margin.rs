@@ -181,6 +181,7 @@ mod tests {
                 words: vec![
                     Word {
                         text: "Why?".to_string(),
+                        height: None,
                         rect: RectF {
                             left: 50.0,
                             top: 140.0,
@@ -191,6 +192,7 @@ mod tests {
                     // Reaches into the margin on the left and below: cut at the edge.
                     Word {
                         text: "edge".to_string(),
+                        height: None,
                         rect: RectF {
                             left: 38.0,
                             top: 150.0,

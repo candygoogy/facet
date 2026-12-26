@@ -865,6 +865,7 @@ fn words_at(words: &[(&str, f32, f32)]) -> snip_text::Recognised {
                 .iter()
                 .map(|&(text, x, y)| snip_text::Word {
                     text: text.to_owned(),
+                    height: None,
                     rect: snip_geometry::RectF {
                         left: x,
                         top: y,

@@ -40,6 +40,7 @@ pub(crate) mod test_util {
                     let left = i as f32 * 12.0;
                     Word {
                         text: (*t).to_string(),
+                        height: None,
                         rect: RectF {
                             left,
                             top: y,

@@ -10,6 +10,7 @@ pub use caption::{Alignment, CAPTION_FONTS, LetterStyle};
 mod document;
 mod history;
 mod hit;
+mod ink;
 mod object;
 mod palette;
 mod rotate;
@@ -18,6 +19,7 @@ mod tools;
 pub use arrow::{arrow_head, constrain, head_half_width, head_length};
 pub use document::Document;
 pub use hit::{bounds, covered_reach, distance_to_segment, hit_test};
+pub use ink::{Ink, solid_line};
 pub use object::{
     BLUR_DEFAULT_STRENGTH, BLUR_STRENGTHS, Blur, BlurLook, Color, INK_CHUNK, InkPoints, Object,
     ObjectId, Redaction, Shape, ShapeKind, Stroke, TextBox, TextFeedback, blur_block,

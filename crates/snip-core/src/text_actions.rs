@@ -14,7 +14,7 @@ use std::borrow::Cow;
 use std::fmt;
 use std::sync::{Arc, Weak};
 
-use snip_draw::{Document, Object, ObjectId, Redaction};
+use snip_draw::{Document, Ink, Object, ObjectId, Redaction};
 use snip_geometry::{Bitmap, ClosedPath, Point, PointF, Rect, RectF};
 use snip_ocr::{Deliver, Done, Job, OcrError, QrHit};
 use snip_render::{Chip, ControlId, ToastKind, WordLines, qr_chip};
@@ -152,6 +152,8 @@ pub(crate) enum ScanMask {
 pub struct TextActions {
     /// `[text] enabled`: scans may run.
     enabled: bool,
+    /// `[text] pen_hides_words`: solid lines over a word or a code hide it.
+    pen_hides: bool,
     state: TextState,
     /// The token of the last scan started: each scan takes the next one.
     last_token: u64,
@@ -183,6 +185,7 @@ impl TextActions {
     pub(crate) fn with_submit(enabled: bool, submit: Submit) -> TextActions {
         TextActions {
             enabled,
+            pen_hides: true,
             state: TextState::Off,
             last_token: 0,
             started: None,
@@ -200,6 +203,17 @@ impl TextActions {
         if !enabled {
             self.cancel();
         }
+    }
+
+    /// Whether solid lines over a word or a code hide it, from the settings (`[text]
+    /// pen_hides_words`). Black boxes, blur and filled shapes always do.
+    pub fn set_pen_hides(&mut self, on: bool) {
+        self.pen_hides = on;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pen_hides(&self) -> bool {
+        self.pen_hides
     }
 
     /// Whether scans may run (`[text] enabled`).
@@ -420,6 +434,65 @@ impl TextActions {
         &self.state
     }
 
+    /// What hides words of the scan in a copy: the rectangles of [`redacted_rects`], and one
+    /// in each word that solid lines of `doc` cover ([`Ink::hides_word`]) while these hide words
+    /// ([`TextActions::set_pen_hides`]).
+    pub(crate) fn hidden_words(&self, doc: &Document, origin: Point) -> Vec<RectF> {
+        let words = match &self.state {
+            TextState::Ready { text, .. } => text.lines.as_slice(),
+            _ => &[],
+        };
+        let words = words
+            .iter()
+            .flat_map(|l| &l.words)
+            .map(|w| (w.rect, w.letter_height()));
+        self.hidden_among(words, Ink::hides_word, doc, origin)
+    }
+
+    /// The same for the scan's QR codes ([`Ink::hides_code`]).
+    pub(crate) fn hidden_codes(&self, doc: &Document, origin: Point) -> Vec<RectF> {
+        let codes = self.qr().iter().map(|hit| RectF::from(hit.rect));
+        let hides = |ink: &Ink, code, _| ink.hides_code(code);
+        self.hidden_among(codes.map(|c| (c, 0.0)), hides, doc, origin)
+    }
+
+    /// [`redacted_rects`], and the middle of each of `read` (boxes in the read picture's
+    /// pixels, with how tall their letters are) that the solid lines of `doc` hide as `hides` says: only the middle, so what is
+    /// beside it stays.
+    fn hidden_among(
+        &self,
+        read: impl Iterator<Item = (RectF, f32)> + Clone,
+        hides: fn(&Ink, RectF, f32) -> bool,
+        doc: &Document,
+        origin: Point,
+    ) -> Vec<RectF> {
+        let mut hidden = redacted_rects(doc, origin);
+        let Some(area) = read.clone().map(|(r, _)| r).reduce(|a, b| a.union(&b)) else {
+            return hidden;
+        };
+        if !self.pen_hides {
+            return hidden;
+        }
+        let there = |r: RectF| RectF {
+            left: r.left + origin.x as f32,
+            top: r.top + origin.y as f32,
+            right: r.right + origin.x as f32,
+            bottom: r.bottom + origin.y as f32,
+        };
+        let ink = Ink::over(doc, there(area));
+        let read = read.filter(|&(r, h)| hides(&ink, there(r), h));
+        hidden.extend(read.map(|(r, _)| {
+            let (w, h) = ((r.right - r.left) / 4.0, (r.bottom - r.top) / 4.0);
+            RectF {
+                left: r.left + w,
+                top: r.top + h,
+                right: r.right - w,
+                bottom: r.bottom - h,
+            }
+        }));
+        hidden
+    }
+
     /// What to tell the user about the finished scan: [`NO_TEXT_OR_QR`] when it found
     /// nothing, [`NO_TEXT`] when it found QR codes but no words or read no QR codes, the
     /// error's message when it failed; `None` otherwise.
@@ -579,7 +652,7 @@ pub(crate) fn redacted_rects(doc: &Document, origin: Point) -> Vec<RectF> {
 }
 
 /// Whether QR code `hit` lies wholly or partly under one of the `hidden` rectangles
-/// ([`redacted_rects`], the read picture's pixels): its chip does not show, and its
+/// ([`TextActions::hidden_codes`], the read picture's pixels): its chip does not show, and its
 /// buttons do nothing.
 pub(crate) fn qr_hidden(hit: &QrHit, hidden: &[RectF]) -> bool {
     let c = RectF::from(hit.rect);
@@ -617,7 +690,7 @@ pub(crate) enum QrClick {
 /// rebuilt from an `http(s)` link, a `mailto:` or a `tel:` code is ever handed to Windows
 /// (Global Constraints), never the code's own text: the chip has no such button for
 /// anything else, and this checks again right before the call.
-/// A code under a hiding object of the drawing (`hidden`, [`redacted_rects`]) does
+/// A code the drawing hides (`hidden`, [`TextActions::hidden_codes`]) does
 /// neither.
 pub(crate) fn qr_click(qr: &[QrHit], id: ControlId, hidden: &[RectF]) -> Option<QrClick> {
     let (ControlId::QrCopy(index) | ControlId::QrPrimary(index)) = id else {
@@ -688,6 +761,7 @@ mod tests {
                         let left = i as f32 * 12.0;
                         Word {
                             text: (*t).to_string(),
+                            height: None,
                             rect: RectF {
                                 left,
                                 top: 0.0,
@@ -854,6 +928,7 @@ mod tests {
                         .iter()
                         .map(|&(text, rect)| Word {
                             text: text.to_string(),
+                            height: None,
                             rect,
                         })
                         .collect(),
@@ -1094,6 +1169,7 @@ mod tests {
         use snip_draw::{Color, Shape, ShapeKind};
         let word = |text: &str, left: f32, top: f32| Word {
             text: text.into(),
+            height: None,
             rect: r(left, top, left + 40.0, top + 10.0),
         };
         let mut text = words(&[]);
@@ -1199,6 +1275,128 @@ mod tests {
                 rect: word.whole_pixels(),
             };
             assert!(qr_hidden(&code, &hidden), "{o:?}");
+        }
+    }
+
+    /// A solid line that covers a word, or a letter of it, hides the word, however it
+    /// was drawn; one that leaves it readable does not.
+    #[test]
+    fn a_solid_line_over_a_word_hides_it() {
+        use snip_draw::{Color, Shape, ShapeKind, Stroke};
+        // The picture lies at 100, 200 of the drawing; the words are 20 high.
+        let word = r(50.0, 40.0, 130.0, 60.0);
+        let origin = Point { x: 100, y: 200 };
+        let black = Color {
+            a: 255,
+            ..Color::default()
+        };
+        let p = |x: f32, y: f32| PointF {
+            x: x + 100.0,
+            y: y + 200.0,
+        };
+        let pen = |points: Vec<PointF>, width| Stroke {
+            points: points.into(),
+            color: black,
+            width,
+            highlighter: false,
+        };
+        let across = |y: f32, width| pen(vec![p(45.0, y), p(135.0, y)], width);
+        let scribble = (0..16).map(|i| {
+            let y = if i % 2 == 0 { 38.0 } else { 62.0 };
+            p(45.0 + 6.0 * i as f32, y)
+        });
+        let line = |kind, outline| {
+            Object::Shape(Shape {
+                kind,
+                a: p(45.0, 50.0),
+                b: p(180.0, 50.0),
+                outline,
+                width: 16.0,
+                ..Shape::default()
+            })
+        };
+        let faint = Color { a: 254, ..black };
+        for (o, hides) in [
+            (Object::Stroke(across(50.0, 16.0)), true),
+            (Object::Stroke(across(52.0, 12.0)), true),
+            (Object::Stroke(pen(scribble.collect(), 5.0)), true),
+            // One letter, dotted out.
+            (Object::Stroke(pen(vec![p(90.0, 50.0); 2], 24.0)), true),
+            (line(ShapeKind::Line, black), true),
+            (line(ShapeKind::Arrow, black), true),
+            // Through it but thin, under it, beside it, or see-through.
+            (Object::Stroke(across(50.0, 5.0)), false),
+            (Object::Stroke(across(63.0, 14.0)), false),
+            (Object::Stroke(across(80.0, 20.0)), false),
+            (
+                Object::Stroke(Stroke {
+                    color: faint,
+                    ..across(50.0, 16.0)
+                }),
+                false,
+            ),
+            (
+                Object::Stroke(Stroke {
+                    highlighter: true,
+                    ..across(50.0, 16.0)
+                }),
+                false,
+            ),
+            (line(ShapeKind::Line, faint), false),
+        ] {
+            let text = lines(&[
+                &[("secret", word), ("next", r(140.0, 40.0, 180.0, 60.0))],
+                &[("below", r(50.0, 92.0, 110.0, 112.0))],
+            ]);
+            let mut t = actions();
+            let token = t.start(picture(), &sink()).unwrap();
+            t.finish(done(token, Ok(text), Vec::new()));
+            let mut d = doc();
+            d.add(o.clone());
+            let copied = t.copy_all(&t.hidden_words(&d, origin)).unwrap();
+            assert_eq!(copied.contains("[REDACTED]"), hides, "{o:?}: {copied:?}");
+            assert_eq!(!copied.contains("secret"), hides, "{o:?}: {copied:?}");
+            assert!(copied.contains("below"), "{o:?}: {copied:?}");
+            // The straight lines run on over the next word.
+            let longer = hides && matches!(o, Object::Shape(_));
+            assert_eq!(!copied.contains("next"), longer, "{o:?}: {copied:?}");
+            // Switched off, no line hides anything.
+            t.set_pen_hides(false);
+            let copied = t.copy_all(&t.hidden_words(&d, origin)).unwrap();
+            assert_eq!(copied, "secret next\r\nbelow", "{o:?}");
+            t.set_pen_hides(true);
+            assert!(d.undo());
+            let back = t.copy_all(&t.hidden_words(&d, origin)).unwrap();
+            assert_eq!(back, "secret next\r\nbelow");
+        }
+    }
+
+    /// A line on a code hides it, however thin, unless the setting is off.
+    #[test]
+    fn a_solid_line_across_a_code_hides_it() {
+        let code = QrHit {
+            text: "https://example.com/".into(),
+            rect: r(40.0, 40.0, 144.0, 144.0).whole_pixels(),
+        };
+        let origin = Point { x: 100, y: 200 };
+        for width in [12.0, 1.0] {
+            let mut t = actions();
+            let token = t.start(picture(), &sink()).unwrap();
+            t.finish(done(token, Ok(lines(&[])), vec![code.clone()]));
+            let mut d = doc();
+            d.add(Object::Stroke(snip_draw::Stroke {
+                points: vec![PointF { x: 130.0, y: 290.0 }, PointF { x: 250.0, y: 290.0 }].into(),
+                color: snip_draw::Color {
+                    a: 255,
+                    ..snip_draw::Color::default()
+                },
+                width,
+                highlighter: false,
+            }));
+            let hidden = |t: &TextActions| qr_hidden(&code, &t.hidden_codes(&d, origin));
+            assert!(hidden(&t), "{width}");
+            t.set_pen_hides(false);
+            assert!(!hidden(&t));
         }
     }
 

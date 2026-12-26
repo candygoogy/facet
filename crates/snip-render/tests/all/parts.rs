@@ -615,6 +615,7 @@ fn with_words() -> Frame {
                     let top = 20.25 + line as f32 * 30.0;
                     Word {
                         text: "word".into(),
+                        height: None,
                         rect: snip_geometry::RectF {
                             left,
                             top,

@@ -11,7 +11,7 @@ use snip_geometry::{Point, PointF, RectF};
 use snip_render::{Chip, ControlId, ControlState};
 use snip_text::{WordIndex, select_all, select_range, text_of, word_at};
 
-use crate::text_actions::{TextActions, TextState, redacted_rects, remove_redactions_under};
+use crate::text_actions::{TextActions, TextState, remove_redactions_under};
 
 /// A window's scan of its picture; the words themselves are its [`TextActions`]'.
 #[derive(Debug, Default)]
@@ -153,18 +153,18 @@ impl ScanState {
         self.select(select_all(text))
     }
 
-    /// The selected words as text, those under a redaction of `doc` as `[REDACTED]`; `None`
+    /// The selected words as text, those `doc` hides as `[REDACTED]`; `None`
     /// with none selected.
-    pub(crate) fn selected_text(&self, text: &TextActions, doc: &Document) -> Option<String> {
+    pub(crate) fn selected_text(&self, scan: &TextActions, doc: &Document) -> Option<String> {
         let (TextState::Ready { text, .. }, Some(range), Some(origin)) =
-            (text.state(), self.selected, self.origin)
+            (scan.state(), self.selected, self.origin)
         else {
             return None;
         };
-        Some(text_of(text, range, &redacted_rects(doc, origin)))
+        Some(text_of(text, range, &scan.hidden_words(doc, origin)))
     }
 
-    /// "Copy all text": every word, those under a redaction of `doc` as `[REDACTED]`; with
+    /// "Copy all text": every word, those `doc` hides as `[REDACTED]`; with
     /// none, the scan's status instead; `None` with no scan or nothing to say.
     pub(crate) fn all_text(
         &self,
@@ -172,7 +172,7 @@ impl ScanState {
         doc: &Document,
     ) -> Option<Result<String, String>> {
         let origin = self.origin?;
-        match text.copy_all(&redacted_rects(doc, origin)) {
+        match text.copy_all(&text.hidden_words(doc, origin)) {
             Some(all) => Some(Ok(all)),
             None => text.status().map(Err),
         }

@@ -390,6 +390,7 @@ fn text_menu_items() {
 fn word(text: &str, left: f32, top: f32, w: f32, h: f32) -> Word {
     Word {
         text: text.into(),
+        height: None,
         rect: RectF {
             left,
             top,

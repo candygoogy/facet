@@ -42,7 +42,11 @@ fn recognised() -> impl Strategy<Value = Recognised> {
                                 bottom: top + 20.0,
                             };
                             x += w + gap;
-                            Word { text, rect }
+                            Word {
+                                text,
+                                rect,
+                                height: None,
+                            }
                         })
                         .collect(),
                 }

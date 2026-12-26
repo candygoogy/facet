@@ -1450,6 +1450,19 @@ fn text_summary_card_reflects_enabled_state(cx: &mut TestAppContext) {
     );
 }
 
+/// Text recognition has the switch for words under pen lines, on by default; off writes
+/// `pen_hides_words = false`, and it folds away with text recognition.
+#[gpui::test]
+fn the_pen_lines_switch_writes_pen_hides_words(cx: &mut TestAppContext) {
+    let core = FakeCore::start();
+    let (_dir, path) = scratch("pen-hides-words", None);
+    let cx = open_tall(cx, &core, &path, Page::Text);
+    click(cx, setting_selector("text.pen_hides_words"));
+    assert!(!read(&path).text.pen_hides_words);
+    click(cx, setting_selector("text.pen_hides_words"));
+    assert!(read(&path).text.pen_hides_words);
+}
+
 /// Shortcuts has a row for the colour picker's key (Win+Shift+C), its take-over switch on by
 /// default; turning it off writes `take_picker_key = false`.
 #[gpui::test]

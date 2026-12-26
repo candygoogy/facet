@@ -48,6 +48,8 @@ With **Quick mark-up** on (Ctrl+E on the capture screen), a toolbar appears besi
 
 The Blur button offers **Blur**, **Pixelate** and **Black box**. For passwords, numbers and anything that must stay secret, use the black box. Even a strong blur can leave a trace of large characters.
 
+**Scan text** replaces covered words with `[REDACTED]` when you copy text and hides the buttons for covered QR codes. By default, a solid pen line hides each word it crosses too, if it is at least about a third as thick as the text is tall, and any solid line on a QR code hides that code's buttons. To keep reading under pen lines, turn off **Hide words under pen lines** in Settings > Text recognition. Black boxes, blur and pixelation still hide words and QR codes.
+
 ### Add text
 
 In Quick mark-up or the editor, choose the **T** after Shapes, click the picture and type. In Quick mark-up you can also press **Alt**, **T**, **A** one after the other to choose the tool.
