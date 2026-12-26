@@ -12,6 +12,24 @@ How evenly the capture screen and the editor follow the pointer on a 240 Hz moni
 |---|---:|
 | **240 Hz drag & draw pacing** (`cargo xtask smooth`, 53 scenarios) | **53/53 pass** · **0 late frames after first 2** · **4.4 ms** gap p95 · **5.6 ms** input-to-screen |
 
+## 0.6.0 compared with 0.5.0
+
+Both versions measured on the same PC on the same day, alternating, with release builds at normal priority on all cores:
+
+| Metric | 0.5.0 | **0.6.0** | Change |
+|---|---:|---:|---:|
+| **Capture screen visible, warm** (median / p95, 320 runs each) | 14.41 ms / 16.93 ms | **14.09 ms** / **16.92 ms** | no clear difference |
+| **Image on clipboard, warm** (median / p95, 320 runs each) | 1.10 ms / 2.06 ms | **1.12 ms** / **2.20 ms** | no clear difference |
+| **Full screen on clipboard** (median)* | 22.8 ms | **21.9 ms** | **4%** faster |
+| **Reading a full 4K screen** (median)* | 6.5 ms | **5.1 ms** | **21%** faster |
+| **5 s recordings of a 60 fps video with lost pictures** | 6 of 8, up to 8.3% lost | **0 of 8** | |
+
+*\*On a virtual 4K, 240 Hz screen. The other rows are from the 240 Hz monitor.*
+
+The capture screen took longer in this session than in the one below, for both versions alike. Compare the versions within a table, not across tables.
+
+A minute of 60 fps video recorded with 0.6.0 lost none of 3,601 pictures in a 1920×1080 area and 20 of 3,604 on the full 4K screen.
+
 ## 0.5.0 compared with 0.4.0
 
 Both versions measured on the same PC in the same session, alternating, with release builds at normal priority on all cores (2 rounds of 30 warm runs; 2 rounds of 15 runs each for 15 s idle gap, colour picker and pin; 0 missed across all 300 runs):
