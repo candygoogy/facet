@@ -90,7 +90,7 @@ pub use controls::{
 };
 pub use controls::{
     BORDER_DIP, BORDER_FADE_MS, BORDER_REACH_PX, COUNTDOWN_DISC_DIP, COUNTDOWN_SECONDS,
-    CountdownFrame, Handover, MicMeter, PULSE_FRAME_MS, RECORD_BAR_NAME, RecMic, RecordBarState,
+    CountdownFrame, MicMeter, PULSE_FRAME_MS, RECORD_BAR_NAME, RecMic, RecordBarState,
     RecordBarView, StartBarState, border_opacity, border_rect, countdown_frame, countdown_leave,
     countdown_rect, countdown_zero, format_elapsed, meter_follow, mic_cell, mic_share,
     paint_border, paint_countdown, paint_mic_cell, paint_record_bar, paint_time_slot,

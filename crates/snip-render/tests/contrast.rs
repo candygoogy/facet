@@ -372,7 +372,6 @@ fn record_bar_follows_the_contrast_theme() {
                     focus: None,
                     motion: &Motion::SETTLED,
                     animate: false,
-                    handover: None,
                     mic_level: 0.0,
                     dot_layer: false,
                 },

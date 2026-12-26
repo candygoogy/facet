@@ -10,8 +10,7 @@
 //! another width, the right edge stays fixed and the bar's left edge moves with the slot
 //! ([`record_bar_with_slot`]): the Start bar's slot glides there as its zone is resized
 //! ([`slot_glide_share`]); the record bar, in a window of its own, changes to a second
-//! window laid out at the new width (the handover, the time gaining a digit, a pause or
-//! resume), as a window that shows is never resized. Then the
+//! window laid out at the new width (the time gaining a digit, a pause or resume), as a window that shows is never resized. Then the
 //! system sound and microphone switches; then Close and Start, or Pause, Discard and Stop:
 //! Discard where Close was and Stop where Start was, so the pointer that pressed Start
 //! rests on Stop.
@@ -28,7 +27,6 @@ use snip_geometry::{Mode, Rect, RectF, Size, dip_to_px};
 use super::capture_bar::{CANCEL_RECORDING, PAUSE_GLYPH, START_LABEL, STRIP_GAP_DIP, new_control};
 use super::chip::paint_accent_button_from;
 use super::layout::{BUTTON_DIP, Group, place_toolbar, row};
-use super::motion::shown_state;
 use super::paint::{
     BAR_RADIUS_DIP, GlyphFade, Insides, Theme, acrylic_layers, fade, glyph, labelled_fill,
     paint_bar_button, paint_bar_insides, paint_labelled_insides, theme,
@@ -579,8 +577,6 @@ pub struct RecordBarView<'a> {
     pub motion: &'a Motion,
     /// Windows' "Animation effects": off, nothing pulses or cross-fades.
     pub animate: bool,
-    /// The Start bar this bar takes over from, while it turns into this one.
-    pub handover: Option<Handover<'a>>,
     /// How far the switched-on microphone's mark reaches out with the level, 0.0 (at rest)
     /// to 1.0 ([`MicMeter::reach`]).
     pub mic_level: f32,
@@ -588,19 +584,6 @@ pub struct RecordBarView<'a> {
     /// [`crate::Target::show_dot`]), which pulses it by itself: the painting leaves it out,
     /// and the time slot needs no frames for the pulse.
     pub dot_layer: bool,
-}
-
-/// The Start bar a record bar takes over from where it was ([`start_bar`], the same place
-/// and right edge), and how far the change has got.
-#[derive(Debug, Clone, Copy)]
-pub struct Handover<'a> {
-    /// The Start bar, placed as the record bar is.
-    pub start: &'a Bar,
-    /// The record bar's share: 0.0 looks exactly like the Start bar (the record bar's first
-    /// window, until a window laid out as the record bar replaces it), 1.0 is the record
-    /// bar; between, what differs (the front slot, Close into Discard, Start's glyph and
-    /// label into Stop's) is blended.
-    pub share: f32,
 }
 
 /// Paints the record bar of `view`: its surface (acrylic layers over Windows' material for
@@ -612,10 +595,6 @@ pub struct Handover<'a> {
 /// [`time_slot_repaint_ms`] says.
 pub fn paint_record_bar(p: &mut Painter<'_>, view: &RecordBarView<'_>) {
     surface(p, view);
-    if let Some(h) = view.handover.filter(|h| h.share < 1.0) {
-        paint_handover(p, view, &h);
-        return;
-    }
     paint_insides(p, view);
 }
 
@@ -640,7 +619,6 @@ pub(crate) fn paint_record_bar_insides(
         focus: None,
         motion: &Motion::SETTLED,
         animate: false,
-        handover: None,
         mic_level: 0.0,
         dot_layer: false,
     };
@@ -743,7 +721,6 @@ pub(crate) fn paint_start_to_record_morph(
         focus: None,
         motion: &Motion::SETTLED,
         animate: false,
-        handover: None,
         mic_level: 0.0,
         dot_layer: false,
     };
@@ -864,116 +841,6 @@ fn paint_insides(p: &mut Painter<'_>, view: &RecordBarView<'_>) {
     if let Some(slot) = time_slot(bar) {
         paint_time(p, view, slot, change);
     }
-}
-
-/// The record bar of `view` while it takes over from the Start bar `h`: the cells they
-/// share (the switches, the dividers, Pause greyed) as they are; the front slot and Close
-/// into Discard cross-faded; Start into Stop with its accent fill kept, only its glyph and
-/// label cross-faded. While the slot's width glides, the Start bar's slot goes with the
-/// slot's left edge, as the record bar's does.
-fn paint_handover(p: &mut Painter<'_>, view: &RecordBarView<'_>, h: &Handover<'_>) {
-    let bar = view.bar;
-    let r = RectF::from(bar.rect);
-    let cell = |id: ControlId| {
-        bar.controls
-            .iter()
-            .find(|c| c.id == id)
-            .map(|c| RectF::from(c.rect))
-    };
-    let (Some(slot), Some(discard), Some(stop)) = (
-        cell(ControlId::RecTime),
-        cell(ControlId::RecDiscard),
-        cell(ControlId::RecStop),
-    ) else {
-        paint_insides(p, view);
-        return;
-    };
-    let front = RectF {
-        right: slot.right,
-        ..r
-    };
-    let shared = RectF {
-        left: slot.right,
-        right: discard.left,
-        ..r
-    };
-    let swap = RectF {
-        left: discard.left,
-        right: stop.left,
-        ..r
-    };
-    let button = RectF {
-        left: stop.left,
-        ..r
-    };
-    // The Start bar with its front slot's left edge on this bar's.
-    let start_slot = h
-        .start
-        .controls
-        .iter()
-        .find(|c| matches!(c.id, ControlId::RecZoneSize(_)))
-        .map(|c| c.rect.left);
-    let slot_left = bar
-        .controls
-        .iter()
-        .find(|c| c.id == ControlId::RecTime)
-        .map(|c| c.rect.left);
-    let shifted = match (start_slot, slot_left) {
-        (Some(from), Some(to)) if from != to => Some(h.start.translate(to - from, 0)),
-        _ => None,
-    };
-    let start_front = shifted.as_ref().unwrap_or(h.start);
-    let look = Insides {
-        dark: view.dark,
-        accent: view.accent,
-        focus: None,
-        motion: &Motion::SETTLED,
-        glyph_fade: None,
-        mark_reach: None,
-    };
-    let start = |which: &Bar, p: &mut Painter<'_>| paint_bar_insides(p, which, &look);
-    if h.share <= 0.0 {
-        // The very start, without layers: to the pixel the Start bar.
-        p.clip(shared, |p| paint_insides(p, view));
-        let changed = RectF {
-            left: discard.left,
-            ..r
-        };
-        p.clip(front, |p| start(start_front, p));
-        p.clip(changed, |p| start(h.start, p));
-        return;
-    }
-    p.clip(shared, |p| paint_insides(p, view));
-    for (part, from) in [(front, start_front), (swap, h.start)] {
-        p.clip(part, |p| {
-            p.opacity_within(part, 1.0 - h.share, |p| start(from, p));
-            p.opacity_within(part, h.share, |p| paint_insides(p, view));
-        });
-    }
-    // Start and Stop are one accent button: its fill stays, its glyph and label
-    // cross-fade.
-    let Some(c) = bar.controls.iter().find(|c| c.id == ControlId::RecStop) else {
-        return;
-    };
-    let scale = bar.scale_percent;
-    let from = view.motion.blend(c.id).map(|b| (b.from, b.t));
-    let state = shown_state(bar, c);
-    let start_icon = h
-        .start
-        .controls
-        .iter()
-        .find(|c| c.id == ControlId::RecStart)
-        .map_or(c.icon, |s| s.icon);
-    let fill = labelled_fill(stop, scale);
-    p.clip(button, |p| {
-        let ink = paint_accent_button_from(p, fill, from, state, view.accent, view.dark, scale);
-        p.opacity_within(button, 1.0 - h.share, |p| {
-            paint_labelled_insides(p, fill, start_icon, START_LABEL, ink, scale);
-        });
-        p.opacity_within(button, h.share, |p| {
-            paint_labelled_insides(p, fill, c.icon, STOP_LABEL, ink, scale);
-        });
-    });
 }
 
 /// Repaints only the time slot of `view` (the [`ControlId::RecTime`] rectangle, wholly
@@ -1129,9 +996,6 @@ impl MicMeter {
 /// ([`RecordBarView::dot_layer`]), or the next second of the clock or of "Paused" taking
 /// turns with it.
 pub fn time_slot_repaint_ms(view: &RecordBarView<'_>) -> u64 {
-    if view.handover.is_some_and(|h| h.share < 1.0) {
-        return NEXT_FRAME_MS;
-    }
     if view.changed && view.animate && (view.since_ms as f32) < STATE_FADE_MS {
         return NEXT_FRAME_MS;
     }
@@ -1152,12 +1016,8 @@ pub fn time_slot_repaint_ms(view: &RecordBarView<'_>) -> u64 {
 /// The recording dot of `view` as a layer of its own shows it ([`crate::Target::show_dot`]):
 /// where it is, its colours, and how opaque, pulsing from `pulse_from` (the moment
 /// `view.since_ms` counts from) while the recording runs with "Animation effects" on, held
-/// otherwise; as [`paint_record_bar`] paints it. `None` when no dot shows (paused, or the
-/// Start bar still being taken over).
+/// otherwise; as [`paint_record_bar`] paints it. `None` when no dot shows (paused).
 pub fn record_dot(view: &RecordBarView<'_>, pulse_from: Instant) -> Option<Dot> {
-    if view.handover.is_some_and(|h| h.share < 1.0) {
-        return None;
-    }
     let slot = time_slot(view.bar)?;
     let change = change_share(view);
     let paused = view.state.paused;

@@ -6,13 +6,12 @@
 #![allow(clippy::unwrap_used)]
 
 use crate::common::{changed_only_in, ids, inside, monitor, paint_offscreen, rect};
-use snip_geometry::design::motion::FAST_MS;
 use snip_geometry::{Bitmap, Mode, Point, Rect, Size};
 use snip_render::{
     BORDER_DIP, Backdrop, Backend, BarAnimations, COUNTDOWN_DISC_DIP, COUNTDOWN_SECONDS, ControlId,
-    ControlState, DotOpacity, Handover, Motion, Painter, RecMic, RecordBarState, RecordBarView,
-    Renderer, StartBarState, Surface, assert_picture, border_rect, capture_bar, countdown_frame,
-    countdown_zero, decelerate, format_elapsed, glide_slot_px, mic_cell, paint_bar, paint_bar_with,
+    ControlState, DotOpacity, Motion, Painter, RecMic, RecordBarState, RecordBarView, Renderer,
+    StartBarState, Surface, assert_picture, border_rect, capture_bar, countdown_frame,
+    countdown_zero, format_elapsed, glide_slot_px, mic_cell, paint_bar, paint_bar_with,
     paint_border, paint_countdown, paint_mic_cell, paint_record_bar, paint_time_slot, record_bar,
     record_bar_with_slot, record_dot, record_slot_px, slot_fit_key, slot_glide_share, start_bar,
     start_size, start_slot_px, time_slot_repaint_ms, tooltip_for,
@@ -434,7 +433,6 @@ fn record_view<'a>(
         focus: None,
         motion,
         animate: true,
-        handover: None,
         mic_level: 0.0,
         dot_layer: false,
     }
@@ -489,90 +487,6 @@ fn record_bar_pictures() {
             paint_record_bar(p, &record_view(&bar, s, &Motion::SETTLED, dark, *phase));
         }
     });
-}
-
-/// The record bar taking over from the Start bar at 100 %, one per row: the Start bar
-/// (painted as the record bar paints itself), the record bar's first window (the Start
-/// bar, to the pixel), then its one change of windows: the record bar at the time's width
-/// under the first window, which fades out on top on decelerate, 20 ms and 60 ms in and
-/// over at 167 ms; all during the countdown (Pause greyed on both). The right edge never
-/// moves.
-fn handover_sheet(r: &Renderer, dark: bool) -> Bitmap {
-    let row_h = 64;
-    let moments = [None, Some(0), Some(20), Some(60), Some(FAST_MS)];
-    let s = RecordBarState {
-        elapsed_ms: 0,
-        ..state(false, RecMic::Off)
-    };
-    let size = Size {
-        w: 440,
-        h: row_h as u32 * moments.len() as u32,
-    };
-    let settled = Motion::SETTLED;
-    let start_state = start_state(true, false);
-    let from = start_slot_px(start_state.size, 100);
-    let to = record_slot_px(s.elapsed_ms, s.paused, 100);
-    canvas(r, size, dark, |p| {
-        for (i, ms) in moments.iter().enumerate() {
-            let top = i as i32 * row_h;
-            let zone = rect(20, top - 400, 420, top);
-            let area = rect(0, top - 400, 440, top + row_h);
-            let start = start_bar(zone, area, 100, &start_state);
-            // As the helper has it while the recording counts down: Pause greyed.
-            let counting = |mut bar: snip_render::Bar| {
-                for c in &mut bar.controls {
-                    if c.id == ControlId::RecPause {
-                        c.state = ControlState::Disabled;
-                    }
-                }
-                bar
-            };
-            let first = counting(record_bar_with_slot(zone, area, 100, &s, from));
-            let second = counting(record_bar_with_slot(zone, area, 100, &s, to));
-            let paint = |p: &mut Painter<'_>, bar, handover| {
-                let view = RecordBarView {
-                    animate: false,
-                    handover,
-                    ..record_view(bar, &s, &settled, dark, 0)
-                };
-                paint_record_bar(p, &view);
-            };
-            let looks_like_start = Some(Handover {
-                start: &start,
-                share: 0.0,
-            });
-            match *ms {
-                None => paint(p, &start, None),
-                Some(0) => paint(p, &first, looks_like_start),
-                Some(ms) => {
-                    paint(p, &second, None);
-                    let opacity = 1.0 - decelerate(ms as f32 / FAST_MS as f32);
-                    p.opacity(opacity, |p| paint(p, &first, looks_like_start));
-                }
-            }
-        }
-    })
-}
-
-/// The record bar's first frame is the Start bar's, to the pixel: the windows hand over
-/// with nothing changing on screen. Then the Start bar fades out over the record bar.
-#[test]
-fn the_record_bar_starts_as_the_start_bar_and_cross_fades() {
-    let r = Renderer::new(Backend::Software).unwrap();
-    let sheet = handover_sheet(&r, true);
-    let row = |i: usize| {
-        let bytes = 64 * sheet.size.w as usize * 4;
-        &sheet.bgra[i * bytes..(i + 1) * bytes]
-    };
-    assert!(
-        row(0) == row(1),
-        "the change's first frame is the Start bar"
-    );
-    for i in 1..4 {
-        assert!(row(i) != row(i + 1), "no change after row {i}");
-    }
-    assert_picture("record-bar-handover-dark", &sheet);
-    assert_picture("record-bar-handover-light", &handover_sheet(&r, false));
 }
 
 /// The record bar recording with the microphone on, at 100 % and 150 %, one per row: the
