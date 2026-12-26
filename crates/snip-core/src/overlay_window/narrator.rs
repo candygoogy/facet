@@ -198,8 +198,9 @@ mod tests {
     use snip_capture::Frozen;
     use snip_geometry::{Bitmap, Layout, Monitor, MonitorId, Rect};
     use snip_render::ControlId;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN, VK_TAB};
 
-    use super::super::Overlay;
+    use super::super::{Mods, Overlay};
     use super::*;
 
     fn overlay() -> Overlay {
@@ -276,5 +277,49 @@ mod tests {
         let bar = &state.session.as_ref().unwrap().bar;
         assert!(!bar.menu_open());
         assert_eq!(bar.mode, Mode::Freeform);
+    }
+
+    #[test]
+    fn accessibility_tab_leaves_menu_and_escape_returns_to_selection() {
+        let mut overlay = overlay();
+        for key in [VK_TAB, VK_RETURN, VK_TAB] {
+            assert!(overlay.press_for_tests(key.0));
+        }
+        {
+            let state = overlay.state.borrow();
+            let s = state.session.as_ref().unwrap();
+            assert!(!s.bar.menu_open());
+            assert_eq!(
+                s.focus,
+                Some(s.bar.next_focus(Some(ControlId::ModeMenu), false))
+            );
+        }
+        assert!(overlay.press_for_tests(VK_ESCAPE.0));
+        assert!(overlay.is_open());
+        assert!(overlay.press_for_tests(VK_RETURN.0));
+        assert!(overlay.keyboard_selecting());
+    }
+
+    #[test]
+    fn accessibility_access_key_enters_flyout_and_returns_to_its_owner() {
+        let mut overlay = overlay();
+        assert!(overlay.press_for_tests(VK_RETURN.0));
+        assert!(overlay.press_for_tests(VK_RETURN.0));
+        let mut state = overlay.state.borrow_mut();
+        let alt = Mods {
+            ctrl: false,
+            shift: false,
+            alt: true,
+        };
+        for _ in 0..2 {
+            assert!(state.on_key(u16::from(b'B'), alt));
+        }
+        let s = state.session.as_ref().unwrap();
+        assert_eq!(s.flyout_focus, Some(ControlId::Swatch(0)));
+        assert_eq!(s.focus, Some(ControlId::Pen));
+        assert!(state.on_key(VK_ESCAPE.0, Mods { alt: false, ..alt }));
+        let s = state.session.as_ref().unwrap();
+        assert!(s.markup.flyout.is_none());
+        assert_eq!(s.focus, Some(ControlId::Pen));
     }
 }

@@ -113,14 +113,29 @@ impl State {
         if s.markup.flyout.is_none() {
             s.flyout_focus = None;
         }
-        if s.press.is_some() || s.bar.menu_open() || mods.ctrl {
+        if s.press.is_some() || mods.ctrl {
             return false;
+        }
+        if s.bar.menu_open() {
+            if vk != VK_TAB.0 || mods.alt {
+                return false;
+            }
+            s.focus = Some(s.bar.menu.button);
+            s.bar.close_menu();
+            self.refresh_zone();
+            // Without a markup toolbar, let the capture bar handle Tab as usual.
+            return self.toolbar_tab(mods.shift);
         }
         if s.markup.flyout.is_some() {
             return self.flyout_key(vk, mods);
         }
         if vk == VK_TAB.0 {
             return !mods.alt && self.toolbar_tab(mods.shift);
+        }
+        // Escape gives the selection its keys back from either bar.
+        if vk == VK_ESCAPE.0 && s.focus.take().is_some() {
+            self.redraw();
+            return true;
         }
         let Some(id) = s.focus.filter(|&f| on_toolbar(s, f)) else {
             return false;
@@ -136,15 +151,7 @@ impl State {
                 }
             }
             v if v == VK_UP.0 || v == VK_DOWN.0 => {}
-            v if v == VK_RETURN.0 || v == VK_SPACE.0 => {
-                self.press_toolbar(id);
-                self.focus_flyout(None);
-                self.focus_off_disabled(id);
-            }
-            v if v == VK_ESCAPE.0 => {
-                s.focus = None;
-                self.redraw();
-            }
+            v if v == VK_RETURN.0 || v == VK_SPACE.0 => self.press_toolbar(id),
             _ => return false,
         }
         true
@@ -181,6 +188,8 @@ impl State {
             Some(effect) => self.drawn(effect, true),
             None => self.activate(id),
         }
+        self.focus_flyout(None);
+        self.focus_off_disabled(id);
     }
 
     /// Alt+Down on focused toolbar button `id`: its flyout opens, the tool chosen first
@@ -198,7 +207,6 @@ impl State {
         {
             self.press_toolbar(id);
         }
-        self.focus_flyout(None);
     }
 
     /// A key with a flyout open: the arrows (not on its slider: Left and Right step that,
