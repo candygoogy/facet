@@ -10386,10 +10386,15 @@ mod tests {
         std::fs::write(&path, "[recording]\nmicrophone = false\n").unwrap();
         let mut app = headless_app(&dir);
         app.run_pending();
-        let click = mic(true);
-        for (waits, on) in [(1600, false), (0, true)] {
-            let click = if waits > 0 { click } else { mic(true) };
-            std::thread::sleep(Duration::from_millis(waits));
+        // Age the click and Core's starting timestamp together. The stale click still
+        // has to be newer than the last choice or it would be ignored for another reason.
+        let age = crate::vblank_guard::qpc_freq() * 1600 / 1000;
+        app.microphone_at -= age;
+        let mut stale = mic(true);
+        stale.microphone.as_mut().unwrap().at -= age;
+        assert!(stale.microphone.unwrap().at > app.microphone_at);
+        for on in [false, true] {
+            let click = if on { mic(true) } else { stale };
             let handle = app.handle();
             let answer = std::thread::spawn(move || {
                 crate::ipc_server::answer(&handle, snip_ipc::Request::SettingsStatus(click))
@@ -12752,16 +12757,7 @@ mod tests {
         let dir = app_test_path("tall-pin-fails");
         let _ = std::fs::remove_dir_all(&dir);
         let (mut app, _) = app_with_tall_pin(&dir);
-        let editor = Editor::open_with(
-            Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
-            None,
-            EditorOptions {
-                show: false,
-                auto_copy: false,
-                ..EditorOptions::default()
-            },
-        )
-        .unwrap();
+        let editor = hidden_editor(false);
         let mut pin = app.pin_flattens.pop().unwrap();
         pin.what = PinFlat::Large {
             editor: Some(editor.hwnd()),
@@ -13609,17 +13605,7 @@ mod tests {
         let renderer = Rc::new(Renderer::new(snip_render::Backend::Software).unwrap());
         app.renderer = Some(Rc::clone(&renderer));
         app.device_generation = renderer.generation();
-        let editor = Editor::open_with(
-            Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
-            None,
-            EditorOptions {
-                show: false,
-                auto_copy: false,
-                ..EditorOptions::default()
-            },
-        )
-        .unwrap();
-        app.editors.push(editor);
+        app.editors.push(hidden_editor(false));
 
         let device = renderer.device();
         app.delay_pending = true;
@@ -13868,16 +13854,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut app = headless_app(&dir);
         app.settings.screenshots.folder = dir.join("missing").to_string_lossy().into_owned();
-        let editor = Editor::open_with(
-            Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
-            None,
-            EditorOptions {
-                show: false,
-                auto_copy: false,
-                ..EditorOptions::default()
-            },
-        )
-        .unwrap();
+        let editor = hidden_editor(false);
         let click = |id: ControlId| {
             let r = editor.control_rect(id).unwrap();
             let (x, y) = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
@@ -13910,18 +13887,7 @@ mod tests {
         let dir = app_test_path("quit-unsaved");
         let _ = std::fs::remove_dir_all(&dir);
         let mut app = headless_app(&dir);
-        let editor = Editor::open_with(
-            Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
-            None,
-            EditorOptions {
-                show: false,
-                auto_copy: false,
-                ..EditorOptions::default()
-            },
-        )
-        .unwrap();
-        editor.mark_modified_for_tests();
-        app.editors.push(editor);
+        app.editors.push(hidden_editor(true));
         app.on_command(Command::Quit);
         assert!(app.editors[0].asking());
         assert!(
@@ -13961,7 +13927,7 @@ mod tests {
                 // A folder in the file's place.
                 std::fs::create_dir(&path).unwrap();
             }
-            let editor = quit_editor(edited);
+            let editor = hidden_editor(edited);
             let (release, gate) = mpsc::channel();
             editor.save_slowly_for_tests(&path, gate);
             if closed {
@@ -13986,8 +13952,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = headless_app(&dir);
-        app.editors.push(quit_editor(true));
-        app.editors.push(quit_editor(true));
+        app.editors.push(hidden_editor(true));
+        app.editors.push(hidden_editor(true));
         app.on_command(Command::Quit);
         assert!(app.editors[0].asking() && !app.editors[1].asking());
         // The other window is saved and closed while the first asks.
@@ -14019,8 +13985,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut app = headless_app(&dir);
-        app.editors.push(quit_editor(true));
-        app.editors.push(quit_editor(true));
+        app.editors.push(hidden_editor(true));
+        app.editors.push(hidden_editor(true));
         app.on_command(Command::Quit);
         assert!(!app.editors[1].ask_close() && app.editors[1].asking());
         app.editors[0].answer_question_for_tests(CloseChoice::Cancel);
@@ -14060,8 +14026,8 @@ mod tests {
         let path = dir.join("saved.png");
         std::fs::create_dir_all(&path).unwrap();
         let mut app = headless_app(&dir);
-        app.editors.push(quit_editor(true));
-        app.editors.push(quit_editor(false));
+        app.editors.push(hidden_editor(true));
+        app.editors.push(hidden_editor(false));
         app.on_command(Command::Quit);
         assert!(app.editors[0].asking());
         let (release, gate) = mpsc::channel();
@@ -14078,7 +14044,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn quit_editor(edited: bool) -> Editor {
+    fn hidden_editor(edited: bool) -> Editor {
         let editor = Editor::open_with(
             Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
             None,
