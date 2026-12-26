@@ -4309,12 +4309,16 @@ impl App {
         if let Some(renderer) = self.renderer.as_ref() {
             let started = Instant::now();
             renderer.trim_idle(0, true);
+            // Workaround for an Intel graphics driver timer-resolution leak (not a driver
+            // fix): release any leaked per-process tick request while nothing is active.
+            let timer_released = snip_win::release_timer_resolution();
             // The trim releases the resources the prefix paints to warm. This can
             // happen five seconds before the usual quiet period would expire.
             self.prefix_warm = PrefixWarm::default();
             info!(
                 ms = ms_since(started),
                 private_mb = idle_trim::private_mb(),
+                timer_released,
                 "renderer: idle memory given back"
             );
         }
