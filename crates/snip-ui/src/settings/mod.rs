@@ -457,7 +457,8 @@ impl Model {
         let Some(mut batch) = self.retry.take() else {
             return;
         };
-        for change in &batch {
+        for change in &mut batch {
+            change.asked_again();
             self.store.show(change);
         }
         for change in &self.queued {

@@ -304,6 +304,13 @@ pub enum Change {
 }
 
 impl Change {
+    /// The user pressed Try again: a switch click counts from now.
+    pub(crate) fn asked_again(&mut self) {
+        if let Self::Microphone(choice) | Self::SystemSound(choice) = self {
+            *choice = AudioChoice::now(choice.value);
+        }
+    }
+
     pub(crate) fn apply(&self, s: &mut Settings) {
         match self {
             Self::Other(f) => f(s),
@@ -313,7 +320,7 @@ impl Change {
     }
 }
 
-/// The last click of each switch keeps its original time through batching and retries.
+/// The last click of each switch keeps its original time through batching.
 pub(crate) fn audio_changes<'a>(changes: impl Iterator<Item = &'a Change>) -> AudioChanges {
     let mut audio = AudioChanges::default();
     for change in changes {
@@ -771,6 +778,13 @@ mod tests {
         let mut fallback = Settings::default();
         fallback.recording.microphone = true;
         let core = FakeCore::default();
+        let mut again = Change::Microphone(AudioChoice { value: true, at: 1 });
+        again.asked_again();
+        assert!(
+            audio_changes([&again].into_iter())
+                .microphone
+                .is_some_and(|c| c.value && c.at > 1)
+        );
         let first = Change::Microphone(AudioChoice::now(false));
         let second = Change::SystemSound(AudioChoice::now(true));
         let mic = AudioChoice::now(true);

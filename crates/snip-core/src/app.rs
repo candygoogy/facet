@@ -10298,7 +10298,8 @@ mod tests {
     }
 
     /// Core answers nothing while it is in a dialog. What Settings turned off meanwhile is
-    /// off after it; what it turned on, and showed as not saved, stays off.
+    /// off after it, also for a recording asked for after the click; what it turned on, and
+    /// showed as not saved, stays off.
     #[test]
     fn a_dialog_in_core_does_not_lose_a_microphone_turned_off() {
         let dir = scratch_dir("dialog-audio");
@@ -10319,9 +10320,16 @@ mod tests {
         let answer = std::thread::spawn(move || {
             crate::ipc_server::answer(&handle, snip_ipc::Request::SettingsStatus(clicks))
         });
+        std::thread::sleep(Duration::from_millis(300));
+        let (seen, recording) = mpsc::channel();
+        let asked = app
+            .handle()
+            .post(move |a| seen.send(a.recording_audio()).unwrap());
         let reply = answer.join().unwrap();
-        assert!(matches!(reply, snip_ipc::Reply::Refused { .. }));
+        assert!(asked && matches!(reply, snip_ipc::Reply::Refused { .. }));
         app.run_pending();
+        let recording = recording.recv().unwrap().unwrap();
+        assert!(!recording.microphone && !recording.system_sound);
         app.settings_writer.flush();
         let saved = snip_settings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
         for microphone in [
@@ -10331,6 +10339,37 @@ mod tests {
             assert!(!microphone);
         }
         assert!(!saved.recording.system_sound && !app.recording_audio().unwrap().system_sound);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Core gets to a click only after Settings gave up on it (2 s) and showed the switch as
+    /// off again: it stays off, and Settings hears that.
+    #[test]
+    fn a_microphone_turned_on_too_long_ago_stays_off() {
+        let dir = scratch_dir("late-audio");
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "[recording]\nmicrophone = false\n").unwrap();
+        let mut app = headless_app(&dir);
+        app.run_pending();
+        let click = mic(true);
+        for (waits, on) in [(1600, false), (0, true)] {
+            let click = if waits > 0 { click } else { mic(true) };
+            std::thread::sleep(Duration::from_millis(waits));
+            let handle = app.handle();
+            let answer = std::thread::spawn(move || {
+                crate::ipc_server::answer(&handle, snip_ipc::Request::SettingsStatus(click))
+            });
+            while !answer.is_finished() {
+                app.run_pending();
+                std::thread::yield_now();
+            }
+            let refused = matches!(answer.join().unwrap(), snip_ipc::Reply::Refused { .. });
+            assert_eq!(
+                (refused, app.recording_audio().unwrap().microphone),
+                (!on, on)
+            );
+        }
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
     }

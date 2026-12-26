@@ -251,21 +251,25 @@ pub fn answer(app: &AppHandle, request: Request) -> Reply {
             None => refused(CLOSING),
         },
         Request::SettingsStatus(audio) => {
+            // Off takes effect in its turn, before any recording asked for later, also when
+            // Core is in a dialog and nobody waits for this answer any more.
+            let off = audio.turned_off();
+            if off != Default::default() {
+                app.post(move |a| a.remember_record_sound(off));
+            }
             let Some(look) = app.reload_settings_off_thread() else {
                 return refused(CLOSING);
             };
             app.call(move |a| {
                 a.apply_reloaded_settings(look);
+                // Settings may have shown the switch as off again by now.
+                if audio.turned_on_too_long_ago() {
+                    return refused(CLOSING);
+                }
                 a.remember_record_sound(audio);
                 settings_status(a)
             })
-            .unwrap_or_else(|| {
-                // In a dialog, perhaps. Settings says so if it is still open, else nobody
-                // does: what was turned off is not recorded after that. Nothing is turned on
-                // later that Settings showed as off again.
-                app.post(move |a| a.remember_record_sound(audio.turned_off()));
-                refused(CLOSING)
-            })
+            .unwrap_or_else(|| refused(CLOSING))
         }
         Request::Status => app
             .call(|a| {

@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use snip_settings::ModeName;
+use windows::Win32::System::Performance::{QueryPerformanceCounter, QueryPerformanceFrequency};
 
 use crate::video::RecState;
 
@@ -73,6 +74,19 @@ impl AudioChanges {
             system_sound: off(self.system_sound),
         }
     }
+
+    /// Whether a switch was turned on so long ago that Settings, which waits two seconds for
+    /// the answer, may give up before it comes.
+    pub fn turned_on_too_long_ago(self) -> bool {
+        let mut second = 0;
+        // SAFETY: second is a live local; the call cannot fail since Windows XP.
+        let _ = unsafe { QueryPerformanceFrequency(&mut second) };
+        let now = AudioChoice::now(true).at;
+        [self.microphone, self.system_sound]
+            .into_iter()
+            .flatten()
+            .any(|c| c.value && now - c.at > second * 3 / 2)
+    }
 }
 
 /// A switch click. Settings can be waiting on a write or its very first reply,
@@ -91,7 +105,7 @@ impl AudioChoice {
     pub fn now(value: bool) -> Self {
         let mut at = 0;
         // SAFETY: at is a live local. On failure zero cannot beat a live choice.
-        let _ = unsafe { windows::Win32::System::Performance::QueryPerformanceCounter(&mut at) };
+        let _ = unsafe { QueryPerformanceCounter(&mut at) };
         Self { value, at }
     }
 }
