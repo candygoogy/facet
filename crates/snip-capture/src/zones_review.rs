@@ -89,6 +89,50 @@ const TAB_RECT: [i32; 4] = [400, 80, 700, 133];
 const TOOLBAR_ROW: [i32; 4] = [400, 80, 1000, 133];
 const CLOSE: [i32; 4] = [940, 90, 980, 122];
 
+#[test]
+fn a_compact_web_row_with_an_icon_and_a_link_lights_over_the_icon() {
+    let row = [200, 190, 880, 220];
+    let icon = [200, 193, 224, 217];
+    let link = [240, 191, 320, 219];
+    let strip = [200, 270, 980, 290];
+    let logo = [200, 270, 220, 290];
+    let label = [250, 272, 330, 288];
+    let page = browser(vec![g(
+        [100, 170, 1400, 340],
+        vec![
+            g(
+                row,
+                vec![leaf(IMAGE, icon), g(link, vec![leaf(LINK, link)])],
+            ),
+            // A linked logo beside a menu. The wrapper around the row is not a second row.
+            g(
+                [198, 268, 982, 292],
+                vec![g(
+                    strip,
+                    vec![
+                        g(
+                            [200, 270, 224, 290],
+                            vec![n(LINK, logo, vec![leaf(IMAGE, logo)])],
+                        ),
+                        // The two branches round outwards at their shared edge.
+                        grp([223, 270, 980, 290], vec![leaf(LINK, label)]),
+                    ],
+                )],
+            ),
+        ],
+    )]);
+    let out = misses(
+        "icon-row",
+        &page,
+        &[
+            want([210, 204], &[row], &[icon]),
+            want([266, 204], &[link], &[row]),
+            want([210, 280], &[strip], &[logo]),
+        ],
+    );
+    assert!(out.is_empty(), "\n{out}");
+}
+
 /// A column with a sticky toolbar holding a tab, and `layer` after it.
 fn column(layer: N) -> Layout {
     browser(vec![g(
