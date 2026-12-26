@@ -1187,7 +1187,7 @@ pub(crate) fn paint_strip_morph(
 /// One bar being painted.
 struct Painting<'v> {
     bar: &'v Bar,
-    t: &'static Theme,
+    t: &'v Theme,
     accent: [u8; 4],
     focus: Option<ControlId>,
     motion: &'v Motion,
@@ -1535,7 +1535,7 @@ impl Painting<'_> {
             c.id,
             ControlId::HexValue | ControlId::RgbValue | ControlId::ColorFormat
         ) {
-            self.picker_button(p, c, icon_style);
+            self.picker_button(p, c, icon_style, shown.icon);
             self.focus_ring(p, c);
             return;
         }
@@ -1730,7 +1730,13 @@ impl Painting<'_> {
     /// format's name and a chevron). A disabled value with a colour is the live one, under
     /// the pointer before a colour is fixed: its text in the secondary ink, Copy's glyph
     /// disabled. Fixing it blends them into the enabled inks, as the button's own look.
-    fn picker_button(&self, p: &mut Painter<'_>, c: &Control, icon_style: &TextStyle) {
+    fn picker_button(
+        &self,
+        p: &mut Painter<'_>,
+        c: &Control,
+        icon_style: &TextStyle,
+        icon: [u8; 4],
+    ) {
         let t = self.t;
         let r = RectF::from(c.rect);
         let label_style = TextStyle {
@@ -1743,6 +1749,9 @@ impl Painting<'_> {
         // An ink of each look, blending from the old look's as the button does.
         let blend = self.motion.blend(c.id);
         let ink_of = |disabled: [u8; 4], enabled: [u8; 4]| {
+            if t.contrast.is_some() && c.state != ControlState::Disabled {
+                return icon;
+            }
             let of = |s: ControlState| {
                 if s == ControlState::Disabled {
                     disabled
@@ -1784,7 +1793,7 @@ impl Painting<'_> {
                 size: self.px(CHEVRON_DIP),
                 ..*icon_style
             };
-            glyph(p, CHEVRON, chevron, &chevron_style, t.icon_secondary);
+            glyph(p, CHEVRON, chevron, &chevron_style, secondary_on(t, color));
             return;
         }
         let Some(ink) = self
@@ -1820,7 +1829,8 @@ impl Painting<'_> {
             ..*icon_style
         };
         let fades = &self.motion.copy_fades;
-        paint_copy_glyph(p, c, '\u{E8C8}', copy, &copy_style, color, t.success, fades);
+        let success = t.contrast.map_or(t.success, |_| color);
+        paint_copy_glyph(p, c, '\u{E8C8}', copy, &copy_style, color, success, fades);
         let mut buf = [0; 24];
         let text = ColorFormat::of(c.id)
             .unwrap_or_default()
@@ -2302,4 +2312,88 @@ pub(crate) fn paint_passing_label(
     paint_label_panel(p, r, dark, scale);
     let style = label_style(scale);
     p.text_passing(text, r, &style, t.icon);
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn accessibility_picker_uses_highlight_text_for_the_value_and_format() {
+    use crate::contrast::{DESERT, NIGHT_SKY};
+    use crate::{Backend, Renderer, color_picker_bar};
+    use snip_geometry::{Monitor, MonitorId, Size};
+
+    let m = Monitor {
+        id: MonitorId(1),
+        bounds: Rect {
+            left: 0,
+            top: 0,
+            right: 600,
+            bottom: 200,
+        },
+        hdr: false,
+        scale_percent: 100,
+    };
+    let mut bar = color_picker_bar(&m, [30, 60, 90, 255], ColorFormat::Hex, false);
+    for c in &mut bar.controls {
+        if matches!(c.id, ControlId::HexValue | ControlId::ColorFormat) {
+            c.state = ControlState::Hovered;
+        }
+    }
+    let renderer = Renderer::new(Backend::Software).unwrap();
+    let backdrop = Backdrop::new(0.0);
+    let mut missing = Vec::new();
+    for palette in [
+        NIGHT_SKY,
+        DESERT,
+        // The installed Desert, Aquatic and Dusk highlight pairs.
+        Contrast {
+            highlight_text: [227, 245, 255, 255],
+            ..DESERT
+        },
+        Contrast {
+            highlight: [222, 191, 161, 255],
+            highlight_text: [59, 45, 33, 255],
+            ..NIGHT_SKY
+        },
+        Contrast {
+            highlight: [240, 227, 142, 255],
+            highlight_text: [80, 59, 38, 255],
+            ..NIGHT_SKY
+        },
+    ] {
+        let mut target = renderer.offscreen(Size { w: 600, h: 200 }).unwrap();
+        let mut p = target.begin().unwrap();
+        p.clear(palette.window);
+        Painting {
+            bar: &bar,
+            t: &contrast_theme(palette),
+            accent: palette.highlight,
+            focus: None,
+            motion: &Motion::SETTLED,
+            backdrop: &backdrop,
+            under: None,
+            with_panel: false,
+            clusters_only: false,
+            glyph_fade: None,
+            mark_reach: None,
+        }
+        .paint(&mut p);
+        p.finish().unwrap();
+        let shown = target.read_back().unwrap();
+        for c in bar
+            .controls
+            .iter()
+            .filter(|c| c.state == ControlState::Hovered)
+        {
+            let r = c.rect;
+            let left = if c.id == ControlId::HexValue { 36 } else { 12 };
+            let ink = (r.top..r.bottom).any(|y| {
+                (r.left + left..r.right - 28)
+                    .any(|x| shown.pixel(x as u32, y as u32) == Some(palette.highlight_text))
+            });
+            if !ink {
+                missing.push((c.id, palette.highlight));
+            }
+        }
+    }
+    assert!(missing.is_empty(), "Missing HighlightText on {missing:?}");
 }
