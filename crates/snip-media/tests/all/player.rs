@@ -92,8 +92,11 @@ fn counter(device: &GraphicsDevice, texture: &ID3D11Texture2D) -> Option<u64> {
 fn next_frame(player: &mut Player) -> ID3D11Texture2D {
     let start = Instant::now();
     loop {
-        if let Some(t) = player.frame() {
-            return t.clone();
+        // On a busy PC a seek may first give a provisional frame: not the answer yet.
+        if let Some(t) = player.frame().cloned()
+            && !player.frame_is_provisional()
+        {
+            return t;
         }
         assert!(start.elapsed() < WAIT, "no frame within {WAIT:?}");
         std::thread::sleep(Duration::from_millis(1));

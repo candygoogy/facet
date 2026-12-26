@@ -794,7 +794,7 @@ fn tab_after_scrolling_away_always_shows_its_control(cx: &mut TestAppContext) {
         (Page::Recording, "recording.enabled"),
     ] {
         let core = FakeCore::start();
-        let (dir, path) = scratch("tab-beside", None);
+        let (_dir, path) = scratch("tab-beside", None);
         let (_, cx) = open(cx, &core, &path, Some(page));
         cx.update(|_, cx| cx.set_reduce_motion(true));
         cx.simulate_resize(snip_ui::main_window::min_size());
@@ -823,7 +823,6 @@ fn tab_after_scrolling_away_always_shows_its_control(cx: &mut TestAppContext) {
             upper.len() > 5 && !upper.contains('.'),
             "{page:?}: a control stayed out of sight: {moves}"
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
@@ -1558,7 +1557,7 @@ fn touchpad_leaves_the_focused_row(cx: &mut TestAppContext, reduce: bool) {
     let mut wrong = Vec::new();
     for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
         let core = FakeCore::start();
-        let (dir, path) = scratch(
+        let (_dir, path) = scratch(
             if reduce {
                 "touchpad-ring-still"
             } else {
@@ -1605,7 +1604,6 @@ fn touchpad_leaves_the_focused_row(cx: &mut TestAppContext, reduce: bool) {
         if worst > 1.0 {
             wrong.push((reduce, scale, start, before, worst));
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
     assert!(wrong.is_empty(), "the page jumped back: {wrong:?}");
 }

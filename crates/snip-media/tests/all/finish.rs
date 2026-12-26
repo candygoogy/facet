@@ -144,8 +144,16 @@ fn in_place_matches_the_copy() {
     };
     let (ka, kb) = (keys(&copied.0), keys(&finished.0));
     assert_eq!(ka.len(), kb.len());
+    // Each index rounds to its own clock, as in `assert_same_index`.
+    let slowest = [&copied.0, &finished.0]
+        .into_iter()
+        .flat_map(|p| plain_tables(p).unwrap())
+        .map(|t| t.timescale)
+        .min()
+        .unwrap();
+    let unit = 10_000_000 / Ticks::from(slowest) + 1;
     for (x, y) in ka.iter().zip(&kb) {
-        assert!((x.0 - y.0).abs() <= 1, "{x:?} {y:?}");
+        assert!((x.0 - y.0).abs() <= unit, "{x:?} {y:?}");
         assert_eq!((x.1, x.2), (y.1, y.2), "{x:?} {y:?}");
     }
     // Seeks land on the exact frame, as in the copy.
