@@ -498,7 +498,7 @@ struct Answers {
     /// The recognitions finished and not yet read ([`State::text_sink`]).
     texts: Mutex<Vec<Done>>,
     /// The saves done in the background and not yet read, oldest first, each with the
-    /// drawing it saved ([`State::drawing_key`]).
+    /// drawing it saved ([`snip_draw::Document::revision`]).
     saves: Mutex<Vec<(u64, SaveOutcome)>>,
 }
 
@@ -810,7 +810,7 @@ struct State {
     saving_to: Option<PathBuf>,
     /// The background saves whose answer is not read yet.
     saves_out: usize,
-    /// The drawing the newest background save took ([`State::drawing_key`]).
+    /// The drawing the newest background save took ([`snip_draw::Document::revision`]).
     saving_drawing: u64,
     /// The user closed the window while a save of its drawing as it is still ran: it is
     /// hidden, and closes once the file is written ([`State::finish_closing`]).
@@ -1424,11 +1424,12 @@ impl Editor {
         Ok(editor)
     }
 
-    /// Whether the drawing differs from what was last saved (or from the plain picture).
+    /// Quit must consult this editor while a save can still change its clean point,
+    /// even if Undo has taken it back to the previous one.
     pub fn is_modified(&self) -> bool {
-        self.state
-            .try_borrow()
-            .is_ok_and(|s| s.markup.doc.is_modified() || s.markup.label_modified())
+        self.state.try_borrow().is_ok_and(|s| {
+            s.saves_out != 0 || s.markup.doc.is_modified() || s.markup.label_modified()
+        })
     }
 
     /// Brings the window forward and asks to close it, as its close button does: with
@@ -4770,6 +4771,9 @@ impl State {
         }
         let all = self.read_saves();
         // None runs any more, also when one ended without an answer.
+        if self.saves_out != 0 {
+            self.markup.doc.mark_saved_revision(None);
+        }
         (self.saving_to, self.saves_out) = (None, 0);
         all
     }
@@ -4826,7 +4830,7 @@ impl State {
             return false;
         };
         let (folder, name) = (folder.to_path_buf(), name.to_string_lossy().into_owned());
-        let drawing = self.drawing_key();
+        let drawing = self.markup.doc.revision();
         if how == Saving::Background {
             let answers = Arc::clone(&self.answers);
             let hwnd = self.hwnd.0 as isize;
@@ -4895,32 +4899,14 @@ impl State {
         self.saved(drawing, outcome)
     }
 
-    /// A number naming the drawing's content: each object (by its stamp, which names its
-    /// content) in order, and the crop.
-    fn drawing_key(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        for (id, stamp, _) in self.markup.doc.stamped() {
-            (id, stamp).hash(&mut h);
-        }
-        self.markup
-            .doc
-            .crop()
-            .map(|r| (r.left, r.top, r.right, r.bottom))
-            .hash(&mut h);
-        h.finish()
-    }
-
-    /// A save's answer: "File saved", the window's file and title, and the drawing marked
-    /// saved if it is still `drawing`, the one the save took; or the failure's toast.
+    /// A successful write moves the clean point to its own revision, wherever
+    /// Undo or Redo took the drawing while it ran. A failure leaves it alone.
     fn saved(&mut self, drawing: u64, outcome: SaveOutcome) -> bool {
         match outcome {
             SaveOutcome::Saved(saved) => {
                 info!("editor: saved");
                 self.show_toast(ToastKind::Done, "File saved".into());
-                if self.drawing_key() == drawing {
-                    self.markup.doc.mark_saved();
-                }
+                self.markup.doc.mark_saved_revision(Some(drawing));
                 self.file = Some(saved);
                 let title = HSTRING::from(window_title(self.file.as_deref()));
                 // SAFETY: our window; the string lives through the call.
@@ -4977,7 +4963,10 @@ impl State {
     /// whether it did.
     fn close_after_save(&mut self) -> bool {
         let running = self.save_running.as_ref().is_some_and(|t| !t.is_finished());
-        if !running || self.markup.label_modified() || self.drawing_key() != self.saving_drawing {
+        if !running
+            || self.markup.label_modified()
+            || self.markup.doc.revision() != self.saving_drawing
+        {
             return false;
         }
         // SAFETY: our window, on its thread; closing it ends the timer.
@@ -7867,6 +7856,64 @@ mod tests {
         assert!(e.is_modified(), "changed after the save took it");
         drop(e);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undo_during_save_moves_the_clean_point_to_the_drawing_written() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-save-undo-{}", std::process::id()));
+        for save_as in [false, true] {
+            let e = plain_editor(Some(dir.join("first.png")), false);
+            e.mark_modified_for_tests();
+            let (release, gate) = std::sync::mpsc::channel();
+            {
+                let mut s = e.state.borrow_mut();
+                assert!(s.save_over_file(Saving::Wait));
+                assert!(s.markup.doc.clear());
+                s.save_gate = Some(gate);
+                let to = dir.join(if save_as { "second.png" } else { "first.png" });
+                assert!(s.save_to(to, ImageFormat::Png, Saving::Background));
+                assert!(s.markup.doc.undo());
+            }
+            let pending = e.is_modified();
+            release.send(()).unwrap();
+            assert!(e.state.borrow_mut().finish_saves());
+            assert!(e.is_modified(), "the file no longer contains the redaction");
+            assert!(
+                pending,
+                "Quit must consult the editor before the answer too"
+            );
+            assert!(e.state.borrow_mut().markup.doc.redo());
+            assert!(!e.is_modified(), "the removal is what was written");
+            assert!(e.state.borrow_mut().markup.doc.undo());
+            e.state.borrow_mut().close_asked();
+            assert!(e.is_open() && e.asking());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_answer_cannot_mark_a_new_branch_at_the_same_depth_clean() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-save-branch-{}", std::process::id()));
+        let e = plain_editor(Some(dir.join("picture.png")), false);
+        e.mark_modified_for_tests();
+        let mut s = e.state.borrow_mut();
+        assert!(s.save_over_file(Saving::Wait));
+        let (release, gate) = std::sync::mpsc::channel();
+        assert!(s.markup.doc.clear());
+        s.save_gate = Some(gate);
+        assert!(s.save_over_file(Saving::Background));
+        assert!(s.markup.doc.undo());
+        assert!(s.markup.doc.set_crop(Some(rect(5, 5, 80, 80))));
+        release.send(()).unwrap();
+        assert!(s.finish_saves());
+        assert!(s.markup.doc.is_modified());
+        assert!(s.markup.doc.undo());
+        assert!(s.markup.doc.is_modified(), "the old clean point is gone");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Saves of one window are written in the order they were asked for: an earlier, slower
