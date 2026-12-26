@@ -14,7 +14,7 @@ pub use frame::{
     CoreProtocol, IpcError, MAX_FRAME, Protocol, VideoProtocol, decode_reply, decode_request,
     encode_reply, encode_request, read_frame,
 };
-pub use message::{Always, RecordingAudio, Reply, Request};
+pub use message::{Always, AudioChoice, RecordingAudio, Reply, Request};
 pub use pipe::{
     MAX_CONNECTIONS, REQUEST_TIME, Server, data_dir_instance, own_session_and_user, pipe_name,
     send, send_as, send_as_with, send_command, send_with, session_pipe_name, ui_instance,

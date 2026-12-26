@@ -45,9 +45,9 @@ pub enum Request {
     /// explicitly written by Settings can supersede an unsaved overlay choice.
     SettingsStatus {
         /// Microphone choice just saved, if any.
-        microphone: Option<bool>,
+        microphone: Option<AudioChoice>,
         /// System sound choice just saved, if any.
-        system_sound: Option<bool>,
+        system_sound: Option<AudioChoice>,
     },
     /// Show one plain notification if Windows has never had one from Facet, so Windows
     /// lists Facet in its notification settings; answered `Ok` once it is handed to
@@ -60,10 +60,22 @@ pub enum Request {
     },
 }
 
+/// A Settings click and the Core state displayed when it was made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AudioChoice {
+    /// The new position of the switch.
+    pub value: bool,
+    /// Absent when the switch showed only the file, before Core answered.
+    pub revision: Option<u64>,
+}
+
 /// The defaults Core would use for the next recording.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RecordingAudio {
+    /// Changes with each overlay audio choice and on a new run of Core.
+    pub revision: u64,
     /// Record the microphone.
     pub microphone: bool,
     /// Record system audio.

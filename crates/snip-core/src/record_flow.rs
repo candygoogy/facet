@@ -2301,7 +2301,7 @@ pub(crate) mod tests {
     }
 
     /// Only the simulated helper sees the job. No desktop or audio capture.
-    pub(crate) fn next_job_audio(settings: &Settings, data: &Path) -> snip_ipc::RecordingAudio {
+    pub(crate) fn next_job_audio(settings: &Settings, data: &Path) -> (bool, bool) {
         let mut a = Ahead::new("settings-audio");
         let mut settings = settings.clone();
         settings.recording.auto_save = false;
@@ -2310,10 +2310,7 @@ pub(crate) mod tests {
             panic!("no job sent");
         };
         let _ = a.recorder.on_state(RecState::Discarded);
-        snip_ipc::RecordingAudio {
-            microphone: job.microphone,
-            system_sound: job.system_sound,
-        }
+        (job.microphone, job.system_sound)
     }
 
     impl Ahead {

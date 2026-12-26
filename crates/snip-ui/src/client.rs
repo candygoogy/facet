@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use snip_ipc::{IpcError, Reply, Request};
+use snip_ipc::{AudioChoice, IpcError, RecordingAudio, Reply, Request};
 use snip_settings::{Edit, Settings, WriteError, edits_between, write_values};
 use tracing::{info, warn};
 
@@ -290,17 +290,41 @@ pub enum Change {
     /// An ordinary setting.
     Other(Arc<dyn Fn(&mut Settings) + Send + Sync>),
     /// An explicit setting, even when the file holds a wrong value or a refused choice.
-    Microphone(bool),
+    Microphone(AudioChoice),
     /// Record the PC's sound.
-    SystemSound(bool),
+    SystemSound(AudioChoice),
 }
 
 impl Change {
     pub(crate) fn apply(&self, s: &mut Settings) {
         match self {
             Self::Other(f) => f(s),
-            Self::Microphone(v) => s.recording.microphone = *v,
-            Self::SystemSound(v) => s.recording.system_sound = *v,
+            Self::Microphone(choice) => s.recording.microphone = choice.value,
+            Self::SystemSound(choice) => s.recording.system_sound = choice.value,
+        }
+    }
+}
+
+/// A pending click keeps the revision of its own switch, even when the other
+/// switch has already refreshed from Core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ShownAudio {
+    pub microphone: AudioChoice,
+    pub system_sound: AudioChoice,
+}
+
+impl From<RecordingAudio> for ShownAudio {
+    fn from(audio: RecordingAudio) -> Self {
+        let revision = Some(audio.revision);
+        Self {
+            microphone: AudioChoice {
+                value: audio.microphone,
+                revision,
+            },
+            system_sound: AudioChoice {
+                value: audio.system_sound,
+                revision,
+            },
         }
     }
 }
@@ -308,8 +332,8 @@ impl Change {
 /// The audio switches explicitly chosen in one batch.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub struct AudioChanges {
-    microphone: Option<bool>,
-    system_sound: Option<bool>,
+    microphone: Option<AudioChoice>,
+    system_sound: Option<AudioChoice>,
 }
 
 impl AudioChanges {
@@ -321,8 +345,8 @@ impl AudioChanges {
         }
     }
 
-    pub(crate) fn over(self, base: snip_ipc::RecordingAudio) -> snip_ipc::RecordingAudio {
-        snip_ipc::RecordingAudio {
+    pub(crate) fn over(self, base: ShownAudio) -> ShownAudio {
+        ShownAudio {
             microphone: self.microphone.unwrap_or(base.microphone),
             system_sound: self.system_sound.unwrap_or(base.system_sound),
         }
@@ -570,7 +594,7 @@ fn change_file(
             old.recording.system_sound,
         ),
     ] {
-        if choice == Some(before) {
+        if choice.is_some_and(|c| c.value == before) {
             edits.push(Edit::Set {
                 section: "recording",
                 key,
@@ -722,8 +746,15 @@ mod tests {
         store.reload();
         assert!(store.get().recording.microphone);
         assert!(!store.get().recording.system_sound);
-        let (written, wrote) =
-            write_changes(&path, &[Change::Microphone(false)], store.saved().clone()).unwrap();
+        let (written, wrote) = write_changes(
+            &path,
+            &[Change::Microphone(AudioChoice {
+                value: false,
+                revision: None,
+            })],
+            store.saved().clone(),
+        )
+        .unwrap();
         assert!(wrote && !written.recording.microphone);
         assert!(
             snip_settings::read(&std::fs::read_to_string(&path).unwrap())

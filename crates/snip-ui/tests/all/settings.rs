@@ -52,6 +52,7 @@ impl FakeCore {
         let server = Server::listen(&pipe, move |r| match r {
             Request::Status => Reply::Status {
                 audio: Some(snip_ipc::RecordingAudio {
+                    revision: 1,
                     microphone: false,
                     system_sound: true,
                 }),
