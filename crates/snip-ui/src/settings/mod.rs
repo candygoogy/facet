@@ -36,8 +36,10 @@ use snip_win::RegistryStore;
 use tracing::warn;
 
 use crate::Page;
-use crate::client::{Change, CoreLink, SettingsStore, unknown_folder, write_changes};
-use crate::home::{pause_shortcuts, reach};
+use crate::client::{
+    AudioChanges, Change, CoreLink, SettingsStatus, SettingsStore, unknown_folder, write_changes,
+};
+use crate::home::pause_shortcuts;
 use crate::theme::{TypeRamp as _, palette};
 use crate::widgets::card::{CARD_GAP, SettingsCard};
 use crate::widgets::controls::{PushButton, Toggle};
@@ -213,6 +215,16 @@ type RecordKeyCache = RefCell<
 pub(crate) struct Model {
     store: SettingsStore,
     core: Arc<dyn CoreLink>,
+    /// Confirmed by Core, never inferred from a missing or invalid file value.
+    audio: Option<snip_ipc::RecordingAudio>,
+    audio_request: u64,
+    #[cfg(test)]
+    held_replies: Option<Vec<(u64, Option<SettingsStatus>)>>,
+    /// Saved clicks still awaiting confirmation. A newer refresh carries them too.
+    confirming_audio: Option<AudioChanges>,
+    /// A reply explicitly lacked audio. Before any reply or when offline, use the file.
+    audio_unavailable: bool,
+    recording_page: bool,
     /// Core's shortcuts are paused, as Core last said (or as just asked); `None` until it
     /// answers.
     paused: Option<bool>,
@@ -280,10 +292,17 @@ pub(crate) struct Model {
 }
 
 impl Model {
-    fn new(core: Arc<dyn CoreLink>, store: SettingsStore) -> Model {
+    pub(crate) fn new(core: Arc<dyn CoreLink>, store: SettingsStore) -> Model {
         Model {
             store,
             core,
+            audio: None,
+            audio_request: 0,
+            #[cfg(test)]
+            held_replies: None,
+            confirming_audio: None,
+            audio_unavailable: false,
+            recording_page: false,
             paused: None,
             answered: false,
             core_down: false,
@@ -332,8 +351,11 @@ impl Model {
         f: impl Fn(&mut Settings) + Send + Sync + 'static,
         cx: &mut Context<Self>,
     ) {
-        let change: Change = Arc::new(f);
-        self.store.show(&*change);
+        self.queue(Change::Other(Arc::new(f)), cx);
+    }
+
+    fn queue(&mut self, change: Change, cx: &mut Context<Self>) {
+        self.store.show(&change);
         self.queued.push(change);
         self.write_queued(cx);
         cx.notify();
@@ -353,12 +375,19 @@ impl Model {
         let batch = std::mem::take(&mut self.queued);
         self.writing = Some(batch.clone());
         let fallback = self.store.saved().clone();
-        cx.spawn(async move |model, cx| {
+        // Keep the queue alive even if its window closes during this write.
+        let model = cx.entity();
+        crate::app::write_started(cx);
+        cx.spawn(async move |_, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move { write_changes(&path, &batch, fallback) })
                 .await;
-            let _ = model.update(cx, |m, cx| m.written(result, cx));
+            model.update(cx, |m, cx| {
+                let saved = result.is_ok();
+                m.written(result, cx);
+                crate::app::write_finished(saved, cx);
+            });
         })
         .detach();
     }
@@ -376,11 +405,13 @@ impl Model {
                 self.store.settle(Some(settings), &self.queued);
                 self.problem = None;
                 self.retry = None;
-                self.status_after_change(wrote, cx);
+                let audio = AudioChanges::in_batch(batch.as_deref().unwrap_or_default());
+                self.request_status(false, wrote, audio, cx);
             }
             Err(e) => {
                 self.store.settle(None, &self.queued);
                 self.not_written(&e, batch);
+                self.ask_status(false, cx);
             }
         }
         self.write_queued(cx);
@@ -403,10 +434,10 @@ impl Model {
             return;
         };
         for change in &batch {
-            self.store.show(&**change);
+            self.store.show(change);
         }
         for change in &self.queued {
-            self.store.show(&**change);
+            self.store.show(change);
         }
         batch.append(&mut self.queued);
         self.queued = batch;
@@ -414,72 +445,138 @@ impl Model {
         cx.notify();
     }
 
-    /// Tells Core the settings changed (once, only when the write actually modified the file)
-    /// and asks its state after, off the UI thread on GPUI's background pool (no extra OS
-    /// thread spawn or redundant `SettingsChanged` pipe round-trip).
-    fn status_after_change(&mut self, notify_core: bool, cx: &mut Context<Self>) {
-        let core = Arc::clone(&self.core);
-        cx.spawn(async move |model, cx| {
-            let status = cx
-                .background_executor()
-                .spawn(async move {
-                    if notify_core {
-                        let _ = core.send(Request::SettingsChanged);
-                    }
-                    core.status()
-                })
-                .await;
-            let _ = model.update(cx, |m, cx| m.show_status(status, cx));
-        })
-        .detach();
-    }
-
     /// Reads the settings file again; the changes still on their way show on top.
     fn reload(&mut self, cx: &mut Context<Self>) {
         let before = self.store.get().clone();
         self.store.reload();
         for change in self.writing.iter().flatten().chain(&self.queued) {
-            self.store.show(&**change);
+            self.store.show(change);
         }
         if *self.store.get() != before {
             cx.notify();
         }
     }
 
-    /// Asks Core's state; `start` starts Core first if it does not answer.
+    fn receive_status(
+        &mut self,
+        request: u64,
+        status: Option<SettingsStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(test)]
+        if let Some(held) = &mut self.held_replies {
+            held.push((request, status));
+            return;
+        }
+        if request != self.audio_request {
+            return;
+        }
+        let before = self.shown_audio();
+        self.confirming_audio = None;
+        let deferred = status.as_ref().is_some_and(|s| s.deferred);
+        let reply = status.map(|s| s.reply);
+        self.audio = match &reply {
+            Some(Reply::Status { audio, .. }) => *audio,
+            _ => None,
+        };
+        self.audio_unavailable = reply.is_some() && self.audio.is_none();
+        if self.shown_audio() != before {
+            cx.notify();
+        }
+        self.show_status(reply, cx);
+
+        if deferred && self.recording_page {
+            cx.spawn(async move |model, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let _ = model.update(cx, |m, cx| {
+                    if m.recording_page && request == m.audio_request {
+                        m.ask_status(false, cx);
+                    }
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Keep a stable switch throughout reads and writes. Overlay only the keys
+    /// actually clicked, since the other live value may differ from the file.
+    fn shown_audio(&self) -> Option<snip_ipc::RecordingAudio> {
+        if self.audio_unavailable {
+            return None;
+        }
+        if let Some(live) = self.confirmed_audio() {
+            return Some(live);
+        }
+        let file = &self.settings().recording;
+        let base = self.audio.unwrap_or(snip_ipc::RecordingAudio {
+            microphone: file.microphone,
+            system_sound: file.system_sound,
+        });
+        let changes = self
+            .confirming_audio
+            .unwrap_or_default()
+            .then(AudioChanges::in_batch(
+                self.writing.as_deref().unwrap_or_default(),
+            ))
+            .then(AudioChanges::in_batch(&self.queued));
+        Some(changes.over(base))
+    }
+
+    fn confirmed_audio(&self) -> Option<snip_ipc::RecordingAudio> {
+        let mut pending = self.writing.iter().flatten().chain(&self.queued);
+        if self.confirming_audio.is_some() || pending.any(|c| !matches!(c, Change::Other(_))) {
+            return None;
+        }
+        self.audio
+    }
+
     fn ask_status(&mut self, start: bool, cx: &mut Context<Self>) {
+        self.request_status(start, false, AudioChanges::default(), cx);
+    }
+
+    /// Refresh off the UI thread, keeping the previous answer usable until a new
+    /// one arrives. Only the newest request can settle a pending switch.
+    fn request_status(
+        &mut self,
+        start: bool,
+        changed: bool,
+        changes: AudioChanges,
+        cx: &mut Context<Self>,
+    ) {
+        self.audio_request += 1;
+        let request = self.audio_request;
+        let audio = self.confirming_audio.unwrap_or_default().then(changes);
+        self.confirming_audio = (audio != AudioChanges::default()).then_some(audio);
         let core = Arc::clone(&self.core);
         cx.spawn(async move |model, cx| {
             let status = cx
                 .background_executor()
-                .spawn(async move { if start { reach(&*core) } else { core.status() } })
+                .spawn(async move {
+                    let ask = || core.settings_status(audio, changed);
+                    ask().or_else(|| (start && core.start_if_needed()).then(ask).flatten())
+                })
                 .await;
-            let _ = model.update(cx, |m, cx| m.show_status(status, cx));
+            let _ = model.update(cx, |m, cx| {
+                if start && m.starting {
+                    m.starting = false;
+                    cx.notify();
+                }
+                m.receive_status(request, status, cx);
+            });
         })
         .detach();
     }
 
-    /// General's Try again: starts Core (its button says "Starting…" meanwhile), then shows
-    /// its state.
+    /// General's Try again: starts Core (its button says "Starting…" meanwhile).
     pub(super) fn start_core(&mut self, cx: &mut Context<Self>) {
         if self.starting {
             return;
         }
         self.starting = true;
         cx.notify();
-        let core = Arc::clone(&self.core);
-        cx.spawn(async move |model, cx| {
-            let status = cx
-                .background_executor()
-                .spawn(async move { reach(&*core) })
-                .await;
-            let _ = model.update(cx, |m, cx| {
-                m.starting = false;
-                m.show_status(status, cx);
-                cx.notify();
-            });
-        })
-        .detach();
+        self.ask_status(true, cx);
     }
 
     fn show_status(&mut self, status: Option<Reply>, cx: &mut Context<Self>) {
@@ -864,6 +961,7 @@ impl SettingsWindow {
         });
         model.update(cx, |m, cx| {
             if shown {
+                m.recording_page = page == Some(Page::Recording);
                 m.ask_status(true, cx);
                 m.check_notified(cx);
             }
@@ -923,6 +1021,7 @@ impl SettingsWindow {
         let first = !std::mem::replace(&mut self.asked, true);
         self.model.update(cx, |m, cx| {
             m.reload(cx);
+            m.recording_page = shown_pages().nth(self.page_ix) == Some(Page::Recording);
             m.ask_status(first, cx);
             m.check_notified(cx);
         });
@@ -977,7 +1076,10 @@ impl SettingsWindow {
         self.shown = false;
         let now = cx.background_executor().now();
         self.rise = (self.rise_at(now), None);
-        self.model.update(cx, |m, cx| m.stop_recording(cx));
+        self.model.update(cx, |m, cx| {
+            m.recording_page = false;
+            m.stop_recording(cx);
+        });
     }
 
     /// A shortcut is being recorded (the recorder has the keyboard, Esc included).
@@ -1017,7 +1119,13 @@ impl SettingsWindow {
             self.page_switches += 1;
             self.page_scroll.set_offset(gpui::point(px(0.0), top));
             // A shortcut being recorded belongs to the page left (an open menu goes with it).
-            self.model.update(cx, |m, cx| m.stop_recording(cx));
+            self.model.update(cx, |m, cx| {
+                m.stop_recording(cx);
+                m.recording_page = self.shown && shown_pages().nth(ix) == Some(Page::Recording);
+                if m.recording_page {
+                    m.ask_status(false, cx);
+                }
+            });
         }
         cx.notify();
     }
@@ -1419,6 +1527,218 @@ fn switch_opt(
     match disabled {
         Some(d) => toggle.disabled(d),
         None => toggle,
+    }
+}
+
+#[test]
+fn confirmed_audio_never_guesses_or_shows_a_write_not_applied_yet() {
+    let core = crate::client::CoreClient::on_pipe("unused".into());
+    let store = SettingsStore::open(None, Box::new(core));
+    let core = Arc::new(crate::client::CoreClient::on_pipe("unused".into()));
+    let mut model = Model::new(core, store);
+    assert_eq!(model.confirmed_audio(), None);
+    let live = snip_ipc::RecordingAudio {
+        microphone: true,
+        system_sound: false,
+    };
+    model.audio = Some(live);
+    assert!(!model.settings().recording.microphone);
+    assert_eq!(model.confirmed_audio(), Some(live));
+    model.confirming_audio = Some(AudioChanges::default());
+    assert_eq!(model.confirmed_audio(), None);
+    model.confirming_audio = None;
+    model.queued.push(Change::Microphone(false));
+    assert_eq!(model.confirmed_audio(), None);
+    let shown = snip_ipc::RecordingAudio {
+        microphone: false,
+        system_sound: false,
+    };
+    assert_eq!(
+        model.shown_audio(),
+        Some(shown),
+        "the other live switch stays put"
+    );
+    model.writing = Some(std::mem::take(&mut model.queued));
+    assert_eq!(model.confirmed_audio(), None);
+    assert_eq!(model.shown_audio(), Some(shown));
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod audio_tests {
+    use super::*;
+    use gpui::{Modifiers, TestAppContext, VisualTestContext, size};
+    use snip_ipc::{IpcError, RecordingAudio};
+
+    struct Fake;
+
+    impl crate::client::Tell for Fake {
+        fn tell(&self, _: Request) {}
+    }
+
+    impl CoreLink for Fake {
+        fn send(&self, _: Request) -> Result<Reply, IpcError> {
+            Ok(Reply::Status {
+                audio: Some(RecordingAudio {
+                    microphone: false,
+                    system_sound: true,
+                }),
+                paused: false,
+                recording: false,
+                hook_alive: true,
+                version: "test".into(),
+                always: Always::Off,
+                failed_shortcuts: vec![],
+                first_run_done: true,
+            })
+        }
+
+        fn start_if_needed(&self) -> bool {
+            false
+        }
+    }
+
+    fn open<'a>(
+        cx: &'a mut TestAppContext,
+        tag: &str,
+    ) -> (Entity<Model>, std::path::PathBuf, &'a mut VisualTestContext) {
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join(format!("audio-{tag}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("settings.toml");
+        std::fs::write(&file, "[recording]\nmicrophone = true\n").unwrap();
+        let store = SettingsStore::open(Some(file), Box::new(Fake));
+        // Use the prebuilt view so registry and keyboard checks never start.
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            SettingsWindow::new_hidden(Arc::new(Fake), store, Some(Page::Recording), window, cx)
+        });
+        cx.simulate_resize(size(px(1000.), px(1400.)));
+        let model = cx.read(|cx| view.read(cx).model.clone());
+        (model, dir, cx)
+    }
+
+    fn frame(cx: &mut VisualTestContext, ms: u64) -> f32 {
+        cx.executor().advance_clock(Duration::from_millis(ms));
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(
+            cx.debug_bounds("setting-recording.system_sound").is_some(),
+            "system audio disappeared"
+        );
+        let track = cx
+            .debug_bounds("setting-recording.microphone")
+            .expect("microphone disappeared");
+        let knob = cx
+            .debug_bounds("setting-recording.microphone.knob")
+            .expect("knob disappeared");
+        f32::from(knob.center().x - track.center().x)
+    }
+
+    #[gpui::test]
+    fn audio_switches_use_the_file_offline_and_retry_only_deferred_status(cx: &mut TestAppContext) {
+        let (model, dir, cx) = open(cx, "fallback");
+        model.update(cx, |m, cx| {
+            m.recording_page = true;
+            m.held_replies = Some(vec![]);
+            m.ask_status(false, cx);
+        });
+        assert!(frame(cx, 0) > 0., "the file supplies the first frame");
+        release(&model, cx);
+        frame(cx, 0);
+        assert!(frame(cx, 400) < 0., "Core overrides the file");
+        model.update(cx, |m, cx| m.receive_status(m.audio_request, None, cx));
+        frame(cx, 0);
+        assert!(frame(cx, 400) > 0., "no answer returns to the file");
+
+        let unknown = |deferred| {
+            let mut reply = Fake.status().unwrap();
+            if let Reply::Status { audio, .. } = &mut reply {
+                *audio = None;
+            }
+            Some(SettingsStatus { reply, deferred })
+        };
+        for deferred in [false, true] {
+            model.update(cx, |m, cx| {
+                m.receive_status(m.audio_request, unknown(deferred), cx)
+            });
+            assert!(cx.read(|cx| model.read(cx).shown_audio().is_none()));
+            cx.run_until_parked();
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+            assert_eq!(
+                cx.read(|cx| model.read(cx).shown_audio().is_some()),
+                deferred
+            );
+        }
+        assert!(frame(cx, 0) < 0.);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn audio_switches_stay_put_through_activation(cx: &mut TestAppContext) {
+        let (model, dir, cx) = open(cx, "activate");
+        model.update(cx, |m, cx| m.ask_status(false, cx));
+        frame(cx, 0);
+        let before = frame(cx, 400);
+        assert!(before < 0.);
+        model.update(cx, |m, cx| {
+            m.held_replies = Some(vec![]);
+            m.reload(cx);
+            m.ask_status(false, cx);
+        });
+        for _ in 0..8 {
+            assert_eq!(frame(cx, 16), before);
+        }
+        release(&model, cx);
+        assert_eq!(frame(cx, 16), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn release(model: &Entity<Model>, cx: &mut VisualTestContext) {
+        model.update(cx, |m, cx| {
+            let held = m.held_replies.take().unwrap();
+            assert_eq!(held.len(), 1);
+            for (id, reply) in held {
+                m.receive_status(id, reply, cx);
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn audio_switches_animate_the_click_then_the_slow_reply(cx: &mut TestAppContext) {
+        let (model, dir, cx) = open(cx, "click");
+        model.update(cx, |m, cx| m.ask_status(false, cx));
+        frame(cx, 0);
+        let off = frame(cx, 400);
+        assert!(off < 0.);
+        model.update(cx, |m, _| m.held_replies = Some(vec![]));
+        let at = cx
+            .debug_bounds("setting-recording.microphone")
+            .unwrap()
+            .center();
+        cx.simulate_click(at, Modifiers::default());
+        frame(cx, 0);
+        let moving = frame(cx, 16);
+        let mut on = moving;
+        for _ in 0..16 {
+            on = frame(cx, 16);
+        }
+        assert!(
+            off < moving && moving < on && on > 0.,
+            "{off} -> {moving} -> {on}"
+        );
+        release(&model, cx);
+        frame(cx, 0);
+        let back = frame(cx, 16);
+        assert!(off < back && back < on);
+        assert!(frame(cx, 400) < 0.);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

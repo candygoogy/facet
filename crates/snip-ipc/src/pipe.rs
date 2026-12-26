@@ -1522,6 +1522,7 @@ mod tests {
 
         let big_payload = "x".repeat(2048);
         let reply = Reply::Status {
+            audio: None,
             paused: false,
             recording: false,
             hook_alive: true,
@@ -1595,6 +1596,7 @@ mod tests {
 
     fn status() -> Reply {
         Reply::Status {
+            audio: None,
             paused: false,
             recording: false,
             hook_alive: true,

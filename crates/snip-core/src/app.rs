@@ -39,6 +39,7 @@ use snip_capture::{
 };
 use snip_draw::Document;
 use snip_geometry::{Bitmap, Layout, Mode, Point, Rect, Region};
+use snip_output::save::Replacement;
 use snip_output::{Kind, LocalTime, SaveOutcome, file_name};
 use snip_render::window::transient::{HostSlot, primary_work_area};
 use snip_render::window::{ShowSteps, StagedToast, Toast};
@@ -1141,7 +1142,7 @@ enum SaveTarget {
     /// In `folder`, under `name` or the first free numbered form of it.
     Auto { folder: PathBuf, name: String },
     /// Exactly here, replacing a file (the Save as dialog asked first).
-    Exact(PathBuf),
+    Exact(Replacement),
 }
 
 struct SaveJob {
@@ -1377,21 +1378,12 @@ fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> Save
     };
     // Save as replaces the file the user chose (its dialog asked); an automatic save never
     // replaces one: it takes the next free name, also when another save is just taking one.
-    let path = match &job.target {
+    match &job.target {
         SaveTarget::Auto { folder, name } => {
-            return snip_output::save_encoded(&bytes, folder, name, format);
+            snip_output::save_encoded(&bytes, folder, name, format)
         }
-        SaveTarget::Exact(path) => path,
-    };
-    let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
-        return SaveOutcome::NeedsOtherFolder {
-            reason: format!("{} is not a file path", path.display()),
-            stage: snip_output::SaveStage::Folder,
-            code: None,
-            kind: SaveFailure::Other,
-        };
-    };
-    snip_output::save_encoded_replacing(&bytes, folder, &name.to_string_lossy(), format)
+        SaveTarget::Exact(request) => request.write(&bytes, format),
+    }
 }
 
 /// The auto-save of pinned capture `capture`, into `folder` as `name`: a PNG save makes
@@ -2710,6 +2702,7 @@ impl App {
         };
 
         let AtStart {
+            baseline,
             settings,
             first_run_done,
             last_tool,
@@ -2778,6 +2771,9 @@ impl App {
         let settings_writer = snip_settings::Writer::start(settings_path.clone(), move || {
             mb.send(Event::Call(Box::new(App::tell_not_saved)));
         });
+        if let Some(reading) = baseline {
+            settings_writer.observed(reading);
+        }
         let settings_write_gen = Arc::new(AtomicU64::new(0));
         let settings_looks = Arc::new(AtomicU64::new(1));
         let watcher = {
@@ -6738,7 +6734,7 @@ impl App {
         if ask_where {
             let suggested = file_name(Kind::Screenshot, local_now(), extension(format));
             if let Some((path, format)) = snip_output::save_as_dialog(0, &suggested) {
-                self.queue_save(id, SaveTarget::Exact(path), format);
+                self.queue_save(id, SaveTarget::Exact(Replacement::new(path)), format);
             }
         }
         self.show_preview();
@@ -7421,7 +7417,7 @@ impl App {
             extension(self.settings.screenshots.format),
         );
         if let Some((path, format)) = snip_output::save_as_dialog(0, &suggested) {
-            self.queue_save(capture, SaveTarget::Exact(path), format);
+            self.queue_save(capture, SaveTarget::Exact(Replacement::new(path)), format);
         }
     }
 
@@ -8037,27 +8033,28 @@ impl App {
     }
 
     fn save_pin_to(&mut self, png: Arc<Vec<u8>>, path: PathBuf, format: ImageFormat, area: Rect) {
+        let request = Replacement::new(path);
         // Even clipboard pins hold a fresh file-quality PNG from encode_pin_png.
         // Only a different file format needs the pixels back.
         match format {
             ImageFormat::Png if png.is_empty() => warn!("pin: cannot read its picture back"),
-            ImageFormat::Png => self.save_pin_job(SavePicture::PinPng(png), path, area),
+            ImageFormat::Png => self.save_pin_job(SavePicture::PinPng(png), request, area),
             ImageFormat::Jpg => self.decode_pin(png, move |app, bitmap| {
-                app.save_pin_job(SavePicture::Encode(bitmap, format), path, area);
+                app.save_pin_job(SavePicture::Encode(bitmap, format), request, area);
             }),
         }
     }
 
     /// A pin's own save goes through the same worker as captures. A failure shows
     /// the toast at `area` ([`App::on_pin_saved`]).
-    fn save_pin_job(&mut self, picture: SavePicture, path: PathBuf, area: Rect) {
+    fn save_pin_job(&mut self, picture: SavePicture, request: Replacement, area: Rect) {
         let capture = PIN_SAVE | self.next_pin_save;
         self.next_pin_save += 1;
         self.pin_saves.push((capture, area));
         let sent = self.send_save(SaveJob {
             capture,
             picture,
-            target: SaveTarget::Exact(path),
+            target: SaveTarget::Exact(request),
             pin: None,
         });
         if !sent {
@@ -8399,6 +8396,41 @@ impl App {
         }
         self.apply_reloaded_settings(look);
         true
+    }
+
+    /// Settings may choose the very value already on disk after an overlay write
+    /// failed. Only release that refusal if this fresh read confirms the choice.
+    pub(crate) fn apply_settings_status(
+        &mut self,
+        look: SettingsLook,
+        microphone: Option<bool>,
+        system_sound: Option<bool>,
+    ) -> bool {
+        if !self.is_newest_look(look.order)
+            || look.write_gen != self.settings_write_gen.load(Ordering::Acquire)
+        {
+            return false;
+        }
+        if let SettingsFound::Good(reading) = &look.found {
+            self.settings_writer
+                .confirm_audio(reading, microphone, system_sound);
+        }
+        self.apply_reloaded_settings(look);
+        true
+    }
+
+    /// During an overlay a file change may be deferred. Show neither switch as
+    /// settled until the two sources agree.
+    pub(crate) fn recording_audio(&self) -> Option<snip_ipc::RecordingAudio> {
+        let audio = |s: &Settings| snip_ipc::RecordingAudio {
+            microphone: s.recording.microphone,
+            system_sound: s.recording.system_sound,
+        };
+        let live = audio(&self.settings);
+        self.deferred
+            .as_ref()
+            .is_none_or(|s| audio(s) == live)
+            .then_some(live)
     }
 
     /// Whether no look begun after the one numbered `order` was used: what an older one
@@ -9345,6 +9377,7 @@ const SETTINGS_NOT_SAVED: &str =
 
 /// What [`settings_at_start`] found.
 struct AtStart {
+    baseline: Option<SettingsRead>,
     settings: Settings,
     first_run_done: bool,
     /// The one the file names, if it does.
@@ -9371,6 +9404,7 @@ fn unreadable_settings(why: Unreadable) -> AtStart {
     settings.recording.auto_save = false;
     settings.recording.game_always_save = false;
     AtStart {
+        baseline: None,
         settings,
         first_run_done: true,
         last_tool: None,
@@ -9399,7 +9433,7 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
             return unreadable_settings(Unreadable::Refused);
         }
     };
-    let reading = match text.as_deref().map(snip_settings::read) {
+    let mut reading = match text.as_deref().map(snip_settings::read) {
         None => SettingsRead::default(),
         Some(Ok(r)) => r,
         Some(Err(e)) => {
@@ -9411,9 +9445,8 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
         }
     };
     let last_tool = reading.last_tool();
-    let SettingsRead {
-        settings, wrong, ..
-    } = reading;
+    let settings = std::mem::take(&mut reading.settings);
+    let wrong = std::mem::take(&mut reading.wrong);
     let (settings, first_run_done) = match snip_settings::first_run(text.as_deref(), ran_before) {
         FirstRun::Done => (settings, true),
         FirstRun::NotDone => {
@@ -9432,6 +9465,7 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
         }
     };
     AtStart {
+        baseline: Some(reading),
         settings,
         first_run_done,
         last_tool,
@@ -10013,6 +10047,7 @@ mod tests {
             app.show_preview();
             for clip in ["a.mp4", "b.mp4"] {
                 app.on_recording_state(RecState::Finished {
+                    job_id: None,
                     path: dir.join(clip),
                     duration_ms: 30_000,
                     stopped: StopReason::User,
@@ -10212,6 +10247,60 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn settings_status_confirms_the_next_recordings_audio_even_after_recovery() {
+        use snip_ipc::Reply;
+        let dir = scratch_dir("audio-status");
+        let path = dir.join("settings.toml");
+        let file = |value| {
+            format!(
+                "[general]\nfirst_run_done = true\n[recording]\nmicrophone = {value}\nsystem_sound = false\n"
+            )
+        };
+        std::fs::write(&path, file("true")).unwrap();
+        let mut app = headless_app(&dir);
+        assert!(matches!(
+            crate::ipc_server::status(&app),
+            Reply::Status { audio: None, .. }
+        ));
+        let refresh = |app: &mut App, choice| {
+            let look = app.settings_reloader().load(None).unwrap();
+            assert!(app.apply_settings_status(look, choice, None));
+            let Reply::Status { audio, .. } = crate::ipc_server::settings_status(app) else {
+                panic!("no status");
+            };
+            let next = crate::record_flow::tests::next_job_audio(app.settings(), &dir.join("jobs"));
+            assert_eq!(audio, Some(next));
+            audio.unwrap().microphone
+        };
+        std::fs::write(&path, file("false")).unwrap();
+        assert!(!refresh(&mut app, None));
+        let stamp = std::fs::metadata(&path).unwrap().modified().unwrap();
+        std::fs::write(&path, file("true ")).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(stamp)
+            .unwrap();
+        assert!(refresh(&mut app, None));
+        std::fs::write(&path, file("'off'")).unwrap();
+        assert!(refresh(&mut app, None));
+        std::fs::write(&path, file("true")).unwrap();
+        assert!(refresh(&mut app, None));
+        std::fs::write(&path, "[").unwrap();
+        app.remember_record_sound((false, false));
+        app.settings_writer.flush();
+        std::fs::write(&path, file("true")).unwrap();
+        assert!(!refresh(&mut app, None));
+        assert!(
+            refresh(&mut app, Some(true)),
+            "explicit switch back to the saved value"
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A choice the settings file does not take is said once, and stays in use; what the
     /// file says after a later edit counts.
     #[test]
@@ -10297,7 +10386,7 @@ mod tests {
         }
         assert!(app.settings.recording.microphone, "a later edit");
 
-        // Nobody could read what the file said at the refusal: the next good read counts.
+        // The file was unreadable throughout the write. Only a change to this key counts.
         let held = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
@@ -10308,7 +10397,15 @@ mod tests {
         drop(held);
         assert!(!app.settings.recording.microphone);
         app.on_settings_file_changed();
-        assert!(app.settings.recording.microphone, "nothing to compare with");
+        assert!(!app.settings.recording.microphone, "the last known file");
+        std::fs::write(&path, format!("{}fps = 30\n", file(true))).unwrap();
+        app.on_settings_file_changed();
+        assert!(!app.settings.recording.microphone, "an unrelated edit");
+        for microphone in [false, true] {
+            std::fs::write(&path, file(microphone)).unwrap();
+            app.on_settings_file_changed();
+        }
+        assert!(app.settings.recording.microphone, "a later microphone edit");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -10534,6 +10631,7 @@ mod tests {
             }
             let folder = snip_ipc::temporary_recordings_folder(&dir.join("data"));
             app.on_recording_state(RecState::Finished {
+                job_id: None,
                 path: folder.join("Screen Recording 2026-12-01 101112.mp4"),
                 duration_ms: 4000,
                 stopped: StopReason::User,
@@ -11399,7 +11497,7 @@ mod tests {
             let sent = app.send_save(SaveJob {
                 capture: 100 + n,
                 picture: SavePicture::Encode(Arc::clone(&picture), ImageFormat::Png),
-                target: SaveTarget::Exact(dir.join(format!("{n}.png"))),
+                target: SaveTarget::Exact(Replacement::new(dir.join(format!("{n}.png")))),
                 pin: None,
             });
             assert!(sent);
@@ -13613,7 +13711,7 @@ mod tests {
                     jobs.send(SaveJob {
                         capture: kept.id,
                         picture,
-                        target: SaveTarget::Exact(path.clone()),
+                        target: SaveTarget::Exact(Replacement::new(path.clone())),
                         pin: None,
                     })
                     .unwrap();
@@ -13649,6 +13747,47 @@ mod tests {
     }
 
     #[test]
+    fn a_queued_pin_save_cannot_replace_a_newer_editor_save() {
+        let dir = app_test_path("late-pin-save");
+        let path = dir.join("picture.png");
+        let job = SaveJob {
+            capture: PIN_SAVE,
+            picture: SavePicture::PinPng(Arc::new(vec![1])),
+            target: SaveTarget::Exact(Replacement::new(path.clone())),
+            pin: None,
+        };
+        let newer = Replacement::new(path.clone());
+        assert_eq!(
+            newer.write(b"masked", ImageFormat::Png),
+            SaveOutcome::Saved(path.clone())
+        );
+        drop(newer);
+        assert!(matches!(
+            save(&job, |_, _, _| unreachable!()),
+            SaveOutcome::NeedsOtherFolder {
+                stage: snip_output::SaveStage::Superseded,
+                ..
+            }
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), b"masked");
+        // A failed newer attempt has placed nothing, so an earlier write can still land.
+        let earlier = Replacement::new(path.clone());
+        assert!(matches!(
+            Replacement::new(path.clone()).write(&[], ImageFormat::Png),
+            SaveOutcome::NeedsOtherFolder {
+                stage: snip_output::SaveStage::Encode,
+                ..
+            }
+        ));
+        assert_eq!(
+            earlier.write(b"complete", ImageFormat::Png),
+            SaveOutcome::Saved(path.clone())
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"complete");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_missing_notification_picture_reports_failure_without_overwriting() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/tmp")
@@ -13667,7 +13806,7 @@ mod tests {
         let job = SaveJob {
             capture: 1,
             picture: SavePicture::notification(kept.get(1).unwrap(), ImageFormat::Png),
-            target: SaveTarget::Exact(target.clone()),
+            target: SaveTarget::Exact(Replacement::new(target.clone())),
             pin: None,
         };
         let check = |job: &SaveJob, stage| {
@@ -13689,7 +13828,7 @@ mod tests {
         job.picture = SavePicture::PinPng(Arc::new(vec![1]));
         let sub = dir.join("cannot-replace-directory");
         std::fs::create_dir_all(&sub).unwrap();
-        job.target = SaveTarget::Exact(sub);
+        job.target = SaveTarget::Exact(Replacement::new(sub));
         check(&job, SaveStage::Replace);
         assert_eq!(std::fs::read(target).unwrap(), b"keep");
         let _ = std::fs::remove_dir_all(dir);

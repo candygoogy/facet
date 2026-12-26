@@ -101,7 +101,9 @@ while IFS= read -r -d '' f; do
             refuse "$f is not the installer built here ($built)"
         ;;
     SHA256SUMS.txt)
-        [ "$(tr -d '\r' <"$f")" = "$sums" ] || refuse "$f doesn't list exactly the installer built here"
+        # The draft keeps this file. Even a different line ending invalidates the signature.
+        [ -f "$f" ] && [ ! -L "$f" ] && printf '%s\n' "$sums" | cmp -s - "$f" ||
+            refuse "$f doesn't list exactly the installer built here with one LF ending"
         ;;
     # Replaced below.
     SHA256SUMS.txt.minisig) ;;
@@ -112,8 +114,10 @@ done < <(find . -mindepth 1 -maxdepth 1 -print0 | LC_ALL=C sort -z)
 [ $refused = 0 ] || fail "$tag holds other files than the ones built here; nothing is signed"
 
 wrote_sums=0
-[ -f SHA256SUMS.txt ] || wrote_sums=1
-printf '%s\n' "$sums" >SHA256SUMS.txt
+if [ ! -f SHA256SUMS.txt ]; then
+    printf '%s\n' "$sums" >SHA256SUMS.txt
+    wrote_sums=1
+fi
 echo "sign-release: the draft's $installer is the one built here"
 
 # 3. The signature. minisign reads the key and takes its password.

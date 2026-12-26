@@ -23,9 +23,9 @@
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Point, PointF, Rect, RectF, Size, dip_to_px};
@@ -694,14 +694,42 @@ fn drop_elsewhere<T: Send + 'static>(name: &str, value: T) {
     }
 }
 
-/// A closed window's player, and whether the media device gives its memory back after it.
-struct Closing(Option<Player>, bool);
+/// A trim strip being decoded, held by its worker and the window. A stopped one keeps its
+/// decoder on the media device until the worker returns, so what a closed window asks for
+/// after its player ([`Closing`]) runs with the last of the two.
+#[derive(Default)]
+struct StripJob {
+    stop: AtomicBool,
+    give_back: OnceLock<fn()>,
+}
+
+impl Drop for StripJob {
+    fn drop(&mut self) {
+        if let Some(give_back) = self.give_back.get() {
+            give_back();
+        }
+    }
+}
+
+/// A closed window's player and the strip still being decoded for it, and how the media
+/// device gives its memory back once both are gone (`None`: it does not). Neither waits for
+/// the other.
+struct Closing {
+    player: Option<Player>,
+    strip: Option<Arc<StripJob>>,
+    give_back: Option<fn()>,
+}
 
 impl Drop for Closing {
     fn drop(&mut self) {
-        drop(self.0.take());
-        if self.1 {
-            snip_media::give_back_idle_media_memory();
+        drop(self.player.take());
+        match (self.give_back, self.strip.take()) {
+            (Some(give_back), None) => give_back(),
+            // Run by whichever goes last: this reference, now, or the strip's worker.
+            (Some(give_back), Some(strip)) => {
+                let _ = strip.give_back.set(give_back);
+            }
+            (None, _) => {}
         }
     }
 }
@@ -1159,11 +1187,10 @@ struct State {
     /// The trim running (or, cancelled, winding down), and the next job's number.
     trim_job: Option<TrimJob>,
     jobs: u64,
-    /// The trim strip's frames (uploaded once from off-thread decoded bitmaps), and cancel
-    /// handle for an in-flight decode.
+    /// The trim strip's frames (uploaded once from off-thread decoded bitmaps), and the
+    /// decode in flight, until it answers even when stopped.
     thumbs: Vec<Image>,
-    strip_cancel: Option<Arc<AtomicBool>>,
-    strip_opening: bool,
+    strip_job: Option<Arc<StripJob>>,
     /// When the strip's frames were all there (they fade in from then).
     strip_since: Option<Instant>,
     /// Trim mode's coming and going, and how far its layout is from the clip's (0.0) to
@@ -1490,11 +1517,18 @@ impl Drop for ClipWindow {
             let _ = DestroyWindow(hwnd);
         }
         let mut s = self.state.borrow_mut();
+        s.stop_strip();
         // The player's drop waits for its thread: not on this one.
         if let Some(p) = s.player.take() {
-            drop_elsewhere("facet-clip-close", Closing(Some(p), s.give_back));
+            let closing = Closing {
+                player: Some(p),
+                strip: s.strip_job.take(),
+                give_back: s
+                    .give_back
+                    .then_some(snip_media::give_back_idle_media_memory),
+            };
+            drop_elsewhere("facet-clip-close", closing);
         }
-        s.stop_strip();
         s.closing.store(true, Ordering::SeqCst);
         // A trim still running stops, leaving no file; so does a GIF's export.
         if let Some(j) = &s.trim_job {
@@ -1712,8 +1746,7 @@ impl State {
             trim_job: None,
             jobs: 0,
             thumbs: Vec::new(),
-            strip_cancel: None,
-            strip_opening: false,
+            strip_job: None,
             strip_since: None,
             trim_presence: Presence::new(UNFOLD, animate),
             layout_k: 0.0,
@@ -3195,7 +3228,7 @@ impl State {
             || self.closed
             || self.trim.is_some()
             || self.trim_job.is_some()
-            || self.strip_opening
+            || self.strip_job.is_some()
             || self.gif.panel.is_some()
             || self.delete_ask.asking()
     }
@@ -5346,6 +5379,87 @@ mod tests {
         assert_eq!(said(Err(ClipError::Newer)), None);
         assert_eq!(said(Err(ClipError::Busy)).as_deref(), Some(COPY_FAILED));
         assert_eq!(said(Ok(())).as_deref(), Some(COPIED));
+    }
+
+    /// Trim left and entered again before the first strip's worker has stopped: its answer
+    /// asks for the frames once more, and a decode that fails by itself is not repeated.
+    /// The window stays hidden; the workers find no clip.
+    #[test]
+    fn a_strip_stopped_and_wanted_again_is_asked_for_once_more() {
+        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let clip = PathBuf::from("no-such-clip.mp4");
+        let Ok(window) = ClipWindow::make(Rc::new(renderer), clip.clone(), Arc::new(|| {})) else {
+            panic!("no clip window");
+        };
+        let mut s = window.state.borrow_mut();
+        let generation = s.renderer.generation();
+        let trim = Some(TrimEdit {
+            range: TrimRange { first: 0, last: 99 },
+            drag: None,
+        });
+        s.frames = 100;
+        s.trim = trim;
+        s.request_strip();
+        s.leave_trim(Instant::now());
+        s.trim = trim;
+        s.request_strip();
+        s.strip_loaded(Err("cancelled"), generation, &clip);
+        assert!(s.strip_job.is_some(), "asked for again");
+        s.strip_loaded(Err("disk"), generation, &clip);
+        assert!(s.strip_job.is_none(), "a failed decode is not repeated");
+        // One worker each for the first request and the one after its answer.
+        let answered = |s: &State| s.rx.recv_timeout(Duration::from_secs(30)).is_ok();
+        assert!(answered(&s) && answered(&s));
+        // Left for good: nothing more is asked for.
+        s.request_strip();
+        s.leave_trim(Instant::now());
+        s.strip_loaded(Err("cancelled"), generation, &clip);
+        assert!(s.strip_job.is_none());
+        assert!(answered(&s));
+        assert!(s.rx.try_recv().is_err());
+    }
+
+    /// A closed clip's memory is given back once, after its player and a strip still being
+    /// decoded for it are both gone, and not at all when it was not asked for.
+    #[test]
+    fn a_closed_clip_gives_its_memory_back_once_after_its_last_decoder() {
+        use std::sync::atomic::AtomicUsize;
+        static GIVEN: AtomicUsize = AtomicUsize::new(0);
+        fn give_back() {
+            GIVEN.fetch_add(1, Ordering::SeqCst);
+        }
+        let given = || GIVEN.swap(0, Ordering::SeqCst);
+        let closing = |strip: Option<&Arc<StripJob>>, asked: bool| Closing {
+            player: None,
+            strip: strip.map(Arc::clone),
+            give_back: asked.then_some(give_back),
+        };
+
+        // The player goes first: the stopped strip still holds its decoder.
+        let worker = Arc::new(StripJob::default());
+        drop(closing(Some(&worker), true));
+        assert_eq!(given(), 0);
+        drop(worker);
+        assert_eq!(given(), 1);
+
+        // The strip goes first, or none was being decoded.
+        let worker = Arc::new(StripJob::default());
+        let last = closing(Some(&worker), true);
+        drop(worker);
+        assert_eq!(given(), 0);
+        drop(last);
+        assert_eq!(given(), 1);
+        drop(closing(None, true));
+        assert_eq!(given(), 1);
+
+        // The last window, or a recording runs.
+        let worker = Arc::new(StripJob::default());
+        drop(closing(Some(&worker), false));
+        drop(worker);
+        drop(closing(None, false));
+        assert_eq!(given(), 0);
     }
 
     /// A toast that comes in over a clip is painted whole before its frames stop: it stays

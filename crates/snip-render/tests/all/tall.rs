@@ -266,6 +266,66 @@ fn a_tall_picture_shared_makes_only_the_tiles_drawn() {
     assert_eq!(shown, part(&long, last));
 }
 
+/// A tile made on another thread has exactly the same origin, overlap, colours and
+/// alpha as one made by the painting. Check the first frame across the cut, including
+/// the three ways of covering the picture, with the wheel moving and at rest.
+#[test]
+fn preparing_a_tile_keeps_every_pixel_of_the_first_frame() {
+    use snip_draw::Redaction;
+    use snip_render::{Backing, Image, ViewTransform, paint_document};
+
+    let long = Arc::new(striped(20_000, false));
+    let cut = CUT as f32;
+    let mut doc = Document::new(long.size);
+    doc.add(blur(BlurLook::Blur, 3, 0., cut - 35., 20., cut + 35.));
+    doc.add(blur(BlurLook::Pixelate, 4, 20., cut - 40., 42., cut + 40.));
+    doc.add(Object::Redaction(Redaction {
+        rect: rect(42, CUT as i32 - 40, 64, CUT as i32 + 40).into(),
+    }));
+    for backend in BOTH {
+        let r = Renderer::new(backend).unwrap();
+        let plain = r.image(&long).unwrap();
+        for draw in [quick as Draw, quality] {
+            for scale in [0.1, 0.33, 0.75, 1., 1.5] {
+                let view = ViewTransform {
+                    scale,
+                    offset: PointF {
+                        x: 1.5,
+                        y: 100.25 - cut * scale,
+                    },
+                };
+                let paint = |image: &Image| {
+                    paint_offscreen(&r, Size { w: 100, h: 200 }, |p| {
+                        p.clear([0; 4]);
+                        let src = rect(0, 0, 64, 20_000);
+                        let dest = RectF {
+                            left: view.offset.x,
+                            top: view.offset.y,
+                            right: view.offset.x + 64. * scale,
+                            bottom: view.offset.y + 20_000. * scale,
+                        };
+                        draw(p, image, src, dest);
+                        let backing = Backing {
+                            image,
+                            origin: Point { x: 0, y: 0 },
+                        };
+                        paint_document(p, Some(&backing), &doc, None, None, view);
+                    })
+                };
+                let shared = r.image_of(&long).unwrap();
+                shared.prepare_row(CUT);
+                let actual = paint(&shared);
+                assert_eq!(shared.tiles_made(), 2);
+                assert_eq!(
+                    worst(&actual, &paint(&plain)).0,
+                    0,
+                    "{backend:?} at {scale}"
+                );
+            }
+        }
+    }
+}
+
 const RED: Color = Color {
     r: 255,
     g: 0,

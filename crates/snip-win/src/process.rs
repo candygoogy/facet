@@ -128,20 +128,22 @@ pub(crate) fn image_is_one_of(process: &OwnedHandle, names: &[&str]) -> Option<b
     Some(names.iter().any(|n| file.eq_ignore_ascii_case(n)))
 }
 
-/// Waits up to `wait` for the process to end by itself, then ends it and waits up to
-/// `after` for it to be gone. True once it has ended.
-pub(crate) fn end(process: &OwnedHandle, wait: Duration, after: Duration) -> bool {
+/// True only if the process has exited by the deadline.
+pub(crate) fn exited_within(process: &OwnedHandle, wait: Duration) -> bool {
     let h = HANDLE(process.as_raw_handle());
-    let ms = |d: Duration| u32::try_from(d.as_millis()).unwrap_or(u32::MAX);
+    let ms = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX);
     // SAFETY: `h` is an open handle with SYNCHRONIZE access.
-    if unsafe { WaitForSingleObject(h, ms(wait)) } == WAIT_OBJECT_0 {
+    unsafe { WaitForSingleObject(h, ms) == WAIT_OBJECT_0 }
+}
+
+/// Only for the recording helper. Never terminate Core or Settings.
+fn end(process: &OwnedHandle, after: Duration) -> bool {
+    if exited_within(process, Duration::ZERO) {
         return true;
     }
-    // SAFETY: as above, with PROCESS_TERMINATE access; the process has not ended, so its id
-    // has not been reused.
-    let _ = unsafe { TerminateProcess(h, 1) };
-    // SAFETY: as above.
-    unsafe { WaitForSingleObject(h, ms(after)) == WAIT_OBJECT_0 }
+    // SAFETY: the live handle from `open` has PROCESS_TERMINATE access.
+    let _ = unsafe { TerminateProcess(HANDLE(process.as_raw_handle()), 1) };
+    exited_within(process, after)
 }
 
 /// The session of process `pid`.
@@ -156,8 +158,8 @@ fn session_of(pid: u32) -> Option<u32> {
 /// without regard to case), other than this one, and waits up to `wait` for each to be gone.
 /// Returns how many were found and how many of them are still running.
 ///
-/// For a program that keeps nothing unsaved (snip-ui writes each setting as it changes), so
-/// it is ended at once rather than asked to close.
+/// Only for the recording helper after Core finishes the recording. Settings
+/// can have queued writes and must exit on its own.
 pub fn end_programs_at(program: &Path, wait: Duration) -> (usize, usize) {
     let Some(name) = program
         .file_name()
@@ -184,7 +186,7 @@ pub fn end_programs_at(program: &Path, wait: Duration) -> (usize, usize) {
             continue;
         }
         found += 1;
-        if !end(&process, Duration::ZERO, wait) {
+        if !end(&process, wait) {
             left += 1;
         }
     }

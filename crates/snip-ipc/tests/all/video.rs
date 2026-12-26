@@ -160,6 +160,7 @@ fn every_request() -> [VideoRequest; 9] {
 #[test]
 fn video_messages_round_trip() {
     let state = RecState::Finished {
+        job_id: None,
         path: PathBuf::from(r"D:\v\a.mp4"),
         duration_ms: 1234,
         stopped: StopReason::DiskFull,
@@ -190,6 +191,7 @@ fn video_messages_round_trip() {
         RecState::Finishing,
         state,
         RecState::Finished {
+            job_id: None,
             path: PathBuf::from(r"D:\v\b.mp4"),
             duration_ms: 1,
             stopped: StopReason::User,
@@ -254,6 +256,7 @@ fn review_reads_as_no_when_absent() {
     assert!(!decode_start(&start).review);
 
     let finished = RecState::Finished {
+        job_id: None,
         path: PathBuf::from(r"D:\v\a.mp4"),
         duration_ms: 1,
         stopped: StopReason::User,

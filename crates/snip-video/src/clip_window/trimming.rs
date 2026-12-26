@@ -217,7 +217,9 @@ pub fn run_trim(
     cancel: &AtomicBool,
     percent: &dyn Fn(u32),
 ) -> Result<PathBuf, MediaError> {
-    let temp = trim_temp_path(src);
+    let (temp, reservation) = snip_media::reserve_temporary(|| trim_temp_path(src))
+        .map_err(|e| MediaError::Disk(format!("cannot reserve a trimmed copy: {e}")))?;
+    drop(reservation);
     let told = std::cell::Cell::new(0u32);
     trim(src, range, &temp, |share| {
         if cancel.load(Ordering::Relaxed) {
@@ -229,6 +231,9 @@ pub fn run_trim(
             percent(p);
         }
         true
+    })
+    .inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
     })?;
     if cancel.load(Ordering::Relaxed) {
         let _ = std::fs::remove_file(&temp);
@@ -269,7 +274,7 @@ pub fn place_trimmed(
 
 /// Renames `from` to `to` in the same folder, failing (`AlreadyExists`) rather than
 /// replacing a file at `to`.
-fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(super) fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     let (from_w, to_w) = (
         HSTRING::from(long_form(from).as_os_str()),
         HSTRING::from(long_form(to).as_os_str()),
@@ -712,7 +717,7 @@ impl State {
     /// D3D11 device (`media_device`, `strip_thumbnails`), then uploaded once onto the UI
     /// renderer.
     pub(super) fn request_strip(&mut self) {
-        if self.thumbs.len() == STRIP_CELLS || self.strip_opening {
+        if self.thumbs.len() == STRIP_CELLS || self.strip_job.is_some() {
             return;
         }
         self.thumbs.clear();
@@ -720,15 +725,15 @@ impl State {
         let path = self.path.clone();
         let wanted = strip_frames(self.frames.max(1));
         let height = self.px(STRIP_DIP).max(1) as u32;
-        let cancel = Arc::new(AtomicBool::new(false));
-        let cancelled = Arc::clone(&cancel);
+        let job = Arc::new(StripJob::default());
+        let worker = Arc::clone(&job);
         let closing = Arc::clone(&self.closing);
         let spawned = self.spawn("facet-clip-strip", move || {
             let t0 = Instant::now();
             let r = media_device()
                 .and_then(|media| {
                     strip_thumbnails(&path, media.device(), &wanted, height, &|| {
-                        cancelled.load(Ordering::Acquire) || closing.load(Ordering::Acquire)
+                        worker.stop.load(Ordering::Acquire) || closing.load(Ordering::Acquire)
                     })
                 })
                 .map_err(|e| e.category());
@@ -740,8 +745,7 @@ impl State {
             Done::StripLoaded(r, generation, path)
         });
         if spawned {
-            self.strip_opening = true;
-            self.strip_cancel = Some(cancel);
+            self.strip_job = Some(job);
         }
     }
 
@@ -751,9 +755,10 @@ impl State {
         generation: u64,
         path: &Path,
     ) {
-        self.strip_opening = false;
-        self.strip_cancel = None;
-        let ours = self.trim.is_some() && path == self.path;
+        let job = self.strip_job.take();
+        let stopped = job.is_some_and(|j| j.stop.load(Ordering::Acquire));
+        let wanted = self.trim.is_some() && !self.closed;
+        let ours = wanted && path == self.path;
         match r {
             Ok(bitmaps) if ours && generation == self.renderer.generation() => {
                 self.thumbs.clear();
@@ -772,10 +777,10 @@ impl State {
                     self.parts.push(self.timeline_area());
                 }
             }
-            Ok(_) if ours => {
-                // Device reset while decoding: retry on the new renderer generation.
-                self.request_strip();
-            }
+            // Decoded for the device before a reset, or stopped while trim mode came back
+            // (left and entered again, a reset): that request waited for this answer. Not
+            // after a decode that failed by itself, which would fail again.
+            r if wanted && (stopped || r.is_ok()) => self.request_strip(),
             Ok(_) => {}
             Err(kind) if ours => warn!(kind, "clip: no frames for the trim strip"),
             Err(_) => {}
@@ -803,8 +808,8 @@ impl State {
 
     /// Cancels any in-flight trim-strip decode; partial frames are cleared (all or none show).
     pub(super) fn stop_strip(&mut self) {
-        if let Some(c) = self.strip_cancel.take() {
-            c.store(true, Ordering::Release);
+        if let Some(j) = &self.strip_job {
+            j.stop.store(true, Ordering::Release);
         }
         if self.thumbs.len() < STRIP_CELLS {
             self.thumbs.clear();

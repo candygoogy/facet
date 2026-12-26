@@ -333,7 +333,7 @@ impl GifPanel {
         self.work.take_if(|w| w.id == id)
     }
 
-    /// The work running is cancelled (Esc): it leaves no file. True if there was some.
+    /// Esc asks unfinished work to stop. True if there was some.
     pub fn cancel_work(&mut self) -> bool {
         match self.work.take() {
             Some(w) => {

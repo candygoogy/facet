@@ -18,7 +18,7 @@ use super::{
     transcode_with_fallback,
 };
 use crate::MediaError;
-use crate::remux::temporary_path;
+use crate::remux::reserve_media_path;
 use crate::timeline::{
     TICKS_PER_SECOND, TOO_SHORT, Ticks, TrimRange, frame_count, nearest_frame, time_of, valid_trim,
 };
@@ -77,7 +77,7 @@ pub(super) fn try_smart(
         }
     };
 
-    let head_path = temporary_path(out);
+    let head_path = reserve_media_path(out)?;
     // The head's share of the bar is its share of the time.
     let share = (key_time - t0) as f64 / (t1 - t0) as f64;
     let head_progress = |p: f32| progress((f64::from(p) * share) as f32);

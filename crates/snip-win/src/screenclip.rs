@@ -161,12 +161,27 @@ pub(crate) fn footprint(fp: &mut crate::Footprint) {
 /// put back. Windows' choice is not touched: the result is [`AlwaysStatus::Active`] only
 /// if the user had already chosen snip, and [`AlwaysStatus::NeedsUserStep`] otherwise.
 pub fn enable(journal: &mut Journal, store: &mut dyn Store, exe: &str) -> AlwaysStatus {
-    let pending = journal.pending();
+    let mut changes = Vec::new();
     for e in entries(exe) {
-        let recorded = pending.iter().any(|id| id == e.id);
-        if recorded && store.read(e.key, e.value).as_deref() == Some(e.data.as_str()) {
-            continue;
+        // Check the whole group before changing anything. On a read error even
+        // disabling could write over an entry recorded on an earlier run.
+        let old = match store.read_registration(e.key, e.value) {
+            Ok(old) => old,
+            Err(err) => return AlwaysStatus::Failed(err.to_string()),
+        };
+        if journal.recorded(e.id).is_none() || old.as_deref() != Some(e.data.as_str()) {
+            changes.push((e, old));
         }
+    }
+    // All seven values belong to Facet. Save any missing originals in one flush,
+    // including when an older version stopped partway through registration.
+    let targets = changes
+        .iter_mut()
+        .map(|(e, old)| (e.id, e.key, e.value, old.take()));
+    if let Err(err) = journal.record_originals(targets) {
+        return AlwaysStatus::Failed(err.to_string());
+    }
+    for (e, _) in changes {
         if let Err(err) = journal.change(store, e.id, e.key, e.value, Some(&e.data)) {
             let _ = disable(journal, store);
             return AlwaysStatus::Failed(err.to_string());
@@ -404,6 +419,139 @@ mod tests {
 
     fn choose(store: &mut FakeStore, key: usize, progid: &str) {
         store.write(USER_CHOICE[key], "ProgId", Some(progid));
+    }
+
+    #[test]
+    fn a_failed_read_refuses_the_whole_registration_even_after_a_partial_install() {
+        struct Refused(FakeStore);
+        impl Store for Refused {
+            fn read(&self, key: &str, value: &str) -> Option<String> {
+                self.0.read(key, value)
+            }
+            fn read_registration(
+                &self,
+                key: &str,
+                value: &str,
+            ) -> Result<Option<String>, crate::WinError> {
+                if key == REGISTERED_APPS {
+                    return Err(crate::WinError::failed("read refused"));
+                }
+                Ok(self.read(key, value))
+            }
+            fn write(&mut self, _: &str, _: &str, _: Option<&str>) {
+                unreachable!("no write or rollback before the whole group is known");
+            }
+        }
+        let file = TempJournal::new("refused-read");
+        let mut journal = file.open();
+        let mut store = FakeStore::default();
+        let first = &entries(EXE)[0];
+        journal
+            .change(
+                &mut store,
+                first.id,
+                first.key,
+                first.value,
+                Some(&first.data),
+            )
+            .unwrap();
+        let before = std::fs::read(&file.0).unwrap();
+        assert!(matches!(
+            enable(&mut journal, &mut Refused(store), EXE),
+            AlwaysStatus::Failed(_)
+        ));
+        assert_eq!(journal.pending(), [first.id]);
+        assert_eq!(std::fs::read(&file.0).unwrap(), before);
+    }
+
+    #[test]
+    fn every_interruption_of_registration_can_be_undone_from_disk() {
+        // Keep only what would survive a crash: the file and the store at each write.
+        struct Snapshots<'a> {
+            file: &'a TempJournal,
+            store: FakeStore,
+            cuts: Vec<(Vec<u8>, FakeStore)>,
+        }
+        impl Store for Snapshots<'_> {
+            fn read(&self, key: &str, value: &str) -> Option<String> {
+                self.store.read(key, value)
+            }
+            fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
+                let bytes = std::fs::read(&self.file.0).unwrap();
+                if self.cuts.is_empty() {
+                    self.cuts.push((bytes.clone(), self.store.clone()));
+                }
+                self.store.write(key, value, data);
+                self.cuts.push((bytes, self.store.clone()));
+            }
+        }
+        let file = TempJournal::new("interrupt");
+        let mut original = FakeStore::default();
+        for e in entries(EXE).iter().step_by(2) {
+            original.write(e.key, e.value, Some(e.id));
+        }
+        choose(&mut original, 0, "Other");
+        let mut recording = Snapshots {
+            file: &file,
+            store: original.clone(),
+            cuts: Vec::new(),
+        };
+        assert_eq!(
+            enable(&mut file.open(), &mut recording, EXE),
+            AlwaysStatus::NeedsUserStep(CHOOSE_SNIP)
+        );
+        assert_eq!(recording.cuts.len(), 1 + entries(EXE).len());
+        let complete = std::fs::read(&file.0).unwrap();
+        for (written, (bytes, mut store)) in recording.cuts.into_iter().enumerate() {
+            assert!(
+                bytes == complete,
+                "incomplete journal after {written} writes"
+            );
+            std::fs::write(&file.0, bytes).unwrap();
+            assert!(!matches!(
+                disable(&mut file.open(), &mut store),
+                AlwaysStatus::Failed(_)
+            ));
+            assert_eq!(store, original, "crash after {written} writes");
+            assert!(file.open().pending().is_empty());
+        }
+    }
+
+    #[test]
+    fn failed_registration_save_leaves_no_changes_and_retry_records_fresh_values() {
+        let file = TempJournal::new("refused-save");
+        let mut journal = file.open();
+        let mut store = FakeStore::default();
+        let tmp = file.0.with_extension("toml.tmp");
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(matches!(
+            enable(&mut journal, &mut store, EXE),
+            AlwaysStatus::Failed(_)
+        ));
+        assert!(journal.pending().is_empty());
+        assert_eq!(store, FakeStore::default());
+        assert!(!file.0.exists());
+
+        std::fs::remove_dir(tmp).unwrap();
+        store.write(REGISTERED_APPS, "Facet", Some("prior"));
+        let original = store.clone();
+        // A previous version could also have stopped after the first value.
+        let first = &entries(EXE)[0];
+        journal
+            .change(
+                &mut store,
+                first.id,
+                first.key,
+                first.value,
+                Some(&first.data),
+            )
+            .unwrap();
+        assert_eq!(
+            enable(&mut journal, &mut store, EXE),
+            AlwaysStatus::NeedsUserStep(CHOOSE_SNIP)
+        );
+        file.open().restore_all(&mut store).unwrap();
+        assert_eq!(store, original);
     }
 
     #[test]

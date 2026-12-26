@@ -51,6 +51,7 @@ fn fake_core() -> (Server, String) {
     let pipe = random_name();
     let server = Server::listen(&pipe, |r| match r {
         Request::Status => Reply::Status {
+            audio: None,
             paused: false,
             recording: false,
             hook_alive: true,
