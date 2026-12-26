@@ -38,8 +38,8 @@ const MAX_PAINTED: u64 = 40;
 const REGIONS_KEPT: usize = 251;
 
 /// The QR codes in `b`, with their rectangles in `b`'s pixels. On large pictures the normal
-/// and inverted passes (for light codes on a dark background) run in parallel, preferring the
-/// normal pass's hits when it finds any. A code that does not decode is left out. Blocks for
+/// and inverted passes (for light codes on a dark background) run in parallel. Codes from
+/// the normal pass come first. A code that does not decode is left out. Blocks for
 /// a moment on a large picture, so the app calls it through [`crate::submit`].
 pub fn read_qr(b: &Bitmap) -> Vec<QrHit> {
     crate::thread::count_call();
@@ -55,11 +55,9 @@ pub fn read_qr(b: &Bitmap) -> Vec<QrHit> {
         return hits;
     }
     let luma = bgra_to_luma(&b.bgra);
-    let hits = read_pass(&luma, w, h, 0);
-    if !hits.is_empty() {
-        return hits;
-    }
-    read_pass(&luma, w, h, 255)
+    let mut hits = read_pass(&luma, w, h, 0);
+    hits.extend(read_pass(&luma, w, h, 255));
+    hits
 }
 
 /// Validates `b`'s dimensions and buffer length for QR scanning, returning `(w, h)`.
@@ -1097,18 +1095,16 @@ fn read_qr_parallel(bgra: &[u8], w: usize, h: usize) -> Option<Vec<QrHit>> {
                         Some(detect_full(&bits1, w, h, Some(hits1)));
                 }
             });
-            let h0 = normal
+            let mut hits = normal
                 .into_inner()
                 .unwrap_or_else(PoisonError::into_inner)
                 .unwrap_or_else(|| detect_full(&bits0, w, h, Some(hits0)));
-            if !h0.is_empty() {
-                h0
-            } else {
-                inverted
-                    .into_inner()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .unwrap_or_else(|| detect_full(&bits1, w, h, Some(hits1)))
-            }
+            let light = inverted
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner)
+                .unwrap_or_else(|| detect_full(&bits1, w, h, Some(hits1)));
+            hits.extend(light);
+            hits
         }
     };
     Some(hits)
@@ -1752,6 +1748,31 @@ mod tests {
             if n <= 3 {
                 assert_eq!(read, texts, "{w}x{h}");
             }
+        }
+    }
+
+    #[test]
+    fn reads_light_and_dark_codes_together() {
+        for (w, h) in [(400, 180), (800, 480)] {
+            let mut b = Bitmap {
+                size: snip_geometry::Size { w, h },
+                bgra: vec![255; w as usize * h as usize * 4],
+            };
+            draw_code(&mut b, "https://example.com", 40, 40, 3);
+            draw_code(&mut b, "tel:+390905550142", 260, 40, 3);
+            for row in b.bgra.chunks_exact_mut(w as usize * 4) {
+                for pixel in row[200 * 4..].chunks_exact_mut(4) {
+                    for c in &mut pixel[..3] {
+                        *c = 255 - *c;
+                    }
+                }
+            }
+            let hits = read_qr(&b);
+            assert_eq!(hits.len(), 2, "{w}x{h}: {hits:?}");
+            assert_eq!(hits[0].text, "https://example.com");
+            assert!(hits[0].rect.right < 200);
+            assert_eq!(hits[1].text, "tel:+390905550142");
+            assert!(hits[1].rect.left > 200);
         }
     }
 

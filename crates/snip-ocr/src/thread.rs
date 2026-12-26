@@ -486,6 +486,10 @@ mod tests {
     use qrcodegen::{QrCode, QrCodeEcc};
     use snip_geometry::Size;
 
+    // These jobs share the process-wide QR_RUNNING limit. Concurrent tests
+    // can otherwise make an unrelated scan return Busy before it reads a code.
+    static QR_WORKER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// A white picture with a code for `text`, 4-pixel modules, 16 pixels of quiet zone.
     fn code_picture(text: &str) -> Bitmap {
         let Ok(code) = QrCode::encode_text(text, QrCodeEcc::Medium) else {
@@ -517,6 +521,7 @@ mod tests {
     fn cancelled_queue_entry_skips_recognition_and_qr() {
         use std::sync::mpsc;
 
+        let _worker = QR_WORKER.lock().unwrap();
         let (queue, jobs) = mpsc::channel::<Work>();
         let (entered, started) = mpsc::channel();
         let (release, gate) = mpsc::channel();
@@ -577,6 +582,7 @@ mod tests {
 
     #[test]
     fn qr_is_read_when_recognition_fails() {
+        let _worker = QR_WORKER.lock().unwrap();
         let job = Job {
             token: 3,
             picture: Arc::new(code_picture("https://example.com/no-language")),
@@ -626,6 +632,7 @@ mod tests {
     /// words, the answer waits for them and holds them.
     #[test]
     fn codes_read_late_come_after_the_words_and_with_no_words_at_once() {
+        let _worker = QR_WORKER.lock().unwrap();
         for (words, texts) in [
             (Ok(a_word()), vec![0, 1]),
             (Ok(Recognised::default()), vec![1]),
@@ -657,6 +664,7 @@ mod tests {
     /// ends: they wait for it at most the grace.
     #[test]
     fn words_do_not_wait_for_a_qr_read_that_does_not_end() {
+        let _worker = QR_WORKER.lock().unwrap();
         let job = Job {
             token: 9,
             picture: Arc::new(code_picture("https://example.com/stuck")),
@@ -679,6 +687,7 @@ mod tests {
 
     #[test]
     fn a_crop_is_read_in_its_own_pixels_with_transparent_pixels_white() {
+        let _worker = QR_WORKER.lock().unwrap();
         // The code at 30,20 of a larger, partly transparent picture; the crop is the code
         // and a transparent strip left of it.
         let code = code_picture("https://example.com/crop");
