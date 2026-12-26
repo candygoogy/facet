@@ -256,24 +256,35 @@ mod tests {
         bottom: 320,
     };
 
+    const ZONE: Rect = Rect {
+        left: 100,
+        top: 200,
+        right: 740,
+        bottom: 560,
+    };
+
+    fn software() -> Renderer {
+        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
+            panic!("no software renderer");
+        };
+        renderer
+    }
+
+    /// A border around `zone` whose window never shows.
+    fn hidden_border(renderer: &Renderer, zone: Rect, animate: bool) -> Border {
+        let Ok(mut border) = Border::new(renderer, zone, MONITOR, 100, animate) else {
+            panic!("no border");
+        };
+        border.layer.show_window = |_| {};
+        border
+    }
+
     /// The frame that first shows the border asks for one more paint at the next frame
     /// (as the record bar); a still border paints no more after it. Nothing
     /// shows: the window stays hidden.
     #[test]
     fn the_frame_that_shows_the_border_asks_for_a_paint_after_it() {
-        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let zone = Rect {
-            left: 100,
-            top: 200,
-            right: 740,
-            bottom: 560,
-        };
-        let Ok(mut border) = Border::new(&renderer, zone, MONITOR, 100, false) else {
-            panic!("no border");
-        };
-        border.layer.show_window = |_| {};
+        let mut border = hidden_border(&software(), ZONE, false);
         let t0 = Instant::now();
         border.show(t0);
         assert!(border.frame(t0, [215, 120, 0, 255]).is_ok());
@@ -291,19 +302,7 @@ mod tests {
     #[test]
     fn a_pause_blends_the_border_on_the_compositor_without_painting() {
         use std::time::Duration;
-        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let zone = Rect {
-            left: 100,
-            top: 200,
-            right: 740,
-            bottom: 560,
-        };
-        let Ok(mut border) = Border::new(&renderer, zone, MONITOR, 100, true) else {
-            panic!("no border");
-        };
-        border.layer.show_window = |_| {};
+        let mut border = hidden_border(&software(), ZONE, true);
         let accent = [215, 120, 0, 255];
         let t0 = Instant::now();
         border.set_counting();
@@ -339,13 +338,7 @@ mod tests {
 
     #[test]
     fn the_border_sits_just_outside_a_zone() {
-        let zone = Rect {
-            left: 100,
-            top: 200,
-            right: 740,
-            bottom: 560,
-        };
-        let p = border_place(zone, MONITOR, 150);
+        let p = border_place(ZONE, MONITOR, 150);
         // 2 DIPs at 150 % are 3 px; the window reaches 1 px further.
         assert_eq!(
             p.window,
@@ -421,19 +414,7 @@ mod tests {
 
     #[test]
     fn follow_coalesces_burst_moves_until_vblank_frame() {
-        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let initial = Rect {
-            left: 100,
-            top: 200,
-            right: 740,
-            bottom: 560,
-        };
-        let Ok(mut border) = Border::new(&renderer, initial, MONITOR, 100, false) else {
-            panic!("no border");
-        };
-        border.layer.show_window = |_| {};
+        let mut border = hidden_border(&software(), ZONE, false);
         let t0 = Instant::now();
         border.show(t0);
         assert!(border.frame(t0, [215, 120, 0, 255]).is_ok());
@@ -442,7 +423,7 @@ mod tests {
         assert!(!border.needs_frame(t0));
 
         // Burst of 5 location/size changes: none should move/resize the Win32 layer eagerly.
-        let mut last_zone = initial;
+        let mut last_zone = ZONE;
         for step in 1..=5 {
             last_zone = Rect {
                 left: 100 + step * 24,
@@ -472,18 +453,13 @@ mod tests {
     /// The border fades in to its full opacity: its frames do not stop a step short of it.
     #[test]
     fn the_border_comes_to_rest_whole() {
-        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
-            panic!("no software renderer");
-        };
+        let renderer = software();
         snip_render::assert_last_frame_is_settled(
             "the recording border",
             std::time::Duration::from_millis(500),
             &true,
             || {
-                let Ok(mut border) = Border::new(&renderer, SMALL, MONITOR, 100, true) else {
-                    panic!("no border");
-                };
-                border.layer.show_window = |_| {};
+                let mut border = hidden_border(&renderer, SMALL, true);
                 let t0 = Instant::now();
                 border.show(t0);
                 (border, t0)
@@ -502,15 +478,10 @@ mod tests {
     /// or out, and is the last.
     #[test]
     fn effects_off_lands_a_fading_border_at_the_next_frame() {
-        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
-            panic!("no software renderer");
-        };
+        let renderer = software();
         let accent = [215, 120, 0, 255];
         for leaves in [false, true] {
-            let Ok(mut border) = Border::new(&renderer, SMALL, MONITOR, 100, true) else {
-                panic!("no border");
-            };
-            border.layer.show_window = |_| {};
+            let mut border = hidden_border(&renderer, SMALL, true);
             let t0 = Instant::now();
             let at = |ms| t0 + std::time::Duration::from_millis(ms);
             border.show(t0);

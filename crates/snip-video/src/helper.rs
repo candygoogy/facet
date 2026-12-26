@@ -2714,6 +2714,7 @@ fn geo_of(job: &RecordJob) -> Option<Geo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     fn clip_helper() -> App {
         let renderer = Renderer::new(Backend::Software).unwrap();
@@ -2747,21 +2748,23 @@ mod tests {
         }
     }
 
+    fn summary() -> Summary {
+        Summary {
+            path: PathBuf::from("unused.mp4"),
+            duration: 2 * TICKS_PER_SECOND,
+            frames_written: 120,
+            frames_dropped: 0,
+            encoder: snip_media::EncoderKind::Hardware,
+            without_sound: false,
+            thumbnail: None,
+            remux_ms: 0,
+            first_frame_at: Some(0),
+            stopped: StopReason::User,
+        }
+    }
+
     fn finish_session(app: &mut App) {
-        app.session
-            .on(Cmd::Finished(Summary {
-                path: PathBuf::from("unused.mp4"),
-                duration: 2 * TICKS_PER_SECOND,
-                frames_written: 120,
-                frames_dropped: 0,
-                encoder: snip_media::EncoderKind::Hardware,
-                without_sound: false,
-                thumbnail: None,
-                remux_ms: 0,
-                first_frame_at: Some(0),
-                stopped: StopReason::User,
-            }))
-            .unwrap();
+        app.session.on(Cmd::Finished(summary())).unwrap();
     }
 
     #[test]
@@ -2954,28 +2957,9 @@ mod tests {
     #[test]
     fn the_helper_stops_by_itself_when_the_user_leaves() {
         use snip_win::Away;
-        let zone = snip_ipc::PixelRect {
-            left: 0,
-            top: 0,
-            right: 640,
-            bottom: 480,
-        };
         let job = RecordJob {
-            target: Target::Zone {
-                monitor: zone,
-                rect: zone,
-            },
-            fps: 60,
-            system_sound: false,
-            microphone: true,
-            pointer: true,
             countdown: true,
-            out_path: PathBuf::from("D:/none/clip.mp4"),
-            thumbnail_path: PathBuf::from("D:/none/clip.png"),
-            review: false,
-            from_start_bar: true,
-            bar_reveal_delay_ms: 0,
-            quiet_game: false,
+            ..clip_job()
         };
         for away in [
             Away::Locked,
@@ -2983,12 +2967,7 @@ mod tests {
             Away::Suspending,
             Away::DisplayOff,
         ] {
-            let Ok(renderer) = Renderer::new(Backend::Software) else {
-                return;
-            };
-            let (tx, rx) = mpsc::channel();
-            let waker = Waker(0);
-            let mut app = App::new(Rc::new(renderer), tx, rx, waker, Instant::now());
+            let mut app = clip_helper();
             // Nobody records yet: nothing happens.
             assert!(app.tx.send(Event::Away(away)).is_ok());
             app.drain();
@@ -3287,20 +3266,7 @@ mod tests {
 
     #[test]
     fn remember_record_size_uses_actual_prepared_size_and_skips_software_sizes() {
-        let dir = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/tmp/snip-video"
-        ))
-        .join(format!("record-size-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        struct Cleanup(PathBuf);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_dir_all(&self.0);
-            }
-        }
-        let _cleanup = Cleanup(dir.clone());
+        let dir = TestDir::new("record-size");
 
         // A window requested at 160x100 that shrank to 96x48 before capture records in
         // software and must not write a hardware warm-up size.
@@ -3332,68 +3298,28 @@ mod tests {
     /// report the real stop result (failure / `TooShort` / real `Summary`).
     #[test]
     fn shutdown_stop_reports_failure_instead_of_kept_when_clip_was_rejected() {
-        let event = stop_event_with(
-            7,
-            StopKind::DropForQuit,
-            (),
-            |_| panic!("normal stop must not run for DropForQuit"),
-            |_| Err(MediaError::Encoder("no video frames were captured".into())),
-        );
-        let Event::Stopped(7, res) = event else {
-            panic!("expected Event::Stopped for rejected shutdown stop");
-        };
-        assert_eq!(cmd_for_stop(res), Cmd::Failed(StopReason::EncoderFailed));
-
-        // DiskFull during shutdown stop also surfaces as Failed(DiskFull), never Finished.
-        let event = stop_event_with(
-            8,
-            StopKind::DropForQuit,
-            (),
-            |_| panic!("normal stop must not run for DropForQuit"),
-            |_| Err(MediaError::DiskFull),
-        );
-        let Event::Stopped(8, res) = event else {
-            panic!("expected Event::Stopped");
-        };
-        assert_eq!(cmd_for_stop(res), Cmd::Failed(StopReason::DiskFull));
-
-        // TooShort during shutdown stop maps to TooShort, never Finished.
-        let event = stop_event_with(
-            9,
-            StopKind::DropForQuit,
-            (),
-            |_| panic!("normal stop must not run for DropForQuit"),
-            |_| Err(MediaError::TooShort),
-        );
-        let Event::Stopped(9, res) = event else {
-            panic!("expected Event::Stopped");
-        };
-        assert_eq!(cmd_for_stop(res), Cmd::TooShort);
-
-        // Kept clip during shutdown stop carries the real summary through.
-        let kept = Summary {
-            path: PathBuf::from(r"C:\v\kept.mp4"),
-            duration: 2 * TICKS_PER_SECOND,
-            frames_written: 120,
-            frames_dropped: 0,
-            encoder: snip_media::EncoderKind::Hardware,
-            without_sound: false,
-            thumbnail: None,
-            remux_ms: 0,
-            first_frame_at: Some(0),
-            stopped: StopReason::User,
-        };
-        let event = stop_event_with(
-            10,
-            StopKind::DropForQuit,
-            (),
-            |_| panic!("normal stop must not run for DropForQuit"),
-            |_| Ok(kept.clone()),
-        );
-        let Event::Stopped(10, res) = event else {
-            panic!("expected Event::Stopped");
-        };
-        assert_eq!(cmd_for_stop(res), Cmd::Finished(kept));
+        let kept = summary();
+        for (result, want) in [
+            (
+                Err(MediaError::Encoder("no video frames were captured".into())),
+                Cmd::Failed(StopReason::EncoderFailed),
+            ),
+            (Err(MediaError::DiskFull), Cmd::Failed(StopReason::DiskFull)),
+            (Err(MediaError::TooShort), Cmd::TooShort),
+            (Ok(kept.clone()), Cmd::Finished(kept)),
+        ] {
+            let event = stop_event_with(
+                7,
+                StopKind::DropForQuit,
+                (),
+                |()| panic!("normal stop must not run for DropForQuit"),
+                |()| result,
+            );
+            let Event::Stopped(7, stopped) = event else {
+                panic!("expected Event::Stopped for {want:?}");
+            };
+            assert_eq!(cmd_for_stop(stopped), want);
+        }
     }
 
     #[test]

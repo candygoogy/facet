@@ -1291,6 +1291,7 @@ fn report_gif(end: GifEnd, send: impl FnOnce(GifEnd) -> bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     #[test]
     fn gif_log_omits_export_and_copy_paths() {
@@ -1413,10 +1414,7 @@ mod tests {
 
     #[test]
     fn a_second_gif_copy_does_not_break_the_previous_paste() -> std::io::Result<()> {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("gif-repeat-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        let dir = TestDir::new("gif-repeat");
         let src = dir.join("clip.mp4");
         let first = copy_path(&dir, &src);
         std::fs::write(&first, b"first")?;
@@ -1446,20 +1444,14 @@ mod tests {
         assert_eq!(end, GifEnd::Copied(next.clone()));
         assert_eq!(std::fs::read(next)?, b"third");
         assert_eq!(std::fs::read_dir(&dir)?.count(), COPIES_KEPT);
-        std::fs::remove_dir_all(dir)
+        Ok(())
     }
 
     /// A GIF that did not go on the clipboard is removed; that something newer stays there
     /// is no failure.
     #[test]
     fn a_gif_overtaken_by_a_newer_copy_did_not_fail() {
-        let dir = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/tmp/snip-video"
-        ))
-        .join(format!("gif-newer-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let dir = TestDir::new("gif-newer");
         let to = dir.join("g.gif");
         let ended = |e: ClipError| {
             assert!(std::fs::write(&to, b"GIF89a").is_ok());
@@ -1468,7 +1460,6 @@ mod tests {
             (end, to.exists())
         };
         let ends = [ClipError::Newer, ClipError::Busy, ClipError::Unknown].map(ended);
-        let _ = std::fs::remove_dir_all(&dir);
         // Unknown: it may still land on the clipboard, so its file stays.
         assert_eq!(
             ends,
@@ -1484,13 +1475,7 @@ mod tests {
     /// both a late cancel and a closed receiver.
     #[test]
     fn a_late_cancel_keeps_a_finished_gif() {
-        let dir = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/tmp/snip-video"
-        ))
-        .join(format!("gif-report-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let dir = TestDir::new("gif-report");
         // Each file a second newer than the one before: written within the clock's
         // resolution, they would tie, and the pruning could take the newest.
         let base = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
@@ -1555,7 +1540,6 @@ mod tests {
         // Its window closed meanwhile: no one takes the end.
         report_gif(copied_end, |_| false);
         let kept = on_clipboard.exists();
-        let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(copy_end, GifEnd::Cancelled);
         assert_eq!(after_copy, (false, false, true));

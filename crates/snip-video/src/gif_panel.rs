@@ -421,6 +421,7 @@ pub fn keep_newest(folder: &Path, keep: usize, written: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     const FHD: Size = Size { w: 1920, h: 1080 };
 
@@ -638,13 +639,7 @@ mod tests {
     /// oldest: it stays, with the newest two of the others.
     #[test]
     fn keep_newest_never_removes_the_gif_just_written() {
-        let dir = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/tmp/snip-video"
-        ))
-        .join(format!("gif-keep-written-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = TestDir::new("gif-keep-written");
         let ahead = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
         for (i, name) in ["a.gif", "b.gif", "c.gif"].iter().enumerate() {
             let f = std::fs::File::create(dir.join(name)).unwrap();
@@ -655,20 +650,13 @@ mod tests {
         std::fs::write(&written, b"GIF89a").unwrap();
         keep_newest(&dir, COPIES_KEPT, &written);
         let left = ["a.gif", "b.gif", "c.gif", "Clip.gif"].map(|n| dir.join(n).exists());
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(left, [false, true, true, true]);
     }
 
     /// Of six GIFs, the newest three stay; other files are left alone.
     #[test]
     fn keep_newest_keeps_the_newest_gifs() {
-        let dir = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/tmp/snip-video"
-        ))
-        .join(format!("gif-keep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let dir = TestDir::new("gif-keep");
         let start = std::time::SystemTime::now() - std::time::Duration::from_secs(600);
         let names = ["a.gif", "b.GIF", "c.gif", "d.gif", "e.gif", "f.gif"];
         for (i, n) in names.iter().enumerate() {
@@ -685,7 +673,6 @@ mod tests {
         keep_newest(&dir, COPIES_KEPT, &dir.join("f.gif"));
         let left: Vec<bool> = names.iter().map(|n| dir.join(n).exists()).collect();
         let other_left = other.exists();
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(left, [false, false, false, true, true, true]);
         assert!(other_left);
     }

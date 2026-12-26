@@ -4341,6 +4341,13 @@ pub(crate) fn hold_cancelled_strip(give_back: Option<Wake>) -> impl FnOnce() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
+
+    /// A clip window for `clip` that never shows.
+    fn hidden_window(clip: &Path) -> ClipWindow {
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        ClipWindow::make(Rc::new(renderer), clip.to_owned(), Arc::new(|| {})).unwrap()
+    }
 
     /// The play mark fading paints as it did through an unbounded layer: its layer, made no
     /// larger than the disc and its edge, loses none of it, at fractional centres and
@@ -4438,9 +4445,7 @@ mod tests {
 
     #[test]
     fn a_scrub_seeks_to_the_release_point_even_without_a_last_move() {
-        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
-        let window =
-            ClipWindow::make(Rc::new(renderer), "clip.mp4".into(), Arc::new(|| {})).unwrap();
+        let window = hidden_window(Path::new("no-such-clip.mp4"));
         let mut s = window.state.borrow_mut();
         s.frames = 600;
         s.relayout();
@@ -4457,9 +4462,7 @@ mod tests {
 
     #[test]
     fn clicking_the_first_picture_queues_play_while_the_clip_opens() {
-        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
-        let window =
-            ClipWindow::make(Rc::new(renderer), "clip.mp4".into(), Arc::new(|| {})).unwrap();
+        let window = hidden_window(Path::new("no-such-clip.mp4"));
         let mut s = window.state.borrow_mut();
         let now = Instant::now();
         let plate = s.layout.plate;
@@ -5202,13 +5205,7 @@ mod tests {
     /// meanwhile: it takes the next number.
     #[test]
     fn the_trimmed_copy_never_replaces_a_file() {
-        let dir = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/tmp/snip-video"
-        ))
-        .join(format!("place-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let dir = TestDir::new("place");
         let original = dir.join("clip.mp4");
         let taken = dir.join("clip (trimmed).mp4");
         let temp = dir.join("~clip (trimmed).mp4.trim");
@@ -5225,7 +5222,6 @@ mod tests {
             read(&dir.join("clip (trimmed) (2).mp4")),
             temp.exists(),
         );
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(
             result,
             (
@@ -5241,13 +5237,7 @@ mod tests {
     /// left to show (closed meanwhile), is removed; else it is reported.
     #[test]
     fn a_finished_copy_no_one_shows_is_removed() {
-        let dir = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/tmp/snip-video"
-        ))
-        .join(format!("report-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let dir = TestDir::new("report");
         let copy = |n: u32| {
             let p = dir.join(format!("c{n} (trimmed).mp4"));
             let _ = std::fs::write(&p, b"copy");
@@ -5267,7 +5257,6 @@ mod tests {
             true
         });
         let exist = [shown.exists(), gone.exists(), cancelled.exists()];
-        let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(sent, [true, false]);
         assert_eq!(exist, [true, false, false]);
     }
@@ -5445,10 +5434,7 @@ mod tests {
 
     #[test]
     fn a_moved_clip_never_replaces_the_clipboard_with_a_dead_path() -> std::io::Result<()> {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp/snip-video")
-            .join(format!("copy-path-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        let dir = TestDir::new("copy-path");
         let clip = dir.join("clip.mp4");
         let moved = dir.join("moved.mp4");
         std::fs::write(&clip, b"recording")?;
@@ -5464,7 +5450,6 @@ mod tests {
         let absent = copy();
         std::fs::create_dir(&clip)?;
         let folder = copy();
-        std::fs::remove_dir_all(&dir)?;
         assert_eq!(published, [clip]);
         assert!(matches!(present, Done::Copied(Ok(()))));
         for result in [absent, folder] {
@@ -5477,13 +5462,7 @@ mod tests {
     /// is not on it, and nothing failed, so the window says neither. The window stays hidden.
     #[test]
     fn a_newer_copy_is_no_failed_copy() {
-        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let clip = PathBuf::from("no-such-clip.mp4");
-        let Ok(window) = ClipWindow::make(Rc::new(renderer), clip, Arc::new(|| {})) else {
-            panic!("no clip window");
-        };
+        let window = hidden_window(Path::new("no-such-clip.mp4"));
         let said = |copy| {
             let mut s = window.state.borrow_mut();
             s.toast = None;
@@ -5501,13 +5480,8 @@ mod tests {
     /// The window stays hidden; the workers find no clip.
     #[test]
     fn a_strip_stopped_and_wanted_again_is_asked_for_once_more() {
-        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
-            panic!("no software renderer");
-        };
         let clip = PathBuf::from("no-such-clip.mp4");
-        let Ok(window) = ClipWindow::make(Rc::new(renderer), clip.clone(), Arc::new(|| {})) else {
-            panic!("no clip window");
-        };
+        let window = hidden_window(&clip);
         let mut s = window.state.borrow_mut();
         let generation = s.renderer.generation();
         let trim = Some(TrimEdit {
@@ -5581,13 +5555,7 @@ mod tests {
     /// so for as long as it holds. The window stays hidden.
     #[test]
     fn a_toast_over_a_clip_comes_to_rest_whole() {
-        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let clip = PathBuf::from("no-such-clip.mp4");
-        let Ok(window) = ClipWindow::make(Rc::new(renderer), clip, Arc::new(|| {})) else {
-            panic!("no clip window");
-        };
+        let window = hidden_window(Path::new("no-such-clip.mp4"));
         snip_render::assert_last_frame_is_settled(
             "the clip window's toast",
             Duration::from_secs(1),
