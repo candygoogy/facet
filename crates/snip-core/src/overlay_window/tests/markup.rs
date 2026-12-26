@@ -3,6 +3,50 @@
 use super::*;
 
 #[test]
+fn copying_a_mouse_selection_takes_visible_redactions_even_after_quick_markup_goes_off() {
+    let mut overlay = overlay_with_a_rectangle();
+    let job = scan(&mut overlay);
+    answer(&mut overlay, &job, mail_words());
+    click_button(&mut overlay, ControlId::QuickRedact);
+    let hidden = redactions_of(&overlay);
+    assert_eq!(hidden.len(), 1);
+    assert!(key(&overlay, u16::from(b'E'), CTRL));
+    settle_frames(&mut overlay);
+    assert_eq!(redactions_of(&overlay), hidden);
+    assert!(
+        overlay.state.borrow().windows[0]
+            .stack
+            .underlay_clip()
+            .is_some()
+    );
+    assert!(key(&overlay, u16::from(b'C'), CTRL));
+    let Some((OverlayResult::Copy(_, Some(doc)), _)) = overlay.take_result() else {
+        panic!("the copy dropped the visible redaction");
+    };
+    assert_eq!(redacted_rects(&doc, at(0, 0)), hidden);
+}
+
+#[test]
+fn replacing_the_selection_after_quick_markup_goes_off_hides_the_old_ink() {
+    let (mut overlay, _) = overlay_with_the_pen();
+    draw_a_line(&mut overlay);
+    assert!(key(&overlay, u16::from(b'E'), CTRL));
+    settle_frames(&mut overlay);
+    let ink = |o: &Overlay| o.state.borrow().windows[0].stack.underlay_clip();
+    assert!(ink(&overlay).is_some());
+    // The new rectangle overlaps the stroke, but its instant copy will omit that ink.
+    overlay.state.borrow_mut().on_down(at(900, 100));
+    overlay.state.borrow_mut().on_move(at(100, 500), true);
+    turn(&mut overlay);
+    assert_eq!(ink(&overlay), None);
+    overlay.state.borrow_mut().on_up(at(100, 500));
+    assert!(matches!(
+        overlay.take_result(),
+        Some((OverlayResult::Copy(_, None), _))
+    ));
+}
+
+#[test]
 fn with_quick_markup_off_a_capture_carries_no_drawing() {
     // Strokes drawn before Quick markup went off are not shown
     // with the next selection's copy, which goes out on release.

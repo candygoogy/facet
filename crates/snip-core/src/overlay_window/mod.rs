@@ -12228,9 +12228,9 @@ impl State {
                             s.hidden_scan = None;
                             s.hidden_scan_clear = found.is_none();
                         }
-                        let drawing = capture_drawing(s);
+                        // This new selection goes straight out. It has never been marked up.
                         if let Some(token) = self.guard_commit_result() {
-                            self.finish_result(OverlayResult::Copy(region, drawing), token);
+                            self.finish_result(OverlayResult::Copy(region, None), token);
                         }
                         return;
                     }
@@ -12268,21 +12268,14 @@ fn log_unfocused_button(hwnd: HWND, msg: u32) {
     );
 }
 
-/// The drawing a capture of session `s` carries: Quick markup's, only while it is on. With
-/// it off a capture goes out on release, and strokes drawn before it went off were never
-/// seen with this selection. TODO: observe whether Snipping
-/// Tool keeps them. A tool's drag under way is finished first, where it last went, so the
-/// capture holds it.
+/// A standing selection keeps its visible edits even if Quick markup was turned off
+/// for the next selection. Finish a tool's drag where it last went before copying.
 fn capture_drawing(s: &mut Session) -> Option<Document> {
     if s.press == Some(Press::Markup) && s.markup.holds_tool() {
         s.ink = None;
         let _ = s.markup.finish_drag();
     }
-    if s.keeps_selection() {
-        s.markup.take_drawing()
-    } else {
-        None
-    }
+    s.markup.take_drawing()
 }
 
 /// What the watch timer does with the open overlay.

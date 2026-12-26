@@ -447,6 +447,10 @@ impl State {
             now,
         )
         .filter(|_| !exiting && !picking);
+        // After Quick markup goes off, only the standing selection still carries
+        // its edits. A replacement rectangle will be copied bare on release.
+        let show_drawing = !s.mode.is_recording()
+            && (!s.is_snip() || s.keeps_selection() || s.selection.region().is_some());
         let markup_now = || {
             if exiting {
                 return MarkupView {
@@ -465,7 +469,7 @@ impl State {
             }
             let m = &s.markup;
             MarkupView {
-                drawing: (!s.mode.is_recording()).then(|| DrawingView {
+                drawing: show_drawing.then(|| DrawingView {
                     doc: &m.doc,
                     caption_frame: m.caption_frame(),
                     in_progress: m.tools.in_progress(),
