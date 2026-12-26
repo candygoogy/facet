@@ -32,7 +32,7 @@ use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, Context,
     ElementId, Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
-    KeystrokeEvent, Modifiers, MouseButton, ParentElement as _, Render, Role, SharedString,
+    KeystrokeEvent, Modifiers, ParentElement as _, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 use snip_geometry::design::keycap;
@@ -54,7 +54,9 @@ use crate::widgets::icon::glyph::{ADD, CHEVRON_DOWN, MORE};
 use crate::widgets::info_bar::{InfoBar, Severity};
 use crate::widgets::keycaps::{Keycaps, keys_of};
 use crate::widgets::menu_button::{MenuButton, MenuButtonKind};
-use crate::widgets::motion::{BUSY_AFTER, Transition, hover_fade, set_hover, transition};
+use crate::widgets::motion::{
+    BUSY_AFTER, Transition, clear_pressed, hover_fade, set_hover, track_pressed, transition,
+};
 use crate::widgets::scene::{SCENE_H, SelectionScene};
 use crate::widgets::segmented::{Segment, Segmented};
 use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
@@ -851,10 +853,7 @@ impl Home {
         let (hover, lit) = hover_fade(&ElementId::from("new"), window, cx);
         let pressed_state = window.use_keyed_state("new-pressed", cx, |_, _| false);
         let pressed = *pressed_state.read(cx);
-        let p_down = pressed_state.clone();
-        let p_up = pressed_state.clone();
-        let p_out = pressed_state.clone();
-        let p_click = pressed_state;
+        let p_click = pressed_state.clone();
         let delay = tip_delay_in(cx);
         // While Core starts slowly, "+ New" swaps to "Starting…" (a button's content swap).
         let busy = self.busy;
@@ -901,24 +900,7 @@ impl Home {
                     .tooltip_show_delay(delay)
                     .track_focus(&self.new_focus)
                     .on_hover(set_hover(hover))
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        if !*p_down.read(cx) {
-                            p_down.update(cx, |v, _| *v = true);
-                            window.refresh();
-                        }
-                    })
-                    .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                        if *p_up.read(cx) {
-                            p_up.update(cx, |v, _| *v = false);
-                            window.refresh();
-                        }
-                    })
-                    .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-                        if *p_out.read(cx) {
-                            p_out.update(cx, |v, _| *v = false);
-                            window.refresh();
-                        }
-                    })
+                    .map(|this| track_pressed(this, &pressed_state))
                     .when(pressed, |this| {
                         this.bg(veil.opacity(ACCENT_PRESS))
                             .text_color(p.on_accent_pressed)
@@ -931,9 +913,7 @@ impl Home {
                             .text_color(p.on_accent_pressed)
                     })
                     .on_click(cx.listener(move |home, _, window, cx| {
-                        if *p_click.read(cx) {
-                            p_click.update(cx, |v, _| *v = false);
-                        }
+                        clear_pressed(&p_click, window, cx, false);
                         home.capture(window, cx);
                     }))
                     .child(

@@ -29,8 +29,6 @@ pub mod glyph {
     pub const VOLUME: &str = "\u{E767}";
     /// The power button: start at sign-in.
     pub const POWER: &str = "\u{E7E8}";
-    /// A window with a shield: administrator windows.
-    pub const ADMIN: &str = "\u{E7EF}";
     /// A document.
     pub const DOCUMENT: &str = "\u{E8A5}";
     /// A document with bars: the logs.
@@ -49,8 +47,6 @@ pub mod glyph {
     pub const CANCEL: &str = "\u{E711}";
     /// A chevron down.
     pub const CHEVRON_DOWN: &str = "\u{E70D}";
-    /// A chevron right.
-    pub const CHEVRON_RIGHT: &str = "\u{E76C}";
     /// Pause.
     pub const PAUSE: &str = "\u{E769}";
     /// Play / resume.
@@ -61,8 +57,6 @@ pub mod glyph {
     pub const CHECK: &str = "\u{E73E}";
     /// A taskbar: the tray icon.
     pub const TASKBAR: &str = "\u{E75B}";
-    /// A letter and a character: languages.
-    pub const LANGUAGE: &str = "\u{F2B7}";
     /// A folder.
     pub const FOLDER: &str = "\u{E8B7}";
     /// An open folder.

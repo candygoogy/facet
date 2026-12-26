@@ -13,13 +13,9 @@ use snip_geometry::{Rect, Size};
 use snip_win::WinError;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Direct2D::D2D1_BRUSH_PROPERTIES;
-use windows::Win32::Graphics::DirectComposition::{IDCompositionSurface, IDCompositionVisual};
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
-};
-use windows::core::Interface;
+use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
 
-use super::{Layers, Renderer, SurfaceLayer, Target, Targets, win};
+use super::{Layers, Renderer, Target, Targets, win};
 use crate::overlay::{LinePiece, LineTemplate, line_pieces, line_template, paint_highlight};
 
 /// The zone line of one overlay window ([`Renderer::zone_line`]).
@@ -108,43 +104,8 @@ impl ZoneLine {
             self.template = None;
             self.placed = None;
             let side = at.size.max(1) as u32;
-            // SAFETY: plain calls on live objects of one device.
-            let (virtual_surface, surface) = unsafe {
-                let v = layers
-                    .device
-                    .CreateVirtualSurface(
-                        side,
-                        side,
-                        DXGI_FORMAT_B8G8R8A8_UNORM,
-                        DXGI_ALPHA_MODE_PREMULTIPLIED,
-                    )
-                    .map_err(win("render: CreateVirtualSurface"))?;
-                let s: IDCompositionSurface =
-                    v.cast().map_err(win("render: IDCompositionSurface"))?;
-                for p in &self.pieces {
-                    p.SetContent(&s)
-                        .map_err(win("render: IDCompositionVisual::SetContent"))?;
-                }
-                (v, s)
-            };
-            let ctx = renderer.context()?;
-            let target = renderer.surface_target(
-                ctx,
-                Size { w: side, h: side },
-                SurfaceLayer {
-                    device: layers.device.clone(),
-                    visual: self.pieces[0].clone(),
-                    surface,
-                    opaque: false,
-                    drawing: None,
-                    area: None,
-                    origin: None,
-                    trim: Some(virtual_surface),
-                    #[cfg(any(test, feature = "test-support"))]
-                    commit_tracker: Some(layers.commit_tracker()),
-                    _targets: layers.targets.clone(),
-                },
-            )?;
+            let (target, _) =
+                renderer.virtual_surface_target(layers, Size { w: side, h: side }, &self.pieces)?;
             self.template = Some(Template {
                 target,
                 at,

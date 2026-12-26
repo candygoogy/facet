@@ -17,20 +17,15 @@ use std::thread::JoinHandle;
 
 use snip_geometry::{Rect, Size};
 use snip_media::{GraphicsDevice, SourceFrame, VideoWriter};
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_CPU_ACCESS_READ,
-    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-    D3D11_MAP_READ, D3D11_MAP_READ_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING, D3D11CreateDevice,
+    D3D11_CPU_ACCESS_WRITE, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_READ,
+    D3D11_MAP_READ_WRITE, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
     ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
-    IDXGIResource,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::core::Interface;
 
@@ -279,34 +274,6 @@ pub fn draw_pointer(
     }
 }
 
-fn texture(
-    device: &ID3D11Device,
-    size: Size,
-    usage: D3D11_USAGE,
-    bind: u32,
-    cpu: u32,
-) -> Result<ID3D11Texture2D, String> {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: size.w,
-        Height: size.h,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: usage,
-        BindFlags: bind,
-        CPUAccessFlags: cpu,
-        MiscFlags: 0,
-    };
-    let mut t = None;
-    // SAFETY: `desc` is complete; the out pointer is a live local.
-    unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }.map_err(err("CreateTexture2D"))?;
-    t.ok_or_else(|| "CreateTexture2D gave no texture".to_owned())
-}
-
 /// Whether `crop` lies inside a monitor of `size`, with even, non-zero sides.
 pub fn crop_fits(crop: Rect, size: (u32, u32)) -> bool {
     crop.left >= 0
@@ -331,43 +298,17 @@ fn ticks(clock: &Qpc, from: i64, to: i64) -> i64 {
 
 impl Dup {
     fn new() -> Result<Dup, String> {
-        // SAFETY: plain factory creation.
-        let factory: IDXGIFactory1 =
-            unsafe { CreateDXGIFactory1() }.map_err(err("CreateDXGIFactory1"))?;
-        let (adapter, output) = crate::dda::find_primary(&factory)?;
-        // SAFETY: plain getter.
-        let desc = unsafe { output.GetDesc() }.map_err(err("output description"))?;
-        let r = desc.DesktopCoordinates;
-        let size = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
-        let (mut device, mut context) = (None, None);
-        // SAFETY: the out pointers are live locals; the adapter is valid. Video support,
-        // so Facet's encoder can convert the frames on this device.
-        unsafe {
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-        }
-        .map_err(err("D3D11CreateDevice"))?;
-        let device: ID3D11Device = device.ok_or("D3D11CreateDevice gave no device")?;
-        let context = context.ok_or("D3D11CreateDevice gave no context")?;
-        let graphics = GraphicsDevice::on(&device).map_err(|e| format!("graphics device: {e}"))?;
-        // SAFETY: the device belongs to the output's adapter.
-        let dup = unsafe { output.DuplicateOutput(&device) }.map_err(err("DuplicateOutput"))?;
+        // Video support, so Facet's encoder can convert the frames on this device.
+        let p = crate::dda::open_primary(D3D11_CREATE_DEVICE_VIDEO_SUPPORT)?;
+        let graphics =
+            GraphicsDevice::on(&p.device).map_err(|e| format!("graphics device: {e}"))?;
         Ok(Dup {
-            device,
-            context,
+            device: p.device,
+            context: p.context,
             graphics,
-            output,
-            dup,
-            size,
+            output: p.output,
+            dup: p.dup,
+            size: p.size,
             latest: None,
             pointer: Pointer::default(),
             pointer_staging: None,
@@ -478,7 +419,13 @@ impl Dup {
                     w: self.size.0,
                     h: self.size.1,
                 };
-                self.latest = Some(texture(&self.device, size, D3D11_USAGE_DEFAULT, 0, 0)?);
+                self.latest = Some(crate::dda::create_texture(
+                    &self.device,
+                    size,
+                    D3D11_USAGE_DEFAULT,
+                    0,
+                    0,
+                )?);
             }
             if let Some(latest) = &self.latest {
                 // SAFETY: both textures are on this device, the same size and format.
@@ -501,7 +448,7 @@ impl Dup {
         };
         let writer = VideoWriter::create(&path, size, TAKE_FPS, &self.graphics)
             .map_err(|e| format!("the take's encoder: {e}"))?;
-        let texture = texture(
+        let texture = crate::dda::create_texture(
             &self.device,
             size,
             D3D11_USAGE_DEFAULT,
@@ -560,7 +507,7 @@ impl Dup {
         }
         const SIDE: u32 = 256;
         if self.pointer_staging.is_none() {
-            self.pointer_staging = Some(texture(
+            self.pointer_staging = Some(crate::dda::create_texture(
                 &self.device,
                 Size { w: SIDE, h: SIDE },
                 D3D11_USAGE_STAGING,
@@ -687,13 +634,7 @@ impl Dup {
             w: (crop.right - crop.left) as u32,
             h: (crop.bottom - crop.top) as u32,
         };
-        let staging = texture(
-            &self.device,
-            size,
-            D3D11_USAGE_STAGING,
-            0,
-            D3D11_CPU_ACCESS_READ.0 as u32,
-        )?;
+        let staging = crate::dda::create_staging_texture(&self.device, size)?;
         let area = D3D11_BOX {
             left: crop.left as u32,
             top: crop.top as u32,

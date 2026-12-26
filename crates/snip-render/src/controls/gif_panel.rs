@@ -14,8 +14,8 @@ use super::clip_bar::{
 };
 use super::content_dialog::{DialogContent, content_dialog, paint_content_dialog};
 use super::looks::segment_thumb_rect;
-use super::paint::{fade, focus_ring_around, glyph, theme};
-use super::preview::{accent_disabled, mix_color};
+use super::paint::{fade, focus_ring_around, glyph, mix, theme};
+use super::preview::accent_disabled;
 use super::{Bar, ControlId, ControlState};
 use crate::painter::{ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
 
@@ -474,7 +474,7 @@ fn radio_card(
         });
         own.max(dim).clamp(0.0, 1.0)
     };
-    let dimmed = |on: [u8; 4], off_ink: [u8; 4]| mix_color(on, off_ink, off);
+    let dimmed = |on: [u8; 4], off_ink: [u8; 4]| mix(on, off_ink, off);
     let card_fill = |state: ControlState| match state {
         // A contrast theme marks the chosen card by its Highlight edge alone.
         ControlState::Checked if t.contrast.is_some() => [0, 0, 0, 0],
@@ -484,7 +484,7 @@ fn radio_card(
     };
     let mut fill = card_fill(c.state);
     if let Some(b) = blend {
-        fill = mix_color(card_fill(b.from), fill, b.t);
+        fill = mix(card_fill(b.from), fill, b.t);
     }
     if fill[3] > 0 {
         p.fill_round_rect(r, radius, fill);
@@ -498,7 +498,7 @@ fn radio_card(
     };
     let mut edge = card_edge(c.state);
     if let Some(b) = blend {
-        edge = mix_color(card_edge(b.from), edge, b.t);
+        edge = mix(card_edge(b.from), edge, b.t);
     }
     let edge = dimmed(edge, t.divider);
     p.stroke_round_rect(r.grow(-w / 2.0), radius - w / 2.0, w, edge);
@@ -657,7 +657,7 @@ fn width_chips(p: &mut Painter<'_>, bar: &Bar, dim: f32, pill_pos: f32, look: &C
         let r = RectF::from(c.rect);
         let mut fill = chip_hover_fill(c.state);
         if let Some(b) = look.motion.blend(c.id) {
-            fill = mix_color(chip_hover_fill(b.from), fill, b.t);
+            fill = mix(chip_hover_fill(b.from), fill, b.t);
         }
         if fill[3] > 0 {
             p.fill_round_rect(r, radius, fill);
@@ -680,9 +680,9 @@ fn width_chips(p: &mut Painter<'_>, bar: &Bar, dim: f32, pill_pos: f32, look: &C
         let r = RectF::from(c.rect);
         let mut color = chip_color(c.state);
         if let Some(b) = look.motion.blend(c.id) {
-            color = mix_color(chip_color(b.from), color, b.t);
+            color = mix(chip_color(b.from), color, b.t);
         }
-        let color = mix_color(color, t.icon_disabled, dim);
+        let color = mix(color, t.icon_disabled, dim);
         p.text(
             clip_label(c.id),
             r,

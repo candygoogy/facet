@@ -9,8 +9,8 @@ use crate::theme::{Palette, RADIUS_CONTROL, TypeRamp as _, palette};
 use crate::widgets::DebugSelector;
 use crate::widgets::icon::glyph;
 use crate::widgets::motion::{
-    Easing, FAST, HOVER_FADE, NORMAL, Transition, accelerate, decelerate, decelerate_at, faded,
-    hover_fade, hover_state, mix, set_hover, transition,
+    Easing, FAST, HOVER_FADE, NORMAL, Transition, accelerate, clear_pressed, decelerate,
+    decelerate_at, faded, hover_fade, hover_state, mix, set_hover, track_pressed, transition,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -1090,27 +1090,7 @@ impl RenderOnce for PushButton {
             })
             .when_some(hover, |this, hover| this.on_hover(set_hover(hover)))
             .when_some(pressed_state.as_ref().filter(|_| live), |this, ps| {
-                let p_down = ps.clone();
-                let p_up = ps.clone();
-                let p_out = ps.clone();
-                this.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    if !*p_down.read(cx) {
-                        p_down.update(cx, |v, _| *v = true);
-                        window.refresh();
-                    }
-                })
-                .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-                    if *p_up.read(cx) {
-                        p_up.update(cx, |v, _| *v = false);
-                        window.refresh();
-                    }
-                })
-                .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-                    if *p_out.read(cx) {
-                        p_out.update(cx, |v, _| *v = false);
-                        window.refresh();
-                    }
-                })
+                track_pressed(this, ps)
             })
             .when_some(focus, |this, focus| {
                 this.cursor_pointer().track_focus(&focus)
@@ -1118,11 +1098,8 @@ impl RenderOnce for PushButton {
             .when_some(self.on_click.filter(|_| live), |this, f| {
                 let p_click = pressed_state.clone();
                 this.on_click(move |e, window, cx| {
-                    if let Some(p_click) = &p_click
-                        && *p_click.read(cx)
-                    {
-                        p_click.update(cx, |v, _| *v = false);
-                        window.refresh();
+                    if let Some(p_click) = &p_click {
+                        clear_pressed(p_click, window, cx, true);
                     }
                     f(e, window, cx)
                 })

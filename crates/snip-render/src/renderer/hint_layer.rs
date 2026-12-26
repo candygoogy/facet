@@ -11,15 +11,9 @@ use std::hash::{Hash, Hasher};
 use snip_geometry::{Point, Rect, Selection, Size};
 use snip_win::WinError;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::DirectComposition::{
-    IDCompositionSurface, IDCompositionVirtualSurface, IDCompositionVisual,
-};
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
-};
-use windows::core::Interface;
+use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
 
-use super::{Image, Layers, Renderer, SurfaceLayer, Target, Targets, win};
+use super::{Image, Layers, Renderer, Target, Targets, win};
 use crate::controls::{SelectionMotion, Tooltip, hint_shadow_reach_px, paint_hint_at};
 use crate::overlay::{Hole, marks_hole};
 use crate::painter::{Backdrop, Under};
@@ -109,47 +103,15 @@ impl Renderer {
     pub fn hint_layer(&self, layers: &Layers) -> Result<HintLayer, WinError> {
         self.dev().check()?;
         let size = layers.window_size;
-        let w = size.w.max(1);
-        let h = size.h.max(1);
-        // SAFETY: plain calls on live objects of one device.
-        let (virtual_surface, surface) = unsafe {
-            let v: IDCompositionVirtualSurface = layers
-                .device
-                .CreateVirtualSurface(
-                    w,
-                    h,
-                    DXGI_FORMAT_B8G8R8A8_UNORM,
-                    DXGI_ALPHA_MODE_PREMULTIPLIED,
-                )
-                .map_err(win("render: hint CreateVirtualSurface"))?;
-            let s: IDCompositionSurface =
-                v.cast().map_err(win("render: hint IDCompositionSurface"))?;
-            layers
-                .hint
-                .SetClip2(&D2D_RECT_F::default())
-                .and_then(|()| layers.hint.SetContent(&s))
-                .map_err(win("render: hint SetContent"))?;
-            (v, s)
+        let surf_size = Size {
+            w: size.w.max(1),
+            h: size.h.max(1),
         };
-        let ctx = self.context()?;
-        let surf_size = Size { w, h };
-        let target = self.surface_target(
-            ctx,
-            surf_size,
-            SurfaceLayer {
-                device: layers.device.clone(),
-                visual: layers.hint.clone(),
-                surface,
-                opaque: false,
-                drawing: None,
-                area: None,
-                origin: None,
-                trim: Some(virtual_surface),
-                #[cfg(any(test, feature = "test-support"))]
-                commit_tracker: Some(layers.commit_tracker()),
-                _targets: layers.targets.clone(),
-            },
-        )?;
+        let (target, _) =
+            self.virtual_surface_target(layers, surf_size, std::slice::from_ref(&layers.hint))?;
+        // SAFETY: plain call on a live visual.
+        unsafe { layers.hint.SetClip2(&D2D_RECT_F::default()) }
+            .map_err(win("render: hint SetClip2"))?;
         Ok(HintLayer {
             visual: layers.hint.clone(),
             target,

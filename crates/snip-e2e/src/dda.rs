@@ -2,12 +2,13 @@
 //! the screen and when that frame was presented. Only single pixels of frames that show the
 //! test pattern (or an overlay over it) are read; nothing is kept.
 
+use snip_geometry::Size;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_FLAG,
+    D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE,
+    D3D11_USAGE_STAGING, D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED,
@@ -33,58 +34,107 @@ fn err(what: &str) -> impl FnOnce(windows::core::Error) -> String + '_ {
     move |e| format!("{what}: {e}")
 }
 
+/// Opened D3D11 device and Desktop Duplication handles for the primary monitor (0,0).
+pub(crate) struct PrimaryDuplication {
+    pub(crate) device: ID3D11Device,
+    pub(crate) context: ID3D11DeviceContext,
+    pub(crate) output: IDXGIOutput1,
+    pub(crate) dup: IDXGIOutputDuplication,
+    pub(crate) size: (u32, u32),
+}
+
+/// Opens Desktop Duplication on the primary monitor with `D3D11_CREATE_DEVICE_BGRA_SUPPORT`
+/// plus any caller-specified `extra_flags`.
+pub(crate) fn open_primary(
+    extra_flags: D3D11_CREATE_DEVICE_FLAG,
+) -> Result<PrimaryDuplication, String> {
+    // SAFETY: plain factory creation.
+    let factory: IDXGIFactory1 =
+        unsafe { CreateDXGIFactory1() }.map_err(err("CreateDXGIFactory1"))?;
+    let (adapter, output, size) = find_primary(&factory)?;
+    let (mut device, mut context) = (None, None);
+    // SAFETY: the out pointers are live locals; the adapter is valid.
+    unsafe {
+        D3D11CreateDevice(
+            &adapter,
+            D3D_DRIVER_TYPE_UNKNOWN,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | extra_flags,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            Some(&mut context),
+        )
+    }
+    .map_err(err("D3D11CreateDevice"))?;
+    let device = device.ok_or("D3D11CreateDevice gave no device")?;
+    let context = context.ok_or("D3D11CreateDevice gave no context")?;
+    // SAFETY: the device belongs to the output's adapter.
+    let dup = unsafe { output.DuplicateOutput(&device) }.map_err(err("DuplicateOutput"))?;
+    Ok(PrimaryDuplication {
+        device,
+        context,
+        output,
+        dup,
+        size,
+    })
+}
+
+/// Creates a single-mip, single-sample `DXGI_FORMAT_B8G8R8A8_UNORM` texture on `device`.
+pub(crate) fn create_texture(
+    device: &ID3D11Device,
+    size: Size,
+    usage: D3D11_USAGE,
+    bind: u32,
+    cpu: u32,
+) -> Result<ID3D11Texture2D, String> {
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: size.w,
+        Height: size.h,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: usage,
+        BindFlags: bind,
+        CPUAccessFlags: cpu,
+        MiscFlags: 0,
+    };
+    let mut texture = None;
+    // SAFETY: `desc` is complete; the out pointer is a live local.
+    unsafe { device.CreateTexture2D(&desc, None, Some(&mut texture)) }
+        .map_err(err("CreateTexture2D"))?;
+    texture.ok_or_else(|| "CreateTexture2D gave no texture".to_owned())
+}
+
+/// Creates a CPU-readable BGRA staging texture of `size` on `device`.
+pub(crate) fn create_staging_texture(
+    device: &ID3D11Device,
+    size: Size,
+) -> Result<ID3D11Texture2D, String> {
+    create_texture(
+        device,
+        size,
+        D3D11_USAGE_STAGING,
+        0,
+        D3D11_CPU_ACCESS_READ.0 as u32,
+    )
+}
+
 impl Duplication {
     /// Starts duplicating the primary monitor.
     pub fn primary() -> Result<Duplication, String> {
-        // SAFETY: plain factory creation.
-        let factory: IDXGIFactory1 =
-            unsafe { CreateDXGIFactory1() }.map_err(err("CreateDXGIFactory1"))?;
-        let (adapter, output) = find_primary(&factory)?;
-        let (mut device, mut context) = (None, None);
-        // SAFETY: the out pointers are live locals; the adapter is valid.
-        unsafe {
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-        }
-        .map_err(err("D3D11CreateDevice"))?;
-        let device = device.ok_or("D3D11CreateDevice gave no device")?;
-        let context = context.ok_or("D3D11CreateDevice gave no context")?;
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: 1,
-            Height: 1,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut staging = None;
-        // SAFETY: `desc` is complete; the out pointer is a live local.
-        unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging)) }
-            .map_err(err("CreateTexture2D"))?;
-        let staging = staging.ok_or("CreateTexture2D gave no texture")?;
-        // SAFETY: the device belongs to the output's adapter.
-        let dup = unsafe { output.DuplicateOutput(&device) }.map_err(err("DuplicateOutput"))?;
+        let p = open_primary(D3D11_CREATE_DEVICE_FLAG(0))?;
+        let staging = create_staging_texture(&p.device, Size { w: 1, h: 1 })?;
         Ok(Duplication {
-            device,
-            context,
-            output,
-            dup,
+            device: p.device,
+            context: p.context,
+            output: p.output,
+            dup: p.dup,
             staging,
             fixed_probe: false,
         })
@@ -173,9 +223,9 @@ impl Duplication {
     }
 }
 
-pub(crate) fn find_primary(
+fn find_primary(
     factory: &IDXGIFactory1,
-) -> Result<(IDXGIAdapter1, IDXGIOutput1), String> {
+) -> Result<(IDXGIAdapter1, IDXGIOutput1, (u32, u32)), String> {
     for a in 0.. {
         // SAFETY: plain enumeration; it ends with an error.
         let Ok(adapter) = (unsafe { factory.EnumAdapters1(a) }) else {
@@ -193,7 +243,8 @@ pub(crate) fn find_primary(
             let r = desc.DesktopCoordinates;
             if r.left == 0 && r.top == 0 {
                 let output = output.cast::<IDXGIOutput1>().map_err(err("IDXGIOutput1"))?;
-                return Ok((adapter, output));
+                let size = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
+                return Ok((adapter, output, size));
             }
         }
     }

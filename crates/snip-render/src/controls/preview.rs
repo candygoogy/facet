@@ -24,7 +24,7 @@ use snip_geometry::{Bitmap, Point, Rect, RectF, Size, dip_to_px};
 
 use super::ControlState;
 use super::motion::Blend;
-use super::paint::acrylic_layers;
+use super::paint::{acrylic_layers, mix};
 use crate::easing::{decelerate, decelerate_inverse};
 use crate::painter::{ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
 use crate::renderer::{Image, Renderer};
@@ -1458,8 +1458,8 @@ fn paint_content(p: &mut Painter<'_>, view: &PreviewView<'_>) {
         close_colors(t, state_of(look(view, PreviewAction::Dismissed)));
     if let Some((from, k)) = blend_of(view, PreviewAction::Dismissed) {
         let (from_fill, from_color) = close_colors(t, from);
-        fill = mix_color(from_fill, fill, k);
-        close_color = mix_color(from_color, close_color, k);
+        fill = mix(from_fill, fill, k);
+        close_color = mix(from_color, close_color, k);
     }
     if fill[3] > 0 {
         p.fill_round_rect(close, control_radius, fill);
@@ -1490,32 +1490,6 @@ pub(crate) fn accent_disabled(dark: bool) -> ([u8; 4], [u8; 4]) {
     (t.accent_disabled, t.on_accent_disabled)
 }
 
-/// `a` turning into `b` at `t` (0.0 to 1.0), mixed with premultiplied alpha so a colour
-/// fades in from transparent without a tint. Exactly `b` from 1.0.
-pub(crate) fn mix_color(a: [u8; 4], b: [u8; 4], t: f32) -> [u8; 4] {
-    if t >= 1.0 {
-        return b;
-    }
-    if t <= 0.0 {
-        return a;
-    }
-    let (fa, fb) = (a.map(f32::from), b.map(f32::from));
-    let alpha = fa[3] + (fb[3] - fa[3]) * t;
-    if alpha <= 0.0 {
-        return [0, 0, 0, 0];
-    }
-    let channel = |i: usize| {
-        let c = (fa[i] * fa[3] + (fb[i] * fb[3] - fa[i] * fa[3]) * t) / alpha;
-        c.round().clamp(0.0, 255.0) as u8
-    };
-    [
-        channel(0),
-        channel(1),
-        channel(2),
-        alpha.round().clamp(0.0, 255.0) as u8,
-    ]
-}
-
 /// The colours of a WinUI push button in one state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct PushButtonColors {
@@ -1528,10 +1502,10 @@ struct PushButtonColors {
 impl PushButtonColors {
     fn mix(self, to: PushButtonColors, t: f32) -> PushButtonColors {
         PushButtonColors {
-            fill: mix_color(self.fill, to.fill, t),
-            ring: mix_color(self.ring, to.ring, t),
-            bottom: mix_color(self.bottom, to.bottom, t),
-            fg: mix_color(self.fg, to.fg, t),
+            fill: mix(self.fill, to.fill, t),
+            ring: mix(self.ring, to.ring, t),
+            bottom: mix(self.bottom, to.bottom, t),
+            fg: mix(self.fg, to.fg, t),
         }
     }
 }

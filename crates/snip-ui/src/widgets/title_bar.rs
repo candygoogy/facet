@@ -32,7 +32,7 @@ use gpui::{
 use crate::theme::{Palette, RADIUS_CONTROL, TypeRamp as _, palette};
 use crate::widgets::controls::{focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::{AppIcon, glyph};
-use crate::widgets::motion::{faded, hover_state, set_hover};
+use crate::widgets::motion::{clear_pressed, faded, hover_state, set_hover, track_pressed};
 use crate::widgets::tooltip::{tip, tip_delay_in};
 
 /// Escape hatch: set to `false` to fall back to the OS Win32 non-client caption bar.
@@ -228,10 +228,7 @@ fn render_nav_button(
     let label = btn.label;
     let tip_label = label.clone();
     let delay = tip_delay_in(cx);
-    let p_down = pressed_state.clone();
-    let p_up = pressed_state.clone();
-    let p_out = pressed_state.clone();
-    let p_click = pressed_state;
+    let p_click = pressed_state.clone();
     div()
         .id(btn.id)
         .relative()
@@ -252,29 +249,10 @@ fn render_nav_button(
         .debug_selector(move || selector.to_owned())
         .track_focus(&focus)
         .on_hover(set_hover(hover))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            if !*p_down.read(cx) {
-                p_down.update(cx, |v, _| *v = true);
-                window.refresh();
-            }
-        })
-        .on_mouse_up(MouseButton::Left, move |_, window, cx| {
-            if *p_up.read(cx) {
-                p_up.update(cx, |v, _| *v = false);
-                window.refresh();
-            }
-        })
-        .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
-            if *p_out.read(cx) {
-                p_out.update(cx, |v, _| *v = false);
-                window.refresh();
-            }
-        })
+        .map(|this| track_pressed(this, &pressed_state))
         .active(move |s| s.bg(p.subtle_pressed).text_color(pressed_fg))
         .on_click(move |e, window, cx| {
-            if *p_click.read(cx) {
-                p_click.update(cx, |v, _| *v = false);
-            }
+            clear_pressed(&p_click, window, cx, false);
             on_click(e, window, cx);
         })
         .child(

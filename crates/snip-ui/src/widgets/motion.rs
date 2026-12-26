@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Bounds, ElementId, Entity, Hsla, IntoElement, ParentElement as _, Pixels,
-    RenderOnce, Rgba, Styled as _, Window, div, px,
+    AnyElement, App, Bounds, ElementId, Entity, Hsla, InteractiveElement, IntoElement, MouseButton,
+    ParentElement as _, Pixels, RenderOnce, Rgba, Styled as _, Window, div, px,
 };
 use snip_geometry::design::motion as table;
 
@@ -639,11 +639,6 @@ pub fn drop_in(t: f32, span: Duration) -> (f32, f32) {
     (faded.clamp(0.0, 1.0), 1.0 - decelerate_at(t))
 }
 
-/// [`accelerate`] as a plain function, for GPUI's own `Animation`.
-pub fn accelerate_at(t: f32) -> f32 {
-    accelerate().sample(t)
-}
-
 /// `from` moved `t` of the way to `to`, channel by channel in RGB (alpha too), so a colour
 /// that changes hue passes through no third one.
 pub fn mix(from: Hsla, to: Hsla, t: f32) -> Hsla {
@@ -669,6 +664,42 @@ pub fn set_hover(hover: Entity<bool>) -> impl Fn(&bool, &mut Window, &mut App) +
     move |over, window, cx| {
         if *hover.read(cx) != *over {
             hover.update(cx, |h, _| *h = *over);
+            window.refresh();
+        }
+    }
+}
+
+/// Tracks left-button press state on an interactive element (`on_mouse_down` sets `true`,
+/// `on_mouse_up` and `on_mouse_up_out` clear it, each refreshing the window on change).
+pub fn track_pressed<E: InteractiveElement>(el: E, pressed: &Entity<bool>) -> E {
+    let down = pressed.clone();
+    let up = pressed.clone();
+    let out = pressed.clone();
+    el.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+        if !*down.read(cx) {
+            down.update(cx, |v, _| *v = true);
+            window.refresh();
+        }
+    })
+    .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+        if *up.read(cx) {
+            up.update(cx, |v, _| *v = false);
+            window.refresh();
+        }
+    })
+    .on_mouse_up_out(MouseButton::Left, move |_, window, cx| {
+        if *out.read(cx) {
+            out.update(cx, |v, _| *v = false);
+            window.refresh();
+        }
+    })
+}
+
+/// Clears `pressed` if it is currently set, refreshing `window` when `refresh` is true.
+pub fn clear_pressed(pressed: &Entity<bool>, window: &mut Window, cx: &mut App, refresh: bool) {
+    if *pressed.read(cx) {
+        pressed.update(cx, |v, _| *v = false);
+        if refresh {
             window.refresh();
         }
     }

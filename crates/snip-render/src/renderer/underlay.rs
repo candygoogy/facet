@@ -8,15 +8,9 @@
 
 use snip_geometry::Size;
 use snip_win::WinError;
-use windows::Win32::Graphics::DirectComposition::{
-    IDCompositionSurface, IDCompositionVirtualSurface, IDCompositionVisual,
-};
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
-};
-use windows::core::Interface;
+use windows::Win32::Graphics::DirectComposition::IDCompositionVisual;
 
-use super::{Image, Layers, MarksSet, Renderer, SurfaceLayer, Target, Targets, win};
+use super::{Image, Layers, MarksSet, Renderer, Target, Targets};
 use crate::overlay::{
     OverlayView, UnderlayFootprint, UnderlayPrep, drawing_content_bounds, paint_underlay_part,
     underlay_footprint, underlay_surface_parts,
@@ -72,43 +66,10 @@ impl UnderlayLayer {
     fn ensure_surface(&mut self, renderer: &Renderer, layers: &Layers) -> Result<(), WinError> {
         if self.target.is_none() {
             renderer.dev().check()?;
-            let Size { w, h } = self.size;
-            // SAFETY: plain calls on live objects of one device.
-            let (virtual_surface, surface) = unsafe {
-                let v: IDCompositionVirtualSurface = layers
-                    .device
-                    .CreateVirtualSurface(
-                        w,
-                        h,
-                        DXGI_FORMAT_B8G8R8A8_UNORM,
-                        DXGI_ALPHA_MODE_PREMULTIPLIED,
-                    )
-                    .map_err(win("render: underlay CreateVirtualSurface"))?;
-                let s: IDCompositionSurface = v
-                    .cast()
-                    .map_err(win("render: underlay IDCompositionSurface"))?;
-                self.visual
-                    .SetContent(&s)
-                    .map_err(win("render: underlay SetContent"))?;
-                (v, s)
-            };
-            let ctx = renderer.context()?;
-            let target = renderer.surface_target(
-                ctx,
+            let (target, _) = renderer.virtual_surface_target(
+                layers,
                 self.size,
-                SurfaceLayer {
-                    device: layers.device.clone(),
-                    visual: self.visual.clone(),
-                    surface,
-                    opaque: false,
-                    drawing: None,
-                    area: None,
-                    origin: None,
-                    trim: Some(virtual_surface),
-                    #[cfg(any(test, feature = "test-support"))]
-                    commit_tracker: Some(layers.commit_tracker()),
-                    _targets: layers.targets.clone(),
-                },
+                std::slice::from_ref(&self.visual),
             )?;
             self.target = Some(target);
             self.blank = true;

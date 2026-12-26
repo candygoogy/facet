@@ -1246,6 +1246,58 @@ impl Renderer {
         Ok(t)
     }
 
+    /// Creates a premultiplied BGRA DirectComposition virtual surface of `size` (clamped to
+    /// at least 1x1), binds it as the content of every visual in `visuals`, and wraps it in
+    /// a [`Target`].
+    pub(super) fn virtual_surface_target(
+        &self,
+        layers: &Layers,
+        size: Size,
+        visuals: &[IDCompositionVisual],
+    ) -> Result<(Target, IDCompositionSurface), WinError> {
+        let size = Size {
+            w: size.w.max(1),
+            h: size.h.max(1),
+        };
+        // SAFETY: plain calls on live objects of one device.
+        let (virtual_surface, surface): (IDCompositionVirtualSurface, IDCompositionSurface) = unsafe {
+            let v = layers
+                .device
+                .CreateVirtualSurface(
+                    size.w,
+                    size.h,
+                    DXGI_FORMAT_B8G8R8A8_UNORM,
+                    DXGI_ALPHA_MODE_PREMULTIPLIED,
+                )
+                .map_err(win("render: CreateVirtualSurface"))?;
+            let s: IDCompositionSurface = v.cast().map_err(win("render: IDCompositionSurface"))?;
+            for vis in visuals {
+                vis.SetContent(&s)
+                    .map_err(win("render: IDCompositionVisual::SetContent"))?;
+            }
+            (v, s)
+        };
+        let ctx = self.context()?;
+        let target = self.surface_target(
+            ctx,
+            size,
+            SurfaceLayer {
+                device: layers.device.clone(),
+                visual: visuals[0].clone(),
+                surface: surface.clone(),
+                opaque: false,
+                drawing: None,
+                area: None,
+                origin: None,
+                trim: Some(virtual_surface),
+                #[cfg(any(test, feature = "test-support"))]
+                commit_tracker: Some(layers.commit_tracker()),
+                _targets: layers.targets.clone(),
+            },
+        )?;
+        Ok((target, surface))
+    }
+
     fn target(
         &self,
         ctx: ID2D1DeviceContext,
