@@ -1896,7 +1896,7 @@ struct Link {
     mic: Arc<Mutex<AudioSourceState>>,
     /// How loud the microphone is now (the sound thread writes it).
     mic_level: MicLevel,
-    /// Capture time of a stop by itself; `i64::MAX` while recording.
+    /// First stop time, whether requested or automatic. `i64::MAX` while recording.
     stopped_at: Arc<AtomicI64>,
     out_path: PathBuf,
     thumbnail_path: PathBuf,
@@ -1935,6 +1935,14 @@ impl Link {
 
     /// Asks both threads to stop at `at`.
     fn stop_at(&self, at: Ticks) {
+        // The helper can signal Stop before the worker that joins us even starts.
+        if self
+            .stopped_at
+            .compare_exchange(i64::MAX, at, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
         let _ = self.frames.send(ToFrames::Stop(at));
         let _ = self.sound.send(ToSound::Stop(at));
     }
@@ -1974,7 +1982,7 @@ impl Armed {
         if let Some(l) = &link {
             let stopped_at = Arc::clone(&l.stopped_at);
             let cb: OnStop = Box::new(move |reason| {
-                stopped_at.store(audio::now(), Ordering::SeqCst);
+                stopped_at.fetch_min(audio::now(), Ordering::SeqCst);
                 on_stopped_by_itself(reason);
             });
             let _ = l.frames.send(ToFrames::Start(at, cb));
@@ -2154,7 +2162,7 @@ impl Recorder {
         }
     }
 
-    /// Time recorded so far, pauses left out (held after the recording stopped by itself).
+    /// Time recorded so far, pauses left out and held at Stop.
     pub fn elapsed(&self) -> Ticks {
         let stopped = self
             .link
@@ -2192,6 +2200,14 @@ impl Recorder {
             .map_or(AudioSourceState::Silent(Silent::Off), |l| {
                 *l.mic.lock().unwrap_or_else(PoisonError::into_inner)
             })
+    }
+
+    /// Ends capture now, without waiting for the file. Call [`Self::stop`] on a worker
+    /// for the result. The first frame remains available for the review window.
+    pub fn request_stop(&self) {
+        if let Some(l) = &self.link {
+            l.stop_at(audio::now());
+        }
     }
 
     /// Stops, finishes and remuxes the clip and writes the thumbnail. `Err(TooShort)` and no
@@ -3445,6 +3461,41 @@ mod tests {
             matches!(ended, Err(MediaError::DiskFull)),
             "earlier DiskFull must not be masked by generic Finalize error, got {ended:?}"
         );
+    }
+
+    #[test]
+    fn stop_freezes_both_tracks_before_the_review_worker_joins() {
+        let r = rig(u64::MAX);
+        let at = audio::now() - S;
+        let link = Link {
+            frames: r.tx,
+            wake: None,
+            sound: r.ctx.sound.clone(),
+            thread: None,
+            sound_thread: None,
+            mic: Arc::new(Mutex::new(AudioSourceState::Silent(Silent::Off))),
+            mic_level: MicLevel::default(),
+            stopped_at: Arc::new(AtomicI64::new(i64::MAX)),
+            out_path: r.ctx.path.clone(),
+            thumbnail_path: r.ctx.path.clone(),
+            ending: Arc::clone(&r.ctx.ending),
+            first: Arc::clone(&r.ctx.first),
+        };
+        link.stop_at(at);
+        assert!(matches!(r.ctx.rx.try_recv(), Ok(ToFrames::Stop(t)) if t == at));
+        assert!(matches!(r.sound.try_recv(), Ok(ToSound::Stop(t)) if t == at));
+        assert_eq!(link.stopped_at.load(Ordering::SeqCst), at);
+        let recorder = Recorder {
+            link: Some(link),
+            timing: Stamper::new(at - S),
+            mic_level: MicLevel::default(),
+        };
+        // Neither another request nor joining later moves the end past the click.
+        recorder.request_stop();
+        assert_eq!(recorder.elapsed(), S);
+        let _ = recorder.stop();
+        assert!(r.ctx.rx.try_recv().is_err());
+        assert!(r.sound.try_recv().is_err());
     }
 
     /// Bug 3 (`Recorder::stop_without_remux`): sets `FINISH_ONLY` (skipping remux and

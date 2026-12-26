@@ -1506,6 +1506,14 @@ impl App {
         let before = self.session.state().clone();
         let quiet = matches!(cmd, Cmd::Progress { .. });
         let mut after = self.session.on(cmd)?;
+        // Stop both tracks before checking the foreground and creating the review window.
+        // Quit has its own stop that skips the remux.
+        if matches!(after, RecState::Finishing)
+            && !self.quitting.waiting()
+            && let Rec::Running(r) = &self.rec
+        {
+            r.request_stop();
+        }
         if self.session.will_review() && self.ahead.is_none() && !self.quitting.waiting() {
             if self.review_suppressed
                 || suppress_review(self.quiet_game(), || {
