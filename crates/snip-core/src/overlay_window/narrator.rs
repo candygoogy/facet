@@ -125,27 +125,43 @@ impl State {
             return;
         };
         let Some(s) = &mut self.session else { return };
+        // A drop-down handles Enter before the focused button. Dismiss it when a client
+        // moves elsewhere, or expanding More tools would pick the highlighted mode.
+        if s.bar.menu_open()
+            && !matches!(key, Key::Control(Group::Menu, _))
+            && key != Key::Control(Group::Bar, s.bar.menu.button)
+        {
+            if act == Act::Collapse {
+                return;
+            }
+            s.bar.close_menu();
+        }
         match key {
             Key::Control(Group::Menu, id) => {
-                if s.bar.menu_open() {
-                    s.bar.menu.highlight = Some(id);
+                if !s.bar.menu_open() {
+                    return;
+                }
+                s.focus = Some(s.bar.menu.button);
+                s.bar.menu.highlight = Some(id);
+                if act == Act::Press {
                     let response = s.bar.key(s.focus, MenuKey::Enter);
                     self.respond(response);
+                } else {
+                    self.redraw();
                 }
             }
             // While the capture bar is away its buttons take nothing, as with keys.
             Key::Control(Group::Bar, _) if bar_away(s) => {}
             Key::Control(Group::Bar, id) if s.bar.is_dropdown(id) => {
-                s.focus = Some(id);
-                let open = s.bar.menu_open() && s.bar.menu.button == id;
+                let open = s.bar.menu_open();
                 let key = match act {
                     Act::Focus => None,
                     Act::Expand if !open => Some(MenuKey::Enter),
-                    Act::Collapse if open => Some(MenuKey::Escape),
-                    Act::Press if open => Some(MenuKey::Escape),
+                    Act::Collapse | Act::Press if open => Some(MenuKey::Escape),
                     Act::Press => Some(MenuKey::Enter),
-                    Act::Expand | Act::Collapse => None,
+                    Act::Expand | Act::Collapse => return,
                 };
+                s.focus = Some(id);
                 match key {
                     Some(k) => {
                         let response = s.bar.key(Some(id), k);
@@ -172,5 +188,93 @@ impl State {
             }
             Key::Bar(_) | Key::Window(_) => {}
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use snip_capture::Frozen;
+    use snip_geometry::{Bitmap, Layout, Monitor, MonitorId, Rect};
+    use snip_render::ControlId;
+
+    use super::super::Overlay;
+    use super::*;
+
+    fn overlay() -> Overlay {
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 1280,
+            bottom: 720,
+        };
+        let layout = Layout::new(vec![Monitor {
+            id: MonitorId(1),
+            bounds,
+            scale_percent: 100,
+            hdr: false,
+        }])
+        .unwrap();
+        let mut overlay = Overlay::prepare(&layout).unwrap();
+        overlay.hide_for_tests();
+        let frozen = Frozen::from_pictures(
+            &overlay.device().unwrap(),
+            &layout,
+            &[Bitmap::new(bounds.size())],
+        )
+        .unwrap();
+        overlay
+            .show(frozen, Vec::new(), Mode::Rectangle, true)
+            .unwrap();
+        overlay
+    }
+
+    // Populate the model without a live UIA client or events.
+    fn act(state: &mut State, action: Act, group: Group, id: ControlId) {
+        let s = state.session.as_ref().unwrap();
+        let tree = tree(&Inputs {
+            bar: Some(&s.bar),
+            toolbar: s.markup.shown_toolbar(),
+            video: false,
+            focus: s.focus,
+            window: None,
+        });
+        let uid = Key::Control(group, id).uid();
+        assert!(tree.by_uid(uid).is_some());
+        state.uia.update(
+            View {
+                tree,
+                windows: vec![],
+                size: None,
+                keyboard: false,
+                video: Some(false),
+            },
+            Instant::now(),
+            false,
+        );
+        state.uia_act(action, uid);
+    }
+
+    #[test]
+    fn accessibility_focus_and_expand_never_invoke_a_menu_item() {
+        let overlay = overlay();
+        let mut state = overlay.state.borrow_mut();
+        act(&mut state, Act::Expand, Group::Bar, ControlId::ModeMenu);
+        act(&mut state, Act::Focus, Group::Menu, ControlId::ModeFreeform);
+        let bar = &state.session.as_ref().unwrap().bar;
+        assert!(bar.menu_open());
+        assert_eq!(bar.menu.highlight, Some(ControlId::ModeFreeform));
+        assert_eq!(bar.mode, Mode::Rectangle);
+        act(&mut state, Act::Expand, Group::Bar, ControlId::MoreTools);
+        let bar = &state.session.as_ref().unwrap().bar;
+        assert!(bar.menu_open());
+        assert_eq!(bar.menu.button, ControlId::MoreTools);
+        assert_eq!(bar.mode, Mode::Rectangle);
+        act(&mut state, Act::Expand, Group::Bar, ControlId::ModeMenu);
+        act(&mut state, Act::Press, Group::Menu, ControlId::ModeFreeform);
+        let bar = &state.session.as_ref().unwrap().bar;
+        assert!(!bar.menu_open());
+        assert_eq!(bar.mode, Mode::Freeform);
     }
 }
