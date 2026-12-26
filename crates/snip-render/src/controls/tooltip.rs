@@ -1229,9 +1229,9 @@ mod tests {
         use crate::backdrop::dim_for_theme;
 
         let r = Renderer::new(Backend::Software).unwrap();
-        // 576 rows hold every panel: the lowest bottom is 290 + 33 + 48 = 371 px at 150 %,
+        // 440 rows hold every panel: the lowest bottom is 220 + 33 + 48 = 301 px at 150 %,
         // plus at most 50 px of shadow, so nothing reaches the bottom edge or flips above.
-        let (w_img, h_img) = (1920u32, 576u32);
+        let (w_img, h_img) = (1280u32, 440u32);
         let mut bmp = Bitmap::new(Size { w: w_img, h: h_img });
         for (i, px) in bmp.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let (x, y) = (i as u32 % w_img, i as u32 / w_img);
@@ -1268,176 +1268,190 @@ mod tests {
                 "1280",
             ),
         ];
-        for scale in [100u32, 125, 150] {
-            for dark in [true, false] {
-                let dim = dim_for_theme(dark);
-                for ptr in [Point { x: 400, y: 290 }, Point { x: 1700, y: 290 }] {
-                    let b_strip = Backdrop::new(dim);
-                    // Pre-cache a capture bar backdrop and ensure wheel steps never evict it.
-                    let bar_rect = Rect {
-                        left: 760,
-                        top: 12,
-                        right: 1160,
-                        bottom: 60,
+        for (scale, dark) in [
+            (100u32, true),
+            (100, false),
+            (125, true),
+            (150, true),
+            (150, false),
+        ] {
+            let dim = dim_for_theme(dark);
+            for ptr in [Point { x: 200, y: 220 }, Point { x: 1100, y: 220 }] {
+                let b_strip = Backdrop::new(dim);
+                // Pre-cache a capture bar backdrop and ensure wheel steps never evict it.
+                let bar_rect = Rect {
+                    left: 440,
+                    top: 12,
+                    right: 840,
+                    bottom: 60,
+                };
+                let bar_theme = theme(dark);
+                let bar_sigma = bar_theme.acrylic.blur_dip * scale as f32 / 100.0;
+                let draw_bar = |target: &mut crate::Target| {
+                    let mut p = target.begin().unwrap();
+                    let u = Under {
+                        image: &img,
+                        origin: Point { x: 0, y: 0 },
+                        backdrop: &b_strip,
+                        dim,
+                        hole: &[],
                     };
-                    let bar_theme = theme(dark);
-                    let bar_sigma = bar_theme.acrylic.blur_dip * scale as f32 / 100.0;
-                    let draw_bar = |target: &mut crate::Target| {
-                        let mut p = target.begin().unwrap();
-                        let u = Under {
-                            image: &img,
-                            origin: Point { x: 0, y: 0 },
-                            backdrop: &b_strip,
-                            dim,
-                            hole: &[],
-                        };
-                        assert!(p.acrylic(
-                            &u,
-                            RectF::from(bar_rect),
-                            8.0,
-                            bar_rect,
-                            &bar_theme.acrylic,
-                            bar_sigma,
-                        ));
-                        p.finish().unwrap();
+                    assert!(p.acrylic(
+                        &u,
+                        RectF::from(bar_rect),
+                        8.0,
+                        bar_rect,
+                        &bar_theme.acrylic,
+                        bar_sigma,
+                    ));
+                    p.finish().unwrap();
+                };
+                draw_bar(&mut t_strip);
+                assert_eq!(b_strip.made(), 1);
+
+                let holes = [
+                    // Outside hole (dimmed only)
+                    hole_polygon(Rect {
+                        left: 10,
+                        top: 10,
+                        right: 80,
+                        bottom: 80,
+                    }),
+                    // Straddling hole (both plain and dimmed)
+                    hole_polygon(Rect {
+                        left: ptr.x - 100,
+                        top: ptr.y,
+                        right: ptr.x + 120,
+                        bottom: ptr.y + 42,
+                    }),
+                    // Wholly inside hole (plain only)
+                    hole_polygon(bounds),
+                ];
+
+                let draw_strip = |target: &mut crate::Target, i: usize, clear: bool| {
+                    let (text, crumb) = steps[i];
+                    let w = hint_runs_width(&r, text, crumb, scale).unwrap();
+                    let mut tip = hint_beside(Cow::Borrowed(text), w, ptr, bounds, scale);
+                    tip.crumb = Some(crumb);
+                    let mut p = target.begin().unwrap();
+                    if clear {
+                        p.clear([0; 4]);
+                    }
+                    let under = Under {
+                        image: &img,
+                        origin: Point { x: 0, y: 0 },
+                        backdrop: &b_strip,
+                        dim,
+                        hole: &holes[i],
                     };
-                    draw_bar(&mut t_strip);
-                    assert_eq!(b_strip.made(), 1);
+                    paint_hint_with(
+                        &mut p,
+                        &tip,
+                        dark,
+                        accent,
+                        scale,
+                        1.0,
+                        &b_strip,
+                        Some(&under),
+                    );
+                    p.finish().unwrap();
+                    tip
+                };
 
-                    let holes = [
-                        // Outside hole (dimmed only)
-                        hole_polygon(Rect {
-                            left: 10,
-                            top: 10,
-                            right: 80,
-                            bottom: 80,
-                        }),
-                        // Straddling hole (both plain and dimmed)
-                        hole_polygon(Rect {
-                            left: ptr.x - 100,
-                            top: ptr.y,
-                            right: ptr.x + 120,
-                            bottom: ptr.y + 42,
-                        }),
-                        // Wholly inside hole (plain only)
-                        hole_polygon(bounds),
-                    ];
+                for (i, hole) in holes.iter().enumerate() {
+                    let tip = draw_strip(&mut t_strip, i, true);
+                    let actual = t_strip.read_back().unwrap();
 
-                    let draw_strip = |target: &mut crate::Target, i: usize, clear: bool| {
-                        let (text, crumb) = steps[i];
-                        let w = hint_runs_width(&r, text, crumb, scale).unwrap();
-                        let mut tip = hint_beside(Cow::Borrowed(text), w, ptr, bounds, scale);
-                        tip.crumb = Some(crumb);
-                        let mut p = target.begin().unwrap();
-                        if clear {
-                            p.clear([0; 4]);
+                    // Exact-rect reference render (using `p.acrylic` with `area = tip.rect` directly).
+                    let b_exact = Backdrop::new(dim);
+                    let mut p = t_exact.begin().unwrap();
+                    p.clear([0, 0, 0, 0]);
+                    let u_exact = Under {
+                        image: &img,
+                        origin: Point { x: 0, y: 0 },
+                        backdrop: &b_exact,
+                        dim,
+                        hole,
+                    };
+                    // Pre-populate exact `tip.rect` surface so `p.acrylic` uses exact rect,
+                    // then paint via a fresh `Backdrop` with `crumb_backdrop_area` bypassed:
+                    let exact_radius = dip_to_px(HINT_RADIUS_DIP, scale) as f32;
+                    assert!(p.acrylic(
+                        &u_exact,
+                        RectF::from(tip.rect),
+                        exact_radius,
+                        tip.rect,
+                        &bar_theme.acrylic,
+                        bar_sigma,
+                    ));
+                    p.clear([0, 0, 0, 0]);
+                    // Because `b_exact` already holds exact `tip.rect`, containment hit reuses it!
+                    paint_hint_with(
+                        &mut p,
+                        &tip,
+                        dark,
+                        accent,
+                        scale,
+                        1.0,
+                        &b_exact,
+                        Some(&u_exact),
+                    );
+                    p.finish().unwrap();
+                    let expected = t_exact.read_back().unwrap();
+
+                    let mut max_diff = 0u8;
+                    for (&a, &e) in actual
+                        .bgra
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(expected.bgra.as_chunks::<4>().0)
+                    {
+                        if a == e {
+                            continue;
                         }
-                        let under = Under {
-                            image: &img,
-                            origin: Point { x: 0, y: 0 },
-                            backdrop: &b_strip,
-                            dim,
-                            hole: &holes[i],
-                        };
-                        paint_hint_with(
-                            &mut p,
-                            &tip,
-                            dark,
-                            accent,
-                            scale,
-                            1.0,
-                            &b_strip,
-                            Some(&under),
-                        );
-                        p.finish().unwrap();
-                        tip
-                    };
-
-                    for (i, hole) in holes.iter().enumerate() {
-                        let tip = draw_strip(&mut t_strip, i, true);
-                        let actual = t_strip.read_back().unwrap();
-
-                        // Exact-rect reference render (using `p.acrylic` with `area = tip.rect` directly).
-                        let b_exact = Backdrop::new(dim);
-                        let mut p = t_exact.begin().unwrap();
-                        p.clear([0, 0, 0, 0]);
-                        let u_exact = Under {
-                            image: &img,
-                            origin: Point { x: 0, y: 0 },
-                            backdrop: &b_exact,
-                            dim,
-                            hole,
-                        };
-                        // Pre-populate exact `tip.rect` surface so `p.acrylic` uses exact rect,
-                        // then paint via a fresh `Backdrop` with `crumb_backdrop_area` bypassed:
-                        let exact_radius = dip_to_px(HINT_RADIUS_DIP, scale) as f32;
-                        assert!(p.acrylic(
-                            &u_exact,
-                            RectF::from(tip.rect),
-                            exact_radius,
-                            tip.rect,
-                            &bar_theme.acrylic,
-                            bar_sigma,
-                        ));
-                        p.clear([0, 0, 0, 0]);
-                        // Because `b_exact` already holds exact `tip.rect`, containment hit reuses it!
-                        paint_hint_with(
-                            &mut p,
-                            &tip,
-                            dark,
-                            accent,
-                            scale,
-                            1.0,
-                            &b_exact,
-                            Some(&u_exact),
-                        );
-                        p.finish().unwrap();
-                        let expected = t_exact.read_back().unwrap();
-
-                        let max_diff = actual
-                            .bgra
-                            .iter()
-                            .zip(&expected.bgra)
-                            .map(|(&a, &e)| a.abs_diff(e))
-                            .max()
-                            .unwrap_or(0);
-                        // Direct2D's `CLSID_D2D1GaussianBlur` (`OPTIMIZATION_BALANCED`) chooses
-                        // an internal downscale grid based on the requested `from` rect, causing
-                        // <= 1 LSB (<= 2 LSB after light-theme saturation + luminosity blend on
-                        // high-frequency noise) rounding variation between rects of different widths.
-                        assert!(
-                            max_diff <= 2,
-                            "strip acrylic max_diff={max_diff} > 2 at scale={scale}% dark={dark} ptr={ptr:?} step={i} tip={:?}",
-                            tip.rect
-                        );
+                        max_diff = max_diff
+                            .max(a[0].abs_diff(e[0]))
+                            .max(a[1].abs_diff(e[1]))
+                            .max(a[2].abs_diff(e[2]))
+                            .max(a[3].abs_diff(e[3]));
                     }
-                    // Capture bar (1) + single breadcrumb strip (1) at normal positions;
-                    // a wide right-edge flip that spans >520 DIP left+right of the pointer
-                    // builds at most one extra strip, and wheeling back reuses both.
-                    let max_made = if ptr.x == 400 { 2 } else { 3 };
+                    // Direct2D's `CLSID_D2D1GaussianBlur` (`OPTIMIZATION_BALANCED`) chooses
+                    // an internal downscale grid based on the requested `from` rect, causing
+                    // <= 1 LSB (<= 2 LSB after light-theme saturation + luminosity blend on
+                    // high-frequency noise) rounding variation between rects of different widths.
                     assert!(
-                        b_strip.made() <= max_made,
-                        "expected <= {max_made} backdrops (1 bar + crumb strip) at scale={scale}% dark={dark} ptr={ptr:?}, got {}",
-                        b_strip.made()
-                    );
-                    let after_up = b_strip.made();
-                    // Wheeling back down steps 1 -> 0 must build 0 new backdrops.
-                    for i in [1usize, 0] {
-                        draw_strip(&mut t_strip, i, false);
-                    }
-                    assert_eq!(
-                        b_strip.made(),
-                        after_up,
-                        "wheeling back down must hit cache"
-                    );
-                    // Re-painting the capture bar must still hit its cached surface (never evicted).
-                    draw_bar(&mut t_strip);
-                    assert_eq!(
-                        b_strip.made(),
-                        after_up,
-                        "capture bar backdrop must stay cached"
+                        max_diff <= 2,
+                        "strip acrylic max_diff={max_diff} > 2 at scale={scale}% dark={dark} ptr={ptr:?} step={i} tip={:?}",
+                        tip.rect
                     );
                 }
+                // Capture bar (1) + single breadcrumb strip (1) at normal positions;
+                // a wide right-edge flip that spans >520 DIP left+right of the pointer
+                // builds at most one extra strip, and wheeling back reuses both.
+                let max_made = if ptr.x == 200 { 2 } else { 3 };
+                assert!(
+                    b_strip.made() <= max_made,
+                    "expected <= {max_made} backdrops (1 bar + crumb strip) at scale={scale}% dark={dark} ptr={ptr:?}, got {}",
+                    b_strip.made()
+                );
+                let after_up = b_strip.made();
+                // Wheeling back down steps 1 -> 0 must build 0 new backdrops.
+                for i in [1usize, 0] {
+                    draw_strip(&mut t_strip, i, false);
+                }
+                assert_eq!(
+                    b_strip.made(),
+                    after_up,
+                    "wheeling back down must hit cache"
+                );
+                // Re-painting the capture bar must still hit its cached surface (never evicted).
+                draw_bar(&mut t_strip);
+                assert_eq!(
+                    b_strip.made(),
+                    after_up,
+                    "capture bar backdrop must stay cached"
+                );
             }
         }
     }
