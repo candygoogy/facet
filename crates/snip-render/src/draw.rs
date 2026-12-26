@@ -2206,7 +2206,6 @@ mod tests {
         let _ = marked.add(line(150.0));
         let mut hidden = marked.clone();
         let _ = hidden.add(blur_obj(300.0, 180.0, 420.0, 260.0, BlurLook::Blur));
-        let mut fresh = r.offscreen(bg.size).unwrap();
         for (name, doc, at_most) in [
             ("plain", plain, 0),
             ("marked", marked, 1),
@@ -2221,7 +2220,7 @@ mod tests {
                     BlurLook::Blur,
                 );
                 let kept = render_doc(&r, &mut target, &bg_img, &doc, Some(&b), None);
-                fresh.trim();
+                let mut fresh = r.offscreen(bg.size).unwrap();
                 let afresh = render_doc(&r, &mut fresh, &bg_img, &doc, Some(&b), None);
                 let worst = |a: &Bitmap, b: &Bitmap| {
                     let off = a.bgra.iter().zip(&b.bgra).map(|(a, b)| a.abs_diff(*b));
@@ -2232,7 +2231,6 @@ mod tests {
                 // And let go there, it is the same picture.
                 let mut done = doc.clone();
                 let _ = done.add(b);
-                fresh.trim();
                 let finished = render_doc(&r, &mut fresh, &bg_img, &done, None, None);
                 let off = worst(&kept, &finished);
                 assert!(off <= at_most, "{name}: let go at {x}, off by {off}");

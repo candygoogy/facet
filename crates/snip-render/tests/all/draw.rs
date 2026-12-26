@@ -701,7 +701,6 @@ fn undo_and_redo_repaint_only_what_their_step_changed() {
 
     let mut tools = ToolState::new(default_style());
     let mut t = r.offscreen(size).unwrap();
-    let mut whole = r.offscreen(size).unwrap();
     let mut pt = t.begin().unwrap();
     show(&mut pt, &d, everything);
     pt.finish().unwrap();
@@ -728,6 +727,7 @@ fn undo_and_redo_repaint_only_what_their_step_changed() {
         }
         let drawn = t.ink_chunk_counts().1 - before;
         assert!(drawn <= 8, "step {k} drew {drawn} chunks");
+        let mut whole = r.offscreen(size).unwrap();
         let mut pt = whole.begin().unwrap();
         show(&mut pt, &d, everything);
         pt.finish().unwrap();

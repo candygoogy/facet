@@ -1580,70 +1580,21 @@ mod tests {
     /// Notes that `bits` (`w`×`h`) goes to `rqrr`. Counted here from the pixels alone, by
     /// nothing the limits under test use.
     pub(super) fn handed_over(bits: &BitImage, w: usize, h: usize) {
-        let crossed = |y: usize| -> usize {
-            if w == 0 {
-                return 0;
+        let mut runs = Vec::new();
+        let crossed = |y: usize| {
+            runs.clear();
+            runs.push(0usize);
+            for x in 0..w {
+                if x > 0 && bits.get(x, y) != bits.get(x - 1, y) {
+                    runs.push(0);
+                }
+                *runs.last_mut().unwrap() += 1;
             }
-            let row = &bits.words[y * bits.row_words..(y + 1) * bits.row_words];
-            let mut r = [0usize; 5];
-            let mut count = 0usize;
-            let mut cur = (row[0] & 1) != 0;
-            let mut run = 0usize;
-            let mut hits = 0usize;
-            let mut push = |len: usize, is_dark: bool| {
-                r.rotate_left(1);
-                r[4] = len;
-                count += 1;
-                if is_dark && count >= 5 && [r[1], r[2], r[3], r[4]] == [r[0], 3 * r[0], r[0], r[0]]
-                {
-                    hits += 1;
-                }
-            };
-            let full = w / 64;
-            for (wi, &word) in row.iter().take(full).enumerate() {
-                let uniform = if cur { u64::MAX } else { 0 };
-                if word == uniform {
-                    run += 64;
-                    continue;
-                }
-                let prev = (word << 1) | u64::from(cur);
-                let mut diff = word ^ prev;
-                let mut cursor = 0usize;
-                while diff != 0 {
-                    let tz = diff.trailing_zeros() as usize;
-                    run += tz - cursor;
-                    if wi > 0 || tz > 0 {
-                        push(run, cur);
-                        cur = !cur;
-                        run = 0;
-                    }
-                    cursor = tz;
-                    diff &= diff - 1;
-                }
-                run += 64 - cursor;
-            }
-            let rem = w - full * 64;
-            if rem > 0 {
-                let mask = (1u64 << rem) - 1;
-                let word = row[full] & mask;
-                let prev = ((word << 1) | u64::from(cur)) & mask;
-                let mut diff = (word ^ prev) & mask;
-                let mut cursor = 0usize;
-                while diff != 0 {
-                    let tz = diff.trailing_zeros() as usize;
-                    run += tz - cursor;
-                    if full > 0 || tz > 0 {
-                        push(run, cur);
-                        cur = !cur;
-                        run = 0;
-                    }
-                    cursor = tz;
-                    diff &= diff - 1;
-                }
-                run += rem - cursor;
-            }
-            push(run, cur);
-            hits
+            let dark = usize::from(!bits.get(0, y));
+            let finders = runs.windows(5).skip(dark).step_by(2);
+            finders
+                .filter(|r| [r[1], r[2], r[3], r[4]] == [r[0], 3 * r[0], r[0], r[0]])
+                .count()
         };
         let crossed = (0..h).map(crossed).sum();
         HANDED_OVER.lock().unwrap().push(((w, h), crossed));
