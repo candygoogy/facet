@@ -8811,7 +8811,7 @@ impl App {
         );
         match made {
             Ok(icon) => {
-                info!("tray: icon added");
+                info!("tray: listening for the taskbar");
                 self.tray = Some(icon);
                 self.prepare_tray_menu();
             }

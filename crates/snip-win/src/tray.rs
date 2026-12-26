@@ -20,14 +20,14 @@ use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, Lo
 use windows::Win32::UI::Controls::{_LI_METRIC, LIM_SMALL};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION,
-    NIN_SELECT, NOTIFY_ICON_DATA_FLAGS, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
+    NIN_SELECT, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_MESSAGE, NOTIFYICON_VERSION_4, NOTIFYICONDATAW,
     NOTIFYICONIDENTIFIER, Shell_NotifyIconGetRect, Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, DefWindowProcW, DestroyIcon, DestroyWindow, GWLP_USERDATA, GetIconInfo,
-    GetWindowLongPtrW, HICON, ICONINFO, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, LoadIconW,
-    LoadImageW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, SetWindowLongPtrW,
-    WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL,
+    GetWindowLongPtrW, HICON, ICONINFO, IDI_APPLICATION, IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR,
+    LoadIconW, LoadImageW, PostMessageW, RegisterWindowMessageW, SetForegroundWindow, SetTimer,
+    SetWindowLongPtrW, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NULL, WM_TIMER,
 };
 use windows::core::{HRESULT, PCWSTR, s, w};
 
@@ -75,6 +75,8 @@ const ICON_ID: u32 = 1;
 /// The message the shell sends the window for the icon (version 4: the event is the low
 /// word of `lParam`, the click's position in `wParam`).
 const WM_TRAY: u32 = WM_APP + 1;
+const RETRY_TIMER: usize = 1;
+const RETRY_MS: [u32; 4] = [500, 1000, 2000, 4000];
 const CLASS: &str = "snip-tray";
 /// Enter or Space on the focused icon: the shell's `NIN_KEYSELECT`, which the crate lacks.
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
@@ -84,6 +86,7 @@ struct Shared {
     paused: Cell<bool>,
     /// The `TaskbarCreated` message: Explorer started again and the icon must be added again.
     taskbar_created: u32,
+    retry: Cell<usize>,
     /// The icon as it shows while the shortcuts work, and paler while they are paused.
     icons: Icons,
 }
@@ -147,8 +150,8 @@ pub struct Tray {
 }
 
 impl Tray {
-    /// Adds the icon. `on` runs on this thread, from its message loop, for each click; it
-    /// should only hand the command on.
+    /// Adds the icon as soon as the taskbar is ready. `on` runs on this thread, from
+    /// its message loop, for each click; it should only hand the command on.
     pub fn show(paused: bool, on: impl Fn(TrayCommand) + 'static) -> Result<Tray, WinError> {
         let icons = Icons::load()?;
         let class = wide(CLASS);
@@ -160,14 +163,15 @@ impl Tray {
             on: Box::new(on),
             paused: Cell::new(paused),
             taskbar_created,
+            retry: Cell::new(0),
             icons,
         });
         // SAFETY: our own window, on this thread. The pointer stays valid until `Drop`,
         // which clears it before the `Rc` goes.
         unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, Rc::as_ptr(&shared) as isize) };
         let tray = Tray { hwnd, shared };
-        // On failure `tray` drops here and takes its window with it.
-        add_icon(tray.hwnd, paused, &tray.shared.icons)?;
+        // Explorer can start after us. Keep the window that hears TaskbarCreated.
+        install_icon(hwnd, &tray.shared, 0);
         Ok(tray)
     }
 
@@ -179,20 +183,20 @@ impl Tray {
         }
         let mut data = icon_data(self.hwnd, paused, NIF_ICON | NIF_TIP | NIF_SHOWTIP);
         data.hIcon = self.shared.icons.get(paused);
-        // SAFETY: `data` is filled in and lives through the call.
-        let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+        if self.shared.retry.get() != 0 || !notify(NIM_MODIFY, &data) {
+            install_icon(self.hwnd, &self.shared, 0);
+        }
     }
 }
 
 impl Drop for Tray {
     fn drop(&mut self) {
-        let data = icon_data(self.hwnd, false, NOTIFY_ICON_DATA_FLAGS(0));
-        // SAFETY: `data` is filled in and lives through the call.
-        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
         // SAFETY: our own window, on the thread that made it; no message reaches the
         // window procedure with the pointer after this.
         unsafe {
             SetWindowLongPtrW(self.hwnd, GWLP_USERDATA, 0);
+            let data = icon_data(self.hwnd, false, NOTIFY_ICON_DATA_FLAGS(0));
+            notify(NIM_DELETE, &data);
             let _ = DestroyWindow(self.hwnd);
         }
     }
@@ -248,18 +252,44 @@ fn own_icon() -> Option<HICON> {
     (!icon.is_invalid()).then_some(icon)
 }
 
+fn notify(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> bool {
+    #[cfg(test)]
+    if let Some(ok) = tests::shell(message, data) {
+        return ok;
+    }
+    // SAFETY: `data` is filled in and lives through the call.
+    unsafe { Shell_NotifyIconW(message, data) }.as_bool()
+}
+
+/// Explorer may still be busy when it announces the taskbar. Try a few times, then
+/// sleep until its next announcement or a change to the shortcuts.
+fn install_icon(hwnd: HWND, shared: &Shared, attempt: usize) {
+    if shared.retry.replace(0) != 0 {
+        // SAFETY: this window owns the timer.
+        let _ = unsafe { KillTimer(Some(hwnd), RETRY_TIMER) };
+    }
+    if let Err(e) = add_icon(hwnd, shared.paused.get(), &shared.icons) {
+        if let Some(&delay) = RETRY_MS.get(attempt) {
+            // SAFETY: our window, on its own thread. Destruction cancels the timer.
+            if unsafe { SetTimer(Some(hwnd), RETRY_TIMER, delay, None) } != 0 {
+                shared.retry.set(attempt + 1);
+                return;
+            }
+        }
+        tracing::warn!("tray: cannot add the icon: {e}");
+    }
+}
+
 fn add_icon(hwnd: HWND, paused: bool, icons: &Icons) -> Result<(), WinError> {
     let mut data = icon_data(hwnd, paused, NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP);
     data.hIcon = icons.get(paused);
-    // SAFETY: `data` is filled in and lives through the call.
-    if !unsafe { Shell_NotifyIconW(NIM_ADD, &data) }.as_bool() {
+    // TaskbarCreated can also mean a DPI change with the icon still present.
+    if !notify(NIM_ADD, &data) && !notify(NIM_MODIFY, &data) {
         return Err(WinError::failed("Shell_NotifyIconW (add)"));
     }
     data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
-    // SAFETY: as above.
-    if !unsafe { Shell_NotifyIconW(NIM_SETVERSION, &data) }.as_bool() {
-        // SAFETY: as above.
-        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
+    if !notify(NIM_SETVERSION, &data) {
+        notify(NIM_DELETE, &data);
         return Err(WinError::failed("Shell_NotifyIconW (version)"));
     }
     Ok(())
@@ -317,8 +347,14 @@ unsafe extern "system" fn tray_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             return LRESULT(0);
         }
         if shared.taskbar_created != 0 && msg == shared.taskbar_created {
-            // Explorer started again: its notification area is empty.
-            let _ = add_icon(hwnd, shared.paused.get(), &shared.icons);
+            install_icon(hwnd, shared, 0);
+            return LRESULT(0);
+        }
+        if msg == WM_TIMER && wp.0 == RETRY_TIMER {
+            let attempt = shared.retry.get();
+            if attempt != 0 {
+                install_icon(hwnd, shared, attempt);
+            }
             return LRESULT(0);
         }
     }
@@ -508,6 +544,78 @@ fn bgra_header(w: i32, h: i32) -> BITMAPINFO {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct Shell {
+        ready: bool,
+        calls: Vec<NOTIFY_ICON_MESSAGE>,
+        tip: String,
+    }
+
+    thread_local! {
+        static SHELL: RefCell<Option<Shell>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn shell(message: NOTIFY_ICON_MESSAGE, data: &NOTIFYICONDATAW) -> Option<bool> {
+        SHELL.with_borrow_mut(|s| {
+            let s = s.as_mut()?;
+            s.calls.push(message);
+            if s.ready && (message == NIM_ADD || message == NIM_MODIFY) {
+                s.tip = String::from_utf16_lossy(&data.szTip)
+                    .trim_end_matches('\0')
+                    .into();
+            }
+            Some(s.ready)
+        })
+    }
+
+    #[test]
+    fn a_late_taskbar_gets_the_current_pause_state() {
+        SHELL.set(Some(Shell::default()));
+        let mut tray = Tray::show(false, |_| {}).expect("keep listening for TaskbarCreated");
+        tray.set_paused(true);
+        SHELL.with_borrow_mut(|s| {
+            let s = s.as_mut().unwrap();
+            s.ready = true;
+            s.calls.clear();
+        });
+        // SAFETY: the tray owns this window on this thread. Only the shell is simulated.
+        unsafe { tray_proc(tray.hwnd, tray.shared.taskbar_created, WPARAM(0), LPARAM(0)) };
+        drop(tray);
+        let s = SHELL.take().unwrap();
+        assert_eq!(s.calls, [NIM_ADD, NIM_SETVERSION, NIM_DELETE]);
+        assert_eq!(s.tip, tooltip(true));
+    }
+
+    #[test]
+    fn a_busy_taskbar_is_retried_only_until_success_or_the_limit() {
+        SHELL.set(Some(Shell::default()));
+        let mut tray = Tray::show(false, |_| {}).unwrap();
+        let tick = |tray: &Tray| {
+            // SAFETY: simulate a timer message to this test's own window.
+            unsafe { tray_proc(tray.hwnd, WM_TIMER, WPARAM(RETRY_TIMER), LPARAM(0)) };
+        };
+        for i in 1..=RETRY_MS.len() {
+            assert_eq!(tray.shared.retry.get(), i);
+            tick(&tray);
+        }
+        assert_eq!(tray.shared.retry.get(), 0);
+        tray.set_paused(true);
+        assert_eq!(tray.shared.retry.get(), 1);
+        SHELL.with_borrow_mut(|s| {
+            let s = s.as_mut().unwrap();
+            s.ready = true;
+            s.calls.clear();
+        });
+        tick(&tray);
+        assert_eq!(tray.shared.retry.get(), 0);
+        tick(&tray); // A queued timer after success does nothing.
+        drop(tray);
+        let s = SHELL.take().unwrap();
+        assert_eq!(s.calls, [NIM_ADD, NIM_SETVERSION, NIM_DELETE]);
+        assert_eq!(s.tip, tooltip(true));
+    }
 
     /// The paused icon is the same pale pixel in either alpha form: premultiplied colour
     /// fades with its alpha, straight colour keeps its value.
