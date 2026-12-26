@@ -169,6 +169,11 @@ impl Session {
                 thumbnail: summary.thumbnail,
                 opened: false,
             },
+            // A window can close during the countdown, before even half a second
+            // could be kept. Tell the user why the recording ended.
+            (Cmd::TooShort, S::Finishing) if self.stopped != StopReason::User => S::Failed {
+                reason: self.stopped,
+            },
             (Cmd::TooShort, S::Finishing) => S::TooShort,
             (
                 Cmd::Failed(reason),

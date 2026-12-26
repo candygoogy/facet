@@ -2765,6 +2765,32 @@ mod tests {
     }
 
     #[test]
+    fn a_short_automatic_stop_reports_its_cause() {
+        for reason in [
+            StopReason::TargetClosed,
+            StopReason::DisplayLost,
+            StopReason::DiskFull,
+            StopReason::WriteFailed,
+            StopReason::User,
+        ] {
+            let mut s = Session::new();
+            s.on(Cmd::Start(clip_job())).unwrap();
+            s.on(Cmd::Prepared).unwrap();
+            let (stop, expected) = if reason == StopReason::User {
+                (Cmd::Stop, RecState::TooShort)
+            } else {
+                (Cmd::StoppedByItself(reason), RecState::Failed { reason })
+            };
+            s.on(stop).unwrap();
+            assert_eq!(
+                s.on(cmd_for_stop(Err(MediaError::TooShort))).unwrap(),
+                expected
+            );
+            assert!(s.to_review().is_none());
+        }
+    }
+
+    #[test]
     fn a_finished_job_does_not_prevent_clip_cleanup() {
         let mut app = clip_helper();
         app.job = Some(clip_job());

@@ -1534,10 +1534,8 @@ pub(crate) fn failed_line(reason: StopReason, copying: bool) -> &'static str {
         StopReason::WriteFailed => WRITE_FAILED,
         StopReason::DisplayLost => DISPLAY_LOST,
         StopReason::TooSmall => TOO_SMALL,
-        StopReason::User
-        | StopReason::TargetClosed
-        | StopReason::EncoderFailed
-        | StopReason::HelperCrashed => FAILED,
+        StopReason::TargetClosed => TARGET_CLOSED,
+        StopReason::User | StopReason::EncoderFailed | StopReason::HelperCrashed => FAILED,
     }
 }
 
@@ -2634,7 +2632,7 @@ pub(crate) mod tests {
         assert_eq!(failed_line(StopReason::DiskFull, false), DISK_FULL);
         assert_eq!(failed_line(StopReason::DiskFull, true), DISK_FULL);
         assert_eq!(failed_line(StopReason::DisplayLost, false), DISPLAY_LOST);
-        assert_eq!(failed_line(StopReason::TargetClosed, false), FAILED);
+        assert_eq!(failed_line(StopReason::TargetClosed, false), TARGET_CLOSED);
         assert_eq!(failed_line(StopReason::EncoderFailed, false), FAILED);
         assert_eq!(
             finished_line(StopReason::TargetClosed, false),
