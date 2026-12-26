@@ -251,6 +251,14 @@ impl Bar {
         }
     }
 
+    /// Adds the Scrolling row, which the menu doesn't offer yet, for the tests of its code.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn offer_scrolling(&mut self, state: ControlState) {
+        self.menu
+            .items
+            .push(super::capture_bar::control(ControlId::ModeScrolling, state));
+    }
+
     /// Makes Scrolling current. A part is picked as in Rectangle mode, so [`Bar::mode`] is
     /// Rectangle; Scrolling is the item checked, and its icon is on the drop-down button.
     /// Any mode set afterwards ([`Bar::set_mode`]) ends it.
@@ -398,6 +406,14 @@ mod tests {
             hdr: false,
         };
         let mut bar = crate::capture_bar(&monitor, Mode::Window, false, true, false, true);
+        assert!(
+            bar.menu
+                .items
+                .iter()
+                .all(|i| i.id != ControlId::ModeScrolling),
+            "the menu doesn't offer it yet"
+        );
+        bar.offer_scrolling(ControlState::Normal);
         assert_eq!(
             bar.menu.items.last().map(|i| (i.id, i.tooltip)),
             Some((ControlId::ModeScrolling, "Scrolling"))
@@ -426,6 +442,7 @@ mod tests {
         assert_eq!(icon(&bar), Some('\u{F407}'));
 
         let mut video = crate::capture_bar(&monitor, Mode::Rectangle, false, true, true, true);
+        video.offer_scrolling(ControlState::Disabled);
         video.set_scrolling();
         assert!(!video.scrolling());
     }

@@ -1,6 +1,14 @@
-//! Scrolling: the mode menu's fifth row, the pick, and the result the overlay ends with.
+//! Scrolling: the pick and the result the overlay ends with. The mode menu doesn't offer
+//! the row yet, so the tests add it.
 
 use super::*;
+
+fn turn_scrolling_on(overlay: &Overlay) {
+    let mut state = overlay.state.borrow_mut();
+    let session = state.session.as_mut().unwrap();
+    session.bar.offer_scrolling(ControlState::Normal);
+    state.activate(ControlId::ModeScrolling);
+}
 
 /// With Scrolling on, the release of a drawn rectangle ends the overlay at once with the
 /// rectangle to scroll, also with Quick markup on (which would otherwise show its toolbar),
@@ -9,10 +17,7 @@ use super::*;
 fn a_part_picked_with_scrolling_on_ends_the_overlay_with_its_rectangle() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), true);
     show_grey(&mut overlay, &layout, Mode::Rectangle, true);
-    overlay
-        .state
-        .borrow_mut()
-        .activate(ControlId::ModeScrolling);
+    turn_scrolling_on(&overlay);
     {
         let state = overlay.state.borrow();
         let s = state.session.as_ref().unwrap();
@@ -35,10 +40,7 @@ fn a_part_picked_with_scrolling_on_ends_the_overlay_with_its_rectangle() {
 fn picking_another_mode_ends_scrolling() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
     show_grey(&mut overlay, &layout, Mode::Rectangle, false);
-    overlay
-        .state
-        .borrow_mut()
-        .activate(ControlId::ModeScrolling);
+    turn_scrolling_on(&overlay);
     overlay
         .state
         .borrow_mut()
@@ -72,10 +74,7 @@ fn picking_another_mode_ends_scrolling() {
 fn picking_scrolling_does_not_change_the_remembered_mode() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 640, 360), false);
     show_grey(&mut overlay, &layout, Mode::Window, false);
-    overlay
-        .state
-        .borrow_mut()
-        .activate(ControlId::ModeScrolling);
+    turn_scrolling_on(&overlay);
     overlay.state.borrow_mut().on_down(at(30, 100));
     overlay.state.borrow_mut().on_move(at(130, 140), true);
     overlay.state.borrow_mut().on_up(at(229, 189));

@@ -267,7 +267,7 @@ pub(crate) fn new_control(id: ControlId, state: ControlState) -> Control {
     control(id, state)
 }
 
-fn control(id: ControlId, state: ControlState) -> Control {
+pub(super) fn control(id: ControlId, state: ControlState) -> Control {
     let (tooltip, icon) = face(id);
     Control {
         id,
@@ -292,10 +292,10 @@ fn checked_if(on: bool) -> ControlState {
 ///
 /// Groups, split by dividers: the mode drop-down; the photo and video switch (only with
 /// `video_available`); Quick markup and, with `text_available`, Text extractor; More tools;
-/// Close. The menu lists the four modes with `mode` checked, and Scrolling under them
-/// ([`Bar::set_scrolling`]). Quick markup is checked when
-/// on, and the selected side of the switch is checked. While video is selected, Freeform
-/// and Scrolling are disabled and Quick markup, Text extractor and More tools leave the bar, which closes up:
+/// Close. The menu lists the four modes with `mode` checked; Scrolling isn't offered yet
+/// (its code stays, and tests add the row with `Bar::offer_scrolling`). Quick markup is
+/// checked when on, and the selected side of the switch is checked. While video is
+/// selected, Freeform is disabled and Quick markup, Text extractor and More tools leave the bar, which closes up:
 /// recording has none of them; the drop-down's tooltip is "Recording area" and Close's
 /// "Cancel recording (Esc)".
 pub fn capture_bar(
@@ -308,7 +308,7 @@ pub fn capture_bar(
 ) -> Bar {
     let video = video_selected;
     let normal_or_disabled = |id| {
-        if video && matches!(id, ControlId::ModeFreeform | ControlId::ModeScrolling) {
+        if video && id == ControlId::ModeFreeform {
             ControlState::Disabled
         } else {
             ControlState::Normal
@@ -320,7 +320,6 @@ pub fn capture_bar(
         ControlId::ModeWindow,
         ControlId::ModeFullScreen,
         ControlId::ModeFreeform,
-        ControlId::ModeScrolling,
     ]
     .map(|id| control(id, normal_or_disabled(id)))
     .to_vec();
