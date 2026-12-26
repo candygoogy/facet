@@ -41,8 +41,8 @@ pub type Clipboard = Arc<dyn Fn(&[PathBuf]) -> Result<(), ClipError> + Send + Sy
 pub struct GifSeams {
     /// Export's Save dialog.
     pub save_dialog: SaveDialog,
-    /// Copy's clipboard.
-    pub clipboard: Clipboard,
+    /// On request, returns the publisher bound to the requested clipboard ticket.
+    pub clipboard: Arc<dyn Fn() -> Clipboard + Send + Sync>,
     /// Where Copy writes its GIFs; `None`: the data folder's `gif` folder.
     pub copy_folder: Option<PathBuf>,
 }
@@ -51,11 +51,19 @@ impl Default for GifSeams {
     fn default() -> GifSeams {
         GifSeams {
             save_dialog: Arc::new(snip_output::save_gif_dialog),
-            // Its place on the clipboard counts from here, not from the click: the user asked
-            // for exactly this GIF, and the window says when it is there.
-            clipboard: Arc::new(snip_output::copy_files),
+            // Capture the ticket on the window thread. Only publication waits for encoding.
+            clipboard: Arc::new(|| {
+                let ticket = ClipTicket::now();
+                Arc::new(move |paths| snip_output::copy_files_asked(paths, ticket))
+            }),
             copy_folder: None,
         }
+    }
+}
+
+impl GifSeams {
+    fn request_copy(&self) -> Clipboard {
+        (self.clipboard)()
     }
 }
 
@@ -693,6 +701,7 @@ impl State {
         let cancel = g.start_work(id, copying);
         let (src, range, opts) = (self.path.clone(), g.range, g.options());
         let seams = self.gif.seams.clone();
+        let publish = copying.then(|| seams.request_copy());
         let owner = self.hwnd.0 as isize;
         let (tx, wake) = (self.tx.clone(), self.wake.clone());
         // Counted from here, so the helper does not end before a cancelled job has removed
@@ -706,8 +715,8 @@ impl State {
                     let _ = tx.send(Done::GifProgress(id, p));
                     wake();
                 };
-                let end = if copying {
-                    copy_gif(&src, range, opts, &seams, &cancel, &told)
+                let end = if let Some(publish) = publish {
+                    copy_gif(&src, range, opts, &seams, &cancel, &told, &publish)
                 } else {
                     export_to_chosen(&src, range, opts, &seams, owner, &cancel, &told)
                 };
@@ -1175,6 +1184,7 @@ fn copy_gif(
     seams: &GifSeams,
     cancel: &AtomicBool,
     told: &dyn Fn(u8),
+    publish: &Clipboard,
 ) -> GifEnd {
     let Some(folder) = seams
         .copy_folder
@@ -1195,7 +1205,7 @@ fn copy_gif(
         to = unique_path(&folder, &gif_name(src), Path::exists);
     }
     match write_gif(src, range, opts, &to, cancel, told) {
-        GifEnd::Done(to) => finish_copy(to, &folder, cancel, &seams.clipboard),
+        GifEnd::Done(to) => finish_copy(to, &folder, cancel, publish),
         end => end,
     }
 }
@@ -1345,6 +1355,29 @@ mod tests {
             (faded, last) = (o, s);
         }
         assert_eq!(faded, 0.0, "gone once faded out");
+    }
+
+    #[test]
+    fn a_second_gif_copy_cannot_be_overtaken_by_an_older_request() {
+        let newer = Arc::new(AtomicBool::new(false));
+        let clock = newer.clone();
+        let seams = GifSeams {
+            clipboard: Arc::new(move || {
+                let ticket = clock.load(Ordering::Relaxed);
+                let current = clock.clone();
+                Arc::new(move |_| {
+                    if ticket == current.load(Ordering::Relaxed) {
+                        Ok(())
+                    } else {
+                        Err(ClipError::Newer)
+                    }
+                })
+            }),
+            ..GifSeams::default()
+        };
+        let publish = seams.request_copy();
+        newer.store(true, Ordering::Relaxed);
+        assert_eq!(publish(&[]), Err(ClipError::Newer));
     }
 
     /// A GIF that did not go on the clipboard is removed; that something newer stays there
