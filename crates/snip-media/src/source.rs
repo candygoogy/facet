@@ -229,16 +229,16 @@ pub fn expected_video_size(target: &Target) -> Size {
 
 /// Best-effort WGC `MinUpdateInterval` for a target recording rate `fps`.
 ///
-/// Half of one target frame period (`1 / (2 * fps)`, clamped to at least 1 ms):
-/// - For any monitor refresh period `r >= 1 / (2 * fps)` (including 60, 75, 90, 100 Hz and
-///   VRR/FreeSync dips), every vblank passes so the capture never undershoots `fps`.
-/// - For faster refresh rates (`r < 1 / (2 * fps)`, such as 144, 165, 240, 360 Hz), DWM
-///   delivers every `ceil((1 / (2 * fps)) / r)` vblanks, whose period is strictly below
-///   `1 / fps`, cutting 240 Hz capture work by 2-3x at 60 fps (4-5x at 30 fps) without
-///   starving VFR frame slots.
+/// 0.45 of one target frame period, clamped to at least 1 ms: every monitor from 60 Hz up
+/// then delivers at least `fps` pictures a second, and 240 Hz every second refresh at 60 fps.
+/// Not half: that is a whole number of refreshes at 120, 240, 360 and 480 Hz, where DWM's
+/// timing noise made it one refresh more now and then, and a recording of 60 fps content
+/// skipped some pictures and repeated others.
 pub(crate) fn min_update_interval(fps: u8) -> TimeSpan {
-    let ticks = (TICKS_PER_SECOND / (i64::from(fps.max(1)) * 2)).max(MIN_UPDATE_INTERVAL_TICKS);
-    TimeSpan { Duration: ticks }
+    let ticks = TICKS_PER_SECOND * 9 / (i64::from(fps.max(1)) * 20);
+    TimeSpan {
+        Duration: ticks.max(MIN_UPDATE_INTERVAL_TICKS),
+    }
 }
 
 /// How a capture asks for its colours.
@@ -1354,11 +1354,28 @@ mod tests {
 
     #[test]
     fn min_update_interval_paces_capture_without_undershooting_target_fps() {
-        assert_eq!(min_update_interval(60).Duration, 83_333);
-        assert_eq!(min_update_interval(30).Duration, 166_666);
+        // The refresh that ends the wait comes well after it (0.5 ms), so timing noise never
+        // makes it the next one, and still within half a frame.
+        for fps in [30, 60] {
+            let interval = min_update_interval(fps).Duration;
+            let half = TICKS_PER_SECOND / (i64::from(fps) * 2);
+            for hz in [120, 240, 360, 480] {
+                let refresh = TICKS_PER_SECOND / hz;
+                let delivered = (interval / refresh + 1) * refresh;
+                let spare = delivered - interval;
+                assert!(
+                    spare >= 5_000,
+                    "{fps} fps at {hz} Hz: {spare} ticks to spare"
+                );
+                assert!(
+                    delivered <= half,
+                    "{fps} fps at {hz} Hz: every {delivered} ticks"
+                );
+            }
+        }
         assert!(min_update_interval(240).Duration >= MIN_UPDATE_INTERVAL_TICKS);
         // Defensive: fps = 0 never panics or divides by zero.
-        assert_eq!(min_update_interval(0).Duration, TICKS_PER_SECOND / 2);
+        assert_eq!(min_update_interval(0).Duration, TICKS_PER_SECOND * 9 / 20);
     }
 
     #[test]
