@@ -1567,6 +1567,9 @@ impl LastCapture {
     }
 }
 
+/// What the toast says when a pin's picture can't be dragged to another app.
+const DRAG_FAILED: &str = "Couldn\u{2019}t drag that image";
+
 /// The toast when text (a colour's value, extracted text) can't go on the clipboard: the
 /// clip window's words.
 fn copy_failed_toast() -> ToastSays {
@@ -7984,6 +7987,7 @@ impl App {
             Ok(path) => path,
             Err(e) => {
                 warn!("pin: cannot write its picture to drag it out: {e}");
+                self.say_drag_failed(id);
                 return;
             }
         };
@@ -8004,7 +8008,16 @@ impl App {
             Err(e) => {
                 warn!("pin: cannot drag it out: {e}");
                 let _ = std::fs::remove_file(&path);
+                self.say_drag_failed(id);
             }
+        }
+    }
+
+    /// Dragging pin `id` out to another app failed: the toast on its monitor says so.
+    fn say_drag_failed(&mut self, id: PinId) {
+        if let Some(area) = self.pins.rect(id) {
+            let problem = snip_render::ToastKind::Problem;
+            self.show_toast(area, ToastSays::Say(problem, DRAG_FAILED));
         }
     }
 
