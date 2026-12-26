@@ -289,7 +289,9 @@ fn the_start_bar_s_sound_switches_turn_over_for_the_job() {
         (true, sound_at)
     );
     assert_eq!(toolbar_button(&overlay, ControlId::RecStart), start_at);
-    assert_eq!(overlay.take_record_sound_change(), Some((true, true)));
+    let changed = overlay.take_record_sound_change().unwrap();
+    assert_eq!(changed.system_sound, None);
+    assert!(changed.microphone.unwrap().value);
     assert_eq!(overlay.take_record_sound_change(), None);
 }
 

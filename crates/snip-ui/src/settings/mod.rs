@@ -2,10 +2,9 @@
 //! pages in a list on the window's Mica, each with its
 //! Segoe Fluent glyph and the accent's sliding indicator pill; the page on a lighter layer
 //! with a rounded top-left corner, its title pinned above its cards. Each control is bound to
-//! one settings key: a change shows at once and is written straight after, only that key,
-//! through the shared writer, off the UI thread ([`crate::client::write_changes`]), changes
-//! made meanwhile following in one write; Core is told after each write. The file is read
-//! again whenever the window becomes active, so a key Core wrote meanwhile (the last mode,
+//! one settings key. A change shows at once. The worker sends audio clicks to Core
+//! and writes other changes to the file, batching edits made while it works.
+//! The file is read again whenever the window becomes active, so a key Core wrote meanwhile (the last mode,
 //! the Text extractor's switches) shows as Core wrote it.
 //!
 //! Every page is built from [`crate::widgets`]' cards and [`crate::widgets::facet_menu::FacetSelect`]
@@ -30,15 +29,14 @@ use gpui::{
     ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
     div, px,
 };
-use snip_ipc::{Always, AudioChoice, Reply, Request};
+use snip_ipc::{Always, RecordingAudio, Reply, Request};
 use snip_settings::{Settings, Shortcut};
 use snip_win::RegistryStore;
 use tracing::warn;
 
 use crate::Page;
 use crate::client::{
-    AudioChanges, Change, CoreLink, SettingsStatus, SettingsStore, ShownAudio, unknown_folder,
-    write_changes,
+    Change, CoreLink, SettingsStatus, SettingsStore, audio_changes, unknown_folder, write_changes,
 };
 use crate::home::pause_shortcuts;
 use crate::theme::{TypeRamp as _, palette};
@@ -221,8 +219,8 @@ pub(crate) struct Model {
     audio_request: u64,
     #[cfg(test)]
     held_replies: Option<Vec<(u64, Option<SettingsStatus>)>>,
-    /// Saved clicks still awaiting confirmation. A newer refresh carries them too.
-    confirming_audio: Option<AudioChanges>,
+    #[cfg(test)]
+    held_write: Option<(Settings, Option<SettingsStatus>)>,
     /// A reply explicitly lacked audio. Before any reply or when offline, use the file.
     audio_unavailable: bool,
     recording_page: bool,
@@ -301,7 +299,8 @@ impl Model {
             audio_request: 0,
             #[cfg(test)]
             held_replies: None,
-            confirming_audio: None,
+            #[cfg(test)]
+            held_write: None,
             audio_unavailable: false,
             recording_page: false,
             paused: None,
@@ -376,14 +375,31 @@ impl Model {
         let batch = std::mem::take(&mut self.queued);
         self.writing = Some(batch.clone());
         let fallback = self.store.saved().clone();
+        let core = Arc::clone(&self.core);
+        let mut request = self.audio_request;
         // Keep the queue alive even if its window closes during this write.
         let model = cx.entity();
         crate::app::write_started(cx);
         cx.spawn(async move |_, cx| {
-            let result = cx
+            let mut result = cx
                 .background_executor()
-                .spawn(async move { write_changes(&path, &batch, fallback) })
+                .spawn(async move { write_changes(&path, &batch, fallback, core.as_ref()) })
                 .await;
+            // An activation can race the write in either order. Keep the pending
+            // switches visible until a read begun after both finishes. Never replay a click.
+            if let Ok((_, answer)) = &mut result {
+                while let Some(core) = model.update(cx, |m, _| {
+                    (request != m.audio_request).then(|| {
+                        request = m.audio_request;
+                        Arc::clone(&m.core)
+                    })
+                }) {
+                    *answer = cx
+                        .background_executor()
+                        .spawn(async move { core.settings_status(false) })
+                        .await;
+                }
+            }
             model.update(cx, |m, cx| {
                 let saved = result.is_ok();
                 m.written(result, cx);
@@ -397,17 +413,24 @@ impl Model {
     /// queued on top.
     fn written(
         &mut self,
-        result: Result<(Settings, bool), snip_settings::WriteError>,
+        result: Result<(Settings, Option<SettingsStatus>), snip_settings::WriteError>,
         cx: &mut Context<Self>,
     ) {
+        #[cfg(test)]
+        if self.held_replies.is_some()
+            && let Ok(done) = result
+        {
+            self.held_write = Some(done);
+            return;
+        }
         let batch = self.writing.take();
         match result {
-            Ok((settings, wrote)) => {
+            Ok((settings, status)) => {
                 self.store.settle(Some(settings), &self.queued);
                 self.problem = None;
                 self.retry = None;
-                let audio = AudioChanges::in_batch(batch.as_deref().unwrap_or_default());
-                self.request_status(false, wrote, audio, cx);
+                self.audio_request += 1;
+                self.receive_status(self.audio_request, status, cx);
             }
             Err(e) => {
                 self.store.settle(None, &self.queued);
@@ -473,7 +496,6 @@ impl Model {
             return;
         }
         let before = self.shown_audio();
-        self.confirming_audio = None;
         let deferred = status.as_ref().is_some_and(|s| s.deferred);
         let reply = status.map(|s| s.reply);
         self.audio = match &reply {
@@ -503,65 +525,33 @@ impl Model {
 
     /// Keep a stable switch throughout reads and writes. Overlay only the keys
     /// actually clicked, since the other live value may differ from the file.
-    fn shown_audio(&self) -> Option<ShownAudio> {
-        if self.audio_unavailable {
+    fn shown_audio(&self) -> Option<RecordingAudio> {
+        let pending = audio_changes(self.writing.iter().flatten().chain(&self.queued));
+        if self.audio_unavailable && pending == snip_ipc::AudioChanges::default() {
             return None;
-        }
-        if let Some(live) = self.confirmed_audio() {
-            return Some(live.into());
         }
         let file = &self.settings().recording;
-        let base = self.audio.map(ShownAudio::from).unwrap_or(ShownAudio {
-            microphone: AudioChoice {
-                value: file.microphone,
-                revision: None,
-            },
-            system_sound: AudioChoice {
-                value: file.system_sound,
-                revision: None,
-            },
+        let base = self.audio.unwrap_or(RecordingAudio {
+            microphone: file.microphone,
+            system_sound: file.system_sound,
         });
-        let changes = self
-            .confirming_audio
-            .unwrap_or_default()
-            .then(AudioChanges::in_batch(
-                self.writing.as_deref().unwrap_or_default(),
-            ))
-            .then(AudioChanges::in_batch(&self.queued));
-        Some(changes.over(base))
-    }
-
-    fn confirmed_audio(&self) -> Option<snip_ipc::RecordingAudio> {
-        let mut pending = self.writing.iter().flatten().chain(&self.queued);
-        if self.confirming_audio.is_some() || pending.any(|c| !matches!(c, Change::Other(_))) {
-            return None;
-        }
-        self.audio
-    }
-
-    fn ask_status(&mut self, start: bool, cx: &mut Context<Self>) {
-        self.request_status(start, false, AudioChanges::default(), cx);
+        Some(RecordingAudio {
+            microphone: pending.microphone.map_or(base.microphone, |c| c.value),
+            system_sound: pending.system_sound.map_or(base.system_sound, |c| c.value),
+        })
     }
 
     /// Refresh off the UI thread, keeping the previous answer usable until a new
-    /// one arrives. Only the newest request can settle a pending switch.
-    fn request_status(
-        &mut self,
-        start: bool,
-        changed: bool,
-        changes: AudioChanges,
-        cx: &mut Context<Self>,
-    ) {
+    /// one arrives. A refresh never repeats a click.
+    fn ask_status(&mut self, start: bool, cx: &mut Context<Self>) {
         self.audio_request += 1;
         let request = self.audio_request;
-        let audio = self.confirming_audio.unwrap_or_default().then(changes);
-        self.confirming_audio = (audio != AudioChanges::default()).then_some(audio);
         let core = Arc::clone(&self.core);
         cx.spawn(async move |model, cx| {
             let status = cx
                 .background_executor()
                 .spawn(async move {
-                    let ask = || core.settings_status(audio, changed);
+                    let ask = || core.settings_status(false);
                     ask().or_else(|| (start && core.start_if_needed()).then(ask).flatten())
                 })
                 .await;
@@ -1538,64 +1528,43 @@ fn switch_opt(
 }
 
 #[test]
-fn confirmed_audio_never_guesses_or_shows_a_write_not_applied_yet() {
+fn confirmed_audio_keeps_the_other_live_switch_during_a_write() {
     let core = crate::client::CoreClient::on_pipe("unused".into());
     let store = SettingsStore::open(None, Box::new(core));
     let core = Arc::new(crate::client::CoreClient::on_pipe("unused".into()));
     let mut model = Model::new(core, store);
-    assert_eq!(model.confirmed_audio(), None);
-    let live = snip_ipc::RecordingAudio {
-        revision: 42,
+    assert_eq!(model.audio, None);
+    let live = RecordingAudio {
         microphone: true,
         system_sound: false,
     };
     model.audio = Some(live);
     assert!(!model.settings().recording.microphone);
-    assert_eq!(model.confirmed_audio(), Some(live));
-    model.confirming_audio = Some(AudioChanges::default());
-    assert_eq!(model.confirmed_audio(), None);
-    model.confirming_audio = None;
-    model.queued.push(Change::Microphone(AudioChoice {
-        value: false,
-        revision: Some(live.revision),
-    }));
-    assert_eq!(model.confirmed_audio(), None);
-    let shown = ShownAudio::from(snip_ipc::RecordingAudio {
+    assert_eq!(model.shown_audio(), Some(live));
+    let click = snip_ipc::AudioChoice::now(false);
+    model.queued.push(Change::Microphone(click));
+    let shown = RecordingAudio {
         microphone: false,
+        ..live
+    };
+    assert_eq!(model.shown_audio(), Some(shown));
+    model.writing = Some(std::mem::take(&mut model.queued));
+    assert_eq!(model.shown_audio(), Some(shown));
+    model.audio = Some(RecordingAudio {
+        system_sound: true,
         ..live
     });
     assert_eq!(
         model.shown_audio(),
-        Some(shown),
-        "the other live switch stays put"
+        Some(RecordingAudio {
+            system_sound: true,
+            ..shown
+        })
     );
-    model.writing = Some(std::mem::take(&mut model.queued));
-    assert_eq!(model.confirmed_audio(), None);
-    assert_eq!(model.shown_audio(), Some(shown));
-
-    // A reply arriving during the write may refresh the other switch only.
-    model.audio = Some(snip_ipc::RecordingAudio {
-        revision: 43,
-        ..live
-    });
-    let updated = ShownAudio {
-        microphone: shown.microphone,
-        system_sound: AudioChoice {
-            value: false,
-            revision: Some(43),
-        },
-    };
-    assert_eq!(model.shown_audio(), Some(updated));
-    let batch = AudioChanges::in_batch(model.writing.as_deref().unwrap_or_default()).then(
-        AudioChanges::in_batch(&[Change::SystemSound(AudioChoice {
-            value: true,
-            ..updated.system_sound
-        })]),
+    assert_eq!(
+        audio_changes(model.writing.iter().flatten()).microphone,
+        Some(click)
     );
-    let merged = batch.over(ShownAudio::from(live));
-    assert_eq!(merged.microphone, shown.microphone);
-    assert!(merged.system_sound.value);
-    assert_eq!(merged.system_sound.revision, Some(43));
 }
 
 #[cfg(test)]
@@ -1612,12 +1581,17 @@ mod audio_tests {
     }
 
     impl CoreLink for Fake {
-        fn send(&self, _: Request) -> Result<Reply, IpcError> {
+        fn send(&self, request: Request) -> Result<Reply, IpcError> {
+            let sound = match request {
+                Request::SettingsStatus(audio) => {
+                    audio.system_sound.is_none_or(|click| click.value)
+                }
+                _ => true,
+            };
             Ok(Reply::Status {
                 audio: Some(RecordingAudio {
-                    revision: 17,
                     microphone: false,
-                    system_sound: true,
+                    system_sound: sound,
                 }),
                 paused: false,
                 recording: false,
@@ -1717,6 +1691,20 @@ mod audio_tests {
     }
 
     #[gpui::test]
+    fn audio_switches_refresh_after_a_write_overlaps_activation(cx: &mut TestAppContext) {
+        let (model, dir, cx) = open(cx, "overlap");
+        model.update(cx, |m, cx| {
+            m.queue(Change::SystemSound(snip_ipc::AudioChoice::now(false)), cx);
+            // The click's reply says off, but an activation now sees Core with sound on.
+            m.ask_status(false, cx);
+            assert!(!m.shown_audio().unwrap().system_sound);
+        });
+        cx.run_until_parked();
+        assert!(cx.read(|cx| model.read(cx).shown_audio().unwrap().system_sound));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
     fn audio_switches_stay_put_through_activation(cx: &mut TestAppContext) {
         let (model, dir, cx) = open(cx, "activate");
         model.update(cx, |m, cx| m.ask_status(false, cx));
@@ -1739,6 +1727,10 @@ mod audio_tests {
     fn release(model: &Entity<Model>, cx: &mut VisualTestContext) {
         model.update(cx, |m, cx| {
             let held = m.held_replies.take().unwrap();
+            if let Some(done) = m.held_write.take() {
+                m.written(Ok(done), cx);
+                return;
+            }
             assert_eq!(held.len(), 1);
             for (id, reply) in held {
                 m.receive_status(id, reply, cx);
@@ -1761,17 +1753,8 @@ mod audio_tests {
         cx.simulate_click(at, Modifiers::default());
         frame(cx, 0);
         let moving = frame(cx, 16);
-        let pending = cx.read(|cx| {
-            let m = model.read(cx);
-            m.confirming_audio.unwrap().over(m.audio.unwrap().into())
-        });
-        assert_eq!(
-            pending.microphone,
-            AudioChoice {
-                value: true,
-                revision: Some(17)
-            }
-        );
+        let pending = cx.read(|cx| audio_changes(model.read(cx).writing.iter().flatten()));
+        assert!(pending.microphone.unwrap().value);
         let mut on = moving;
         for _ in 0..16 {
             on = frame(cx, 16);

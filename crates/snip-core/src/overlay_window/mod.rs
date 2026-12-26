@@ -3000,9 +3000,8 @@ struct State {
     /// The Start bar's sound switches: the system sound, the microphone
     /// (`[recording] system_sound`, `microphone`).
     record_sound: (bool, bool),
-    /// A sound switch changed on the Start bar since Core last asked: both as they are now,
-    /// for Core to write to the settings.
-    record_sound_changed: Option<(bool, bool)>,
+    /// The last click of each Start bar sound switch, for Core when the overlay ends.
+    record_sound_changed: Option<snip_ipc::AudioChanges>,
     /// Puts text on the clipboard ("Copy on click"); `false` when it could not. Tests
     /// replace it: they never touch the clipboard.
     copy_text: fn(&str) -> bool,
@@ -3486,7 +3485,7 @@ impl Overlay {
     /// The Start bar's sound switches when one changed since the last call, for Core to
     /// write to the settings (`[recording] system_sound`, `microphone`) before it makes the
     /// recording's job.
-    pub fn take_record_sound_change(&mut self) -> Option<(bool, bool)> {
+    pub fn take_record_sound_change(&mut self) -> Option<snip_ipc::AudioChanges> {
         self.state.borrow_mut().record_sound_changed.take()
     }
 

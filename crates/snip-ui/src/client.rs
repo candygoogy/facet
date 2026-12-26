@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use snip_ipc::{AudioChoice, IpcError, RecordingAudio, Reply, Request};
+use snip_ipc::{AudioChanges, AudioChoice, IpcError, Reply, Request};
 use snip_settings::{Edit, Settings, WriteError, edits_between, write_values};
 use tracing::{info, warn};
 
@@ -121,6 +121,13 @@ pub struct SettingsStatus {
 }
 
 impl SettingsStatus {
+    fn live(reply: Reply) -> Self {
+        Self {
+            deferred: matches!(reply, Reply::Status { audio: None, .. }),
+            reply,
+        }
+    }
+
     fn ordinary(reply: Reply) -> Self {
         Self {
             reply,
@@ -138,7 +145,7 @@ pub trait CoreLink: Send + Sync {
     fn start_if_needed(&self) -> bool;
 
     /// Settings asks for the values in use as well as the ordinary status.
-    fn settings_status(&self, _audio: AudioChanges, changed: bool) -> Option<SettingsStatus> {
+    fn settings_status(&self, changed: bool) -> Option<SettingsStatus> {
         if changed {
             let _ = self.send(Request::SettingsChanged);
         }
@@ -234,15 +241,9 @@ impl CoreClient {
 }
 
 impl CoreLink for CoreClient {
-    fn settings_status(&self, audio: AudioChanges, changed: bool) -> Option<SettingsStatus> {
-        match self.send(Request::SettingsStatus {
-            microphone: audio.microphone,
-            system_sound: audio.system_sound,
-        }) {
-            Ok(reply @ Reply::Status { .. }) => Some(SettingsStatus {
-                deferred: matches!(reply, Reply::Status { audio: None, .. }),
-                reply,
-            }),
+    fn settings_status(&self, changed: bool) -> Option<SettingsStatus> {
+        match self.send(Request::SettingsStatus(AudioChanges::default())) {
+            Ok(reply @ Reply::Status { .. }) => Some(SettingsStatus::live(reply)),
             // An older Core rejects unknown messages. Ordinary status still works,
             // but the audio defaults are unknown.
             _ => {
@@ -291,13 +292,12 @@ fn core_path() -> Option<PathBuf> {
     Some(exe.parent()?.join(CORE_EXE))
 }
 
-/// A change to the settings: applied at once to what the window shows, then again on the
-/// file as read just before it is written, off the UI thread ([`write_changes`]).
+/// Shown at once and saved off the UI thread. Core handles audio clicks.
 #[derive(Clone)]
 pub enum Change {
     /// An ordinary setting.
     Other(Arc<dyn Fn(&mut Settings) + Send + Sync>),
-    /// An explicit setting, even when the file holds a wrong value or a refused choice.
+    /// Record the microphone.
     Microphone(AudioChoice),
     /// Record the PC's sound.
     SystemSound(AudioChoice),
@@ -313,64 +313,17 @@ impl Change {
     }
 }
 
-/// A pending click keeps the revision of its own switch, even when the other
-/// switch has already refreshed from Core.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct ShownAudio {
-    pub microphone: AudioChoice,
-    pub system_sound: AudioChoice,
-}
-
-impl From<RecordingAudio> for ShownAudio {
-    fn from(audio: RecordingAudio) -> Self {
-        let revision = Some(audio.revision);
-        Self {
-            microphone: AudioChoice {
-                value: audio.microphone,
-                revision,
-            },
-            system_sound: AudioChoice {
-                value: audio.system_sound,
-                revision,
-            },
+/// The last click of each switch keeps its original time through batching and retries.
+pub(crate) fn audio_changes<'a>(changes: impl Iterator<Item = &'a Change>) -> AudioChanges {
+    let mut audio = AudioChanges::default();
+    for change in changes {
+        match change {
+            Change::Microphone(v) => audio.microphone = Some(*v),
+            Change::SystemSound(v) => audio.system_sound = Some(*v),
+            Change::Other(_) => {}
         }
     }
-}
-
-/// The audio switches explicitly chosen in one batch.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub struct AudioChanges {
-    microphone: Option<AudioChoice>,
-    system_sound: Option<AudioChoice>,
-}
-
-impl AudioChanges {
-    /// Later clicks supersede earlier ones, independently for each switch.
-    pub(crate) fn then(self, later: Self) -> Self {
-        Self {
-            microphone: later.microphone.or(self.microphone),
-            system_sound: later.system_sound.or(self.system_sound),
-        }
-    }
-
-    pub(crate) fn over(self, base: ShownAudio) -> ShownAudio {
-        ShownAudio {
-            microphone: self.microphone.unwrap_or(base.microphone),
-            system_sound: self.system_sound.unwrap_or(base.system_sound),
-        }
-    }
-
-    pub(crate) fn in_batch(changes: &[Change]) -> Self {
-        let mut audio = Self::default();
-        for change in changes {
-            match change {
-                Change::Microphone(v) => audio.microphone = Some(*v),
-                Change::SystemSound(v) => audio.system_sound = Some(*v),
-                Change::Other(_) => {}
-            }
-        }
-        audio
-    }
+    audio
 }
 
 /// The exact bytes parsed. Restoring a file can preserve both its length and time.
@@ -592,21 +545,17 @@ fn change_file(
     let mut new = old.clone();
     f(&mut new);
     let mut edits = edits_between(&old, &new);
-    // A switch can differ from Core but equal the on-disk default. An explicit
-    // click must also correct an invalid key or supersede an unsaved choice.
-    for (key, choice, before) in [
-        ("microphone", audio.microphone, old.recording.microphone),
-        (
-            "system_sound",
-            audio.system_sound,
-            old.recording.system_sound,
-        ),
+    // With no audio-aware Core, write explicit clicks even if a wrong
+    // value parsed as the default. The other keys still use the normal diff.
+    for (key, click) in [
+        ("microphone", audio.microphone),
+        ("system_sound", audio.system_sound),
     ] {
-        if choice.is_some_and(|c| c.value == before) {
+        if let Some(click) = click {
             edits.push(Edit::Set {
                 section: "recording",
                 key,
-                value: before.to_string(),
+                value: click.value.to_string(),
             });
         }
     }
@@ -616,17 +565,51 @@ fn change_file(
     Ok((write_values(path, &edits, |_| true)?, true))
 }
 
-/// [`change_file`] with `changes` made in order, in one write. Blocks: off the UI thread.
-pub fn write_changes(
+/// Core owns both audio keys. Only a missing Core or a legacy peer that
+/// rejects the request permits a file write here. A timeout is ambiguous.
+pub(crate) fn write_changes(
     path: &Path,
     changes: &[Change],
     fallback: Settings,
-) -> Result<(Settings, bool), WriteError> {
-    change_file(path, fallback, AudioChanges::in_batch(changes), |s| {
-        for change in changes {
-            change.apply(s);
+    core: &dyn CoreLink,
+) -> Result<(Settings, Option<SettingsStatus>), WriteError> {
+    let clicks = audio_changes(changes.iter());
+    let mut audio = AudioChanges::default();
+    let answer = if clicks == AudioChanges::default() {
+        Ok(None)
+    } else {
+        match core.send(Request::SettingsStatus(clicks)) {
+            Ok(reply @ Reply::Status { .. }) => Ok(Some(SettingsStatus::live(reply))),
+            Err(IpcError::NoServer) => {
+                audio = clicks;
+                Ok(None)
+            }
+            // Old peers close an unknown request. Check a read-only request too:
+            // a single dropped reply might be from a Core that applied the click.
+            legacy @ (Err(IpcError::Truncated) | Ok(Reply::Ok))
+                if core.send(Request::SettingsStatus(AudioChanges::default())) == legacy
+                    && core.status().is_some() =>
+            {
+                audio = clicks;
+                Ok(None)
+            }
+            _ => Err(WriteError::Io(std::io::Error::other(
+                "Core did not confirm the audio settings",
+            ))),
         }
-    })
+    };
+    let (settings, wrote) = change_file(path, fallback, audio, |s| {
+        for change in changes {
+            if let Change::Other(apply) = change {
+                apply(s);
+            }
+        }
+    })?;
+    let answer = match answer? {
+        Some(status) if !wrote => Some(status),
+        _ => core.settings_status(wrote),
+    };
+    Ok((settings, answer))
 }
 
 /// The error of a write while the settings folder is unknown.
@@ -693,7 +676,7 @@ mod tests {
 
     /// A Core that only counts what it was told.
     #[derive(Clone, Default)]
-    struct FakeCore(Arc<Mutex<Vec<Request>>>);
+    struct FakeCore(Arc<Mutex<Vec<Request>>>, Option<IpcError>);
 
     impl Tell for FakeCore {
         fn tell(&self, request: Request) {
@@ -755,6 +738,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    impl CoreLink for FakeCore {
+        fn send(&self, request: Request) -> Result<Reply, IpcError> {
+            let click = matches!(request, Request::SettingsStatus(_));
+            self.tell(request);
+            if click && let Some(error) = self.1 {
+                return Err(error);
+            }
+            Ok(Reply::Status {
+                audio: Some(snip_ipc::RecordingAudio {
+                    microphone: false,
+                    system_sound: true,
+                }),
+                paused: false,
+                recording: false,
+                hook_alive: true,
+                version: "test".into(),
+                always: snip_ipc::Always::Off,
+                failed_shortcuts: vec![],
+                first_run_done: true,
+            })
+        }
+        fn start_if_needed(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn queued_audio_batch_leaves_a_newer_overlay_choice_on_disk() {
+        let dir = scratch("queued-audio");
+        let path = dir.join("settings.toml");
+        let mut fallback = Settings::default();
+        fallback.recording.microphone = true;
+        let core = FakeCore::default();
+        let first = Change::Microphone(AudioChoice::now(false));
+        let second = Change::SystemSound(AudioChoice::now(true));
+        let mic = AudioChoice::now(true);
+        let sound = AudioChoice::now(false);
+        let batch = [
+            first,
+            second,
+            Change::Microphone(mic),
+            Change::SystemSound(sound),
+            Change::Other(Arc::new(|s| s.general.tray_icon = true)),
+        ];
+        std::fs::write(
+            &path,
+            "[general]\ntray_icon = false\n[recording]\nmicrophone = false\nsystem_sound = true\n",
+        )
+        .unwrap();
+        let (written, status) = write_changes(&path, &batch, fallback, &core).unwrap();
+        assert!(status.is_some() && written.general.tray_icon);
+        assert!(!written.recording.microphone && written.recording.system_sound);
+        let saved = snip_settings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert!(
+            saved.general.tray_icon && !saved.recording.microphone && saved.recording.system_sound
+        );
+        assert_eq!(
+            core.0.lock().unwrap()[0],
+            Request::SettingsStatus(AudioChanges {
+                microphone: Some(mic),
+                system_sound: Some(sound)
+            })
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn only_a_missing_or_legacy_core_allows_a_local_audio_write() {
+        let dir = scratch("audio-peers");
+        let path = dir.join("settings.toml");
+        let batch = [Change::Microphone(AudioChoice::now(true))];
+        for error in [IpcError::Timeout, IpcError::NoServer, IpcError::Truncated] {
+            std::fs::write(&path, "[recording]\nmicrophone = false\n").unwrap();
+            let core = FakeCore(Default::default(), Some(error));
+            let result = write_changes(&path, &batch, Settings::default(), &core);
+            let saved = snip_settings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            assert_eq!(saved.recording.microphone, error != IpcError::Timeout);
+            assert_eq!(result.is_ok(), saved.recording.microphone);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn microphone_reload_keeps_a_wrong_key_and_reads_other_keys() {
         let dir = scratch("audio-wrong");
@@ -769,16 +834,14 @@ mod tests {
         store.reload();
         assert!(store.get().recording.microphone);
         assert!(!store.get().recording.system_sound);
-        let (written, wrote) = write_changes(
+        let (written, _) = write_changes(
             &path,
-            &[Change::Microphone(AudioChoice {
-                value: false,
-                revision: None,
-            })],
+            &[Change::Microphone(AudioChoice::now(false))],
             store.saved().clone(),
+            &CoreClient { pipe: None },
         )
         .unwrap();
-        assert!(wrote && !written.recording.microphone);
+        assert!(!written.recording.microphone);
         assert!(
             snip_settings::read(&std::fs::read_to_string(&path).unwrap())
                 .unwrap()
