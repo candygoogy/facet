@@ -1653,3 +1653,55 @@ fn text_extractor_take_over_toggle_is_disabled_while_text_is_off(cx: &mut TestAp
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A touchpad (or a wheel under a hand that doesn't move the pointer) scrolls away
+/// from a control that shows the keyboard's ring, at every display scale.
+#[gpui::test]
+fn a_touchpad_scrolls_away_from_the_focused_row(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollEvent, point};
+    cx.update(snip_ui::init_keyboard);
+    let mut wrong = Vec::new();
+    for reduce in [false, true] {
+        for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.0] {
+            let core = FakeCore::start();
+            let (dir, path) = scratch("review-b-ring", None);
+            let (_, cx) = open(cx, &core, &path, Some(Page::Screenshots));
+            cx.update(|_, cx| cx.set_reduce_motion(reduce));
+            cx.simulate_resize(snip_ui::main_window::min_size());
+            cx.simulate_scale_factor_change(scale);
+            draw(cx);
+            let at = point(px(500.0), px(400.0));
+            cx.simulate_mouse_move(at, None, Modifiers::default());
+            let row = leak(setting_selector("screenshots.quick_markup"));
+            let y = |cx: &mut VisualTestContext| f32::from(cx.debug_bounds(row).unwrap().origin.y);
+            // Eight rows down the page, so the ring stands inside it.
+            for _ in 0..8 {
+                cx.simulate_keystrokes("tab");
+                for _ in 0..30 {
+                    cx.executor().advance_clock(Duration::from_millis(16));
+                    draw(cx);
+                }
+            }
+            let start = y(cx);
+            let mut before = start;
+            let mut worst = 0.0_f32;
+            for _ in 0..120 {
+                cx.simulate_event(ScrollEvent {
+                    position: at,
+                    delta: ScrollDelta::Pixels(point(px(0.0), px(-5.3))),
+                    ..Default::default()
+                });
+                cx.executor().advance_clock(Duration::from_millis(8));
+                draw(cx);
+                let now = y(cx);
+                worst = worst.max(now - before);
+                before = now;
+            }
+            if worst > 1.0 {
+                wrong.push((reduce, scale, start, before, worst));
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+    assert!(wrong.is_empty(), "the page jumped back: {wrong:?}");
+}

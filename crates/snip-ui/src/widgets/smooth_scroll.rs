@@ -500,13 +500,16 @@ impl Element for SmoothScroll {
             } else if s.animator.is_active() {
                 s.animator.clamp_bounds(fresh_max);
             }
-            let focus = ring.map(|r| {
-                (
-                    (r.top() - bounds.top() - px(after)).round(),
-                    bounds.size.height,
-                )
-            });
-            if focus != s.focus {
+            let focus = ring.map(|r| (r.top() - bounds.top() - px(after), bounds.size.height));
+            // Rows snap to whole pixels and the offset doesn't: scrolling alone shifts the
+            // place by up to a DIP or so. The next control is far more than that away.
+            let moved = match (focus, s.focus) {
+                (Some((top, height)), Some((old, before))) => {
+                    (top - old).abs() > px(2.) || height != before
+                }
+                (now, before) => now != before,
+            };
+            if moved {
                 s.focus = focus;
                 if let Some(r) = ring {
                     // Leave room for the double border and the row's label. Aim relative
