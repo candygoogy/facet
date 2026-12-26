@@ -103,6 +103,24 @@ pub trait Tell {
     fn tell(&self, request: Request);
 }
 
+/// Only an audio-aware Core can report that it has deferred a change.
+/// A legacy status also lacks audio, but polling it will never supply the values.
+pub struct SettingsStatus {
+    /// Core's status reply.
+    pub reply: Reply,
+    /// Recheck after the open overlay has applied its pending settings.
+    pub deferred: bool,
+}
+
+impl SettingsStatus {
+    fn ordinary(reply: Reply) -> Self {
+        Self {
+            reply,
+            deferred: false,
+        }
+    }
+}
+
 /// What a window asks of Core and waits for. Each call blocks: off the UI thread.
 pub trait CoreLink: Send + Sync {
     /// Sends `request` and waits for Core's answer.
@@ -112,11 +130,11 @@ pub trait CoreLink: Send + Sync {
     fn start_if_needed(&self) -> bool;
 
     /// Settings asks for the values in use as well as the ordinary status.
-    fn settings_status(&self, _audio: AudioChanges, changed: bool) -> Option<Reply> {
+    fn settings_status(&self, _audio: AudioChanges, changed: bool) -> Option<SettingsStatus> {
         if changed {
             let _ = self.send(Request::SettingsChanged);
         }
-        self.status()
+        self.status().map(SettingsStatus::ordinary)
     }
 
     /// Core's state, or `None` when no Core answers (or it answers with something else).
@@ -208,19 +226,22 @@ impl CoreClient {
 }
 
 impl CoreLink for CoreClient {
-    fn settings_status(&self, audio: AudioChanges, changed: bool) -> Option<Reply> {
+    fn settings_status(&self, audio: AudioChanges, changed: bool) -> Option<SettingsStatus> {
         match self.send(Request::SettingsStatus {
             microphone: audio.microphone,
             system_sound: audio.system_sound,
         }) {
-            Ok(reply @ Reply::Status { .. }) => Some(reply),
+            Ok(reply @ Reply::Status { .. }) => Some(SettingsStatus {
+                deferred: matches!(reply, Reply::Status { audio: None, .. }),
+                reply,
+            }),
             // An older Core rejects unknown messages. Ordinary status still works,
             // but the audio defaults are unknown.
             _ => {
                 if changed {
                     let _ = self.send(Request::SettingsChanged);
                 }
-                self.status()
+                self.status().map(SettingsStatus::ordinary)
             }
         }
     }
@@ -292,6 +313,21 @@ pub struct AudioChanges {
 }
 
 impl AudioChanges {
+    /// Later clicks supersede earlier ones, independently for each switch.
+    pub(crate) fn then(self, later: Self) -> Self {
+        Self {
+            microphone: later.microphone.or(self.microphone),
+            system_sound: later.system_sound.or(self.system_sound),
+        }
+    }
+
+    pub(crate) fn over(self, base: snip_ipc::RecordingAudio) -> snip_ipc::RecordingAudio {
+        snip_ipc::RecordingAudio {
+            microphone: self.microphone.unwrap_or(base.microphone),
+            system_sound: self.system_sound.unwrap_or(base.system_sound),
+        }
+    }
+
     pub(crate) fn in_batch(changes: &[Change]) -> Self {
         let mut audio = Self::default();
         for change in changes {

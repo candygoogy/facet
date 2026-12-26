@@ -137,7 +137,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     .icon(glyph::VIDEO)
     .description(m.recording_enabled_description());
 
-    let audio = m.confirmed_audio();
+    let audio = m.shown_audio();
     let audio_card =
         |key, title, on: Option<bool>, change: fn(bool) -> crate::client::Change, description| {
             let card = SettingsCard::new(key, title);
