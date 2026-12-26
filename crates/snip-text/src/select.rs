@@ -32,12 +32,13 @@ pub fn word_at(r: &Recognised, p: PointF) -> Option<WordIndex> {
         .map(|(i, _)| i)
 }
 
-/// The word nearest `p` (distance 0 inside a word); the first in reading order on a tie.
+/// A direct hit wins even at a shared edge. Otherwise take the closest word, in
+/// reading order on a tie.
 fn nearest(r: &Recognised, p: PointF) -> Option<WordIndex> {
     let mut best: Option<(WordIndex, f32)> = None;
     for (i, w) in indexed(r) {
         let d = distance_sq(&w.rect, p);
-        if d == 0.0 {
+        if d == 0.0 && contains(&w.rect, p) {
             return Some(i);
         }
         if best.is_none_or(|(_, bd)| d < bd) {
@@ -47,11 +48,39 @@ fn nearest(r: &Recognised, p: PointF) -> Option<WordIndex> {
     best.map(|(i, _)| i)
 }
 
+/// Dragging horizontally into the margin of a short line should end on that
+/// line, even when the line below extends further. A word under the pointer
+/// (for example in a second column) always wins.
+fn in_margin(r: &Recognised, hit: WordIndex, p: PointF, nearest: WordIndex) -> WordIndex {
+    let words = &r.lines[hit.line].words;
+    let anchor = &words[hit.word].rect;
+    let other = &r.lines[nearest.line].words[nearest.word].rect;
+    if p.y < anchor.top || p.y >= anchor.bottom || (other.top..other.bottom).contains(&p.y) {
+        return nearest;
+    }
+    words
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| distance_sq(&a.rect, p).total_cmp(&distance_sq(&b.rect, p)))
+        .map_or(hit, |(word, _)| WordIndex {
+            line: hit.line,
+            word,
+        })
+}
+
 /// The words from the one nearest `from` to the one nearest `to`, inclusive, the first in
 /// reading order first, whichever way the pointer moved. `None` when there are no words.
 pub fn select_range(r: &Recognised, from: PointF, to: PointF) -> Option<(WordIndex, WordIndex)> {
-    let a = nearest(r, from)?;
-    let b = nearest(r, to)?;
+    let mut a = nearest(r, from)?;
+    let mut b = nearest(r, to)?;
+    if a.line != b.line {
+        let on = |i: WordIndex, p| contains(&r.lines[i.line].words[i.word].rect, p);
+        match (on(a, from), on(b, to)) {
+            (true, false) => b = in_margin(r, a, to, b),
+            (false, true) => a = in_margin(r, b, from, a),
+            _ => {}
+        }
+    }
     Some((a.min(b), a.max(b)))
 }
 
@@ -159,6 +188,43 @@ mod tests {
             select_range(&Recognised::default(), p(0.0, 0.0), p(1.0, 1.0)),
             None
         );
+    }
+
+    #[test]
+    fn dragging_past_a_short_line_stays_on_it() {
+        let r = Recognised {
+            lines: vec![line(&["Title"]), line_at(&["A", "longer", "line"], 20.0)],
+        };
+        let start = p(5.0, 5.0);
+        let end = p(32.0, 5.0);
+        let title = Some((at(0, 0), at(0, 0)));
+        assert_eq!(select_range(&r, start, end), title);
+        assert_eq!(select_range(&r, end, start), title);
+        assert_eq!(select_range(&r, start, p(32.0, 21.0)), select_all(&r));
+    }
+
+    #[test]
+    fn dragging_from_a_shared_edge_keeps_the_word_under_the_press() {
+        let mut r = two_lines();
+        r.lines[0].words[0].rect.right = 12.0;
+        let edge = p(12.0, 5.0);
+        assert_eq!(word_at(&r, edge), Some(at(0, 1)));
+        assert_eq!(
+            select_range(&r, edge, p(15.0, 5.0)),
+            Some((at(0, 1), at(0, 1)))
+        );
+    }
+
+    #[test]
+    fn a_drag_can_enter_another_column_on_the_same_row() {
+        let mut r = two_lines();
+        let mut right = line(&["Right"]);
+        right.words[0].rect.left += 80.0;
+        right.words[0].rect.right += 80.0;
+        r.lines.push(right);
+        for x in [79.0, 80.0, 81.0] {
+            assert_eq!(select_range(&r, p(2.0, 5.0), p(x, 5.0)), select_all(&r));
+        }
     }
 
     #[test]
