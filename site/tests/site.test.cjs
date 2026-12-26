@@ -531,8 +531,12 @@ for (const engine of [chromium, firefox, webkit]) {
     }
   });
 
+  // On Windows the headless shell can stall in the WebGL intro before playback.
+  // Use the same headless Chromium as the 3D checks for these autoplay tests.
+  const playbackOptions = engine === chromium && process.platform === 'win32' ? {channel:'chromium'} : {};
+
   test(engine.name() + ' keeps the demo moving while the full one gets ready', async t => {
-    const browser = await engine.launch();
+    const browser = await engine.launch(playbackOptions);
     t.after(() => browser.close());
     const page = await browser.newPage({viewport:{width:1440,height:900}});
     page.setDefaultTimeout(15000);
@@ -562,7 +566,7 @@ for (const engine of [chromium, firefox, webkit]) {
   });
 
   test(engine.name() + ' changes to the full demo on a slow player, and plays on alone if that never starts', async t => {
-    const browser = await engine.launch();
+    const browser = await engine.launch(playbackOptions);
     t.after(() => browser.close());
     // A slow player, like WebKit on Linux: the hidden video takes `delay` ms to start, and
     // again after each change of speed. Without a delay it never starts.
@@ -617,7 +621,7 @@ for (const engine of [chromium, firefox, webkit]) {
   });
 
   test(engine.name() + ' plays on when the full demo fails, and waits for Play when both do', async t => {
-    const browser = await engine.launch();
+    const browser = await engine.launch(playbackOptions);
     t.after(() => browser.close());
     // Inline this window needs the small file, enlarged the full one, and a wider window the full one inline.
     const page = await browser.newPage({viewport:{width:1440,height:900}, deviceScaleFactor:1.4});
