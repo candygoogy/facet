@@ -15,15 +15,14 @@ use crate::widgets::DebugSelector;
 use crate::widgets::controls::{focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::glyph;
 use crate::widgets::motion::{
-    FAST, HOVER_FADE, InlineReveal, MeasuredHeight, Transition, decelerate, decelerate_at, faded,
-    fold_glide, fold_opacity, folded_height, hover_state, kept, measure_height, mix, set_hover,
-    transition,
+    FAST, HOVER_FADE, InlineReveal, MeasuredHeight, Transition, decelerate, faded, fold_glide,
+    fold_opacity, folded_height, hover_state, kept, measure_height, mix, set_hover, transition,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Animation, AnimationExt as _, AnyElement, App, ClickEvent, ElementId, FontWeight,
-    InteractiveElement as _, IntoElement, ParentElement, RenderOnce, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, div, px,
+    AnyElement, App, ClickEvent, ElementId, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement, RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Window, div, px,
 };
 
 /// The space between cards.
@@ -135,8 +134,6 @@ pub struct SettingsCard {
     /// How round its bottom corners are while it is not the last row (0 to 1): the row
     /// above a last row that unfolds or folds hands its rounded foot over gradually.
     foot: f32,
-    /// The description fades in as it appears (data that arrives: the languages).
-    description_in: bool,
     selector: Option<DebugSelector>,
     on_click: Option<ClickHandler>,
 }
@@ -159,7 +156,6 @@ impl SettingsCard {
             disabled: None,
             joint: Joint::Alone,
             foot: 0.0,
-            description_in: false,
             selector: None,
             on_click: None,
         }
@@ -193,13 +189,6 @@ impl SettingsCard {
     /// Uses tabular numerals (`tnum`) for digits inside this card's text and controls.
     pub fn tnum(mut self) -> SettingsCard {
         self.tnum = true;
-        self
-    }
-
-    /// The description fades in where it appears (167 ms, decelerate): data that arrives
-    /// in place of a "Looking…" line.
-    pub fn description_fades_in(mut self, fades: bool) -> SettingsCard {
-        self.description_in = fades;
         self
     }
 
@@ -361,21 +350,14 @@ impl RenderOnce for SettingsCard {
                         ),
                     })
                     .when_some(self.description, |this, d| {
-                        let line = div()
-                            .type_caption()
-                            .when(self.wrap, |this| this.line_height(px(17.0)))
-                            .text_color(secondary)
-                            .when(!self.wrap && !self.wrap_narrow, |this| this.truncate())
-                            .child(d);
-                        if self.description_in {
-                            this.child(line.with_animation(
-                                "description-in",
-                                Animation::new(FAST).with_easing(decelerate_at),
-                                |this, t| this.opacity(t),
-                            ))
-                        } else {
-                            this.child(line)
-                        }
+                        this.child(
+                            div()
+                                .type_caption()
+                                .when(self.wrap, |this| this.line_height(px(17.0)))
+                                .text_color(secondary)
+                                .when(!self.wrap && !self.wrap_narrow, |this| this.truncate())
+                                .child(d),
+                        )
                     }),
             );
         div()
