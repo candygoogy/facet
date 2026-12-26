@@ -34,6 +34,9 @@ pub(crate) const CHANGED: &str = "The page changed while scrolling. Kept the par
 pub(crate) const HAND_LOST: &str =
     "Lost the place. Pause a moment or scroll back up a little to carry on";
 pub(crate) const HELD_BACK: &str = "The last part was hidden or still loading and was left out";
+const MISSED_START: &str = "The page moved before the first part was captured";
+const UNCONFIRMED: &str = "Couldn\u{2019}t check the last part. It may be missing";
+const DOUBTFUL: &str = "The page changed while scrolling. Some parts may look wrong";
 pub(crate) const ADMIN: &str = "This window runs as administrator. Scroll it yourself";
 pub(crate) const NO_ROUTE: &str = "Facet can\u{2019}t scroll this part. Scroll it yourself";
 pub(crate) const NOTHING: &str = "Nothing was captured";
@@ -81,6 +84,11 @@ const COVER_GAP: Duration = Duration::from_millis(50);
 
 /// What the session needs from the screen.
 pub(crate) trait Page {
+    /// Where the page was when picked, before the bar appeared.
+    fn picked_position(&self) -> Option<f64> {
+        None
+    }
+
     /// One report of the scrolled part.
     fn read(&mut self) -> Result<ScrollReport, ReportError>;
     /// The crop as it is on screen now: packed four-byte pixels. `None` when no picture
@@ -179,9 +187,10 @@ pub(crate) struct Options {
 }
 
 /// The line that goes with an end.
-fn says(end: End) -> Option<&'static str> {
+fn says(end: End, missing: Option<&'static str>, doubtful: bool) -> Option<&'static str> {
     match end {
-        End::Bottom | End::Done | End::Cancelled => None,
+        End::Bottom | End::Done => missing.or(doubtful.then_some(DOUBTFUL)),
+        End::Cancelled => None,
         End::Limit => Some(AT_LIMIT),
         End::Early(Why::Lost) => Some(LOST),
         End::Early(Why::Changed) => Some(CHANGED),
@@ -411,11 +420,14 @@ pub(crate) fn run(
     // Since when a picture that shows whole has been blank.
     let mut blank_since: Option<Instant> = None;
     let mut joined = 0u32;
+    let mut went_back = false;
     let mut told_near = false;
     let mut told_lost = false;
     let mut shown = (0u32, Mode::Auto, 0u32, 0u32);
     // Where on the page the first frame was taken.
     let mut origin: Option<f64> = None;
+    let mut start = page.picked_position();
+    let mut missed_start = false;
     // Where the scrolled part stood when the run began: moving or resizing it ends the run.
     let mut stands_at: Option<Rect> = None;
     // Consecutive stable, non-moving captures at the same position and extent with matching
@@ -430,6 +442,10 @@ pub(crate) fn run(
     // Since when a run that shall end looks once more at rows that only look right or at a
     // just-stopped hand view that has not been pushed yet.
     let mut leaving: Option<Instant> = None;
+    // A turn can reach the bar before the page reports any movement. A fresh
+    // report at the old place does not yet account for that turn.
+    let mut turn_from: Option<f64> = None;
+    let mut need_final_view = false;
     let end = loop {
         let now = run_time(clock, hidden);
         if leaving.is_none() && !matches!(flow.phase(), Phase::Ended(_)) {
@@ -438,35 +454,64 @@ pub(crate) fn run(
         let unjoined_hand = flow.phase() == Phase::Hand
             && covered_since.is_none()
             && last.as_ref().zip(taken.as_ref()).is_some_and(|(l, t)| {
-                l.position > t.position + 0.5 && l.position - t.position < f64::from(height)
+                l.position - t.position >= 0.5 && l.position - t.position < f64::from(height)
             });
-        let mut leave = |input: Input, halted: bool| {
-            if input == Input::Done
-                && !halted
-                && (stitcher.in_doubt() || unjoined_hand)
-                && leaving.is_none()
+        let awaiting_turn = turn_from.is_some();
+        let mut leave = |input: Input, halted: bool, phase: Phase| {
+            let hand = matches!(phase, Phase::Hand | Phase::Lost);
+            if input == Input::Done && !halted && (stitcher.in_doubt() || hand) && leaving.is_none()
             {
-                leaving = Some(now);
+                // Done can arrive just before the next sample. Go through the
+                // usual cover, rectangle and frame checks once more, even if
+                // the previous view was already joined.
+                leaving = Some(clock.now());
+                was_auto = !hand;
+                need_final_view = hand;
+                if covered_since.is_some() {
+                    return Input::Done;
+                }
                 return Input::UserScrolled;
             }
-            let over = |since| {
-                (!stitcher.in_doubt() && !unjoined_hand) || now - since >= SHOWN_AFTER * 5 / 4
-            };
             // Whatever ends that look, Done was said: the picture is kept. (The bar may be gone
             // by then, which reads as Cancel.)
-            if leaving.is_some_and(|since| input == Input::Cancel || over(since)) {
-                Input::Done
-            } else {
-                input
+            if let Some(since) = leaving {
+                if halted
+                    || input == Input::Cancel
+                    || clock.now().duration_since(since) >= SHOWN_AFTER * 5 / 4
+                    || (!need_final_view
+                        && !awaiting_turn
+                        && !stitcher.in_doubt()
+                        && !unjoined_hand)
+                {
+                    return Input::Done;
+                }
+                // Neither a second Done nor Auto can start a move while finishing.
+                if matches!(input, Input::Done | Input::ToggleAuto) {
+                    return Input::Tick;
+                }
             }
+            input
         };
-        let mut command = flow.on(now, leave(input, halted));
+        let position = last.as_ref().map(|l| l.position).or(start);
+        let mut control_input = |control| match control {
+            Control::UserScrolled => {
+                turn_from = position;
+                Input::UserScrolled
+            }
+            Control::ToggleAuto => {
+                turn_from = None;
+                Input::ToggleAuto
+            }
+            Control::Done | Control::Halt => Input::Done,
+            Control::Cancel => Input::Cancel,
+        };
+        let mut command = flow.on(now, leave(input, halted, flow.phase()));
         // The bar comes first, except before a push: the flow waits for that answer.
         if !matches!(command, Command::Push | Command::End(_))
             && let Ok(control) = controls.try_recv()
         {
             halted |= control == Control::Halt;
-            command = flow.on(now, leave(control_input(control), halted));
+            command = flow.on(now, leave(control_input(control), halted, flow.phase()));
         }
         // Facet could not go on moving a page that is still there: the user scrolls it.
         if flow.take_handed_over() {
@@ -570,6 +615,10 @@ pub(crate) fn run(
                         None => Input::Tick,
                     }
                 } else if blocked || page.covered() {
+                    if leaving.is_some() {
+                        need_final_view = true;
+                        break End::Done;
+                    }
                     // No frame is looked at while another window lies over the part (a
                     // notification, a pop-up, another window of the same program): it would
                     // be in the picture. The run waits for it to go, says so after a
@@ -597,8 +646,12 @@ pub(crate) fn run(
                     }
                 } else {
                     let began = clock.now();
-                    let (sample, stable, moving) = match capture(page) {
+                    let (sample, stable, moving) = match capture(page, &mut start) {
                         Ok(captured) => captured,
+                        Err(Fail::Slow) if leaving.is_some() => {
+                            need_final_view = true;
+                            break End::Done;
+                        }
                         // The app is busy: asked again for a while. That time is none of
                         // the page's, which may have stood still just as well.
                         Err(Fail::Slow)
@@ -641,10 +694,24 @@ pub(crate) fn run(
                     }
                     if page.covered() {
                         // It came while the frame was taken: that frame is not looked at.
+                        if leaving.is_some() {
+                            need_final_view = true;
+                            break End::Done;
+                        }
                         still_here = 0;
                         same_spot_here = 0;
                         Input::Tick
                     } else {
+                        if !moving
+                            && turn_from.is_some_and(|from| {
+                                (sample.position - from).abs() >= 0.5 || sample.report.at_end()
+                            })
+                        {
+                            turn_from = None;
+                        }
+                        if leaving.is_some() {
+                            need_final_view = moving;
+                        }
                         covered_since = None;
                         told_cover = false;
                         let guide = sample.report.guide(crop);
@@ -747,11 +814,6 @@ pub(crate) fn run(
                 let Some(sample) = last.as_ref() else {
                     break End::Early(Why::Changed);
                 };
-                if flow.phase() == Phase::Auto
-                    && let Some(m) = mover.as_mut()
-                {
-                    m.landed(sample.position, sample.extent - sample.position < 0.5);
-                }
                 let guide = sample.report.guide(crop);
                 // A picture that shows whole but blank may still be loading: it gets its
                 // time, by hand too, and is then taken as it is.
@@ -844,13 +906,26 @@ pub(crate) fn run(
                 }
                 match step {
                     Step::Accepted(offset) => {
+                        // A retry can still be part of the same wheel step. Measure
+                        // the notch only once the join confirms where it landed.
+                        if flow.phase() == Phase::Auto
+                            && let Some(m) = mover.as_mut()
+                        {
+                            m.landed(sample.position, sample.extent - sample.position < 0.5);
+                        }
                         let reach = u32::try_from(offset)
                             .unwrap_or(u32::MAX)
                             .saturating_add(height);
+                        // Looking back by hand uses the old offset (behind).
+                        // A new view placed before the last joined one is
+                        // different: its report advanced but it added no rows.
+                        went_back |= new && reach < joined;
                         joined = joined.max(reach);
                         if first.is_none() {
                             first = Some(sample.frame.clone());
                             origin = Some(sample.position);
+                            missed_start =
+                                start.is_some_and(|p| (p - sample.position).abs() >= 0.5);
                         }
                         if new && let Some(guide) = guide {
                             taken = Some(Joined {
@@ -946,13 +1021,14 @@ pub(crate) fn run(
     }
     // The rows' own memory ran out: that ended the run, not the maximum height.
     let no_memory = stitcher.allocation_failed();
+    let doubtful = went_back || stitcher.doubtful();
     let (rows, cut) = stitcher.finish_with_cut();
     let left_out = cut > 0
         || (!was_auto
             && last
                 .as_ref()
                 .zip(taken.as_ref())
-                .is_some_and(|(l, t)| l.position > t.position + 0.5));
+                .is_some_and(|(l, t)| l.position - t.position >= 0.5));
     if slow {
         // Only what was joined and checked is kept; with nothing joined, nothing is.
         let (picture, _) = picture(rows, width);
@@ -999,7 +1075,24 @@ pub(crate) fn run(
         } else if end == End::Limit {
             Some(limit_line(picture.as_ref().map_or(0, |p| p.size.h), limit))
         } else {
-            says(end).or(left_out.then_some(HELD_BACK))
+            // After a collapse, even a smaller position can show new rows
+            // nearer the end. A confirmed anchor or join already updated t.
+            let collapsed = last.as_ref().zip(taken.as_ref()).is_some_and(|(l, t)| {
+                t.extent - l.extent > 2.0
+                    && (l.report.at_end() || t.extent - t.position > l.extent - l.position + 2.0)
+                    && t.frame != l.frame
+            });
+            let last_uncertain = need_final_view || turn_from.is_some() || collapsed;
+            let missing = match (missed_start, left_out, last_uncertain) {
+                (true, true, _) | (true, _, true) => {
+                    Some("The first and last parts may be missing")
+                }
+                (true, _, _) => Some(MISSED_START),
+                (_, true, _) => Some(HELD_BACK),
+                (_, _, true) => Some(UNCONFIRMED),
+                _ => None,
+            };
+            says(end, missing, doubtful)
         },
         picture,
     }
@@ -1042,18 +1135,12 @@ pub(crate) fn guarded(run: impl FnOnce() -> Outcome) -> Outcome {
     })
 }
 
-fn control_input(control: Control) -> Input {
-    match control {
-        Control::ToggleAuto => Input::ToggleAuto,
-        Control::Done | Control::Halt => Input::Done,
-        Control::Cancel => Input::Cancel,
-        Control::UserScrolled => Input::UserScrolled,
-    }
-}
-
 /// A frame between two reads, and whether the two reads agree.
-fn capture(page: &mut dyn Page) -> Result<(Sample, bool, bool), Fail> {
+fn capture(page: &mut dyn Page, start: &mut Option<f64>) -> Result<(Sample, bool, bool), Fail> {
     let before = read(page)?;
+    if start.is_none() {
+        *start = before.position();
+    }
     let frame = page.frame().ok_or(Fail::Gone)?;
     let after = read(page)?;
     if before.rect != after.rect {
@@ -1090,6 +1177,204 @@ fn read(page: &mut dyn Page) -> Result<ScrollReport, Fail> {
         }
     }
     Err(fail)
+}
+
+#[cfg(test)]
+mod boundaries {
+    use super::*;
+    use std::cell::Cell;
+
+    #[test]
+    fn only_a_finish_without_another_explanation_reports_doubt() {
+        for end in [End::Done, End::Bottom] {
+            assert_eq!(says(end, None, false), None);
+            assert_eq!(says(end, None, true), Some(DOUBTFUL));
+            assert_eq!(says(end, Some(HELD_BACK), true), Some(HELD_BACK));
+        }
+        assert_eq!(says(End::Early(Why::Lost), None, true), Some(LOST));
+        assert_eq!(says(End::Cancelled, None, true), None);
+    }
+
+    // A 150 px turn on a page of distinct rows. The frame and both reports
+    // see the clock independently, including a turn between the two reports.
+    #[derive(PartialEq)]
+    enum Change {
+        None,
+        Cover,
+        Timeout,
+        EarlierRows,
+        Collapse,
+    }
+
+    struct Turn<'a> {
+        ms: &'a Cell<u64>,
+        at: u64,
+        done: u64,
+        change: Change,
+    }
+
+    struct Timer<'a> {
+        ms: &'a Cell<u64>,
+        start: Instant,
+        event: Option<u64>,
+        done: u64,
+    }
+
+    impl Clock for Timer<'_> {
+        fn now(&self) -> Instant {
+            self.start + Duration::from_millis(self.ms.get())
+        }
+
+        fn wait(&mut self, d: Duration, _: &Receiver<Control>) -> Option<Control> {
+            self.ms.set(self.ms.get() + d.as_millis() as u64);
+            assert!(self.ms.get() < self.done + 4000);
+            if self.event.is_some_and(|at| self.ms.get() >= at) {
+                self.event = None;
+                return Some(Control::UserScrolled);
+            }
+            (self.ms.get() >= self.done).then_some(Control::Done)
+        }
+    }
+
+    impl Page for Turn<'_> {
+        fn read(&mut self) -> Result<ScrollReport, ReportError> {
+            self.ms.set(self.ms.get() + 3);
+            if self.change == Change::Timeout && self.ms.get() >= self.done {
+                return Err(ReportError::TimedOut);
+            }
+            let (top, extent) = if self.change == Change::EarlierRows && self.ms.get() >= 1200 {
+                (330., 630.)
+            } else if self.change == Change::Collapse && self.ms.get() >= 1200 {
+                (100., 100.)
+            } else if self.ms.get() >= self.at {
+                (150., 600.)
+            } else {
+                (0., 600.)
+            };
+            Ok(ScrollReport {
+                owner: 1,
+                rect: self.crop(),
+                percent: top / extent * 100.,
+                view: 300. / (extent + 300.) * 100.,
+                parts: vec![],
+                truncated: false,
+            })
+        }
+        fn frame(&mut self) -> Option<Vec<u8>> {
+            let top = if self.change == Change::EarlierRows && self.ms.get() >= 1200 {
+                90
+            } else if self.change == Change::Collapse && self.ms.get() >= 1200 {
+                600
+            } else if self.ms.get() >= self.at {
+                150
+            } else {
+                0
+            };
+            self.ms.set(self.ms.get() + 2);
+            Some(
+                (top..top + 300)
+                    .flat_map(|y| {
+                        (0..80).flat_map(move |x| {
+                            ((y * 80 + x) as u32).wrapping_mul(2654435761).to_le_bytes()
+                        })
+                    })
+                    .collect(),
+            )
+        }
+        fn crop(&self) -> Rect {
+            Rect {
+                left: 0,
+                top: 0,
+                right: 80,
+                bottom: 300,
+            }
+        }
+        fn routes(&mut self) -> Routes {
+            unreachable!()
+        }
+        fn scroll(&mut self, _: &ScrollReport, _: Plan) -> Result<(), MoveError> {
+            unreachable!()
+        }
+        fn covered(&mut self) -> bool {
+            self.change == Change::Cover && self.ms.get() >= self.done
+        }
+    }
+
+    fn finish(
+        at: u64,
+        done: u64,
+        event: Option<u64>,
+        change: Change,
+    ) -> (u32, Option<&'static str>) {
+        let ms = Cell::new(0);
+        let mut page = Turn {
+            ms: &ms,
+            at,
+            done,
+            change,
+        };
+        let mut clock = Timer {
+            ms: &ms,
+            start: Instant::now(),
+            event,
+            done,
+        };
+        let (_tx, rx) = channel();
+        let outcome = run(
+            &mut page,
+            &mut clock,
+            &rx,
+            Options {
+                auto: false,
+                max_height: 3000,
+            },
+            &mut |_| {},
+        );
+        assert_eq!(outcome.end, End::Done);
+        (outcome.picture.unwrap().size.h, outcome.says)
+    }
+
+    #[test]
+    fn the_first_turn_cannot_silently_replace_the_start() {
+        for at in [150, 250, 350] {
+            let (rows, line) = finish(at, 3200, None, Change::None);
+            assert!(rows == 450 || line.is_some(), "{at} ms: {rows} rows");
+        }
+    }
+
+    #[test]
+    fn done_between_samples_joins_the_last_turn() {
+        for done in [610, 620, 630, 640, 650] {
+            assert_eq!(
+                finish(600, done, None, Change::None),
+                (450, None),
+                "{done} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn done_with_a_turn_still_in_flight_or_hidden_needs_confirmation() {
+        let (rows, line) = finish(800, 630, Some(580), Change::None);
+        assert!(rows == 450 || line.is_some());
+        assert!(finish(600, 620, None, Change::Cover).1.is_some());
+        assert!(finish(600, 620, None, Change::Timeout).1.is_some());
+        assert_eq!(finish(9000, 620, None, Change::None), (300, None));
+    }
+
+    #[test]
+    fn a_collapse_can_move_the_end_behind_the_last_joined_position() {
+        // The last 300 rows now start at 100. We only have rows 0..450
+        // of the old page, so the end is missing despite 150 > 100.
+        let (rows, line) = finish(600, 3800, None, Change::Collapse);
+        assert!(line.is_some(), "only {rows} rows after the collapse");
+    }
+
+    #[test]
+    fn a_forward_report_matching_earlier_rows_is_not_a_confirmed_finish() {
+        let (rows, line) = finish(600, 3800, None, Change::EarlierRows);
+        assert!(line.is_some(), "only {rows} rows after two turns");
+    }
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1134,6 +1419,7 @@ impl FrameSource for MonitorFrames {
 
 /// The picked part on the real screen.
 struct LivePage<F> {
+    picked_position: Option<f64>,
     reader: ScrollReader,
     owner: ScrollOwner,
     frames: F,
@@ -1153,6 +1439,10 @@ struct LivePage<F> {
 }
 
 impl<F: FrameSource> Page for LivePage<F> {
+    fn picked_position(&self) -> Option<f64> {
+        self.picked_position
+    }
+
     fn read(&mut self) -> Result<ScrollReport, ReportError> {
         let report = self.reader.read(
             &self.owner,
@@ -1506,6 +1796,7 @@ fn live_with<F: FrameSource>(
         None
     };
     let mut page = LivePage {
+        picked_position: first.position(),
         reader,
         owner,
         frames,
@@ -1532,6 +1823,7 @@ fn live_with<F: FrameSource>(
     let outcome = run(&mut page, &mut Real, controls, options, &mut |e| sink(e));
     info!(
         end = ?outcome.end,
+        says = ?outcome.says,
         rows = outcome.picture.as_ref().map_or(0, |p| p.size.h),
         "scroll: ended"
     );
