@@ -271,6 +271,7 @@ impl FirstRunPage {
         };
         let edits = self.edits();
         self.writing = true;
+        crate::app::write_started(cx);
         // A slow write says so; a quick one shows nothing.
         cx.spawn(async move |page, cx| {
             cx.background_executor().timer(BUSY_AFTER).await;
@@ -289,6 +290,7 @@ impl FirstRunPage {
                     snip_settings::write_values(&path, &edits, |s| s.general.first_run_done)
                 })
                 .await;
+            let saved = result.is_ok();
             let _ = page.update_in(cx, |p, window, cx| {
                 p.writing = false;
                 p.busy = false;
@@ -306,6 +308,7 @@ impl FirstRunPage {
                     }
                 }
             });
+            gpui::AsyncApp::update(cx, |cx| crate::app::write_finished(saved, cx));
         })
         .detach();
     }

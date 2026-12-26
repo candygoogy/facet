@@ -311,8 +311,8 @@ begin
   end;
 end;
 
-{ Removal requires a successful cleanup. Silent uninstall cannot answer an editor's
-  question, so it requires Core to be closed already. Neither mode ends Settings.
+{ Removal requires a successful cleanup. Both modes ask Core and Settings to quit
+  and stop if either stays open.
   Not reached by a hand-elevated uninstaller (InitializeUninstall). }
 function RunCleanup(var Code: Integer): Boolean;
 var
@@ -430,7 +430,7 @@ begin
         if not UninstallSilent() then
           case Code of
             11: MsgBox('Facet is still running. Save your work and close Facet, then try again.', mbError, MB_OK);
-            12: MsgBox('Close the Facet home and settings windows, then try again. Facet may take up to three minutes to finish closing.', mbError, MB_OK);
+            12: MsgBox('Facet settings are still open. Check that your changes were saved, then try again.', mbError, MB_OK);
           else
             MsgBox('Facet could not restore all Windows settings. Uninstall stopped. The record stays in ' + JournalDir() + '. Install Facet again and retry the uninstall.', mbError, MB_OK);
           end;

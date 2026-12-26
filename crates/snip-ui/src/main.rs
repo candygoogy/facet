@@ -29,8 +29,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    // `cool` with no copy running: nothing holds a GPU, nothing to start.
-    if ask == snip_ui::Ask::Cool {
+    // Nothing to release or close when no copy runs.
+    if matches!(ask, snip_ui::Ask::Cool | snip_ui::Ask::Uninstall) {
         return ExitCode::SUCCESS;
     }
     // A crash leaves a record in Core's `logs\panic.log` (where it was, as module offsets

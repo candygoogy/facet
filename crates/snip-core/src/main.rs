@@ -79,7 +79,7 @@ const CLEANUP_TRIES: usize = 3;
 /// How long `uninstall-cleanup` waits after putting everything back for a Core that is
 /// about to take the instance (one restarted after a crash polls every 20 ms).
 const RESTART_SETTLE: Duration = Duration::from_millis(300);
-/// How long `uninstall-cleanup` waits for the recording helper to be gone.
+/// Grace period for a finishing recording or a prewarmed video helper.
 const HELPER_WAIT: Duration = Duration::from_secs(2);
 /// Set to 1, a test copy's `uninstall-cleanup` ends the video helper beside it as the installed
 /// program's does. A test copy otherwise leaves it: other tests run
@@ -348,7 +348,7 @@ fn wait_for_pipe(request: &Request, command: Command, instance: &str) -> Option<
     None
 }
 
-/// `uninstall-cleanup`: once Settings and Core have exited, close the recording
+/// `uninstall-cleanup`: ask Core and Settings to quit. Once both exit, close the recording
 /// helper beside this program ([`end_video_helper`]), then put back
 /// every Windows setting the journals in `journal_dirs` record and remove the keys Facet
 /// and the copy named snip created ([`cleanup::undo_system_changes`]), and what Windows
@@ -383,13 +383,10 @@ fn uninstall_cleanup(folders: &Folders, silent: bool) -> ExitCode {
     let exe = std::env::current_exe().ok();
     let mut handler_removed = false;
     for _ in 0..CLEANUP_TRIES {
-        if let Err(code) = prepare_removal(instance, &ui, silent, quit_core) {
+        if let Err(code) = prepare_removal(instance, &ui, &video, silent, quit_core) {
             return ExitCode::from(code);
         }
-        // After Core, which finished a recording it could reach as it quit.
-        if silent && !wait_for_instance_free(&video, Duration::ZERO) {
-            return ExitCode::from(STILL_RUNNING);
-        }
+        // Interactive removal also closes any remaining clip windows.
         if !silent && end_helpers && !end_video_helper() {
             return ExitCode::from(STILL_RUNNING);
         }
@@ -443,25 +440,36 @@ fn finish_cleanup(always: &AlwaysStatus, handler_removed: bool, test: bool, sile
     print_to_console("facet: every Windows setting Facet changed is back as it was\n");
 }
 
-/// Settings may have both a write in flight and edits queued behind it. Only
-/// its own exit tells us it is done. Check again after Core's editor questions.
+/// Both modes ask Core to quit normally. Only then can we tell whether the
+/// video helper is finishing a recording. Settings drains its own writes.
 fn prepare_removal(
     instance: &str,
     ui: &str,
+    video: &str,
     silent: bool,
     quit: impl FnOnce(&str) -> bool,
 ) -> Result<(), u8> {
-    if !wait_for_instance_free(ui, Duration::ZERO) {
-        print_to_console("facet: close the Facet home and settings windows first\n");
-        return Err(SETTINGS_OPEN);
-    }
-    // A silent uninstall has nobody to answer a save question. Do not send Quit.
-    if !wait_for_instance_free(instance, Duration::ZERO) && (silent || !quit(instance)) {
+    if !wait_for_instance_free(instance, Duration::ZERO) && !quit(instance) {
         print_to_console("facet: Facet is still running\n");
         return Err(STILL_RUNNING);
     }
     if !wait_for_instance_free(ui, Duration::ZERO) {
-        return Err(SETTINGS_OPEN);
+        let start = Instant::now();
+        // A helper still starting may not have its message window yet.
+        let _ = single_instance(ui, &["uninstall".to_owned()]);
+        // Older helpers accept the message but ignore the word.
+        if !end_instance(
+            ui,
+            &["facet-ui.exe", "snip-ui.exe"],
+            QUIT_WAIT.saturating_sub(start.elapsed()),
+        ) {
+            print_to_console("facet: Facet settings are still open\n");
+            return Err(SETTINGS_OPEN);
+        }
+    }
+    let video_gone = wait_for_instance_free(video, HELPER_WAIT);
+    if silent && !video_gone {
+        return Err(STILL_RUNNING);
     }
     Ok(())
 }
@@ -815,33 +823,84 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used, clippy::panic)]
-    fn uninstall_requires_settings_to_exit_and_silent_never_asks_core() {
+    fn uninstall_asks_idle_core_even_when_silent_and_respects_cancel() {
         let instance = format!("uninstall-core-{}", std::process::id());
-        let ui = format!("uninstall-ui-{}", std::process::id());
+        let ui = format!("uninstall-unused-ui-{}", std::process::id());
+        let video = format!("uninstall-unused-video-{}", std::process::id());
         let Launch::First(core) = single_instance(&instance, &[]).unwrap() else {
             panic!("test instance already taken");
         };
+        let mut asked = 0;
+        for silent in [true, false] {
+            assert_eq!(
+                prepare_removal(&instance, &ui, &video, silent, |_| {
+                    asked += 1;
+                    false
+                }),
+                Err(STILL_RUNNING)
+            );
+            assert!(!wait_for_instance_free(&instance, Duration::ZERO));
+        }
+        assert_eq!(asked, 2);
+        assert_eq!(
+            prepare_removal(&instance, &ui, &video, true, |name| {
+                drop(core);
+                wait_for_instance_free(name, Duration::ZERO)
+            }),
+            Ok(())
+        );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn uninstall_asks_core_before_waiting_for_a_finishing_video_helper() {
+        let instance = format!("uninstall-video-core-{}", std::process::id());
+        let ui = format!("uninstall-video-ui-{}", std::process::id());
+        let video = format!("uninstall-video-{}", std::process::id());
+        let Launch::First(core) = single_instance(&instance, &[]).unwrap() else {
+            panic!("test instance already taken");
+        };
+        let Launch::First(helper) = single_instance(&video, &[]).unwrap() else {
+            panic!("test video helper already running");
+        };
+        std::thread::scope(|scope| {
+            let result = prepare_removal(&instance, &ui, &video, true, |_| {
+                drop(core);
+                scope.spawn(move || {
+                    std::thread::sleep(Duration::from_millis(80));
+                    drop(helper);
+                });
+                true
+            });
+            assert_eq!(result, Ok(()));
+        });
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn uninstall_asks_the_helper_and_preserves_one_that_ignores_it() {
+        let instance = format!("uninstall-unused-core-{}", std::process::id());
+        let ui = format!("uninstall-ui-{}", std::process::id());
+        let video = format!("uninstall-absent-video-{}", std::process::id());
         let Launch::First(settings) = single_instance(&ui, &[]).unwrap() else {
             panic!("test helper already running");
         };
+        let (tx, rx) = std::sync::mpsc::channel();
+        settings.on_args(move |args| {
+            let _ = tx.send(args);
+        });
         let unexpected = |_: &str| -> bool { panic!("unexpected Quit") };
-        for silent in [true, false] {
-            assert_eq!(
-                prepare_removal(&instance, &ui, silent, unexpected),
-                Err(SETTINGS_OPEN)
-            );
-        }
+        assert_eq!(
+            prepare_removal(&instance, &ui, &video, true, unexpected),
+            Err(SETTINGS_OPEN)
+        );
+        assert_eq!(rx.try_recv().unwrap(), ["uninstall"]);
+        assert!(!wait_for_instance_free(&ui, Duration::ZERO));
         drop(settings);
         assert_eq!(
-            prepare_removal(&instance, &ui, true, unexpected),
-            Err(STILL_RUNNING)
+            prepare_removal(&instance, &ui, &video, true, unexpected),
+            Ok(())
         );
-        assert_eq!(
-            prepare_removal(&instance, &ui, false, |_| false),
-            Err(STILL_RUNNING)
-        );
-        drop(core);
-        assert_eq!(prepare_removal(&instance, &ui, true, unexpected), Ok(()));
     }
 
     /// The preload's call loads UI Automation's DLL, and it stays loaded.

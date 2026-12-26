@@ -16,6 +16,7 @@ class InstallerTests(unittest.TestCase):
         self.assertRegex(failure, r"if not UninstallSilent\(\) then\s+case Code of")
         self.assertIn("11: MsgBox(", failure)
         self.assertIn("12: MsgBox(", failure)
+        self.assertNotIn("three minutes", failure)
         self.assertRegex(failure, r"end;\s+Abort;")
 
     def test_only_the_previous_installations_home_shortcut_is_removed(self):

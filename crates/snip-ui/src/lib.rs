@@ -4,7 +4,7 @@
 //! exits.
 //!
 //! `snip-ui [home | settings [general|shortcuts|screenshots|recording|text|about] |
-//! first-run | warm | cool]`; no word opens the home window. `warm` opens nothing: Core starts
+//! first-run | warm | cool | uninstall]`; no word opens the home window. `warm` opens nothing: Core starts
 //! the helper so when its tray menu opens, and that copy exits after [`WARM_LINGER`] unless a
 //! window is asked for. One copy runs per data folder (Core's `SNIP_DATA_DIR` rule): a
 //! later launch hands its words to it and exits (Core hands them over itself when a copy
@@ -126,18 +126,21 @@ pub enum Ask {
     Warm,
     /// `cool`: no window came of the last `warm`; the GPU held for it may go.
     Cool,
+    /// Cleanup asks the helper to exit once its settings writes finish.
+    Uninstall,
 }
 
 /// The usage line shown for a command line that cannot be read.
 pub const USAGE: &str = "usage: facet-ui [home | settings \
                          [general|shortcuts|screenshots|recording|text|about] | first-run \
-                         | warm | cool]";
+                         | warm | cool | uninstall]";
 
 /// Reads the arguments after the program name, `warm` and `cool` included.
 pub fn parse_ask(args: &[String]) -> Result<Ask, String> {
     match args {
         [word] if word == "warm" => Ok(Ask::Warm),
         [word] if word == "cool" => Ok(Ask::Cool),
+        [word] if word == "uninstall" => Ok(Ask::Uninstall),
         _ => parse_args(args).map(Ask::Open),
     }
 }
