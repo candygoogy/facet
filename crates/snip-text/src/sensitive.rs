@@ -243,7 +243,7 @@ fn email_matches(text: &str) -> Vec<(usize, usize)> {
 /// Word ranges that read as one email when the narrow gaps at punctuation
 /// are removed. A dot alone may be only two pixels high, so use the line's
 /// height, as for hiding parts of an address.
-pub(crate) fn split_emails(words: &[Word]) -> Vec<Range<usize>> {
+fn split_emails(words: &[Word]) -> Vec<Range<usize>> {
     let mut ranges = Vec::new();
     if words.len() < 2 || !words.iter().any(|w| w.text.contains('@')) {
         return ranges;
@@ -286,18 +286,6 @@ pub(crate) fn split_emails(words: &[Word]) -> Vec<Range<usize>> {
         start = end;
     }
     ranges
-}
-
-/// Whether the words of one [`split_emails`] range make an address only all together. When
-/// a part of them is one already ("Dr. rossi@example.com"), the rest may be ordinary text:
-/// fine to hide, wrong to copy as a part of the address.
-pub(crate) fn one_address(words: &[Word]) -> bool {
-    let (Some(first), Some(last)) = (words.first(), words.last()) else {
-        return false;
-    };
-    let joined: String = words.iter().map(|w| w.text.as_str()).collect();
-    email_matches(&joined[first.text.len()..]).is_empty()
-        && email_matches(&joined[..joined.len() - last.text.len()]).is_empty()
 }
 
 /// Joins `words` by one space into `text` and writes each word's byte range into `spans`.

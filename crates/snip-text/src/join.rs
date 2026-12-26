@@ -3,14 +3,12 @@
 use std::ops::Range;
 
 use crate::model::{Line, Recognised, hidden_words};
-use crate::sensitive::{one_address, split_emails};
 use snip_geometry::RectF;
 
 /// What a run of redacted words becomes.
 const MARKER: &str = "[REDACTED]";
 
-/// All the text: words joined by one space (none within an email that is one only when
-/// joined), lines by `"\r\n"`.
+/// All the text: words joined by one space, lines by `"\r\n"`.
 /// A run of words on one line hidden by a `redacted` rectangle (a black box, a blur
 /// or a filled shape over any part of them) becomes one `"[REDACTED]"`.
 pub fn all_text(r: &Recognised, redacted: &[RectF]) -> String {
@@ -37,8 +35,7 @@ pub fn without_line_breaks(text: &str) -> String {
 }
 
 /// The words of `lines` in each of the `ranges` (a line's number, and its words) joined by one
-/// space except within an email, the lines by `"\r\n"`, each run of redacted words
-/// on a line as one [`MARKER`].
+/// space, the lines by `"\r\n"`, each run of redacted words on a line as one [`MARKER`].
 pub(crate) fn join_lines(
     lines: &[Line],
     ranges: impl IntoIterator<Item = (usize, Range<usize>)>,
@@ -53,24 +50,20 @@ pub(crate) fn join_lines(
             out.push_str("\r\n");
         }
         let mut in_run = false;
-        let words = &lines[line].words;
-        let hidden = &hidden[line];
-        let mut emails = split_emails(words)
-            .into_iter()
-            .filter(|r| !hidden[r.clone()].contains(&true) && one_address(&words[r.clone()]))
-            .peekable();
         let start = range.start;
         for j in range {
-            let w = &words[j];
-            let hidden = hidden[j];
+            let hidden = hidden[line][j];
             if hidden && in_run {
                 continue;
             }
-            while emails.next_if(|r| r.end <= j).is_some() {}
-            if j > start && emails.peek().is_none_or(|r| j <= r.start) {
+            if j > start {
                 out.push(' ');
             }
-            out.push_str(if hidden { MARKER } else { &w.text });
+            out.push_str(if hidden {
+                MARKER
+            } else {
+                &lines[line].words[j].text
+            });
             in_run = hidden;
         }
     }
@@ -102,7 +95,7 @@ mod tests {
     }
 
     #[test]
-    fn finds_the_whole_address_for_copy_and_selection() {
+    fn hiding_a_piece_of_a_split_address_hides_all_of_it() {
         let r = Recognised {
             lines: vec![line(&[
                 "To:",
@@ -114,12 +107,6 @@ mod tests {
                 "today",
             ])],
         };
-        assert_eq!(all_text(&r, &[]), "To: anna.smith-jones@example.com today");
-        let at = |word| crate::WordIndex { line: 0, word };
-        assert_eq!(
-            crate::text_of(&r, (at(1), at(5)), &[]),
-            "anna.smith-jones@example.com"
-        );
         for w in &r.lines[0].words[1..6] {
             let copied = all_text(&r, &[w.rect]);
             assert!(copied.contains(MARKER), "{copied}");
@@ -127,9 +114,9 @@ mod tests {
         }
     }
 
-    /// The words around a whole address may be ordinary text: nothing is glued to it.
+    /// The words around an address or a name may be ordinary text: every space stays.
     #[test]
-    fn copy_adds_nothing_to_an_address_that_is_whole() {
+    fn copy_keeps_the_spaces_around_an_address_or_a_name() {
         for text in [
             "Dr. rossi@example.com",
             "Email - anna@example.com",
@@ -137,6 +124,9 @@ mod tests {
             "info@acme.com . fax",
             "Dr. rossi@example . com",
             "anna@example . co . uk",
+            "Photo by @anna.rossi",
+            "Lunch @ Rossi. bring cash",
+            "Meet @ acme.com today",
         ] {
             let words: Vec<&str> = text.split(' ').collect();
             let r = Recognised {
@@ -177,7 +167,7 @@ mod tests {
         };
         assert_eq!(
             all_text(&r, &[]),
-            "1. anna. rossi+news@example.co.uk or mary. smith@example.com. Next\r\nالبريد a@b.org 電話 +81 3 5555 0142"
+            "1. anna. rossi+news@example.co.uk or mary. smith@example.com. Next\r\nالبريد a @ b.org 電話 +81 3 5555 0142"
         );
     }
 

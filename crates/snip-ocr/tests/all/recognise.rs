@@ -587,65 +587,6 @@ mod bands {
     }
 }
 
-/// An address that Windows read as a word of its own is copied as that word. The
-/// line is as a document or a page's footer has it.
-#[test]
-fn copy_keeps_an_address_apart_from_the_word_before() {
-    // The fonts whose ordinary space is the narrowest.
-    const FONTS: [&str; 3] = ["Cambria", "Times New Roman", "Calibri"];
-    const TEXTS: [(&str, &str); 8] = [
-        ("Acme Inc. info@acme.com", "info@acme.com"),
-        ("Acme Ltd. sales@acme.co.uk", "sales@acme.co.uk"),
-        ("Email - anna@example.com", "anna@example.com"),
-        ("Anna Rossi - anna@example.com", "anna@example.com"),
-        ("Write to us. help@example.com", "help@example.com"),
-        ("Dr. rossi@example.com", "rossi@example.com"),
-        ("Tel. 0123 - office@example.com", "office@example.com"),
-        ("Support + help@example.com today", "help@example.com"),
-    ];
-    let r = Renderer::new(Backend::Software).unwrap();
-    let mut wrong = Vec::new();
-    let mut seen = 0;
-    for family in FONTS {
-        for px in [16.0, 24.0, 44.0] {
-            for (text, address) in TEXTS {
-                let mut t = r.offscreen(Size { w: 1200, h: 120 }).unwrap();
-                let mut p = t.begin().unwrap();
-                p.clear([255, 255, 255, 255]);
-                let style = TextStyle {
-                    family,
-                    size: px,
-                    weight: 400,
-                    align: TextAlign::Start,
-                };
-                let rect = RectF {
-                    left: 40.0,
-                    top: 20.0,
-                    right: 1160.0,
-                    bottom: 110.0,
-                };
-                p.text(text, rect, &style, [0, 0, 0, 255]);
-                p.finish().unwrap();
-                let found = recognise(&t.read_back().unwrap()).unwrap();
-                let apart = found
-                    .lines
-                    .iter()
-                    .any(|l| l.words.iter().any(|w| w.text == address));
-                if !apart {
-                    continue;
-                }
-                seen += 1;
-                let copied = snip_text::all_text(&found, &[]);
-                if !copied.split_whitespace().any(|w| w == address) {
-                    wrong.push(format!("{family} {px}: {text:?} copied as {copied:?}"));
-                }
-            }
-        }
-    }
-    assert!(seen > 40, "only {seen} read right");
-    assert!(wrong.is_empty(), "{} of {seen}: {wrong:#?}", wrong.len());
-}
-
 /// One code is one hit now that both passes always run, plain or in a dark frame.
 #[test]
 fn one_code_is_found_once() {
