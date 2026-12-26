@@ -1562,10 +1562,10 @@ pub(super) fn max_zoom(s: &PinState, anchor: Point) -> f32 {
     pin_max_zoom(s.picture.get(), screen_at(s, anchor).size())
 }
 
-/// The pin's smallest zoom on its monitor now ([`pin_min_zoom`]): its short side never under
-/// 48 DIP.
+/// A pin keeps its physical size on a higher-DPI monitor. If it is already below the
+/// new 48 DIP limit, hold there on a turn out and let each turn in take one step.
 pub(super) fn min_zoom(hwnd: HWND, s: &PinState) -> f32 {
-    pin_min_zoom(s.picture.get(), scale_of(hwnd))
+    pin_min_zoom(s.picture.get(), scale_of(hwnd)).min(s.zoom.get())
 }
 
 /// Ctrl+wheel (or a touchpad pinch) moved `delta` units over the pin, with the pointer at
@@ -3433,6 +3433,23 @@ mod tests {
         assert!(s.zoom.get() < 1.0);
         pins.set_zoom(id, 1.0);
         assert!((window_rect(hwnd).right - 24).abs() <= 1);
+    }
+
+    #[test]
+    fn zooming_out_after_a_dpi_change_never_enlarges_a_pin() {
+        let (pins, hwnd, s) = pin(400, 200, Point { x: 200, y: 200 });
+        let at = Point { x: 400, y: 300 };
+        // A 48 DIP short side at the old DPI, now only 24 DIP.
+        let zoom = min_zoom(hwnd, &s) / 2.0;
+        set_zoom(hwnd, &s, zoom, at);
+        ctrl_wheel(hwnd, -1, at);
+        assert_eq!(s.zoom.get(), zoom);
+        pins.zoom_by(s.id.get(), -1);
+        assert_eq!(s.zoom.get(), zoom);
+        ctrl_wheel(hwnd, 1, at);
+        assert!((s.zoom.get() - zoom * 1.1).abs() < 1e-5);
+        pins.zoom_by(s.id.get(), 1);
+        assert!((s.zoom.get() - zoom * 1.1 * 1.1).abs() < 1e-5);
     }
 
     /// Ctrl+wheel in stops where the whole picture fills its monitor one way (400 % for
