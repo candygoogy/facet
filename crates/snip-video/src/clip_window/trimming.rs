@@ -359,9 +359,32 @@ pub(super) struct TrimEdit {
 pub(super) struct HandleDrag {
     pub(super) id: ControlId,
     /// The pointer's distance from the kept part's edge where it took the handle.
-    pub(super) offset: i32,
+    offset: i32,
+    /// Several frames can share one pixel. Keep the exact one where the drag began.
+    grab_x: i32,
+    frame: u64,
     /// The clip played before (it plays on after).
     pub(super) played: bool,
+}
+
+impl HandleDrag {
+    fn new(id: ControlId, x: i32, edge: i32, frame: u64, played: bool) -> Self {
+        Self {
+            id,
+            offset: x - edge,
+            grab_x: x,
+            frame,
+            played,
+        }
+    }
+
+    pub(super) fn frame_at(self, timeline: &TimelineBar, x: i32, frames: u64) -> u64 {
+        if x == self.grab_x {
+            self.frame
+        } else {
+            timeline.frame_at(x - self.offset, frames)
+        }
+    }
 }
 
 /// A trim running on a worker.
@@ -652,11 +675,7 @@ impl State {
             pl.pause();
         }
         if let Some(e) = self.trim.as_mut() {
-            e.drag = Some(HandleDrag {
-                id,
-                offset: p.x - edge,
-                played,
-            });
+            e.drag = Some(HandleDrag::new(id, p.x, edge, at, played));
         }
         self.sync_timeline_motion(now);
         self.capture();
@@ -821,6 +840,64 @@ impl State {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    #[test]
+    fn a_trim_drag_uses_the_release_point_even_without_a_last_move() {
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let window =
+            ClipWindow::make(Rc::new(renderer), "clip.mp4".into(), Arc::new(|| {})).unwrap();
+        let mut s = window.state.borrow_mut();
+        s.frames = 600;
+        s.layout_k = 1.0;
+        s.relayout();
+        let track = s.layout.timeline;
+        let d = HandleDrag::new(ControlId::TrimEnd, track.right + 5, track.right, 599, false);
+        s.trim = Some(TrimEdit {
+            range: TrimRange {
+                first: 0,
+                last: 599,
+            },
+            drag: Some(d),
+        });
+        let x = (track.left + track.right) / 2;
+        let end = s.timeline.frame_at(x, s.frames);
+        s.left_up(
+            Point {
+                x: x + 5,
+                y: track.top,
+            },
+            Instant::now(),
+        );
+        assert_eq!(s.trim.unwrap().range.last, end);
+        assert_eq!(s.position, end);
+        assert!(!s.dragging_handle());
+    }
+
+    #[test]
+    fn a_trim_handle_keeps_the_exact_frame_at_the_grab_position() {
+        let track = Rect {
+            left: 30,
+            right: 570,
+            top: 0,
+            bottom: 60,
+        };
+        for frames in [30, 600, 3600, 36000] {
+            let range = (137.min(frames / 4), frames - 1 - 137.min(frames / 4));
+            let t = timeline_bar(track, frames, 0, Some(range));
+            let (left, right) = t.trim.unwrap();
+            for (id, edge, at, offset) in [
+                (ControlId::TrimStart, left, range.0, -7),
+                (ControlId::TrimEnd, right, range.1, 7),
+            ] {
+                let grab = edge + offset;
+                let d = HandleDrag::new(id, grab, edge, at, false);
+                assert_eq!(d.frame_at(&t, grab, frames), at, "{id:?}, {frames} frames");
+                assert_eq!(d.frame_at(&t, track.left + offset, frames), 0);
+                assert_eq!(d.frame_at(&t, track.right + offset, frames), frames - 1);
+                assert_eq!(d.frame_at(&t, grab, frames), at);
+            }
+        }
+    }
 
     /// Placing a trimmed copy in a deep folder whose destination crosses Windows' 260-char
     /// `MAX_PATH` succeeds without `MoveFileExW` failing on the non-prefixed path.

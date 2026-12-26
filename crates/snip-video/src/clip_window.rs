@@ -2798,22 +2798,29 @@ impl State {
         seek_frame_at(&self.timeline, x, self.frames, self.span())
     }
 
-    fn mouse_move(&mut self, p: Point, now: Instant) {
-        self.track_leave();
-        self.pointer = Some(p);
-        if self.delete_ask_mouse_move(p, now) || self.gif_mouse_move(p, now) {
-            return;
-        }
+    /// The release may be farther along than the last mouse move Windows delivered.
+    fn drag_timeline(&mut self, x: i32) -> bool {
         if self.scrubbing.is_some() {
-            let f = self.scrub_frame(p.x);
+            let f = self.scrub_frame(x);
             if f != self.position {
                 self.seek(f);
             }
-            return;
-        }
-        if let Some(d) = self.trim.and_then(|t| t.drag) {
-            let f = self.timeline.frame_at(p.x - d.offset, self.frames);
+        } else if let Some(d) = self.trim.and_then(|t| t.drag) {
+            let f = d.frame_at(&self.timeline, x, self.frames);
             self.move_handle(d.id, f);
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn mouse_move(&mut self, p: Point, now: Instant) {
+        self.track_leave();
+        self.pointer = Some(p);
+        if self.delete_ask_mouse_move(p, now)
+            || self.gif_mouse_move(p, now)
+            || self.drag_timeline(p.x)
+        {
             return;
         }
         if self.dragging_volume {
@@ -2966,6 +2973,9 @@ impl State {
         }
         let pressed = self.pressed;
         let in_flyout = self.flyout_open();
+        if !self.gif_open() && !self.gif_asking() && !self.delete_ask.asking() {
+            self.drag_timeline(p.x);
+        }
         self.end_drags(now);
         if let Some(id) = pressed {
             let hit = if in_flyout {
@@ -4424,6 +4434,25 @@ mod tests {
             playing: false,
         };
         assert!(!opens_playing(Some(paused), true));
+    }
+
+    #[test]
+    fn a_scrub_seeks_to_the_release_point_even_without_a_last_move() {
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let window =
+            ClipWindow::make(Rc::new(renderer), "clip.mp4".into(), Arc::new(|| {})).unwrap();
+        let mut s = window.state.borrow_mut();
+        s.frames = 600;
+        s.relayout();
+        for (x, expected) in [
+            (s.layout.timeline.right + 4, 599),
+            (s.layout.timeline.left - 4, 0),
+        ] {
+            s.scrubbing = Some(false);
+            s.left_up(Point { x, y: 0 }, Instant::now());
+            assert_eq!(s.position, expected);
+            assert!(s.scrubbing.is_none());
+        }
     }
 
     #[test]

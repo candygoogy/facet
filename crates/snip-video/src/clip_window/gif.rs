@@ -314,7 +314,7 @@ impl State {
         self.gif.panel.as_ref().is_some_and(|g| !g.asking) && self.gif.shown.shown()
     }
 
-    fn gif_asking(&self) -> bool {
+    pub(super) fn gif_asking(&self) -> bool {
         self.gif.dialog_shown.shown()
     }
 
