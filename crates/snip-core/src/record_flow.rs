@@ -1472,7 +1472,7 @@ fn finished_line(stopped: StopReason, copied: bool) -> Option<&'static str> {
         StopReason::TargetClosed => Some(TARGET_CLOSED),
         StopReason::TooSmall => Some(TOO_SMALL),
         StopReason::DiskFull => Some(DISK_FULL),
-        StopReason::WriteFailed => Some(WRITE_FAILED),
+        StopReason::WriteFailed => Some(failed_line(stopped, copied)),
         StopReason::DisplayLost => Some(DISPLAY_LOST),
         StopReason::EncoderFailed | StopReason::HelperCrashed if copied => Some(PROGRESS_COPIED),
         StopReason::EncoderFailed => Some(ENCODER_FAILED),
@@ -2623,6 +2623,17 @@ pub(crate) mod tests {
         assert_eq!(a.starts(), 2);
         assert!(!a.recorder.active());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_partial_temporary_clip_names_the_folder_that_failed() {
+        for temporary in [true, false] {
+            let warning = finished_warning(StopReason::WriteFailed, false, temporary);
+            assert_eq!(
+                warning.map(|w| w.line),
+                Some(failed_line(StopReason::WriteFailed, temporary))
+            );
+        }
     }
 
     #[test]
