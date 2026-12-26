@@ -485,6 +485,11 @@ impl AutoCopy {
         true
     }
 
+    /// An edit is waiting behind a copy already submitted to the clipboard.
+    pub(crate) fn wanted(&self) -> bool {
+        self.wanted
+    }
+
     /// The clipboard answered the copy on its way: whether to flatten and copy the newest
     /// picture now.
     pub fn answered(&mut self) -> bool {
