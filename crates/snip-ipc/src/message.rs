@@ -64,6 +64,17 @@ pub struct AudioChanges {
     pub system_sound: Option<AudioChoice>,
 }
 
+impl AudioChanges {
+    /// Only the switches turned off.
+    pub fn turned_off(self) -> Self {
+        let off = |click: Option<AudioChoice>| click.filter(|c| !c.value);
+        Self {
+            microphone: off(self.microphone),
+            system_sound: off(self.system_sound),
+        }
+    }
+}
+
 /// A switch click. Settings can be waiting on a write or its very first reply,
 /// and the overlay holds its choices until it closes. Date the click at source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

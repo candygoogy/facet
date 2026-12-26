@@ -259,7 +259,13 @@ pub fn answer(app: &AppHandle, request: Request) -> Reply {
                 a.remember_record_sound(audio);
                 settings_status(a)
             })
-            .unwrap_or_else(|| refused(CLOSING))
+            .unwrap_or_else(|| {
+                // In a dialog, perhaps. Settings says so if it is still open, else nobody
+                // does: what was turned off is not recorded after that. Nothing is turned on
+                // later that Settings showed as off again.
+                app.post(move |a| a.remember_record_sound(audio.turned_off()));
+                refused(CLOSING)
+            })
         }
         Request::Status => app
             .call(|a| {
