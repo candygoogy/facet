@@ -9,8 +9,8 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use snip_geometry::Rect;
@@ -318,11 +318,45 @@ enum Event {
     Stopped(u64, Result<Summary, MediaError>),
     /// A worker that gives nothing back ended (a discard).
     WorkerDone,
+    /// The last decoder of a closed clip has gone.
+    DecodersGone,
+    /// Did the device give memory back, or did a new Start get there first?
+    CleanupDone(bool),
     /// A second launch's arguments.
     Args(Vec<String>),
     /// The session locked or was disconnected, the PC is going to sleep or the display
     /// turned off.
     Away(snip_win::Away),
+}
+
+/// Start cancels a queued trim. Only a trim already running can delay the
+/// prepare worker, and the UI never waits on this lock.
+#[derive(Default)]
+struct ClipCleanup {
+    cancelled: Mutex<bool>,
+}
+
+impl ClipCleanup {
+    fn at_start(self: &Arc<Self>) -> Option<Arc<Self>> {
+        if let Ok(mut cancelled) = self.cancelled.try_lock() {
+            *cancelled = true;
+            None
+        } else {
+            Some(Arc::clone(self))
+        }
+    }
+
+    fn run(&self, trim: impl FnOnce()) -> bool {
+        let cancelled = self
+            .cancelled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if *cancelled {
+            return false;
+        }
+        trim();
+        true
+    }
 }
 
 /// A request from Core, where its answer goes, and until when the asker waits for it.
@@ -796,6 +830,8 @@ struct App {
     frame_parts: [f64; 3],
     ticks: u8,
     workers: usize,
+    cleanups_due: usize,
+    cleanup: Option<Arc<ClipCleanup>>,
     tx: Sender<Event>,
     rx: Receiver<Event>,
     waker: Waker,
@@ -870,6 +906,8 @@ impl App {
             frame_parts: [0.0; 3],
             ticks: 0,
             workers: 0,
+            cleanups_due: 0,
+            cleanup: None,
             tx,
             rx,
             waker,
@@ -961,6 +999,7 @@ impl App {
             if self.should_exit() {
                 break;
             }
+            self.clean_up_clips();
         }
         self.leave_now();
     }
@@ -1156,6 +1195,13 @@ impl App {
                     let _ = self.apply(cmd);
                 }
                 Event::WorkerDone => self.workers = self.workers.saturating_sub(1),
+                Event::DecodersGone => self.cleanups_due += 1,
+                Event::CleanupDone(done) => {
+                    self.cleanup = None;
+                    if done {
+                        self.cleanups_due -= 1;
+                    }
+                }
                 Event::Args(a) => match parse_command(&a).map(|(_, l)| l) {
                     // A second `clip <path>`: as the pipe's OpenClip.
                     Ok(Launch::Clip(path)) => {
@@ -1627,6 +1673,7 @@ impl App {
     /// Core hears `RecState::Countdown`, and the recorder is prepared on a worker thread.
     fn begin(&mut self, now: Instant) -> Option<Cmd> {
         let job = self.job.clone()?;
+        let cleanup = self.cleanup.as_ref().and_then(ClipCleanup::at_start);
         self.away = false;
         // The count begins once the border and the record bar have had their first frame
         // ([`App::start_count`]).
@@ -1746,6 +1793,14 @@ impl App {
             .name("facet-video-prepare".into())
             .spawn(move || {
                 let t0 = Instant::now();
+                if let Some(cleanup) = cleanup {
+                    drop(
+                        cleanup
+                            .cancelled
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner),
+                    );
+                }
                 let ready = prewarmed.and_then(|rx| rx.recv().ok()).and_then(Result::ok);
                 let r = ready.map_or_else(media_device, Ok).and_then(|media| {
                     Recorder::prepare(&job, media.device(), RecorderHooks::default())
@@ -2030,6 +2085,53 @@ impl App {
         self.away = false;
     }
 
+    fn recorder_idle(&self) -> bool {
+        self.workers == 0
+            && matches!(self.rec, Rec::None)
+            && (self.session.is_over() || matches!(self.session.state(), RecState::Idle))
+    }
+
+    fn wants_clip_cleanup(&self, open: usize, left: usize) -> bool {
+        left < open && (left > 0 || !self.recorder_idle())
+    }
+
+    fn decoders_gone(&self) -> crate::clip_window::Wake {
+        let (tx, waker) = (self.tx.clone(), self.waker);
+        Arc::new(move || {
+            let _ = tx.send(Event::DecodersGone);
+            waker.wake();
+        })
+    }
+
+    /// Decide after draining requests, including any Start that arrived with
+    /// the decoder notification. Never launch a backlog of concurrent trims.
+    fn next_cleanup(&mut self) -> Option<Arc<ClipCleanup>> {
+        if self.cleanups_due == 0 || self.cleanup.is_some() || !self.recorder_idle() {
+            return None;
+        }
+        let cleanup = Arc::new(ClipCleanup::default());
+        self.cleanup = Some(Arc::clone(&cleanup));
+        Some(cleanup)
+    }
+
+    fn clean_up_clips(&mut self) {
+        let Some(cleanup) = self.next_cleanup() else {
+            return;
+        };
+        let (tx, waker) = (self.tx.clone(), self.waker);
+        if let Err(e) = std::thread::Builder::new()
+            .name("facet-clip-memory".into())
+            .spawn(move || {
+                let done = cleanup.run(snip_media::give_back_idle_media_memory);
+                let _ = tx.send(Event::CleanupDone(done));
+                waker.wake();
+            })
+        {
+            self.cleanup = None;
+            warn!("clip: no memory cleanup thread: {e}");
+        }
+    }
+
     /// The timers, the bar's clicks and the followed window.
     fn turn(&mut self) {
         let now = Instant::now();
@@ -2063,9 +2165,9 @@ impl App {
         }
         let open = self.clips.len();
         let left = self.clips.iter().filter(|c| !c.closed()).count();
-        if gives_back(open, left, self.job.is_some()) {
+        if self.wants_clip_cleanup(open, left) {
             for c in self.clips.iter().filter(|c| c.closed()) {
-                c.give_back_memory();
+                c.after_decoders(self.decoders_gone());
             }
         }
         self.clips.retain(|c| !c.closed());
@@ -2402,11 +2504,9 @@ impl App {
         !self.clips.is_empty()
             && !self.quit
             && !self.quitting.waiting()
-            && self.workers == 0
+            && self.recorder_idle()
             && self.saves == 0
             && self.trims_wait.is_none()
-            && matches!(self.rec, Rec::None)
-            && (self.session.is_over() || matches!(self.session.state(), RecState::Idle))
             && self.countdown.as_ref().is_none_or(|c| !c.running())
             && self.border.as_ref().is_none_or(|b| b.gone(now))
             && self.bar.as_ref().is_none_or(|b| b.gone(now))
@@ -2580,13 +2680,6 @@ fn mic_of(s: &RecState) -> Option<snip_ipc::MicState> {
     }
 }
 
-/// Whether the clips that closed (`open` before, `left` now) give their graphics memory back:
-/// another clip keeps the process, which would otherwise end with all of it, and no recording
-/// runs that would wait for it.
-fn gives_back(open: usize, left: usize, recording: bool) -> bool {
-    0 < left && left < open && !recording
-}
-
 /// The zone and screen of `job`: a zone as given; a window where it is now.
 fn geo_of(job: &RecordJob) -> Option<Geo> {
     let (zone, monitor) = match &job.target {
@@ -2613,6 +2706,136 @@ fn geo_of(job: &RecordJob) -> Option<Geo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn clip_helper() -> App {
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let (tx, rx) = mpsc::channel();
+        App::new(Rc::new(renderer), tx, rx, Waker(0), Instant::now())
+    }
+
+    fn clip_job() -> RecordJob {
+        let zone = snip_ipc::PixelRect {
+            left: 0,
+            top: 0,
+            right: 640,
+            bottom: 480,
+        };
+        RecordJob {
+            target: Target::Zone {
+                monitor: zone,
+                rect: zone,
+            },
+            fps: 60,
+            system_sound: false,
+            microphone: false,
+            pointer: false,
+            countdown: false,
+            out_path: PathBuf::from("unused.mp4"),
+            thumbnail_path: PathBuf::from("unused.png"),
+            review: false,
+            from_start_bar: true,
+            bar_reveal_delay_ms: 0,
+            quiet_game: false,
+        }
+    }
+
+    fn finish_session(app: &mut App) {
+        app.session
+            .on(Cmd::Finished(Summary {
+                path: PathBuf::from("unused.mp4"),
+                duration: 2 * TICKS_PER_SECOND,
+                frames_written: 120,
+                frames_dropped: 0,
+                encoder: snip_media::EncoderKind::Hardware,
+                without_sound: false,
+                thumbnail: None,
+                remux_ms: 0,
+                first_frame_at: Some(0),
+                stopped: StopReason::User,
+            }))
+            .unwrap();
+    }
+
+    #[test]
+    fn a_finished_job_does_not_prevent_clip_cleanup() {
+        let mut app = clip_helper();
+        app.job = Some(clip_job());
+        app.session.on(Cmd::Start(clip_job())).unwrap();
+        app.session.on(Cmd::Prepared).unwrap();
+        app.session.on(Cmd::Stop).unwrap();
+        finish_session(&mut app);
+        assert!(app.job.is_some() && app.session.is_over());
+        assert!(app.wants_clip_cleanup(2, 1), "finished job blocked cleanup");
+        let last = crate::clip_window::hold_cancelled_strip(Some(app.decoders_gone()));
+        app.drain();
+        assert!(app.next_cleanup().is_none());
+        last();
+        app.drain();
+        let cleanup = app.next_cleanup().unwrap();
+        assert!(app.next_cleanup().is_none());
+        assert!(cleanup.run(|| assert!(cleanup.at_start().is_some())));
+        app.tx.send(Event::CleanupDone(true)).unwrap();
+        app.drain();
+        assert!(app.next_cleanup().is_none());
+    }
+
+    #[test]
+    fn a_slow_strip_must_not_trim_during_the_next_recording() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static TRIMS: AtomicUsize = AtomicUsize::new(0);
+        fn trim() {
+            TRIMS.fetch_add(1, Ordering::SeqCst);
+        }
+        let mut app = clip_helper();
+        assert!(app.wants_clip_cleanup(2, 1));
+        let finish_strip = crate::clip_window::hold_cancelled_strip(Some(app.decoders_gone()));
+        assert_eq!(TRIMS.load(Ordering::SeqCst), 0);
+        app.job = Some(clip_job());
+        app.session.on(Cmd::Start(clip_job())).unwrap();
+        assert!(matches!(
+            app.session.on(Cmd::Prepared).unwrap(),
+            RecState::Recording { .. }
+        ));
+        finish_strip();
+        app.drain();
+        assert_eq!(app.cleanups_due, 1);
+        assert!(app.next_cleanup().is_none());
+        assert_eq!(TRIMS.load(Ordering::SeqCst), 0, "trim ran while recording");
+        app.session.on(Cmd::Pause).unwrap();
+        assert!(app.next_cleanup().is_none());
+        app.session.on(Cmd::Stop).unwrap();
+        assert!(app.next_cleanup().is_none());
+        finish_session(&mut app);
+        assert!(app.next_cleanup().unwrap().run(trim));
+        app.tx.send(Event::CleanupDone(true)).unwrap();
+        app.drain();
+        assert!(app.next_cleanup().is_none());
+        assert_eq!(TRIMS.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_prepare_that_beats_a_queued_clip_cleanup_defers_it_until_all_workers_finish() {
+        let mut app = clip_helper();
+        app.tx.send(Event::DecodersGone).unwrap();
+        app.drain();
+        let cleanup = app.next_cleanup().unwrap();
+        app.session.on(Cmd::Start(clip_job())).unwrap();
+        app.workers = 1;
+        assert!(cleanup.at_start().is_none());
+        let done = cleanup.run(|| panic!("Start got there first"));
+        assert!(!done);
+        app.tx.send(Event::CleanupDone(done)).unwrap();
+        app.drain();
+        assert!(app.next_cleanup().is_none());
+        app.session.on(Cmd::Discard).unwrap();
+        assert!(
+            app.next_cleanup().is_none(),
+            "discarded prepare still running"
+        );
+        app.tx.send(Event::WorkerDone).unwrap();
+        app.drain();
+        assert!(app.next_cleanup().unwrap().run(|| {}));
+    }
 
     #[test]
     fn a_writer_completed_after_overlay_close_is_released_before_the_next_warm_up() {
@@ -2664,12 +2887,18 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_clip_gives_its_memory_back_while_another_stays_and_nothing_records() {
-        assert!(gives_back(2, 1, false));
-        assert!(!gives_back(2, 1, true), "a recording would wait for it");
-        assert!(!gives_back(1, 0, false), "the process ends");
-        assert!(!gives_back(2, 2, false), "none closed");
-        assert!(!gives_back(0, 0, false));
+    fn a_closed_clip_gives_its_memory_back_if_the_helper_stays() {
+        let mut app = clip_helper();
+        assert!(app.wants_clip_cleanup(2, 1));
+        assert!(!app.wants_clip_cleanup(1, 0), "the process ends");
+        assert!(!app.wants_clip_cleanup(2, 2), "none closed");
+        assert!(!app.wants_clip_cleanup(0, 0));
+        app.session.on(Cmd::Start(clip_job())).unwrap();
+        assert!(app.wants_clip_cleanup(1, 0), "recording keeps the helper");
+        assert!(app.wants_clip_cleanup(2, 1));
+        app.tx.send(Event::DecodersGone).unwrap();
+        app.drain();
+        assert!(app.next_cleanup().is_none(), "the job is preparing");
     }
 
     #[test]
