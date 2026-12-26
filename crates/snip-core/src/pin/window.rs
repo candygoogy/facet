@@ -1923,7 +1923,26 @@ pub(super) fn reset_view(hwnd: HWND, s: &PinState) {
     s.opacity_rest.set(0);
     // The opacity first: the zoom's news comes last, so the label shows "100%".
     set_opacity(hwnd, s, 100, true);
-    set_zoom(hwnd, s, 1.0, centre(window_rect(hwnd)));
+    set_zoom(hwnd, s, 1.0, zoom_centre(hwnd, s));
+}
+
+/// Shrinking towards an off-screen centre can take the last visible part of a pin
+/// with it. In that case zoom around the middle of the part still in reach.
+pub(super) fn zoom_centre(hwnd: HWND, s: &PinState) -> Point {
+    let r = window_rect(hwnd);
+    let middle = centre(r);
+    with_screens(s, |layout| {
+        if layout.monitor_at(middle).is_some() {
+            return middle;
+        }
+        most_of(layout, r)
+            .and_then(|m| r.intersect(&m.bounds))
+            .map_or(middle, |part| Point {
+                x: part.left + part.width() as i32 / 2,
+                y: part.top + part.height() as i32 / 2,
+            })
+    })
+    .unwrap_or(middle)
 }
 
 /// The middle of `r`.
@@ -3403,6 +3422,17 @@ mod tests {
         move_view(hwnd, &s, rect(1500, 400, 120, 80), right);
         drag_to(hwnd, &s, drag, Point { x: 99, y: 1 });
         assert_eq!(window_rect(hwnd).left, 1600 - 2 * PIN_GRAB_DIP);
+    }
+
+    #[test]
+    fn a_keyboard_zoom_keeps_a_parked_pin_in_reach() {
+        let (pins, hwnd, s) = pin(400, 200, Point { x: -376, y: 100 });
+        let id = s.id.get();
+        pins.zoom_by(id, -3);
+        assert!(window_rect(hwnd).intersect(&SCREEN).is_some());
+        assert!(s.zoom.get() < 1.0);
+        pins.set_zoom(id, 1.0);
+        assert!((window_rect(hwnd).right - 24).abs() <= 1);
     }
 
     /// Ctrl+wheel in stops where the whole picture fills its monitor one way (400 % for

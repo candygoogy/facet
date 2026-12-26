@@ -1005,11 +1005,7 @@ impl PinManager {
     /// Zooms the pin to `zoom` around its centre (the menu's "Zoom 100%", Ctrl+0).
     pub fn set_zoom(&self, id: PinId, zoom: f32) {
         if let Some(p) = self.find(id).filter(|p| !p.window.state.closing.get()) {
-            let r = p.window.rect();
-            let centre = Point {
-                x: (r.left + r.right) / 2,
-                y: (r.top + r.bottom) / 2,
-            };
+            let centre = window::zoom_centre(p.window.hwnd, &p.window.state);
             let min = window::min_zoom(p.window.hwnd, &p.window.state);
             let max = window::max_zoom(&p.window.state, centre);
             let zoom = zoom.clamp(min, max);
@@ -1020,11 +1016,7 @@ impl PinManager {
     /// Zooms the pin `notches` steps around its centre (Ctrl+plus, Ctrl+minus).
     pub fn zoom_by(&self, id: PinId, notches: i32) {
         if let Some(p) = self.find(id).filter(|p| !p.window.state.closing.get()) {
-            let r = p.window.rect();
-            let centre = Point {
-                x: (r.left + r.right) / 2,
-                y: (r.top + r.bottom) / 2,
-            };
+            let centre = window::zoom_centre(p.window.hwnd, &p.window.state);
             window::zoom_by(p.window.hwnd, &p.window.state, notches, centre);
         }
     }
