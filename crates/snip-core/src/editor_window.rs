@@ -2508,6 +2508,9 @@ impl State {
                 // SAFETY: our window and timer.
                 let _ = unsafe { KillTimer(Some(self.hwnd), WHEEL_TIMER) };
                 if std::mem::take(&mut self.wheeling) {
+                    if let Some(image) = &self.image {
+                        image.discard_prepared_row();
+                    }
                     // The settled frame: the picture with its fine interpolation.
                     self.parts.push(self.canvas());
                 }
@@ -3202,6 +3205,33 @@ impl State {
             }
         };
         self.set_view(self.zoom, pan);
+        // The tile three notches ahead, made by the time it shows. One at a time and up to
+        // 4096 pixels wide: 66 MiB. Let go when the wheel stops short of it.
+        if !sideways
+            && step != 0.0
+            && let Some(image) = &self.image
+            && image.is_tiled()
+            && image.size().w <= 4096
+        {
+            let canvas = self.canvas();
+            let lead = 3 * self.px(SCROLL_DIP);
+            let edge = if step < 0.0 {
+                canvas.bottom + lead
+            } else {
+                canvas.top - lead
+            };
+            let y = self
+                .view()
+                .to_picture(PointF {
+                    x: 0.0,
+                    y: edge as f32,
+                })
+                .y;
+            let part = self.visible();
+            if (part.top as f32..part.bottom as f32).contains(&y) {
+                image.prepare_row(y as u32);
+            }
+        }
     }
 
     fn key(&mut self, k: EditorKey) {

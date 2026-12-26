@@ -352,7 +352,14 @@ mod tests {
         assert!(tiles.pending.borrow().is_none());
         image.prepare_row(0);
         assert!(tiles.pending.borrow().is_none());
+        // Let go unused: the tiles made stay, and that one is made when it is drawn.
+        image.prepare_row(3 * STEP);
+        assert!(tiles.pending.borrow().is_some());
+        image.discard_prepared_row();
+        assert!(tiles.pending.borrow().is_none());
         assert_eq!(tiles.made(), 2);
+        tiles.bitmap(&image.dev, 0, 2).unwrap();
+        assert_eq!(tiles.made(), 3);
     }
 
     #[test]
