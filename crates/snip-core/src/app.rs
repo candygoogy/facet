@@ -2710,6 +2710,7 @@ impl App {
         };
 
         let AtStart {
+            baseline,
             settings,
             first_run_done,
             last_tool,
@@ -2778,6 +2779,9 @@ impl App {
         let settings_writer = snip_settings::Writer::start(settings_path.clone(), move || {
             mb.send(Event::Call(Box::new(App::tell_not_saved)));
         });
+        if let Some(reading) = baseline {
+            settings_writer.observed(reading);
+        }
         let settings_write_gen = Arc::new(AtomicU64::new(0));
         let settings_looks = Arc::new(AtomicU64::new(1));
         let watcher = {
@@ -9345,6 +9349,7 @@ const SETTINGS_NOT_SAVED: &str =
 
 /// What [`settings_at_start`] found.
 struct AtStart {
+    baseline: Option<SettingsRead>,
     settings: Settings,
     first_run_done: bool,
     /// The one the file names, if it does.
@@ -9371,6 +9376,7 @@ fn unreadable_settings(why: Unreadable) -> AtStart {
     settings.recording.auto_save = false;
     settings.recording.game_always_save = false;
     AtStart {
+        baseline: None,
         settings,
         first_run_done: true,
         last_tool: None,
@@ -9399,7 +9405,7 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
             return unreadable_settings(Unreadable::Refused);
         }
     };
-    let reading = match text.as_deref().map(snip_settings::read) {
+    let mut reading = match text.as_deref().map(snip_settings::read) {
         None => SettingsRead::default(),
         Some(Ok(r)) => r,
         Some(Err(e)) => {
@@ -9411,9 +9417,8 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
         }
     };
     let last_tool = reading.last_tool();
-    let SettingsRead {
-        settings, wrong, ..
-    } = reading;
+    let settings = std::mem::take(&mut reading.settings);
+    let wrong = std::mem::take(&mut reading.wrong);
     let (settings, first_run_done) = match snip_settings::first_run(text.as_deref(), ran_before) {
         FirstRun::Done => (settings, true),
         FirstRun::NotDone => {
@@ -9432,6 +9437,7 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
         }
     };
     AtStart {
+        baseline: Some(reading),
         settings,
         first_run_done,
         last_tool,
@@ -10297,7 +10303,7 @@ mod tests {
         }
         assert!(app.settings.recording.microphone, "a later edit");
 
-        // Nobody could read what the file said at the refusal: the next good read counts.
+        // The file was unreadable throughout the write. Only a change to this key counts.
         let held = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
@@ -10308,7 +10314,15 @@ mod tests {
         drop(held);
         assert!(!app.settings.recording.microphone);
         app.on_settings_file_changed();
-        assert!(app.settings.recording.microphone, "nothing to compare with");
+        assert!(!app.settings.recording.microphone, "the last known file");
+        std::fs::write(&path, format!("{}fps = 30\n", file(true))).unwrap();
+        app.on_settings_file_changed();
+        assert!(!app.settings.recording.microphone, "an unrelated edit");
+        for microphone in [false, true] {
+            std::fs::write(&path, file(microphone)).unwrap();
+            app.on_settings_file_changed();
+        }
+        assert!(app.settings.recording.microphone, "a later microphone edit");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
