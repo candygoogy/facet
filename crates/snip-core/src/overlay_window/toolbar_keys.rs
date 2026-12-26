@@ -341,13 +341,10 @@ impl State {
         }
     }
 
-    /// A mouse press: the toolbar's keyboard focus (and its flyout's) goes; the capture
-    /// bar's stays, as before.
+    /// A mouse press returns the keys to the canvas, including Enter after a selection.
     pub(super) fn drop_toolbar_focus(&mut self) {
         let Some(s) = &mut self.session else { return };
         s.flyout_focus = None;
-        if s.focus.is_some_and(|f| !has(&s.bar, f)) {
-            s.focus = None;
-        }
+        s.focus = None;
     }
 }

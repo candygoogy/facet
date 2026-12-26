@@ -11974,6 +11974,10 @@ impl State {
             .mode()
             .or((id == ControlId::ModeScrolling).then_some(Mode::Rectangle));
         if let Some(mode) = picked {
+            // After a keyboard choice, Enter starts or confirms the selection.
+            if id.mode().is_some() && s.is_snip() {
+                s.focus = None;
+            }
             // The menu already made `mode` the bar's.
             if id == ControlId::ModeScrolling {
                 s.bar.set_scrolling();

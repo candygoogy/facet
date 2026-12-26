@@ -62,6 +62,36 @@ fn tab_to(overlay: &Overlay, id: ControlId) {
     panic!("Tab never reached {id:?}");
 }
 
+#[test]
+fn a_mouse_selection_takes_the_keys_back_from_the_capture_bar() {
+    let mut overlay = toolbar_overlay();
+    tab_to(&overlay, ControlId::Close);
+    pointer_drag(&overlay, at(900, 200), at(1100, 400));
+    assert!(key(&overlay, VK_RETURN.0, NO_MODS));
+    assert_eq!(
+        copied(&mut overlay),
+        Some(Region::Rect(rect(900, 200, 1101, 401)))
+    );
+}
+
+#[test]
+fn choosing_rectangle_by_tab_and_enter_returns_the_keys_to_selection() {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    show_grey(&mut overlay, &layout, Mode::Window, false);
+    tab_to(&overlay, ControlId::ModeMenu);
+    assert!(key(&overlay, VK_RETURN.0, NO_MODS));
+    assert!(key(&overlay, VK_UP.0, NO_MODS));
+    assert!(key(&overlay, VK_RETURN.0, NO_MODS));
+    assert!(key(&overlay, VK_RETURN.0, NO_MODS));
+    assert!(overlay.keyboard_selecting());
+    assert!(key(&overlay, VK_RIGHT.0, CTRL));
+    assert!(key(&overlay, VK_RETURN.0, NO_MODS));
+    assert_eq!(
+        copied(&mut overlay),
+        Some(Region::Rect(rect(330, 180, 970, 540)))
+    );
+}
+
 /// From the capture bar's last control Tab goes on to the toolbar's first, in its order,
 /// and Shift+Tab back; Right and Left move along the toolbar.
 #[test]
