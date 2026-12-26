@@ -356,6 +356,14 @@ impl Model {
 
     fn queue(&mut self, change: Change, cx: &mut Context<Self>) {
         self.store.show(&change);
+        let off = audio_changes(std::iter::once(&change)).turned_off();
+        if self.writing.is_some() && off != Default::default() {
+            // Core hears of it now, not once the write under way ends: a recording started
+            // meanwhile must not record it. Its own write follows, the same click again.
+            let core = Arc::clone(&self.core);
+            let tell = async move { drop(core.send(Request::SettingsStatus(off))) };
+            cx.background_executor().spawn(tell).detach();
+        }
         self.queued.push(change);
         self.write_queued(cx);
         cx.notify();
@@ -1688,6 +1696,47 @@ mod audio_tests {
             );
         }
         assert!(frame(cx, 0) < 0.);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Notes the switch clicks it is sent.
+    #[derive(Default)]
+    struct Heard(std::sync::Mutex<Vec<snip_ipc::AudioChanges>>);
+
+    impl CoreLink for Heard {
+        fn send(&self, request: Request) -> Result<Reply, IpcError> {
+            if let Request::SettingsStatus(audio) = &request {
+                self.0.lock().unwrap().push(*audio);
+            }
+            Fake.send(request)
+        }
+
+        fn start_if_needed(&self) -> bool {
+            false
+        }
+    }
+
+    /// While an earlier change is still being written Core hears at once what was turned off,
+    /// not what was turned on.
+    #[gpui::test]
+    fn a_switch_turned_off_does_not_wait_for_an_earlier_write(cx: &mut TestAppContext) {
+        let (model, dir, cx) = open(cx, "ahead");
+        let core = Arc::new(Heard::default());
+        let off = snip_ipc::AudioChoice::now(false);
+        model.update(cx, |m, cx| {
+            m.core = core.clone();
+            m.writing = Some(vec![]);
+            m.queue(Change::SystemSound(snip_ipc::AudioChoice::now(true)), cx);
+            m.queue(Change::Microphone(off), cx);
+        });
+        cx.run_until_parked();
+        let heard = core.0.lock().unwrap().clone();
+        let expected = snip_ipc::AudioChanges {
+            microphone: Some(off),
+            system_sound: None,
+        };
+        assert_eq!(heard, [expected]);
+        cx.read(|cx| assert_eq!(model.read(cx).queued.len(), 2, "written after it"));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
