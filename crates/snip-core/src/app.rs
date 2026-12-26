@@ -4533,6 +4533,7 @@ impl App {
     /// other, then quits when `quit` and none is left modified. A round already under way
     /// goes on (quitting at its end if either asked for it).
     fn ask_unsaved_editors(&mut self, quit: bool) {
+        crate::editor_window::KEPT.take();
         match &mut self.unsaved_round {
             Some(round) => round.quit |= quit,
             None => {
@@ -4545,17 +4546,22 @@ impl App {
         self.serve_editors();
     }
 
-    /// The round of questions goes on: nothing while an editor asks; when an editor asked
-    /// is still modified (the user cancelled, a save failed) the round ends there;
-    /// otherwise the next modified editor asks. Once none is left to ask, Core quits if the
-    /// round was for that and no edits are left unsaved. Quitting waits here for the saves
-    /// still running, so no answer can change under the questions, and ends when one fails:
-    /// even a picture without edits may be nowhere else.
+    /// The round of questions goes on. It ends at once when the user cancels any question, and
+    /// when it is for quitting also when any save fails: even a picture without edits may be
+    /// nowhere else. Else nothing while an editor asks; when an editor asked is still modified
+    /// the round ends there; otherwise the next modified editor asks. Once none is left to
+    /// ask, Core quits if the round was for that and no edits are left unsaved. Quitting waits
+    /// here for the saves still running, so no answer can change under the questions.
     fn advance_unsaved(&mut self) {
         let Some(mut round) = self.unsaved_round.take() else {
             return;
         };
         loop {
+            let kept = crate::editor_window::KEPT.get();
+            if kept.cancelled || (round.quit && kept.save_failed) {
+                info!(quit = round.quit, ?kept, "editors asked: cancelled");
+                return;
+            }
             if self.editors.iter().any(|e| e.is_open() && e.asking()) {
                 self.unsaved_round = Some(round);
                 return;
@@ -10291,6 +10297,44 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Core answers nothing while it is in a dialog. What Settings turned off meanwhile is
+    /// off after it; what it turned on, and showed as not saved, stays off.
+    #[test]
+    fn a_dialog_in_core_does_not_lose_a_microphone_turned_off() {
+        let dir = scratch_dir("dialog-audio");
+        let path = dir.join("settings.toml");
+        std::fs::write(
+            &path,
+            "[general]\nfirst_run_done = true\n[recording]\nmicrophone = true\nsystem_sound = false\n",
+        )
+        .unwrap();
+        let mut app = headless_app(&dir);
+        app.run_pending();
+        let handle = app.handle();
+        let clicks = AudioChanges {
+            system_sound: Some(AudioChoice::now(true)),
+            ..mic(false)
+        };
+        // This thread runs no event until the answer is given up.
+        let answer = std::thread::spawn(move || {
+            crate::ipc_server::answer(&handle, snip_ipc::Request::SettingsStatus(clicks))
+        });
+        let reply = answer.join().unwrap();
+        assert!(matches!(reply, snip_ipc::Reply::Refused { .. }));
+        app.run_pending();
+        app.settings_writer.flush();
+        let saved = snip_settings::parse(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        for microphone in [
+            saved.recording.microphone,
+            app.recording_audio().unwrap().microphone,
+        ] {
+            assert!(!microphone);
+        }
+        assert!(!saved.recording.system_sound && !app.recording_audio().unwrap().system_sound);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn settings_status_cannot_reverse_a_newer_overlay_audio_choice() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -13841,16 +13885,85 @@ mod tests {
         app.editors[1].save_slowly_for_tests(&dir.join("b.png"), gate);
         assert!(!app.editors[1].ask_close() && app.editors[1].is_closing());
         release.send(()).unwrap();
-        app.editors[0].cancel_question_for_tests();
+        app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Cancel);
         app.serve_editors();
         assert!(!app.quit && app.unsaved_round.is_none());
         // The first one's edits saved by hand later.
         let (release, gate) = mpsc::channel();
         app.editors[0].save_slowly_for_tests(&dir.join("a.png"), gate);
         release.send(()).unwrap();
-        app.editors[0].settle_saves();
+        // The other window closes by itself once its file is written.
+        assert!(app.editors.iter().all(Editor::settle_saves));
         app.serve_editors();
         assert!(!app.quit && app.editors.len() == 1);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The same with a second question open: closed by hand while the first asks, or open
+    /// already when Quit came.
+    #[test]
+    fn cancel_ends_the_quit_while_another_window_asks() {
+        use snip_win::CloseChoice;
+        let dir = app_test_path("quit-cancel-two");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = headless_app(&dir);
+        app.editors.push(quit_editor(true));
+        app.editors.push(quit_editor(true));
+        app.on_command(Command::Quit);
+        assert!(!app.editors[1].ask_close() && app.editors[1].asking());
+        app.editors[0].answer_question_for_tests(CloseChoice::Cancel);
+        app.serve_editors();
+        assert!(app.unsaved_round.is_none());
+        let (release, gate) = mpsc::channel();
+        app.editors[0].save_slowly_for_tests(&dir.join("a.png"), gate);
+        release.send(()).unwrap();
+        app.editors[0].settle_saves();
+        app.editors[1].answer_question_for_tests(CloseChoice::Discard);
+        app.serve_editors();
+        assert!(!app.quit && app.editors.len() == 1);
+        // Asked before Quit: its Cancel is the answer to both.
+        app.editors[0].mark_modified_for_tests();
+        assert!(!app.editors[0].ask_close() && app.editors[0].asking());
+        app.on_command(Command::Quit);
+        assert!(app.unsaved_round.is_some());
+        app.editors[0].answer_question_for_tests(CloseChoice::Cancel);
+        app.serve_editors();
+        assert!(!app.editors[0].asking() && app.unsaved_round.is_none());
+        // Quit asked for again starts anew.
+        app.on_command(Command::Quit);
+        app.editors[0].answer_question_for_tests(CloseChoice::Discard);
+        app.serve_editors();
+        assert!(app.quit);
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A save that fails while another window asks ends the quit too, also of a picture
+    /// without edits.
+    #[test]
+    fn a_save_that_fails_while_another_window_asks_ends_the_quit() {
+        let dir = app_test_path("quit-failure-two");
+        let _ = std::fs::remove_dir_all(&dir);
+        // A folder in the file's place.
+        let path = dir.join("saved.png");
+        std::fs::create_dir_all(&path).unwrap();
+        let mut app = headless_app(&dir);
+        app.editors.push(quit_editor(true));
+        app.editors.push(quit_editor(false));
+        app.on_command(Command::Quit);
+        assert!(app.editors[0].asking());
+        let (release, gate) = mpsc::channel();
+        app.editors[1].save_slowly_for_tests(&path, gate);
+        assert!(!app.editors[1].ask_close() && app.editors[1].is_closing());
+        release.send(()).unwrap();
+        app.editors[1].settle_saves();
+        app.serve_editors();
+        app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Discard);
+        app.serve_editors();
+        assert!(!app.quit && app.editors.len() == 1);
+        assert!(!app.editors[0].is_closing(), "back");
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }

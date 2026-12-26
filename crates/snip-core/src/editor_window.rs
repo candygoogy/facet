@@ -36,7 +36,7 @@
 //! `GWLP_USERDATA`, as the overlay's do.
 
 use std::borrow::Cow;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -602,6 +602,26 @@ fn print_of(what: &impl std::hash::Hash, rect: Rect) -> Print {
     }
 }
 
+/// What kept an editor open since Core last began to ask about unsaved changes: that ends its
+/// round of questions, whatever the drawings say by then.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Kept {
+    /// A question was answered with Cancel, or its Save led to no file.
+    pub(crate) cancelled: bool,
+    pub(crate) save_failed: bool,
+}
+
+thread_local! {
+    /// Of all editors: they live on Core's thread.
+    pub(crate) static KEPT: Cell<Kept> = const { Cell::new(Kept { cancelled: false, save_failed: false }) };
+}
+
+fn note_kept(note: impl FnOnce(&mut Kept)) {
+    let mut kept = KEPT.get();
+    note(&mut kept);
+    KEPT.set(kept);
+}
+
 struct State {
     hwnd: HWND,
     /// Shared with the other editors and, from Core, the overlay.
@@ -904,7 +924,7 @@ struct State {
     under: Vec<Rect>,
     /// For tests: how many times a flyout or pinned format backdrop was sampled.
     #[cfg(test)]
-    flyout_scenes: std::cell::Cell<usize>,
+    flyout_scenes: Cell<usize>,
     /// The toast's acrylic: its blurred backdrop and its shadow, kept apart from the
     /// flyouts' (a flyout opening while the toast fades out reads another picture).
     toast_backdrop: snip_render::Backdrop,
@@ -1430,7 +1450,7 @@ impl Editor {
             pinned_backdrop: snip_render::Backdrop::new(0.0),
             under: Vec::new(),
             #[cfg(test)]
-            flyout_scenes: std::cell::Cell::new(0),
+            flyout_scenes: Cell::new(0),
             toast_backdrop: snip_render::Backdrop::new(0.0),
             toast_scene: None,
             #[cfg(test)]
@@ -5059,6 +5079,7 @@ impl State {
                 stage: snip_output::SaveStage::Superseded,
                 ..
             } => {
+                note_kept(|k| k.save_failed = true);
                 self.show_toast(ToastKind::Problem, "A newer save replaced this file".into());
                 false
             }
@@ -5072,6 +5093,7 @@ impl State {
 
     /// A save failed: it says so in the toast, as every message of the window.
     fn save_failed(&mut self) {
+        note_kept(|k| k.save_failed = true);
         self.end_press();
         warn!("editor: {SAVE_FAILED}");
         self.show_toast(ToastKind::Problem, SAVE_FAILED.into());
@@ -5096,9 +5118,13 @@ impl State {
                 return;
             }
             match snip_win::ask_unsaved(self.hwnd.0 as isize) {
-                CloseChoice::Cancel => return,
+                CloseChoice::Cancel => {
+                    note_kept(|k| k.cancelled = true);
+                    return;
+                }
                 CloseChoice::Save => {
                     if !self.save_over_file(Saving::Wait) {
+                        note_kept(|k| k.cancelled = true);
                         return;
                     }
                 }
@@ -8468,7 +8494,7 @@ mod tests {
         /// What the stand-in for Windows was asked to open.
         static OPENED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         /// How many pictures the stand-in clipboard was given.
-        static IMAGES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static IMAGES: Cell<usize> = const { Cell::new(0) };
     }
 
     fn keep_job(job: snip_ocr::Job, done: Reply) -> bool {

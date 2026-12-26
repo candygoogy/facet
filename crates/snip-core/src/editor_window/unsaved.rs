@@ -24,7 +24,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SYSKEYDOWN,
 };
 
-use super::{SHADOW_REACH_DIP, Saving, State, grow};
+use super::{SHADOW_REACH_DIP, Saving, State, grow, note_kept};
 use crate::win_input::{client_point, key_down};
 
 /// The question, in Snipping Tool's words; Save is the accent button.
@@ -60,9 +60,10 @@ fn choice_of(id: ControlId) -> CloseChoice {
 
 #[cfg(test)]
 impl super::Editor {
-    /// Cancel in the unsaved question.
-    pub(crate) fn cancel_question_for_tests(&self) {
-        self.state.borrow_mut().answer(CloseChoice::Cancel);
+    /// Answers the unsaved question.
+    pub(crate) fn answer_question_for_tests(&self, choice: CloseChoice) {
+        assert!(self.asking());
+        self.state.borrow_mut().answer(choice);
     }
 }
 
@@ -106,7 +107,7 @@ impl State {
         }
         self.whole = true;
         match choice {
-            CloseChoice::Cancel => {}
+            CloseChoice::Cancel => note_kept(|k| k.cancelled = true),
             CloseChoice::Discard => self.close_now(),
             CloseChoice::Save => {
                 if self.file.is_none() {
@@ -118,6 +119,8 @@ impl State {
                 }
                 if self.save_over_file(Saving::Wait) {
                     self.close_now();
+                } else {
+                    note_kept(|k| k.cancelled = true);
                 }
             }
         }
