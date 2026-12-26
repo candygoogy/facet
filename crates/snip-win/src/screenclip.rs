@@ -161,21 +161,27 @@ pub(crate) fn footprint(fp: &mut crate::Footprint) {
 /// put back. Windows' choice is not touched: the result is [`AlwaysStatus::Active`] only
 /// if the user had already chosen snip, and [`AlwaysStatus::NeedsUserStep`] otherwise.
 pub fn enable(journal: &mut Journal, store: &mut dyn Store, exe: &str) -> AlwaysStatus {
-    let changes: Vec<_> = entries(exe)
-        .into_iter()
-        .filter(|e| {
-            journal.recorded(e.id).is_none()
-                || store.read(e.key, e.value).as_deref() != Some(e.data.as_str())
-        })
-        .collect();
+    let mut changes = Vec::new();
+    for e in entries(exe) {
+        // Check the whole group before changing anything. On a read error even
+        // disabling could write over an entry recorded on an earlier run.
+        let old = match store.read_registration(e.key, e.value) {
+            Ok(old) => old,
+            Err(err) => return AlwaysStatus::Failed(err.to_string()),
+        };
+        if journal.recorded(e.id).is_none() || old.as_deref() != Some(e.data.as_str()) {
+            changes.push((e, old));
+        }
+    }
     // All seven values belong to Facet. Save any missing originals in one flush,
     // including when an older version stopped partway through registration.
-    let targets = changes.iter().map(|e| (e.id, e.key, e.value));
-    if let Err(err) = journal.record_originals(store, targets) {
-        let _ = disable(journal, store);
+    let targets = changes
+        .iter_mut()
+        .map(|(e, old)| (e.id, e.key, e.value, old.take()));
+    if let Err(err) = journal.record_originals(targets) {
         return AlwaysStatus::Failed(err.to_string());
     }
-    for e in changes {
+    for (e, _) in changes {
         if let Err(err) = journal.change(store, e.id, e.key, e.value, Some(&e.data)) {
             let _ = disable(journal, store);
             return AlwaysStatus::Failed(err.to_string());
@@ -413,6 +419,49 @@ mod tests {
 
     fn choose(store: &mut FakeStore, key: usize, progid: &str) {
         store.write(USER_CHOICE[key], "ProgId", Some(progid));
+    }
+
+    #[test]
+    fn a_failed_read_refuses_the_whole_registration_even_after_a_partial_install() {
+        struct Refused(FakeStore);
+        impl Store for Refused {
+            fn read(&self, key: &str, value: &str) -> Option<String> {
+                self.0.read(key, value)
+            }
+            fn read_registration(
+                &self,
+                key: &str,
+                value: &str,
+            ) -> Result<Option<String>, crate::WinError> {
+                if key == REGISTERED_APPS {
+                    return Err(crate::WinError::failed("read refused"));
+                }
+                Ok(self.read(key, value))
+            }
+            fn write(&mut self, _: &str, _: &str, _: Option<&str>) {
+                unreachable!("no write or rollback before the whole group is known");
+            }
+        }
+        let file = TempJournal::new("refused-read");
+        let mut journal = file.open();
+        let mut store = FakeStore::default();
+        let first = &entries(EXE)[0];
+        journal
+            .change(
+                &mut store,
+                first.id,
+                first.key,
+                first.value,
+                Some(&first.data),
+            )
+            .unwrap();
+        let before = std::fs::read(&file.0).unwrap();
+        assert!(matches!(
+            enable(&mut journal, &mut Refused(store), EXE),
+            AlwaysStatus::Failed(_)
+        ));
+        assert_eq!(journal.pending(), [first.id]);
+        assert_eq!(std::fs::read(&file.0).unwrap(), before);
     }
 
     #[test]

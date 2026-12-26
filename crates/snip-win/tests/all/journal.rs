@@ -5,10 +5,11 @@
 
 use std::path::PathBuf;
 
-use snip_win::{Journal, RegistryStore, Store};
+use snip_win::{Journal, RegistryStore, Store, TestRegistryStore, screenclip};
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegDeleteKeyW, RegDeleteTreeW, RegOpenKeyExW,
+    HKEY, HKEY_CURRENT_USER, KEY_READ, REG_BINARY, RRF_RT_ANY, RegCloseKey, RegDeleteKeyW,
+    RegDeleteTreeW, RegGetValueW, RegOpenKeyExW, RegSetKeyValueW,
 };
 use windows::core::PCWSTR;
 
@@ -81,6 +82,57 @@ impl Drop for Sandbox {
         }
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+#[test]
+fn an_unsupported_original_refuses_the_whole_registration() {
+    let sandbox = Sandbox::new("unsupported");
+    let mut store = TestRegistryStore::new(sandbox.subkey.rsplit('\\').next().unwrap());
+    assert_eq!(store.root(), sandbox.key());
+    // The last of the seven values. None of the preceding ones may be written either.
+    let key = wide(&format!(
+        r"{}\Software\RegisteredApplications",
+        sandbox.subkey
+    ));
+    let name = wide("Facet");
+    let data = [1u8, 2, 3];
+    // SAFETY: NUL-terminated test names and a live three-byte buffer.
+    let result = unsafe {
+        RegSetKeyValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            REG_BINARY.0,
+            Some(data.as_ptr().cast()),
+            data.len() as u32,
+        )
+    };
+    assert_eq!(result, ERROR_SUCCESS);
+    let mut journal = sandbox.journal();
+    assert!(matches!(
+        screenclip::enable(&mut journal, &mut store, "test.exe"),
+        screenclip::AlwaysStatus::Failed(_)
+    ));
+    assert!(journal.pending().is_empty());
+    assert!(sandbox.journal().pending().is_empty());
+    assert!(!screenclip::is_registered(&store));
+    let mut actual = [0u8; 3];
+    let mut size = actual.len() as u32;
+    let mut ty = REG_BINARY;
+    // SAFETY: same names, and the buffer has exactly the size passed.
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            PCWSTR(key.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            RRF_RT_ANY,
+            Some(&mut ty),
+            Some(actual.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    assert_eq!(result, ERROR_SUCCESS);
+    assert_eq!((ty, actual), (REG_BINARY, data));
 }
 
 #[test]
