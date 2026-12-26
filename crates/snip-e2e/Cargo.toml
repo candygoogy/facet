@@ -6,6 +6,17 @@ rust-version.workspace = true
 publish.workspace = true
 license.workspace = true
 
+# No tests of their own, so no test programs to link. `harness` is found by itself.
+[[bin]]
+name = "hidden"
+path = "src/bin/hidden.rs"
+test = false
+
+[[bin]]
+name = "pattern"
+path = "src/bin/pattern.rs"
+test = false
+
 [dependencies]
 snip-draw = { path = "../snip-draw" }
 snip-geometry = { path = "../snip-geometry" }

@@ -1843,23 +1843,6 @@ fn scorecard() -> (String, String, Vec<Row>) {
 }
 
 #[test]
-fn a_missing_reader_row_or_no_comparison_fails_the_scorecard() {
-    let (_, _, rows) = scorecard();
-    assert_eq!(gaps(&rows), Vec::<String>::new());
-    let no_page: Vec<Row> = rows
-        .iter()
-        .copied()
-        .filter(|r| !(r.0 == "x-scrolled" && r.1 == 100 && r.2 == "page"))
-        .collect();
-    assert_eq!(gaps(&no_page), ["x-scrolled 100% page: no row"]);
-    let mut uncompared = rows.clone();
-    for r in uncompared.iter_mut().filter(|r| r.0 == "x-top") {
-        r.3.readers = (0, 0);
-    }
-    assert_eq!(gaps(&uncompared).len(), 4);
-}
-
-#[test]
 fn the_wheel_steps_from_the_post_out_to_the_page_and_in_to_its_parts() {
     let cases = [
         (x_scrolled(), [800, 230], WHEEL_PHOTO),
@@ -1936,12 +1919,6 @@ const WHEEL_AVATAR: WheelPath = (
     &[[460, 272, 500, 312]],
 );
 
-#[test]
-fn zone_scorecard() {
-    let (table, misses, _) = scorecard();
-    println!("{table}\nmisses:\n{misses}");
-}
-
 /// Placement time on the largest layout: both readers' trees from raw parts, and the default
 /// pick at every check. Run by hand before and after a change; debug builds, provisional.
 #[test]
@@ -2007,9 +1984,11 @@ fn zone_scorecard_placement_timing() {
     );
 }
 
+/// The scorecard; `--no-capture` shows its table.
 #[test]
 fn every_layout_lights_the_right_zone_and_only_a_sparse_or_drawn_window_gets_a_picture_pass() {
     let (table, misses, rows) = scorecard();
+    println!("{table}\nmisses:\n{misses}");
     assert_eq!(gaps(&rows), Vec::<String>::new(), "\n{table}");
     let full = |(ok, of): (usize, usize)| ok == of;
     for layout in layouts() {

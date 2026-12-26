@@ -840,6 +840,7 @@ impl State {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::test_dir::TestDir;
 
     #[test]
     fn a_trim_drag_uses_the_release_point_even_without_a_last_move() {
@@ -903,13 +904,8 @@ mod tests {
     /// `MAX_PATH` succeeds without `MoveFileExW` failing on the non-prefixed path.
     #[test]
     fn place_trimmed_succeeds_past_max_path() {
-        let base = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/tmp/snip-video"
-        ))
-        .join(format!("trim-long-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
-        let mut deep = base.clone();
+        let base = TestDir::new("trim-long");
+        let mut deep = base.to_path_buf();
         while deep.as_os_str().len() < 235 {
             deep = deep.join("segment_0123456789abcdef");
         }
@@ -921,7 +917,6 @@ mod tests {
         let ok = placed
             .as_ref()
             .is_ok_and(|p| p.exists() && std::fs::read(p).ok().as_deref() == Some(b"trimmed"));
-        let _ = std::fs::remove_dir_all(&base);
         assert!(ok, "place_trimmed failed past MAX_PATH: {placed:?}");
     }
 

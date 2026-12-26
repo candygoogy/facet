@@ -5,70 +5,25 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::PathBuf;
-use std::process::{Child, Command};
 use std::sync::PoisonError;
-use std::thread;
 use std::time::{Duration, Instant};
 
 use snip_geometry::Size;
 use snip_geometry::video::even_size;
-use snip_ipc::{PixelRect, Target};
 use snip_media::marks::read_counter;
-use snip_media::test_programs::{VIDEO_PATTERN_TITLE, windows_of};
 use snip_media::{GraphicsDevice, Source, SourceEvent, SourceFrame};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_STAGING,
 };
-use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, PostMessageW, SW_MINIMIZE, SW_RESTORE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos,
-    ShowWindow, WM_CLOSE,
+    PostMessageW, SW_MINIMIZE, SW_RESTORE, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+    WM_CLOSE,
 };
 
 use crate::DESKTOP;
-
-/// A started `pattern.exe`, ended on drop.
-struct Pattern(Child);
-
-impl Drop for Pattern {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn pattern_exe() -> PathBuf {
-    snip_media::test_programs::test_program("pattern.exe").unwrap_or_else(|e| panic!("{e}"))
-}
-
-fn start(args: &[&str]) -> Pattern {
-    Pattern(Command::new(pattern_exe()).args(args).spawn().unwrap())
-}
-
-/// The full-screen pattern, then the video pattern window over it, and that window.
-fn patterns() -> (Pattern, Pattern, HWND) {
-    snip_win::set_dpi_awareness().unwrap();
-    let back = start(&[]);
-    thread::sleep(Duration::from_millis(500));
-    let front = start(&["--video", "--size", "800x600"]);
-    let hwnd = window_of(front.0.id());
-    thread::sleep(Duration::from_millis(300));
-    (back, front, hwnd)
-}
-
-/// The video pattern window of `pid`, by its title: the process also shows the full-screen
-/// still pattern and a focus window, and the first in the z-order may be either.
-fn window_of(pid: u32) -> HWND {
-    windows_of(pid, Some(VIDEO_PATTERN_TITLE))
-        .first()
-        .copied()
-        .expect("the pattern window shows")
-}
+use crate::pattern_program::{client_zone, patterns, window_target};
 
 /// The window's outer size (DWM's frame bounds, without the invisible resize borders).
 fn window_outer_size(hwnd: HWND) -> Size {
@@ -78,49 +33,6 @@ fn window_outer_size(hwnd: HWND) -> Size {
         .unwrap()
         .bounds
         .size()
-}
-
-fn window_target(hwnd: HWND) -> Target {
-    let info = snip_capture::window_snapshot()
-        .into_iter()
-        .find(|w| w.id == hwnd.0 as u64)
-        .unwrap();
-    Target::Window {
-        hwnd: hwnd.0 as u64,
-        bounds: info.bounds.into(),
-    }
-}
-
-/// The window's client area on its monitor.
-fn client_zone(hwnd: HWND) -> Target {
-    let mut r = RECT::default();
-    let mut corner = POINT::default();
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: plain queries on a live window with valid out pointers.
-    unsafe {
-        GetClientRect(hwnd, &mut r).unwrap();
-        let _ = ClientToScreen(hwnd, &mut corner);
-        let m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        assert!(GetMonitorInfoW(m, &mut info).as_bool());
-    }
-    let m = info.rcMonitor;
-    Target::Zone {
-        monitor: PixelRect {
-            left: m.left,
-            top: m.top,
-            right: m.right,
-            bottom: m.bottom,
-        },
-        rect: PixelRect {
-            left: corner.x,
-            top: corner.y,
-            right: corner.x + r.right,
-            bottom: corner.y + r.bottom,
-        },
-    }
 }
 
 /// The frame's pixels, top-down BGRA, and the row stride.
@@ -167,7 +79,7 @@ fn next_notice(source: &mut Source, limit: Duration) -> Option<SourceEvent> {
 #[ignore = "desktop: captures the test pattern; run with --ignored when the user is away"]
 fn zone_frames_arrive_and_count_up() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_back, _front, hwnd) = patterns();
+    let (_back, _front, hwnd) = patterns("800x600", &[]);
     let g = GraphicsDevice::new().unwrap();
     let mut source = Source::open(&client_zone(hwnd), false, &g).unwrap();
     let deadline = Instant::now() + Duration::from_secs(3);
@@ -192,7 +104,7 @@ fn zone_frames_arrive_and_count_up() {
 #[ignore = "desktop: captures the test pattern; run with --ignored when the user is away"]
 fn window_keeps_its_size_after_a_resize() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_back, _front, hwnd) = patterns();
+    let (_back, _front, hwnd) = patterns("800x600", &[]);
     let g = GraphicsDevice::new().unwrap();
     // A window recording holds the whole window as Graphics Capture gives it, title bar and
     // frame too (spec 8.1 records "Window", as Window mode's screenshots do): the 800x600
@@ -229,7 +141,7 @@ fn window_keeps_its_size_after_a_resize() {
 #[ignore = "desktop: captures the test pattern; run with --ignored when the user is away"]
 fn closing_the_window_reports_target_closed() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_back, _front, hwnd) = patterns();
+    let (_back, _front, hwnd) = patterns("800x600", &[]);
     let g = GraphicsDevice::new().unwrap();
     let mut source = Source::open(&window_target(hwnd), false, &g).unwrap();
     // SAFETY: asks the pattern window, which is ours, to close.
@@ -243,7 +155,7 @@ fn closing_the_window_reports_target_closed() {
 #[ignore = "desktop: captures the test pattern; run with --ignored when the user is away"]
 fn minimising_and_restoring_are_reported() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_back, _front, hwnd) = patterns();
+    let (_back, _front, hwnd) = patterns("800x600", &[]);
     let g = GraphicsDevice::new().unwrap();
     let mut source = Source::open(&window_target(hwnd), false, &g).unwrap();
     // SAFETY: the pattern window is ours.

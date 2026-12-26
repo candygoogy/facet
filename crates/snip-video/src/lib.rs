@@ -19,5 +19,7 @@ pub mod helper;
 pub mod layer;
 pub mod link;
 pub mod session;
+#[cfg(test)]
+mod test_dir;
 
 pub use helper::{Launch, USAGE, parse_args, parse_command, run};

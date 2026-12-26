@@ -15,74 +15,24 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use gpui::{
     AnyView, AppContext as _, Context, Entity, IntoElement, Modifiers, ParentElement as _,
     PlatformTextSystem, Render, ScrollDelta, ScrollEvent, Styled as _, TestAppContext,
     TestDispatcher, VisualTestContext, Window, div, point, px,
 };
-use snip_ipc::{Always, IpcError, Reply, Request, Server};
-use snip_ui::client::{CoreClient, CoreLink, SettingsStore, Tell};
+use snip_ui::client::SettingsStore;
 use snip_ui::main_window::{MainWindow, View};
 use snip_ui::{Open, Page, home};
+
+use crate::common::{FakeCore, Quiet};
 
 /// One refresh of the user's 240 Hz screen.
 const FRAME: Duration = Duration::from_nanos(4_166_667);
 
 /// How many times each scenario runs in one process; the figures are over all of them.
 const REPEATS: usize = 3;
-
-fn random_name() -> String {
-    static NEXT: AtomicU32 = AtomicU32::new(0);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    format!(
-        r"\\.\pipe\snip-ui-frames-{}-{nanos}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    )
-}
-
-fn fake_core() -> (Server, String) {
-    let pipe = random_name();
-    let server = Server::listen(&pipe, |r| match r {
-        Request::Status => Reply::Status {
-            audio: None,
-            paused: false,
-            recording: false,
-            hook_alive: true,
-            version: "test".into(),
-            always: Always::Off,
-            failed_shortcuts: vec![],
-            first_run_done: true,
-        },
-        _ => Reply::Ok,
-    })
-    .unwrap();
-    (server, pipe)
-}
-
-struct TestLink(CoreClient);
-
-impl CoreLink for TestLink {
-    fn send(&self, request: Request) -> Result<Reply, IpcError> {
-        self.0.send(request)
-    }
-
-    fn start_if_needed(&self) -> bool {
-        self.0.status().is_some()
-    }
-}
-
-struct Quiet;
-
-impl Tell for Quiet {
-    fn tell(&self, _: Request) {}
-}
 
 fn settings_file() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
@@ -133,10 +83,10 @@ fn with_app(body: impl FnOnce(&mut TestAppContext)) {
 fn open(
     cx: &mut TestAppContext,
     open: Open,
-) -> (Entity<MainWindow>, &mut VisualTestContext, Server) {
-    let (server, pipe) = fake_core();
+) -> (Entity<MainWindow>, &mut VisualTestContext, FakeCore) {
+    let core = FakeCore::start();
     let path = settings_file();
-    let link: Arc<dyn CoreLink> = Arc::new(TestLink(CoreClient::on_pipe(pipe)));
+    let link = core.link();
     let first = SettingsStore::open(Some(path.clone()), Box::new(Quiet));
     let mut main = None;
     let (_, cx) = cx.add_window_view(|window, cx| {
@@ -161,7 +111,7 @@ fn open(
         window.refresh();
         window.draw(cx).clear(cx);
     });
-    (view, cx, server)
+    (view, cx, core)
 }
 
 /// The real font at the minimum, design and large sizes. A 200 DIP field moves

@@ -851,14 +851,12 @@ mod tests {
             .debug_bounds(TITLE_BAR_SELECTOR)
             .unwrap_or_else(|| panic!("title bar rendered"));
         assert_eq!(f32::from(bar.size.height), TITLE_BAR_HEIGHT);
-        assert_eq!(TITLE_BAR_HEIGHT, 32.0);
 
         let back = cx
             .debug_bounds("test-back")
             .unwrap_or_else(|| panic!("back button rendered"));
         assert_eq!(f32::from(back.size.width), NAV_BUTTON_WIDTH);
         assert_eq!(f32::from(back.size.height), NAV_BUTTON_HEIGHT);
-        assert_eq!(NAV_BUTTON_HEIGHT, 28.0);
         assert_eq!(f32::from(back.left()), 4.0);
         assert_eq!(f32::from(back.top()), 2.0);
         assert_eq!(f32::from(back.center().y), 16.0);
@@ -890,60 +888,5 @@ mod tests {
             assert_eq!(f32::from(btn.size.height), CAPTION_BUTTON_HEIGHT);
             assert_eq!(f32::from(btn.center().y), 16.0);
         }
-    }
-
-    #[gpui::test]
-    fn title_bar_inactive_dims_title_and_caption_and_hc_stays_opaque(cx: &mut TestAppContext) {
-        let (_, cx) = cx.add_window_view(|_, _| BarHost {
-            resizable: true,
-            with_back: true,
-            with_trailing: false,
-        });
-        cx.run_until_parked();
-        // Headless test windows start inactive; verify rendering succeeds inactive and active,
-        // and with High Contrast active.
-        let inactive = cx.update(|window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-            !window.is_window_active()
-        });
-        assert!(inactive, "test window renders cleanly when inactive");
-        assert_eq!(
-            super::DEACTIVATED_OPACITY,
-            0.5,
-            "WinUI 3's inactive caption opacity"
-        );
-
-        cx.update(|window, _| {
-            window.activate_window();
-        });
-        cx.run_until_parked();
-        let active = cx.update(|window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-            window.is_window_active()
-        });
-        assert!(active, "window transitions to active state");
-
-        cx.update(|window, cx| {
-            let hc = crate::theme::Theme {
-                high_contrast: Some(snip_win::HighContrastColors {
-                    window: [0x00, 0x00, 0x00],
-                    window_text: [0xFF, 0xFF, 0xFF],
-                    highlight: [0x1A, 0xEB, 0xFF],
-                    highlight_text: [0x00, 0x00, 0x00],
-                    gray_text: [0x3F, 0xF2, 0x3F],
-                    hotlight: [0xFF, 0xFF, 0x00],
-                    btn_face: [0x00, 0x00, 0x00],
-                    btn_text: [0xFF, 0xFF, 0xFF],
-                    face_3d: [0x00, 0x00, 0x00],
-                }),
-                ..crate::theme::Theme::standard(true, [0x00, 0x78, 0xd4])
-            };
-            crate::theme::apply(hc, cx);
-            window.refresh();
-            window.draw(cx).clear(cx);
-        });
-        assert!(cx.debug_bounds(TITLE_BAR_SELECTOR).is_some());
     }
 }

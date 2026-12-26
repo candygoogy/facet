@@ -8,21 +8,19 @@
 
 #![allow(unsafe_code, clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use snip_geometry::Size;
 use snip_media::*;
 use windows::Win32::Foundation::FILETIME;
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D,
-};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Direct3D11::ID3D11Texture2D;
 use windows::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetProcessTimes, GetThreadTimes,
 };
+
+use crate::clips::{Clip, texture};
 
 /// The zone of the user's recordings (from Facet's log, 2026-12-22): not the size kept.
 const ZONE: Size = Size { w: 2564, h: 1556 };
@@ -30,24 +28,6 @@ const ZONE: Size = Size { w: 2564, h: 1556 };
 const KEPT: Size = Size { w: 2564, h: 1856 };
 const FPS: u8 = 60;
 const RATE: usize = 48_000;
-
-struct Clip(PathBuf);
-
-impl Clip {
-    fn new(name: &str) -> Clip {
-        let dir = Path::new(concat!(env!("CARGO_TARGET_TMPDIR"), "/snip-measure"));
-        std::fs::create_dir_all(dir).unwrap();
-        let path = dir.join(format!("{name}-{}.mp4", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        Clip(path)
-    }
-}
-
-impl Drop for Clip {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
-}
 
 fn ms(d: Duration) -> f64 {
     d.as_secs_f64() * 1000.0
@@ -122,35 +102,7 @@ fn busy_texture(device: &GraphicsDevice, size: Size, n: u64) -> ID3D11Texture2D 
             bgra[i..i + 4].copy_from_slice(&[px[0], px[1], px[2], 255]);
         }
     }
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: size.w,
-        Height: size.h,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let data = D3D11_SUBRESOURCE_DATA {
-        pSysMem: bgra.as_ptr().cast(),
-        SysMemPitch: stride as u32,
-        SysMemSlicePitch: 0,
-    };
-    let mut texture = None;
-    // SAFETY: `desc` and `data` describe `bgra`, which outlives the call.
-    unsafe {
-        device
-            .device()
-            .CreateTexture2D(&desc, Some(&data), Some(&mut texture))
-    }
-    .unwrap();
-    texture.unwrap()
+    texture(device, size, Some(&bgra))
 }
 
 /// Silence with a quiet tone, one frame's share.

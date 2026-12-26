@@ -1178,6 +1178,7 @@ mod tests {
     use super::{
         ButtonKind, PushButton, SWAP_OUT, TRACK_H, TRACK_W, Toggle, knob_geometry, swap_alphas,
     };
+    use crate::widgets::draw;
 
     #[test]
     fn knob_geometry_matches_winui3_in_both_states() {
@@ -1260,14 +1261,6 @@ mod tests {
         }
     }
 
-    fn draw(cx: &mut VisualTestContext) {
-        cx.run_until_parked();
-        cx.update(|window, cx| {
-            window.refresh();
-            window.draw(cx).clear(cx);
-        });
-    }
-
     fn toggle(
         cx: &mut TestAppContext,
         inert: bool,
@@ -1283,19 +1276,6 @@ mod tests {
 
     fn knob_width(cx: &mut VisualTestContext) -> f32 {
         f32::from(cx.debug_bounds("sw.knob").expect("switch knob").size.width)
-    }
-
-    #[gpui::test]
-    fn toggle_press_and_click_toggle_cleanly(cx: &mut TestAppContext) {
-        let (host, cx) = toggle(cx, false);
-        let track = cx.debug_bounds("sw").expect("switch track");
-        cx.simulate_mouse_move(track.center(), None, Modifiers::default());
-        draw(cx);
-        cx.simulate_mouse_down(track.center(), MouseButton::Left, Modifiers::default());
-        draw(cx);
-        cx.simulate_mouse_up(track.center(), MouseButton::Left, Modifiers::default());
-        draw(cx);
-        assert!(cx.read(|cx| host.read(cx).checked));
     }
 
     #[gpui::test]
@@ -1349,7 +1329,7 @@ mod tests {
     }
 
     #[gpui::test]
-    fn toggle_label_is_clickable(cx: &mut TestAppContext) {
+    fn toggle_label_and_track_are_clickable(cx: &mut TestAppContext) {
         let (host, cx) = toggle(cx, false);
         let track = cx.debug_bounds("sw").expect("switch track");
         // "Off" label sits 12 px to the left of the 40 px track.
@@ -1359,6 +1339,15 @@ mod tests {
         assert!(
             cx.read(|cx| host.read(cx).checked),
             "clicking On/Off label toggles switch"
+        );
+        // The track, drawn again while it is held down.
+        cx.simulate_mouse_down(track.center(), MouseButton::Left, Modifiers::default());
+        draw(cx);
+        cx.simulate_mouse_up(track.center(), MouseButton::Left, Modifiers::default());
+        draw(cx);
+        assert!(
+            !cx.read(|cx| host.read(cx).checked),
+            "and so does the track"
         );
     }
 

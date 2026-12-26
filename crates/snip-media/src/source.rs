@@ -1241,10 +1241,7 @@ mod tests {
                 "{w}x{h}"
             );
         }
-    }
-
-    #[test]
-    fn empty_content_is_skipped() {
+        // Empty content is skipped.
         assert_eq!(place(sz(0, 600), sz(800, 600)), None);
     }
 

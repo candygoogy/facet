@@ -375,6 +375,7 @@ pub fn sweep_leftovers(folder: &Path, ended: &dyn Fn(u32) -> bool) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     /// A failed save's notice waits for the unlock, and does not go to Windows while Windows
     /// does not say whether the session is locked.
@@ -472,13 +473,7 @@ not toml = = ="
             temp_owner(&temp.file_name().unwrap_or_default().to_string_lossy()),
             Some(std::process::id())
         );
-        let dir = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/tmp/snip-video"
-        ))
-        .join(format!("sweep-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let dir = TestDir::new("sweep");
         let long_ago = std::time::SystemTime::now() - LEFTOVER_AGE * 2;
         for name in [
             "clip.mp4",
@@ -509,7 +504,6 @@ not toml = = ="
                 "~clip.mp4.33-0.facet-tmp"
             ]
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The ruling on a Save as whose window closes: it goes on however long it takes while
@@ -541,10 +535,7 @@ not toml = = ="
 
     #[test]
     fn occupied_video_temporaries_survive_a_copy() -> std::io::Result<()> {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/tmp")
-            .join(format!("copy-collision-{}", std::process::id()));
-        std::fs::create_dir_all(&dir)?;
+        let dir = TestDir::new("copy-collision");
         for name in ["clip.mp4".to_owned(), format!("{}.mp4", "v".repeat(70))] {
             let to = dir.join(name);
             let sample = save_temp_path(&to);
@@ -565,20 +556,14 @@ not toml = = ="
             assert_eq!(std::fs::read(&to)?, b"video");
             assert_eq!(std::fs::read(occupied)?, b"someone else");
         }
-        std::fs::remove_dir_all(dir)
+        Ok(())
     }
 
     /// A Save as copy cut short leaves neither its temporary nor a part
     /// of the file; one not cut writes the file whole, and nothing else.
     #[test]
     fn a_save_as_cut_short_leaves_no_temporary() {
-        let dir = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/tmp/snip-video"
-        ))
-        .join(format!("save-as-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        assert!(std::fs::create_dir_all(&dir).is_ok());
+        let dir = TestDir::new("save-as");
         let to = dir.join("Recording.mp4");
         let cut = AtomicBool::new(false);
         let mut slow = Slow {
@@ -598,6 +583,5 @@ not toml = = ="
         assert!(blocks.get() >= 2, "each block is told");
         assert_eq!(files(&dir), ["Recording.mp4"]);
         assert_eq!(std::fs::metadata(&to).map(|m| m.len()).ok(), Some(100_000));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

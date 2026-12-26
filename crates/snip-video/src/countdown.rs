@@ -434,6 +434,24 @@ mod tests {
         }
     }
 
+    /// A countdown over a small zone whose window never shows.
+    fn hidden_countdown(animate: bool) -> (Renderer, Countdown) {
+        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
+            panic!("no software renderer");
+        };
+        let zone = Rect {
+            left: 100,
+            top: 200,
+            right: 740,
+            bottom: 560,
+        };
+        let Ok(mut c) = Countdown::new(&renderer, zone, SCREEN, 100, animate) else {
+            panic!("no countdown");
+        };
+        c.layer.show_window = |_| {};
+        (renderer, c)
+    }
+
     #[test]
     fn a_cancelled_countdown_leaves_from_how_it_looked() {
         let start = Instant::now();
@@ -489,19 +507,7 @@ mod tests {
     /// ring, the dot, and the disc leaving until the window hides. Nothing shows.
     #[test]
     fn every_digit_and_the_ending_are_painted_frame_by_frame() {
-        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let zone = Rect {
-            left: 100,
-            top: 200,
-            right: 740,
-            bottom: 560,
-        };
-        let Ok(mut c) = Countdown::new(&renderer, zone, SCREEN, 100, true) else {
-            panic!("no countdown");
-        };
-        c.layer.show_window = |_| {};
+        let (_renderer, mut c) = hidden_countdown(true);
         let t0 = Instant::now();
         c.start(t0);
         let mut painted = Vec::new();
@@ -553,19 +559,7 @@ mod tests {
     /// once each, as they came in, nearly transparent.
     #[test]
     fn the_loop_keeps_framing_the_count_between_its_seconds() {
-        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let zone = Rect {
-            left: 100,
-            top: 200,
-            right: 740,
-            bottom: 560,
-        };
-        let Ok(mut c) = Countdown::new(&renderer, zone, SCREEN, 100, true) else {
-            panic!("no countdown");
-        };
-        c.layer.show_window = |_| {};
+        let (_renderer, mut c) = hidden_countdown(true);
         let t0 = Instant::now();
         c.start(t0);
         let at = |ms: u64| t0 + Duration::from_millis(ms);
@@ -611,19 +605,7 @@ mod tests {
     /// next second. Nothing shows: the window stays hidden.
     #[test]
     fn the_frame_that_shows_the_countdown_asks_for_a_paint_after_it() {
-        let Ok(renderer) = Renderer::new(snip_render::Backend::Software) else {
-            panic!("no software renderer");
-        };
-        let zone = Rect {
-            left: 100,
-            top: 200,
-            right: 740,
-            bottom: 560,
-        };
-        let Ok(mut c) = Countdown::new(&renderer, zone, SCREEN, 100, false) else {
-            panic!("no countdown");
-        };
-        c.layer.show_window = |_| {};
+        let (_renderer, mut c) = hidden_countdown(false);
         let t0 = Instant::now();
         c.start(t0);
         assert!(c.frame(t0, true, [215, 120, 0, 255]).is_ok());
@@ -690,9 +672,7 @@ mod tests {
     /// next frame.
     #[test]
     fn effects_off_ends_a_leaving_countdown_at_the_next_frame() {
-        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
-        let mut c = Countdown::new(&renderer, SCREEN, SCREEN, 100, true).unwrap();
-        c.layer.show_window = |_| {};
+        let (_renderer, mut c) = hidden_countdown(true);
         let t0 = Instant::now();
         let at = |ms| t0 + Duration::from_millis(ms);
         let accent = [215, 120, 0, 255];

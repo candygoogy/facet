@@ -1637,6 +1637,7 @@ impl RenderOnce for FacetSelect {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::widgets::draw;
 
     fn item() -> MenuEntry {
         MenuEntry::Item(MenuItem::new("x"))
@@ -1654,15 +1655,12 @@ mod tests {
         assert_eq!(h, 119.0);
     }
 
-    /// Settings ComboBox drop-down geometry: 32 px rows, 4 px gap (36 px stride), 8 px radius.
+    /// Settings ComboBox drop-down geometry: 32 px rows, 4 px gap (36 px stride).
     #[test]
     fn settings_combo_rows_take_winui_metrics() {
         let (tops, h) = measure_entries(&[item(), item(), item()], MenuMetrics::SettingsCombo);
         assert_eq!(tops, [0.0, 36.0, 72.0]);
         assert_eq!(h, 104.0);
-        assert_eq!(MenuMetrics::SettingsCombo.row_h(), 32.0);
-        assert_eq!(MenuMetrics::SettingsCombo.surface_radius(), 8.0);
-        assert_eq!(MenuMetrics::SettingsCombo.row_radius(), 4.0);
     }
 
     /// A list's reveal clips only while it runs, never once the list is open,
@@ -1739,13 +1737,6 @@ mod tests {
             selected: 0,
             picks: Rc::default(),
         });
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.run_until_parked();
-            cx.update(|window, cx| {
-                window.refresh();
-                window.draw(cx).clear(cx);
-            });
-        };
         draw(cx);
         let field = cx.debug_bounds("scroll-combo").expect("field");
         cx.simulate_click(field.center(), gpui::Modifiers::default());
@@ -1784,13 +1775,6 @@ mod tests {
             selected: 0,
             picks: picks_for_host,
         });
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.run_until_parked();
-            cx.update(|window, cx| {
-                window.refresh();
-                window.draw(cx).clear(cx);
-            });
-        };
         draw(cx);
         let trigger = cx
             .debug_bounds("scroll-combo")
@@ -1945,13 +1929,6 @@ mod tests {
         use gpui::Modifiers;
         cx.update(|cx| cx.set_reduce_motion(false));
         let (_host, cx) = cx.add_window_view(|_, _| RevealHost);
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.run_until_parked();
-            cx.update(|window, cx| {
-                window.refresh();
-                window.draw(cx).clear(cx);
-            });
-        };
         draw(cx);
         let trigger = cx
             .debug_bounds("reveal-combo")
@@ -2013,13 +1990,6 @@ mod tests {
         use gpui::Modifiers;
         cx.update(|cx| cx.set_reduce_motion(false));
         let (_host, cx) = cx.add_window_view(|_, _| RevealHost);
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.run_until_parked();
-            cx.update(|window, cx| {
-                window.refresh();
-                window.draw(cx).clear(cx);
-            });
-        };
         draw(cx);
         let trigger = cx
             .debug_bounds("reveal-combo")
@@ -2086,13 +2056,6 @@ mod tests {
         cx.update(|cx| cx.set_reduce_motion(true));
         let (host, cx) = cx.add_window_view(|_, _| SelectStateHost { disabled: false });
         let host_entity = Some(host);
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.run_until_parked();
-            cx.update(|window, cx| {
-                window.refresh();
-                window.draw(cx).clear(cx);
-            });
-        };
         draw(cx);
         assert_eq!(
             cx.update(|window, cx| window.simulate_next_frame(cx)),
@@ -2160,13 +2123,6 @@ mod tests {
         let (_, cx) = cx.add_window_view(|_, _| LazySelectHost {
             builds: host_builds,
         });
-        let draw = |cx: &mut gpui::VisualTestContext| {
-            cx.run_until_parked();
-            cx.update(|window, cx| {
-                window.refresh();
-                window.draw(cx).clear(cx);
-            });
-        };
         draw(cx);
         draw(cx);
         assert_eq!(

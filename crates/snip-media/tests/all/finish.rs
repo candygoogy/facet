@@ -4,59 +4,32 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::os::windows::fs::FileExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 use snip_geometry::Size;
 use snip_media::*;
+
+use crate::clips::Clip;
 
 const SIZE: Size = Size { w: 960, h: 540 };
 const FPS: u8 = 60;
 /// Three seconds: three key frames, ten fragments.
 const FRAMES: u64 = 180;
 
-/// A clip path in the scratch folder, deleted (with any remux temporaries) when dropped.
-struct Clip(PathBuf);
-
 impl Clip {
-    fn new(name: &str) -> Clip {
-        let dir = Path::new(concat!(env!("CARGO_TARGET_TMPDIR"), "/snip-finish"));
-        std::fs::create_dir_all(dir).unwrap();
-        let path = dir.join(format!("{name}-{}.mp4", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        Clip(path)
-    }
-
     /// A copy of `self` named `name`.
     fn copy(&self, name: &str) -> Clip {
-        let c = Clip::new(name);
+        let c = Clip::new(&format!("finish-{name}"));
         std::fs::copy(&self.0, &c.0).unwrap();
         c
-    }
-}
-
-impl Drop for Clip {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let name = self.0.file_name().unwrap().to_string_lossy().into_owned();
-        for e in std::fs::read_dir(self.0.parent().unwrap())
-            .unwrap()
-            .flatten()
-        {
-            if e.file_name()
-                .to_string_lossy()
-                .starts_with(&format!("~{name}."))
-            {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
     }
 }
 
 /// A fragmented recording of the test pattern with a sound track, as the recorder leaves it.
 fn fragmented(name: &str) -> Clip {
     let device = GraphicsDevice::new().unwrap();
-    let clip = Clip::new(name);
+    let clip = Clip::new(&format!("finish-{name}"));
     write_pattern_clip(&clip.0, SIZE, FPS, FRAMES, &device).unwrap();
     assert!(clip_is_fragmented(&clip.0).unwrap());
     clip
@@ -181,7 +154,7 @@ fn in_place_matches_the_copy() {
         assert_eq!(counter_at(&finished.0, t).unwrap(), Some(n), "frame {n}");
     }
     // Trim's stream copy (a start on a key frame) takes it.
-    let trimmed = Clip::new("match-trimmed");
+    let trimmed = Clip::new("finish-match-trimmed");
     trim(
         &finished.0,
         TrimRange {
