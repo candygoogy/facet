@@ -21,7 +21,7 @@ const LANGUAGE_SETTINGS: &str = "ms-settings:regionlanguage";
 fn languages_summary(languages: Option<&[String]>) -> SharedString {
     match languages {
         None => "Looking for installed languages\u{2026}".into(),
-        Some([]) => "No OCR languages installed".into(),
+        Some([]) => "No text recognition languages installed".into(),
         Some(list) => format!("Languages: {}", list.join(", ")).into(),
     }
 }
@@ -129,7 +129,10 @@ mod tests {
             languages_summary(None),
             "Looking for installed languages\u{2026}"
         );
-        assert_eq!(languages_summary(Some(&[])), "No OCR languages installed");
+        assert_eq!(
+            languages_summary(Some(&[])),
+            "No text recognition languages installed"
+        );
         let langs = vec!["en-GB".to_owned(), "it-IT".to_owned()];
         assert_eq!(languages_summary(Some(&langs)), "Languages: en-GB, it-IT");
     }

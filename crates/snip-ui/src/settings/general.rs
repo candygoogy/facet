@@ -107,7 +107,7 @@ fn summary_status(
     } else {
         (
             "Facet is running",
-            "Shortcuts are active",
+            "Shortcuts are on",
             GeneralState::Running,
             "running",
         )
@@ -366,7 +366,7 @@ mod tests {
             summary_status(false, true, Some(false)),
             (
                 "Facet is running",
-                "Shortcuts are active",
+                "Shortcuts are on",
                 GeneralState::Running,
                 "running"
             )

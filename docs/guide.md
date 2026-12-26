@@ -29,7 +29,7 @@ The capture goes to the clipboard and, while **Automatically save original scree
 | Setting | What it does |
 |---|---|
 | **Combined capture mode** | Select an area first, then copy, mark up, scan text or start recording it without switching modes. Off by default |
-| **Land edges on borders** | Edges snap to nearby borders while you drag. Hold Ctrl to place them by hand. Off by default |
+| **Snap to borders** | Edges snap to nearby borders while you drag. Hold Ctrl to move an edge without snapping. Off by default |
 | **Pick windows and parts with a click** | What lights up in Rectangle mode: windows and parts, windows only, or nothing |
 | **Magnifier while selecting** | Shows while Ctrl is held, by itself when you drag slowly, or never |
 

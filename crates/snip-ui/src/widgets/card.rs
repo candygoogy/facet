@@ -1526,7 +1526,7 @@ mod tests {
         cx.update(|cx| cx.set_reduce_motion(false));
         let (host, cx) = cx.add_window_view(|_, _| SwapHost {
             title: "Facet is running",
-            line: "Shortcuts are active",
+            line: "Shortcuts are on",
         });
         draw(cx);
         let frames =
@@ -1563,7 +1563,7 @@ mod tests {
         assert_eq!(frames(cx), 0, "nothing runs at rest");
 
         cx.update(|_, cx| cx.set_reduce_motion(true));
-        set(cx, "Facet is running", "Shortcuts are active");
+        set(cx, "Facet is running", "Shortcuts are on");
         assert!(cx.debug_bounds("swap-title-before").is_none());
         assert_eq!(frames(cx), 0, "without animations it changes at once");
     }
