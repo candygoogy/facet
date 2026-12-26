@@ -747,11 +747,6 @@ pub(crate) fn run(
                 let Some(sample) = last.as_ref() else {
                     break End::Early(Why::Changed);
                 };
-                if flow.phase() == Phase::Auto
-                    && let Some(m) = mover.as_mut()
-                {
-                    m.landed(sample.position, sample.extent - sample.position < 0.5);
-                }
                 let guide = sample.report.guide(crop);
                 // A picture that shows whole but blank may still be loading: it gets its
                 // time, by hand too, and is then taken as it is.
@@ -844,6 +839,13 @@ pub(crate) fn run(
                 }
                 match step {
                     Step::Accepted(offset) => {
+                        // A retry can still be part of the same wheel step. Measure
+                        // the notch only once the join confirms where it landed.
+                        if flow.phase() == Phase::Auto
+                            && let Some(m) = mover.as_mut()
+                        {
+                            m.landed(sample.position, sample.extent - sample.position < 0.5);
+                        }
                         let reach = u32::try_from(offset)
                             .unwrap_or(u32::MAX)
                             .saturating_add(height);
