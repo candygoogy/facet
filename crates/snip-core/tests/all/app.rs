@@ -1165,6 +1165,7 @@ fn the_display_is_held_on_while_a_recording_runs() {
     assert_eq!(held(), [true], "held once, through the recording");
     let clip = helper.clip(&mut app, 1);
     app.on_recording_state(snip_ipc::RecState::Finished {
+        job_id: None,
         path: clip,
         duration_ms: 1200,
         stopped: snip_ipc::StopReason::User,
@@ -1329,6 +1330,7 @@ fn settings_changed_during_a_recording_apply_after_it_ends() {
     assert_eq!(app.settings().recording.fps, 60);
     let clip = helper.clip(&mut app, 1);
     app.on_recording_state(snip_ipc::RecState::Finished {
+        job_id: None,
         path: clip.clone(),
         duration_ms: 4000,
         stopped: snip_ipc::StopReason::User,
@@ -1371,6 +1373,7 @@ fn a_clip_the_user_stopped_opens_for_review() {
         let clip = helper.clip(app, n);
         app.on_recording_state(recording(4000));
         app.on_recording_state(snip_ipc::RecState::Finished {
+            job_id: None,
             path: clip.clone(),
             duration_ms: 4000,
             stopped,
@@ -1565,6 +1568,7 @@ fn a_saved_clip_shows_the_card_whose_buttons_each_reach_the_clip() {
     std::fs::create_dir_all(&videos).unwrap();
     std::fs::write(&clip, b"clip").unwrap();
     app.on_recording_state(snip_ipc::RecState::Finished {
+        job_id: None,
         path: clip.clone(),
         duration_ms: 4000,
         stopped: snip_ipc::StopReason::User,
@@ -1683,6 +1687,7 @@ fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
     );
     std::fs::write(&clip, b"clip").unwrap();
     app.on_recording_state(snip_ipc::RecState::Finished {
+        job_id: None,
         path: clip.clone(),
         duration_ms: 4000,
         stopped: snip_ipc::StopReason::User,
@@ -1732,6 +1737,7 @@ fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
     app.on_recording_state(recording(4000));
     std::fs::write(&clip, b"clip").unwrap();
     app.on_recording_state(snip_ipc::RecState::Finished {
+        job_id: None,
         path: clip.clone(),
         duration_ms: 4000,
         stopped: snip_ipc::StopReason::EncoderFailed,
@@ -1789,6 +1795,7 @@ fn a_clip_saved_without_sound_shows_one_card_with_the_warning_and_the_actions() 
     app.on_recording_state(recording(4000));
     let clip = videos.join("Screen Recording 1.mp4");
     app.on_recording_state(snip_ipc::RecState::Finished {
+        job_id: None,
         path: clip.clone(),
         duration_ms: 4000,
         stopped: snip_ipc::StopReason::User,

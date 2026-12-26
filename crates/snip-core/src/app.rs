@@ -10054,6 +10054,7 @@ mod tests {
             app.show_preview();
             for clip in ["a.mp4", "b.mp4"] {
                 app.on_recording_state(RecState::Finished {
+                    job_id: None,
                     path: dir.join(clip),
                     duration_ms: 30_000,
                     stopped: StopReason::User,
@@ -10637,6 +10638,7 @@ mod tests {
             }
             let folder = snip_ipc::temporary_recordings_folder(&dir.join("data"));
             app.on_recording_state(RecState::Finished {
+                job_id: None,
                 path: folder.join("Screen Recording 2026-12-01 101112.mp4"),
                 duration_ms: 4000,
                 stopped: StopReason::User,

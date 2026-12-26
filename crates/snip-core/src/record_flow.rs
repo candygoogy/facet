@@ -325,7 +325,7 @@ pub(crate) struct Recorder {
     other_ended: bool,
     /// The clip told of last: a report of it once more, its answer having come too late for
     /// the helper, changes nothing.
-    told: Option<PathBuf>,
+    told: Option<(PathBuf, Option<String>)>,
     /// The temporary recordings folder of the data folder: a clip finished in it was made with auto-save off and goes on the clipboard.
     temporary: Option<PathBuf>,
     /// The note of the file [`clip_path`] made for the recording under way, for the next
@@ -683,7 +683,7 @@ impl Recorder {
         self.thumbnails += 1;
         let thumbnail_path = data_dir
             .join("notifications")
-            .join(format!("{session}-clip-{}.png", self.thumbnails));
+            .join(format!("{session}-clip-id-{}.png", self.thumbnails));
         let mut job = RecordJob {
             target,
             fps: r.fps,
@@ -836,12 +836,26 @@ impl Recorder {
     pub(crate) fn on_state(&mut self, state: RecState) -> Vec<Ending> {
         let mut shown = Vec::new();
         let mut earlier = false;
-        if let RecState::Finished { path, .. } = &state {
-            if self.told.as_ref() == Some(path) {
+        if let RecState::Finished { path, job_id, .. } = &state {
+            if let Some(id) = job_id
+                && self.taken.as_ref() == Some(path)
+                && self
+                    .thumbnail
+                    .as_deref()
+                    .and_then(snip_ipc::video::recording_id)
+                    != Some(id)
+            {
+                // A late result for the previous owner of a now reused name.
+                return shown;
+            }
+            if self.told.as_ref().is_some_and(|(last, id)| match job_id {
+                Some(_) => id == job_id,
+                None => last == path,
+            }) {
                 info!("record: that clip was told of already");
                 return shown;
             }
-            self.told = Some(path.clone());
+            self.told = Some((path.clone(), job_id.clone()));
             // Neither the clip this Core asked for nor the end of a recording it took over:
             // nothing of a job under way changes.
             earlier = self.taken.as_ref().map_or(!self.active(), |t| t != path);
@@ -875,6 +889,7 @@ impl Recorder {
                 self.phase = Phase::Live(state);
             }
             RecState::Finished {
+                job_id: _,
                 path,
                 duration_ms,
                 stopped,
@@ -1948,6 +1963,33 @@ pub(crate) mod tests {
         assert!(!r.may_record());
     }
 
+    /// The same path may be free again after the user moves the previous recording.
+    #[test]
+    fn a_reused_clip_name_gets_its_own_completion() {
+        let mut r = quiet_recorder();
+        let report = |id: &str| RecState::Finished {
+            job_id: Some(id.to_owned()),
+            path: "clip.mp4".into(),
+            duration_ms: 4000,
+            stopped: StopReason::User,
+            without_sound: false,
+            thumbnail: None,
+            opened: false,
+        };
+        for id in ["session-clip-id-1", "session-clip-id-2"] {
+            r.phase = Phase::Starting;
+            r.taken = Some("clip.mp4".into());
+            r.thumbnail = Some(format!("{id}.png").into());
+            if id == "session-clip-id-2" {
+                assert!(r.on_state(report("session-clip-id-1")).is_empty());
+                assert!(r.active());
+            }
+            assert!(!r.on_state(report(id)).is_empty());
+            assert!(!r.active());
+            assert!(r.on_state(report(id)).is_empty());
+        }
+    }
+
     /// The helper tells of a clip once more (its first report was not answered in time):
     /// nothing shows again, and a recording begun since goes on.
     #[test]
@@ -1979,6 +2021,7 @@ pub(crate) mod tests {
         );
         let _ = r.on_state(RecState::Finishing);
         let shown = r.on_state(RecState::Finished {
+            job_id: None,
             path: clip.clone(),
             duration_ms: 4000,
             stopped: StopReason::User,
@@ -2003,6 +2046,7 @@ pub(crate) mod tests {
 
     fn finished(stopped: StopReason, without_sound: bool, opened: bool) -> RecState {
         RecState::Finished {
+            job_id: None,
             path: PathBuf::from("clip.mp4"),
             duration_ms: 4000,
             stopped,
@@ -2065,6 +2109,7 @@ pub(crate) mod tests {
         let clip_path = job.out_path.clone();
         assert_eq!(
             a.recorder.on_state(RecState::Finished {
+                job_id: None,
                 path: clip_path.clone(),
                 duration_ms: 4000,
                 stopped: StopReason::User,
@@ -2079,6 +2124,7 @@ pub(crate) mod tests {
         // Without sound, warn about audio without claiming the clip was copied or saved.
         assert_eq!(
             a.recorder.on_state(RecState::Finished {
+                job_id: None,
                 path: clip_path,
                 duration_ms: 4000,
                 stopped: StopReason::User,
@@ -2561,6 +2607,7 @@ pub(crate) mod tests {
         let dir = record_path("late-earlier");
         let _ = std::fs::remove_dir_all(&dir);
         let finished = |path: &Path, thumbnail: Option<PathBuf>| RecState::Finished {
+            job_id: None,
             path: path.to_path_buf(),
             duration_ms: 3000,
             stopped: StopReason::User,
@@ -2639,6 +2686,7 @@ pub(crate) mod tests {
             let mut reports = vec![
                 RecState::Finishing,
                 RecState::Finished {
+                    job_id: None,
                     path: dir.join("saved").join("earlier.mp4"),
                     duration_ms: 3000,
                     stopped: StopReason::User,
@@ -2693,6 +2741,7 @@ pub(crate) mod tests {
         assert!(job.quiet_game);
         let clip_path = job.out_path.clone();
         let endings = a.recorder.on_state(RecState::Finished {
+            job_id: None,
             path: clip_path.clone(),
             duration_ms: 3000,
             stopped: StopReason::User,
@@ -2735,6 +2784,7 @@ pub(crate) mod tests {
         );
         let saved_path = saved_job.out_path.clone();
         let saved_endings = a.recorder.on_state(RecState::Finished {
+            job_id: None,
             path: saved_path.clone(),
             duration_ms: 3000,
             stopped: StopReason::User,

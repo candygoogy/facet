@@ -106,6 +106,15 @@ pub struct RecordJob {
     pub quiet_game: bool,
 }
 
+/// Only new Cores opt into identified completions. Their unique thumbnail name
+/// carries the session and job number even when the encoder makes no thumbnail.
+/// Old jobs and their replies keep exactly the old wire shape.
+pub fn recording_id(thumbnail: &Path) -> Option<&str> {
+    let stem = thumbnail.file_stem()?.to_str()?;
+    let (session, number) = stem.rsplit_once("-clip-id-")?;
+    (!session.is_empty() && number.parse::<u64>().is_ok()).then_some(stem)
+}
+
 fn default_true() -> bool {
     true
 }
@@ -282,6 +291,10 @@ pub enum RecState {
     Finishing,
     /// The clip is saved.
     Finished {
+        /// The unique token from a new Core's job, whether or not a thumbnail was made.
+        /// Older Cores reject unknown fields, so their jobs never send this.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        job_id: Option<String>,
         /// The clip's file.
         path: PathBuf,
         /// Its length.

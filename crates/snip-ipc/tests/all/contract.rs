@@ -383,6 +383,29 @@ fn v013_video_requests_decode_to_expected_values() {
 }
 
 #[test]
+fn recording_reports_keep_the_old_shape_unless_the_job_requested_an_id() {
+    let old = r#"{"type":"RecordingState","state":{"type":"Finished","path":"clip.mp4","duration_ms":1000,"stopped":"User","without_sound":false,"thumbnail":null,"opened":false}}"#;
+    let mut request = decode_request(old.as_bytes()).unwrap();
+    assert!(matches!(
+        request,
+        Request::RecordingState {
+            state: RecState::Finished { job_id: None, .. }
+        }
+    ));
+    check_core_frame(&encode_request(&request), old);
+    if let Request::RecordingState {
+        state: RecState::Finished { job_id, .. },
+    } = &mut request
+    {
+        *job_id = Some("session-clip-id-2".into());
+    }
+    assert_eq!(
+        decode_request(&read_one(&encode_request(&request))),
+        Ok(request)
+    );
+}
+
+#[test]
 fn v013_video_replies_decode_to_expected_values() {
     let cases: [(&str, VideoReply); 13] = [
         (r#"{"type":"Ok"}"#, VideoReply::Ok),
@@ -442,6 +465,7 @@ fn v013_video_replies_decode_to_expected_values() {
             r#"{"type":"State","state":{"type":"Finished","path":"D:\\v\\a.mp4","duration_ms":5000,"stopped":"User","without_sound":false,"thumbnail":"D:\\d\\t.png","opened":true}}"#,
             VideoReply::State {
                 state: RecState::Finished {
+                    job_id: None,
                     path: PathBuf::from(r"D:\v\a.mp4"),
                     duration_ms: 5000,
                     stopped: StopReason::User,
@@ -456,6 +480,7 @@ fn v013_video_replies_decode_to_expected_values() {
             r#"{"type":"State","state":{"type":"Finished","path":"D:\\v\\b.mp4","duration_ms":1000,"stopped":"DiskFull","without_sound":true,"thumbnail":null}}"#,
             VideoReply::State {
                 state: RecState::Finished {
+                    job_id: None,
                     path: PathBuf::from(r"D:\v\b.mp4"),
                     duration_ms: 1000,
                     stopped: StopReason::DiskFull,

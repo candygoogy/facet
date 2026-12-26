@@ -62,12 +62,33 @@ fn recording(elapsed_ms: u64) -> RecState {
 
 fn finished_state(stopped: StopReason) -> RecState {
     RecState::Finished {
+        job_id: None,
         path: PathBuf::from(r"C:\v\Screen Recording.mp4"),
         duration_ms: 4000,
         stopped,
         without_sound: false,
         thumbnail: Some(PathBuf::from(r"C:\d\notifications\t.png")),
         opened: false,
+    }
+}
+
+#[test]
+fn only_identified_jobs_return_a_token_even_without_a_thumbnail() {
+    for (name, expected) in [
+        ("s-clip-1.png", None),
+        ("s-clip-id-1.png", Some("s-clip-id-1")),
+    ] {
+        let mut job = job(false);
+        job.thumbnail_path = name.into();
+        let mut session = start(job, 0);
+        session.on(Cmd::Prepared).unwrap();
+        session.on(Cmd::Stop).unwrap();
+        let mut summary = summary();
+        summary.thumbnail = None;
+        let result = session.on(Cmd::Finished(summary)).unwrap();
+        assert!(
+            matches!(result, RecState::Finished { job_id, .. } if job_id.as_deref() == expected)
+        );
     }
 }
 
