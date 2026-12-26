@@ -10373,7 +10373,7 @@ impl State {
                 s.markup
                     .route_pointer(&s.selection, effective, PointerKind::Up, mods);
                 log_drag(s.drag.take());
-                let outcome = s.selection.on_pointer(Pointer::Up(effective));
+                let outcome = release_selection(s, effective);
                 self.reset_latches();
                 self.drag_ended();
                 self.apply(outcome);
@@ -11247,7 +11247,7 @@ impl State {
                 s.magnetic.end_drag();
                 s.markup.lost_release(p);
                 log_drag(s.drag.take());
-                let outcome = s.selection.on_pointer(Pointer::Up(p));
+                let outcome = release_selection(s, p);
                 self.reset_latches();
                 self.drag_ended();
                 self.apply(outcome);
@@ -12492,6 +12492,17 @@ fn is_modifier(vk: u16) -> bool {
     ]
     .iter()
     .any(|k| k.0 == vk)
+}
+
+/// A drag rejected on release changes the preview even though it selects nothing.
+fn release_selection(s: &mut Session, p: Point) -> Outcome {
+    let before = s.selection.revision();
+    match s.selection.on_pointer(Pointer::Up(p)) {
+        Outcome::None if s.is_snip() && !s.bar.scrolling() && s.selection.revision() != before => {
+            Outcome::Redraw
+        }
+        outcome => outcome,
+    }
 }
 
 /// Whether `p` is on the capture bar, its open menu, the toolbar, its flyout or a QR chip

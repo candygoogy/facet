@@ -2,6 +2,39 @@
 
 use super::*;
 
+fn rejected_drag(mode: Mode, release: Point) {
+    let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    show_grey(&mut overlay, &layout, mode, true);
+    settle_frames(&mut overlay);
+    let shown = |overlay: &Overlay| {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        (w.stack.bands(), w.marks.presented.clone())
+    };
+    let idle = shown(&overlay);
+    overlay.state.borrow_mut().on_down(at(200, 200));
+    overlay.state.borrow_mut().on_move(at(600, 400), true);
+    turn(&mut overlay);
+    assert!(shown(&overlay) != idle, "the preview was painted");
+    overlay.state.borrow_mut().on_up(release);
+    settle_frames(&mut overlay);
+    assert_eq!(selection_and_strip(&overlay), (None, None, false));
+    assert!(
+        shown(&overlay) == idle,
+        "the rejected drag left its preview on screen"
+    );
+}
+
+#[test]
+fn releasing_a_rectangle_back_at_the_anchor_clears_the_preview() {
+    rejected_drag(Mode::Rectangle, at(200, 200));
+}
+
+#[test]
+fn releasing_a_two_point_freeform_clears_the_preview() {
+    rejected_drag(Mode::Freeform, at(600, 400));
+}
+
 #[test]
 fn the_dim_fades_in_and_out_without_frames_of_ours() {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), true);
