@@ -1,6 +1,6 @@
-//! `cargo xtask demo [--only <take,...>] [--out <folder>] [--dir <folder>]`: builds
+//! `cargo xtask demo [--only <take,...>] [--wide] [--out <folder>] [--dir <folder>]`: builds
 //! optimised programs as `cargo xtask e2e` does and films the README's takes over the demo
-//! backdrop (`harness demo`, which documents them).
+//! backdrop: hero, record, clip, editor, settings, extractor, picker, pin and zones.
 //!
 //! It takes over the screen, the keyboard and the mouse for about ten minutes: run it only
 //! when nobody uses the PC. Any real key, click or mouse move ends it.
@@ -12,7 +12,7 @@ use crate::e2e;
 
 /// What `--help` prints.
 pub const USAGE: &str = "\
-usage: cargo xtask demo [--only <take,...>] [--out <folder>] [--dir <folder>] [--help]
+usage: cargo xtask demo [--only <take,...>] [--wide] [--out <folder>] [--dir <folder>] [--help]
 
 Films Facet at work for the README over a demo backdrop of its own that covers every
 monitor (`pattern.exe --demo`): an MP4 and a GIF (800 px wide, 24 fps, under 6 MB where
@@ -25,9 +25,13 @@ Ctrl+C. Refuses to run while Facet runs.
 Takes, in order: hero (Win+Shift+S, an arrow, Enter), record (Win+Shift+R, the Start bar,
 a short recording, the clip window), clip (trim handles, Create GIF), editor (two arrows,
 a highlight, a crop), settings (Home, into Settings and back), extractor (Win+Shift+T over
-a paragraph).
+a paragraph), picker (Win+Shift+C, sample the lake picture, copy a colour), pin (select
+the picture, Ctrl+T, drag, zoom, change opacity, Esc), zones (hover over parts of the
+notes, scroll out and back, click the chart).
 
-  --only <takes>  only these takes (comma-separated), such as `hero,extractor`
+  --only <takes>  only these takes (comma-separated), such as `hero,picker,pin,zones`
+  --wide          the website's 16:9 frame for every take, for hero, record,
+                  extractor, pin and zones
   --out <folder>  where the files go (default demo-<date> in %SNIP_DEMO_DIR%, or
                   target\\demo when it is not set); files of the same name are replaced
   --dir <folder>  scratch folder for Facet's data, deleted afterwards
@@ -51,6 +55,7 @@ pub fn parse(args: &[String]) -> Result<Options, String> {
     while let Some(flag) = it.next() {
         match flag.as_str() {
             "--help" | "-h" => o.help = true,
+            "--wide" => o.harness.push(flag.clone()),
             "--only" | "--out" | "--dir" => {
                 let value = it
                     .next()
@@ -103,11 +108,12 @@ mod tests {
                 "--dir",
                 "D:/x",
                 "--out",
-                "D:/y"
+                "D:/y",
+                "--wide"
             ])),
             Ok(Options {
                 help: false,
-                harness: args(&["--only", "hero,clip", "--out", "D:/y"]),
+                harness: args(&["--only", "hero,clip", "--out", "D:/y", "--wide"]),
                 dir: Some("D:/x".to_owned()),
             })
         );

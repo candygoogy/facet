@@ -1,5 +1,7 @@
 //! `cargo xtask demo`: scripted takes of Facet at work for the README, filmed over a demo
 //! backdrop of our own (`pattern.exe --demo`, [`backdrop`]) that covers every monitor.
+//! The takes in order are hero, record, clip, editor, settings, extractor, picker, pin
+//! and zones.
 //!
 //! What is pure lives here and is tested offline: the takes and their order, the human-like
 //! pointer paths, the crop of each take, the GIF's tries ([`gif`]) and the backdrop's
@@ -28,18 +30,27 @@ pub enum Take {
     Settings,
     /// Win+Shift+T over the paragraph: the glow, then the text-copied toast.
     Extractor,
+    /// Win+Shift+C, the magnifier over the lake, a click and the colour's swatch.
+    Picker,
+    /// Win+Shift+S, a selection pinned with Ctrl+T, dragged, zoomed and faded, then Esc.
+    Pin,
+    /// Rectangle mode: hover over the notes, scroll between levels, click the chart.
+    Zones,
 }
 
 impl Take {
     /// Every take, in the order a full run films them (the clip take follows the recording
     /// whose clip window it uses).
-    pub const ALL: [Take; 6] = [
+    pub const ALL: [Take; 9] = [
         Take::Hero,
         Take::Record,
         Take::Clip,
         Take::Editor,
         Take::Settings,
         Take::Extractor,
+        Take::Picker,
+        Take::Pin,
+        Take::Zones,
     ];
 
     /// Its name, as `--only` and the file names give it.
@@ -51,6 +62,9 @@ impl Take {
             Take::Editor => "editor",
             Take::Settings => "settings",
             Take::Extractor => "extractor",
+            Take::Picker => "picker",
+            Take::Pin => "pin",
+            Take::Zones => "zones",
         }
     }
 
@@ -66,9 +80,9 @@ impl Take {
             Take::Hero => (5.0, 10.0),
             Take::Record => (8.0, 12.0),
             Take::Clip => (5.0, 8.0),
-            Take::Editor => (6.0, 8.0),
-            Take::Settings => (4.0, 6.0),
-            Take::Extractor => (4.0, 6.0),
+            Take::Editor | Take::Pin => (6.0, 8.0),
+            Take::Settings | Take::Extractor | Take::Picker => (4.0, 6.0),
+            Take::Zones => (5.0, 7.0),
         }
     }
 }
@@ -245,17 +259,20 @@ pub fn out_folder_name(date: &str) -> String {
     format!("demo-{date}")
 }
 
-/// The settings file of a demo run: Facet's defaults but for what the takes need. Quick
-/// markup on (the hero take draws on the overlay); no auto-save, no sound; Win+Shift+R and
-/// Win+Shift+T taken; the recording without countdown, microphone or system sound, opening
-/// its clip window when stopped; every notice on the corner card; the scratch folders for
-/// screenshots and recordings.
-pub fn settings_toml(shots: &std::path::Path, recordings: &std::path::Path) -> String {
+/// The demo's settings. Only the zones take lights parts and copies on the first click.
+/// The other takes keep Quick markup on for drawing and pinning. The picker copies HEX
+/// on click. No auto-save, sound or countdown, and every notice stays on the corner card.
+pub fn settings_toml(shots: &std::path::Path, recordings: &std::path::Path, take: Take) -> String {
+    let quick_markup = take != Take::Zones;
+    let zones = if take == Take::Zones { "parts" } else { "off" };
     format!(
         "[general]\nstart_at_sign_in = false\n\
          [shortcuts]\ntake_print_screen = false\nprint_screen_full_screen = false\n\
-         take_record_key = true\ntake_text_key = true\n\
-         [screenshots]\nmode = \"rectangle\"\nquick_markup = true\nauto_save = false\n\
+         take_screenshot_key = true\ntake_record_key = true\n\
+         take_text_key = true\ntake_picker_key = true\n\
+         [screenshots]\nmode = \"rectangle\"\nquick_markup = {quick_markup}\nauto_save = false\n\
+         rectangle_zones = \"{zones}\"\nzones_hint_shown = 3\npins = true\n\
+         picker_copy_on_click = true\npicker_copy_format = \"hex\"\ncopied_toast = true\n\
          folder = '{}'\npreview_seconds = 4\nsound = false\nstart_tool = \"select\"\n\
          notification = \"card\"\n\
          [recording]\nenabled = true\nfps = 60\nsystem_sound = false\nmicrophone = false\n\
@@ -281,10 +298,14 @@ mod tests {
 
     #[test]
     fn takes_keep_the_run_order_and_refuse_unknown_names() {
-        assert_eq!(takes_from(None).unwrap(), Take::ALL.to_vec());
+        let all = takes_from(None).unwrap();
         assert_eq!(
-            takes_from(Some("extractor, hero")).unwrap(),
-            vec![Take::Hero, Take::Extractor]
+            all.iter().map(|t| t.name()).collect::<Vec<_>>().join(","),
+            "hero,record,clip,editor,settings,extractor,picker,pin,zones"
+        );
+        assert_eq!(
+            takes_from(Some("zones, pin,picker, hero,picker")).unwrap(),
+            vec![Take::Hero, Take::Picker, Take::Pin, Take::Zones]
         );
         assert!(takes_from(Some("hero,nope")).is_err());
         assert!(takes_from(Some(",")).is_err());
@@ -373,16 +394,35 @@ mod tests {
 
     #[test]
     fn the_settings_turn_on_what_the_takes_need() {
-        let t = settings_toml(
-            std::path::Path::new(r"D:\x\Screenshots"),
-            std::path::Path::new(r"D:\x\Recordings"),
-        );
-        let parsed: snip_settings::Settings = toml::from_str(&t).unwrap();
-        assert!(parsed.screenshots.quick_markup);
+        let settings = |take| {
+            let t = settings_toml(
+                std::path::Path::new(r"D:\x\Screenshots"),
+                std::path::Path::new(r"D:\x\Recordings"),
+                take,
+            );
+            toml::from_str::<snip_settings::Settings>(&t).unwrap()
+        };
+        let parsed = settings(Take::Hero);
+        assert!(parsed.shortcuts.take_screenshot_key && parsed.screenshots.quick_markup);
         assert!(!parsed.recording.countdown);
         assert!(!parsed.recording.microphone);
         assert!(parsed.shortcuts.take_record_key && parsed.shortcuts.take_text_key);
         assert!(parsed.text.enabled && parsed.text.extractor_auto_copy);
+        let picker = settings(Take::Picker);
+        assert!(picker.shortcuts.take_picker_key && picker.screenshots.picker_copy_on_click);
+        assert!(picker.screenshots.copied_toast);
+        assert_eq!(
+            picker.screenshots.picker_copy_format,
+            snip_settings::PickerCopyFormat::Hex
+        );
+        let pin = settings(Take::Pin);
+        assert!(pin.screenshots.pins && pin.screenshots.quick_markup);
+        let zones = settings(Take::Zones);
+        assert!(!zones.screenshots.quick_markup);
+        assert_eq!(
+            zones.screenshots.rectangle_zones,
+            snip_settings::RectangleZones::Parts
+        );
         assert_eq!(out_folder_name("2026-12-05"), "demo-2026-12-05");
     }
 }

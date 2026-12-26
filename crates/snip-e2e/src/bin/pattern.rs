@@ -24,8 +24,9 @@
 //! animated video pattern above it (`snip_e2e::video_pattern`: `--size WxH`, `--interval N`,
 //! `--stripe-frames N`, `--no-tone`, `--log <path>`, `--seconds N`). `--demo` paints the
 //! demo backdrop instead of the pattern (`snip_e2e::demo::backdrop`, for `cargo xtask
-//! demo`), its "Live visitors" card moving gently. Close the window, or end the process, to
-//! stop.
+//! demo`), its "Live visitors" card moving gently. With `--demo --windows`, the notes and
+//! their parts are child windows for the zones take instead of the four in a row.
+//! Close the window, or end the process, to stop.
 
 #![allow(
     clippy::unwrap_used,
@@ -313,7 +314,7 @@ fn draw_lines(dc: HDC, origin: (i32, i32), patch: &TextPatch) {
     }
 }
 
-/// Four windows owned by `owner` (so always above it), in a row across the middle of
+/// The demo's notes and their parts, or four windows owned by `owner` (so always above it), in a row across the middle of
 /// `monitor`: each 16 % of its width and 20 % of its height, 5 % apart, from 10 % in.
 /// With `zones`, one larger window instead, with a child big enough to light at high DPI.
 fn show_parts(owner: HWND, monitor: snip_geometry::Rect, zones: bool) {
@@ -330,6 +331,33 @@ fn show_parts(owner: HWND, monitor: snip_geometry::Rect, zones: bool) {
             ..Default::default()
         };
         RegisterClassW(&class);
+        if let Some((l, _)) = DEMO.with(|d| *d.borrow()) {
+            // The same pixels as the backdrop, now in real child windows. Each origin
+            // is relative to its parent, including on a desktop extending left or up.
+            let child = |parent, r: snip_geometry::Rect| {
+                CreateWindowExW(
+                    Default::default(),
+                    PART_CLASS,
+                    None,
+                    WS_CHILD | WS_VISIBLE,
+                    r.left,
+                    r.top,
+                    r.width() as i32,
+                    r.height() as i32,
+                    Some(parent),
+                    None,
+                    Some(module.into()),
+                    None,
+                )
+                .unwrap()
+            };
+            let (ox, oy) = ORIGIN.with(|o| *o.borrow());
+            let notes = child(owner, l.notes.translate(-ox, -oy));
+            for r in l.note_parts() {
+                child(notes, r.translate(-l.notes.left, -l.notes.top));
+            }
+            return;
+        }
         for k in 0..if zones { 1 } else { 4 } {
             let (x, y, width, height) = if zones {
                 (w / 4, h / 3, w / 2, h / 3)

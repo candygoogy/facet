@@ -16,7 +16,7 @@
 //! harness rec-test --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
 //!                [--out <file>] [--seconds 120] [--countdown-runs N]
 //! harness demo   --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
-//!                --out <folder> [--only <take,...>]
+//!                --out <folder> [--only <take,...>] [--wide]
 //! harness soak   --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
 //!                --out <file.csv> --active|--passive --hours N [--interval-minutes 10]
 //!                [--with-recording] [--with-ui] [--with-editor]
@@ -88,7 +88,7 @@ const USAGE: &str = "usage: harness e2e|bench|smooth|split|rec-test|soak|demo|me
                      [--tool snip|snipping-tool] [--gap-seconds N|--pause-s N] [--prefix-lead-ms N] \
                      [--grant-foreground] [--trigger keys|uri] [--scenario picker|pin] [--region full] [--only <name,...>] [--no-recorder] \
                      [--unfocused] [--seconds N] [--countdown-runs N] [--zone-settle-ms N] [--rounds N] [--rest-seconds N] [--active|--passive] [--hours N] \
-                     [--interval-minutes M] [--with-recording] [--with-ui] [--with-editor]";
+                     [--interval-minutes M] [--with-recording] [--with-ui] [--with-editor] [--wide]";
 
 /// A pixel channel may differ this much and still count as unchanged (the benchmark probe).
 const PROBE_TOLERANCE: i16 = 8;
@@ -173,6 +173,8 @@ struct Args {
     /// The pattern's main window, over every monitor, holds the foreground: every overlay
     /// opens as over a full-screen program, without the focus.
     unfocused: bool,
+    /// `demo`: every take in the website's frame.
+    wide: bool,
     /// `rec-test`: how long each recording lasts.
     seconds: u32,
     /// `rec-test --countdown-runs N`: N short recordings with the countdown, each from a cold
@@ -230,6 +232,7 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         only: Vec::new(),
         no_recorder: false,
         unfocused: false,
+        wide: false,
         seconds: rec_test::DEFAULT_SECONDS,
         countdown_runs: 0,
         zone_settle_ms: 0,
@@ -248,6 +251,10 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
         }
         if flag == "--unfocused" {
             args.unfocused = true;
+            continue;
+        }
+        if flag == "--wide" {
+            args.wide = true;
             continue;
         }
         if flag == "--grant-foreground" {

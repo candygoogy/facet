@@ -128,6 +128,23 @@ impl DemoLayout {
     fn dip(&self, v: f64) -> f64 {
         v * self.k()
     }
+
+    /// The lake, ridge, sky and sun in the photo. The ridge cuts through the magnifier's
+    /// grid, and the last point is in the part of the sun above the hills.
+    pub fn picker_path(&self) -> [(i32, i32); 4] {
+        let p = self.picture;
+        [(23, 80), (38, 50), (22, 20), (68, 34)].map(|(x, y)| {
+            (
+                p.left + (p.right - p.left) * x / 100,
+                p.top + (p.bottom - p.top) * y / 100,
+            )
+        })
+    }
+
+    /// Parts of the notes that the demo exposes as child windows for Rectangle mode.
+    pub fn note_parts(&self) -> [Rect; 3] {
+        [self.headline, self.chart, self.paragraph]
+    }
 }
 
 // ---------- Colours ----------
@@ -913,6 +930,17 @@ mod tests {
         };
         assert!(dark(l.paragraph) > 500, "{}", dark(l.paragraph));
         assert!(dark(l.headline) > 500, "{}", dark(l.headline));
+        // The picker crosses distinct colours and ends on the sun, above the ridge.
+        let pixel = |(x, y)| {
+            let i = ((y * 1920 + x) * 4) as usize;
+            &px[i..i + 3]
+        };
+        let [lake, hill, sky, sun] = l.picker_path().map(pixel);
+        assert_ne!(lake, hill);
+        assert_ne!(hill, sky);
+        let (x, y) = l.picker_path()[1];
+        assert_ne!(pixel((x, y - 5)), pixel((x, y + 5)));
+        assert_eq!(sun, [0xc9, 0xf1, 0xff]);
         // The parts sit inside the monitor, above the taskbar, and do not overlap.
         for r in [l.notes, l.photo, l.widget] {
             assert!(r.left >= m.left && r.right <= m.right && r.top >= m.top);
@@ -985,6 +1013,43 @@ mod tests {
                         &crop,
                     );
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_chart_steps_out_to_the_notes_and_back() {
+        use snip_geometry::{Point, Zone, ZoneKind, ZoneLevel, ZoneScale, ZoneTree};
+
+        for (right, bottom, scale) in [(1280, 720, 100), (3840, 2160, 150), (3840, 2160, 200)] {
+            let monitor = Rect {
+                left: 0,
+                top: 0,
+                right,
+                bottom,
+            };
+            let l = DemoLayout::new(monitor, scale);
+            let children = std::iter::once(l.notes)
+                .chain(l.note_parts())
+                .map(|rect| Zone {
+                    rect,
+                    kind: ZoneKind::Child,
+                    depth: 1,
+                    raw_depth: 1,
+                    control: 0,
+                });
+            let scale = ZoneScale::new(scale);
+            let tree = ZoneTree::at_scale(monitor, children, scale);
+            let mut level = ZoneLevel::default();
+            for part in [l.headline, l.chart] {
+                let mut chain = tree.chain(Point {
+                    x: (part.left + part.right) / 2,
+                    y: (part.top + part.bottom) / 2,
+                });
+                assert_eq!(level.build(&mut chain, scale).unwrap().rect, part);
+                assert_eq!(chain.len(), 3);
+                assert_eq!(level.wheel(&chain, 1).unwrap().rect, l.notes);
+                assert_eq!(level.wheel(&chain, -1).unwrap().rect, part);
             }
         }
     }

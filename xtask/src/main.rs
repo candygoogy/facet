@@ -53,7 +53,7 @@ const USAGE: &str = "usage: cargo xtask check | quick | licences | boundaries | 
                      [--out <file>] [--dir <folder>] | uselog [--since <date>] [--log <path>] | hidden [nextest args] | smooth [--only <name,...>] [--no-recorder] \n                     [--unfocused] [--split] [--out <file>] [--dir <folder>] [--help] \n                     | rec-test [--seconds N] [--countdown-runs N] [--out <file>] [--dir <folder>] [--help] 
                      | soak --active|--passive --hours N [--interval-minutes M] 
                      [--with-recording] [--with-ui] [--with-editor] [--out <file>] [--help] 
-                     | demo [--only <take,...>] [--out <folder>] [--dir <folder>] [--help]";
+                     | demo [--only <take,...>] [--wide] [--out <folder>] [--dir <folder>] [--help]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();

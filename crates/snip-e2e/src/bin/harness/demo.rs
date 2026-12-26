@@ -2,6 +2,8 @@
 //! (`pattern.exe --demo`), which covers every monitor from before the first key to after
 //! the last frame. Facet runs from the scratch folder with `SNIP_DEMO_SHOW_CHROME=1`, so its
 //! recording bar, border, card and toast are in the frames.
+//! The takes in order are hero, record, clip, editor, settings, extractor, picker, pin
+//! and zones. The last uses the backdrop's `--windows` child windows.
 //!
 //! Each take is driven by scripted input at a hand's pace (`snip_e2e::demo::human_path`),
 //! filmed by Desktop Duplication into an MP4 of its crop, and turned into a GIF; the stills
@@ -33,6 +35,8 @@ use super::{Args, Ctx, OVERLAY, OVERLAY_SHOWN, Proc, overlay_toolbar, record, wa
 
 /// The clip window's class (`facet-video.exe`).
 const CLIP_CLASS: &str = "FacetClipWindow";
+/// A pin's picture window, which takes the drag and the wheel.
+const PIN: &str = "snip.pin";
 /// The windows helper's program and its GPUI windows' class.
 const UI_EXE: &str = "facet-ui.exe";
 const UI_CLASS: &str = "Zed::Window";
@@ -158,6 +162,8 @@ impl Drop for InputWatch {
 /// Everything a take uses.
 struct Demo<'a> {
     ctx: &'a Ctx,
+    /// `--wide`: every take in [`Demo::wide_crop`].
+    wide: bool,
     pid: u32,
     m: Monitor,
     l: DemoLayout,
@@ -195,7 +201,7 @@ pub(super) fn demo(args: &Args) -> Result<bool, String> {
     }
     let ctx = Ctx::new(args)?;
     let snip = ctx.start_snip(args)?;
-    let result = run(&ctx, snip, &takes, &out);
+    let result = run(&ctx, snip, &takes, &out, args.wide);
     super::remove_scratch(&args.dir);
     match result {
         Ok(made) => {
@@ -213,18 +219,27 @@ pub(super) fn demo(args: &Args) -> Result<bool, String> {
     }
 }
 
-fn run(ctx: &Ctx, snip: Proc, takes: &[Take], out: &Path) -> Result<Vec<String>, String> {
+fn run(
+    ctx: &Ctx,
+    snip: Proc,
+    takes: &[Take],
+    out: &Path,
+    wide: bool,
+) -> Result<Vec<String>, String> {
     std::fs::create_dir_all(out).map_err(|e| format!("create {}: {e}", out.display()))?;
     let _watch = InputWatch::start()?;
-    let pattern = ctx.start_pattern(&["--demo"])?;
+    let pattern = ctx.start_pattern(if takes.contains(&Take::Zones) {
+        &["--demo", "--windows"]
+    } else {
+        &["--demo"]
+    })?;
     let shots = ctx.shots.clone();
     let recordings = record::recordings(ctx);
     std::fs::create_dir_all(&recordings).map_err(|e| format!("{e}"))?;
-    let settings = demo::settings_toml(&shots, &recordings);
-    ctx.apply_settings(settings)?;
     let m = ctx.primary().clone();
     let mut d = Demo {
         ctx,
+        wide,
         pid: snip.pid(),
         l: DemoLayout::new(m.bounds, m.scale_percent),
         m,
@@ -240,6 +255,12 @@ fn run(ctx: &Ctx, snip: Proc, takes: &[Take], out: &Path) -> Result<Vec<String>,
             break;
         }
         println!("demo: {}", take.name());
+        let settings = demo::settings_toml(&shots, &recordings, take);
+        let changed = *ctx.settings.borrow() != settings;
+        if changed && let Err(e) = ctx.apply_settings(settings) {
+            failed.push(format!("{}: {e}", take.name()));
+            break;
+        }
         let r = match take {
             Take::Hero => hero(&mut d),
             Take::Record => record_take(&mut d, true),
@@ -247,6 +268,9 @@ fn run(ctx: &Ctx, snip: Proc, takes: &[Take], out: &Path) -> Result<Vec<String>,
             Take::Editor => editor(&mut d),
             Take::Settings => settings_take(&mut d),
             Take::Extractor => extractor(&mut d),
+            Take::Picker => picker(&mut d),
+            Take::Pin => pin(&mut d),
+            Take::Zones => zones(&mut d),
         };
         tidy(&d);
         if let Err(e) = r {
@@ -274,12 +298,17 @@ fn run(ctx: &Ctx, snip: Proc, takes: &[Take], out: &Path) -> Result<Vec<String>,
     }
 }
 
-/// After a take: an overlay left open is closed, the clip window and Home closed, an
+/// After a take: an overlay or pin left open is closed, the clip window and Home closed, an
 /// editor minimised (it would ask to save), so the next take starts on the bare backdrop.
 fn tidy(d: &Demo) {
     if sys::any_visible(d.pid, OVERLAY) {
         sys::press_key(0x1B);
         let _ = wait::window(d.pid, OVERLAY, false, wait::LIMIT);
+    }
+    for h in sys::windows_of(d.pid, PIN) {
+        if sys::is_visible(h) {
+            sys::close_window(h);
+        }
     }
     for h in clip_windows(d.pid) {
         sys::close_window(h);
@@ -296,7 +325,9 @@ fn tidy(d: &Demo) {
         }
     }
     sys::wait_for(Duration::from_secs(3), || {
-        clip_windows(d.pid).is_empty() && !sys::any_visible(d.pid, "snip.preview")
+        clip_windows(d.pid).is_empty()
+            && !sys::any_visible(d.pid, "snip.preview")
+            && !sys::any_visible(d.pid, PIN)
     });
 }
 
@@ -356,11 +387,38 @@ impl Demo<'_> {
     /// Glides to `at` and clicks there.
     fn click(&self, at: (i32, i32)) -> Result<(), String> {
         self.glide(at)?;
+        self.click_here()
+    }
+
+    /// Clicks without moving off the pixel or the zone the wheel picked.
+    fn click_here(&self) -> Result<(), String> {
         self.pause(90)?;
         sys::left_button(true);
         std::thread::sleep(Duration::from_millis(70));
         sys::left_button(false);
         self.pause(120)
+    }
+
+    /// Clicks the pixel or lit zone under the pointer and holds on the copy toast.
+    fn click_to_copy(&self) -> Result<(), String> {
+        let before = sys::clipboard_sequence();
+        self.click_here()?;
+        wait::clipboard_change(before, wait::LIMIT)?;
+        wait::window(self.pid, "snip.toast", true, wait::LIMIT)?;
+        wait::window(self.pid, OVERLAY, false, wait::LIMIT)?;
+        self.pause(1400)
+    }
+
+    /// Turns a notched wheel at a hand's pace, checking the backdrop between notches.
+    fn scroll(&self, wheel: fn(i32) -> bool, notches: i32) -> Result<(), String> {
+        for _ in 0..notches.unsigned_abs() {
+            self.check()?;
+            if !wheel(notches.signum()) {
+                return Err("the wheel input was refused".to_owned());
+            }
+            self.pause(100)?;
+        }
+        Ok(())
     }
 
     /// Glides to the first of `points`, presses, draws through them at `speed` pixels a
@@ -410,6 +468,7 @@ impl Demo<'_> {
         steps: impl FnOnce(&mut Self) -> Result<(), String>,
     ) -> Result<(), String> {
         self.check()?;
+        let crop = if self.wide { self.wide_crop() } else { crop };
         let crop = crop_of(crop, 0, self.m.bounds).ok_or("the take's crop is off the screen")?;
         let local = crop.translate(-self.m.bounds.left, -self.m.bounds.top);
         let mp4 = self.out.join(format!("{name}.mp4"));
@@ -449,6 +508,18 @@ impl Demo<'_> {
         )?;
         self.made.push(file_name(&png));
         Ok(())
+    }
+
+    /// The website's crop: all the demo's windows in one 16:9 frame, the same for every take.
+    fn wide_crop(&self) -> Rect {
+        let left = self.l.notes.left - self.px(48.0);
+        let right = self.l.photo.right + self.px(75.0);
+        Rect {
+            left,
+            top: self.m.bounds.top,
+            right,
+            bottom: self.m.bounds.top + (right - left) * 9 / 16,
+        }
     }
 
     /// The crop round the notes window, reaching up to the top of the monitor, where the
@@ -1015,5 +1086,91 @@ fn extractor(d: &mut Demo) -> Result<(), String> {
         d.pause(200)?;
         d.still("extractor-glow", notes)?;
         d.pause(2400)
+    })
+}
+
+/// Win+Shift+C over the lake, across the hill and sky to the sun. Keep the magnifier
+/// beside the pointer and the picker bar and "Colour copied" toast at the top in shot.
+fn picker(d: &mut Demo) -> Result<(), String> {
+    let [lake, hill, sky, sun] = d.l.picker_path();
+    let mid = centre(d.m.bounds).0;
+    let crop = Rect {
+        left: (d.l.photo.left - d.px(48.0)).min(mid - d.px(220.0)),
+        top: d.m.bounds.top,
+        right: (d.l.photo.right + d.px(96.0)).max(mid + d.px(220.0)),
+        bottom: d.l.photo.bottom + d.px(180.0),
+    };
+    d.film("picker", crop, |d| {
+        d.glide(lake)?;
+        d.pause(300)?;
+        d.trigger(|| sys::press_win_shift_c(&d.ctx.clock).is_some())?;
+        d.pause(450)?;
+        for (at, hold) in [(hill, 450), (sky, 250), (sun, 350)] {
+            d.glide(at)?;
+            d.pause(hold)?;
+        }
+        d.click_to_copy()
+    })
+}
+
+/// Pin the lake picture, drag it onto the chart, zoom in and let the bars show through.
+fn pin(d: &mut Demo) -> Result<(), String> {
+    let p = d.l.picture;
+    let mid = centre(d.m.bounds).0;
+    let crop = Rect {
+        left: d.l.notes.left - d.px(48.0),
+        top: d.m.bounds.top,
+        right: (d.l.photo.right + d.px(100.0)).max(mid + d.px(220.0)),
+        bottom: d.l.notes.bottom.max(p.bottom) + d.px(64.0),
+    };
+    let scale = f64::from(d.m.scale_percent) / 100.0;
+    d.film("pin", crop, |d| {
+        d.glide(centre(p))?;
+        d.pause(300)?;
+        d.trigger(|| sys::press_win_shift_s(&d.ctx.clock).is_some())?;
+        d.pause(350)?;
+        d.draw(&[(p.left, p.top), (p.right, p.bottom)], 1200.0 * scale)?;
+        d.pause(350)?;
+        if !sys::press_ctrl(u16::from(b'T')) {
+            return Err("Ctrl+T was refused".to_owned());
+        }
+        wait::window(d.pid, PIN, true, wait::LIMIT)?;
+        d.pause(500)?;
+        let pin = sys::windows_of(d.pid, PIN)
+            .into_iter()
+            .find(|&h| sys::is_visible(h))
+            .ok_or("the pin disappeared")?;
+        let [left, top, right, bottom] = sys::window_rect(pin).ok_or("the pin has no frame")?;
+        let from = ((left + right) / 2, (top + bottom) / 2);
+        d.draw(&[from, centre(d.l.chart)], 1100.0 * scale)?;
+        d.pause(250)?;
+        d.scroll(sys::ctrl_wheel, 3)?;
+        d.pause(450)?;
+        d.scroll(sys::shift_wheel, -5)?;
+        d.pause(750)?;
+        sys::press_key(0x1B);
+        wait::window(d.pid, PIN, false, wait::LIMIT)?;
+        d.pause(400)
+    })
+}
+
+/// Rectangle mode, no button down: let the headline light, glide to the chart, scroll
+/// up to the notes and back down to the chart. Quick markup is off, so one click copies.
+fn zones(d: &mut Demo) -> Result<(), String> {
+    let (n, h) = (d.l.notes, d.l.headline);
+    d.film("zones", d.notes_crop(), |d| {
+        d.glide((n.left + d.px(80.0), n.top + d.px(60.0)))?;
+        d.pause(300)?;
+        d.trigger(|| sys::press_win_shift_s(&d.ctx.clock).is_some())?;
+        d.pause(350)?;
+        d.glide((h.left + d.px(135.0), centre(h).1))?;
+        d.pause(450)?;
+        d.glide(centre(d.l.chart))?;
+        d.pause(500)?;
+        d.scroll(sys::wheel, 1)?;
+        d.pause(750)?;
+        d.scroll(sys::wheel, -1)?;
+        d.pause(700)?;
+        d.click_to_copy()
     })
 }

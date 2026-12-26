@@ -148,19 +148,38 @@ pub fn press_win_shift_c(clock: &Qpc) -> Option<i64> {
 /// Turns the mouse wheel by `notches` (positive away from the user) with Ctrl held, one
 /// notch per input, as a notched wheel sends them. Returns when every input was taken.
 pub fn ctrl_wheel(notches: i32) -> bool {
+    wheel_with(notches, Some(VK_LCONTROL))
+}
+
+/// As [`ctrl_wheel`], with Shift held instead.
+pub fn shift_wheel(notches: i32) -> bool {
+    wheel_with(notches, Some(VK_LSHIFT))
+}
+
+/// As [`ctrl_wheel`], without a modifier.
+pub fn wheel(notches: i32) -> bool {
+    wheel_with(notches, None)
+}
+
+fn wheel_with(notches: i32, modifier: Option<VIRTUAL_KEY>) -> bool {
     let step = if notches < 0 { -120 } else { 120 };
-    let mut inputs = vec![key(VK_LCONTROL.0, false)];
-    inputs.extend((0..notches.unsigned_abs()).map(|_| wheel(step)));
-    inputs.push(key(VK_LCONTROL.0, true));
+    let mut inputs = Vec::with_capacity(notches.unsigned_abs() as usize + 2);
+    if let Some(vk) = modifier {
+        inputs.push(key(vk.0, false));
+    }
+    inputs.extend((0..notches.unsigned_abs()).map(|_| wheel_notch(step)));
+    if let Some(vk) = modifier {
+        inputs.push(key(vk.0, true));
+    }
     send(&inputs)
 }
 
 /// One notch towards a larger zone.
 pub fn wheel_up() -> bool {
-    send(&[wheel(120)])
+    send(&[wheel_notch(120)])
 }
 
-fn wheel(delta: i32) -> INPUT {
+fn wheel_notch(delta: i32) -> INPUT {
     INPUT {
         r#type: INPUT_MOUSE,
         Anonymous: INPUT_0 {
