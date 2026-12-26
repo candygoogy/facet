@@ -219,8 +219,6 @@ impl Renderer {
     }
 }
 
-/// Creates a premultiplied-BGRA virtual surface of `size` on `layers.device`, binds it as
-/// the content of every visual in `visuals`, and wraps it in a [`Target`].
 impl SelectionLine {
     /// Paints any of the selection line's template surfaces whose look changed for `view` at
     /// `scale_percent`, `dim`, `dark` and `monitor_size`. Unchanged surfaces do nothing (so

@@ -482,8 +482,6 @@ impl Look {
     }
 }
 
-/// Whether the toolbar button `id` opens a flyout (a second click on the chosen tool):
-/// it shows a small chevron at its bottom right, on both bars.
 /// Whether `id`'s button carries a drop-down chevron, which dips while it is pressed
 /// ([`super::motion::DIP_DIP`]).
 pub(crate) fn has_chevron(id: ControlId) -> bool {
@@ -499,6 +497,8 @@ pub(crate) fn has_chevron(id: ControlId) -> bool {
         )
 }
 
+/// Whether the toolbar button `id` opens a flyout (a second click on the chosen tool):
+/// it shows a small chevron at its bottom right, on both bars.
 pub(crate) fn has_flyout(id: ControlId) -> bool {
     matches!(
         id,
