@@ -13,10 +13,6 @@ use std::path::{Path, PathBuf};
 
 use crate::e2e;
 
-/// The scratch folder for Facet's data and the clips, inside the workspace's `target`
-/// folder; deleted afterwards.
-pub const DEFAULT_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), r"\..\target\snip-video");
-
 /// What `--help` prints.
 pub const USAGE: &str = "\
 usage: cargo xtask rec-test [--seconds N] [--countdown-runs N] [--out <file>] [--dir <folder>]
@@ -40,7 +36,7 @@ and mouse; refuses to run while a facet.exe runs. Clips are deleted afterwards.
   --out <file>    the results (default stage-5-rec-<yyyymmdd-hhmm>.txt in
                   %SNIP_RESULTS_DIR%, or target\\results when it is not set)
   --dir <folder>  scratch folder for Facet's data and the clips, deleted afterwards
-                  (default target\\snip-video)";
+                  (default target\\snip-e2e-rec)";
 
 /// What the command line asks for.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -92,7 +88,9 @@ pub fn rec_test(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), St
         println!("{USAGE}");
         return Ok(());
     }
-    let dir = PathBuf::from(o.dir.as_deref().unwrap_or(DEFAULT_DIR));
+    let dir = o
+        .dir
+        .map_or_else(|| e2e::default_dir("-rec"), PathBuf::from);
     let programs = e2e::build(cargo, root, true)?;
     let extra: Vec<OsString> = o.harness.into_iter().map(OsString::from).collect();
     e2e::run_harness(&programs, "rec-test", &dir, &extra)

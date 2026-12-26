@@ -162,7 +162,6 @@ fn light_mode_record_bar_keeps_blend_alpha_alongside_media_converter_and_encoder
             focus: None,
             motion: &Motion::SETTLED,
             animate: true,
-            handover: None,
             mic_level: 0.0,
             dot_layer: false,
         };

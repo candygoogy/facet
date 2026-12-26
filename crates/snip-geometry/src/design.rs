@@ -196,8 +196,4 @@ pub mod motion {
     /// message changing shape, a segment's thumb, the navigation's pill, the record bar's
     /// slot, the editor's zoom, the delay dial), over the durations each has.
     pub const GLIDE: [f32; 4] = POINT;
-    /// Purpose alias for [`DECELERATE`]: menus and toasts appearing.
-    pub const APPEAR: [f32; 4] = DECELERATE;
-    /// Purpose alias for [`ACCELERATE`]: slides and reveals leaving.
-    pub const LEAVE: [f32; 4] = ACCELERATE;
 }

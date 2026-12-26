@@ -1934,8 +1934,7 @@ impl App {
     }
 
     /// Makes the record bar, hidden, unless it is made already (or suppressed in quiet game
-    /// mode): at the Start, where the Start bar was ([`ControlBar::take_over`]); should that
-    /// fail, again once the recorder is ready, so the window is not made at time 0 and its
+    /// mode): at the Start; should that fail, again once the recorder is ready, so the window is not made at time 0 and its
     /// entrance starts on its first frame.
     fn bar_ready(&mut self) {
         if self.quiet_game() || self.bar.is_some() {

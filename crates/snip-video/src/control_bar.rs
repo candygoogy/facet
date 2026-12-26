@@ -1,12 +1,12 @@
 //! The record bar ("Recording toolbar") while a recording runs: the record controls' bar
 //! ([`record_bar`]) in a transient window of the kit, so Windows gives it its material, its
-//! rounded corners, its border and its shadow, as the capture bar has them. At the Start it
-//! takes the overlay's Start bar's place, looking as it did, and turns into the record bar
-//! in one change of windows ([`ControlBar::take_over`]). Otherwise it enters and
+//! rounded corners, its border and its shadow, as the capture bar has them. At the Start the
+//! overlay's bar turns into this one's shape and this one fades in over it, in place
+//! ([`ControlBar::enter_counting_after`]). Otherwise it enters and
 //! leaves with the bars' popup motion (a fade over 83 ms and an 8 DIP slide from
 //! the zone's side over 367 ms; out over 167 ms), moving the window, never repainting for
-//! it. Its front slot is fitted to what it shows; when that needs another width (from the
-//! Start bar's, at a pause or resume, at 10:00, 1:00:00 and 10:00:00), a window that shows
+//! it. Its front slot is fitted to what it shows; when that needs another width (at a
+//! pause or resume, at 10:00, 1:00:00 and 10:00:00), a window that shows
 //! is never resized: a second window, laid out at the new width with the same right edge,
 //! shows under it and the first fades out on top ([`crate::bar_swap`]),
 //! so Stop never moves. It is never in the video, and never takes the focus on its own: a
@@ -28,17 +28,15 @@
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 
-use snip_geometry::video::even_size;
 use snip_geometry::{Point, Rect};
 use snip_ipc::MicState;
 use snip_media::audio::{AudioSourceState, Silent};
 use snip_render::window::transient::{self, Frame, Host, Placement};
 use snip_render::{
-    Appear, BAR, Backdrop, Bar, BarAnimations, ControlId, ControlState, Handover, MicMeter,
-    Presence, RecMic, RecordBarState, RecordBarView, Renderer, StartBarState, Surface, TIP,
-    TOOLBAR_SLIDE_DIP, Tooltip, decelerate, paint_record_bar, paint_tooltip_with,
-    paused_word_share, record_bar_with_slot, record_dot, record_slot_px, slot_fit_key, start_bar,
-    start_slot_px, time_slot_repaint_ms, tooltip_for,
+    Appear, BAR, Backdrop, Bar, BarAnimations, ControlId, ControlState, MicMeter, Presence, RecMic,
+    RecordBarState, RecordBarView, Renderer, Surface, TIP, TOOLBAR_SLIDE_DIP, Tooltip, decelerate,
+    paint_record_bar, paint_tooltip_with, paused_word_share, record_bar_with_slot, record_dot,
+    record_slot_px, slot_fit_key, time_slot_repaint_ms, tooltip_for,
 };
 use snip_win::{WinError, announce};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -565,10 +563,6 @@ pub struct ControlBar {
     show_window: fn(HWND, Option<HWND>),
     /// The recording counts down: Pause is greyed and the dot does not pulse yet.
     counting: bool,
-    /// The Start bar this bar took the place of ([`ControlBar::take_over`]), placed as this
-    /// one in the window's coordinates, and what it shows: the first window looks like it
-    /// until the bar changes windows for the time's width; `None` from then.
-    handover: Option<(Bar, StartBarState)>,
     /// The front slot's width the bar is laid out at, in pixels; the width fitted to the
     /// time, and the time's [`slot_fit_key`] it was fitted for.
     slot_px: i32,
@@ -621,11 +615,9 @@ impl ControlBar {
         let slot_px = record_slot_px(state.elapsed_ms, state.paused, scale_percent);
         let placed_bar = record_bar_with_slot(zone, area, scale_percent, &state, slot_px);
         let rect = placed_bar.rect;
-        // Made as wide as the Start bar or the widest time, whichever is wider, so its
-        // buffers hold every width the bar takes.
-        let start = start_slot_px(even_size(zone.size()), scale_percent);
+        // Made as wide as the widest time, so its buffers hold every width the bar takes.
         let widest = record_slot_px(WIDEST_MS, true, scale_percent);
-        let px = start.max(slot_px).max(widest);
+        let px = slot_px.max(widest);
         let wide = record_bar_with_slot(zone, area, scale_percent, &state, px).rect;
         let mut host = Host::new(renderer, CLASS, NAME, Some(bar_proc), wide, false)?;
         let surface = host.place(rect, 0.0, NAME, look.dark)?;
@@ -688,7 +680,6 @@ impl ControlBar {
             told: None,
             show_window: show_bar,
             counting: false,
-            handover: None,
             slot_px,
             fit_px: slot_px,
             slot_key: slot_fit_key(state.elapsed_ms, state.paused),
@@ -697,23 +688,6 @@ impl ControlBar {
             deferred: 0,
             dot_layer: true,
         })
-    }
-
-    /// It shows at once where the overlay's Start bar was, looking as it did (`start`), in
-    /// the same place and at its width: its window shows the Start bar, still. As soon as
-    /// that is on screen, the bar changes windows ([`ControlBar::frame`]): the record bar at
-    /// the time's width, the right edge and Stop where Start was, shows under it and the
-    /// Start bar fades out on top, so the Start bar turns into the record bar in one change,
-    /// nothing moving after it. The recording counts down meanwhile
-    /// ([`ControlBar::set_counting`]); [`ControlBar::show`] at time 0 starts the clock.
-    pub fn take_over(&mut self, start: StartBarState, now: Instant) {
-        self.presence = Presence::shown_at_once(BAR, self.animate);
-        self.since = now;
-        self.changed = false;
-        self.handover = Some((self.start_bar(&start), start));
-        self.slot_px = start_slot_px(start.size, self.scale_percent);
-        self.counting = true;
-        self.layout(now);
     }
 
     /// Enters directly as the counting-down record bar (combined capture mode, where the
@@ -787,12 +761,6 @@ impl ControlBar {
         }
     }
 
-    /// The Start bar `start` where this bar is, in the window's coordinates.
-    fn start_bar(&self, start: &StartBarState) -> Bar {
-        let placed = start_bar(self.zone, self.area, self.scale_percent, start);
-        placed.translate(-self.origin.x, -self.origin.y)
-    }
-
     /// Whether the recording counts down (Pause greyed, the dot still) from `now`.
     pub fn set_counting(&mut self, counting: bool, now: Instant) {
         if counting != self.counting {
@@ -854,8 +822,7 @@ impl ControlBar {
         !self.broken && self.device == renderer.device().as_raw() as usize
     }
 
-    /// It enters from `now` (unless it is in already: [`ControlBar::take_over`], or a
-    /// morph-aligned reveal is already in flight); the recording's clock for the dot starts
+    /// It enters from `now` (unless a morph-aligned reveal is already in flight); the recording's clock for the dot starts
     /// now, the countdown being over.
     pub fn show(&mut self, now: Instant) {
         self.since = now;
@@ -1047,7 +1014,7 @@ impl ControlBar {
     /// changes windows on its next frame ([`ControlBar::frame`]).
     fn layout(&mut self, now: Instant) {
         self.fit_slot(false);
-        if !self.shown && self.handover.is_none() {
+        if !self.shown {
             self.slot_px = self.wanted_px();
         }
         let rect = self.relay(self.slot_px);
@@ -1092,8 +1059,6 @@ impl ControlBar {
                 rect: self.wide,
             });
         }
-        // The new window is the record bar: the Start bar stays, still, in the old one.
-        self.handover = None;
         let px = self.wanted_px();
         let rect = self.relay(px);
         let dark = self.dark;
@@ -1241,12 +1206,6 @@ impl ControlBar {
             x: rect.left,
             y: rect.top,
         };
-        if let Some((_, start)) = self.handover {
-            let fresh = self.start_bar(&start);
-            if let Some((bar, _)) = &mut self.handover {
-                *bar = fresh;
-            }
-        }
         rect
     }
 
@@ -1601,7 +1560,7 @@ impl ControlBar {
             self.morph_reveal =
                 (self.animate && fade).then_some(MorphReveal::Fading { since: now });
         }
-        let handover_alpha = match self.morph_reveal {
+        let reveal_alpha = match self.morph_reveal {
             Some(MorphReveal::Fading { since }) => {
                 let elapsed = now.saturating_duration_since(since).as_secs_f32() * 1000.0;
                 if elapsed >= MORPH_HANDOVER_MS || !self.animate {
@@ -1627,16 +1586,13 @@ impl ControlBar {
             at(here, self.here.shown()),
         ) else {
             self.end_swap();
-            // Gone or away before it turned: the Start bar is no longer on screen to turn
-            // from, so it comes back as the record bar.
-            self.handover = None;
             self.front().host.hide();
             self.shown = false;
             self.tip = None;
             self.tip_stale = false;
             return Ok(());
         };
-        let (opacity, slide) = (opacity * here_opacity * handover_alpha, slide * here_slide);
+        let (opacity, slide) = (opacity * here_opacity * reveal_alpha, slide * here_slide);
         let at_rest = appear.is_none() && here.is_none() && self.morph_reveal.is_none();
         // The time may have gained a digit.
         self.fit_slot(false);
@@ -1644,7 +1600,7 @@ impl ControlBar {
             // The bar enters, leaves or goes away: one window moves and fades.
             self.end_swap();
         }
-        if !self.shown && self.handover.is_none() && self.reshape_wanted() {
+        if !self.shown && self.reshape_wanted() {
             // Not on screen yet: the window takes the new size at once.
             self.layout(now);
         }
@@ -1668,7 +1624,7 @@ impl ControlBar {
             self.stale = false;
             self.anims.update(&self.bar, None, now);
             let _ = self.paint(now, since_ms)?;
-        } else if self.anims.running(now) || self.blended || self.handover.is_some() {
+        } else if self.anims.running(now) || self.blended {
             let _ = self.paint(now, since_ms)?;
         } else {
             let slot = now >= self.slot_due;
@@ -1742,11 +1698,6 @@ impl ControlBar {
         self.deferred = 0;
 
         let motion = self.anims.motion(now);
-        // The first window looks like the Start bar until the change of windows.
-        let handover = self
-            .handover
-            .as_ref()
-            .map(|(start, _)| Handover { start, share: 0.0 });
         let mut view = RecordBarView {
             bar: &self.bar,
             state: &self.state,
@@ -1760,7 +1711,6 @@ impl ControlBar {
             motion: &motion,
             // Nothing pulses before the recording begins.
             animate: self.animate && !self.counting,
-            handover,
             mic_level: self.meter.reach(now, self.animate),
             dot_layer: false,
         };
@@ -2083,81 +2033,47 @@ mod tests {
         assert_eq!(bar.next_due(), Some(at(2_000)), "\"Paused\" takes its turn");
     }
 
-    /// Taking over from the Start bar at the Start: in its place at once, no entrance, Pause
-    /// greyed while the recording counts down. Its window shows the Start bar, still, until
-    /// it has been painted on screen; then one change of windows turns it into the record
-    /// bar at the time's width, Stop where Start was; nothing moves after. Time 0 makes
-    /// Pause usable. Nothing shows.
+    /// Pause is greyed while the recording counts down and usable from time 0. When the time
+    /// or "Paused" needs another width the bar changes windows: the right edge and Stop stay
+    /// where they were and no window changes size. Nothing shows.
     #[test]
-    fn it_takes_over_from_the_start_bar_in_place() {
+    fn a_new_width_changes_windows_and_stop_stays() {
         let renderer = software_renderer();
         let state = bar_state(0, RecMic::Off);
         let mut bar = hidden_bar(&renderer, ZONE, state, DARK);
-        let start = StartBarState {
-            size: snip_geometry::Size { w: 1280, h: 720 },
-            system_sound: true,
-            mic: RecMic::Off,
-        };
         let t0 = Instant::now();
-        bar.take_over(start, t0);
-        assert!(bar.entered());
-        let placed = start_bar(ZONE, AREA, 100, &start).rect;
-        assert_eq!((bar.origin.x, bar.origin.y), (placed.left, placed.top));
-        let pause = |b: &ControlBar| {
-            b.bar
-                .controls
-                .iter()
-                .find(|c| c.id == ControlId::RecPause)
-                .map(|c| c.state)
+        let on_screen = |b: &ControlBar| b.bar.rect.translate(b.origin.x, b.origin.y);
+        let cell = |b: &ControlBar, id| {
+            let c = b.bar.controls.iter().find(|c| c.id == id).unwrap();
+            (c.rect.translate(b.origin.x, b.origin.y), c.state)
         };
-        assert_eq!(pause(&bar), Some(ControlState::Disabled));
-        // Its first frame on screen, then the whole paint once it shows: the Start bar.
-        for ms in [0, 4] {
+        bar.enter_counting(t0);
+        assert!(bar.entered());
+        assert_eq!(
+            cell(&bar, ControlId::RecPause).1,
+            ControlState::Disabled,
+            "counting down"
+        );
+        for ms in [0, 4, 200, 400] {
             let at = t0 + Duration::from_millis(ms);
             assert!(bar.frame(&renderer, at, 0, 0.0).is_ok());
-            assert!(
-                bar.shown && bar.handover.is_some(),
-                "the Start bar at {ms} ms"
-            );
-            assert!(bar.swap.still());
         }
-        // Then straight into the change of windows for the time's narrower slot: the
-        // spare, laid out as the record bar with the right edge and Stop where the Start
-        // bar had them, shows under the first, which stays the Start bar, then lets the
-        // pointer through, fades out on top and hides. No window changes size.
-        let on_screen = |b: &ControlBar| b.bar.rect.translate(b.origin.x, b.origin.y);
-        let cell = |b: &Bar, id| b.controls.iter().find(|c| c.id == id).map(|c| c.rect);
-        let start_bar = start_bar(ZONE, AREA, 100, &start);
-        let start_cell = cell(&start_bar, ControlId::RecStart);
-        assert_eq!(on_screen(&bar), placed);
+        assert!(!bar.needs_frame(t0 + Duration::from_millis(401)));
         assert_eq!((bar.wins.len(), bar.swap.front()), (1, 0));
         let fitted = record_bar(ZONE, AREA, 100, &state).rect;
-        let t = t0 + Duration::from_millis(8);
-        assert!(bar.needs_frame(t));
-        let old = swap_through(&mut bar, &renderer, t, 0);
-        assert_eq!((old, bar.swap.front()), (0, 1));
-        assert!(bar.handover.is_none(), "the new window is the record bar");
         assert_eq!(on_screen(&bar), fitted);
-        assert_eq!(bar.wins[1].rect, fitted);
-        assert_eq!(bar.wins[0].rect, placed, "the first window kept its size");
-        assert_eq!(fitted.right, placed.right);
-        assert!(fitted.width() < placed.width());
-        let stop =
-            cell(&bar.bar, ControlId::RecStop).map(|r| r.translate(bar.origin.x, bar.origin.y));
-        assert_eq!(stop, start_cell);
-        let quiet = t + Duration::from_millis(400);
-        assert!(bar.frame(&renderer, quiet, 0, 0.0).is_ok());
-        assert!(!bar.needs_frame(quiet + Duration::from_millis(1)));
+        let stop = cell(&bar, ControlId::RecStop).0;
         bar.show(t0 + Duration::from_secs(3));
-        assert_eq!(pause(&bar), Some(ControlState::Normal));
+        assert_eq!(cell(&bar, ControlId::RecPause).1, ControlState::Normal);
         // At 10:00 the time gains a digit: the other window takes the wider bar, the right
         // edge kept.
         let t1 = t0 + Duration::from_secs(4);
-        assert_eq!(swap_through(&mut bar, &renderer, t1, 600_000), 1);
+        assert_eq!(swap_through(&mut bar, &renderer, t1, 600_000), 0);
         let wider = on_screen(&bar);
         assert!(wider.width() > fitted.width(), "{wider:?}");
-        assert_eq!(wider.right, placed.right);
-        assert_eq!((bar.wins[0].rect, bar.wins[1].rect), (wider, fitted));
+        assert_eq!(wider.right, fitted.right);
+        assert_eq!(cell(&bar, ControlId::RecStop).0, stop);
+        assert_eq!((bar.wins[0].rect, bar.wins[1].rect), (fitted, wider));
         // A pause makes it wider still, to fit "Paused"; the resume brings it back.
         let t2 = t1 + Duration::from_secs(1);
         let paused = RecordBarState {
@@ -2166,10 +2082,11 @@ mod tests {
             ..state
         };
         bar.set_state(paused, t2);
-        assert_eq!(swap_through(&mut bar, &renderer, t2, 600_000), 0);
+        assert_eq!(swap_through(&mut bar, &renderer, t2, 600_000), 1);
         let paused_at = on_screen(&bar);
         assert!(paused_at.width() > wider.width(), "{paused_at:?}");
-        assert_eq!(paused_at.right, placed.right);
+        assert_eq!(paused_at.right, fitted.right);
+        assert_eq!(cell(&bar, ControlId::RecStop).0, stop);
         let t3 = t2 + Duration::from_secs(1);
         bar.set_state(
             RecordBarState {
@@ -2178,7 +2095,7 @@ mod tests {
             },
             t3,
         );
-        assert_eq!(swap_through(&mut bar, &renderer, t3, 600_000), 1);
+        assert_eq!(swap_through(&mut bar, &renderer, t3, 600_000), 0);
         assert_eq!(on_screen(&bar), wider);
     }
 

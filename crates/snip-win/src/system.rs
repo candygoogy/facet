@@ -2806,11 +2806,6 @@ impl TestForegroundHelper {
         self.pool.enqueue(ForegroundHelperJob::Take(req))
     }
 
-    /// Enqueues a [`RestoreForegroundRequest`] onto this test helper pool.
-    pub fn enqueue_restore(&self, req: RestoreForegroundRequest) -> bool {
-        self.pool.enqueue(ForegroundHelperJob::Restore(req))
-    }
-
     /// Active worker generation (increments whenever a stalled worker is replaced).
     pub fn active_epoch(&self) -> u64 {
         crate::lock(&self.pool.shared.state).active_epoch
