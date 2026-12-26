@@ -3,6 +3,18 @@
 use super::*;
 use snip_render::MarksSet;
 
+/// Keep the graphics device across a table of cases. Each gets its own hidden windows,
+/// foreground jobs and session, even after a case that cancels a pending job.
+fn overlay_cases(bounds: Rect) -> impl Fn(bool) -> (Overlay, Layout) {
+    let layout = single_monitor(bounds);
+    let renderer = Rc::new(Renderer::new(Backend::Hardware).unwrap());
+    move |animations| {
+        let overlay = Overlay::prepare_on(&layout, Rc::clone(&renderer)).unwrap();
+        hide_from_the_desktop(&mut overlay.state.borrow_mut(), animations);
+        (overlay, layout.clone())
+    }
+}
+
 /// Review A: the warm-up only makes a show's queries: no window is shown, placed or
 /// cloaked (a warm show broke other programs' pop-ups), and a capture shows as usual
 /// afterwards.
@@ -2202,24 +2214,11 @@ fn unfocused_watch_revalidates_full_screen_when_game_goes_windowed_on_same_hwnd(
     settle_frames(&mut overlay);
 }
 
-#[test]
-fn shell_dismissal_finishes_immediately_when_start_closes_back_to_game() {
-    const SHELL_HWND: isize = 0x500;
-    thread_local! {
-        static FG: Cell<isize> = const { Cell::new(0) };
-    }
-    let bounds = rect(0, 0, 640, 360);
-    let (mut overlay, layout) = hidden_overlay(bounds, true);
-    let activations: Rc<RefCell<Vec<Activation>>> = Rc::new(RefCell::new(Vec::new()));
-    let log = Rc::clone(&activations);
-    overlay.set_on_activation_change(move |a| log.borrow_mut().push(a));
-    {
-        let mut state = overlay.state.borrow_mut();
-        state.foreground = || FG.get();
-        state.full_screen_check = || (FG.get() == GAME).then_some(GAME);
-    }
-    FG.set(SHELL_HWND);
-    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
+const SHELL_HWND: isize = 0x500;
+
+/// Start has just disappeared, with the shell timer still running.
+fn dismissing_start(overlay: &mut Overlay, layout: &Layout) -> HWND {
+    show_grey_rectangle(overlay, layout, false, Activation::Unfocused);
     let target = overlay.state.borrow().windows[0].hwnd;
     {
         let mut state = overlay.state.borrow_mut();
@@ -2238,6 +2237,26 @@ fn shell_dismissal_finishes_immediately_when_start_closes_back_to_game() {
             gone: Some(Instant::now() - Duration::from_millis(10)),
         });
     }
+    target
+}
+
+#[test]
+fn shell_dismissal_finishes_immediately_when_start_closes_back_to_game() {
+    thread_local! {
+        static FG: Cell<isize> = const { Cell::new(0) };
+    }
+    let bounds = rect(0, 0, 640, 360);
+    let (mut overlay, layout) = hidden_overlay(bounds, true);
+    let activations: Rc<RefCell<Vec<Activation>>> = Rc::new(RefCell::new(Vec::new()));
+    let log = Rc::clone(&activations);
+    overlay.set_on_activation_change(move |a| log.borrow_mut().push(a));
+    {
+        let mut state = overlay.state.borrow_mut();
+        state.foreground = || FG.get();
+        state.full_screen_check = || (FG.get() == GAME).then_some(GAME);
+    }
+    FG.set(SHELL_HWND);
+    let target = dismissing_start(&mut overlay, &layout);
 
     // Start closes back to Deadlock (a full-screen game).
     FG.set(GAME);
@@ -2448,12 +2467,7 @@ fn desktop_open_reuses_app_full_screen_check_and_shares_refresh_rate_lookup() {
     settle_frames(&mut overlay);
 }
 
-/// Real 2-monitor caller test for `paint::window_on_game_output`: during an unfocused drag
-/// spanning a 240 Hz full-screen game monitor and a 60 Hz secondary monitor, an input move
-/// after an idle gap uses an immediate present (`SyncInterval = 0`) ONLY on the game output
-/// while the secondary monitor stays display-paced.
-#[test]
-fn mixed_output_drag_uses_immediate_present_only_on_game_output() {
+fn game_and_side_monitor() -> (Overlay, Layout) {
     let mon_game = rect(0, 0, 640, 360);
     let mon_side = rect(640, 0, 1280, 360);
     let layout = Layout::new(vec![
@@ -2474,6 +2488,16 @@ fn mixed_output_drag_uses_immediate_present_only_on_game_output() {
     let (mut overlay, layout) = hidden_overlay_on(layout, false);
     overlay.state.borrow_mut().foreground = || GAME;
     overlay.set_full_screen_game(Some(Some(mon_game)));
+    (overlay, layout)
+}
+
+/// Real 2-monitor caller test for `paint::window_on_game_output`: during an unfocused drag
+/// spanning a 240 Hz full-screen game monitor and a 60 Hz secondary monitor, an input move
+/// after an idle gap uses an immediate present (`SyncInterval = 0`) ONLY on the game output
+/// while the secondary monitor stays display-paced.
+#[test]
+fn mixed_output_drag_uses_immediate_present_only_on_game_output() {
+    let (mut overlay, layout) = game_and_side_monitor();
     let frozen = grey_frozen(&mut overlay, &layout);
     overlay
         .show_with(
@@ -2560,26 +2584,7 @@ fn mixed_output_drag_uses_immediate_present_only_on_game_output() {
 /// - Focused game output -> keeps vblank spin-wait (`true`).
 #[test]
 fn wait_past_vblank_skips_spin_only_on_unfocused_game_output() {
-    let mon_game = rect(0, 0, 640, 360);
-    let mon_side = rect(640, 0, 1280, 360);
-    let layout = Layout::new(vec![
-        Monitor {
-            id: MonitorId(1),
-            bounds: mon_game,
-            scale_percent: 100,
-            hdr: false,
-        },
-        Monitor {
-            id: MonitorId(2),
-            bounds: mon_side,
-            scale_percent: 100,
-            hdr: false,
-        },
-    ])
-    .unwrap();
-    let (mut overlay, layout) = hidden_overlay_on(layout, false);
-    overlay.state.borrow_mut().foreground = || GAME;
-    overlay.set_full_screen_game(Some(Some(mon_game)));
+    let (mut overlay, layout) = game_and_side_monitor();
     show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
     settle_frames(&mut overlay);
     overlay.state.borrow_mut().on_down(at(100, 100));
@@ -2999,7 +3004,6 @@ fn esc_accepted_after_promotion_and_owned_show_timeout_releases_clip_and_null_fg
 /// and exit restores never call synchronous `SetForegroundWindow` on the UI thread.
 #[test]
 fn shell_dismissal_back_to_game_adopts_game_restore_policy_for_promote_and_close() {
-    const SHELL_HWND: isize = 0x500;
     thread_local! {
         static FG: Cell<isize> = const { Cell::new(0) };
         static SYNC_RESTORES: Cell<usize> = const { Cell::new(0) };
@@ -3027,25 +3031,7 @@ fn shell_dismissal_back_to_game_adopts_game_restore_policy_for_promote_and_close
     HELPER_RESTORES.with(|q| q.borrow_mut().clear());
     HELPER_TAKES.with(|q| q.borrow_mut().clear());
 
-    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
-    let target = overlay.state.borrow().windows[0].hwnd;
-    {
-        let mut state = overlay.state.borrow_mut();
-        let s = state.session.as_mut().unwrap();
-        s.shown_over = SHELL_HWND;
-        s.stage = Stage::Before;
-        s.post_show_pending = true;
-        s.shell = ShellCheck::Running(ShellDismiss {
-            surface: snip_win::ShellSurface::Start,
-            target: target.0 as isize,
-            started: Instant::now() - Duration::from_millis(30),
-            escapes: 1,
-            last_escape: Some(Instant::now() - Duration::from_millis(20)),
-            focus_tries: 0,
-            last_try: None,
-            gone: Some(Instant::now() - Duration::from_millis(10)),
-        });
-    }
+    let target = dismissing_start(&mut overlay, &layout);
 
     // Start closes back to GAME.
     FG.set(GAME);
@@ -3413,8 +3399,9 @@ fn hook_enter_ctrl_c_clicks_and_commits_after_alt_tab_cancel_without_result() {
         static FG: Cell<isize> = const { Cell::new(GAME) };
     }
     let bounds = rect(0, 0, 640, 360);
+    let new_overlay = overlay_cases(bounds);
     let make_session = |video: bool| {
-        let (mut overlay, layout) = hidden_overlay(bounds, false);
+        let (mut overlay, layout) = new_overlay(false);
         {
             let mut state = overlay.state.borrow_mut();
             state.foreground = || FG.get();
@@ -4158,8 +4145,9 @@ fn every_game_decision_point_invokes_the_unified_foreground_guard() {
         static FG: Cell<isize> = const { Cell::new(GAME) };
     }
     let bounds = rect(0, 0, 640, 360);
+    let new_overlay = overlay_cases(bounds);
     let make = |animations: bool, video: bool| {
-        let (mut overlay, layout) = hidden_overlay(bounds, animations);
+        let (mut overlay, layout) = new_overlay(animations);
         let overlay_hwnd = overlay.state.borrow().windows[0].hwnd.0 as isize;
         {
             let mut state = overlay.state.borrow_mut();
@@ -7097,7 +7085,6 @@ fn p7_hide_late_foreign_and_restore_worker_foreign_never_reclaim_focus() {
 /// rather than an earlier foreground snapshot (`0x700`).
 #[test]
 fn p7_shell_dismissal_full_screen_verdict_binds_exact_checked_hwnd() {
-    const SHELL_HWND: isize = 0x500;
     const OTHER_APP: isize = 0x700;
     thread_local! {
         static FG: Cell<isize> = const { Cell::new(0) };
@@ -7116,25 +7103,7 @@ fn p7_shell_dismissal_full_screen_verdict_binds_exact_checked_hwnd() {
     }
     FG.set(SHELL_HWND);
     HELPER_TAKES.with(|q| q.borrow_mut().clear());
-    show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
-    let target = overlay.state.borrow().windows[0].hwnd;
-    {
-        let mut state = overlay.state.borrow_mut();
-        let s = state.session.as_mut().unwrap();
-        s.shown_over = SHELL_HWND;
-        s.stage = Stage::Before;
-        s.post_show_pending = true;
-        s.shell = ShellCheck::Running(ShellDismiss {
-            surface: snip_win::ShellSurface::Start,
-            target: target.0 as isize,
-            started: Instant::now() - Duration::from_millis(30),
-            escapes: 1,
-            last_escape: Some(Instant::now() - Duration::from_millis(20)),
-            focus_tries: 0,
-            last_try: None,
-            gone: Some(Instant::now() - Duration::from_millis(10)),
-        });
-    }
+    let target = dismissing_start(&mut overlay, &layout);
 
     // Earlier read sees OTHER_APP (0x700), while the full-screen check returns `Some(GAME)`.
     FG.set(OTHER_APP);
@@ -7171,9 +7140,23 @@ fn p7_refusal_requires_clean_final_worker_reply_with_live_ui_revalidation() {
         static FG: Cell<isize> = const { Cell::new(GAME) };
     }
     let bounds = rect(0, 0, 640, 360);
-    let make = || {
-        let (mut overlay, layout) = hidden_overlay(bounds, false);
-        let overlay_hwnd = overlay.state.borrow().windows[0].hwnd.0 as isize;
+    let new_overlay = overlay_cases(bounds);
+    let last = FOREGROUND_HELPER_MAX_ATTEMPTS;
+    let clean = || Some(vec![GAME]);
+    let null = Some(vec![GAME, 0, GAME]);
+    let foreign = Some(vec![GAME, OTHER, GAME]);
+    for (label, attempts, reply_set, reply_obs, ui_fg, expect_some) in [
+        ("missing-reply", last, false, None, GAME, false),
+        ("empty-observed", last, false, Some(vec![]), GAME, false),
+        ("worker-reported-set", last, true, clean(), GAME, false),
+        ("non-final-attempt", last - 1, false, clean(), GAME, false),
+        ("worker-saw-null", last, false, null, GAME, false),
+        ("worker-saw-foreign", last, false, foreign, GAME, false),
+        ("ui-read-null", last, false, clean(), 0, false),
+        ("ui-read-foreign", last, false, clean(), OTHER, false),
+        ("clean-final-game", last, false, clean(), GAME, true),
+    ] {
+        let (mut overlay, layout) = new_overlay(false);
         {
             let mut st = overlay.state.borrow_mut();
             st.foreground = || FG.get();
@@ -7185,84 +7168,6 @@ fn p7_refusal_requires_clean_final_worker_reply_with_live_ui_revalidation() {
         overlay.set_full_screen_open_check(Some((GAME, true)));
         overlay.set_full_screen_game(Some(Some(bounds)));
         show_grey_rectangle(&mut overlay, &layout, false, Activation::Unfocused);
-        (overlay, overlay_hwnd)
-    };
-
-    for (label, attempts, reply_set, reply_obs, ui_fg, expect_some) in [
-        (
-            "missing-reply",
-            FOREGROUND_HELPER_MAX_ATTEMPTS,
-            false,
-            None,
-            GAME,
-            false,
-        ),
-        (
-            "empty-observed",
-            FOREGROUND_HELPER_MAX_ATTEMPTS,
-            false,
-            Some(vec![]),
-            GAME,
-            false,
-        ),
-        (
-            "worker-reported-set",
-            FOREGROUND_HELPER_MAX_ATTEMPTS,
-            true,
-            Some(vec![GAME]),
-            GAME,
-            false,
-        ),
-        (
-            "non-final-attempt",
-            FOREGROUND_HELPER_MAX_ATTEMPTS - 1,
-            false,
-            Some(vec![GAME]),
-            GAME,
-            false,
-        ),
-        (
-            "worker-saw-null",
-            FOREGROUND_HELPER_MAX_ATTEMPTS,
-            false,
-            Some(vec![GAME, 0, GAME]),
-            GAME,
-            false,
-        ),
-        (
-            "worker-saw-foreign",
-            FOREGROUND_HELPER_MAX_ATTEMPTS,
-            false,
-            Some(vec![GAME, OTHER, GAME]),
-            GAME,
-            false,
-        ),
-        (
-            "ui-read-null",
-            FOREGROUND_HELPER_MAX_ATTEMPTS,
-            false,
-            Some(vec![GAME]),
-            0,
-            false,
-        ),
-        (
-            "ui-read-foreign",
-            FOREGROUND_HELPER_MAX_ATTEMPTS,
-            false,
-            Some(vec![GAME]),
-            OTHER,
-            false,
-        ),
-        (
-            "clean-final-game",
-            FOREGROUND_HELPER_MAX_ATTEMPTS,
-            false,
-            Some(vec![GAME]),
-            GAME,
-            true,
-        ),
-    ] {
-        let (overlay, _) = make();
         FG.set(ui_fg);
         let mut st = overlay.state.borrow_mut();
         let target = st.windows[0].hwnd;
@@ -8457,6 +8362,32 @@ fn p9_stalled_game_worker_closes_within_bound_unblocks_next_sessions_and_fences_
     LIVE_FG.with(|f| *f.borrow_mut() = None);
 }
 
+thread_local! {
+    static DRAG_FG: Cell<isize> = const { Cell::new(GAME) };
+}
+
+/// A focused open over a game, with the helper's answer still to come.
+fn pending_game_shows() -> impl Fn(bool) -> Overlay {
+    let bounds = rect(0, 0, 1280, 720);
+    let new_overlay = overlay_cases(bounds);
+    move |quick_markup| {
+        let (mut overlay, layout) = new_overlay(false);
+        overlay.set_full_screen_open_check(Some((GAME, true)));
+        overlay.set_full_screen_game(Some(Some(bounds)));
+        DRAG_FG.set(GAME);
+        {
+            let mut st = overlay.state.borrow_mut();
+            st.foreground = || DRAG_FG.get();
+            st.owns_window = |_| false;
+            st.full_screen_check = || (DRAG_FG.get() == GAME).then_some(GAME);
+            st.take_foreground_on_helper = |_| true;
+        }
+        show_grey_rectangle(&mut overlay, &layout, quick_markup, Activation::Focused);
+        settle_frames(&mut overlay);
+        overlay
+    }
+}
+
 /// Pass 9 Finding 2 (Medium, `astra_game_drag`): in a game session, a mouse-down (and motion)
 /// arriving just before the worker reply is published must be retained until the reply is
 /// verified clean, producing the selection once verified, while keeping commits blocked
@@ -8466,27 +8397,7 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
     use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 
     const OTHER: isize = 0x77A2;
-    thread_local! {
-        static FG: Cell<isize> = const { Cell::new(GAME) };
-    }
-    let bounds = rect(0, 0, 1280, 720);
-    let make_game = |quick_markup: bool| {
-        let (mut overlay, layout) = hidden_overlay(bounds, false);
-        overlay.set_full_screen_open_check(Some((GAME, true)));
-        overlay.set_full_screen_game(Some(Some(bounds)));
-        FG.set(GAME);
-        {
-            let mut st = overlay.state.borrow_mut();
-            st.foreground = || FG.get();
-            st.owns_window = |_| false;
-            st.full_screen_check = || (FG.get() == GAME).then_some(GAME);
-            st.take_foreground_on_helper = |_| true;
-        }
-        show_grey_rectangle(&mut overlay, &layout, quick_markup, Activation::Focused);
-        settle_frames(&mut overlay);
-        overlay
-    };
-
+    let make_game = pending_game_shows();
     // 1. Astra `astra_game_drag` exact sequence: down BEFORE reply publication, then clean
     //    reply + on_foreground_done, then move + up -> must produce selection.
     {
@@ -8494,7 +8405,7 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
         let mut st = overlay.state.borrow_mut();
         let p = st.foreground_pending.clone().unwrap();
         let hwnd = p.target.0 as isize;
-        FG.set(hwnd);
+        DRAG_FG.set(hwnd);
         st.on_down(Point { x: 200, y: 250 });
         assert!(
             st.session.as_ref().unwrap().press.is_none(),
@@ -8521,7 +8432,7 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
         let mut st = overlay.state.borrow_mut();
         let p = st.foreground_pending.clone().unwrap();
         let hwnd = p.target.0 as isize;
-        FG.set(hwnd);
+        DRAG_FG.set(hwnd);
         st.on_down(Point { x: 180, y: 220 });
         st.on_move(Point { x: 340, y: 360 }, true);
         p.reply.store(snip_win::ForegroundReply {
@@ -8544,7 +8455,7 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
         {
             let mut st = overlay.state.borrow_mut();
             let p = st.foreground_pending.clone().unwrap();
-            FG.set(p.target.0 as isize);
+            DRAG_FG.set(p.target.0 as isize);
             st.on_down(Point { x: 200, y: 250 });
             st.on_move(Point { x: 520, y: 500 }, true);
             st.on_up(Point { x: 520, y: 500 });
@@ -8563,7 +8474,7 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
             let mut st = overlay.state.borrow_mut();
             let p = st.foreground_pending.clone().unwrap();
             let hwnd = p.target.0 as isize;
-            FG.set(hwnd);
+            DRAG_FG.set(hwnd);
             st.on_down(Point { x: 200, y: 250 });
             st.on_move(Point { x: 520, y: 500 }, true);
             st.on_up(Point { x: 520, y: 500 });
@@ -8587,7 +8498,7 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
         {
             let mut st = overlay.state.borrow_mut();
             let p = st.foreground_pending.clone().unwrap();
-            FG.set(p.target.0 as isize);
+            DRAG_FG.set(p.target.0 as isize);
             st.on_down(Point { x: 200, y: 250 });
             st.on_move(Point { x: 400, y: 400 }, true);
         }
@@ -8605,7 +8516,7 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
         let mut st = overlay.state.borrow_mut();
         let p = st.foreground_pending.clone().unwrap();
         let hwnd = p.target.0 as isize;
-        FG.set(hwnd);
+        DRAG_FG.set(hwnd);
         st.on_down(Point { x: 200, y: 250 });
         st.pending_game_pointer.as_mut().unwrap().since = Instant::now() - Duration::from_secs(2);
         p.reply.store(snip_win::ForegroundReply {
@@ -8630,7 +8541,7 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
         let mut st = overlay.state.borrow_mut();
         let p = st.foreground_pending.clone().unwrap();
         let hwnd = p.target.0 as isize;
-        FG.set(hwnd);
+        DRAG_FG.set(hwnd);
         st.on_down(Point { x: 200, y: 250 });
         st.on_move(Point { x: 520, y: 500 }, true);
         st.on_up(Point { x: 520, y: 500 });
@@ -8663,7 +8574,7 @@ fn p9_game_drag_retains_press_and_motion_until_reply_verified_and_discards_on_fo
             let mut st = overlay.state.borrow_mut();
             let p = st.foreground_pending.clone().unwrap();
             let hwnd = p.target.0 as isize;
-            FG.set(hwnd);
+            DRAG_FG.set(hwnd);
             st.on_down(Point { x: 200, y: 250 });
             st.on_move(Point { x: 520, y: 500 }, true);
             st.on_up(Point { x: 520, y: 500 });
@@ -8845,24 +8756,9 @@ fn p9_pointer_down_never_eagerly_dispatches_final_promote_refusal() {
 #[test]
 fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
     const OTHER: isize = 0x77B1;
-    thread_local! {
-        static FG: Cell<isize> = const { Cell::new(GAME) };
-    }
-    let bounds = rect(0, 0, 1280, 720);
+    let make_game = pending_game_shows();
     let make_final_show = |quick_markup: bool| {
-        let (mut overlay, layout) = hidden_overlay(bounds, false);
-        overlay.set_full_screen_open_check(Some((GAME, true)));
-        overlay.set_full_screen_game(Some(Some(bounds)));
-        FG.set(GAME);
-        {
-            let mut st = overlay.state.borrow_mut();
-            st.foreground = || FG.get();
-            st.owns_window = |_| false;
-            st.full_screen_check = || (FG.get() == GAME).then_some(GAME);
-            st.take_foreground_on_helper = |_| true;
-        }
-        show_grey_rectangle(&mut overlay, &layout, quick_markup, Activation::Focused);
-        settle_frames(&mut overlay);
+        let overlay = make_game(quick_markup);
         overlay
             .state
             .borrow_mut()
@@ -8879,7 +8775,7 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
         let overlay = make_final_show(true);
         let mut st = overlay.state.borrow_mut();
         let p = st.foreground_pending.clone().unwrap();
-        FG.set(GAME);
+        DRAG_FG.set(GAME);
         st.on_down(Point { x: 200, y: 250 });
         assert!(st.pending_game_pointer.is_some());
         assert!(st.session.as_ref().unwrap().press.is_none());
@@ -8912,7 +8808,7 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
         let overlay = make_final_show(true);
         let mut st = overlay.state.borrow_mut();
         let p = st.foreground_pending.clone().unwrap();
-        FG.set(GAME);
+        DRAG_FG.set(GAME);
         st.on_down(Point { x: 200, y: 250 });
         st.on_move(Point { x: 520, y: 500 }, true);
         st.on_up(Point { x: 520, y: 500 });
@@ -8938,7 +8834,7 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
         let overlay = make_final_show(true);
         let mut st = overlay.state.borrow_mut();
         let p = st.foreground_pending.clone().unwrap();
-        FG.set(GAME);
+        DRAG_FG.set(GAME);
         st.on_down(Point { x: 200, y: 250 });
         st.pending_game_pointer.as_mut().unwrap().since = Instant::now() - Duration::from_secs(2);
         p.reply.store(snip_win::ForegroundReply {
@@ -8960,7 +8856,7 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
         let overlay = make_final_show(true);
         let mut st = overlay.state.borrow_mut();
         let p = st.foreground_pending.clone().unwrap();
-        FG.set(GAME);
+        DRAG_FG.set(GAME);
         st.on_down(Point { x: 200, y: 250 });
         st.pending_game_pointer.as_mut().unwrap().session_id = 999_999;
         p.reply.store(snip_win::ForegroundReply {
@@ -8983,7 +8879,7 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
         let mut st = overlay.state.borrow_mut();
         let p = st.foreground_pending.clone().unwrap();
         let sid = st.session.as_ref().unwrap().session_id;
-        FG.set(GAME);
+        DRAG_FG.set(GAME);
         st.on_down(Point { x: 200, y: 250 });
         st.cancelled_foreground.push_back(CancelledForeground {
             generation: p.generation + 50,
@@ -9014,7 +8910,7 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
         let overlay = make_final_show(true);
         let mut st = overlay.state.borrow_mut();
         let p = st.foreground_pending.clone().unwrap();
-        FG.set(GAME);
+        DRAG_FG.set(GAME);
         st.on_down(Point { x: 200, y: 250 });
         st.on_foreground_done(p.generation, false);
         st.on_move(Point { x: 520, y: 500 }, true);
@@ -9031,7 +8927,7 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
         {
             let mut st = overlay.state.borrow_mut();
             let p = st.foreground_pending.clone().unwrap();
-            FG.set(GAME);
+            DRAG_FG.set(GAME);
             st.on_down(Point { x: 200, y: 250 });
             st.on_move(Point { x: 520, y: 500 }, true);
             st.on_up(Point { x: 520, y: 500 });
@@ -9040,7 +8936,7 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
                 observed: [GAME].into(),
                 observed_foreground: GAME,
             });
-            FG.set(OTHER);
+            DRAG_FG.set(OTHER);
             st.on_foreground_done(p.generation, false);
             assert!(st.pending_game_pointer.is_none());
             assert!(st.restore_revoked);
@@ -9055,7 +8951,7 @@ fn p10_clean_final_show_refusal_replays_drag_and_cancels_discard_buffer() {
         let overlay = make_final_show(false);
         {
             let mut st = overlay.state.borrow_mut();
-            FG.set(GAME);
+            DRAG_FG.set(GAME);
             st.on_down(Point { x: 200, y: 250 });
             st.cancel(CloseReason::ForegroundChanged);
             assert!(st.pending_game_pointer.is_none());
