@@ -16,9 +16,9 @@
 
 use snip_geometry::design::motion;
 use snip_geometry::{
-    Layout, PIN_GRAB_DIP, Point, Rect, Size, dip_to_px, pin_clamp_drag, pin_keep_on_screen,
-    pin_max_zoom, pin_min_zoom, pin_opacity_wheel, pin_windows, pin_zoom_around, pin_zoom_step,
-    pin_zoom_wheel,
+    Layout, Monitor, PIN_GRAB_DIP, Point, Rect, Size, dip_to_px, pin_clamp_drag,
+    pin_keep_on_screen, pin_max_zoom, pin_min_zoom, pin_opacity_wheel, pin_windows,
+    pin_zoom_around, pin_zoom_step, pin_zoom_wheel,
 };
 use snip_render::{
     ChromeLook, PinChrome, PinLayer, Renderer, pin_badge, pin_close_button, text_on_accent,
@@ -1719,19 +1719,19 @@ fn label_monitor(s: &PinState, placed: &Placed) -> Rect {
     if placed.around.is_some() {
         return placed.screen;
     }
-    with_screens(s, |l| most_of(l, placed.window))
+    with_screens(s, |l| most_of(l, placed.window).map(|m| m.bounds))
         .flatten()
         .unwrap_or(UNBOUNDED)
 }
 
-/// The bounds of the monitor of `layout` that most of `rect` is on; none when it is on none.
-fn most_of(layout: &Layout, rect: Rect) -> Option<Rect> {
+/// The monitor of `layout` that most of `rect` is on; none when it is on none.
+fn most_of(layout: &Layout, rect: Rect) -> Option<&Monitor> {
     layout
         .monitors()
         .iter()
-        .filter_map(|m| m.bounds.intersect(&rect).map(|part| (part, m.bounds)))
+        .filter_map(|m| m.bounds.intersect(&rect).map(|part| (part, m)))
         .max_by_key(|(part, _)| u64::from(part.width()) * u64::from(part.height()))
-        .map(|(_, bounds)| bounds)
+        .map(|(_, monitor)| monitor)
 }
 
 /// Runs `f` on the monitors as last read, reading them now the first time.
@@ -1751,7 +1751,9 @@ fn screen_at(s: &PinState, p: Point) -> Rect {
 /// else the one nearest its middle.
 pub(super) fn screen_in(layout: Option<&Layout>, view: Rect) -> Rect {
     layout.map_or(UNBOUNDED, |l| {
-        most_of(l, view).unwrap_or_else(|| l.nearest(centre(view)).bounds)
+        most_of(l, view)
+            .unwrap_or_else(|| l.nearest(centre(view)))
+            .bounds
     })
 }
 
@@ -1932,19 +1934,39 @@ pub(super) fn centre(r: Rect) -> Point {
     }
 }
 
+/// The virtual desktop can include gaps. Keep a grip on a real monitor at its
+/// scale, but let even a tiny pin straddle a shared edge without sticking.
+fn clamp_move(layout: &Layout, r: Rect, monitor: &Monitor) -> Rect {
+    let keep = dip_to_px(PIN_GRAB_DIP as f32, monitor.scale_percent);
+    let clamped = pin_clamp_drag(r, monitor.bounds, keep);
+    if clamped != r
+        && layout
+            .monitors()
+            .iter()
+            .any(|m| m.id != monitor.id && m.bounds.intersect(&r).is_some())
+    {
+        pin_clamp_drag(r, layout.virtual_bounds(), keep)
+    } else {
+        clamped
+    }
+}
+
 /// Moves the pin `dx`, `dy` pixels (the arrow keys), keeping a part to grab on the desktop,
 /// its chrome with it.
 fn nudge(hwnd: HWND, s: &PinState, dx: i32, dy: i32) {
     let placed = placed_now(hwnd, s);
     let r = placed.view;
-    let desktop = with_screens(s, |l| l.virtual_bounds()).unwrap_or(r);
-    let keep = dip_to_px(PIN_GRAB_DIP as f32, scale_of(hwnd));
-    let to = pin_clamp_drag(r.translate(dx, dy), desktop, keep);
+    let wanted = r.translate(dx, dy);
+    let Some((to, screen)) = with_screens(s, |layout| {
+        let monitor = most_of(layout, wanted).unwrap_or_else(|| layout.nearest(centre(r)));
+        (clamp_move(layout, wanted, monitor), monitor.bounds)
+    }) else {
+        return;
+    };
     if to == r {
         return;
     }
     let msg_qpc = s.trace_on().then(vblank_guard::qpc_now);
-    let screen = with_screens(s, |l| screen_in(Some(l), to)).unwrap_or(placed.screen);
     move_view_traced(hwnd, s, to, screen, msg_qpc, Some(PinTraceKind::Nudge));
     s.note(PinEvent::Moved {
         id: s.id.get(),
@@ -2233,7 +2255,9 @@ pub(super) fn keep_on_screen(hwnd: HWND, s: &PinState) -> bool {
         let window = placed
             .window
             .translate(view.left - placed.view.left, view.top - placed.view.top);
-        most_of(&layout, window).unwrap_or_else(|| layout.nearest(centre(view)).bounds)
+        most_of(&layout, window)
+            .unwrap_or_else(|| layout.nearest(centre(view)))
+            .bounds
     };
     s.screens.replace(Some(layout));
     // Cut to a monitor that changed, a view that stays may still need its windows anew.
@@ -3028,20 +3052,22 @@ fn drag_to(hwnd: HWND, s: &PinState, mut drag: Drag, client: Point) {
     }
     let view = placed.view;
     let moved = view.translate(held.x - drag.at.x, held.y - drag.at.y);
-    let to = pin_clamp_drag(moved, drag.desktop, drag.keep);
+    let pointer = Point {
+        x: placed.window.left + client.x,
+        y: placed.window.top + client.y,
+    };
+    let (to, screen) = with_screens(s, |layout| {
+        let monitor = layout.nearest(pointer);
+        (clamp_move(layout, moved, monitor), monitor.bounds)
+    })
+    .unwrap_or_else(|| {
+        (
+            pin_clamp_drag(moved, drag.desktop, drag.keep),
+            placed.screen,
+        )
+    });
     if to != view {
-        let pointer = Point {
-            x: placed.window.left + client.x,
-            y: placed.window.top + client.y,
-        };
-        move_view_traced(
-            hwnd,
-            s,
-            to,
-            screen_at(s, pointer),
-            msg_qpc,
-            Some(PinTraceKind::Drag),
-        );
+        move_view_traced(hwnd, s, to, screen, msg_qpc, Some(PinTraceKind::Drag));
     }
 }
 
@@ -3324,6 +3350,59 @@ mod tests {
         let renderer = s.painter.borrow().clone().unwrap();
         pins.show_label(&renderer, s.id.get(), &text);
         assert!(!s.label_shown.get());
+    }
+
+    #[test]
+    fn nudging_a_pin_stops_at_a_gap_but_crosses_a_shared_edge() {
+        let (_pins, hwnd, s) = pin(100, 100, Point { x: 760, y: 100 });
+        let monitor = |id, bounds| Monitor {
+            id: MonitorId(id),
+            bounds,
+            scale_percent: 100,
+            hdr: false,
+        };
+        let right = rect(800, 300, 800, 600);
+        s.screens.replace(Some(
+            Layout::new(vec![monitor(1, SCREEN), monitor(2, right)]).unwrap(),
+        ));
+        for _ in 0..5 {
+            nudge(hwnd, &s, 10, 0);
+        }
+        let at_edge = window_rect(hwnd);
+        assert_eq!(at_edge.left, 800 - PIN_GRAB_DIP);
+        assert_eq!(at_edge.top, 100);
+        move_view(hwnd, &s, rect(760, 400, 100, 100), SCREEN);
+        for _ in 0..5 {
+            nudge(hwnd, &s, 10, 0);
+        }
+        assert_eq!(window_rect(hwnd), rect(810, 400, 100, 100));
+    }
+
+    #[test]
+    fn nudging_a_pin_stops_at_the_same_edge_as_dragging_it() {
+        let (_pins, hwnd, s) = pin(120, 80, Point { x: 700, y: 120 });
+        let right = rect(800, 300, 800, 600);
+        let monitor = |id, bounds, scale_percent| Monitor {
+            id: MonitorId(id),
+            bounds,
+            scale_percent,
+            hdr: false,
+        };
+        let layout = Layout::new(vec![monitor(1, SCREEN, 100), monitor(2, right, 200)]).unwrap();
+        let drag = Drag {
+            at: Point { x: 1, y: 1 },
+            desktop: layout.virtual_bounds(),
+            keep: PIN_GRAB_DIP,
+            slop: 3,
+            lifted: true,
+            out: false,
+        };
+        s.screens.replace(Some(layout));
+        drag_to(hwnd, &s, drag, Point { x: 99, y: 1 });
+        assert_eq!(window_rect(hwnd).left, 800 - PIN_GRAB_DIP);
+        move_view(hwnd, &s, rect(1500, 400, 120, 80), right);
+        drag_to(hwnd, &s, drag, Point { x: 99, y: 1 });
+        assert_eq!(window_rect(hwnd).left, 1600 - 2 * PIN_GRAB_DIP);
     }
 
     /// Ctrl+wheel in stops where the whole picture fills its monitor one way (400 % for
