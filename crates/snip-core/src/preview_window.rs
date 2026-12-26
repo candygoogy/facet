@@ -518,6 +518,12 @@ impl Preview {
             },
             p => p,
         };
+        // With effects off there is no next frame to finish a partial entrance or leave.
+        let (opacity, offset) = if animate {
+            (opacity, offset)
+        } else {
+            (1.0, 0.0)
+        };
         let f = Frame {
             opacity,
             offset,
@@ -1772,6 +1778,23 @@ mod tests {
         assert_eq!(&painted.bgra[4 * middle..4 * middle + 4], &[255; 4]);
         assert_eq!(old.dy, -20.0);
         assert!(old.since.is_none());
+    }
+
+    #[test]
+    fn a_replacement_with_effects_off_lands_at_full_opacity() {
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let (shared, _) = hidden_card(true, Some(&renderer));
+        {
+            let mut first = shared.inner.borrow_mut();
+            first.phase = Phase::enter(&CARD_MOTION, Instant::now());
+            first.opacity = 0.25;
+            first.offset = 5.0;
+        }
+        let next = replace_hidden(Preview::of(shared), false, 40);
+        let inner = next.shared.inner.borrow();
+        assert_eq!(inner.placed, Placement { alpha: 255, y: 40 });
+        assert_eq!(inner.phase, Phase::Shown);
+        assert!(!needs_frame(&inner));
     }
 
     /// Whether the pointer goes through `hwnd`.
