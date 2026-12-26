@@ -31,6 +31,10 @@ pub trait Store {
     }
     /// Sets the data of `value` under `key`; `None` deletes the value.
     fn write(&mut self, key: &str, value: &str, data: Option<&str>);
+    /// Whether `key` exists. A store that only holds values cannot tell and says yes.
+    fn has_key(&self, _key: &str) -> bool {
+        true
+    }
     /// Deletes `key` itself if it holds no value and no subkey, so a key a feature created
     /// goes once its values are put back. A store that only holds values does nothing.
     fn remove_empty_key(&mut self, _key: &str) {}
@@ -143,6 +147,10 @@ impl Store for RegistryStore {
                 size,
             )
         };
+    }
+
+    fn has_key(&self, key: &str) -> bool {
+        hkcu_subkey(key).is_none_or(|subkey| key_counts(subkey).is_some())
     }
 
     fn remove_empty_key(&mut self, key: &str) {
@@ -275,6 +283,10 @@ impl Store for TestRegistryStore {
         if let Some(key) = self.map(key) {
             RegistryStore.write(&key, value, data);
         }
+    }
+
+    fn has_key(&self, key: &str) -> bool {
+        self.map(key).is_none_or(|key| RegistryStore.has_key(&key))
     }
 
     fn remove_empty_key(&mut self, key: &str) {
@@ -417,6 +429,9 @@ struct Entry {
     /// The data before the first change; absent when the value did not exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     old: Option<String>,
+    /// The key did not exist either: it goes again with the value, if nothing else is in it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    new_key: bool,
 }
 
 /// The journal file: `[[change]]` tables.
@@ -465,8 +480,20 @@ impl Journal {
         &mut self,
         targets: impl IntoIterator<Item = (&'a str, &'a str, &'a str, Option<String>)>,
     ) -> Result<(), WinError> {
+        self.record(
+            targets
+                .into_iter()
+                .map(|(id, key, value, old)| (id, key, value, old, false)),
+        )
+    }
+
+    /// [`Journal::record_originals`], with whether the key is missing too.
+    fn record<'a>(
+        &mut self,
+        targets: impl Iterator<Item = (&'a str, &'a str, &'a str, Option<String>, bool)>,
+    ) -> Result<(), WinError> {
         let before = self.entries.len();
-        for (id, key, value, old) in targets {
+        for (id, key, value, old, new_key) in targets {
             match self.recorded(id) {
                 Some(target) if target != (key, value) => {
                     self.entries.truncate(before);
@@ -480,6 +507,7 @@ impl Journal {
                     key: key.to_string(),
                     value: value.to_string(),
                     old,
+                    new_key,
                 }),
             }
         }
@@ -507,12 +535,12 @@ impl Journal {
         value: &str,
         new: Option<&str>,
     ) -> Result<(), WinError> {
-        let old = if self.recorded(id).is_none() {
-            store.read(key, value)
+        let (old, new_key) = if self.recorded(id).is_none() {
+            (store.read(key, value), !store.has_key(key))
         } else {
-            None
+            (None, false)
         };
-        self.record_originals([(id, key, value, old)])?;
+        self.record([(id, key, value, old, new_key)].into_iter())?;
         store.write(key, value, new);
         if store.read(key, value).as_deref() != new {
             return Err(WinError::failed("journal: the new value did not take"));
@@ -520,9 +548,9 @@ impl Journal {
         Ok(())
     }
 
-    /// Puts back the old data of `id` and drops it from the journal. Nothing happens for an
-    /// id that is not recorded. If the store does not take the old data, the id stays
-    /// recorded.
+    /// Puts back the old data of `id` and drops it from the journal; a key the change made
+    /// goes too once it is empty. Nothing happens for an id that is not recorded. If the
+    /// store does not take the old data, the id stays recorded.
     pub fn restore(&mut self, store: &mut dyn Store, id: &str) -> Result<(), WinError> {
         let Some(i) = self.entries.iter().position(|e| e.id == id) else {
             return Ok(());
@@ -531,6 +559,9 @@ impl Journal {
         store.write(&e.key, &e.value, e.old.as_deref());
         if store.read(&e.key, &e.value) != e.old {
             return Err(WinError::failed("journal: the old value did not take"));
+        }
+        if e.new_key {
+            store.remove_empty_key(&e.key);
         }
         let restored = self.entries.remove(i);
         if let Err(err) = self.save() {
