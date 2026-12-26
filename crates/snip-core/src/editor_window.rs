@@ -2516,7 +2516,8 @@ impl State {
             }
             WM_MBUTTONUP => {
                 self.note_trace_input();
-                if self.pan_drag.take().is_some() {
+                if let Some((from, pan)) = self.pan_drag.take() {
+                    self.pan_to(from, pan, client_point(lp));
                     self.release();
                 }
                 Some(LRESULT(0))
@@ -2911,6 +2912,23 @@ impl State {
         }
     }
 
+    fn pan_to(&mut self, from: Point, pan: PointF, p: Point) {
+        let to = PointF {
+            x: pan.x + (p.x - from.x) as f32,
+            y: pan.y + (p.y - from.y) as f32,
+        };
+        if to != self.pan {
+            self.set_view(self.zoom, to);
+        }
+    }
+
+    fn crop_to(&mut self, d: CropDrag, p: Point) {
+        let now = self.picture_at(p);
+        let dx = (now.x - d.from.x).round() as i32;
+        let dy = (now.y - d.from.y).round() as i32;
+        self.crop = Some(drag_crop(d.original, d.handle, dx, dy, self.full()));
+    }
+
     /// `buttons` is the message's MK_ flags.
     fn mouse_move(&mut self, p: Point, mods: Mods, buttons: usize) {
         self.note_trace_input();
@@ -2936,20 +2954,11 @@ impl State {
             self.tracking_leave = unsafe { TrackMouseEvent(&mut track) }.is_ok();
         }
         if let Some((from, pan)) = self.pan_drag {
-            let to = PointF {
-                x: pan.x + (p.x - from.x) as f32,
-                y: pan.y + (p.y - from.y) as f32,
-            };
-            self.set_view(self.zoom, to);
+            self.pan_to(from, pan, p);
             return;
         }
         if let Some(d) = self.crop_drag {
-            let now = self.picture_at(p);
-            let (dx, dy) = (
-                (now.x - d.from.x).round() as i32,
-                (now.y - d.from.y).round() as i32,
-            );
-            self.crop = Some(drag_crop(d.original, d.handle, dx, dy, self.full()));
+            self.crop_to(d, p);
             return;
         }
         if self.markup.inking() && self.ink.is_some() {
@@ -3057,7 +3066,8 @@ impl State {
 
     fn left_up(&mut self, p: Point, mods: Mods) {
         self.note_trace_input();
-        if self.crop_drag.take().is_some() {
+        if let Some(d) = self.crop_drag.take() {
+            self.crop_to(d, p);
             self.release();
             return;
         }
@@ -3105,9 +3115,7 @@ impl State {
         match route {
             Route::ToTool(e) => self.auto.note(e),
             Route::ToToolbar(id) => self.click_toolbar(id),
-            Route::ToFlyout(
-                ControlId::Thickness | ControlId::BlurStrength | ControlId::ZoomLevel,
-            ) => {}
+            Route::ToFlyout(ControlId::ZoomLevel) => self.zoom_slide(p.x),
             Route::ToFlyout(id) => self.click_flyout(id, p),
             Route::ToSelection | Route::ToText | Route::Swallowed => {}
         }
@@ -10977,6 +10985,91 @@ mod tests {
         }
         send(&e, WM_LBUTTONUP, 0, corner);
         e.state.borrow_mut().show = false;
+    }
+
+    #[test]
+    fn crop_uses_the_release_position_even_without_a_move() {
+        let e = animated_editor(false);
+        click(&e, ControlId::Crop);
+        let r = e.state.borrow().crop_on_screen().unwrap();
+        let corner = Point {
+            x: r.right,
+            y: r.bottom,
+        };
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, corner);
+        send(
+            &e,
+            WM_LBUTTONUP,
+            0,
+            Point {
+                x: corner.x - 16,
+                y: corner.y - 20,
+            },
+        );
+        key(&e, EditorKey::Enter);
+        assert_eq!(e.crop(), Some(rect(0, 0, 384, 280)));
+        key(&e, EditorKey::Undo);
+        assert_eq!(e.crop(), None);
+        key(&e, EditorKey::Redo);
+        assert_eq!(e.crop(), Some(rect(0, 0, 384, 280)));
+    }
+
+    #[test]
+    fn pan_uses_the_release_position_after_the_last_move() {
+        let e = animated_editor_with_text(false);
+        let a = over(&e, 600., 400.);
+        e.state.borrow_mut().zoom_slider_to(MAX_ZOOM);
+        let before = e.state.borrow().pan;
+        send(&e, WM_MBUTTONDOWN, MK_MBUTTON, a);
+        send(&e, WM_MOUSEMOVE, MK_MBUTTON, Point { x: a.x + 5, y: a.y });
+        send(
+            &e,
+            WM_MBUTTONUP,
+            0,
+            Point {
+                x: a.x + 17,
+                y: a.y - 8,
+            },
+        );
+        let after = e.state.borrow().pan;
+        assert_eq!((after.x - before.x, after.y - before.y), (17., -8.));
+    }
+
+    #[test]
+    fn sliders_use_the_release_position_even_without_a_move() {
+        let e = animated_editor(false);
+        click(&e, ControlId::Blur);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, over(&e, 40., 50.));
+        send(&e, WM_LBUTTONUP, 0, over(&e, 240., 150.));
+        let initial = e.document();
+        for id in [ControlId::Blur, ControlId::Zoom] {
+            click(&e, id);
+            let slider = e
+                .state
+                .borrow()
+                .markup
+                .flyout
+                .as_ref()
+                .unwrap()
+                .slider
+                .unwrap();
+            let mut p = centre(slider.track);
+            p.x = slider.track.left;
+            send(&e, WM_LBUTTONDOWN, MK_LBUTTON, p);
+            p.x = slider.track.right + 30;
+            send(&e, WM_LBUTTONUP, 0, p);
+            if id == ControlId::Blur {
+                let mut s = e.state.borrow_mut();
+                let Some(snip_draw::Object::Blur(b)) = s.markup.selected_object() else {
+                    panic!()
+                };
+                assert_eq!(b.strength, 10);
+                s.key(EditorKey::Undo);
+                assert!(s.markup.doc.objects().eq(initial.objects()));
+            } else {
+                assert_eq!(e.zoom(), MAX_ZOOM);
+            }
+        }
     }
 
     /// A Ctrl+wheel while a zoom glides starts from the zoom shown then, not from where
