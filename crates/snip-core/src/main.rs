@@ -40,7 +40,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use snip_core::logging::CrashLog;
 use snip_core::{
-    App, Command, Options, Switch, USAGE, cleanup, core_pipe_name, helper_path, keep_ipc, logging,
+    App, Command, Options, Switch, USAGE, cleanup, core_pipe_name, keep_ipc, logging,
     parse_command, ran_before, request_for, start_ui, system_store, test_registry,
     video_helper_path, warm_capture_sound, window_may_carry,
 };
@@ -69,21 +69,24 @@ const RESTARTS_FILE: &str = "restarts.txt";
 const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 /// How long a later launch waits for Core's answer over the pipe.
 const PIPE_TIMEOUT_MS: u32 = 5000;
-/// How long `uninstall-cleanup` gives Core to quit before it ends Core's process.
+/// How long to wait for Core before cancelling the uninstall.
 const QUIT_WAIT: Duration = Duration::from_secs(5);
-/// How often `uninstall-cleanup` ends a Core that came back and puts everything back again.
+/// Cleanup exit codes understood by installer/snip.iss.
+const STILL_RUNNING: u8 = 11;
+const SETTINGS_OPEN: u8 = 12;
+/// How often `uninstall-cleanup` retries when Core restarts.
 const CLEANUP_TRIES: usize = 3;
 /// How long `uninstall-cleanup` waits after putting everything back for a Core that is
 /// about to take the instance (one restarted after a crash polls every 20 ms).
 const RESTART_SETTLE: Duration = Duration::from_millis(300);
-/// How long `uninstall-cleanup` waits for an ended helper (windows or recording) to be gone.
+/// How long `uninstall-cleanup` waits for the recording helper to be gone.
 const HELPER_WAIT: Duration = Duration::from_secs(2);
-/// Set to 1, a test copy's `uninstall-cleanup` ends the helpers beside it as the installed
-/// program's does. A test copy otherwise leaves them: other tests run `facet-ui.exe` and
+/// Set to 1, a test copy's `uninstall-cleanup` ends the video helper beside it as the installed
+/// program's does. A test copy otherwise leaves it: other tests run
 /// `facet-video.exe` from the same folder. Read only with the `test-hooks` feature.
 #[cfg(feature = "test-hooks")]
 const END_HELPERS_VAR: &str = "SNIP_TEST_END_HELPERS";
-/// Core's program files: only a process of one of these names is ended. `snip.exe` is the
+/// Core's program files: only a process of one of these names is awaited. `snip.exe` is the
 /// copy installed under the working name, which an upgrade may find still running.
 const CORE_IMAGES: [&str; 2] = ["facet.exe", "snip.exe"];
 /// Set once Core's loop has ended (`snip quit`, the session ending): a crash while it shuts
@@ -115,6 +118,11 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    // Like --restarted, this is local to this launch and never forwarded.
+    let silent_cleanup = args == ["uninstall-cleanup", "--silent"];
+    if silent_cleanup {
+        args.pop();
+    }
     let command = match parse_command(&args) {
         Ok(c) => c,
         // A link comes from outside: its text is never shown back.
@@ -144,14 +152,14 @@ fn main() -> ExitCode {
         };
     }
     let Some(mut folders) = Folders::find() else {
-        if !restarted {
+        if !restarted && !silent_cleanup {
             message("Facet could not find its folders (APPDATA and LOCALAPPDATA are not set).");
         }
         return ExitCode::FAILURE;
     };
     let instance = folders.instance.clone();
     if command == Command::UninstallCleanup {
-        return uninstall_cleanup(&folders.journal_dirs(), &instance);
+        return uninstall_cleanup(&folders, silent_cleanup);
     }
     if let Some(request) = request_for(command) {
         if let Some(code) = send_to_core(&request, command) {
@@ -340,11 +348,9 @@ fn wait_for_pipe(request: &Request, command: Command, instance: &str) -> Option<
     None
 }
 
-/// `uninstall-cleanup`: first ends the windows helper beside this program (it could start
-/// Core again, and its file must go), then the running Core (asked over the pipe, or through
-/// the command line for a copy without one, then its process ended after [`QUIT_WAIT`]),
-/// then the recording helper beside this program ([`end_video_helper`]), then puts back
-/// every Windows setting the journals in `journal_dirs` record and removes the keys Facet
+/// `uninstall-cleanup`: once Settings and Core have exited, close the recording
+/// helper beside this program ([`end_video_helper`]), then put back
+/// every Windows setting the journals in `journal_dirs` record and remove the keys Facet
 /// and the copy named snip created ([`cleanup::undo_system_changes`]), and what Windows
 /// keeps about them by itself ([`cleanup::remove_windows_records`]).
 /// `journal_dirs` is Facet's data folder, then snip's while it is still there (a Facet that
@@ -353,40 +359,46 @@ fn wait_for_pipe(request: &Request, command: Command, instance: &str) -> Option<
 ///
 /// A Core that started meanwhile (a restart after a crash, a home window asking for Core)
 /// takes the instance first thing, before it changes a setting; if the instance is held
-/// again afterwards, that Core is ended and everything put back again, up to
+/// again afterwards, that Core is asked to quit and everything put back again, up to
 /// [`CLEANUP_TRIES`] times. If Windows still opens `ms-screenclip:` links in snip, Default
-/// apps opens so the user can choose Snipping Tool again.
+/// apps opens so the user can choose Snipping Tool again, unless uninstall is silent.
 ///
 /// Writes no log and creates nothing in the data folders. Safe to run again. Fails (and the
 /// uninstaller keeps the journal) when Core cannot be ended, keeps coming back, or a setting
 /// does not take.
-fn uninstall_cleanup(journal_dirs: &[PathBuf], instance: &str) -> ExitCode {
+fn uninstall_cleanup(folders: &Folders, silent: bool) -> ExitCode {
+    let instance = &folders.instance;
+    let dir = snip_win::test_var_os!(snip_core::DATA_DIR_VAR).filter(|d| !d.is_empty());
+    let ui = snip_ipc::ui_instance(dir.as_deref().map(Path::new));
     let test = test_registry().is_some();
-    // A test copy leaves the helpers alone unless asked ([`END_HELPERS_VAR`]): other tests
-    // run them from the same folder.
+    // As in snip-video's link::instance_name. A silent uninstall never terminates a clip.
+    let video = dir.as_deref().map_or_else(
+        || "snip-video".to_owned(),
+        |d| format!("snip-video-{}", data_dir_instance(Path::new(d))),
+    );
+    // Other tests run the video helper from the same folder.
     let end_helpers = !test || snip_win::test_var_os!(END_HELPERS_VAR).is_some_and(|v| v == "1");
-    if end_helpers {
-        end_helper();
-    }
     let mut store = system_store();
     // Windows keys the tray icon's settings by this path: the installed program's.
     let exe = std::env::current_exe().ok();
     let mut handler_removed = false;
     for _ in 0..CLEANUP_TRIES {
-        if !quit_core(instance) {
-            print_to_console("facet: Facet is still running and could not be ended\n");
-            return ExitCode::FAILURE;
+        if let Err(code) = prepare_removal(instance, &ui, silent, quit_core) {
+            return ExitCode::from(code);
         }
         // After Core, which finished a recording it could reach as it quit.
-        if end_helpers {
-            end_video_helper();
+        if silent && !wait_for_instance_free(&video, Duration::ZERO) {
+            return ExitCode::from(STILL_RUNNING);
+        }
+        if !silent && end_helpers && !end_video_helper() {
+            return ExitCode::from(STILL_RUNNING);
         }
         let mut undone = cleanup::Undone {
             always: AlwaysStatus::Off,
             handler_removed: false,
         };
-        for dir in journal_dirs {
-            match cleanup::undo_system_changes(dir, store.as_mut()) {
+        for dir in folders.journal_dirs() {
+            match cleanup::undo_system_changes(&dir, store.as_mut()) {
                 Ok(u) => {
                     undone.handler_removed |= u.handler_removed;
                     // The last one looked at the store as it is now.
@@ -404,8 +416,11 @@ fn uninstall_cleanup(journal_dirs: &[PathBuf], instance: &str) -> ExitCode {
         // A copy restarted after a crash waits for the instance and takes it at once.
         std::thread::sleep(RESTART_SETTLE);
         handler_removed |= undone.handler_removed;
-        if wait_for_instance_free(instance, Duration::ZERO) {
-            finish_cleanup(&undone.always, handler_removed, test);
+        if wait_for_instance_free(instance, Duration::ZERO)
+            && wait_for_instance_free(&ui, Duration::ZERO)
+            && wait_for_instance_free(&video, Duration::ZERO)
+        {
+            finish_cleanup(&undone.always, handler_removed, test, silent);
             return ExitCode::SUCCESS;
         }
     }
@@ -415,50 +430,59 @@ fn uninstall_cleanup(journal_dirs: &[PathBuf], instance: &str) -> ExitCode {
 
 /// What the user and the shell hear once every setting is back. A test copy's store is not
 /// where Windows looks: the shell and Settings stay out of it.
-fn finish_cleanup(always: &AlwaysStatus, handler_removed: bool, test: bool) {
+fn finish_cleanup(always: &AlwaysStatus, handler_removed: bool, test: bool, silent: bool) {
     if handler_removed && !test {
         screenclip::associations_changed();
     }
     if let AlwaysStatus::NeedsUserStep(step) = always {
         print_to_console(&format!("facet: {step}\n"));
-        if !test && open_address(screenclip::DEFAULT_APPS_PAGE).is_err() {
+        if !test && !silent && open_address(screenclip::DEFAULT_APPS_PAGE).is_err() {
             print_to_console("facet: cannot open Default apps\n");
         }
     }
     print_to_console("facet: every Windows setting Facet changed is back as it was\n");
 }
 
-/// Ends every `facet-ui.exe` in this session that runs from this program's folder. It keeps
-/// nothing unsaved (each setting is written as it changes), so it is ended at once.
-fn end_helper() {
-    let Some(helper) = helper_path() else {
-        return;
-    };
-    let (_, left) = end_programs_at(&helper, HELPER_WAIT);
-    if left > 0 {
-        print_to_console("facet: the Facet window could not be closed\n");
+/// Settings may have both a write in flight and edits queued behind it. Only
+/// its own exit tells us it is done. Check again after Core's editor questions.
+fn prepare_removal(
+    instance: &str,
+    ui: &str,
+    silent: bool,
+    quit: impl FnOnce(&str) -> bool,
+) -> Result<(), u8> {
+    if !wait_for_instance_free(ui, Duration::ZERO) {
+        print_to_console("facet: close the Facet home and settings windows first\n");
+        return Err(SETTINGS_OPEN);
     }
+    // A silent uninstall has nobody to answer a save question. Do not send Quit.
+    if !wait_for_instance_free(instance, Duration::ZERO) && (silent || !quit(instance)) {
+        print_to_console("facet: Facet is still running\n");
+        return Err(STILL_RUNNING);
+    }
+    if !wait_for_instance_free(ui, Duration::ZERO) {
+        return Err(SETTINGS_OPEN);
+    }
+    Ok(())
 }
 
 /// Ends every `facet-video.exe` in this session that runs from this program's folder: a
 /// recording or a clip window holds a file, and the helper can outlive Core while a clip
 /// window is open. A recording ended here keeps its fragmented clip, which still plays.
-fn end_video_helper() {
+fn end_video_helper() -> bool {
     let Some(helper) = video_helper_path() else {
-        return;
+        return false;
     };
     let (_, left) = end_programs_at(&helper, HELPER_WAIT);
     if left > 0 {
         print_to_console("facet: the recording helper could not be ended\n");
     }
+    left == 0
 }
 
-/// Asks the Core of `instance` to quit and waits up to [`QUIT_WAIT`] in all, then ends its
-/// process. True once no Core holds the instance (at once when none ran).
+/// Quit acknowledges delivery before the editor asks about unsaved work. Only
+/// an actual exit, never that acknowledgement or a timeout, permits removal.
 fn quit_core(instance: &str) -> bool {
-    if wait_for_instance_free(instance, Duration::ZERO) {
-        return true;
-    }
     let start = Instant::now();
     let answered = core_pipe_name().is_ok_and(|name| {
         let ms = u32::try_from(QUIT_WAIT.as_millis()).unwrap_or(PIPE_TIMEOUT_MS);
@@ -788,6 +812,37 @@ mod tests {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn uninstall_requires_settings_to_exit_and_silent_never_asks_core() {
+        let instance = format!("uninstall-core-{}", std::process::id());
+        let ui = format!("uninstall-ui-{}", std::process::id());
+        let Launch::First(core) = single_instance(&instance, &[]).unwrap() else {
+            panic!("test instance already taken");
+        };
+        let Launch::First(settings) = single_instance(&ui, &[]).unwrap() else {
+            panic!("test helper already running");
+        };
+        let unexpected = |_: &str| -> bool { panic!("unexpected Quit") };
+        for silent in [true, false] {
+            assert_eq!(
+                prepare_removal(&instance, &ui, silent, unexpected),
+                Err(SETTINGS_OPEN)
+            );
+        }
+        drop(settings);
+        assert_eq!(
+            prepare_removal(&instance, &ui, true, unexpected),
+            Err(STILL_RUNNING)
+        );
+        assert_eq!(
+            prepare_removal(&instance, &ui, false, |_| false),
+            Err(STILL_RUNNING)
+        );
+        drop(core);
+        assert_eq!(prepare_removal(&instance, &ui, true, unexpected), Ok(()));
+    }
 
     /// The preload's call loads UI Automation's DLL, and it stays loaded.
     #[test]

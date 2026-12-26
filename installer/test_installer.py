@@ -8,6 +8,16 @@ SCRIPT = Path(__file__).with_name("snip.iss").read_text(encoding="utf-8")
 
 
 class InstallerTests(unittest.TestCase):
+    def test_unattended_cleanup_and_quit_refusal_are_handled_before_removal(self):
+        cleanup = SCRIPT.split("function RunCleanup(", 1)[1].split("\nend;", 1)[0]
+        self.assertRegex(cleanup, r"if UninstallSilent\(\) then\s+Args := Args \+ ' --silent';")
+        self.assertIn("Exec(Exe, Args,", cleanup)
+        failure = SCRIPT.split("usUninstall:", 1)[1].split("usPostUninstall:", 1)[0]
+        self.assertRegex(failure, r"if not UninstallSilent\(\) then\s+case Code of")
+        self.assertIn("11: MsgBox(", failure)
+        self.assertIn("12: MsgBox(", failure)
+        self.assertRegex(failure, r"end;\s+Abort;")
+
     def test_only_the_previous_installations_home_shortcut_is_removed(self):
         shortcut = r'{autoprograms}\snip.lnk'
         entries = [line for line in SCRIPT.splitlines() if line.startswith("Type:") and shortcut in line]
@@ -25,7 +35,8 @@ class InstallerTests(unittest.TestCase):
         # A missing file, a failed launch and a nonzero exit must all stop removal,
         # even with DeleteSettings checked or with no user to see the message.
         self.assertRegex(cleanup, r"Result := False;\s+if not FileExists\(Exe\) then\s+Exit;")
-        self.assertIn("ewWaitUntilTerminated, Code) and (Code = 0)", cleanup)
+        self.assertRegex(cleanup, r"if not Exec\(.*ewWaitUntilTerminated, Code\) then\s+begin")
+        self.assertRegex(cleanup, r"Code := -1;\s+Exit;\s+end;\s+Result := Code = 0;$")
         steps = SCRIPT.split("usUninstall:", 1)[1]
         failure, after = steps.split("usPostUninstall:", 1)
         self.assertIn("if not RunCleanup(", failure)

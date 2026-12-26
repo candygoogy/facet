@@ -311,20 +311,28 @@ begin
   end;
 end;
 
-{ Ends Facet's windows, its recording helper and Core and puts back every Windows setting
-  Facet changed, before any file goes. True when it did; false keeps the journal, so the
-  old values are not lost.
+{ Removal requires a successful cleanup. Silent uninstall cannot answer an editor's
+  question, so it requires Core to be closed already. Neither mode ends Settings.
   Not reached by a hand-elevated uninstaller (InitializeUninstall). }
-function RunCleanup(): Boolean;
+function RunCleanup(var Code: Integer): Boolean;
 var
-  Exe: String;
-  Code: Integer;
+  Exe, Args: String;
 begin
   Exe := ExpandConstant('{app}\facet.exe');
+  Code := -1;
   Result := False;
   if not FileExists(Exe) then
     Exit;
-  Result := Exec(Exe, 'uninstall-cleanup', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  Args := 'uninstall-cleanup';
+  if UninstallSilent() then
+    Args := Args + ' --silent';
+  if not Exec(Exe, Args, '', SW_HIDE, ewWaitUntilTerminated, Code) then
+  begin
+    { A Windows launch error is not an exit code from Facet. }
+    Code := -1;
+    Exit;
+  end;
+  Result := Code = 0;
 end;
 
 { True when the file Name holds Text. }
@@ -407,18 +415,25 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Code: Integer;
 begin
   case CurUninstallStep of
     usAppMutexCheck:
       if not UninstallSilent() then
         DeleteSettings := AskDeleteSettings();
     usUninstall:
-      if not RunCleanup() then
+      if not RunCleanup(Code) then
       begin
-        Log('Cleanup failed. Uninstall stopped before removing any files.');
-        if not UninstallSilent() then
-          MsgBox('Facet could not restore all Windows settings. Uninstall stopped. The record stays in ' + JournalDir() + '. Install Facet again and retry the uninstall.', mbError, MB_OK);
+        Log('Cleanup failed (' + IntToStr(Code) + '). Uninstall stopped before removing any files.');
         { Abort here still stops Uninstall. By usPostUninstall the program is gone. }
+        if not UninstallSilent() then
+          case Code of
+            11: MsgBox('Facet is still running. Save your work and close Facet, then try again.', mbError, MB_OK);
+            12: MsgBox('Close the Facet home and settings windows, then try again. Facet may take up to three minutes to finish closing.', mbError, MB_OK);
+          else
+            MsgBox('Facet could not restore all Windows settings. Uninstall stopped. The record stays in ' + JournalDir() + '. Install Facet again and retry the uninstall.', mbError, MB_OK);
+          end;
         Abort;
       end;
     usPostUninstall:
