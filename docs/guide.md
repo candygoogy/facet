@@ -1,0 +1,172 @@
+# Facet user guide
+
+The details behind the [README](../README.md), for Facet 0.6.0.
+
+## The capture screen
+
+Win+Shift+S freezes the screen and dims it, with a bar at the top. While you hold Win+Shift, Facet already gets the screen copy ready for the S that usually follows.
+
+Because the picture is frozen at the key press, you can also select inside the Start menu, Search and the notification centre. Facet's own notification leaves the screen once the capture screen is up. A notification from another app doesn't take your click, so you can start a selection right on it.
+
+### Rectangle
+
+- **Click what is lit.** The window or the part of it under the pointer lights up: a panel, a sidebar, a button, a card on a web page. Click to take it. Scroll to pick a larger or smaller part; a small label names the part and gives its size.
+- **Use it without clicking.** With a part lit, Ctrl+C copies it, Ctrl+S saves it and Ctrl+T pins it. Space lights the part under the pointer when nothing is lit, and turns the lighting off or on again after that.
+- **Or drag your own.** The rectangle has handles on its edges and corners, and a label with its size.
+- **Place it to the pixel.** Hold Ctrl while you select for a magnifier on the pixel under the corner you are placing. Ctrl+scroll switches between ×4, ×6 and ×10. The arrow keys move the pointer one pixel at a time, or ten with Shift.
+- **Adjust it afterwards.** On a finished rectangle, the arrow keys move it and Shift+arrow keys resize it, one pixel at a time, or ten with Ctrl.
+
+### Window, full screen and freeform
+
+The first button on the bar switches between **Rectangle**, **Window**, **Full screen** and **Freeform**. Facet opens in the one you used last.
+
+### Where the picture goes
+
+The capture goes to the clipboard and, while **Automatically save original screenshots** is on, to your Screenshots folder. A Windows notification follows. If you prefer a card in the corner of the screen, choose it under Settings > General > **Preview style**.
+
+### Options under Settings > Screenshots
+
+| Setting | What it does |
+|---|---|
+| **Combined capture mode** | Select an area first, then copy, mark up, scan text or start recording it without switching modes. Off by default |
+| **Land edges on borders** | Edges snap to nearby borders while you drag. Hold Ctrl to place them by hand. Off by default |
+| **Pick windows and parts with a click** | What lights up in Rectangle mode: windows and parts, windows only, or nothing |
+| **Magnifier while selecting** | Shows while Ctrl is held, by itself when you drag slowly, or never |
+
+## Quick mark-up
+
+With **Quick mark-up** on (Ctrl+E on the capture screen), a toolbar appears beside the selection. You can draw, highlight and erase, add a square, oval, line or arrow, then move, resize or rotate it. Undo and redo cover every step. With it off, the capture is taken when you release the mouse.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="images/markup-toolbar-dark.png">
+    <img src="images/markup-toolbar-light.png" width="640" alt="The Quick mark-up toolbar with the pen selected. Add text is between Shapes and Blur. Scan text is next, followed by Undo, Redo, Pin, Copy, Save and Discard.">
+  </picture>
+</p>
+
+### Hide private details
+
+The Blur button offers **Blur**, **Pixelate** and **Black box**. For passwords, numbers and anything that must stay secret, use the black box. Even a strong blur can leave a trace of large characters.
+
+### Add text
+
+In Quick mark-up or the editor, choose the **T** after Shapes, click the picture and type. In Quick mark-up you can also press **Alt**, **T**, **A** one after the other to choose the tool.
+
+| To do this | Do that |
+|---|---|
+| Start a new line | Shift+Enter |
+| Finish, or cancel the edit | Enter, or Esc |
+| Change the size | Ctrl and + or -, or click the size field, type a number and press Enter |
+| Bold, italic, underline | Ctrl+B, Ctrl+I, Ctrl+U |
+| Style some of the words | Drag across them, then change the font, size, colour or highlight |
+| Edit a finished caption | Double-click it with **Select**, or click it with **Add text** |
+| Undo or redo while typing | Ctrl+Z, Ctrl+Y. Once you finish, the whole edit is one undo step |
+
+**The box.** Drag an edge to resize it, or a corner to change width and height together. Hold Shift while you drag a corner to scale the text too. The dotted handle above the box moves it, and the circular arrow rotates it. Hold Shift to rotate in 15-degree steps.
+
+**The menus.** Right-click inside the text to edit the selected words or clear the formatting. Right-click the frame to duplicate the box, bring it forward or send it backward, reset its rotation or delete it.
+
+With words selected, Ctrl+C copies those words. Otherwise it copies the picture, with the caption but without the caret or the frame. Letters have a contrasting outline by default, so they stay readable on any background.
+
+## The editor
+
+Click the notification to open the capture in an editor window. It has the same tools, plus crop, zoom and a colour picker that copies a pixel's colour as HEX or RGB. While **Automatically copy changes** is on, each finished edit goes to the clipboard. The "…" menu can pin the picture, open your Screenshots folder and open Settings.
+
+## Colour picker
+
+Win+Shift+C opens the colour picker. Click a pixel to copy its colour as HEX or RGB and close. Shift+click copies and keeps picking. It is also under **More tools** on the capture bar.
+
+## Pin to screen
+
+The Pin button on the Quick mark-up toolbar, or Ctrl+T, keeps a capture on top of your other windows, right where you selected it. Ctrl+T works in the editor too.
+
+| To do this | Do that |
+|---|---|
+| Move it | Drag it, or use the arrow keys |
+| Zoom | Ctrl+scroll, up to the size of its screen |
+| Make it see-through | Shift+scroll |
+| Go back to full size and opacity | Middle-click |
+| Copy, save, open in the editor and more | Right-click |
+| Let clicks through to the window below | Right-click > **Click-through**. Click the pin's badge to turn it off |
+| Close it | Double-click, or Esc |
+
+**Pin from clipboard**, in the menu beside **New** in Facet's window, pins a picture you copied elsewhere. You can give it a key under Settings > Shortcuts.
+
+Pins are captured like any other window, and they go when Facet quits.
+
+## Text recognition
+
+Facet uses the recogniser built into Windows, in the languages installed there.
+
+**Text extractor.** Press Win+Shift+T, or click **Text extractor** on the capture bar, and drag a rectangle over some text. The words in it stay highlighted. Drag over the ones you want and press Ctrl+C, or use **Copy all text**. Two switches on its bar, which Facet remembers:
+
+- **Automatically copy text** sends the text straight to the clipboard when you release the mouse.
+- **Remove line breaks** joins the lines into one.
+
+**Scan text.** On a capture, this button lets you select words and copy them, and open or copy what a QR code holds. **Quick redact** covers every email address or every phone number.
+
+## Screen recording
+
+Win+Shift+R opens the capture screen ready to record a rectangle, a window or the full screen. The file is an MP4 with H.264 video and AAC sound, at 60 or 30 frames per second.
+
+- **Sound.** System sound is on by default and the microphone off. You can switch both while recording.
+- **Countdown.** A 3-2-1 countdown comes first, unless you turn it off.
+- **While recording.** The bar has pause, discard and stop. Win+Shift+R stops too. If you record a window and move it, the recording follows.
+- **If something interrupts.** Locking the PC, sleep or the screen turning off ends the recording and keeps the video. The file is written in fragments, so a recording cut short by a crash still plays.
+- **Where it goes.** Recordings are saved to your Screen Recordings folder. With **Automatically save screen recordings** off, each one is only copied to the clipboard, from a temporary copy that Facet deletes after a day.
+
+Encoding uses the graphics card's H.264 encoder. Windows' software encoder takes over when there is none, and for recordings under 146 by 50 pixels.
+
+### The clip window
+
+When you stop, the recording opens in a clip window, where you can:
+
+- play it, and trim it to an exact frame. The trimmed clip is a new file beside the original;
+- make a GIF at 12 or 24 frames per second, 480, 640 or 800 pixels wide and up to 30 seconds long;
+- copy the file, save it elsewhere or open its folder;
+- delete it. It goes to the Recycle Bin; if the Recycle Bin is off, Facet asks first.
+
+### Full-screen games
+
+In a full-screen game, Win+Shift+R starts recording at once, without a countdown and without taking you out of the game. A small badge in the corner and a soft tone tell you that it's running. Settings > Recording > **Full-screen games** turns each of these off.
+
+## Facet's window and Settings
+
+Open Facet from the Start menu. **New** starts a capture, with a delay of 3, 5 or 10 seconds if you like. The gear at the top right opens Settings. The "…" menu has the **Shortcuts** switch and **Quit Facet**.
+
+If setup was cut short, Facet's window and Settings say so and offer **Finish setup**.
+
+**Show tray icon**, off by default, adds an icon to the taskbar's notification area with a menu of the same actions.
+
+### Shortcuts
+
+Each of Facet's keys has its own switch under Settings > Shortcuts, and you can change the Win+Shift ones. You can also add an extra shortcut for screenshots and one for recordings. **PrtScn takes the whole screen at once** makes that key skip the capture screen.
+
+Turning off **Shortcuts** in the "…" menu pauses all of Facet's keys until you turn it on again, even across a restart.
+
+### Keys over administrator windows
+
+Facet doesn't run as administrator, so Windows doesn't pass it keys pressed over a window that does. To have Win+Shift+S open Facet there too, turn on **Always use this tool for Win + Shift + S** under Settings > Shortcuts, then pick Facet in Windows' Default apps.
+
+## Command line
+
+Scripts and launchers can call `facet.exe` from its install folder. In PowerShell:
+
+```powershell
+cd $env:LOCALAPPDATA\Programs\Facet
+.\facet capture window --delay 3
+.\facet record
+.\facet pause
+```
+
+| Command | What it does |
+|---|---|
+| `capture [rectangle\|window\|full-screen\|freeform] [--delay 3\|5\|10]` | Takes a screenshot |
+| `record [rectangle\|window\|full-screen]` | Opens the capture screen ready to record |
+| `pause`, `resume` | Gives Facet's keys back to Windows, or takes them again |
+| `home`, `settings` | Opens Facet's window or Settings |
+| `quit` | Ends Facet |
+
+## About the pictures
+
+The animations in the README were filmed by `cargo xtask demo` over a made-up desktop that it draws itself. The toolbar above was drawn off-screen by the renderer's tests (the `readme_stills` ones in `crates/snip-render/tests/all`).

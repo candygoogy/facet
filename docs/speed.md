@@ -1,0 +1,56 @@
+# Speed measurements
+
+The comparison with Snipping Tool, and how it was measured, is in the [README](../README.md#speed). This page compares Facet's versions with each other and holds the numbers that Snipping Tool has no match for. All of them come from the same PC as the README's table.
+
+To measure your own PC, see `cargo xtask bench` in [CONTRIBUTING.md](../CONTRIBUTING.md#build-and-test).
+
+## Dragging and drawing
+
+How evenly the capture screen and the editor follow the pointer on a 240 Hz monitor, in 53 scripted drags and strokes:
+
+| Metric (4K, 240 Hz, idle PC) | **Facet 0.5.0** |
+|---|---:|
+| **240 Hz drag & draw pacing** (`cargo xtask smooth`, 53 scenarios) | **53/53 pass** · **0 late frames after first 2** · **4.4 ms** gap p95 · **5.6 ms** input-to-screen |
+
+## 0.5.0 compared with 0.4.0
+
+Both versions measured on the same PC in the same session, alternating, with release builds at normal priority on all cores (2 rounds of 30 warm runs; 2 rounds of 15 runs each for 15 s idle gap, colour picker and pin; 0 missed across all 300 runs):
+
+| Metric | 0.4.0 | **0.5.0** | Change |
+|---|---:|---:|---:|
+| **Capture screen visible, warm** (median / p95) | 7.08 ms / 9.22 ms | **7.28 ms** / **9.09 ms** | +0.20 ms / −0.13 ms |
+| **Capture screen visible, after 15 s idle** (median / p95) | 6.65 ms / 9.93 ms | **6.62 ms** / **9.34 ms** | −0.03 ms / −0.59 ms |
+| **Image on clipboard, warm** (median / p95) | 1.12 ms / 1.58 ms | **1.15 ms** / **1.57 ms** | +0.03 ms / −0.01 ms |
+| **Image on clipboard, after 15 s idle** (median / p95) | 1.22 ms / 1.68 ms | **1.14 ms** / **1.52 ms** | −0.08 ms / −0.16 ms |
+| **Colour picker (`Win+Shift+C`)** (median / p95) | 14.26 ms / 19.10 ms | **14.40 ms** / **18.82 ms** | +0.14 ms / −0.28 ms |
+| **Pin to screen (`Ctrl+T`)** (median / p95) | 10.37 ms / 11.25 ms | **10.38 ms** / **12.28 ms** | +0.01 ms / +1.03 ms |
+| **240 Hz `smooth` (focused)** | 45/45 matched* | **53/53 pass** | 0 late after first 2 · 1 missed refresh |
+
+*\*8 markup and editor scenarios used the 0.5.0 toolbar layout (shifted by the new Add text button) and were excluded from the 0.4.0 matched count.*
+
+## 0.3.0 compared with 0.2.0
+
+Both versions measured on the same PC in the same session, alternating, with the shipped builds at normal priority (4 rounds for the capture screen and the drags, 3 for the clipboard):
+
+| Metric | 0.2.0 | **0.3.0** | Change |
+|---|---:|---:|---:|
+| **Capture screen visible, warm** (median / p95) | 7.4 ms / 12.9 ms | **6.8 ms** / **11.6 ms** | **8%** / **10%** faster |
+| **Capture screen visible, after 15 s idle** (median / p95) | 9.2 ms / 17.3 ms | **6.5 ms** / **9.5 ms** | **30%** / **45%** faster |
+| **Image on clipboard, warm** (median / p95) | 1.42 ms / 2.44 ms | **0.94 ms** / **1.32 ms** | **34%** / **46%** faster |
+| **Image on clipboard, after 15 s idle** (median / p95) | 1.14 ms / 2.52 ms | **0.96 ms** / **1.27 ms** | **16%** / **50%** faster |
+| **Late frames in 36 drag and sweep scenarios** (sum of 4 rounds) | 113 | **1** | |
+
+## 0.1.3 compared with 0.1.2: export, peak memory and hot paths
+
+Medians of 3× interleaved `--release` runs on the same PC (peak memory is process private memory delta during export):
+
+| Benchmark | 0.1.2 | **0.1.3** | Change |
+|---|---:|---:|---:|
+| **4K PNG save (transparent)** | 57.8 ms · 55.5 MiB | **45.6 ms** · **3.6 MiB** | **1.27×** faster · **−52.0 MiB** (15.5× less) |
+| **4K PNG save (opaque)** | 38.9 ms · 24.4 MiB | **35.5 ms** · **3.3 MiB** | **1.10×** faster · **−21.1 MiB** (7.3× less) |
+| **4K JPEG save (Q92)** | 23.5 ms · 26.7 MiB | **15.0 ms** · **3.6 MiB** | **1.57×** faster · **−23.1 MiB** (7.3× less) |
+| **Magnetic border snap** *(1080p full-reach pixel scan)* | *(new in 0.1.3)* | **1.25–4.89 µs** | ≤ 0.12% of a 240 Hz frame |
+| **Multi-tile OCR merge (4 tiles)** | 3.75 ms | **0.30 ms** | **12.5×** faster |
+| **Sensitive-data scan (120 lines, plain / mixed)** | 559 / 539 µs | **15.5 / 35.1 µs** | **36.1× / 15.4×** faster |
+| **Freeform selection close / mask** | 16.7 µs · 0.67 ms | **2.0 µs** · **0.41 ms** | **8.6× / 1.6×** faster |
+| **IPC request decode / Settings diff** | 511 ns · 7.61 µs | **136 ns** · **0.18 µs** | **3.8× / 43.5×** faster |
