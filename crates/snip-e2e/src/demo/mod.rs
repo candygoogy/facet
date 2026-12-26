@@ -24,7 +24,7 @@ pub enum Take {
     Record,
     /// The clip window: the trim handles dragged, the Create GIF panel opened.
     Clip,
-    /// The editor: two arrows, a highlight and a crop.
+    /// The editor: an arrow, a highlight and a crop.
     Editor,
     /// Home, into Settings and back.
     Settings,

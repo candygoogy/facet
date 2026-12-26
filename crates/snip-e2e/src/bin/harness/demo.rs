@@ -862,8 +862,8 @@ fn clip(d: &mut Demo) -> Result<(), String> {
     })
 }
 
-/// A capture of the notes window opened in the editor (through the corner card); there two
-/// arrows and a highlight (the still), then a crop.
+/// A capture of the notes window opened in the editor (through the corner card); there an
+/// arrow and a highlight (the still), then a crop.
 fn editor(d: &mut Demo) -> Result<(), String> {
     let n = d.l.notes;
     let cards = d.ctx.log.mark();
@@ -953,22 +953,17 @@ fn editor(d: &mut Demo) -> Result<(), String> {
         d.pause(400)?;
         d.click(arrow_kind)?;
         d.pause(300)?;
-        let june = c.right - d.px(60.0);
-        d.draw(
-            &[
-                on((c.left + (c.right - c.left) / 2, c.bottom + d.px(40.0))),
-                on((june - d.px(20.0), c.top + d.px(40.0))),
-            ],
-            speed,
-        )?;
+        // Esc closes the flyout: a press on the picture would do only that.
+        sys::press_key(0x1B);
         d.pause(300)?;
-        d.draw(
-            &[
-                on((p.left + d.px(470.0), p.top + d.px(60.0))),
-                on((p.left + d.px(300.0), p.top + d.px(10.0))),
-            ],
-            speed,
-        )?;
+        let at = |x: f64, y: f64| {
+            on((
+                c.left + (f64::from(c.right - c.left) * x) as i32,
+                c.top + (f64::from(c.bottom - c.top) * y) as i32,
+            ))
+        };
+        // Over the bars to the top of May, which the crop keeps.
+        d.draw(&[at(0.28, 0.10), at(0.69, 0.22)], speed)?;
         d.pause(300)?;
         d.click(highlighter)?;
         d.pause(250)?;
@@ -993,7 +988,7 @@ fn editor(d: &mut Demo) -> Result<(), String> {
     })
 }
 
-/// Home (`facet.exe home`), its "…" menu, Settings (the drill-in) and Back. Stills of Home
+/// Home (`facet.exe home`), its gear, Settings (the drill-in) and Back. Stills of Home
 /// and of Settings' first page.
 fn settings_take(d: &mut Demo) -> Result<(), String> {
     // `facet.exe home` starts the windows helper as its own child, then ends.
@@ -1029,14 +1024,10 @@ fn settings_take(d: &mut Demo) -> Result<(), String> {
     let [cl, ct, cr, _] = sys::client_rect(h).ok_or("Home has no client area")?;
     let scale = sys::dpi_of(h) * 100 / 96;
     let px = |v: f32| dip_to_px(v, scale);
-    // "…": the command bar's last button (16-DIP inset, 4 DIPs down, 32 DIPs square); its
-    // menu opens under it, right-aligned: Shortcuts, a separator, Settings.
-    let more = (cr - px(16.0 + 16.0), ct + px(4.0 + 16.0));
-    let settings = (
-        cr - px(16.0 + 120.0),
-        ct + px(36.0 + 4.0 + 4.0 + 36.0 + 2.0 + 9.0 + 18.0),
-    );
-    let back = (cl + px(10.0 + 20.0), ct + px(6.0 + 20.0));
+    // The gear: the last button of the command bar (32 DIPs square, 16 in from the right), which
+    // is 44 DIPs high under the 32-DIP title bar.
+    let settings = (cr - px(16.0 + 16.0), ct + px(32.0 + 22.0));
+    let back = (cl + px(4.0 + 20.0), ct + px(16.0));
     let crop = Rect {
         left: frame.left - d.px(32.0),
         top: frame.top - d.px(32.0),
@@ -1046,8 +1037,6 @@ fn settings_take(d: &mut Demo) -> Result<(), String> {
     d.film("settings", crop, |d| {
         d.glide((cl + (cr - cl) / 2, ct + px(200.0)))?;
         d.pause(500)?;
-        d.click(more)?;
-        d.pause(600)?;
         d.click(settings)?;
         d.pause(1500)?;
         if let Some(f) = frame_of(h) {

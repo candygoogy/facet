@@ -23,7 +23,7 @@ and mouse for about ten minutes; any real key, click or mouse move stops it, as 
 Ctrl+C. Refuses to run while Facet runs.
 
 Takes, in order: hero (Win+Shift+S, an arrow, Enter), record (Win+Shift+R, the Start bar,
-a short recording, the clip window), clip (trim handles, Create GIF), editor (two arrows,
+a short recording, the clip window), clip (trim handles, Create GIF), editor (an arrow,
 a highlight, a crop), settings (Home, into Settings and back), extractor (Win+Shift+T over
 a paragraph), picker (Win+Shift+C, sample the lake picture, copy a colour), pin (select
 the picture, Ctrl+T, drag, zoom, change opacity, Esc), zones (hover over parts of the
