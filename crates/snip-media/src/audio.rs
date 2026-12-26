@@ -576,7 +576,11 @@ impl AudioCapture {
     /// was saved without sound"). A device change counts only once the source has stayed
     /// silent for [`GRACE`], or while it is still silent (asked at Stop).
     pub fn lost_sound(&self) -> bool {
-        self.lost || self.changing
+        self.lost
+            || self.changing
+                && self.lanes.iter().any(|l| {
+                    l.wanted && matches!(l.state, AudioSourceState::Silent(s) if s != Silent::Off)
+                })
     }
 
     /// Frame of clock time `t` (rounded down).
@@ -1528,6 +1532,22 @@ mod tests {
             assert_eq!(a.system_state(), AudioSourceState::Active);
             assert_eq!(a.lost_sound(), !paused);
         }
+    }
+
+    /// The default device changes while recording, the user pauses, the new device opens
+    /// within the grace, and Stop comes during the pause. Nothing was lost.
+    #[test]
+    fn a_change_that_ends_in_a_pause_is_no_lost_sound() {
+        let (mut a, script) = working_sources(true, false);
+        let _ = read_at(&mut a, &script, TICKS_PER_SECOND);
+        *script.system_failures.lock().unwrap() = 1;
+        script.changed.store(true, Ordering::SeqCst);
+        let _ = read_at(&mut a, &script, TICKS_PER_SECOND + TICKS_PER_SECOND / 10);
+        assert!(a.lost_sound(), "still silent");
+        script.clock.store(3 * TICKS_PER_SECOND, Ordering::SeqCst);
+        a.discard_until(3 * TICKS_PER_SECOND);
+        assert_eq!(a.system_state(), AudioSourceState::Active);
+        assert!(!a.lost_sound(), "the device is back, within the grace");
     }
 
     #[test]
