@@ -243,6 +243,20 @@ impl Selection {
         }
     }
 
+    /// Whether a press outside the selection waits to become a new one: the old one still
+    /// stands ([`Selection::keep_old`]).
+    pub fn restarting(&self) -> bool {
+        matches!(self.phase, Phase::Restarting { .. })
+    }
+
+    /// Ends a press that would have started a new selection: the old one stays.
+    pub fn keep_old(&mut self) -> Outcome {
+        if self.restarting() {
+            self.phase = Phase::Selected;
+        }
+        Outcome::None
+    }
+
     /// The desktop windows passed when the selection opened, front to back.
     pub fn windows(&self) -> &[WindowInfo] {
         &self.windows
@@ -445,7 +459,7 @@ impl Selection {
                     Outcome::None
                 }
             },
-            Phase::Restarting { anchor, path } => self.restarting(ev, anchor, path, p),
+            Phase::Restarting { anchor, path } => self.restart(ev, anchor, path, p),
             // The pointer moving leaves the keyboard's rectangle as it is; a press drops it
             // and starts a drag, as with nothing selected.
             Phase::Keyboard(rect) => match ev {
@@ -903,7 +917,7 @@ impl Selection {
     /// The `Restarting` phase: the old region stays until the drag from `anchor` is far
     /// enough to select something (the rules of a first selection), then the new rectangle
     /// or shape replaces it on the screen. A release before that leaves it as it was.
-    fn restarting(
+    fn restart(
         &mut self,
         ev: Pointer,
         anchor: Point,

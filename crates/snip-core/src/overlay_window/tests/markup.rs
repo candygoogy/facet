@@ -2,6 +2,281 @@
 
 use super::*;
 
+use crate::uia::{Act, Group, Key};
+use windows::Win32::UI::Accessibility::UiaRootObjectId;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_RETURN, VK_TAB, VK_UP};
+
+fn redact_mail(o: &mut Overlay) {
+    let job = scan(o);
+    answer(o, &job, mail_words());
+    click_button(o, ControlId::QuickRedact);
+    settle_frames(o);
+    assert_eq!(redactions_of(o).len(), 1);
+}
+
+fn uia_on(o: &Overlay, act: Act, button: ControlId) -> bool {
+    let mut state = o.state.borrow_mut();
+    let hwnd = state.windows[0].hwnd;
+    state.uia.keep(Instant::now(), true);
+    assert!(state.uia.asked(hwnd, LPARAM(UiaRootObjectId as isize)));
+    state.sync_uia(false);
+    let uid = Key::Control(Group::Toolbar, button).uid();
+    let present = state.uia.key_of(uid).is_some();
+    state.uia_act(act, uid);
+    present
+}
+
+#[test]
+fn full_screen_records_the_monitor_at_the_menu_click() {
+    let monitor = |id, bounds, scale_percent| Monitor {
+        id: MonitorId(id),
+        bounds,
+        scale_percent,
+        hdr: false,
+    };
+    let main = rect(0, 0, 1280, 720);
+    let layout = Layout::new(vec![
+        monitor(1, main, 150),
+        monitor(2, rect(-1024, 0, 0, 768), 100),
+    ])
+    .unwrap();
+    let (mut o, layout) = hidden_overlay_on(layout, false);
+    o.set_unified_overlay(true);
+    o.set_video(true, true);
+    o.state.borrow_mut().pointer_now = || Some(at(400, 400));
+    show_grey(&mut o, &layout, Mode::Rectangle, false);
+    o.state.borrow_mut().pointer_now = || None;
+    o.state.borrow_mut().on_move(at(-100, 400), false);
+    for id in [ControlId::ModeMenu, ControlId::ModeFullScreen] {
+        let p = bar_point(&o, id);
+        assert!(main.contains(p));
+        click_at(&mut o, p);
+    }
+    let Some((OverlayResult::Record(crate::record_flow::RecordSelection::Zone { zone, .. }), _)) =
+        o.take_result()
+    else {
+        panic!("no recording request");
+    };
+    assert_eq!(zone, main);
+}
+
+#[test]
+fn one_held_enter_only_selects_full_screen() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut o, layout) = hidden_overlay(bounds, false);
+    show_grey(&mut o, &layout, Mode::Rectangle, true);
+    o.state.borrow_mut().on_move(at(400, 400), false);
+    for _ in 0..10 {
+        if o.state.borrow().session.as_ref().unwrap().focus == Some(ControlId::ModeMenu) {
+            break;
+        }
+        assert!(key(&o, VK_TAB.0, NO_MODS));
+    }
+    for k in [VK_RETURN, VK_DOWN, VK_DOWN, VK_RETURN] {
+        assert!(key(&o, k.0, NO_MODS));
+    }
+    assert_eq!(selection_and_strip(&o).0, Some(Region::Rect(bounds)));
+    let hwnd = o.state.borrow().windows[0].hwnd;
+    o.state.borrow_mut().handle_message(
+        hwnd,
+        WM_KEYDOWN,
+        WPARAM(VK_RETURN.0.into()),
+        LPARAM(1 | (1 << 30)),
+    );
+    assert_eq!(copied(&mut o), None, "Enter has not been released");
+    assert!(o.is_open());
+}
+
+#[test]
+fn picker_enter_cannot_record_the_old_selection() {
+    let (mut o, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    o.set_video(true, false);
+    o.set_unified_overlay(true);
+    show_grey(&mut o, &layout, Mode::Rectangle, false);
+    settle_frames(&mut o);
+    pointer_drag(&o, at(200, 200), at(800, 600));
+    settle_frames(&mut o);
+    for id in [ControlId::MoreTools, ControlId::ToolColorPicker] {
+        let p = bar_point(&o, id);
+        click_at(&mut o, p);
+    }
+    settle_frames(&mut o);
+    assert!(o.state.borrow().session.as_ref().unwrap().is_picker());
+    o.state.borrow_mut().pointer_now = || Some(at(460, 340));
+    let exposed = uia_on(&o, Act::Focus, ControlId::RecordSelection);
+    key(&o, VK_RETURN.0, NO_MODS);
+    let result = o.take_result().map(|(r, _)| r);
+    assert!(
+        !matches!(result, Some(OverlayResult::Record(_))),
+        "exposed={exposed}, result={result:?}"
+    );
+    assert!(!exposed, "invisible Record offered");
+}
+
+#[test]
+fn focusing_copy_leaves_the_redaction_menu() {
+    let mut o = overlay_with_a_rectangle();
+    redact_mail(&mut o);
+    assert!(uia_on(&o, Act::Expand, ControlId::RedactOptions));
+    assert!(key(&o, VK_UP.0, NO_MODS));
+    assert_eq!(
+        o.state.borrow().session.as_ref().unwrap().flyout_focus,
+        Some(ControlId::RemoveAllRedactions)
+    );
+    assert!(uia_on(&o, Act::Focus, ControlId::CopyAllText));
+    assert_eq!(
+        o.state.borrow().session.as_ref().unwrap().focus,
+        Some(ControlId::CopyAllText)
+    );
+    copied_on_click();
+    assert!(key(&o, VK_RETURN.0, NO_MODS));
+    let first = copied_on_click();
+    let remaining = redactions_of(&o);
+    assert!(key(&o, VK_RETURN.0, NO_MODS));
+    let second = copied_on_click();
+    assert_eq!(
+        second,
+        ["Mail [REDACTED]"],
+        "first={first:?}, masks after Enter={remaining:?}"
+    );
+    assert_eq!(first, ["Mail [REDACTED]"]);
+}
+
+#[test]
+fn retry_keeps_the_mask_after_foreground_recheck() {
+    thread_local! {
+        static READS: Cell<u32> = const { Cell::new(0) };
+    }
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut o, layout) = hidden_overlay(bounds, false);
+    {
+        let mut state = o.state.borrow_mut();
+        state.text = TextActions::with_submit(true, keep_job);
+        state.text_sink = Some(TextSink::new(|_| {}));
+        state.foreground = || GAME;
+        state.full_screen_check = || Some(GAME);
+        state.pointer_now = || Some(at(400, 400));
+    }
+    o.set_full_screen_open_check(Some((GAME, true)));
+    o.set_full_screen_game(Some(Some(bounds)));
+    o.set_full_screen_app(Some(Some(bounds)));
+    show_grey_rectangle(&mut o, &layout, true, Activation::Unfocused);
+    settle_frames(&mut o);
+    pointer_drag(&o, at(200, 200), at(800, 600));
+    settle_frames(&mut o);
+    take_jobs();
+    redact_mail(&mut o);
+    let before = redactions_of(&o);
+    READS.set(0);
+    o.state.borrow_mut().foreground = || {
+        if READS.replace(READS.get() + 1) == 0 {
+            GAME
+        } else {
+            0
+        }
+    };
+    o.on_hook_key(hooked_key(b'C'.into(), CTRL));
+    assert!(o.is_open() && o.take_result().is_none());
+    let remaining = redactions_of(&o);
+    o.state.borrow_mut().foreground = || GAME;
+    copied_on_click();
+    click_button(&mut o, ControlId::CopyAllText);
+    let text = copied_on_click();
+    o.on_hook_key(hooked_key(b'C'.into(), CTRL));
+    let result = o.take_result().map(|(r, _)| r);
+    let Some(OverlayResult::Copy(_, Some(doc))) = result else {
+        panic!(
+            "reads={}, masks after refusal={remaining:?}, text={text:?}, retry={result:?}",
+            READS.get()
+        );
+    };
+    assert_eq!(text, ["Mail [REDACTED]"]);
+    assert_eq!(redacted_rects(&doc, at(0, 0)), before);
+}
+
+#[test]
+fn right_click_still_warns_with_visible_ink() {
+    let mut o = overlay_with_a_rectangle();
+    redact_mail(&mut o);
+    assert!(key(&o, b'E'.into(), CTRL));
+    settle_frames(&mut o);
+    assert!(o.state.borrow().windows[0].stack.underlay_clip().is_some());
+    o.state.borrow_mut().on_right_down(at(900, 500));
+    assert_eq!(
+        redactions_of(&o).len(),
+        1,
+        "first right-click dropped the mask"
+    );
+}
+
+#[test]
+fn no_unmasked_copy_without_a_new_preview() {
+    let mut o = overlay_with_a_rectangle();
+    redact_mail(&mut o);
+    assert!(key(&o, b'E'.into(), CTRL));
+    settle_frames(&mut o);
+    o.state.borrow_mut().on_down(at(900, 100));
+    assert!(o.state.borrow().windows[0].stack.underlay_clip().is_some());
+    o.state.borrow_mut().on_up(at(100, 500));
+    if let Some((OverlayResult::Copy(Region::Rect(r), None), _)) = o.take_result() {
+        assert!(
+            !r.contains(at(280, 220)),
+            "new area {r:?} includes the masked address"
+        );
+    }
+}
+
+#[test]
+fn blur_slider_uses_release_position() {
+    let mut o = overlay_with_a_rectangle();
+    click_button(&mut o, ControlId::Blur);
+    pointer_drag(&o, at(310, 330), at(590, 480));
+    click_button(&mut o, ControlId::Blur);
+    let r = o
+        .state
+        .borrow()
+        .session
+        .as_ref()
+        .unwrap()
+        .markup
+        .flyout
+        .as_ref()
+        .unwrap()
+        .slider
+        .unwrap()
+        .track;
+    let y = (r.top + r.bottom) / 2;
+    o.state.borrow_mut().on_down(at(r.left, y));
+    o.state.borrow_mut().on_up(at(r.right + 30, y));
+    let state = o.state.borrow();
+    let Some(Object::Blur(b)) = state.session.as_ref().unwrap().markup.selected_object() else {
+        panic!("no selected blur");
+    };
+    assert_eq!(b.strength, 10);
+}
+
+#[test]
+fn record_discarded_drag_clears_the_preview() {
+    let (mut o, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    o.set_video(true, true);
+    show_grey(&mut o, &layout, Mode::Rectangle, false);
+    settle_frames(&mut o);
+    let shown = |overlay: &Overlay| {
+        let state = overlay.state.borrow();
+        let w = &state.windows[0];
+        (w.stack.bands(), w.marks.presented.clone())
+    };
+    let idle = shown(&o);
+    o.state.borrow_mut().on_down(at(200, 200));
+    o.state.borrow_mut().on_move(at(600, 400), true);
+    turn(&mut o);
+    assert!(shown(&o) != idle);
+    o.state.borrow_mut().on_up(at(200, 200));
+    settle_frames(&mut o);
+    assert!(selection_and_strip(&o).0.is_none());
+    assert!(shown(&o) == idle, "stale recording area");
+}
+
 #[test]
 fn copying_a_mouse_selection_takes_visible_redactions_even_after_quick_markup_goes_off() {
     let mut overlay = overlay_with_a_rectangle();

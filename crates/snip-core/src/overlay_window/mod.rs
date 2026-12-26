@@ -9392,13 +9392,17 @@ impl State {
                     // Alt with Ctrl can arrive as WM_KEYDOWN too.
                     self.cancel_zone_shortcut();
                 }
-                if is_alt(vk)
-                    && !self
-                        .session
-                        .as_ref()
-                        .is_some_and(|s| s.markup.editing_label() || s.markup.format_field())
-                {
+                let typing = self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.markup.editing_label() || s.markup.format_field());
+                if is_alt(vk) && !typing {
                     self.on_alt_down(repeat);
+                }
+                // One press, one action: held on a menu row, Enter must not go on to copy
+                // what the row selected.
+                if repeat && !typing && (vk == VK_RETURN.0 || vk == VK_SPACE.0) {
+                    return Some(LRESULT(0));
                 }
                 let mods = Mods {
                     ctrl: key_down(VK_CONTROL.0),
@@ -10338,8 +10342,10 @@ impl State {
                         // Copy, Save as, Discard.
                         None => self.activate(id),
                     },
+                    // The release may come with no move before it.
                     Route::ToFlyout(ControlId::Thickness | ControlId::BlurStrength) => {
-                        self.redraw();
+                        let effect = s.markup.slide(p.x, &self.layout);
+                        self.drawn(effect, true);
                     }
                     Route::ToFlyout(ControlId::TextMenu(item)) => {
                         s.markup.close_flyout();
@@ -11068,6 +11074,22 @@ impl State {
         }
     }
 
+    /// The standing selection goes out as `result` with what is drawn on it. The drawing
+    /// is taken only once the capture may go: refused (the program behind is changing),
+    /// it stays on the overlay for the next try.
+    fn commit_selection(
+        &mut self,
+        region: Region,
+        result: impl FnOnce(Region, Option<Document>) -> OverlayResult,
+    ) {
+        if let Some(token) = self.guard_commit_result()
+            && let Some(s) = &mut self.session
+        {
+            let drawing = capture_drawing(s);
+            self.finish_result(result(region, drawing), token);
+        }
+    }
+
     /// The right button went down at `p`: in Rectangle and Freeform modes the selection, the
     /// toolbar and any drag of the selection under way go, as when the overlay opened; the
     /// overlay stays open ([`Selection::clear`]). The left button's release then does
@@ -11134,7 +11156,7 @@ impl State {
         // TODO: observe whether Snipping Tool does the same.
         let starts_over = matches!(s.selection.mode(), Mode::Rectangle | Mode::Freeform)
             && s.selection.region().is_some();
-        if starts_over && s.keeps_selection() && has_work(s) && !s.armed {
+        if starts_over && s.is_snip() && has_work(s) && !s.armed {
             s.start_over = None;
             self.feedback(p, START_OVER_AGAIN_HINT, "right-click");
             return;
@@ -11461,10 +11483,7 @@ impl State {
                 } else if key == MenuKey::Enter && region.is_some() && s.is_recording() {
                     self.start_recording();
                 } else if let (MenuKey::Enter, Some(region), true) = (key, region, s.is_snip()) {
-                    let drawing = capture_drawing(s);
-                    if let Some(token) = self.guard_commit_result() {
-                        self.finish_result(OverlayResult::Copy(region, drawing), token);
-                    }
+                    self.commit_selection(region, OverlayResult::Copy);
                 } else if key == MenuKey::Space {
                     // Rectangle mode's zones go quiet for this capture, or come back.
                     self.toggle_zones_mute();
@@ -11517,8 +11536,15 @@ impl State {
                     || v == u16::from(b'Z')
                     || v == u16::from(b'Y')) => {}
             v if image_key => {
-                let (region, drawing) = if let Some(region) = region {
-                    (region, capture_drawing(s))
+                let result = if v == u16::from(b'C') {
+                    OverlayResult::Copy
+                } else if v == u16::from(b'S') {
+                    OverlayResult::SaveAs
+                } else {
+                    OverlayResult::Pin
+                };
+                if let Some(region) = region {
+                    self.commit_selection(region, result);
                 } else if s.zones.ctrl_at.take().is_some()
                     && s.press.is_none()
                     && s.focus.is_none()
@@ -11526,25 +11552,14 @@ impl State {
                     && s.is_snip()
                     && let Some(rect) = s.selection.zone()
                 {
-                    (Region::Rect(rect), None)
+                    if let Some(token) = self.guard_commit_result() {
+                        self.finish_result(result(Region::Rect(rect), None), token);
+                    }
                 } else {
                     #[cfg(feature = "test-hooks")]
                     if v == u16::from(b'C') {
                         s.copy_ignored = true;
                     }
-                    return true;
-                };
-                if let Some(token) = self.guard_commit_result() {
-                    self.finish_result(
-                        if v == u16::from(b'C') {
-                            OverlayResult::Copy(region, drawing)
-                        } else if v == u16::from(b'S') {
-                            OverlayResult::SaveAs(region, drawing)
-                        } else {
-                            OverlayResult::Pin(region, drawing)
-                        },
-                        token,
-                    );
                 }
             }
             v if ctrl && v == u16::from(b'E') => self.toggle_quick_markup(),
@@ -11993,7 +12008,7 @@ impl State {
             // Moves over the menu bypass the selection. Full screen needs the monitor
             // under the pointer now, even if its last canvas position was elsewhere.
             if mode == Mode::FullScreen
-                && s.is_snip()
+                && (s.is_snip() || s.is_recording())
                 && let Some(p) = s.last_pointer
             {
                 s.selection.on_pointer(Pointer::Move(p));
@@ -12071,26 +12086,17 @@ impl State {
             }
             ControlId::Copy => {
                 if let Some(region) = region {
-                    let drawing = capture_drawing(s);
-                    if let Some(token) = self.guard_commit_result() {
-                        self.finish_result(OverlayResult::Copy(region, drawing), token);
-                    }
+                    self.commit_selection(region, OverlayResult::Copy);
                 }
             }
             ControlId::Save => {
                 if let Some(region) = region {
-                    let drawing = capture_drawing(s);
-                    if let Some(token) = self.guard_commit_result() {
-                        self.finish_result(OverlayResult::SaveAs(region, drawing), token);
-                    }
+                    self.commit_selection(region, OverlayResult::SaveAs);
                 }
             }
             ControlId::Pin => {
                 if let Some(region) = region {
-                    let drawing = capture_drawing(s);
-                    if let Some(token) = self.guard_commit_result() {
-                        self.finish_result(OverlayResult::Pin(region, drawing), token);
-                    }
+                    self.commit_selection(region, OverlayResult::Pin);
                 }
             }
             // The drop-down opens on its own.
@@ -12489,11 +12495,19 @@ fn is_modifier(vk: u16) -> bool {
 
 /// A drag rejected on release changes the preview even though it selects nothing.
 fn release_selection(s: &mut Session, p: Point) -> Outcome {
+    // With Quick markup off a new selection goes out bare at once. A drag too quick for a
+    // frame still shows the old one with its drawing: it stays, so nothing hidden there
+    // goes out unseen.
+    let unseen =
+        s.is_snip() && !s.keeps_selection() && s.selection.restarting() && s.markup.has_drawing();
     let before = s.selection.revision();
-    match s.selection.on_pointer(Pointer::Up(p)) {
-        Outcome::None if s.is_snip() && !s.bar.scrolling() && s.selection.revision() != before => {
-            Outcome::Redraw
-        }
+    let outcome = if unseen {
+        s.selection.keep_old()
+    } else {
+        s.selection.on_pointer(Pointer::Up(p))
+    };
+    match outcome {
+        Outcome::None if !s.bar.scrolling() && s.selection.revision() != before => Outcome::Redraw,
         outcome => outcome,
     }
 }

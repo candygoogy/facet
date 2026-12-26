@@ -74,12 +74,14 @@ impl State {
                 let inputs = Inputs {
                     bar: (!bar_away(s)).then_some(&s.bar),
                     video: s.is_recording(),
-                    toolbar: s.markup.shown_toolbar(),
+                    // The toolbar waits unseen while the colour picker is open.
+                    toolbar: s.markup.shown_toolbar().filter(|_| !s.is_picker()),
                     focus: s.focus,
                     window,
                 };
                 let mut tree = tree(&inputs);
                 if !s.bar.menu_open()
+                    && !s.is_picker()
                     && let Some(f) = &s.markup.flyout
                 {
                     tree.flyout(f, s.flyout_focus);
@@ -142,6 +144,16 @@ impl State {
             }
             s.bar.close_menu();
         }
+        // The toolbar's flyout takes Enter before the focused button too: the focus moved
+        // elsewhere closes it, or Enter there would pick the flyout's item.
+        if let Key::Control(Group::Bar | Group::Toolbar, id) = key
+            && act != Act::Collapse
+            && let Some(f) = &s.markup.flyout
+            && crate::markup::flyout_owner(f.kind) != id
+        {
+            s.markup.close_flyout();
+            s.flyout_focus = None;
+        }
         match key {
             Key::Control(Group::Menu, id) => {
                 if !s.bar.menu_open() {
@@ -158,6 +170,7 @@ impl State {
             }
             // While the capture bar is away its buttons take nothing, as with keys.
             Key::Control(Group::Bar, _) if bar_away(s) => {}
+            Key::Control(Group::Toolbar, _) if s.is_picker() => {}
             Key::Control(Group::Bar, id) if s.bar.is_dropdown(id) => {
                 let open = s.bar.menu_open();
                 let key = match act {

@@ -289,8 +289,7 @@ pub(super) fn holds_back(s: &Session, p: Point) -> bool {
 /// Whether a press at `p` inside the selection is held back: something is drawn on it and
 /// the press would move it (the drawing would leave the frame). Its edges and corners still resize it.
 pub(super) fn locks_move(s: &Session, p: Point) -> bool {
-    !s.is_recording()
-        && s.keeps_selection()
+    s.is_snip()
         && !s.is_picker()
         && s.markup.has_drawing()
         && !over_controls(s, p)

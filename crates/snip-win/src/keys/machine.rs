@@ -170,7 +170,7 @@ pub(crate) fn is_modifier(vk: u16) -> bool {
 /// key-down and the matching key-up are swallowed, and so are auto-repeat key-downs in
 /// between, without a second trigger. After a Win binding fired, the next Win key-up gets
 /// [`Decision::PassAfterDummy`]. While routing is on ([`KeyMachine::set_routing`]), a press
-/// of a key the overlay uses is swallowed and forwarded, its repeats too except C/S/T, and its key-up
+/// of a key the overlay uses is swallowed and forwarded, its repeats too except C/S/T, Enter and Space, and its key-up
 /// swallowed. A fresh Alt+PrtScn that no binding takes passes as
 /// [`Decision::PassWindowCopy`]. Events we injected ourselves always pass, and so does
 /// everything else.
@@ -337,7 +337,11 @@ impl KeyMachine {
         }
         let ctrl_used = std::mem::replace(&mut self.ctrl_used, self.held & CTRL != 0);
         if self.swallowing.contains(&ev.vk) {
-            if b"CST".iter().any(|&letter| ev.vk == u16::from(letter)) {
+            // One press of Enter or Space is one action, as in the overlay's own window.
+            if b"CST".iter().any(|&letter| ev.vk == u16::from(letter))
+                || ev.vk == VK_RETURN
+                || ev.vk == VK_SPACE
+            {
                 return Decision::Swallow;
             }
             // An auto-repeat: the overlay gets it too (holding Tab or Down moves on).
@@ -818,6 +822,18 @@ mod tests {
                     SwallowAndForward(key(vk, true, false, false)),
                     Swallow,
                     Swallow
+                ]
+            );
+        }
+        for vk in [VK_RETURN, VK_SPACE] {
+            let mut m = routed();
+            assert_eq!(
+                run(&mut m, &[down(vk), down(vk), up(vk), down(vk)]),
+                [
+                    SwallowAndForward(key(vk, false, false, false)),
+                    Swallow,
+                    Swallow,
+                    SwallowAndForward(key(vk, false, false, false))
                 ]
             );
         }
