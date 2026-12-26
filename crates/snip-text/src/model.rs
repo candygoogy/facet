@@ -16,18 +16,34 @@ pub struct Word {
 
 impl Word {
     /// How tall the letters are at most. The recogniser finds one tilt for all it reads, so
-    /// a tilted word among level ones comes with only a box: one far too tall for that many
-    /// letters.
+    /// a tilted word among level ones comes with only a box: one far too tall for letters
+    /// that take up so little of its width.
     pub fn letter_height(&self) -> f32 {
         let (w, h) = (
             self.rect.right - self.rect.left,
             self.rect.bottom - self.rect.top,
         );
         let h = self.height.map_or(h, |level| level.min(h));
-        match self.text.chars().count() {
-            0..=3 => h,
-            n => h.min(2.5 * w / n as f32),
+        // A few letters are too far from the average, and their box is hardly too tall.
+        if self.text.chars().nth(3).is_none() {
+            return h;
         }
+        // No letters are taller than 1.3 font sizes, with room for a wide font.
+        let sizes: f32 = self.text.chars().map(advance).sum();
+        h.min(1.3 * w / sizes)
+    }
+}
+
+/// About how wide a letter is, in font sizes: more than it is for the narrow ones, which are
+/// as wide as the rest in some fonts.
+fn advance(c: char) -> f32 {
+    match c {
+        'i' | 'j' | 'l' | 't' | 'f' | 'r' | 'I' | ' '..='/' | ':' | ';' | '[' | ']' | '|' => 0.4,
+        'm' | 'w' | 'M' | 'W' | '@' => 0.9,
+        'A'..='Z' => 0.65,
+        // Chinese, Japanese and Korean letters fill a square.
+        '\u{2e80}'.. => 1.0,
+        _ => 0.54,
     }
 }
 
@@ -364,17 +380,16 @@ mod tests {
             Word { text, rect, height }.letter_height()
         };
         // As Segoe UI 20 px is read.
-        for (text, w, h) in [
-            ("little", 37.0, 15.0),
-            ("Page", 43.0, 19.0),
-            ("I", 2.0, 14.0),
-        ] {
+        for (text, w, h) in [("fill", 20.0, 15.0), ("Page", 43.0, 19.0), ("I", 2.0, 14.0)] {
             assert_eq!(word(text, w, h, None), h, "{text}");
         }
         assert_eq!(word("1234567890123456", 120.0, 32.0, Some(15.0)), 15.0);
         // 26 digits 11 px tall, turned by 12 degrees on a page of level text.
         let letters = word("23456789023456789023456789", 200.0, 50.0, None);
         assert!((11.0..20.0).contains(&letters), "{letters}");
+        // 16 wide capitals 16 px tall in Verdana, turned the same way.
+        let letters = word("MWMWMWMWMWMWMWMW", 286.0, 76.0, None);
+        assert!((16.0..32.0).contains(&letters), "{letters}");
     }
 
     /// A word under a box, or partly under it, is hidden; one a box only touches is not.
