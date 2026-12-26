@@ -3857,7 +3857,6 @@ fn breadcrumb_wheel_steps_and_fades_never_paint_marks_layer() {
     }
 }
 
-/// The active hint's virtual-desktop panel rectangle, if any.
 fn bar_scale(overlay: &Overlay) -> u32 {
     overlay
         .state
@@ -3869,6 +3868,7 @@ fn bar_scale(overlay: &Overlay) -> u32 {
         .scale_percent
 }
 
+/// The active hint's virtual-desktop panel rectangle, if any.
 fn hint_rect(overlay: &Overlay) -> Option<Rect> {
     overlay
         .state
