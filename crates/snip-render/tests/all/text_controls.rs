@@ -271,27 +271,14 @@ fn qr_chip_copy_has_its_tooltip_and_the_primary_s_height() {
     assert_eq!(chip_tooltip(&chip, ControlId::QrCopy(0), bounds), None);
 }
 
-/// How wide `text` is drawn in a chip at `scale` percent, in pixels.
-fn drawn_width(r: &Renderer, text: &str, scale: u32) -> f32 {
-    let style = TextStyle {
-        family: UI_FONT,
-        size: dip_to_px(14.0, scale) as f32,
-        weight: 400,
-        align: TextAlign::Start,
-    };
-    let mut width = 0.0;
-    paint_offscreen(r, Size { w: 8, h: 8 }, |p| {
-        width = p.text_width(text, &style)
-    });
-    width
-}
-
 /// What says where a chip's button leads is never cut, at any scale: a link's whole host, an
 /// email's whole domain and a phone number have the room they are drawn in, whichever
 /// characters they are made of.
 #[test]
 fn what_a_chip_opens_is_never_cut() {
     let r = Renderer::new(Backend::Software).unwrap();
+    let mut target = r.offscreen(Size { w: 8, h: 8 }).unwrap();
+    let mut painter = target.begin().unwrap();
     let bounds = rect(0, 0, 8000, 1000);
     let code = rect(3000, 100, 3100, 200);
     let mut cases = vec![
@@ -328,7 +315,13 @@ fn what_a_chip_opens_is_never_cut() {
                 QrKind::Link => &c.label[..text.len() - "/path".len()],
                 _ => c.label.as_str(),
             };
-            let drawn = drawn_width(&r, must_show, scale);
+            let style = TextStyle {
+                family: UI_FONT,
+                size: dip_to_px(14.0, scale) as f32,
+                weight: 400,
+                align: TextAlign::Start,
+            };
+            let drawn = painter.text_width(must_show, &style);
             assert!(
                 drawn <= room as f32,
                 "{must_show} at {scale} %: {drawn} px drawn in {room}"
@@ -340,6 +333,7 @@ fn what_a_chip_opens_is_never_cut() {
             }
         }
     }
+    painter.finish().unwrap();
     // Only the part before the domain is cut, and says so; a short address is whole.
     let label = |text: &str| {
         let t = snip_text::qr_target(text);

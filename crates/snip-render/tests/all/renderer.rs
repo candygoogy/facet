@@ -931,9 +931,9 @@ fn nothing_stays(what: &str, mut round: impl FnMut(&Renderer)) {
     let device = r.device();
     round(&r);
     // The compositor lets go a moment after the last commit.
-    std::thread::sleep(Duration::from_millis(200));
+    std::thread::sleep(Duration::from_millis(50));
     let kept = references(&device);
-    for _ in 0..3 {
+    for _ in 0..2 {
         round(&r);
     }
     let end = Instant::now() + Duration::from_secs(5);

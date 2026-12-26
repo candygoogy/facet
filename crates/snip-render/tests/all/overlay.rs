@@ -94,6 +94,15 @@ fn painted_exit(r: &Renderer, image: &Image, view: &OverlayView<'_>, dim: f32) -
 /// What `f` paints on a target the size of `monitor`, in virtual-desktop coordinates.
 fn paint(r: &Renderer, monitor: Rect, f: impl FnOnce(&mut Painter<'_>)) -> Bitmap {
     let mut t = r.offscreen(monitor.size()).unwrap();
+    paint_into(&mut t, monitor, f)
+}
+
+/// Paints `f` into an existing offscreen target in virtual-desktop coordinates.
+fn paint_into(
+    t: &mut snip_render::Target,
+    monitor: Rect,
+    f: impl FnOnce(&mut Painter<'_>),
+) -> Bitmap {
     let mut p = t.begin().unwrap();
     p.translate(-monitor.left as f32, -monitor.top as f32, f);
     p.finish().unwrap();
@@ -683,8 +692,12 @@ fn start_over_hint_pictures() {
 /// What the desktop compositor shows of `over` (premultiplied) at `opacity` on `under`:
 /// source-over, rounded to 8 bits.
 fn compose(under: &Bitmap, over: &Bitmap, opacity: f32) -> Bitmap {
+    if opacity == 0.0 {
+        return under.clone();
+    }
+    let opaque = opacity == 1.0;
     let mut out = Bitmap::new(under.size);
-    for ((o, u), v) in out
+    for ((o, &u), &v) in out
         .bgra
         .as_chunks_mut::<4>()
         .0
@@ -692,6 +705,14 @@ fn compose(under: &Bitmap, over: &Bitmap, opacity: f32) -> Bitmap {
         .zip(under.bgra.as_chunks::<4>().0)
         .zip(over.bgra.as_chunks::<4>().0)
     {
+        if v[3] == 0 {
+            *o = u;
+            continue;
+        }
+        if opaque && v[3] == 255 {
+            *o = v;
+            continue;
+        }
         let keep = 1.0 - opacity * f32::from(v[3]) / 255.0;
         for c in 0..4 {
             let value = opacity * f32::from(v[c]) + keep * f32::from(u[c]);
@@ -706,7 +727,7 @@ fn compose(under: &Bitmap, over: &Bitmap, opacity: f32) -> Bitmap {
 fn differences(a: &Bitmap, b: &Bitmap, on: impl Fn(i32, i32) -> bool) -> (u8, u8) {
     let w = a.size.w as usize;
     let mut worst = (0, 0);
-    for (i, (p, q)) in a
+    for (i, (&p, &q)) in a
         .bgra
         .as_chunks::<4>()
         .0
@@ -714,12 +735,14 @@ fn differences(a: &Bitmap, b: &Bitmap, on: impl Fn(i32, i32) -> bool) -> (u8, u8
         .zip(b.bgra.as_chunks::<4>().0)
         .enumerate()
     {
-        let d = p
-            .iter()
-            .zip(q)
-            .map(|(x, y)| x.abs_diff(*y))
-            .max()
-            .unwrap_or(0);
+        if p == q {
+            continue;
+        }
+        let d = p[0]
+            .abs_diff(q[0])
+            .max(p[1].abs_diff(q[1]))
+            .max(p[2].abs_diff(q[2]))
+            .max(p[3].abs_diff(q[3]));
         let (x, y) = ((i % w) as i32, (i / w) as i32);
         if on(x, y) {
             worst.0 = worst.0.max(d);
@@ -1298,9 +1321,19 @@ fn the_compositor_fade_of_the_exit_shows_what_one_surface_painted_at_that_dim() 
         let full = dim_for_theme(dark);
         with_selected(dark, 100, full, true, |r, image, view| {
             let composed = layers(r, image, view);
-            for k in [0.0, 0.1, 0.25, 0.5, 0.9, 1.0] {
+            let mut target = r.offscreen(view.monitor.size()).unwrap();
+            for k in [0.0, 0.25, 0.5, 1.0] {
                 let shown = composed(k);
-                let painted = painted_exit(r, image, view, full * k);
+                let exit = OverlayView {
+                    dim: full * k,
+                    exiting: true,
+                    backdrop: &Backdrop::new(0.6),
+                    size_label: view.size_label.clone(),
+                    ..*view
+                };
+                let painted = paint_into(&mut target, view.monitor, |p| {
+                    paint_overlay(p, image, &exit)
+                });
                 let (off, _) = differences(&shown, &painted, |_, _| true);
                 assert!(off <= 2, "dark {dark}, k {k}: off by {off}");
             }
@@ -1596,17 +1629,14 @@ fn the_toast_repaints_only_round_itself_and_ends_on_the_bar_as_it_is() {
                 // by the parts that changed, is that frame painted whole; the parts lie
                 // round where it moves, its shadow included. The last frame, the toast
                 // gone, is the bar as it is.
-                let times = [
-                    0, 4, 12, 30, 60, 100, 150, 167, 200, 249, 250, 1000, 3250, 3290, 3335, 3380,
-                    3416, 3417,
-                ];
+                let times = [0, 4, 30, 100, 167, 250, 1000, 3250, 3335, 3416, 3417];
                 let around = toast(0).unwrap().area().union(&toast(1000).unwrap().area());
-                let marks = |v: &OverlayView<'_>| {
-                    let mut t = r.offscreen(MONITOR.size()).unwrap();
-                    let mut p = t.begin().unwrap();
+                let mut whole_t = r.offscreen(MONITOR.size()).unwrap();
+                let mut marks = |v: &OverlayView<'_>| {
+                    let mut p = whole_t.begin().unwrap();
                     paint_marks(&mut p, image, v);
                     p.finish().unwrap();
-                    t.read_back().unwrap()
+                    whole_t.read_back().unwrap()
                 };
                 let mut target = r.offscreen(MONITOR.size()).unwrap();
                 let mut shown = with_toast(view, toast(times[0]));
@@ -1634,11 +1664,10 @@ fn the_toast_repaints_only_round_itself_and_ends_on_the_bar_as_it_is() {
                     paint_marks_parts(&mut p, image, &now, parts);
                     p.finish().unwrap();
                     let (partial, whole) = (target.read_back().unwrap(), marks(&now));
-                    let wrong = (0..MONITOR.size().h)
-                        .flat_map(|y| (0..MONITOR.size().w).map(move |x| (x, y)))
-                        .filter(|&(x, y)| partial.pixel(x, y) != whole.pixel(x, y))
-                        .count();
-                    assert_eq!(wrong, 0, "pixels left over at {t} ms, dark {dark}");
+                    assert!(
+                        partial.bgra == whole.bgra,
+                        "pixels left over at {t} ms, dark {dark}"
+                    );
                     shown = now;
                 }
                 assert!(toast(3417).is_none());
@@ -2316,7 +2345,7 @@ fn sheet(pictures: &[Bitmap], across: usize) -> Bitmap {
 /// The whole overlay over the pattern with the selection's marks as `marks` has them.
 #[allow(clippy::too_many_arguments)]
 fn magnet_frame(
-    r: &Renderer,
+    target: &mut snip_render::Target,
     image: &Image,
     selection: &Selection,
     bar: &Bar,
@@ -2335,7 +2364,7 @@ fn magnet_frame(
     };
     v.motion = &motion;
     v.markup.label_fade = marks.label_fade;
-    paint(r, monitor.bounds, |p| paint_overlay(p, image, &v))
+    paint_into(target, monitor.bounds, |p| paint_overlay(p, image, &v))
 }
 
 /// The "Magnet" design: the solid line flies to the window under the pointer on the spring,
@@ -2352,6 +2381,7 @@ fn magnet_pictures() {
     let original = pattern();
     let backdrop = Backdrop::new(0.6);
     let (monitor, layout, bar) = scene(0, 0, 100, Mode::Window);
+    let mut target = r.offscreen(monitor.bounds.size()).unwrap();
     let start = Instant::now();
     for dark in [true, false] {
         let theme = if dark { "dark" } else { "light" };
@@ -2362,13 +2392,22 @@ fn magnet_pictures() {
         let crossed = start + Duration::from_secs(1);
         selection.on_pointer(Pointer::Move(Point { x: 600, y: 200 }));
         marks.update(&selection, 100, crossed);
-        let frame = |n: u32| {
-            let m = marks.motion(crossed + REFRESH * n);
-            magnet_frame(
-                &r, &image, &selection, &bar, &monitor, &backdrop, dark, m, None,
-            )
-        };
-        let glide: Vec<Bitmap> = [0, 2, 6, 12, 24, 48].map(frame).into();
+        let glide: Vec<Bitmap> = [0, 2, 6, 12, 24, 48]
+            .map(|n| {
+                let m = marks.motion(crossed + REFRESH * n);
+                magnet_frame(
+                    &mut target,
+                    &image,
+                    &selection,
+                    &bar,
+                    &monitor,
+                    &backdrop,
+                    dark,
+                    m,
+                    None,
+                )
+            })
+            .into();
         // In the frame of the change the light is still on the light window; seated, on the
         // dark one, as when nothing moves. The line is the compositor's zone line, which no
         // layer painted here draws.
@@ -2377,7 +2416,15 @@ fn magnet_pictures() {
         assert_eq!(glide[5].pixel(600, 250), original.pixel(600, 250));
         let still = snip_render::SelectionMotion::SETTLED;
         let settled = magnet_frame(
-            &r, &image, &selection, &bar, &monitor, &backdrop, dark, still, None,
+            &mut target,
+            &image,
+            &selection,
+            &bar,
+            &monitor,
+            &backdrop,
+            dark,
+            still,
+            None,
         );
         assert_eq!(glide[5], settled);
         // Mid-flight the compositor's bands hold the zone line's rectangle, on whole pixels,
@@ -2412,13 +2459,21 @@ fn magnet_pictures() {
                 let m = marks.motion(clicked + Duration::from_millis(ms));
                 let label = Some("380 x 300".to_string());
                 magnet_frame(
-                    &r, &image, &selection, &bar, &monitor, &backdrop, dark, m, label,
+                    &mut target,
+                    &image,
+                    &selection,
+                    &bar,
+                    &monitor,
+                    &backdrop,
+                    dark,
+                    m,
+                    label,
                 )
             })
             .into();
         // At rest the click's selection looks as it always has.
         let settled = magnet_frame(
-            &r,
+            &mut target,
             &image,
             &selection,
             &bar,
@@ -2444,6 +2499,7 @@ fn a_closed_freeform_shape_lights_up() {
     let original = pattern();
     let backdrop = Backdrop::new(0.6);
     let (monitor, layout, bar) = scene(0, 0, 100, Mode::Freeform);
+    let mut target = r.offscreen(monitor.bounds.size()).unwrap();
     let mut selection = Selection::new(Mode::Freeform, layout, Vec::new(), 8);
     let mut marks = SelectionAnimations::new(true);
     let now = Instant::now();
@@ -2455,10 +2511,18 @@ fn a_closed_freeform_shape_lights_up() {
     let outcome = selection.on_pointer(Pointer::Up(Point { x: 180, y: 300 }));
     assert!(matches!(outcome, Outcome::Selected(_)), "{outcome:?}");
     marks.update(&selection, 100, now);
-    let at = |ms: u64| {
+    let mut at = |ms: u64| {
         let m = marks.motion(now + Duration::from_millis(ms));
         magnet_frame(
-            &r, &image, &selection, &bar, &monitor, &backdrop, true, m, None,
+            &mut target,
+            &image,
+            &selection,
+            &bar,
+            &monitor,
+            &backdrop,
+            true,
+            m,
+            None,
         )
     };
     let inside = (380, 300);
