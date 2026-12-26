@@ -185,6 +185,7 @@ pub fn copy_image_timed(
         Content::Image(Dib::Of(b), png.clone()),
         ticket,
         Reply(Some(Box::new(done))),
+        Arc::default(),
     );
     png
 }
@@ -216,6 +217,7 @@ pub fn copy_dib_timed(
         Content::Image(Dib::Made(block, picture), png.clone()),
         ticket,
         Reply(Some(Box::new(done))),
+        Arc::default(),
     );
     png
 }
@@ -321,6 +323,7 @@ pub fn copy_file_then(path: PathBuf, done: impl FnOnce(Result<(), ClipError>) + 
         Content::Files(vec![path]),
         ClipTicket::now(),
         Reply(Some(Box::new(move |result, _| done(result)))),
+        Arc::default(),
     );
 }
 
@@ -576,6 +579,28 @@ struct Request {
     asked: Instant,
     /// Handing it over started the owner thread.
     started_owner: bool,
+    /// Set by whichever comes first: the owner thread as it places this, or a caller that
+    /// waits no longer. What was given up is never placed later.
+    claimed: Arc<AtomicBool>,
+}
+
+impl Request {
+    /// Places this with `place` and answers, unless nobody waits for it any more.
+    fn serve(
+        self,
+        place: impl FnOnce(Content, ClipTicket, &mut PlaceSteps) -> Result<(), ClipError>,
+    ) {
+        if self.claimed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let mut steps = PlaceSteps {
+            started_owner: self.started_owner,
+            wait_ms: ms_since(self.asked),
+            ..PlaceSteps::default()
+        };
+        let result = place(self.content, self.ticket, &mut steps);
+        self.answer.measured(result, steps);
+    }
 }
 
 struct LaterState {
@@ -940,21 +965,40 @@ fn send(content: Content) -> Result<(), ClipError> {
 /// [`send`] for a copy asked for at `ticket`.
 fn send_asked(content: Content, ticket: ClipTicket) -> Result<(), ClipError> {
     let (answer, answered) = mpsc::channel();
+    let claimed = Arc::new(AtomicBool::new(false));
     hand_over(
         content,
         ticket,
         Reply(Some(Box::new(move |result, _| {
             let _ = answer.send(result);
         }))),
+        Arc::clone(&claimed),
     );
+    wait_for_answer(&answered, &claimed, ANSWER_TIMEOUT)
+}
+
+/// The answer to a copy, or an error after `timeout`: then the copy never comes, and a file
+/// made for it may go. One being placed by then gets that time once more to say how it went.
+fn wait_for_answer(
+    answered: &Receiver<Result<(), ClipError>>,
+    claimed: &AtomicBool,
+    timeout: Duration,
+) -> Result<(), ClipError> {
     answered
-        .recv_timeout(ANSWER_TIMEOUT)
+        .recv_timeout(timeout)
+        .or_else(|e| {
+            if claimed.swap(true, Ordering::AcqRel) {
+                answered.recv_timeout(timeout)
+            } else {
+                Err(e)
+            }
+        })
         .map_err(|_| WinError::new("clipboard: owner thread did not answer", E_FAIL.0))?
 }
 
 /// Hands `content` to the owner thread (starting it if needed) without waiting; `answer`
 /// gets the result there, or here at once when it cannot be handed over.
-fn hand_over(content: Content, ticket: ClipTicket, answer: Reply) {
+fn hand_over(content: Content, ticket: ClipTicket, answer: Reply, claimed: Arc<AtomicBool>) {
     let asked = Instant::now();
     let mut owner = lock(&OWNER);
     let started_owner = owner.as_ref().is_none_or(|o| o.thread.is_finished());
@@ -975,6 +1019,7 @@ fn hand_over(content: Content, ticket: ClipTicket, answer: Reply) {
         answer,
         asked,
         started_owner,
+        claimed,
     }) {
         return request.answer.give(Err(
             WinError::new("clipboard: owner thread gone", E_FAIL.0).into()
@@ -1025,13 +1070,7 @@ fn owner_thread(ready: &Sender<Result<isize, WinError>>, inbox: &Receiver<Reques
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         if msg.message == WM_SNIP_REQUEST && msg.hwnd == hwnd {
             while let Ok(request) = inbox.try_recv() {
-                let mut steps = PlaceSteps {
-                    started_owner: request.started_owner,
-                    wait_ms: ms_since(request.asked),
-                    ..PlaceSteps::default()
-                };
-                let result = place(hwnd, request.content, request.ticket, &mut steps);
-                request.answer.measured(result, steps);
+                request.serve(|content, ticket, steps| place(hwnd, content, ticket, steps));
             }
             continue;
         }
@@ -2211,6 +2250,43 @@ mod tests {
         assert!(!at(5, newer).may_replace(false, 9, older.order));
     }
 
+    /// A copy given up is never placed later, when the file made for it may be gone; one
+    /// being placed as the wait ends still says how it went. Nothing here is a clipboard.
+    #[test]
+    fn a_copy_given_up_is_never_placed_later() {
+        let (answer, answered) = mpsc::channel();
+        let claimed = Arc::new(AtomicBool::new(false));
+        let request = |claimed: &Arc<AtomicBool>, answer: Sender<_>| Request {
+            content: Content::Files(Vec::new()),
+            ticket: ClipTicket::now(),
+            answer: Reply(Some(Box::new(move |result, _| {
+                let _ = answer.send(result);
+            }))),
+            asked: Instant::now(),
+            started_owner: false,
+            claimed: Arc::clone(claimed),
+        };
+        let late = request(&claimed, answer);
+        assert!(wait_for_answer(&answered, &claimed, Duration::ZERO).is_err());
+        late.serve(|_, _, _| panic!("placed after it was given up"));
+
+        let (answer, answered) = mpsc::channel();
+        let claimed = Arc::new(AtomicBool::new(false));
+        let slow = request(&claimed, answer);
+        let (placing, begun) = mpsc::channel();
+        let owner = std::thread::spawn(move || {
+            slow.serve(|_, _, _| {
+                let _ = placing.send(());
+                std::thread::sleep(Duration::from_millis(1200));
+                Ok(())
+            });
+        });
+        assert!(begun.recv().is_ok());
+        let waited = wait_for_answer(&answered, &claimed, Duration::from_secs(1));
+        assert_eq!(waited, Ok(()));
+        assert!(owner.join().is_ok());
+    }
+
     /// A BITMAPINFOHEADER of `w` by `height` (negative: top-down) at `bits` per pixel,
     /// BI_RGB, then `pixels`.
     fn dib(w: i32, height: i32, bits: u32, pixels: &[u8]) -> Vec<u8> {
@@ -2778,6 +2854,7 @@ mod tests {
             answer: reply,
             asked: Instant::now(),
             started_owner: false,
+            claimed: Arc::default(),
         };
         // As when the owner thread ends with the request still in its inbox.
         drop(request);
