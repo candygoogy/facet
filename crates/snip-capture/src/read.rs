@@ -771,43 +771,37 @@ fn luma_slice_scalar(dst: &mut [u8], src: &[u8]) {
 #[target_feature(enable = "avx2")]
 unsafe fn luma_slice_avx2(dst: &mut [u8], src: &[u8]) {
     use std::arch::x86_64::{
-        __m128i, __m256i, _mm_packus_epi16, _mm_storeu_si128, _mm256_add_epi32,
-        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_hadd_epi32, _mm256_loadu_si256,
-        _mm256_madd_epi16, _mm256_packus_epi32, _mm256_permute4x64_epi64, _mm256_set1_epi32,
-        _mm256_setr_epi16, _mm256_srli_epi32, _mm256_unpackhi_epi8, _mm256_unpacklo_epi8,
+        __m128i, __m256i, _mm_packus_epi16, _mm_shuffle_epi32, _mm_storeu_si128, _mm256_add_epi16,
+        _mm256_castsi256_si128, _mm256_extracti128_si256, _mm256_hadd_epi16, _mm256_loadu_si256,
+        _mm256_maddubs_epi16, _mm256_set1_epi8, _mm256_set1_epi16, _mm256_set1_epi32,
+        _mm256_srli_epi16, _mm256_xor_si256,
     };
 
-    let n = dst.len().min(src.len() / 4);
-    let blocks = n / 16;
-    let zero = _mm256_set1_epi32(0);
-    let c128 = _mm256_set1_epi32(128);
-    // BT.709 weights `[b=19, g=183, r=54, a=0]` matching `snip_geometry::luma_bgra`.
-    let weights = _mm256_setr_epi16(
-        19, 183, 54, 0, 19, 183, 54, 0, 19, 183, 54, 0, 19, 183, 54, 0,
-    );
-    let src_ptr = src.as_ptr();
-    let dst_ptr = dst.as_mut_ptr();
-
+    let blocks = dst.len().min(src.len() / 4) / 16;
+    // Multiply the unsigned BT.709 weights by signed channels centred at zero.
+    // Even the full sum fits i16: 256 * [-128, 127]. Adding back 128 * 256
+    // and the rounding bias gives an unsigned word in 128..=65408.
+    let weights = _mm256_set1_epi32(i32::from_le_bytes([19, 183, 54, 0]));
+    let centre = _mm256_set1_epi8(i8::MIN);
+    let bias = _mm256_set1_epi16(i16::MIN + 128);
     for k in 0..blocks {
-        // SAFETY: `k < blocks` ensures `k * 64 + 64 <= src.len()` and `k * 16 + 16 <= dst.len()`.
+        // SAFETY: each block reads 64 source bytes and writes 16 destination bytes.
         unsafe {
-            let v0 = _mm256_loadu_si256(src_ptr.add(k * 64).cast::<__m256i>());
-            let v1 = _mm256_loadu_si256(src_ptr.add(k * 64 + 32).cast::<__m256i>());
-
-            let lo0 = _mm256_madd_epi16(_mm256_unpacklo_epi8(v0, zero), weights);
-            let hi0 = _mm256_madd_epi16(_mm256_unpackhi_epi8(v0, zero), weights);
-            let y0 = _mm256_srli_epi32(_mm256_add_epi32(_mm256_hadd_epi32(lo0, hi0), c128), 8);
-
-            let lo1 = _mm256_madd_epi16(_mm256_unpacklo_epi8(v1, zero), weights);
-            let hi1 = _mm256_madd_epi16(_mm256_unpackhi_epi8(v1, zero), weights);
-            let y1 = _mm256_srli_epi32(_mm256_add_epi32(_mm256_hadd_epi32(lo1, hi1), c128), 8);
-
-            let p16 = _mm256_permute4x64_epi64(_mm256_packus_epi32(y0, y1), 0xD8);
-            let p8 = _mm_packus_epi16(
-                _mm256_castsi256_si128(p16),
-                _mm256_extracti128_si256(p16, 1),
+            let src = src.as_ptr().add(k * 64).cast::<__m256i>();
+            let a = _mm256_xor_si256(_mm256_loadu_si256(src), centre);
+            let b = _mm256_xor_si256(_mm256_loadu_si256(src.add(1)), centre);
+            let sum = _mm256_hadd_epi16(
+                _mm256_maddubs_epi16(weights, a),
+                _mm256_maddubs_epi16(weights, b),
             );
-            _mm_storeu_si128(dst_ptr.add(k * 16).cast::<__m128i>(), p8);
+            let y = _mm256_srli_epi16(_mm256_add_epi16(sum, bias), 8);
+            // The horizontal add works within each 128-bit lane: groups 0, 2, 1, 3.
+            let packed =
+                _mm_packus_epi16(_mm256_castsi256_si128(y), _mm256_extracti128_si256(y, 1));
+            _mm_storeu_si128(
+                dst.as_mut_ptr().add(k * 16).cast::<__m128i>(),
+                _mm_shuffle_epi32(packed, 0xD8),
+            );
         }
     }
     luma_slice_scalar(&mut dst[blocks * 16..], &src[blocks * 64..]);
@@ -1605,6 +1599,21 @@ mod tests {
             ];
         }
         src
+    }
+
+    #[test]
+    fn luma_keeps_extreme_channels_and_rounding_at_the_signed_boundary() {
+        let mut pixels = Vec::new();
+        for b in [0, 127, 128, 255] {
+            for g in 0..=255 {
+                for r in [0, 127, 128, 255] {
+                    pixels.push([b, g, r, !g]);
+                }
+            }
+        }
+        let mut got = vec![0; pixels.len()];
+        luma_slice(&mut got, pixels.as_flattened());
+        assert_eq!(got, pixels.into_iter().map(luma_bgra).collect::<Vec<_>>());
     }
 
     #[test]

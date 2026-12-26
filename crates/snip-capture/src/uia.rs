@@ -11,7 +11,7 @@ use std::cell::Cell;
 use std::time::{Duration, Instant};
 
 use snip_geometry::{
-    LAYOUT_GROUP, RawPart, Rect, Zone, ZoneScale, clip_parts_to_ancestors, is_group,
+    LAYOUT_GROUP, NEAR_RECT_PX, RawPart, Rect, Zone, ZoneScale, clip_parts_to_ancestors, is_group,
 };
 use windows::Win32::Foundation::{E_ACCESSDENIED, HWND};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
@@ -516,29 +516,77 @@ fn web_group(elem: &IUIAutomationElement) -> u16 {
     50_026
 }
 
-/// A div around a single line can span the whole card. Keep only substantial
-/// groups ([`ZoneScale::group_kept`]) inside documents. Filter after clipping so the
+/// A short layout group can be a row of navigation links beside an icon.
+/// In pre-order the icon may itself sit in a link. Look only at the start of
+/// the row, stopping at its next sibling or any other kind of content.
+fn icon_row(group: &Zone, following: &[Zone], scale: ZoneScale) -> bool {
+    if group.control != LAYOUT_GROUP
+        || group.rect.width() <= group.rect.height()
+        || !scale.worth_default(group)
+    {
+        return false;
+    }
+    let Some(first) = following.first() else {
+        return false;
+    };
+    let mut icon = false;
+    let mut neighbour = false;
+    // At most two control branches, allowing a few wrappers around each.
+    for (i, z) in following.iter().take(8).enumerate() {
+        if z.depth <= group.depth {
+            break;
+        }
+        if i > 0 && z.depth == first.depth {
+            if !icon
+                || neighbour
+                || first.rect.bottom <= z.rect.top
+                || z.rect.bottom <= first.rect.top
+                // Rounding a shared fractional edge outwards can overlap the boxes.
+                || first.rect.intersect(&z.rect).is_some_and(|r| r.width() > NEAR_RECT_PX)
+            {
+                break;
+            }
+            neighbour = true;
+        }
+        match z.control {
+            // A glyph embedded in text does not make the line a toolbar.
+            50_006 if !icon && z.rect.height() >= group.rect.height().div_ceil(2) => icon = true,
+            50_005 if neighbour => return true,
+            50_005 => {}
+            c if is_group(c) => {}
+            _ => break,
+        }
+    }
+    false
+}
+
+/// A div around a single line can span the whole card. Keep substantial
+/// groups and compact icon rows inside documents. Filter after clipping so the
 /// wrapper still clips its contents and its buttons and labels stay reachable.
 /// Outside a document, a layout wrapper or a list item is a plain Group again.
 pub(crate) fn filter_web_groups(parts: &mut Vec<Zone>, scale: u32) {
     let scale = ZoneScale::new(scale);
     let mut document = None;
-    parts.retain_mut(|z| {
+    let mut kept = 0;
+    for i in 0..parts.len() {
+        let mut z = parts[i];
         if document.is_some_and(|depth| z.depth <= depth) {
             document = None;
         }
         if z.control == 50_030 && document.is_none() {
             document = Some(z.depth);
         }
-        if !is_group(z.control) {
-            return true;
+        if is_group(z.control) {
+            if document.is_none() {
+                z.control = 50_026;
+            } else if !scale.group_kept(&z.rect) && !icon_row(&z, &parts[i + 1..], scale) {
+                continue;
+            }
         }
-        if document.is_none() {
-            z.control = 50_026;
-            return true;
-        }
-        scale.group_kept(&z.rect)
-    });
+        parts[kept] = z;
+        kept += 1;
+    }
+    parts.truncate(kept);
 }
 
 /// Some XAML hosts (Terminal, taskbar) give the root pane's origin in
