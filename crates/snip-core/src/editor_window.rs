@@ -48,6 +48,7 @@ use snip_geometry::{
     Bitmap, Handle, Layout, Monitor, MonitorId, Point, PointF, Rect, RectF, Region, Size, dip_to_px,
 };
 use snip_ocr::Done;
+use snip_output::save::Replacement;
 use snip_output::{ClipError, ClipTicket, Kind, SaveOutcome};
 use snip_render::window::transient::{primary_work_area, work_area_for};
 use snip_render::window::{
@@ -4825,11 +4826,11 @@ impl State {
             self.save_failed();
             return false;
         };
-        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else {
+        if path.file_name().is_none() {
             self.save_failed();
             return false;
-        };
-        let (folder, name) = (folder.to_path_buf(), name.to_string_lossy().into_owned());
+        }
+        let request = Replacement::new(path.clone());
         let drawing = self.markup.doc.revision();
         if how == Saving::Background {
             let answers = Arc::clone(&self.answers);
@@ -4841,6 +4842,8 @@ impl State {
             let earlier = Arc::clone(&before);
             // The session's end waits for it.
             let counted = crate::app::CountedSave::new();
+            let background = request.clone();
+            let pixels = Arc::clone(&b);
             let job = move || {
                 let _counted = counted;
                 let earlier = earlier
@@ -4855,7 +4858,7 @@ impl State {
                     let _ = gate.recv();
                 }
                 let started = Instant::now();
-                let outcome = write_over(&b, &folder, &name, format);
+                let outcome = write_over(&pixels, &background, format);
                 info!(
                     ms = started.elapsed().as_secs_f64() * 1000.0,
                     "editor: encoded and written in the background"
@@ -4892,10 +4895,9 @@ impl State {
                 Err(e) => warn!("editor: no thread to save on, saving here: {e}"),
             }
             self.save_running = before.lock().unwrap_or_else(PoisonError::into_inner).take();
-            return self.save_to(path, format, Saving::Wait);
         }
         self.finish_saves();
-        let outcome = write_over(&b, &folder, &name, format);
+        let outcome = write_over(&b, &request, format);
         self.saved(drawing, outcome)
     }
 
@@ -4912,6 +4914,13 @@ impl State {
                 // SAFETY: our window; the string lives through the call.
                 let _ = unsafe { SetWindowTextW(self.hwnd, &title) };
                 true
+            }
+            SaveOutcome::NeedsOtherFolder {
+                stage: snip_output::SaveStage::Superseded,
+                ..
+            } => {
+                self.show_toast(ToastKind::Problem, "A newer save replaced this file".into());
+                false
             }
             SaveOutcome::NeedsOtherFolder { kind, .. } => {
                 warn!(?kind, "editor: not saved");
@@ -7409,11 +7418,10 @@ fn merge_into(parts: &[Rect], out: &mut Vec<Rect>) {
     }
 }
 
-/// Writes `b` as `folder\name`, over the file that is there: every save of the editor goes to
-/// the file it has open or to one the user chose in Save as.
-fn write_over(b: &Bitmap, folder: &Path, name: &str, format: ImageFormat) -> SaveOutcome {
+/// Every editor save replaces the open file or the one chosen in Save as.
+fn write_over(b: &Bitmap, request: &Replacement, format: ImageFormat) -> SaveOutcome {
     let bytes = snip_output::encode_for_file(b, format);
-    snip_output::save_encoded_replacing(&bytes, folder, name, format)
+    request.write(&bytes, format)
 }
 
 #[cfg(test)]
@@ -7913,6 +7921,39 @@ mod tests {
         assert!(s.markup.doc.is_modified());
         assert!(s.markup.doc.undo());
         assert!(s.markup.doc.is_modified(), "the old clean point is gone");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn two_editors_keep_the_newer_save_even_with_different_path_case() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("snip-core-save-two-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Picture.png");
+        for how in [Saving::Wait, Saving::Background] {
+            std::fs::write(&path, b"before").unwrap();
+            let a = plain_editor(None, false);
+            let b = plain_editor(Some(dir.join("PICTURE.PNG")), false);
+            b.mark_modified_for_tests();
+            let (release, gate) = std::sync::mpsc::channel();
+            a.state.borrow_mut().save_gate = Some(gate);
+            assert!(a.state.borrow_mut().save_to(
+                path.clone(),
+                ImageFormat::Png,
+                Saving::Background
+            ));
+            assert!(b.state.borrow_mut().save_over_file(how));
+            assert!(b.state.borrow_mut().finish_saves());
+            let masked = std::fs::read(&path).unwrap();
+            release.send(()).unwrap();
+            let first = a.state.borrow_mut().finish_saves();
+            assert!(
+                std::fs::read(&path).unwrap() == masked,
+                "an older save landed last"
+            );
+            assert!(!first && toast_kind(&a) == Some(ToastKind::Problem));
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 

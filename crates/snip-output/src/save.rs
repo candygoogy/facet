@@ -1,9 +1,11 @@
 //! Writing a picture to a file, and the Save as dialog.
 
+use std::collections::HashMap;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use snip_geometry::Bitmap;
 use snip_settings::ImageFormat;
@@ -43,6 +45,8 @@ pub enum SaveStage {
     Write,
     /// Could not replace the destination.
     Replace,
+    /// A later request already wrote this file.
+    Superseded,
 }
 
 /// What became of a save.
@@ -93,7 +97,7 @@ pub fn encode_for_file(b: &Bitmap, format: ImageFormat) -> Vec<u8> {
 /// same bytes can serve elsewhere (a pin's PNG) without a second encode.
 /// Never replaces a file ([`auto_save`]).
 pub fn save_encoded(bytes: &[u8], folder: &Path, name: &str, format: ImageFormat) -> SaveOutcome {
-    match save(bytes, folder, name, format, false) {
+    match save(bytes, folder, name, format, None) {
         Ok(path) => SaveOutcome::Saved(path),
         Err(outcome) => outcome,
     }
@@ -106,9 +110,82 @@ pub fn save_encoded_replacing(
     name: &str,
     format: ImageFormat,
 ) -> SaveOutcome {
-    match save(bytes, folder, name, format, true) {
-        Ok(path) => SaveOutcome::Saved(path),
-        Err(outcome) => outcome,
+    Replacement::new(folder.join(name)).write(bytes, format)
+}
+
+/// The last successful request per destination. Only overlapping requests
+/// need to remember one another, including a request still decoding a pin.
+type Placements = Mutex<HashMap<String, Arc<Mutex<u64>>>>;
+
+/// A Save or Save as, ordered when requested, before work leaves the UI thread.
+#[derive(Clone)]
+pub struct Replacement {
+    path: PathBuf,
+    order: u64,
+    placements: Arc<Placements>,
+}
+
+impl Replacement {
+    /// Reserve an order without accessing the destination or waiting on file I/O.
+    pub fn new(path: PathBuf) -> Self {
+        static ACTIVE: Mutex<Weak<Placements>> = Mutex::new(Weak::new());
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let mut active = ACTIVE.lock().unwrap_or_else(PoisonError::into_inner);
+        let placements = active.upgrade().unwrap_or_else(|| {
+            let placements = Arc::new(Placements::default());
+            *active = Arc::downgrade(&placements);
+            placements
+        });
+        Self {
+            path,
+            order: NEXT.fetch_add(1, Ordering::Relaxed),
+            placements,
+        }
+    }
+
+    /// Write the encoded picture unless a newer save has already landed here.
+    pub fn write(&self, bytes: &[u8], format: ImageFormat) -> SaveOutcome {
+        let (Some(folder), Some(name)) = (self.path.parent(), self.path.file_name()) else {
+            return SaveOutcome::NeedsOtherFolder {
+                reason: "not a file path".into(),
+                stage: SaveStage::Folder,
+                code: None,
+                kind: SaveFailure::Other,
+            };
+        };
+        match save(bytes, folder, &name.to_string_lossy(), format, Some(self)) {
+            Ok(path) => SaveOutcome::Saved(path),
+            Err(outcome) => outcome,
+        }
+    }
+
+    /// Resolve the directory on the worker, after creating the temporary there.
+    /// Only the final rename holds the lock for this one destination.
+    fn place(&self, temp: &Path, folder: &Path, name: &str) -> std::io::Result<bool> {
+        let folder = if folder.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            folder
+        };
+        let dir = std::fs::canonicalize(folder).or_else(|_| std::path::absolute(folder))?;
+        let key = dir
+            .join(name.trim_end_matches([' ', '.']))
+            .to_string_lossy()
+            .to_uppercase();
+        let destination = self
+            .placements
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key)
+            .or_default()
+            .clone();
+        let mut latest = destination.lock().unwrap_or_else(PoisonError::into_inner);
+        if *latest > self.order {
+            return Ok(false);
+        }
+        std::fs::rename(temp, &self.path)?;
+        *latest = self.order;
+        Ok(true)
     }
 }
 
@@ -117,7 +194,7 @@ fn save(
     folder: &Path,
     name: &str,
     format: ImageFormat,
-    replace: bool,
+    replace: Option<&Replacement>,
 ) -> Result<PathBuf, SaveOutcome> {
     std::fs::create_dir_all(folder).map_err(|e| {
         let reason = format!("cannot create the folder {}: {e}", folder.display());
@@ -151,8 +228,19 @@ fn save(
     let placed = written
         .map_err(|e| failure(SaveStage::Write, e))
         .and_then(|()| {
-            if replace {
-                std::fs::rename(&temp, &target).map(|()| target.clone())
+            if let Some(request) = replace {
+                match request.place(&temp, folder, name) {
+                    Ok(true) => Ok(request.path.clone()),
+                    Ok(false) => {
+                        return Err(SaveOutcome::NeedsOtherFolder {
+                            kind: SaveFailure::Other,
+                            reason: "a newer save already wrote this file".into(),
+                            stage: SaveStage::Superseded,
+                            code: None,
+                        });
+                    }
+                    Err(e) => Err(e),
+                }
             } else {
                 move_to_free_name(&temp, folder, name)
             }
