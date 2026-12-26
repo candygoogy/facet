@@ -78,6 +78,10 @@ const SETTLE_LIMIT: Duration = Duration::from_millis(500);
 /// after playing): the seek after the first step was dropped again, whenever it was asked in the
 /// next 1.5 s; the one after the second step was always taken, 3 ms after the pause.
 const WAKE_STEPS: u8 = 4;
+/// Longest wait for the graphics card to finish a frame's copy into a shared texture. Handed
+/// over before that, the texture still holds an older picture, which stays while paused. A
+/// busy card (a game, an export) takes more than 50 ms; a lost one ends the wait at once.
+const COPY_LIMIT: Duration = Duration::from_millis(500);
 /// A seek (with its recovery) still running after this is given up.
 const SEEK_GIVE_UP: Duration = Duration::from_secs(5);
 /// Longest wait for a clip's size and length.
@@ -1430,8 +1434,7 @@ impl Worker {
                             std::hint::spin_loop();
                             continue;
                         }
-                        let limit = *deadline
-                            .get_or_insert_with(|| Instant::now() + Duration::from_millis(50));
+                        let limit = *deadline.get_or_insert_with(|| Instant::now() + COPY_LIMIT);
                         if Instant::now() >= limit {
                             break;
                         }
