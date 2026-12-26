@@ -2565,8 +2565,9 @@ pub struct App {
     /// unit tests without installing a global Windows keyboard hook.
     #[cfg(test)]
     routing_probe: Option<std::rc::Rc<tests::FakeRouting>>,
-    /// Desktop Duplication sessions made while the screenshot key's modifiers are held.
-    warm: Warm<WarmDuplication>,
+    /// Preparation while the shortcut's modifiers are held. Even without duplication
+    /// (over a game), the raised windows and priorities need the same expiry.
+    warm: Warm<Option<WarmDuplication>>,
     /// Fresh non-fullscreen check captured when `on_prefix(true)` warmed Desktop Duplication,
     /// reused inside `capture()` if `S` follows within 100 ms on the same foreground window.
     warm_fs_check: Option<(Instant, isize, FullScreenCheck)>,
@@ -3092,19 +3093,9 @@ impl App {
     fn on_prefix(&mut self, held: bool) {
         if !held {
             self.drop_warm(DropReason::Released);
-            // No capture followed: the pins' chromes lent ahead are theirs again.
-            if self.pins.lent_ahead() {
-                self.pins.uncover();
-            }
-            // And the overlay's hidden windows go back where they were, with its priorities.
-            if let Some(o) = self
-                .overlay
-                .as_mut()
-                .filter(|o| !o.is_open() && !o.is_fading())
-            {
-                o.undo_raise_ahead();
-                o.drop_boost_ahead();
-            }
+            return;
+        }
+        if self.warm.deadline().is_some() {
             return;
         }
         let ready = !self.paused
@@ -3126,7 +3117,10 @@ impl App {
         let paint = should_prefix_warm(ready, full_screen_app, full_screen_prefix_warm_enabled())
             && self.prefix_warm.on_prefix(Instant::now());
         let overlay = &mut self.overlay;
-        let made = self.warm.on_held(allowed, Instant::now(), || {
+        let mut make_sessions = || {
+            if !allowed {
+                return None;
+            }
             let layout = snip_win::monitors().ok()?;
             let device = overlay.as_mut()?.device().ok()?;
             let mut warm = WarmDuplication::make(&device, &layout);
@@ -3141,7 +3135,10 @@ impl App {
                 "warm-up: duplication sessions made ahead"
             );
             (!warm.is_empty()).then_some(warm)
-        });
+        };
+        let made = self
+            .warm
+            .on_held(ready, Instant::now(), || Some(make_sessions()));
         // After the sessions, which the freeze needs first: the first frame's painting.
         if paint && let Some(overlay) = self.overlay.as_mut() {
             match overlay.prefix_warm() {
@@ -3188,17 +3185,18 @@ impl App {
             None
         };
         if made {
-            // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to
-            // it. Setting it again restarts it. If it fails, the release, the next trigger
-            // or a display or session change still drops the sessions.
-            unsafe {
+            // SAFETY: our own window, on this thread. Don't keep a boost without an expiry.
+            if unsafe {
                 SetTimer(
                     Some(self.hwnd),
                     WARM_TIMER,
                     warm::LIFE.as_millis() as u32,
                     None,
                 )
-            };
+            } == 0
+            {
+                self.drop_warm(DropReason::Unused);
+            }
         }
     }
 
@@ -3307,10 +3305,12 @@ impl App {
         match self.warm.on_tick(Instant::now()) {
             Some(kept) => {
                 self.stop_warm_timer();
+                self.warm_fs_check = None;
+                self.release_prefix();
                 info!(
                     reason = ?DropReason::Expired,
                     kept_ms = snip_capture::ms(kept),
-                    "warm-up: duplication sessions dropped"
+                    "warm-up: prefix released"
                 );
             }
             None if self.warm.deadline().is_none() => self.stop_warm_timer(),
@@ -3319,26 +3319,34 @@ impl App {
         }
     }
 
-    /// Drops the sessions made ahead, if any.
+    /// A binding ends the prefix silently. If it didn't open the overlay (for example
+    /// Win+Shift+R stopped a recording), no later key-up will put these back.
+    fn release_prefix(&mut self) {
+        if self.pins.lent_ahead() {
+            self.pins.uncover();
+        }
+        if let Some(o) = self
+            .overlay
+            .as_mut()
+            .filter(|o| !o.is_open() && !o.is_fading())
+        {
+            o.undo_raise_ahead();
+            o.drop_boost_ahead();
+        }
+    }
+
+    /// Drops all preparation for a capture that didn't follow.
     fn drop_warm(&mut self, reason: DropReason) {
         self.warm_fs_check = None;
         if let Some(kept) = self.warm.drop_all(Instant::now()) {
             self.stop_warm_timer();
+            self.release_prefix();
             info!(
                 ?reason,
                 kept_ms = snip_capture::ms(kept),
-                "warm-up: duplication sessions dropped"
+                "warm-up: prefix released"
             );
         }
-    }
-
-    /// Takes the sessions made ahead for a freeze.
-    fn take_warm(&mut self) -> Option<WarmDuplication> {
-        let warm = self.warm.take();
-        if warm.is_some() {
-            self.stop_warm_timer();
-        }
-        warm
     }
 
     fn stop_warm_timer(&self) {
@@ -5525,7 +5533,16 @@ impl App {
         // Any trigger uses the sessions made ahead, if there are any: they were made for
         // Win+Shift+S, but PrtScn or a command line may come while they exist. A capture
         // that stops early drops them.
-        let warm = self.take_warm();
+        if let Some(warm) = self.warm.take() {
+            self.stop_warm_timer();
+            self.capture_now(start, warm);
+            self.release_prefix();
+        } else {
+            self.capture_now(start, None);
+        }
+    }
+
+    fn capture_now(&mut self, start: Start, warm: Option<WarmDuplication>) {
         let warm_check = self.warm_fs_check.take();
         if self.busy() {
             let action = match start {
@@ -8975,6 +8992,7 @@ impl App {
         }
         if paused {
             self.keys = Keys::default();
+            self.drop_warm(DropReason::Unused);
             self.routing.reset();
             self.applied.failed_shortcuts.clear();
         } else {
@@ -9052,6 +9070,7 @@ impl App {
     /// Replaces the keyboard hook with one for `hooked`; none when it is empty.
     fn install_hook(&mut self, hooked: Bindings) {
         self.keys.drop_hook();
+        self.drop_warm(DropReason::Unused);
         if hooked.is_empty() {
             return;
         }
@@ -12944,6 +12963,43 @@ mod tests {
         overlay.hide_for_tests();
         app.overlay = Some(overlay);
         app
+    }
+
+    #[test]
+    fn a_prefix_without_an_overlay_returns_its_boost() {
+        let dir = app_test_path("prefix-boost");
+        let mut app = app_with_hidden_overlay(&dir);
+        // Stand in for Win+Shift without asking for the desktop's picture. Each
+        // trigger consumes the prefix, so the hook sends no release afterwards.
+        app.settings.screenshots.pins = false;
+        app.settings.recording.enabled = false;
+        for action in [
+            "pin", "record", "busy", "pause", "display", "release", "expiry",
+        ] {
+            assert!(app.overlay.as_mut().unwrap().boost_ahead());
+            let start = Instant::now() - warm::LIFE;
+            assert!(app.warm.on_held(true, start, || Some(None)));
+            match action {
+                "pin" => app.on_trigger(Trigger::PinClipboard),
+                "record" => app.on_trigger(Trigger::Record),
+                "busy" => {
+                    app.delay_pending = true;
+                    app.on_trigger(Trigger::Screenshot);
+                    app.delay_pending = false;
+                }
+                "pause" => app.on_command(Command::Pause),
+                "display" => app.handle_event(Event::CloseOverlay(CloseReason::DisplayChanged)),
+                "expiry" => app.on_warm_timer(),
+                _ => app.on_prefix(false),
+            }
+            assert!(app.warm.deadline().is_none(), "{action}");
+            assert!(
+                !app.overlay.as_mut().unwrap().drop_boost_ahead(),
+                "{action}"
+            );
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
