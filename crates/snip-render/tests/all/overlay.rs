@@ -494,7 +494,7 @@ fn bar_on_desktop_with(
 #[test]
 fn bar_design_pictures() {
     const BAR: Size = Size { w: 1040, h: 200 };
-    const MENU: Size = Size { w: 1040, h: 560 };
+    const MENU: Size = Size { w: 1040, h: 480 };
     for (dark, theme) in [(true, "dark"), (false, "light")] {
         assert_picture(
             &format!("bar-stage1-{theme}"),

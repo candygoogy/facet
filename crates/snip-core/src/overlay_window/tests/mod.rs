@@ -38,7 +38,6 @@ mod present;
 mod record;
 mod redact;
 mod scan;
-mod scrolling;
 mod selection;
 mod session_mode;
 mod show;

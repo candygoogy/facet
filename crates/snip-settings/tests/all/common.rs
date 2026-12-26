@@ -121,7 +121,6 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
             any::<u8>(),
             any::<u8>(),
         ),
-        2_000u32..=100_000,
     )
         .prop_map(
             |(
@@ -147,7 +146,6 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
                 preview_seconds,
                 (start_tool, last_tool),
                 (notification, rectangle_zones, zones_light, zones_hint_shown, pin_hint_shown),
-                scroll_max_height,
             )| Screenshots {
                 quick_markup,
                 mode,
@@ -175,7 +173,6 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
                 zones_hint_shown,
                 pin_hint_shown,
                 pins,
-                scroll_max_height,
             },
         )
 }

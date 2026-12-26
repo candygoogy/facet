@@ -79,7 +79,7 @@ fn on(c: &[u8; 4], picture: &Bitmap) -> usize {
 /// below, the closed bar with the drop-down hovered, Video pressed, Quick markup disabled
 /// and the keyboard focus on Close.
 fn capture_bar_sheet(palette: Contrast) -> Bitmap {
-    let size = Size { w: 400, h: 360 };
+    let size = Size { w: 400, h: 320 };
     picture(palette, size, SCREEN, |_, p| {
         let m = Monitor {
             id: MonitorId(1),
@@ -104,7 +104,7 @@ fn capture_bar_sheet(palette: Contrast) -> Bitmap {
                 _ => c.state,
             };
         }
-        let closed = closed.translate(0, 288);
+        let closed = closed.translate(0, 248);
         paint_bar(p, &closed, true, ACCENT, Some(ControlId::Close));
     })
 }

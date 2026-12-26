@@ -426,10 +426,10 @@ fn capture_bar_pictures() {
     let r = Renderer::new(Backend::Software).unwrap();
     let closed = closed_bar();
     let open = open_menu();
-    assert!(open.menu.rect.bottom <= 268, "{:?}", open.menu.rect);
+    assert!(open.menu.rect.bottom <= 228, "{:?}", open.menu.rect);
     for (name, bar, h, focus) in [
         ("capture-bar", &closed, 80, Some(ControlId::Close)),
-        ("capture-bar-menu", &open, 280, None),
+        ("capture-bar-menu", &open, 240, None),
     ] {
         for (theme, dark) in [("dark", true), ("light", false)] {
             let picture = paint_offscreen(&r, Size { w: 400, h }, |p| {

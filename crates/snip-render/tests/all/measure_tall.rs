@@ -1,4 +1,4 @@
-//! Timings of a scrolling capture's tall picture (3840 x 30,000) on the graphics card: run
+//! Timings of a tall picture (3840 x 30,000) on the graphics card: run
 //! by hand, provisional.
 
 // Test helpers outside `#[test]` functions unwrap too.

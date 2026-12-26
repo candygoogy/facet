@@ -85,9 +85,8 @@ impl Zoom {
 
     /// The zoom a tall picture opens at instead of [`Zoom::fit`]: fitted to the width,
     /// never above 1.0, when showing it whole would put it under a quarter of its size
-    /// while its width fits at twice that or more. That is a scrolling capture, read from
-    /// its top; shown whole it would be a strip too thin to read. `None` for every other
-    /// picture.
+    /// while its width fits at twice that or more. This keeps the top legible instead of
+    /// shrinking the whole picture to a narrow strip. `None` for every other picture.
     pub fn fit_width(picture: Size, viewport: Size) -> Option<Zoom> {
         if picture.w == 0 || picture.h == 0 || viewport.w == 0 || viewport.h == 0 {
             return None;
@@ -543,7 +542,7 @@ mod tests {
             MIN_ZOOM
         );
         assert_eq!(Zoom::fit(size(0, 0), size(1000, 1000)).factor, 1.0);
-        // A scrolling capture opens fitted to its width; ordinary pictures do not.
+        // Tall pictures open fitted to their width.
         let width = |p, v| Zoom::fit_width(p, v).map(|z| z.factor);
         assert_eq!(width(size(1280, 14_236), size(1600, 900)), Some(1.0));
         assert_eq!(width(size(3200, 30_000), size(1600, 900)), Some(0.5));

@@ -2432,9 +2432,9 @@ mod tests {
         out
     }
 
-    /// A scrolling capture's tall picture (1280 x 30,000, more than one bitmap of the
-    /// graphics card holds) copies and comes back whole: as the CF_DIBV5 and the PNG a copy
-    /// places, and the PNG a save writes. In memory: the clipboard is never opened.
+    /// A tall picture (1280 x 30,000) exceeds the graphics card's bitmap limit. It must
+    /// round-trip through the copy's CF_DIBV5 and PNG and the saved PNG. This test
+    /// works in memory and never opens the clipboard.
     #[test]
     fn a_tall_picture_copies_and_saves_and_reads_back_whole() {
         let size = Size { w: 1280, h: 30_000 };
