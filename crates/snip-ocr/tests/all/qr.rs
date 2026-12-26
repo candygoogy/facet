@@ -84,16 +84,20 @@ fn reads_an_inverted_code() {
     assert!(around(&hits[0], code, 4), "{:?} vs {code:?}", hits[0].rect);
 }
 
-/// The e2e test pattern: coloured gradients, no code. 640 x 480 is past `PARALLEL_PIXELS`
-/// (256 Ki), so the luma strips and both passes run in parallel as on a 4K capture, and
-/// neither finds a code.
+/// Coloured gradients, no code. 640 x 480 is past `PARALLEL_PIXELS` (256 Ki), so the luma
+/// strips and both passes run in parallel as on a 4K capture, and neither finds a code.
 #[test]
 fn no_code_no_hits() {
     let (w, h) = (640u32, 480u32);
     let mut bgra = Vec::with_capacity(w as usize * h as usize * 4);
     for y in 0..h {
         for x in 0..w {
-            bgra.extend_from_slice(&snip_e2e::pattern_pixel(x, y));
+            bgra.extend_from_slice(&[
+                (x & 255) as u8,
+                (y & 255) as u8,
+                ((((x >> 8) & 15) << 4) | ((y >> 8) & 15)) as u8,
+                255,
+            ]);
         }
     }
     let b = Bitmap {

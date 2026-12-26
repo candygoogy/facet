@@ -32,7 +32,6 @@ features = [
 ]
 
 [dev-dependencies]
-snip-e2e = { path = "../snip-e2e" }
 snip-render = { path = "../snip-render" }
 # MIT, no dependencies: the QR codes of the tests, drawn in the test itself.
 qrcodegen = "1.8"
