@@ -1021,7 +1021,7 @@ pub(crate) fn run(
     }
     // The rows' own memory ran out: that ended the run, not the maximum height.
     let no_memory = stitcher.allocation_failed();
-    let doubtful = went_back;
+    let doubtful = went_back || stitcher.doubtful();
     let (rows, cut) = stitcher.finish_with_cut();
     let left_out = cut > 0
         || (!was_auto

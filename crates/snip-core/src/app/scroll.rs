@@ -93,6 +93,20 @@ pub(super) fn after_quit_asked(kept: bool) -> Option<&'static str> {
     kept.then_some(crate::scroll_session::QUIT_HELD)
 }
 
+/// One toast replaces the previous one. When Quit ends the run, keep the
+/// picture's warning in the same line, also for the bar's announcement.
+fn end_line(says: Option<&'static str>, quit: bool, kept: bool) -> Option<&'static str> {
+    if !quit || !kept {
+        return says;
+    }
+    match says {
+        Some(line) => Some(
+            snip_render::kept_line(format!("{line}. Quit again to close Facet")).unwrap_or(line),
+        ),
+        None => after_quit_asked(kept),
+    }
+}
+
 /// The middle of `r`.
 fn middle(r: Rect) -> Point {
     Point {
@@ -339,8 +353,10 @@ impl App {
                 running.session = None;
                 running.shield = None;
                 let quit_asked = std::mem::take(&mut running.quit_asked);
+                let kept = outcome.picture.is_some();
+                let line = end_line(outcome.says, quit_asked, kept);
                 if let Some(bar) = &running.bar {
-                    if let Some(line) = outcome.says {
+                    if let Some(line) = line {
                         bar.say(line);
                     }
                     bar.leave();
@@ -352,25 +368,29 @@ impl App {
                     self.scroll = None;
                 }
                 self.sync_key_routing();
-                info!(end = ?outcome.end, kept = outcome.picture.is_some(), "scroll: over");
-                if let Some(line) = outcome.says {
+                info!(end = ?outcome.end, kept, "scroll: over");
+                if let Some(line) = line {
                     self.show_toast(area, ToastSays::Say(ToastKind::Problem, line));
                 }
-                let kept = outcome.picture.is_some();
                 if let Some(picture) = outcome.picture
                     && let Err(e) = self.open_editor(Arc::new(picture), None, Some(area))
                 {
                     warn!("scroll: cannot open the editor: {e}");
                 }
-                if quit_asked {
-                    match after_quit_asked(kept) {
-                        Some(line) => {
-                            self.show_toast(area, ToastSays::Say(ToastKind::Problem, line));
-                        }
-                        None => self.ask_unsaved_editors(true),
-                    }
+                if quit_asked && !kept {
+                    self.ask_unsaved_editors(true);
                 }
             }
         }
     }
+}
+
+#[test]
+fn quitting_does_not_replace_the_scroll_warning() {
+    let warning = crate::scroll_session::HELD_BACK;
+    let line = end_line(Some(warning), true, true).unwrap();
+    assert!(line.starts_with(warning));
+    assert!(line.ends_with("Quit again to close Facet"));
+    assert_eq!(end_line(Some(warning), false, true), Some(warning));
+    assert_eq!(end_line(None, true, false), None);
 }
