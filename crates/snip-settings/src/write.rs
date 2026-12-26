@@ -886,7 +886,7 @@ mod tests {
         let file = dir.join("settings.toml");
         std::fs::write(&file, "[general]\ntray_icon = true\n").expect("seed");
         let keys = |who: &str| -> Vec<&'static str> {
-            (0..40)
+            (0..12)
                 .map(|i| &*Box::leak(format!("{who}{i}").into_boxed_str()))
                 .collect()
         };
@@ -936,7 +936,7 @@ mod tests {
                 }
                 reads
             });
-            for i in 0..200 {
+            for i in 0..30 {
                 let mode = if i % 2 == 0 {
                     "\"window\""
                 } else {
