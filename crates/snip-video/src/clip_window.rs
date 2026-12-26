@@ -91,14 +91,10 @@ pub use trimming::{
     trimming_text,
 };
 
-/// Observed values (as Snipping Tool): the clip opens paused on its first
-/// frame, at full volume, and a trim makes a new file beside the original.
+/// The clip opens paused on its first frame, at full volume.
 pub const PLAY_ON_OPEN: bool = false;
 /// See [`PLAY_ON_OPEN`].
 pub const START_VOLUME: f32 = 1.0;
-/// See [`PLAY_ON_OPEN`]. Not read by any code yet: a trim always makes a new file; replacing
-/// the original is a path still to build before this switch can turn it on.
-pub const TRIM_REPLACES_ORIGINAL: bool = false;
 
 /// The name Save as suggests, in the recordings folder.
 pub const SUGGESTED_NAME: &str = "Recording";

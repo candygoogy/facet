@@ -34,7 +34,7 @@ use crate::windows::{
 use crate::zone_progress::{Progress, Reads, ZoneReport};
 
 /// The smallest child window offered, in pixels on each side.
-pub const MIN_CHILD_PX: u32 = 8;
+const MIN_CHILD_PX: u32 = 8;
 
 /// The child windows of top-level window `hwnd`: visible, at least [`MIN_CHILD_PX`] on each
 /// side, each clipped to its parent's visible bounds (the top-level window's visible

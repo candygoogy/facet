@@ -498,8 +498,8 @@ impl State {
         self.stop_strip();
     }
 
-    /// Apply (Enter): the kept part re-encoded on a worker into a new file beside the
-    /// original ([`TRIM_REPLACES_ORIGINAL`] is false); the bar counts the percent meanwhile.
+    /// Apply (Enter) writes the kept part to a new file beside the original.
+    /// The bar shows the worker's progress.
     pub(super) fn trim_apply(&mut self, now: Instant) {
         self.trim_apply_at(ClipTicket::now(), now);
     }

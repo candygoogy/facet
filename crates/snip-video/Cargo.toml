@@ -31,7 +31,6 @@ snip-render = { path = "../snip-render" }
 snip-settings = { path = "../snip-settings" }
 snip-win = { path = "../snip-win" }
 tracing.workspace = true
-# The helper's own log file beside Core's (`<data>\logs\video-helper.<date>.log`), as Core's.
 
 [dependencies.windows]
 workspace = true

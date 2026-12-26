@@ -1183,16 +1183,6 @@ impl PinManager {
         Ok(id)
     }
 
-    /// Has `follower` (a window of the pin's chrome, such as its ring and close
-    /// button) move and size with the pin, `margin` pixels larger each side, in the same
-    /// window call as the pin, so the two never part for a frame; `None` stops it.
-    pub fn set_follower(&self, id: PinId, follower: Option<isize>, margin: i32) {
-        if let Some(p) = self.find(id) {
-            let follower = follower.map(|h| (HWND(h as *mut core::ffi::c_void), margin));
-            p.window.state.follower.set(follower);
-        }
-    }
-
     /// The pin's picture as a PNG, once it has come ([`PinManager::set_png`]).
     pub fn png(&self, id: PinId) -> Option<Arc<Vec<u8>>> {
         self.find(id).and_then(|p| p.png.clone())

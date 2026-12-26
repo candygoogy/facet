@@ -4454,11 +4454,6 @@ impl App {
         Ok(())
     }
 
-    /// The number of editor windows open.
-    pub fn editors_open(&self) -> usize {
-        self.editors.len()
-    }
-
     /// Answers the editor windows' requests (the screenshots folder, which the asking
     /// window says it could not open; Settings; the picker's "Copy on click") and lets go of the
     /// ones the user closed.

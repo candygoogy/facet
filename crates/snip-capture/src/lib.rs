@@ -7,8 +7,8 @@
 //!
 //! The device's immediate context is not thread-safe: call [`freeze`], [`start_read`],
 //! [`Readback::poll`] and [`read_region`] on the thread that renders with that device. Only
-//! the worker that fetches pointer-free pictures ([`freeze_quick`]) uses it from another
-//! thread, and only on a device whose context is protected for that.
+//! the worker that fetches pointer-free pictures uses it from another thread, and only
+//! on a device whose context is protected for that.
 
 mod bands;
 mod clean;
@@ -28,7 +28,7 @@ pub use zone_progress::{WindowProgress, ZoneReport};
 
 pub use clean::forget_monitors;
 pub use freeze::{
-    CleanPicture, DuplicationPointer, FreezeNote, FreezeTiming, Frozen, freeze, freeze_quick,
+    CleanPicture, DuplicationPointer, FreezeNote, FreezeTiming, Frozen, freeze,
     freeze_quick_with_defer, freeze_with, ms, release_kept_staging, release_staging_of,
     sdr_white_level, trim_idle, warm_hdr,
 };
@@ -40,12 +40,11 @@ pub use read::{
 };
 #[cfg(feature = "test-support")]
 pub use staging::kept_on as kept_staging;
-pub use uia::{DEADLINE as PARTS_DEADLINE, MAX_ELEMENTS as MAX_PARTS, MIN_PART_PX};
 pub use warm::WarmDuplication;
 pub use windows::{
     Hug, Hugged, title_of, window_rects_snapshot, window_snapshot, window_snapshot_quick,
 };
-pub use zones::{MIN_CHILD_PX, Wake, ZoneSource, child_zones};
+pub use zones::{Wake, ZoneSource, child_zones};
 
 /// Why a capture failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]

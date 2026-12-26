@@ -1913,7 +1913,6 @@ impl Editor {
     /// Paints the frame that waits, when `signalled` is this window's handle from
     /// [`Editor::frame_waits`] (whose signal the wait took), or `None` (the wait timed out),
     /// or the swap chain is ready anyway.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub fn on_frame(&self, signalled: Option<HANDLE>) {
         self.on_frame_timed(signalled, Instant::now(), None);
     }
