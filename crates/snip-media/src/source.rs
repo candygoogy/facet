@@ -1354,23 +1354,19 @@ mod tests {
 
     #[test]
     fn min_update_interval_paces_capture_without_undershooting_target_fps() {
-        // The refresh that ends the wait comes well after it (0.5 ms), so timing noise never
-        // makes it the next one, and still within half a frame.
-        for fps in [30, 60] {
-            let interval = min_update_interval(fps).Duration;
-            let half = TICKS_PER_SECOND / (i64::from(fps) * 2);
+        // At these rates half a frame is a whole number of refreshes. The wait ends clear of
+        // the refresh before it and of the one that delivers, which comes at half a frame:
+        // timing noise never makes it one refresh more or less.
+        for fps in [30_i64, 60] {
+            let interval = min_update_interval(fps as u8).Duration;
             for hz in [120, 240, 360, 480] {
-                let refresh = TICKS_PER_SECOND / hz;
-                let delivered = (interval / refresh + 1) * refresh;
-                let spare = delivered - interval;
-                assert!(
-                    spare >= 5_000,
-                    "{fps} fps at {hz} Hz: {spare} ticks to spare"
-                );
-                assert!(
-                    delivered <= half,
-                    "{fps} fps at {hz} Hz: every {delivered} ticks"
-                );
+                // In ticks times `hz`, so nothing is rounded.
+                let delivers = hz / (fps * 2) * TICKS_PER_SECOND;
+                let after = interval * hz - (delivers - TICKS_PER_SECOND);
+                let before = delivers - interval * hz;
+                let quarter_ms = 2_500 * hz;
+                assert!(after > quarter_ms, "{fps} fps at {hz} Hz: {after}");
+                assert!(before > quarter_ms, "{fps} fps at {hz} Hz: {before}");
             }
         }
         assert!(min_update_interval(240).Duration >= MIN_UPDATE_INTERVAL_TICKS);

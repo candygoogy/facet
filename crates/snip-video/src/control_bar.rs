@@ -991,8 +991,7 @@ impl ControlBar {
         }
     }
 
-    /// The front slot's width the bar should have: the time's. (While the first window
-    /// shows the Start bar, it keeps the Start bar's until the change of windows.)
+    /// The front slot's width the bar should have: the time's.
     fn wanted_px(&self) -> i32 {
         self.fit_px
     }
