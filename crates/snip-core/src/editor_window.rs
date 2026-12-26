@@ -11399,6 +11399,31 @@ mod tests {
         assert_eq!(e.crop(), Some(rect(10, 0, 200, 99)));
     }
 
+    #[test]
+    fn deleting_a_shape_repaints_its_rotation_handle() {
+        let e = animated_editor(false);
+        click(&e, ControlId::Shapes);
+        send(&e, WM_LBUTTONDOWN, MK_LBUTTON, over(&e, 50., 120.));
+        send(&e, WM_LBUTTONUP, 0, over(&e, 300., 200.));
+        let handle = e.rotation_handle().unwrap();
+        let mut s = e.state.borrow_mut();
+        let mut screen = s.renderer.offscreen(s.client).unwrap();
+        s.paint_into(&mut screen, None).unwrap();
+        s.key(EditorKey::Delete);
+        s.collect_changes();
+        s.paint_into(&mut screen, Some(&s.parts)).unwrap();
+        let got = screen.read_back().unwrap();
+        s.paint_into(&mut screen, None).unwrap();
+        let want = screen.read_back().unwrap();
+        let i = (handle.y as usize * s.client.w as usize + handle.x as usize) * 4;
+        assert_eq!(
+            &got.bgra[i..i + 4],
+            &want.bgra[i..i + 4],
+            "parts: {:?}",
+            s.parts
+        );
+    }
+
     /// The context-menu key and Shift+F10 (Windows sends WM_CONTEXTMENU with no
     /// point) open the right-click menu at the selected shape, its first item focused; the
     /// arrows move in it and Enter picks the item.

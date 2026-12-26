@@ -1196,7 +1196,8 @@ impl Markup {
         if self.tools.in_progress().is_some() {
             return false;
         }
-        // Blurs in front of it showed it.
+        // Include the rotation handle outside the object and any blurs showing it.
+        let frame = self.frame_area();
         let area = self
             .doc
             .get(id)
@@ -1206,8 +1207,8 @@ impl Markup {
         }
         // The tools forget the selection at their next input; this one changes nothing.
         let _ = self.tools.set_tool(self.tools.tool());
-        if let Some(a) = area {
-            self.mark(a);
+        for r in [area, frame].into_iter().flatten() {
+            self.mark(r);
         }
         true
     }
