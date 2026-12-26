@@ -4,95 +4,32 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use snip_geometry::Size;
-use snip_media::marks::{MARKS_MIN, draw_marks, read_counter};
+use snip_media::marks::{MARKS_MIN, read_counter};
 use snip_media::*;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SUBRESOURCE_DATA, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+    D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
     D3D11_USAGE_STAGING, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+use crate::clips::{Clip, pattern_texture};
 
 const FPS: u8 = 60;
 const SIZE: Size = Size { w: 960, h: 540 };
 const TOTAL: u64 = 600;
 const WAIT: Duration = Duration::from_secs(5);
 
-/// A clip path in the scratch folder, deleted (with the remux's temporaries) when dropped.
-struct Clip(PathBuf);
-
-impl Clip {
-    fn new(name: &str) -> Clip {
-        let dir = Path::new(concat!(env!("CARGO_TARGET_TMPDIR"), "/snip-video"));
-        std::fs::create_dir_all(dir).unwrap();
-        let path = dir.join(format!("player-{name}-{}.mp4", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        Clip(path)
-    }
-}
-
-impl Drop for Clip {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        let name = self.0.file_name().unwrap().to_string_lossy().into_owned();
-        for e in std::fs::read_dir(self.0.parent().unwrap())
-            .unwrap()
-            .flatten()
-        {
-            if e.file_name()
-                .to_string_lossy()
-                .starts_with(&format!("~{name}."))
-            {
-                let _ = std::fs::remove_file(e.path());
-            }
-        }
-    }
-}
-
-/// The pattern's frame `n` on the graphics card.
-fn pattern_texture(device: &GraphicsDevice, n: u64) -> ID3D11Texture2D {
-    let stride = SIZE.w as usize * 4;
-    let mut bgra = vec![128u8; stride * SIZE.h as usize];
-    draw_marks(&mut bgra, stride, SIZE, n, n.is_multiple_of(u64::from(FPS)));
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: SIZE.w,
-        Height: SIZE.h,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let data = D3D11_SUBRESOURCE_DATA {
-        pSysMem: bgra.as_ptr().cast(),
-        SysMemPitch: stride as u32,
-        SysMemSlicePitch: 0,
-    };
-    let mut texture = None;
-    // SAFETY: `desc` and `data` describe `bgra`, which outlives the call.
-    unsafe {
-        device
-            .device()
-            .CreateTexture2D(&desc, Some(&data), Some(&mut texture))
-    }
-    .unwrap();
-    texture.unwrap()
-}
-
 /// A 10 s 60 fps clip of the pattern with a silent sound track: the fragmented file as
 /// written, or remuxed to a plain MP4 as at Stop.
 fn make_clip(device: &GraphicsDevice, remux: bool) -> Clip {
-    let clip = Clip::new(if remux { "plain" } else { "fragmented" });
+    let clip = Clip::new(if remux {
+        "player-plain"
+    } else {
+        "player-fragmented"
+    });
     let mut writer = VideoWriter::create(&clip.0, SIZE, FPS, device).unwrap();
     let silence = vec![0.0f32; AUDIO_RATE as usize / usize::from(FPS) * 2];
     let start = Instant::now();
@@ -101,7 +38,7 @@ fn make_clip(device: &GraphicsDevice, remux: bool) -> Clip {
         let due = start + Duration::from_nanos(t as u64 * 100);
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
         let frame = SourceFrame {
-            texture: pattern_texture(device, n),
+            texture: pattern_texture(device, SIZE, n),
             capture_time: t,
             content_size: SIZE,
         };
@@ -368,7 +305,7 @@ const LATE: [u64; 3] = [3, 7, 12];
 /// A 2 s 60 fps clip with uneven frame times, remuxed: frame `n` holds counter `n`, at
 /// `time_of(n)` (3/8 of a frame later for `LATE`), none for `GAPS`.
 fn make_uneven_clip(device: &GraphicsDevice) -> Clip {
-    let clip = Clip::new("uneven");
+    let clip = Clip::new("player-uneven");
     let mut writer = VideoWriter::create(&clip.0, SIZE, FPS, device).unwrap();
     let silence = vec![0.0f32; AUDIO_RATE as usize / usize::from(FPS) * 2];
     let start = Instant::now();
@@ -383,7 +320,7 @@ fn make_uneven_clip(device: &GraphicsDevice) -> Clip {
         std::thread::sleep(due.saturating_duration_since(Instant::now()));
         if !GAPS.contains(&n) {
             let frame = SourceFrame {
-                texture: pattern_texture(device, n),
+                texture: pattern_texture(device, SIZE, n),
                 capture_time: t,
                 content_size: SIZE,
             };

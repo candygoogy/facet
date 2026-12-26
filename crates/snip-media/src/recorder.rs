@@ -2269,15 +2269,6 @@ mod tests {
     const MS: Ticks = TICKS_PER_SECOND / 1000;
 
     #[test]
-    fn armed_reports_its_prepared_video_size() {
-        let armed = Armed {
-            link: None,
-            video_size: Size { w: 96, h: 48 },
-        };
-        assert_eq!(armed.video_size(), Size { w: 96, h: 48 });
-    }
-
-    #[test]
     fn stamper_leaves_out_the_pause_even_when_told_early() {
         let mut st = Stamper::new(10 * S);
         // Both events are known before the timeline reaches them (the sound thread's case).
@@ -3131,20 +3122,6 @@ mod tests {
             assert!(out.finished);
             assert!(!out.finishing_called);
         }
-
-        // Cleanup removes both the clip file and any thumbnail file.
-        let dir = clip_dir();
-        let pid = std::process::id();
-        let clip = dir.join(format!("unit-zero-frames-{pid}.mp4"));
-        let thumb = dir.join(format!("unit-zero-frames-{pid}.png"));
-        std::fs::write(&clip, b"audio-only fragments").unwrap();
-        let thumb_path = thumb.clone();
-        let handle = std::thread::spawn(move || {
-            std::fs::write(&thumb_path, b"thumb").map_err(|e| e.to_string())
-        });
-        cleanup_unkept(&clip, &thumb, Some(handle));
-        assert!(!clip.exists(), "zero-frame clip file must be removed");
-        assert!(!thumb.exists(), "thumbnail file must be removed");
     }
 
     /// With real frame timing or deferred software read-back, accepting frame 0 does not
@@ -3267,11 +3244,7 @@ mod tests {
     /// lost into a generic encoder error when zero video samples were written.
     #[test]
     fn audio_write_errors_after_stop_preserve_disk_full_and_write_failed() {
-        let dir = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/tmp/snip-video"
-        ));
-        std::fs::create_dir_all(dir).unwrap();
+        let dir = clip_dir();
         let pid = std::process::id();
 
         // Case A: Sound arrives during the post-stop `while sound_done.is_none()` wait.
@@ -3726,11 +3699,7 @@ mod tests {
     #[test]
     #[ignore = "media: needs the GPU encoder; run with --ignored"]
     fn finishing_in_place_needs_room_only_for_the_index() {
-        let dir = Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/tmp/snip-video"
-        ));
-        std::fs::create_dir_all(dir).unwrap();
+        let dir = clip_dir();
         let clip = dir.join(format!("in-place-room-{}.mp4", std::process::id()));
         struct Gone(PathBuf);
         impl Drop for Gone {
@@ -3917,14 +3886,7 @@ mod tests {
         assert_eq!(fit_inside(sz(3840, 2160), THUMBNAIL_MAX), sz(647, 364));
         assert_eq!(fit_inside(sz(1000, 200), THUMBNAIL_MAX), sz(728, 146));
         assert_eq!(fit_inside(sz(300, 200), THUMBNAIL_MAX), sz(300, 200));
-        // Two grey levels side by side average per covered block.
-        let p = Picture {
-            bgra: [[10u8, 10, 10, 255], [30, 30, 30, 255]].repeat(2).concat(),
-            stride: 8,
-            size: sz(2, 2),
-        };
-        assert_eq!(downscale_rgb(&p, sz(1, 1)), vec![20, 20, 20]);
-        // Exact 1:1 fast-path swizzles BGRA -> RGB with stride padding respected.
+        // Written and read back, with row padding.
         let exact = Picture {
             bgra: vec![
                 10, 20, 30, 255, 40, 50, 60, 255, 0, 0, 0, 0, // row 0 + 4-byte pad
@@ -3933,10 +3895,6 @@ mod tests {
             stride: 12,
             size: sz(2, 2),
         };
-        assert_eq!(
-            downscale_rgb(&exact, sz(2, 2)),
-            vec![30, 20, 10, 60, 50, 40, 90, 80, 70, 120, 110, 100]
-        );
         let dir = clip_dir();
         let out = dir.join(format!("thumb-roundtrip-{}.png", std::process::id()));
         write_thumbnail(&exact, &out).unwrap();

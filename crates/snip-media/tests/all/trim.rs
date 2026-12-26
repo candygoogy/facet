@@ -3,131 +3,27 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use snip_geometry::Size;
-use snip_media::marks::{TONE_HZ, TONE_MS, draw_marks};
 use snip_media::*;
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_SUBRESOURCE_DATA,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D,
-};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+
+use crate::clips::{Clip, pattern_texture, sound_for};
 
 const FPS: u8 = 60;
 const SIZE: Size = Size { w: 960, h: 540 };
-const RATE: usize = 48_000;
 const FRAMES: u64 = 600;
 /// Frames of the short clip the refusal tests use (1 s).
 const SHORT: u64 = 60;
 
-/// A file in the scratch folder, deleted (with any temporaries beside it) when dropped.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Scratch {
-        let dir = Path::new(concat!(env!("CARGO_TARGET_TMPDIR"), "/snip-video"));
-        std::fs::create_dir_all(dir).unwrap();
-        let path = dir.join(format!("{name}-{}.mp4", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        Scratch(path)
-    }
-
-    /// Files a job left beside this one (`~<name>.<pid>-<n>.facet-tmp`).
-    fn temporaries(&self) -> Vec<PathBuf> {
-        let name = self.0.file_name().unwrap().to_string_lossy().into_owned();
-        std::fs::read_dir(self.0.parent().unwrap())
-            .unwrap()
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.file_name()
-                    .is_some_and(|f| f.to_string_lossy().starts_with(&format!("~{name}.")))
-            })
-            .collect()
-    }
-
-    /// Neither the file nor a temporary of it exists.
-    fn assert_absent(&self) {
-        assert!(!self.0.exists(), "{} exists", self.0.display());
-        assert!(self.temporaries().is_empty(), "{:?}", self.temporaries());
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        for t in self.temporaries() {
-            let _ = std::fs::remove_file(t);
-        }
-    }
-}
-
-/// The pattern's frame `n` on the graphics card: grey with the marks, stripe on each second's
-/// first frame.
-fn pattern_texture(device: &GraphicsDevice, size: Size, n: u64) -> ID3D11Texture2D {
-    let stride = size.w as usize * 4;
-    let mut bgra = vec![128u8; stride * size.h as usize];
-    draw_marks(&mut bgra, stride, size, n, n.is_multiple_of(u64::from(FPS)));
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: size.w,
-        Height: size.h,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let data = D3D11_SUBRESOURCE_DATA {
-        pSysMem: bgra.as_ptr().cast(),
-        SysMemPitch: stride as u32,
-        SysMemSlicePitch: 0,
-    };
-    let mut texture = None;
-    // SAFETY: `desc` and `data` describe `bgra`, which outlives the call; the out pointer is
-    // valid.
-    unsafe {
-        device
-            .device()
-            .CreateTexture2D(&desc, Some(&data), Some(&mut texture))
-    }
-    .unwrap();
-    texture.unwrap()
-}
-
-/// Frame `n`'s share of the sound: the 1 kHz tone during each second's first `TONE_MS`.
-fn sound_for(n: u64) -> Vec<f32> {
-    let per_frame = RATE / usize::from(FPS);
-    let tone = RATE * TONE_MS as usize / 1000;
-    let first = n as usize * per_frame;
-    let mut out = Vec::with_capacity(per_frame * 2);
-    for i in first..first + per_frame {
-        let in_second = i % RATE;
-        let v = if in_second < tone {
-            let phase = in_second as f32 * TONE_HZ as f32 / RATE as f32;
-            0.5 * (phase * std::f32::consts::TAU).sin()
-        } else {
-            0.0
-        };
-        out.extend([v, v]);
-    }
-    out
-}
-
 /// A counter clip of `frames` frames (the 10 s clip: `FRAMES`), each at its own time, with
 /// sound, remuxed to a plain MP4.
-fn counter_clip(name: &str, frames: u64) -> Scratch {
+fn counter_clip(name: &str, frames: u64) -> Clip {
     counter_clip_sized(name, SIZE, frames)
 }
 
-fn counter_clip_sized(name: &str, size: Size, frames: u64) -> Scratch {
-    let clip = Scratch::new(name);
+fn counter_clip_sized(name: &str, size: Size, frames: u64) -> Clip {
+    let clip = Clip::new(name);
     let device = GraphicsDevice::new().unwrap();
     let mut writer = VideoWriter::create(&clip.0, size, FPS, &device).unwrap();
     let start = Instant::now();
@@ -152,9 +48,9 @@ fn counter_clip_sized(name: &str, size: Size, frames: u64) -> Scratch {
 /// A counter clip as Facet's recorder writes one: each frame at a capture-like time (up to
 /// 6 ms off its slot), none where `still` says the screen stands still (told the slot and a
 /// random number), the sound unbroken; remuxed to a plain MP4.
-fn recorded_clip(name: &str, still: fn(u64, u64) -> bool) -> Scratch {
+fn recorded_clip(name: &str, still: fn(u64, u64) -> bool) -> Clip {
     let (size, frames) = (SIZE, FRAMES);
-    let clip = Scratch::new(name);
+    let clip = Clip::new(name);
     let device = GraphicsDevice::new().unwrap();
     let mut writer = VideoWriter::create(&clip.0, size, FPS, &device).unwrap();
     let start = Instant::now();
@@ -191,7 +87,7 @@ fn recorded_clip(name: &str, still: fn(u64, u64) -> bool) -> Scratch {
 /// Each of `ranges` of a clip with frames left out takes the smart trim: encoded again only
 /// up to the next key frame, copied from there, with the very frames and sound the whole
 /// range encoded again has, each frame as near the source's own time.
-fn smart_trims_match_the_whole_encode(src: &Scratch, tag: &str, ranges: &[(u64, u64)]) {
+fn smart_trims_match_the_whole_encode(src: &Clip, tag: &str, ranges: &[(u64, u64)]) {
     let of = inspect(&src.0).unwrap();
     eprintln!("source: {} frames stored of {FRAMES}, {of:?}", of.frames);
     // The rate the clip is read at, which numbers its frames: its frames over its length.
@@ -202,10 +98,10 @@ fn smart_trims_match_the_whole_encode(src: &Scratch, tag: &str, ranges: &[(u64, 
     let (mut failed, mut late) = (Vec::new(), Vec::new());
     for &(first, last) in ranges {
         let range = TrimRange { first, last };
-        let whole = Scratch::new(&format!("trim-dst-{tag}-whole"));
+        let whole = Clip::new(&format!("trim-dst-{tag}-whole"));
         let route = trim_by(&src.0, range, &whole.0, |_| true, false).unwrap();
         assert_eq!(route, TrimRoute::Encoded);
-        let dst = Scratch::new(&format!("trim-dst-{tag}-smart"));
+        let dst = Clip::new(&format!("trim-dst-{tag}-smart"));
         let started = Instant::now();
         let route = trim_by(&src.0, range, &dst.0, |_| true, true).unwrap();
         eprintln!("{first}..={last}: {route:?} took {:?}", started.elapsed());
@@ -303,7 +199,7 @@ fn a_cut_on_a_key_frame_captured_late_is_copied() {
     eprintln!("key frames captured late: {late:?}");
     let &(at, first) = late.first().expect("no key frame captured late");
     let last = first + 150;
-    let dst = Scratch::new("trim-dst-late-key");
+    let dst = Clip::new("trim-dst-late-key");
     let started = Instant::now();
     let route = trim_by(&src.0, TrimRange { first, last }, &dst.0, |_| true, true).unwrap();
     eprintln!("{first}..={last}: {route:?} took {:?}", started.elapsed());
@@ -341,7 +237,7 @@ fn a_cut_on_a_key_frame_captured_late_is_copied() {
 #[ignore = "media: encodes; run with --ignored"]
 fn trim_is_exact_to_the_frame() {
     let src = counter_clip("trim-src-exact", FRAMES);
-    let dst = Scratch::new("trim-dst-exact");
+    let dst = Clip::new("trim-dst-exact");
     let started = Instant::now();
     trim(
         &src.0,
@@ -375,7 +271,7 @@ fn trim_is_exact_to_the_frame() {
 #[ignore = "media: encodes; run with --ignored"]
 fn whole_range_reproduces_the_length() {
     let src = counter_clip("trim-src-whole", FRAMES);
-    let dst = Scratch::new("trim-dst-whole");
+    let dst = Clip::new("trim-dst-whole");
     trim(
         &src.0,
         TrimRange {
@@ -400,7 +296,7 @@ fn whole_range_reproduces_the_length() {
 #[ignore = "media: encodes; run with --ignored"]
 fn short_and_invalid_ranges_are_refused() {
     let src = counter_clip("trim-src-refused", SHORT);
-    let dst = Scratch::new("trim-dst-refused");
+    let dst = Clip::new("trim-dst-refused");
     let r = trim(
         &src.0,
         TrimRange {
@@ -429,7 +325,7 @@ fn short_and_invalid_ranges_are_refused() {
 #[ignore = "media: encodes; run with --ignored"]
 fn cancel_leaves_no_file() {
     let src = counter_clip("trim-src-cancel", FRAMES);
-    let dst = Scratch::new("trim-dst-cancel");
+    let dst = Clip::new("trim-dst-cancel");
     let r = trim(
         &src.0,
         TrimRange {
@@ -462,7 +358,7 @@ fn trim_1080p_padded_surface_is_exact_to_the_frame() {
     let src = counter_clip_sized("trim-src-1080p", FULL_HD, 180);
 
     // Mid-GOP cut (exercises GPU NV12 CopySubresourceRegion crop on 1920x1088 -> 1920x1080).
-    let dst_crop = Scratch::new("trim-dst-1080p-crop");
+    let dst_crop = Clip::new("trim-dst-1080p-crop");
     trim(
         &src.0,
         TrimRange {
@@ -486,7 +382,7 @@ fn trim_1080p_padded_surface_is_exact_to_the_frame() {
     );
 
     // Keyframe-aligned tail cut (exercises lossless IDR stream-copy fast-path).
-    let dst_copy = Scratch::new("trim-dst-1080p-copy");
+    let dst_copy = Clip::new("trim-dst-1080p-copy");
     trim(
         &src.0,
         TrimRange {
@@ -524,10 +420,10 @@ fn smart_trim_copies_from_the_next_key_frame() {
         (179, 250, &[0, 1, 61][..]),
     ] {
         let range = TrimRange { first, last };
-        let whole = Scratch::new("trim-dst-whole-again");
+        let whole = Clip::new("trim-dst-whole-again");
         let route = trim_by(&src.0, range, &whole.0, |_| true, false).unwrap();
         assert_eq!(route, TrimRoute::Encoded);
-        let dst = Scratch::new("trim-dst-smart");
+        let dst = Clip::new("trim-dst-smart");
         let started = Instant::now();
         let route = trim_by(&src.0, range, &dst.0, |_| true, true);
         eprintln!("{route:?} took {:?}", started.elapsed());

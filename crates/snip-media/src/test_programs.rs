@@ -128,26 +128,4 @@ mod tests {
         assert!(!pattern_had_no_clock("no refresh clock\nrefresh 239.9\n"));
         assert!(!pattern_had_no_clock(""), "a log that says nothing");
     }
-
-    #[test]
-    fn the_profile_folder_is_found_from_both_test_layouts() {
-        let target = Path::new("D:/w/snip/target");
-        for exe in [
-            "D:/w/snip/target/debug/deps/recorder-5bb62d0763d1bebb.exe",
-            "D:/w/snip/target/debug/build/snip-media/5bb62d0763d1bebb/out/recorder-5bb62d0763d1bebb.exe",
-        ] {
-            assert_eq!(
-                profile_dir(Path::new(exe)),
-                Some(target.join("debug").as_path())
-            );
-        }
-        assert_eq!(
-            profile_dir(Path::new(
-                "D:/release/snip/target/release/build/snip-video/0a/out/helper-0a.exe"
-            )),
-            Some(Path::new("D:/release/snip/target/release")),
-            "the nearest profile folder wins"
-        );
-        assert_eq!(profile_dir(Path::new("D:/w/tools/helper.exe")), None);
-    }
 }

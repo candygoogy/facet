@@ -22,18 +22,13 @@ fn power(x: &[f32], hz: f64) -> f64 {
     s1 * s1 + s2 * s2 - c * s1 * s2
 }
 
-/// `pattern.exe` in this test build's profile folder (`target/<profile>/pattern.exe`).
-fn pattern_exe() -> std::path::PathBuf {
-    snip_media::test_programs::test_program("pattern.exe").unwrap_or_else(|e| panic!("{e}"))
-}
-
 #[test]
 #[ignore = "desktop: plays the test tone through the speakers; run with --ignored when the user is away"]
 fn system_sound_hears_the_pattern_tone() {
     let _one = crate::DESKTOP
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut pattern = Command::new(pattern_exe())
+    let mut pattern = Command::new(crate::pattern_program::pattern_exe())
         .args(["--video", "--seconds", "5"])
         .spawn()
         .expect("build snip-e2e's pattern.exe first");

@@ -2,11 +2,13 @@
 //! media change links it once.
 
 mod audio;
+mod clips;
 mod convert;
 mod encoder;
 mod finish;
 mod gif;
 mod measure;
+mod pattern_program;
 mod player;
 mod recorder;
 mod source;

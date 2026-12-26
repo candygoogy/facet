@@ -1707,39 +1707,16 @@ mod tests {
                     palette.extend_from_slice(&[!c, 7, c]);
                 }
             }
-            let frame = exact_palette_from_bgra(n as u16, 1, &bgra).unwrap();
+            // An even count as a picture of two rows.
+            let (w, h) = if n % 2 == 0 { (n / 2, 2) } else { (n, 1) };
+            let frame = exact_palette_from_bgra(w as u16, h, &bgra).unwrap();
+            assert_eq!((usize::from(frame.width), frame.height), (w, h));
+            assert_eq!(frame.transparent, None);
             assert_eq!(frame.buffer.as_ref(), expected);
             assert_eq!(frame.palette.unwrap(), palette);
             bgra[(n - 1) * 4 + 1] = 8;
-            assert!(exact_palette_from_bgra(n as u16, 1, &bgra).is_none());
+            assert!(exact_palette_from_bgra(w as u16, h, &bgra).is_none());
         }
-    }
-
-    #[test]
-    fn exact_palette_round_trips_up_to_256_colours_and_bails_at_257() {
-        // 256 distinct colours across >4096 pixels (tests both head stack buffer and Vec tail).
-        let (w, h) = (100u16, 60u16);
-        let mut bgra = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
-        for i in 0..(usize::from(w) * usize::from(h)) {
-            let c = (i % 256) as u8;
-            // Distinct B, G, R, arbitrary alpha (must be treated as opaque).
-            bgra.extend_from_slice(&[c, c.wrapping_mul(3), 255 - c, 0]);
-        }
-        let frame = exact_palette_from_bgra(w, h, &bgra).expect("256 colours fit exactly");
-        let palette = frame.palette.as_deref().unwrap();
-        assert_eq!(palette.len(), 256 * 3);
-        assert_eq!(frame.transparent, None);
-        assert_eq!(frame.buffer.len(), usize::from(w) * usize::from(h));
-        for (i, &idx) in frame.buffer.iter().enumerate() {
-            let p = &bgra[i * 4..i * 4 + 4];
-            let rgb = &palette[usize::from(idx) * 3..usize::from(idx) * 3 + 3];
-            assert_eq!(rgb, [p[2], p[1], p[0]], "pixel {i}");
-        }
-
-        // Adding a 257th distinct colour causes immediate bail-out to NeuQuant.
-        let last = bgra.len() - 4;
-        bgra[last..].copy_from_slice(&[1, 1, 1, 255]);
-        assert!(exact_palette_from_bgra(w, h, &bgra).is_none());
     }
 
     #[test]

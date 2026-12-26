@@ -7,22 +7,18 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command};
 use std::sync::PoisonError;
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use snip_ipc::{PixelRect, RecordJob, StopReason, Target};
-use snip_media::test_programs::{VIDEO_PATTERN_TITLE, pattern_had_no_clock, windows_of};
+use snip_ipc::{RecordJob, StopReason, Target};
+use snip_media::test_programs::pattern_had_no_clock;
 use snip_media::{
     GraphicsDevice, MediaError, Recorder, RecorderHooks, TICKS_PER_SECOND, Ticks, inspect,
 };
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
-};
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, PostMessageW, WM_CLOSE};
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
 
 const S: Ticks = TICKS_PER_SECOND;
 const FRAME: Ticks = TICKS_PER_SECOND / 60;
@@ -30,92 +26,7 @@ const FRAME: Ticks = TICKS_PER_SECOND / 60;
 const AAC_PACKET: Ticks = 1024 * TICKS_PER_SECOND / 48_000;
 
 use crate::DESKTOP;
-
-/// A started `pattern.exe`, ended on drop.
-struct Pattern(Child);
-
-impl Drop for Pattern {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
-    }
-}
-
-fn pattern_exe() -> PathBuf {
-    snip_media::test_programs::test_program("pattern.exe").unwrap_or_else(|e| panic!("{e}"))
-}
-
-fn start(args: &[&str]) -> Pattern {
-    Pattern(Command::new(pattern_exe()).args(args).spawn().unwrap())
-}
-
-/// The full-screen pattern, then the 1280x720 video pattern window over it, and that window.
-fn patterns() -> (Pattern, Pattern, HWND) {
-    patterns_with(&[])
-}
-
-/// [`patterns`], the video pattern started with `extra` arguments too.
-fn patterns_with(extra: &[&str]) -> (Pattern, Pattern, HWND) {
-    snip_win::set_dpi_awareness().unwrap();
-    let back = start(&[]);
-    thread::sleep(Duration::from_millis(500));
-    let front = start(&[&["--video", "--size", "1280x720"], extra].concat());
-    let hwnd = window_of(front.0.id());
-    thread::sleep(Duration::from_millis(300));
-    (back, front, hwnd)
-}
-
-/// The video pattern window of `pid`, by its title: the process also shows the full-screen
-/// still pattern and a focus window, and the first in the z-order may be either.
-fn window_of(pid: u32) -> HWND {
-    windows_of(pid, Some(VIDEO_PATTERN_TITLE))
-        .first()
-        .copied()
-        .expect("the pattern window shows")
-}
-
-fn window_target(hwnd: HWND) -> Target {
-    let info = snip_capture::window_snapshot()
-        .into_iter()
-        .find(|w| w.id == hwnd.0 as u64)
-        .unwrap();
-    Target::Window {
-        hwnd: hwnd.0 as u64,
-        bounds: info.bounds.into(),
-    }
-}
-
-/// The window's client area (1280x720) on its monitor.
-fn client_zone(hwnd: HWND) -> Target {
-    let mut r = RECT::default();
-    let mut corner = POINT::default();
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: plain queries on a live window with valid out pointers.
-    unsafe {
-        GetClientRect(hwnd, &mut r).unwrap();
-        let _ = ClientToScreen(hwnd, &mut corner);
-        let m = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        assert!(GetMonitorInfoW(m, &mut info).as_bool());
-    }
-    let m = info.rcMonitor;
-    Target::Zone {
-        monitor: PixelRect {
-            left: m.left,
-            top: m.top,
-            right: m.right,
-            bottom: m.bottom,
-        },
-        rect: PixelRect {
-            left: corner.x,
-            top: corner.y,
-            right: corner.x + r.right,
-            bottom: corner.y + r.bottom,
-        },
-    }
-}
+use crate::pattern_program::{client_zone, patterns, window_target};
 
 /// A clip and thumbnail path in the scratch folder, deleted (with the remux's temporaries)
 /// when dropped.
@@ -198,7 +109,7 @@ fn five_seconds_of_a_zone() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let files = Files::new("rec-five");
     let log = files.clip.with_extension("log");
-    let (_back, _front, hwnd) = patterns_with(&["--log", log.to_str().unwrap()]);
+    let (_back, _front, hwnd) = patterns("1280x720", &["--log", log.to_str().unwrap()]);
     let g = GraphicsDevice::new().unwrap();
     let armed = Recorder::prepare(
         &job(client_zone(hwnd), &files),
@@ -267,7 +178,7 @@ fn five_seconds_of_a_zone() {
 #[ignore = "desktop: records the test pattern; run with --ignored when the user is away"]
 fn a_pause_from_second_two_to_four_is_left_out() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_back, _front, hwnd) = patterns();
+    let (_back, _front, hwnd) = patterns("1280x720", &[]);
     let files = Files::new("rec-pause");
     let g = GraphicsDevice::new().unwrap();
     let armed = Recorder::prepare(
@@ -324,7 +235,7 @@ fn a_pause_from_second_two_to_four_is_left_out() {
 #[ignore = "desktop: records the test pattern; run with --ignored when the user is away"]
 fn a_stop_after_200_ms_is_too_short_and_leaves_no_file() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_back, _front, hwnd) = patterns();
+    let (_back, _front, hwnd) = patterns("1280x720", &[]);
     let files = Files::new("rec-short");
     let g = GraphicsDevice::new().unwrap();
     let armed = Recorder::prepare(
@@ -343,7 +254,7 @@ fn a_stop_after_200_ms_is_too_short_and_leaves_no_file() {
 #[ignore = "desktop: records the test pattern; run with --ignored when the user is away"]
 fn discard_leaves_no_file() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_back, _front, hwnd) = patterns();
+    let (_back, _front, hwnd) = patterns("1280x720", &[]);
     let files = Files::new("rec-discard");
     let g = GraphicsDevice::new().unwrap();
     let armed = Recorder::prepare(
@@ -362,7 +273,7 @@ fn discard_leaves_no_file() {
 #[ignore = "desktop: records the test pattern; run with --ignored when the user is away"]
 fn low_free_space_stops_with_disk_full_and_the_file_plays() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_back, _front, hwnd) = patterns();
+    let (_back, _front, hwnd) = patterns("1280x720", &[]);
     let files = Files::new("rec-diskfull");
     let g = GraphicsDevice::new().unwrap();
     let hooks = RecorderHooks {
@@ -387,7 +298,7 @@ fn low_free_space_stops_with_disk_full_and_the_file_plays() {
 #[ignore = "desktop: records the test pattern; run with --ignored when the user is away"]
 fn closing_the_recorded_window_stops_with_target_closed_and_the_file_plays() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_back, _front, hwnd) = patterns();
+    let (_back, _front, hwnd) = patterns("1280x720", &[]);
     let files = Files::new("rec-closed");
     let g = GraphicsDevice::new().unwrap();
     let armed = Recorder::prepare(
@@ -414,7 +325,7 @@ fn closing_the_recorded_window_stops_with_target_closed_and_the_file_plays() {
 #[ignore = "desktop: records the test pattern; run with --ignored when the user is away"]
 fn prepared_during_the_countdown_the_first_frame_is_at_the_start() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
-    let (_back, _front, hwnd) = patterns();
+    let (_back, _front, hwnd) = patterns("1280x720", &[]);
     let files = Files::new("rec-prepare");
     let g = GraphicsDevice::new().unwrap();
     let t0 = Instant::now();

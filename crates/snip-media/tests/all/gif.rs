@@ -3,55 +3,17 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use snip_geometry::Size;
 use snip_media::*;
-use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE, D3D11_BOX, D3D11_SUBRESOURCE_DATA,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Texture2D,
-};
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Direct3D11::D3D11_BOX;
+
+use crate::clips::{Clip, texture};
 
 const FPS: u8 = 60;
 const FULL_HD: Size = Size { w: 1920, h: 1080 };
-const DIR: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/snip-video");
-
-/// A file in the scratch folder, deleted (with any temporaries beside it) when dropped.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    /// `gif-<stem>-<pid>.<ext>`.
-    fn new(stem: &str, ext: &str) -> Scratch {
-        std::fs::create_dir_all(DIR).unwrap();
-        let path = Path::new(DIR).join(format!("gif-{stem}-{}.{ext}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        Scratch(path)
-    }
-
-    /// Files beside this one whose name starts with `~<name>.` (temporaries).
-    fn temporaries(&self) -> Vec<PathBuf> {
-        let name = self.0.file_name().unwrap().to_string_lossy().into_owned();
-        std::fs::read_dir(DIR)
-            .unwrap()
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| {
-                p.file_name()
-                    .is_some_and(|f| f.to_string_lossy().starts_with(&format!("~{name}.")))
-            })
-            .collect()
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-        for t in self.temporaries() {
-            let _ = std::fs::remove_file(t);
-        }
-    }
-}
 
 /// What a test clip shows.
 #[derive(Clone, Copy)]
@@ -96,49 +58,16 @@ fn colour(x: u32, y: u32, size: Size) -> [u8; 3] {
     [b as u8, g as u8, r as u8]
 }
 
-fn texture(device: &GraphicsDevice, size: Size, bgra: Option<&[u8]>) -> ID3D11Texture2D {
-    let desc = D3D11_TEXTURE2D_DESC {
-        Width: size.w,
-        Height: size.h,
-        MipLevels: 1,
-        ArraySize: 1,
-        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-        SampleDesc: DXGI_SAMPLE_DESC {
-            Count: 1,
-            Quality: 0,
-        },
-        Usage: D3D11_USAGE_DEFAULT,
-        BindFlags: (D3D11_BIND_SHADER_RESOURCE.0 | D3D11_BIND_RENDER_TARGET.0) as u32,
-        CPUAccessFlags: 0,
-        MiscFlags: 0,
-    };
-    let data = bgra.map(|b| D3D11_SUBRESOURCE_DATA {
-        pSysMem: b.as_ptr().cast(),
-        SysMemPitch: size.w * 4,
-        SysMemSlicePitch: 0,
-    });
-    let mut t = None;
-    // SAFETY: `desc` and `data` describe `bgra`, which outlives the call; the out pointer is
-    // valid.
-    unsafe {
-        device
-            .device()
-            .CreateTexture2D(&desc, data.as_ref().map(std::ptr::from_ref), Some(&mut t))
-    }
-    .unwrap();
-    t.unwrap()
-}
-
 /// A `size` clip of `seconds` at 60 fps whose picture scrolls left 8 pixels a frame, written
 /// as fast as the encoder takes it, then remuxed to a plain MP4 like a finished recording.
-fn make_clip(name: &str, size: Size, seconds: u32, pattern: Pattern) -> Scratch {
+fn make_clip(name: &str, size: Size, seconds: u32, pattern: Pattern) -> Clip {
     make_clip_every(name, size, seconds, pattern, 1)
 }
 
 /// Only every `step`th picture is available. The final hold must survive
 /// remux and GIF export even if there is no fresh picture at Stop.
-fn make_clip_every(name: &str, size: Size, seconds: u32, pattern: Pattern, step: u64) -> Scratch {
-    let clip = Scratch::new(name, "mp4");
+fn make_clip_every(name: &str, size: Size, seconds: u32, pattern: Pattern, step: u64) -> Clip {
+    let clip = Clip::new(&format!("gif-{name}"));
     let device = GraphicsDevice::new().unwrap();
     let wide = Size {
         w: size.w * 2,
@@ -251,8 +180,8 @@ fn opts(quality: GifQuality, width: u32) -> GifOptions {
     }
 }
 
-fn export(clip: &Scratch, range: Option<TrimRange>, o: GifOptions) -> (Scratch, Gif) {
-    let out = Scratch::new(&clip.0.file_stem().unwrap().to_string_lossy(), "gif");
+fn export(clip: &Clip, range: Option<TrimRange>, o: GifOptions) -> (Clip, Gif) {
+    let out = Clip::with_extension(&clip.0.file_stem().unwrap().to_string_lossy(), "gif");
     export_gif(&clip.0, range, o, &out.0, |_| true).unwrap();
     assert!(out.temporaries().is_empty(), "{:?}", out.temporaries());
     let g = read_gif(&out.0);
@@ -413,7 +342,7 @@ fn estimate_of_a_clip_with_left_out_frames_is_near_the_result() {
 #[ignore = "media: decodes and encodes"]
 fn cancel_leaves_no_file() {
     let clip = make_clip("cancel", FULL_HD, 10, Pattern::Gradient);
-    let out = Scratch::new("cancel", "gif");
+    let out = Clip::with_extension("gif-cancel", "gif");
     let r = export_gif(&clip.0, None, opts(GifQuality::High, 640), &out.0, |p| {
         p < 0.5
     });
@@ -430,7 +359,7 @@ fn cancel_leaves_no_file() {
 #[ignore = "media: decodes and encodes, takes long"]
 fn thirty_seconds_high_at_640_exports_in_under_20_seconds() {
     let clip = make_clip("timing", Size { w: 3840, h: 2160 }, 30, Pattern::Gradient);
-    let out = Scratch::new("timing", "gif");
+    let out = Clip::with_extension("gif-timing", "gif");
     let start = Instant::now();
     export_gif(&clip.0, None, opts(GifQuality::High, 640), &out.0, |_| true).unwrap();
     let took = start.elapsed();
