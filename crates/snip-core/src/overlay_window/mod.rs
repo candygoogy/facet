@@ -2448,14 +2448,16 @@ impl Session {
     }
 
     /// Whether a finished screenshot selection stays standing with handles and the markup
-    /// toolbar: Quick mark-up or combined capture mode in Snip mode.
+    /// toolbar: Quick mark-up or combined capture mode in Snip mode, and as long as
+    /// something is drawn. Quick markup turned off then counts for the next picture: this
+    /// one never goes out by itself, without what the drawing hides.
     fn keeps_selection(&self) -> bool {
         matches!(
             self.mode,
             SessionMode::Snip {
                 quick_markup,
                 unified_overlay,
-            } if quick_markup || unified_overlay
+            } if quick_markup || unified_overlay || self.markup.has_drawing()
         )
     }
 }
@@ -12213,10 +12215,7 @@ impl State {
                     self.redraw();
                 }
                 SessionMode::Picker { .. } => {}
-                SessionMode::Snip {
-                    quick_markup,
-                    unified_overlay,
-                } => {
+                SessionMode::Snip { .. } => {
                     // Scrolling: the part is scrolled live, so nothing is marked up first.
                     if s.bar.scrolling()
                         && let Region::Rect(zone) = &region
@@ -12227,14 +12226,14 @@ impl State {
                         }
                         return;
                     }
-                    if !(quick_markup || unified_overlay) {
+                    if !s.keeps_selection() {
                         if let Some(Ok(found)) =
                             s.hidden_scan.as_ref().map(mpsc::Receiver::try_recv)
                         {
                             s.hidden_scan = None;
                             s.hidden_scan_clear = found.is_none();
                         }
-                        // This new selection goes straight out. It has never been marked up.
+                        // This new selection goes straight out: nothing is drawn.
                         if let Some(token) = self.guard_commit_result() {
                             self.finish_result(OverlayResult::Copy(region, None), token);
                         }
@@ -12495,18 +12494,8 @@ fn is_modifier(vk: u16) -> bool {
 
 /// A drag rejected on release changes the preview even though it selects nothing.
 fn release_selection(s: &mut Session, p: Point) -> Outcome {
-    // With Quick markup off a new selection goes out bare at once. A drag too quick for a
-    // frame still shows the old one with its drawing: it stays, so nothing hidden there
-    // goes out unseen.
-    let unseen =
-        s.is_snip() && !s.keeps_selection() && s.selection.restarting() && s.markup.has_drawing();
     let before = s.selection.revision();
-    let outcome = if unseen {
-        s.selection.keep_old()
-    } else {
-        s.selection.on_pointer(Pointer::Up(p))
-    };
-    match outcome {
+    match s.selection.on_pointer(Pointer::Up(p)) {
         Outcome::None if !s.bar.scrolling() && s.selection.revision() != before => Outcome::Redraw,
         outcome => outcome,
     }

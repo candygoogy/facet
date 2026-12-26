@@ -209,20 +209,183 @@ fn right_click_still_warns_with_visible_ink() {
     );
 }
 
+fn click_bar(o: &mut Overlay, id: ControlId) {
+    let p = bar_point(o, id);
+    click_at(o, p);
+}
+
+fn uia_message(o: &Overlay, act: Act, group: Group, id: ControlId) {
+    let mut state = o.state.borrow_mut();
+    let hwnd = state.windows[0].hwnd;
+    state.uia.keep(Instant::now(), true);
+    assert!(state.uia.asked(hwnd, LPARAM(UiaRootObjectId as isize)));
+    state.sync_uia(false);
+    let uid = Key::Control(group, id).uid();
+    assert!(state.uia.key_of(uid).is_some(), "{group:?} {id:?}");
+    let wp = (0..4).find(|&n| Act::of(n) == Some(act)).unwrap();
+    state.handle(
+        hwnd,
+        crate::uia::WM_UIA_ACT,
+        WPARAM(wp),
+        LPARAM(uid as isize),
+    );
+}
+
 #[test]
-fn no_unmasked_copy_without_a_new_preview() {
+fn a_fast_drag_past_a_drawing_copies_nothing() {
     let mut o = overlay_with_a_rectangle();
     redact_mail(&mut o);
     assert!(key(&o, b'E'.into(), CTRL));
     settle_frames(&mut o);
-    o.state.borrow_mut().on_down(at(900, 100));
+    let old = selection_and_strip(&o).0;
+    let masks = redactions_of(&o);
+    o.state.borrow_mut().on_down(at(256, 180));
+    still_showing_its_last_frame(&o);
+    let painted = paints(&o);
+    o.state.borrow_mut().on_move(at(310, 226), true);
+    assert_eq!(paints(&o), painted);
     assert!(o.state.borrow().windows[0].stack.underlay_clip().is_some());
-    o.state.borrow_mut().on_up(at(100, 500));
-    if let Some((OverlayResult::Copy(Region::Rect(r), None), _)) = o.take_result() {
-        assert!(
-            !r.contains(at(280, 220)),
-            "new area {r:?} includes the masked address"
-        );
+    o.state.borrow_mut().on_up(at(332, 240));
+    let r = o.take_result().map(|(r, _)| r);
+    assert!(
+        r.is_none(),
+        "last frame still had {masks:?}, received {r:?}"
+    );
+    assert_eq!(selection_and_strip(&o).0, old);
+    assert_eq!(redactions_of(&o), masks);
+}
+
+#[test]
+fn reselecting_the_same_full_screen_keeps_the_mask() {
+    let bounds = rect(0, 0, 1280, 720);
+    let (mut o, layout) = hidden_overlay(bounds, false);
+    {
+        let mut state = o.state.borrow_mut();
+        state.text = TextActions::with_submit(true, keep_job);
+        state.text_sink = Some(TextSink::new(|_| {}));
+    }
+    show_grey(&mut o, &layout, Mode::Rectangle, true);
+    settle_frames(&mut o);
+    o.state.borrow_mut().on_move(at(460, 340), false);
+    click_bar(&mut o, ControlId::ModeMenu);
+    click_bar(&mut o, ControlId::ModeFullScreen);
+    settle_frames(&mut o);
+    assert_eq!(selection_and_strip(&o).0, Some(Region::Rect(bounds)));
+    redact_mail(&mut o);
+    assert!(key(&o, b'E'.into(), CTRL));
+    settle_frames(&mut o);
+    click_bar(&mut o, ControlId::ModeMenu);
+    settle_frames(&mut o);
+    let hidden = redactions_of(&o);
+    assert_eq!(hidden.len(), 1);
+    assert!(o.state.borrow().windows[0].stack.underlay_clip().is_some());
+    click_bar(&mut o, ControlId::ModeFullScreen);
+    let r = o.take_result().map(|(r, _)| r);
+    assert!(
+        !matches!(r, Some(OverlayResult::Copy(_, None))),
+        "same screen, masks={hidden:?}, result={r:?}"
+    );
+}
+
+#[test]
+fn hidden_record_access_key_ends_when_uia_opens_picker() {
+    let (mut o, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    o.set_video(true, false);
+    o.set_unified_overlay(true);
+    show_grey(&mut o, &layout, Mode::Rectangle, false);
+    settle_frames(&mut o);
+    pointer_drag(&o, at(200, 200), at(800, 600));
+    settle_frames(&mut o);
+    alt_tap(&o);
+    assert!(tips(&o).unwrap().contains(&"V"));
+    uia_message(&o, Act::Expand, Group::Bar, ControlId::MoreTools);
+    uia_message(&o, Act::Press, Group::Menu, ControlId::ToolColorPicker);
+    settle_frames(&mut o);
+    assert!(o.state.borrow().session.as_ref().unwrap().is_picker());
+    assert!(!uia_on(&o, Act::Focus, ControlId::RecordSelection));
+    let lingering = tips(&o);
+    key(&o, b'V'.into(), NO_MODS);
+    let r = o.take_result().map(|(r, _)| r);
+    assert!(
+        !matches!(r, Some(OverlayResult::Record(_))),
+        "picker tips={lingering:?}, result={r:?}"
+    );
+}
+
+#[test]
+fn record_does_not_inherit_the_capture_access_keys() {
+    let (mut o, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
+    o.set_video(true, false);
+    show_grey(&mut o, &layout, Mode::Rectangle, true);
+    settle_frames(&mut o);
+    pointer_drag(&o, at(200, 200), at(800, 600));
+    settle_frames(&mut o);
+    alt_tap(&o);
+    assert!(tips(&o).unwrap().contains(&"C"));
+    uia_message(&o, Act::Press, Group::Bar, ControlId::Video);
+    settle_frames(&mut o);
+    assert!(o.on_record_side());
+    let lingering = tips(&o);
+    key(&o, b'C'.into(), NO_MODS);
+    let r = o.take_result().map(|(r, _)| r);
+    assert!(r.is_none(), "record tips={lingering:?}, result={r:?}");
+}
+
+#[test]
+fn save_pin_and_enter_keep_redactions_on_refusal_and_retry() {
+    thread_local! {
+        static READS: Cell<u32> = const { Cell::new(0) };
+    }
+    for (vk, control, via_uia) in [
+        (b'S' as u16, ControlId::Save, false),
+        (b'T' as u16, ControlId::Pin, false),
+        (VK_RETURN.0, ControlId::Copy, false),
+        (b'S' as u16, ControlId::Save, true),
+        (b'T' as u16, ControlId::Pin, true),
+    ] {
+        let bounds = rect(0, 0, 1280, 720);
+        let (mut o, layout) = hidden_overlay(bounds, false);
+        {
+            let mut state = o.state.borrow_mut();
+            state.text = TextActions::with_submit(true, keep_job);
+            state.text_sink = Some(TextSink::new(|_| {}));
+            state.foreground = || GAME;
+            state.full_screen_check = || Some(GAME);
+            state.pointer_now = || Some(at(400, 400));
+        }
+        o.set_pins(true);
+        o.set_full_screen_open_check(Some((GAME, true)));
+        o.set_full_screen_game(Some(Some(bounds)));
+        o.set_full_screen_app(Some(Some(bounds)));
+        show_grey_rectangle(&mut o, &layout, true, Activation::Unfocused);
+        settle_frames(&mut o);
+        pointer_drag(&o, at(200, 200), at(800, 600));
+        settle_frames(&mut o);
+        take_jobs();
+        redact_mail(&mut o);
+        let masks = redactions_of(&o);
+        let send = |o: &mut Overlay| {
+            if via_uia {
+                assert!(uia_on(o, Act::Press, control), "{control:?}");
+            } else {
+                let mods = if vk == VK_RETURN.0 { NO_MODS } else { CTRL };
+                o.on_hook_key(hooked_key(vk, mods));
+            }
+        };
+        READS.set(u32::from(via_uia));
+        o.state.borrow_mut().foreground = || if READS.replace(1) == 0 { GAME } else { 0 };
+        send(&mut o);
+        assert!(o.is_open() && o.take_result().is_none());
+        assert_eq!(redactions_of(&o), masks);
+        o.state.borrow_mut().foreground = || GAME;
+        send(&mut o);
+        let doc = match (control, o.take_result().map(|(r, _)| r)) {
+            (ControlId::Save, Some(OverlayResult::SaveAs(_, Some(doc))))
+            | (ControlId::Pin, Some(OverlayResult::Pin(_, Some(doc))))
+            | (ControlId::Copy, Some(OverlayResult::Copy(_, Some(doc)))) => doc,
+            other => panic!("via_uia={via_uia}, wrong retry: {other:?}"),
+        };
+        assert_eq!(redacted_rects(&doc, at(0, 0)), masks);
     }
 }
 
@@ -301,49 +464,26 @@ fn copying_a_mouse_selection_takes_visible_redactions_even_after_quick_markup_go
     assert_eq!(redacted_rects(&doc, at(0, 0)), hidden);
 }
 
+/// Quick markup turned off over a drawing counts once the drawing is gone: a drag past it
+/// does nothing, and after starting over the next selection goes out at once, bare.
 #[test]
-fn replacing_the_selection_after_quick_markup_goes_off_hides_the_old_ink() {
+fn quick_markup_off_counts_once_the_drawing_is_cleared() {
     let (mut overlay, _) = overlay_with_the_pen();
     draw_a_line(&mut overlay);
     assert!(key(&overlay, u16::from(b'E'), CTRL));
     settle_frames(&mut overlay);
-    let ink = |o: &Overlay| o.state.borrow().windows[0].stack.underlay_clip();
-    assert!(ink(&overlay).is_some());
-    // The new rectangle overlaps the stroke, but its instant copy will omit that ink.
-    overlay.state.borrow_mut().on_down(at(900, 100));
-    overlay.state.borrow_mut().on_move(at(100, 500), true);
-    turn(&mut overlay);
-    assert_eq!(ink(&overlay), None);
-    overlay.state.borrow_mut().on_up(at(100, 500));
+    pointer_drag(&overlay, at(900, 100), at(1100, 300));
+    assert!(overlay.take_result().is_none());
+    assert_eq!(objects(&overlay), 1);
+    for _ in 0..2 {
+        overlay.state.borrow_mut().on_right_down(at(900, 100));
+    }
+    assert_eq!(objects(&overlay), 0);
+    pointer_drag(&overlay, at(100, 100), at(900, 500));
     assert!(matches!(
         overlay.take_result(),
         Some((OverlayResult::Copy(_, None), _))
     ));
-}
-
-#[test]
-fn with_quick_markup_off_a_capture_carries_no_drawing() {
-    // Strokes drawn before Quick markup went off are not shown
-    // with the next selection's copy, which goes out on release.
-    // TODO(F7 observe): whether Snipping Tool keeps them.
-    let (mut overlay, _layout) = overlay_with_the_pen();
-    draw_a_line(&mut overlay);
-    overlay.state.borrow_mut().activate(ControlId::QuickMarkup);
-    assert!(
-        !overlay
-            .state
-            .borrow()
-            .session
-            .as_ref()
-            .unwrap()
-            .quick_markup()
-    );
-    pointer_drag(&overlay, at(900, 100), at(1100, 300));
-    let result = overlay.take_result().map(|(r, _)| r);
-    assert!(
-        matches!(&result, Some(OverlayResult::Copy(_, None))),
-        "{result:?}"
-    );
     settle_frames(&mut overlay);
 }
 

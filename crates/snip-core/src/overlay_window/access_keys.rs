@@ -111,8 +111,13 @@ impl State {
         match tips.as_ref().map_or(KeyMatch::None, |t| t.find(&typed)) {
             KeyMatch::Acts(id) => {
                 s.access.typed.clear();
+                // The bars may have changed under the tips (a hotkey, a screen reader).
+                let there = key_tips_now(s, &self.layout)
+                    .is_some_and(|t| t.tips.iter().any(|t| t.id == id));
                 self.redraw();
-                self.act_on_key(id);
+                if there {
+                    self.act_on_key(id);
+                }
             }
             // The first letter of a key of two: only the tips it starts stay, shown.
             KeyMatch::Starts => {

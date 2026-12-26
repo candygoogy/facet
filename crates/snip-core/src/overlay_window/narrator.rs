@@ -132,6 +132,7 @@ impl State {
         let Some(key) = self.uia.key_of(uid) else {
             return;
         };
+        self.hide_key_tips();
         let Some(s) = &mut self.session else { return };
         // A drop-down handles Enter before the focused button. Dismiss it when a client
         // moves elsewhere, or expanding More tools would pick the highlighted mode.
