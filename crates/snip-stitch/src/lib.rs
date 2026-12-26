@@ -131,6 +131,15 @@ struct Cover {
     seen: bool,
 }
 
+/// A part that kept its place in the view while the page changed its length: it stands there,
+/// or something came in above it and pushed it back. Nothing told which.
+#[derive(Clone, Copy)]
+struct Guess {
+    id: u64,
+    /// It was taken for something that stands over the page.
+    stands: bool,
+}
+
 /// How long the report that goes with a frame has stood.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stood {
@@ -217,6 +226,11 @@ pub struct Stitcher {
     /// The output's first row that is from the page as it is at `extent`: above it something may
     /// have come or gone since. A later view shows those rows no more, whatever it shows there.
     since: usize,
+    /// The picture may have a fault: the page changed, and a view was taken at a place that
+    /// nothing proved.
+    unproven: bool,
+    /// Parts of which no later view has told yet whether they stand or move.
+    guessed: Vec<Guess>,
     pending: Vec<(u64, usize)>,
     accepted_blank: Vec<u64>,
     allocation_failed: bool,
@@ -251,6 +265,8 @@ impl Stitcher {
             off: 0,
             seam: 0,
             since: 0,
+            unproven: false,
+            guessed: Vec::new(),
             pending: Vec::new(),
             accepted_blank: Vec::new(),
             allocation_failed: false,
@@ -274,6 +290,12 @@ impl Stitcher {
     /// The last rows go by the report alone. Offer the same view again before the end.
     pub fn in_doubt(&self) -> bool {
         self.doubt.is_some()
+    }
+
+    /// The page changed while it was scrolled, and the picture may have a fault there that
+    /// nothing else tells of. For the end of a run: a later view may clear it up.
+    pub fn doubtful(&self) -> bool {
+        self.joined && (self.unproven || !self.guessed.is_empty())
     }
 
     /// After the load deadline, take pictures that are still blank as they are.
@@ -556,6 +578,7 @@ impl Stitcher {
             return Step::Invalid;
         }
         let (mut alike, mut grown, mut base, mut astray) = (false, 0, self.base, false);
+        let mut unproven = false;
         let d = match position.zip(self.base) {
             Some((at, from)) => {
                 let d;
@@ -612,6 +635,12 @@ impl Stitcher {
                     }
                     _ => return Step::Wait,
                 };
+                // Time tells that the window is not behind. It does not tell where the page grew.
+                unproven = grown.abs() > 2
+                    && matches!(
+                        place,
+                        Some(Place::Alike(_) | Place::Unsure(_) | Place::Plain(_))
+                    );
                 let off = self.off as i64 + d;
                 // The page moved by itself, or the window is behind and the report ahead: the
                 // rows are in their place, but the report's word alone is worth nothing until a
@@ -656,7 +685,8 @@ impl Stitcher {
         if self.rows.len() == self.limit {
             return Step::Limit;
         }
-        new.covers = self.covers(old, &new, d, grown);
+        let guesses;
+        (new.covers, guesses) = self.covers(old, &new, d, grown);
         let sides = self.sides(old, &new, d);
         new.covers.extend(sides);
         let own = new.parts.iter().filter(|p| {
@@ -684,6 +714,8 @@ impl Stitcher {
             return Step::Lost;
         }
         (self.base, self.extent, self.broken) = (base, extent, astray);
+        self.unproven |= unproven || settle(&mut self.guessed, old, &new, d, grown);
+        self.guessed.extend(guesses);
         // The rows this view adds come first: without the memory for them nothing changes.
         let off = self.off + d;
         let (before, end) = (self.rows.len(), (off + self.height).min(self.limit));
@@ -863,7 +895,7 @@ impl Stitcher {
         }
         // What says nothing at a distance: what is covered or in doubt, and what stands still.
         let mute = |d: i64| {
-            let covers = self.covers(old, new, d.max(0) as usize, grown);
+            let (covers, _) = self.covers(old, new, d.max(0) as usize, grown);
             let mut mute = self.mute(&covers);
             if self.gap(old, new, &covers, d) {
                 return None;
@@ -1088,7 +1120,7 @@ impl Stitcher {
         if reported == 0 && self.doubt.is_some() && old.cells == new.cells {
             return Some(Place::Alike(0));
         }
-        let covers = self.covers(old, new, reported.max(0) as usize, 0);
+        let (covers, _) = self.covers(old, new, reported.max(0) as usize, 0);
         // As good as the old picture under a new report: late, if rows look alike.
         let stands = reported != 0
             && self
@@ -1600,13 +1632,27 @@ impl Stitcher {
             .filter(|d| fits.next().is_none() && *d < self.height.div_ceil(2))
     }
 
-    /// Parts that kept their place in the view, or nearly, while the page moved by `d`.
-    fn covers(&self, old: &View, new: &View, d: usize, grown: i64) -> Vec<Cover> {
+    /// Whether a part lies beside all others in both views, as one piece of a page does beside
+    /// the next. What stands over the page has some of it below.
+    fn in_line(&self, old: &View, new: &View, id: u64) -> bool {
+        [old, new].into_iter().all(|v| {
+            let Some(p) = v.parts.iter().find(|p| p.id == id) else {
+                return false;
+            };
+            let meet = |a: &Range<i32>, b: &Range<i32>| a.start < b.end && b.start < a.end;
+            let mut rest = v.parts.iter().filter(|q| q.id != id && meet(&q.x, &p.x));
+            rest.clone().next().is_some() && !rest.any(|q| meet(&q.y, &p.y))
+        })
+    }
+
+    /// Parts that kept their place in the view, or nearly, while the page moved by `d`. And
+    /// those of which only a guess says whether they did.
+    fn covers(&self, old: &View, new: &View, d: usize, grown: i64) -> (Vec<Cover>, Vec<Guess>) {
         let (w, h) = (self.width as i32, self.height as i32);
         let clip =
             |r: &Range<i32>, end: i32| r.start.clamp(0, end) as usize..r.end.clamp(0, end) as usize;
         let known = |p: &Part| old.covers.iter().any(|c| c.id == p.id);
-        let mut found = Vec::new();
+        let (mut found, mut guesses) = (Vec::new(), Vec::new());
         for p in &new.parts {
             let Some(q) = old.parts.iter().find(|q| q.id == p.id) else {
                 continue;
@@ -1648,7 +1694,19 @@ impl Stitcher {
             let changed = grown.abs() > 2;
             if rise.abs() > 2 || (changed && !known(p)) {
                 let pushed = self.pushed(old, new, (&x, &y), d as i64, rise, changed);
-                if pushed.unwrap_or(changed && rise.abs() > 2) {
+                let pushed = pushed.unwrap_or_else(|| {
+                    // As much came in above it as the page moved, or it stands.
+                    let guess = changed && rise.abs() <= 2;
+                    let in_line = guess && self.in_line(old, new, p.id);
+                    if guess {
+                        guesses.push(Guess {
+                            id: p.id,
+                            stands: !in_line,
+                        });
+                    }
+                    in_line || (changed && rise.abs() > 2)
+                });
+                if pushed {
                     continue;
                 }
             }
@@ -1670,7 +1728,7 @@ impl Stitcher {
                     && (p.y.start <= c.y.start && c.y.end <= p.y.end)
             });
         }
-        found
+        (found, guesses)
     }
 
     /// Whether what is around a part, below it or else beside it, rose with the part and not
@@ -2150,6 +2208,25 @@ impl Stitcher {
         let clip = |v: i32| v.clamp(0, self.width as i32) as usize;
         clip(p.x.start)..clip(p.x.end)
     }
+}
+
+/// Settles what was guessed about parts, as far as this view tells: whether they stand or
+/// move. Whether one of the guesses was wrong.
+fn settle(guessed: &mut Vec<Guess>, old: &View, new: &View, d: usize, grown: i64) -> bool {
+    if d <= 4 || grown.abs() > 2 {
+        return false;
+    }
+    let mut wrong = false;
+    guessed.retain(|g| {
+        let at = |v: &View| v.parts.iter().find(|p| p.id == g.id).map(|p| p.y.start);
+        let Some(rise) = at(old).zip(at(new)).map(|(was, now)| was - now) else {
+            return true;
+        };
+        let (stood, moved) = (rise.abs() <= 1, (rise - d as i32).abs() <= 1);
+        wrong |= if g.stands { moved } else { stood };
+        !stood && !moved
+    });
+    wrong
 }
 
 /// Fingerprints are hashes already.
