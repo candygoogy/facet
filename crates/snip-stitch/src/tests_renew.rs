@@ -1,5 +1,5 @@
 //! Tests for [`Stitcher::renew`]: refreshing the matching reference for in-place loads and
-//! scroll anchoring without ever overwriting confirmed output rows or accepting shifted frames.
+//! scroll anchoring without accepting shifted frames, or painting over rows that show something.
 
 use super::*;
 
@@ -45,10 +45,10 @@ fn guide(pos: usize, extent: usize, parts: Vec<Part>) -> Guide {
     }
 }
 
-/// Renewing an in-place picture load updates `last` so the next view joins, while NEVER
-/// overwriting already-confirmed rows in `self.rows`.
+/// Renewing an in-place picture load updates `last` so the next view joins, and the picture gets
+/// what came where it had only the placeholder.
 #[test]
-fn renew_updates_reference_without_overwriting_confirmed_rows() {
+fn renew_updates_reference_and_fills_in_what_loaded() {
     let page = unique_page(900);
     let mut f0_grey = page[0..H * W * 4].to_vec();
     // Large thumbnail (rows 110..290) still grey when view 0 is joined.
@@ -71,14 +71,13 @@ fn renew_updates_reference_without_overwriting_confirmed_rows() {
     without.stood(Stood::Long);
     assert_eq!(without.push(&f1, Some(guide(140, 600, vec![]))), Step::Lost);
 
-    // With renew: reference updates, confirmed rows stay untouched, and f1 joins cleanly.
+    // With renew: reference updates, and f1 joins cleanly.
     let mut with_only_renew = Stitcher::new(W, H, 2000).unwrap();
     assert_eq!(
         with_only_renew.push(&f0_grey, Some(guide(0, 600, vec![]))),
         Step::Accepted(0)
     );
     assert!(with_only_renew.renew(&f0_loaded, &guide(0, 600, vec![])));
-    // Even if we also check confirmed rows after a join before f1, renew never overwrote f0_grey.
     let mut with_renew = Stitcher::new(W, H, 2000).unwrap();
     assert_eq!(
         with_renew.push(&f0_grey, Some(guide(0, 600, vec![]))),
@@ -91,10 +90,7 @@ fn renew_updates_reference_without_overwriting_confirmed_rows() {
     );
     let out = with_renew.finish();
     assert_eq!(out.len(), 440);
-    // Confirmed rows above the new view (0..140) kept f0_grey intact (never overwritten by renew).
-    assert_eq!(out[120].as_ref(), &f0_grey[120 * W * 4..121 * W * 4]);
-    // Newly appended rows (300..440) match the page.
-    for y in 300..440 {
+    for y in 0..440 {
         assert_eq!(
             out[y].as_ref(),
             &page[y * W * 4..(y + 1) * W * 4],
