@@ -1175,7 +1175,7 @@ fn export_to_chosen(
     write_gif(src, range, opts, &to, cancel, told)
 }
 
-/// Copy: the GIF into the data folder's `gif` folder ("<stem>.gif", the newest
+/// Copy to a fresh name in the data folder (the newest
 /// [`COPIES_KEPT`] kept), then on the clipboard.
 fn copy_gif(
     src: &Path,
@@ -1198,45 +1198,70 @@ fn copy_gif(
         warn!(code = e.raw_os_error(), "clip: cannot create GIF folder");
         return GifEnd::Failed;
     }
-    let mut to = copy_path(&folder, src);
-    // The last copy of this clip may still be open in the program it was pasted into: then
-    // this one takes a numbered name beside it.
-    if to.exists() && std::fs::remove_file(&to).is_err() {
-        to = unique_path(&folder, &gif_name(src), Path::exists);
+    copy_into(&folder, src, cancel, publish, |to| {
+        write_gif(src, range, opts, to, cancel, told)
+    })
+}
+
+fn copy_into(
+    folder: &Path,
+    src: &Path,
+    cancel: &AtomicBool,
+    publish: &Clipboard,
+    write: impl FnOnce(&Path) -> GifEnd,
+) -> GifEnd {
+    // Keep in-flight candidates out of the GIF sweep, even across a clock change.
+    let target = copy_path(folder, src);
+    let Ok((stage, file)) =
+        snip_media::reserve_temporary(|| super::temp_work::save_temp_path(&target))
+    else {
+        return GifEnd::Failed;
+    };
+    drop(file);
+    let end = write(&stage);
+    if !matches!(end, GifEnd::Done(_)) {
+        let _ = std::fs::remove_file(stage);
+        return end;
     }
-    match write_gif(src, range, opts, &to, cancel, told) {
-        GifEnd::Done(to) => finish_copy(to, &folder, cancel, publish),
-        end => end,
+    // Other clip windows may be publishing at the same time. Serialize placement,
+    // publication and pruning, never encoding or work on the window thread.
+    static PUBLISH: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = PUBLISH
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let name = gif_name(src);
+    let mut tried = Vec::new();
+    loop {
+        let to = unique_path(folder, &name, |p| {
+            p.exists() || tried.iter().any(|t| t == p)
+        });
+        match super::trimming::move_new(&stage, &to) {
+            Ok(()) => return finish_copy(to, folder, cancel, publish),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && tried.len() < 1000 => {
+                tried.push(to);
+            }
+            Err(e) => {
+                warn!(code = e.raw_os_error(), "clip: cannot place GIF copy");
+                let _ = std::fs::remove_file(stage);
+                return GifEnd::Failed;
+            }
+        }
     }
 }
 
-/// Copy's last steps once the GIF `to` is written in `folder`: the older copies pruned,
-/// then `to` on the clipboard.
-/// Each step looks at `cancel` first: a cancelled Copy prunes nothing, leaves the
-/// clipboard alone and removes its GIF. A Copy that cannot reach the clipboard removes it
-/// too.
-pub(super) fn finish_copy(
-    to: PathBuf,
-    folder: &Path,
-    cancel: &AtomicBool,
-    clipboard: &Clipboard,
-) -> GifEnd {
-    let cancelled = || {
-        cancel.load(Ordering::Relaxed) && {
-            let _ = std::fs::remove_file(&to);
-            true
-        }
-    };
-    if cancelled() {
-        return GifEnd::Cancelled;
-    }
-    keep_newest(folder, COPIES_KEPT, &to);
-    if cancelled() {
+/// Only a successful publication retires older copies. On failure the previous
+/// clipboard still points at its file, which may even be the oldest by timestamp.
+fn finish_copy(to: PathBuf, folder: &Path, cancel: &AtomicBool, clipboard: &Clipboard) -> GifEnd {
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&to);
         return GifEnd::Cancelled;
     }
     match clipboard(std::slice::from_ref(&to)) {
         // On the clipboard: no cancel takes it back from here.
-        Ok(()) => GifEnd::Copied(to),
+        Ok(()) => {
+            keep_newest(folder, COPIES_KEPT, &to);
+            GifEnd::Copied(to)
+        }
         Err(e) => {
             warn!("clip: cannot put the GIF on the clipboard: {e}");
             let _ = std::fs::remove_file(&to);
@@ -1378,6 +1403,44 @@ mod tests {
         let publish = seams.request_copy();
         newer.store(true, Ordering::Relaxed);
         assert_eq!(publish(&[]), Err(ClipError::Newer));
+    }
+
+    #[test]
+    fn a_second_gif_copy_does_not_break_the_previous_paste() -> std::io::Result<()> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("gif-repeat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        let src = dir.join("clip.mp4");
+        let first = copy_path(&dir, &src);
+        std::fs::write(&first, b"first")?;
+        let publish: Clipboard = Arc::new(|_| Err(ClipError::Busy));
+        let result = copy_into(&dir, &src, &AtomicBool::new(true), &publish, |_| {
+            GifEnd::Cancelled
+        });
+        assert_eq!(result, GifEnd::Cancelled);
+        assert_eq!(std::fs::read(&first)?, b"first");
+        for i in 0..COPIES_KEPT {
+            std::fs::write(dir.join(format!("older{i}.gif")), b"keep")?;
+        }
+        let failed = copy_into(&dir, &src, &AtomicBool::new(false), &publish, |to| {
+            assert_ne!(to, first);
+            assert!(std::fs::write(to, b"second").is_ok());
+            GifEnd::Done(to.to_owned())
+        });
+        assert_eq!(failed, GifEnd::Failed);
+        assert_eq!(std::fs::read(&first)?, b"first");
+        assert_eq!(std::fs::read_dir(&dir)?.count(), COPIES_KEPT + 1);
+        let copied: Clipboard = Arc::new(|_| Ok(()));
+        let end = copy_into(&dir, &src, &AtomicBool::new(false), &copied, |to| {
+            assert!(std::fs::write(to, b"third").is_ok());
+            GifEnd::Done(to.to_owned())
+        });
+        let next = dir.join("clip (2).gif");
+        assert_eq!(end, GifEnd::Copied(next.clone()));
+        assert_eq!(std::fs::read(next)?, b"third");
+        assert_eq!(std::fs::read_dir(&dir)?.count(), COPIES_KEPT);
+        std::fs::remove_dir_all(dir)
     }
 
     /// A GIF that did not go on the clipboard is removed; that something newer stays there
