@@ -2934,7 +2934,9 @@ impl State {
             self.seek(f);
             return;
         }
-        if fit_video(self.layout.plate, self.video).contains(p) && self.player.is_some() {
+        if (self.player.is_some() || self.not_ready && self.stand_in.is_some())
+            && fit_video(self.layout.plate, self.video).contains(p)
+        {
             self.play_pause(now);
         }
     }
@@ -4408,6 +4410,38 @@ mod tests {
             playing: false,
         };
         assert!(!opens_playing(Some(paused), true));
+    }
+
+    #[test]
+    fn clicking_the_first_picture_queues_play_while_the_clip_opens() {
+        let renderer = Renderer::new(snip_render::Backend::Software).unwrap();
+        let window =
+            ClipWindow::make(Rc::new(renderer), "clip.mp4".into(), Arc::new(|| {})).unwrap();
+        let mut s = window.state.borrow_mut();
+        let now = Instant::now();
+        let plate = s.layout.plate;
+        let centre = Point {
+            x: (plate.left + plate.right) / 2,
+            y: (plate.top + plate.bottom) / 2,
+        };
+        s.loading = true;
+        s.left_down(centre, now);
+        assert!(!s.play_queued, "empty plate");
+        s.video = Size { w: 48, h: 96 };
+        s.stand_in = Some(s.renderer.image(&Bitmap::new(s.video)).unwrap());
+        s.not_ready = true;
+        s.left_down(
+            Point {
+                x: plate.left,
+                ..centre
+            },
+            now,
+        );
+        assert!(!s.play_queued, "letterbox");
+        s.left_down(centre, now);
+        assert!(s.play_queued && s.bar_state.playing);
+        s.left_down(centre, now);
+        assert!(!s.play_queued && !s.bar_state.playing);
     }
 
     /// The open's trace counts frames and the longest gap, and reports once, at its end.
