@@ -310,6 +310,9 @@ pub(crate) struct Recorder {
     /// The helper running was started ahead and has had no job or clip yet (since then):
     /// it is told to end when the overlay closes without a recording.
     ahead: Option<Instant>,
+    /// A clip claimed the speculative helper. It still accepts selection hints
+    /// until Start, but the overlay must not end it with the clip open.
+    ahead_with_clip: bool,
     /// The helper was started ahead for the overlay open now: once per opening, however
     /// often the sides are switched.
     ahead_tried: bool,
@@ -377,6 +380,7 @@ impl Recorder {
             unsure: false,
             launching: None,
             ahead: None,
+            ahead_with_clip: false,
             ahead_tried: false,
             unreported: None,
             taken: None,
@@ -515,11 +519,15 @@ impl Recorder {
     /// closed, a helper started ahead that got no job is told to end.
     pub(crate) fn sync_ahead(&mut self, open: bool, record_side: bool, offered: bool) {
         if !open {
-            self.ahead_tried = false;
+            let tried = std::mem::take(&mut self.ahead_tried);
             self.expected = None;
             if self.ahead.take().is_some() && !self.active() {
                 info!("record: the helper started ahead got no job; told to end");
                 self.send(VideoRequest::Finish);
+            } else if tried && self.ahead_with_clip && !self.active() {
+                // Ordered after OpenClip, including while its launch is pending.
+                // A helper too old for this hint need not reply.
+                send_to_helper(&self.core_pipe, VideoRequest::CancelExpect, |_, _| {});
             }
             return;
         }
@@ -538,7 +546,10 @@ impl Recorder {
     /// to Start: a writer made for another size is made again at Start (~0.2 s, the wait
     /// with the countdown off). Only to a helper started ahead that has no job yet.
     pub(crate) fn expect(&mut self, selection: Option<&RecordSelection>, fps: u8) {
-        if self.ahead.is_none() || self.active() || self.child.is_none() {
+        if (self.ahead.is_none() && !(self.ahead_with_clip && self.ahead_tried))
+            || self.active()
+            || self.child.is_none()
+        {
             return;
         }
         let Some(target) = selection.and_then(|s| target_for(s).ok()) else {
@@ -620,7 +631,10 @@ impl Recorder {
             }
             // A job sent meanwhile finds no pipe, and ends with a message when its send
             // gives up.
-            Err(e) => error!("record: cannot start facet-video.exe ahead: {e}"),
+            Err(e) => {
+                self.ahead_with_clip = false;
+                error!("record: cannot start facet-video.exe ahead: {e}");
+            }
         }
         Vec::new()
     }
@@ -721,6 +735,7 @@ impl Recorder {
         // A helper started ahead takes the job: running, or still starting (the job waits
         // for its pipe).
         let ahead_ms = self.ahead.take().map(|t| t.elapsed().as_millis() as u64);
+        self.ahead_with_clip = false;
         let still_starting = self.launching.is_some();
         if let Some(pending) = &mut self.launching {
             pending.claim();
@@ -807,7 +822,12 @@ impl Recorder {
     pub(crate) fn open_clip(&mut self, path: &Path) -> Vec<Ending> {
         if self.child.is_some() || self.launching.is_some() {
             // The helper holds a clip window now: no longer one to end at the overlay's close.
-            self.ahead = None;
+            if self.ahead.take().is_some()
+                || self.launching.as_ref().is_some_and(|p| p.wake.is_some())
+            {
+                self.ahead_with_clip = true;
+                self.ahead_tried = true;
+            }
             if let Some(pending) = &mut self.launching {
                 pending.claim();
             }
@@ -1008,6 +1028,7 @@ impl Recorder {
         }
         self.child = None;
         self.ahead = None;
+        self.ahead_with_clip = false;
         self.expected = None;
         self.unsure = false;
         if code == u32::from(HELPER_FORWARDED_EXIT) {
@@ -1227,9 +1248,7 @@ impl Recorder {
     pub(crate) fn finish_for_quit(&mut self) {
         if !self.may_record() {
             // A helper started ahead ends at once rather than when its idle time runs out.
-            if self.ahead.take().is_some() {
-                self.send(VideoRequest::Finish);
-            }
+            self.sync_ahead(false, false, false);
             return;
         }
         let answer = if self.active() {
@@ -2499,6 +2518,57 @@ pub(crate) mod tests {
         assert_eq!(a.starts(), 1);
         assert!(a.recorder.ahead.is_none());
         assert_eq!(a.next_request(), VideoRequest::OpenClip { path });
+    }
+
+    #[test]
+    fn closing_the_overlay_after_a_clip_claim_retires_only_the_warm_writer() {
+        let mut a = Ahead::new("ahead-clip-close");
+        a.recorder.launch_ahead(Duration::from_secs(60));
+        let path = PathBuf::from("clip.mp4");
+        assert!(a.recorder.open_clip(&path).is_empty());
+        // Close before the launch result reaches Core. Report marks the end
+        // of the ordered requests, without relying on a timeout for absence.
+        a.recorder.sync_ahead(false, false, true);
+        a.take_launch();
+        a.recorder.sync_ahead(false, false, true);
+        a.recorder.send(VideoRequest::Report);
+        assert_eq!(a.next_request(), VideoRequest::OpenClip { path });
+        assert_eq!(a.next_request(), VideoRequest::CancelExpect);
+        assert_eq!(a.next_request(), VideoRequest::Report);
+        assert_eq!(a.starts(), 1);
+    }
+
+    #[test]
+    fn a_clip_claim_preserves_selection_changes_and_a_later_start() {
+        let mut a = Ahead::new("ahead-clip-reopen");
+        let selection = zone(r(0, 0, 400, 300));
+        a.recorder.sync_ahead(true, true, true);
+        a.take_launch();
+        let path = PathBuf::from("clip.mp4");
+        assert!(a.recorder.open_clip(&path).is_empty());
+        assert_eq!(a.next_request(), VideoRequest::OpenClip { path });
+        a.recorder.expect(Some(&selection), 60);
+        let expected = VideoRequest::Expect {
+            target: target_for(&selection).unwrap(),
+            fps: 60,
+        };
+        assert_eq!(a.next_request(), expected);
+        a.recorder.sync_ahead(false, false, true);
+        assert_eq!(a.next_request(), VideoRequest::CancelExpect);
+        a.recorder.sync_ahead(true, true, true);
+        a.recorder.expect(Some(&selection), 60);
+        assert_eq!(a.next_request(), expected);
+
+        let dir = record_path("ahead-clip-reopen");
+        let mut settings = Settings::default();
+        settings.recording.folder = dir.join("videos").to_string_lossy().into_owned();
+        a.start_zone(&settings, &dir.join("data"));
+        a.recorder.sync_ahead(false, false, true);
+        a.recorder.send(VideoRequest::Report);
+        assert!(matches!(a.next_request(), VideoRequest::Start { .. }));
+        assert_eq!(a.next_request(), VideoRequest::Report);
+        assert_eq!(a.starts(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The overlay closing without a recording tells the helper started ahead to end; the

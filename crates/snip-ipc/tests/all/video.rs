@@ -130,7 +130,7 @@ fn zone_outside_its_monitor_is_refused() {
     }
 }
 
-fn every_request() -> [VideoRequest; 9] {
+fn every_request() -> [VideoRequest; 10] {
     [
         VideoRequest::Start { job: job() },
         VideoRequest::Start {
@@ -154,6 +154,7 @@ fn every_request() -> [VideoRequest; 9] {
             path: PathBuf::from(r"D:\v\a.mp4"),
         },
         VideoRequest::Finish,
+        VideoRequest::CancelExpect,
     ]
 }
 

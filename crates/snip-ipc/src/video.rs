@@ -361,6 +361,9 @@ pub enum VideoRequest {
         /// Frames per second: 30 or 60.
         fps: u8,
     },
+    /// The overlay closed without starting. Release only the speculative writer.
+    /// An older helper closes this one connection, as for an unknown `Report`.
+    CancelExpect,
     /// Where the recording is, answered with [`VideoReply::State`]; nothing changes. A Core
     /// that starts asks the helper an earlier Core left recording. A helper from before this
     /// request answers nothing and closes the connection.

@@ -564,8 +564,9 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
 
 /// The media device the pre-warm thread makes, handed over once made.
 type Prewarmed = Receiver<Result<Arc<MediaDevice>, MediaError>>;
-/// To the pre-warm thread: the size and rate the selection would record.
-type Expecting = Sender<(snip_geometry::Size, u8)>;
+type Selection = (snip_geometry::Size, u8);
+/// To the pre-warm thread: the size and rate, or None when the overlay closes.
+type Expecting = Sender<Option<Selection>>;
 
 /// A thread that makes the process's media device ([`media_device`]: the recorder's, kept
 /// afterwards for the clip player and the trim strip), hands it over at once (the receiver
@@ -579,7 +580,7 @@ type Expecting = Sender<(snip_geometry::Size, u8)>;
 /// time, until the sender is dropped (at Start).
 fn spawn_prewarm_thread(ui_ready: Option<Receiver<()>>) -> Option<(Prewarmed, Expecting)> {
     let (tx, rx) = mpsc::channel();
-    let (expect_tx, expect_rx) = mpsc::channel::<(snip_geometry::Size, u8)>();
+    let (expect_tx, expect_rx) = mpsc::channel::<Option<Selection>>();
     let spawned = std::thread::Builder::new()
         .name("facet-rec-prewarm".into())
         .spawn(move || {
@@ -598,28 +599,32 @@ fn spawn_prewarm_thread(ui_ready: Option<Receiver<()>>) -> Option<(Prewarmed, Ex
             if let Some(ui) = ui_ready {
                 let _ = ui.recv_timeout(PREWARM_UI_WAIT);
             }
-            let t = Instant::now();
-            // What Core said the selection records, if it said so already; else the last
-            // recording's size.
-            let expected = latest(&expect_rx, None)
-                .filter(|&(size, _)| uses_hardware_encoder(size))
-                .or_else(last_record_size);
-            let warm = match expected {
-                Some((size, fps)) => warm_encoder_for(media.device(), size, fps),
-                None => warm_encoder(media.device()),
-            };
-            info!(
-                ms = t.elapsed().as_millis() as u64,
-                kept_for = ?expected,
-                hardware = warm.as_ref().is_ok_and(|h| *h),
-                error = warm.as_ref().err().map(ToString::to_string),
-                "recorder encoder warmed"
-            );
-            let mut last_attempt = expected;
-            while let Ok(first) = expect_rx.recv() {
-                let Some((size, fps)) = latest(&expect_rx, Some(first)) else {
-                    continue;
+            let first = latest(&expect_rx, None);
+            let mut last_attempt = None;
+            // An early cancellation also rules out warming the last recording's size.
+            if first != Some(None) {
+                let t = Instant::now();
+                last_attempt = first
+                    .flatten()
+                    .filter(|&(size, _)| uses_hardware_encoder(size))
+                    .or_else(last_record_size);
+                let warm = match last_attempt {
+                    Some((size, fps)) => warm_encoder_for(media.device(), size, fps),
+                    None => warm_encoder(media.device()),
                 };
+                info!(
+                    ms = t.elapsed().as_millis() as u64,
+                    kept_for = ?last_attempt,
+                    hardware = warm.as_ref().is_ok_and(|h| *h),
+                    error = warm.as_ref().err().map(ToString::to_string),
+                    "recorder encoder warmed"
+                );
+            }
+            while let Some((size, fps)) = next_selection(
+                &expect_rx,
+                &mut last_attempt,
+                snip_media::release_warm_encoder,
+            ) {
                 let t = Instant::now();
                 let Some(warm) = warm_selection(&mut last_attempt, (size, fps), || {
                     warm_encoder_for(media.device(), size, fps)
@@ -640,12 +645,29 @@ fn spawn_prewarm_thread(ui_ready: Option<Receiver<()>>) -> Option<(Prewarmed, Ex
     spawned.ok().map(|_| (rx, expect_tx))
 }
 
+/// Only this thread creates or releases speculative writers. A cancellation
+/// received during a slow creation runs as soon as that creation returns.
+fn next_selection(
+    rx: &Receiver<Option<Selection>>,
+    last_attempt: &mut Option<Selection>,
+    release: impl Fn(),
+) -> Option<Selection> {
+    while let Ok(first) = rx.recv() {
+        if let Some(selection) = latest(rx, Some(first)).flatten() {
+            return Some(selection);
+        }
+        *last_attempt = None;
+        release();
+    }
+    None
+}
+
 /// A different hardware selection releases the old writer even if making its
 /// replacement fails. Suppress repeats of the last attempt, not the last success.
 /// Software sizes leave the hardware writer alone.
 fn warm_selection(
-    last_attempt: &mut Option<(snip_geometry::Size, u8)>,
-    selection: (snip_geometry::Size, u8),
+    last_attempt: &mut Option<Selection>,
+    selection: Selection,
     make: impl FnOnce() -> Result<bool, MediaError>,
 ) -> Option<Result<bool, MediaError>> {
     if !uses_hardware_encoder(selection.0) || *last_attempt == Some(selection) {
@@ -1188,6 +1210,14 @@ impl App {
                 self.expect_size(&target, fps);
                 VideoReply::Ok
             }
+            VideoRequest::CancelExpect => {
+                if self.job.is_none()
+                    && let Some(tx) = &self.expect
+                {
+                    let _ = tx.send(None);
+                }
+                VideoReply::Ok
+            }
             VideoRequest::Report => VideoReply::State {
                 state: self.session.state().clone(),
             },
@@ -1208,7 +1238,7 @@ impl App {
         }
         let size = snip_media::expected_video_size(target);
         if let Some(tx) = &self.expect
-            && tx.send((size, fps)).is_err()
+            && tx.send(Some((size, fps))).is_err()
         {
             self.expect = None;
         }
@@ -2583,6 +2613,28 @@ fn geo_of(job: &RecordJob) -> Option<Geo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_writer_completed_after_overlay_close_is_released_before_the_next_warm_up() {
+        let selection = (snip_geometry::Size { w: 1280, h: 720 }, 60);
+        let (tx, rx) = mpsc::channel();
+        let mut last = None;
+        let writers = std::cell::Cell::new(0);
+        let _ = warm_selection(&mut last, selection, || {
+            tx.send(None).unwrap(); // overlay closes while the writer is being made
+            writers.set(1);
+            Ok(true)
+        });
+        drop(tx);
+        assert_eq!(writers.get(), 1);
+        assert_eq!(next_selection(&rx, &mut last, || writers.set(0)), None);
+        assert_eq!(
+            writers.get(),
+            0,
+            "late writer still held by the clip helper"
+        );
+        assert!(warm_selection(&mut last, selection, || Ok(true)).is_some());
+    }
 
     #[test]
     fn a_failed_replacement_no_longer_has_the_previous_writer() {
