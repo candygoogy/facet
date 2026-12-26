@@ -257,7 +257,7 @@ const COPY_BLOCK: usize = 256 * 1024;
 
 /// Temporary file path beside `to` for a Save as copy, bounded below Windows' `MAX_PATH`
 /// while remaining recognizable to [`temp_owner`].
-fn save_temp_path(to: &Path) -> std::path::PathBuf {
+pub(super) fn save_temp_path(to: &Path) -> std::path::PathBuf {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let pid = std::process::id();
@@ -285,8 +285,17 @@ pub(crate) fn copy_through_temp(
     cut: &dyn Fn() -> bool,
     progressed: &dyn Fn(),
 ) -> bool {
-    let temp = save_temp_path(to);
-    let done = write_blocks(src, &temp, cut, progressed).and_then(|()| std::fs::rename(&temp, to));
+    let (temp, file) = match snip_media::reserve_temporary(|| save_temp_path(to)) {
+        Ok(reserved) => reserved,
+        Err(e) => {
+            warn!(
+                code = e.raw_os_error(),
+                "clip: cannot create temporary copy"
+            );
+            return false;
+        }
+    };
+    let done = write_blocks(src, file, cut, progressed).and_then(|()| std::fs::rename(&temp, to));
     if let Err(e) = &done {
         warn!(code = e.raw_os_error(), "clip: cannot save copy");
         let _ = std::fs::remove_file(&temp);
@@ -296,11 +305,10 @@ pub(crate) fn copy_through_temp(
 
 fn write_blocks(
     src: &mut dyn Read,
-    temp: &Path,
+    mut out: std::fs::File,
     cut: &dyn Fn() -> bool,
     progressed: &dyn Fn(),
 ) -> std::io::Result<()> {
-    let mut out = std::fs::File::create(temp)?;
     let mut buf = vec![0u8; COPY_BLOCK];
     loop {
         if cut() {
@@ -529,6 +537,35 @@ not toml = = ="
             save_step(true, s(9), Some(SAVE_CUT_WAIT)),
             SaveStep::Release
         );
+    }
+
+    #[test]
+    fn occupied_video_temporaries_survive_a_copy() -> std::io::Result<()> {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/tmp")
+            .join(format!("copy-collision-{}", std::process::id()));
+        std::fs::create_dir_all(&dir)?;
+        for name in ["clip.mp4".to_owned(), format!("{}.mp4", "v".repeat(70))] {
+            let to = dir.join(name);
+            let sample = save_temp_path(&to);
+            let text = sample.to_string_lossy();
+            let (prefix, tail) = text
+                .trim_end_matches(".facet-tmp")
+                .rsplit_once('-')
+                .ok_or(std::io::ErrorKind::InvalidData)?;
+            let n = tail.parse::<u32>().map_err(std::io::Error::other)?;
+            let occupied = format!("{prefix}-{}.facet-tmp", n + 1);
+            std::fs::write(&occupied, b"someone else")?;
+            assert!(copy_through_temp(
+                &mut &b"video"[..],
+                &to,
+                &|| false,
+                &|| {}
+            ));
+            assert_eq!(std::fs::read(&to)?, b"video");
+            assert_eq!(std::fs::read(occupied)?, b"someone else");
+        }
+        std::fs::remove_dir_all(dir)
     }
 
     /// A Save as copy cut short leaves neither its temporary nor a part

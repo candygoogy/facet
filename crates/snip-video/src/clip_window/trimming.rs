@@ -217,7 +217,9 @@ pub fn run_trim(
     cancel: &AtomicBool,
     percent: &dyn Fn(u32),
 ) -> Result<PathBuf, MediaError> {
-    let temp = trim_temp_path(src);
+    let (temp, reservation) = snip_media::reserve_temporary(|| trim_temp_path(src))
+        .map_err(|e| MediaError::Disk(format!("cannot reserve a trimmed copy: {e}")))?;
+    drop(reservation);
     let told = std::cell::Cell::new(0u32);
     trim(src, range, &temp, |share| {
         if cancel.load(Ordering::Relaxed) {
@@ -229,6 +231,9 @@ pub fn run_trim(
             percent(p);
         }
         true
+    })
+    .inspect_err(|_| {
+        let _ = std::fs::remove_file(&temp);
     })?;
     if cancel.load(Ordering::Relaxed) {
         let _ = std::fs::remove_file(&temp);
@@ -269,7 +274,7 @@ pub fn place_trimmed(
 
 /// Renames `from` to `to` in the same folder, failing (`AlreadyExists`) rather than
 /// replacing a file at `to`.
-fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+pub(super) fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
     let (from_w, to_w) = (
         HSTRING::from(long_form(from).as_os_str()),
         HSTRING::from(long_form(to).as_os_str()),

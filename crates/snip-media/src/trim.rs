@@ -34,7 +34,7 @@ use windows::core::{GUID, HSTRING, Interface};
 use crate::MediaError;
 use crate::encoder::{MfRuntime, attributes, loaded_hardware_encoder, mf, mf_write, video_type};
 use crate::mp4box::{Malformed, Reader, children, first, header_timescale};
-use crate::remux::temporary_path;
+use crate::remux::reserve_media_path;
 use crate::timeline::{
     TICKS_PER_SECOND, TOO_SHORT, Ticks, TrimRange, bitrate_bps, fps_from_ratio, frame_count,
     nearest_frame, time_of, valid_trim,
@@ -102,15 +102,13 @@ pub fn trim_by(
     // Keep one Media Foundation session alive across the stream-copy probe and transcode so
     // a non-IDR fallback never pays an `MFShutdown` + `MFStartup` cycle.
     let _mf = MfRuntime::start()?;
-    let mut temp = temporary_path(dst);
+    let mut temp = reserve_media_path(dst)?;
     let mut done = None;
     if mp4_might_have_keyframe_at(src, range.first) {
         match try_stream_copy(src, range, &temp, &progress) {
             Ok(true) => done = Some(Ok(TrimRoute::Copy)),
             Err(MediaError::Cancelled) => done = Some(Err(MediaError::Cancelled)),
-            Ok(false) | Err(_) => {
-                let _ = std::fs::remove_file(&temp);
-            }
+            Ok(false) | Err(_) => {}
         }
     }
     // A smart trim given up may leave its output open in Media Foundation for a moment: the
@@ -124,8 +122,10 @@ pub fn trim_by(
             Err(e) => tracing::warn!("trim: copying past the next key frame failed ({e})"),
         }
         if done.is_none() {
-            let _ = std::fs::remove_file(&temp);
-            given_up = Some(std::mem::replace(&mut temp, temporary_path(dst)));
+            let next = reserve_media_path(dst).inspect_err(|_| {
+                let _ = std::fs::remove_file(&temp);
+            })?;
+            given_up = Some(std::mem::replace(&mut temp, next));
         }
     }
     let mut result = match done {
@@ -180,7 +180,6 @@ fn transcode_with_fallback(
         // `WriteSample` / `Finalize`): once more with Windows' software one. If the cause is a
         // real disk error, the software pass fails with `Disk` too; `DiskFull` skips the retry.
         tracing::warn!("trim: the hardware encoder failed ({e}); again in software");
-        let _ = std::fs::remove_file(temp);
         r = encode(
             src,
             range,
@@ -847,7 +846,6 @@ fn encode(
                 };
                 if out.is_none() || writer_size != frame.out_size {
                     drop(out.take());
-                    let _ = std::fs::remove_file(out_path);
                     writer_size = frame.out_size;
                     let bitrate = meta.bitrate.max(bitrate_bps(writer_size, fps));
                     out = Some(Writer::create(
@@ -1588,7 +1586,6 @@ impl Writer {
             Ok(w) => Ok(w),
             Err(e) if hardware => {
                 tracing::warn!("trim: hardware encoding unavailable ({e}); using software");
-                let _ = std::fs::remove_file(path);
                 Writer::open(path, size, fps, bitrate, audio, false)
             }
             Err(e) => Err(e),

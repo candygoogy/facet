@@ -48,6 +48,28 @@ pub(crate) fn temporary_path(path: &Path) -> PathBuf {
     path.with_file_name(format!("~facet.{pid}-{n}.facet-tmp"))
 }
 
+/// Own a fresh sibling before writing or arming cleanup. A name from a counter can
+/// already belong to an earlier run or another computer writing to the same folder.
+pub fn reserve_temporary(next: impl Fn() -> PathBuf) -> std::io::Result<(PathBuf, std::fs::File)> {
+    for _ in 0..1000 {
+        let path = next();
+        match std::fs::File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
+/// Media Foundation opens the file by name. Reserve it first and leave the empty
+/// file in place for the sink to overwrite.
+pub(crate) fn reserve_media_path(dst: &Path) -> Result<PathBuf, MediaError> {
+    reserve_temporary(|| temporary_path(dst))
+        .map(|(path, _)| path)
+        .map_err(|e| MediaError::Disk(format!("cannot reserve a video file: {e}")))
+}
+
 /// Rewrites the fragmented MP4 at `fragmented` as a plain MP4, without re-encoding: in place
 /// when it can ([`crate::finish`]), else into a temporary file in the same folder that then
 /// replaces it. On failure or after `timeout` (which bounds the copy) the fragmented file
@@ -209,7 +231,7 @@ pub(crate) fn copy_unless(
     timeout: Duration,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), MediaError> {
-    let temp = temporary_path(fragmented);
+    let temp = reserve_media_path(fragmented)?;
     let cancel = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel();
     let job = {
@@ -219,7 +241,10 @@ pub(crate) fn copy_unless(
             .spawn(move || {
                 let _ = tx.send(copy(&from, &to, &cancel));
             })
-            .map_err(|e| MediaError::Encoder(format!("remux thread: {e}")))?
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&temp);
+                MediaError::Encoder(format!("remux thread: {e}"))
+            })?
     };
     let copying = Instant::now();
     let deadline = copying + timeout;
