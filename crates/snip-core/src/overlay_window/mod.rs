@@ -11990,6 +11990,14 @@ impl State {
             s.magnetic.end_drag();
             s.markup
                 .set_record_action(s.mode.record_action(self.video_available, mode));
+            // Moves over the menu bypass the selection. Full screen needs the monitor
+            // under the pointer now, even if its last canvas position was elsewhere.
+            if mode == Mode::FullScreen
+                && s.is_snip()
+                && let Some(p) = s.last_pointer
+            {
+                s.selection.on_pointer(Pointer::Move(p));
+            }
             let outcome = s.selection.set_mode(mode);
             if mode == Mode::Window {
                 self.sync_window_list();

@@ -4,6 +4,34 @@ use super::*;
 use snip_render::MarksSet;
 
 #[test]
+fn choosing_full_screen_uses_the_monitor_at_the_menu_click() {
+    let monitor = |id, bounds, scale_percent| Monitor {
+        id: MonitorId(id),
+        bounds,
+        scale_percent,
+        hdr: false,
+    };
+    let main = rect(0, 0, 1280, 720);
+    let layout = Layout::new(vec![
+        monitor(1, main, 150),
+        monitor(2, rect(-1024, 0, 0, 768), 100),
+    ])
+    .unwrap();
+    let (mut overlay, layout) = hidden_overlay_on(layout, false);
+    overlay.state.borrow_mut().pointer_now = || Some(at(400, 400));
+    show_grey(&mut overlay, &layout, Mode::Rectangle, false);
+    overlay.state.borrow_mut().pointer_now = || None;
+    // No intermediate move over the canvas on the way back to the bar.
+    overlay.state.borrow_mut().on_move(at(-100, 400), false);
+    let menu = bar_point(&overlay, ControlId::ModeMenu);
+    click_at(&mut overlay, menu);
+    let full = bar_point(&overlay, ControlId::ModeFullScreen);
+    assert!(main.contains(full));
+    click_at(&mut overlay, full);
+    assert_eq!(copied(&mut overlay), Some(Region::Rect(main)));
+}
+
+#[test]
 fn a_rectangle_press_and_release_at_one_point_leaves_the_overlay_usable() {
     let bounds = rect(0, 0, 1280, 720);
     for frame_between in [false, true] {
