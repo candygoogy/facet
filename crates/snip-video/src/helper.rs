@@ -615,19 +615,17 @@ fn spawn_prewarm_thread(ui_ready: Option<Receiver<()>>) -> Option<(Prewarmed, Ex
                 error = warm.as_ref().err().map(ToString::to_string),
                 "recorder encoder warmed"
             );
-            let mut kept = expected;
+            let mut last_attempt = expected;
             while let Ok(first) = expect_rx.recv() {
                 let Some((size, fps)) = latest(&expect_rx, Some(first)) else {
                     continue;
                 };
-                if kept == Some((size, fps)) {
-                    continue;
-                }
                 let t = Instant::now();
-                let warm = warm_encoder_for(media.device(), size, fps);
-                if warm.as_ref().is_ok_and(|h| *h) {
-                    kept = Some((size, fps));
-                }
+                let Some(warm) = warm_selection(&mut last_attempt, (size, fps), || {
+                    warm_encoder_for(media.device(), size, fps)
+                }) else {
+                    continue;
+                };
                 info!(
                     ms = t.elapsed().as_millis() as u64,
                     w = size.w,
@@ -640,6 +638,21 @@ fn spawn_prewarm_thread(ui_ready: Option<Receiver<()>>) -> Option<(Prewarmed, Ex
             }
         });
     spawned.ok().map(|_| (rx, expect_tx))
+}
+
+/// A different hardware selection releases the old writer even if making its
+/// replacement fails. Suppress repeats of the last attempt, not the last success.
+/// Software sizes leave the hardware writer alone.
+fn warm_selection(
+    last_attempt: &mut Option<(snip_geometry::Size, u8)>,
+    selection: (snip_geometry::Size, u8),
+    make: impl FnOnce() -> Result<bool, MediaError>,
+) -> Option<Result<bool, MediaError>> {
+    if !uses_hardware_encoder(selection.0) || *last_attempt == Some(selection) {
+        return None;
+    }
+    *last_attempt = Some(selection);
+    Some(make())
 }
 
 /// The newest of `first` and what `rx` holds now (older ones are passed over).
@@ -2570,6 +2583,33 @@ fn geo_of(job: &RecordJob) -> Option<Geo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_replacement_no_longer_has_the_previous_writer() {
+        let a = (snip_geometry::Size { w: 1280, h: 720 }, 60);
+        let b = (snip_geometry::Size { w: 960, h: 540 }, 60);
+        for failure in [Ok(false), Err(MediaError::Unsupported("test encoder"))] {
+            let mut last = Some(a);
+            assert!(warm_selection(&mut last, b, || failure).is_some());
+            assert!(warm_selection(&mut last, b, || unreachable!()).is_none());
+            assert!(
+                matches!(warm_selection(&mut last, a, || Ok(true)), Some(Ok(true))),
+                "making B released A, so returning to A must make it again"
+            );
+            assert!(warm_selection(&mut last, a, || unreachable!()).is_none());
+        }
+    }
+
+    #[test]
+    fn a_software_selection_preserves_the_writer_but_a_rate_change_replaces_it() {
+        let size = snip_geometry::Size { w: 1280, h: 720 };
+        let tiny = snip_geometry::Size { w: 64, h: 64 };
+        let mut last = Some((size, 60));
+        assert!(warm_selection(&mut last, (tiny, 60), || unreachable!()).is_none());
+        assert!(warm_selection(&mut last, (size, 60), || unreachable!()).is_none());
+        assert!(warm_selection(&mut last, (size, 30), || Ok(true)).is_some());
+        assert_eq!(last, Some((size, 30)));
+    }
 
     #[test]
     fn a_closed_clip_gives_its_memory_back_while_another_stays_and_nothing_records() {
