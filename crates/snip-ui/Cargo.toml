@@ -9,6 +9,8 @@ license.workspace = true
 [[bin]]
 name = "facet-ui"
 path = "src/main.rs"
+# No tests of its own: they are in the library and `tests/all`.
+test = false
 
 [features]
 # Developer and test environment variables (`SNIP_DATA_DIR`, `SNIP_NO_SYSTEM_CHANGES`, ...):
