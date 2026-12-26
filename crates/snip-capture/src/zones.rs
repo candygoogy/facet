@@ -625,7 +625,9 @@ fn has_real_parts(tree: &ZoneTree) -> bool {
 }
 
 fn real_part(area: Rect, zone: &Zone) -> bool {
-    zone.kind == ZoneKind::Part && zone.control != 50_030 && !fills_client(area, zone.rect)
+    matches!(zone.kind, ZoneKind::Part | ZoneKind::Layer)
+        && zone.control != 50_030
+        && !fills_client(area, zone.rect)
 }
 
 /// Ignore title-bar controls and near-full client surfaces when deciding

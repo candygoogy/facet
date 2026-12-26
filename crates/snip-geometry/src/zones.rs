@@ -17,6 +17,11 @@ pub enum ZoneKind {
     Child,
     /// A UI Automation element of the window.
     Part,
+    /// An empty box a page keeps over itself for what it may show there, such as pop-up
+    /// messages ([`clip_parts_to_ancestors`] finds it). It nests as a [`ZoneKind::Part`]
+    /// does; where it would light itself, what is under it lights
+    /// ([`ZoneTree::chain_into`]).
+    Layer,
     /// What [`clip_parts_to_ancestors`] put under something else: a page under a dialog. Never the default, it nests
     /// only under what holds it and walks last, so the wheel still reaches it from a point
     /// on it.
@@ -220,6 +225,7 @@ fn is_bar(control: u16) -> bool {
 ///   page, also short of its scrollbar, is a modal layer (a consent wall): what came
 ///   before it in the page and lies under it, its own ancestors aside, stays as a
 ///   [`ZoneKind::Covered`] zone, which the wheel reaches from a point on it.
+/// - **Empty boxes over the page** ([`ZoneKind::Layer`]): see [`find_layers`].
 /// - **Items of a repeating list** ([`ITEM_GROUP`]): see [`items_of`].
 pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScale) -> Vec<Zone> {
     if root_clip.is_empty() || raw.is_empty() {
@@ -336,7 +342,55 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
             up = raw[a].parent.filter(|&q| q < a);
         }
     }
+    find_layers(raw, &clips, &at_out, &mut out);
     out
+}
+
+/// Makes each empty box over a page a [`ZoneKind::Layer`]: a Group at least nine tenths as
+/// wide as its page's visible part and half its area, with nothing visible in it but other
+/// such boxes, and nothing but Groups and Panes between it and the page (an empty box in a
+/// link or a post is a part of that).
+fn find_layers(raw: &[RawPart], clips: &[Clip], at_out: &[u32], out: &mut [Zone]) {
+    if clips.iter().all(|c| c.page.is_none()) {
+        return;
+    }
+    let control = |i: usize, out: &[Zone]| match at_out[i] {
+        NONE => raw[i].control,
+        k => out[k as usize].control,
+    };
+    // Per part: only Groups and Panes between it and its page.
+    let mut loose = vec![false; raw.len()];
+    for (i, part) in raw.iter().enumerate() {
+        if let Some(up) = part.parent.filter(|&p| p < i) {
+            loose[i] = match control(up, out) {
+                50_030 => true,
+                50_033 => loose[up],
+                c => loose[up] && is_group(c) && c != ITEM_GROUP,
+            };
+        }
+    }
+    let mut filled = vec![false; raw.len()];
+    for (i, part) in raw.iter().enumerate().rev() {
+        let mut shows = filled[i];
+        if at_out[i] != NONE {
+            let zone = &mut out[at_out[i] as usize];
+            let layer = !shows
+                && loose[i]
+                && zone.kind == ZoneKind::Part
+                && is_group(zone.control)
+                && clips[i].page.is_some_and(|p| {
+                    u64::from(zone.rect.width()) * 10 >= u64::from(p.width()) * 9
+                        && area(&zone.rect) >= area(&p) / 2
+                });
+            if layer {
+                zone.kind = ZoneKind::Layer;
+            }
+            shows = !layer;
+        }
+        if shows && let Some(up) = part.parent.filter(|&p| p < i) {
+            filled[up] = true;
+        }
+    }
 }
 
 /// [`ZoneScale::near`] with its tolerance `near_px` ([`NEAR_LEVEL_DIP`] at the scale).
@@ -612,8 +666,9 @@ impl Zone {
     /// A layout wrapper filling a post, link or button is part of it too, and nothing
     /// Group-like inside a post makes it an ordinary Group. An image filling a link or
     /// button (an avatar) keeps it a link or button, with its smaller size threshold.
-    /// A covered part leaves it as it is. The window keeps its kind, and notes a picture,
-    /// text box or page filling it: that is what it shows ([`Zone::shows_content`]).
+    /// A covered part leaves it as it is, and an empty layer makes nothing else one. The
+    /// window keeps its kind, and notes a picture, text box or page filling it: that is what
+    /// it shows ([`Zone::shows_content`]).
     fn merge_inner(&mut self, inner: Zone) {
         if inner.kind == ZoneKind::Covered || inner.control == 50_020 {
             return;
@@ -630,7 +685,10 @@ impl Zone {
         if wrapper || picture || (self.control == ITEM_GROUP && is_group(inner.control)) {
             return;
         }
-        self.kind = inner.kind;
+        self.kind = match inner.kind {
+            ZoneKind::Layer if self.kind != ZoneKind::Layer => ZoneKind::Part,
+            kind => kind,
+        };
         self.control = inner.control;
     }
 
@@ -641,7 +699,7 @@ impl Zone {
         match self.kind {
             ZoneKind::Window => "Window",
             ZoneKind::Child => "Panel",
-            ZoneKind::Part | ZoneKind::Covered => control_type_name(self.control),
+            ZoneKind::Part | ZoneKind::Layer | ZoneKind::Covered => control_type_name(self.control),
         }
     }
 
@@ -746,6 +804,9 @@ pub struct ZoneTree {
     /// tree retains every candidate at the lowest intersecting scale.
     alternate: Vec<(Vec<Rect>, ZoneTree)>,
     native: Option<Box<NativeHits>>,
+    /// With an empty layer in the tree ([`ZoneKind::Layer`]): the same zones without any, and
+    /// the scale that says which level lights.
+    under_layers: Option<Box<(ZoneTree, ZoneScale)>>,
 }
 
 #[derive(Debug, Clone)]
@@ -869,6 +930,7 @@ impl ZoneTree {
             near_px: scale.near_px,
             alternate: Vec::new(),
             native: None,
+            under_layers: None,
         }
     }
 
@@ -915,12 +977,30 @@ impl ZoneTree {
         if input.is_empty() {
             return ZoneTree::bare(root, scale);
         }
+        ZoneTree::placed(root, input, scale)
+    }
+
+    /// [`ZoneTree::at_scale`] for the zones left to place, each with its input order.
+    fn placed(root: Zone, mut input: Vec<(usize, Zone)>, scale: ZoneScale) -> ZoneTree {
+        let window = root.rect;
         let count = input.len();
+        let layer = |z: &Zone| z.kind == ZoneKind::Layer;
+        let under_layers = input.iter().any(|(_, z)| layer(z)).then(|| {
+            let rest = input.iter().map(|(_, z)| *z).filter(|z| !layer(z));
+            Box::new((
+                ZoneTree::placed(root, rest.enumerate().collect(), scale),
+                scale,
+            ))
+        });
         // Larger first, so every parent is placed before its children; among equals, outer
         // kind and shallower source depth come first, then input order. Input orders are
         // distinct, so an unstable sort gives the same order.
         input.sort_unstable_by_key(|(i, z)| {
-            (std::cmp::Reverse(area(&z.rect)), z.kind, z.sort_depth(), *i)
+            let kind = match z.kind {
+                ZoneKind::Layer => ZoneKind::Part,
+                kind => kind,
+            };
+            (std::cmp::Reverse(area(&z.rect)), kind, z.sort_depth(), *i)
         });
         let mut zones = Vec::with_capacity(count + 1);
         zones.push(root);
@@ -1120,6 +1200,7 @@ impl ZoneTree {
             near_px: scale.near_px,
             alternate: Vec::new(),
             native: None,
+            under_layers,
         }
     }
 
@@ -1191,6 +1272,10 @@ impl ZoneTree {
     /// its nearest pixel inside a child picks, so crossing one never lights the whole
     /// parent for a frame between neighbours.
     ///
+    /// Where that would light an empty layer ([`ZoneKind::Layer`]), the zones are the ones
+    /// without any layer instead, if something not around it lights among them and no level
+    /// but the layer is lost to the wheel.
+    ///
     /// What lies under a dialog is in the chain too: when the walk passed over a
     /// covered child holding `p` for one on top, the deepest such one and its covered levels
     /// at `p` each go before the outermost level they wholly hold, else last, cut to the
@@ -1218,6 +1303,34 @@ impl ZoneTree {
             }
         }
         out.clear();
+        let at = self.walk_into(p, out);
+        let Some((under, scale)) = self.under_layers.as_deref() else {
+            return at;
+        };
+        let lit = out.iter().rposition(|z| scale.worth_default(z));
+        let Some(top) = lit.filter(|&i| out[i].kind == ZoneKind::Layer) else {
+            return at;
+        };
+        let layer = out[top].rect;
+        // Only where the box itself lights (a row or a link round it may in its place), and
+        // the wheel loses nothing but the box.
+        let mut level = ZoneLevel::default();
+        let picked = level.build(out, *scale);
+        let mut bare = Vec::with_capacity(16);
+        under.walk_into(p, &mut bare);
+        let better = picked.is_some_and(|z| z.rect == layer)
+            && level
+                .build(&mut bare, *scale)
+                .is_some_and(|z| !holds(&z.rect, &layer))
+            && out
+                .iter()
+                .all(|z| z.rect == layer || bare.iter().any(|b| b.rect == z.rect));
+        out.clear();
+        if better { under } else { self }.walk_into(p, out)
+    }
+
+    /// [`ZoneTree::chain_into`] in this tree alone, after what `out` holds.
+    fn walk_into(&self, p: Point, out: &mut Vec<Zone>) -> Point {
         let mut at = 0usize;
         let mut p = p;
         if !self.nodes[at].zone.rect.contains(p) {
@@ -3032,6 +3145,331 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn an_empty_layer_over_a_page_hides_nothing() {
+        // x.com: a feed in two columns that reach below the view, then the empty box for
+        // pop-up messages over nearly all of the page, and a card beside that box.
+        let doc = web_rect(0, 0, 1280, 720);
+        let layer = web_rect(20, 20, 1260, 680);
+        let post = web_rect(200, 300, 800, 460);
+        let avatar = web_rect(215, 312, 255, 352);
+        // It crosses the edge of the feed, over the layer.
+        let card = web_rect(90, 500, 490, 620);
+        let page = [
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(200, 0, 1000, 1900), Some(0), 50_026),
+            raw_part(web_rect(200, 100, 800, 1900), Some(1), 50_026),
+            raw_part(post, Some(2), 50_026),
+            raw_part(avatar, Some(3), 50_005),
+            raw_part(web_rect(200, 460, 800, 700), Some(2), 50_026),
+            raw_part(layer, Some(0), 50_026),
+            raw_part(card, Some(0), 50_026),
+        ];
+        let with = |more: &[RawPart]| [&page[..], more].concat();
+        let hidden = RawPart {
+            skip: true,
+            ..raw_part(web_rect(400, 400, 800, 500), Some(6), 50_020)
+        };
+        let mut layout = page;
+        layout[6].control = LAYOUT_GROUP;
+        for scale in SCALES {
+            let lit = |raw: &[RawPart], x: i32, y: i32| {
+                chain_at(doc, raw, Point { x, y }, scale).0.map(|(r, _)| r)
+            };
+            for raw in [
+                page.to_vec(),
+                layout.to_vec(),
+                with(&[hidden]),
+                with(&[raw_part(web_rect(20, 20, 1260, 600), Some(6), 50_026)]),
+            ] {
+                assert_eq!(lit(&raw, 600, 440), Some(sc(post, scale)));
+                assert_eq!(lit(&raw, 235, 332), Some(sc(avatar, scale)));
+                assert_eq!(lit(&raw, 120, 600), Some(sc(card, scale)));
+                assert_eq!(lit(&raw, 300, 600), Some(sc(card, scale)));
+            }
+            // Where nothing else is, the layer still lights.
+            assert_eq!(lit(&page, 100, 200), Some(sc(layer, scale)));
+            // A pop-up beside the layer stays on top of what it lies over: a message within a
+            // post, and a card with a button over a pinned header.
+            let text = web_rect(310, 390, 490, 430);
+            let button = web_rect(560, 105, 685, 136);
+            let message = with(&[
+                raw_part(web_rect(300, 380, 500, 440), Some(0), LAYOUT_GROUP),
+                raw_part(text, Some(8), 50_020),
+            ]);
+            let header = [
+                raw_part(doc, None, 50_030),
+                raw_part(web_rect(200, 60, 800, 700), Some(0), 50_026),
+                raw_part(web_rect(0, 60, 1280, 140), Some(0), 50_026),
+                raw_part(layer, Some(0), 50_026),
+                raw_part(web_rect(300, 100, 700, 220), Some(0), 50_026),
+                raw_part(button, Some(4), 50_000),
+            ];
+            assert_eq!(lit(&message, 400, 410), Some(sc(message[8].rect, scale)));
+            assert_eq!(lit(&header, 600, 120), Some(sc(button, scale)));
+            // Beside them the header lights, not the layer.
+            assert_eq!(lit(&header, 900, 120), Some(sc(header[2].rect, scale)));
+            // A message in it, a panel narrower than the page or an embedded page not read
+            // yet covers the feed as before.
+            let message = raw_part(web_rect(850, 150, 1250, 670), Some(6), 50_026);
+            let (mut panel, mut embedded) = (page, page);
+            panel[6].rect = web_rect(120, 50, 1130, 670);
+            embedded[6].control = 50_033;
+            for raw in [with(&[message]), panel.to_vec(), embedded.to_vec()] {
+                assert_eq!(lit(&raw, 600, 440), Some(sc(raw[6].rect, scale)));
+            }
+        }
+    }
+
+    /// A feed whose posts would all fit in the empty layer over them, but not its column.
+    fn feed_under_a_layer() -> (Rect, Vec<RawPart>) {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let mut page = vec![
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(200, 80, 800, 1000), Some(0), 50_026),
+            raw_part(web_rect(200, 220, 800, 440), Some(1), 50_026),
+            raw_part(web_rect(200, 448, 800, 660), Some(1), 50_026),
+            raw_part(web_rect(810, 80, 1100, 1000), Some(0), 50_026),
+        ];
+        page.push(raw_part(web_rect(20, 100, 1580, 960), Some(0), 50_026));
+        (doc, page)
+    }
+
+    #[test]
+    fn gaps_under_an_empty_layer_pick_the_nearest_as_without_it() {
+        let (doc, page) = feed_under_a_layer();
+        let bare = &page[..5];
+        for scale in SCALES {
+            for y in (90..995).step_by(5) {
+                // Across the posts, the gap between the columns, and the layer's own edge.
+                for x in [10, 14, 210, 470, 795, 803, 900, 1105, 1590] {
+                    let p = Point { x, y };
+                    let (with, without) =
+                        (lit_at(doc, &page, p, scale), lit_at(doc, bare, p, scale));
+                    let layer = Some(sc(page[5].rect, scale));
+                    assert!(
+                        with == without
+                            || with.map(|z| z.0) == layer
+                                && without.map(|z| z.0) == Some(sc(doc, scale)),
+                        "{scale} {p:?}: {with:?}, without the layer {without:?}"
+                    );
+                }
+            }
+            let post = |y| lit_at(doc, &page, Point { x: 470, y }, scale).map(|z| z.0);
+            assert_eq!(post(441), Some(sc(page[2].rect, scale)));
+            assert_eq!(post(446), Some(sc(page[3].rect, scale)));
+        }
+    }
+
+    #[test]
+    fn a_pop_up_after_an_empty_layer_stays_on_top_of_the_page() {
+        let (doc, mut page) = feed_under_a_layer();
+        // A pinned header, then a card inside the first post and partly under the header,
+        // and beside it two loose buttons over the second post.
+        page.insert(5, raw_part(web_rect(0, 200, 1600, 260), Some(0), 50_026));
+        let card = web_rect(300, 230, 700, 420);
+        let (one, two) = (web_rect(300, 500, 420, 540), web_rect(430, 500, 550, 540));
+        page.extend([
+            raw_part(card, Some(0), 50_026),
+            raw_part(one, Some(0), 50_000),
+            raw_part(two, Some(0), 50_000),
+        ]);
+        for scale in SCALES {
+            let lit = |x, y| lit_at(doc, &page, Point { x, y }, scale).map(|z| z.0);
+            assert_eq!(lit(400, 240), Some(sc(card, scale)));
+            assert_eq!(lit(400, 400), Some(sc(card, scale)));
+            assert_eq!(lit(900, 240), Some(sc(page[5].rect, scale)));
+            // The gap between the buttons picks a button, the post around them the post.
+            assert_eq!(lit(423, 520), Some(sc(one, scale)));
+            assert_eq!(lit(427, 520), Some(sc(two, scale)));
+            assert_eq!(lit(600, 520), Some(sc(page[3].rect, scale)));
+        }
+    }
+
+    #[test]
+    fn a_pop_up_after_an_empty_layer_never_takes_the_page_s_buttons() {
+        let doc = web_rect(0, 0, 1280, 720);
+        let hidden = web_rect(230, 450, 330, 490);
+        // The pop-up's button is beside the page's hidden one, or over it.
+        let (beside, over) = (web_rect(387, 570, 510, 620), web_rect(194, 442, 360, 498));
+        for (bottom, own) in [(640, beside), (700, over)] {
+            let pop_up = web_rect(180, 420, 550, bottom);
+            let page = [
+                raw_part(doc, None, 50_030),
+                raw_part(web_rect(200, 40, 800, 660), Some(0), 50_026),
+                raw_part(web_rect(200, 300, 800, 550), Some(1), 50_026),
+                raw_part(hidden, Some(2), 50_000),
+                raw_part(web_rect(20, 20, 1260, 680), Some(0), 50_026),
+                raw_part(pop_up, Some(0), 50_026),
+                raw_part(own, Some(5), 50_000),
+            ];
+            for scale in SCALES {
+                let lit = |x, y| lit_at(doc, &page, Point { x, y }, scale).map(|z| z.0);
+                let p = Point { x: 260, y: 470 };
+                let top = if own.contains(p) { own } else { pop_up };
+                assert_eq!(lit(p.x, p.y), Some(sc(top, scale)));
+                assert_eq!(lit(own.right - 9, own.bottom - 9), Some(sc(own, scale)));
+            }
+        }
+    }
+
+    #[test]
+    fn a_header_s_buttons_stay_lit_over_the_content_that_scrolls_under_it() {
+        // A chat: the header stays on top, though the content under it comes later in the
+        // page. An empty layer before both, below the header, changes nothing.
+        let doc = web_rect(0, 0, 1600, 920);
+        let button = web_rect(1503, 0, 1543, 40);
+        let page = [
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(0, 40, 1600, 920), Some(0), 50_026),
+            raw_part(web_rect(0, 0, 1600, 40), Some(0), 50_026),
+            raw_part(web_rect(1263, 0, 1583, 40), Some(2), 50_026),
+            raw_part(button, Some(3), 50_000),
+            raw_part(web_rect(17, 0, 1583, 920), Some(0), 50_026),
+            raw_part(web_rect(1263, 0, 1583, 50), Some(5), 50_026),
+        ];
+        for scale in SCALES {
+            let lit = lit_at(doc, &page, Point { x: 1520, y: 20 }, scale);
+            assert_eq!(lit.map(|z| z.0), Some(sc(button, scale)));
+        }
+    }
+
+    #[test]
+    fn the_wheel_keeps_a_small_button_over_an_empty_layer_s_page() {
+        // A side panel's button, too small to light by itself, half under the content beside
+        // it: the wheel reaches it on both halves and keeps it across the edge. On the half
+        // the content would take it from, the layer lights as any part does.
+        let doc = web_rect(0, 0, 1600, 920);
+        let button = web_rect(188, 78, 212, 102);
+        let layer = web_rect(20, 20, 1580, 900);
+        let page = [
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(0, 0, 212, 920), Some(0), 50_026),
+            raw_part(button, Some(1), 50_000),
+            raw_part(web_rect(200, 0, 800, 920), Some(0), 50_026),
+            raw_part(layer, Some(0), 50_026),
+        ];
+        for scale in SCALES {
+            let parts = clip_parts_to_ancestors(
+                sc(doc, scale),
+                &page.map(|r| RawPart {
+                    rect: sc(r.rect, scale),
+                    ..r
+                }),
+                ZoneScale::new(scale),
+            );
+            let tree = ZoneTree::at_scale(sc(doc, scale), parts, ZoneScale::new(scale));
+            let chain = |level: &mut ZoneLevel, x| {
+                let at = sc(web_rect(x, 90, x, 90), scale);
+                let mut chain = tree.chain(Point {
+                    x: at.left,
+                    y: at.top,
+                });
+                let lit = level.build(&mut chain, ZoneScale::new(scale));
+                (chain, lit.map(|z| z.rect))
+            };
+            for (from, side) in [(198, page[1].rect), (202, layer), (230, page[3].rect)] {
+                let mut level = ZoneLevel::default();
+                let (levels, lit) = chain(&mut level, from);
+                assert_eq!(lit, Some(sc(side, scale)));
+                if from == 230 {
+                    continue;
+                }
+                let small = level.wheel(&levels, -1).map(|z| z.rect);
+                assert_eq!(small, Some(sc(button, scale)));
+                for x in [202, 198, 210, 190] {
+                    assert_eq!(chain(&mut level, x).1, small);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_panel_beside_a_map_stays_lit_under_the_map_s_own_box() {
+        // openstreetmap.org: a side panel, empty layers over the map and it, then the box
+        // the map's buttons are in, as large as the layers.
+        let doc = web_rect(0, 0, 1600, 920);
+        let panel = web_rect(0, 105, 350, 485);
+        let link = web_rect(16, 295, 294, 335);
+        let button = web_rect(1560, 65, 1600, 105);
+        let page = [
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(0, 55, 1600, 920), Some(0), 50_026),
+            raw_part(panel, Some(1), 50_026),
+            raw_part(link, Some(2), 50_005),
+            raw_part(web_rect(0, 55, 1600, 920), Some(1), 50_026),
+            raw_part(web_rect(0, 65, 1600, 930), Some(1), 50_026),
+            raw_part(button, Some(5), 50_005),
+        ];
+        for scale in SCALES {
+            let lit = |x, y| lit_at(doc, &page, Point { x, y }, scale).map(|z| z.0);
+            assert_eq!(lit(200, 200), Some(sc(panel, scale)));
+            assert_eq!(lit(150, 315), Some(sc(link, scale)));
+            assert_eq!(lit(1580, 85), Some(sc(button, scale)));
+        }
+    }
+
+    #[test]
+    fn after_an_empty_layer_nothing_takes_what_comes_before_it() {
+        let doc = web_rect(0, 0, 1280, 720);
+        // A dialog nearly as large as the layer, over a post's button.
+        let dialog = web_rect(40, 40, 1240, 660);
+        let own = web_rect(1024, 580, 1176, 626);
+        let large = [
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(32, 40, 800, 660), Some(0), 50_026),
+            raw_part(web_rect(32, 300, 800, 550), Some(1), 50_026),
+            raw_part(web_rect(230, 450, 330, 490), Some(2), 50_000),
+            raw_part(web_rect(20, 20, 1260, 680), Some(0), 50_026),
+            raw_part(dialog, Some(0), 50_032),
+            raw_part(own, Some(5), 50_000),
+        ];
+        // A floating button after the layer, then a panel over it.
+        let panel = web_rect(725, 398, 1220, 690);
+        let send = web_rect(748, 644, 884, 674);
+        let chat = [
+            raw_part(doc, None, 50_030),
+            raw_part(web_rect(756, 0, 1240, 1480), Some(0), 50_026),
+            raw_part(web_rect(756, 480, 1240, 798), Some(1), 50_026),
+            raw_part(web_rect(20, 30, 1260, 630), Some(0), 50_026),
+            raw_part(web_rect(1130, 600, 1200, 644), Some(0), 50_000),
+            raw_part(panel, Some(0), 50_026),
+            raw_part(send, Some(5), 50_000),
+        ];
+        for scale in SCALES {
+            let lit =
+                |page: &[RawPart], x, y| lit_at(doc, page, Point { x, y }, scale).map(|z| z.0);
+            assert_eq!(lit(&large, 260, 470), Some(sc(dialog, scale)));
+            assert_eq!(lit(&large, 1100, 600), Some(sc(own, scale)));
+            assert_eq!(lit(&chat, 1160, 620), Some(sc(panel, scale)));
+            assert_eq!(lit(&chat, 820, 660), Some(sc(send, scale)));
+        }
+    }
+
+    #[test]
+    fn an_empty_box_in_a_link_is_part_of_the_link() {
+        let doc = web_rect(0, 80, 1600, 1000);
+        let link = web_rect(0, 100, 1600, 800);
+        for control in [LAYOUT_GROUP, 50_026] {
+            let page = [
+                raw_part(doc, None, 50_030),
+                raw_part(link, Some(0), 50_005),
+                raw_part(web_rect(100, 200, 500, 500), Some(1), 50_006),
+                raw_part(web_rect(600, 200, 900, 240), Some(1), 50_020),
+                raw_part(web_rect(20, 110, 1580, 780), Some(1), control),
+            ];
+            let parts = clip_parts_to_ancestors(doc, &page, ZoneScale::new(100));
+            assert!(parts.iter().all(|z| z.kind != ZoneKind::Layer));
+            let lit = lit_in_page(doc, &page, Point { x: 700, y: 220 });
+            let whole = if control == LAYOUT_GROUP {
+                link
+            } else {
+                page[4].rect
+            };
+            assert_eq!(lit.map(|z| z.0), Some(whole));
         }
     }
 

@@ -265,6 +265,62 @@ proptest! {
             }
         }
     }
+    /// An empty layer is an ordinary part at every point, but where it would light: there
+    /// the zones may be the ones without any layer, if the wheel loses no level but the box.
+    #[test]
+    fn an_empty_layer_changes_a_chain_only_where_it_would_light(
+        zones in prop::collection::vec(
+            (0i32..900, 0i32..700, 1i32..500, 1i32..500, 0u8..3, control()),
+            0..40,
+        ),
+        layers in prop::collection::vec(
+            (0usize..40, 0i32..200, 0i32..200, 300i32..1000, 300i32..800),
+            1..4,
+        ),
+        scale in prop::sample::select(&SCALES[..]),
+        points in prop::collection::vec((0i32..1000, 0i32..800), 1..40),
+    ) {
+        let window = Rect { left: 0, top: 0, right: 1000, bottom: 800 };
+        let scale = ZoneScale::new(scale);
+        let bare: Vec<Zone> = zones
+            .into_iter()
+            .map(|(x, y, w, h, kind, control)| {
+                zone_of(Rect { left: x, top: y, right: x + w, bottom: y + h }, kind, control)
+            })
+            .collect();
+        let with = |kind| {
+            let mut all = bare.clone();
+            for &(at, x, y, w, h) in &layers {
+                let r = Rect { left: x, top: y, right: x + w, bottom: y + h };
+                all.insert(at.min(all.len()), Zone { kind, ..zone(r, false, 50_026) });
+            }
+            ZoneTree::at_scale(window, all, scale)
+        };
+        let (layered, plain) = (with(ZoneKind::Layer), with(ZoneKind::Part));
+        let bare = ZoneTree::at_scale(window, bare.iter().copied(), scale);
+        let places =
+            |c: &[Zone]| c.iter().map(|z| (z.rect, z.control, z.depth)).collect::<Vec<_>>();
+        let levels = |mut c: Vec<Zone>| {
+            let lit = ZoneLevel::default().build(&mut c, scale).map(|z| z.rect);
+            (lit, c.iter().map(|z| z.rect).collect::<Vec<_>>())
+        };
+        for (x, y) in points {
+            let p = Point { x, y };
+            let (new, old) = (layered.chain(p), plain.chain(p));
+            if places(&new) != places(&old) {
+                prop_assert_eq!(places(&new), places(&bare.chain(p)), "{:?}", p);
+                let ((lit, new), (box_lit, old)) = (levels(new), levels(old));
+                prop_assert!(layers.iter().any(|&(_, x, y, w, h)| {
+                    let r = Rect { left: x, top: y, right: x + w, bottom: y + h };
+                    r.intersect(&window) == box_lit
+                }), "{:?}: {:?}", p, box_lit);
+                prop_assert_ne!(lit, box_lit, "{:?}", p);
+                let kept = |r: &Rect| Some(*r) == box_lit || new.contains(r);
+                prop_assert!(old.iter().all(kept), "{:?}: {:?} {:?}", p, old, new);
+            }
+        }
+    }
+
     #[test]
     fn tree_chains_step_one_level_at_a_time_into_held_zones_of_the_tree(
         zones in prop::collection::vec(
