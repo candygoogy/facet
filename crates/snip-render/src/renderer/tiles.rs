@@ -10,11 +10,19 @@
 
 use std::cell::RefCell;
 use std::sync::Arc;
+use std::thread::{Builder, JoinHandle};
 
 use snip_geometry::{Bitmap, Size};
 use snip_win::WinError;
 use windows::Win32::Graphics::Direct2D::Common::{D2D_SIZE_U, D2D1_ALPHA_MODE_PREMULTIPLIED};
 use windows::Win32::Graphics::Direct2D::{D2D1_BITMAP_OPTIONS_NONE, ID2D1Bitmap1};
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_BIND_SHADER_RESOURCE, D3D11_CREATE_DEVICE_SINGLETHREADED, D3D11_SUBRESOURCE_DATA,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11Device, ID3D11Texture2D,
+};
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::IDXGISurface;
+use windows::core::Interface;
 
 use super::{DeviceState, props, win};
 
@@ -38,9 +46,8 @@ pub(crate) const ALIGN: u32 = 1024;
 
 /// How far apart tiles start along a side that is cut: four times [`ALIGN`]. A tile is
 /// made the first time it is drawn ([`super::Renderer::image_of`]); one of 4096 rows of a
-/// 3840-pixel-wide picture (64 MB) takes about 6 ms to make, so the editor's first frame of
-/// a tall picture waits for the one or two it shows, and panning onto another costs that
-/// once (measured: a tile of 15,360 rows took 24 ms, all of a 3840 x 30,000 picture 32 ms
+/// 3840-pixel-wide picture (64 MB) takes about 6 ms to make, so a painting that shows one
+/// not made yet waits that long, unless [`super::Image::prepare_row`] started it (measured: a tile of 15,360 rows took 24 ms, all of a 3840 x 30,000 picture 32 ms
 /// before its first frame). The overlaps add 3 % to the picture's memory on the card.
 pub(crate) const STEP: u32 = 4 * ALIGN;
 
@@ -91,6 +98,13 @@ pub(crate) fn spans(len: u32, step: u32, overlap: u32) -> Vec<Span> {
     out
 }
 
+/// A tile being made on a thread of its own, for the first painting that needs it. The
+/// thread has the Direct3D device and the picture only; Direct2D stays on the painting one.
+struct Upload {
+    row: usize,
+    task: JoinHandle<Option<ID3D11Texture2D>>,
+}
+
 /// The tiles of one picture: made at once ([`super::Renderer::image`]) or each the first
 /// time a painting needs it, from the picture kept ([`super::Renderer::image_of`]).
 pub(crate) struct Tiles {
@@ -102,6 +116,7 @@ pub(crate) struct Tiles {
     bitmaps: RefCell<Vec<Option<ID2D1Bitmap1>>>,
     /// The picture the tiles not made yet come from; let go once all are made.
     source: RefCell<Option<Arc<Bitmap>>>,
+    pending: RefCell<Option<Upload>>,
 }
 
 impl Tiles {
@@ -115,6 +130,7 @@ impl Tiles {
             rows,
             bitmaps: RefCell::new(vec![None; n]),
             source: RefCell::new(source),
+            pending: RefCell::new(None),
         }
     }
 
@@ -155,7 +171,17 @@ impl Tiles {
                     windows::Win32::Foundation::E_UNEXPECTED.0,
                 ));
             };
-            upload(dev, b, self.cols[i], self.rows[j])?
+            // Made ahead: waited for if need be, as this painting shows it.
+            let ready = self
+                .pending
+                .borrow_mut()
+                .take_if(|job| job.row == at)
+                .and_then(|job| job.task.join().ok().flatten())
+                .and_then(|texture| wrap(dev, &texture).ok());
+            match ready {
+                Some(bitmap) => bitmap,
+                None => upload(dev, b, self.cols[i], self.rows[j])?,
+            }
         };
         let all = {
             let mut bitmaps = self.bitmaps.borrow_mut();
@@ -171,6 +197,115 @@ impl Tiles {
     }
 }
 
+impl super::Image {
+    /// Starts making the tile that draws picture row `y` on a thread, for a shared picture
+    /// one tile across; nothing while another is on its way or when it is made already. The
+    /// painting that needs it waits for it, and makes any other tile, or one the thread
+    /// could not make, itself: what is painted is the same either way.
+    pub fn prepare_row(&self, y: u32) {
+        let Some(tiles) = &self.tiles else { return };
+        if tiles.cols.len() != 1 || tiles.pending.borrow().is_some() {
+            return;
+        }
+        let j = tiles.rows.partition_point(|r| r.core.1 <= y);
+        let Some(&row) = tiles.rows.get(j) else {
+            return;
+        };
+        if tiles.bitmaps.borrow()[j].is_some() {
+            return;
+        }
+        let Some(b) = tiles.source.borrow().clone() else {
+            return;
+        };
+        let col = tiles.cols[0];
+        // SAFETY: a getter on the live device. A caller of Renderer::with_device
+        // could have opted out of the device's usual thread safety.
+        if unsafe { self.dev.d3d.GetCreationFlags() } & D3D11_CREATE_DEVICE_SINGLETHREADED.0 != 0 {
+            return;
+        }
+        let d3d = self.dev.d3d.clone();
+        if let Ok(task) = Builder::new()
+            .name("snip-tile".into())
+            .spawn(move || texture(&d3d, &b, col, row).ok())
+        {
+            *tiles.pending.borrow_mut() = Some(Upload { row: j, task });
+        }
+    }
+
+    /// Lets go of a tile made ahead ([`Image::prepare_row`]) that no painting needed. A
+    /// thread still at it finishes and lets go by itself.
+    pub fn discard_prepared_row(&self) {
+        if let Some(tiles) = &self.tiles {
+            tiles.pending.borrow_mut().take();
+        }
+    }
+}
+
+/// The bytes of `b` that a tile holding `col`, `row` reads: its `h` rows a full row of `b`
+/// apart, the last one ending at the tile's edge.
+fn held_pixels(b: &Bitmap, col: Span, row: Span) -> Result<&[u8], WinError> {
+    let stride = b.size.w as usize * 4;
+    let first = row.held.0 as usize * stride + col.held.0 as usize * 4;
+    let last = (row.held.1 as usize - 1) * stride + col.held.1 as usize * 4;
+    b.bgra.get(first..last).ok_or(WinError::new(
+        "render: a tile outside its picture",
+        windows::Win32::Foundation::E_INVALIDARG.0,
+    ))
+}
+
+/// The part of `b` that tile `col`, `row` holds, as a texture of `d3d`: the device makes
+/// resources on any thread. The same pixels and format as [`upload`] gives.
+fn texture(
+    d3d: &ID3D11Device,
+    b: &Bitmap,
+    col: Span,
+    row: Span,
+) -> Result<ID3D11Texture2D, WinError> {
+    let pixels = held_pixels(b, col, row)?;
+    let desc = D3D11_TEXTURE2D_DESC {
+        Width: col.held.1 - col.held.0,
+        Height: row.held.1 - row.held.0,
+        MipLevels: 1,
+        ArraySize: 1,
+        Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC {
+            Count: 1,
+            Quality: 0,
+        },
+        Usage: D3D11_USAGE_DEFAULT,
+        BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+        CPUAccessFlags: 0,
+        MiscFlags: 0,
+    };
+    let data = D3D11_SUBRESOURCE_DATA {
+        pSysMem: pixels.as_ptr().cast(),
+        SysMemPitch: b.size.w * 4,
+        SysMemSlicePitch: 0,
+    };
+    let mut made = None;
+    // SAFETY: `desc` is complete; `data` points to `Height` rows `SysMemPitch` bytes apart,
+    // each with at least `Width * 4` bytes (the last one exactly), checked by
+    // `held_pixels`, which outlive the call; the device copies them.
+    unsafe { d3d.CreateTexture2D(&desc, Some(&data), Some(&mut made)) }
+        .map_err(win("render: CreateTexture2D (tile)"))?;
+    made.ok_or(WinError::new("render: CreateTexture2D (tile)", 0))
+}
+
+/// A tile the worker made, as a bitmap of the painting thread's context.
+fn wrap(dev: &DeviceState, texture: &ID3D11Texture2D) -> Result<ID2D1Bitmap1, WinError> {
+    dev.check()?;
+    let surface: IDXGISurface = texture.cast().map_err(win("render: IDXGISurface"))?;
+    let props = props(D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_PREMULTIPLIED);
+    // SAFETY: `surface` and `props` are live; Direct2D checks the surface's device.
+    let bitmap = unsafe {
+        dev.resources
+            .CreateBitmapFromDxgiSurface(&surface, Some(&props))
+    }
+    .map_err(win("render: CreateBitmapFromDxgiSurface"))?;
+    dev.count(true);
+    Ok(bitmap)
+}
+
 /// The part of `b` that tile `col`, `row` holds, on the graphics card: read in place from
 /// `b`'s rows, no copy on the processor.
 fn upload(dev: &DeviceState, b: &Bitmap, col: Span, row: Span) -> Result<ID2D1Bitmap1, WinError> {
@@ -178,17 +313,10 @@ fn upload(dev: &DeviceState, b: &Bitmap, col: Span, row: Span) -> Result<ID2D1Bi
     let stride = b.size.w as usize * 4;
     let w = col.held.1 - col.held.0;
     let h = row.held.1 - row.held.0;
-    let first = row.held.0 as usize * stride + col.held.0 as usize * 4;
-    let last = (row.held.1 as usize - 1) * stride + col.held.1 as usize * 4;
-    let Some(pixels) = b.bgra.get(first..last) else {
-        return Err(WinError::new(
-            "render: a tile outside its picture",
-            windows::Win32::Foundation::E_INVALIDARG.0,
-        ));
-    };
+    let pixels = held_pixels(b, col, row)?;
     let props = props(D2D1_BITMAP_OPTIONS_NONE, D2D1_ALPHA_MODE_PREMULTIPLIED);
     // SAFETY: `pixels` holds `h` rows `stride` bytes apart, each with at least `w * 4`
-    // bytes (the last one exactly), checked above; Direct2D copies them.
+    // bytes (the last one exactly), checked by `held_pixels`. Direct2D copies them.
     let bitmap = unsafe {
         dev.resources.CreateBitmap(
             D2D_SIZE_U {
@@ -208,6 +336,24 @@ fn upload(dev: &DeviceState, b: &Bitmap, col: Span, row: Span) -> Result<ID2D1Bi
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_the_painting_that_needs_the_prepared_tile_takes_it() {
+        let r = crate::Renderer::new(crate::Backend::Software).unwrap();
+        let image = r
+            .image_of(&Arc::new(Bitmap::new(Size { w: 64, h: 20_000 })))
+            .unwrap();
+        let tiles = image.tiles.as_ref().unwrap();
+        image.prepare_row(0);
+        image.prepare_row(2 * STEP);
+        tiles.bitmap(&image.dev, 0, 1).unwrap();
+        assert_eq!(tiles.pending.borrow().as_ref().unwrap().row, 0);
+        tiles.bitmap(&image.dev, 0, 0).unwrap();
+        assert!(tiles.pending.borrow().is_none());
+        image.prepare_row(0);
+        assert!(tiles.pending.borrow().is_none());
+        assert_eq!(tiles.made(), 2);
+    }
 
     #[test]
     fn a_side_within_the_limit_is_one_span() {

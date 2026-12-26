@@ -1080,6 +1080,25 @@ impl Editor {
             right: at.right,
             bottom: at.bottom,
         };
+        // A tall picture opens with its top showing ([`State::open_at_width`]): the first of
+        // its tiles is made while the window and its swap chain are.
+        let generation = renderer.generation();
+        let early = if picture.size.h > 16_384
+            && Zoom::fit_width(
+                picture.size,
+                fit_viewport(
+                    canvas_area(client.size(), dip_to_px(COMMAND_ROW_DIP, scale)),
+                    scale,
+                ),
+            )
+            .is_some()
+        {
+            let image = renderer.image_of(&picture)?;
+            image.prepare_row(0);
+            Some(image)
+        } else {
+            None
+        };
         let outer = frame_outer_for(client, scale * 96 / 100);
         let name = HSTRING::from(window_title(file.as_deref()));
         // SAFETY: the class is registered; the strings live through the call. The window
@@ -1101,7 +1120,17 @@ impl Editor {
             )
         }
         .map_err(win("editor: CreateWindowExW"))?;
-        let made = Editor::finish_open(hwnd, renderer, picture, file, &options, opened, fg_hooks);
+        // Not one on a device that another window's message replaced meanwhile.
+        let early = early.filter(|_| generation == renderer.generation());
+        let made = Editor::finish_open(
+            hwnd,
+            renderer,
+            (picture, early),
+            file,
+            &options,
+            opened,
+            fg_hooks,
+        );
         let editor = match made {
             Ok(e) => e,
             Err(e) => {
@@ -1204,7 +1233,7 @@ impl Editor {
     fn finish_open(
         hwnd: HWND,
         renderer: Rc<Renderer>,
-        picture: Arc<Bitmap>,
+        (picture, early): (Arc<Bitmap>, Option<Image>),
         file: Option<PathBuf>,
         options: &EditorOptions,
         opened: Instant,
@@ -1219,8 +1248,11 @@ impl Editor {
         let target = renderer.for_paced_window(hwnd.0 as isize, true)?;
         let target_ms = since(Instant::now());
         // A picture taller or wider than one bitmap of the graphics card is held in tiles,
-        // each made from `picture` (kept, not copied) when first painted.
-        let image = renderer.image_of(&picture)?;
+        // each made from `picture` (kept, not copied) as it is needed.
+        let image = match early {
+            Some(image) => image,
+            None => renderer.image_of(&picture)?,
+        };
         let image_ms = since(Instant::now());
         let full = Rect {
             left: 0,
@@ -1414,6 +1446,10 @@ impl Editor {
             s.sync_handle_scale();
             // The first frame, before the window shows: it opens with its content.
             s.paint_now()?;
+            // Not needed after all, should the window have come out another size.
+            if let Some(image) = &s.image {
+                image.discard_prepared_row();
+            }
             s.first_frame = Some(s.opened.elapsed());
             s.open_steps[3] = s.opened.elapsed().as_secs_f64() * 1000.0;
         }
