@@ -12,17 +12,15 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows::Win32::Foundation::HMODULE;
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use snip_geometry::Size;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11_BOX, D3D11_CPU_ACCESS_READ, D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAP_READ,
-    D3D11_MAPPED_SUBRESOURCE, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
+    D3D11_BOX, D3D11_CREATE_DEVICE_FLAG, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_TEXTURE2D_DESC, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
 };
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
-    IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
+    DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, IDXGIOutput1,
+    IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::Win32::System::Threading::{
     GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
@@ -231,40 +229,13 @@ struct Active {
 
 impl Dup {
     fn new() -> Result<Dup, String> {
-        // SAFETY: plain factory creation.
-        let factory: IDXGIFactory1 =
-            unsafe { CreateDXGIFactory1() }.map_err(err("CreateDXGIFactory1"))?;
-        let (adapter, output) = crate::dda::find_primary(&factory)?;
-        // SAFETY: plain getter.
-        let desc = unsafe { output.GetDesc() }.map_err(err("output description"))?;
-        let r = desc.DesktopCoordinates;
-        let size = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
-        let (mut device, mut context) = (None, None);
-        // SAFETY: the out pointers are live locals; the adapter is valid.
-        unsafe {
-            D3D11CreateDevice(
-                &adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-        }
-        .map_err(err("D3D11CreateDevice"))?;
-        let device = device.ok_or("D3D11CreateDevice gave no device")?;
-        let context = context.ok_or("D3D11CreateDevice gave no context")?;
-        // SAFETY: the device belongs to the output's adapter.
-        let dup = unsafe { output.DuplicateOutput(&device) }.map_err(err("DuplicateOutput"))?;
+        let p = crate::dda::open_primary(D3D11_CREATE_DEVICE_FLAG(0))?;
         Ok(Dup {
-            device,
-            context,
-            output,
-            dup,
-            size,
+            device: p.device,
+            context: p.context,
+            output: p.output,
+            dup: p.dup,
+            size: p.size,
             clock: Qpc::new(),
         })
     }
@@ -351,26 +322,7 @@ impl Dup {
         }
         let w = job.strips.iter().map(|s| s.w).max().unwrap_or(1).max(1);
         let h = job.strips.iter().map(|s| s.h).sum::<u32>().max(1);
-        let desc = D3D11_TEXTURE2D_DESC {
-            Width: w,
-            Height: h,
-            MipLevels: 1,
-            ArraySize: 1,
-            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Usage: D3D11_USAGE_STAGING,
-            BindFlags: 0,
-            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
-            MiscFlags: 0,
-        };
-        let mut staging = None;
-        // SAFETY: `desc` is complete; the out pointer is a live local.
-        unsafe { self.device.CreateTexture2D(&desc, None, Some(&mut staging)) }
-            .map_err(err("CreateTexture2D"))?;
-        let staging = staging.ok_or("CreateTexture2D gave no texture")?;
+        let staging = crate::dda::create_staging_texture(&self.device, Size { w, h })?;
         let mut lost = 0;
         for _ in 0..200 {
             match self.acquire(0, &mut lost)? {
