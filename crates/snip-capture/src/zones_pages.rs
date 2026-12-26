@@ -408,7 +408,7 @@ fn painted_but_lost(
 ) -> Vec<usize> {
     let z = ZoneScale::new(scale);
     let mut parts = snip_geometry::clip_parts_to_ancestors(clip, raw, z);
-    crate::uia::filter_web_groups(&mut parts, scale);
+    crate::uia::filter_web_groups(&mut parts, &[], scale);
     let tree = ZoneTree::at_scale(clip, parts, z);
     let shown = shown_parts(raw, clip);
     // Per control: whether it was reached.

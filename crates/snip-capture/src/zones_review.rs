@@ -89,6 +89,17 @@ const TAB_RECT: [i32; 4] = [400, 80, 700, 133];
 const TOOLBAR_ROW: [i32; 4] = [400, 80, 1000, 133];
 const CLOSE: [i32; 4] = [940, 90, 980, 122];
 
+/// A title at one end of a navigation strip, with more links beside it.
+fn in_menu(title: N) -> N {
+    let [x, y, r, b] = title.rect;
+    let items = [10, 70, 130].map(|offset| {
+        let area = [r + offset, y, r + offset + 50, b];
+        n(LIST_ITEM, area, vec![leaf(LINK, area)])
+    });
+    let menu = n(LIST, [r + 10, y, r + 180, b], items.into());
+    g([x, y, r + 200, b], vec![title, menu])
+}
+
 #[test]
 fn a_compact_web_row_with_an_icon_and_a_link_lights_over_the_icon() {
     let row = [200, 190, 880, 220];
@@ -100,10 +111,14 @@ fn a_compact_web_row_with_an_icon_and_a_link_lights_over_the_icon() {
     let page = browser(vec![g(
         [100, 170, 1400, 340],
         vec![
-            g(
+            in_menu(g(
                 row,
-                vec![leaf(IMAGE, icon), g(link, vec![leaf(LINK, link)])],
-            ),
+                vec![
+                    leaf(IMAGE, icon),
+                    g(link, vec![leaf(LINK, link)]),
+                    leaf(TEXT, [340, 194, 400, 214]),
+                ],
+            )),
             // A linked logo beside a menu. The wrapper around the row is not a second row.
             g(
                 [198, 268, 982, 292],
@@ -115,7 +130,15 @@ fn a_compact_web_row_with_an_icon_and_a_link_lights_over_the_icon() {
                             vec![n(LINK, logo, vec![leaf(IMAGE, logo)])],
                         ),
                         // The two branches round outwards at their shared edge.
-                        grp([223, 270, 980, 290], vec![leaf(LINK, label)]),
+                        grp(
+                            [223, 270, 980, 290],
+                            vec![
+                                leaf(LINK, label),
+                                leaf(LINK, [350, 272, 420, 288]),
+                                leaf(LINK, [440, 272, 510, 288]),
+                                leaf(LINK, [530, 272, 600, 288]),
+                            ],
+                        ),
                     ],
                 )],
             ),
@@ -394,4 +417,226 @@ fn a_native_item_inside_an_item_keeps_its_own_default() {
     let w = want([300, 250], &[[200, 220, 500, 280]], &[]);
     let out = misses("native", &native, &[w]);
     assert!(out.is_empty(), "\n{out}");
+}
+
+/// A byline is still part of the comment with a date, a linked date or no date.
+/// Links in a reply lower down do not make a menu beside the avatar.
+#[test]
+fn a_comment_byline_keeps_the_comment_lit() {
+    let card = [200, 300, 900, 560];
+    let line = [216, 312, 884, 336];
+    let avatar = [216, 312, 240, 336];
+    let name = [248, 314, 330, 334];
+    let mut out = String::new();
+    for date in [&[TEXT][..], &[LINK], &[], &[LINK, LINK]] {
+        for wrapped in [false, true] {
+            let mut labels = vec![leaf(LINK, name)];
+            for (i, &control) in date.iter().enumerate() {
+                let x = 338 + i as i32 * 90;
+                labels.push(leaf(control, [x, 314, x + 82, 334]));
+            }
+            if wrapped {
+                labels = vec![g([248, 312, 884, 336], labels)];
+            }
+            labels.insert(0, n(LINK, avatar, vec![leaf(IMAGE, avatar)]));
+            let mut header = g(line, labels);
+            if wrapped {
+                header = g([210, 308, 890, 340], vec![header]);
+            }
+            let page = browser(vec![g(
+                [180, 280, 920, 900],
+                vec![g(
+                    card,
+                    vec![
+                        header,
+                        leaf(TEXT, [216, 350, 884, 480]),
+                        g(
+                            [216, 490, 884, 550],
+                            vec![
+                                leaf(LINK, [218, 500, 300, 520]),
+                                leaf(LINK, [308, 500, 400, 520]),
+                            ],
+                        ),
+                    ],
+                )],
+            )]);
+            out += &misses(
+                "byline",
+                &page,
+                &[
+                    want([228, 324], &[card], &[avatar]),
+                    want([700, 324], &[card], &[]),
+                    want([500, 450], &[card], &[]),
+                ],
+            );
+        }
+    }
+    assert!(out.is_empty(), "\n{out}");
+}
+
+#[test]
+fn only_a_side_by_side_icon_and_link_start_a_navigation_row() {
+    let row = [200, 190, 880, 230];
+    let icon = [200, 194, 232, 226];
+    let link = [240, 194, 320, 226];
+    let cases: Vec<(&str, Vec<N>)> = vec![
+        (
+            "small glyph",
+            vec![leaf(IMAGE, [200, 203, 214, 217]), leaf(LINK, link)],
+        ),
+        (
+            "text between",
+            vec![
+                leaf(IMAGE, icon),
+                leaf(TEXT, [234, 194, 252, 226]),
+                leaf(LINK, [256, 194, 336, 226]),
+            ],
+        ),
+        (
+            "text first in branch",
+            vec![
+                leaf(IMAGE, icon),
+                g(
+                    [240, 192, 420, 228],
+                    vec![
+                        leaf(TEXT, [240, 194, 300, 226]),
+                        leaf(LINK, [310, 194, 420, 226]),
+                    ],
+                ),
+            ],
+        ),
+        (
+            "overlapping",
+            vec![leaf(IMAGE, icon), leaf(LINK, [216, 194, 320, 226])],
+        ),
+        (
+            "link third",
+            vec![
+                leaf(IMAGE, icon),
+                g([240, 194, 262, 226], vec![]),
+                leaf(LINK, [280, 194, 360, 226]),
+            ],
+        ),
+        (
+            "two icons",
+            vec![
+                leaf(IMAGE, icon),
+                leaf(IMAGE, [240, 194, 272, 226]),
+                leaf(LINK, [280, 194, 360, 226]),
+            ],
+        ),
+        (
+            "stacked",
+            vec![
+                leaf(IMAGE, [200, 190, 232, 210]),
+                leaf(LINK, [200, 210, 320, 230]),
+            ],
+        ),
+    ];
+    let mut out = String::new();
+    let wrapped = (0..7).fold(leaf(LINK, link), |node, _| g(link, vec![node]));
+    let more = [
+        ("link ninth", row, vec![leaf(IMAGE, icon), wrapped]),
+        (
+            "square",
+            [200, 190, 244, 234],
+            vec![
+                leaf(IMAGE, [200, 190, 222, 216]),
+                leaf(LINK, [224, 190, 244, 216]),
+            ],
+        ),
+        (
+            "too short to light",
+            [200, 190, 880, 208],
+            vec![
+                leaf(IMAGE, [200, 190, 220, 208]),
+                leaf(LINK, [240, 190, 320, 208]),
+            ],
+        ),
+    ];
+    for (name, bounds, kids) in cases
+        .into_iter()
+        .map(|(name, kids)| (name, row, kids))
+        .chain(more)
+    {
+        let page = browser(vec![g(
+            [100, 170, 1400, 340],
+            vec![in_menu(g(bounds, kids))],
+        )]);
+        for scale in SCALES {
+            let raw = raw_of(&page, scale);
+            let page_tree = page_tree_of(&page, &raw, scale).unwrap();
+            for tree in [window_tree(&page, &raw, scale), page_tree] {
+                let (_, levels) = pick_at(
+                    &tree,
+                    to_point([bounds[2] - 4, bounds[3] - 4], scale),
+                    scale,
+                );
+                if levels.contains(&to_rect(bounds, scale)) {
+                    let _ = writeln!(out, "{name} {scale}%: kept");
+                }
+            }
+        }
+    }
+    assert!(out.is_empty(), "\n{out}");
+}
+
+/// The row reads the same from right to left, and next to a second row below it.
+#[test]
+fn mirrored_and_stacked_icon_rows_each_light() {
+    let a = [200, 190, 880, 220];
+    let b = [200, 220, 880, 250];
+    let kids = |y: i32| {
+        vec![
+            leaf(IMAGE, [850, y + 3, 874, y + 27]),
+            leaf(LINK, [740, y + 2, 840, y + 28]),
+        ]
+    };
+    let page = browser(vec![g(
+        [100, 170, 1400, 340],
+        vec![in_menu(g(a, kids(190))), in_menu(g(b, kids(220)))],
+    )]);
+    let out = misses(
+        "mirrored",
+        &page,
+        &[
+            want([862, 205], &[a], &[]),
+            want([862, 235], &[b], &[]),
+            want([400, 235], &[b], &[]),
+        ],
+    );
+    assert!(out.is_empty(), "\n{out}");
+}
+
+/// A badge straddling a menu row keeps every pixel, in either source order.
+#[test]
+fn a_control_partly_under_an_icon_row_stays_reachable() {
+    let line = [216, 312, 884, 336];
+    let badge = [800, 324, 860, 348];
+    for before in [true, false] {
+        let mut kids = vec![
+            leaf(BUTTON, badge),
+            in_menu(g(
+                line,
+                vec![
+                    leaf(IMAGE, [216, 312, 240, 336]),
+                    leaf(LINK, [248, 314, 330, 334]),
+                ],
+            )),
+            leaf(TEXT, [216, 360, 884, 540]),
+        ];
+        if !before {
+            kids.swap(0, 1);
+        }
+        let page = browser(vec![g([180, 280, 1120, 900], kids)]);
+        let out = misses(
+            "badge",
+            &page,
+            &[
+                want([830, 342], &[badge], &[badge]),
+                want([830, 330], &[badge], &[badge]),
+            ],
+        );
+        assert!(out.is_empty(), "\n{out}");
+    }
 }

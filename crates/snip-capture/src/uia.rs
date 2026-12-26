@@ -501,7 +501,7 @@ pub(crate) fn parts_from_raw(
     correct_host_bounds(raw, clip, children, scale);
     let mut parts = clip_parts_to_ancestors(clip, raw, ZoneScale::new(scale));
     if include_groups {
-        filter_web_groups(&mut parts, scale);
+        filter_web_groups(&mut parts, children, scale);
     }
     parts
 }
@@ -517,12 +517,17 @@ fn web_group(elem: &IUIAutomationElement) -> u16 {
 }
 
 /// A short layout group can be a row of navigation links beside an icon.
-/// In pre-order the icon may itself sit in a link. Look only at the start of
-/// the row, stopping at its next sibling or any other kind of content.
-fn icon_row(group: &Zone, following: &[Zone], scale: ZoneScale) -> bool {
+/// Look for the icon (possibly linked) and its neighbour at the start
+/// of the row, then check for more links across the same strip.
+fn icon_row(parent: &Zone, group: &Zone, following: &[Zone], scale: ZoneScale) -> bool {
     if group.control != LAYOUT_GROUP
         || group.rect.width() <= group.rect.height()
         || !scale.worth_default(group)
+        // Require the first child of a compact strip. A card or reply
+        // with a body below its byline is too tall.
+        || parent.depth >= group.depth
+        || !matches!(parent.control, LAYOUT_GROUP | 50_026)
+        || parent.rect.height() > 3 * group.rect.height()
     {
         return false;
     }
@@ -551,7 +556,24 @@ fn icon_row(group: &Zone, following: &[Zone], scale: ZoneScale) -> bool {
         match z.control {
             // A glyph embedded in text does not make the line a toolbar.
             50_006 if !icon && z.rect.height() >= group.rect.height().div_ceil(2) => icon = true,
-            50_005 if neighbour => return true,
+            50_005 if neighbour => {
+                // An avatar, name, handle and date may all be links. Look
+                // beyond the name for a menu of at least three more actions,
+                // grouped below the icon's level and aligned with the row.
+                let y = group.rect.top.midpoint(group.rect.bottom);
+                return following[i + 1..]
+                    .iter()
+                    .take(16)
+                    .take_while(|p| p.depth > parent.depth)
+                    .filter(|p| {
+                        p.depth > first.depth
+                            && matches!(p.control, 50_000 | 50_005)
+                            && p.rect.top <= y
+                            && y < p.rect.bottom
+                    })
+                    .nth(2)
+                    .is_some();
+            }
             50_005 => {}
             c if is_group(c) => {}
             _ => break,
@@ -564,7 +586,7 @@ fn icon_row(group: &Zone, following: &[Zone], scale: ZoneScale) -> bool {
 /// groups and compact icon rows inside documents. Filter after clipping so the
 /// wrapper still clips its contents and its buttons and labels stay reachable.
 /// Outside a document, a layout wrapper or a list item is a plain Group again.
-pub(crate) fn filter_web_groups(parts: &mut Vec<Zone>, scale: u32) {
+pub(crate) fn filter_web_groups(parts: &mut Vec<Zone>, children: &[Zone], scale: u32) {
     let scale = ZoneScale::new(scale);
     let mut document = None;
     let mut kept = 0;
@@ -579,8 +601,27 @@ pub(crate) fn filter_web_groups(parts: &mut Vec<Zone>, scale: u32) {
         if is_group(z.control) {
             if document.is_none() {
                 z.control = 50_026;
-            } else if !scale.group_kept(&z.rect) && !icon_row(&z, &parts[i + 1..], scale) {
-                continue;
+            } else if !scale.group_kept(&z.rect) {
+                // Inside a document there is always a preceding node. In
+                // pre-order it is the parent only for the first child.
+                let following = &parts[i + 1..];
+                if !icon_row(&parts[i - 1], &z, following, scale) {
+                    continue;
+                }
+                // A row becomes a layer. Only add it when every overlapping
+                // part can nest in it or hold it, including native children.
+                if parts[..kept]
+                    .iter()
+                    .chain(following)
+                    .chain(children)
+                    .any(|p| {
+                        z.rect
+                            .intersect(&p.rect)
+                            .is_some_and(|r| r != z.rect && r != p.rect)
+                    })
+                {
+                    continue;
+                }
             }
         }
         parts[kept] = z;
@@ -1107,6 +1148,73 @@ mod tests {
     }
 
     #[test]
+    fn only_grouped_actions_in_the_same_header_count_towards_a_menu() {
+        let part = |depth, control, rect| Zone {
+            depth,
+            raw_depth: depth,
+            control,
+            rect,
+            kind: ZoneKind::Part,
+        };
+        let doc = part(1, 50_030, rect(0, 0, 800, 600));
+        let strip = part(2, 50_026, rect(0, 0, 800, 60));
+        let title = part(3, LAYOUT_GROUP, rect(0, 20, 400, 40));
+        let icon = part(4, 50_006, rect(0, 20, 20, 40));
+        let name = part(4, 50_005, rect(30, 20, 180, 40));
+        let list = part(3, 50_008, rect(420, 0, 800, 60));
+        let actions = part(4, 50_026, list.rect);
+        let button = part(5, 50_000, rect(440, 20, 540, 40));
+        let link = part(5, 50_005, rect(550, 20, 640, 40));
+        let last = part(5, 50_005, rect(660, 20, 740, 40));
+        let menu = [
+            doc, strip, title, icon, name, list, actions, button, link, last,
+        ];
+        let kept = |mut parts: Vec<Zone>, children: &[Zone]| {
+            filter_web_groups(&mut parts, children, 100);
+            parts.iter().any(|z| z.rect == title.rect)
+        };
+        assert!(kept(menu.to_vec(), &[]));
+        for (index, replacement) in [
+            (1, part(2, 50_026, rect(0, 0, 800, 160))),
+            (1, part(2, ITEM_GROUP, strip.rect)),
+            (2, part(3, 50_026, title.rect)),
+            (3, part(4, 50_005, icon.rect)),
+            (4, part(4, 50_020, name.rect)),
+            (5, part(2, 50_008, list.rect)),
+            (9, part(4, 50_005, last.rect)),
+            (9, part(5, 50_020, last.rect)),
+            (9, part(5, 50_005, rect(660, 42, 740, 60))),
+            (9, part(5, 50_005, rect(660, 0, 740, 20))),
+        ] {
+            let mut parts = menu;
+            parts[index] = replacement;
+            assert!(!kept(parts.to_vec(), &[]), "{replacement:?}");
+        }
+        // Put all the actions inside the title so even a preceding sibling
+        // would pass the link count if mistaken for its parent.
+        let inside = [
+            icon,
+            name,
+            part(4, 50_026, rect(190, 20, 400, 40)),
+            part(5, 50_005, rect(200, 20, 250, 40)),
+            part(5, 50_005, rect(260, 20, 310, 40)),
+            part(5, 50_005, rect(320, 20, 380, 40)),
+        ];
+        let scale = ZoneScale::new(100);
+        assert!(icon_row(&strip, &title, &inside, scale));
+        let sibling = part(3, LAYOUT_GROUP, rect(20, 0, 120, 18));
+        assert!(!icon_row(&sibling, &title, &inside, scale));
+        let mut parts = menu.to_vec();
+        parts.splice(9..9, [part(5, 50_020, rect(550, 20, 580, 40)); 12]);
+        assert!(!kept(parts, &[]));
+        let badge = Zone {
+            kind: ZoneKind::Child,
+            ..part(1, 0, rect(300, 30, 350, 50))
+        };
+        assert!(!kept(menu.to_vec(), &[badge]));
+    }
+
+    #[test]
     fn web_cards_survive_without_label_wrappers_or_lost_buttons() {
         let part = |depth, control, width, height| Zone {
             rect: rect(0, 0, width, height),
@@ -1121,7 +1229,7 @@ mod tests {
         let button = part(5, 50_000, 131, 43);
         let toolbar = part(2, 50_026, 1600, 48);
         let mut parts = vec![document, card, label, button, toolbar];
-        filter_web_groups(&mut parts, 150);
+        filter_web_groups(&mut parts, &[], 150);
         assert_eq!(parts, [document, card, button, toolbar]);
     }
 
@@ -1141,7 +1249,7 @@ mod tests {
         let line = part(4, LAYOUT_GROUP, 500, 20);
         let after = part(1, ITEM_GROUP, 300, 300);
         let mut parts = vec![bar, document, wrapper, post, line, after];
-        filter_web_groups(&mut parts, 100);
+        filter_web_groups(&mut parts, &[], 100);
         let plain = |z: Zone| Zone {
             control: 50_026,
             ..z
