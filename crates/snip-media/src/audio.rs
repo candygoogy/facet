@@ -338,6 +338,7 @@ pub struct AudioCapture {
     base: i64,
     lanes: [Lane; 2],
     lost: bool,
+    changing: bool,
     scratch: Vec<Packet>,
     mic_level: MicLevel,
     /// [`AudioCapture::hurry`] was called: a source re-opened later is hurried too.
@@ -367,6 +368,7 @@ impl AudioCapture {
                 Lane::new(Source::Microphone),
             ],
             lost: false,
+            changing: false,
             scratch: Vec::new(),
             mic_level: MicLevel::default(),
             hurried: false,
@@ -429,7 +431,6 @@ impl AudioCapture {
         if !microphone {
             self.mic_level.set(0.0);
         }
-        self.note_lost();
     }
 
     // The mixer runs READ_BEHIND late. Keep the samples before the click, including
@@ -478,6 +479,9 @@ impl AudioCapture {
         if len == 0 {
             return;
         }
+        // Only a block kept in the clip can lose sound. Discarding the countdown
+        // and pauses still follows device changes without tainting the recording.
+        self.note_lost();
         out.reserve(len);
         let s0 = self.lanes[0].peek(len);
         let s1 = self.lanes[1].peek(len);
@@ -572,11 +576,7 @@ impl AudioCapture {
     /// was saved without sound"). A device change counts only once the source has stayed
     /// silent for [`GRACE`], or while it is still silent (asked at Stop).
     pub fn lost_sound(&self) -> bool {
-        self.lost
-            || self
-                .lanes
-                .iter()
-                .any(|l| l.wanted && l.state == AudioSourceState::Silent(Silent::DeviceChanged))
+        self.lost || self.changing
     }
 
     /// Frame of clock time `t` (rounded down).
@@ -637,12 +637,15 @@ impl AudioCapture {
                 }
             }
         }
-        self.note_lost();
     }
 
     /// Records a wanted source silent for a lasting reason (a device change still within
     /// its grace is not one).
     fn note_lost(&mut self) {
+        self.changing = self
+            .lanes
+            .iter()
+            .any(|l| l.wanted && l.state == AudioSourceState::Silent(Silent::DeviceChanged));
         self.lost |= self.lanes.iter().any(|l| {
             l.wanted
                 && matches!(l.state,
@@ -1480,6 +1483,50 @@ mod tests {
             assert_eq!(a.system_state(), AudioSourceState::Active);
             assert_eq!(read_at(&mut a, &script, TICKS_PER_SECOND).len(), 96_000);
             assert!(a.lost_sound());
+        }
+    }
+
+    #[test]
+    fn a_device_back_before_recording_does_not_spoil_the_clip() {
+        let (endpoints, script) = stub(Mic::Works);
+        *script.system_failures.lock().unwrap() = 1;
+        let mut a = AudioCapture::open_with(endpoints, true, false);
+        assert_eq!(a.system_state(), AudioSourceState::Silent(Silent::NoDevice));
+        script.changed.store(true, Ordering::SeqCst);
+        script.clock.store(TICKS_PER_SECOND, Ordering::SeqCst);
+        a.discard_until(TICKS_PER_SECOND);
+        script
+            .feed
+            .lock()
+            .unwrap()
+            .push_back(packet(i64::from(RATE), 480, 0.25));
+        assert_eq!(
+            read_at(&mut a, &script, at(i64::from(RATE) + 480)),
+            vec![0.25; 960]
+        );
+        assert!(!a.lost_sound(), "only the countdown lacked sound");
+    }
+
+    #[test]
+    fn only_a_loss_during_kept_audio_survives_recovery() {
+        for paused in [true, false] {
+            let (mut a, script) = working_sources(true, false);
+            let _ = read_at(&mut a, &script, TICKS_PER_SECOND);
+            *script.system_failures.lock().unwrap() = 2;
+            script.changed.store(true, Ordering::SeqCst);
+            for t in [2 * TICKS_PER_SECOND, 2 * TICKS_PER_SECOND + GRACE] {
+                script.clock.store(t, Ordering::SeqCst);
+                if paused {
+                    a.discard_until(t);
+                } else {
+                    let _ = a.read(t);
+                }
+                assert_eq!(a.lost_sound(), !paused);
+            }
+            script.changed.store(true, Ordering::SeqCst);
+            let _ = read_at(&mut a, &script, 3 * TICKS_PER_SECOND + GRACE);
+            assert_eq!(a.system_state(), AudioSourceState::Active);
+            assert_eq!(a.lost_sound(), !paused);
         }
     }
 
