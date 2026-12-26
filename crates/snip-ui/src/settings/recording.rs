@@ -110,7 +110,8 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             )
             .icon(glyph::SAVE)
             .tnum()
-            .description("Save to the folder above; off copies to the clipboard for 24 hours"),
+            .wrap_description()
+            .description("When off, clips are copied and kept in a temporary folder for 24 hours"),
         )
         .row_if(
             switch_card_disabled(
@@ -123,7 +124,8 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 cx,
             )
             .dependent()
-            .description("Save game clips to the folder above and copy them; off only copies"),
+            .wrap_description()
+            .description("Save game clips as well as copying them to the clipboard"),
             show_game_save,
         );
 
@@ -175,10 +177,11 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     .icon(glyph::MICROPHONE);
 
     let frame_rate = SettingsCard::new("recording.fps.card", "Frame rate")
+        .wrap_narrow()
         .icon(glyph::SPEED)
         .tnum()
         .disabled(off)
-        .description("60 fps is smoother; 30 fps makes smaller files")
+        .description("60 fps is smoother. 30 fps makes smaller files")
         .child(
             select_control(
                 model,
@@ -217,6 +220,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     .tnum()
     .description("Show a 3-2-1 countdown before recording starts");
     let after_stop = SettingsCard::new("recording.after_stop.card", "After a recording")
+        .wrap_narrow()
         .icon(AFTER_RECORDING_GLYPH)
         .disabled(off)
         .description(if r.after_stop == AfterStop::Notify {
@@ -249,10 +253,12 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 cx,
             )
             .icon(glyph::GAME)
+            .wrap_description()
             .description(m.recording_game_mode_description()),
         )
         .row_if(
             SettingsCard::new("recording.game_hud.card", "On-screen indicator")
+                .wrap_narrow()
                 .dependent()
                 .disabled(off || !r.game_mode)
                 .description(game_hud_description(r.game_hud))

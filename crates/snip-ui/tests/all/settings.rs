@@ -1296,7 +1296,7 @@ fn a_picked_list_fades_out(cx: &mut TestAppContext) {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// Combined capture mode and Land edges on borders default off and write their `[screenshots]`
+/// Combined capture mode and Snap to borders default off and write their `[screenshots]`
 /// keys when toggled.
 #[gpui::test]
 fn combined_capture_mode_and_magnetic_edges_write_their_keys(cx: &mut TestAppContext) {
@@ -1319,7 +1319,7 @@ fn combined_capture_mode_and_magnetic_edges_write_their_keys(cx: &mut TestAppCon
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// "Pick windows and parts with a click" is a drop-down under "Land edges on borders" that
+/// "Pick windows and parts with a click" is a drop-down under "Snap to borders" that
 /// writes `[screenshots] rectangle_zones`.
 #[gpui::test]
 fn rectangle_zones_drop_down_writes_its_key(cx: &mut TestAppContext) {

@@ -171,7 +171,7 @@ impl SettingsCard {
         self
     }
 
-    /// The line under the title; one line, cut with an ellipsis if the window is narrow.
+    /// The line under the title. Fixed rows use an ellipsis if space runs out.
     pub fn description(mut self, text: impl Into<SharedString>) -> SettingsCard {
         self.description = Some(text.into());
         self
@@ -183,7 +183,7 @@ impl SettingsCard {
         self
     }
 
-    /// Wraps right-side controls cleanly below the header when the card is narrow
+    /// Lets descriptions wrap and moves controls below the header when the card is narrow
     /// (matching WinUI Toolkit `SettingsCardWrapThreshold`).
     pub fn wrap_narrow(mut self) -> SettingsCard {
         self.wrap_narrow = true;
@@ -365,7 +365,7 @@ impl RenderOnce for SettingsCard {
                             .type_caption()
                             .when(self.wrap, |this| this.line_height(px(17.0)))
                             .text_color(secondary)
-                            .when(!self.wrap, |this| this.truncate())
+                            .when(!self.wrap && !self.wrap_narrow, |this| this.truncate())
                             .child(d);
                         if self.description_in {
                             this.child(line.with_animation(

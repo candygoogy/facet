@@ -265,16 +265,17 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
             switch_card(
                 model,
                 "screenshots.preview_errors",
-                "Also when something goes wrong",
+                "Show a preview for errors",
                 |s| s.screenshots.preview_errors,
                 |s, v| s.screenshots.preview_errors = v,
                 cx,
             )
             .icon(glyph::WARNING)
-            .description("Also for failed captures and recordings"),
+            .description("Works even when other previews are off"),
         )
         .row_if(
             SettingsCard::new("screenshots.notification.card", "Preview style")
+                .wrap_narrow()
                 .dependent()
                 .disabled(!previews)
                 .description(style_line)
@@ -301,7 +302,7 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
             .dependent()
             .disabled(!previews)
             .description(priority_line)
-            .wrap_description()
+            .wrap_narrow()
             .child(
                 PushButton::new("notification-settings")
                     .label("Open Windows settings")
@@ -320,6 +321,7 @@ fn notifications(model: &Entity<Model>, cx: &App) -> AnyElement {
         )
         .row_if(
             SettingsCard::new("screenshots.preview_seconds.card", "Preview time")
+                .wrap_narrow()
                 .dependent()
                 .tnum()
                 .disabled(!(previews && card_style))

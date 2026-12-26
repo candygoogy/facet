@@ -115,6 +115,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                     "Magnifier while selecting",
                 )
                 .icon(glyph::ZOOM)
+                .wrap_narrow()
                 .description("Zoom in on pixels around the selection corner")
                 .child(select_control(
                     model,
@@ -147,13 +148,13 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         switch_card(
             model,
             "screenshots.magnetic_edges",
-            "Land edges on borders",
+            "Snap to borders",
             |s| s.screenshots.magnetic_edges,
             |s, v| s.screenshots.magnetic_edges = v,
             cx,
         )
         .icon(SNAP_BORDERS_GLYPH)
-        .description("Snap edges to nearby borders; hold Ctrl to place by hand")
+        .description("Hold Ctrl to move an edge without snapping")
         .into_any_element(),
         CardGroup::new()
             .row(
@@ -162,7 +163,8 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                     "Pick windows and parts with a click",
                 )
                 .icon(glyph::MOUSE)
-                .description("In Rectangle mode, click what is lit under the pointer; drag to draw")
+                .wrap_narrow()
+                .description("In Rectangle mode, click a highlighted area or drag to draw your own")
                 .child(select_control(
                     model,
                     "screenshots.rectangle_zones",
@@ -180,7 +182,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 switch_card(
                     model,
                     "screenshots.zones_light",
-                    "Wait for the pointer to stop at first",
+                    "Wait before highlighting the first area",
                     |s| s.screenshots.zones_light == ZonesLight::Settled,
                     |s, v| {
                         s.screenshots.zones_light = if v {
@@ -192,13 +194,13 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                     cx,
                 )
                 .dependent()
-                .description(
-                    "The first zone lights once the pointer stops, then the outline follows it",
-                ),
+                .wrap_description()
+                .description("The outline appears when the pointer slows, then follows it"),
                 sh.rectangle_zones != RectangleZones::Off,
             )
             .into_any_element(),
         SettingsCard::new("screenshots.start_tool.card", "Start with")
+            .wrap_narrow()
             .icon(glyph::SLIDERS)
             .description("Default tool in quick mark-up and the editor")
             .child(select_control(
@@ -230,6 +232,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
         )
         .row_if(
             SettingsCard::new("screenshots.format.card", "File format")
+                .wrap_narrow()
                 .dependent()
                 .disabled(!sh.auto_save)
                 .description("How screenshots are saved")
@@ -267,6 +270,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             )
             .dependent()
             .disabled(!sh.picker_copy_on_click)
+            .wrap_narrow()
             .description("Format copied on click")
             .child(select_control(
                 model,
@@ -324,6 +328,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             cx,
         )
         .icon(glyph::PIN)
+        .wrap_description()
         .description("Keep screenshots on top of other windows. Off closes open pins")
         .into_any_element(),
     );

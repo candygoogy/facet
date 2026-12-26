@@ -164,6 +164,90 @@ fn open(
     (view, cx, server)
 }
 
+/// The real font at the minimum, design and large sizes. A 200 DIP field moves
+/// below the wording on a narrow card, then back to the right as room returns.
+#[test]
+fn narrow_settings_keep_room_for_instructions() {
+    use snip_ui::settings::{page_selector, setting_selector};
+    use snip_ui::theme::{Theme, apply};
+
+    // The Windows platform kept by text_system cannot share a process with the
+    // OCR tests. Plain cargo test, unlike nextest, runs them in the same binary.
+    const CHILD: &str = "SNIP_TEST_DIRECTWRITE_LAYOUT";
+    if std::env::var_os(CHILD).is_none() {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "frames::narrow_settings_keep_room_for_instructions",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"),
+            "{run:?}"
+        );
+        return;
+    }
+
+    with_app(|cx| {
+        let (main, cx, _core) = open(cx, Open::Settings(None));
+        cx.update(|_, cx| cx.set_reduce_motion(true));
+        let mut contrast = Theme::standard(true, [255, 255, 0]);
+        contrast.high_contrast = Some(snip_win::HighContrastColors {
+            window: [0; 3],
+            window_text: [255; 3],
+            highlight: contrast.accent,
+            highlight_text: [0; 3],
+            gray_text: [160; 3],
+            hotlight: [0, 255, 255],
+            btn_face: [0; 3],
+            btn_text: [255; 3],
+            face_3d: [0; 3],
+        });
+        let mut misplaced = Vec::new();
+        let bounds = |cx: &mut VisualTestContext, key: String| {
+            cx.debug_bounds(Box::leak(key.into_boxed_str())).unwrap()
+        };
+        for theme in [
+            Theme::standard(false, [0, 95, 184]),
+            Theme::standard(true, [255, 175, 70]),
+            contrast,
+        ] {
+            cx.update(|_, cx| apply(theme, cx));
+            for width in [1000., 660., 1440.] {
+                cx.simulate_resize(gpui::size(px(width), px(506.)));
+                for page in [
+                    Page::General,
+                    Page::Shortcuts,
+                    Page::Screenshots,
+                    Page::Recording,
+                    Page::Text,
+                    Page::About,
+                ] {
+                    cx.update(|window, cx| {
+                        main.update(cx, |m, cx| m.go(Open::Settings(Some(page)), window, cx))
+                    });
+                    crate::common::draw(cx);
+                    let title = bounds(cx, page_selector(page));
+                    assert!(title.right() <= px(width));
+                    let key = match page {
+                        Page::General => "screenshots.notification",
+                        Page::Screenshots => "screenshots.selection_magnifier",
+                        Page::Recording => "recording.fps",
+                        _ => continue,
+                    };
+                    let field = bounds(cx, setting_selector(key));
+                    if (field.left() < px(340.)) != (width == 660.) {
+                        misplaced.push((page, width, field));
+                    }
+                }
+            }
+        }
+        assert!(misplaced.is_empty(), "{misplaced:?}");
+    });
+}
+
 /// A frame's time, and whether an animation asked for it (a frame drawn only because input
 /// came in may have had nothing to redraw in the program).
 type Frame = (Duration, bool);
