@@ -21,6 +21,6 @@ minisign -G -p packaging/keys/release-backup.pub -s <folder outside the repo>/fa
 minisign asks for a password for each secret key. Then:
 
 - Commit the two `.pub` files. Nothing else from this step goes into the repository.
-- The secret keys and their passwords stay with the maintainer. They never go into the repository, onto GitHub or into a workflow, and CI signs nothing.
+- The secret keys and their passwords stay with the maintainer. They never go into the repository, onto GitHub or into a workflow. GitHub Actions uses its own identity to attest the installer build.
 
 If the main key is lost or leaks, sign with the backup key (RELEASING.md says how), say so in the release notes, and make a new backup pair.

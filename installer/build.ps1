@@ -25,9 +25,8 @@
     Leaves out `cargo xtask check`, for a build whose checks already ran (CI runs them as
     jobs of their own).
 .PARAMETER CiStage
-    For the CI test artifact only. CoreVideo and UI stage one group each. Package
-    checks and packages those two downloads from this run. CI writes to
-    target\ci-installer, separate from local releases. Omit for local releases.
+    CoreVideo and UI stage one group each. Package checks and packages both
+    downloads from this CI run into target\ci-installer. Omit for local builds.
 .PARAMETER CargoLock
     The build-lock script. Defaults to $env:SNIP_CARGO_LOCK. Skipped when it is empty, the
     file is missing or Git for Windows' bash is missing.
