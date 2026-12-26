@@ -67,6 +67,9 @@ const SHOWN_AFTER: Duration = Duration::from_secs(2);
 /// A picture that changes meanwhile begins that time anew, until this much has gone by.
 const SHOWN_LATEST: Duration = Duration::from_secs(6);
 const SHOWN_AT_DONE: Duration = Duration::from_millis(500);
+/// How long Done waits for what the page shows since the last join to stand still: something
+/// that plays never does.
+const MORE_AT_DONE: Duration = Duration::from_secs(1);
 const SHOWN_LOOKS: u8 = 5;
 /// How long an app may go on answering no report in time before the run ends: a busy one
 /// needs a moment, and nothing is joined meanwhile.
@@ -341,6 +344,16 @@ fn try_renew(
     true
 }
 
+/// Whether the page, where the last view was joined, shows something else by now: a picture
+/// that loaded, say. Two equal frames bring it into the picture ([`try_renew`]).
+fn shows_more(stitcher: &Stitcher, taken: Option<&Joined>, last: Option<&Sample>) -> bool {
+    taken.zip(last).is_some_and(|(t, l)| {
+        (t.position - l.position).abs() < 0.5
+            && (t.extent - l.extent).abs() <= 2.0
+            && !stitcher.same_content(&t.frame, &l.frame, &t.guide)
+    })
+}
+
 /// Runs one scrolling capture to its end. `emit` gets the progress; the outcome is
 /// returned (and not emitted).
 pub(crate) fn run(
@@ -414,8 +427,10 @@ pub(crate) fn run(
     let mut need_final_view = false;
     let end = loop {
         let now = run_time(clock, hidden);
+        let more = shows_more(&stitcher, taken.as_ref(), last.as_ref());
         let mut leave = |input: Input, halted: bool| {
-            if input == Input::Done && !halted && stitcher.in_doubt() && leaving.is_none() {
+            if input == Input::Done && !halted && (stitcher.in_doubt() || more) && leaving.is_none()
+            {
                 // Done can arrive just before the next sample. Go through the
                 // usual cover, rectangle and frame checks once more, even if
                 // the previous view was already joined.
@@ -428,10 +443,13 @@ pub(crate) fn run(
             // Whatever ends that look, Done was said: the picture is kept. (The bar may be gone
             // by then, which reads as Cancel.)
             if let Some(since) = leaving {
+                let waited = clock.now().duration_since(since);
                 if halted
                     || matches!(input, Input::Cancel | Input::UserScrolled)
-                    || clock.now().duration_since(since) >= SHOWN_AFTER * 5 / 4
-                    || (!need_final_view && !stitcher.in_doubt())
+                    || waited >= SHOWN_AFTER * 5 / 4
+                    || (!need_final_view
+                        && !stitcher.in_doubt()
+                        && (!more || waited >= MORE_AT_DONE))
                 {
                     return Input::Done;
                 }
@@ -877,6 +895,10 @@ pub(crate) fn run(
             }
         };
     };
+    // Esc during the very last frame, before anyone looked for it again.
+    let cancelled =
+        leaving.is_none() && end != End::Done && controls.try_iter().any(|c| c == Control::Cancel);
+    let end = if cancelled { End::Cancelled } else { end };
     if !end.keeps() {
         return none(end, None);
     }

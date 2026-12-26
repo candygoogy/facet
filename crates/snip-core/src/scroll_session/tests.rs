@@ -1235,6 +1235,101 @@ fn auto_continues_when_endless_feed_grows_below_the_view() {
     assert_eq!(pic.bgra, page.expected(1200));
 }
 
+/// Asks for something while the frame `at` is taken, whose report then takes its time.
+struct During {
+    page: Fake,
+    ask: Option<(usize, std::sync::mpsc::Sender<Control>)>,
+    frames: usize,
+}
+
+impl Page for During {
+    fn read(&mut self) -> Result<ScrollReport, ReportError> {
+        self.page.read()
+    }
+
+    fn frame(&mut self) -> Option<Vec<u8>> {
+        self.frames += 1;
+        if self.ask.as_ref().is_some_and(|(at, _)| *at == self.frames)
+            && let Some((_, tx)) = self.ask.take()
+        {
+            tx.send(Control::Cancel).unwrap();
+        }
+        self.page.frame()
+    }
+
+    fn crop(&self) -> Rect {
+        self.page.crop()
+    }
+
+    fn routes(&mut self) -> Routes {
+        self.page.routes()
+    }
+
+    fn covered(&mut self) -> bool {
+        false
+    }
+
+    fn scroll(&mut self, report: &ScrollReport, plan: Plan) -> Result<(), MoveError> {
+        self.page.scroll(report, plan)
+    }
+}
+
+/// Esc throws the picture away whichever frame it meets, the one that ends the run too.
+#[test]
+fn esc_during_the_last_frame_throws_the_picture_away() {
+    let run_with = |max_height, at| {
+        let now = clock();
+        let (tx, rx) = channel();
+        let mut page = During {
+            page: Fake::new(1200, &now, 2010),
+            ask: (at > 0).then_some((at, tx)),
+            frames: 0,
+        };
+        let mut timer = Fixed {
+            now: Rc::clone(&now),
+            script: Vec::new(),
+        };
+        let outcome = run(
+            &mut page,
+            &mut timer,
+            &rx,
+            Options { max_height },
+            &mut |_| {},
+        );
+        (outcome.end, outcome.picture.is_some(), page.frames)
+    };
+    for (max_height, end) in [(30_000, End::Bottom), (900, End::Limit)] {
+        let (ended, kept, frames) = run_with(max_height, 0);
+        assert_eq!((ended, kept), (end, true));
+        for at in frames - 1..=frames {
+            assert_eq!(
+                run_with(max_height, at),
+                (End::Cancelled, false, at),
+                "{end:?}"
+            );
+        }
+    }
+}
+
+/// Done right after a picture loaded, before Facet saw it twice: it is in the picture.
+#[test]
+fn done_right_after_a_picture_loaded_takes_it() {
+    for done in (2455..2800).step_by(15) {
+        let now = clock();
+        let mut page = Fake::new(900, &now, 2010);
+        let at = now.get() + Duration::from_millis(2450);
+        page.late_load = vec![(at, 690, 875)];
+        let ran = go(&mut page, &[(done, Control::Done)], 30_000);
+        let picture = ran.outcome.picture.expect("a picture").bgra;
+        assert!(picture == page.rows.concat(), "Done at {done} ms");
+        assert!(
+            ran.took < Duration::from_millis(done + 1000),
+            "{:?}",
+            ran.took
+        );
+    }
+}
+
 mod changes;
 mod feeds;
 mod late;
