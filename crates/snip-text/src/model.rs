@@ -80,7 +80,7 @@ fn is_redacted(w: &Word, redacted: &[RectF]) -> bool {
 /// The widest gap between two pieces of one address, as a part of the line's tallest box,
 /// where one of them ends or begins with a character addresses are held together by: the
 /// recogniser often takes a link apart there. A space after a full stop is wider.
-const ADDRESS_GAP: f32 = 0.37;
+pub(crate) const ADDRESS_GAP: f32 = 0.37;
 
 /// The same between any two pieces: less than any space.
 const PIECE_GAP: f32 = 0.2;
@@ -198,7 +198,7 @@ fn joined_words(words: &[Word], rest: bool, misread: bool) -> (Vec<bool>, Option
     (joined, ends)
 }
 
-fn tallest(words: &[Word]) -> f32 {
+pub(crate) fn tallest(words: &[Word]) -> f32 {
     let heights = words.iter().map(|w| w.rect.bottom - w.rect.top);
     heights.fold(0.0, f32::max)
 }

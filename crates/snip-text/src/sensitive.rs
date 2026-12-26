@@ -1,9 +1,10 @@
 //! Email addresses and phone numbers in the recognised text, for Quick redact.
 
-use crate::model::{Recognised, Word, union_all};
+use crate::model::{ADDRESS_GAP, Recognised, Word, tallest, union_all};
 use regex_lite::Regex;
 use snip_geometry::RectF;
 use std::borrow::Cow;
+use std::ops::Range;
 use std::sync::LazyLock;
 
 /// A kind of sensitive text.
@@ -27,8 +28,8 @@ pub struct Found {
 /// Every email address and phone number of the given `kinds`, line by line in reading
 /// order. A match may span several words of one line, never two lines.
 ///
-/// Matching runs on each line's words joined by one space, so an address the recogniser
-/// split into words ("anna", "@", "example.com") is still one match.
+/// Matching runs on each line's words joined by one space, then checks for
+/// addresses the recogniser split at punctuation.
 ///
 /// - Email: letters, digits and `._%+-`, then `@` (a space on either side allowed), then a
 ///   domain with at least one dot and an ending of 2 or more letters.
@@ -62,15 +63,12 @@ pub fn find_sensitive(r: &Recognised, kinds: &[Sensitive]) -> Vec<Found> {
             continue;
         }
         join_into(&line.words, &mut text, &mut spans);
-        let emails = if has_at {
+        let mut emails = if has_at {
             email_matches(&text)
         } else {
             Vec::new()
         };
         hits.clear();
-        if want_email {
-            hits.extend(emails.iter().map(|&(s, e)| (s, e, Sensitive::Email)));
-        }
         if enough_digits {
             hits.extend(
                 phone_candidates(&text)
@@ -79,8 +77,24 @@ pub fn find_sensitive(r: &Recognised, kinds: &[Sensitive]) -> Vec<Found> {
                     .map(|(s, e)| (s, e, Sensitive::Phone)),
             );
         }
+        if want_email && has_at {
+            // Extend a partial match or add a new one. Keep every earlier
+            // match, including phones found with the original spacing.
+            for range in split_emails(&line.words) {
+                let start = spans[range.start].0;
+                let end = spans[range.end - 1].1;
+                if let Some(old) = emails.iter_mut().find(|old| old.0 < end && old.1 > start) {
+                    old.0 = old.0.min(start);
+                    old.1 = old.1.max(end);
+                } else {
+                    emails.push((start, end));
+                }
+            }
+            hits.extend(emails.into_iter().map(|(s, e)| (s, e, Sensitive::Email)));
+        }
         if hits.len() > 1 {
-            hits.sort_by_key(|h| h.0);
+            // Put the whole email first when its first word also looks like a phone.
+            hits.sort_by_key(|h| (h.0, h.2 == Sensitive::Phone));
         }
         for &(s, e, kind) in &hits {
             let rects = line
@@ -226,6 +240,54 @@ fn email_matches(text: &str) -> Vec<(usize, usize)> {
     found
 }
 
+/// Word ranges that read as one email when the narrow gaps at punctuation
+/// are removed. A dot alone may be only two pixels high, so use the line's
+/// height, as for hiding parts of an address.
+pub(crate) fn split_emails(words: &[Word]) -> Vec<Range<usize>> {
+    let mut ranges = Vec::new();
+    if words.len() < 2 || !words.iter().any(|w| w.text.contains('@')) {
+        return ranges;
+    }
+    let height = tallest(words);
+    let parts = words.chunk_by(|a, b| {
+        let gap = b.rect.left - a.rect.right;
+        let punctuation = ['.', '-', '_', '+', '%', '@'];
+        if gap <= -height || gap >= height * ADDRESS_GAP {
+            return false;
+        }
+        // Keep list numbers and the end of a sentence separate.
+        if let Some(prefix) = a.text.strip_suffix('.')
+            && !prefix.is_empty()
+            && (prefix.bytes().all(|c| c.is_ascii_digit())
+                || b.text.starts_with(char::is_uppercase)
+                || !email_matches(prefix).is_empty())
+        {
+            return false;
+        }
+        a.text.ends_with(punctuation) || b.text.starts_with(punctuation)
+    });
+    let mut start = 0;
+    for part in parts {
+        let end = start + part.len();
+        if part.len() > 1 && part.iter().any(|w| w.text.contains('@')) {
+            let first = &part[0].text;
+            let last = &part[part.len() - 1].text;
+            let joined: String = part.iter().map(|w| w.text.as_str()).collect();
+            if first.contains(char::is_alphanumeric)
+                && last.contains(char::is_alphanumeric)
+                && joined.matches('@').count() == 1
+                && email_matches(&joined)
+                    .iter()
+                    .any(|&(s, e)| s < first.len() && e > joined.len() - last.len())
+            {
+                ranges.push(start..end);
+            }
+        }
+        start = end;
+    }
+    ranges
+}
+
 /// Joins `words` by one space into `text` and writes each word's byte range into `spans`.
 fn join_into(words: &[Word], text: &mut String, spans: &mut Vec<(usize, usize)>) {
     text.clear();
@@ -331,6 +393,57 @@ mod tests {
                 }
             }]
         );
+    }
+
+    #[test]
+    fn finds_the_whole_address_when_split_at_punctuation() {
+        for address in [
+            "anna@example . com",
+            "anna@example. com",
+            "anna @ example . co . uk",
+            "anna . rossi@example.com",
+            "anna+ tag@example.com",
+            "anna@example-site . com",
+        ] {
+            let r = split(&format!("To: {address} today"));
+            let words = &r.lines[0].words;
+            let rect = words[1].rect.union(&words[words.len() - 2].rect);
+            assert_eq!(
+                find_sensitive(&r, BOTH),
+                [Found {
+                    kind: Sensitive::Email,
+                    rect
+                }],
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn addresses_stay_separate_from_lists_sentences_and_other_columns() {
+        for text in [
+            "1. anna@example.org",
+            "anna@example.org. Next",
+            "a@b.it. c@d.it",
+            "anna@example.com. please",
+        ] {
+            assert!(
+                split_emails(&split(text).lines[0].words).is_empty(),
+                "{text}"
+            );
+        }
+        let mut r = split("anna@example . com");
+        r.lines[0].words[0].rect.right = 5.0;
+        assert!(find_sensitive(&r, BOTH).is_empty());
+    }
+
+    #[test]
+    fn split_addresses_preserve_phone_only_and_both_options() {
+        let r = split("3475550142@example . com");
+        let phone = find_sensitive(&r, &[Sensitive::Phone]);
+        assert_eq!(phone.len(), 1);
+        assert!(find_sensitive(&r, BOTH).contains(&phone[0]));
+        assert_eq!(find_sensitive(&r, &[Sensitive::Email]).len(), 1);
     }
 
     #[test]
