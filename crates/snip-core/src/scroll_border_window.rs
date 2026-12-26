@@ -53,7 +53,7 @@ pub(crate) fn place(zone: Rect, monitor: Rect, scale_percent: u32) -> Place {
         dip_to_px(SCROLL_RAIL_DIP, scale_percent),
         dip_to_px(SCROLL_RAIL_GAP_DIP, scale_percent),
     );
-    // The view's frame and the waiting tick reach a rail's width past the strip.
+    // Leave room for the view's frame on both sides of the strip.
     let margin = width + 3;
     let strip = |left: i32| Rect {
         left,
@@ -153,7 +153,7 @@ impl ScrollBorder {
         self.layer.paint(|p| {
             paint_border(p, place.ring, scale, accent);
             if let (Some(track), Some(rail)) = (place.track, rail) {
-                paint_scroll_rail(p, track, scale, accent, &rail);
+                paint_scroll_rail(p, track, accent, &rail);
             }
         })
     }

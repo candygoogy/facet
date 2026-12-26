@@ -1,12 +1,11 @@
 //! The bar of a scrolling capture: the record bar's twin, in its place by the part, with its
-//! row, its front slot and its accent button. The slot holds the picture's height so far
-//! and who moves the page; the switch is Auto (on while Facet scrolls); then Cancel and the
-//! accent Done where the record bar has Discard and Stop.
+//! row, its front slot and its accent button. The slot holds the picture's height so far,
+//! then Cancel and Done appear where the record bar has Discard and Stop.
 
 use snip_geometry::{Rect, RectF, dip_to_px};
 
 use super::{
-    HAIRLINE_OUTSIDE, LABELLED_DIP, MARK_DIP, PLAY_GLYPH, control, fitted_slot_px, recording_row,
+    HAIRLINE_OUTSIDE, LABELLED_DIP, MARK_DIP, control, fitted_slot_px, recording_row,
     slot_mark_rect, slot_text_rect, slot_text_style,
 };
 use crate::controls::layout::BUTTON_DIP;
@@ -25,27 +24,12 @@ pub(crate) const DONE_LABEL: &str = "Done";
 const SCROLL_GLYPH: char = '\u{EC8F}';
 /// Cancel's tooltip.
 const CANCEL_SCROLLING: &str = "Cancel (Esc)";
-/// Auto's tooltip while the user scrolls.
-const LET_FACET_SCROLL: &str = "Let Facet scroll";
-
-/// Who moves the page.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ScrollWho {
-    /// Facet scrolls.
-    Facet,
-    /// The user scrolls.
-    Hand,
-    /// By hand, and the next part did not line up: waiting for the user to scroll back.
-    Waiting,
-}
 
 /// The scroll bar at one moment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ScrollBarState {
     /// The picture's height so far, physical pixels.
     pub height: u32,
-    /// Who moves the page.
-    pub who: ScrollWho,
     /// The tallest picture the run takes: the slot is fitted to it once, so the bar keeps
     /// its width for the whole run.
     pub max_height: u32,
@@ -64,14 +48,9 @@ fn grouped(n: u32) -> String {
     out
 }
 
-/// What the slot says: "12,480 px", then "by hand" or "waiting" after a middle dot.
-pub fn scroll_slot_text(height: u32, who: ScrollWho) -> String {
-    let px = grouped(height);
-    match who {
-        ScrollWho::Facet => format!("{px} px"),
-        ScrollWho::Hand => format!("{px} px \u{B7} by hand"),
-        ScrollWho::Waiting => format!("{px} px \u{B7} waiting"),
-    }
+/// The height in the slot, such as "12,480 px".
+pub fn scroll_slot_text(height: u32) -> String {
+    format!("{} px", grouped(height))
 }
 
 /// The slot's width at `scale_percent`, in pixels: as wide as its widest text at the
@@ -82,30 +61,14 @@ pub fn scroll_slot_px(max_height: u32, scale_percent: u32) -> i32 {
         .chars()
         .map(|c| if c.is_ascii_digit() { '0' } else { c })
         .collect();
-    let hand = format!("{digits} px \u{B7} by hand");
-    let waiting = format!("{digits} px \u{B7} waiting");
-    fitted_slot_px(&[&hand, &waiting], scale_percent)
+    fitted_slot_px(&[&format!("{digits} px")], scale_percent)
 }
 
 /// The scroll bar for the part `zone`, kept inside `area` (the monitor's work area), at
-/// `scale_percent`: the slot ([`ControlId::ScrollHeight`], never a button), the Auto switch
-/// (checked while Facet scrolls; released, with the play glyph, while the user does),
+/// `scale_percent`: the slot ([`ControlId::ScrollHeight`], never a button),
 /// Cancel, and Done with its label. Placed as the record bar is. Its menu is empty.
 pub fn scroll_bar(zone: Rect, area: Rect, scale_percent: u32, state: &ScrollBarState) -> Bar {
     let slot = scroll_slot_px(state.max_height, scale_percent);
-    let facet = state.who == ScrollWho::Facet;
-    let mut auto = control(
-        ControlId::ScrollAuto,
-        if facet {
-            ControlState::Checked
-        } else {
-            ControlState::Normal
-        },
-    );
-    if !facet {
-        auto.tooltip = LET_FACET_SCROLL;
-        auto.icon = PLAY_GLYPH;
-    }
     let mut cancel = control(ControlId::Close, ControlState::Normal);
     cancel.tooltip = CANCEL_SCROLLING;
     recording_row(
@@ -114,7 +77,7 @@ pub fn scroll_bar(zone: Rect, area: Rect, scale_percent: u32, state: &ScrollBarS
             slot,
         ),
         slot,
-        vec![(auto, BUTTON_DIP)],
+        Vec::new(),
         vec![
             (cancel, BUTTON_DIP),
             (
@@ -198,7 +161,7 @@ pub fn paint_scroll_bar(p: &mut Painter<'_>, view: &ScrollBarView<'_>) {
         &mark_style,
         t.icon_secondary,
     );
-    let text = scroll_slot_text(view.state.height, view.state.who);
+    let text = scroll_slot_text(view.state.height);
     p.text(
         &text,
         slot_text_rect(slot, scale),
@@ -231,9 +194,6 @@ pub struct ScrollRail {
     pub view_top: u32,
     /// The part's height.
     pub view_height: u32,
-    /// By hand, and the next part did not line up: the end of the joined part is marked,
-    /// the place to scroll back to.
-    pub waiting: bool,
 }
 
 /// Where the joined part and the view lie along a rail `length` pixels long: each as
@@ -254,15 +214,8 @@ pub fn scroll_rail_spans(rail: &ScrollRail, length: i32) -> ((i32, i32), (i32, i
 
 /// Paints the preview rail in `track` (a [`SCROLL_RAIL_DIP`] wide strip beside the part,
 /// as tall as the part): the page as a dark line, the joined part of it in `accent`, a
-/// light frame round the stretch in view and, while waiting, a tick across the rail at the
-/// end of the joined part. The frame and the tick reach a rail's width past `track`.
-pub fn paint_scroll_rail(
-    p: &mut Painter<'_>,
-    track: Rect,
-    scale_percent: u32,
-    accent: [u8; 4],
-    rail: &ScrollRail,
-) {
+/// light frame round the stretch in view.
+pub fn paint_scroll_rail(p: &mut Painter<'_>, track: Rect, accent: [u8; 4], rail: &ScrollRail) {
     let r = RectF::from(track);
     let width = r.right - r.left;
     let radius = width / 2.0;
@@ -280,17 +233,6 @@ pub fn paint_scroll_rail(
     let view = stretch(view_top, view_end).grow(1.5);
     p.stroke_round_rect(view.grow(1.0), radius + 2.5, 1.0, HAIRLINE_OUTSIDE);
     p.stroke_round_rect(view, radius + 1.5, 1.0, RAIL_VIEW);
-    if rail.waiting {
-        let half = dip_to_px(2.0, scale_percent) as f32 / 2.0;
-        let y = r.top + joined_end as f32;
-        let tick = RectF {
-            left: r.left - width,
-            top: y - half,
-            right: r.right + width,
-            bottom: y + half,
-        };
-        p.fill_round_rect(tick, half, accent);
-    }
 }
 
 #[cfg(test)]
@@ -308,7 +250,6 @@ mod tests {
             joined: 3_000,
             view_top: 3_100,
             view_height: 900,
-            waiting: false,
         };
         assert_eq!(scroll_rail_spans(&rail, 500), ((50, 200), (155, 200)));
         let tiny = ScrollRail {
@@ -317,29 +258,19 @@ mod tests {
             joined: 900,
             view_top: 999_100,
             view_height: 900,
-            waiting: true,
         };
         assert_eq!(scroll_rail_spans(&tiny, 500), ((0, 3), (497, 500)));
     }
 
     #[test]
-    fn the_slot_says_the_height_and_who_scrolls() {
-        assert_eq!(scroll_slot_text(980, ScrollWho::Facet), "980 px");
-        assert_eq!(scroll_slot_text(12_480, ScrollWho::Facet), "12,480 px");
-        assert_eq!(
-            scroll_slot_text(9_312, ScrollWho::Hand),
-            "9,312 px \u{B7} by hand"
-        );
-        assert_eq!(
-            scroll_slot_text(1_008_240, ScrollWho::Waiting),
-            "1,008,240 px \u{B7} waiting"
-        );
+    fn the_slot_says_the_height() {
+        assert_eq!(scroll_slot_text(980), "980 px");
+        assert_eq!(scroll_slot_text(12_480), "12,480 px");
+        assert_eq!(scroll_slot_text(1_008_240), "1,008,240 px");
     }
 
-    /// Slot, the Auto switch, Cancel, Done; Auto is checked only while Facet scrolls, and
-    /// the bar keeps its rectangle whatever it shows.
     #[test]
-    fn the_bar_has_auto_cancel_and_done_and_never_changes_width() {
+    fn the_bar_has_cancel_and_done_and_never_changes_width() {
         let zone = Rect {
             left: 400,
             top: 300,
@@ -352,38 +283,22 @@ mod tests {
             right: 1920,
             bottom: 1040,
         };
-        let state = |height, who| ScrollBarState {
+        let state = |height| ScrollBarState {
             height,
-            who,
             max_height: 30_000,
         };
-        let auto = scroll_bar(zone, area, 100, &state(1200, ScrollWho::Facet));
-        let ids: Vec<ControlId> = auto.controls.iter().map(|c| c.id).collect();
+        let bar = scroll_bar(zone, area, 100, &state(1200));
+        let ids: Vec<ControlId> = bar.controls.iter().map(|c| c.id).collect();
         assert_eq!(
             ids,
             [
                 ControlId::ScrollHeight,
-                ControlId::ScrollAuto,
                 ControlId::Close,
                 ControlId::ScrollDone
             ]
         );
-        let switch = |bar: &Bar| {
-            bar.controls
-                .iter()
-                .find(|c| c.id == ControlId::ScrollAuto)
-                .map(|c| (c.state, c.tooltip))
-        };
-        assert_eq!(
-            switch(&auto),
-            Some((ControlState::Checked, "Pause scrolling"))
-        );
-        let hand = scroll_bar(zone, area, 100, &state(29_999, ScrollWho::Waiting));
-        assert_eq!(
-            switch(&hand),
-            Some((ControlState::Normal, LET_FACET_SCROLL))
-        );
-        assert_eq!(auto.rect, hand.rect);
-        assert!(area.intersect(&auto.rect) == Some(auto.rect));
+        let taller = scroll_bar(zone, area, 100, &state(29_999));
+        assert_eq!(bar.rect, taller.rect);
+        assert!(area.intersect(&bar.rect) == Some(bar.rect));
     }
 }

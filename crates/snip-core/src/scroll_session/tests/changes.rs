@@ -5,126 +5,23 @@ use snip_capture::scroll_report::ReportPart;
 
 use super::*;
 
-/// What a page shows late, unnamed by its report, is in the picture, in Facet's own run and by
-/// hand.
+/// What a page shows late, unnamed by its report, is in the picture.
 #[test]
 fn what_loads_while_the_page_stands_is_in_the_picture() {
-    for auto in [true, false] {
-        let now = clock();
-        let start = now.get();
-        let at = |ms: u64| start + Duration::from_millis(ms);
-        let mut page = Fake::new(if auto { 1200 } else { 1300 }, &now, 2010);
-        if auto {
-            page.late_load = vec![(at(320), 130, 295)];
-        } else {
-            page.late_load = (0..5)
-                .map(|i| {
-                    (
-                        at(550 + i * 1000),
-                        110 + i as usize * 200,
-                        290 + i as usize * 200,
-                    )
-                })
-                .collect();
-            page.user = (1..=5).map(|i| (at(i * 1000), 200.0)).collect();
-        }
-        let ends = if auto { 60_000 } else { 6200 };
-        let ran = go(&mut page, &[(ends, Control::Done)], auto, 30_000);
-        let picture = ran.outcome.picture.expect("a picture").bgra;
-        let rows = picture.chunks(W * 4).enumerate();
-        let old: Vec<usize> = (rows.filter(|(y, row)| page.rows[*y] != *row))
-            .map(|(y, _)| y)
-            .collect();
-        let (first, last) = (old.first(), old.last());
-        assert_eq!((first, last), (None, None), "auto {auto}");
-        assert_eq!(picture.len(), page.rows.concat().len(), "auto {auto}");
-    }
-}
-
-/// Entries of a list whose length stays the same: one comes in while the page stands, and the
-/// last drops out.
-struct Swap {
-    list: Fake,
-    new: Vec<Vec<u8>>,
-    came: bool,
-}
-
-impl Page for Swap {
-    fn read(&mut self) -> Result<ScrollReport, ReportError> {
-        if !self.came && self.list.now.get() - self.list.start >= Duration::from_millis(580) {
-            self.came = true;
-            self.list.rows.splice(200..200, self.new.drain(..));
-            self.list.rows.truncate(900);
-        }
-        let mut report = self.list.read()?;
-        for entry in 0..9 {
-            let id = match entry {
-                2 if self.came => 10,
-                3.. if self.came => entry - 1,
-                _ => entry,
-            };
-            let top = 200 + 100 * entry - self.list.position as i32;
-            let rect = Rect {
-                left: 100,
-                right: 100 + W as i32,
-                top,
-                bottom: top + 100,
-            };
-            if rect.intersect(&report.rect).is_some() {
-                report.parts.push(ReportPart {
-                    id: id as u64 + 1,
-                    rect,
-                    media: false,
-                    control: 50026,
-                });
-            }
-        }
-        Ok(report)
-    }
-
-    fn frame(&mut self) -> Option<Vec<u8>> {
-        self.list.frame()
-    }
-
-    fn crop(&self) -> Rect {
-        self.list.crop()
-    }
-
-    fn routes(&mut self) -> Routes {
-        self.list.routes()
-    }
-
-    fn covered(&mut self) -> bool {
-        false
-    }
-
-    fn scroll(&mut self, report: &ScrollReport, plan: Plan) -> Result<(), MoveError> {
-        self.list.scroll(report, plan)
-    }
-}
-
-#[test]
-fn an_entry_that_comes_into_a_list_doubles_no_other() {
     let now = clock();
-    let at = |ms: u64| now.get() + Duration::from_millis(ms);
-    let mut page = Swap {
-        list: Fake::new(900, &now, 3),
-        new: rows(1200).drain(900..1000).collect(),
-        came: false,
-    };
-    page.list.user = (1..=4).map(|i| (at(1200 * i), 150.0)).collect();
-    let mut timer = Fixed {
-        now: Rc::clone(&now),
-        script: vec![(at(6200), Control::Done)],
-    };
-    let (_tx, rx) = channel();
-    let options = Options {
-        auto: false,
-        max_height: 30_000,
-    };
-    let outcome = run(&mut page, &mut timer, &rx, options, &mut |_| {});
-    let picture = outcome.picture.expect("a picture").bgra;
-    assert!(picture == page.list.rows.concat());
+    let start = now.get();
+    let at = |ms: u64| start + Duration::from_millis(ms);
+    let mut page = Fake::new(1200, &now, 2010);
+    page.late_load = vec![(at(320), 130, 295)];
+    let ran = go(&mut page, &[(60_000, Control::Done)], 30_000);
+    let picture = ran.outcome.picture.expect("a picture").bgra;
+    let rows = picture.chunks(W * 4).enumerate();
+    let old: Vec<usize> = (rows.filter(|(y, row)| page.rows[*y] != *row))
+        .map(|(y, _)| y)
+        .collect();
+    let (first, last) = (old.first(), old.last());
+    assert_eq!((first, last), (None, None));
+    assert_eq!(picture.len(), page.rows.concat().len());
 }
 
 /// Cards that all look alike, with a picture as tall as one of them coming above the view
@@ -226,10 +123,7 @@ fn a_picture_above_cards_that_look_alike_adds_no_card() {
         script: vec![(now.get() + Duration::from_secs(30), Control::Done)],
     };
     let (_tx, rx) = channel();
-    let options = Options {
-        auto: true,
-        max_height: 30_000,
-    };
+    let options = Options { max_height: 30_000 };
     let outcome = run(&mut page, &mut timer, &rx, options, &mut |_| {});
     assert_eq!(outcome.end, End::Bottom);
     let picture = outcome.picture.expect("a picture").bgra;

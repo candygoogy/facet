@@ -575,8 +575,7 @@ fn a_real_page_scrolls_into_one_picture() {
     let said: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
     let crop_seen: RefCell<Option<Rect>> = RefCell::new(None);
     let (bar, controls) = channel();
-    // A run that waits for the user (by hand) would never end here: Done after a while,
-    // so the test ends and says what happened.
+    // Bound a stalled test and report what was joined.
     let limit = Duration::from_secs(setting("SCROLL_LIMIT_S", "90").parse().unwrap_or(90));
     std::thread::spawn(move || {
         std::thread::sleep(limit);
@@ -632,10 +631,7 @@ fn a_real_page_scrolls_into_one_picture() {
                     written: 0,
                 })
             },
-            Options {
-                auto: true,
-                max_height: 30_000,
-            },
+            Options { max_height: 30_000 },
             &controls,
             &|event| match event {
                 ScrollEvent::Started { crop } => {
@@ -648,19 +644,17 @@ fn a_real_page_scrolls_into_one_picture() {
                         resting.store(false, std::sync::atomic::Ordering::Relaxed);
                     }
                 }
-                ScrollEvent::Progress {
-                    height, mode, top, ..
-                } => {
+                ScrollEvent::Progress { height, top, .. } => {
                     if setting("SCROLL_DUMP", "0") == "1" {
                         println!(
-                            "{:>6} ms . {height} px joined, {mode:?}, view at {top}",
+                            "{:>6} ms . {height} px joined, view at {top}",
                             began.elapsed().as_millis()
                         );
                     }
                     let mut h = heights.borrow_mut();
                     if h.last().is_none_or(|l| l.1 != height) {
                         println!(
-                            "{:>6} ms {height} px joined, {mode:?}, view at {top}",
+                            "{:>6} ms {height} px joined, view at {top}",
                             began.elapsed().as_millis()
                         );
                         h.push((began.elapsed(), height));
@@ -1003,14 +997,13 @@ fn pump(
     }
 }
 
-/// The bar, the border and the rail of a run as they show, saved as pictures to look at:
-/// while Facet scrolls, and while waiting by hand.
+/// The bar, border and rail during a capture.
 #[test]
 #[ignore = "hidden desktop: shows Facet's own windows; run under hidden.exe"]
 fn the_bar_border_and_rail_show() {
     use crate::scroll_bar_window::ScrollBar;
     use crate::scroll_border_window::ScrollBorder;
-    use snip_render::{Backend, Renderer, ScrollBarState, ScrollRail, ScrollWho};
+    use snip_render::{Backend, Renderer, ScrollBarState, ScrollRail};
 
     safe_desktop().expect("a hidden desktop");
     // SAFETY: a plain call at the start of the test.
@@ -1024,59 +1017,48 @@ fn the_bar_border_and_rail_show() {
         right: monitor.bounds.left + 1100,
         bottom: monitor.bounds.top + 800,
     };
-    let state = |height, who| ScrollBarState {
+    let state = |height| ScrollBarState {
         height,
-        who,
         max_height: 30_000,
     };
-    let bar =
-        ScrollBar::show(&renderer, zone, state(0, ScrollWho::Facet), |_| {}).expect("the bar");
+    let bar = ScrollBar::show(&renderer, zone, state(0), |_| {}).expect("the bar");
     let mut border = ScrollBorder::show(&renderer, zone, monitor.bounds, monitor.scale_percent)
         .expect("the border");
-    let rail = |joined, view_top, waiting| ScrollRail {
+    let rail = |joined, view_top| ScrollRail {
         total: 9_000,
         from: 0,
         joined,
         view_top,
         view_height: 600,
-        waiting,
     };
-    for (name, height, who, rail) in [
-        ("auto", 3_480, ScrollWho::Facet, rail(3_480, 2_880, false)),
+    let name = format!("auto-{}", std::process::id());
+    bar.update(state(3_480));
+    border.set_rail(rail(3_480, 2_880));
+    pump(900, &bar, &mut border);
+    // SAFETY: plain lookups of this thread's own windows by their class.
+    let (bar_window, border_window) = unsafe {
         (
-            "waiting",
-            4_100,
-            ScrollWho::Waiting,
-            rail(4_100, 5_300, true),
-        ),
-    ] {
-        bar.update(state(height, who));
-        border.set_rail(rail);
-        pump(900, &bar, &mut border);
-        // SAFETY: plain lookups of this thread's own windows by their class.
-        let (bar_window, border_window) = unsafe {
-            (
-                FindWindowW(w!("snip.scrollbar"), PCWSTR::null()).expect("the bar's window"),
-                FindWindowW(w!("snip.scrolllayer"), w!("Scrolling capture border"))
-                    .expect("the border's window"),
-            )
-        };
-        let bar_picture = window_picture(bar_window).expect("the bar's picture");
-        let border_picture = window_picture(border_window).expect("the border's picture");
-        println!(
-            "{name}: bar {} x {}, border {} x {}; saved {} and {}",
-            bar_picture.size.w,
-            bar_picture.size.h,
-            border_picture.size.w,
-            border_picture.size.h,
-            save(&format!("bar-{name}"), &bar_picture)
-                .expect("saved")
-                .display(),
-            save(&format!("border-{name}"), &border_picture)
-                .expect("saved")
-                .display(),
-        );
-    }
+            FindWindowW(w!("snip.scrollbar"), w!("Scrolling capture toolbar"))
+                .expect("the bar's window"),
+            FindWindowW(w!("snip.scrolllayer"), w!("Scrolling capture border"))
+                .expect("the border's window"),
+        )
+    };
+    let bar_picture = window_picture(bar_window).expect("the bar's picture");
+    let border_picture = window_picture(border_window).expect("the border's picture");
+    println!(
+        "{name}: bar {} x {}, border {} x {}; saved {} and {}",
+        bar_picture.size.w,
+        bar_picture.size.h,
+        border_picture.size.w,
+        border_picture.size.h,
+        save(&format!("bar-{name}"), &bar_picture)
+            .expect("saved")
+            .display(),
+        save(&format!("border-{name}"), &border_picture)
+            .expect("saved")
+            .display(),
+    );
     bar.leave();
     border.leave();
     pump(600, &bar, &mut border);
@@ -1335,7 +1317,7 @@ fn the_shield_takes_the_pointers_place_and_hands_a_wheel_turn_on() {
             .expect("the shield")
     };
     assert_eq!(under(), page, "hidden, the shield takes nothing");
-    shield.set(true);
+    shield.show();
     assert_eq!(under(), shield.hwnd(), "up, the place is the shield's");
     let run = |ms: u64| {
         let began = Instant::now();
@@ -1387,8 +1369,6 @@ fn the_shield_takes_the_pointers_place_and_hands_a_wheel_turn_on() {
     assert_eq!(told.get(), 1, "the run is told once");
     assert_eq!(under(), page, "taken down, the place is the page's again");
     assert!(after > before, "the user's turn did not reach the page");
-    shield.set(true);
-    assert_eq!(under(), shield.hwnd(), "up again when Facet scrolls again");
 }
 
 /// The call that times the exact route finds its part again under the picked point, on a
@@ -1421,7 +1401,7 @@ fn the_timing_call_has_its_part_before_the_shield_goes_up() {
     let timing = timing_for(at, owner.id, owner.pid, &controls).expect("not ended");
     let handed = began.elapsed();
     let shield = crate::scroll_shield_window::ScrollShield::new(client, || {}).expect("the shield");
-    shield.set(true);
+    shield.show();
     let up = began.elapsed();
     // The window thread goes on with its messages; the call itself takes two seconds.
     let mut took = None;
@@ -1609,16 +1589,11 @@ fn with_a_second_window(
             zone,
             100,
             |crop| Some(WindowFrames { hwnd, crop }),
-            Options {
-                auto: true,
-                max_height: 30_000,
-            },
+            Options { max_height: 30_000 },
             &controls,
             &|event| match event {
-                ScrollEvent::Progress {
-                    height, mode, top, ..
-                } => println!(
-                    "{:>6} ms {height} px joined, {mode:?}, view at {top}",
+                ScrollEvent::Progress { height, top, .. } => println!(
+                    "{:>6} ms {height} px joined, view at {top}",
                     began.elapsed().as_millis()
                 ),
                 ScrollEvent::Say(line) => {
@@ -1732,10 +1707,7 @@ fn a_scroll_box_without_tabindex_is_found_and_scrolled() {
             client,
             100,
             |crop| Some(WindowFrames { hwnd, crop }),
-            Options {
-                auto: true,
-                max_height: 30_000,
-            },
+            Options { max_height: 30_000 },
             &controls,
             &|_| {},
         )
@@ -1751,4 +1723,111 @@ fn a_scroll_box_without_tabindex_is_found_and_scrolled() {
     assert!(pic.size.h > 2500, "too short: {}", pic.size.h);
 }
 
-mod hand;
+/// Prints the session's own log lines.
+struct Lines;
+
+impl tracing::Subscriber for Lines {
+    fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+        m.target().ends_with("scroll_session")
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Said(String);
+        impl tracing::field::Visit for Said {
+            fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+                self.0 += &format!(" {}={v:?}", f.name());
+            }
+        }
+        let mut said = Said(String::new());
+        event.record(&mut said);
+        println!("log:{}", said.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn enter() {
+    safe_desktop().expect("a hidden desktop");
+    // SAFETY: plain calls at the start of the test, on its own thread.
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+}
+
+fn middle(zone: Rect) -> Point {
+    Point {
+        x: zone.left + (zone.width() / 2) as i32,
+        y: zone.top + (zone.height() / 2) as i32,
+    }
+}
+
+fn wheel(at: Point, pid: u32) -> MessageWheel {
+    let window = PartWindow::at(at, pid).expect("the page's window");
+    MessageWheel::at(at, pid, window).expect("a window for the wheel")
+}
+
+/// Repeat a capture in one browser. With SCROLL_TURN=1 send one wheel message
+/// and the corresponding input notification as soon as the picture grows.
+#[test]
+#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+fn over_and_over() {
+    enter();
+    let page = setting("SCROLL_PAGE", "text");
+    let edge =
+        Edge::start(&page, "1", &format!("over-{page}-{}", std::process::id())).expect("Edge");
+    let reader = ScrollReader::new().expect("a reader");
+    let _log = tracing::subscriber::set_default(Lines);
+    let zone = edge.client().expect("the client area");
+    let point = middle(zone);
+    let owner = part_at(&reader, point).expect("the page");
+    let turn = setting("SCROLL_TURN", "0") == "1";
+    for rep in 0..setting("SCROLL_REPS", "5").parse::<u32>().unwrap() {
+        put(&reader, &owner, 0.0).expect("back at the top");
+        let (bar, controls) = channel();
+        let interrupted = std::cell::Cell::new(None);
+        let began = Instant::now();
+        let outcome = live_with(
+            zone,
+            100,
+            |crop| {
+                Some(WindowFrames {
+                    hwnd: edge.hwnd.0 as isize,
+                    crop,
+                })
+            },
+            Options { max_height: 30_000 },
+            &controls,
+            &|event| {
+                if let ScrollEvent::Progress { height, .. } = event
+                    && turn
+                    && interrupted.get().is_none()
+                    && height > zone.height()
+                {
+                    interrupted.set(Some(height));
+                    wheel(wheel_points(zone, point, 100)[0], owner.pid)
+                        .send(1)
+                        .expect("one turn");
+                    bar.send(Control::UserScrolled).expect("wheel notification");
+                }
+            },
+        );
+        let rows = outcome.picture.as_ref().map(|p| p.size.h);
+        println!(
+            "RUN {page} rep {rep} end {:?} says {:?} rows {rows:?} of {} time {:.1}",
+            outcome.end,
+            outcome.says,
+            truth(edge.hwnd).map_or(0, |t| t.height),
+            began.elapsed().as_secs_f64()
+        );
+        if turn {
+            assert_eq!(outcome.end, End::Early(Why::UserScrolled));
+            assert_eq!(outcome.says, Some(USER_SCROLLED));
+            assert_eq!(rows, interrupted.get());
+        }
+    }
+}

@@ -171,13 +171,6 @@ struct Late {
     stall: Option<(Range<Instant>, Behind)>,
     notch: usize,
     random: Random,
-    /// By hand: when the user scrolls next, whether the place is lost, and when all is done.
-    user: Option<Instant>,
-    lost: Rc<Cell<bool>>,
-    done: Rc<Cell<bool>>,
-    turns: usize,
-    /// The hand pressed Done before the page's end: it had scrolled often enough.
-    stops: Rc<Cell<bool>>,
     /// Where the window shows the page: for a kept trace.
     shows: Rc<Cell<usize>>,
 }
@@ -225,27 +218,6 @@ impl Late {
     fn pass(&mut self, ms: u64) {
         let now = self.now.get() + Duration::from_millis(ms);
         self.now.set(now);
-        if self.user.is_some_and(|at| at <= now) {
-            self.turns += 1;
-            let at = self.at(now);
-            if self.lost.get() && self.turns < 400 {
-                self.go(-(self.notch as i64));
-            } else if at + VH < self.sheet.total() && self.turns < 400 {
-                let by = self.notch * (1 + self.random.below(2));
-                self.go(by.min(VH * 3 / 4) as i64);
-            } else {
-                self.stops.set(at + VH < self.sheet.total());
-                self.done.set(true);
-            }
-            let rest = GLIDE as usize + 700 + self.random.below(900);
-            // At the end the user looks at the picture before pressing Done.
-            let rest = if self.at(now + Duration::from_secs(1)) + VH == self.sheet.total() {
-                3000
-            } else {
-                rest
-            };
-            self.user = Some(now + Duration::from_millis(rest as u64));
-        }
     }
 
     fn wrong(&self, picture: &[u8]) -> Vec<usize> {
@@ -331,7 +303,6 @@ impl Page for Late {
 
 pub(super) struct Time {
     pub(super) now: Rc<Cell<Instant>>,
-    pub(super) done: Rc<Cell<bool>>,
     /// Somebody presses Done at last on a run that would never end.
     pub(super) until: Instant,
     /// The bar goes away with Done, and whether it has.
@@ -349,7 +320,7 @@ impl Clock for Time {
         if self.closed {
             return Some(Control::Cancel);
         }
-        let done = self.done.take() || self.now.get() > self.until;
+        let done = self.now.get() > self.until;
         self.closed = self.closes && done;
         done.then_some(Control::Done)
     }
@@ -360,26 +331,18 @@ struct Ending {
     wrong: Vec<usize>,
     /// Rows of the page below the picture's end.
     missing: usize,
-    lost: usize,
-    /// The user knows: it ended early, the message to scroll back still stands, or they
-    /// pressed Done before the page's end themselves.
+    /// The run stopped early.
     told: bool,
     /// A line at the end says that something is wrong with the picture.
     said: bool,
     took: Duration,
 }
 
-fn scrolled(seed: usize, auto: bool, keep: Option<&std::path::Path>) -> Ending {
-    ran(seed, auto, false, keep)
-}
-
-fn ran(seed: usize, auto: bool, closes: bool, keep: Option<&std::path::Path>) -> Ending {
+fn scrolled(seed: usize, closes: bool, keep: Option<&std::path::Path>) -> Ending {
     let (sheet, backdrop) = Sheet::new(seed);
     let now = clock();
     let start = now.get();
     let mut random = Random::new(seed + 1_000_000);
-    let stops = Rc::new(Cell::new(false));
-    let (lost, done) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
     let mut page = Late {
         now: Rc::clone(&now),
         sheet,
@@ -388,40 +351,26 @@ fn ran(seed: usize, auto: bool, closes: bool, keep: Option<&std::path::Path>) ->
         stall: None,
         notch: 25 + random.below(35),
         random,
-        user: (!auto).then_some(start + Duration::from_millis(900)),
-        lost: Rc::clone(&lost),
-        done: Rc::clone(&done),
-        turns: 0,
-        stops: Rc::clone(&stops),
         shows: Rc::default(),
     };
-    let until = start + Duration::from_secs(900);
+    let until = start + Duration::from_secs(if closes { 1 } else { 900 });
     let mut clock = Time {
         now,
-        done,
         until,
         closes,
         closed: false,
     };
     let (_tx, rx) = channel();
     let options = Options {
-        auto,
         max_height: 100_000,
     };
-    let mut times = 0;
     if let Some(dir) = keep {
         let shows = Rc::clone(&page.shows);
         trace::start(dir, move || Some(shows.get() as i64));
     }
-    let outcome = run(&mut page, &mut clock, &rx, options, &mut |e| {
-        if let ScrollEvent::Progress { mode, .. } = e {
-            let waits = mode == Mode::Waiting;
-            times += usize::from(waits && !lost.replace(waits));
-            lost.set(waits);
-        }
-    });
+    let outcome = run(&mut page, &mut clock, &rx, options, &mut |_| {});
     trace::finish(keep.is_some());
-    let told = matches!(outcome.end, End::Early(_)) || lost.get() || stops.get();
+    let told = matches!(outcome.end, End::Early(_));
     let said = matches!(outcome.end, End::Early(_)) || outcome.says.is_some();
     let picture = outcome.picture.expect("a picture").bgra;
     Ending {
@@ -431,7 +380,6 @@ fn ran(seed: usize, auto: bool, closes: bool, keep: Option<&std::path::Path>) ->
             .sheet
             .total()
             .saturating_sub(picture.len() / (vw() * 4)),
-        lost: times,
         told,
         said,
         took: clock.now().duration_since(start),
@@ -442,17 +390,15 @@ fn ran(seed: usize, auto: bool, closes: bool, keep: Option<&std::path::Path>) ->
 #[test]
 fn a_busy_pc_never_puts_a_row_in_a_wrong_place() {
     for seed in 0..150 {
-        for auto in [true, false] {
-            let ran = scrolled(seed, auto, None);
-            assert_eq!(ran.wrong.len(), 0, "page {seed}, auto {auto}");
-            // A window that stops a pixel or two before the end shows that much less.
-            assert!(
-                ran.missing <= 2 || ran.told,
-                "page {seed}, auto {auto}: {:?}, {} short",
-                ran.end,
-                ran.missing
-            );
-        }
+        let ran = scrolled(seed, false, None);
+        assert_eq!(ran.wrong.len(), 0, "page {seed}");
+        // A window that stops a pixel or two before the end shows that much less.
+        assert!(
+            ran.missing <= 2 || ran.told,
+            "page {seed}: {:?}, {} short",
+            ran.end,
+            ran.missing
+        );
     }
 }
 
@@ -461,13 +407,13 @@ fn a_busy_pc_never_puts_a_row_in_a_wrong_place() {
 #[test]
 fn a_bar_that_goes_with_done_takes_no_picture_along() {
     for seed in 0..40 {
-        let ran = ran(seed, false, true, None);
+        let ran = scrolled(seed, true, None);
         assert_eq!(ran.end, End::Done, "page {seed}");
         assert_eq!(ran.wrong.len(), 0, "page {seed}");
     }
 }
 
-/// Many more of them, for a change to the joining (`LATE_COUNT`, `LATE_AUTO`, `LATE_W`).
+/// Many more of them, for a change to the joining (`LATE_COUNT`, `LATE_W`).
 #[test]
 #[ignore = "a minute of work: 30,000 random pages"]
 fn random_pages_on_a_busy_pc() {
@@ -477,17 +423,16 @@ fn random_pages_on_a_busy_pc() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(or)
     };
-    let (count, auto) = (number("LATE_COUNT", 30_000), number("LATE_AUTO", 1) == 1);
+    let count = number("LATE_COUNT", 30_000);
     if let Ok(seed) = std::env::var("LATE_KEEP") {
         let dir = std::path::PathBuf::from(std::env::var("LATE_DIR").expect("LATE_DIR"));
-        let ran = scrolled(seed.parse().unwrap(), auto, Some(&dir));
+        let ran = scrolled(seed.parse().unwrap(), false, Some(&dir));
         println!(
-            "auto {auto}: {:?}, wrong {} {:?}, missing {}, lost {}",
+            "{:?}, wrong {} {:?}, missing {}",
             ran.end,
             ran.wrong.len(),
             ran.wrong,
             ran.missing,
-            ran.lost
         );
         return;
     }
@@ -496,7 +441,7 @@ fn random_pages_on_a_busy_pc() {
             move || {
                 (t..count)
                     .step_by(4)
-                    .map(|s| (s, scrolled(s, auto, None)))
+                    .map(|s| (s, scrolled(s, false, None)))
                     .collect()
             }
         };
@@ -511,13 +456,12 @@ fn random_pages_on_a_busy_pc() {
         (seeds.len(), seeds.into_iter().take(12).collect::<Vec<_>>())
     };
     println!(
-        "auto {auto}, {count} pages: wrong {:?}, without a word {:?}; right but in doubt {:?}; short {:?}; short without a word {:?}; lost on the way {:?}; mean time {:?}",
+        "{count} pages: wrong {:?}, without a word {:?}; right but in doubt {:?}; short {:?}; short without a word {:?}; mean time {:?}",
         which(&|r| !r.wrong.is_empty()),
         which(&|r| !r.wrong.is_empty() && !r.said),
         which(&|r| r.wrong.is_empty() && r.missing <= 2 && r.said),
         which(&|r| r.missing > 2),
         which(&|r| r.missing > 2 && !r.told),
-        which(&|r| r.lost > 0),
         all.iter().map(|r| r.1.took).sum::<Duration>() / count as u32,
     );
     assert_eq!(which(&|r| !r.wrong.is_empty() && !r.said).0, 0);

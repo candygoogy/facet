@@ -5,8 +5,7 @@
 //! - floating chat bubble at the foot,
 //! - pictures that load in place after the view was joined (not reported as `media`),
 //! - scroll-anchored adverts loading above the view,
-//! - window shrink / move during a run,
-//! - early "Done" right after a scroll.
+//! - window shrink / move during a run.
 
 use std::ops::Range;
 
@@ -77,14 +76,7 @@ struct SimPage {
     glide: (Instant, usize, usize),
     /// Simulated window move/resize at `(Instant, Rect)`.
     rect_shift: Option<(Instant, Rect)>,
-    /// Hand scrolling state.
     notch: usize,
-    next_user: Option<Instant>,
-    lost: Rc<Cell<bool>>,
-    done: Rc<Cell<bool>>,
-    done_delay_ms: u64,
-    turns: usize,
-    max_turns: usize,
 }
 
 fn paint_block(rows: &mut [u8], w: usize, x: Range<usize>, y: Range<usize>, seed: usize) {
@@ -110,8 +102,6 @@ impl SimPage {
         kind: Kind,
         w: usize,
         h: usize,
-        auto: bool,
-        done_delay_ms: u64,
         rect_shift_ms: Option<(u64, i32, bool)>,
     ) -> SimPage {
         let mut r = Rng::new(seed);
@@ -254,12 +244,6 @@ impl SimPage {
             glide: (start, 0, 0),
             rect_shift,
             notch,
-            next_user: (!auto).then_some(start + Duration::from_millis(950)),
-            lost: Rc::new(Cell::new(false)),
-            done: Rc::new(Cell::new(false)),
-            done_delay_ms,
-            turns: 0,
-            max_turns: 80,
         }
     }
 
@@ -310,31 +294,6 @@ impl SimPage {
                     self.glide.1 += a.add_rows;
                     self.glide.2 += a.add_rows;
                 }
-            }
-        }
-        // Drive user hand scrolling.
-        if let Some(when) = self.next_user
-            && when <= now
-        {
-            self.turns += 1;
-            let at = self.current_pos();
-            let max_pos = self.total_rows().saturating_sub(self.h);
-            if self.lost.get() && self.turns < self.max_turns {
-                self.go_by(-(self.notch as i64));
-                self.next_user = Some(now + Duration::from_millis(950));
-            } else if at < max_pos && self.turns < self.max_turns {
-                let by = (self.notch * 2).min(self.h * 2 / 3);
-                self.go_by(by as i64);
-                let next_at = (at + by).min(max_pos);
-                let rest = if next_at >= max_pos {
-                    self.done_delay_ms
-                } else {
-                    950
-                };
-                self.next_user = Some(now + Duration::from_millis(rest));
-            } else {
-                self.done.set(true);
-                self.next_user = None;
             }
         }
     }
@@ -527,7 +486,6 @@ impl Page for SimPage {
 
 struct SimClock {
     now: Rc<Cell<Instant>>,
-    done: Rc<Cell<bool>>,
     until: Instant,
 }
 
@@ -538,7 +496,7 @@ impl Clock for SimClock {
 
     fn wait(&mut self, d: Duration, _: &Receiver<Control>) -> Option<Control> {
         self.now.set(self.now.get() + d);
-        (self.done.take() || self.now.get() > self.until).then_some(Control::Done)
+        (self.now.get() > self.until).then_some(Control::Done)
     }
 }
 
@@ -548,7 +506,6 @@ struct SimResult {
     pic_rows: usize,
     orig_rows: usize,
     wrong: usize,
-    lost_times: usize,
     silent_short: bool,
 }
 
@@ -557,36 +514,23 @@ fn run_sim(
     kind: Kind,
     w: usize,
     h: usize,
-    auto: bool,
-    done_delay_ms: u64,
     rect_shift_ms: Option<(u64, i32, bool)>,
 ) -> SimResult {
-    let mut page = SimPage::new(seed, kind, w, h, auto, done_delay_ms, rect_shift_ms);
-    let lost = Rc::clone(&page.lost);
-    let done = Rc::clone(&page.done);
+    let mut page = SimPage::new(seed, kind, w, h, rect_shift_ms);
     let until = page.start + Duration::from_secs(120);
     let mut clock = SimClock {
         now: Rc::clone(&page.now),
-        done,
         until,
     };
     let (_tx, rx) = channel();
-    let mut lost_times = 0usize;
     let outcome = run(
         &mut page,
         &mut clock,
         &rx,
         Options {
-            auto,
             max_height: 100_000,
         },
-        &mut |e| {
-            if let ScrollEvent::Progress { mode, .. } = e {
-                let waits = mode == Mode::Waiting;
-                lost_times += usize::from(waits && !lost.replace(waits));
-                lost.set(waits);
-            }
-        },
+        &mut |_| {},
     );
     let orig_rows = page.rows.len() / (w * 4);
     let pic = outcome.picture.expect("a picture").bgra;
@@ -600,46 +544,14 @@ fn run_sim(
         pic_rows,
         orig_rows,
         wrong,
-        lost_times,
         silent_short,
     }
 }
 
-/// Fast default check of Part B's widened page kinds across two window heights:
-/// late-loading pictures by hand, scroll-anchored adverts, window shrink/move, and early Done.
+/// Window changes across two heights.
 #[test]
 fn widened_part_b_pages_succeed_across_window_heights() {
     for &h in &[240usize, 480] {
-        for seed in 0..8 {
-            let r = run_sim(seed, Kind::LatePictures, 128, h, false, 950, None);
-            assert_eq!(r.wrong, 0, "late pics h={h} seed={seed}");
-            assert!(
-                r.pic_rows + 2 >= r.orig_rows,
-                "late pics h={h} seed={seed}: stuck at {} of {} (lost {})",
-                r.pic_rows,
-                r.orig_rows,
-                r.lost_times
-            );
-
-            let r = run_sim(seed, Kind::ScrollAnchored, 128, h, false, 950, None);
-            assert_eq!(r.wrong, 0, "anchored h={h} seed={seed}");
-            assert!(
-                r.pic_rows + 2 >= r.orig_rows,
-                "anchored h={h} seed={seed}: stuck at {} of {} (lost {})",
-                r.pic_rows,
-                r.orig_rows,
-                r.lost_times
-            );
-
-            // Early Done (300 ms after last scroll): never drops rows silently.
-            let r = run_sim(seed, Kind::LatePictures, 128, h, false, 300, None);
-            assert_eq!(r.wrong, 0, "early done h={h} seed={seed}");
-            assert!(
-                !r.silent_short,
-                "early done h={h} seed={seed}: dropped {} rows silently",
-                r.orig_rows - r.pic_rows
-            );
-        }
         // Window shrink and move during Auto: must stop with Changed and 0 wrong rows.
         for &(delta, shrink) in &[(-60, true), (60, false)] {
             let r = run_sim(
@@ -647,8 +559,6 @@ fn widened_part_b_pages_succeed_across_window_heights() {
                 Kind::ScrollAnchored,
                 128,
                 h,
-                true,
-                950,
                 Some((1500, delta, shrink)),
             );
             assert_eq!(r.end, End::Early(Why::Changed), "h={h} delta={delta}");
@@ -659,7 +569,7 @@ fn widened_part_b_pages_succeed_across_window_heights() {
 }
 
 /// Full multi-height widened search covering all review page kinds (wide gaps, tall fixed
-/// head, look-alike card lists, foot bubble, late pictures, scroll anchoring, early Done,
+/// head, look-alike card lists, foot bubble, late pictures, scroll anchoring,
 /// window move/resize) at heights from 800 to 2,500 px.
 #[test]
 #[ignore = "multi-height widened random search (800..2500 px)"]
@@ -677,20 +587,16 @@ fn widened_random_pages() {
     ];
     for &h in &heights {
         for &kind in &kinds {
-            for &auto in &[true, false] {
-                let (mut wrong, mut silent_short, mut short, mut lost) = (0, 0, 0, 0);
-                for seed in 0..count {
-                    let done_ms = if !auto && seed % 2 == 0 { 300 } else { 950 };
-                    let r = run_sim(seed + h * 13, kind, 256, h, auto, done_ms, None);
-                    wrong += usize::from(r.wrong > 0);
-                    silent_short += usize::from(r.silent_short);
-                    short += usize::from(r.pic_rows + 2 < r.orig_rows);
-                    lost += r.lost_times;
-                }
-                println!(
-                    "h={h:4} {kind:?} auto={auto:5} ({count} pages): wrong={wrong} silent_short={silent_short} short={short} lost={lost}"
-                );
+            let (mut wrong, mut silent_short, mut short) = (0, 0, 0);
+            for seed in 0..count {
+                let r = run_sim(seed + h * 13, kind, 256, h, None);
+                wrong += usize::from(r.wrong > 0);
+                silent_short += usize::from(r.silent_short);
+                short += usize::from(r.pic_rows + 2 < r.orig_rows);
             }
+            println!(
+                "h={h:4} {kind:?} ({count} pages): wrong={wrong} silent_short={silent_short} short={short}"
+            );
         }
         // Window shrink/move sweep at this height.
         let (mut bad_move, mut wrong_move) = (0, 0);
@@ -702,8 +608,6 @@ fn widened_random_pages() {
                 Kind::ScrollAnchored,
                 256,
                 h,
-                true,
-                950,
                 Some((2000, delta, shrink)),
             );
             if r.end != End::Early(Why::Changed) || r.says != Some(CHANGED) {

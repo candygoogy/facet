@@ -1,7 +1,6 @@
 //! Random pages as people have them (articles, code, tables, cards, a chat, wide gaps, lists
 //! whose rows differ in a number, a feed) under a fixed head, with a bubble in the corner and
-//! pictures that come late, scrolled as hands scroll: in bursts, with pauses, and back again
-//! when the place is lost. On a busy PC the window or the report is behind for a while.
+//! pictures that come late. On a busy PC the window or the report is behind for a while.
 
 use std::ops::Range;
 use std::path::Path;
@@ -368,8 +367,6 @@ struct Setting {
     h: usize,
     /// How long the page is, in views.
     views: usize,
-    auto: bool,
-    touch: bool,
     /// Pictures without a room kept for them, per hundred pieces of the page.
     late: usize,
     /// How many of a hundred scrolls leave the window or the report behind, and for how long
@@ -384,8 +381,6 @@ impl Setting {
             w: number("W", 640),
             h: number("H", 1000),
             views: number("VIEWS", 6),
-            auto: number("AUTO", 0) == 1,
-            touch: number("TOUCH", 0) == 1,
             late: number("LATE", 0),
             stall: number("STALL", 10),
             longest: number("LONGEST", 800),
@@ -476,19 +471,9 @@ struct Real {
     near: Vec<Option<Instant>>,
     stalls: Vec<(Range<Instant>, Behind)>,
     r: Random,
-    /// By hand: when the user scrolls next.
-    user: Option<Instant>,
-    lost: Rc<Cell<bool>>,
-    done: Rc<Cell<bool>>,
-    /// The hand gave up before the page's end.
-    gave_up: Rc<Cell<bool>>,
-    turns: usize,
-    at_end: Option<Instant>,
     notch: usize,
     shows: Rc<Cell<usize>>,
 }
-
-const TURNS: usize = 500;
 
 fn ms(n: f64) -> Duration {
     Duration::from_millis(n as u64)
@@ -613,58 +598,6 @@ impl Real {
                 y += rows;
             }
         }
-        if self.user.is_some_and(|t| t <= now) {
-            self.turn();
-        }
-    }
-
-    fn pause(&mut self) -> f64 {
-        if self.r.chance(12) {
-            self.r.spread(2000.0, 6000.0)
-        } else {
-            self.r.spread(250.0, 2000.0)
-        }
-    }
-
-    /// The user's next turn of the wheel, swipe or look at the picture.
-    fn turn(&mut self) {
-        let now = self.now.get();
-        self.turns += 1;
-        let more = self.at(now) + self.set.h < self.total(now);
-        let moving = self.glide().is_some();
-        if self.lost.get() || more {
-            self.at_end = None;
-        }
-        let wait = if self.turns >= TURNS {
-            self.gave_up.set(true);
-            self.done.set(true);
-            None
-        } else if self.lost.get() {
-            let turns = 1 + self.r.below(2);
-            self.go(-((turns * self.notch) as f64), 150.0);
-            Some(700.0 + self.r.below(900) as f64)
-        } else if more && self.set.touch {
-            let by = self.r.spread(0.15, 1.1) * self.set.h as f64;
-            let long = 350.0 + self.r.below(700) as f64;
-            self.go(by, long);
-            Some(long + self.pause())
-        } else if more {
-            // A wheel turns in bursts, mostly of less than a view.
-            self.go(self.notch as f64, 140.0);
-            Some(if self.r.chance(62) {
-                60.0 + self.r.below(110) as f64
-            } else {
-                140.0 + self.pause()
-            })
-        } else if moving {
-            Some(30.0)
-        } else {
-            let since = *self.at_end.get_or_insert(now);
-            let looks = now - since < ms(number("DONE", 2500) as f64);
-            self.done.set(!looks);
-            looks.then_some(20.0)
-        };
-        self.user = wait.map(|w| now + ms(w));
     }
 
     /// The picture's rows that are not the page's, and how many of the page's last rows are
@@ -846,11 +779,8 @@ struct Ending {
     missing: usize,
     /// The picture lacks something that came and showed.
     old: bool,
-    /// The user knows that the page is not whole.
-    told: bool,
     /// A line at the end says that something is wrong with the picture.
     said: bool,
-    lost: usize,
     took: Duration,
 }
 
@@ -870,7 +800,6 @@ fn scrolled(seed: usize, set: Setting, keep: Option<&Path>) -> Ending {
     }
     let now = clock();
     let start = now.get();
-    let (lost, done, gave_up) = (Rc::default(), Rc::default(), Rc::default());
     let mut page = Real {
         now: Rc::clone(&now),
         start,
@@ -883,41 +812,25 @@ fn scrolled(seed: usize, set: Setting, keep: Option<&Path>) -> Ending {
         stalls: Vec::new(),
         notch: [100, 100, 120, 133, 150, 200, 267][r.below(7)],
         r,
-        user: (!set.auto).then_some(start + Duration::from_millis(900)),
-        lost: Rc::clone(&lost),
-        done: Rc::clone(&done),
-        gave_up: Rc::clone(&gave_up),
-        turns: 0,
-        at_end: None,
         shows: Rc::default(),
         sheet,
     };
     let mut clock = Time {
         now,
-        done,
         until: start + Duration::from_secs(1500),
         closes: false,
         closed: false,
     };
     let (_tx, rx) = channel();
     let options = Options {
-        auto: set.auto,
         max_height: 100_000,
     };
     if let Some(dir) = keep {
         let shows = Rc::clone(&page.shows);
         trace::start(dir, move || Some(shows.get() as i64));
     }
-    let mut times = 0;
-    let outcome = run(&mut page, &mut clock, &rx, options, &mut |e| {
-        if let ScrollEvent::Progress { mode, .. } = e {
-            let waits = mode == Mode::Waiting;
-            times += usize::from(waits && !lost.replace(waits));
-            lost.set(waits);
-        }
-    });
+    let outcome = run(&mut page, &mut clock, &rx, options, &mut |_| {});
     trace::finish(keep.is_some());
-    let early = matches!(outcome.end, End::Early(_)) || outcome.says.is_some();
     let said = matches!(outcome.end, End::Early(_)) || outcome.says.is_some();
     let picture = outcome.picture.map(|p| p.bgra).unwrap_or_default();
     let (wrong, missing, old) = page.check(&picture);
@@ -928,15 +841,12 @@ fn scrolled(seed: usize, set: Setting, keep: Option<&Path>) -> Ending {
         wrong,
         missing,
         old,
-        told: early || lost.get() || gave_up.get(),
         said,
-        lost: times,
         took: clock.now().duration_since(start),
     }
 }
 
-/// For a change to the joining: `REAL_COUNT` pages from `REAL_FROM` on, by hand or with
-/// `REAL_AUTO=1`, in a view of `REAL_W` by `REAL_H`; the rest as in [`Setting`].
+/// For a change to the joining: `REAL_COUNT` pages from `REAL_FROM` on, in a view of `REAL_W` by `REAL_H`.
 #[test]
 #[ignore = "minutes of work: pages of full size"]
 fn random_real_pages() {
@@ -945,15 +855,13 @@ fn random_real_pages() {
     let say = |e: &Ending| {
         let (first, last) = (e.wrong.first(), e.wrong.last());
         println!(
-            "  page {} {:?}: {:?}, wrong {} {first:?} to {last:?}, missing {}, told {}, said {}, lost {}",
+            "  page {} {:?}: {:?}, wrong {} {first:?} to {last:?}, missing {}, said {}",
             e.seed,
             e.kind,
             e.end,
             e.wrong.len(),
             e.missing,
-            e.told,
             e.said,
-            e.lost
         );
     };
     if let Ok(dir) = std::env::var("REAL_KEEP") {
@@ -974,7 +882,7 @@ fn random_real_pages() {
         ended.collect()
     });
     all.sort_by_key(|e| e.seed);
-    let silent = |e: &&Ending| e.missing > 2 && !e.told;
+    let silent = |e: &&Ending| e.missing > 2 && !e.said;
     let bad = all.iter().filter(|e| !e.wrong.is_empty() || silent(e));
     bad.for_each(say);
     let tally = |f: &dyn Fn(&&Ending) -> bool| all.iter().filter(f).count();
@@ -982,7 +890,7 @@ fn random_real_pages() {
     let unsaid = tally(&|e| !e.wrong.is_empty() && !e.said);
     let right = |e: &&Ending| e.wrong.is_empty() && e.missing <= 2;
     println!(
-        "{set:?}, {} pages: wrong {wrong}, without a word {unsaid}; right {}, in doubt {} of them, {} without a reason; lack what came, without a word {:?}; short without a word {}; short {}; ended early {}; lost on the way {} ({} times); mean time {:?}",
+        "{set:?}, {} pages: wrong {wrong}, without a word {unsaid}; right {}, in doubt {} of them, {} without a reason; lack what came, without a word {:?}; short without a word {}; short {}; ended early {}; mean time {:?}",
         all.len(),
         tally(&right),
         tally(&|e| right(e) && e.said),
@@ -991,9 +899,24 @@ fn random_real_pages() {
         tally(&silent),
         tally(&|e| e.missing > 2),
         tally(&|e| matches!(e.end, End::Early(_))),
-        tally(&|e| e.lost > 0),
-        all.iter().map(|e| e.lost).sum::<usize>(),
         all.iter().map(|e| e.took).sum::<Duration>() / count as u32,
     );
     assert_eq!(unsaid, 0);
+}
+
+/// A retry overshoots the last join after a photo gained space.
+/// The settled view on the way back can be the only one to show the photo.
+#[test]
+fn a_photo_seen_only_on_a_step_back_is_kept_or_reported() {
+    let set = Setting {
+        w: 640,
+        h: 1000,
+        views: 6,
+        late: 5,
+        stall: 3,
+        longest: 800,
+    };
+    let page = scrolled(80012, set, None);
+    assert_eq!(page.end, End::Bottom);
+    assert!(!page.old || page.said, "a loaded photo was silently lost");
 }

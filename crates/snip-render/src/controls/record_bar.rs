@@ -43,8 +43,8 @@ mod scroll_bar;
 pub(crate) use scroll_bar::DONE_LABEL;
 pub use scroll_bar::{
     SCROLL_BAR_NAME, SCROLL_RAIL_DIP, SCROLL_RAIL_GAP_DIP, ScrollBarState, ScrollBarView,
-    ScrollRail, ScrollWho, paint_scroll_bar, paint_scroll_rail, scroll_bar, scroll_rail_spans,
-    scroll_slot_px, scroll_slot_text,
+    ScrollRail, paint_scroll_bar, paint_scroll_rail, scroll_bar, scroll_rail_spans, scroll_slot_px,
+    scroll_slot_text,
 };
 
 /// The microphone switch's state.
