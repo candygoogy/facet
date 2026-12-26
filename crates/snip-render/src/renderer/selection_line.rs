@@ -22,16 +22,10 @@
 use snip_geometry::{Rect, RectF, Size};
 use snip_win::WinError;
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
-use windows::Win32::Graphics::DirectComposition::{
-    IDCompositionSurface, IDCompositionVirtualSurface, IDCompositionVisual,
-};
-use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT_B8G8R8A8_UNORM,
-};
-use windows::core::Interface;
+use windows::Win32::Graphics::DirectComposition::{IDCompositionSurface, IDCompositionVisual};
 
 use super::zone_line::set_piece;
-use super::{Layers, Renderer, SurfaceLayer, Target, Targets, win};
+use super::{Layers, Renderer, Target, Targets, win};
 use crate::overlay::{
     HandlesTemplate, LinePiece, LineTemplate, SelectionDashSpec, SelectionHandlePieces,
     SelectionLineView, SelectionSnapPieces, SelectionSnapTemplate, handles_template_for,
@@ -227,55 +221,6 @@ impl Renderer {
 
 /// Creates a premultiplied-BGRA virtual surface of `size` on `layers.device`, binds it as
 /// the content of every visual in `visuals`, and wraps it in a [`Target`].
-fn make_virtual_surface(
-    renderer: &Renderer,
-    layers: &Layers,
-    size: Size,
-    visuals: &[IDCompositionVisual],
-) -> Result<(Target, IDCompositionSurface), WinError> {
-    let size = Size {
-        w: size.w.max(1),
-        h: size.h.max(1),
-    };
-    // SAFETY: plain calls on live objects of one device.
-    let (virtual_surface, surface): (IDCompositionVirtualSurface, IDCompositionSurface) = unsafe {
-        let v = layers
-            .device
-            .CreateVirtualSurface(
-                size.w,
-                size.h,
-                DXGI_FORMAT_B8G8R8A8_UNORM,
-                DXGI_ALPHA_MODE_PREMULTIPLIED,
-            )
-            .map_err(win("render: CreateVirtualSurface"))?;
-        let s: IDCompositionSurface = v.cast().map_err(win("render: IDCompositionSurface"))?;
-        for vis in visuals {
-            vis.SetContent(&s)
-                .map_err(win("render: IDCompositionVisual::SetContent"))?;
-        }
-        (v, s)
-    };
-    let ctx = renderer.context()?;
-    let target = renderer.surface_target(
-        ctx,
-        size,
-        SurfaceLayer {
-            device: layers.device.clone(),
-            visual: visuals[0].clone(),
-            surface: surface.clone(),
-            opaque: false,
-            drawing: None,
-            area: None,
-            origin: None,
-            trim: Some(virtual_surface),
-            #[cfg(any(test, feature = "test-support"))]
-            commit_tracker: Some(layers.commit_tracker()),
-            _targets: layers.targets.clone(),
-        },
-    )?;
-    Ok((target, surface))
-}
-
 impl SelectionLine {
     /// Paints any of the selection line's template surfaces whose look changed for `view` at
     /// `scale_percent`, `dim`, `dark` and `monitor_size`. Unchanged surfaces do nothing (so
@@ -371,8 +316,7 @@ impl SelectionLine {
             self.placed = None;
             self.placed_base = None;
             let side = at.size.max(1) as u32;
-            let (target, surface) = make_virtual_surface(
-                renderer,
+            let (target, surface) = renderer.virtual_surface_target(
                 layers,
                 Size { w: side, h: side },
                 &self.base_pieces,
@@ -449,14 +393,12 @@ impl SelectionLine {
             self.dashes = None;
             self.placed = None;
             self.placed_dashes = None;
-            let (horiz, _) = make_virtual_surface(
-                renderer,
+            let (horiz, _) = renderer.virtual_surface_target(
                 layers,
                 horiz_size,
                 &[self.dash_pieces[0].clone(), self.dash_pieces[2].clone()],
             )?;
-            let (vert, _) = make_virtual_surface(
-                renderer,
+            let (vert, _) = renderer.virtual_surface_target(
                 layers,
                 vert_size,
                 &[self.dash_pieces[1].clone(), self.dash_pieces[3].clone()],
@@ -524,7 +466,7 @@ impl SelectionLine {
             let mut visuals = Vec::with_capacity(16);
             visuals.extend(self.handle_halo_pieces.iter().cloned());
             visuals.extend(self.handle_white_pieces.iter().cloned());
-            let (target, _) = make_virtual_surface(renderer, layers, at.size, &visuals)?;
+            let (target, _) = renderer.virtual_surface_target(layers, at.size, &visuals)?;
             self.handles = Some(HandlesSurface {
                 target,
                 at,
@@ -568,7 +510,7 @@ impl SelectionLine {
             let mut visuals = Vec::with_capacity(7);
             visuals.extend(self.snap_edge_pieces.iter().cloned());
             visuals.push(self.snap_bracket_piece.clone());
-            let (target, _) = make_virtual_surface(renderer, layers, at.size, &visuals)?;
+            let (target, _) = renderer.virtual_surface_target(layers, at.size, &visuals)?;
             self.snap = Some(SnapSurface {
                 target,
                 at,
