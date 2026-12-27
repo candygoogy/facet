@@ -161,6 +161,9 @@ pub struct Snapshot {
     pub offer: Option<Known>,
     /// Which job failed, independent of any previous offer.
     pub failed: Option<FailedJob>,
+    /// Only a new download can leave a cancellable package. A check that
+    /// rediscovered an earlier package never gets a transfer identifier.
+    pub transfer: Option<i64>,
 }
 
 impl From<State> for Snapshot {
@@ -169,6 +172,7 @@ impl From<State> for Snapshot {
             state,
             offer: None,
             failed: None,
+            transfer: None,
         }
     }
 }
@@ -219,6 +223,35 @@ pub fn status() -> Result<State, IpcError> {
 /// (Installing) or accepted the request (Cancelled).
 pub fn cancel() -> Result<State, IpcError> {
     snip_ipc::send_as::<UpdateProtocol>(&pipe()?, &Request::Cancel, 1000)
+}
+
+/// Finish a cancellation that lost the race with the helper's exit. A later
+/// job, even another download of the same version, owns a different record.
+pub fn discard_download(transfer: i64) -> Result<(), Failure> {
+    let dir = directory().map_err(|_| Failure::Disk)?;
+    let _pins = local::pin(&dir, false)?;
+    let _lock = local::lock(&dir, false)?;
+    discard_in(&dir, transfer)
+}
+
+fn discard_in(dir: &std::path::Path, transfer: i64) -> Result<(), Failure> {
+    let (_, bytes) = local::read(&dir.join("state.json"), 4096)?;
+    let mut saved: Snapshot = serde_json::from_slice(&bytes).map_err(|_| Failure::Disk)?;
+    if saved.transfer != Some(transfer) {
+        return Ok(());
+    }
+    local::remove(&dir.join("pending"))?;
+    saved.state = State::Cancelled;
+    saved.transfer = None;
+    if let Some(known) = &mut saved.offer {
+        known.ready = false;
+    }
+    local::store(
+        dir,
+        "state.json",
+        &serde_json::to_vec(&saved).map_err(|_| Failure::Disk)?,
+        false,
+    )
 }
 
 /// Per-user cache. Does not read the app's settings or any capture folder.
@@ -292,6 +325,43 @@ fn snapshot_in(dir: PathBuf, app: &std::path::Path) -> Option<Snapshot> {
 #[cfg(test)]
 fn last_in(dir: PathBuf, app: &std::path::Path) -> Option<State> {
     snapshot_in(dir, app).map(|saved| saved.state)
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn cancellation_after_exit_cannot_take_an_earlier_or_later_package() {
+    let dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+        .join("tmp")
+        .join(format!("late-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let saved = Snapshot {
+        state: State::Ready {
+            version: "1.2.3".into(),
+        },
+        offer: Some(Known {
+            version: "1.2.3".into(),
+            size: 3,
+            ready: true,
+        }),
+        failed: None,
+        transfer: Some(81),
+    };
+    let old = dir.join("facet-update-package.exe");
+    let staged = dir.join("pending");
+    std::fs::write(&old, b"old").unwrap();
+    std::fs::write(&staged, b"new").unwrap();
+    std::fs::write(dir.join("state.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
+    discard_in(&dir, 80).unwrap();
+    assert_eq!(std::fs::read(&staged).unwrap(), b"new");
+    discard_in(&dir, 81).unwrap();
+    assert!(!staged.exists());
+    assert_eq!(std::fs::read(old).unwrap(), b"old");
+    let saved = snapshot_in(dir.clone(), &dir).unwrap();
+    assert_eq!(saved.state, State::Cancelled);
+    assert!(!saved.offer.unwrap().ready);
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
