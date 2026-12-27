@@ -40,7 +40,8 @@ const SHIPPED: &[&str] = &["snip-core", "snip-ui", "snip-video"];
 /// The shipped programs' cargo invocations, as `installer/build.ps1` makes them: cargo
 /// unifies features across the packages of one invocation, so the windows helper (GPUI)
 /// builds on its own and none of GPUI's features reach Core or the recording helper.
-const SHIPPED_INVOCATIONS: &[&[&str]] = &[&["snip-core", "snip-video"], &["snip-ui"]];
+const SHIPPED_INVOCATIONS: &[&[&str]] =
+    &[&["snip-core", "snip-video"], &["snip-ui"], &["snip-update"]];
 
 /// The installer's release flags (`installer/build.ps1`): the C runtime linked in, local
 /// paths remapped, line-table debug info kept for the PDBs, deterministic link. Keep the two
@@ -155,6 +156,9 @@ pub fn build_shipped(cargo: &OsString, root: &Path, hooks: bool) -> Result<PathB
     let dir_arg = dir.to_string_lossy().into_owned();
     let flags = shipped_rustflags(root, &cargo_home(), &sysroot(root)?);
     for packages in SHIPPED_INVOCATIONS {
+        if hooks && packages.contains(&"snip-update") {
+            continue; // The offline test harness never starts or needs an updater.
+        }
         let args = release_args(&dir_arg, packages, hooks);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         run_build(cargo, root, &args, Some(&flags))?;
@@ -353,7 +357,10 @@ mod tests {
         );
         let mut built: Vec<&str> = SHIPPED_INVOCATIONS.concat();
         built.sort_unstable();
-        assert_eq!(built, SHIPPED, "every program built once");
+        let mut expected = SHIPPED.to_vec();
+        expected.push("snip-update");
+        expected.sort_unstable();
+        assert_eq!(built, expected, "every program built once");
         // As the installer builds them: no test hooks.
         assert_eq!(
             release_args("t", SHIPPED_INVOCATIONS[0], false),

@@ -102,7 +102,7 @@ jobs:
 
       # The shipped programs' code without the tests' `test-hooks` feature.
       - name: cargo clippy (shipped programs)
-        run: cargo clippy -p snip-core -p snip-ui -p snip-video --locked -- -D warnings
+        run: cargo clippy -p snip-core -p snip-ui -p snip-video -p snip-update --locked -- -D warnings
 
       # Every dependency's licence is on the permissive list in xtask/src/licences.rs.
       - name: cargo xtask licences
@@ -302,7 +302,7 @@ jobs:
           Set-Content -LiteralPath $foreign -Value 'another program''s file'
 
           Invoke-Program $setup.FullName @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/CLOSEAPPLICATIONS') 60
-          foreach ($file in @('facet.exe', 'facet-ui.exe', 'facet-video.exe', 'THIRD-PARTY.txt', 'LICENSE-MIT', 'LICENSE-APACHE', 'unins000.exe')) {
+          foreach ($file in @('facet.exe', 'facet-ui.exe', 'facet-video.exe', 'facet-update.exe', 'THIRD-PARTY.txt', 'LICENSE-MIT', 'LICENSE-APACHE', 'unins000.exe')) {
             $path = Join-Path $appDir $file
             if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
               throw "Installed file missing: $path"

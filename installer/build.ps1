@@ -3,11 +3,11 @@
     Builds Facet's installer: target\installer\facet-setup-<version>.exe.
 
 .DESCRIPTION
-    Runs `cargo xtask check`, builds facet.exe, facet-ui.exe and facet-video.exe in release
+    Runs `cargo xtask check`, builds Facet's four programs in release
     mode with the C runtime linked in, writes THIRD-PARTY.txt (the list of `cargo tree` and
     the licence texts from the crates' downloaded sources), and compiles installer\snip.iss with Inno Setup 6.
 
-    Everything it writes stays under the repository's target folder: the release build in
+    Uses CARGO_TARGET_DIR or the repository's target folder: the release build in
     target\crt-static, the installer's files in target\installer\files, the setup program in
     target\installer. The version is snip-core's, from Cargo.toml.
 
@@ -107,14 +107,15 @@ function Invoke-Cargo {
     }
 }
 
-# The crates whose programs ship: Core, the windows helper and the recording helper.
+# All installed programs, including the optional online helper.
 $programs = @(
     @{ Crate = 'snip-core'; Exe = 'facet.exe' },
     @{ Crate = 'snip-ui'; Exe = 'facet-ui.exe' },
-    @{ Crate = 'snip-video'; Exe = 'facet-video.exe' }
+    @{ Crate = 'snip-video'; Exe = 'facet-video.exe' },
+    @{ Crate = 'snip-update'; Exe = 'facet-update.exe' }
 )
 # How they are built: GPUI's windows helper on its own (see the release build below).
-$invocations = @(@('snip-core', 'snip-video'), @('snip-ui'))
+$invocations = @(@('snip-core', 'snip-video'), @('snip-ui'), @('snip-update'))
 
 function Build-Programs {
     Write-Host '== release build (C runtime linked in, reproducible, split PDBs)'
@@ -146,10 +147,10 @@ function Build-Programs {
         $env:CARGO_ENCODED_RUSTFLAGS = $null
         $env:RUSTFLAGS = $rustFlags -join ' '
     }
-    # Two invocations sharing the target folder: cargo unifies features across the packages
+    # Separate invocations sharing the target folder: cargo unifies features across the packages
     # of one invocation, so building facet-ui.exe with the others would compile GPUI's
     # features of shared crates (serde_json's preserve_order, ...) into facet.exe and
-    # facet-video.exe. Core and the recording helper link no GPUI and build together.
+    # facet-video.exe. Likewise keep WinHTTP exclusive to the updater.
     foreach ($group in $invocations) {
         $build = @('build', '--release', '--locked', '--target-dir', $releaseDir)
         foreach ($crate in $group) { $build += @('-p', $crate) }
@@ -331,9 +332,14 @@ try {
     }
 
     if ($compileOnly) {
-        $index = if ($CiStage -eq 'CoreVideo') { 0 } else { 1 }
-        $invocations = ,$invocations[$index]
-        $programs = @($programs | Where-Object { $_.Crate -in $invocations[0] })
+        if ($CiStage -eq 'CoreVideo') {
+            $invocations = $invocations[0,2]
+            $programs = @($programs | Where-Object { $_.Crate -ne 'snip-ui' })
+        }
+        else {
+            $invocations = ,$invocations[1]
+            $programs = @($programs | Where-Object { $_.Crate -eq 'snip-ui' })
+        }
     }
 
     if ($CiStage -ne 'Package') {
@@ -348,7 +354,7 @@ try {
     foreach ($p in $programs) {
         $source = $exeDir
         if ($CiStage -eq 'Package') {
-            $groupName = if ($p.Crate -in $invocations[0]) { 'CoreVideo' } else { 'UI' }
+            $groupName = if ($p.Crate -eq 'snip-ui') { 'UI' } else { 'CoreVideo' }
             $source = Join-Path $env:RUNNER_TEMP "programs\$groupName"
         }
         Copy-Item -LiteralPath (Join-Path $source $p.Exe) -Destination $filesDir

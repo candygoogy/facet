@@ -64,7 +64,7 @@ fn imports(bytes: &[u8]) -> Option<Vec<&str>> {
     let sections = pe.get(end..end + 40 * word(pe, 6)?)?;
     // Relative virtual address to bytes in that section on disk.
     let resolve = |rva: usize| {
-        sections.chunks_exact(40).find_map(|s| {
+        sections.as_chunks::<40>().0.iter().find_map(|s| {
             let offset = rva.checked_sub(dword(s, 12)?)?;
             let start = dword(s, 20)?;
             let raw = dword(s, 16)?;
