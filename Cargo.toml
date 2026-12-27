@@ -65,12 +65,10 @@ opt-level = "s"
 opt-level = "s"
 [profile.release.package.icu_segmenter]
 opt-level = "s"
-# Linked into facet-ui.exe only (GPUI's image loading, action schemas, URLs) and never run
-# there: snip-ui shows no raster image and asks for no schema. Smallest code; never list a
-# crate facet.exe or facet-video.exe runs (png, gif, flate2, miniz_oxide, zlib-rs ...), nor
-# one GPUI runs as it draws. rayon-core comes in through exr and through rayon, which
-# gpui-pre-sum-tree and image link for their `par_*` calls; GPUI 0.3.15 makes none of them,
-# so no rayon pool ever starts. Check that again before a GPUI update.
+# Only facet-ui.exe depends on these image loaders, action schemas and URL tools.
+# Keep crates run by facet.exe, facet-video.exe or facet-update.exe at 3, along with
+# GPUI's per-frame code. This includes rayon-core because facet.exe's text worker
+# runs RTen models on a Rayon thread pool.
 [profile.release.package.zune-jpeg]
 opt-level = "z"
 [profile.release.package.zune-inflate]
@@ -88,8 +86,6 @@ opt-level = "z"
 [profile.release.package.idna]
 opt-level = "z"
 [profile.release.package.schemars]
-opt-level = "z"
-[profile.release.package.rayon-core]
 opt-level = "z"
 # Further facet-ui.exe-only dead or cold dependencies (verified absent from facet.exe and
 # facet-video.exe): unused raster/ICC codecs (`image`/`moxcms`), SVG font/text shaping
