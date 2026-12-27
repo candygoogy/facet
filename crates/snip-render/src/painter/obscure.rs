@@ -29,6 +29,8 @@
 //! Intermediate results are 16-bit floating point, so a corner block cut down to one pixel
 //! keeps its colour through the division.
 
+use std::collections::VecDeque;
+
 use snip_draw::{
     Blur, BlurLook, blur_block, blur_block_sigma, blur_feather, blur_margin_blocks, blur_reach,
     pixel_block,
@@ -133,7 +135,9 @@ pub(crate) struct Scratch {
     /// Reusable brushes and fill geometry for [`Painter::feather_band`].
     feather: Option<FeatherRes>,
     /// Blur results kept between frames, most recently used last ([`Painter::keep_blur`]).
-    results: Vec<Kept>,
+    results: VecDeque<Kept>,
+    /// Allocated pixels of the result bitmaps, including any unused space.
+    result_pixels: u64,
     /// Block means of the pictures blurs lie on, most recently used last.
     means: Vec<Means>,
     /// How many blur results were made: for tests that check they are kept.
@@ -250,6 +254,7 @@ impl Scratch {
         self.free.clear();
         self.horiz_f16 = None;
         self.results.clear();
+        self.result_pixels = 0;
         self.means.clear();
     }
 
@@ -362,6 +367,12 @@ pub(crate) fn pieces(paints: Rect, need: Rect) -> Vec<(Rect, Rect)> {
 }
 
 impl Obscured {
+    fn bitmap_pixels(&self) -> u64 {
+        // SAFETY: a plain query on a live bitmap.
+        let s = unsafe { self.bitmap.GetPixelSize() };
+        u64::from(s.width) * u64::from(s.height)
+    }
+
     /// This result as the piece drawing `cut` ([`pieces`]).
     pub(crate) fn cut_to(mut self, cut: Option<Rect>) -> Obscured {
         self.cut = cut;
@@ -1846,10 +1857,12 @@ impl Painter<'_> {
         let i = results.iter().position(|k| {
             k.key == key && k.under.as_ref() == under && k.result.shown.intersect(&out) == Some(out)
         })?;
-        let kept = results.remove(i);
+        // Repainting in the same order usually finds the oldest result. Move it
+        // to the back without shifting every other bitmap on each hit.
+        let kept = results.remove(i)?;
         let mut found = kept.result.clone();
         found.shown = out;
-        results.push(kept);
+        results.push_back(kept);
         Some(found)
     }
 
@@ -1857,26 +1870,34 @@ impl Painter<'_> {
     /// older result of the same key; the least recently used go past [`KEEP_RESULTS`] or
     /// [`KEEP_RESULT_PIXELS`] (their bitmaps back to the scratch bitmaps).
     pub(crate) fn keep_blur(&mut self, key: u64, under: Option<ID2D1Bitmap1>, result: Obscured) {
-        let results = &mut self.target.res.scratch.results;
-        let mut gone: [Option<Kept>; 1] = [None];
-        if let Some(i) = results.iter().position(|k| k.key == key) {
-            gone[0] = Some(results.remove(i));
+        let scratch = &mut self.target.res.scratch;
+        if let Some(i) = scratch.results.iter().position(|k| k.key == key)
+            && let Some(old) = scratch.results.remove(i)
+        {
+            // With just one blur, a larger view replaces the entire cache.
+            if scratch.results.is_empty() {
+                scratch.result_pixels = 0;
+            } else {
+                scratch.result_pixels -= old.result.bitmap_pixels();
+            }
+            old.result.release(self);
         }
-        results.push(Kept { key, under, result });
-        let area = |k: &Kept| {
-            // SAFETY: a plain query on a live bitmap.
-            let s = unsafe { k.result.bitmap.GetPixelSize() };
-            u64::from(s.width) * u64::from(s.height)
-        };
-        let mut held: u64 = results.iter().map(area).sum();
-        let mut old = Vec::new();
-        while results.len() > 1 && (results.len() > KEEP_RESULTS || held > KEEP_RESULT_PIXELS) {
-            let k = results.remove(0);
-            held -= area(&k);
-            old.push(k);
-        }
-        for k in gone.into_iter().flatten().chain(old) {
-            k.result.release(self);
+        let scratch = &mut self.target.res.scratch;
+        scratch.result_pixels += result.bitmap_pixels();
+        scratch.results.push_back(Kept { key, under, result });
+        loop {
+            let scratch = &mut self.target.res.scratch;
+            if scratch.results.len() <= 1
+                || (scratch.results.len() <= KEEP_RESULTS
+                    && scratch.result_pixels <= KEEP_RESULT_PIXELS)
+            {
+                break;
+            }
+            let Some(old) = scratch.results.pop_front() else {
+                break;
+            };
+            scratch.result_pixels -= old.result.bitmap_pixels();
+            old.result.release(self);
         }
     }
 
@@ -2141,6 +2162,53 @@ mod tests {
             right,
             bottom,
         }
+    }
+
+    #[test]
+    fn blur_hits_replacements_and_trim_keep_the_pixel_budget() {
+        let renderer = crate::Renderer::new(crate::Backend::Software).unwrap();
+        let mut target = renderer.offscreen(Size { w: 8, h: 8 }).unwrap();
+        let mut p = target.begin().unwrap();
+        let out = r(0, 0, 1, 1);
+        let small = Obscured {
+            bitmap: p.new_scratch(out.size()).unwrap(),
+            used: out.size(),
+            dest: out,
+            shown: out,
+            blocks: false,
+            feather: None,
+            cut: None,
+        };
+        let wide = Obscured {
+            bitmap: p.new_scratch(Size { w: STEP + 1, h: 1 }).unwrap(),
+            ..small.clone()
+        };
+        // No drawing into these bitmaps, so they can stand for many allocations.
+        p.keep_blur(0, None, small.clone());
+        p.keep_blur(0, None, wide.clone());
+        assert_eq!(p.target.res.scratch.result_pixels, wide.bitmap_pixels());
+        let n = (KEEP_RESULT_PIXELS / small.bitmap_pixels()).min(KEEP_RESULTS as u64);
+        for key in 0..n {
+            p.keep_blur(key, None, small.clone());
+        }
+        assert!(p.kept_blur(0, None, out).is_some());
+        p.keep_blur(n, None, small);
+        assert!(p.kept_blur(1, None, out).is_none());
+        assert!(p.kept_blur(0, None, out).is_some());
+        p.keep_blur(0, None, wide);
+        let scratch = &mut p.target.res.scratch;
+        assert_eq!(scratch.results.iter().filter(|k| k.key == 0).count(), 1);
+        let pixels: u64 = scratch
+            .results
+            .iter()
+            .map(|k| k.result.bitmap_pixels())
+            .sum();
+        assert_eq!(scratch.result_pixels, pixels);
+        assert!(pixels <= KEEP_RESULT_PIXELS && scratch.results.len() <= KEEP_RESULTS);
+        scratch.trim();
+        assert!(scratch.results.is_empty());
+        assert_eq!(scratch.result_pixels, 0);
+        p.finish().unwrap();
     }
 
     fn b(look: BlurLook, strength: u8) -> Blur {
