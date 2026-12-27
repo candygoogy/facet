@@ -12,11 +12,12 @@ use std::time::Duration;
 use gpui::{Entity, TestAppContext, VisualTestContext, px, size};
 use snip_ipc::{IpcError, Reply, Request};
 use snip_settings::Online;
-use snip_ui::Page;
 use snip_ui::client::{CoreLink, SettingsStore};
 use snip_ui::home::{self, Home};
+use snip_ui::main_window::{MainWindow, View};
 use snip_ui::settings::{SettingsWindow, setting_selector};
 use snip_ui::updates::{self, Consent, Failed, Helper, Now, Running};
+use snip_ui::{Open, Page};
 use snip_update::{Failure, Job, State};
 
 use crate::common::{self, Quiet, Scratch, click, draw, leak, read, status};
@@ -323,62 +324,134 @@ fn the_question_waits_until_nothing_else_needs_saying(cx: &mut TestAppContext) {
     }
 }
 
-/// Left alone, the question stays in its window and never comes again: seen, the settings
-/// say off. Closed at a glance, it was not seen.
+/// Only an answer is an answer: leaving the question open for any time and closing the
+/// window writes nothing, and a second window still asks.
 #[gpui::test]
-fn the_question_is_asked_once(cx: &mut TestAppContext) {
-    let (updater, _dir, path) = world(cx, "once", None);
+fn the_question_waits_for_an_answer(cx: &mut TestAppContext) {
+    let (updater, _dir, path) = world(cx, "waits", None);
     {
         let (_, cx) = open_home(cx, &path, READY);
-        pass(cx, home::QUESTION_SEEN - Duration::from_secs(1));
+        assert!(there(cx, home::ONLINE_SELECTOR));
+        pass(cx, Duration::from_secs(60));
+        assert!(there(cx, home::ONLINE_SELECTOR), "stays after any time");
         assert_eq!(read(&path).general.online, Online::Ask);
-        cx.update(|window, _| window.remove_window());
-        cx.run_until_parked();
-    }
-    {
-        let (_, cx) = open_home(cx, &path, READY);
-        pass(cx, home::QUESTION_SEEN + MOMENT);
-        assert_eq!(read(&path).general.online, Online::Off);
-        assert!(there(cx, home::ONLINE_SELECTOR), "it can still be answered");
         cx.deactivate_window();
         cx.update(|window, _| window.activate_window());
-        pass(cx, MOMENT);
+        pass(cx, Duration::from_secs(10));
         assert!(
             there(cx, home::ONLINE_SELECTOR),
             "nor does a look away end it"
         );
+        cx.update(|window, _| window.remove_window());
+        cx.run_until_parked();
+        assert_eq!(
+            read(&path).general.online,
+            Online::Ask,
+            "closing writes nothing"
+        );
     }
     let (_, cx) = open_home(cx, &path, READY);
-    assert!(!there(cx, home::ONLINE_SELECTOR));
+    assert!(
+        there(cx, home::ONLINE_SELECTOR),
+        "still there in a second window"
+    );
+    pass(cx, Duration::from_secs(60));
+    assert!(there(cx, home::ONLINE_SELECTOR));
+    assert_eq!(read(&path).general.online, Online::Ask);
     assert!(updater.started().is_empty());
 }
 
 /// Allow turns the switch on, and the first look follows once the window has stayed in
-/// front; No thanks is final. Both are the answer whatever the count of the question wrote.
+/// front; No thanks leaves it off. Both end the question for good.
 #[gpui::test]
 fn the_answers_reach_the_settings_and_the_updater(cx: &mut TestAppContext) {
-    for (answer, seen, online) in [
-        (home::BAR_FIRST_SELECTOR, false, Online::On),
-        (home::BAR_FIRST_SELECTOR, true, Online::On),
-        (home::BAR_SECOND_SELECTOR, false, Online::Off),
+    for (answer, online) in [
+        (home::BAR_FIRST_SELECTOR, Online::On),
+        (home::BAR_SECOND_SELECTOR, Online::Off),
     ] {
-        let (updater, _dir, path) = world(cx, &format!("answer-{online:?}-{seen}"), None);
-        let (_, cx) = open_home(cx, &path, READY);
-        if seen {
-            pass(cx, home::QUESTION_SEEN + MOMENT);
+        let (updater, _dir, path) = world(cx, &format!("answer-{online:?}"), None);
+        {
+            let (_, cx) = open_home(cx, &path, READY);
+            assert!(there(cx, home::ONLINE_SELECTOR));
+            click(cx, answer);
+            pass(cx, MOMENT);
+            assert!(!there(cx, home::ONLINE_SELECTOR));
+            assert_eq!(read(&path).general.online, online);
+            assert!(updater.started().is_empty(), "not at once");
+            pass(cx, updates::QUIET);
+            let looks: &[&str] = if online == Online::On {
+                &["daily"]
+            } else {
+                &[]
+            };
+            assert_eq!(updater.started(), looks);
+            cx.update(|window, _| window.remove_window());
+            cx.run_until_parked();
         }
-        click(cx, answer);
-        pass(cx, MOMENT);
-        assert!(!there(cx, home::ONLINE_SELECTOR));
-        assert_eq!(read(&path).general.online, online);
-        assert!(updater.started().is_empty(), "not at once");
-        pass(cx, updates::QUIET);
-        let looks: &[&str] = if online == Online::On {
-            &["daily"]
-        } else {
-            &[]
-        };
-        assert_eq!(updater.started(), looks);
+        let (_, cx) = open_home(cx, &path, READY);
+        assert!(!there(cx, home::ONLINE_SELECTOR), "gone for good");
+    }
+}
+
+/// Using the switch in Settings > About answers the question too, whether left on or turned
+/// back off, in the same window and in a later one.
+#[gpui::test]
+fn the_settings_switch_answers_the_question(cx: &mut TestAppContext) {
+    for (clicks, expected) in [(1, Online::On), (2, Online::Off)] {
+        let (updater, _dir, path) = world(cx, &format!("question-switch-{expected:?}"), None);
+        {
+            let first = store(&path);
+            let load = path.clone();
+            let (main, cx) = cx.add_window_view(move |window, cx| {
+                MainWindow::new(
+                    Arc::new(READY),
+                    first,
+                    move || store(&load),
+                    Open::Home,
+                    window,
+                    cx,
+                )
+            });
+            cx.update(|_, cx| cx.set_reduce_motion(true));
+            cx.update(|window, _| window.activate_window());
+            cx.simulate_resize(View::Home.design_size());
+            draw(cx);
+            draw(cx);
+            assert!(there(cx, home::ONLINE_SELECTOR), "asked before switch");
+
+            cx.update(|window, cx| {
+                main.update(cx, |m, cx| {
+                    m.go(Open::Settings(Some(Page::About)), window, cx);
+                });
+            });
+            cx.simulate_resize(View::Settings.design_size());
+            draw(cx);
+            draw(cx);
+            for _ in 0..clicks {
+                click(cx, setting_selector(SWITCH));
+                pass(cx, MOMENT);
+            }
+            assert_eq!(read(&path).general.online, expected);
+
+            cx.update(|window, cx| main.update(cx, |m, cx| m.show(View::Home, window, cx)));
+            cx.simulate_resize(View::Home.design_size());
+            draw(cx);
+            draw(cx);
+            assert!(
+                !there(cx, home::ONLINE_SELECTOR),
+                "gone on return to Home ({expected:?})"
+            );
+            cx.update(|window, _| window.remove_window());
+            cx.run_until_parked();
+        }
+        let (_, cx) = open_home(cx, &path, READY);
+        assert!(
+            !there(cx, home::ONLINE_SELECTOR),
+            "gone in a second window ({expected:?})"
+        );
+        if expected == Online::Off {
+            assert!(updater.started().is_empty());
+        }
     }
 }
 

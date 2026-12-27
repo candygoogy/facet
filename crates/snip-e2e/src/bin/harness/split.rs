@@ -507,11 +507,12 @@ pub(crate) fn split(args: &Args) -> Result<bool, String> {
 /// Ctrl to look closer" hint, which its first three openings show near the selection.
 fn write_settings(ctx: &Ctx, zones_light: &str) -> Result<(), String> {
     let text = format!(
-        "[general]\nstart_at_sign_in = false\n\
+        "{}\
          [shortcuts]\ntake_print_screen = false\ntake_record_key = false\n\
          [screenshots]\nmode = \"rectangle\"\nquick_markup = true\nauto_save = false\n\
          folder = '{}'\npreview_seconds = 4\nsound = false\nstart_tool = \"select\"\n\
          zones_light = \"{zones_light}\"\nmagnifier_hint_shown = 3\n",
+        snip_e2e::TEST_GENERAL_SETTINGS,
         ctx.shots.display()
     );
     ctx.apply_settings(text)

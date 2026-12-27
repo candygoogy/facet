@@ -19,6 +19,12 @@ pub mod sys;
 pub mod text_patch;
 pub mod video_pattern;
 
+/// The `[general]` header every demo, smooth, e2e, bench and soak run starts its
+/// `settings.toml` with: never added to Windows start-up, and `online = "off"` so the
+/// first-open question stays out of recordings, pictures and measurements and no run can
+/// start the updater.
+pub const TEST_GENERAL_SETTINGS: &str = "[general]\nstart_at_sign_in = false\nonline = \"off\"\n";
+
 /// The folder for measurement reports written without `--out`: `SNIP_RESULTS_DIR` when it
 /// is set, otherwise the workspace's `target\results`.
 pub fn results_dir() -> std::path::PathBuf {
@@ -400,6 +406,14 @@ mod tests {
         // 2024-02-29 (a leap day), Unix 1709164800.
         let leap = (1_709_164_800 + 11_644_473_600) * 10_000_000;
         assert_eq!(filetime_utc(leap), "2024-02-29T00:00:00Z");
+    }
+
+    #[test]
+    fn test_general_settings_keeps_online_and_sign_in_off() {
+        let parsed = snip_settings::read(TEST_GENERAL_SETTINGS).unwrap();
+        assert!(parsed.wrong.is_empty(), "{:?}", parsed.wrong);
+        assert!(!parsed.settings.general.start_at_sign_in);
+        assert_eq!(parsed.settings.general.online, snip_settings::Online::Off);
     }
 
     #[test]

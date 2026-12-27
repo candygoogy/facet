@@ -266,7 +266,7 @@ pub fn settings_toml(shots: &std::path::Path, recordings: &std::path::Path, take
     let quick_markup = take != Take::Zones;
     let zones = if take == Take::Zones { "parts" } else { "off" };
     format!(
-        "[general]\nstart_at_sign_in = false\n\
+        "{}\
          [shortcuts]\ntake_print_screen = false\nprint_screen_full_screen = false\n\
          take_screenshot_key = true\ntake_record_key = true\n\
          take_text_key = true\ntake_picker_key = true\n\
@@ -278,6 +278,7 @@ pub fn settings_toml(shots: &std::path::Path, recordings: &std::path::Path, take
          [recording]\nenabled = true\nfps = 60\nsystem_sound = false\nmicrophone = false\n\
          pointer = true\ncountdown = false\nfolder = '{}'\nafter_stop = \"review\"\n\
          [text]\nenabled = true\nextractor_auto_copy = true\n",
+        crate::TEST_GENERAL_SETTINGS,
         shots.display(),
         recordings.display()
     )
@@ -403,6 +404,7 @@ mod tests {
             toml::from_str::<snip_settings::Settings>(&t).unwrap()
         };
         let parsed = settings(Take::Hero);
+        assert_eq!(parsed.general.online, snip_settings::Online::Off);
         assert!(parsed.shortcuts.take_screenshot_key && parsed.screenshots.quick_markup);
         assert!(!parsed.recording.countdown);
         assert!(!parsed.recording.microphone);

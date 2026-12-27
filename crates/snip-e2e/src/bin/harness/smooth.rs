@@ -860,11 +860,12 @@ fn write_settings(ctx: &Ctx, mode: Mode, zones_light: &str) -> Result<(), String
     // Each capture starts with Select: the tool one scenario chose (the pen) would carry
     // into the next, whose click on it would then open its flyout instead.
     let text = format!(
-        "[general]\nstart_at_sign_in = false\n\
+        "{}\
          [shortcuts]\ntake_print_screen = false\ntake_record_key = false\n\
          [screenshots]\nmode = \"{mode}\"\nquick_markup = true\nauto_save = false\n\
          folder = '{}'\npreview_seconds = 4\nsound = false\nstart_tool = \"select\"\n\
          zones_light = \"{zones_light}\"\n",
+        snip_e2e::TEST_GENERAL_SETTINGS,
         ctx.shots.display()
     );
     ctx.apply_settings(text)

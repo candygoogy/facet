@@ -582,13 +582,14 @@ impl Ctx {
         // Only a recording case takes Win+Shift+R; the others leave it to Windows.
         let record_key = recording.is_some();
         let mut text = format!(
-            "[general]\nstart_at_sign_in = false\n\
+            "{}\
              [shortcuts]\ntake_print_screen = {print_screen}\n\
              print_screen_full_screen = {print_screen}\ntake_record_key = {record_key}\n\
              [screenshots]\nmode = \"{mode}\"\nquick_markup = {quick_markup}\n\
              auto_save = {auto_save}\n\
              folder = '{}'\npreview_seconds = 1\nsound = false\n\
              start_tool = \"select\"\n",
+            snip_e2e::TEST_GENERAL_SETTINGS,
             self.shots.display()
         );
         if let Some(r) = recording {
