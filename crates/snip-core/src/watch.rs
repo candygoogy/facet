@@ -24,22 +24,20 @@ const SETTLE: Duration = Duration::from_millis(100);
 pub(crate) struct Seen {
     order: u64,
     write_gen: u64,
-    holds: Result<String, ErrorKind>,
+    holds: Result<Arc<str>, ErrorKind>,
 }
 
 impl Seen {
-    /// Once the notification is armed, parse exactly the bytes the watcher remembers.
-    pub(crate) fn at_start(file: &Path) -> (Self, Option<snip_settings::Reading>) {
+    /// Once the notification is armed, give Core exactly the bytes the watcher remembers.
+    pub(crate) fn at_start(file: &Path) -> (Self, Option<Arc<str>>) {
         let seen = Self {
             order: 0,
             write_gen: 0,
-            holds: std::fs::read_to_string(file).map_err(|e| e.kind()),
+            holds: std::fs::read_to_string(file)
+                .map(Arc::from)
+                .map_err(|e| e.kind()),
         };
-        let read = seen
-            .holds
-            .as_deref()
-            .ok()
-            .and_then(|text| snip_settings::read(text).ok());
+        let read = seen.holds.as_ref().ok().cloned();
         (seen, read)
     }
 
@@ -49,7 +47,7 @@ impl Seen {
         &mut self,
         order: u64,
         write_gen: u64,
-        read: &io::Result<String>,
+        read: &io::Result<Arc<str>>,
     ) -> bool {
         if self.order.wrapping_add(1) != order || self.write_gen != write_gen {
             return false;
@@ -66,7 +64,7 @@ impl Seen {
     }
 
     /// Commit only the read the reloader returns, never a discarded retry.
-    pub(crate) fn remember(&mut self, order: u64, write_gen: u64, read: io::Result<String>) {
+    pub(crate) fn remember(&mut self, order: u64, write_gen: u64, read: io::Result<Arc<str>>) {
         self.order = order;
         self.write_gen = write_gen;
         self.holds = read.map_err(|e| e.kind());
@@ -89,7 +87,7 @@ impl SettingsWatcher {
     pub fn start(
         file: &Path,
         on_change: impl Fn(&AtomicBool, &mut Seen) + Send + 'static,
-    ) -> Option<(SettingsWatcher, Option<snip_settings::Reading>)> {
+    ) -> Option<(SettingsWatcher, Option<Arc<str>>)> {
         let name: Vec<u16> = file
             .parent()?
             .as_os_str()
@@ -231,9 +229,15 @@ mod tests {
         // A first-run page finishes between Core's first read and watch registration.
         std::fs::write(&file, B).unwrap();
         let (mut seen, read) = Seen::at_start(&file);
-        assert!(read.unwrap().settings.general.paused);
+        assert!(
+            snip_settings::read(&read.unwrap())
+                .unwrap()
+                .settings
+                .general
+                .paused
+        );
         std::fs::write(&file, A).unwrap();
-        let changed = !seen.unchanged(1, 0, &std::fs::read_to_string(&file));
+        let changed = !seen.unchanged(1, 0, &std::fs::read_to_string(&file).map(Arc::from));
         std::fs::remove_file(file).unwrap();
         assert!(changed, "Core parsed B but the watcher still remembers A");
     }
@@ -251,7 +255,7 @@ mod tests {
         std::fs::write(&file, "a").expect("seed");
         let (mut seen, _) = Seen::at_start(&file);
         let mut changed = || {
-            let read = std::fs::read_to_string(&file);
+            let read = std::fs::read_to_string(&file).map(Arc::from);
             let order = seen.order + 1;
             let different = !seen.unchanged(order, 0, &read);
             if different {

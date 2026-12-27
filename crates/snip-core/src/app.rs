@@ -663,7 +663,7 @@ pub(crate) struct SettingsLook {
 }
 
 enum SettingsFound {
-    Good(Box<SettingsRead>),
+    Good(Box<SettingsRead>, Arc<str>),
     /// There is no file.
     Missing,
     /// It is there, or may be, and cannot be read or is no settings file.
@@ -701,7 +701,7 @@ impl SettingsReloader {
                 warn!("settings: still waiting for pending writes before reload");
                 continue;
             }
-            let read = std::fs::read_to_string(&self.path);
+            let read = std::fs::read_to_string(&self.path).map(Arc::<str>::from);
             if let Some((_, seen)) = &mut watching
                 && self.write_gen.load(Ordering::Acquire) == write_gen
                 && seen.unchanged(order, write_gen, &read)
@@ -717,7 +717,7 @@ impl SettingsReloader {
                             gen_tries += 1;
                             continue;
                         }
-                        SettingsFound::Good(Box::new(reading))
+                        SettingsFound::Good(Box::new(reading), Arc::clone(text))
                     }
                     Err(e) => {
                         warn!(
@@ -2576,7 +2576,9 @@ pub struct App {
     settings_failing: bool,
     /// The user was told so, until a good read.
     unreadable_told: bool,
-    /// The user was told that a choice could not be saved, until a good read.
+    /// Remember the text actually applied, including pipe reads and retries.
+    settings_text: Arc<str>,
+    /// The user was told that a choice could not be saved, until the text changes.
     not_saved_told: bool,
     /// Pause or Resume was chosen while it could not be read.
     pause_chosen: bool,
@@ -2854,9 +2856,7 @@ impl App {
             Some((watcher, read)) => (Some(watcher), read),
             None => {
                 warn!("settings: the folder cannot be watched; changes need a restart");
-                let read = std::fs::read_to_string(&settings_path)
-                    .ok()
-                    .and_then(|text| snip_settings::read(&text).ok());
+                let read = std::fs::read_to_string(&settings_path).ok().map(Arc::from);
                 (None, read)
             }
         };
@@ -2939,6 +2939,7 @@ impl App {
             tool_said: (last_tool, None),
             settings_failing: false,
             unreadable_told: false,
+            settings_text: Arc::default(),
             not_saved_told: false,
             pause_chosen: false,
             wrong_told: Vec::new(),
@@ -3002,8 +3003,10 @@ impl App {
         app.sync_tray();
         // Pick up writes between settings_at_start and watch registration. Keep the
         // first reading on error, just as when the watch could not be started.
-        if let Some(read) = reread {
-            app.apply_reading(read);
+        if let Some(text) = reread
+            && let Ok(read) = snip_settings::read(&text)
+        {
+            app.apply_reading(read, text);
         }
         let t = Instant::now();
         app.prepare_transients();
@@ -8737,7 +8740,7 @@ impl App {
     /// [`App::apply_reloaded_settings`] for the pipe, whose `Ok` means applied: false, with
     /// nothing done, when Core wrote a setting after `loaded` was read (read it again).
     pub(crate) fn apply_current_settings(&mut self, look: SettingsLook) -> bool {
-        if matches!(look.found, SettingsFound::Good(_))
+        if matches!(look.found, SettingsFound::Good(..))
             && look.write_gen != self.settings_write_gen.load(Ordering::Acquire)
         {
             return false;
@@ -8775,7 +8778,7 @@ impl App {
         self.settings_look = look.order;
         self.settings_retries = 0;
         match look.found {
-            SettingsFound::Good(_)
+            SettingsFound::Good(..)
                 if look.write_gen != self.settings_write_gen.load(Ordering::Acquire) =>
             {
                 if !self.settings_reload_pending {
@@ -8783,10 +8786,10 @@ impl App {
                         self.read_settings_off_thread(Event::SettingsLoaded);
                 }
             }
-            SettingsFound::Good(new) => self.apply_reading(*new),
+            SettingsFound::Good(new, text) => self.apply_reading(*new, text),
             // The broken file was taken away: as with no file from the start.
             SettingsFound::Missing if self.settings_unreadable => {
-                self.apply_reading(SettingsRead::default());
+                self.apply_reading(SettingsRead::default(), Arc::default());
             }
             SettingsFound::Missing => {}
             SettingsFound::Failed => self.settings_failed(),
@@ -8842,8 +8845,8 @@ impl App {
         // Core's own choices still on their way would read back as undone.
         self.settings_writer.flush();
         let order = self.settings_looks.fetch_add(1, Ordering::AcqRel);
-        let new = match std::fs::read_to_string(&self.settings_path) {
-            Ok(text) => snip_settings::read(&text),
+        let text = match std::fs::read_to_string(&self.settings_path) {
+            Ok(text) => text,
             Err(e) => {
                 warn!("settings: cannot read the file ({e}); the last good settings stay");
                 if matches!(SettingsFound::error(&e), SettingsFound::Missing) {
@@ -8870,8 +8873,8 @@ impl App {
             }
         };
         self.settings_look = order;
-        match new {
-            Ok(new) => self.apply_reading(new),
+        match snip_settings::read(&text) {
+            Ok(new) => self.apply_reading(new, text.into()),
             Err(e) => {
                 warn!(
                     problem = settings_problem(&e),
@@ -8886,9 +8889,10 @@ impl App {
     /// use and named to the user once, a choice the file did not take kept
     /// ([`snip_settings::Writer::keeping`]). The first good file after one that could not be
     /// read at the start also brings what waited for it ([`App::apply_now`]).
-    fn apply_reading(&mut self, reading: SettingsRead) {
+    fn apply_reading(&mut self, reading: SettingsRead, text: Arc<str>) {
         self.unreadable_told = false;
-        self.not_saved_told = false;
+        self.not_saved_told = self.not_saved_told && self.settings_text == text;
+        self.settings_text = text;
         if std::mem::take(&mut self.settings_failing) {
             self.stop_settings_timer();
         }
@@ -8957,8 +8961,8 @@ impl App {
         }
     }
 
-    /// Tells the user that the settings file did not take a choice, once until it is read
-    /// again. The choice stays in use, and is not written any more: a later edit of the file
+    /// Tells the user that the settings file did not take a choice, once until it changes.
+    /// The choice stays in use, and is not written any more: a later edit of the file
     /// counts.
     fn tell_not_saved(&mut self) {
         if !std::mem::replace(&mut self.not_saved_told, true) {
@@ -15963,6 +15967,46 @@ enabled = false
     }
 
     #[test]
+    fn refused_choices_are_told_once_until_the_file_text_changes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch_dir("watch-refused");
+        let path = dir.join("settings.toml");
+        let original = "[general]\nfirst_run_done = true\n";
+        std::fs::write(&path, original).unwrap();
+        let mut app = headless_app(&dir);
+        drop(app.watcher.take());
+        let (mut seen, _) = Seen::at_start(&path);
+        let stop = AtomicBool::new(false);
+        let reloader = app.settings_reloader();
+        for round in 1..=2 {
+            // Share reads and writes but refuse the writer's rename.
+            let held = std::fs::File::options()
+                .read(true)
+                .share_mode(3)
+                .open(&path)
+                .unwrap();
+            for _ in 0..4 {
+                let choice = !app.settings.screenshots.picker_copy_on_click;
+                app.remember_copy_on_click(choice);
+                app.settings_writer.flush();
+                app.run_pending();
+                if let Some(look) = reloader.load(Some((&stop, &mut seen))) {
+                    app.apply_reloaded_settings(look);
+                }
+                assert_eq!(app.settings.screenshots.picker_copy_on_click, choice);
+            }
+            drop(held);
+            assert_eq!(app.toasts_said, vec![SETTINGS_NOT_SAVED; round]);
+            if round == 1 {
+                std::fs::write(&path, format!("{original}# edited\n")).unwrap();
+                app.apply_reloaded_settings(reloader.load(Some((&stop, &mut seen))).unwrap());
+            }
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_return_to_the_same_file_after_a_local_choice_counts() {
         let dir = scratch_dir("watch-local");
         let path = dir.join("settings.toml");
@@ -16015,7 +16059,7 @@ enabled = false
         };
         let stop = AtomicBool::new(false);
         let paused = |look: Option<SettingsLook>| {
-            let SettingsFound::Good(read) = look.expect("a new reading").found else {
+            let SettingsFound::Good(read, _) = look.expect("a new reading").found else {
                 panic!("expected valid settings");
             };
             read.settings.general.paused
@@ -16086,7 +16130,7 @@ enabled = false
             .unwrap()
             .expect("only a stop ends a look without an answer");
         assert_eq!(look.write_gen, 1);
-        let SettingsFound::Good(loaded) = look.found else {
+        let SettingsFound::Good(loaded, _) = look.found else {
             panic!("reloader must flush the queued write and read settings");
         };
         assert!(!loaded.settings.screenshots.copied_toast);
@@ -16100,7 +16144,7 @@ enabled = false
         SettingsLook {
             write_gen,
             order: app.settings_looks.fetch_add(1, Ordering::AcqRel),
-            found: SettingsFound::Good(Box::new(settings.into())),
+            found: SettingsFound::Good(Box::new(settings.into()), Arc::default()),
         }
     }
 
