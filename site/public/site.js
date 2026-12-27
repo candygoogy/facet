@@ -697,9 +697,11 @@ function parcelSlip(section) {
     const {word,inside} = hit(event);
     const extend = event.shiftKey && anchor >= 0;
     const from = extend ? anchor : word;
-    const tap = inside || extend ? [from,word] : [-1];
     const touch = event.pointerType === 'touch';
-    drag = {id:event.pointerId,anchor,focus,from,tap,x:event.clientX,y:event.clientY,tracking:inside && !touch};
+    const marked = word >= Math.min(anchor,focus) && word <= Math.max(anchor,focus);
+    // As in any text, a click only clears. A tap picks a word, and clears one already marked.
+    const tap = extend ? [from,word] : touch && inside && !marked ? [word] : [-1];
+    drag = {id:event.pointerId,anchor,focus,from,tap,x:event.clientX,y:event.clientY,tracking:false};
     slip.setPointerCapture(event.pointerId);
     // Wait for a tap or horizontal drag before changing anything on touch.
     if (!touch) select(...tap);
@@ -716,6 +718,10 @@ function parcelSlip(section) {
       select(drag.from,hit(event).word);
     }
     if (up) drag = null;
+  };
+  slip.ondblclick = event => {
+    const {word,inside} = hit(event);
+    if (inside) select(word);
   };
   slip.onlostpointercapture = slip.onpointercancel = event => {
     if (drag?.id !== event.pointerId) return;

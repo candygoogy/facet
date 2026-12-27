@@ -554,7 +554,7 @@ for (const engine of [chromium, firefox, webkit]) {
       const y = n => box.y + n * box.height / 520;
       for (const [top,bottom,...words] of ink) {
         for (const [i,[start,end]] of words.entries()) {
-          await page.mouse.click(x((start+end)/2),y((top+bottom)/2));
+          await page.mouse.dblclick(x((start+end)/2),y((top+bottom)/2));
           const marks = await slip.locator('.picked span').evaluateAll(rows =>
             rows.map(row => row.getBoundingClientRect()).filter(rect => rect.width).map(rect => rect.toJSON()));
           assert.equal(marks.length,1);
@@ -578,7 +578,8 @@ for (const engine of [chromium, firefox, webkit]) {
     const slip = page.locator('.extract');
     await slip.evaluate(el => el.scrollIntoView({block:'center',behavior:'instant'}));
     const box = await slip.boundingBox();
-    await page.mouse.click(box.x+box.width*.37,box.y+box.height*.65);
+    const code = [box.x+box.width*.37,box.y+box.height*.65];
+    await page.mouse.dblclick(...code);
     const copy = () => page.evaluate(() => {
       // Only a synthetic event. No access to the system clipboard.
       const event = new Event('copy', {bubbles:true,cancelable:true});
@@ -592,6 +593,11 @@ for (const engine of [chromium, firefox, webkit]) {
     assert.deepEqual(await slip.evaluate(el => [el.matches(':focus'),el.matches(':focus-visible')]),[true,false]);
     await slip.press('Shift+ArrowRight');
     assert.deepEqual(await copy(),[true,{'text/plain':'739 418'},'']);
+    // A click never leaves a word marked, on the selection or away from it.
+    for (const at of [code,[box.x+box.width*.28,box.y+box.height*.14]]) {
+      await page.mouse.click(...at);
+      assert.deepEqual(await copy(),[false,{},'']);
+    }
     // A drag in the margin stays on its line. A plain click there clears it.
     await page.mouse.move(box.x+box.width*.28,box.y+box.height*.14);
     await page.mouse.down();
@@ -637,6 +643,9 @@ for (const engine of [chromium, firefox, webkit]) {
         await inspectExample(page, '#text', check);
         const box = await slip.boundingBox();
         const point = (x,y) => [box.x+box.width*x,box.y+box.height*y];
+        // The code is marked when the page opens, and again after Select all below.
+        await page.touchscreen.tap(...point(.37,.65));
+        assert.equal(await text.textContent(),'');
         await page.touchscreen.tap(...point(.37,.65));
         assert.equal(await text.textContent(),'739');
         await check();

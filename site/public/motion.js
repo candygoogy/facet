@@ -803,7 +803,8 @@
   function scroll() {
     // How far the reader is through the intro, to find the same spot in a new layout.
     // Past the last stop, the stage scrolls away over the rest of its height.
-    const along = (scrollY-start)/distance;
+    // Rounding must not add up when the window is dragged through many sizes.
+    const along = ((positions.find(y => Math.abs(y-scrollY) <= 1) ?? scrollY)-start)/distance;
     if (!reduced.matches) place = scrollY >= end ? 0 : along <= 1 ? along :
       1+(scrollY-start-distance)/stage.offsetHeight;
     const value = reduced.matches ? 0 : sceneAt(clamp((scrollY-start)/distance)*scrollLength)/duration;
