@@ -7,6 +7,7 @@
   const story = document.querySelector('.story');
   const captions = [...story.querySelectorAll('article')];
   const steps = [...story.querySelectorAll('.steps a')];
+  const key = story.querySelector('.step-box'), outline = key.querySelector('path');
   const next = story.querySelector('.next');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   // Timings are distance along the scroll path. Give the panel a still
@@ -603,15 +604,31 @@
   const header = document.querySelector('header');
   const posters = ['shortcut','desk-board','desk-board','desk-map','map-selected','map-copied'];
   const widths = {shortcut:1612, 'desk-board':1088, 'desk-map':1590, 'map-selected':1690, 'map-copied':1690};
-  const fills = [];
   let positions, raises, dip, glide, lastFine = -Infinity;
   let scene, pending = false, lost = false, frame, lastTime, active = -1;
   let start, end, distance, target = 0, progress = 0, velocity = 0;
-  let offscreen = false;
+  let offscreen = false, trace;
 
+  // The box glides to the new number. Its outline runs off the way it is going, then draws
+  // itself again. A dash offset of 0 or any even number is the whole outline, an odd one none.
+  function moveKey(index) {
+    key.style.setProperty('--at',index);
+    if (active < 0) return;
+    const way = index > active ? -1 : 1;
+    const from = parseFloat(getComputedStyle(outline).strokeDashoffset) || 0;
+    const gone = way * (2*Math.floor((from*way+1)/2) + 1);
+    trace?.cancel();
+    if (reduced.matches) return;
+    trace = outline.animate([
+      {strokeDashoffset:from,easing:'cubic-bezier(.4,0,.8,.6)'},
+      {strokeDashoffset:gone,offset:.3,easing:'cubic-bezier(.3,.3,.2,1)'},
+      {strokeDashoffset:gone+way}
+    ],{duration:1300});
+  }
   function caption(t) {
     const index = boundaries.findLastIndex(p => p <= t);
     if (active !== index) {
+      moveKey(index);
       captions.forEach((el,i) => {
         el.inert = i !== index;
       });
@@ -636,12 +653,6 @@
       active = index;
     }
     view.classList.toggle('copied', t >= liftEnd);
-    for(const [i,link] of steps.entries()){
-      const fill = i===0 ? 1 : clamp((t-stops[i-1])/(stops[i]-stops[i-1]));
-      if (fills[i] === fill) continue;
-      fills[i] = fill;
-      link.style.setProperty('--fill',fill);
-    }
   }
 
   // On phones, the desk and the copied map sit midway between their caption and the

@@ -122,16 +122,16 @@ p {color:var(--sub);text-wrap:pretty;font-size:clamp(16px,1.3vw,21px)}
 .rail {position:absolute;bottom:clamp(16px,4svh,56px);inset-inline:0;justify-content:space-between;font-size:clamp(12px,1vw,16px);font-weight:650}
 .next {gap:11px;height:44px}
 .steps {
-  --key:clamp(28px,2.2vw,34px);--surface:var(--paper);
+  --cell:clamp(24px,8.4vw,44px);--key:clamp(28px,2.2vw,34px);--surface:var(--paper);
   position:relative;white-space:nowrap;user-select:none;-webkit-user-select:none;font-variant-numeric:tabular-nums
 }
 [data-theme=dark] .steps {--surface:#24292f}
 .steps::before {content:"";position:absolute;right:calc(100% + 8px);width:1px;height:1.1em;background:var(--line)}
-.steps a {display:grid;place-items:center;width:clamp(24px,8.4vw,44px);height:44px}
+.steps a {display:grid;place-items:center;width:var(--cell);height:44px}
 /* The current name has a fixed slot. Previewing a different step leaves it in place. */
 .steps a::before,.steps a::after {content:attr(data-name);position:absolute;pointer-events:none;opacity:0}
-.steps a::before {right:calc(100% + 28px);width:9em;text-align:right;transition:opacity 65ms linear}
-.steps [aria-current]::before {opacity:1;transition:opacity .1s linear 45ms}
+.steps a::before {right:calc(100% + 28px);width:9em;text-align:right;transition:opacity .12s linear}
+.steps [aria-current]::before {opacity:1;transition:opacity .22s linear .1s}
 .steps a::after {
   bottom:calc(100% + 3px);background:var(--ink);color:var(--bg);border-radius:7px;
   padding:4px 10px;font-size:13px;font-weight:600;translate:0 2px;transition:opacity .09s,translate .14s var(--ease)
@@ -139,8 +139,8 @@ p {color:var(--sub);text-wrap:pretty;font-size:clamp(16px,1.3vw,21px)}
 .steps a:last-child::after {right:0}
 .steps a:not([aria-current]):focus-visible::after {opacity:1;translate:none;transition-delay:55ms}
 .steps span {
-  position:relative;isolation:isolate;overflow:clip;display:grid;place-items:center;
-  width:var(--key);height:var(--key);border-radius:30%;transition:scale .16s var(--ease)
+  position:relative;isolation:isolate;display:grid;place-items:center;
+  width:var(--key);height:var(--key);border-radius:30%;transition:scale .16s var(--ease),color .3s
 }
 .steps [aria-current] ~ a span {color:color-mix(in srgb,var(--ink) 60%,var(--bg))}
 .steps a:not([aria-current]) span::before {
@@ -148,27 +148,23 @@ p {color:var(--sub);text-wrap:pretty;font-size:clamp(16px,1.3vw,21px)}
   box-shadow:inset 0 0 0 1px var(--line);opacity:0;transition:opacity .1s
 }
 .steps a:is(:focus-visible,:active) span::before {opacity:1}
-.steps [aria-current] span {
-  color:var(--blue);font-weight:750;background:var(--surface);
-  box-shadow:inset 0 0 0 1px var(--line),0 1px 2px #0000000e
+.steps [aria-current] span {color:var(--blue);font-weight:750}
+/* One box for all steps, so it can glide from number to number. */
+.step-box {
+  position:absolute;left:calc((var(--cell) - var(--key))/2);top:calc((44px - var(--key))/2);
+  width:var(--key);height:var(--key);border-radius:30%;background:var(--surface);
+  box-shadow:inset 0 0 0 1px var(--line),0 1px 2px #0000000e;
+  translate:calc(var(--at,0)*var(--cell));transition:translate .65s cubic-bezier(.4,.15,.1,1)
 }
-/* Sweep the right half, then the left. Only the two small layers rotate as --fill changes. */
-.steps i {position:absolute;inset:0 0 0 50%;z-index:-1;overflow:clip}
-.steps i + i {inset-inline:0 50%;rotate:.5turn;--start:.5turn}
-.steps [aria-current] i::before {
-  content:"";position:absolute;inset:0 100% 0 -100%;background:var(--blue);transform-origin:right;
-  transform:rotate(clamp(0turn,var(--fill,1) * 1turn - var(--start,0turn),.5turn));will-change:transform
-}
-.steps [aria-current] span::after {
-  content:"";position:absolute;inset:2px;z-index:-1;background:var(--surface);border-radius:calc(30% - .8px);
-  transition:background-color .12s
-}
+.step-box svg {display:block;width:100%;height:100%;overflow:visible;fill:none;stroke:var(--blue);stroke-width:2.2;stroke-linecap:round}
+.step-box path {stroke-dasharray:1}
 .steps a:focus-visible {outline:none}
 .steps a:focus-visible span {outline:2px solid var(--ink);outline-offset:2px}
 .steps a:active span {scale:.94;transition-duration:65ms}
 @media (width <= 600px) {
   .steps {--key:clamp(22px,7vw,28px);padding-bottom:14px}
   .steps::before {display:none}
+  .step-box svg {stroke-width:2.6}
   .steps a::before {inset:auto 0 0;width:auto;text-align:center}
   .steps a::after {font-size:12px}
   .next {align-self:end}
@@ -176,8 +172,7 @@ p {color:var(--sub);text-wrap:pretty;font-size:clamp(16px,1.3vw,21px)}
 @supports (width:round(1px,1px)) {
   .steps {--key:clamp(28px,round(2.2vw,2px),34px)}
   @media (width <= 600px) {
-    .steps {--key:clamp(22px,round(7vw,2px),28px)}
-    .steps a {width:clamp(24px,round(8.4vw,1px),44px)}
+    .steps {--key:clamp(22px,round(7vw,2px),28px);--cell:clamp(24px,round(8.4vw,1px),44px)}
   }
 }
 @media (forced-colors:active) {
@@ -187,7 +182,7 @@ p {color:var(--sub);text-wrap:pretty;font-size:clamp(16px,1.3vw,21px)}
   }
   .steps [aria-current] ~ a span {color:CanvasText}
   .steps a:has(~ [aria-current]) span {text-decoration:underline 2px}
-  .steps [aria-current] span {outline:1px solid CanvasText;outline-offset:0}
+  .step-box {outline:1px solid CanvasText}
 }
 html:not(.motion) .rail {display:none}
 @media (max-width:900px) {
@@ -587,7 +582,6 @@ footer .brand {margin-right:1.3vw;font-size:22px}
   .back:hover svg {translate:0 -2px}
   .choices button:hover svg {scale:1.04}
   .steps a:hover span::before {opacity:1}
-  .steps [aria-current]:hover span {--surface:color-mix(in srgb,var(--paper) 92%,var(--ink))}
   .steps a:not([aria-current]):hover span {color:var(--ink)}
   .steps a:not([aria-current]):hover::after {opacity:1;translate:none;transition-delay:55ms}
   .steps:has(a:hover) a:not(:hover)::after {opacity:0;transition-delay:0s}
