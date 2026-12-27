@@ -2223,9 +2223,10 @@ impl Gpu<'_> {
         // which goes back once its read is done ([`crate::staging`]).
         let (staging, lease) = if row.saturating_mul(h as usize) >= staging::KEEP_MIN {
             let need = staging::Shape::new(self.device, format, w, h);
-            let (shape, texture) = match staging::take(&need) {
-                Some(kept) => kept,
-                None => (need, self.texture(w, h, format, Use::Staging, None)?),
+            let (shape, kept) = staging::take(need);
+            let texture = match kept {
+                Some(texture) => texture,
+                None => self.texture(w, h, format, Use::Staging, None)?,
             };
             (texture.clone(), staging::Lease::keep(shape, texture))
         } else {
