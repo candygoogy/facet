@@ -128,6 +128,80 @@ fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
 
+/// A link among words: accent text, underlined under the pointer, as wide as its words.
+#[derive(IntoElement)]
+pub struct TextLink {
+    id: ElementId,
+    label: SharedString,
+    inert: bool,
+    selector: Option<DebugSelector>,
+    on_click: Option<ClickHandler>,
+}
+
+impl TextLink {
+    /// A link saying `label`.
+    pub fn new(id: impl Into<ElementId>, label: impl Into<SharedString>) -> TextLink {
+        TextLink {
+            id: id.into(),
+            label: label.into(),
+            inert: false,
+            selector: None,
+            on_click: None,
+        }
+    }
+
+    /// Only shows itself: takes no input and is not announced (a bar on its way out).
+    pub fn inert(mut self, inert: bool) -> TextLink {
+        self.inert = inert;
+        self
+    }
+
+    /// Makes the link findable in tests (`VisualTestContext::debug_bounds`).
+    pub fn test_selector(mut self, selector: impl Into<SharedString>) -> TextLink {
+        self.selector = Some(DebugSelector::Text(selector.into()));
+        self
+    }
+
+    /// What a click, Enter or Space does.
+    pub fn on_click(
+        mut self,
+        f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> TextLink {
+        self.on_click = Some(Rc::new(f));
+        self
+    }
+}
+
+impl RenderOnce for TextLink {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let p = palette(cx);
+        let live = !self.inert;
+        let focus = live.then(|| keyed_focus(&self.id, window, cx).tab_stop(true));
+        let ring = focus.as_ref().is_some_and(|f| shows_focus(f, window));
+        div()
+            .id(self.id)
+            .relative()
+            .flex_none()
+            .text_color(p.accent_text)
+            .when_some(self.selector, |this, s| {
+                this.debug_selector(move || s.format())
+            })
+            .when_some(focus, |this, focus| {
+                this.track_focus(&focus)
+                    .role(Role::Link)
+                    .aria_label(self.label.clone())
+                    .cursor_pointer()
+                    .hover(|s| s.underline())
+                    .active(|s| s.text_color(p.accent_text_pressed))
+            })
+            .when_some(self.on_click.filter(|_| live), |this, f| {
+                this.on_click(move |e, window, cx| f(e, window, cx))
+            })
+            .child(self.label)
+            .when(ring, |this| this.child(focus_ring(2.0, &p)))
+    }
+}
+
 /// How long the knob takes to cross the track: 167 ms on `ControlFastOutSlowIn` `(0,0,0,1)`.
 const KNOB: Duration = FAST;
 /// How long the knob swells/stretches and the track/knob opacity cross-fade runs: 83 ms

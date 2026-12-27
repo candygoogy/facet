@@ -14,9 +14,9 @@ mod writer;
 pub use paths::{data_dir, legacy_data_dir, legacy_settings_dir, settings_file};
 pub use schema::{
     AfterStop, FirstRun, GameHudMode, General, ImageFormat, MagnifierMode, MenuKeys, ModeName,
-    Notification, PickerCopyFormat, Reading, Recording, RectangleZones, Screenshots, Settings,
-    SettingsError, Shortcuts, StartTool, TextRecognition, ToolName, ZonesLight, first_run, parse,
-    read, remove_value, set_value, to_toml,
+    Notification, Online, PickerCopyFormat, Reading, Recording, RectangleZones, Screenshots,
+    Settings, SettingsError, Shortcuts, StartTool, TextRecognition, ToolName, ZonesLight,
+    first_run, parse, read, remove_value, set_value, to_toml,
 };
 #[cfg(feature = "scrolling")]
 pub use schema::{SCROLL_MAX_HEIGHT, SCROLL_MAX_HEIGHT_RANGE};

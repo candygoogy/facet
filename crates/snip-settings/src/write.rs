@@ -472,6 +472,8 @@ pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
         tray_icon => toml_bool,
         first_run_done => toml_bool,
         paused => toml_bool,
+        online => |v: &crate::Online| toml_quoted(v.as_str()),
+        update_not_now => toml_string,
     );
     diff_fields!(edits, "shortcuts", old.shortcuts, new.shortcuts;
         screenshot => toml_shortcut,
@@ -1013,6 +1015,8 @@ mod tests {
         new.general.tray_icon = !old.general.tray_icon;
         new.general.first_run_done = !old.general.first_run_done;
         new.general.paused = !old.general.paused;
+        new.general.online = crate::Online::On;
+        new.general.update_not_now = "0.7.1".to_owned();
         let alt_key: crate::Shortcut = "Ctrl+Alt+F10".parse().expect("a shortcut");
         new.shortcuts.screenshot = alt_key;
         new.shortcuts.record = alt_key;

@@ -32,6 +32,7 @@ pub mod measure;
 pub mod powertoys;
 pub mod settings;
 pub mod theme;
+pub mod updates;
 pub mod widgets;
 
 pub use app::{LINGER, ReadAhead, WARM_LINGER, init_keyboard, read_ahead, run};

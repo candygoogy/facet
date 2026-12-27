@@ -37,6 +37,10 @@ pub mod glyph {
     pub const COPY: &str = "\u{E8C8}";
     /// A box with an arrow out: opens elsewhere.
     pub const OPEN_OUT: &str = "\u{E8A7}";
+    /// A globe: going online.
+    pub const GLOBE: &str = "\u{E774}";
+    /// Two arrows going round: updates.
+    pub const SYNC: &str = "\u{E895}";
     /// Three dots.
     pub const MORE: &str = "\u{E712}";
     /// An arrow pointing left: back to the view before.

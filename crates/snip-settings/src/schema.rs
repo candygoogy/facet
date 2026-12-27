@@ -37,6 +37,10 @@ pub struct General {
     pub first_run_done: bool,
     /// Core's shortcuts are paused (Pause / Resume), kept across restarts. Default off.
     pub paused: bool,
+    /// Whether Facet may go online: only the updater does, and only on `on`. Default `ask`.
+    pub online: Online,
+    /// The version whose news "Not now" put away in Facet's window ("0.7.1"). Default none.
+    pub update_not_now: String,
 }
 
 impl Default for General {
@@ -46,7 +50,45 @@ impl Default for General {
             tray_icon: false,
             first_run_done: false,
             paused: false,
+            online: Online::Ask,
+            update_not_now: String::new(),
         }
+    }
+}
+
+/// "Allow Facet to go online", written `ask`, `off` or `on`.
+///
+/// Only the word `on` allows it. Anything else in the file (a later version's word, a number,
+/// `true`) reads as `Off`, and is no wrong value, which would keep the setting in use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Online {
+    /// Not asked yet: as off, and Facet's window asks once.
+    #[default]
+    Ask,
+    /// Never, and no question.
+    Off,
+    /// The updater may ask GitHub for a new version.
+    On,
+}
+
+impl Online {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Online::Ask => "ask",
+            Online::Off => "off",
+            Online::On => "on",
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Online {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Ok(match toml::Value::deserialize(d)?.as_str() {
+            Some("on") => Online::On,
+            Some("ask") => Online::Ask,
+            _ => Online::Off,
+        })
     }
 }
 
@@ -1593,6 +1635,33 @@ mod tests {
 #[cfg(test)]
 mod read_tests {
     use super::*;
+
+    /// Only the word itself allows going online, and an older file has not been asked.
+    #[test]
+    fn online_is_on_for_the_word_on_alone() {
+        let online = |line: &str| {
+            let r = read(&format!("[general]\npaused = true\n{line}\n")).unwrap();
+            assert!(r.wrong.is_empty() && r.settings.general.paused, "{line}");
+            r.settings.general.online
+        };
+        assert_eq!(online(""), Online::Ask);
+        assert_eq!(online("online = \"ask\""), Online::Ask);
+        assert_eq!(online("online = \"on\""), Online::On);
+        for other in [
+            "\"off\"",
+            "\"On\"",
+            "\"weekly\"",
+            "\"\"",
+            "true",
+            "1",
+            "1.5",
+            "[\"on\"]",
+            "{ on = true }",
+            "2026-12-27",
+        ] {
+            assert_eq!(online(&format!("online = {other}")), Online::Off, "{other}");
+        }
+    }
 
     const WRONG: &str = "text = 3\n[general]\npaused = true\ntray_icon = \"yes\"\n\
          [screenshots]\nauto_save = false\nmode = \"triangle\"\n\

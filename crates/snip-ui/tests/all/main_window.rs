@@ -31,7 +31,7 @@ fn open<'a>(
     open: Open,
 ) -> (Entity<MainWindow>, &'a mut VisualTestContext, FakeCore) {
     let core = FakeCore::start();
-    let (dir, path) = common::scratch("main", tag, Some("# test settings\n"));
+    let (dir, path) = common::scratch("main", tag, Some("[general]\nonline = \"off\"\n"));
     std::mem::forget(dir);
     let link = core.link();
     let first = store(&path);

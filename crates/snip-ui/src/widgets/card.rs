@@ -15,8 +15,9 @@ use crate::widgets::DebugSelector;
 use crate::widgets::controls::{focus_ring, keyed_focus, shows_focus};
 use crate::widgets::icon::glyph;
 use crate::widgets::motion::{
-    FAST, HOVER_FADE, InlineReveal, MeasuredHeight, Transition, decelerate, faded, fold_glide,
-    fold_opacity, folded_height, hover_state, kept, measure_height, mix, set_hover, transition,
+    FAST, HOVER_FADE, InlineReveal, MeasuredHeight, Transition, decelerate, fade_in_on_change,
+    faded, fold_glide, fold_opacity, folded_height, hover_state, kept, measure_height, mix,
+    set_hover, transition,
 };
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -120,11 +121,14 @@ pub struct SettingsCard {
     icon: Option<&'static str>,
     title: SharedString,
     description: Option<SharedString>,
+    description_link: Option<AnyElement>,
+    fresh: Option<SharedString>,
     wrap: bool,
     wrap_narrow: bool,
     tnum: bool,
     controls: Vec<AnyElement>,
     child: bool,
+    lower: bool,
     compact: bool,
     title_element: Option<AnyElement>,
     /// `None` when `.disabled(...)` was never called on this card (fast-paths settled text
@@ -146,11 +150,14 @@ impl SettingsCard {
             icon: None,
             title: title.into(),
             description: None,
+            description_link: None,
+            fresh: None,
             wrap: false,
             wrap_narrow: false,
             tnum: false,
             controls: Vec::new(),
             child: false,
+            lower: false,
             compact: false,
             title_element: None,
             disabled: None,
@@ -173,7 +180,22 @@ impl SettingsCard {
         self
     }
 
-    /// Lets the description wrap: for data (a list of languages), not for wording.
+    /// A link after the description, past a middle dot
+    /// ([`crate::widgets::controls::TextLink`]).
+    pub fn description_link(mut self, link: impl IntoElement) -> SettingsCard {
+        self.description_link = Some(link.into_any_element());
+        self
+    }
+
+    /// Fades its words and controls in whenever `content`, which names what they say,
+    /// changes: for a row that tells a state.
+    pub fn fresh(mut self, content: impl Into<SharedString>) -> SettingsCard {
+        self.fresh = Some(content.into());
+        self
+    }
+
+    /// Lets the description wrap: for data (a list of languages) and what must be read whole
+    /// (going online), not for other wording.
     pub fn wrap_description(mut self) -> SettingsCard {
         self.wrap = true;
         self
@@ -207,6 +229,13 @@ impl SettingsCard {
     /// A dependent setting: indented under the card it hangs from, a step towards the layer.
     pub fn dependent(mut self) -> SettingsCard {
         self.child = true;
+        self
+    }
+
+    /// A setting of its own under the card it goes with, with its own glyph: a dependent
+    /// row's fill, a card's size.
+    pub fn lower(mut self) -> SettingsCard {
+        self.lower = true;
         self
     }
 
@@ -276,7 +305,11 @@ impl RenderOnce for SettingsCard {
         let joint = self.joint;
         let first = matches!(joint, Joint::Alone | Joint::First);
         let last = matches!(joint, Joint::Alone | Joint::Last);
-        let base_fill = if self.child { p.card_child } else { p.card };
+        let base_fill = if self.child || self.lower {
+            p.card_child
+        } else {
+            p.card
+        };
         let link = self.on_click.is_some();
         // A live link card is a tab stop; its ring shows at once, as every focus ring.
         let focus = (link && !disabled).then(|| keyed_focus(&self.id, window, cx));
@@ -314,6 +347,16 @@ impl RenderOnce for SettingsCard {
             (false, true) => (if first { 11.0 } else { 12.0 }, 11.0),
             (false, false) => (if first { 15.0 } else { 16.0 }, 15.0),
         };
+        let told = self.fresh.is_some();
+        let fresh = self.fresh.map_or(1.0, |content| {
+            fade_in_on_change(self.id.clone(), content, window, cx)
+        });
+        let link_after = self.description_link;
+        // A row that tells a state says it to screen readers too, as it changes.
+        let state = told.then(|| match &self.description {
+            Some(d) if !d.is_empty() => format!("{}. {d}", self.title).into(),
+            _ => self.title.clone(),
+        });
         let header = div()
             .flex()
             .items_center()
@@ -337,6 +380,11 @@ impl RenderOnce for SettingsCard {
                     .flex_col()
                     .flex_1()
                     .min_w_0()
+                    .when(fresh < 1.0, |this| this.opacity(fresh))
+                    .id("words")
+                    .when_some(state, |this, state: SharedString| {
+                        this.role(Role::Status).aria_label(state)
+                    })
                     .map(|this| match self.title_element {
                         Some(element) => this.child(element),
                         None => this.child(
@@ -355,8 +403,19 @@ impl RenderOnce for SettingsCard {
                                 .type_caption()
                                 .when(self.wrap, |this| this.line_height(px(17.0)))
                                 .text_color(secondary)
-                                .when(!self.wrap && !self.wrap_narrow, |this| this.truncate())
-                                .child(d),
+                                // Not cut off beside a link: its focus ring lies outside.
+                                .when(
+                                    !self.wrap && !self.wrap_narrow && link_after.is_none(),
+                                    |this| this.truncate(),
+                                )
+                                .map(|this| match link_after {
+                                    None => this.child(d),
+                                    Some(link) => this
+                                        .flex()
+                                        .gap(px(3.0))
+                                        .when(!d.is_empty(), |this| this.child(d).child("\u{b7}"))
+                                        .child(link),
+                                }),
                         )
                     }),
             );
@@ -421,6 +480,7 @@ impl RenderOnce for SettingsCard {
                         .flex_none()
                         .items_center()
                         .gap(px(CONTROLS_GAP))
+                        .when(fresh < 1.0, |this| this.opacity(fresh))
                         .when_some(controls_selector, |this, s| {
                             this.debug_selector(move || s.format_with(".controls"))
                         })

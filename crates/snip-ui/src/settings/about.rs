@@ -1,19 +1,24 @@
 //! About: snip's card (its icon, name, version and promise, and a button that copies the
-//! version), the third-party licences and the log folder.
+//! version), the switch that lets Facet go online with what it knows of new versions, the
+//! third-party licences and the log folder.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
 use gpui::{
-    AnyElement, App, ClipboardItem, Entity, IntoElement as _, ParentElement as _, SharedString, div,
+    AnyElement, App, ClipboardItem, Context, Entity, IntoElement as _, ParentElement as _,
+    SharedString, Styled as _, div, px,
 };
+use snip_settings::Online;
 
-use super::Model;
+use super::{Model, switch_card};
 use crate::client::data_dir;
 use crate::theme::TypeRamp as _;
-use crate::widgets::card::{SettingsCard, SummaryCard};
-use crate::widgets::controls::{ButtonKind, PushButton};
+use crate::updates::{self, CANCEL, DOWNLOAD, INSTALL, NEWS, Now, Updates};
+use crate::widgets::card::{CardGroup, SettingsCard, SummaryCard};
+use crate::widgets::controls::{ButtonKind, PushButton, TextLink};
 use crate::widgets::icon::{AppIcon, glyph};
+use crate::widgets::progress::ProgressLine;
 
 /// The licences of the software built into snip, beside the program (the build ships it).
 const LICENCES_FILE: &str = "THIRD-PARTY.txt";
@@ -28,13 +33,113 @@ const VERSION_LINE: &str = concat!(
 /// How long the Copy version button says "Copied".
 const COPIED_FOR: Duration = Duration::from_millis(1600);
 
+/// The switch that decides alone whether anything of Facet's goes online.
+pub const ONLINE: &str = "Allow Facet to go online";
+/// See [`ONLINE`].
+pub const ONLINE_LINE: &str = "Asks GitHub for a new version once a day, and downloads one \
+    only when you choose to. Your captures never leave this PC";
+/// The updates row's button while there is nothing new.
+pub const CHECK: &str = "Check for updates";
+/// See [`CHECK`]: what it says meanwhile.
+pub const CHECKING: &str = "Checking\u{2026}";
+
 /// What the Copy version button puts on the clipboard: the name and the version, as a bug
 /// report wants it.
 fn version_text() -> String {
     format!("{NAME} {}", env!("CARGO_PKG_VERSION"))
 }
 
-pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
+/// What Facet knows of new versions, under the switch, with the one thing to do about it.
+fn updates_row(cx: &mut App) -> SettingsCard {
+    let updates = updates::shared(cx);
+    let (now, checked) = {
+        let u = updates.read(cx);
+        (u.now().clone(), u.checked_text())
+    };
+    let title = now.title();
+    // Home's bar says it in sentences; a setting's line has no full stop.
+    let line: SharedString = match &now {
+        Now::Unknown | Now::UpToDate | Now::Checking => checked,
+        now => now.line().trim_end_matches('.').to_owned().into(),
+    };
+    // A download that counts on is one state, and so is a time that is told anew.
+    let content: SharedString = match &now {
+        Now::Off => "off".into(),
+        Now::Failed(what) => format!("{what:?}").into(),
+        _ => title.clone(),
+    };
+    let mut card = SettingsCard::new("about.updates", title.clone())
+        .lower()
+        .icon(glyph::SYNC)
+        .tnum()
+        .description(line)
+        .wrap_description()
+        .fresh(content)
+        .test_selector(super::setting_selector("about.updates"));
+    if let Now::Available { .. } = now {
+        let updates = updates.clone();
+        card = card.description_link(
+            TextLink::new("news", NEWS)
+                .test_selector(super::setting_selector("about.updates.news"))
+                .on_click(move |_, _, cx| updates.update(cx, |u, cx| u.show_news(cx))),
+        );
+    }
+    if let Some(value) = now.progress() {
+        card = card.child(
+            div()
+                .w(px(150.0))
+                .mr(px(8.0))
+                .child(ProgressLine::new("download", title, value)),
+        );
+    }
+    type Act = fn(&mut Updates, &mut Context<Updates>);
+    let (label, act): (&'static str, Act) = match &now {
+        Now::Installing { .. } => return card,
+        Now::Off | Now::Unknown | Now::UpToDate | Now::Checking => (CHECK, Updates::check),
+        Now::Failed(updates::Failed::Check) => (CHECK, Updates::check),
+        Now::Available { .. } => (DOWNLOAD, Updates::download),
+        Now::Downloading { .. }
+        | Now::WaitingForRecording { .. }
+        | Now::WaitingForPicture { .. } => (CANCEL, Updates::cancel),
+        Now::Ready { .. } => (INSTALL, Updates::install),
+        Now::Failed(_) => (crate::home::TRY_AGAIN, Updates::try_again),
+    };
+    let checking = now == Now::Checking;
+    let mut button = PushButton::new("updates-button")
+        .label(label)
+        .disabled(checking)
+        .setting_selector("about.updates.button")
+        .on_click(move |e, _, cx| {
+            // The second click of a double click is for the button that was there first.
+            if e.click_count() <= 1 {
+                updates.update(cx, act);
+            }
+        });
+    if label == CHECK {
+        button = button.swaps_to_label(CHECKING, checking);
+    }
+    if now == Now::Off {
+        button = button.trailing(glyph::OPEN_OUT);
+    }
+    card.child(button)
+}
+
+pub(super) fn page(model: &Entity<Model>, cx: &mut App) -> Vec<AnyElement> {
+    let online = CardGroup::new()
+        .row(
+            switch_card(
+                model,
+                "general.online",
+                ONLINE,
+                |s| s.general.online == Online::On,
+                |s, on| s.general.online = if on { Online::On } else { Online::Off },
+                cx,
+            )
+            .icon(glyph::GLOBE)
+            .description(ONLINE_LINE)
+            .wrap_description(),
+        )
+        .row(updates_row(cx));
     let m = model.read(cx);
     let copied = m.version_copied.is_some();
     let logs_text: SharedString = m
@@ -96,6 +201,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
     };
     vec![
         summary.into_any_element(),
+        online.into_any_element(),
         licences.into_any_element(),
         logs.into_any_element(),
     ]

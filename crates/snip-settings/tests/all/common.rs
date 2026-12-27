@@ -4,8 +4,8 @@
 use proptest::prelude::*;
 use snip_settings::{
     AfterStop, GameHudMode, General, ImageFormat, Key, MagnifierMode, ModeName, Notification,
-    PickerCopyFormat, Recording, RectangleZones, Screenshots, Settings, Shortcut, Shortcuts,
-    StartTool, TextRecognition, ToolName, ZonesLight,
+    Online, PickerCopyFormat, Recording, RectangleZones, Screenshots, Settings, Shortcut,
+    Shortcuts, StartTool, TextRecognition, ToolName, ZonesLight,
 };
 
 pub fn key() -> impl Strategy<Value = Key> {
@@ -33,14 +33,23 @@ pub fn shortcut() -> impl Strategy<Value = Shortcut> {
 }
 
 pub fn general() -> impl Strategy<Value = General> {
-    any::<[bool; 4]>().prop_map(
-        |[start_at_sign_in, tray_icon, first_run_done, paused]| General {
-            start_at_sign_in,
-            tray_icon,
-            first_run_done,
-            paused,
-        },
+    (
+        any::<[bool; 4]>(),
+        prop_oneof![Just(Online::Ask), Just(Online::Off), Just(Online::On)],
+        "[0-9.]{0,8}",
     )
+        .prop_map(
+            |([start_at_sign_in, tray_icon, first_run_done, paused], online, update_not_now)| {
+                General {
+                    start_at_sign_in,
+                    tray_icon,
+                    first_run_done,
+                    paused,
+                    online,
+                    update_not_now,
+                }
+            },
+        )
 }
 
 pub fn shortcuts() -> impl Strategy<Value = Shortcuts> {

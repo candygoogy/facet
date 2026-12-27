@@ -572,6 +572,16 @@ fn change_file(
     Ok((write_values(path, &edits, |_| true)?, true))
 }
 
+/// Makes one ordinary change to the file at `path` ([`change_file`]): for the windows that are
+/// not Settings. Blocks: off the UI thread.
+pub(crate) fn write_change(
+    path: &Path,
+    fallback: Settings,
+    f: impl FnOnce(&mut Settings),
+) -> Result<(Settings, bool), WriteError> {
+    change_file(path, fallback, AudioChanges::default(), f)
+}
+
 /// Core owns both audio keys. Only a missing Core or a legacy peer that
 /// rejects the request permits a file write here. A timeout is ambiguous.
 pub(crate) fn write_changes(
