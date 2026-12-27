@@ -412,6 +412,15 @@ fn failed_and_cancelled_jobs_keep_the_last_offer() {
 }
 
 #[test]
+fn missing_offer_requires_a_new_check() {
+    let site = Site::new(responses());
+    let u = site.updater();
+    u.run(Job::Check, 7).unwrap();
+    u.cache.remove(OFFER).unwrap();
+    assert_eq!(u.run(Job::Download(VERSION.into()), 8), Err(Failure::Changed));
+}
+
+#[test]
 fn no_network() {
     let mut site = Site::new(vec![]);
     site.worker.take().unwrap().join().unwrap();

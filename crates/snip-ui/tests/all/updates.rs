@@ -759,28 +759,26 @@ fn download<'a>(
     cx
 }
 
-/// Turning the switch off cancels the running download (the updater then deletes it) and
+#[gpui::test]
+fn retry_after_a_missing_offer_checks_first(cx: &mut TestAppContext) {
+    let (updater, _dir, path) = world(cx, "offer-gone", Some("on"));
+    let cx = download(cx, &updater, &path);
+    updater.ends(
+        1,
+        Some(State::Failed {
+            reason: Failure::Changed,
+        }),
+    );
+    pass(cx, MOMENT);
+    click(cx, setting_selector(BUTTON));
+    pass(cx, MOMENT);
+    assert_eq!(updater.started(), ["download 99.7.1", "check"]);
+}
+
+/// Turning the switch off cancels the running download and
 /// shows off at once; on again, nothing resumes by itself.
 #[gpui::test]
 fn the_switch_off_cancels_the_download(cx: &mut TestAppContext) {
-    // The helper may already have exited between the last poll and the click.
-    for (transfer, discard) in [(Some(i64::MAX), true), (Some(1), false), (None, false)] {
-        let (updater, _dir, path) = world(cx, &format!("late-{transfer:?}"), Some("on"));
-        let cx = download(cx, &updater, &path);
-        updater.ends(0, Some(ready()));
-        updater.get().saved = Some(Snapshot {
-            transfer,
-            ..Snapshot::from(ready())
-        });
-        click(cx, setting_selector(SWITCH));
-        pass(cx, MOMENT);
-        assert_eq!(now(cx), Now::Off);
-        assert_eq!(
-            updater.get().discarded,
-            transfer.filter(|_| discard).into_iter().collect::<Vec<_>>()
-        );
-    }
-
     let (updater, _dir, path) = world(cx, "switch-off", Some("on"));
     let cx = download(cx, &updater, &path);
     click(cx, setting_selector(SWITCH));

@@ -136,8 +136,9 @@ impl Updater<'_> {
     }
 
     fn accepted(&self, version: &str) -> Result<(Offer, [u8; 32])> {
-        let offer: Offer = serde_json::from_slice(&self.cache.load(OFFER)?)
-            .map_err(|_| Failure::InvalidRelease)?;
+        // Without the signed offer only a new check can recover.
+        let bytes = self.cache.load(OFFER).map_err(|_| Failure::Changed)?;
+        let offer: Offer = serde_json::from_slice(&bytes).map_err(|_| Failure::InvalidRelease)?;
         let digest = offer.verify(self.keys, self.current)?;
         if version != offer.version {
             return Err(Failure::Changed);
