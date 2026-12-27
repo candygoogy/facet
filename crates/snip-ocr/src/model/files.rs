@@ -45,7 +45,7 @@ impl Weights {
             && hex == self.sha256
     }
 
-    pub(super) fn load(&self, folder: &Path) -> Option<Model> {
+    pub(super) fn load(&self, folder: &Path, options: &ModelOptions) -> Option<Model> {
         let mut file = OpenOptions::new()
             .read(true)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
@@ -65,11 +65,7 @@ impl Weights {
         if !self.accepts(&data) {
             return None;
         }
-        // Pack constant matrices once in the worker, not once per batch.
-        ModelOptions::with_all_ops()
-            .prepack_weights(true)
-            .load(data)
-            .ok()
+        options.load(data).ok()
     }
 }
 
