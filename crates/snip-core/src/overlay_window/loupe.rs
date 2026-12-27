@@ -654,7 +654,7 @@ impl State {
         let scale = self.layout.nearest(p).scale_percent;
         let on = self.selection_magnifier != MagnifierMode::Off;
         let Some(s) = &mut self.session else { return };
-        s.loupe_pace = Pace::default();
+        s.loupe_pace.forget();
         s.lens_pointer = Some(p);
         if on {
             s.loupe_pace.sample(p, scale, Instant::now());
