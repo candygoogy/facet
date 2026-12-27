@@ -1151,7 +1151,8 @@ impl ZoneTree {
         };
         for (i, zone) in input {
             let r = &zone.rect;
-            let cell = heads[grid.cell(r.left, r.top)];
+            let (c0, r0) = grid.col_row(r.left, r.top);
+            let cell = heads[r0 * grid.side + c0];
             let mut parent = if any_covered {
                 deepest(&zones, &order, &everywhere, &links, cell, r, 0, |c| {
                     zones[c].kind != ZoneKind::Covered
@@ -1235,7 +1236,6 @@ impl ZoneTree {
                     id
                 });
             }
-            let (c0, r0) = grid.col_row(r.left, r.top);
             let (c1, r1) = grid.col_row(r.right - 1, r.bottom - 1);
             if (c0, r0, c1, r1) == (0, 0, grid.side - 1, grid.side - 1) {
                 everywhere.push(id);
@@ -2001,8 +2001,8 @@ struct Grid {
     side: usize,
     left: i32,
     top: i32,
-    cell_w: i32,
-    cell_h: i32,
+    col_scale: u64,
+    row_scale: u64,
 }
 
 impl Grid {
@@ -2011,33 +2011,28 @@ impl Grid {
         // allocate a list in nearly all 1024 cells. The exact containment test
         // still decides parenthood when more candidates share a cell.
         let side = count.isqrt().clamp(1, GRID);
-        let cell_size = |len: u32| {
-            i32::try_from(len.div_ceil(side as u32))
-                .unwrap_or(i32::MAX)
-                .max(1)
-        };
+        // A cell need not have an exact size. Every part is clipped to
+        // the window. Map its offsets monotonically into [0, side) using
+        // a fixed-point scale so every point in a parent visits its cells.
+        let scale = |len: u32| ((side as u64) << 32) / u64::from(len.max(1));
         Grid {
             side,
             left: window.left,
             top: window.top,
-            cell_w: cell_size(window.width()),
-            cell_h: cell_size(window.height()),
+            col_scale: scale(window.width()),
+            row_scale: scale(window.height()),
         }
     }
 
-    /// Column and row of the cell holding pixel `(x, y)` of the window.
+    /// The cell of a pixel inside the window.
     fn col_row(&self, x: i32, y: i32) -> (usize, usize) {
-        let at = |v: i32, start: i32, size: i32| {
-            usize::try_from((i64::from(v) - i64::from(start)) / i64::from(size))
-                .unwrap_or(0)
-                .min(self.side - 1)
+        let at = |v: i32, start: i32, scale: u64| {
+            ((u64::from(v.abs_diff(start)) * scale) >> 32) as usize
         };
-        (at(x, self.left, self.cell_w), at(y, self.top, self.cell_h))
-    }
-
-    fn cell(&self, x: i32, y: i32) -> usize {
-        let (col, row) = self.col_row(x, y);
-        row * self.side + col
+        (
+            at(x, self.left, self.col_scale),
+            at(y, self.top, self.row_scale),
+        )
     }
 }
 
@@ -2207,6 +2202,24 @@ mod tests {
         assert_eq!(twin.len(), 2);
         assert_eq!(twin[1].kind, ZoneKind::Part, "inner kind wins a tie");
         assert_eq!(tree.window().kind, ZoneKind::Window);
+    }
+
+    #[test]
+    fn grid_cells_stay_ordered_across_the_full_coordinate_range() {
+        for (start, end) in [(i32::MIN, i32::MAX), (-110, 97), (i32::MAX - 2, i32::MAX)] {
+            for count in [1, 9, 97, 1024] {
+                let grid = Grid::new(rect(start, start, end, end), count);
+                let mut last = 0;
+                for i in 0..=128 {
+                    let span = i64::from(end) - i64::from(start) - 1;
+                    let p = (i64::from(start) + span * i / 128) as i32;
+                    let (x, y) = grid.col_row(p, p);
+                    assert_eq!(x, y);
+                    assert!((last..grid.side).contains(&x));
+                    last = x;
+                }
+            }
+        }
     }
 
     #[test]
