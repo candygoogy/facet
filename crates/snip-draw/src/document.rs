@@ -214,7 +214,7 @@ impl Document {
             back,
             ordered: false,
         };
-        self.toggle(&mut step, &mut Vec::new());
+        self.toggle(&mut step, &mut |_| {});
         self.history.push(step);
         true
     }
@@ -271,11 +271,11 @@ impl Document {
 
     /// Undoes the last step.
     pub fn undo(&mut self) -> bool {
-        self.undo_onto(&mut Vec::new())
+        self.undo_onto(&mut |_| {})
     }
 
-    /// [`Document::undo`], adding to `changed` the areas it painted differently.
-    pub(crate) fn undo_onto(&mut self, changed: &mut Vec<RectF>) -> bool {
+    /// [`Document::undo`], reporting each area to repaint as it is found.
+    pub(crate) fn undo_onto(&mut self, changed: &mut dyn FnMut(RectF)) -> bool {
         let Some(mut step) = self.history.done.pop() else {
             return false;
         };
@@ -286,11 +286,11 @@ impl Document {
 
     /// Redoes the last undone step.
     pub fn redo(&mut self) -> bool {
-        self.redo_onto(&mut Vec::new())
+        self.redo_onto(&mut |_| {})
     }
 
-    /// [`Document::redo`], adding to `changed` the areas it painted differently.
-    pub(crate) fn redo_onto(&mut self, changed: &mut Vec<RectF>) -> bool {
+    /// [`Document::redo`], reporting each area to repaint as it is found.
+    pub(crate) fn redo_onto(&mut self, changed: &mut dyn FnMut(RectF)) -> bool {
         let Some(mut step) = self.history.undone.pop() else {
             return false;
         };
@@ -345,19 +345,19 @@ impl Document {
         covered_by(self.objects[front..].iter().map(|(_, s)| &s.object), area)
     }
 
-    /// Swaps what the step holds with what the document holds: undo and redo alike. Adds to
-    /// `changed` the areas that paint differently after it.
-    fn toggle(&mut self, step: &mut Step, changed: &mut Vec<RectF>) {
+    /// Swaps what the step holds with what the document holds, reporting the areas
+    /// that paint differently in the same order as the swaps.
+    fn toggle(&mut self, step: &mut Step, changed: &mut dyn FnMut(RectF)) {
         match step {
             Step::Presence { index, id, held } => match held.take() {
                 Some(object) => {
                     let area = bounds(&object.object);
                     self.objects.insert(*index, (*id, object));
-                    changed.push(self.seen_through(*index + 1, area));
+                    changed(self.seen_through(*index + 1, area));
                 }
                 None => {
                     let object = self.objects.remove(*index).1;
-                    changed.push(self.seen_through(*index, bounds(&object.object)));
+                    changed(self.seen_through(*index, bounds(&object.object)));
                     *held = Some(object);
                 }
             },
@@ -365,23 +365,25 @@ impl Document {
                 let now = &mut self.objects[*index].1;
                 let both = bounds(&now.object).union(&bounds(&other.object));
                 std::mem::swap(now, other);
-                changed.push(self.seen_through(*index + 1, both));
+                changed(self.seen_through(*index + 1, both));
             }
             Step::Reorder { back, ordered } => {
                 self.objects.swap(*back, *back + 1);
                 std::mem::swap(&mut self.ordered_by_id, ordered);
                 let [a, b] = [*back, *back + 1].map(|i| bounds(&self.objects[i].1.object));
-                changed.push(self.seen_through(*back + 2, a.union(&b)));
+                changed(self.seen_through(*back + 2, a.union(&b)));
             }
             Step::Clear { held } => {
                 // One side is empty: everything drawn came or went.
                 std::mem::swap(&mut self.objects, held);
                 let all = self.objects.iter().chain(held.iter());
-                changed.extend(all.map(|(_, s)| bounds(&s.object)));
+                for (_, s) in all {
+                    changed(bounds(&s.object));
+                }
             }
             Step::Crop { other } => {
                 std::mem::swap(&mut self.crop, other);
-                changed.push(RectF {
+                changed(RectF {
                     left: 0.0,
                     top: 0.0,
                     right: self.canvas.w as f32,
@@ -432,7 +434,12 @@ mod tests {
         let back = d.add(dot(4.0, 3.0));
         d.add(dot(8.0, 5.0));
         assert!(d.reorder(back, true));
-        d.set_crop(Some(Rect { left: 2, top: 0, right: 12, bottom: 10 }));
+        d.set_crop(Some(Rect {
+            left: 2,
+            top: 0,
+            right: 12,
+            bottom: 10,
+        }));
         d.add(dot(20.0, 6.0));
         assert!(d.undo());
 

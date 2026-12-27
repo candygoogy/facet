@@ -507,16 +507,12 @@ impl ToolState {
     fn history_step(
         &mut self,
         doc: &mut Document,
-        step: fn(&mut Document, &mut Vec<RectF>) -> bool,
+        step: fn(&mut Document, &mut dyn FnMut(RectF)) -> bool,
     ) -> Effect {
         self.key_run = None;
         let effect = match self.active {
             Some(Active::Ignored) | None => {
-                let mut changed = Vec::new();
-                if step(doc, &mut changed) {
-                    for area in changed {
-                        self.mark(area);
-                    }
+                if step(doc, &mut |area| self.mark(area)) {
                     Effect::Changed
                 } else {
                     Effect::None
@@ -2107,6 +2103,47 @@ mod tests {
         t.undo(&mut d);
         let a = t.changed_area().unwrap_or_default();
         assert_eq!((a.left, a.top, a.right, a.bottom), (0.0, 0.0, 100.0, 100.0));
+    }
+
+    #[test]
+    fn grouped_undo_and_redo_merge_with_pending_damage_in_paint_order() {
+        let (mut tools, mut doc) = setup(Tool::Pen);
+        let marks: Vec<_> = (0..20)
+            .map(|i| {
+                let x = 10.0 * (i % 5) as f32;
+                let y = 12.0 * (i / 5) as f32;
+                Object::Redaction(crate::Redaction {
+                    rect: RectF {
+                        left: x,
+                        top: y,
+                        right: x + 3.,
+                        bottom: y + 4.,
+                    },
+                })
+            })
+            .collect();
+        doc.add_many(marks.clone());
+        let pending = RectF {
+            left: 80.,
+            top: 70.,
+            right: 90.,
+            bottom: 80.,
+        };
+        for redo in [false, true] {
+            tools.mark(pending);
+            let mut expected = vec![pending];
+            for i in 0..marks.len() {
+                let at = if redo { i } else { marks.len() - 1 - i };
+                add_part(&mut expected, bounds(&marks[at]));
+            }
+            let effect = if redo {
+                tools.redo(&mut doc)
+            } else {
+                tools.undo(&mut doc)
+            };
+            assert_eq!(effect, Effect::Changed);
+            assert!(tools.changed_areas().eq(expected));
+        }
     }
 
     // ---------- Rotation ----------
