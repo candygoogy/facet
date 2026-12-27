@@ -254,6 +254,62 @@ fn without_auto_copy_the_words_stay_to_select_copy_or_drag_anew() {
     settle_frames(&mut overlay);
 }
 
+/// The text menu open in the extractor, with its items.
+fn copy_menu() -> Option<(snip_render::FlyoutKind, Vec<ControlId>)> {
+    use snip_render::TextMenuItem::{CopyText, SelectAll};
+    Some((
+        snip_render::FlyoutKind::TextMenu(snip_render::TextMenuKind::CopyOnly),
+        [CopyText, SelectAll].map(ControlId::TextMenu).to_vec(),
+    ))
+}
+
+#[test]
+fn a_right_click_on_a_word_offers_to_copy_it_and_keeps_the_words() {
+    use snip_render::TextMenuItem::{CopyText, SelectAll};
+    let mut overlay = extractor(ExtractorOptions {
+        auto_copy: false,
+        remove_line_breaks: true,
+    });
+    let job = drag(&mut overlay, at(200, 200), at(800, 600));
+    let shows = released_now(&overlay);
+    answer(&mut overlay, &job, two_lines());
+    due(&overlay, shows);
+    assert!(words_shown(&overlay));
+    // The word under the pointer is selected first; nothing here offers to redact.
+    overlay.state.borrow_mut().on_right_down(at(285, 220));
+    assert_eq!(menu_of(&overlay), copy_menu());
+    settle_frames(&mut overlay);
+    click_menu(&mut overlay, CopyText);
+    assert_eq!(copied_on_click(), vec!["world".to_owned()]);
+    assert_eq!(toast_says(&overlay), Some(as_toast("Text copied")));
+    assert_eq!(menu_of(&overlay), None);
+    // Esc closes the menu alone; the words and their selection stay.
+    overlay.state.borrow_mut().on_right_down(at(285, 220));
+    assert!(overlay.state.borrow_mut().on_key(VK_ESCAPE.0, NO_MODS));
+    assert_eq!(menu_of(&overlay), None);
+    assert!(overlay.is_open() && words_shown(&overlay));
+    // The keyboard picks from it as from every flyout: Select all is its second item.
+    overlay.state.borrow_mut().on_right_down(at(285, 220));
+    for vk in [VK_DOWN.0, VK_DOWN.0, VK_RETURN.0] {
+        assert!(overlay.state.borrow_mut().on_key(vk, NO_MODS));
+    }
+    assert_eq!(menu_of(&overlay), None);
+    // Every word is selected, and a right-click between two of them keeps them all.
+    overlay.state.borrow_mut().on_right_down(at(265, 220));
+    assert_eq!(menu_of(&overlay), copy_menu());
+    click_menu(&mut overlay, CopyText);
+    assert_eq!(copied_on_click(), vec!["Hello world Bye".to_owned()]);
+    overlay.state.borrow_mut().on_right_down(at(285, 220));
+    click_menu(&mut overlay, SelectAll);
+    assert!(copied_on_click().is_empty());
+    assert!(overlay.is_open() && words_shown(&overlay));
+    // Off the words it starts over, as before.
+    overlay.state.borrow_mut().on_right_down(at(600, 500));
+    assert_eq!(menu_of(&overlay), None);
+    assert_eq!(selection_and_strip(&overlay).0, None);
+    settle_frames(&mut overlay);
+}
+
 #[test]
 fn a_held_no_text_toast_takes_no_frames_and_its_leaving_rides_a_held_drags_frames() {
     let leaves = snip_render::toast_leaves(snip_render::ToastKind::Note.hold(), None, true);

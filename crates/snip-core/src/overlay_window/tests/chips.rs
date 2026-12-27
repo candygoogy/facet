@@ -45,9 +45,7 @@ fn tip_text(overlay: &Overlay) -> Option<String> {
 fn word_menu() -> Option<(snip_render::FlyoutKind, Vec<ControlId>)> {
     use snip_render::TextMenuItem::{CopyText, RedactText, SelectAll};
     Some((
-        snip_render::FlyoutKind::TextMenu {
-            on_redaction: false,
-        },
+        snip_render::FlyoutKind::TextMenu(snip_render::TextMenuKind::Word),
         [CopyText, SelectAll, RedactText]
             .map(ControlId::TextMenu)
             .to_vec(),
@@ -317,7 +315,7 @@ fn in_scan_text_mode_a_right_click_on_a_redaction_offers_to_remove_it() {
     assert_eq!(
         menu_of(&overlay),
         Some((
-            snip_render::FlyoutKind::TextMenu { on_redaction: true },
+            snip_render::FlyoutKind::TextMenu(snip_render::TextMenuKind::Redaction),
             vec![ControlId::TextMenu(
                 snip_render::TextMenuItem::RemoveRedaction
             )],

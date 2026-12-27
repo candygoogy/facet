@@ -98,7 +98,7 @@ pub use marks_motion::{
     SelectionAnimations, SelectionMotion, Spring, ZoneLineView, appear_curves, appear_out_px,
     marks_leave,
 };
-pub use menu::{BarResponse, CaptionCommand, Menu, MenuKey, TextMenuItem, text_menu};
+pub use menu::{BarResponse, CaptionCommand, Menu, MenuKey, TextMenuItem, TextMenuKind, text_menu};
 pub use motion::{
     Appear, Appearing, BAR, BLEND, BarAnimations, Blend, CLOSE, COMMAND_MENU_OPEN, Category,
     ChipAnimations, DIALOG, Entrance, FLYOUT, FLYOUT_OPEN, FLYOUT_SLIDE_DIP, HintOpacity, LENS,

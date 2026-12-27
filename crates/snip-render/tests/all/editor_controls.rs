@@ -9,7 +9,7 @@ use snip_draw::{Tool, default_style};
 use snip_geometry::{Bitmap, Rect, Size};
 use snip_render::{
     Backend, Bar, Behind, ColorFormat, ControlId, ControlState, FlyoutKind, Image, Motion, Painter,
-    RecordAction, Renderer, TextTools, ToolbarKind, assert_picture, command_row,
+    RecordAction, Renderer, TextMenuKind, TextTools, ToolbarKind, assert_picture, command_row,
     command_row_dividers, command_row_min_width, crop_toolbar, flyout, markup_toolbar, menu_keys,
     paint_canvas, paint_command_row, paint_crop, paint_flyout, paint_picture_edge,
 };
@@ -223,9 +223,7 @@ fn menus_show_their_keys() {
             ]
         )
     );
-    let (width, text) = keys(FlyoutKind::TextMenu {
-        on_redaction: false,
-    });
+    let (width, text) = keys(FlyoutKind::TextMenu(TextMenuKind::Word));
     assert_eq!(width, 216);
     assert_eq!(text[0].1, ["Ctrl", "C"]);
     assert_eq!(text[1].1, ["Ctrl", "A"]);

@@ -3820,11 +3820,10 @@ impl State {
             return false;
         }
         let at = self.picture_at(p);
-        let Some(on_redaction) = self.scan.shared.open_menu(&self.text, &self.markup.doc, at)
-        else {
+        let Some(kind) = self.scan.shared.open_menu(&self.text, &self.markup.doc, at) else {
             return false;
         };
-        self.markup.open_text_menu(on_redaction, p, &self.layout);
+        self.markup.open_text_menu(kind, p, &self.layout);
         true
     }
 
@@ -9186,9 +9185,7 @@ mod tests {
         send(&e, WM_RBUTTONUP, 0, over(&e, 90.0, 20.0));
         assert_eq!(
             e.flyout(),
-            Some(FlyoutKind::TextMenu {
-                on_redaction: false
-            })
+            Some(FlyoutKind::TextMenu(snip_render::TextMenuKind::Word))
         );
         click(&e, ControlId::TextMenu(TextMenuItem::CopyText));
         assert_eq!(copied(), vec!["world".to_owned()]);

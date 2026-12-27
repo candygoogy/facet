@@ -50,12 +50,35 @@ pub enum TextMenuItem {
     RemoveRedaction,
 }
 
-/// The text menu for a right-click at `at` in Scan text mode, opening there as the
-/// editor's right-click menu does and kept inside `bounds`: over a word, Copy text, Select
-/// all and Redact text; over a redaction (`on_redaction`), only Remove redaction. Its items
+/// What the text menu was opened over, which decides its items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TextMenuKind {
+    /// A word in Scan text mode: Copy text, Select all and Redact text.
+    Word,
+    /// A word of the Text extractor, whose picture is never copied: Copy text and Select
+    /// all.
+    CopyOnly,
+    /// A redaction: Remove redaction.
+    Redaction,
+}
+
+impl TextMenuKind {
+    /// The menu's items, from the top.
+    pub(super) fn items(self) -> &'static [TextMenuItem] {
+        use TextMenuItem::{CopyText, RedactText, RemoveRedaction, SelectAll};
+        match self {
+            TextMenuKind::Word => &[CopyText, SelectAll, RedactText],
+            TextMenuKind::CopyOnly => &[CopyText, SelectAll],
+            TextMenuKind::Redaction => &[RemoveRedaction],
+        }
+    }
+}
+
+/// The text menu for a right-click at `at` on recognised text, opening there as the
+/// editor's right-click menu does and kept inside `bounds`, with the items of `kind`. They
 /// are [`ControlId::TextMenu`]; it is a [`Flyout`] of kind [`FlyoutKind::TextMenu`],
 /// painted and hit-tested as every flyout is.
-pub fn text_menu(on_redaction: bool, at: Point, bounds: Rect, scale_percent: u32) -> Flyout {
+pub fn text_menu(kind: TextMenuKind, at: Point, bounds: Rect, scale_percent: u32) -> Flyout {
     let anchor = Rect {
         left: at.x,
         top: at.y,
@@ -63,7 +86,7 @@ pub fn text_menu(on_redaction: bool, at: Point, bounds: Rect, scale_percent: u32
         bottom: at.y + 1,
     };
     flyout(
-        FlyoutKind::TextMenu { on_redaction },
+        FlyoutKind::TextMenu(kind),
         anchor,
         bounds,
         scale_percent,

@@ -8,8 +8,8 @@
 
 use snip_draw::{Document, Object};
 use snip_geometry::{Point, PointF, RectF};
-use snip_render::{Chip, ControlId, ControlState};
-use snip_text::{WordIndex, select_all, select_range, text_of, word_at};
+use snip_render::{Chip, ControlId, ControlState, TextMenuKind};
+use snip_text::{WordIndex, in_range, select_all, select_range, text_of, word_at};
 
 use crate::text_actions::{TextActions, TextState, remove_redactions_under};
 
@@ -179,37 +179,42 @@ impl ScanState {
     }
 
     /// A right-click at `at` in Scan text mode, where the window lets the text menu open:
-    /// on a redaction of `doc` the menu offers Remove redaction (`Some(true)`); on a
-    /// recognised word, Copy text, Select all and Redact text (`Some(false)`), that word
-    /// selected first unless it already is. `None` elsewhere: no text menu. Where it opens
+    /// on a redaction of `doc` the menu's kind is [`TextMenuKind::Redaction`]; on a
+    /// recognised word or between two selected ones [`TextMenuKind::Word`], the word selected
+    /// first unless it already is. `None` elsewhere: no text menu. Where it opens
     /// is kept for Remove redaction.
     pub(crate) fn open_menu(
         &mut self,
         text: &TextActions,
         doc: &Document,
         at: PointF,
-    ) -> Option<bool> {
+    ) -> Option<TextMenuKind> {
         let on_redaction = redaction_under(doc, at);
         if !on_redaction {
             let (TextState::Ready { text, .. }, Some(origin)) = (text.state(), self.origin) else {
                 return None;
             };
-            let word = word_at(text, part_point(at, origin))?;
-            let selected = self
-                .selected
-                .is_some_and(|(first, last)| first <= word && word <= last);
+            let at = part_point(at, origin);
+            let selected = match (word_at(text, at), self.selected) {
+                (Some(w), Some((first, last))) if first <= w && w <= last => self.selected,
+                (Some(w), _) => Some((w, w)),
+                (None, Some(range)) if in_range(text, range, at) => self.selected,
+                (None, _) => return None,
+            };
             let hover_cleared = self.hovered.take().is_some();
-            if !selected {
-                self.selected = Some((word, word));
-                self.revision += 1;
-            } else if hover_cleared {
+            if selected != self.selected || hover_cleared {
+                self.selected = selected;
                 self.revision += 1;
             }
         } else if self.hovered.take().is_some() {
             self.revision += 1;
         }
         self.menu_at = Some(at);
-        Some(on_redaction)
+        Some(if on_redaction {
+            TextMenuKind::Redaction
+        } else {
+            TextMenuKind::Word
+        })
     }
 
     /// A scan's result was taken ([`TextActions::finish`]): no word is selected, no chip

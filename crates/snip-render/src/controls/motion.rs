@@ -2035,7 +2035,7 @@ impl BarAnimations {
 mod tests {
     use snip_geometry::{Mode, Monitor, MonitorId, Point, Rect};
 
-    use super::super::{capture_bar, color_picker_bar, text_menu};
+    use super::super::{TextMenuKind, capture_bar, color_picker_bar, text_menu};
     use super::*;
 
     fn bar() -> Bar {
@@ -2059,7 +2059,12 @@ mod tests {
     }
 
     fn a_flyout() -> Flyout {
-        text_menu(false, Point { x: 100, y: 100 }, monitor().bounds, 100)
+        text_menu(
+            TextMenuKind::Word,
+            Point { x: 100, y: 100 },
+            monitor().bounds,
+            100,
+        )
     }
 
     /// What moves as it comes or goes fades evenly over 83 ms while its slide keeps its own

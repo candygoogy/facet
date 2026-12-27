@@ -17,7 +17,7 @@ use super::paint::{
     paint_slider, paint_switch, panel, theme,
 };
 use super::slider::Slider;
-use super::{CaptionCommand, Control, ControlId, ControlState, TextMenuItem};
+use super::{CaptionCommand, Control, ControlId, ControlState, TextMenuKind};
 use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, Under};
 use crate::renderer::Image;
 use snip_text::REDACT_WARNING;
@@ -91,13 +91,9 @@ pub enum FlyoutKind {
         /// Another layer is behind this one.
         backward: bool,
     },
-    /// The text menu, the right-click menu over recognised text ([`super::text_menu`]):
-    /// Copy text, Select all and Redact text; over a redaction, only Remove redaction. It
+    /// The text menu, the right-click menu over recognised text ([`super::text_menu`]). It
     /// opens at the pointer, as [`FlyoutKind::Context`].
-    TextMenu {
-        /// The pointer is over a redaction.
-        on_redaction: bool,
-    },
+    TextMenu(TextMenuKind),
 }
 
 /// A laid-out flyout, in physical pixels.
@@ -458,7 +454,7 @@ pub fn flyout(
         | FlyoutKind::More { .. }
         | FlyoutKind::Context { .. }
         | FlyoutKind::CaptionMenu { .. }
-        | FlyoutKind::TextMenu { .. } => {
+        | FlyoutKind::TextMenu(_) => {
             let ids: Vec<(ControlId, bool)> = match kind {
                 FlyoutKind::Zoom => vec![
                     (ControlId::ZoomIn, true),
@@ -521,18 +517,11 @@ pub fn flyout(
                 ]
                 .map(|(command, enabled)| (ControlId::CaptionCommand(command), enabled))
                 .to_vec(),
-                FlyoutKind::TextMenu { on_redaction: true } => {
-                    vec![(ControlId::TextMenu(TextMenuItem::RemoveRedaction), true)]
-                }
-                FlyoutKind::TextMenu {
-                    on_redaction: false,
-                } => [
-                    TextMenuItem::CopyText,
-                    TextMenuItem::SelectAll,
-                    TextMenuItem::RedactText,
-                ]
-                .map(|i| (ControlId::TextMenu(i), true))
-                .to_vec(),
+                FlyoutKind::TextMenu(over) => over
+                    .items()
+                    .iter()
+                    .map(|&i| (ControlId::TextMenu(i), true))
+                    .collect(),
                 // The other kinds are laid out above.
                 _ => Vec::new(),
             };
@@ -541,7 +530,7 @@ pub fn flyout(
                 FlyoutKind::More { .. } => menu::MORE_WIDTH,
                 FlyoutKind::Context { .. }
                 | FlyoutKind::CaptionMenu { .. }
-                | FlyoutKind::TextMenu { .. } => menu::CONTEXT_WIDTH,
+                | FlyoutKind::TextMenu(_) => menu::CONTEXT_WIDTH,
                 _ => MENU_WIDTH,
             });
             let mut y = px(MENU_PAD);
@@ -574,7 +563,7 @@ pub fn flyout(
     let size = (f.rect.right - f.rect.left, f.rect.bottom - f.rect.top);
     let at = if matches!(
         kind,
-        FlyoutKind::Context { .. } | FlyoutKind::CaptionMenu { .. } | FlyoutKind::TextMenu { .. }
+        FlyoutKind::Context { .. } | FlyoutKind::CaptionMenu { .. } | FlyoutKind::TextMenu(_)
     ) {
         // At the pointer: the anchor is its pixel's top-left corner.
         let corner = Rect {
@@ -1095,7 +1084,7 @@ impl FlyoutPainting<'_> {
             FlyoutKind::More { .. }
             | FlyoutKind::Context { .. }
             | FlyoutKind::CaptionMenu { .. }
-            | FlyoutKind::TextMenu { .. } => {
+            | FlyoutKind::TextMenu(_) => {
                 for c in &f.controls {
                     self.item(p, c);
                 }

@@ -23,9 +23,9 @@ use snip_geometry::{
 };
 use snip_render::{
     Bar, ControlId, ControlState, FRAME_REACH_PX, Flyout, FlyoutKind, RecMic, RecordAction, Slider,
-    StartBarState, TOOLBAR_GAP_DIP, TextTools, ToolbarKind, command_row, crop_toolbar, flyout,
-    glide_slot_px, markup_toolbar_with_pin, place_toolbar, slot_glide_share, start_bar_with_slot,
-    start_size, text_menu,
+    StartBarState, TOOLBAR_GAP_DIP, TextMenuKind, TextTools, ToolbarKind, command_row,
+    crop_toolbar, flyout, glide_slot_px, markup_toolbar_with_pin, place_toolbar, slot_glide_share,
+    start_bar_with_slot, start_size, text_menu,
 };
 use snip_win::{MovePoint, MoveTrail};
 
@@ -1749,17 +1749,11 @@ impl Markup {
     }
 
     /// Opens the text menu with its top-left corner at the pointer `at` (Scan text mode's
-    /// right-click), at the scale of the monitor there: on a redaction (`on_redaction`),
-    /// Remove redaction; on a word, Copy text, Select all and Redact text. It closes as the
-    /// other flyouts do.
-    pub(crate) fn open_text_menu(&mut self, on_redaction: bool, at: Point, layout: &Layout) {
+    /// or the Text extractor's right-click), at the scale of the monitor there, with the
+    /// items of `kind`. It closes as the other flyouts do.
+    pub(crate) fn open_text_menu(&mut self, kind: TextMenuKind, at: Point, layout: &Layout) {
         let monitor = layout.nearest(at);
-        self.flyout = Some(text_menu(
-            on_redaction,
-            at,
-            monitor.bounds,
-            monitor.scale_percent,
-        ));
+        self.flyout = Some(text_menu(kind, at, monitor.bounds, monitor.scale_percent));
     }
 
     /// The flyout laid out again for the style as it is now, where it is.
@@ -2010,9 +2004,9 @@ pub(crate) fn flyout_owner(kind: FlyoutKind) -> ControlId {
         FlyoutKind::Blur => ControlId::Blur,
         FlyoutKind::Redact { .. } => ControlId::RedactOptions,
         // No toolbar button: it opens at the pointer.
-        FlyoutKind::Context { .. }
-        | FlyoutKind::TextMenu { .. }
-        | FlyoutKind::CaptionMenu { .. } => ControlId::MenuCopy,
+        FlyoutKind::Context { .. } | FlyoutKind::TextMenu(_) | FlyoutKind::CaptionMenu { .. } => {
+            ControlId::MenuCopy
+        }
     }
 }
 

@@ -141,6 +141,23 @@ pub fn line_rects(r: &Recognised, range: (WordIndex, WordIndex)) -> Vec<RectF> {
         .collect()
 }
 
+/// Whether `p` is on the highlight of `range` ([`line_rects`]), on a word or in the gap
+/// between two, or in the narrow space between two of its lines, where they lie one above
+/// the other.
+pub fn in_range(r: &Recognised, range: (WordIndex, WordIndex), p: PointF) -> bool {
+    let lines = line_rects(r, range);
+    let between = |a: &RectF, b: &RectF| {
+        let space = RectF {
+            left: a.left.max(b.left),
+            top: a.bottom,
+            right: a.right.min(b.right),
+            bottom: b.top,
+        };
+        space.bottom - space.top <= (a.bottom - a.top).max(b.bottom - b.top) && contains(&space, p)
+    };
+    lines.iter().any(|l| contains(l, p)) || lines.windows(2).any(|l| between(&l[0], &l[1]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -171,6 +188,24 @@ mod tests {
         assert_eq!(word_at(&r, p(11.0, 5.0)), None, "in the gap");
         assert_eq!(word_at(&r, p(5.0, 15.0)), None, "between lines");
         assert_eq!(word_at(&Recognised::default(), p(5.0, 5.0)), None);
+    }
+
+    #[test]
+    fn a_range_holds_the_gaps_between_its_words_and_lines() {
+        let r = two_lines();
+        let first_line = (at(0, 0), at(0, 1));
+        assert!(in_range(&r, first_line, p(11.0, 5.0)), "in the gap");
+        assert!(!in_range(&r, first_line, p(5.0, 15.0)), "between lines");
+        assert!(!in_range(&r, first_line, p(15.0, 25.0)), "the next line");
+        assert!(!in_range(&r, (at(0, 0), at(0, 0)), p(11.0, 5.0)));
+        // Between two of its lines, but not beside them or across a wide space.
+        let both = (at(0, 0), at(1, 2));
+        assert!(in_range(&r, both, p(5.0, 15.0)));
+        assert!(!in_range(&r, both, p(-5.0, 15.0)));
+        let far = Recognised {
+            lines: vec![line(&["The", "end"]), line_at(&["Start"], 60.0)],
+        };
+        assert!(!in_range(&far, (at(0, 0), at(1, 0)), p(5.0, 30.0)));
     }
 
     #[test]

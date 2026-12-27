@@ -10,9 +10,9 @@ use snip_draw::{Tool, default_style};
 use snip_geometry::{Point, PointF, Rect, RectF, Size, dip_to_px};
 use snip_render::{
     Backend, Bar, ControlId, ControlState, FlyoutKind, Motion, RecordAction, Renderer, TextAlign,
-    TextMenuItem, TextStyle, TextTools, ToolbarKind, UI_FONT, ViewTransform, WordLines,
-    assert_picture, chip_tooltip, flyout, markup_toolbar, paint_bar, paint_chip, paint_flyout,
-    paint_text_layer, qr_chip, text_menu, tooltip_for,
+    TextMenuItem, TextMenuKind, TextStyle, TextTools, ToolbarKind, UI_FONT, ViewTransform,
+    WordLines, assert_picture, chip_tooltip, flyout, markup_toolbar, paint_bar, paint_chip,
+    paint_flyout, paint_text_layer, qr_chip, text_menu, tooltip_for,
 };
 use snip_text::{Line, QrKind, Recognised, Word, WordIndex, qr_label};
 
@@ -351,15 +351,15 @@ fn what_a_chip_opens_is_never_cut() {
 fn text_menu_items() {
     let at = Point { x: 400, y: 300 };
     let bounds = rect(0, 0, 1600, 900);
-    let items = |on_redaction| -> Vec<ControlId> {
-        text_menu(on_redaction, at, bounds, 100)
+    let items = |kind| -> Vec<ControlId> {
+        text_menu(kind, at, bounds, 100)
             .controls
             .iter()
             .map(|c| c.id)
             .collect()
     };
     assert_eq!(
-        items(false),
+        items(TextMenuKind::Word),
         [
             ControlId::TextMenu(TextMenuItem::CopyText),
             ControlId::TextMenu(TextMenuItem::SelectAll),
@@ -367,10 +367,17 @@ fn text_menu_items() {
         ]
     );
     assert_eq!(
-        items(true),
+        items(TextMenuKind::CopyOnly),
+        [
+            ControlId::TextMenu(TextMenuItem::CopyText),
+            ControlId::TextMenu(TextMenuItem::SelectAll),
+        ]
+    );
+    assert_eq!(
+        items(TextMenuKind::Redaction),
         [ControlId::TextMenu(TextMenuItem::RemoveRedaction)]
     );
-    let m = text_menu(false, at, bounds, 100);
+    let m = text_menu(TextMenuKind::Word, at, bounds, 100);
     assert_eq!(
         (m.rect.left, m.rect.top),
         (at.x, at.y),
@@ -379,11 +386,11 @@ fn text_menu_items() {
     let labels: Vec<&str> = m.controls.iter().map(|c| c.tooltip).collect();
     assert_eq!(labels, ["Copy text", "Select all", "Redact text"]);
     assert_eq!(
-        text_menu(true, at, bounds, 100).controls[0].tooltip,
+        text_menu(TextMenuKind::Redaction, at, bounds, 100).controls[0].tooltip,
         "Remove redaction"
     );
     // At the bottom-right corner it turns to stay inside.
-    let m = text_menu(false, Point { x: 1599, y: 899 }, bounds, 100);
+    let m = text_menu(TextMenuKind::Word, Point { x: 1599, y: 899 }, bounds, 100);
     assert!(inside(m.rect, bounds), "{:?}", m.rect);
 }
 

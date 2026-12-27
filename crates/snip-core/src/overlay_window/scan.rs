@@ -9,7 +9,7 @@ use snip_draw::Document;
 use snip_geometry::{Layout, Point, PointF, Rect, RectF, Region, dip_to_px};
 use snip_render::{
     Chip, ChipsView, ControlId, ControlState, MarkupView, Motion, OverlayView, TOOLBAR_GAP_DIP,
-    TextMenuItem, ToastKind, dim_for_theme, place_qr_row,
+    TextMenuItem, TextMenuKind, ToastKind, dim_for_theme, place_qr_row,
 };
 
 use tracing::{info, warn};
@@ -291,8 +291,9 @@ impl State {
 
     /// A right-click at `p` in Scan text mode, inside the selection: on a redaction it opens
     /// the text menu with Remove redaction; on a recognised word, with Copy text, Select all
-    /// and Redact text, that word selected first unless it already is. False elsewhere: the
-    /// right-click starts over as usual.
+    /// and Redact text, that word selected first unless it already is. In the Text extractor,
+    /// once its words show, it only copies. False elsewhere: the right-click starts over as
+    /// usual.
     pub(super) fn open_text_menu(&mut self, p: Point) -> bool {
         let Some(s) = &mut self.session else {
             return false;
@@ -302,19 +303,25 @@ impl State {
             .region
             .as_ref()
             .is_some_and(|r| s.selection.region() == Some(r) && region_contains(r, p));
-        // The Text extractor has no text menu: its words only copy.
-        if !s.markup.scan_text_on() || !inside || s.is_extractor() {
+        let extractor = s.is_extractor();
+        if !s.markup.scan_text_on() || !inside || (extractor && !s.extraction.shown) {
             return false;
         }
-        let Some(on_redaction) = s
+        let Some(kind) = s
             .scan
             .shared
             .open_menu(&self.text, &s.markup.doc, centre(p))
         else {
             return false;
         };
+        // The picture never leaves the Text extractor: nothing in it to redact.
+        let kind = if extractor {
+            TextMenuKind::CopyOnly
+        } else {
+            kind
+        };
         s.start_over = None;
-        s.markup.open_text_menu(on_redaction, p, &self.layout);
+        s.markup.open_text_menu(kind, p, &self.layout);
         self.hide_hint();
         self.redraw();
         true
