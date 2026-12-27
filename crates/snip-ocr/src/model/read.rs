@@ -342,32 +342,43 @@ impl<'a> Ink<'a> {
         }
         let (mut l, mut r, mut t, mut b) = (right, left, bottom, top);
         let (mut low, mut high) = (f32::MAX, f32::MIN);
+        // The two ends of the ink on a row give its left and right limits.
+        // The projection onto the normal is monotone across that row, so
+        // these same two pixels also give its extrema on a tilted line.
+        let pixels = self.picture.bgra.as_chunks::<4>().0;
+        let ink = |px: &[u8; 4]| (0..3).any(|k| px[k].abs_diff(self.background[k]) > 24);
         for j in top..bottom {
-            for i in left..right {
-                let (u, v) = (i as f32 - x, j as f32 - y);
-                let normal = v * strip.cos - u * strip.sin;
-                if normal.abs() > height / 2. || (u * strip.cos + v * strip.sin).abs() > width / 2.
-                {
-                    continue;
+            let at = j as usize * size.w as usize;
+            let row = pixels.get(at + left as usize..at + right as usize)?;
+            let inside = |&(i, px): &(u32, &[u8; 4])| {
+                if !ink(px) {
+                    return false;
                 }
-                let px = self.picture.pixel(i, j)?;
-                if (0..3).any(|k| px[k].abs_diff(self.background[k]) > 24) {
-                    l = l.min(i);
-                    r = r.max(i + 1);
-                    t = t.min(j);
-                    b = b.max(j + 1);
-                    low = low.min(normal);
-                    high = high.max(normal);
+                let (u, v) = (i as f32 - x, j as f32 - y);
+                (v * strip.cos - u * strip.sin).abs() <= height / 2.
+                    && (u * strip.cos + v * strip.sin).abs() <= width / 2.
+            };
+            let mut xs = (left..right).zip(row).filter(inside).map(|(i, _)| i);
+            if let Some(first) = xs.next() {
+                let last = xs.next_back().unwrap_or(first);
+                l = l.min(first);
+                r = r.max(last + 1);
+                t = t.min(j);
+                b = j + 1;
+                if strip.sin != 0. {
+                    let normal = |i: u32| (j as f32 - y) * strip.cos - (i as f32 - x) * strip.sin;
+                    let a = normal(first);
+                    let z = normal(last);
+                    low = low.min(a).min(z);
+                    high = high.max(a).max(z);
                 }
             }
         }
-        let across = if l < r {
-            high - low + 1.
-        } else {
+        let found = l < r;
+        if !found {
             // Very faint text or uneven paper. Keep the whole word.
             (l, r, t, b) = (left, right, top, bottom);
-            height
-        };
+        }
         let rect = RectF {
             left: l as f32,
             top: t as f32,
@@ -377,7 +388,7 @@ impl<'a> Ink<'a> {
         Some(Word {
             text,
             rect,
-            height: (strip.sin != 0.).then_some(across),
+            height: (strip.sin != 0.).then(|| if found { high - low + 1. } else { height }),
         })
     }
 }
@@ -410,6 +421,44 @@ fn ordered(mut found: Vec<(Strip, Line)>) -> Recognised {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_ends_of_each_row_count_for_tilted_word_height() {
+        let mut picture = Bitmap::new(snip_geometry::Size { w: 32, h: 16 });
+        for (x, y) in [(4, 5), (21, 5), (12, 7), (6, 11)] {
+            picture.bgra[(y * 32 + x) * 4 + 1] = 25;
+        }
+        picture.bgra[(4 * 32 + 3) * 4] = 24;
+        let ink = Ink {
+            picture: &picture,
+            background: [0; 3],
+            columns: vec![true; 30],
+        };
+        for angle in [-0.1f32, 0., 0.1] {
+            let (sin, cos) = angle.sin_cos();
+            let strip = Strip {
+                x: 16.,
+                y: 8.,
+                width: 30.,
+                height: 14.,
+                sin,
+                cos,
+            };
+            let word = ink.word(String::new(), 0, 30, strip).unwrap();
+            assert_eq!(
+                word.rect,
+                RectF {
+                    left: 4.,
+                    top: 5.,
+                    right: 22.,
+                    bottom: 12.
+                }
+            );
+            let low = -3. * cos - if sin < 0. { -12. } else { 5. } * sin;
+            let high = 3. * cos + 10. * sin;
+            assert_eq!(word.height, (sin != 0.).then_some(high - low + 1.));
+        }
+    }
 
     #[test]
     fn ink_uses_each_colour_and_skips_right_padding() {
