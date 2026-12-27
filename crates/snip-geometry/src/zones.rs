@@ -1743,9 +1743,12 @@ impl ZoneLevel {
             let card_image = inner.control == 50_006
                 && is_group(outer.control)
                 && area(&inner.rect) <= area(&outer.rect) / 2
-                && chain[..up]
-                    .iter()
-                    .any(|z| z.control == 50_030 && area(&outer.rect) <= area(&z.rect) / 2);
+                && chain[..up].iter().any(|z| {
+                    z.control == 50_030 && area(&outer.rect) <= area(&z.rect) / 2
+                        // A narrow article column can still run the length of the page.
+                        && (outer.control != LAYOUT_GROUP
+                            || outer.rect.height() < z.rect.height() - z.rect.height() / 4)
+                });
             // Empty space in a full-width row picks the combined app bar.
             // A real control in that row keeps its own default.
             let bare_row = outer.control == 50_040
@@ -2463,6 +2466,24 @@ mod tests {
             level.reset();
             let mut chain = vec![document, parent, child];
             assert_eq!(level.build(&mut chain, scale), Some(child));
+        }
+    }
+
+    #[test]
+    fn a_picture_in_a_long_article_lights_the_picture() {
+        let doc = rect(0, 0, 1600, 920);
+        let column = rect(385, 100, 1186, 920);
+        let image = rect(516, 371, 1055, 691);
+        for scale in [100, 150, 200] {
+            let mut chain = vec![
+                part(sc(doc, scale), 50_030),
+                part(sc(column, scale), LAYOUT_GROUP),
+                part(sc(image, scale), 50_006),
+            ];
+            let mut level = ZoneLevel::default();
+            let pick = level.build(&mut chain, ZoneScale::new(scale)).unwrap();
+            assert_eq!(pick.rect, sc(image, scale));
+            assert_eq!(level.wheel(&chain, 1).unwrap().rect, sc(column, scale));
         }
     }
 
