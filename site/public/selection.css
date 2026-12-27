@@ -1,5 +1,7 @@
 @media (forced-colors:none) {
   ::selection {background:#9fd5ff;color:#081d41}
+  /* WebKit lets the page show through, so dark surfaces need light words. */
+  [data-theme=dark] ::selection,.caption ::selection {background:#1d5f96;color:white}
   .example .caption {--selected-text:white}
   .framed :not(input,textarea,select,[contenteditable],[contenteditable] *,dialog *,[data-own-selection],[data-own-selection] *,.player *)::selection {
     background:transparent;color:var(--selected-text,var(--ink))

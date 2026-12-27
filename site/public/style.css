@@ -420,6 +420,10 @@ summary::before,summary::after {
 summary::after {transform:rotate(90deg)}
 details[open] summary::after {transform:rotate(0deg)}
 details[open] summary::before,details[open] summary::after {color:var(--blue)}
+/* These signs are painted backgrounds, which contrast themes replace with the page colour. */
+@media (forced-colors:active) {
+  #menu span:before,#menu span:after,summary::before,summary::after {forced-color-adjust:none;background:CanvasText}
+}
 .questions p {max-width:41em;padding:0 3% 1.65em 0;font-size:clamp(16px,1.15vw,20px)}
 details a {text-decoration:underline;text-underline-offset:.2em;color:var(--ink)}
 @supports (interpolate-size:allow-keywords) {
@@ -577,7 +581,8 @@ footer .brand {margin-right:1.3vw;font-size:22px}
   .steps a:hover span::before {opacity:1;scale:1}
   .steps a:not([aria-current]):hover span {color:var(--ink)}
   .steps a:not([aria-current]):hover::after {opacity:1;translate:none;transition-delay:55ms}
-  .steps:has(a:hover) a:not(:hover)::after {opacity:0;transition-delay:0s}
+  .steps:has(a:hover) a:not(:hover,:focus-visible)::after,
+  .steps:has(a:focus-visible:not([aria-current])) a:not(:focus-visible)::after {opacity:0;transition-delay:0s}
 }
 @media (hover:hover) and (min-width:901px) {
   nav a:hover {color:var(--ink);background-color:color-mix(in srgb,var(--ink) 6%,transparent)}
