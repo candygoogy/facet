@@ -177,7 +177,7 @@ You can also run Setup yourself from the [latest release](https://github.com/can
 
 ## If Facet stops responding
 
-If the part of Facet that handles screenshots stops answering, it tries to restart itself. It gives slow saves and graphics resets more time. It restarts at most three times in five minutes. After that, open Facet from the Start menu.
+If the part of Facet that handles screenshots stops answering, it tries to restart itself. It gives slow saves and graphics resets more time. After three restarts in five minutes, or three in a row that fail, it stays closed. Then open Facet from the Start menu.
 
 Files already saved stay on disk. A restart loses the selection, pins and unsaved edits. A save in progress may not finish.
 
