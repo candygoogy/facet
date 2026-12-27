@@ -1,6 +1,6 @@
 # Facet user guide
 
-The details behind the [README](../README.md), for Facet 0.6.0.
+The details behind the [README](../README.md), for Facet 0.6.1.
 
 ## The capture screen
 
@@ -100,7 +100,7 @@ Pins are captured like any other window, and they go when Facet quits.
 
 Facet uses the recogniser built into Windows, in the languages installed there.
 
-**Text extractor.** Press Win+Shift+T, or click **Text extractor** on the capture bar, and drag a rectangle over some text. The words in it stay highlighted. Drag over the ones you want and press Ctrl+C, or use **Copy all text**. Two switches on its bar, which Facet remembers:
+**Text extractor.** Press Win+Shift+T, or click **Text extractor** on the capture bar, and drag a rectangle over some text. The words in it stay highlighted. Drag over the ones you want and press Ctrl+C, or right-click them and choose **Copy text**. **Copy all text** takes everything. Two switches on its bar, which Facet remembers:
 
 - **Automatically copy text** sends the text straight to the clipboard when you release the mouse.
 - **Remove line breaks** joins the lines into one.

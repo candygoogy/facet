@@ -4867,7 +4867,7 @@ dependencies = [
 
 [[package]]
 name = "snip-capture"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "snip-geometry",
  "snip-win",
@@ -4877,7 +4877,7 @@ dependencies = [
 
 [[package]]
 name = "snip-core"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "embed-resource",
  "proptest",
@@ -4900,7 +4900,7 @@ dependencies = [
 
 [[package]]
 name = "snip-draw"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "proptest",
  "snip-geometry",
@@ -4908,7 +4908,7 @@ dependencies = [
 
 [[package]]
 name = "snip-e2e"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "gif",
  "png",
@@ -4929,14 +4929,14 @@ dependencies = [
 
 [[package]]
 name = "snip-geometry"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "proptest",
 ]
 
 [[package]]
 name = "snip-ipc"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "proptest",
  "serde",
@@ -4950,7 +4950,7 @@ dependencies = [
 
 [[package]]
 name = "snip-media"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "gif",
  "png",
@@ -4967,7 +4967,7 @@ dependencies = [
 
 [[package]]
 name = "snip-names"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "tracing",
  "windows 0.62.2",
@@ -4975,7 +4975,7 @@ dependencies = [
 
 [[package]]
 name = "snip-ocr"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "qrcodegen",
  "rqrr",
@@ -4990,7 +4990,7 @@ dependencies = [
 
 [[package]]
 name = "snip-output"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "flate2",
  "png",
@@ -5005,7 +5005,7 @@ dependencies = [
 
 [[package]]
 name = "snip-render"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "png",
  "proptest",
@@ -5020,7 +5020,7 @@ dependencies = [
 
 [[package]]
 name = "snip-settings"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "proptest",
  "serde",
@@ -5033,7 +5033,7 @@ dependencies = [
 
 [[package]]
 name = "snip-text"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "proptest",
  "regex-lite",
@@ -5042,7 +5042,7 @@ dependencies = [
 
 [[package]]
 name = "snip-ui"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "async-channel",
  "embed-resource",
@@ -5062,7 +5062,7 @@ dependencies = [
 
 [[package]]
 name = "snip-video"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "embed-resource",
  "snip-geometry",
@@ -5080,7 +5080,7 @@ dependencies = [
 
 [[package]]
 name = "snip-win"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "proptest",
  "serde",
@@ -6698,7 +6698,7 @@ checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
 
 [[package]]
 name = "xtask"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "proptest",
  "serde_json",

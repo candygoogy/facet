@@ -7,7 +7,7 @@ Use Git Bash at the repository root, a current [GitHub CLI](https://cli.github.c
 Set `version` under `[workspace.package]` in the root `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and commit both after `cargo xtask check` passes. Push `main` and wait for green [CI](.github/workflows/ci.yml). Stay on that exact commit through publication.
 
 ```bash
-version=0.6.0
+version=0.6.1
 tag=v$version
 folder=target/draft-$tag
 packaging/sign-release.sh --download "$version"

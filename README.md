@@ -8,7 +8,7 @@ Facet is a free, open source replacement for Windows 11's Snipping Tool. It take
   <img src="docs/images/hero.gif" width="800" alt="Win+Shift+S over a desktop with a document window: the screen dims, a rectangle is dragged over the document, a red arrow is drawn on its chart, and Enter copies it, with a 'Screenshot copied to clipboard' notice.">
 </p>
 
-**Status:** version 0.6.0, made by one person. For Windows 11 22H2 or later on x64 PCs. Licensed under MIT or Apache-2.0.
+**Status:** version 0.6.1, made by one person. For Windows 11 22H2 or later on x64 PCs. Licensed under MIT or Apache-2.0.
 
 ## Why Facet
 
@@ -208,10 +208,10 @@ Each release lists the SHA256 hash of its installer in `SHA256SUMS.txt`, signed 
 
 If the release notes say a release was signed with the backup key, use [`packaging/keys/release-backup.pub`](packaging/keys/release-backup.pub) instead.
 
-From 0.6.0 on, the [GitHub CLI](https://cli.github.com/) can also check that Facet's CI built your installer on `main` from the tagged commit. Replace `0.6.0` with your version.
+From 0.6.0 on, the [GitHub CLI](https://cli.github.com/) can also check that Facet's CI built your installer on `main` from the tagged commit. Replace `0.6.1` with your version.
 
 ```powershell
-$version = '0.6.0'
+$version = '0.6.1'
 $commit = gh api "repos/candygoogy/facet/commits/tags/v$version" --jq .sha
 if ($LASTEXITCODE -ne 0) { throw 'Could not find the release tag' }
 gh attestation verify "facet-setup-$version.exe" --repo candygoogy/facet --signer-workflow candygoogy/facet/.github/workflows/ci.yml --source-ref refs/heads/main --source-digest $commit
