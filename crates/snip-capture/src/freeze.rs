@@ -42,10 +42,10 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
-    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput, IDXGIOutput5,
-    IDXGIOutputDuplication,
+    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED,
+    DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_ERROR_WAS_STILL_DRAWING,
+    DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput, IDXGIOutput5, IDXGIOutputDuplication,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
@@ -1506,25 +1506,42 @@ fn first_capture_frame(
     session
         .StartCapture()
         .map_err(|e| capture_error("StartCapture", &e))?;
+    let frame = wait_for_capture_frame(|| pool.TryGetNextFrame(), arrived)?;
+    let texture = frame
+        .Surface()
+        .and_then(|s| s.cast::<IDirect3DDxgiInterfaceAccess>())
+        // SAFETY: the frame's surface wraps a Direct3D 11 texture; it stays valid
+        // until the frame is closed below.
+        .and_then(|a| unsafe { a.GetInterface::<ID3D11Texture2D>() })
+        .map_err(|e| capture_error("capture frame texture", &e));
+    // Waited for, as before: the frame pool's surface is used again once the frame is
+    // closed, and Graphics Capture mostly runs on the worker, off the way to showing
+    // the overlay.
+    let shot = texture.and_then(|t| keep(gpu, &t, screen, bounds, true, &mut None));
+    let _ = frame.Close();
+    shot.map(|shot| Shot {
+        cursor_drawn,
+        ..shot
+    })
+}
+
+/// The pool can have no frame yet even after a notification.
+fn wait_for_capture_frame<T>(
+    mut next: impl FnMut() -> windows::core::Result<T>,
+    arrived: Option<&mpsc::Receiver<()>>,
+) -> Result<T, CaptureError> {
     let deadline = Instant::now() + FRAME_WAIT;
+    let lost = [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET];
     loop {
-        if let Ok(frame) = pool.TryGetNextFrame() {
-            let texture = frame
-                .Surface()
-                .and_then(|s| s.cast::<IDirect3DDxgiInterfaceAccess>())
-                // SAFETY: the frame's surface wraps a Direct3D 11 texture; it stays valid
-                // until the frame is closed below.
-                .and_then(|a| unsafe { a.GetInterface::<ID3D11Texture2D>() })
-                .map_err(|e| capture_error("capture frame texture", &e));
-            // Waited for, as before: the frame pool's surface is used again once the frame is
-            // closed, and Graphics Capture mostly runs on the worker, off the way to showing
-            // the overlay.
-            let shot = texture.and_then(|t| keep(gpu, &t, screen, bounds, true, &mut None));
-            let _ = frame.Close();
-            return shot.map(|shot| Shot {
-                cursor_drawn,
-                ..shot
-            });
+        match next() {
+            Ok(frame) => return Ok(frame),
+            // This pool cannot deliver another frame on a lost device. Let the
+            // caller close the session and try the next capture method now.
+            Err(e) if lost.contains(&e.code()) => {
+                return Err(capture_error("TryGetNextFrame", &e));
+            }
+            // An empty pool is also an Err (a null WinRT object). Keep waiting.
+            Err(_) => {}
         }
         let now = Instant::now();
         if now >= deadline {
@@ -2616,6 +2633,27 @@ mod tests {
     fn duplication_is_skipped_on_another_adapter() {
         assert_eq!(methods_for(&Method::ALL, false).as_slice(), &[G, S]);
         assert!(methods_for(&[D], false).as_slice().is_empty());
+    }
+
+    #[test]
+    fn an_empty_pool_waits_but_device_loss_ends_the_frame_wait() {
+        use windows::core::Error;
+
+        // A notification is already queued. Only a genuinely empty pool should
+        // consume it and ask for another frame.
+        let after = |error| {
+            let (send, arrived) = mpsc::channel();
+            send.send(()).unwrap();
+            let mut first = Some(error);
+            let result = wait_for_capture_frame(|| first.take().map_or(Ok(7), Err), Some(&arrived));
+            (result, arrived.try_recv().is_ok())
+        };
+        assert_eq!(after(Error::empty()), (Ok(7), false));
+        for code in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET] {
+            let error = Error::from_hresult(code);
+            let expected = capture_error("TryGetNextFrame", &error);
+            assert_eq!(after(error), (Err(expected), true));
+        }
     }
 
     #[test]
