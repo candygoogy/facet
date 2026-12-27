@@ -5,7 +5,7 @@ use rten_tensor::{NdTensor, Tensor, prelude::*};
 use snip_geometry::{Bitmap, RectF};
 use snip_text::{Line, Recognised, Word};
 
-use super::{Engine, Strip, sample};
+use super::{Engine, Strip, sample, sample_grid};
 
 const HEIGHT: usize = 48;
 // Keep the full vertical resolution for accents. Sampling 38 columns per
@@ -122,15 +122,26 @@ fn recognise_batch(
     for (&(w, strip), input) in batch.iter().zip(data.chunks_exact_mut(3 * plane)) {
         let dx = strip.width / w as f32;
         let dy = strip.height / HEIGHT as f32;
-        for y in 0..HEIGHT {
-            let v = (y as f32 + 0.5) * dy - strip.height / 2.;
-            for x in 0..w {
-                let u = (x as f32 + 0.5) * dx - strip.width / 2.;
-                let (px, py) = strip.project(u, v);
-                let bgr = sample(picture, px, py);
-                let i = y * stride + x;
-                for k in 0..3 {
-                    input[k * plane + i] = bgr[k] / 127.5 - 1.;
+        let mut put = |i: usize, bgr: [f32; 3]| {
+            for k in 0..3 {
+                input[k * plane + i] = bgr[k] / 127.5 - 1.;
+            }
+        };
+        let xs = (0..w).map(|x| (x as f32 + 0.5) * dx - strip.width / 2.);
+        let ys = (0..HEIGHT).map(|y| (y as f32 + 0.5) * dy - strip.height / 2.);
+        if strip.sin == 0. {
+            sample_grid(
+                picture,
+                xs.map(|u| strip.x + u),
+                ys.map(|v| strip.y + v),
+                stride,
+                put,
+            );
+        } else {
+            for (y, v) in ys.enumerate() {
+                for (x, u) in xs.clone().enumerate() {
+                    let (px, py) = strip.project(u, v);
+                    put(y * stride + x, sample(picture, px, py));
                 }
             }
         }
@@ -225,8 +236,9 @@ impl<'a> Ink<'a> {
     fn new(picture: &'a Bitmap, input: &[f32], stride: usize, w: usize) -> Self {
         let plane = HEIGHT * stride;
         let mut bg = [0.; 3];
+        let mut edges = Vec::with_capacity(w * 2);
         for (k, channel) in bg.iter_mut().enumerate() {
-            let mut edges = Vec::with_capacity(w * 2);
+            edges.clear();
             for y in [1, HEIGHT - 2] {
                 let at = k * plane + y * stride;
                 edges.extend_from_slice(&input[at..at + w]);
@@ -234,12 +246,16 @@ impl<'a> Ink<'a> {
             *channel = *edges.select_nth_unstable_by(w, f32::total_cmp).1;
         }
         let mut ink = vec![false; w];
-        for y in 0..HEIGHT {
-            for (x, column) in ink.iter_mut().enumerate() {
-                let at = y * stride + x;
-                if (0..3).any(|k| (input[k * plane + at] - bg[k]).abs() > 0.13) {
-                    *column = true;
-                }
+        let (blue, rest) = input.split_at(plane);
+        let (green, red) = rest.split_at(plane);
+        for at in (0..plane).step_by(stride) {
+            let b = &blue[at..at + w];
+            let g = &green[at..at + w];
+            let r = &red[at..at + w];
+            for x in 0..w {
+                ink[x] |= ((b[x] - bg[0]).abs() > 0.13)
+                    | ((g[x] - bg[1]).abs() > 0.13)
+                    | ((r[x] - bg[2]).abs() > 0.13);
             }
         }
         Self {
@@ -394,6 +410,23 @@ fn ordered(mut found: Vec<(Strip, Line)>) -> Recognised {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ink_uses_each_colour_and_skips_right_padding() {
+        let picture = Bitmap::new(snip_geometry::Size { w: 5, h: 48 });
+        let stride = 8;
+        let mut data = vec![0.; HEIGHT * stride * 3];
+        for (k, channel) in data.chunks_exact_mut(HEIGHT * stride).enumerate() {
+            for row in channel.chunks_exact_mut(stride) {
+                row[5..].fill(1.);
+            }
+            channel[k * stride + k] = -0.14;
+            channel[3] = 0.13;
+        }
+        let ink = Ink::new(&picture, &data, stride, 5);
+        assert_eq!(ink.columns, [true, true, true, false, false]);
+        assert_eq!(ink.background, [128; 3]);
+    }
 
     #[test]
     fn charged_for_padding_and_finder_work_before_reading() {
