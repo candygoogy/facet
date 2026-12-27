@@ -76,10 +76,16 @@ impl Family {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut c = test_command(Path::new(EXE), KeptApartBy::DataFolder)
+        // Require the debug-only marker even for the restarted copy. This also chooses
+        // headless Options, with no keyboard, renderer or clipboard owner.
+        let mut c = test_command(Path::new(EXE), KeptApartBy::TestRegistry)
             .unwrap_or_else(|why| panic!("{why}"));
         c.args(args)
             .env("SNIP_DATA_DIR", &self.dir)
+            .env(
+                "SNIP_TEST_REGISTRY",
+                format!("crash-{}", std::process::id()),
+            )
             .env("SNIP_NO_SYSTEM_CHANGES", "1")
             .env_remove("SNIP_CRASH_TEST")
             .stdin(Stdio::null())
@@ -271,13 +277,14 @@ fn until_nul(chars: &[u16]) -> String {
     String::from_utf16_lossy(&chars[..n])
 }
 
-/// Starts a copy that crashes with `kind` 1 s in; within 5 s of the crash exactly one copy
+/// Starts a copy that fails with `kind`. Within 5 s of the crash exactly one copy
 /// runs, started with `--restarted`, and it stays.
 fn one_new_process_after(kind: &str) {
     let mut f = Family::new(kind);
     f.start(&["--crash-test", kind], None);
+    let limit = if kind == "hang" { 35 } else { 20 };
     assert!(
-        f.watch(Duration::from_secs(20), |f| !f.seen[0].running()),
+        f.watch(Duration::from_secs(limit), |f| !f.seen[0].running()),
         "the first copy did not crash"
     );
     assert!(
@@ -295,6 +302,29 @@ fn one_new_process_after(kind: &str) {
     );
     assert_eq!(f.seen.len(), 2, "one restart only");
     assert_eq!(f.crash_records(), (1, 1), "{}", f.panic_log());
+    if kind == "hang" {
+        assert!(
+            f.panic_log()
+                .contains("window thread hung handling a request")
+        );
+    }
+}
+
+#[test]
+fn a_hung_window_thread_leads_to_one_new_process() {
+    one_new_process_after("hang");
+}
+
+#[test]
+fn slow_window_thread_replies_do_not_restart_core() {
+    let mut f = Family::new("slow");
+    let since = Instant::now();
+    f.start(&["--crash-test", "slow"], None);
+    assert!(f.watch(Duration::from_secs(35), |f| !f.seen[0].running()));
+    assert!(since.elapsed() >= Duration::from_secs(16));
+    assert!(f.seen[0].child.as_mut().unwrap().wait().unwrap().success());
+    assert_eq!(f.crash_records(), (0, 0), "{}", f.panic_log());
+    assert_eq!(f.seen.len(), 1);
 }
 
 #[test]

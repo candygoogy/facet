@@ -1,0 +1,371 @@
+//! Core's window thread can stop answering without crashing. The observer sleeps without
+//! a timeout at rest. Only the window thread reports progress. Other threads can arm the
+//! watch for a queued request, but cannot keep an unresponsive Core alive by queuing more.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, Thread};
+use std::time::Duration;
+
+use windows::Win32::Foundation::{
+    ERROR_SUCCESS, ERROR_TIMEOUT, GetLastError, HWND, LPARAM, SetLastError, WPARAM,
+};
+use windows::Win32::System::Diagnostics::Debug::IsDebuggerPresent;
+use windows::Win32::System::WindowsProgramming::QueryUnbiasedInterruptTime;
+use windows::Win32::UI::WindowsAndMessaging::{
+    SMTO_BLOCK, SMTO_ERRORONEXIT, SendMessageTimeoutW, WM_NULL,
+};
+
+use crate::restart;
+
+const LIMIT: Duration = Duration::from_secs(15);
+const TICK: Duration = Duration::from_secs(1);
+const LATE: Duration = Duration::from_secs(3);
+const PROBE_MS: u32 = 200;
+
+/// The last work the window thread began. Only these fixed labels reach the crash log.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Work(u64);
+
+impl Work {
+    const IDLE: Self = Self(0);
+    const WINDOW: Self = Self(1);
+    /// Dispatching Windows messages.
+    pub const MESSAGE: Self = Self(2);
+    /// Turning the animation and readback loop.
+    pub const FRAME: Self = Self(3);
+    /// A command line or call from another thread.
+    pub const REQUEST: Self = Self(4);
+    /// Opening a capture or handling its result.
+    pub const CAPTURE: Self = Self(5);
+    /// Rebuilding graphics resources after losing the device.
+    pub const DEVICE: Self = Self(6);
+    /// Making an editor's picture or settling its saves.
+    pub const PICTURE: Self = Self(7);
+
+    fn reason(self) -> &'static str {
+        match self {
+            Self::IDLE => "window thread hung before taking a request",
+            Self::WINDOW => "window thread hung with a window open",
+            Self::FRAME => "window thread hung updating a frame",
+            Self::REQUEST => "window thread hung handling a request",
+            Self::CAPTURE => "window thread hung handling a capture",
+            Self::DEVICE => "window thread hung rebuilding graphics resources",
+            Self::PICTURE => "window thread hung preparing or saving a picture",
+            _ => "window thread hung handling a window message",
+        }
+    }
+
+    fn limit(self) -> Duration {
+        match self {
+            // A tall image or a device rebuild can take several normal limits. A driver
+            // that never returns must still be recoverable.
+            Self::PICTURE | Self::DEVICE => Duration::from_secs(120),
+            _ => LIMIT,
+        }
+    }
+}
+
+// One word so reporting progress, going idle and claiming a hang cannot cross. The
+// window thread advances the turn even when the kind of work doesn't change.
+const WORK: u64 = 0x0f;
+const PENDING: u64 = 0x10;
+const STOPPED: u64 = 0x20;
+const TURN: u64 = 0x40;
+
+fn watching(state: u64) -> bool {
+    state & STOPPED == 0 && state & (WORK | PENDING) != 0
+}
+
+struct Observer {
+    state: Arc<AtomicU64>,
+    thread: Thread,
+}
+
+impl Observer {
+    fn stop(&self) {
+        if self.state.swap(STOPPED, Ordering::AcqRel) & STOPPED == 0 {
+            self.thread.unpark();
+        }
+    }
+}
+
+impl Drop for Observer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// One observer for the window thread. Clones in request senders share its state.
+/// A default watch does nothing, as in tests without Core's crash handlers.
+#[derive(Clone, Default)]
+pub struct Watch(Option<Arc<Observer>>);
+
+impl Watch {
+    /// Watches the thread that owns Core's hidden window. Failure to start the
+    /// observer leaves normal crash recovery intact.
+    pub fn start(hwnd: HWND) -> Self {
+        if !restart::restarts_on_crash() {
+            return Self::default();
+        }
+        let state = Arc::new(AtomicU64::new(Work::IDLE.0));
+        let shared = Arc::clone(&state);
+        let hwnd = hwnd.0 as isize;
+        match thread::Builder::new()
+            .name("facet-window-watch".into())
+            .spawn(move || observe(&shared, HWND(hwnd as *mut _)))
+        {
+            Ok(worker) => Self(Some(Arc::new(Observer {
+                state,
+                thread: worker.thread().clone(),
+            }))),
+            Err(error) => {
+                tracing::warn!("window hang detection unavailable: {error}");
+                Self::default()
+            }
+        }
+    }
+
+    /// The sender posts a wake after queuing work. This bit remains set across
+    /// the window thread's last transition to idle until it checks its mailbox.
+    pub fn requested(&self) {
+        if let Some(observer) = &self.0 {
+            let old = observer.state.fetch_or(PENDING, Ordering::AcqRel);
+            if old & (WORK | PENDING | STOPPED) == 0 {
+                observer.thread.unpark();
+            }
+        }
+    }
+
+    /// Reports progress from the window thread.
+    pub fn working(&self, work: Work) {
+        self.progress(work, false);
+    }
+
+    /// About to check for queued requests. Clear the bit *before* looking, so a
+    /// request arriving just after the check cannot be lost to a transition to idle.
+    pub fn draining(&self) {
+        self.progress(Work::MESSAGE, true);
+    }
+
+    /// About to wait indefinitely for messages.
+    pub fn waiting(&self, window_open: bool) {
+        self.progress(
+            if window_open {
+                Work::WINDOW
+            } else {
+                Work::IDLE
+            },
+            false,
+        );
+    }
+
+    fn progress(&self, work: Work, draining: bool) {
+        let Some(observer) = &self.0 else {
+            return;
+        };
+        let mut old = observer.state.load(Ordering::Acquire);
+        while old & STOPPED == 0 {
+            let pending = if draining { 0 } else { old & PENDING };
+            let next = ((old & !(TURN - 1)).wrapping_add(TURN)) | pending | work.0;
+            match observer.state.compare_exchange_weak(
+                old,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    if watching(old) != watching(next) {
+                        observer.thread.unpark();
+                    }
+                    break;
+                }
+                Err(current) => old = current,
+            }
+        }
+    }
+
+    /// Terminal. The session, an update or a normal quit is committed.
+    pub fn stop(&self) {
+        if let Some(observer) = &self.0 {
+            observer.stop();
+        }
+    }
+}
+
+/// Sleep and hibernation do not advance this clock. No usable sample while debugging.
+/// The observer alone queries the clock, never a keyboard hook or a frame.
+fn awake() -> Option<Duration> {
+    let mut ticks = 0;
+    // SAFETY: the debugger query takes no arguments and the output is a live local.
+    let usable = unsafe {
+        !IsDebuggerPresent().as_bool() && QueryUnbiasedInterruptTime(&mut ticks).as_bool()
+    };
+    usable.then(|| Duration::from_micros(ticks / 10))
+}
+
+/// Windows' own modal loops do not return to Core's outer loop, but still process
+/// sent messages. WM_NULL has no payload and asks nothing of the application.
+fn timed_out(hwnd: HWND) -> bool {
+    // SAFETY: a single window owned by this process. No pointers cross threads.
+    // The timeout is bounded and the observer never attaches to the window's queue.
+    unsafe {
+        SetLastError(ERROR_SUCCESS);
+        let sent = SendMessageTimeoutW(
+            hwnd,
+            WM_NULL,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_BLOCK | SMTO_ERRORONEXIT,
+            PROBE_MS,
+            None,
+        );
+        sent.0 == 0 && GetLastError() == ERROR_TIMEOUT
+    }
+}
+
+#[derive(Default)]
+struct Silence {
+    previous: Option<(u64, Duration)>,
+    since: Duration,
+}
+
+impl Silence {
+    fn hung(
+        &mut self,
+        state: u64,
+        now: Option<Duration>,
+        probe_timed_out: impl FnOnce() -> bool,
+    ) -> bool {
+        let Some(now) = now.filter(|_| watching(state)) else {
+            self.previous = None;
+            return false;
+        };
+        // A sender is not progress. A late observation (e.g. the whole machine stalled)
+        // is not evidence against the window thread either. Start a fresh interval.
+        let turn = state & !PENDING;
+        if !matches!(
+            self.previous.replace((turn, now)),
+            Some((last, at)) if last == turn && now >= at && now - at <= LATE
+        ) {
+            self.since = now;
+            return false;
+        }
+        let limit = Work(state & WORK).limit();
+        let elapsed = now - self.since;
+        if elapsed < limit - LATE {
+            return false;
+        }
+        if !probe_timed_out() {
+            self.since = now;
+            return false;
+        }
+        elapsed >= limit
+    }
+}
+
+fn observe(state: &AtomicU64, hwnd: HWND) {
+    let mut silence = Silence::default();
+    loop {
+        let sample = state.load(Ordering::Acquire);
+        if sample & STOPPED != 0 {
+            return;
+        }
+        if !watching(sample) {
+            silence = Silence::default();
+            thread::park();
+            continue;
+        }
+        if silence.hung(sample, awake(), || timed_out(hwnd))
+            // The thread may have answered or begun shutdown during the last probe.
+            && state.compare_exchange(sample, STOPPED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+        {
+            restart::crash(Work(sample & WORK).reason(), ERROR_TIMEOUT.0);
+        }
+        thread::park_timeout(TICK);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(seconds: u64) -> Option<Duration> {
+        Some(Duration::from_secs(seconds))
+    }
+
+    #[test]
+    fn only_a_window_or_outstanding_work_needs_a_timed_wait() {
+        let state = Arc::new(AtomicU64::new(0));
+        let watch = Watch(Some(Arc::new(Observer {
+            state: Arc::clone(&state),
+            thread: thread::current(),
+        })));
+        let read = || state.load(Ordering::Acquire);
+        assert!(!watching(read()));
+        watch.waiting(true);
+        assert!(watching(read()));
+
+        // A sender on either side of the final idle transition must arm the watch.
+        for before in [true, false] {
+            watch.draining();
+            if before {
+                watch.requested();
+            }
+            watch.waiting(false);
+            if !before {
+                assert!(!watching(read()));
+                watch.requested();
+            }
+            assert!(watching(read()));
+            watch.draining();
+            assert!(watching(read()));
+            watch.waiting(false);
+            assert!(!watching(read()));
+        }
+
+        watch.working(Work::REQUEST);
+        let sample = read();
+        watch.working(Work::REQUEST);
+        assert_ne!(sample, read());
+        watch.stop();
+        watch.requested();
+        watch.working(Work::MESSAGE);
+        assert!(!watching(read()));
+        assert_ne!(read() & STOPPED, 0);
+    }
+
+    #[test]
+    fn require_uninterrupted_awake_silence_and_a_failed_probe() {
+        let mut silence = Silence::default();
+        let state = Work::REQUEST.0;
+        // A modal loop answers every probe, even though no outer turn completes.
+        for second in 0..60 {
+            assert!(!silence.hung(state, at(second), || false));
+        }
+        // A scheduling pause cannot count as time spent hung. Nor can a debugger,
+        // a missing clock sample, a suspended clock or progress in the same kind of job.
+        for second in 120..135 {
+            assert!(!silence.hung(state, at(second), || true));
+        }
+        assert!(!silence.hung(state, None, || true));
+        for second in 135..150 {
+            assert!(!silence.hung(state, at(second), || true));
+        }
+        for _ in 0..60 {
+            assert!(!silence.hung(state, at(149), || true));
+        }
+        for second in 150..165 {
+            let queued = if second > 160 { PENDING } else { 0 };
+            assert!(!silence.hung(state | TURN | queued, at(second), || true));
+        }
+        assert!(silence.hung(state | TURN | PENDING, at(165), || true));
+
+        for work in [Work::PICTURE, Work::DEVICE] {
+            for second in 0..120 {
+                assert!(!silence.hung(work.0, at(second), || true));
+            }
+            assert!(silence.hung(work.0, at(120), || true));
+        }
+    }
+}

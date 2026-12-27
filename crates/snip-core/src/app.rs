@@ -52,6 +52,7 @@ use snip_settings::{
     FirstRun, ImageFormat, ModeName, Notification, Reading as SettingsRead, RectangleZones,
     Screenshots, Settings, Shortcut, ToolName,
 };
+use snip_win::hang::{Watch, Work};
 use snip_win::screenclip::{self, AlwaysStatus, ClipKind, ClipRequest};
 use snip_win::{
     FullScreenCheck, HookEvent, HotKeys, Journal, KeyRouting, KeyboardHook, OverlayKey,
@@ -578,6 +579,7 @@ struct Mailbox {
     tx: Sender<Event>,
     /// Core's hidden window, as a number so it can cross threads.
     hwnd: isize,
+    watch: Watch,
 }
 
 impl Mailbox {
@@ -607,6 +609,7 @@ impl Mailbox {
         if self.tx.send(event).is_err() {
             return false;
         }
+        self.watch.requested();
         // SAFETY: posting to a window handle is safe even when the window is gone.
         let _ = unsafe {
             PostMessageW(
@@ -2723,6 +2726,7 @@ impl App {
         let mailbox = Mailbox {
             tx,
             hwnd: hwnd.0 as isize,
+            watch: Watch::start(hwnd),
         };
 
         let session = session_name();
@@ -3557,6 +3561,7 @@ impl App {
 
     /// Acts on a command line forwarded by a later launch, or given to this one.
     pub fn on_command(&mut self, command: Command) {
+        self.mailbox.watch.working(Work::REQUEST);
         match command {
             // Started again while first run isn't done: the Welcome page comes back, so
             // Facet never waits silently for it.
@@ -3712,6 +3717,7 @@ impl App {
         let mut msg = MSG::default();
         let mut waits = Vec::new();
         while !self.quit {
+            self.mailbox.watch.working(Work::FRAME);
             self.woken = false;
             self.poll_reading(false);
             self.poll_pin_flattens();
@@ -3794,6 +3800,9 @@ impl App {
                 }
                 continue;
             }
+            self.mailbox
+                .watch
+                .waiting(self.window_open() || self.pins.count() > self.pins.hidden_count());
             let waiting = crate::turn_watch::wait_begins();
             // SAFETY: `msg` is a live local; the loop ends on WM_QUIT (0) or an error (-1).
             let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -4213,6 +4222,7 @@ impl App {
     /// Hands the keys back, finishes the saves under way and renders the clipboard's delayed
     /// formats. Windows settings stay as they are. Runs once; dropping the App runs it too.
     pub fn shutdown(&mut self) {
+        self.mailbox.watch.stop();
         // A recording under way is finished and kept (at most a few seconds' wait).
         self.recorder.finish_for_quit();
         // A scrolling capture under way cannot be kept here: its picture would open in an
@@ -4266,6 +4276,7 @@ impl App {
     }
 
     fn dispatch_message(&mut self, msg: &MSG) {
+        self.mailbox.watch.working(Work::MESSAGE);
         let ours = msg.hwnd == self.hwnd;
         let wake = ours && msg.message == WM_SNIP_WAKE;
         self.woken |= wake;
@@ -4312,10 +4323,12 @@ impl App {
                 return;
             }
             if let Some((result, source)) = self.overlay.as_mut().and_then(Overlay::take_delivery) {
+                self.mailbox.watch.working(Work::CAPTURE);
                 self.sync_key_routing();
                 self.finish_capture(result, source);
                 continue;
             }
+            self.mailbox.watch.draining();
             match self.events.try_recv() {
                 Ok(event) => self.handle_event(event),
                 Err(_) => break,
@@ -4351,13 +4364,26 @@ impl App {
         }
     }
 
-    /// Whether a window that draws with the renderer is open, or a capture or recording is
-    /// under way ([`IdleTrim::on_turn`]).
-    fn renderer_in_use(&self) -> bool {
+    /// The windows on this thread, apart from pins. A recording alone runs in
+    /// the video helper and needs no timed wake in Core.
+    fn window_open(&self) -> bool {
         #[cfg(feature = "scrolling")]
         if self.scroll.is_some() {
             return true;
         }
+        self.overlay
+            .as_ref()
+            .is_some_and(|o| o.is_open() || o.is_fading())
+            || !self.editors.is_empty()
+            || self.preview.as_ref().is_some_and(Preview::is_open)
+            || self.toast.as_ref().is_some_and(Toast::is_open)
+            || self.tray_menu.as_ref().is_some_and(TrayMenuWindow::is_open)
+            || self.pin_menu.as_ref().is_some_and(|m| m.1.is_open())
+    }
+
+    /// Whether a window that draws with the renderer is open, or a capture or recording is
+    /// under way ([`IdleTrim::on_turn`]).
+    fn renderer_in_use(&self) -> bool {
         // The overlay covers its lens; `reading`, the stage and `waiting` cover a picture
         // read back from the renderer's device and its copy, before the toast and card show.
         self.delay_pending
@@ -4366,15 +4392,7 @@ impl App {
             || self.stage.holds_windows()
             || self.waiting.toast.is_some()
             || self.waiting.card
-            || self
-                .overlay
-                .as_ref()
-                .is_some_and(|o| o.is_open() || o.is_fading())
-            || !self.editors.is_empty()
-            || self.preview.as_ref().is_some_and(Preview::is_open)
-            || self.toast.as_ref().is_some_and(Toast::is_open)
-            || self.tray_menu.as_ref().is_some_and(TrayMenuWindow::is_open)
-            || self.pin_menu.as_ref().is_some_and(|m| m.1.is_open())
+            || self.window_open()
             || self.recorder.active()
     }
 
@@ -4459,6 +4477,7 @@ impl App {
         if generation == self.device_generation {
             return;
         }
+        self.mailbox.watch.working(Work::DEVICE);
         self.device_generation = generation;
         info!(generation, "graphics device made again: the windows follow");
         // The kept staging textures are the old device's, which they hold alive: no later
@@ -4551,6 +4570,7 @@ impl App {
         file: Option<PathBuf>,
         near: Option<Rect>,
     ) -> Result<(), WinError> {
+        self.mailbox.watch.working(Work::PICTURE);
         let options = EditorOptions {
             show: true,
             auto_copy: self.settings.screenshots.auto_copy_edits,
@@ -4691,6 +4711,7 @@ impl App {
         let Some(mut round) = self.unsaved_round.take() else {
             return;
         };
+        self.mailbox.watch.working(Work::PICTURE);
         loop {
             let kept = crate::editor_window::KEPT.get();
             if kept.cancelled || (round.quit && kept.save_failed) {
@@ -4744,6 +4765,7 @@ impl App {
     /// After either quit check. No further dialogs or queued work can
     /// separate the update deadline check from the decision.
     pub(crate) fn finish_quit(&mut self, update: bool) {
+        self.mailbox.watch.stop();
         self.update_quit = update;
         self.quit = true;
         // SAFETY: plain call; it ends this thread's message loop.
@@ -4943,6 +4965,7 @@ impl App {
             }
             Event::AskUnsaved => self.ask_unsaved_editors(false),
             Event::Call(f) => {
+                self.mailbox.watch.working(Work::REQUEST);
                 let _ipc_span = info_span!("ipc").entered();
                 f(self);
             }
@@ -5692,6 +5715,7 @@ impl App {
     }
 
     fn capture_now(&mut self, start: Start, warm: Option<WarmDuplication>) {
+        self.mailbox.watch.working(Work::CAPTURE);
         let warm_check = self.warm_fs_check.take();
         if self.busy() {
             let action = match start {
@@ -7998,6 +8022,7 @@ impl App {
         if self.pins.take_failed()
             && let Some(renderer) = self.renderer.clone()
         {
+            self.mailbox.watch.working(Work::DEVICE);
             match renderer.recover_if_lost() {
                 Ok(true) => info!("pin: the graphics device was lost and is made again"),
                 Ok(false) => {}
@@ -10038,6 +10063,13 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_ENDSESSION => {
             if wp.0 != 0 {
+                MAILBOX.with(|cell| {
+                    if let Ok(slot) = cell.try_borrow()
+                        && let Some(mailbox) = slot.as_ref()
+                    {
+                        mailbox.watch.stop();
+                    }
+                });
                 let started = Instant::now();
                 // The session ends and the process may be ended without notice after this
                 // returns: render the clipboard now, without the picture of a capture still
@@ -13858,6 +13890,7 @@ mod tests {
         MAILBOX.set(Some(Mailbox {
             tx,
             hwnd: hwnd.0 as isize,
+            watch: Watch::default(),
         }));
         let stops = |msg: u32, wp: u32, lp: isize| {
             // SAFETY: this thread's window, never shown; `lp` is 0 or points to a live local.
@@ -13921,6 +13954,7 @@ mod tests {
         let sink = hook_sink(Mailbox {
             tx,
             hwnd: hwnd.0 as isize,
+            watch: Watch::default(),
         });
         let seen = Instant::now();
         std::thread::spawn(move || sink(HookEvent::Trigger(Trigger::Screenshot, seen)))

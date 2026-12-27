@@ -344,8 +344,14 @@ fn panic_is_caught() -> bool {
     CATCHING.try_with(|c| c.get() > 0).unwrap_or(false)
 }
 
+/// Only Core installs the terminating handlers. A library user or test without
+/// those handlers must never be terminated by the window observer.
+pub(crate) fn restarts_on_crash() -> bool {
+    ON_CRASH.get().is_some() && !LEAVE_TO_WINDOWS.load(Ordering::Acquire)
+}
+
 /// Runs `on_crash` once and ends the process with `exit_code`.
-fn crash(reason: &str, exit_code: u32) -> ! {
+pub(crate) fn crash(reason: &str, exit_code: u32) -> ! {
     // SAFETY: plain call.
     let me = unsafe { GetCurrentThreadId() };
     if CRASHING.swap(true, Ordering::AcqRel) {

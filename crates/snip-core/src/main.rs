@@ -235,10 +235,6 @@ fn main() -> ExitCode {
     if restarted {
         info!("Core restarted after a crash");
     }
-    #[cfg(feature = "crash-test")]
-    if let Some(kind) = crash_test {
-        crash_test::arm(kind);
-    }
     // Full speed on hybrid processors on battery, also while no window shows (S2).
     if let Err(e) = snip_win::opt_out_of_power_throttling() {
         warn!("power throttling: cannot opt out ({e})");
@@ -253,6 +249,7 @@ fn main() -> ExitCode {
     options.ran_before = ran_before;
     // A start after a crash shows nothing; the first-run page waits for the next start.
     options.first_run_page = !restarted;
+    let windows = options.windows;
     let mut app = match App::start_with(settings_path, data_dir, options) {
         Ok(app) => app,
         Err(e) => {
@@ -265,7 +262,13 @@ fn main() -> ExitCode {
     };
     // After the overlay's warm-up (in `App::start_with`), on a thread of its own, which then
     // starts the copy threads, the clipboard's and, with the sound on, the sound's.
-    preload_uia(app.settings().screenshots.sound);
+    if windows {
+        preload_uia(app.settings().screenshots.sound);
+    }
+    #[cfg(feature = "crash-test")]
+    if let Some(kind) = crash_test {
+        crash_test::arm(kind, app.handle());
+    }
     // Tried again in the background while it cannot listen.
     let server = keep_ipc(Arc::new(app.handle()));
     guard.on_args(app.command_sender());
@@ -751,10 +754,8 @@ fn message(text: &str) {
     };
 }
 
-/// `--crash-test panic|exception`: Core crashes 1 s after it starts, with a panic or a
-/// Windows exception. `SNIP_CRASH_TEST=panic|exception` does the same, and the copies Core
-/// restarts inherit it, so each of them crashes too. Only in builds with the `crash-test`
-/// feature, for `tests\crash.rs`.
+/// `--crash-test` exercises the crash path or blocks the window thread. Restarts
+/// inherit `SNIP_CRASH_TEST` but never the command line. Only for `tests\crash.rs`.
 #[cfg(feature = "crash-test")]
 mod crash_test {
     use std::time::Duration;
@@ -773,6 +774,8 @@ mod crash_test {
     pub enum Kind {
         Panic,
         Exception,
+        Hang,
+        Slow,
     }
 
     /// Takes `--crash-test <kind>` off the front of `args`, or else reads
@@ -782,7 +785,7 @@ mod crash_test {
             let kind = args
                 .get(1)
                 .and_then(|k| parse(k))
-                .ok_or_else(|| format!("{ARG} takes panic or exception"))?;
+                .ok_or_else(|| format!("{ARG} takes panic, exception, hang or slow"))?;
             args.drain(..2);
             return Ok(Some(kind));
         }
@@ -793,27 +796,48 @@ mod crash_test {
         match word {
             "panic" => Some(Kind::Panic),
             "exception" => Some(Kind::Exception),
+            "hang" => Some(Kind::Hang),
+            "slow" => Some(Kind::Slow),
             _ => None,
         }
     }
 
-    /// Crashes [`AFTER`] from now, on a thread of its own.
-    pub fn arm(kind: Kind) {
+    /// Ask the real message loop from another thread, just as a pipe client does.
+    pub fn arm(kind: Kind, app: snip_core::AppHandle) {
         let _ = std::thread::Builder::new()
             .name("snip-crash-test".into())
             .spawn(move || {
                 std::thread::sleep(AFTER);
-                crash(kind);
+                exercise(kind, app);
             });
     }
 
     #[allow(clippy::panic, reason = "the crash test's purpose")]
-    fn crash(kind: Kind) {
+    fn exercise(kind: Kind, app: snip_core::AppHandle) {
         match kind {
             Kind::Panic => panic!("crash test"),
             // SAFETY: raises an exception that nothing handles; the crash handler ends the
             // process before anything unwinds.
             Kind::Exception => unsafe { RaiseException(EXCEPTION_CODE, NONCONTINUABLE, None) },
+            Kind::Hang => {
+                let _ = app.call::<()>(|_| {
+                    loop {
+                        std::thread::park();
+                    }
+                });
+            }
+            Kind::Slow => {
+                // More than the hang limit in total, but a reply after every job.
+                for _ in 0..4 {
+                    if app
+                        .call(|_| std::thread::sleep(Duration::from_secs(4)))
+                        .is_none()
+                    {
+                        return;
+                    }
+                }
+                let _ = app.call(|app| app.on_command(super::Command::Quit));
+            }
         }
     }
 }
