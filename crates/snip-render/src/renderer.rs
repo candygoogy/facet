@@ -3686,7 +3686,7 @@ impl Target {
                 row,
                 rows,
             };
-            let bgra = copy_rows(mapped, false, &|| false).unwrap_or_default();
+            let bgra = copy_rows(mapped, &|| false).unwrap_or_default();
             cpu.Unmap().map_err(win("render: ID2D1Bitmap1::Unmap"))?;
             bgra
         };
@@ -4024,7 +4024,7 @@ impl ReadBack {
                     // SAFETY: the texture stays mapped until this job has ended: `take`
                     // unmaps it only once the job's result is in, and `settle` (dropping,
                     // reusing the texture) stops the job and waits for it first.
-                    unsafe { copy_rows(rows, false, &|| stop.load(Ordering::Acquire)) }
+                    unsafe { copy_rows(rows, &|| stop.load(Ordering::Acquire)) }
                 },
                 self.wake.clone(),
             ));
@@ -4032,7 +4032,7 @@ impl ReadBack {
             return self.take(false);
         }
         // SAFETY: mapped until `unmap` below.
-        let bgra = unsafe { copy_rows(rows, false, &|| false) };
+        let bgra = unsafe { copy_rows(rows, &|| false) };
         self.unmap();
         let bgra = bgra.ok_or(WinError::new("render: read-back copy", E_FAIL))?;
         Ok(Some(Bitmap {
@@ -4145,16 +4145,12 @@ unsafe impl Send for MappedRows {}
 // SAFETY: mapped staging rows are read-only while mapped and every worker reads disjoint rows.
 unsafe impl Sync for MappedRows {}
 
-/// The pixels of `src` as one block of rows with no gap, straight alpha when `straight`;
-/// `None` once `stop` says so (looked at every [`BAND`] rows).
+/// The pixels of `src` as one block of rows with no gap; `None` once `stop` says so
+/// (looked at every [`BAND`] rows).
 ///
 /// # Safety
 /// `src` stays mapped until this returns: `rows` rows of `row` bytes, `pitch` apart.
-unsafe fn copy_rows(
-    src: MappedRows,
-    straight: bool,
-    stop: &(dyn Fn() -> bool + Sync),
-) -> Option<Vec<u8>> {
+unsafe fn copy_rows(src: MappedRows, stop: &(dyn Fn() -> bool + Sync)) -> Option<Vec<u8>> {
     let row = src.row;
     let rows = src.rows;
     let total = row * rows;
@@ -4172,11 +4168,7 @@ unsafe fn copy_rows(
             let line = unsafe {
                 std::slice::from_raw_parts(mapped.data.add((y0 + dy) * mapped.pitch), mapped.row)
             };
-            if straight {
-                crate::flatten::copy_row_straight(line, dst_row);
-            } else {
-                dst_row.copy_from_slice(line);
-            }
+            dst_row.copy_from_slice(line);
         }
     };
 
@@ -4188,13 +4180,12 @@ unsafe fn copy_rows(
                 return None;
             }
             let band = BAND.min(rows - y);
-            let start = bgra.len();
-            if !straight && src.pitch == row {
+            if src.pitch == row {
                 // SAFETY: while mapped, `src.data` holds `rows` contiguous rows of `row` bytes.
                 bgra.extend_from_slice(unsafe {
                     std::slice::from_raw_parts(src.data.add(y * row), band * row)
                 });
-            } else if !straight {
+            } else {
                 for y in y..y + band {
                     // SAFETY: while mapped, `src.data` holds `rows` rows `pitch` apart, each
                     // at least `row` bytes long. Copied, not zeroed first.
@@ -4202,9 +4193,6 @@ unsafe fn copy_rows(
                         std::slice::from_raw_parts(src.data.add(y * src.pitch), row)
                     });
                 }
-            } else {
-                bgra.resize(start + band * row, 0);
-                copy_band(&mut bgra[start..], y);
             }
             y += band;
         }
@@ -4247,10 +4235,10 @@ pub(crate) enum BandRows {
     Picture(Arc<Bitmap>, Rect),
 }
 
-/// Copies the rows of `src` into `dst`, one row every `pitch` bytes from its start, with
-/// straight alpha when `straight`, shared among [`snip_win::split`]'s threads [`BAND`] rows
-/// at a time. False once `stop` says so (looked at every [`BAND`] rows) or when `dst` is too
-/// short for the rows; what was written by then stays.
+/// Copies the rows of `src` into `dst`, one row every `pitch` bytes from its start, shared
+/// among [`snip_win::split`]'s threads [`BAND`] rows at a time. False once `stop` says so
+/// (looked at every [`BAND`] rows) or when `dst` is too short for the rows; what was written
+/// by then stays.
 ///
 /// # Safety
 /// A mapped source must stay mapped until this returns. Its `rows` rows must each
@@ -4259,7 +4247,6 @@ pub(crate) unsafe fn copy_rows_into(
     src: BandRows,
     dst: &mut [u8],
     pitch: usize,
-    straight: bool,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> bool {
     let (row, rows) = match &src {
@@ -4293,11 +4280,7 @@ pub(crate) unsafe fn copy_rows_into(
             let Some(d) = chunk.get_mut(k * pitch..k * pitch + row) else {
                 return;
             };
-            if straight {
-                crate::flatten::copy_row_straight(line, d);
-            } else {
-                d.copy_from_slice(line);
-            }
+            d.copy_from_slice(line);
         }
     };
     let stopped = AtomicBool::new(false);
@@ -4398,34 +4381,9 @@ mod begin_tests {
 mod copy_rows_tests {
     use super::*;
 
-    fn unpremultiply_pixel_ref(px: &mut [u8; 4]) {
-        let a = u32::from(px[3]);
-        if a != 0 && a != 255 {
-            for c in &mut px[..3] {
-                *c = ((u32::from(*c) * 255 + a / 2) / a).min(255) as u8;
-            }
-        }
-    }
-
     #[test]
-    fn copy_rows_and_unpremultiply_match_reference_across_sizes_pitches_and_alphas() {
-        // Exhaustive 65,536 (c, a) pairs for flatten::unpremultiply_slice & copy_row_straight.
-        let mut all = Vec::with_capacity(65_536 * 4);
-        for a in 0u8..=255 {
-            for c in 0u8..=255 {
-                all.extend_from_slice(&[c, c.wrapping_add(7), c.wrapping_sub(13), a]);
-            }
-        }
-        let mut want = all.clone();
-        for px in want.as_chunks_mut::<4>().0 {
-            unpremultiply_pixel_ref(px);
-        }
-        let mut got_copy = vec![0xAA; all.len()];
-        crate::flatten::copy_row_straight(&all, &mut got_copy);
-        assert_eq!(got_copy, want);
-
-        // Both small (< OFF_THREAD_MIN) and large (>= OFF_THREAD_MIN), tight and padded pitch,
-        // straight and premultiplied.
+    fn copy_rows_keeps_every_pixel_across_sizes_and_pitches() {
+        // Both small (< OFF_THREAD_MIN) and large (>= OFF_THREAD_MIN), tight and padded pitch.
         for &(w, h, pad) in &[
             (13usize, 5usize, 0usize),
             (13, 5, 16),
@@ -4451,27 +4409,19 @@ mod copy_rows_tests {
                     ]);
                 }
             }
-            for straight in [false, true] {
-                let mut expected = Vec::with_capacity(row * h);
-                for y in 0..h {
-                    let start = expected.len();
-                    expected.extend_from_slice(&src[y * pitch..y * pitch + row]);
-                    if straight {
-                        for px in expected[start..].as_chunks_mut::<4>().0 {
-                            unpremultiply_pixel_ref(px);
-                        }
-                    }
-                }
-                let mapped = MappedRows {
-                    data: src.as_ptr(),
-                    pitch,
-                    row,
-                    rows: h,
-                };
-                // SAFETY: `src` is alive for the duration of `copy_rows`.
-                let got = unsafe { copy_rows(mapped, straight, &|| false) }.unwrap();
-                assert_eq!(got, expected, "w={w} h={h} pad={pad} straight={straight}");
+            let mut expected = Vec::with_capacity(row * h);
+            for y in 0..h {
+                expected.extend_from_slice(&src[y * pitch..y * pitch + row]);
             }
+            let mapped = MappedRows {
+                data: src.as_ptr(),
+                pitch,
+                row,
+                rows: h,
+            };
+            // SAFETY: `src` is alive for the duration of `copy_rows`.
+            let got = unsafe { copy_rows(mapped, &|| false) }.unwrap();
+            assert_eq!(got, expected, "w={w} h={h} pad={pad}");
         }
     }
 }
