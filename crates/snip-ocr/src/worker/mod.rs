@@ -8,7 +8,7 @@ use std::io::{self, BufReader, BufWriter};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, Weak, mpsc};
+use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
 use snip_geometry::Bitmap;
@@ -90,9 +90,11 @@ pub(super) fn read(b: &Bitmap, interest: Option<&Weak<()>>) -> Option<Recognised
         return None;
     }
     let mut slot = SESSION.try_lock().ok()?;
-    let mut session = Session::acquire(slot.take(), interest)?;
-    wire::send_picture(&mut session.input, b).ok()?;
-    let words = wire::receive_words(&mut session.output, b.size).ok()?;
+    let session = Session::acquire(slot.take(), interest)?;
+    let pipes = session.pipes.upgrade()?;
+    let mut io = pipes.try_lock().ok()?;
+    wire::send_picture(&mut io.input, b).ok()?;
+    let words = wire::receive_words(&mut io.output, b.size).ok()?;
     if session.control.send(Signal::Idle).is_ok() {
         *slot = Some(session);
     }
@@ -100,9 +102,15 @@ pub(super) fn read(b: &Bitmap, interest: Option<&Weak<()>>) -> Option<Recognised
 }
 
 struct Session {
+    // The watcher owns the pipes between reads. An idle or abandoned
+    // worker must release both handles and the read buffer with the child.
+    pipes: Weak<Mutex<Pipes>>,
+    control: mpsc::Sender<Signal>,
+}
+
+struct Pipes {
     input: ChildStdin,
     output: BufReader<ChildStdout>,
-    control: mpsc::Sender<Signal>,
 }
 
 enum Signal {
@@ -134,21 +142,27 @@ impl Session {
         let input = child.stdin.take()?;
         let output = BufReader::new(child.stdout.take()?);
         let (control, rx) = mpsc::channel();
+        let pipes = Arc::new(Mutex::new(Pipes { input, output }));
+        let session = Self {
+            pipes: Arc::downgrade(&pipes),
+            control,
+        };
         std::thread::Builder::new()
             .name("snip-ocr-watch".into())
-            .spawn(move || supervise(child, rx, interest))
+            .spawn(move || supervise(child, rx, interest, pipes))
             .ok()?;
-        Some(Self {
-            input,
-            output,
-            control,
-        })
+        Some(session)
     }
 }
 
 /// Killing only our own child closes its pipe ends and unblocks even a
 /// stalled write. The watcher owns the process handle and reaps it on exit.
-fn supervise(mut child: Child, rx: mpsc::Receiver<Signal>, interest: Option<Weak<()>>) {
+fn supervise(
+    mut child: Child,
+    rx: mpsc::Receiver<Signal>,
+    interest: Option<Weak<()>>,
+    pipes: Arc<Mutex<Pipes>>,
+) {
     let mut busy = Some((Instant::now(), interest));
     loop {
         let wait = if let Some((since, owner)) = &busy {
@@ -171,6 +185,9 @@ fn supervise(mut child: Child, rx: mpsc::Receiver<Signal>, interest: Option<Weak
         }
     }
     drop(rx);
+    // Close an idle worker's input before reaping it. An in-flight
+    // request still owns the pipes until the child exits and unblocks it.
+    drop(pipes);
     let _ = child.kill();
     let _ = child.wait();
 }

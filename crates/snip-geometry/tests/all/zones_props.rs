@@ -137,6 +137,65 @@ fn check_levels(input: &[Zone], scale: u32) -> Result<(), TestCaseError> {
     let Some(default) = levels.iter().position(|z| Some(*z) == picked) else {
         return Err(TestCaseError::fail("the pick is not a level"));
     };
+    // A wide, padded image or a leading/trailing thumbnail first
+    // promotes its link. The ordinary row checks still apply to that link.
+    if expect > 0 && levels[expect].control == 50_006 {
+        let image = levels[expect].rect;
+        let action = levels[expect - 1];
+        let r = action.rect;
+        let wide = image.width() >= image.height() && image.width() * 4 >= r.width() * 3;
+        let inset = r
+            .left
+            .abs_diff(image.left)
+            .min(r.right.abs_diff(image.right));
+        let thumbnail = expect > 1
+            && matches!(levels[expect - 2].control, 50_007 | 50_008)
+            && levels[expect - 2].kind != ZoneKind::Covered
+            && image.width() * 4 <= r.width()
+            && inset <= (DEFAULT_LEVEL_SIDE_DIP * scale).div_ceil(100);
+        if action.control == 50_005
+            && action.kind != ZoneKind::Covered
+            && r.intersect(&image) == Some(image)
+            && image.height() * 2 >= r.height()
+            && ((wide && inset <= NEAR_RECT_PX) || thumbnail)
+        {
+            prop_assert!(default < expect);
+            expect -= 1;
+        }
+    }
+    // When a row wins over a cell's contents, check both steps. First
+    // verify exactly what can yield to the cell, then apply the ordinary
+    // cell-to-row checks below.
+    if default + 1 < expect
+        && levels[default].control == 50_029
+        && levels[default + 1].control == 50_029
+        && levels[default + 1].kind != ZoneKind::Covered
+    {
+        let cell = levels[default + 1].rect;
+        let inside = levels[expect];
+        let r = inside.rect;
+        prop_assert!(
+            levels[default + 2..expect]
+                .iter()
+                .all(|z| z.kind == ZoneKind::Covered)
+        );
+        prop_assert!(
+            cell.left <= r.left
+                && cell.top <= r.top
+                && cell.right >= r.right
+                && cell.bottom >= r.bottom
+        );
+        if inside.control == LAYOUT_GROUP {
+            prop_assert!(r.width() * 4 >= cell.width() * 3);
+            prop_assert!(r.height() * 2 >= cell.height());
+        } else {
+            prop_assert_eq!(inside.control, 50_008);
+            prop_assert!(!at_least_dip(r.height(), 48, scale));
+            let tail: Vec<_> = levels[expect + 1..].iter().map(|z| z.control).collect();
+            prop_assert!(matches!(tail.as_slice(), [50_006] | [50_007, 50_006]));
+        }
+        expect = default + 1;
+    }
     // Inset actions, card illustrations, app bar rows and table cells can yield to their
     // parent, the nearest level around them that is not underneath.
     if default != expect {
@@ -158,6 +217,19 @@ fn check_levels(input: &[Zone], scale: u32) -> Result<(), TestCaseError> {
         if outer.control == 50040 {
             prop_assert!(matches!(inner.control, 50010 | 50018 | 50021 | 50037));
             prop_assert_eq!((action.left, action.right), (row.left, row.right));
+        } else if outer.control == LAYOUT_GROUP && inner.control == LAYOUT_GROUP {
+            prop_assert!(held && row.top == action.top && row.bottom == action.bottom);
+            prop_assert!(row.left == action.left || row.right == action.right);
+            prop_assert!(action.width() * 4 >= row.width() * 3);
+            prop_assert!(!at_least_dip(row.width() - action.width(), 48, scale));
+            let pane = levels[..default].iter().any(|z| {
+                z.control == 50_030
+                    && z.rect.top < row.top
+                    && z.rect.bottom > row.bottom
+                    && row.width() * 4 >= z.rect.width() * 3
+                    && row.height() * 4 >= z.rect.height() * 3
+            });
+            prop_assert!(pane);
         } else if inner.control == 50006 {
             prop_assert!(matches!(outer.control, 50026 | LAYOUT_GROUP | ITEM_GROUP));
             prop_assert!(action.width() * action.height() * 2 <= row.width() * row.height());
@@ -227,6 +299,32 @@ fn a_table_row_whose_cell_is_narrower_than_three_quarters_still_passes_the_oracl
         zone(r(10, 10, 990, 790), false, 50_030),
         zone(r(100, 100, 300, 300), false, 50_029),
         zone(r(135, 100, 265, 300), false, 50_029),
+    ];
+    check_levels(&input, 100).unwrap();
+    let mut padded = input.to_vec();
+    padded.push(zone(r(142, 110, 258, 290), false, LAYOUT_GROUP));
+    check_levels(&padded, 100).unwrap();
+}
+
+#[test]
+fn an_editor_gutter_passes_the_level_oracle() {
+    let r = |left, top, right, bottom| Rect {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let input = [
+        Zone {
+            rect: r(0, 0, 1600, 1000),
+            kind: ZoneKind::Window,
+            depth: 0,
+            raw_depth: 0,
+            control: 0,
+        },
+        zone(r(0, 80, 1600, 1000), false, 50_030),
+        zone(r(22, 158, 1578, 978), false, LAYOUT_GROUP),
+        zone(r(65, 158, 1578, 978), false, LAYOUT_GROUP),
     ];
     check_levels(&input, 100).unwrap();
 }

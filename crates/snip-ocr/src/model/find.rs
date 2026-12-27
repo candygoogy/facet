@@ -4,7 +4,7 @@ use rten::Model;
 use rten_tensor::{NdTensor, Tensor, prelude::*};
 use snip_geometry::Bitmap;
 
-use super::{Strip, sample};
+use super::{Strip, sample_grid};
 
 const TILE_PIXELS: usize = 600_000;
 const CONTEXT: usize = 32;
@@ -77,16 +77,17 @@ fn tile(model: &Model, b: &Bitmap, grid: &Grid, top: usize, h: usize) -> Option<
     let mut input = vec![0.; 3 * w * h];
     let (blue, rest) = input.split_at_mut(w * h);
     let (green, red) = rest.split_at_mut(w * h);
-    for y in 0..h {
-        let v = ((top + y) as f32 + 0.5) * dy - 0.5 - pad;
-        for x in 0..w {
-            let [b, g, r] = sample(b, (x as f32 + 0.5) * dx - 0.5 - pad, v);
-            let i = y * w + x;
+    sample_grid(
+        b,
+        (0..w).map(|x| (x as f32 + 0.5) * dx - 0.5 - pad),
+        (top..top + h).map(|y| (y as f32 + 0.5) * dy - 0.5 - pad),
+        w,
+        |i, [b, g, r]| {
             blue[i] = (b / 255. - 0.485) / 0.229;
             green[i] = (g / 255. - 0.456) / 0.224;
             red[i] = (r / 255. - 0.406) / 0.225;
-        }
-    }
+        },
+    );
     let input = NdTensor::from_data([1, 3, h, w], input);
     let out: Tensor<f32> = model
         .run_one(input.view().into(), None)
