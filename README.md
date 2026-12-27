@@ -4,6 +4,8 @@ Facet is a free, open source replacement for Windows 11's Snipping Tool. It take
 
 **[Download for Windows 11](https://github.com/candygoogy/facet/releases/latest)** · [Website](https://facet.candygoogy.dev/) · [Demos](https://facet.candygoogy.dev/#features) · [User guide](docs/guide.md)
 
+[![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/facet/)
+
 <p align="center">
   <img src="docs/images/hero.gif" width="800" alt="Win+Shift+S over a desktop with a document window: the screen dims, a rectangle is dragged over the document, a red arrow is drawn on its chart, and Enter copies it, with a 'Screenshot copied to clipboard' notice.">
 </p>
@@ -31,11 +33,9 @@ The interface is in English only. I left out cloud upload, sharing, online AI se
 2. Run it. The installer isn't code-signed, so Windows SmartScreen may show "Windows protected your PC". Click **More info**, then **Run anyway**. To make sure the file is the one that was published, [verify your download](#verify-your-download) first.
 3. On the Welcome page, choose which keys Facet takes over and whether it starts at sign-in. Click **Done**, then press Win+Shift+S.
 
+You can also install it from [Rustyard](https://rustyard.store/apps/facet/): search for **Facet** and click **Install**, or run `rustyard install facet`.
+
 Facet installs for your user only, into `%LOCALAPPDATA%\Programs\Facet`, and asks for no administrator rights. It takes no key and changes no Windows setting until you click **Done** or close the Welcome page, which saves the choices on it too.
-
-[![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/facet/)
-
-If you use Rustyard, search for **Facet** and click **Install**, or run `rustyard install facet`.
 
 **Settings:** open Facet from the Start menu and click the gear at the top right.
 
