@@ -258,7 +258,7 @@ impl Now {
             Now::WaitingForRecording { version } => {
                 format!("Facet {version} installs when your recording ends").into()
             }
-            Now::WaitingForPicture { .. } => "Save or close the open picture first".into(),
+            Now::WaitingForPicture { .. } => "Save or close your open pictures first".into(),
             Now::Installing { version } => format!("Installing Facet {version}").into(),
             Now::Failed(Failed::Check) => "Couldn\u{2019}t look for a new version".into(),
             Now::Failed(Failed::Download | Failed::Disk) => "The download stopped".into(),
@@ -282,7 +282,9 @@ impl Now {
                 format!("{} of {all} MB", megabytes(*received).min(all)).into()
             }
             Now::Ready { .. } => "Facet closes for a few seconds, then opens again.".into(),
-            Now::WaitingForRecording { .. } => "It waits by itself.".into(),
+            Now::WaitingForRecording { .. } => {
+                "It waits by itself. An open clip counts too.".into()
+            }
             Now::WaitingForPicture { version } => {
                 format!("Facet {version} installs after that.").into()
             }
