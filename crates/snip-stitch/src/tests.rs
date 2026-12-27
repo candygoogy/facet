@@ -855,6 +855,39 @@ fn a_column_beside_the_page_that_no_report_names_shows_once() {
 }
 
 #[test]
+fn loading_a_photo_at_rest_does_not_repeat_the_fixed_column() {
+    let mut sheet = Sheet::new(320, 240);
+    fill(&mut sheet.body, 144..W, 0..320, 250);
+    let boxes = |f: &mut [u8]| {
+        for i in 0..6 {
+            fill(f, 150 + i * 6..190, 50 + i * 30..70 + i * 30, i as u8);
+        }
+    };
+    let mut s = Stitcher::new(W, 240, 5000).expect("a stitcher");
+    for (off, loaded) in [(0, false), (80, false), (80, true)] {
+        let (mut frame, mut g) = (sheet.view(off), reading(off));
+        boxes(&mut frame);
+        if off == 80 {
+            g.parts.push(Part {
+                id: 1,
+                x: 16..96,
+                y: 160..224,
+                media: true,
+            });
+            if !loaded {
+                fill(&mut frame, 16..96, 160..224, 8);
+            }
+        }
+        assert_eq!(s.push(&frame, Some(g)), Step::Accepted(off));
+        assert_eq!(!s.pending_media().is_empty(), off == 80 && !loaded);
+    }
+    let mut want = sheet.body;
+    boxes(&mut want);
+    let picture = s.finish().concat();
+    assert!(picture == want);
+}
+
+#[test]
 fn a_row_that_slips_under_an_unnamed_bar_is_not_taken_for_a_floating_one() {
     let sheet = Sheet::new(700, 240);
     let picture = sheet.run(&[0, 80, 160, 240], |off, f, g| {

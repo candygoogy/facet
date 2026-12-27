@@ -3,16 +3,30 @@
 //! behind the page's report for a while, or the report behind the window.
 
 use std::ops::Range;
-use std::sync::OnceLock;
 
 use super::*;
 
 const VH: usize = 120;
-/// The view's width: 64, or another multiple of it with `LATE_W`.
+// The view's width: 64, or another multiple of it with `LATE_W`.
+thread_local! {
+    static WIDTH: Cell<usize> = Cell::new(std::env::var("LATE_W").ok()
+        .and_then(|v| v.parse().ok()).unwrap_or(64));
+}
+
 fn vw() -> usize {
-    static WIDTH: OnceLock<usize> = OnceLock::new();
-    let set = || std::env::var("LATE_W").ok()?.parse().ok();
-    *WIDTH.get_or_init(|| set().unwrap_or(64))
+    WIDTH.get()
+}
+
+#[test]
+fn a_repeating_background_cannot_silently_add_one_row() {
+    let before = WIDTH.replace(320);
+    let ran = scrolled(644, false, None);
+    WIDTH.set(before);
+    assert!(
+        ran.wrong.is_empty() || ran.said,
+        "wrong rows: {:?}",
+        ran.wrong
+    );
 }
 
 /// The background's own period, both ways.
