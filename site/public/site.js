@@ -595,7 +595,7 @@ function parcelSlip(section) {
   const words = lines.flat();
   const starts = lines.map(line => words.indexOf(line[0]));
   const last = words.length - 1;
-  let anchor, focus, drag;
+  let anchor, focus, drag, chosen;
   function box(layer, left, top, right, bottom) {
     const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
     for (const [key,value] of Object.entries({x:left,y:top,width:right-left,height:bottom-top,rx:4})) {
@@ -682,7 +682,6 @@ function parcelSlip(section) {
     if (event.button !== 0 || !event.isPrimary) return;
     dismiss();
     getSelection().removeAllRanges();
-    slip.focus({preventScroll:true});
     const word = hit(event);
     drag = {id:event.pointerId, anchor, focus};
     slip.setPointerCapture(event.pointerId);
@@ -701,10 +700,14 @@ function parcelSlip(section) {
     select(drag.anchor,drag.focus);
     drag = null;
   };
-  // A non-editable picture has no native range. Some browsers direct its
-  // copy event to the body, so check focus before supplying any text.
+  // A picture has no native range. Copy its words like one: they count from the
+  // moment the slip is used until the visitor presses somewhere else.
+  slip.onfocus = () => { chosen = true; };
+  document.addEventListener('pointerdown', event => {
+    chosen = slip.contains(event.target) || selectAll.contains(event.target);
+  }, true);
   document.addEventListener('copy', event => {
-    if (document.activeElement !== slip || !getSelection().isCollapsed || !event.clipboardData) return;
+    if (!chosen || !getSelection().isCollapsed || !event.clipboardData) return;
     event.clipboardData.setData('text/plain',output.textContent);
     event.preventDefault();
   });
@@ -731,6 +734,7 @@ function parcelSlip(section) {
     event.preventDefault();
   };
   selectAll.onclick = () => {
+    chosen = true;
     getSelection().removeAllRanges();
     dismiss();
     if (Math.abs(focus-anchor) === last) select(11,18);

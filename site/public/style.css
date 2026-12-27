@@ -463,6 +463,8 @@ details a {text-decoration:underline;text-underline-offset:.2em;color:var(--ink)
 @media (max-width:440px) {
   #get .links {flex-direction:column;gap:4px}
 }
+/* The download section above has a surface of its own. */
+main:has(#get) + footer .wrap {border-top-color:transparent}
 footer .wrap {border-top:1px solid var(--line);padding-block:32px;gap:clamp(16px,2vw,40px)}
 .resources {gap:clamp(22px,2.25vw,48px);margin-right:auto;color:var(--sub)}
 footer .brand {margin-right:1.3vw;font-size:22px}

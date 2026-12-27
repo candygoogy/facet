@@ -421,7 +421,7 @@ for (const engine of [chromium, firefox, webkit]) {
     assert.deepEqual(await size(),before);
   });
 
-  test(engine.name() + ' copies only the slip selection while it has focus', async t => {
+  test(engine.name() + ' copies what was last marked on the slip', async t => {
     const browser = await engine.launch();
     t.after(() => browser.close());
     const page = await browser.newPage({reducedMotion:'reduce'});
@@ -441,9 +441,15 @@ for (const engine of [chromium, firefox, webkit]) {
       return [event.defaultPrevented,data,getSelection().toString()];
     });
     assert.deepEqual(await copy(),[true,{'text/plain':'739'},'']);
+    // A press gives it the focus for the arrow keys, without the keyboard's frame.
+    assert.deepEqual(await slip.evaluate(el => [el.matches(':focus'),el.matches(':focus-visible')]),[true,false]);
     await slip.press('Shift+ArrowRight');
     assert.deepEqual(await copy(),[true,{'text/plain':'739 418'},'']);
-    await page.locator('.select-all').focus();
+    await page.locator('.select-all').click();
+    const [handled,all] = await copy();
+    assert.ok(handled);
+    assert.match(all['text/plain'],/^Parcel Locker[^]*20:00$/);
+    await page.locator('#text h2').click();
     assert.deepEqual(await copy(),[false,{},'']);
   });
 
