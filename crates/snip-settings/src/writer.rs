@@ -157,16 +157,33 @@ impl Writer {
     /// Writes `edit` into the settings file soon, only if the file then reads back with
     /// `ok`; returns at once. A failure is logged with the key.
     pub fn write(&self, edit: Edit, ok: impl Fn(&Settings) -> bool + Send + 'static) {
-        if self.thread.is_none() {
-            let ok = Box::new(ok);
-            let batch = vec![Queued { edit, ok }];
-            write_batch(&self.shared, &self.path, batch, &self.refused);
-            return;
-        }
-        self.shared.lock().queue.push(Queued {
+        self.enqueue([Queued {
             edit,
             ok: Box::new(ok),
-        });
+        }]);
+    }
+
+    /// The fallback mode and Scrolling flag must reach disk in the same rename.
+    pub fn write_area(&self, area: crate::ModeName) {
+        let mut choice = crate::Screenshots::default();
+        choice.set_area(area);
+        let (mode, scrolling) = (choice.mode, choice.scrolling);
+        self.enqueue(
+            crate::write::area_edits(mode, scrolling).map(|edit| Queued {
+                edit,
+                ok: Box::new(move |s| {
+                    s.screenshots.mode == mode && s.screenshots.scrolling == scrolling
+                }),
+            }),
+        );
+    }
+
+    fn enqueue<const N: usize>(&self, entries: [Queued; N]) {
+        if self.thread.is_none() {
+            write_batch(&self.shared, &self.path, Vec::from(entries), &self.refused);
+            return;
+        }
+        self.shared.lock().queue.extend(entries);
         self.shared.changed.notify_all();
     }
 
@@ -269,15 +286,43 @@ fn write_batch(shared: &Shared, path: &Path, mut batch: Vec<Queued>, refused: &R
     let ok = |s: &Settings| batch.iter().all(|q| (q.ok)(s));
     let all = write_values_with(path, &edits, ok, &mut said, || ());
     let split = batch.len() > 1 && matches!(all, Err(WriteError::WouldNotRead));
+    // If an unrelated key fails, retry the two area keys as a pair.
+    // Keep the original baselines, including keys absent on the first read.
+    let pair: Vec<_> = batch
+        .iter()
+        .enumerate()
+        .filter(|(_, q)| matches!(q.edit.key(), ("screenshots", "mode" | "scrolling")))
+        .map(|(i, _)| i)
+        .collect();
+    let mut pair_said = said
+        .as_ref()
+        .map(|values| pair.iter().map(|&i| values[i].clone()).collect::<Vec<_>>());
+    let together = (split && pair.len() == 2).then(|| {
+        let both = pair.iter().map(|&i| edits[i].clone()).collect::<Vec<_>>();
+        write_values_with(
+            path,
+            &both,
+            |s| pair.iter().all(|&i| (batch[i].ok)(s)),
+            &mut pair_said,
+            || (),
+        )
+    });
     let mut left_out = false;
     for (i, q) in batch.iter().enumerate() {
         let mut said = said.as_ref().map(|s| vec![s[i].clone()]);
         let one = std::slice::from_ref(&q.edit);
-        let alone = split.then(|| write_values_with(path, one, &q.ok, &mut said, || ()));
+        let paired = together.as_ref().filter(|_| pair.contains(&i));
+        if paired.is_some()
+            && let Some(n) = pair.iter().position(|&index| index == i)
+        {
+            said = pair_said.as_ref().map(|v| vec![v[n].clone()]);
+        }
+        let alone = (split && paired.is_none())
+            .then(|| write_values_with(path, one, &q.ok, &mut said, || ()));
         let key = q.edit.key();
         let mut state = shared.lock();
         state.refused.retain(|(k, _)| *k != key);
-        if let Err(e) = alone.as_ref().unwrap_or(&all) {
+        if let Err(e) = paired.or(alone.as_ref()).unwrap_or(&all) {
             report(key.1, e);
             left_out = true;
             if let Some(value) = said.and_then(|mut values| values.pop()) {
@@ -343,6 +388,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("scratch folder");
         dir
+    }
+
+    #[test]
+    fn refusing_a_flag_cannot_restore_scrolling_by_writing_only_rectangle() {
+        let file = scratch("pair").join("settings.toml");
+        std::fs::write(&file, "[screenshots]\nmode = 'window'\nscrolling = true\n").expect("seed");
+        let writer = Writer::start(file.clone(), || ());
+        let flag = Queued {
+            edit: Edit::Set {
+                section: "screenshots",
+                key: "scrolling",
+                value: "false".into(),
+            },
+            ok: Box::new(|_| false),
+        };
+        let rectangle = Queued {
+            edit: mode("rectangle"),
+            ok: Box::new(|_| true),
+        };
+        writer.shared.lock().queue.extend([rectangle, flag]);
+        writer.shared.changed.notify_all();
+        writer.flush();
+        assert_eq!(read(&file).screenshots.mode, ModeName::Window);
     }
 
     fn mode(value: &str) -> Edit {

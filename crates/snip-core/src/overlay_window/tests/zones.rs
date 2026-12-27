@@ -359,6 +359,77 @@ fn the_zone_line_shows_nothing_beyond_its_reach_round_the_lit_zone() {
 }
 
 #[test]
+fn remembered_scrolling_uses_only_the_early_window_list() {
+    let (mut overlay, layout) = zone_fixture();
+    overlay.set_scrolling(true, 3);
+    let source = app_zones(app_tree(true), None);
+    let windows = source.windows_requested.clone();
+    let requests = source.requests.clone();
+    let ahead = source.ahead.clone();
+    let overlay = zones_shown_with(
+        overlay,
+        layout,
+        true,
+        RectangleZones::Parts,
+        true,
+        ZonesLight::Always,
+        source,
+    );
+    let mut state = overlay.state.borrow_mut();
+    state.on_move(ON_BUTTON, false);
+    state.hold_zone_shortcut();
+    assert!(!state.zone_wheel(120));
+    assert!(!state.toggle_zones_mute());
+    let s = state.session.as_ref().unwrap();
+    assert!(s.scroll.is_some() && !windows.get() && s.zones.ctrl_at.is_none());
+    assert!(s.selection.zone().is_none() && s.hint.is_none());
+    assert!(requests.borrow().is_empty() && ahead.borrow().is_empty());
+}
+
+#[test]
+fn scrolling_stops_zone_reads_highlighting_and_wheel_until_rectangle_returns() {
+    let (overlay, layout) = zone_fixture();
+    let source = app_zones(app_tree(true), None);
+    let requests = source.requests.clone();
+    let ahead = source.ahead.clone();
+    let overlay = zones_shown_with(
+        overlay,
+        layout,
+        true,
+        RectangleZones::Parts,
+        false,
+        ZonesLight::Always,
+        source,
+    );
+    let mut state = overlay.state.borrow_mut();
+    state.on_move(ON_BUTTON, false);
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(button())
+    );
+    requests.borrow_mut().clear();
+    ahead.borrow_mut().clear();
+    state.activate(ControlId::ModeScrolling);
+    state.on_move(ON_BUTTON, false);
+    let s = state.session.as_ref().unwrap();
+    assert!(requests.borrow().is_empty() && ahead.borrow().is_empty());
+    assert!(!state.zones_on(s));
+    assert_eq!(s.selection.zone(), None);
+    assert!(!state.zone_wheel(120));
+    state.activate(ControlId::ModeRectangle);
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(button()),
+        "Rectangle immediately restores the lit zone"
+    );
+    state.on_move(ON_BUTTON, false);
+    assert_eq!(
+        state.session.as_ref().unwrap().selection.zone(),
+        Some(button())
+    );
+}
+
+#[test]
 fn zone_hover_lights_the_smallest_zone_under_the_pointer() {
     let overlay = overlay_with_zones(false, RectangleZones::Parts);
     overlay.state.borrow_mut().on_move(ON_BUTTON, false);
@@ -4115,4 +4186,25 @@ fn hover_to_another_zone_fades_the_breadcrumb_where_it_was() {
     let leaving = s.hint_leaving.as_ref().expect("it fades out");
     assert!(leaving.crumb.is_some());
     assert_eq!(leaving.rect, shown, "it fades where it was");
+}
+
+#[test]
+fn pick_review_space_survives_mode_switch() {
+    let o = overlay_with_zones(false, RectangleZones::Parts);
+    let mut st = o.state.borrow_mut();
+    st.on_move(ON_BUTTON, false);
+    assert_eq!(
+        st.session.as_ref().unwrap().selection.zone(),
+        Some(button())
+    );
+    st.on_key(VK_SPACE.0, NO_MODS);
+    assert!(!st.zones_on(st.session.as_ref().unwrap()));
+    st.activate(ControlId::ModeScrolling);
+    st.activate(ControlId::ModeRectangle);
+    st.on_move(ON_BUTTON, false);
+    assert_eq!(
+        st.session.as_ref().unwrap().selection.zone(),
+        None,
+        "muted for the capture"
+    );
 }

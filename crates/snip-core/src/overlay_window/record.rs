@@ -131,11 +131,14 @@ impl State {
             } => *saved_quick_markup,
             _ => false,
         };
+        if video {
+            s.photo_scrolling = s.bar.scrolling();
+        }
         s.mode = next_mode;
         let mode = if video {
             record_mode(s.selection.mode())
         } else {
-            s.selection.mode()
+            s.photo_choice.unwrap_or_else(|| s.selection.mode())
         };
         let monitor = self
             .windows
@@ -152,6 +155,10 @@ impl State {
                 self.text.enabled(),
             )
             .with_tool_keys(&self.tool_keys, &monitor);
+            if !video && s.photo_scrolling {
+                s.bar.set_scrolling();
+                s.selection.set_mode(Mode::Rectangle);
+            }
             s.bar.hover(s.last_pointer);
         }
         if video {
@@ -163,6 +170,15 @@ impl State {
         s.markup.toolbar = None;
         s.markup.close_flyout();
         s.magnetic.end_drag();
+        let mode = s.bar.mode;
+        let resume_zones = video && s.scroll.is_some();
+        self.sync_scrolling(false);
+        if resume_zones {
+            self.begin_zones();
+        }
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
         if mode != s.selection.mode() {
             let outcome = s.selection.set_mode(mode);
             self.apply(outcome);

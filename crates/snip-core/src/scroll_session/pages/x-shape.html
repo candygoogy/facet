@@ -1,0 +1,41 @@
+<!doctype html>
+<!-- The shape of X as measured on 2026-12-26 (sizes only): the whole page scrolls, a bar on top stays, the posts come
+     and go as it scrolls, and clipped labels, tabs and boxes say that they scroll. -->
+<html><head><meta charset=utf-8><style>
+html,body{margin:0;background:#fff;color:#0f1419;font:15px/20px Arial,sans-serif}
+.wrap{display:flex;justify-content:center;align-items:flex-start}
+nav{position:sticky;top:0;height:100vh;width:88px;overflow:hidden auto;scrollbar-width:none}
+nav a{display:block;height:50px;line-height:50px;text-align:center;color:#0f1419}
+.col{width:598px;border-left:1px solid #eff3f4;border-right:1px solid #eff3f4}
+.hd{position:sticky;top:0;z-index:3;height:56px;background:#fff;border-bottom:1px solid #eff3f4}
+.tabs{display:flex;overflow:auto hidden;scrollbar-width:none;height:55px}.tabs a{flex:0 0 260px;line-height:55px;text-align:center}
+.sr{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap}
+.sr2{position:absolute;width:1px;height:1px;overflow:hidden}
+.feed{position:relative}.p{position:absolute;left:0;right:0;box-sizing:border-box;padding:12px 16px;border-bottom:1px solid #eff3f4;overflow:hidden}
+.ph{height:120px;border-radius:12px;margin-top:8px}
+.more{overflow:hidden;height:160px;background:#f7f9f9}
+aside{position:sticky;top:min(0px,calc(100vh - 1100px));height:1100px;width:350px;margin-left:24px}@media(max-width:1090px){aside{display:none}}
+.box{height:300px;overflow:auto;border:1px solid #cfd9de;margin-top:12px}.box p,.more p{margin:0;height:40px;line-height:40px;padding:0 12px}
+.clip{height:300px;overflow:hidden;border:1px solid #cfd9de;margin-top:12px}.clip p{margin:0;height:40px}
+textarea{width:300px;height:44px}
+</style></head><body><div id=root></div><script>
+const q=new URLSearchParams(location.search||location.hash.slice(1)),D=+(q.get('deep')||45),N=60;
+const deep=(html,n)=>'<div class=w>'.repeat(n)+html+'</div>'.repeat(n);
+const words='alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron pi rho sigma tau'.split(' ');
+const w=(i,n)=>Array.from({length:n},(_,k)=>words[(i*7+k*k*3+k*(i%5+1))%words.length]).join(' ');
+const H=[];let total=0;const hOf=i=>i==2?236:140+(i*53)%90+(i%3?0:128);
+for(let i=0;i<N;i++){H.push(total);total+=hOf(i)}
+const html=i=>`<article class=p id=p${i} style="top:${H[i]}px;height:${hOf(i)}px"><a href="#u${i}"><b>User ${i}</b></a> <span>@user${i} ${i} h</span><div>${i==2?'<div class=more>'+Array.from({length:20},(_,k)=>`<p>clipped line ${k}</p>`).join('')+'</div>':w(i,26)}</div>${i%3||i==2?'':`<div class=ph style="background:hsl(${i*47%360},50%,60%)"></div>`}<div><button>Reply ${i*3}</button><button>Repost ${i*5}</button><button>Like ${i*11}</button><button>Share</button></div></article>`;
+root.innerHTML=deep(`<div class=wrap><nav>${Array.from({length:30},(_,i)=>`<a href="#n${i}">N${i}</a>`).join('')}</nav>
+<div class=col><div class=sr2 style="left:0">To view keyboard shortcuts, press question mark<br>and more<br>of it</div><button class=sr2 style="left:0;border:0;padding:0">View keyboard shortcuts<br>x</button>
+<div class=hd><div class=tabs role=tablist>${['For you','Following','Lists','More'].map(t=>`<a role=tab>${t}</a>`).join('')}</div></div>
+<h2 class=sr2>Timeline of posts<br>here</h2><div>${'<div>'.repeat(D)}<div class=feed id=feed style="height:${total}px"></div>${'</div>'.repeat(D)}</div></div>
+<aside><textarea>one
+two
+three
+four
+five</textarea><div class=box id=trends>${Array.from({length:40},(_,i)=>`<p>Trend ${i}</p>`).join('')}</div><div class=clip>${Array.from({length:40},(_,i)=>`<p>Clipped ${i}</p>`).join('')}</div></aside></div>`,3);
+const have=new Map();function fill(){const a=scrollY-600,b=scrollY+innerHeight+600;for(let i=0;i<N;i++){const on=H[i]+57+hOf(i)>a&&H[i]+57<b;if(on&&!have.has(i)){feed.insertAdjacentHTML('beforeend',html(i));have.set(i,document.getElementById('p'+i))}else if(!on&&have.has(i)){have.get(i).remove();have.delete(i)}}}
+const say=()=>{const d=devicePixelRatio;document.title=`sy=${Math.round(scrollY*d)};h=${Math.round(document.documentElement.scrollHeight*d)};v=;fx=`};
+addEventListener('scroll',()=>{fill();say()});addEventListener('resize',fill);fill();say();setInterval(say,100);
+</script></body></html>

@@ -109,6 +109,7 @@ use shell::{
     DismissStep, DismissView, Handover, ShellAnimHold, ShellCheck, ShellDismiss, dismiss_step,
 };
 mod access_keys;
+mod scrolling;
 mod toolbar_keys;
 mod tooltips;
 mod underlay;
@@ -179,6 +180,8 @@ pub enum OverlayResult {
     /// Start (or Enter) on the Record side: record this. The overlay's
     /// windows are already left out of captures.
     Record(crate::record_flow::RecordSelection),
+    /// Open a live preview of the chosen scrolling area and wait for Start.
+    Scroll(crate::scroll_pick::Frame),
     /// Esc, Close, Discard, or something other than the user closed it ([`CloseReason`]).
     Cancelled,
 }
@@ -201,6 +204,7 @@ impl std::fmt::Debug for OverlayResult {
                 .field("at", at)
                 .finish(),
             OverlayResult::Record(r) => f.debug_tuple("Record").field(r).finish(),
+            OverlayResult::Scroll(r) => f.debug_tuple("Scroll").field(r).finish(),
             OverlayResult::Cancelled => f.write_str("Cancelled"),
         }
     }
@@ -958,7 +962,7 @@ type HintWidth = (String, Option<snip_render::Crumb>, u32, f32);
 /// Scan text's toast once text is copied: the QR chip's words for every text copy, so it tells from a capture's.
 const TEXT_COPIED: &str = QR_TEXT_COPIED;
 /// How far from a selection edge a handle can be grabbed, in DIPs.
-const HANDLE_REACH_DIP: f32 = 8.0;
+pub(crate) const HANDLE_REACH_DIP: f32 = 8.0;
 /// What the overlay raises while it is open: the process's and the UI thread's priorities
 /// (with the thread's MMCSS task), and the device's GPU priority.
 struct Boost {
@@ -2102,6 +2106,10 @@ struct Session {
     magnetic: MagneticState,
     /// Rectangle mode's zone hover ([`zones`]).
     zones: ZoneHover,
+    scroll: Option<Box<scrolling::Hover>>,
+    photo_scrolling: bool,
+    photo_choice: Option<Mode>,
+    remembered_scroll: bool,
     zone_log: zone_log::ZoneLog,
     /// Whether the pointer is slow enough for it ([`loupe::Pace`]), and when it rests.
     loupe_pace: loupe::Pace,
@@ -2751,6 +2759,8 @@ struct State {
     layout: Layout,
     windows: Vec<Window>,
     session: Option<Session>,
+    // Keep the focused window until the Start bar can take over.
+    scroll_handoff: Option<(Box<Session>, bool)>,
     /// The fade after the session closed, while it runs.
     exit: Option<Exit>,
     result: ResultSlot,
@@ -2992,6 +3002,11 @@ struct State {
     /// How many times the hint about the wheel over zones has shown (`[screenshots]
     /// zones_hint_shown`).
     zones_hint_shown: u8,
+    scroll_worker: Option<scrolling::Worker>,
+    scrolling_next: bool,
+    last_scrolling: Option<bool>,
+    scroll_hint_shown: u8,
+    scroll_hint_changed: Option<u8>,
     /// That count changed since Core last asked: its new value, for Core to write.
     zones_hint_changed: Option<u8>,
     /// The lens's zoom as last chosen with Ctrl+wheel: kept while Facet runs, not written.
@@ -3188,6 +3203,7 @@ impl Overlay {
             layout: layout.clone(),
             windows: Vec::new(),
             session: None,
+            scroll_handoff: None,
             exit: None,
             cursor_set: Cell::new(None),
             shown_pointer: None,
@@ -3277,6 +3293,11 @@ impl Overlay {
             pins: true,
             zone_source: None,
             zones_hint_shown: 0,
+            scroll_worker: None,
+            scrolling_next: false,
+            last_scrolling: None,
+            scroll_hint_shown: 0,
+            scroll_hint_changed: None,
             zones_hint_changed: None,
             lens_zoom: LensZoom::X6,
             magnifier_hint_shown: 0,
@@ -4020,6 +4041,21 @@ impl Overlay {
         self.state.borrow().zone_source.is_some()
     }
 
+    pub(crate) fn set_scrolling(&mut self, enabled: bool, times: u8) {
+        let mut state = self.state.borrow_mut();
+        state.scrolling_next = enabled;
+        state.scroll_hint_changed = None;
+        state.scroll_hint_shown = times;
+    }
+
+    pub(crate) fn take_scroll_changes(&mut self) -> Option<(bool, Option<u8>)> {
+        let mut state = self.state.borrow_mut();
+        Some((
+            state.last_scrolling.take()?,
+            state.scroll_hint_changed.take(),
+        ))
+    }
+
     /// How many times the hint about the wheel over zones has shown, from the settings
     /// (`[screenshots] zones_hint_shown`).
     pub fn set_zones_hint_shown(&mut self, times: u8) {
@@ -4503,7 +4539,7 @@ fn window_at(p: Point) -> HWND {
     unsafe { WindowFromPoint(POINT { x: p.x, y: p.y }) }
 }
 
-fn cursor_pos() -> Option<Point> {
+pub(crate) fn cursor_pos() -> Option<Point> {
     let mut p = POINT::default();
     // SAFETY: `p` is a live local.
     unsafe { GetCursorPos(&mut p) }.ok()?;
@@ -4556,7 +4592,7 @@ pub(super) fn set_no_activate(hwnd: HWND, on: bool) {
 }
 
 /// Restores foreground to `hwnd` when it is still a valid, non-minimised window.
-fn restore_foreground_window(hwnd: isize) {
+pub(crate) fn restore_foreground_window(hwnd: isize) {
     if hwnd == 0 {
         return;
     }
@@ -4948,7 +4984,7 @@ impl State {
         // Captured here and logged after Frame 1 paints so synchronous file logging never
         // sits on the hotkey-to-first-frame critical path.
         let freeze_notes = frozen.notes();
-        let bar = match extractor {
+        let mut bar = match extractor {
             Some(o) => extractor_bar(&monitor, o.auto_copy, o.remove_line_breaks, false, false),
             None if picker => color_picker_bar_for(
                 &monitor,
@@ -4967,6 +5003,10 @@ impl State {
             )
             .with_tool_keys(&self.tool_keys, &monitor),
         };
+        let photo_scrolling = std::mem::take(&mut self.scrolling_next) && mode == Mode::Rectangle;
+        if photo_scrolling && !video && !picker && extractor.is_none() {
+            bar.set_scrolling();
+        }
         let reach = dip_to_px(HANDLE_REACH_DIP, monitor.scale_percent);
         let look = *self.system_look.get_or_insert_with(SystemLook::query);
         let animating = self.animations_override.unwrap_or(look.animations);
@@ -5101,6 +5141,10 @@ impl State {
             lens: LensMotion::new(self.lens_zoom, animating),
             magnetic,
             zones: ZoneHover::opened(cursor).over_game(zone_game),
+            scroll: None,
+            photo_scrolling: video && photo_scrolling,
+            photo_choice: None,
+            remembered_scroll: photo_scrolling && !video,
             zone_log,
             loupe_pace: loupe::Pace::default(),
             ctrl: loupe::CtrlHold::opened(ctrl_at_open, Instant::now()),
@@ -6097,7 +6141,9 @@ impl State {
         let line_shows = !s.is_picker()
             && match s.selection.mode() {
                 Mode::Window => true,
-                Mode::Rectangle => self.rectangle_zones != RectangleZones::Off,
+                Mode::Rectangle => {
+                    s.scroll.is_some() || self.rectangle_zones != RectangleZones::Off
+                }
                 _ => false,
             };
         let selection_line_shows = !s.is_picker() && s.selection.mode() == Mode::Rectangle;
@@ -8990,7 +9036,7 @@ impl State {
                 info!("overlay: preparing the bars failed: {e}");
             }
             self.ensure_magnetic_rects();
-            self.begin_zones();
+            self.begin_hover();
         } else if let Some(first) = self.windows.first() {
             // SAFETY: posting to our own live window on this thread.
             let _ = unsafe {
@@ -9147,7 +9193,7 @@ impl State {
             return;
         }
         // A press that holds a lit zone lets it go here too, once it is a drag.
-        let released = self.let_go_zone(p);
+        let released = self.release_target(p);
         let Some(s) = &mut self.session else { return };
         let (effective, guides_changed) = if s.press == Some(Press::Selection) {
             self.magnetic_snap_point(p, SnapTrigger::Move)
@@ -9188,8 +9234,44 @@ impl State {
         result
     }
 
+    fn begin_hover(&mut self) {
+        if self.session.as_ref().is_some_and(|s| s.bar.scrolling()) {
+            self.sync_scrolling(false);
+            return;
+        }
+        self.begin_zones();
+    }
+
+    fn release_target(&mut self, p: Point) -> bool {
+        if let Some(released) = self.release_scroll_target(p) {
+            return released;
+        }
+        self.let_go_zone(p)
+    }
+
+    fn hover_target(&mut self, p: Point) -> bool {
+        if let Some(s) = &self.session
+            && s.scroll.is_some()
+        {
+            return if s.press.is_some() {
+                self.release_target(p)
+            } else {
+                self.hover_scroll(p)
+            };
+        }
+        self.hover_zone(p)
+    }
+
     fn handle_message(&mut self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
         match msg {
+            WM_KEYDOWN if self.scroll_handoff.is_some() => {
+                if wp.0 == usize::from(VK_ESCAPE.0)
+                    && let Some((_, cancel)) = &mut self.scroll_handoff
+                {
+                    *cancel = true;
+                }
+                return Some(LRESULT(0));
+            }
             WM_ERASEBKGND => return Some(LRESULT(1)),
             WM_GETOBJECT => return self.uia_object(hwnd, wp, lp),
             crate::uia::WM_UIA_ACT => {
@@ -9299,6 +9381,10 @@ impl State {
                 self.sync_ctrl();
                 return None;
             }
+            WM_TIMER if wp.0 == scrolling::TIMER => {
+                self.poll_scroll(Instant::now());
+                return Some(LRESULT(0));
+            }
             WM_TIMER if wp.0 == WATCH_TIMER => {
                 self.watch();
                 return Some(LRESULT(0));
@@ -9365,7 +9451,7 @@ impl State {
                         info!("overlay: preparing the bars failed: {e}");
                     }
                     self.ensure_magnetic_rects();
-                    self.begin_zones();
+                    self.begin_hover();
                 }
                 return Some(LRESULT(0));
             }
@@ -9382,6 +9468,10 @@ impl State {
                     let _ = unsafe { KillTimer(Some(hwnd), zones::PANEL_TIMER) };
                 }
                 self.entrance_pointer_first();
+                if self.session.as_ref().is_some_and(|s| s.scroll.is_some()) {
+                    self.poll_scroll(Instant::now());
+                    return Some(LRESULT(0));
+                }
                 self.take_zones();
                 return Some(LRESULT(0));
             }
@@ -9483,6 +9573,12 @@ impl State {
                 let vk = wp.0 as u16;
                 // Bit 30 also covers a letter already down when the overlay opened.
                 let repeat = lp.0 & (1 << 30) != 0;
+                if repeat
+                    && vk == VK_RETURN.0
+                    && self.session.as_ref().is_some_and(|s| s.bar.scrolling())
+                {
+                    return Some(LRESULT(0));
+                }
                 if is_ctrl(vk) {
                     if !repeat {
                         self.on_ctrl(true);
@@ -10088,7 +10184,7 @@ impl State {
         };
         // Rectangle mode's zone under the pointer, before the selection takes the move: a
         // press that holds one lets it go once it is a drag.
-        hover_changed |= self.hover_zone(p);
+        hover_changed |= self.hover_target(p);
         self.zones_to_snap();
         let Some(s) = &mut self.session else { return };
         let (effective, guides_changed) =
@@ -10218,8 +10314,16 @@ impl State {
             self.drawn(effect, false);
         }
         let Some(s) = &mut self.session else { return };
+        // A click can beat the posted first-frame setup of a remembered mode.
+        if s.scroll.is_none() && s.bar.scrolling() {
+            self.sync_scrolling(false);
+        }
+        let Some(s) = &mut self.session else { return };
         // Anything done after a start-over keeps it: Ctrl+Z no longer brings it back.
         s.start_over = None;
+        if let Some(hover) = s.scroll.as_mut() {
+            hover.cancel_pick();
+        }
         if s.bar.menu_open() && !over_capture_bar(s, p) {
             s.bar.click(p);
             s.press = Some(Press::Swallowed);
@@ -10317,6 +10421,10 @@ impl State {
             return;
         }
         let Some(s) = &mut self.session else { return };
+        if s.scroll.is_some() {
+            self.hover_scroll(p);
+        }
+        let Some(s) = &mut self.session else { return };
         // A press on a lit zone is a click until it moves: its start snaps only once it is a
         // drag ([`State::let_go_zone`]).
         let fresh_drag = s.selection.mode() == Mode::Rectangle
@@ -10324,24 +10432,28 @@ impl State {
             && (s.selection.region().is_none() || s.selection.press_restarts(p));
         s.press = Some(Press::Selection);
         s.drag = Some(DragFrames::starting());
-        let start_pt = if self.magnetic_edges && s.selection.mode() == Mode::Rectangle {
-            if fresh_drag {
-                self.magnetic_snap_start(p)
-            } else {
-                s.magnetic.gate.begin_drag(p, Instant::now());
-                s.magnetic.guides = None;
-                s.magnetic.hover_visual = None;
-                s.magnetic.drag_visual = None;
-                s.magnetic.last_raw = Some(p);
-                if let Some(frozen) = s.frozen.as_ref() {
-                    s.magnetic
-                        .start_pixels(frozen, self.layout.virtual_bounds());
+        let start_pt =
+            if self.magnetic_edges && s.scroll.is_none() && s.selection.mode() == Mode::Rectangle {
+                if fresh_drag {
+                    self.magnetic_snap_start(p)
+                } else {
+                    s.magnetic.gate.begin_drag(p, Instant::now());
+                    s.magnetic.guides = None;
+                    s.magnetic.hover_visual = None;
+                    s.magnetic.drag_visual = None;
+                    s.magnetic.last_raw = Some(p);
+                    if let Some(frozen) = s.frozen.as_ref() {
+                        s.magnetic
+                            .start_pixels(frozen, self.layout.virtual_bounds());
+                    }
+                    p
                 }
+            } else {
                 p
-            }
-        } else {
-            p
-        };
+            };
+        if let Some(hover) = self.session.as_mut().and_then(|s| s.scroll.as_mut()) {
+            hover.press = Some(p);
+        }
         self.press_zone(p);
         let Some(s) = &mut self.session else { return };
         let outcome = s.selection.on_pointer(Pointer::Down(start_pt));
@@ -10407,7 +10519,7 @@ impl State {
         }
         // A release past the drag threshold from a press on a lit zone is a drag; within
         // it, a zone remembered unseen at the press is taken as a lit one would be.
-        self.let_go_zone(p);
+        self.release_target(p);
         self.take_unseen_zone(p);
         let Some(s) = &mut self.session else { return };
         s.ink = None;
@@ -10481,9 +10593,18 @@ impl State {
                     .route_pointer(&s.selection, effective, PointerKind::Up, mods);
                 log_drag(s.drag.take());
                 let outcome = release_selection(s, effective);
+                let missed = s
+                    .scroll
+                    .as_ref()
+                    .and_then(|h| h.press)
+                    .filter(|_| matches!(outcome, Outcome::None));
                 self.reset_latches();
                 self.drag_ended();
-                self.apply(outcome);
+                if let Some(at) = missed {
+                    self.pick_scroll(at, None);
+                } else {
+                    self.apply(outcome);
+                }
                 self.show_deferred();
             }
             Some(Press::Chip(id)) => {
@@ -10523,6 +10644,9 @@ impl State {
     ///
     /// Does nothing when `magnetic_edges` is off or outside `Mode::Rectangle`.
     fn magnetic_snap_point(&mut self, raw: Point, trigger: SnapTrigger) -> (Point, bool) {
+        if self.session.as_ref().is_some_and(|s| s.scroll.is_some()) {
+            return (raw, false);
+        }
         if !self.magnetic_edges {
             return (raw, false);
         }
@@ -10795,6 +10919,9 @@ impl State {
     /// The native hardware cursor is never hidden; the viewfinder smoothly closes onto the
     /// detected corner/edge and dissolves out when moving away.
     fn magnetic_snap_hover(&mut self, raw: Point, allow: bool) -> bool {
+        if self.session.as_ref().is_some_and(|s| s.scroll.is_some()) {
+            return false;
+        }
         if !self.magnetic_edges {
             return false;
         }
@@ -11215,7 +11342,7 @@ impl State {
     fn on_lost_release(&mut self, p: Point) {
         self.pending_game_pointer = None;
         self.cursor_fresh.set(false);
-        self.let_go_zone(p);
+        self.release_target(p);
         let Some(s) = &mut self.session else { return };
         s.ink = None;
         let press = s.press.take();
@@ -11269,6 +11396,16 @@ impl State {
             && !self.guard_game_input(vk == VK_ESCAPE.0)
         {
             return false;
+        }
+        if let Some(s) = &mut self.session
+            && let Some(hover) = &mut s.scroll
+        {
+            if vk == VK_RETURN.0 && s.press.is_some() {
+                return true;
+            }
+            if hover.cancel_pending() {
+                self.hide_hint();
+            }
         }
         // A disabled shortcut must leave the caption and its local history intact.
         if mods.ctrl && vk == u16::from(b'T') && !self.pins {
@@ -11451,6 +11588,12 @@ impl State {
                 } else if key == MenuKey::Enter && s.selection.keyboard_rect().is_some() {
                     // Enter selects keyboard selection's rectangle, as a release would.
                     self.end_keyboard_selection(true);
+                } else if key == MenuKey::Enter
+                    && s.scroll.is_some()
+                    && s.selection.zone().is_some()
+                    && let Some(p) = s.last_pointer
+                {
+                    self.pick_scroll(p, None);
                 } else if key == MenuKey::Enter && region.is_none() {
                     // With nothing selected, Enter starts keyboard selection (Rectangle).
                     self.start_keyboard_selection();
@@ -11952,12 +12095,17 @@ impl State {
                     | ControlId::ToolColorPicker
                     | ControlId::ToolTextExtractor
                     | ControlId::Back
+                    | ControlId::ModeScrolling
             )
         {
             s.highlight_shown = None;
             s.zones.ctrl_at = None;
         }
-        if let Some(mode) = id.mode() {
+        // Scrolling picks its part as Rectangle mode does (the bar holds which of the two).
+        let picked = id
+            .mode()
+            .or((id == ControlId::ModeScrolling).then_some(Mode::Rectangle));
+        if let Some(mode) = picked {
             if s.press == Some(Press::Markup) {
                 s.ink = None;
             }
@@ -11967,6 +12115,15 @@ impl State {
             // After a keyboard choice, Enter starts or confirms the selection.
             if s.is_snip() {
                 s.focus = None;
+                s.photo_choice = Some(mode);
+            }
+            let leaving = s.scroll.is_some() && id != ControlId::ModeScrolling;
+            // The menu already made `mode` the bar's.
+            if id == ControlId::ModeScrolling {
+                s.bar.set_scrolling();
+            } else if s.bar.scrolling() {
+                // A mode picked by its key, past the menu: it ends Scrolling too.
+                s.bar.set_mode(mode);
             }
             s.markup.toolbar = None;
             s.markup.close_flyout();
@@ -11982,6 +12139,11 @@ impl State {
                 s.selection.on_pointer(Pointer::Move(p));
             }
             let outcome = s.selection.set_mode(mode);
+            self.sync_scrolling(id == ControlId::ModeScrolling);
+            if leaving {
+                self.begin_zones();
+                self.refresh_zone();
+            }
             if mode == Mode::Window {
                 self.sync_window_list();
             }
@@ -12182,6 +12344,18 @@ impl State {
                 }
                 SessionMode::Picker { .. } => {}
                 SessionMode::Snip { .. } => {
+                    // Scrolling: the part is scrolled live, so nothing is marked up first.
+                    if s.bar.scrolling()
+                        && let Region::Rect(zone) = &region
+                    {
+                        let click = s.scroll.as_mut().and_then(|h| h.press.take());
+                        if let Some(p) = click {
+                            self.pick_scroll(p, None);
+                        } else {
+                            self.pick_scroll(crate::scroll_pick::middle(*zone), Some(*zone));
+                        }
+                        return;
+                    }
                     if !s.keeps_selection() {
                         if let Some(Ok(found)) =
                             s.hidden_scan.as_ref().map(mpsc::Receiver::try_recv)
@@ -12452,7 +12626,7 @@ fn is_modifier(vk: u16) -> bool {
 fn release_selection(s: &mut Session, p: Point) -> Outcome {
     let before = s.selection.revision();
     match s.selection.on_pointer(Pointer::Up(p)) {
-        Outcome::None if s.selection.revision() != before => Outcome::Redraw,
+        Outcome::None if s.scroll.is_none() && s.selection.revision() != before => Outcome::Redraw,
         outcome => outcome,
     }
 }

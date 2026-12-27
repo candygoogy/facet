@@ -18,7 +18,7 @@ use tracing::{error, info};
 use windows::Win32::Foundation::E_FAIL;
 
 use crate::app::{App, AppHandle, SETTINGS_GEN_RETRIES};
-use crate::command::{Command, Switch, mode_from_name, name_from_mode};
+use crate::command::{Command, Switch, name_from_mode};
 
 /// How often [`keep_ipc`] tries again to listen.
 const LISTEN_RETRY: Duration = Duration::from_secs(3);
@@ -189,10 +189,7 @@ pub fn answer(app: &AppHandle, request: Request) -> Reply {
             mode,
             delay_seconds,
         } => ok(app.call(move |a| {
-            a.on_command(Command::Capture {
-                mode: mode.map(mode_from_name),
-                delay: (delay_seconds > 0).then_some(delay_seconds),
-            });
+            a.request_screenshot(mode, (delay_seconds > 0).then_some(delay_seconds), false);
         })),
         Request::TextExtractor => match app.call(App::open_text_extractor) {
             Some(true) => Reply::Ok,

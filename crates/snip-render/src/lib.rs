@@ -118,6 +118,11 @@ pub use controls::{
 };
 pub use controls::{SCAN_GLOW_DELAY, glow_reach_px, paint_extractor_glow, scan_glow};
 pub use controls::{
+    SCROLL_BAR_NAME, SCROLL_RAIL_DIP, SCROLL_RAIL_GAP_DIP, ScrollBarState, ScrollBarView,
+    ScrollRail, paint_scroll_bar, paint_scroll_rail, scroll_bar, scroll_rail_spans, scroll_slot_px,
+    scroll_slot_text, scroll_start_bar,
+};
+pub use controls::{
     SLOT_GLIDE_MS, glide_slot_px, record_bar_counting, record_bar_with_slot, record_slot_px,
     slot_fit_key, slot_glide_share, start_bar_with_slot, start_slot_px,
 };
@@ -148,13 +153,13 @@ pub use overlay::{
     TOOLBAR_GAP_DIP, TextView, UnderlayFootprint, changed_parts, chips_motion_hash, dim_alpha,
     dim_bands, footprint, handles_template, handles_template_for, line_pieces, line_template,
     motion_hash, paint_dash_strip, paint_highlight, paint_marks, paint_marks_parts, paint_overlay,
-    paint_picture, paint_selection_base, paint_selection_handles, paint_selection_snap,
-    paint_underlay, paint_underlay_parts, prepare_chips, prepare_flyout, prepare_overlay,
-    prepare_overlay_with, prepare_picker_overlay, prepare_toast, scan_motion_hash,
+    paint_picture, paint_selection_base, paint_selection_handles, paint_selection_marks,
+    paint_selection_snap, paint_underlay, paint_underlay_parts, prepare_chips, prepare_flyout,
+    prepare_overlay, prepare_overlay_with, prepare_picker_overlay, prepare_toast, scan_motion_hash,
     selection_base_template, selection_base_template_for, selection_dash_pieces,
-    selection_dash_spec, selection_handle_pieces, selection_line_of, selection_snap_pieces,
-    selection_snap_template, size_label_at, underlay_changed_parts, underlay_footprint, warm_marks,
-    warm_up,
+    selection_dash_spec, selection_handle_pieces, selection_line_of, selection_marks_reach,
+    selection_snap_pieces, selection_snap_template, size_label_at, underlay_changed_parts,
+    underlay_footprint, warm_marks, warm_up,
 };
 pub use painter::{Backdrop, Dashes, ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT};
 pub use painter::{

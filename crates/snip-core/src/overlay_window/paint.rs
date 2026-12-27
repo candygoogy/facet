@@ -1647,6 +1647,9 @@ impl State {
                     s.zone_log.submitted.get_or_insert_with(Instant::now);
                 }
                 s.highlight_shown = Some(h);
+                if let Some(hover) = &mut s.scroll {
+                    hover.submitted(h, now);
+                }
             }
         }
         // The key-opened picker asks for the whole desktop's pixels once Frame 1 is out

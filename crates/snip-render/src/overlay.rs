@@ -6398,13 +6398,7 @@ fn drawing_runs(points: &[Point], area: Rect, reach: f32) -> Vec<(std::ops::Rang
 /// handles. The editor's crop rectangle has it. While they come in or go, the brackets and
 /// handles are grown by `grow` (0.0 to 1.0) as a selected rectangle's grow out of its
 /// corners, and every mark is at `opacity`; both 1.0 at rest.
-pub(crate) fn paint_selection_marks(
-    p: &mut Painter<'_>,
-    r: Rect,
-    scale: u32,
-    grow: f32,
-    opacity: f32,
-) {
+pub fn paint_selection_marks(p: &mut Painter<'_>, r: Rect, scale: u32, grow: f32, opacity: f32) {
     let px = |dip: f32| dip_to_px(dip, scale) as f32;
     let marks = Marks {
         width: px(OUTLINE_DIP).max(1.0),
@@ -6424,7 +6418,7 @@ pub(crate) fn paint_selection_marks(
 }
 
 /// How far [`paint_selection_marks`] paints from the rectangle's edge, either way.
-pub(crate) fn selection_marks_reach(scale: u32) -> i32 {
+pub fn selection_marks_reach(scale: u32) -> i32 {
     marks_inner_reach(scale)
 }
 

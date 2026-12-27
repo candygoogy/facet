@@ -105,6 +105,8 @@ extractor_remove_line_breaks = false
         screenshots: Screenshots {
             quick_markup: false,
             mode: ModeName::Window,
+            scrolling: false,
+            scroll_hint_shown: 0,
             auto_save: true,
             folder: r"D:\Pictures\Snips".to_owned(),
             format: ImageFormat::Jpg,
@@ -129,6 +131,8 @@ extractor_remove_line_breaks = false
             zones_hint_shown: 2,
             pin_hint_shown: 1,
             pins: true,
+            // Not in that file: the default.
+            scroll_max_height: 30_000,
         },
         recording: Recording {
             enabled: true,

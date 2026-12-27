@@ -578,6 +578,7 @@ fn contrast_look(c: &Contrast, id: ControlId, state: ControlState) -> Look {
 pub(crate) fn button_label(id: ControlId) -> &'static str {
     match id {
         ControlId::RecStop => STOP_LABEL,
+        ControlId::ScrollDone => super::record_bar::DONE_LABEL,
         ControlId::RecordSelection => RECORD_LABEL,
         _ => START_LABEL,
     }
@@ -1509,6 +1510,8 @@ impl Painting<'_> {
         match c.id {
             // Not a button: `paint_record_bar` paints the time.
             ControlId::RecTime => return,
+            // Not a button: `paint_scroll_bar` paints the height.
+            ControlId::ScrollHeight => return,
             // Not a button: the Start bar's zone size, in the time's place and style.
             ControlId::RecZoneSize(size) => {
                 paint_zone_size(p, r, self.bar.scale_percent, size, t);
@@ -1519,7 +1522,10 @@ impl Painting<'_> {
                 paint_instant_record_badge(p, r, self.bar.scale_percent, t);
                 return;
             }
-            ControlId::RecStart | ControlId::RecStop | ControlId::RecordSelection => {
+            ControlId::RecStart
+            | ControlId::RecStop
+            | ControlId::RecordSelection
+            | ControlId::ScrollDone => {
                 self.labelled_button(p, c);
                 if self.focus == Some(c.id) {
                     let scale = self.bar.scale_percent;

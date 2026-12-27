@@ -137,6 +137,7 @@ impl ZoneLog {
             Some(OverlayResult::SaveAs(..)) => "save",
             Some(OverlayResult::Pin(..)) => "pin",
             Some(OverlayResult::Record(..)) => "record",
+            Some(OverlayResult::Scroll(..)) => "scroll",
             Some(OverlayResult::TextCopied { .. }) => "text",
             Some(OverlayResult::ColorCopied { .. }) => "colour",
             Some(OverlayResult::Cancelled) => "cancel",

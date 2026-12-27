@@ -39,6 +39,8 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::ModeFullScreen => ("Full screen", '\u{E740}'),
         // `snippingModeFreeformDropDownOption/Text`; FreeFormClipping.
         ControlId::ModeFreeform => ("Freeform", '\u{F408}'),
+        // Facet's own (Snipping Tool has no scrolling capture); ScrollUpDown.
+        ControlId::ModeScrolling => ("Scrolling", '\u{EC8F}'),
         // `SnipLabel` says "Snip"; Facet says screenshot everywhere. Camera.
         ControlId::Photo => ("Screenshot", '\u{E722}'),
         // `RecordLabel`; Video.
@@ -195,6 +197,9 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::RecStop => ("Stop recording", '\u{EE95}'),
         // `DiscardRecordingButtonToolTip`; Delete, as Discard screenshot.
         ControlId::RecDiscard => ("Discard recording", '\u{E74D}'),
+        // The scroll bar's height slot is not a button. Done uses the CheckMark glyph.
+        ControlId::ScrollHeight => ("", '\u{0}'),
+        ControlId::ScrollDone => ("Done (Enter)", '\u{E73E}'),
         // `UnmutedSystemAudioButtonLabel`; Volume. `record_bar` gives the muted face.
         ControlId::RecSystemSound => ("Mute system audio", '\u{E767}'),
         // `MutedMicrophoneButtonLabel`; the microphone struck through. `record_bar` gives
@@ -290,9 +295,10 @@ fn checked_if(on: bool) -> ControlState {
 ///
 /// Groups, split by dividers: the mode drop-down; the photo and video switch (only with
 /// `video_available`); Quick markup and, with `text_available`, Text extractor; More tools;
-/// Close. The menu lists the four modes with `mode` checked. Quick markup is checked when
-/// on, and the selected side of the switch is checked. While video is selected, Freeform is
-/// disabled and Quick markup, Text extractor and More tools leave the bar, which closes up:
+/// Close. The menu lists the four modes with `mode` checked, and Scrolling before Freeform
+/// ([`Bar::set_scrolling`]). Quick markup is checked when
+/// on, and the selected side of the switch is checked. While video is selected, Freeform
+/// and Scrolling are disabled and Quick markup, Text extractor and More tools leave the bar, which closes up:
 /// recording has none of them; the drop-down's tooltip is "Recording area" and Close's
 /// "Cancel recording (Esc)".
 pub fn capture_bar(
@@ -305,7 +311,7 @@ pub fn capture_bar(
 ) -> Bar {
     let video = video_selected;
     let normal_or_disabled = |id| {
-        if video && id == ControlId::ModeFreeform {
+        if video && matches!(id, ControlId::ModeFreeform | ControlId::ModeScrolling) {
             ControlState::Disabled
         } else {
             ControlState::Normal
@@ -316,6 +322,7 @@ pub fn capture_bar(
         ControlId::ModeRectangle,
         ControlId::ModeWindow,
         ControlId::ModeFullScreen,
+        ControlId::ModeScrolling,
         ControlId::ModeFreeform,
     ]
     .map(|id| control(id, normal_or_disabled(id)))

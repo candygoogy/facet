@@ -4869,7 +4869,9 @@ dependencies = [
 name = "snip-capture"
 version = "0.6.1"
 dependencies = [
+ "png",
  "snip-geometry",
+ "snip-stitch",
  "snip-win",
  "thiserror 2.0.21",
  "windows 0.62.2",
@@ -4890,6 +4892,7 @@ dependencies = [
  "snip-output",
  "snip-render",
  "snip-settings",
+ "snip-stitch",
  "snip-text",
  "snip-win",
  "tracing",
@@ -5030,6 +5033,10 @@ dependencies = [
  "tracing",
  "windows 0.62.2",
 ]
+
+[[package]]
+name = "snip-stitch"
+version = "0.6.1"
 
 [[package]]
 name = "snip-text"

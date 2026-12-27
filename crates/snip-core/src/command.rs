@@ -212,7 +212,7 @@ fn mode_from_text(text: &str) -> Option<Mode> {
 /// The selection mode a settings mode names.
 pub fn mode_from_name(m: ModeName) -> Mode {
     match m {
-        ModeName::Rectangle => Mode::Rectangle,
+        ModeName::Rectangle | ModeName::Scrolling => Mode::Rectangle,
         ModeName::Window => Mode::Window,
         ModeName::FullScreen => Mode::FullScreen,
         ModeName::Freeform => Mode::Freeform,

@@ -282,6 +282,54 @@ impl Bar {
         }
     }
 
+    /// Makes Scrolling current. A part is picked as in Rectangle mode, so [`Bar::mode`] is
+    /// Rectangle; Scrolling is the item checked, and its icon is on the drop-down button.
+    /// Any mode set afterwards ([`Bar::set_mode`]) ends it.
+    pub fn set_scrolling(&mut self) {
+        let Some(menu) = std::iter::once(&mut self.menu)
+            .chain(self.menu_aside.as_mut())
+            .find(|m| m.button == ControlId::ModeMenu)
+        else {
+            return;
+        };
+        let Some(icon) = menu
+            .items
+            .iter()
+            .find(|item| {
+                item.id == ControlId::ModeScrolling && item.state != ControlState::Disabled
+            })
+            .map(|item| item.icon)
+        else {
+            return;
+        };
+        self.mode = Mode::Rectangle;
+        for item in &mut menu.items {
+            if item.state != ControlState::Disabled {
+                item.state = if item.id == ControlId::ModeScrolling {
+                    ControlState::Checked
+                } else {
+                    ControlState::Normal
+                };
+            }
+        }
+        if let Some(button) = self
+            .controls
+            .iter_mut()
+            .find(|c| c.id == ControlId::ModeMenu)
+        {
+            button.icon = icon;
+        }
+    }
+
+    /// Scrolling is the current mode ([`Bar::set_scrolling`]).
+    pub fn scrolling(&self) -> bool {
+        std::iter::once(&self.menu)
+            .chain(self.menu_aside.as_ref())
+            .filter(|m| m.button == ControlId::ModeMenu)
+            .flat_map(|m| &m.items)
+            .any(|i| i.id == ControlId::ModeScrolling && i.state == ControlState::Checked)
+    }
+
     fn enabled_items(&self) -> Vec<ControlId> {
         self.menu
             .items
@@ -357,6 +405,8 @@ impl Bar {
     fn pick(&mut self, id: ControlId) -> BarResponse {
         if let Some(mode) = id.mode() {
             self.set_mode(mode);
+        } else if id == ControlId::ModeScrolling {
+            self.set_scrolling();
         }
         self.close_menu();
         BarResponse::Activated(id)
@@ -367,6 +417,59 @@ impl Bar {
 mod tests {
     use super::CaptionCommand::*;
     use super::*;
+
+    /// Scrolling is its own row: checked while on, with Rectangle as the bar's mode (the
+    /// part is picked as a rectangle), its icon on the drop-down button; any mode set
+    /// afterwards ends it, and on the Record side the row cannot be made current.
+    #[test]
+    fn scrolling_is_checked_alone_until_another_mode_is_set() {
+        let monitor = snip_geometry::Monitor {
+            id: snip_geometry::MonitorId(1),
+            bounds: Rect {
+                left: 0,
+                top: 0,
+                right: 1920,
+                bottom: 1080,
+            },
+            scale_percent: 100,
+            hdr: false,
+        };
+        let mut bar = crate::capture_bar(&monitor, Mode::Window, false, true, false, true);
+        assert_eq!(
+            bar.menu.items.get(3).map(|i| (i.id, i.tooltip)),
+            Some((ControlId::ModeScrolling, "Scrolling"))
+        );
+        assert_eq!(bar.menu.items[2].id, ControlId::ModeFullScreen);
+        assert_eq!(bar.menu.items[4].id, ControlId::ModeFreeform);
+        assert!(!bar.scrolling());
+        bar.set_scrolling();
+        assert!(bar.scrolling());
+        assert_eq!(bar.mode, Mode::Rectangle);
+        let checked: Vec<ControlId> = bar
+            .menu
+            .items
+            .iter()
+            .filter(|i| i.state == ControlState::Checked)
+            .map(|i| i.id)
+            .collect();
+        assert_eq!(checked, [ControlId::ModeScrolling]);
+        let icon = |bar: &Bar| {
+            bar.controls
+                .iter()
+                .find(|c| c.id == ControlId::ModeMenu)
+                .map(|c| c.icon)
+        };
+        assert_eq!(icon(&bar), Some('\u{EC8F}'));
+        bar.set_mode(Mode::Rectangle);
+        assert!(!bar.scrolling());
+        assert_eq!(icon(&bar), Some('\u{F407}'));
+
+        let mut video = crate::capture_bar(&monitor, Mode::Window, false, true, true, true);
+        assert_eq!(video.menu.items[3].state, ControlState::Disabled);
+        video.set_scrolling();
+        assert!(!video.scrolling());
+        assert_eq!(video.mode, Mode::Window);
+    }
 
     #[test]
     fn annotation_context_menus_keep_disabled_commands_out_of_hit_testing() {
