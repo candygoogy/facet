@@ -137,6 +137,32 @@ fn check_levels(input: &[Zone], scale: u32) -> Result<(), TestCaseError> {
     let Some(default) = levels.iter().position(|z| Some(*z) == picked) else {
         return Err(TestCaseError::fail("the pick is not a level"));
     };
+    // A wide, padded image or a leading/trailing thumbnail first
+    // promotes its link. The ordinary row checks still apply to that link.
+    if expect > 0 && levels[expect].control == 50_006 {
+        let image = levels[expect].rect;
+        let action = levels[expect - 1];
+        let r = action.rect;
+        let wide = image.width() >= image.height() && image.width() * 4 >= r.width() * 3;
+        let inset = r
+            .left
+            .abs_diff(image.left)
+            .min(r.right.abs_diff(image.right));
+        let thumbnail = expect > 1
+            && matches!(levels[expect - 2].control, 50_007 | 50_008)
+            && levels[expect - 2].kind != ZoneKind::Covered
+            && image.width() * 4 <= r.width()
+            && inset <= (DEFAULT_LEVEL_SIDE_DIP * scale).div_ceil(100);
+        if action.control == 50_005
+            && action.kind != ZoneKind::Covered
+            && r.intersect(&image) == Some(image)
+            && image.height() * 2 >= r.height()
+            && ((wide && inset <= NEAR_RECT_PX) || thumbnail)
+        {
+            prop_assert!(default < expect);
+            expect -= 1;
+        }
+    }
     // When a row wins over a cell's contents, check both steps. First
     // verify exactly what can yield to the cell, then apply the ordinary
     // cell-to-row checks below.

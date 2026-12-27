@@ -1725,6 +1725,33 @@ impl ZoneLevel {
                 .find(|&i| chain[i].control != LAYOUT_GROUP && scale.worth_default(&chain[i]))
                 .unwrap_or(holder);
         }
+        // A padded image link and a thumbnail at the side of a list
+        // link belong to the action. Its row can still win below.
+        if self.default > 0 && chain[self.default].control == 50_006 {
+            let image = chain[self.default].rect;
+            let link = chain[self.default - 1];
+            // A logo inset on all sides is a separate picture. Allow only
+            // rounding at a shared edge when taking the surrounding link.
+            let inset = image
+                .left
+                .abs_diff(link.rect.left)
+                .min(image.right.abs_diff(link.rect.right));
+            if link.control == 50_005
+                && real(&link)
+                && holds(&link.rect, &image)
+                && image.height() >= link.rect.height().div_ceil(2)
+                && ((inset <= NEAR_RECT_PX
+                    && image.width() >= image.height()
+                    && image.width() >= link.rect.width() - link.rect.width() / 4)
+                    || (image.width() <= link.rect.width() / 4
+                        && self.default >= 2
+                        && real(&chain[self.default - 2])
+                        && matches!(chain[self.default - 2].control, 50_007 | 50_008)
+                        && inset <= scale.default_side_px))
+            {
+                self.default -= 1;
+            }
+        }
         // A row-wide link or button is often just the padded hit target of
         // the item. Keep its full row lit, but allow a distinct small action.
         if let Some(up) = chain[..self.default.min(chain.len())]
@@ -2604,6 +2631,61 @@ mod tests {
                 assert_eq!(pick.rect, sc(expected, scale));
                 assert_eq!(level.wheel(&chain, -1).unwrap().rect, sc(inside, scale));
             }
+        }
+    }
+
+    #[test]
+    fn padded_image_links_keep_the_whole_link_lit_and_the_image_on_the_wheel() {
+        let doc = rect(0, 0, 1600, 920);
+        for scale in [100, 150, 200] {
+            for (link, image) in [
+                (rect(192, 16, 292, 63), rect(192, 24, 292, 53)),
+                (rect(658, 96, 865, 212), rect(683, 117, 864, 211)),
+            ] {
+                let mut chain = vec![
+                    part(sc(doc, scale), 50_030),
+                    part(sc(link, scale), 50_005),
+                    part(sc(image, scale), 50_006),
+                ];
+                let mut level = ZoneLevel::default();
+                let pick = level.build(&mut chain, ZoneScale::new(scale)).unwrap();
+                assert_eq!(pick.rect, sc(link, scale));
+                assert_eq!(level.wheel(&chain, -1).unwrap().rect, sc(image, scale));
+            }
+        }
+    }
+
+    #[test]
+    fn a_thumbnail_at_the_side_of_a_list_link_lights_its_row() {
+        let list = rect(474, 71, 1370, 920);
+        let row = rect(474, 679, 916, 819);
+        let link = rect(474, 679, 916, 781);
+        let image = rect(487, 692, 567, 772);
+        for scale in [100, 150, 200] {
+            let mut chain = vec![
+                part(sc(list, scale), 50_008),
+                part(sc(row, scale), 50_007),
+                part(sc(link, scale), 50_005),
+                part(sc(image, scale), 50_006),
+            ];
+            let mut level = ZoneLevel::default();
+            let rules = ZoneScale::new(scale);
+            assert_eq!(level.build(&mut chain, rules).unwrap().rect, sc(row, scale));
+            for target in [link, image] {
+                assert_eq!(level.wheel(&chain, -1).unwrap().rect, sc(target, scale));
+            }
+            level.reset();
+            chain.remove(1);
+            assert_eq!(
+                level.build(&mut chain, rules).unwrap().rect,
+                sc(link, scale)
+            );
+            // An unlinked picture still stands alone.
+            chain.remove(1);
+            assert_eq!(
+                level.build(&mut chain, rules).unwrap().rect,
+                sc(image, scale)
+            );
         }
     }
 
