@@ -183,7 +183,7 @@ fn finish_until(
     let mdats: Vec<(u64, u64)> = tops
         .iter()
         .filter(|t| t.kind == *b"mdat" && t.start > frag_moov.start && t.end <= append_at)
-        .map(|t| (t.body, t.end))
+        .map(|t| (t.body(), t.end))
         .collect();
     let mut tracks: Vec<Samples> = head
         .tracks
@@ -342,13 +342,18 @@ fn read_exact_at(f: &File, mut buf: &mut [u8], mut at: u64) -> std::io::Result<(
 struct Top {
     kind: [u8; 4],
     start: u64,
-    body: u64,
+    /// The box body always starts 8 or 16 bytes after the start.
+    header: u8,
     end: u64,
 }
 
 impl Top {
+    fn body(&self) -> u64 {
+        self.start + u64::from(self.header)
+    }
+
     fn header_len(&self) -> usize {
-        (self.body - self.start) as usize
+        usize::from(self.header)
     }
 }
 
@@ -405,7 +410,7 @@ fn scan(f: &File, len: u64) -> Result<Vec<Top>, InPlace> {
         out.push(Top {
             kind,
             start: pos,
-            body: pos + header,
+            header: header as u8,
             end: pos + size,
         });
         let consumed = size.min(unread.len() as u64) as usize;
@@ -1404,7 +1409,7 @@ mod tests {
         Top {
             kind: *kind,
             start,
-            body: start + 8,
+            header: 8,
             end,
         }
     }
@@ -1660,7 +1665,9 @@ mod tests {
         let len = bytes.len() as u64;
         let boxes = scan(&file, len).unwrap();
         assert_eq!(boxes.len(), 2);
-        assert_eq!(boxes[1].body, len);
+        assert_eq!(boxes[0].header_len(), 8);
+        assert_eq!(boxes[1].header_len(), 16);
+        assert_eq!(boxes[1].body(), len);
         assert_eq!(boxes[1].end, len);
         assert!(matches!(scan(&file, len - 1), Err(InPlace::Refused(_))));
     }
