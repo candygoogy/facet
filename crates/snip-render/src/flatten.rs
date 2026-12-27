@@ -4,11 +4,12 @@
 use snip_draw::{Document, Object};
 use snip_geometry::{Bitmap, Point, PointF, Rect, RectF, Region, Size};
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use snip_win::{CopyJob, Taken, Wake, WinError, copy_off_thread};
 
 use crate::draw::{Backing, ViewTransform, paint_document};
-use crate::renderer::{Image, ReadBack, Renderer, Target, copy_rows_into};
+use crate::renderer::{BandRows, Image, ReadBack, Renderer, Target, copy_rows_into};
 
 /// The picture `base`, whose top-left pixel sits at `origin` in drawing coordinates, with
 /// `doc`'s objects painted over it, cut to `out` (in drawing coordinates).
@@ -121,8 +122,8 @@ impl Flattening {
         self.take(false)
     }
 
-    /// How many bands the graphics card has given back so far, for a picture made in bands
-    /// (0 for any other): while this grows, the card is working.
+    /// How many bands have reached the copy thread, for a picture made in bands
+    /// (0 for any other): while this grows, the flattening is making progress.
     pub fn arrived(&self) -> usize {
         self.bands.as_ref().map_or(0, |b| b.arrived)
     }
@@ -476,13 +477,15 @@ struct Bands {
     parts: Vec<Rect>,
     /// The next band to paint.
     next: usize,
-    /// Bands painted whose read-back is on its way, oldest first.
-    flying: VecDeque<(Rect, ReadBack)>,
+    /// For a tiled picture still in memory, the rows that need a painting.
+    marks: Option<(Arc<Bitmap>, std::ops::Range<f32>)>,
+    /// Bands on their way, oldest first. A band outside the marks needs no read-back.
+    flying: VecDeque<(Rect, Option<ReadBack>)>,
     /// Read-backs done with, lent to the next bands.
     spare: Vec<ReadBack>,
     /// The picture's pixels; lent to the copy thread while it copies a band.
     flat: Option<Vec<u8>>,
-    /// Bands the graphics card has given back.
+    /// Bands given to the copy thread.
     arrived: usize,
     /// Bands copied into `flat`.
     done: usize,
@@ -497,7 +500,47 @@ struct Bands {
 struct BandCopy {
     // Declared first, so dropped first: dropping the job stops and waits for it.
     job: CopyJob<Option<Vec<u8>>>,
-    rb: ReadBack,
+    rb: Option<ReadBack>,
+}
+
+/// At 1:1, unmarked rows are exactly the original premultiplied bytes. Keep the
+/// ordinary painting for text (glyph overhang), translated or extended pictures,
+/// and for images with no shared source. Include all ink, arrow heads, redactions
+/// and blur feathers, plus two pixels for antialiasing and rounding.
+fn marked_rows(
+    target: &Target,
+    image: &Image,
+    doc: &Document,
+    origin: Point,
+    bounds: Rect,
+) -> Option<(Arc<Bitmap>, std::ops::Range<f32>)> {
+    let source = image.tiles.as_ref()?.source()?;
+    if origin.x != 0
+        || origin.y != 0
+        || bounds.left < 0
+        || bounds.top < 0
+        || bounds.right as u32 > source.size.w
+        || bounds.bottom as u32 > source.size.h
+        || !std::rc::Rc::ptr_eq(&target.dev, &image.dev)
+    {
+        return None;
+    }
+    let mut rows = f32::INFINITY..f32::NEG_INFINITY;
+    for (_, object) in doc.objects() {
+        if matches!(object, Object::Text(_)) {
+            return None;
+        }
+        let b = snip_draw::bounds(object);
+        if !b.top.is_finite() || !b.bottom.is_finite() || b.top > b.bottom {
+            return None;
+        }
+        rows.start = rows.start.min(b.top - 2.0);
+        rows.end = rows.end.max(b.bottom + 2.0);
+        if rows.start <= bounds.top as f32 && rows.end >= bounds.bottom as f32 {
+            return None;
+        }
+    }
+    Some((source, rows))
 }
 
 impl Bands {
@@ -535,9 +578,14 @@ impl Bands {
             }
         }
         let first = parts.first().map_or(size, Rect::size);
+        let target = r.offscreen(first)?;
+        let marks = image
+            .filter(|i| i.size() == base)
+            .and_then(|i| marked_rows(&target, i, doc, origin, bounds));
         let mut work = Bands {
             copying: None,
-            target: r.offscreen(first)?,
+            target,
+            marks,
             image: image.cloned(),
             doc: doc.copy_for_painting(),
             base,
@@ -564,6 +612,13 @@ impl Bands {
         let Some(&part) = self.parts.get(self.next) else {
             return Ok(());
         };
+        if let Some((_, rows)) = &self.marks
+            && (part.bottom as f32 <= rows.start || part.top as f32 >= rows.end)
+        {
+            self.flying.push_back((part, None));
+            self.next += 1;
+            return Ok(());
+        }
         self.target.resize(part.size())?;
         paint_band(
             &mut self.target,
@@ -575,7 +630,7 @@ impl Bands {
             Some(self.bounds),
         )?;
         let rb = self.target.start_read_back(self.spare.pop())?;
-        self.flying.push_back((part, rb));
+        self.flying.push_back((part, Some(rb)));
         self.next += 1;
         Ok(())
     }
@@ -657,8 +712,17 @@ impl Bands {
                 Ok(false)
             };
         }
-        let Some(rows) = rb.map_rows(wait)? else {
-            return Ok(false);
+        let rows = if let Some(rb) = rb {
+            let Some(rows) = rb.map_rows(wait)? else {
+                return Ok(false);
+            };
+            BandRows::Mapped(rows)
+        } else {
+            self.target.dev.check()?;
+            let Some((picture, _)) = &self.marks else {
+                return Err(WinError::new("render: band without a source", 0));
+            };
+            BandRows::Picture(Arc::clone(picture), part)
         };
         self.arrived += 1;
         let Some((_, rb)) = self.flying.pop_front() else {
@@ -705,9 +769,11 @@ impl Bands {
     }
 
     /// A band's copy into the picture is over (its job ended) with `got`.
-    fn copied(&mut self, mut rb: ReadBack, got: Option<Vec<u8>>) -> Result<(), WinError> {
-        rb.unmap_rows();
-        self.spare.push(rb);
+    fn copied(&mut self, rb: Option<ReadBack>, got: Option<Vec<u8>>) -> Result<(), WinError> {
+        if let Some(mut rb) = rb {
+            rb.unmap_rows();
+            self.spare.push(rb);
+        }
         let flat = got.ok_or(WinError::new("render: read-back copy", 0))?;
         self.flat = Some(flat);
         self.done += 1;
@@ -1046,6 +1112,116 @@ mod tests {
             }
         }
         b
+    }
+
+    #[test]
+    fn a_tall_crop_copies_unmarked_bands_and_paints_both_sides_of_a_cut() {
+        use snip_draw::{Blur, BlurLook, Redaction};
+        let size = Size { w: 69, h: 22_000 };
+        let mut picture = varied(size);
+        for (i, p) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let a = i as u8;
+            *p = [p[0].min(a), p[1].min(a), p[2].min(a), a];
+        }
+        let picture = Arc::new(picture);
+        let crop = Rect {
+            left: 2,
+            top: 37,
+            right: 65,
+            bottom: 21_900,
+        };
+        let mut doc = Document::new(size);
+        doc.set_crop(Some(crop));
+        let cut = (crop.top + 2 * BANDS.0 as i32) as f32;
+        doc.add(Object::Redaction(Redaction {
+            rect: RectF {
+                left: 2.5,
+                top: cut - 0.1,
+                right: 24.5,
+                bottom: cut + 0.1,
+            },
+        }));
+        doc.add(Object::Blur(Blur {
+            rect: RectF {
+                left: 34.0,
+                top: cut - 14.5,
+                right: 62.0,
+                bottom: cut - 0.5,
+            },
+            look: BlurLook::Blur,
+            strength: 5,
+        }));
+        for backend in [crate::Backend::Hardware, crate::Backend::Software] {
+            let r = Renderer::new(backend).unwrap();
+            let eager = r.image(&picture).unwrap();
+            let expected = bands_one_at_a_time(&r, size, Some(&eager), &doc, crop, BANDS.0);
+            let lazy = r.image_of(&picture).unwrap();
+            let mut f = start_flatten_image(
+                &r,
+                &picture,
+                &lazy,
+                &doc,
+                Point { x: 0, y: 0 },
+                &Region::Rect(crop),
+                None,
+            )
+            .unwrap();
+            assert_eq!(lazy.tiles_made(), 0, "the first band is untouched");
+            let _ = f.poll().unwrap();
+            let got = f.wait().unwrap().unwrap();
+            assert!(lazy.tiles_made() > 0 && lazy.tiles_made() < eager.tiles_made());
+            assert_eq!(got.size, expected.size);
+            assert!(got.bgra == expected.bgra, "{backend:?}");
+            if r.backend() == crate::Backend::Software {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn unmarked_bands_release_the_picture_on_cancel_and_fail_on_device_loss() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 12, h: 20_000 };
+        let picture = Arc::new(varied(size));
+        let image = r.image_of(&picture).unwrap();
+        let owners = Arc::strong_count(&picture);
+        let mut doc = Document::new(size);
+        doc.add(Object::Redaction(snip_draw::Redaction {
+            rect: RectF {
+                left: 0.,
+                top: 19_500.,
+                right: 12.,
+                bottom: 20_000.,
+            },
+        }));
+        let start = || {
+            start_flatten_image(
+                &r,
+                &picture,
+                &image,
+                &doc,
+                Point { x: 0, y: 0 },
+                &Region::Rect(Rect {
+                    left: 0,
+                    top: 0,
+                    right: 12,
+                    bottom: 20_000,
+                }),
+                None,
+            )
+            .unwrap()
+        };
+        let mut cancelled = start();
+        assert!(cancelled.poll().unwrap().is_none());
+        drop(cancelled);
+        // A cancelled job still in the queue drops its inputs when its turn arrives.
+        assert_eq!(copy_off_thread(|_| (), None).wait(), Some(()));
+        assert_eq!(Arc::strong_count(&picture), owners);
+        assert_eq!(r.staging_textures(), 0);
+        let mut lost = start();
+        r.simulate_device_lost();
+        assert!(lost.wait().is_err());
+        assert_eq!(Arc::strong_count(&picture), owners);
     }
 
     fn painted_in_bands(look: snip_draw::BlurLook, strength: u8) -> (u8, usize) {

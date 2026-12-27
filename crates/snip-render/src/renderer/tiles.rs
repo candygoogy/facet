@@ -141,6 +141,12 @@ impl Tiles {
         self.bitmaps.borrow().iter().filter(|b| b.is_some()).count()
     }
 
+    /// The original pixels while there are still tiles to upload. A flattening can
+    /// copy unmarked rows straight from here without first uploading their tiles.
+    pub(crate) fn source(&self) -> Option<Arc<Bitmap>> {
+        self.source.borrow().clone()
+    }
+
     /// Makes every tile from `b` (the picture, `size` checked by the caller).
     pub(crate) fn make_all(&self, dev: &DeviceState, b: &Bitmap) -> Result<(), WinError> {
         for j in 0..self.rows.len() {
