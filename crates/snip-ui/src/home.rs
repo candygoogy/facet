@@ -31,11 +31,11 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, AppContext as _,
-    BoxShadow, ClickEvent, Context, DragMoveEvent, ElementId, Entity, ExternalPaths, FocusHandle,
-    FontWeight, InteractiveElement as _, IntoElement, KeystrokeEvent, Modifiers,
-    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Subscription, Task, WeakEntity, Window, canvas, div, px,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, ClickEvent,
+    Context, DragMoveEvent, ElementId, Entity, ExternalPaths, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, KeystrokeEvent, Modifiers, ParentElement as _, Render,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    WeakEntity, Window, canvas, div, px,
 };
 use snip_geometry::design::keycap;
 use snip_geometry::design::menu;
