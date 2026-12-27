@@ -9,12 +9,12 @@
 
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
 use snip_geometry::{Bitmap, Size};
 use tracing::warn;
-use windows::Win32::Foundation::{GENERIC_READ, WINCODEC_ERR_COMPONENTNOTFOUND};
+use windows::Win32::Foundation::WINCODEC_ERR_COMPONENTNOTFOUND;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatJpeg,
     GUID_ContainerFormatPng, GUID_ContainerFormatWebp, GUID_WICPixelFormat32bppBGRA,
@@ -28,7 +28,7 @@ use windows::Win32::Graphics::Imaging::{
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance};
 use windows::Win32::System::Variant::{VT_I2, VT_I4, VT_UI1, VT_UI2, VT_UI4};
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{Interface, w};
 
 use crate::com::Com;
 use crate::encode::MAX_DECODED_BYTES;
@@ -119,7 +119,13 @@ pub fn open_picture(path: &Path) -> Result<Bitmap, OpenError> {
     if !supported_extension(path) {
         return Err(OpenError::UnsupportedKind);
     }
-    let mut file = File::open(path).map_err(|_| OpenError::Broken)?;
+    let file = File::open(path).map_err(|_| OpenError::Broken)?;
+    open_picture_handle(file)
+}
+
+/// Inspects and decodes an already-open [`File`] using the same OS handle for both header
+/// checks and WIC decoding, closing the handle before returning.
+fn open_picture_handle(mut file: File) -> Result<Bitmap, OpenError> {
     let meta = file.metadata().map_err(|_| OpenError::Broken)?;
     if !meta.is_file() || meta.len() == 0 {
         return Err(OpenError::Broken);
@@ -128,9 +134,9 @@ pub fn open_picture(path: &Path) -> Result<Bitmap, OpenError> {
     let header = inspect_header(&mut file, file_len)?;
     check_header_size(header.dimensions)?;
     check_stream_completeness(&mut file, file_len, header.kind)?;
-    // Drop our Rust handle before WIC opens its own, and WIC drops its handle before return.
-    drop(file);
-    decode_file_with_wic(path, header.kind)
+    // Keep `file` open across WIC decoding so the exact checked handle is decoded, and drop
+    // all WIC objects before `file` is dropped on return.
+    decode_open_file_with_wic(&mut file, header.kind)
 }
 
 /// Decodes a PNG, JPEG, BMP or WebP picture from `bytes` into a premultiplied BGRA [`Bitmap`].
@@ -435,21 +441,22 @@ fn check_stream_completeness<R: Read + Seek>(
     Ok(())
 }
 
-fn decode_file_with_wic(path: &Path, expected: PictureKind) -> Result<Bitmap, OpenError> {
+fn decode_open_file_with_wic(file: &mut File, expected: PictureKind) -> Result<Bitmap, OpenError> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| OpenError::Broken)?;
     let _com = Com::init(COINIT_MULTITHREADED).map_err(|_| OpenError::Broken)?;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: COM is initialised on this thread for the duration of this function; `wide` is
-    // NUL-terminated and outlives `InitializeFromFilename`. Every WIC object is dropped before
-    // returning, closing the underlying file handle immediately.
+    let handle = file.as_raw_handle() as usize;
+    // SAFETY: COM is initialised on this thread for the duration of this function; `file`
+    // remains open and alive until `decoder` and every derived WIC object are dropped before
+    // this function returns (per Microsoft's `CreateDecoderFromFileHandle` contract).
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                 .map_err(|_| OpenError::Broken)?;
-        let stream = factory.CreateStream().map_err(|_| OpenError::Broken)?;
-        stream
-            .InitializeFromFilename(PCWSTR(wide.as_ptr()), GENERIC_READ.0)
-            .map_err(|_| OpenError::Broken)?;
-        let decoder = create_decoder(&factory, &stream, expected)?;
+        let decoder = factory
+            .CreateDecoderFromFileHandle(handle, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .map_err(|e| map_decoder_error(e, expected))?;
+        verify_decoder_container(&decoder, expected)?;
         decode_frame(&factory, &decoder)
     }
 }
@@ -465,30 +472,28 @@ fn decode_bytes_with_wic(bytes: &[u8], expected: PictureKind) -> Result<Bitmap, 
         stream
             .InitializeFromMemory(bytes)
             .map_err(|_| OpenError::Broken)?;
-        let decoder = create_decoder(&factory, &stream, expected)?;
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .map_err(|e| map_decoder_error(e, expected))?;
+        verify_decoder_container(&decoder, expected)?;
         decode_frame(&factory, &decoder)
     }
 }
 
-/// Creates a WIC decoder from `stream`, mapping a missing WebP codec explicitly and
-/// verifying that WIC's detected container format matches one of the four allowed formats.
-unsafe fn create_decoder(
-    factory: &IWICImagingFactory,
-    stream: &windows::Win32::Graphics::Imaging::IWICStream,
-    expected: PictureKind,
-) -> Result<IWICBitmapDecoder, OpenError> {
-    // SAFETY: caller holds COM and valid `factory` and `stream`.
-    let decoder = unsafe {
-        factory.CreateDecoderFromStream(stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+fn map_decoder_error(e: windows::core::Error, expected: PictureKind) -> OpenError {
+    if expected == PictureKind::Webp && e.code() == WINCODEC_ERR_COMPONENTNOTFOUND {
+        OpenError::MissingWebpCodec
+    } else {
+        OpenError::Broken
     }
-    .map_err(|e| {
-        if expected == PictureKind::Webp && e.code() == WINCODEC_ERR_COMPONENTNOTFOUND {
-            OpenError::MissingWebpCodec
-        } else {
-            OpenError::Broken
-        }
-    })?;
-    // SAFETY: `decoder` is live.
+}
+
+/// Verifies that WIC's detected container format matches the format found by header checks.
+unsafe fn verify_decoder_container(
+    decoder: &IWICBitmapDecoder,
+    expected: PictureKind,
+) -> Result<(), OpenError> {
+    // SAFETY: caller holds COM and valid `decoder`.
     let container = unsafe { decoder.GetContainerFormat() }.map_err(|_| OpenError::Broken)?;
     let allowed = match expected {
         PictureKind::Png => container == GUID_ContainerFormatPng,
@@ -499,7 +504,7 @@ unsafe fn create_decoder(
     if !allowed {
         return Err(OpenError::Broken);
     }
-    Ok(decoder)
+    Ok(())
 }
 
 /// Decodes frame 0 of `decoder`: validates size before pixel allocation, applies embedded
@@ -1160,6 +1165,29 @@ mod tests {
         std::fs::write(&disguised, encode_png(&asymmetric_3x2())).unwrap();
         assert_eq!(open_picture(&disguised), Err(OpenError::UnsupportedKind));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decodes_from_the_same_open_handle_even_if_path_is_replaced() {
+        let dir = scratch_dir("same-handle");
+        let target = dir.join("pic.png");
+        let replacement = dir.join("other.png");
+        let first = asymmetric_3x2();
+        let second = Bitmap::new(Size { w: 10, h: 10 });
+        std::fs::write(&target, encode_png(&first)).unwrap();
+        std::fs::write(&replacement, encode_png(&second)).unwrap();
+
+        let file = File::open(&target).unwrap();
+        // Move a different picture into `target`'s path while `file` is open.
+        let parked = dir.join("parked.png");
+        std::fs::rename(&target, &parked).unwrap();
+        std::fs::rename(&replacement, &target).unwrap();
+
+        let decoded = open_picture_handle(file).unwrap();
+        assert_eq!(decoded, first, "WIC must decode the checked open handle, not the replaced path");
+        // Handle was released before return: removing the original file succeeds immediately.
+        std::fs::remove_file(&parked).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
