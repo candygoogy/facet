@@ -4526,18 +4526,29 @@ impl App {
         file: Option<PathBuf>,
         near: Option<Rect>,
     ) -> Result<(), WinError> {
-        self.open_editor_while(picture, file, near, &|| true)
+        self.open_editor_while(picture, file, near, false, &|| true)
     }
 
-    pub(crate) fn open_editor_while(
+    /// File and paste opens have no save target. Their alpha belongs to the artwork.
+    pub(crate) fn open_picture_while(
+        &mut self,
+        picture: Arc<Bitmap>,
+        still_waiting: &dyn Fn() -> bool,
+    ) -> Result<(), WinError> {
+        self.open_editor_while(picture, None, None, true, still_waiting)
+    }
+
+    fn open_editor_while(
         &mut self,
         picture: Arc<Bitmap>,
         file: Option<PathBuf>,
         near: Option<Rect>,
+        opened_picture: bool,
         still_waiting: &dyn Fn() -> bool,
     ) -> Result<(), WinError> {
         let options = EditorOptions {
             show: true,
+            opened_picture,
             auto_copy: self.settings.screenshots.auto_copy_edits,
             near,
             style: None,
@@ -4569,7 +4580,7 @@ impl App {
                 let outcome = crate::open_picture::read_picture_file(&path);
                 mb.send(Event::Call(Box::new(move |app: &mut App| {
                     if let Err(line) = crate::open_picture::finish_cold_open(outcome, |bitmap| {
-                        app.open_editor(bitmap, None, None)
+                        app.open_picture_while(bitmap, &|| true)
                     }) {
                         app.tell_open_problem(line);
                     }

@@ -139,6 +139,7 @@ fn job_with_qr_returns_hits() {
         token: 11,
         picture: std::sync::Arc::new(picture),
         crop: None,
+        opened_picture: false,
         qr: true,
     };
     let queued = submit(

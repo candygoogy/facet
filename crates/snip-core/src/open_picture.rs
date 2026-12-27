@@ -159,7 +159,7 @@ where
                     return Err(None);
                 }
                 let bitmap = bitmap.upgrade().ok_or(None)?;
-                a.open_editor_while(bitmap, None, None, &*check)
+                a.open_picture_while(bitmap, &*check)
                     .map_err(|e| check().then_some(e))
             },
             remaining,
@@ -302,7 +302,10 @@ mod tests {
         let failed = finish_cold_open(Ok(picture), |_| {
             Err(snip_win::WinError::new("editor unavailable", 1))
         });
-        assert_eq!(failed, Err("Facet is busy right now. Try again in a moment"));
+        assert_eq!(
+            failed,
+            Err("Facet is busy right now. Try again in a moment")
+        );
         assert_eq!(
             finish_cold_open(Err(OpenFailure::NotFound), |_| unreachable!()),
             Err("The file isn\u{2019}t there")
