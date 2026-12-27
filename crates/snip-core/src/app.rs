@@ -4602,10 +4602,23 @@ impl App {
         }
     }
 
-    /// Called only on the main thread. Check the editors themselves, including
-    /// any changes since the last session-end snapshot.
+    /// An update must not discard a capture that has not reached a file yet.
+    /// Ordinary Quit continues to ask only about changed documents.
     pub(crate) fn has_unsaved_picture(&self) -> bool {
-        self.editors.iter().any(|e| e.is_open() && e.is_modified())
+        self.busy()
+            || self.reading.is_some()
+            || self.stage.holds_windows()
+            || self
+                .last
+                .as_ref()
+                .is_some_and(|c| c.saving || c.saved.is_none())
+            || !self.closed.is_empty()
+            || !self.pin_flattens.is_empty()
+            || !self.pin_saves.is_empty()
+            || self.pins.count() != 0
+            || SAVES.with(|s| s.count.try_lock().map_or(true, |n| *n != 0))
+            || self.unsaved_round.is_some()
+            || self.editors.iter().any(Editor::blocks_update)
     }
 
     /// Asks each editor with unsaved edits to close (its unsaved question), one after the
@@ -7412,6 +7425,9 @@ impl App {
                     // Wait for compression and decode off this thread.
                     crate::notify::Picture::Decode(decode) => {
                         let mb = self.mailbox.clone();
+                        // Keep the picture protected until its editor takes
+                        // over, including while its opening is queued.
+                        let opening = CountedSave::new();
                         let spawned = std::thread::Builder::new()
                             .name("snip-notify-decode".into())
                             .spawn(move || {
@@ -7422,6 +7438,7 @@ impl App {
                                 let decode_ms = started.elapsed().as_secs_f64() * 1000.0;
                                 info!(capture, decode_ms, "notification: picture decoded");
                                 mb.send(Event::Call(Box::new(move |app: &mut App| {
+                                    let _opening = opening;
                                     app.open_notified_editor(picture, file);
                                 })));
                             });
@@ -13239,6 +13256,33 @@ mod tests {
     fn headless_app(dir: &Path) -> App {
         let options = Options::headless(Box::new(Values::default()));
         App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap()
+    }
+
+    #[test]
+    fn update_waits_through_capture_readback_and_saves() {
+        let dir = update_test_dir("picture");
+        let mut app = headless_app(&dir);
+        assert!(!app.has_unsaved_picture());
+        app.delay_pending = true;
+        assert!(app.has_unsaved_picture());
+        app.delay_pending = false;
+        for stage in [Stage::Reading(1), Stage::Copying(1)] {
+            app.stage = stage;
+            assert!(app.has_unsaved_picture());
+        }
+        app.stage = Stage::Answered(1, true);
+        let save = CountedSave::new();
+        assert!(app.has_unsaved_picture());
+        drop(save);
+        assert!(!app.has_unsaved_picture());
+    }
+
+    fn update_test_dir(tag: &str) -> PathBuf {
+        std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+            .join("tmp")
+            .join(format!("update-{tag}-{}", std::process::id()))
     }
 
     /// The window tests supply their own pictures and stand-ins for system services.
