@@ -1018,6 +1018,21 @@ fn scrolling_frame_leaves_the_page_live_and_notices_window_changes() {
     let monitor = snip_win::monitors().unwrap().monitors()[0].clone();
     let bounds = monitor.bounds;
     let page = ScrollShield::new(bounds, || {}).unwrap();
+    // A shield normally floats above other programs. A page must stay
+    // below the topmost grips even when we give it the foreground.
+    // SAFETY: this test owns the stand-in on its private desktop.
+    unsafe {
+        SetWindowPos(
+            page.hwnd(),
+            Some(windows::Win32::UI::WindowsAndMessaging::HWND_NOTOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        )
+        .unwrap();
+    }
     page.show();
     let window = page.hwnd().0 as isize;
     let area = ScrollArea {
@@ -1072,6 +1087,9 @@ fn scrolling_frame_leaves_the_page_live_and_notices_window_changes() {
     assert_ne!(start, overlay.hwnd());
     assert!(!start.is_invalid());
     drop(overlay);
+    // SAFETY: query only, on our hidden desktop.
+    let under = |p: Point| unsafe { WindowFromPoint(POINT { x: p.x, y: p.y }) };
+    assert_eq!(under(middle(grip)), edge.hwnd());
     let key = |vk: u16, held: bool| {
         // SAFETY: ordinary window messages sent only to our focused test window.
         unsafe {
@@ -1106,8 +1124,6 @@ fn scrolling_frame_leaves_the_page_live_and_notices_window_changes() {
     assert_eq!(focused(), page.hwnd());
     pump(550, &bar, &mut border);
     assert!(recv.try_iter().any(|a| a == BarAction::CheckFrame));
-    // SAFETY: query only, on our hidden desktop.
-    let under = |p: Point| unsafe { WindowFromPoint(POINT { x: p.x, y: p.y }) };
     assert_eq!(under(middle(zone)), page.hwnd());
     assert_eq!(under(middle(grip)), edge.hwnd());
     zone.left += 50;
