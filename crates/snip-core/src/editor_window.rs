@@ -6587,6 +6587,7 @@ impl State {
     /// everything with, and the shared renderer's device first unless another window made
     /// it already. False when they cannot be made.
     fn recover(&mut self) -> bool {
+        crate::app::rebuilding_device();
         self.target = None;
         self.image = None;
         self.shared_output = SharedOutput::default();

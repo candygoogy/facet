@@ -58,6 +58,7 @@ mod error;
 mod footprint;
 mod frame;
 pub mod front;
+pub mod hang;
 mod hidden_window;
 mod instance;
 mod journal;

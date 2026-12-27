@@ -4230,7 +4230,10 @@ impl Overlay {
     pub fn device(&mut self) -> Result<ID3D11Device, WinError> {
         let ptr = self.state_ptr();
         let mut state = self.state.borrow_mut();
-        state.renderer.recover_if_lost()?;
+        if state.renderer.device_lost() || state.built_on != state.renderer.generation() {
+            crate::app::rebuilding_device();
+            state.renderer.recover_if_lost()?;
+        }
         if state.built_on != state.renderer.generation() {
             let layout = state.layout.clone();
             state.rebuild(layout, ptr)?;

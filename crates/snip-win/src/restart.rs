@@ -9,7 +9,7 @@
 //!
 //! [`RestartGuard`] keeps the restarts in `<data_dir>\restarts.txt`, one Unix time per line,
 //! so that the count survives the process: at most [`MAX_RESTARTS`] in any
-//! [`RESTART_WINDOW_SECS`], then Core stays down.
+//! [`RESTART_WINDOW_SECS`] or in one chain of unsuccessful restarts.
 
 use std::cell::Cell;
 use std::fs::File;
@@ -106,13 +106,6 @@ impl RestartGuard {
     ///
     /// Allocates nothing and takes no lock, so a crash handler can call it.
     pub fn may_restart(&mut self, now_unix: u64) -> bool {
-        if self.unreadable {
-            self.unreadable = false;
-            self.times = [now_unix; MAX_RESTARTS];
-            self.len = MAX_RESTARTS;
-            let _ = self.write();
-            return false;
-        }
         // Keep the attempts still inside the window, before or after now: one less than a
         // window ahead (the clock went back a little) counts as recent, one further ahead
         // (it went back a long way) as stale.
@@ -125,6 +118,19 @@ impl RestartGuard {
             }
         }
         self.len = kept;
+        self.may_restart_again(now_unix)
+    }
+
+    /// An automatic replacement failed before proving healthy. Count the whole chain:
+    /// three slow hangs can span more than five minutes without a single healthy run.
+    pub fn may_restart_again(&mut self, now_unix: u64) -> bool {
+        if self.unreadable {
+            self.unreadable = false;
+            self.times = [now_unix; MAX_RESTARTS];
+            self.len = MAX_RESTARTS;
+            let _ = self.write();
+            return false;
+        }
         if self.len >= MAX_RESTARTS {
             return false;
         }
@@ -135,15 +141,6 @@ impl RestartGuard {
             return false;
         }
         true
-    }
-
-    /// Forgets every attempt, in the file too. Called once Core has run well for a while.
-    pub fn clear(&mut self) {
-        self.len = 0;
-        self.unreadable = false;
-        if let Some(f) = &mut self.file {
-            let _ = f.set_len(0);
-        }
     }
 
     fn push(&mut self, t: u64) {
@@ -344,8 +341,14 @@ fn panic_is_caught() -> bool {
     CATCHING.try_with(|c| c.get() > 0).unwrap_or(false)
 }
 
+/// Only Core installs the terminating handlers. A library user or test without
+/// those handlers must never be terminated by the window observer.
+pub(crate) fn restarts_on_crash() -> bool {
+    ON_CRASH.get().is_some() && !LEAVE_TO_WINDOWS.load(Ordering::Acquire)
+}
+
 /// Runs `on_crash` once and ends the process with `exit_code`.
-fn crash(reason: &str, exit_code: u32) -> ! {
+pub(crate) fn crash(reason: &str, exit_code: u32) -> ! {
     // SAFETY: plain call.
     let me = unsafe { GetCurrentThreadId() };
     if CRASHING.swap(true, Ordering::AcqRel) {
@@ -750,9 +753,12 @@ mod tests {
         for t in [0, 10, 20] {
             assert!(g.may_restart(t));
         }
-        g.clear();
+        // A whole healthy window clears all three, including on disk for the next copy.
+        assert!(g.may_restart(320));
         let mut again = RestartGuard::open(&file);
-        assert!(again.may_restart(30));
+        assert!(again.may_restart_again(321));
+        assert!(again.may_restart_again(322));
+        assert!(!again.may_restart_again(323));
     }
 
     #[test]

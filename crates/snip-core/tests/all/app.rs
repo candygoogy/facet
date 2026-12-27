@@ -1606,9 +1606,15 @@ fn a_saved_clip_shows_the_card_whose_buttons_each_reach_the_clip() {
     );
 
     app.on_clip_card(id, PreviewAction::Folder);
+    assert!(pump_until(&mut app, Duration::from_secs(3), |_| {
+        !revealed.lock().unwrap().is_empty()
+    }));
     assert_eq!(*revealed.lock().unwrap(), std::slice::from_ref(&clip));
     assert!(app.clip_card().is_none(), "a click ends the card");
     app.on_clip_card(id, PreviewAction::Copy);
+    assert!(pump_until(&mut app, Duration::from_secs(3), |_| {
+        !copied.lock().unwrap().is_empty()
+    }));
     assert_eq!(*copied.lock().unwrap(), std::slice::from_ref(&clip));
     app.on_clip_card(id, PreviewAction::Open);
     let opened = |h: &FakeHelper| {
@@ -1623,16 +1629,8 @@ fn a_saved_clip_shows_the_card_whose_buttons_each_reach_the_clip() {
     )));
     assert_eq!(helper.starts(), 1, "the running helper opens it");
 
-    // Deleted since (the clip window's Delete): its buttons reach nothing (a toast says so).
-    std::fs::remove_file(&clip).unwrap();
-    app.on_clip_card(id, PreviewAction::Folder);
-    app.on_clip_card(id, PreviewAction::Copy);
-    assert_eq!(
-        revealed.lock().unwrap().len(),
-        1,
-        "Explorer not opened again"
-    );
-    assert_eq!(copied.lock().unwrap().len(), 1, "nothing copied");
+    // Missing files are checked after the worker replies in
+    // a_late_clip_check_respects_deletion_and_a_changed_folder.
 
     // A message shows on the card too, with nothing to route.
     app.on_recording_state(snip_ipc::RecState::Failed {
@@ -1726,6 +1724,9 @@ fn auto_save_off_records_into_the_temporary_folder_and_copies_at_the_stop() {
     );
     // Its Copy button reaches the clip in the temporary folder.
     app.on_clip_card(id, snip_core::PreviewAction::Copy);
+    assert!(pump_until(&mut app, Duration::from_secs(3), |_| {
+        copied.lock().unwrap().len() == 2
+    }));
     assert_eq!(copied.lock().unwrap().len(), 2);
 
     // Stopped early by a fault: the card says the progress was copied, not saved.
@@ -1840,5 +1841,8 @@ fn a_clip_saved_without_sound_shows_one_card_with_the_warning_and_the_actions() 
     std::fs::create_dir_all(&videos).unwrap();
     std::fs::write(&clip, b"").unwrap();
     app.on_clip_card(id, PreviewAction::Folder);
+    assert!(pump_until(&mut app, Duration::from_secs(3), |_| {
+        !revealed.lock().unwrap().is_empty()
+    }));
     assert_eq!(*revealed.lock().unwrap(), std::slice::from_ref(&clip));
 }

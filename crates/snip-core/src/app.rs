@@ -52,6 +52,7 @@ use snip_settings::{
     FirstRun, ImageFormat, ModeName, Notification, Reading as SettingsRead, RectangleZones,
     Screenshots, Settings, Shortcut, ToolName,
 };
+use snip_win::hang::{Watch, Work};
 use snip_win::screenclip::{self, AlwaysStatus, ClipKind, ClipRequest};
 use snip_win::{
     FullScreenCheck, HookEvent, HotKeys, Journal, KeyRouting, KeyboardHook, OverlayKey,
@@ -119,7 +120,7 @@ use crate::tray_menu::TrayMenuWindow;
 use crate::vblank_guard;
 use crate::video_helper::VideoLauncher;
 use crate::warm::{self, DropReason, Warm};
-use crate::watch::SettingsWatcher;
+use crate::watch::{Seen, SettingsWatcher};
 use crate::window_copy::WindowCopyWatch;
 
 /// The longest wait for a display to take an animation frame; past it the frame is painted
@@ -578,6 +579,7 @@ struct Mailbox {
     tx: Sender<Event>,
     /// Core's hidden window, as a number so it can cross threads.
     hwnd: isize,
+    watch: Watch,
 }
 
 impl Mailbox {
@@ -607,6 +609,7 @@ impl Mailbox {
         if self.tx.send(event).is_err() {
             return false;
         }
+        self.watch.requested();
         // SAFETY: posting to a window handle is safe even when the window is gone.
         let _ = unsafe {
             PostMessageW(
@@ -660,7 +663,7 @@ pub(crate) struct SettingsLook {
 }
 
 enum SettingsFound {
-    Good(Box<SettingsRead>),
+    Good(Box<SettingsRead>, Arc<str>),
     /// There is no file.
     Missing,
     /// It is there, or may be, and cannot be read or is no settings file.
@@ -680,8 +683,10 @@ impl SettingsFound {
 impl SettingsReloader {
     /// Waits for pending Core writes (in steps of [`SETTINGS_FLUSH_WAIT`]), then reads and parses
     /// `settings.toml` with retries on transient I/O errors. The look tells Core's UI thread
-    /// whether a later `write_setting` or a later look overtook it; `None` when stopped.
-    pub(crate) fn load(&self, stop: Option<&AtomicBool>) -> Option<SettingsLook> {
+    /// whether a later `write_setting` or a later look overtook it. A watcher skips a
+    /// read when stopped or when only a neighbouring file changed.
+    fn load(&self, mut watching: Option<(&AtomicBool, &mut Seen)>) -> Option<SettingsLook> {
+        let stop = watching.as_ref().map(|(stop, _)| *stop);
         let mut gen_tries = 0u8;
         let mut io_retries = 0u8;
         loop {
@@ -690,21 +695,21 @@ impl SettingsReloader {
             }
             let write_gen = self.write_gen.load(Ordering::Acquire);
             let order = self.looks.fetch_add(1, Ordering::AcqRel);
-            let look = |found| {
-                Some(SettingsLook {
-                    write_gen,
-                    order,
-                    found,
-                })
-            };
             // A slow disk holds the reload back, never drops it: it waits on, looking
             // at `stop` (Core's exit) between waits.
             if !self.flusher.flush_within(SETTINGS_FLUSH_WAIT) {
                 warn!("settings: still waiting for pending writes before reload");
                 continue;
             }
-            match std::fs::read_to_string(&self.path) {
-                Ok(text) => match snip_settings::read(&text) {
+            let read = std::fs::read_to_string(&self.path).map(Arc::<str>::from);
+            if let Some((_, seen)) = &mut watching
+                && self.write_gen.load(Ordering::Acquire) == write_gen
+                && seen.unchanged(order, write_gen, &read)
+            {
+                return None;
+            }
+            let found = match &read {
+                Ok(text) => match snip_settings::read(text) {
                     Ok(reading) => {
                         if self.write_gen.load(Ordering::Acquire) != write_gen
                             && gen_tries < SETTINGS_GEN_RETRIES
@@ -712,14 +717,14 @@ impl SettingsReloader {
                             gen_tries += 1;
                             continue;
                         }
-                        return look(SettingsFound::Good(Box::new(reading)));
+                        SettingsFound::Good(Box::new(reading), Arc::clone(text))
                     }
                     Err(e) => {
                         warn!(
                             problem = settings_problem(&e),
                             "settings: the last good settings stay"
                         );
-                        return look(SettingsFound::Failed);
+                        SettingsFound::Failed
                     }
                 },
                 Err(e) => {
@@ -732,9 +737,17 @@ impl SettingsReloader {
                         std::thread::sleep(SETTINGS_RETRY_GAP);
                         continue;
                     }
-                    return look(SettingsFound::error(&e));
+                    SettingsFound::error(e)
                 }
+            };
+            if let Some((_, seen)) = watching {
+                seen.remember(order, write_gen, read);
             }
+            return Some(SettingsLook {
+                write_gen,
+                order,
+                found,
+            });
         }
     }
 }
@@ -1023,6 +1036,22 @@ thread_local! {
     static UNSAVED_EDITORS: Cell<usize> = const { Cell::new(0) };
     /// Whether the hidden window holds the end of the session back.
     static END_BLOCK: Cell<EndBlock> = const { Cell::new(EndBlock { reason_set: false }) };
+}
+
+/// Window procedures can run inside another message loop, without a borrow of App.
+fn with_window_watch(f: impl FnOnce(&Watch)) {
+    MAILBOX.with(|cell| {
+        if let Ok(slot) = cell.try_borrow()
+            && let Some(mailbox) = slot.as_ref()
+        {
+            f(&mailbox.watch);
+        }
+    });
+}
+
+/// A window noticed a device loss before the other windows could follow it.
+pub(crate) fn rebuilding_device() {
+    with_window_watch(|watch| watch.working(Work::DEVICE));
 }
 
 /// The keyboard hook's two routing switches, as Core uses them (see [`RoutingState`]).
@@ -2547,7 +2576,9 @@ pub struct App {
     settings_failing: bool,
     /// The user was told so, until a good read.
     unreadable_told: bool,
-    /// The user was told that a choice could not be saved, until a good read.
+    /// Remember the text actually applied, including pipe reads and retries.
+    settings_text: Arc<str>,
+    /// The user was told that a choice could not be saved, until the text changes.
     not_saved_told: bool,
     /// Pause or Resume was chosen while it could not be read.
     pause_chosen: bool,
@@ -2708,6 +2739,7 @@ impl App {
         let mailbox = Mailbox {
             tx,
             hwnd: hwnd.0 as isize,
+            watch: Watch::default(),
         };
 
         let session = session_name();
@@ -2806,17 +2838,22 @@ impl App {
                 write_gen: Arc::clone(&settings_write_gen),
                 looks: Arc::clone(&settings_looks),
             };
-            SettingsWatcher::start(&settings_path, move |stop| {
-                if let Some(look) = reloader.load(Some(stop))
+            SettingsWatcher::start(&settings_path, move |stop, seen| {
+                if let Some(look) = reloader.load(Some((stop, seen)))
                     && !stop.load(Ordering::Acquire)
                 {
                     mb.send(Event::SettingsLoaded(look));
                 }
             })
         };
-        if watcher.is_none() {
-            warn!("settings: the folder cannot be watched; changes need a restart");
-        }
+        let (watcher, reread) = match watcher {
+            Some((watcher, read)) => (Some(watcher), read),
+            None => {
+                warn!("settings: the folder cannot be watched; changes need a restart");
+                let read = std::fs::read_to_string(&settings_path).ok().map(Arc::from);
+                (None, read)
+            }
+        };
 
         // Pause outlasts a restart: Core starts paused when it was paused as it ended.
         let paused = settings.general.paused;
@@ -2896,6 +2933,7 @@ impl App {
             tool_said: (last_tool, None),
             settings_failing: false,
             unreadable_told: false,
+            settings_text: Arc::default(),
             not_saved_told: false,
             pause_chosen: false,
             wrong_told: Vec::new(),
@@ -2957,7 +2995,13 @@ impl App {
         app.apply_system();
         app.sync_clipboard_listener();
         app.sync_tray();
-        app.reread_after_watch_start();
+        // Pick up writes between settings_at_start and watch registration. Keep the
+        // first reading on error, just as when the watch could not be started.
+        if let Some(text) = reread
+            && let Ok(read) = snip_settings::read(&text)
+        {
+            app.apply_reading(read, text);
+        }
         let t = Instant::now();
         app.prepare_transients();
         let transients_ms = ms_since(t);
@@ -3000,6 +3044,9 @@ impl App {
         }
         // After the notices above: a lock from here on stops the recording found.
         app.recorder.ask();
+        // A slow graphics warm-up is not a hung capture. Arm every mailbox clone
+        // together before announcing that Core can take the first command.
+        app.mailbox.watch.start(hwnd);
         // SAFETY: our own window, on this thread; the title is a static string.
         let _ = unsafe { SetWindowTextW(app.hwnd, READY_TITLE) };
         if !app.first_run_done && first_run_page {
@@ -3531,6 +3578,7 @@ impl App {
 
     /// Acts on a command line forwarded by a later launch, or given to this one.
     pub fn on_command(&mut self, command: Command) {
+        self.watch_work(Work::REQUEST);
         match command {
             // Started again while first run isn't done: the Welcome page comes back, so
             // Facet never waits silently for it.
@@ -3687,6 +3735,7 @@ impl App {
         let mut msg = MSG::default();
         let mut waits = Vec::new();
         while !self.quit {
+            self.watch_work(Work::FRAME);
             self.woken = false;
             self.poll_reading(false);
             self.poll_pin_flattens();
@@ -3769,6 +3818,7 @@ impl App {
                 }
                 continue;
             }
+            self.watch_work(Work::IDLE);
             let waiting = crate::turn_watch::wait_begins();
             // SAFETY: `msg` is a live local; the loop ends on WM_QUIT (0) or an error (-1).
             let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -4188,6 +4238,7 @@ impl App {
     /// Hands the keys back, finishes the saves under way and renders the clipboard's delayed
     /// formats. Windows settings stay as they are. Runs once; dropping the App runs it too.
     pub fn shutdown(&mut self) {
+        self.mailbox.watch.stop();
         // A recording under way is finished and kept (at most a few seconds' wait).
         self.recorder.finish_for_quit();
         // A scrolling capture under way cannot be kept here: its picture would open in an
@@ -4240,7 +4291,26 @@ impl App {
         SETTINGS_FLUSH.set(None);
     }
 
+    /// Only a capture needs watching between messages. A blocked overlay should
+    /// clear quickly, unless restarting could discard an editor's work or a pin.
+    fn watch_work(&self, mut work: Work) {
+        let capture = self.capture_open();
+        if work == Work::IDLE && capture {
+            work = Work::CAPTURE;
+        }
+        let protect_editor = if capture {
+            self.editors.iter().any(Editor::blocks_update)
+        } else {
+            !self.editors.is_empty()
+        };
+        if self.pins.count() != 0 || protect_editor {
+            work = work.with_picture();
+        }
+        self.mailbox.watch.working(work);
+    }
+
     fn dispatch_message(&mut self, msg: &MSG) {
+        self.watch_work(Work::MESSAGE);
         let ours = msg.hwnd == self.hwnd;
         let wake = ours && msg.message == WM_SNIP_WAKE;
         self.woken |= wake;
@@ -4287,10 +4357,12 @@ impl App {
                 return;
             }
             if let Some((result, source)) = self.overlay.as_mut().and_then(Overlay::take_delivery) {
+                self.watch_work(Work::CAPTURE);
                 self.sync_key_routing();
                 self.finish_capture(result, source);
                 continue;
             }
+            self.watch_work(Work::DRAIN);
             match self.events.try_recv() {
                 Ok(event) => self.handle_event(event),
                 Err(_) => break,
@@ -4365,12 +4437,12 @@ impl App {
             // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to
             // it. If it fails, the memory is only kept until the next idle turn's timer.
             idle_trim::Timer::Set => unsafe {
-                SetTimer(
+                self.idle_trim.timer_set(SetTimer(
                     Some(self.hwnd),
                     IDLE_TRIM_TIMER,
                     idle_trim::DELAY.as_millis() as u32,
                     None,
-                );
+                ));
             },
             // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
             idle_trim::Timer::Kill => unsafe {
@@ -4434,6 +4506,7 @@ impl App {
         if generation == self.device_generation {
             return;
         }
+        self.mailbox.watch.working(Work::DEVICE);
         self.device_generation = generation;
         info!(generation, "graphics device made again: the windows follow");
         // The kept staging textures are the old device's, which they hold alive: no later
@@ -4546,6 +4619,7 @@ impl App {
         opened_picture: bool,
         still_waiting: &dyn Fn() -> bool,
     ) -> Result<(), WinError> {
+        self.mailbox.watch.working(Work::PICTURE);
         let options = EditorOptions {
             show: true,
             opened_picture,
@@ -4623,7 +4697,7 @@ impl App {
                     };
                     if let Err(e) = self
                         .screenshots_folder()
-                        .and_then(|f| open_folder(&f, failed))
+                        .and_then(|f| open_folder(f, failed))
                     {
                         self.editor_folder_failed(hwnd, &e);
                     }
@@ -4716,6 +4790,7 @@ impl App {
         let Some(mut round) = self.unsaved_round.take() else {
             return;
         };
+        self.mailbox.watch.working(Work::PICTURE);
         loop {
             let kept = crate::editor_window::KEPT.get();
             if kept.cancelled || (round.quit && kept.save_failed) {
@@ -4769,6 +4844,7 @@ impl App {
     /// After either quit check. No further dialogs or queued work can
     /// separate the update deadline check from the decision.
     pub(crate) fn finish_quit(&mut self, update: bool) {
+        self.mailbox.watch.stop();
         self.update_quit = update;
         self.quit = true;
         // SAFETY: plain call; it ends this thread's message loop.
@@ -4968,6 +5044,7 @@ impl App {
             }
             Event::AskUnsaved => self.ask_unsaved_editors(false),
             Event::Call(f) => {
+                self.watch_work(Work::REQUEST);
                 let _ipc_span = info_span!("ipc").entered();
                 f(self);
             }
@@ -5035,21 +5112,21 @@ impl App {
     /// A capture is under way: the overlay is open or a delayed capture waits. A command
     /// line's capture works while paused; a key's does not (see `on_trigger`).
     fn busy(&self) -> bool {
+        self.delay_pending || self.capture_open()
+    }
+
+    fn capture_open(&self) -> bool {
         #[cfg(feature = "scrolling")]
         if self.scroll_active() {
             return true;
         }
-        self.delay_pending || self.overlay.as_ref().is_some_and(Overlay::is_open)
+        self.overlay.as_ref().is_some_and(Overlay::is_open)
     }
 
     /// A capture holds the keys and the windows: the overlay is open, or a recording runs
     ///. New settings wait for its end ([`App::apply`]).
     fn capture_in_progress(&self) -> bool {
-        #[cfg(feature = "scrolling")]
-        if self.scroll_active() {
-            return true;
-        }
-        self.overlay.as_ref().is_some_and(Overlay::is_open) || self.recorder.active()
+        self.capture_open() || self.recorder.active()
     }
 
     // ---------- Screen recording ----------
@@ -5664,39 +5741,58 @@ impl App {
             );
             return;
         };
-        // A clip made with auto-save off lies in the temporary recordings folder.
-        let allowed = snip_ipc::is_temporary_clip(&path, &self.data_dir)
-            || snip_win::recordings_path(&self.settings.recording.folder)
-                .is_ok_and(|folder| snip_ipc::clip_path_allowed(&path, &folder));
-        // Saved in the recordings folder used before it was changed, or deleted since (its
-        // window's Delete, or Explorer): said, not silent. Explorer would open another
-        // folder for a file that is gone, and its copy would fail without a word.
-        let gone = allowed && !path.is_file();
-        if !allowed || gone {
-            if gone {
-                info!(id, "notification: the clip is no longer there");
-            } else {
-                warn!(id, "notification: the clip is not in the recordings folder");
-            }
-            self.show_endings(vec![Ending::Toast {
-                problem: true,
-                text: if gone {
-                    crate::record_flow::CLIP_GONE
-                } else {
-                    crate::record_flow::CLIP_ELSEWHERE
-                },
-                quiet_game: false,
-            }]);
-            return;
+        // Even a metadata check can wait for an unreachable share. A late answer
+        // must not reopen a forgotten clip or overwrite a more recent copy.
+        let temporary = snip_ipc::is_temporary_clip(&path, &self.data_dir);
+        let folder = self.settings.recording.folder.clone();
+        let sequence = (click == Click::CopyFile && self.overlay.is_some())
+            .then(snip_output::clipboard_number);
+        let mb = self.mailbox.clone();
+        let started = std::thread::Builder::new()
+            .name("snip-clip-check".into())
+            .spawn(move || {
+                let allowed = temporary
+                    || snip_win::recordings_path(&folder)
+                        .is_ok_and(|root| snip_ipc::clip_path_allowed(&path, &root));
+                let exists = allowed && path.is_file();
+                mb.send(Event::Call(Box::new(move |app| {
+                    if !app.clips.iter().any(|(i, p)| *i == id && *p == path) {
+                        return;
+                    }
+                    if !allowed || (!temporary && folder != app.settings.recording.folder) {
+                        warn!(id, "notification: the clip is not in the recordings folder");
+                        app.clip_problem(crate::record_flow::CLIP_ELSEWHERE);
+                    } else if !exists {
+                        info!(id, "notification: the clip is no longer there");
+                        app.clip_problem(crate::record_flow::CLIP_GONE);
+                    } else if sequence.is_none_or(|n| n == snip_output::clipboard_number()) {
+                        app.act_on_clip(id, click, &path);
+                    }
+                })));
+            });
+        if let Err(e) = started {
+            warn!("notification: cannot check the clip: {e}");
+            self.clip_problem(crate::record_flow::CANNOT_OPEN);
         }
+    }
+
+    fn clip_problem(&mut self, text: &'static str) {
+        self.show_endings(vec![Ending::Toast {
+            problem: true,
+            text,
+            quiet_game: false,
+        }]);
+    }
+
+    fn act_on_clip(&mut self, id: u64, click: Click, path: &Path) {
         info!(id, ?click, "notification: a recording's button");
         match click {
             Click::Clip | Click::Open => {
-                let endings = self.recorder.open_clip(&path);
+                let endings = self.recorder.open_clip(path);
                 self.show_endings(endings);
             }
-            Click::Folder => (self.reveal)(&path),
-            Click::CopyFile => self.copy_clip(&path, App::say_clip_copied),
+            Click::Folder => (self.reveal)(path),
+            Click::CopyFile => self.copy_clip(path, App::say_clip_copied),
             Click::SaveElsewhere => {}
         }
     }
@@ -5717,6 +5813,7 @@ impl App {
     }
 
     fn capture_now(&mut self, start: Start, warm: Option<WarmDuplication>) {
+        self.watch_work(Work::CAPTURE);
         let warm_check = self.warm_fs_check.take();
         if self.busy() {
             let action = match start {
@@ -8023,6 +8120,7 @@ impl App {
         if self.pins.take_failed()
             && let Some(renderer) = self.renderer.clone()
         {
+            self.mailbox.watch.working(Work::DEVICE);
             match renderer.recover_if_lost() {
                 Ok(true) => info!("pin: the graphics device was lost and is made again"),
                 Ok(false) => {}
@@ -8687,7 +8785,7 @@ impl App {
     /// [`App::apply_reloaded_settings`] for the pipe, whose `Ok` means applied: false, with
     /// nothing done, when Core wrote a setting after `loaded` was read (read it again).
     pub(crate) fn apply_current_settings(&mut self, look: SettingsLook) -> bool {
-        if matches!(look.found, SettingsFound::Good(_))
+        if matches!(look.found, SettingsFound::Good(..))
             && look.write_gen != self.settings_write_gen.load(Ordering::Acquire)
         {
             return false;
@@ -8725,7 +8823,7 @@ impl App {
         self.settings_look = look.order;
         self.settings_retries = 0;
         match look.found {
-            SettingsFound::Good(_)
+            SettingsFound::Good(..)
                 if look.write_gen != self.settings_write_gen.load(Ordering::Acquire) =>
             {
                 if !self.settings_reload_pending {
@@ -8733,10 +8831,10 @@ impl App {
                         self.read_settings_off_thread(Event::SettingsLoaded);
                 }
             }
-            SettingsFound::Good(new) => self.apply_reading(*new),
+            SettingsFound::Good(new, text) => self.apply_reading(*new, text),
             // The broken file was taken away: as with no file from the start.
             SettingsFound::Missing if self.settings_unreadable => {
-                self.apply_reading(SettingsRead::default());
+                self.apply_reading(SettingsRead::default(), Arc::default());
             }
             SettingsFound::Missing => {}
             SettingsFound::Failed => self.settings_failed(),
@@ -8792,8 +8890,8 @@ impl App {
         // Core's own choices still on their way would read back as undone.
         self.settings_writer.flush();
         let order = self.settings_looks.fetch_add(1, Ordering::AcqRel);
-        let new = match std::fs::read_to_string(&self.settings_path) {
-            Ok(text) => snip_settings::read(&text),
+        let text = match std::fs::read_to_string(&self.settings_path) {
+            Ok(text) => text,
             Err(e) => {
                 warn!("settings: cannot read the file ({e}); the last good settings stay");
                 if matches!(SettingsFound::error(&e), SettingsFound::Missing) {
@@ -8820,8 +8918,8 @@ impl App {
             }
         };
         self.settings_look = order;
-        match new {
-            Ok(new) => self.apply_reading(new),
+        match snip_settings::read(&text) {
+            Ok(new) => self.apply_reading(new, text.into()),
             Err(e) => {
                 warn!(
                     problem = settings_problem(&e),
@@ -8832,26 +8930,14 @@ impl App {
         }
     }
 
-    /// Reads the settings file once more, now that the folder is watched, and applies it
-    /// ([`App::apply`]; nothing happens when it is as read at start). A write between the
-    /// first read and the watcher's start, such as "Done" on a first-run page an earlier
-    /// Core left open, would otherwise wait for the next change of the file. A file that
-    /// cannot be read or parsed is left alone here: the start already said so.
-    fn reread_after_watch_start(&mut self) {
-        if let Ok(text) = std::fs::read_to_string(&self.settings_path)
-            && let Ok(new) = snip_settings::read(&text)
-        {
-            self.apply_reading(new);
-        }
-    }
-
     /// The settings file read again: applied ([`App::apply`]), a wrong value left as it is in
     /// use and named to the user once, a choice the file did not take kept
     /// ([`snip_settings::Writer::keeping`]). The first good file after one that could not be
     /// read at the start also brings what waited for it ([`App::apply_now`]).
-    fn apply_reading(&mut self, reading: SettingsRead) {
+    fn apply_reading(&mut self, reading: SettingsRead, text: Arc<str>) {
         self.unreadable_told = false;
-        self.not_saved_told = false;
+        self.not_saved_told = self.not_saved_told && self.settings_text == text;
+        self.settings_text = text;
         if std::mem::take(&mut self.settings_failing) {
             self.stop_settings_timer();
         }
@@ -8920,8 +9006,8 @@ impl App {
         }
     }
 
-    /// Tells the user that the settings file did not take a choice, once until it is read
-    /// again. The choice stays in use, and is not written any more: a later edit of the file
+    /// Tells the user that the settings file did not take a choice, once until it changes.
+    /// The choice stays in use, and is not written any more: a later edit of the file
     /// counts.
     fn tell_not_saved(&mut self) {
         if !std::mem::replace(&mut self.not_saved_told, true) {
@@ -9816,20 +9902,20 @@ fn select_in_explorer(file: &Path) {
     use std::os::windows::process::CommandExt;
     let mut command = std::process::Command::new("explorer.exe");
     command.raw_arg(format!("/select,\"{}\"", file.display()));
-    spawn_off_thread(command, |e| warn!("notification: {e}"));
+    if let Err(e) = spawn_off_thread(command, None, |e| warn!("notification: {e}")) {
+        warn!("notification: {e}");
+    }
 }
 
-/// Opens `folder` in Explorer; the user asked for it with a click. A folder that is not
-/// there fails at once: Explorer would open another one instead, saying nothing. Explorer
-/// that cannot start fails later, through `failed`, from another thread.
-fn open_folder(folder: &Path, failed: impl FnOnce(String) + Send + 'static) -> Result<(), String> {
-    if !folder.is_dir() {
-        return Err(format!("{} is not a folder", folder.display()));
-    }
+/// Check the folder on Explorer's worker too. A missing folder would silently
+/// open a different one, and a disconnected share can take seconds to answer.
+fn open_folder(
+    folder: PathBuf,
+    failed: impl FnOnce(String) + Send + 'static,
+) -> Result<(), String> {
     let mut command = std::process::Command::new("explorer.exe");
-    command.arg(folder);
-    spawn_off_thread(command, failed);
-    Ok(())
+    command.arg(&folder);
+    spawn_off_thread(command, Some(folder), failed)
 }
 
 /// Starts `command` (Explorer, 5 to 30 ms to create the process) on a thread of its own, as
@@ -9837,18 +9923,20 @@ fn open_folder(folder: &Path, failed: impl FnOnce(String) + Send + 'static) -> R
 /// it; `failed` hears why it did not start, on that thread.
 fn spawn_off_thread(
     mut command: std::process::Command,
+    folder: Option<PathBuf>,
     failed: impl FnOnce(String) + Send + 'static,
-) {
-    let started = std::thread::Builder::new()
+) -> Result<(), String> {
+    std::thread::Builder::new()
         .name("explorer-start".into())
         .spawn(move || {
-            if let Err(e) = command.spawn() {
+            if folder.is_some_and(|f| !f.is_dir()) {
+                failed("the folder is unavailable".into());
+            } else if let Err(e) = command.spawn() {
                 failed(format!("cannot start Explorer ({e})"));
             }
-        });
-    if let Err(e) = started {
-        warn!("cannot start Explorer: no thread ({e})");
-    }
+        })
+        .map(|_| ())
+        .map_err(|e| format!("cannot start Explorer: no thread ({e})"))
 }
 
 fn create_core_window() -> Result<HWND, WinError> {
@@ -10076,6 +10164,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_ENDSESSION => {
             if wp.0 != 0 {
+                with_window_watch(Watch::stop);
                 let started = Instant::now();
                 // The session ends and the process may be ended without notice after this
                 // returns: render the clipboard now, without the picture of a capture still
@@ -11076,6 +11165,44 @@ mod tests {
         );
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_late_clip_check_respects_deletion_and_a_changed_folder() {
+        let dir = scratch_dir("clip-check");
+        let mut app = headless_app(&dir);
+        let clip = dir.join("clip.mp4");
+        app.clips.push_back((1, clip.clone()));
+        app.settings.recording.folder = dir.to_string_lossy().into_owned();
+        app.reveal = Box::new(|_| panic!("revealed a missing clip"));
+        app.copy_file = Box::new(|_, _| panic!("copied a missing clip"));
+        let answer = |app: &mut App| loop {
+            if let Event::Call(f) = app.events.recv_timeout(Duration::from_secs(3)).unwrap() {
+                f(app);
+                break;
+            }
+        };
+        std::fs::write(&clip, b"clip").unwrap();
+        std::fs::remove_file(&clip).unwrap();
+        for action in [PreviewAction::Folder, PreviewAction::Copy] {
+            app.on_clip_card(1, action);
+            assert!(
+                app.toasts_said.is_empty(),
+                "the check is off the window thread"
+            );
+            answer(&mut app);
+            assert_eq!(app.toasts_said.pop(), Some(crate::record_flow::CLIP_GONE));
+        }
+        std::fs::write(&clip, b"clip").unwrap();
+        app.on_clip_card(1, PreviewAction::Folder);
+        app.settings.recording.folder = dir.join("other").to_string_lossy().into_owned();
+        answer(&mut app);
+        assert_eq!(
+            app.toasts_said.pop(),
+            Some(crate::record_flow::CLIP_ELSEWHERE)
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// A temporary clip that ended before this Core heard of its recording is told of, and
@@ -12134,9 +12261,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let ui = std::thread::current().id();
         let command = std::process::Command::new("facet-test-no-such-program.exe");
-        spawn_off_thread(command, move |e| {
+        spawn_off_thread(command, None, move |e| {
             tx.send((e, std::thread::current().id())).unwrap();
-        });
+        })
+        .unwrap();
         let (why, on) = rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the failure came back");
@@ -13334,6 +13462,109 @@ mod tests {
     }
 
     #[test]
+    fn an_editor_with_no_save_pending_can_wait_for_a_folder() {
+        let dir = scratch_dir("editor-wait");
+        let mut app = headless_app(&dir);
+        app.editors.push(hidden_editor(true));
+        assert_eq!(SAVES.with(|s| s.wait(Duration::ZERO)), 0);
+        app.mailbox.watch.start_for_test();
+        app.dispatch_message(&MSG {
+            hwnd: HWND(app.editors[0].hwnd() as *mut _),
+            ..MSG::default()
+        });
+        let watch = &app.mailbox.watch;
+        assert!(!watch.would_restart_after(60));
+        assert!(watch.would_restart_after(120));
+        app.watch_work(Work::IDLE);
+        assert!(!watch.would_restart_after(300));
+        watch.requested();
+        assert!(!watch.would_restart_after(60));
+        assert!(watch.would_restart_after(120));
+        for work in [Work::DRAIN, Work::FRAME, Work::REQUEST] {
+            app.watch_work(work);
+            assert!(!watch.would_restart_after(60));
+            assert!(watch.would_restart_after(120));
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stuck_capture_clears_quickly_unless_it_would_cost_a_picture() {
+        let dir = scratch_dir("capture-wait");
+        let mut app = app_with_hidden_overlay(&dir);
+        let watch = app.mailbox.watch.clone();
+        watch.start_for_test();
+        let overlay = app.overlay.as_mut().unwrap();
+        let (bounds, layout) = single_monitor_layout();
+        let frozen = Frozen::from_pictures(
+            &overlay.device().unwrap(),
+            &layout,
+            &[Bitmap::new(bounds.size())],
+        )
+        .unwrap();
+        overlay
+            .show_with(
+                frozen,
+                Vec::new(),
+                Mode::Rectangle,
+                false,
+                Activation::Unfocused,
+            )
+            .unwrap();
+        app.watch_work(Work::IDLE);
+        assert!(watch.would_restart_after(15));
+
+        app.editors.push(hidden_editor(false));
+        app.watch_work(Work::IDLE);
+        assert!(!watch.would_restart_after(60), "untitled");
+        app.editors[0].file_saved(dir.join("saved.png"));
+        app.watch_work(Work::IDLE);
+        assert!(watch.would_restart_after(15), "saved");
+        app.editors[0].mark_modified_for_tests();
+        app.watch_work(Work::IDLE);
+        assert!(!watch.would_restart_after(60), "edited");
+        assert!(watch.would_restart_after(120));
+
+        app.editors.clear();
+        app.pins = PinManager::new(PinOptions {
+            show: false,
+            animate: Some(false),
+        });
+        app.pins
+            .pin_bitmap(
+                &app.overlay.as_ref().unwrap().renderer(),
+                &filled(100, 100, [0; 4]),
+                Point { x: 0, y: 0 },
+            )
+            .unwrap();
+        app.watch_work(Work::IDLE);
+        assert!(!watch.would_restart_after(60), "pin");
+        assert!(watch.would_restart_after(120));
+        app.overlay.as_mut().unwrap().close_for_tests();
+        app.watch_work(Work::IDLE);
+        assert!(
+            !watch.would_restart_after(300),
+            "a pin alone needs no timer"
+        );
+        app.watch_work(Work::MESSAGE);
+        assert!(!watch.would_restart_after(60));
+        assert!(watch.would_restart_after(120));
+        #[cfg(feature = "scrolling")]
+        {
+            let (running, _heard) = scroll::Running::for_test(bounds);
+            app.scroll = Some(running);
+            app.watch_work(Work::IDLE);
+            assert!(!watch.would_restart_after(60), "scrolling over a pin");
+            app.pins = PinManager::default();
+            app.watch_work(Work::IDLE);
+            assert!(watch.would_restart_after(15), "scrolling alone");
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn update_waits_through_capture_readback_and_saves() {
         let dir = update_test_dir("picture");
         let mut app = headless_app(&dir);
@@ -13914,6 +14145,7 @@ mod tests {
         MAILBOX.set(Some(Mailbox {
             tx,
             hwnd: hwnd.0 as isize,
+            watch: Watch::default(),
         }));
         let stops = |msg: u32, wp: u32, lp: isize| {
             // SAFETY: this thread's window, never shown; `lp` is 0 or points to a live local.
@@ -13977,6 +14209,7 @@ mod tests {
         let sink = hook_sink(Mailbox {
             tx,
             hwnd: hwnd.0 as isize,
+            watch: Watch::default(),
         });
         let seen = Instant::now();
         std::thread::spawn(move || sink(HookEvent::Trigger(Trigger::Screenshot, seen)))
@@ -14355,6 +14588,11 @@ mod tests {
         click(ControlId::MoreFolder);
         app.editors.push(editor);
         app.serve_editors();
+        assert!(app.editors[0].toast().is_none(), "the worker replies later");
+        while app.editors[0].toast().is_none() {
+            let event = app.events.recv_timeout(Duration::from_secs(3)).unwrap();
+            app.handle_event(event);
+        }
         assert_eq!(
             app.editors[0].toast().as_deref(),
             Some("Couldn\u{2019}t open screenshots folder")
@@ -15791,6 +16029,131 @@ enabled = false
         dir
     }
 
+    #[test]
+    fn refused_choices_are_told_once_until_the_file_text_changes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = scratch_dir("watch-refused");
+        let path = dir.join("settings.toml");
+        let original = "[general]\nfirst_run_done = true\n";
+        std::fs::write(&path, original).unwrap();
+        let mut app = headless_app(&dir);
+        drop(app.watcher.take());
+        let (mut seen, _) = Seen::at_start(&path);
+        let stop = AtomicBool::new(false);
+        let reloader = app.settings_reloader();
+        for round in 1..=2 {
+            // Share reads and writes but refuse the writer's rename.
+            let held = std::fs::File::options()
+                .read(true)
+                .share_mode(3)
+                .open(&path)
+                .unwrap();
+            for _ in 0..4 {
+                let choice = !app.settings.screenshots.picker_copy_on_click;
+                app.remember_copy_on_click(choice);
+                app.settings_writer.flush();
+                app.run_pending();
+                if let Some(look) = reloader.load(Some((&stop, &mut seen))) {
+                    app.apply_reloaded_settings(look);
+                }
+                assert_eq!(app.settings.screenshots.picker_copy_on_click, choice);
+            }
+            drop(held);
+            assert_eq!(app.toasts_said, vec![SETTINGS_NOT_SAVED; round]);
+            if round == 1 {
+                std::fs::write(&path, format!("{original}# edited\n")).unwrap();
+                app.apply_reloaded_settings(reloader.load(Some((&stop, &mut seen))).unwrap());
+            }
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_return_to_the_same_file_after_a_local_choice_counts() {
+        let dir = scratch_dir("watch-local");
+        let path = dir.join("settings.toml");
+        let original =
+            "[general]\nfirst_run_done = true\n[screenshots]\npicker_copy_on_click = false\n";
+        std::fs::write(&path, original).unwrap();
+        let mut app = headless_app(&dir);
+        // Drive the settled callback ourselves, independently of notification timing.
+        drop(app.watcher.take());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let (mut seen, _) = Seen::at_start(&path);
+        let stop = AtomicBool::new(false);
+        let reloader = app.settings_reloader();
+        let mut changed = || reloader.load(Some((&stop, &mut seen)));
+        assert!(changed().is_none());
+
+        assert!(!app.settings.screenshots.picker_copy_on_click);
+        app.remember_copy_on_click(true);
+        app.settings_writer.flush();
+        assert!(app.settings.screenshots.picker_copy_on_click);
+        let written = std::fs::read_to_string(&path).unwrap();
+        let read = snip_settings::read(&written).unwrap();
+        assert!(read.settings.screenshots.picker_copy_on_click);
+        std::fs::write(&path, original).unwrap();
+        if let Some(look) = changed() {
+            app.apply_reloaded_settings(look);
+        }
+        let kept_local = app.settings.screenshots.picker_copy_on_click;
+        assert!(changed().is_none());
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(
+            !kept_local,
+            "Core ignored the user's return to the original file"
+        );
+    }
+
+    #[test]
+    fn a_return_to_the_notified_file_after_the_flush_counts() {
+        let dir = scratch_dir("watch-flush");
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "").unwrap();
+        let (mut seen, _) = Seen::at_start(&path);
+        let writer = snip_settings::Writer::start(path.clone(), || ());
+        let reloader = SettingsReloader {
+            path: path.clone(),
+            flusher: writer.flusher(),
+            write_gen: Arc::default(),
+            looks: Arc::new(AtomicU64::new(1)),
+        };
+        let stop = AtomicBool::new(false);
+        let paused = |look: Option<SettingsLook>| {
+            let SettingsFound::Good(read, _) = look.expect("a new reading").found else {
+                panic!("expected valid settings");
+            };
+            read.settings.general.paused
+        };
+        let a = "[general]\npaused = false\n";
+        std::fs::write(&path, a).unwrap();
+        // The folder changed with A on disk. A queued write makes B before the read.
+        writer.write(
+            snip_settings::Edit::Set {
+                section: "general",
+                key: "paused",
+                value: "true".into(),
+            },
+            |s| s.general.paused,
+        );
+        let mut changed = || reloader.load(Some((&stop, &mut seen)));
+        assert!(paused(changed()));
+        std::fs::write(&path, a).unwrap();
+        assert!(!paused(changed()), "the watcher must remember B");
+        assert!(changed().is_none(), "a neighbouring file stays quiet");
+
+        // The pipe can also read B between notifications, without going through Seen.
+        std::fs::write(&path, "[general]\npaused = true\n").unwrap();
+        assert!(paused(reloader.load(None)));
+        std::fs::write(&path, a).unwrap();
+        assert!(!paused(changed()));
+        assert!(changed().is_none());
+        drop(writer);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// `SettingsReloader::load` flushes pending Core writes and parses the resulting file off
     /// the UI thread, and aborts immediately when the watcher's stop flag is set.
     #[test]
@@ -15808,8 +16171,9 @@ enabled = false
         };
 
         let stopped = AtomicBool::new(true);
+        let (mut seen, _) = Seen::at_start(&path);
         assert!(
-            reloader.load(Some(&stopped)).is_none(),
+            reloader.load(Some((&stopped, &mut seen))).is_none(),
             "stop flag must abort before flushing or reading"
         );
 
@@ -15829,7 +16193,7 @@ enabled = false
             .unwrap()
             .expect("only a stop ends a look without an answer");
         assert_eq!(look.write_gen, 1);
-        let SettingsFound::Good(loaded) = look.found else {
+        let SettingsFound::Good(loaded, _) = look.found else {
             panic!("reloader must flush the queued write and read settings");
         };
         assert!(!loaded.settings.screenshots.copied_toast);
@@ -15843,7 +16207,7 @@ enabled = false
         SettingsLook {
             write_gen,
             order: app.settings_looks.fetch_add(1, Ordering::AcqRel),
-            found: SettingsFound::Good(Box::new(settings.into())),
+            found: SettingsFound::Good(Box::new(settings.into()), Arc::default()),
         }
     }
 
