@@ -1224,12 +1224,11 @@ impl UnderWay {
     }
 }
 
-/// One save on a thread of its own, counted among those the session's end waits for while it
-/// lives.
+/// A save or a picture on its way to a window. An update must wait for either.
 pub(crate) struct CountedSave(Arc<UnderWay>);
 
 impl CountedSave {
-    /// On the UI thread, before the save's thread starts.
+    /// Take the UI thread's counter before handing the work off.
     pub(crate) fn new() -> CountedSave {
         let saves = SAVES.with(Arc::clone);
         saves.change(|n| n + 1);
@@ -4606,11 +4605,13 @@ impl App {
     /// thread and opens the editor (or shows a short problem toast if the file cannot open).
     fn open_picture_command(&mut self, path: PathBuf) {
         let mb = self.mailbox.clone();
+        let opening = CountedSave::new();
         let spawned = std::thread::Builder::new()
             .name("facet-open-picture".into())
             .spawn(move || {
                 let outcome = crate::open_picture::read_picture_file(&path);
                 mb.send(Event::Call(Box::new(move |app: &mut App| {
+                    let _opening = opening;
                     if let Err(line) = crate::open_picture::finish_cold_open(outcome, |bitmap| {
                         app.open_picture_while(bitmap, &|| true)
                     }) {
@@ -7725,6 +7726,7 @@ impl App {
             return false;
         }
         let mb = self.mailbox.clone();
+        let opening = CountedSave::new();
         let spawned = std::thread::Builder::new()
             .name("snip-pin-paste".into())
             .spawn(move || {
@@ -7755,6 +7757,7 @@ impl App {
                     }
                 };
                 mb.send(Event::Call(Box::new(move |app: &mut App| {
+                    let _opening = opening;
                     app.on_clipboard_picture(picture);
                 })));
             });
@@ -13246,6 +13249,50 @@ mod tests {
         assert!(watch.would_restart_after(120));
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn update_waits_until_an_open_leaves_the_queue_even_on_failure() {
+        let dir = scratch_dir("update-open");
+        let mut app = headless_app(&dir);
+        let next_call = |app: &App| loop {
+            if let Event::Call(job) = app.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                break job;
+            }
+        };
+        assert!(!app.has_unsaved_picture());
+        app.open_picture_command(dir.join("missing.png"));
+        assert!(app.has_unsaved_picture(), "cold open accepted");
+        let failed = next_call(&app);
+        assert!(app.has_unsaved_picture(), "completion still queued");
+        failed(&mut app);
+        assert!(!app.has_unsaved_picture());
+
+        let (entered, decoding) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let handle = app.handle();
+        let end = Instant::now() + Duration::from_secs(5);
+        let worker = std::thread::spawn(move || {
+            crate::open_picture::serve_open_with(&handle, None, end, || {
+                entered.send(()).unwrap();
+                wait.recv().unwrap();
+                Ok(Arc::new(filled(4, 4, [255; 4])))
+            })
+        });
+        next_call(&app)(&mut app);
+        decoding.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(app.has_unsaved_picture(), "worker decoding");
+        resume.send(()).unwrap();
+        let waiting = next_call(&app);
+        assert!(app.has_unsaved_picture(), "worker waiting for the editor");
+        drop(waiting);
+        assert!(matches!(
+            worker.join().unwrap(),
+            snip_ipc::Reply::Refused { .. }
+        ));
+        assert!(!app.has_unsaved_picture());
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
