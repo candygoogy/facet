@@ -465,6 +465,57 @@ impl Drop for ColourWatch {
     }
 }
 
+/// The date and the time of day of `unix` (seconds since 1970) in the PC's time zone, each
+/// in the user's own short format ("27/12/2026", "9:12"). `None` for a time Windows cannot
+/// show.
+pub fn local_date_time(unix: u64) -> Option<(String, String)> {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::Globalization::{
+        DATE_SHORTDATE, GetDateFormatEx, GetTimeFormatEx, TIME_NOSECONDS,
+    };
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+    // 1601 to 1970, and the 100 ns a file time counts in.
+    let ticks = unix.checked_add(11_644_473_600)?.checked_mul(10_000_000)?;
+    let file = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+    // SAFETY: every pointer is to a live local for the length of its call.
+    unsafe {
+        FileTimeToSystemTime(&file, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    let text = |buf: &[u16], len: i32| {
+        // The length counts the closing NUL; 0 is a failure.
+        let len = usize::try_from(len).ok()?.checked_sub(1)?;
+        Some(String::from_utf16_lossy(buf.get(..len)?))
+    };
+    let (mut date, mut time) = ([0u16; 80], [0u16; 80]);
+    // SAFETY: `local` is a live, valid time and each buffer passes its own length. No locale
+    // name is the user's default one, no format its own format.
+    let (d, t) = unsafe {
+        (
+            GetDateFormatEx(
+                PCWSTR::null(),
+                DATE_SHORTDATE,
+                Some(&local),
+                PCWSTR::null(),
+                Some(&mut date),
+                PCWSTR::null(),
+            ),
+            GetTimeFormatEx(
+                PCWSTR::null(),
+                TIME_NOSECONDS,
+                Some(&local),
+                PCWSTR::null(),
+                Some(&mut time),
+            ),
+        )
+    };
+    Some((text(&date, d)?, text(&time, t)?))
+}
+
 /// Hands `address` (a web link, a `mailto:` or a `tel:` address, or one of snip's own fixed
 /// `ms-settings:` pages) to Windows to open in the program the user chose for it
 /// (`ShellExecuteW` with "open", shown normally). Call it on the UI thread, and only with an
@@ -3193,6 +3244,21 @@ pub(crate) fn run_message_loop() {
 
 #[cfg(test)]
 mod tests {
+
+    /// The words follow the user's own formats and time zone, so only what every one of them
+    /// shares is certain: a day on, the date is another and the hour the same.
+    #[test]
+    fn a_time_has_a_date_and_an_hour() {
+        // 2026-01-14 10:12 UTC, far from any change of the clocks.
+        let noon = 1_768_385_520;
+        let (date, time) = local_date_time(noon).expect("a time Windows can show");
+        let (next, same) = local_date_time(noon + 86_400).expect("the day after");
+        assert_ne!(date, next);
+        assert_eq!(time, same);
+        assert!(time.contains(':') || time.contains('.'), "{time}");
+        assert_ne!(local_date_time(noon + 60).expect("a minute on").1, time);
+        assert_eq!(local_date_time(u64::MAX), None);
+    }
 
     /// A thread that has made no call into the window system cannot hold the right to the
     /// foreground; one that has can.
