@@ -12,7 +12,7 @@ use snip_output::OpenError;
 use snip_output::clipboard::{PasteFailure, Pasted, paste_for_open};
 use tracing::{info, warn};
 
-use crate::app::{AppHandle, CountedSave};
+use crate::app::{AppHandle, CountedWork};
 
 /// Maximum time Core spends opening a picture for an IPC caller before giving up, leaving a
 /// 1 s margin inside Home's and the CLI's 30 s pipe timeout so nothing opens after the caller
@@ -154,7 +154,7 @@ where
     // Accept on Core's thread, in order with PrepareUpdate. The counter belongs
     // to that thread. Hold it here through decode and the editor's reply.
     let Some(_opening) = app.call_within(
-        |_| CountedSave::new(),
+        |_| CountedWork::picture(),
         deadline.saturating_duration_since(Instant::now()),
     ) else {
         return Reply::Refused {

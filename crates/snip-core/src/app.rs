@@ -1021,6 +1021,9 @@ thread_local! {
     /// The saves under way of the App and the editors on this thread, for the hidden window's
     /// end of session.
     static SAVES: Arc<UnderWay> = Arc::default();
+    /// Pictures still on their way to a window. An update waits for these too,
+    /// but session end cannot wait for callbacks on its own thread.
+    static PICTURES: Arc<UnderWay> = Arc::default();
     /// Where the notifier's notices wait, for the hidden window's lock messages.
     static NOTICE_GATE: RefCell<Option<Arc<crate::notify::Gate>>> = const { RefCell::new(None) };
     /// Where the picture of the capture whose block is on the clipboard goes for its PNG
@@ -1187,8 +1190,8 @@ enum SavePicture {
     /// An older notification may still be compressing or need a PNG decoded.
     Notification(crate::notify::Picture, ImageFormat),
     Encode(Arc<Bitmap>, ImageFormat),
-    /// Save as PNG from a pin. Core made these bytes with the file encoder.
-    PinPng(Arc<Vec<u8>>),
+    /// A pin already has a file-quality PNG. Only JPEG needs decoding.
+    Pin(Arc<Vec<u8>>, ImageFormat),
 }
 
 impl SavePicture {
@@ -1197,7 +1200,7 @@ impl SavePicture {
     }
 }
 
-/// How many saves are queued or being written.
+/// How many jobs of one kind are still in progress.
 #[derive(Default)]
 struct UnderWay {
     count: Mutex<usize>,
@@ -1205,6 +1208,10 @@ struct UnderWay {
 }
 
 impl UnderWay {
+    fn busy(&self) -> bool {
+        self.count.try_lock().map_or(true, |n| *n != 0)
+    }
+
     fn change(&self, by: impl FnOnce(usize) -> usize) {
         let mut count = self.count.lock().unwrap_or_else(PoisonError::into_inner);
         *count = by(*count);
@@ -1225,18 +1232,24 @@ impl UnderWay {
 }
 
 /// A save or a picture on its way to a window. An update must wait for either.
-pub(crate) struct CountedSave(Arc<UnderWay>);
+pub(crate) struct CountedWork(Arc<UnderWay>);
 
-impl CountedSave {
-    /// Take the UI thread's counter before handing the work off.
-    pub(crate) fn new() -> CountedSave {
-        let saves = SAVES.with(Arc::clone);
-        saves.change(|n| n + 1);
-        CountedSave(saves)
+impl CountedWork {
+    pub(crate) fn save() -> Self {
+        SAVES.with(Self::start)
+    }
+
+    pub(crate) fn picture() -> Self {
+        PICTURES.with(Self::start)
+    }
+
+    fn start(work: &Arc<UnderWay>) -> Self {
+        work.change(|n| n + 1);
+        Self(Arc::clone(work))
     }
 }
 
-impl Drop for CountedSave {
+impl Drop for CountedWork {
     fn drop(&mut self) {
         self.0.change(|n| n.saturating_sub(1));
     }
@@ -1345,8 +1358,7 @@ fn log_save(job: &SaveJob, outcome: &SaveOutcome, started: Instant) {
         "dialog"
     };
     let format = match job.picture {
-        SavePicture::Notification(_, f) | SavePicture::Encode(_, f) => f,
-        SavePicture::PinPng(_) => ImageFormat::Png,
+        SavePicture::Notification(_, f) | SavePicture::Encode(_, f) | SavePicture::Pin(_, f) => f,
     };
     let ms = ms_since(started);
     match outcome {
@@ -1379,15 +1391,16 @@ fn log_save(job: &SaveJob, outcome: &SaveOutcome, started: Instant) {
 /// A pinned capture shares its PNG with the pin before writing the file. A later
 /// Save as PNG from the pin already has those bytes.
 fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> SaveOutcome {
+    let decode_failed = |reason: &str| SaveOutcome::NeedsOtherFolder {
+        reason: reason.to_owned(),
+        stage: snip_output::SaveStage::Decode,
+        code: None,
+        kind: SaveFailure::Other,
+    };
     let (bytes, format) = match &job.picture {
         SavePicture::Notification(source, format) => {
             let Some(bitmap) = source.get() else {
-                return SaveOutcome::NeedsOtherFolder {
-                    reason: "the notification picture no longer decodes".to_owned(),
-                    stage: snip_output::SaveStage::Decode,
-                    code: None,
-                    kind: SaveFailure::Other,
-                };
+                return decode_failed("the notification picture no longer decodes");
             };
             (
                 Arc::new(snip_output::encode_for_file(&bitmap, *format)),
@@ -1401,7 +1414,16 @@ fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> Save
             }
             (bytes, *format)
         }
-        SavePicture::PinPng(png) => (Arc::clone(png), ImageFormat::Png),
+        SavePicture::Pin(png, ImageFormat::Png) => (Arc::clone(png), ImageFormat::Png),
+        SavePicture::Pin(png, ImageFormat::Jpg) => {
+            let Some(bitmap) = snip_output::encode::decode_png(png) else {
+                return decode_failed("pin: cannot read its picture back");
+            };
+            (
+                Arc::new(snip_output::encode_for_file(&bitmap, ImageFormat::Jpg)),
+                ImageFormat::Jpg,
+            )
+        }
     };
     // Save as replaces the file the user chose (its dialog asked); an automatic save never
     // replaces one: it takes the next free name, also when another save is just taking one.
@@ -4590,24 +4612,42 @@ impl App {
         Ok(())
     }
 
+    /// Keep a picture counted until its window takes over or the job is dropped,
+    /// including while its completion waits in the mailbox.
+    fn spawn_picture<T: Send + 'static>(
+        &self,
+        name: &str,
+        work: impl FnOnce() -> T + Send + 'static,
+        then: impl FnOnce(&mut App, T) + Send + 'static,
+    ) -> std::io::Result<()> {
+        let mb = self.mailbox.clone();
+        let opening = CountedWork::picture();
+        std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let picture = work();
+                mb.send(Event::Call(Box::new(move |app| {
+                    let _opening = opening;
+                    then(app, picture);
+                })));
+            })?;
+        Ok(())
+    }
+
     /// Handles `facet open <file>` when this launch started Core cold: decodes off the UI
     /// thread and opens the editor (or shows a short problem toast if the file cannot open).
     fn open_picture_command(&mut self, path: PathBuf) {
-        let mb = self.mailbox.clone();
-        let opening = CountedSave::new();
-        let spawned = std::thread::Builder::new()
-            .name("facet-open-picture".into())
-            .spawn(move || {
-                let outcome = crate::open_picture::read_picture_file(&path);
-                mb.send(Event::Call(Box::new(move |app: &mut App| {
-                    let _opening = opening;
-                    if let Err(line) = crate::open_picture::finish_cold_open(outcome, |bitmap| {
-                        app.open_picture_while(bitmap, &|| true)
-                    }) {
-                        app.tell_open_problem(line);
-                    }
-                })));
-            });
+        let spawned = self.spawn_picture(
+            "facet-open-picture",
+            move || crate::open_picture::read_picture_file(&path),
+            |app, outcome| {
+                if let Err(line) = crate::open_picture::finish_cold_open(outcome, |bitmap| {
+                    app.open_picture_while(bitmap, &|| true)
+                }) {
+                    app.tell_open_problem(line);
+                }
+            },
+        );
         if let Err(e) = spawned {
             warn!("open: cannot start decode thread: {e}");
             self.tell_open_problem(crate::open_picture::OPEN_BUSY);
@@ -4694,7 +4734,8 @@ impl App {
             || !self.pin_flattens.is_empty()
             || !self.pin_saves.is_empty()
             || self.pins.count() != 0
-            || SAVES.with(|s| s.count.try_lock().map_or(true, |n| *n != 0))
+            || SAVES.with(|s| s.busy())
+            || PICTURES.with(|p| p.busy())
             || self.unsaved_round.is_some()
             || self.editors.iter().any(|e| e.blocks_update())
     }
@@ -7450,24 +7491,21 @@ impl App {
                     }
                     // Wait for compression and decode off this thread.
                     crate::notify::Picture::Decode(decode) => {
-                        let mb = self.mailbox.clone();
-                        // Keep the picture protected until its editor takes
-                        // over, including while its opening is queued.
-                        let opening = CountedSave::new();
-                        let spawned = std::thread::Builder::new()
-                            .name("snip-notify-decode".into())
-                            .spawn(move || {
+                        let spawned = self.spawn_picture(
+                            "snip-notify-decode",
+                            move || {
                                 let started = Instant::now();
-                                let Some(picture) = decode.run() else {
-                                    return;
-                                };
-                                let decode_ms = started.elapsed().as_secs_f64() * 1000.0;
+                                let picture = decode.run()?;
+                                let decode_ms = ms_since(started);
                                 info!(capture, decode_ms, "notification: picture decoded");
-                                mb.send(Event::Call(Box::new(move |app: &mut App| {
-                                    let _opening = opening;
+                                Some(picture)
+                            },
+                            move |app, picture| {
+                                if let Some(picture) = picture {
                                     app.open_notified_editor(picture, file);
-                                })));
-                            });
+                                }
+                            },
+                        );
                         if let Err(e) = spawned {
                             warn!("notification: cannot decode the picture: {e}");
                         }
@@ -7714,14 +7752,12 @@ impl App {
         if !self.settings.screenshots.pins {
             return false;
         }
-        let mb = self.mailbox.clone();
-        let opening = CountedSave::new();
-        let spawned = std::thread::Builder::new()
-            .name("snip-pin-paste".into())
-            .spawn(move || {
+        let spawned = self.spawn_picture(
+            "snip-pin-paste",
+            || {
                 let started = Instant::now();
                 use snip_output::clipboard::{PasteFailure, paste_result};
-                let picture = match paste_result() {
+                match paste_result() {
                     Ok((b, format)) => {
                         info!(
                             format,
@@ -7744,12 +7780,10 @@ impl App {
                         );
                         None
                     }
-                };
-                mb.send(Event::Call(Box::new(move |app: &mut App| {
-                    let _opening = opening;
-                    app.on_clipboard_picture(picture);
-                })));
-            });
+                }
+            },
+            Self::on_clipboard_picture,
+        );
         if let Err(e) = spawned {
             warn!("pin: cannot read the clipboard: {e}");
         }
@@ -8252,18 +8286,14 @@ impl App {
         png: Arc<Vec<u8>>,
         then: impl FnOnce(&mut App, Arc<Bitmap>) + Send + 'static,
     ) {
-        let mb = self.mailbox.clone();
-        let spawned = std::thread::Builder::new()
-            .name("snip-pin-decode".into())
-            .spawn(move || match snip_output::encode::decode_png(&png) {
-                Some(bitmap) => {
-                    let bitmap = Arc::new(bitmap);
-                    mb.send(Event::Call(Box::new(move |app: &mut App| {
-                        then(app, bitmap);
-                    })));
-                }
+        let spawned = self.spawn_picture(
+            "snip-pin-decode",
+            move || snip_output::encode::decode_png(&png),
+            move |app, bitmap| match bitmap {
+                Some(bitmap) => then(app, Arc::new(bitmap)),
                 None => warn!("pin: cannot read its picture back"),
-            });
+            },
+        );
         if let Err(e) = spawned {
             warn!("pin: cannot read its picture back: {e}");
         }
@@ -8285,29 +8315,16 @@ impl App {
         self.save_pin_to(png, path, format, area);
     }
 
+    /// Queue the whole save now, including any decode. Session end waits for this
+    /// worker and cannot dispatch another UI callback to start a write.
     fn save_pin_to(&mut self, png: Arc<Vec<u8>>, path: PathBuf, format: ImageFormat, area: Rect) {
-        let request = Replacement::new(path);
-        // Even clipboard pins hold a fresh file-quality PNG from encode_pin_png.
-        // Only a different file format needs the pixels back.
-        match format {
-            ImageFormat::Png if png.is_empty() => warn!("pin: cannot read its picture back"),
-            ImageFormat::Png => self.save_pin_job(SavePicture::PinPng(png), request, area),
-            ImageFormat::Jpg => self.decode_pin(png, move |app, bitmap| {
-                app.save_pin_job(SavePicture::Encode(bitmap, format), request, area);
-            }),
-        }
-    }
-
-    /// A pin's own save goes through the same worker as captures. A failure shows
-    /// the toast at `area` ([`App::on_pin_saved`]).
-    fn save_pin_job(&mut self, picture: SavePicture, request: Replacement, area: Rect) {
         let capture = PIN_SAVE | self.next_pin_save;
         self.next_pin_save += 1;
         self.pin_saves.push((capture, area));
         let sent = self.send_save(SaveJob {
             capture,
-            picture,
-            target: SaveTarget::Exact(request),
+            picture: SavePicture::Pin(png, format),
+            target: SaveTarget::Exact(Replacement::new(path)),
             pin: None,
         });
         if !sent {
@@ -8413,10 +8430,9 @@ impl App {
     /// Scales a picture too large for a pin down to fit ([`fit_bitmap_side`], on a worker
     /// thread) and pins it ([`App::on_large_editor_pin`]).
     fn fit_large_pin(&mut self, editor: PinEditor, centre: Point, picture: LargePin) {
-        let mb = self.mailbox.clone();
-        let spawned = std::thread::Builder::new()
-            .name("snip-pin-fit".into())
-            .spawn(move || {
+        let spawned = self.spawn_picture(
+            "snip-pin-fit",
+            move || {
                 let started = Instant::now();
                 let fitted = match picture {
                     LargePin::Flat(b) => fit_bitmap_side(b),
@@ -8426,10 +8442,10 @@ impl App {
                     ms = ms_since(started),
                     "editor: large picture scaled down to pin"
                 );
-                mb.send(Event::Call(Box::new(move |app: &mut App| {
-                    app.on_large_editor_pin(editor, fitted, centre);
-                })));
-            });
+                fitted
+            },
+            move |app, fitted| app.on_large_editor_pin(editor, fitted, centre),
+        );
         if let Err(e) = spawned {
             self.editor_pin_failed(editor, &e);
         }
@@ -10053,7 +10069,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 }
 
 /// The bit that marks a pin's "Save as" job on the saving thread: no capture's number
-/// has it ([`App::save_pin_job`]).
+/// has it ([`App::save_pin_to`]).
 const PIN_SAVE: u64 = 1 << 63;
 
 /// What a pin's menu or keys ask of it.
@@ -13328,6 +13344,10 @@ mod tests {
         assert!(app.has_unsaved_picture(), "cold open accepted");
         let failed = next_call(&app);
         assert!(app.has_unsaved_picture(), "completion still queued");
+        assert!(
+            finish_saves_for_session_end(Duration::ZERO),
+            "no file to write"
+        );
         failed(&mut app);
         assert!(!app.has_unsaved_picture());
 
@@ -13348,11 +13368,43 @@ mod tests {
         resume.send(()).unwrap();
         let waiting = next_call(&app);
         assert!(app.has_unsaved_picture(), "worker waiting for the editor");
+        assert!(finish_saves_for_session_end(Duration::ZERO));
         drop(waiting);
         assert!(matches!(
             worker.join().unwrap(),
             snip_ipc::Reply::Refused { .. }
         ));
+        assert!(!app.has_unsaved_picture());
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn update_waits_for_pin_decode_and_fit_even_after_the_source_closes() {
+        let dir = scratch_dir("update-pin");
+        let mut app = headless_app(&dir);
+        let png = Arc::new(snip_output::encode_png(&filled(5, 3, [255; 4])));
+        app.edit_pin(png, Rect::default(), true);
+        app.fit_large_pin(
+            PinEditor {
+                hwnd: 0,
+                opened_picture: true,
+            },
+            Point { x: 0, y: 0 },
+            LargePin::Flat(Bitmap::new(snip_geometry::Size { w: 16_385, h: 2 })),
+        );
+        // Neither the pin nor the source editor is around to block an update.
+        let mut queued = Vec::new();
+        while queued.len() < 2 {
+            if let Event::Call(job) = app.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                queued.push(job);
+            }
+        }
+        assert!(app.has_unsaved_picture());
+        assert!(finish_saves_for_session_end(Duration::ZERO));
+        drop(queued.pop());
+        assert!(app.has_unsaved_picture());
+        drop(queued);
         assert!(!app.has_unsaved_picture());
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
@@ -13371,7 +13423,7 @@ mod tests {
             assert!(app.has_unsaved_picture());
         }
         app.stage = Stage::Answered(1, true);
-        let save = CountedSave::new();
+        let save = CountedWork::save();
         assert!(app.has_unsaved_picture());
         drop(save);
         assert!(!app.has_unsaved_picture());
@@ -14639,7 +14691,7 @@ mod tests {
         let path = dir.join("picture.png");
         let job = SaveJob {
             capture: PIN_SAVE,
-            picture: SavePicture::PinPng(Arc::new(vec![1])),
+            picture: SavePicture::Pin(Arc::new(vec![1]), ImageFormat::Png),
             target: SaveTarget::Exact(Replacement::new(path.clone())),
             pin: None,
         };
@@ -14710,9 +14762,9 @@ mod tests {
         use snip_output::SaveStage;
         check(&job, SaveStage::Decode);
         let mut job = job;
-        job.picture = SavePicture::PinPng(Arc::new(Vec::new()));
+        job.picture = SavePicture::Pin(Arc::new(Vec::new()), ImageFormat::Png);
         check(&job, SaveStage::Encode);
-        job.picture = SavePicture::PinPng(Arc::new(vec![1]));
+        job.picture = SavePicture::Pin(Arc::new(vec![1]), ImageFormat::Png);
         let sub = dir.join("cannot-replace-directory");
         std::fs::create_dir_all(&sub).unwrap();
         job.target = SaveTarget::Exact(Replacement::new(sub));
@@ -14780,6 +14832,24 @@ mod tests {
             "Screen Recording 2026-10-25 023000 (3).mp4"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_pin_saved_as_jpeg_finishes_without_another_ui_turn() {
+        let dir = scratch_dir("pin-save-jpeg");
+        let mut app = headless_app(&dir);
+        let path = dir.join("pin.jpg");
+        let picture = filled(17, 19, [10, 200, 30, 255]);
+        let png = Arc::new(snip_output::encode_png(&picture));
+        app.save_pin_to(png, path.clone(), ImageFormat::Jpg, Rect::default());
+        assert!(app.has_unsaved_picture(), "the pin itself is already gone");
+        assert!(finish_saves_for_session_end(Duration::from_secs(5)));
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            snip_output::encode_for_file(&picture, ImageFormat::Jpg)
+        );
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

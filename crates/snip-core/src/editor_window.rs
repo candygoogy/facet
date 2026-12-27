@@ -5140,7 +5140,7 @@ impl State {
             let before = Arc::new(Mutex::new(self.save_running.take()));
             let earlier = Arc::clone(&before);
             // The session's end waits for it.
-            let counted = crate::app::CountedSave::new();
+            let counted = crate::app::CountedWork::save();
             let background = request.clone();
             let pixels = Arc::clone(&b);
             let job = move || {
