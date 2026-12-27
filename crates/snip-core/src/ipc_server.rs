@@ -219,7 +219,7 @@ pub fn answer(app: &AppHandle, request: Request) -> Reply {
         }
         Request::PrepareUpdate { quit } => app
             .call(move |a| {
-                let reply = update_permission(a.recording(), a.has_unsaved_picture());
+                let reply = update_permission(a.video_blocks_update(), a.has_unsaved_picture());
                 if quit && reply == Reply::Ok {
                     // The ordinary quit path also waits for pending saves to succeed.
                     a.on_command(Command::Quit);

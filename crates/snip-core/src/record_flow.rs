@@ -431,6 +431,7 @@ impl Recorder {
         let mut shown = Vec::new();
         match reply {
             Err(IpcError::NoServer) => {
+                self.unsure = false;
                 self.settle_note();
                 return shown;
             }
@@ -443,6 +444,7 @@ impl Recorder {
                         | RecState::Finishing
                 );
                 if !live {
+                    self.unsure = false;
                     self.settle_note();
                     return shown;
                 }
@@ -469,6 +471,16 @@ impl Recorder {
     /// must end it, does.
     pub(crate) fn may_record(&self) -> bool {
         self.active() || self.unsure || self.asked
+    }
+
+    /// A temporary review, Save as or export can outlive the recording and
+    /// even the Core that started it. The helper keeps its instance until
+    /// those have finished. Do not wake an idle helper to ask about them.
+    pub(crate) fn blocks_update(&mut self, helper_gone: impl FnOnce() -> bool) -> bool {
+        if self.unsure && !self.asked && !self.active() {
+            self.ask();
+        }
+        self.may_record() || self.launching.is_some() || self.child.is_some() || !helper_gone()
     }
 
     /// Starts `facet-video.exe <command>` on this thread and watches its exit as the
@@ -2059,6 +2071,26 @@ pub(crate) mod tests {
             Vec::new(),
             Arc::new(|_| {}),
         )
+    }
+
+    #[test]
+    fn update_waits_for_discovery_and_the_review_or_export_to_end() {
+        let mut r = quiet_recorder();
+        r.core_pipe.clear(); // no real pipe; supply the retry's answer below
+        r.asked = true;
+        assert!(r.blocks_update(|| true));
+        r.on_found(Err(IpcError::Truncated), None);
+        assert!(r.blocks_update(|| true));
+        r.asked = true;
+        r.on_found(
+            Ok(VideoReply::State {
+                state: RecState::Idle,
+            }),
+            None,
+        );
+        assert!(!r.may_record());
+        assert!(r.blocks_update(|| false));
+        assert!(!r.blocks_update(|| true));
     }
 
     fn finished(stopped: StopReason, without_sound: bool, opened: bool) -> RecState {

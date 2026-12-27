@@ -4621,6 +4621,18 @@ impl App {
             || self.editors.iter().any(Editor::blocks_update)
     }
 
+    pub(crate) fn video_blocks_update(&mut self) -> bool {
+        self.recorder.blocks_update(|| {
+            // Same instance as facet-video's link::instance_name.
+            let dir = snip_win::test_var_os!(DATA_DIR_VAR).filter(|d| !d.is_empty());
+            let name = dir.as_deref().map_or_else(
+                || "snip-video".to_owned(),
+                |d| format!("snip-video-{}", snip_ipc::data_dir_instance(Path::new(d))),
+            );
+            snip_win::wait_for_instance_free(&name, Duration::ZERO)
+        })
+    }
+
     /// Asks each editor with unsaved edits to close (its unsaved question), one after the
     /// other, then quits when `quit` and none is left modified. A round already under way
     /// goes on (quitting at its end if either asked for it).
