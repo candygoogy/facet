@@ -77,7 +77,11 @@ pub enum Permission {
 pub fn permission(quit: bool) -> Result<Permission> {
     use snip_ipc::{Reply, Request, update};
     let pipe = snip_ipc::session_pipe_name(None).map_err(|_| Core)?;
-    match snip_ipc::send(&pipe, &Request::PrepareUpdate { quit }, 2000) {
+    let request = Request::PrepareUpdate {
+        quit,
+        sent: update::counter(),
+    };
+    match snip_ipc::send(&pipe, &request, 2000) {
         Ok(Reply::Ok) => Ok(Permission::Ready),
         Ok(Reply::Refused { reason }) if reason == update::RECORDING => Ok(Permission::Recording),
         Ok(Reply::Refused { reason }) if reason == update::UNSAVED => Ok(Permission::Picture),

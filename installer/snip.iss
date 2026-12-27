@@ -363,6 +363,7 @@ end;
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Waited: Integer;
+  Prepared: Boolean;
 begin
   Result := 'Facet could not close safely.';
   if Updating then
@@ -372,8 +373,9 @@ begin
     { Recheck on Core's thread just before quitting. Never let Restart
       Manager override a refusal or a newly started recording. }
     CoreStopped := True;
-    if not RunUpdater('prepare') then
-      Exit;
+    { A lost reply can also mean Core is already exiting. Reconcile
+      that outcome before DeinitializeSetup decides whether to restart. }
+    Prepared := RunUpdater('prepare');
     Waited := 0;
     while CheckForMutexes('{#CoreMutex}') and (Waited < 5000) do
     begin
@@ -381,6 +383,8 @@ begin
       Waited := Waited + 100;
     end;
     if CheckForMutexes('{#CoreMutex}') then
+      Exit;
+    if not Prepared then
       Exit;
   end
   else

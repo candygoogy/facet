@@ -47,16 +47,18 @@ fn win_error(context: &'static str, e: IpcError) -> WinError {
 /// Listens on [`core_pipe_name`] and answers each request on `app`'s thread.
 pub fn start_ipc(app: Arc<AppHandle>) -> Result<Server, WinError> {
     let name = core_pipe_name()?;
-    let server = Server::listen(&name, move |request| {
-        // A panic here is caught, not a crash: the connection closes without a reply.
-        snip_win::catch_panic(AssertUnwindSafe(|| answer(&app, request))).unwrap_or_else(|_| {
-            error!("pipe: answering a request failed");
-            Reply::Refused {
-                reason: "Facet could not do that".to_owned(),
-            }
+    let server =
+        Server::listen_with_client::<snip_ipc::CoreProtocol>(&name, move |request, client| {
+            // A panic here is caught, not a crash: the connection closes without a reply.
+            snip_win::catch_panic(AssertUnwindSafe(|| answer_client(&app, request, client)))
+                .unwrap_or_else(|_| {
+                    error!("pipe: answering a request failed");
+                    Reply::Refused {
+                        reason: "Facet could not do that".to_owned(),
+                    }
+                })
         })
-    })
-    .map_err(|e| win_error("pipe: listen", e))?;
+        .map_err(|e| win_error("pipe: listen", e))?;
     info!("pipe: listening");
     Ok(server)
 }
@@ -180,6 +182,14 @@ const CLOSING: &str = "Facet is busy or closing";
 /// Runs `request` on the App behind `app` and gives its reply. Called on a pipe
 /// connection's thread; it waits for the UI thread.
 pub fn answer(app: &AppHandle, request: Request) -> Reply {
+    answer_client(app, request, &|| None)
+}
+
+pub(crate) fn answer_client(
+    app: &AppHandle,
+    request: Request,
+    client: &dyn Fn() -> Option<snip_ipc::Client>,
+) -> Reply {
     let ok = |done: Option<()>| match done {
         Some(()) => Reply::Ok,
         None => refused(CLOSING),
@@ -217,19 +227,28 @@ pub fn answer(app: &AppHandle, request: Request) -> Reply {
             app.post(|a| a.on_command(Command::Quit));
             Reply::Ok
         }
-        Request::PrepareUpdate { quit } => app
-            .call(move |a| {
-                let reply = update_permission(a.video_blocks_update(), a.has_unsaved_picture());
-                if quit && reply == Reply::Ok {
-                    // The ordinary quit path also waits for pending saves to succeed.
-                    a.on_command(Command::Quit);
-                    if !a.quit_requested() {
-                        return refused(CLOSING);
+        Request::PrepareUpdate { quit, sent } => {
+            let Some(wait) = snip_ipc::update::remaining(sent) else {
+                return refused(CLOSING);
+            };
+            let peer = client();
+            app.call_within(
+                move |a| {
+                    let reply = update_permission(a.video_blocks_update(), a.has_unsaved_picture());
+                    if quit && reply == Reply::Ok {
+                        if !peer.is_some_and(|p| p.connected())
+                            || snip_ipc::update::remaining(sent).is_none()
+                        {
+                            return refused(CLOSING);
+                        }
+                        a.finish_quit(true);
                     }
-                }
-                reply
-            })
-            .unwrap_or_else(|| refused(CLOSING)),
+                    reply
+                },
+                wait,
+            )
+            .unwrap_or_else(|| refused(CLOSING))
+        }
         // Answered once the file's settings are applied, so the `Status` asked next reads
         // them: a read that a write of Core's overtook is read again.
         Request::SettingsChanged => {

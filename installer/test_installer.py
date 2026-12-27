@@ -61,7 +61,10 @@ class InstallerTests(unittest.TestCase):
         prepare = SCRIPT.split("function PrepareToInstall(", 1)[1].split("\nend;", 1)[0]
         update, manual = prepare.split("\n  else\n", 1)
         self.assertLess(update.index("not KeepOriginals()"), update.index("RunUpdater('prepare')"))
-        self.assertRegex(update, r"if not RunUpdater\('prepare'\) then\s+Exit;")
+        self.assertIn("Prepared := RunUpdater('prepare');", update)
+        self.assertLess(update.index("RunUpdater('prepare')"), update.index("while CheckForMutexes"))
+        self.assertLess(update.index("while CheckForMutexes"), update.index("if not Prepared"))
+        self.assertRegex(update, r"if not Prepared then\s+Exit;")
         self.assertRegex(update, r"if CheckForMutexes\('\{#CoreMutex\}'\) then\s+Exit;")
         self.assertNotIn("QuitCore()", update)
         self.assertIn("QuitCore()", manual)

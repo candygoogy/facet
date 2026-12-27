@@ -2644,6 +2644,7 @@ pub struct App {
     /// Reads whether a full-screen app/game is in front ([`Options::full_screen_check`]).
     full_screen_check: fn() -> FullScreenCheck,
     quit: bool,
+    update_quit: bool,
 }
 
 impl App {
@@ -2947,6 +2948,7 @@ impl App {
             display_held: false,
             full_screen_check,
             quit: false,
+            update_quit: false,
         };
         let made_ms = ms_since(begun);
         let t = Instant::now();
@@ -4280,6 +4282,9 @@ impl App {
     /// [`App::drain`]'s work.
     fn drain_events(&mut self) {
         loop {
+            if self.update_quit {
+                return;
+            }
             if let Some((result, source)) = self.overlay.as_mut().and_then(Overlay::take_delivery) {
                 self.sync_key_routing();
                 self.finish_capture(result, source);
@@ -4707,6 +4712,13 @@ impl App {
             info!(unsaved, "quit: cancelled, edits are unsaved");
             return;
         }
+        self.finish_quit(false);
+    }
+
+    /// After either quit check. No further dialogs or queued work can
+    /// separate the update deadline check from the decision.
+    pub(crate) fn finish_quit(&mut self, update: bool) {
+        self.update_quit = update;
         self.quit = true;
         // SAFETY: plain call; it ends this thread's message loop.
         unsafe { PostQuitMessage(0) };
@@ -13295,6 +13307,40 @@ mod tests {
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
             .join("tmp")
             .join(format!("update-{tag}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn update_released_after_the_client_gave_up_cannot_quit() {
+        let dir = update_test_dir("timeout");
+        let mut app = headless_app(&dir);
+        let handle = app.handle();
+        let pipe = snip_ipc::session_pipe_name(Some(&dir)).unwrap();
+        let _server = snip_ipc::Server::listen_with_client::<snip_ipc::CoreProtocol>(
+            &pipe,
+            move |r, peer| crate::ipc_server::answer_client(&handle, r, peer),
+        )
+        .unwrap();
+        let client = std::thread::spawn(move || {
+            snip_ipc::send(
+                &pipe,
+                &snip_ipc::Request::PrepareUpdate {
+                    quit: true,
+                    sent: snip_ipc::update::counter(),
+                },
+                2000,
+            )
+        });
+        let job = loop {
+            if let Event::Call(f) = app.events.recv_timeout(Duration::from_secs(3)).unwrap() {
+                break f;
+            }
+        };
+        assert!(matches!(
+            client.join().unwrap(),
+            Err(snip_ipc::IpcError::Timeout) | Ok(snip_ipc::Reply::Refused { .. })
+        ));
+        job(&mut app);
+        assert!(!app.quit_requested());
     }
 
     /// The window tests supply their own pictures and stand-ins for system services.
