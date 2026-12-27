@@ -134,6 +134,8 @@ When you stop, the clip opens so you can play it, trim it to an exact frame, or 
 
 Facet follows dark mode, light mode, contrast themes, your accent colour and Windows' "Animation effects" setting. Captures are sharp on monitors with different scaling, and HDR screens are converted to normal colours. The capture screen works from the keyboard and with Narrator.
 
+If the part of Facet that handles screenshots stops responding, it can [restart itself](docs/guide.md#if-facet-stops-responding). Saved files stay. Pins and unsaved edits are lost.
+
 ## Speed
 
 Facet stays loaded in the background with its capture windows already made, so a key press only has to show them.

@@ -175,6 +175,12 @@ With permission, Facet checks GitHub at most once a day when you bring the main 
 
 You can also run Setup yourself from the [latest release](https://github.com/candygoogy/facet/releases/latest), including after an interrupted update. If the installed version is 0.7.0 or later and Facet is still in use, Setup asks you to save or close pictures and pins, stop recording and try again. An open clip also counts. Earlier versions don't have this check.
 
+## If Facet stops responding
+
+If the part of Facet that handles screenshots stops answering, it tries to restart itself. It gives slow saves and graphics resets more time. It restarts at most three times in five minutes. After that, open Facet from the Start menu.
+
+Files already saved stay on disk. A restart loses the selection, pins and unsaved edits. A save in progress may not finish.
+
 ## Command line
 
 Scripts and launchers can call `facet.exe` from its install folder. In PowerShell:
