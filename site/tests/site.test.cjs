@@ -348,13 +348,73 @@ test('intro steps stay put and clear of the next link when jumping by keyboard',
         while (!link.hasAttribute('aria-current')) await new Promise(requestAnimationFrame);
         const from = apart(at(0),old);
         settle();
-        const start = -parseFloat(getComputedStyle(line).strokeDashoffset);
-        return {from,ends:[start,start + parseFloat(line.style.strokeDasharray)].map(length => apart(at(length),middle(link)))};
+        const start = -parseFloat(getComputedStyle(line).strokeDashoffset), front = start + parseFloat(line.style.strokeDasharray);
+        // Lengths past the end of the path also give its last point, so check that the line fits.
+        return {from,ends:[...[start,front].map(length => apart(at(length),middle(link))),front - line.getTotalLength()]};
       },hash);
-      assert.ok(from < .1 && ends.every(off => off < .1),hash + ': ' + [from,...ends]);
+      // A long jump passes other numbers, so its line may already be a little on its way.
+      assert.ok(from < 20 && ends.every(off => off < .1),hash + ': ' + [from,...ends]);
       assert.deepEqual(await positions(),start);
     }
   }
+});
+
+test('the step line turns back from where it is', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:1200,height:760}});
+  await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+  await page.goto(file('index.html'));
+  await page.waitForSelector('.steps [aria-current]');
+  const jumps = await page.evaluate(async () => {
+    const line = document.querySelector('.step-line path');
+    const shown = () => {
+      const from = -parseFloat(getComputedStyle(line).strokeDashoffset), length = parseFloat(line.style.strokeDasharray);
+      return Array.from({length:101},(_,i) => line.getPointAtLength(from + length*i/100));
+    };
+    const apart = (a,b) => Math.max(...a.map(p => Math.min(...b.map(q => Math.hypot(p.x-q.x,p.y-q.y)))));
+    const go = async (hash,time) => {
+      scrollTo({top:document.querySelector(hash).getBoundingClientRect().top + scrollY,behavior:'instant'});
+      while (!document.querySelector('.steps [href="' + hash + '"][aria-current]')) await new Promise(requestAnimationFrame);
+      const [move] = line.getAnimations();
+      move.playbackRate = 0;
+      const start = shown();
+      move.currentTime = time;
+      return start;
+    };
+    const jumps = [];
+    // From unwinding, from the run along the bottom and from halfway round the new number.
+    for (const time of [150,450,750]) {
+      await go('#press',time);
+      // One step at a time, so nothing moves on the way past other numbers.
+      for (const hash of ['#capture','#top','#capture']) {
+        const before = shown(), after = await go(hash,time);
+        jumps.push(Math.max(apart(before,after),apart(after,before)));
+      }
+      await go('#top',0);
+      line.getAnimations()[0].cancel();
+    }
+    return jumps;
+  });
+  assert.ok(jumps.every(jump => jump < 2),'jumps ' + jumps);
+});
+
+test('the intro keeps its step when the layout changes', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:1440,height:900}});
+  await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+  await page.goto(file('index.html'));
+  const at = hash => page.waitForFunction(hash => document.querySelector('.steps [aria-current]').hash === hash &&
+    Math.abs(document.querySelector(hash).getBoundingClientRect().top) <= 1, hash, {timeout:5000});
+  await page.evaluate(() => document.querySelector('#select').scrollIntoView({behavior:'instant'}));
+  await at('#select');
+  for (const [width,height] of [[880,900],[720,450],[390,844],[844,390],[1440,900]]) {
+    await page.setViewportSize({width,height});
+    await at('#select');
+  }
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await page.waitForFunction(() => Math.abs(document.querySelector('.story').getBoundingClientRect().top) <= 1);
 });
 
 test('full-width sections alternate and the slip lines up with the speed comparison', async t => {
@@ -402,6 +462,11 @@ test('contrast themes keep the speed bars and idle checkbox visible', async t =>
       css('.settings input').appearance !== 'none' && css('.axis').backgroundImage !== 'none';
   });
   assert.ok(painted);
+  // Chromium paints ordinary backgrounds in the page colour.
+  await page.setViewportSize({width:390,height:844});
+  const signs = await page.evaluate(() => [['#menu span','::before'],['summary','::before'],['summary','::after']].map(([sel,part]) =>
+    getComputedStyle(document.querySelector(sel),part).backgroundColor !== getComputedStyle(document.body).backgroundColor));
+  assert.deepEqual(signs,[true,true,true]);
 });
 
 test('a vertical swipe on the slip scrolls the page and restores the selected words', async t => {
