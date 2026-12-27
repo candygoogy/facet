@@ -643,7 +643,12 @@ impl Home {
             print_screen: false,
             scene,
             hide: Arc::new(Dwm),
-            pick_file: Arc::new(snip_win::open_picture_dialog),
+            // A test never opens the real dialog: it would wait for the user for ever.
+            pick_file: if cfg!(feature = "test-hooks") {
+                Arc::new(|_| None)
+            } else {
+                Arc::new(snip_win::open_picture_dialog)
+            },
             dialog_open: false,
             drag_over: None,
             drag_preview: false,

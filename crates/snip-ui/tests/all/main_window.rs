@@ -139,6 +139,8 @@ fn keyboard_tab_leaves_a_list_from_its_field(cx: &mut TestAppContext) {
     cx.simulate_keystrokes("down tab");
     settle(cx);
     assert!(!present(cx, list), "Tab left the list open");
+    // Past "Open a picture", which comes before the gear.
+    cx.simulate_keystrokes("tab");
     crate::home::press(cx, "enter");
     settle(cx);
     assert_eq!(view(cx, &main), View::Settings, "Tab reached the gear");
