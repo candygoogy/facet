@@ -106,27 +106,96 @@ impl Strip {
     }
 }
 
-/// Bilinear BGR sampling, replicating the nearest edge for a margin.
+/// Adjacent samples and the interpolation weight, replicating edges.
+#[derive(Clone, Copy)]
+struct Axis {
+    lo: usize,
+    hi: usize,
+    weight: f32,
+}
+
+impl Axis {
+    fn new(pos: f32, len: usize) -> Self {
+        let pos = pos.clamp(0., (len - 1) as f32);
+        let lo = pos as usize;
+        Self {
+            lo,
+            hi: (lo + 1).min(len - 1),
+            weight: pos - lo as f32,
+        }
+    }
+}
+
+#[inline]
+fn interpolate(pixels: &[[u8; 4]], stride: usize, x: Axis, y: Axis) -> [f32; 3] {
+    let row = |r: usize| {
+        let a = pixels[r * stride + x.lo];
+        let b = pixels[r * stride + x.hi];
+        std::array::from_fn::<_, 3, _>(|k| a[k] as f32 + x.weight * (b[k] as f32 - a[k] as f32))
+    };
+    let top = row(y.lo);
+    let bottom = row(y.hi);
+    std::array::from_fn(|k| top[k] + y.weight * (bottom[k] - top[k]))
+}
+
+/// Bilinear BGR sampling for a sloping line.
 #[inline]
 fn sample(b: &Bitmap, x: f32, y: f32) -> [f32; 3] {
     let (w, h) = (b.size.w as usize, b.size.h as usize);
-    let (x, y) = (x.clamp(0., (w - 1) as f32), y.clamp(0., (h - 1) as f32));
-    let (i, j) = (x as usize, y as usize);
-    let (u, v) = (x - i as f32, y - j as f32);
+    interpolate(
+        b.bgra.as_chunks::<4>().0,
+        w,
+        Axis::new(x, w),
+        Axis::new(y, h),
+    )
+}
+
+/// For a rectangular grid the source columns and their weights are the
+/// same on every row. Keep the interpolation order used for sloping lines.
+fn sample_grid(
+    b: &Bitmap,
+    xs: impl Iterator<Item = f32>,
+    ys: impl Iterator<Item = f32>,
+    stride: usize,
+    mut put: impl FnMut(usize, [f32; 3]),
+) {
+    let (w, h) = (b.size.w as usize, b.size.h as usize);
     let pixels = b.bgra.as_chunks::<4>().0;
-    let row = |r: usize| {
-        let a = pixels[r * w + i];
-        let b = pixels[r * w + (i + 1).min(w - 1)];
-        std::array::from_fn::<_, 3, _>(|k| a[k] as f32 + u * (b[k] as f32 - a[k] as f32))
-    };
-    let top = row(j);
-    let bottom = row((j + 1).min(h - 1));
-    std::array::from_fn(|k| top[k] + v * (bottom[k] - top[k]))
+    let cols: Vec<_> = xs.map(|x| Axis::new(x, w)).collect();
+    for (row, y) in ys.enumerate() {
+        let v = Axis::new(y, h);
+        for (i, &u) in cols.iter().enumerate() {
+            put(row * stride + i, interpolate(pixels, w, u, v));
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rectangular_sampling_repeats_the_edges_and_leaves_padding_alone() {
+        let image = Bitmap {
+            size: Size { w: 2, h: 2 },
+            bgra: vec![
+                0, 4, 8, 255, 40, 44, 48, 0, 80, 84, 88, 0, 120, 124, 128, 255,
+            ],
+        };
+        let xs = [-0.5, 0.25, 3.];
+        let ys = [-1., 0.75, 2.];
+        let mut rows = [[-1.; 3]; 12];
+        sample_grid(&image, xs.into_iter(), ys.into_iter(), 4, |i, bgr| {
+            rows[i] = bgr
+        });
+        for (row, y) in ys.into_iter().enumerate() {
+            for (col, x) in xs.into_iter().enumerate() {
+                assert_eq!(rows[4 * row + col], sample(&image, x, y));
+            }
+            assert_eq!(rows[4 * row + 3], [-1.; 3]);
+        }
+        assert_eq!(rows[5], [70., 74., 78.]);
+    }
 
     #[test]
     fn bundled_files_read_two_selectable_words() {

@@ -5,7 +5,7 @@ use rten_tensor::{NdTensor, Tensor, prelude::*};
 use snip_geometry::{Bitmap, RectF};
 use snip_text::{Line, Recognised, Word};
 
-use super::{Engine, Strip, sample};
+use super::{Engine, Strip, sample, sample_grid};
 
 const HEIGHT: usize = 48;
 // Keep the full vertical resolution for accents. Sampling 38 columns per
@@ -122,15 +122,26 @@ fn recognise_batch(
     for (&(w, strip), input) in batch.iter().zip(data.chunks_exact_mut(3 * plane)) {
         let dx = strip.width / w as f32;
         let dy = strip.height / HEIGHT as f32;
-        for y in 0..HEIGHT {
-            let v = (y as f32 + 0.5) * dy - strip.height / 2.;
-            for x in 0..w {
-                let u = (x as f32 + 0.5) * dx - strip.width / 2.;
-                let (px, py) = strip.project(u, v);
-                let bgr = sample(picture, px, py);
-                let i = y * stride + x;
-                for k in 0..3 {
-                    input[k * plane + i] = bgr[k] / 127.5 - 1.;
+        let mut put = |i: usize, bgr: [f32; 3]| {
+            for k in 0..3 {
+                input[k * plane + i] = bgr[k] / 127.5 - 1.;
+            }
+        };
+        let xs = (0..w).map(|x| (x as f32 + 0.5) * dx - strip.width / 2.);
+        let ys = (0..HEIGHT).map(|y| (y as f32 + 0.5) * dy - strip.height / 2.);
+        if strip.sin == 0. {
+            sample_grid(
+                picture,
+                xs.map(|u| strip.x + u),
+                ys.map(|v| strip.y + v),
+                stride,
+                put,
+            );
+        } else {
+            for (y, v) in ys.enumerate() {
+                for (x, u) in xs.clone().enumerate() {
+                    let (px, py) = strip.project(u, v);
+                    put(y * stride + x, sample(picture, px, py));
                 }
             }
         }
