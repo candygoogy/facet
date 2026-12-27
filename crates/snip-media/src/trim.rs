@@ -291,7 +291,11 @@ fn read_moov<R: Read + Seek>(r: &mut R, len: u64) -> Option<Moov> {
         return None;
     }
     let mut moov = vec![0u8; (moov_end - moov_body) as usize];
-    r.seek(SeekFrom::Start(moov_body)).ok()?;
+    // Facet appends the index last. When its header was the last one
+    // scanned, the reader is already at the start of its body.
+    if moov_end != pos {
+        r.seek(SeekFrom::Start(moov_body)).ok()?;
+    }
     r.read_exact(&mut moov).ok()?;
     Some(Moov::Plain(moov))
 }
@@ -1809,6 +1813,37 @@ mod tests {
         for limit in [start - 1, start + 7, start + 15, start + 23] {
             assert_eq!(read_box_header(&mut header.as_slice(), start, limit), None);
         }
+    }
+
+    #[test]
+    fn only_a_box_after_the_index_requires_seeking_back_to_it() {
+        struct Input(Cursor<Vec<u8>>, usize);
+        impl Read for Input {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.read(buf)
+            }
+        }
+        impl Seek for Input {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.1 += 1;
+                self.0.seek(pos)
+            }
+        }
+
+        let mut bytes = mp4_box(b"ftyp", b"isom");
+        bytes.extend(mp4_box(b"moov", &[1, 2, 3]));
+        let check = |bytes: Vec<u8>, seeks| {
+            let len = bytes.len() as u64;
+            let mut reader = Input(Cursor::new(bytes), 0);
+            assert!(matches!(
+                read_moov(&mut reader, len),
+                Some(Moov::Plain(body)) if body == [1, 2, 3]
+            ));
+            assert_eq!(reader.1, seeks);
+        };
+        check(bytes.clone(), 2);
+        bytes.extend(mp4_box(b"free", &[4, 5]));
+        check(bytes, 4);
     }
 
     #[test]
