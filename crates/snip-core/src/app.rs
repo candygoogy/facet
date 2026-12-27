@@ -119,7 +119,7 @@ use crate::tray_menu::TrayMenuWindow;
 use crate::vblank_guard;
 use crate::video_helper::VideoLauncher;
 use crate::warm::{self, DropReason, Warm};
-use crate::watch::SettingsWatcher;
+use crate::watch::{Seen, SettingsWatcher};
 use crate::window_copy::WindowCopyWatch;
 
 /// The longest wait for a display to take an animation frame; past it the frame is painted
@@ -680,8 +680,10 @@ impl SettingsFound {
 impl SettingsReloader {
     /// Waits for pending Core writes (in steps of [`SETTINGS_FLUSH_WAIT`]), then reads and parses
     /// `settings.toml` with retries on transient I/O errors. The look tells Core's UI thread
-    /// whether a later `write_setting` or a later look overtook it; `None` when stopped.
-    pub(crate) fn load(&self, stop: Option<&AtomicBool>) -> Option<SettingsLook> {
+    /// whether a later `write_setting` or a later look overtook it. A watcher skips a
+    /// read when stopped or when only a neighbouring file changed.
+    fn load(&self, mut watching: Option<(&AtomicBool, &mut Seen)>) -> Option<SettingsLook> {
+        let stop = watching.as_ref().map(|(stop, _)| *stop);
         let mut gen_tries = 0u8;
         let mut io_retries = 0u8;
         loop {
@@ -690,21 +692,20 @@ impl SettingsReloader {
             }
             let write_gen = self.write_gen.load(Ordering::Acquire);
             let order = self.looks.fetch_add(1, Ordering::AcqRel);
-            let look = |found| {
-                Some(SettingsLook {
-                    write_gen,
-                    order,
-                    found,
-                })
-            };
             // A slow disk holds the reload back, never drops it: it waits on, looking
             // at `stop` (Core's exit) between waits.
             if !self.flusher.flush_within(SETTINGS_FLUSH_WAIT) {
                 warn!("settings: still waiting for pending writes before reload");
                 continue;
             }
-            match std::fs::read_to_string(&self.path) {
-                Ok(text) => match snip_settings::read(&text) {
+            let read = std::fs::read_to_string(&self.path);
+            if let Some((_, seen)) = &mut watching
+                && seen.unchanged(order, &read)
+            {
+                return None;
+            }
+            let found = match &read {
+                Ok(text) => match snip_settings::read(text) {
                     Ok(reading) => {
                         if self.write_gen.load(Ordering::Acquire) != write_gen
                             && gen_tries < SETTINGS_GEN_RETRIES
@@ -712,14 +713,14 @@ impl SettingsReloader {
                             gen_tries += 1;
                             continue;
                         }
-                        return look(SettingsFound::Good(Box::new(reading)));
+                        SettingsFound::Good(Box::new(reading))
                     }
                     Err(e) => {
                         warn!(
                             problem = settings_problem(&e),
                             "settings: the last good settings stay"
                         );
-                        return look(SettingsFound::Failed);
+                        SettingsFound::Failed
                     }
                 },
                 Err(e) => {
@@ -732,9 +733,17 @@ impl SettingsReloader {
                         std::thread::sleep(SETTINGS_RETRY_GAP);
                         continue;
                     }
-                    return look(SettingsFound::error(&e));
+                    SettingsFound::error(e)
                 }
+            };
+            if let Some((_, seen)) = watching {
+                seen.remember(order, read);
             }
+            return Some(SettingsLook {
+                write_gen,
+                order,
+                found,
+            });
         }
     }
 }
@@ -2812,8 +2821,8 @@ impl App {
                 write_gen: Arc::clone(&settings_write_gen),
                 looks: Arc::clone(&settings_looks),
             };
-            SettingsWatcher::start(&settings_path, move |stop| {
-                if let Some(look) = reloader.load(Some(stop))
+            SettingsWatcher::start(&settings_path, move |stop, seen| {
+                if let Some(look) = reloader.load(Some((stop, seen)))
                     && !stop.load(Ordering::Acquire)
                 {
                     mb.send(Event::SettingsLoaded(look));
@@ -15726,6 +15735,53 @@ enabled = false
         dir
     }
 
+    #[test]
+    fn a_return_to_the_notified_file_after_the_flush_counts() {
+        let dir = scratch_dir("watch-flush");
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, "").unwrap();
+        let (mut seen, _) = Seen::at_start(&path);
+        let writer = snip_settings::Writer::start(path.clone(), || ());
+        let reloader = SettingsReloader {
+            path: path.clone(),
+            flusher: writer.flusher(),
+            write_gen: Arc::default(),
+            looks: Arc::new(AtomicU64::new(1)),
+        };
+        let stop = AtomicBool::new(false);
+        let paused = |look: Option<SettingsLook>| {
+            let SettingsFound::Good(read) = look.expect("a new reading").found else {
+                panic!("expected valid settings");
+            };
+            read.settings.general.paused
+        };
+        let a = "[general]\npaused = false\n";
+        std::fs::write(&path, a).unwrap();
+        // The folder changed with A on disk. A queued write makes B before the read.
+        writer.write(
+            snip_settings::Edit::Set {
+                section: "general",
+                key: "paused",
+                value: "true".into(),
+            },
+            |s| s.general.paused,
+        );
+        let mut changed = || reloader.load(Some((&stop, &mut seen)));
+        assert!(paused(changed()));
+        std::fs::write(&path, a).unwrap();
+        assert!(!paused(changed()), "the watcher must remember B");
+        assert!(changed().is_none(), "a neighbouring file stays quiet");
+
+        // The pipe can also read B between notifications, without going through Seen.
+        std::fs::write(&path, "[general]\npaused = true\n").unwrap();
+        assert!(paused(reloader.load(None)));
+        std::fs::write(&path, a).unwrap();
+        assert!(!paused(changed()));
+        assert!(changed().is_none());
+        drop(writer);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// `SettingsReloader::load` flushes pending Core writes and parses the resulting file off
     /// the UI thread, and aborts immediately when the watcher's stop flag is set.
     #[test]
@@ -15743,8 +15799,9 @@ enabled = false
         };
 
         let stopped = AtomicBool::new(true);
+        let (mut seen, _) = Seen::at_start(&path);
         assert!(
-            reloader.load(Some(&stopped)).is_none(),
+            reloader.load(Some((&stopped, &mut seen))).is_none(),
             "stop flag must abort before flushing or reading"
         );
 

@@ -2,8 +2,8 @@
 //! of its folder, so an editor's several writes give one re-read. What happens to the other
 //! files there, such as the writer's own temporary, is not reported.
 
-use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::io::{self, ErrorKind};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
@@ -21,37 +21,45 @@ use windows::core::PCWSTR;
 const SETTLE: Duration = Duration::from_millis(100);
 
 /// The settings file as last seen: what it holds, or why that could not be read.
-struct Seen {
-    file: PathBuf,
-    holds: Result<Vec<u8>, ErrorKind>,
+pub(crate) struct Seen {
+    order: u64,
+    holds: Result<String, ErrorKind>,
 }
 
 impl Seen {
-    fn new(file: &Path) -> Seen {
-        Seen {
-            file: file.to_path_buf(),
-            holds: std::fs::read(file).map_err(|e| e.kind()),
-        }
-    }
-
     /// Once the notification is armed, parse exactly the bytes the watcher remembers.
-    fn at_start(file: &Path) -> (Self, Option<snip_settings::Reading>) {
-        let seen = Self::new(file);
+    pub(crate) fn at_start(file: &Path) -> (Self, Option<snip_settings::Reading>) {
+        let seen = Self {
+            order: 0,
+            holds: std::fs::read_to_string(file).map_err(|e| e.kind()),
+        };
         let read = seen
             .holds
             .as_deref()
             .ok()
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
             .and_then(|text| snip_settings::read(text).ok());
         (seen, read)
     }
 
-    /// Whether the file holds something else than at the last look; one that is there and
-    /// cannot be read may.
-    fn changed(&mut self) -> bool {
-        let now = std::fs::read(&self.file).map_err(|e| e.kind());
-        let before = std::mem::replace(&mut self.holds, now);
-        before != self.holds || !matches!(self.holds, Ok(_) | Err(ErrorKind::NotFound))
+    /// Only skip consecutive identical looks. A pipe request or retry in between may
+    /// have applied a different file, even if this one is back to the same bytes.
+    pub(crate) fn unchanged(&mut self, order: u64, read: &io::Result<String>) -> bool {
+        let same = match (&self.holds, read) {
+            (Ok(before), Ok(now)) => before == now,
+            (Err(ErrorKind::NotFound), Err(e)) => e.kind() == ErrorKind::NotFound,
+            _ => false,
+        };
+        if same && self.order.wrapping_add(1) == order {
+            self.order = order;
+            return true;
+        }
+        false
+    }
+
+    /// Commit only the read the reloader returns, never a discarded retry.
+    pub(crate) fn remember(&mut self, order: u64, read: io::Result<String>) {
+        self.order = order;
+        self.holds = read.map_err(|e| e.kind());
     }
 }
 
@@ -65,13 +73,12 @@ pub struct SettingsWatcher {
 }
 
 impl SettingsWatcher {
-    /// Starts watching `file`. `on_change` runs on the watching thread once it has changed
-    /// and its folder has been quiet for 100 ms, receiving a flag that turns `true` as soon
-    /// as the watcher is being dropped. Also returns the first reading after the folder
-    /// is watched. `None` when the folder cannot be watched.
+    /// Starts watching `file`. After 100 ms of quiet in its folder, `on_change` checks
+    /// the file after flushing writes. The flag turns true when the watcher is dropped.
+    /// Also returns the first reading after registration. None if registration failed.
     pub fn start(
         file: &Path,
-        on_change: impl Fn(&AtomicBool) + Send + 'static,
+        on_change: impl Fn(&AtomicBool, &mut Seen) + Send + 'static,
     ) -> Option<(SettingsWatcher, Option<snip_settings::Reading>)> {
         let name: Vec<u16> = file
             .parent()?
@@ -109,9 +116,7 @@ impl SettingsWatcher {
             .spawn(move || {
                 let (change, stop) = (HANDLE(change_n as *mut _), HANDLE(stop_n as *mut _));
                 watch(change, stop, &thread_stopping, &mut || {
-                    if seen.changed() {
-                        on_change(&thread_stopping);
-                    }
+                    on_change(&thread_stopping, &mut seen);
                 });
                 // SAFETY: the notification handle is this thread's alone from here.
                 let _ = unsafe { FindCloseChangeNotification(change) };
@@ -197,6 +202,7 @@ impl Offset for windows::Win32::Foundation::WAIT_EVENT {
 mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
+    use std::path::PathBuf;
 
     const A: &str = "[general]\npaused = false\n";
     const B: &str = "[general]\npaused = true\n";
@@ -217,7 +223,7 @@ mod tests {
         let (mut seen, read) = Seen::at_start(&file);
         assert!(read.unwrap().settings.general.paused);
         std::fs::write(&file, A).unwrap();
-        let changed = seen.changed();
+        let changed = !seen.unchanged(1, &std::fs::read_to_string(&file));
         std::fs::remove_file(file).unwrap();
         assert!(changed, "Core parsed B but the watcher still remembers A");
     }
@@ -233,11 +239,20 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("scratch folder");
         let (file, tmp) = (dir.join("settings.toml"), dir.join("settings.toml.1-0.tmp"));
         std::fs::write(&file, "a").expect("seed");
-        let mut seen = Seen::new(&file);
+        let (mut seen, _) = Seen::at_start(&file);
+        let mut changed = || {
+            let read = std::fs::read_to_string(&file);
+            let order = seen.order + 1;
+            let different = !seen.unchanged(order, &read);
+            if different {
+                seen.remember(order, read);
+            }
+            different
+        };
         std::fs::write(&tmp, "ab").expect("temporary");
-        assert!(!seen.changed());
+        assert!(!changed());
         std::fs::rename(&tmp, &file).expect("replaced");
-        assert!(seen.changed() && !seen.changed());
+        assert!(changed() && !changed());
         // As long as the old one, and as old: a copy put back does that.
         let written = std::fs::metadata(&file).and_then(|m| m.modified());
         std::fs::write(&tmp, "cd").expect("temporary");
@@ -246,18 +261,18 @@ mod tests {
             .and_then(|f| f.set_modified(written?))
             .expect("the old time");
         std::fs::rename(&tmp, &file).expect("replaced");
-        assert!(seen.changed() && !seen.changed());
+        assert!(changed() && !changed());
         // One that cannot be read may say anything, and so may the next that can.
         let held = std::fs::OpenOptions::new()
             .read(true)
             .share_mode(0)
             .open(&file)
             .expect("held");
-        assert!(seen.changed() && seen.changed());
+        assert!(changed() && changed());
         drop(held);
-        assert!(seen.changed() && !seen.changed());
+        assert!(changed() && !changed());
         std::fs::remove_file(&file).expect("removed");
-        assert!(seen.changed() && !seen.changed());
+        assert!(changed() && !changed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
