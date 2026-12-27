@@ -78,12 +78,12 @@ pub struct WarmDuplication {
 }
 
 impl WarmDuplication {
-    /// Makes a session for every monitor of `layout` driven by `device`'s adapter, acquiring
-    /// no frame. Monitors whose session cannot be made are left out; the freeze makes theirs
-    /// as before. Call it on the thread that freezes with `device`.
+    /// Makes a session for each upright monitor on this adapter, acquiring no frame.
+    /// The freeze still tries every monitor, including those rotated or unavailable now.
+    /// Call it on the thread that freezes with `device`.
     pub fn make(device: &ID3D11Device, layout: &Layout) -> WarmDuplication {
         let started = Instant::now();
-        let outputs = adapter_outputs(device);
+        let outputs = adapter_outputs(device, true);
         let mut sessions = WarmSet::default();
         for m in layout.monitors() {
             let Ok(screen) = screen_of(m.bounds) else {

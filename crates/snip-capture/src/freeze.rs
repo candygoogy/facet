@@ -38,7 +38,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION,
     DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
@@ -796,7 +796,7 @@ fn freeze_methods(
     let find_output = |outputs: &mut Option<Vec<(HMONITOR, IDXGIOutput)>>,
                        handle: HMONITOR|
      -> Option<IDXGIOutput> {
-        let list = outputs.get_or_insert_with(|| adapter_outputs(device));
+        let list = outputs.get_or_insert_with(|| adapter_outputs(device, false));
         list.iter()
             .find(|(h, _)| *h == handle)
             .map(|(_, o)| o.clone())
@@ -1198,8 +1198,20 @@ pub(crate) fn screen_of(bounds: Rect) -> Result<Screen, CaptureError> {
     })
 }
 
-/// The outputs (monitors) of the adapter `device` was created on.
-pub(crate) fn adapter_outputs(device: &ID3D11Device) -> Vec<(HMONITOR, IDXGIOutput)> {
+/// Desktop Duplication supplies unrotated pixels. Only these orientations can use them as-is.
+fn upright(rotation: DXGI_MODE_ROTATION) -> bool {
+    matches!(
+        rotation,
+        DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
+    )
+}
+
+/// The outputs of `device`'s adapter. Only skip rotated outputs while warming.
+/// At capture time a mode may have changed, so try every output and check the session.
+pub(crate) fn adapter_outputs(
+    device: &ID3D11Device,
+    warming: bool,
+) -> Vec<(HMONITOR, IDXGIOutput)> {
     let Ok(dxgi) = device.cast::<IDXGIDevice>() else {
         return Vec::new();
     };
@@ -1213,7 +1225,7 @@ pub(crate) fn adapter_outputs(device: &ID3D11Device) -> Vec<(HMONITOR, IDXGIOutp
         .filter_map(|output| {
             // SAFETY: a plain getter on a valid output.
             let desc = unsafe { output.GetDesc() }.ok()?;
-            Some((desc.Monitor, output))
+            (!warming || upright(desc.Rotation)).then_some((desc.Monitor, output))
         })
         .collect()
 }
@@ -1268,7 +1280,7 @@ fn first_frame(
     let started = Instant::now();
     // SAFETY: a plain getter on a valid session.
     let rotation = unsafe { session.GetDesc() }.Rotation;
-    if rotation != DXGI_MODE_ROTATION_IDENTITY && rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
+    if !upright(rotation) {
         // The frame would arrive unrotated; the next method delivers it upright.
         return Err(CaptureError::Unsupported);
     }
@@ -2585,6 +2597,19 @@ mod tests {
     fn methods_keep_the_given_order_without_repeats() {
         assert_eq!(methods_for(&Method::ALL, true).as_slice(), &[D, G, S]);
         assert_eq!(methods_for(&[S, G, S, G], true).as_slice(), &[S, G]);
+    }
+
+    #[test]
+    fn only_upright_outputs_can_use_a_duplication_frame_as_is() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
+        };
+
+        assert!(upright(DXGI_MODE_ROTATION_UNSPECIFIED));
+        assert!(upright(DXGI_MODE_ROTATION_IDENTITY));
+        assert!(!upright(DXGI_MODE_ROTATION_ROTATE90));
+        assert!(!upright(DXGI_MODE_ROTATION_ROTATE180));
+        assert!(!upright(DXGI_MODE_ROTATION_ROTATE270));
     }
 
     #[test]
