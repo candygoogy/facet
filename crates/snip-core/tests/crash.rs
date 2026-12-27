@@ -315,16 +315,25 @@ fn a_hung_window_thread_leads_to_one_new_process() {
     one_new_process_after("hang");
 }
 
-#[test]
-fn slow_window_thread_replies_do_not_restart_core() {
-    let mut f = Family::new("slow");
+fn normal_exit_after(kind: &str, seconds: u64) {
+    let mut f = Family::new(kind);
     let since = Instant::now();
-    f.start(&["--crash-test", "slow"], None);
+    f.start(&["--crash-test", kind], None);
     assert!(f.watch(Duration::from_secs(35), |f| !f.seen[0].running()));
-    assert!(since.elapsed() >= Duration::from_secs(16));
+    assert!(since.elapsed() >= Duration::from_secs(seconds));
     assert!(f.seen[0].child.as_mut().unwrap().wait().unwrap().success());
     assert_eq!(f.crash_records(), (0, 0), "{}", f.panic_log());
     assert_eq!(f.seen.len(), 1);
+}
+
+#[test]
+fn slow_window_thread_replies_do_not_restart_core() {
+    normal_exit_after("slow", 16);
+}
+
+#[test]
+fn a_nested_loop_answering_sent_messages_keeps_core_alive() {
+    normal_exit_after("modal", 18);
 }
 
 #[test]

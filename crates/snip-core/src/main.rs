@@ -758,9 +758,13 @@ fn message(text: &str) {
 /// inherit `SNIP_CRASH_TEST` but never the command line. Only for `tests\crash.rs`.
 #[cfg(feature = "crash-test")]
 mod crash_test {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows::Win32::System::Diagnostics::Debug::RaiseException;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx, PM_QS_SENDMESSAGE, PeekMessageW,
+        QS_SENDMESSAGE,
+    };
 
     const ARG: &str = "--crash-test";
     const VAR: &str = "SNIP_CRASH_TEST";
@@ -776,6 +780,7 @@ mod crash_test {
         Exception,
         Hang,
         Slow,
+        Modal,
     }
 
     /// Takes `--crash-test <kind>` off the front of `args`, or else reads
@@ -785,7 +790,7 @@ mod crash_test {
             let kind = args
                 .get(1)
                 .and_then(|k| parse(k))
-                .ok_or_else(|| format!("{ARG} takes panic, exception, hang or slow"))?;
+                .ok_or_else(|| format!("{ARG} takes panic, exception, hang, slow or modal"))?;
             args.drain(..2);
             return Ok(Some(kind));
         }
@@ -798,6 +803,7 @@ mod crash_test {
             "exception" => Some(Kind::Exception),
             "hang" => Some(Kind::Hang),
             "slow" => Some(Kind::Slow),
+            "modal" => Some(Kind::Modal),
             _ => None,
         }
     }
@@ -837,6 +843,28 @@ mod crash_test {
                     }
                 }
                 let _ = app.call(|app| app.on_command(super::Command::Quit));
+            }
+            Kind::Modal => {
+                let _ = app.call(|app| {
+                    // Like a native dialog, answer sent messages for longer than the hang
+                    // limit without returning to Core's outer loop. Never show a window.
+                    let start = Instant::now();
+                    let mut msg = MSG::default();
+                    while let Some(left) = Duration::from_secs(18).checked_sub(start.elapsed()) {
+                        let ms = left.as_millis().max(1) as u32;
+                        // SAFETY: this thread's queue, no handles, a live output buffer.
+                        unsafe {
+                            let _ = MsgWaitForMultipleObjectsEx(
+                                None,
+                                ms,
+                                QS_SENDMESSAGE,
+                                MWMO_INPUTAVAILABLE,
+                            );
+                            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_QS_SENDMESSAGE);
+                        }
+                    }
+                    app.on_command(super::Command::Quit);
+                });
             }
         }
     }
