@@ -352,19 +352,34 @@ impl Top {
     }
 }
 
+const HEADER_WINDOW: usize = 4096;
+
 /// The top-level boxes of the file; refused when a box is unknown or the boxes do not fill
 /// the file exactly.
 fn scan(f: &File, len: u64) -> Result<Vec<Top>, InPlace> {
     let mut out = Vec::new();
     let mut pos = 0u64;
+    // A recorder fragment usually has a short moof immediately followed
+    // by mdat. Keep nearby headers from one read, skipping large payloads.
+    let mut window = [0; HEADER_WINDOW];
+    let mut unread: &[u8] = &[];
     while pos < len {
         if len - pos < 8 {
             return refuse("bytes after the last box");
         }
-        let mut h = [0u8; 16];
         let n = (len - pos).min(16) as usize;
-        read_exact_at(f, &mut h[..n], pos)
-            .map_err(|e| InPlace::Refused(format!("cannot read: {e}")))?;
+        if unread.len() < n {
+            let mut take = (len - pos).min(window.len() as u64) as usize;
+            read_exact_at(f, &mut window[..take], pos)
+                .or_else(|_| {
+                    // Only the header itself must be readable.
+                    take = n;
+                    read_exact_at(f, &mut window[..take], pos)
+                })
+                .map_err(|e| InPlace::Refused(format!("cannot read: {e}")))?;
+            unread = &window[..take];
+        }
+        let h = &unread[..n];
         let kind = [h[4], h[5], h[6], h[7]];
         let (size, header) = match u32::from_be_bytes([h[0], h[1], h[2], h[3]]) {
             0 => return refuse("a box that runs to the end of the file"),
@@ -393,6 +408,8 @@ fn scan(f: &File, len: u64) -> Result<Vec<Top>, InPlace> {
             body: pos + header,
             end: pos + size,
         });
+        let consumed = size.min(unread.len() as u64) as usize;
+        unread = &unread[consumed..];
         pos += size;
     }
     Ok(out)
@@ -1607,21 +1624,46 @@ mod tests {
         }
     }
 
-    #[test]
-    fn finish_in_place_checks_idr_inside_and_outside_moof_peek() {
+    fn clip_path(name: &str) -> (std::path::PathBuf, impl Drop) {
         let dir = Path::new(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../../target/tmp/snip-video"
         ));
         std::fs::create_dir_all(dir).unwrap();
-        let path = dir.join(format!("finish-idr-peek-{}.mp4", std::process::id()));
+        let path = dir.join(format!("finish-{name}-{}.mp4", std::process::id()));
         struct Gone(std::path::PathBuf);
         impl Drop for Gone {
             fn drop(&mut self) {
                 let _ = std::fs::remove_file(&self.0);
             }
         }
-        let _gone = Gone(path.clone());
+        (path.clone(), Gone(path))
+    }
+
+    #[test]
+    fn scan_refills_at_a_split_extended_header_and_rejects_a_short_one() {
+        let (path, _cleanup) = clip_path("split-header");
+        // A 64-bit mdat header with just the first eight bytes in the window.
+        let mut bytes = Vec::new();
+        let free = open(&mut bytes, b"free");
+        bytes.resize(HEADER_WINDOW - 8, 0);
+        close(&mut bytes, free).unwrap();
+        put32(&mut bytes, 1);
+        bytes.extend_from_slice(b"mdat");
+        bytes.extend_from_slice(&16u64.to_be_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+        let file = File::open(&path).unwrap();
+        let len = bytes.len() as u64;
+        let boxes = scan(&file, len).unwrap();
+        assert_eq!(boxes.len(), 2);
+        assert_eq!(boxes[1].body, len);
+        assert_eq!(boxes[1].end, len);
+        assert!(matches!(scan(&file, len - 1), Err(InPlace::Refused(_))));
+    }
+
+    #[test]
+    fn finish_in_place_checks_idr_inside_and_outside_moof_peek() {
+        let (path, _cleanup) = clip_path("idr-peek");
 
         // Build a minimal valid fragmented MP4 with ftyp, pdin, moov (1 video track, avc1,
         // 4-byte NAL lengths), and 2 fragments:
