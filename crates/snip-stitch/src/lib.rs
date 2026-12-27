@@ -831,6 +831,19 @@ impl Stitcher {
                 // view fits where it says.
                 astray = matches!(place, Some(Place::Found(_)));
                 if d != reported {
+                    // A translucent or repeating backdrop can make a neighbouring
+                    // row look brighter even on a settled page. When we correct
+                    // a report, require unique matching detail or flag the result.
+                    if grown.abs() <= 2 && (d - reported).abs() <= 2 {
+                        let votes = self.votes(old, &new, &self.mute(&[]));
+                        let support = |by: i64| {
+                            votes
+                                .get((by + self.height as i64) as usize)
+                                .copied()
+                                .unwrap_or(0)
+                        };
+                        unproven |= support(d) < ENOUGH || support(d) <= support(reported);
+                    }
                     if (d - reported).abs() > 2 {
                         // The report's parts need not be where this frame shows them, but for
                         // those that stay in their place.
