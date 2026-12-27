@@ -607,7 +607,7 @@
   let positions, raises, dip, glide, lastFine = -Infinity;
   let scene, pending = false, lost = false, frame, lastTime, active = -1;
   let start, end, distance, target = 0, progress = 0, velocity = 0;
-  let offscreen = false, place = 0, keys, trace, marked = -1, wrap = 0, way = 1;
+  let offscreen = false, place = 0, jump = null, keys, trace, marked = -1, wrap = 0, way = 1;
 
   // One line marks the current step. It unwinds from the old number, runs along the bottom
   // to the new one and wraps round it, always as long as one outline.
@@ -829,7 +829,10 @@
     positions = stops.map(t => start + distance*(scrollAt(t)/scrollLength));
     for(const [i,mark] of [...story.querySelectorAll('.mark')].entries())
       mark.style.top=(positions[i+1]-start+offset)+'px';
-    if (place > 0 && before !== [start,distance].join()) {
+    const moved = before !== [start,distance].join();
+    // A jump under way ends at its step, not where the change caught it.
+    if (moved && jump) jump.scrollIntoView({behavior:'instant'});
+    else if (moved && place > 0) {
       cancelGlide();
       scrollTo({top:reduced.matches ? start : start + Math.min(1,place)*distance +
         Math.max(0,place-1)*stage.offsetHeight,behavior:'instant'});
@@ -899,6 +902,13 @@
   header.addEventListener('wheel',wheel,{passive:false});
   for (const type of ['pointerdown','keydown','click','resize'])
     addEventListener(type,cancelGlide);
+  for (const link of [...steps,next]) link.addEventListener('click',() => {
+    const to = document.querySelector(link.hash);
+    jump = to;
+    setTimeout(() => { if (jump === to) jump = null; },1500);
+  });
+  for (const type of ['scrollend','wheel','pointerdown','keydown'])
+    addEventListener(type,() => { jump = null; },{passive:true});
   addEventListener('scroll',scroll,{passive:true});
   addEventListener('resize',measure);
   const sizes = new ResizeObserver(measure);

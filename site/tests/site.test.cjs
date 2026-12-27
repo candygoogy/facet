@@ -399,6 +399,29 @@ test('the step line turns back from where it is', async t => {
   assert.ok(jumps.every(jump => jump < 2),'jumps ' + jumps);
 });
 
+test('a jump to a step arrives when the layout changes on the way', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:1440,height:900}});
+  await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+  await page.goto(file('index.html'));
+  await page.locator('.steps [href="#copied"]').press('Enter');
+  await page.waitForFunction(() => scrollY > 50);
+  assert.ok(await page.evaluate(() => {
+    const story = document.querySelector('.story');
+    story.style.height = story.offsetHeight + 40 + 'px';
+    return document.querySelector('#copied').getBoundingClientRect().top;
+  }) > 1000,'still on the way');
+  await page.waitForFunction(() => Math.abs(document.querySelector('#copied').getBoundingClientRect().top) < 1,null,{timeout:5000});
+  // Arrived, the reader's own place counts again.
+  await page.waitForTimeout(300);
+  await page.evaluate(() => scrollBy({top:-900,behavior:'instant'}));
+  await page.waitForTimeout(100);
+  await page.evaluate(() => { document.querySelector('.story').style.height = ''; });
+  await page.waitForTimeout(300);
+  assert.ok(await page.evaluate(() => document.querySelector('#copied').getBoundingClientRect().top) > 600);
+});
+
 test('the intro keeps its step when the layout changes', async t => {
   const browser = await chromium.launch();
   t.after(() => browser.close());
