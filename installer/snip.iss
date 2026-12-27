@@ -345,10 +345,11 @@ begin
     if not HandElevated() and not StopUpdater() then
       Exit;
     { Core would close a picture that is not saved, or end a recording, without asking.
-      Every other answer, such as none from a hung Core, goes on as before. }
-    if CheckForMutexes('{#CoreMutex}') and (RunUpdater('prepare') = 2) then
+      2: it did not agree to close, also when a dialog such as Save As keeps it busy. }
+    if CheckForMutexes('{#CoreMutex}') and (RunUpdater('prepare') = 2)
+      and not WaitForExit('{#CoreMutex}') then
     begin
-      Result := 'Facet has a picture that is not saved, or a recording is running. Save the picture or stop the recording, then try again.';
+      Result := 'Facet is still in use. Save or close your pictures and pins, stop any recording, then try again.';
       Exit;
     end;
     QuitCore();

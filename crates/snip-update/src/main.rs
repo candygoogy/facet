@@ -354,10 +354,10 @@ fn execute() -> Result<()> {
         }
         // Only Setup, after it has started, requests an atomic safe quit.
         ["prepare"] => {
-            return match install::permission(true)? {
-                Permission::Ready => Ok(()),
-                // Setup tells this from a Core that doesn't answer by the exit code.
-                Permission::Recording | Permission::Picture => Err(Failure::Busy),
+            return match install::permission(true) {
+                Ok(Permission::Ready) => Ok(()),
+                // Setup leaves Facet alone at this one exit code.
+                _ => Err(Failure::Busy),
             };
         }
         _ => return Err(Failure::InvalidRelease),

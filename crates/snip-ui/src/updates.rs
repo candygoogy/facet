@@ -859,7 +859,12 @@ impl Updates {
         // Cancelled, unless it was done first.
         let done = matches!(
             end.as_ref().map(|saved| &saved.state),
-            Some(State::Ready { .. } | State::Installing { .. } | State::UpToDate { .. })
+            Some(
+                State::Available { .. }
+                    | State::Ready { .. }
+                    | State::Installing { .. }
+                    | State::UpToDate { .. }
+            )
         );
         let end = if cancel && !done {
             Some(Snapshot::from(State::Cancelled))

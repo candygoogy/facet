@@ -701,23 +701,33 @@ fn a_new_version_downloads_and_installs_by_the_bar(cx: &mut TestAppContext) {
 /// The once-a-day look runs unseen, so a click must not get lost behind it.
 #[gpui::test]
 fn a_click_stops_the_daily_look_and_goes_ahead(cx: &mut TestAppContext) {
-    let (updater, _dir, path) = world(cx, "daily-click", Some("on"));
-    {
-        let mut s = updater.get();
-        s.checked = Some(TODAY - DAY);
-        s.last = Some(ready());
+    let newer = State::Available {
+        version: "99.7.2".into(),
+        size: 22 * MB,
+    };
+    for (tag, code, end, then) in [
+        ("stopped", 3, ready(), vec!["daily", "install 99.7.1"]),
+        // It found a newer one just before it stopped: the click was for the other.
+        ("found", 0, newer, vec!["daily"]),
+    ] {
+        let (updater, _dir, path) = world(cx, &format!("daily-click-{tag}"), Some("on"));
+        {
+            let mut s = updater.get();
+            s.checked = Some(TODAY - DAY);
+            s.last = Some(ready());
+        }
+        let (_, cx) = open_home(cx, &path, READY);
+        pass(cx, updates::QUIET + MOMENT);
+        updater.says(State::Checking);
+        pass(cx, MOMENT);
+        click(cx, home::BAR_FIRST_SELECTOR);
+        pass(cx, MOMENT);
+        assert!(updater.get().cancels > 0, "{tag}");
+        assert_eq!(updater.started(), ["daily"], "{tag}: one job at a time");
+        updater.ends(code, Some(end));
+        pass(cx, MOMENT);
+        assert_eq!(updater.started(), then, "{tag}");
     }
-    let (_, cx) = open_home(cx, &path, READY);
-    pass(cx, updates::QUIET + MOMENT);
-    updater.says(State::Checking);
-    pass(cx, MOMENT);
-    click(cx, home::BAR_FIRST_SELECTOR);
-    pass(cx, MOMENT);
-    assert!(updater.get().cancels > 0);
-    assert_eq!(updater.started(), ["daily"], "one job at a time");
-    updater.ends(3, Some(ready()));
-    pass(cx, MOMENT);
-    assert_eq!(updater.started(), ["daily", "install 99.7.1"]);
 }
 
 /// Home closed and opened again while an installation waits still offers Cancel.
