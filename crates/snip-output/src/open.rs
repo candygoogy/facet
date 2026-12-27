@@ -9,12 +9,13 @@
 
 use std::fs::File;
 use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
 
 use snip_geometry::{Bitmap, Size};
 use tracing::warn;
-use windows::Win32::Foundation::WINCODEC_ERR_COMPONENTNOTFOUND;
+use windows::Win32::Foundation::{GENERIC_READ, HANDLE, WINCODEC_ERR_COMPONENTNOTFOUND};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatJpeg,
     GUID_ContainerFormatPng, GUID_ContainerFormatWebp, GUID_WICPixelFormat32bppBGRA,
@@ -25,10 +26,14 @@ use windows::Win32::Graphics::Imaging::{
     WICColorContextExifColorSpace, WICColorContextProfile, WICConvertBitmapSource,
     WICDecodeMetadataCacheOnDemand,
 };
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_TYPE_DISK, GetFileType, OPEN_EXISTING, SECURITY_ANONYMOUS, SECURITY_SQOS_PRESENT,
+};
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance};
 use windows::Win32::System::Variant::{VT_I2, VT_I4, VT_UI1, VT_UI2, VT_UI4};
-use windows::core::{Interface, w};
+use windows::core::{Interface, PCWSTR, w};
 
 use crate::com::Com;
 use crate::encode::MAX_DECODED_BYTES;
@@ -116,16 +121,125 @@ struct HeaderInfo {
 /// dimensions before decoding, decodes with WIC (honouring EXIF orientation, transparency
 /// and embedded ICC colour profiles), and releases all handles before returning.
 pub fn open_picture(path: &Path) -> Result<Bitmap, OpenError> {
+    if is_device_or_reserved_path(path) {
+        return Err(OpenError::Broken);
+    }
     if !supported_extension(path) {
         return Err(OpenError::UnsupportedKind);
     }
-    let file = File::open(path).map_err(|_| OpenError::Broken)?;
+    let file = open_real_file(path)?;
     open_picture_handle(file)
+}
+
+/// Returns true for Windows device paths (`\\.\...`, non-disk `\\?\...`), reserved DOS
+/// device/console names (`CON`, `NUL`, `AUX`, `PRN`, `COM1`..`COM9`, `LPT1`..`LPT9`,
+/// `CONIN$`, `CONOUT$`), or paths containing interior NUL bytes. Allows normal local paths,
+/// `\\?\<drive>:\...`, and UNC network paths (`\\server\share\...`, `\\?\UNC\...`).
+fn is_device_or_reserved_path(path: &Path) -> bool {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return true;
+    }
+    let s = path.to_string_lossy();
+    let bytes = s.as_bytes();
+    if bytes.len() >= 4
+        && (bytes[0] == b'\\' || bytes[0] == b'/')
+        && (bytes[1] == b'\\' || bytes[1] == b'/')
+        && (bytes[3] == b'\\' || bytes[3] == b'/')
+    {
+        if bytes[2] == b'.' {
+            return true;
+        }
+        if bytes[2] == b'?' {
+            let rest = &s[4..];
+            let rb = rest.as_bytes();
+            let is_drive = rb.len() >= 3
+                && rb[0].is_ascii_alphabetic()
+                && rb[1] == b':'
+                && (rb[2] == b'\\' || rb[2] == b'/');
+            let is_unc = rest.len() >= 4
+                && rest[..3].eq_ignore_ascii_case("UNC")
+                && (rb[3] == b'\\' || rb[3] == b'/');
+            if !is_drive && !is_unc {
+                return true;
+            }
+        }
+    }
+    if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+        let base = file_name
+            .split('.')
+            .next()
+            .unwrap_or(file_name)
+            .trim_end_matches(' ');
+        if is_dos_device_name(base) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_dos_device_name(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("CON")
+        || name.eq_ignore_ascii_case("PRN")
+        || name.eq_ignore_ascii_case("AUX")
+        || name.eq_ignore_ascii_case("NUL")
+        || name.eq_ignore_ascii_case("CONIN$")
+        || name.eq_ignore_ascii_case("CONOUT$")
+    {
+        return true;
+    }
+    if name.len() == 4 {
+        let prefix = &name[..3];
+        let last = name.as_bytes()[3];
+        if (prefix.eq_ignore_ascii_case("COM") || prefix.eq_ignore_ascii_case("LPT"))
+            && (b'1'..=b'9').contains(&last)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Opens `path` as an existing disk file only, rejecting pipes, consoles and character
+/// devices immediately before any read occurs.
+fn open_real_file(path: &Path) -> Result<File, OpenError> {
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return Err(OpenError::Broken);
+    }
+    wide.push(0);
+    // SAFETY: `wide` is NUL-terminated and outlives `CreateFileW`. `SECURITY_SQOS_PRESENT |
+    // SECURITY_ANONYMOUS` prevents impersonation if a reparse point ever targets a pipe.
+    let handle = unsafe {
+        CreateFileW(
+            PCWSTR(wide.as_ptr()),
+            GENERIC_READ.0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            None,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | SECURITY_SQOS_PRESENT | SECURITY_ANONYMOUS,
+            None,
+        )
+    }
+    .map_err(|_| OpenError::Broken)?;
+    // SAFETY: `CreateFileW` succeeded and returned an owned OS file handle.
+    let file = unsafe { File::from_raw_handle(handle.0) };
+    verify_disk_file(&file)?;
+    Ok(file)
+}
+
+fn verify_disk_file(file: &File) -> Result<(), OpenError> {
+    // SAFETY: `file` owns a live OS handle; `GetFileType` queries only its kernel file type.
+    if unsafe { GetFileType(HANDLE(file.as_raw_handle())) } != FILE_TYPE_DISK {
+        return Err(OpenError::Broken);
+    }
+    Ok(())
 }
 
 /// Inspects and decodes an already-open [`File`] using the same OS handle for both header
 /// checks and WIC decoding, closing the handle before returning.
 fn open_picture_handle(mut file: File) -> Result<Bitmap, OpenError> {
+    verify_disk_file(&file)?;
     let meta = file.metadata().map_err(|_| OpenError::Broken)?;
     if !meta.is_file() || meta.len() == 0 {
         return Err(OpenError::Broken);
@@ -1188,6 +1302,49 @@ mod tests {
         assert_eq!(decoded, first, "WIC must decode the checked open handle, not the replaced path");
         // Handle was released before return: removing the original file succeeds immediately.
         std::fs::remove_file(&parked).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuses_pipes_devices_and_console_names_at_once() {
+        for bad in [
+            r"\\.\NUL.png",
+            r"D:\NUL.png",
+            "CON.png",
+            r"D:\CON.png",
+            "CONIN$.png",
+            "COM1.jpg",
+            "LPT1.webp",
+            r"\\.\pipe\snip-test-nonexistent.png",
+            r"\\?\pipe\snip-test-nonexistent.png",
+            r"\\?\GLOBALROOT\Device\Null.png",
+            "a\0.png",
+        ] {
+            let started = std::time::Instant::now();
+            assert_eq!(open_picture(Path::new(bad)), Err(OpenError::Broken), "{bad}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(500),
+                "{bad} stalled for {:?}",
+                started.elapsed()
+            );
+        }
+
+        // Even if a non-disk handle (like NUL) reached handle validation, GetFileType rejects it.
+        let nul = File::open("NUL").unwrap();
+        assert_eq!(verify_disk_file(&nul), Err(OpenError::Broken));
+
+        // Normal verbatim drive paths (`\\?\...`) and UNC paths stay allowed by the path check.
+        assert!(!is_device_or_reserved_path(Path::new(
+            r"\\server\share\photo.png"
+        )));
+        assert!(!is_device_or_reserved_path(Path::new(
+            r"\\?\UNC\server\share\photo.png"
+        )));
+        let dir = scratch_dir("verbatim-disk");
+        let real = dir.join("ok.png");
+        std::fs::write(&real, encode_png(&asymmetric_3x2())).unwrap();
+        let verbatim = PathBuf::from(format!(r"\\?\{}", real.display()));
+        assert_eq!(open_picture(&verbatim).unwrap(), asymmetric_3x2());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
