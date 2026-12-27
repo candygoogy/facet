@@ -13,6 +13,10 @@ use snip_output::clipboard::{PasteFailure, Pasted, paste_for_open};
 use tracing::{info, warn};
 
 use crate::app::{AppHandle, CountedWork};
+use crate::editor_window::EditorSource;
+
+/// A copied file has the same source as Open. Only raw clipboard pixels are a paste.
+pub(crate) type OpenedPicture = (Arc<Bitmap>, EditorSource);
 
 /// Maximum time Core spends opening a picture for an IPC caller before giving up, leaving a
 /// 1 s margin inside Home's and the CLI's 30 s pipe timeout so nothing opens after the caller
@@ -63,7 +67,7 @@ pub(crate) fn map_open_error(error: OpenError) -> OpenFailure {
 }
 
 /// Reads and decodes `path` off Core's UI thread, serialized through [`DECODE_GATE`].
-pub(crate) fn read_picture_file(path: &Path) -> Result<Arc<Bitmap>, OpenFailure> {
+pub(crate) fn read_picture_file(path: &Path) -> Result<OpenedPicture, OpenFailure> {
     let _guard = try_decode(&DECODE_GATE).ok_or(OpenFailure::Unavailable)?;
     // The IPC server catches a failed decoder for warm opens. A cold launch has no caller.
     snip_win::catch_panic(|| read_picture_file_unlocked(path)).unwrap_or_else(|_| {
@@ -72,7 +76,7 @@ pub(crate) fn read_picture_file(path: &Path) -> Result<Arc<Bitmap>, OpenFailure>
     })
 }
 
-fn read_picture_file_unlocked(path: &Path) -> Result<Arc<Bitmap>, OpenFailure> {
+fn read_picture_file_unlocked(path: &Path) -> Result<OpenedPicture, OpenFailure> {
     let started = std::time::Instant::now();
     match snip_output::open_picture(path) {
         Ok(bitmap) => {
@@ -82,7 +86,7 @@ fn read_picture_file_unlocked(path: &Path) -> Result<Arc<Bitmap>, OpenFailure> {
                 ms = started.elapsed().as_secs_f64() * 1000.0,
                 "open: picture decoded"
             );
-            Ok(Arc::new(bitmap))
+            Ok((Arc::new(bitmap), EditorSource::Artwork))
         }
         Err(err) => {
             warn!(
@@ -101,9 +105,11 @@ fn read_picture_file_unlocked(path: &Path) -> Result<Arc<Bitmap>, OpenFailure> {
 /// Reads only image data (`PNG`, `CF_DIBV5`, `CF_DIB`) or a single local picture file
 /// copied in Explorer (`CF_HDROP`, never a UNC network path). Never reads `CF_UNICODETEXT`,
 /// so pasted URLs or UNC paths never cause any network access.
-fn read_clipboard_picture_unlocked(sequence: u32) -> Result<Arc<Bitmap>, OpenFailure> {
+pub(crate) fn read_clipboard_picture_unlocked(
+    paste: impl FnOnce() -> Result<Pasted, PasteFailure>,
+) -> Result<OpenedPicture, OpenFailure> {
     let started = Instant::now();
-    match paste_for_open(sequence) {
+    match paste() {
         Ok(Pasted::Image(bitmap, format)) => {
             info!(
                 format,
@@ -112,7 +118,7 @@ fn read_clipboard_picture_unlocked(sequence: u32) -> Result<Arc<Bitmap>, OpenFai
                 ms = started.elapsed().as_secs_f64() * 1000.0,
                 "open: clipboard picture decoded"
             );
-            Ok(Arc::new(bitmap))
+            Ok((Arc::new(bitmap), EditorSource::Paste))
         }
         Ok(Pasted::File(path))
             if !is_unc_path(&path) && snip_output::supported_extension(&path) =>
@@ -138,7 +144,7 @@ pub(crate) fn serve_open_picture(app: &AppHandle, path: &Path, peer: Option<Clie
 /// opens the editor only if the caller is still connected and within [`OPEN_BUDGET`].
 pub(crate) fn serve_open_clipboard(app: &AppHandle, sequence: u32, peer: Option<Client>) -> Reply {
     serve_open_with(app, peer, Instant::now() + OPEN_BUDGET, || {
-        read_clipboard_picture_unlocked(sequence)
+        read_clipboard_picture_unlocked(|| paste_for_open(sequence))
     })
 }
 
@@ -149,7 +155,7 @@ pub(crate) fn serve_open_with<F>(
     decode: F,
 ) -> Reply
 where
-    F: FnOnce() -> Result<Arc<Bitmap>, OpenFailure>,
+    F: FnOnce() -> Result<OpenedPicture, OpenFailure>,
 {
     // Accept on Core's thread, in order with PrepareUpdate. The counter belongs
     // to that thread. Hold it here through decode and the editor's reply.
@@ -168,13 +174,13 @@ where
         deadline,
         still_waiting,
         decode,
-        move |bitmap, remaining, check| match app.call_within(
+        move |(bitmap, source), remaining, check| match app.call_within(
             move |a| {
                 if !check() {
                     return Err(None);
                 }
                 let bitmap = bitmap.upgrade().ok_or(None)?;
-                a.open_picture_while(bitmap, &*check)
+                a.open_picture_while((bitmap, source), &*check)
                     .map_err(|e| check().then_some(e))
             },
             remaining,
@@ -211,8 +217,8 @@ fn serve_open_inner<W, D, O>(
 ) -> Reply
 where
     W: Fn() -> bool + Send + Sync + 'static,
-    D: FnOnce() -> Result<Arc<Bitmap>, OpenFailure>,
-    O: FnOnce(Weak<Bitmap>, Duration, Arc<W>) -> Reply,
+    D: FnOnce() -> Result<OpenedPicture, OpenFailure>,
+    O: FnOnce((Weak<Bitmap>, EditorSource), Duration, Arc<W>) -> Reply,
 {
     if !still_waiting() {
         return Reply::Refused {
@@ -224,7 +230,7 @@ where
             reason: CLOSING.to_owned(),
         };
     };
-    let bitmap = match decode() {
+    let (bitmap, source) = match decode() {
         Ok(bitmap) => bitmap,
         Err(error) => return Reply::OpenFailed { error },
     };
@@ -236,7 +242,7 @@ where
     }
     // Keep the pixels on the waiting thread. A timed-out UI call can stay queued
     // indefinitely, but call_within waits for any call that actually starts.
-    open_editor(Arc::downgrade(&bitmap), remaining, still_waiting)
+    open_editor((Arc::downgrade(&bitmap), source), remaining, still_waiting)
 }
 
 /// Formats `n` with commas (e.g. `30,000`).
@@ -284,8 +290,8 @@ pub fn cli_error_message(path: &Path, error: &OpenFailure) -> String {
 
 /// Finish a cold start on the UI thread, returning the problem toast on failure.
 pub(crate) fn finish_cold_open(
-    decoded: Result<Arc<Bitmap>, OpenFailure>,
-    open_editor: impl FnOnce(Arc<Bitmap>) -> Result<(), snip_win::WinError>,
+    decoded: Result<OpenedPicture, OpenFailure>,
+    open_editor: impl FnOnce(OpenedPicture) -> Result<(), snip_win::WinError>,
 ) -> Result<(), &'static str> {
     let bitmap = decoded.map_err(open_error_toast)?;
     open_editor(bitmap).map_err(|e| {
@@ -314,7 +320,7 @@ mod tests {
     #[test]
     fn cold_open_reports_a_failed_editor_and_preserves_read_errors() {
         let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 }));
-        let failed = finish_cold_open(Ok(picture), |_| {
+        let failed = finish_cold_open(Ok((picture, EditorSource::Artwork)), |_| {
             Err(snip_win::WinError::new("editor unavailable", 1))
         });
         assert_eq!(
@@ -391,7 +397,10 @@ mod tests {
             move || {
                 // Simulate Home timing out and closing the pipe while Core was decoding.
                 connected_for_decode.store(false, Ordering::Release);
-                Ok(Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 })))
+                Ok((
+                    Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 })),
+                    EditorSource::Artwork,
+                ))
             },
             move |_, _, _| {
                 opened_for_cb.store(true, Ordering::Release);
@@ -421,7 +430,10 @@ mod tests {
             Arc::new(move || Instant::now() < past),
             move || {
                 decoded_for_cb.store(true, Ordering::Release);
-                Ok(Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 })))
+                Ok((
+                    Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 })),
+                    EditorSource::Artwork,
+                ))
             },
             move |_, _, _| {
                 opened2_for_cb.store(true, Ordering::Release);
@@ -447,8 +459,8 @@ mod tests {
             &Mutex::new(()),
             Instant::now() + OPEN_BUDGET,
             Arc::new(|| true),
-            || Ok(picture),
-            |pending, _, _| {
+            || Ok((picture, EditorSource::Artwork)),
+            |(pending, _), _, _| {
                 assert!(Weak::ptr_eq(&pending, &pixels));
                 assert!(pending.upgrade().is_some(), "still waiting for the UI");
                 queued = Some(pending);

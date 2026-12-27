@@ -48,7 +48,9 @@ pub use command::{
     parse_command, window_may_carry,
 };
 pub use editor::{MAX_ZOOM, MIN_ZOOM, ZOOM_STEP, Zoom, window_size};
-pub use editor_window::{AUTO_COPY_HOLD, Editor, EditorOptions, EditorRequest, PinSource};
+pub use editor_window::{
+    AUTO_COPY_HOLD, Editor, EditorOptions, EditorRequest, EditorSource, PinSource,
+};
 pub use ipc_server::{KeptIpc, answer, core_pipe_name, keep_ipc, request_for, start_ipc};
 pub use notify::{ClipNotice, Notice, Notifier, NotifierFactory, no_notifier, windows_notifier};
 pub use open_picture::cli_error_message;
