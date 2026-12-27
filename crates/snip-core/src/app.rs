@@ -4390,12 +4390,12 @@ impl App {
             // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to
             // it. If it fails, the memory is only kept until the next idle turn's timer.
             idle_trim::Timer::Set => unsafe {
-                SetTimer(
+                self.idle_trim.timer_set(SetTimer(
                     Some(self.hwnd),
                     IDLE_TRIM_TIMER,
                     idle_trim::DELAY.as_millis() as u32,
                     None,
-                );
+                ));
             },
             // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
             idle_trim::Timer::Kill => unsafe {

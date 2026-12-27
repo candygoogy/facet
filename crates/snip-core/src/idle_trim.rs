@@ -73,6 +73,11 @@ impl IdleTrim {
         Timer::Keep
     }
 
+    /// A zero return from SetTimer leaves the trim due on the next idle turn.
+    pub(crate) fn timer_set(&mut self, id: usize) {
+        self.armed = id != 0;
+    }
+
     /// Notes that the renderer drew outside the normal open-window states (for example,
     /// rebuilding and warming overlay windows after a display change or device recovery) so
     /// the next idle turn arms the trim timer.
@@ -122,6 +127,24 @@ pub(crate) fn private_mb() -> Option<f64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_timer_is_retried_on_the_next_idle_turn() {
+        let mut trim = IdleTrim::default();
+        let mut attempts = 0;
+        let mut set_timer = || {
+            attempts += 1;
+            usize::from(attempts > 1)
+        };
+        for _ in 0..50 {
+            if trim.on_turn(false) == Timer::Set {
+                trim.timer_set(set_timer());
+            }
+        }
+        assert_eq!(attempts, 2, "one failure and one successful retry");
+        assert!(trim.on_timer(false));
+        assert_eq!(trim.on_turn(false), Timer::Keep);
+    }
 
     #[test]
     fn private_memory_counts_what_this_process_commits() {
