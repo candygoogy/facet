@@ -21,15 +21,30 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("not IsAdmin()", setup)
         self.assertIn("ComparePackedVersion(After, Before) > 0", setup)
         prepare = SCRIPT.split("function PrepareToInstall(", 1)[1].split("\nend;", 1)[0]
-        update, manual = prepare.split("\n  else\n", 1)
+        update = prepare.split("\n  else\n", 1)[0]
         self.assertIn("Prepared := RunUpdater('prepare') = 0;", update)
         self.assertLess(update.index("RunUpdater('prepare')"), update.index("WaitForExit('{#CoreMutex}')"))
         self.assertIn("not Prepared", update)
         self.assertIn("snip-instance-snip-ui", update)
         self.assertIn("'uninstall'", update)
         self.assertNotIn("QuitCore()", update)
-        # A Setup the user starts stops too, before anything can close the picture.
-        self.assertLess(manual.index("(RunUpdater('prepare') = 2)"), manual.index("QuitCore()"))
+        self.assertIn("snip-instance-snip-video", update)
+
+    def test_manual_setup_needs_a_safe_quit_and_no_open_clip(self):
+        prepare = SCRIPT.split("function PrepareToInstall(", 1)[1].split("\nend;", 1)[0]
+        manual = prepare.split("\n  else\n", 1)[1]
+        self.assertEqual(manual.count("QuitCore()"), 1)
+        self.assertRegex(manual, r"if LegacyCore\(\) then\s+QuitCore\(\)\s+else if "
+                         r"\(RunUpdater\('prepare'\) <> 0\) or not WaitForExit\('\{#CoreMutex\}'\) then\s+Exit;")
+        # A clip can outlive Core, even when no Core was running to begin with.
+        self.assertRegex(manual, r"end;\s+if CheckForMutexes\('Local\\snip-instance-snip-video'\) then\s+Exit;\s+end;\s+Result := '';")
+        legacy = SCRIPT.split("function LegacyCore()", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("RegQueryStringValue(HKA, UninstallKey, 'DisplayVersion', Version)", legacy)
+        self.assertIn("StrToVersion('0.6.1', Last)", legacy)
+        self.assertIn("ComparePackedVersion(Installed, Last) <= 0", legacy)
+        # The trial also says 0.6.1, but shipped the helper and models.
+        for name in ("facet-update.exe", "text-find.onnx", "text-read.onnx"):
+            self.assertIn(f"and not FileExists(Dir + '{name}')", legacy)
 
     def test_offline_uninstall_does_not_launch_updater_and_cleans_only_known_files(self):
         stop = SCRIPT.split("function StopUpdater()", 1)[1].split("\nend;", 1)[0]
