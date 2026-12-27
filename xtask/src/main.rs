@@ -185,6 +185,8 @@ const STEPS: &[(&str, Step)] = &[
             "snip-ui",
             "-p",
             "snip-video",
+            "-p",
+            "snip-update",
             "--",
             "-D",
             "warnings",
@@ -411,13 +413,17 @@ const PATHS_SHOWN: usize = 10;
 fn scan_shipped(dir: &Path) -> Result<(), String> {
     let mut found = 0;
     let mut paths = 0;
-    for program in shipped::PROGRAMS {
+    let programs = [shipped::PROGRAMS.as_slice(), &["facet-update.exe"]].concat();
+    for &program in &programs {
         let path = dir.join(program);
         let bytes =
             std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         e2e::verify_hooks_bytes(&path, &bytes, false)?;
         if let Some(marker) = shipped::scrolling_leak(&bytes) {
             return Err(format!("{program} contains scrolling capture ({marker:?})"));
+        }
+        if shipped::PROGRAMS.contains(&program) {
+            shipped::check_offline(program, &bytes)?;
         }
         let names = shipped::snip_names(&bytes);
         for name in &names {
@@ -438,8 +444,9 @@ fn scan_shipped(dir: &Path) -> Result<(), String> {
     }
     if found == 0 {
         println!(
-            "xtask: no scrolling capture, developer or test variable, or local path in {}",
-            shipped::PROGRAMS.join(", ")
+            "xtask: no networking imports in {}. No scrolling capture, developer or test variable and no local path in {}",
+            shipped::PROGRAMS.join(", "),
+            programs.join(", ")
         );
         return Ok(());
     }

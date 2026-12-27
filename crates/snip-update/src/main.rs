@@ -1,0 +1,302 @@
+//! One job per invocation. No arguments means no work and no network.
+#![windows_subsystem = "windows"]
+
+mod cache;
+mod http;
+mod install;
+mod release;
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    process::ExitCode,
+    sync::{Arc, Mutex, MutexGuard},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use cache::{ATTEMPT, Cache, OFFER, SETUP, STATE};
+use http::Http;
+use install::Permission;
+use release::{Offer, Version};
+use snip_update::{Failure, Job, Request, State, UpdateProtocol};
+
+type Result<T> = std::result::Result<T, Failure>;
+
+#[derive(Clone)]
+struct Progress(Arc<Mutex<State>>);
+
+impl Progress {
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn answer(&self, request: Request) -> State {
+        let mut state = self.state();
+        if matches!(request, Request::Cancel)
+            && matches!(
+                *state,
+                State::Checking
+                    | State::Downloading { .. }
+                    | State::WaitingForRecording { .. }
+                    | State::WaitingForPicture { .. }
+            )
+        {
+            *state = State::Cancelled;
+        }
+        state.clone()
+    }
+
+    fn check(&self) -> Result<()> {
+        if *self.state() == State::Cancelled {
+            Err(Failure::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set(&self, next: State) -> Result<()> {
+        let mut state = self.state();
+        if *state == State::Cancelled {
+            return Err(Failure::Cancelled);
+        }
+        *state = next;
+        Ok(())
+    }
+
+    fn received(&self, bytes: u64) {
+        if let State::Downloading { received, .. } = &mut *self.state() {
+            *received = bytes;
+        }
+    }
+}
+
+struct Updater<'a> {
+    cache: Cache,
+    http: Http,
+    current: Version,
+    keys: &'a [&'a str],
+    progress: Progress,
+}
+
+impl Updater<'_> {
+    fn check(&self, now: u64) -> Result<State> {
+        // Count failed attempts as well. A crash or failed fetch must not
+        // cause each subsequent app start to contact GitHub.
+        self.cache.store(ATTEMPT, &now.to_le_bytes())?;
+        let (version, size) = release::discover(&self.http.latest(&self.progress)?)?;
+        let text = |name| {
+            let bytes = self
+                .http
+                .asset(&version, name, 4096, None, &self.progress)?;
+            String::from_utf8(bytes).map_err(|_| Failure::InvalidRelease)
+        };
+        let offer = Offer {
+            sums: text(release::SUMS)?,
+            signature: text(release::SIGNATURE)?,
+            version,
+            size,
+        };
+        let digest = match offer.verify(self.keys, self.current) {
+            Err(Failure::NotNewer) if release::version(&offer.version)? == self.current => {
+                self.cache.remove(SETUP)?;
+                self.cache.remove(OFFER)?;
+                return Ok(State::UpToDate { checked: now });
+            }
+            result => result?,
+        };
+        self.cache.store(
+            OFFER,
+            &serde_json::to_vec(&offer).map_err(|_| Failure::Disk)?,
+        )?;
+        let version = offer.version;
+        if self.cache.verified(size, digest).is_ok() {
+            return Ok(State::Ready { version });
+        }
+        self.cache.remove(SETUP)?;
+        Ok(State::Available { version, size })
+    }
+
+    fn accepted(&self, version: &str) -> Result<(Offer, [u8; 32])> {
+        let offer: Offer = serde_json::from_slice(&self.cache.load(OFFER)?)
+            .map_err(|_| Failure::InvalidRelease)?;
+        let digest = offer.verify(self.keys, self.current)?;
+        if version != offer.version {
+            return Err(Failure::Changed);
+        }
+        Ok((offer, digest))
+    }
+
+    fn download(&self, version: String) -> Result<State> {
+        let (offer, digest) = self.accepted(&version)?;
+        let size = offer.size;
+        self.progress.set(State::Downloading {
+            version: version.clone(),
+            received: 0,
+            size,
+        })?;
+        self.cache.remove(SETUP)?;
+        let bytes = self.http.asset(
+            &version,
+            &release::setup(&version),
+            size,
+            Some(size),
+            &self.progress,
+        )?;
+        self.progress.check()?;
+        if release::hash(&bytes)? != digest {
+            return Err(Failure::Hash);
+        }
+        self.cache.store(SETUP, &bytes)?;
+        drop(bytes);
+        self.cache.verified(size, digest)?;
+        Ok(State::Ready { version })
+    }
+
+    fn install(
+        &self,
+        version: String,
+        mut permission: impl FnMut() -> Result<Permission>,
+        launch: impl FnOnce(&Cache, &std::fs::File) -> Result<()>,
+    ) -> Result<State> {
+        let (offer, digest) = self.accepted(&version)?;
+        let setup = self.cache.verified(offer.size, digest).inspect_err(|_| {
+            let _ = self.cache.remove(SETUP);
+        })?;
+        loop {
+            self.progress.check()?;
+            let waiting = match permission()? {
+                Permission::Recording => State::WaitingForRecording {
+                    version: version.clone(),
+                },
+                Permission::Picture => State::WaitingForPicture {
+                    version: version.clone(),
+                },
+                Permission::Ready => break,
+            };
+            self.progress.set(waiting)?;
+            #[cfg(not(test))]
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        // Cancel and handoff are serialised. No acknowledged cancellation
+        // can race past this lock and still start an installer.
+        let mut state = self.progress.state();
+        if *state == State::Cancelled {
+            return Err(Failure::Cancelled);
+        }
+        let installing = State::Installing { version };
+        self.persist(&installing)?;
+        launch(&self.cache, &setup)?;
+        *state = installing.clone();
+        Ok(installing)
+    }
+
+    fn persist(&self, state: &State) -> Result<()> {
+        self.cache.store(
+            STATE,
+            &serde_json::to_vec(state).map_err(|_| Failure::Disk)?,
+        )
+    }
+
+    fn due(&self, now: u64) -> bool {
+        let Some(last) = self
+            .cache
+            .load(ATTEMPT)
+            .ok()
+            .and_then(|b| b.try_into().ok())
+            .map(u64::from_le_bytes)
+        else {
+            return true;
+        };
+        now.saturating_sub(last) >= 86400
+    }
+
+    fn run(&self, job: Job, now: u64) -> Result<()> {
+        let downloading = matches!(job, Job::Download(_));
+        let result = match job {
+            Job::Daily if !self.due(now) => return Ok(()),
+            Job::Check | Job::Daily => self.check(now),
+            Job::Download(version) => self.download(version),
+            Job::Install(version) => {
+                self.install(version, || install::permission(false), install::launch)
+            }
+        };
+        if let Ok(State::Installing { .. }) = &result {
+            return Ok(());
+        }
+        let result = result.and_then(|state| self.progress.set(state));
+        if downloading && result.is_err() {
+            let _ = self.cache.remove(SETUP);
+        }
+        let mut state = self.progress.state();
+        if let Err(reason) = result
+            && *state != State::Cancelled
+        {
+            *state = State::Failed { reason };
+        }
+        self.persist(&state)?;
+        result
+    }
+}
+
+fn execute() -> Result<()> {
+    install::unelevated()?;
+    let args: Vec<_> = std::env::args_os()
+        .skip(1)
+        .map(|s| s.to_string_lossy().into_owned())
+        .collect();
+    let args: Vec<_> = args.iter().map(String::as_str).collect();
+    let job = match args.as_slice() {
+        ["check"] => Job::Check,
+        ["daily"] => Job::Daily,
+        ["download", version] => Job::Download((*version).into()),
+        ["install", version] => Job::Install((*version).into()),
+        ["cancel"] => {
+            return match snip_update::cancel() {
+                Ok(State::Installing { .. }) => Err(Failure::Busy),
+                Ok(_) | Err(snip_ipc::IpcError::NoServer) => Ok(()),
+                Err(_) => Err(Failure::Core),
+            };
+        }
+        // Only Setup, after it has started, requests an atomic safe quit.
+        ["prepare"] => {
+            return match install::permission(true)? {
+                Permission::Ready => Ok(()),
+                _ => Err(Failure::Core),
+            };
+        }
+        _ => return Err(Failure::InvalidRelease),
+    };
+    let cache = Cache::open(snip_update::directory().map_err(|_| Failure::Disk)?)?;
+    let progress = Progress(Arc::new(Mutex::new(State::Checking)));
+    let listener = progress.clone();
+    let _server = snip_ipc::Server::listen_as::<UpdateProtocol>(
+        &snip_update::pipe().map_err(|_| Failure::Core)?,
+        move |request| listener.answer(request),
+    )
+    .map_err(|_| Failure::Busy)?;
+    let _active = install::active()?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| Failure::Disk)?
+        .as_secs();
+    let updater = Updater {
+        cache,
+        http: Http::default(),
+        current: release::version(env!("CARGO_PKG_VERSION"))?,
+        keys: &release::KEYS,
+        progress,
+    };
+    updater.run(job, now)
+}
+
+fn main() -> ExitCode {
+    match execute() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(Failure::Busy) => ExitCode::from(2),
+        Err(Failure::Cancelled) => ExitCode::from(3),
+        Err(_) => ExitCode::FAILURE,
+    }
+}

@@ -1,6 +1,6 @@
 ; Facet's installer, for Inno Setup 6.7. Built by build.ps1, which passes:
 ;   /DAppVersion=<x.y.z>   the version shown in Windows' installed-apps list
-;   /DFilesDir=<folder>    facet.exe, facet-ui.exe, facet-video.exe, THIRD-PARTY.txt
+;   /DFilesDir=<folder>    the four programs and THIRD-PARTY.txt
 ;
 ; A per-user install into %LOCALAPPDATA%\Programs\Facet with no administrator prompt. The
 ; installer itself changes nothing in the registry but its own uninstall entry: every Windows
@@ -30,12 +30,14 @@
 ; Core's single instance for the default data folder (snip-win's instance.rs and legacy.rs,
 ; CORE_INSTANCE). Kept from the working name, so it names an old snip Core too.
 #define CoreMutex "Local\snip-instance-snip"
+#define UpdateMutex "Local\Facet-Update"
 
 [Setup]
 ; Never change AppId: it names the uninstall entry, and a new one would install beside the old.
 ; The uninstall key it names is also read in [Code] (UninstallKey).
 AppId={{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}
 AppName=Facet
+SetupMutex=Local\Facet-Setup
 AppVersion={#AppVersion}
 AppVerName=Facet {#AppVersion}
 ; The Publisher of the Apps list entry (and of winget's manifest, which matches it).
@@ -89,6 +91,7 @@ Type: dirifempty; Name: "{code:LegacyDir}"; Check: HasLegacyDir
 Source: "{#FilesDir}\facet.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FilesDir}\facet-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FilesDir}\facet-video.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FilesDir}\facet-update.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FilesDir}\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; Facet's own licence, beside the third-party notices (paths relative to this script).
 Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
@@ -119,6 +122,8 @@ const
 
 var
   DeleteSettings: Boolean;
+  Updating, CoreStopped, Replacing, Installed: Boolean;
+  Originals: array[0..8] of String;
   { The folder of the copy installed before this Setup ran, from its uninstall entry, without
     a trailing backslash; empty when there is none. }
   PreviousDir: String;
@@ -131,6 +136,10 @@ function GetTokenInformation(Token: THandle; InfoClass: Integer; var Info: DWORD
 external 'GetTokenInformation@advapi32.dll stdcall';
 function CloseHandle(Handle: THandle): BOOL;
 external 'CloseHandle@kernel32.dll stdcall';
+function MoveFileEx(const ExistingName, NewName: String; Flags: DWORD): BOOL;
+external 'MoveFileExW@kernel32.dll stdcall';
+function FileAttributes(const Name: String): DWORD;
+external 'GetFileAttributesW@kernel32.dll stdcall';
 
 { True when Setup or the uninstaller was started with "Run as administrator" (or from an
   administrator terminal) by an account whose programs otherwise run with fewer rights.
@@ -155,13 +164,28 @@ begin
 end;
 
 function InitializeSetup(): Boolean;
+var
+  I: Integer;
+  Before, After: Int64;
+  Version: String;
 begin
   if RegQueryStringValue(HKA, UninstallKey, 'Inno Setup: App Path', PreviousDir) then
     PreviousDir := RemoveBackslashUnlessRoot(PreviousDir)
   else
     PreviousDir := '';
   Log('Installed before in: ' + PreviousDir);
-  Result := True;
+  for I := 1 to ParamCount do
+    if SameText(ParamStr(I), '/FACETUPDATE') then
+      Updating := True;
+  Result := not Updating;
+  if Updating then
+  begin
+    { A stale helper must never downgrade a newer installation. }
+    Result := not IsAdmin() and (PreviousDir <> '')
+      and RegQueryStringValue(HKA, UninstallKey, 'DisplayVersion', Version)
+      and StrToVersion(Version, Before) and StrToVersion('{#AppVersion}', After)
+      and (ComparePackedVersion(After, Before) > 0);
+  end;
 end;
 
 { True when the copy installed before lives in a folder named snip that is not this
@@ -241,10 +265,140 @@ begin
     Log('Core still runs after 5 s');
 end;
 
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+{ Never launch anything from a user folder at a higher privilege. Setup
+  itself is the child of the updater only in /FACETUPDATE mode. }
+function RunUpdater(const Command: String): Boolean;
+var
+  Exe: String;
+  Code: Integer;
 begin
-  QuitCore();
+  Exe := ExpandConstant('{app}\facet-update.exe');
+  Result := False;
+  if HandElevated() or not FileExists(Exe) then
+    Exit;
+  Result := Exec(Exe, Command, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+end;
+
+{ No helper launch on an offline machine. Wait for the worker itself,
+  including its partial-file cleanup, after it acknowledges cancellation. }
+function StopUpdater(): Boolean;
+var
+  Waited: Integer;
+begin
+  Result := not CheckForMutexes('{#UpdateMutex}');
+  if Result then
+    Exit;
+  if not RunUpdater('cancel') then
+    Exit;
+  Waited := 0;
+  while CheckForMutexes('{#UpdateMutex}') and (Waited < 5000) do
+  begin
+    Sleep(100);
+    Waited := Waited + 100;
+  end;
+  Result := not CheckForMutexes('{#UpdateMutex}');
+end;
+
+{ Inno can remove newly installed files during rollback. Preserve the old
+  programs separately, before asking Core to close, in Setup's private temp. }
+function KeepOriginals(): Boolean;
+var
+  I: Integer;
+  Name: String;
+begin
+  Originals[0] := 'facet.exe';
+  Originals[1] := 'facet-ui.exe';
+  Originals[2] := 'facet-video.exe';
+  Originals[3] := 'facet-update.exe';
+  Originals[4] := 'THIRD-PARTY.txt';
+  Originals[5] := 'LICENSE-MIT';
+  Originals[6] := 'LICENSE-APACHE';
+  Originals[7] := 'unins000.exe';
+  Originals[8] := 'unins000.dat';
+  Result := False;
+  for I := 0 to GetArrayLength(Originals) - 1 do
+  begin
+    Name := Originals[I];
+    if not CopyFile(ExpandConstant('{app}\') + Name,
+      ExpandConstant('{tmp}\previous-') + Name, True) then
+      Exit;
+  end;
+  Result := True;
+end;
+
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  Waited: Integer;
+begin
+  Result := 'Facet could not close safely.';
+  if Updating then
+  begin
+    if not PathSame(PreviousDir, ExpandConstant('{app}')) or not KeepOriginals() then
+      Exit;
+    { Recheck on Core's thread just before quitting. Never let Restart
+      Manager override a refusal or a newly started recording. }
+    CoreStopped := True;
+    if not RunUpdater('prepare') then
+      Exit;
+    Waited := 0;
+    while CheckForMutexes('{#CoreMutex}') and (Waited < 5000) do
+    begin
+      Sleep(100);
+      Waited := Waited + 100;
+    end;
+    if CheckForMutexes('{#CoreMutex}') then
+      Exit;
+  end
+  else
+  begin
+    if not HandElevated() and not StopUpdater() then
+      Exit;
+    QuitCore();
+  end;
   Result := '';
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if Updating and (CurStep = ssInstall) then
+  begin
+    if CheckForMutexes('{#CoreMutex}') then
+      Abort;
+    Replacing := True;
+  end;
+  if CurStep = ssPostInstall then
+    Installed := True;
+end;
+
+procedure DeinitializeSetup();
+var
+  I, Code: Integer;
+  Source, Dest: String;
+  Restored: Boolean;
+begin
+  if not Updating or Installed or not CoreStopped then
+    Exit;
+  Restored := True;
+  if Replacing then
+    for I := 0 to GetArrayLength(Originals) - 1 do
+    begin
+      Source := ExpandConstant('{tmp}\previous-') + Originals[I];
+      Dest := ExpandConstant('{app}\') + Originals[I];
+      { Replace in one rename on the same volume, also when the installation
+        ran out of space. Never delete the destination to make room.
+        MOVEFILE_REPLACE_EXISTING | COPY_ALLOWED | WRITE_THROUGH. }
+      if not MoveFileEx(Source, Dest, $B) then
+      begin
+        try
+          if not FileExists(Dest) or (GetSHA256OfFile(Dest) <> GetSHA256OfFile(Source)) then
+            Restored := False;
+        except
+          Restored := False;
+        end;
+      end;
+    end;
+  if Restored and not CheckForMutexes('{#CoreMutex}') then
+    Exec(ExpandConstant('{app}\facet.exe'), '', '', SW_SHOW, ewNoWait, Code);
 end;
 
 { A hand-elevated uninstaller stops before it changes anything: it may not run facet.exe
@@ -254,7 +408,10 @@ function InitializeUninstall(): Boolean;
 begin
   Result := not HandElevated();
   if Result then
+  begin
+    CreateMutex('Local\Facet-Setup');
     Exit;
+  end;
   Log('Started as administrator: nothing was changed');
   if not UninstallSilent() then
     MsgBox('Facet cannot be uninstalled with administrator rights, because it could not put back the Windows settings it changed. Nothing was changed.' + #13#10#13#10 + 'Uninstall it from Settings > Apps > Installed apps, or from a terminal that does not run as administrator.', mbError, MB_OK);
@@ -414,6 +571,27 @@ begin
   end;
 end;
 
+{ The cache uses fixed names. Keep unrelated files and never follow a
+  junction in place of the data or updates folder. }
+procedure DeleteUpdates();
+var
+  Dir: String;
+begin
+  Dir := ExpandConstant('{localappdata}\Facet');
+  if (FileAttributes(Dir) and $400) <> 0 then
+    Exit;
+  Dir := Dir + '\updates';
+  if (FileAttributes(Dir) and $400) <> 0 then
+    Exit;
+  DeleteFile(Dir + '\setup.exe');
+  DeleteFile(Dir + '\offer.json');
+  DeleteFile(Dir + '\state.json');
+  DeleteFile(Dir + '\checked');
+  DeleteFile(Dir + '\pending');
+  DeleteFile(Dir + '\update.lock');
+  RemoveDir(Dir);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Code: Integer;
@@ -423,7 +601,9 @@ begin
       if not UninstallSilent() then
         DeleteSettings := AskDeleteSettings();
     usUninstall:
-      if not RunCleanup(Code) then
+      if not StopUpdater() then
+        Abort
+      else if not RunCleanup(Code) then
       begin
         Log('Cleanup failed (' + IntToStr(Code) + '). Uninstall stopped before removing any files.');
         { Abort here still stops Uninstall. By usPostUninstall the program is gone. }
@@ -440,6 +620,7 @@ begin
       begin
         { At every uninstall, also with the settings kept. }
         DeleteTemporaryFiles(ExpandConstant('{localappdata}\Facet'));
+        DeleteUpdates();
         if OldDataDir() <> '' then
           DeleteTemporaryFiles(OldDataDir());
         if DeleteSettings then
