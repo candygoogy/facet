@@ -5,7 +5,7 @@ mod files;
 mod find;
 mod read;
 
-use rten::Model;
+use rten::{Model, ModelOptions};
 use snip_geometry::{Bitmap, Size};
 use snip_text::Recognised;
 use std::path::Path;
@@ -34,9 +34,44 @@ impl Engine {
             .chain(include_str!("alphabet.txt").chars())
             .chain([' '])
             .collect();
+        // Only the operators in the two pinned ONNX graphs. Registering
+        // every RTen operator also links them into ordinary Core launches.
+        let mut options = ModelOptions::with_ops(rten::op_registry!(
+            Add,
+            AveragePool,
+            BatchNormalization,
+            Cast,
+            Concat,
+            Conv,
+            ConvTranspose,
+            Div,
+            Erf,
+            GlobalAveragePool,
+            HardSigmoid,
+            Identity,
+            MatMul,
+            MaxPool,
+            Mul,
+            Pow,
+            ReduceMean,
+            Relu,
+            Reshape,
+            Resize,
+            Shape,
+            Sigmoid,
+            Slice,
+            Softmax,
+            Sqrt,
+            Squeeze,
+            Sub,
+            Transpose,
+            Unsqueeze
+        ));
+        // Pack constant matrices once in the worker, not once per batch.
+        options.prepack_weights(true);
         Some(Self {
-            finder: files::FINDER.load(folder)?,
-            reader: files::READER.load(folder)?,
+            finder: files::FINDER.load(folder, &options)?,
+            reader: files::READER.load(folder, &options)?,
             alphabet,
         })
     }
