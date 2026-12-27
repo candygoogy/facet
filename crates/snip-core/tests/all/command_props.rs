@@ -232,7 +232,7 @@ proptest! {
             mode: Some(mode),
             delay: Some(delay),
         };
-        prop_assert_eq!(parse_command(&a), Ok(expected));
+        prop_assert_eq!(parse_command(&a), Ok(expected.clone()));
         prop_assert_eq!(parse_command(&b), Ok(expected));
     }
 

@@ -3573,6 +3573,7 @@ impl App {
             Command::Screenclip(Switch::Status) => {}
             // A launch starts the helper itself; this is for one handed over to Core.
             Command::Window(window) => self.open_ui(window),
+            Command::Open(path) => self.open_picture_command(path),
             // Its own launch does the work, after ending Core; one handed over is dropped.
             Command::UninstallCleanup => info!("uninstall-cleanup: not done by Core"),
         }
@@ -4552,6 +4553,43 @@ impl App {
         // of later captures stay: the next one is faster with them.
         snip_capture::release_kept_staging();
         Ok(())
+    }
+
+    /// Opens an already-decoded picture in a new editor window with `file = None`, so any
+    /// existing editor stays untouched and Save writes a new file under Facet's usual name.
+    pub(crate) fn open_picture_bitmap(&mut self, picture: Arc<Bitmap>) -> Result<(), WinError> {
+        self.open_editor(picture, None, None)
+    }
+
+    /// Handles `facet open <file>` when this launch started Core cold: decodes off the UI
+    /// thread and opens the editor (or shows a short problem toast if the file cannot open).
+    fn open_picture_command(&mut self, path: PathBuf) {
+        let mb = self.mailbox.clone();
+        let spawned = std::thread::Builder::new()
+            .name("facet-open-picture".into())
+            .spawn(move || {
+                let outcome = crate::open_picture::read_picture_file(&path);
+                mb.send(Event::Call(Box::new(move |app: &mut App| match outcome {
+                    Ok(bitmap) => {
+                        if let Err(e) = app.open_picture_bitmap(bitmap) {
+                            warn!("open: cannot open the editor: {e}");
+                        }
+                    }
+                    Err(error) => {
+                        let area = app.toast_area();
+                        app.show_toast(
+                            area,
+                            ToastSays::Say(
+                                snip_render::ToastKind::Problem,
+                                crate::open_picture::open_error_toast(&error),
+                            ),
+                        );
+                    }
+                })));
+            });
+        if let Err(e) = spawned {
+            warn!("open: cannot start decode thread: {e}");
+        }
     }
 
     /// Answers the editor windows' requests (the screenshots folder, which the asking
@@ -14776,13 +14814,13 @@ mod tests {
         });
         app.on_command(Command::Pause);
         app.settings.recording.enabled = false;
-        app.on_command(link);
+        app.on_command(link.clone());
         app.settings.recording.enabled = true;
         app.on_recording_state(RecState::Recording {
             elapsed_ms: 1000,
             mic: MicState::On,
         });
-        app.on_command(link);
+        app.on_command(link.clone());
         app.on_trigger(Trigger::Record); // Already queued when Pause released the keys.
         // The helper sees requests in order. Only the link after Resume can stop it.
         app.recorder.send(VideoRequest::Report);

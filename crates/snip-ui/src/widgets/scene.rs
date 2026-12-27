@@ -29,7 +29,7 @@ use snip_settings::ModeName;
 use gpui::prelude::FluentBuilder as _;
 
 use crate::theme::{FONT_TEXT, Palette, RADIUS_SCENE, palette};
-use crate::widgets::motion::{NORMAL, Transition, decelerate, transition};
+use crate::widgets::motion::{HOVER_FADE, NORMAL, Transition, decelerate, transition};
 
 /// The scene's size.
 pub const SCENE_W: f32 = 392.0;
@@ -86,6 +86,9 @@ pub struct SelectionScene {
     settling: usize,
     /// The dashes came to rest for want of pointer activity: only a move starts them again.
     resting: bool,
+    /// A file is being dragged over Home: the selection marks and badge fade out while the
+    /// accent drop frame takes over.
+    dragging: bool,
     _visibility: Subscription,
 }
 
@@ -107,6 +110,7 @@ impl SelectionScene {
             stir_gate: Rc::new(Cell::new(None)),
             settling: 0,
             resting: false,
+            dragging: false,
             _visibility: visibility,
         };
         scene.start(window, cx);
@@ -117,6 +121,15 @@ impl SelectionScene {
     pub fn set_mode(&mut self, mode: ModeName, cx: &mut Context<Self>) {
         if self.mode != mode {
             self.mode = mode;
+            cx.notify();
+        }
+    }
+
+    /// Marks whether a file is being dragged over Home (fades out the selection marks and
+    /// size badge over 83 ms linear while the drop frame opens).
+    pub fn set_dragging(&mut self, dragging: bool, cx: &mut Context<Self>) {
+        if self.dragging != dragging {
+            self.dragging = dragging;
             cx.notify();
         }
     }
@@ -704,10 +717,12 @@ fn crosshair(x: f32, y: f32, p: &Palette) -> Div {
 }
 
 /// The overlay over the small desktop in `mode`, its dashes `phase` along: the dim, the
-/// selection or frame, the chip and the pointer.
-fn overlay(mode: ModeName, phase: u8, p: &Palette) -> Div {
+/// selection or frame, the chip and the pointer. `marks_alpha` fades the white marks and
+/// badge while a file is dragged over Home.
+fn overlay(mode: ModeName, phase: u8, marks_alpha: f32, p: &Palette) -> Div {
     let dark = p.dark;
     let ant = Hsla::white();
+    let show_marks = marks_alpha > 0.001;
     // A white frame around what is taken whole (a window, the screen).
     let frame = |x: f32, y: f32, w: f32, h: f32, r: f32| {
         div()
@@ -727,8 +742,16 @@ fn overlay(mode: ModeName, phase: u8, p: &Palette) -> Div {
             .absolute()
             .inset_0()
             .child(dim_rect(x, y, w, h, dark))
-            .child(frame(x - 2.0, y - 2.0, w + 4.0, h + 4.0, 7.0))
-            .child(scene_badge(label, x - 2.0, y - 26.0))
+            .when(show_marks, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .when(marks_alpha < 1.0, |d| d.opacity(marks_alpha))
+                        .child(frame(x - 2.0, y - 2.0, w + 4.0, h + 4.0, 7.0))
+                        .child(scene_badge(label, x - 2.0, y - 26.0)),
+                )
+            })
     };
     let drawn = match mode {
         ModeName::Rectangle => div()
@@ -747,27 +770,40 @@ fn overlay(mode: ModeName, phase: u8, p: &Palette) -> Div {
                             .blur_radius(px(14.0)),
                     ]),
             )
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, (), window, _| {
-                        paint_dashes(bounds.origin, phase, ant, window);
-                    },
+            .when(show_marks, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .when(marks_alpha < 1.0, |d| d.opacity(marks_alpha))
+                        .child(
+                            canvas(
+                                |_, _, _| (),
+                                move |bounds, (), window, _| {
+                                    paint_dashes(bounds.origin, phase, ant, window);
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .child(brackets(SEL_X, SEL_Y, SEL_W, SEL_H))
+                        .child(scene_badge("420 \u{00d7} 280", SEL_X - 1.0, SEL_Y - 25.0))
+                        .child(crosshair(SEL_X + SEL_W, SEL_Y + SEL_H, p)),
                 )
-                .absolute()
-                .inset_0(),
-            )
-            .child(brackets(SEL_X, SEL_Y, SEL_W, SEL_H))
-            .child(scene_badge("420 \u{00d7} 280", SEL_X - 1.0, SEL_Y - 25.0))
-            .child(crosshair(SEL_X + SEL_W, SEL_Y + SEL_H, p)),
+            }),
         ModeName::Window => window(0.0, "Window"),
         #[cfg(feature = "scrolling")]
         ModeName::Scrolling => window(22.0, "Scrolling"),
-        ModeName::FullScreen => div()
-            .absolute()
-            .inset_0()
-            .child(frame(0.0, 0.0, SCENE_W, SCENE_H, RADIUS_SCENE))
-            .child(full_screen_chip()),
+        ModeName::FullScreen => div().absolute().inset_0().when(show_marks, |this| {
+            this.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .when(marks_alpha < 1.0, |d| d.opacity(marks_alpha))
+                    .child(frame(0.0, 0.0, SCENE_W, SCENE_H, RADIUS_SCENE))
+                    .child(full_screen_chip()),
+            )
+        }),
         ModeName::Freeform => div()
             .absolute()
             .inset_0()
@@ -781,8 +817,16 @@ fn overlay(mode: ModeName, phase: u8, p: &Palette) -> Div {
                 .absolute()
                 .inset_0(),
             )
-            .child(scene_badge("Freeform", 150.0, 18.0))
-            .child(crosshair(308.0, 115.0, p)),
+            .when(show_marks, |this| {
+                this.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .when(marks_alpha < 1.0, |d| d.opacity(marks_alpha))
+                        .child(scene_badge("Freeform", 150.0, 18.0))
+                        .child(crosshair(308.0, 115.0, p)),
+                )
+            }),
     };
     drawn.debug_selector(move || overlay_selector(mode).into())
 }
@@ -864,6 +908,13 @@ impl Render for SelectionScene {
         let p = palette(cx);
         let dark = p.dark;
         let phase = self.phase;
+        let marks_alpha: f32 = transition(
+            "scene-drag-marks",
+            if self.dragging { 0.0_f32 } else { 1.0 },
+            Transition::new(HOVER_FADE),
+            window,
+            cx,
+        );
         // Each mode's overlay fades to its own strength over 250 ms, so the scene
         // morphs to the mode: the chosen one in, the others out, each from wherever it is,
         // so a second change during a fade continues smoothly. The chosen one is on top.
@@ -882,8 +933,8 @@ impl Render for SelectionScene {
             if strength <= 0.001 && mode != self.mode {
                 continue;
             }
-            let layer =
-                overlay(mode, phase, &p).when(strength < 1.0, |this| this.opacity(strength));
+            let layer = overlay(mode, phase, marks_alpha, &p)
+                .when(strength < 1.0, |this| this.opacity(strength));
             if mode == self.mode {
                 chosen = Some(layer);
             } else {

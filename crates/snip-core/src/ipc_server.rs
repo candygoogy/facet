@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use snip_ipc::{Always, IpcError, Reply, Request, Server, session_pipe_name};
+use snip_ipc::{Always, IpcError, OpenFailure, Reply, Request, Server, session_pipe_name};
 use snip_win::WinError;
 use snip_win::screenclip::AlwaysStatus;
 use tracing::{error, info};
@@ -156,13 +156,16 @@ impl Drop for KeptIpc {
 /// The request a command line makes over the pipe; `None` for the commands that keep the
 /// command-line forwarding (`--uri` links), print by themselves (`screenclip status`) or
 /// only start Core.
-pub fn request_for(command: Command) -> Option<Request> {
+pub fn request_for(command: &Command) -> Option<Request> {
     Some(match command {
         Command::Capture { mode, delay } => Request::Capture {
             mode: mode.map(name_from_mode),
             delay_seconds: delay.unwrap_or(0),
         },
-        Command::Record { mode } => Request::Record { mode },
+        Command::Record { mode } => Request::Record { mode: *mode },
+        Command::Open(path) => Request::OpenPicture {
+            path: path.to_string_lossy().into_owned(),
+        },
         Command::Pause => Request::Pause,
         Command::Resume => Request::Resume,
         Command::Quit => Request::Quit,
@@ -210,6 +213,28 @@ pub(crate) fn answer_client(
             Some(true) => Reply::Ok,
             Some(false) => refused("Pin to screen is off in the settings"),
             None => refused(CLOSING),
+        },
+        Request::OpenPicture { path } => {
+            match crate::open_picture::read_picture_file(Path::new(&path)) {
+                Ok(bitmap) => match app.call(move |a| a.open_picture_bitmap(bitmap)) {
+                    Some(Ok(())) => Reply::Ok,
+                    Some(Err(_)) => Reply::OpenFailed {
+                        error: OpenFailure::Broken,
+                    },
+                    None => refused(CLOSING),
+                },
+                Err(error) => Reply::OpenFailed { error },
+            }
+        }
+        Request::OpenClipboard => match crate::open_picture::read_clipboard_picture() {
+            Ok(bitmap) => match app.call(move |a| a.open_picture_bitmap(bitmap)) {
+                Some(Ok(())) => Reply::Ok,
+                Some(Err(_)) => Reply::OpenFailed {
+                    error: OpenFailure::Broken,
+                },
+                None => refused(CLOSING),
+            },
+            Err(error) => Reply::OpenFailed { error },
         },
         // The overlay on its Record side; Freeform becomes Rectangle there.
         Request::Record { mode } => match app.call(move |a| a.record_request(mode)) {
@@ -378,14 +403,14 @@ mod tests {
             delay: Some(5),
         };
         assert_eq!(
-            request_for(capture),
+            request_for(&capture),
             Some(Request::Capture {
                 mode: Some(snip_settings::ModeName::Window),
                 delay_seconds: 5
             })
         );
         assert_eq!(
-            request_for(Command::Capture {
+            request_for(&Command::Capture {
                 mode: None,
                 delay: None
             }),
@@ -395,17 +420,23 @@ mod tests {
             })
         );
         assert_eq!(
-            request_for(Command::Screenclip(Switch::Off)),
+            request_for(&Command::Screenclip(Switch::Off)),
             Some(Request::Screenclip { on: false })
         );
-        assert_eq!(request_for(Command::Screenclip(Switch::Status)), None);
-        assert_eq!(request_for(Command::Start), None);
+        assert_eq!(request_for(&Command::Screenclip(Switch::Status)), None);
+        assert_eq!(request_for(&Command::Start), None);
         assert_eq!(
-            request_for(Command::Record {
+            request_for(&Command::Record {
                 mode: Some(snip_settings::ModeName::FullScreen)
             }),
             Some(Request::Record {
                 mode: Some(snip_settings::ModeName::FullScreen)
+            })
+        );
+        assert_eq!(
+            request_for(&Command::Open(std::path::PathBuf::from(r"D:\a.png"))),
+            Some(Request::OpenPicture {
+                path: r"D:\a.png".to_owned()
             })
         );
     }

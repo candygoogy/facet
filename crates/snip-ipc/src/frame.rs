@@ -32,11 +32,13 @@ pub enum IpcError {
     Windows(i32),
 }
 
-const REQUEST_TYPES: [&str; 14] = [
+const REQUEST_TYPES: [&str; 16] = [
     "PrepareUpdate",
     "Capture",
     "TextExtractor",
     "PinClipboard",
+    "OpenPicture",
+    "OpenClipboard",
     "Record",
     "Pause",
     "Resume",
@@ -48,7 +50,7 @@ const REQUEST_TYPES: [&str; 14] = [
     "FirstNotification",
     "RecordingState",
 ];
-const REPLY_TYPES: [&str; 3] = ["Ok", "Status", "Refused"];
+const REPLY_TYPES: [&str; 4] = ["Ok", "Status", "Refused", "OpenFailed"];
 const VIDEO_REQUEST_TYPES: [&str; 11] = [
     "Start",
     "Stop",
@@ -312,10 +314,14 @@ fn bad_field(value: &Value) -> &'static str {
 /// Decodes a frame body (without its length) into a request.
 pub fn decode_request(frame: &[u8]) -> Result<Request, IpcError> {
     let request = decode::<Request>(frame, &REQUEST_TYPES)?;
-    if let Request::Capture { delay_seconds, .. } = request
-        && !matches!(delay_seconds, 0 | 3 | 5 | 10)
-    {
-        return Err(IpcError::InvalidField("delay_seconds"));
+    match &request {
+        Request::Capture { delay_seconds, .. } if !matches!(delay_seconds, 0 | 3 | 5 | 10) => {
+            return Err(IpcError::InvalidField("delay_seconds"));
+        }
+        Request::OpenPicture { path } if path.is_empty() => {
+            return Err(IpcError::InvalidField("path"));
+        }
+        _ => {}
     }
     Ok(request)
 }

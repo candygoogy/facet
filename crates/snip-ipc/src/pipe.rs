@@ -717,7 +717,7 @@ fn send_command_from(
         reply
     } else {
         match reply {
-            Reply::Refused { .. } => Reply::Refused {
+            Reply::Refused { .. } | Reply::OpenFailed { .. } => Reply::Refused {
                 reason: String::new(),
             },
             Reply::Ok | Reply::Status { .. } => Reply::Ok,

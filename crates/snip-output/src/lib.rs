@@ -5,6 +5,7 @@ mod com;
 pub mod drag;
 pub mod encode;
 pub mod names;
+pub mod open;
 mod png_parallel;
 pub mod save;
 
@@ -18,6 +19,10 @@ pub use clipboard::{
 pub use drag::{drag_out, drag_thumbnail};
 pub use encode::{encode_jpg, encode_png};
 pub use names::{Kind, LocalTime, file_name, unique_path};
+pub use open::{
+    MAX_OPEN_BYTES, MAX_OPEN_SIDE, OpenError, PictureKind, open_picture, open_picture_bytes,
+    openable_size, supported_extension,
+};
 pub use save::{
     SaveOutcome, SaveStage, auto_save, encode_for_file, format_of, save_as_dialog,
     save_as_dialog_in, save_encoded, save_encoded_replacing, save_gif_dialog, save_video_dialog,

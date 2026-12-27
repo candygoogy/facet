@@ -9,11 +9,22 @@
 //! question is asked, and where it is missing a message box with Yes, No and Cancel asks
 //! the same question.
 
-use windows::Win32::Foundation::HWND;
+use std::path::PathBuf;
+
+use windows::Win32::Foundation::{ERROR_CANCELLED, HWND, RPC_E_CHANGED_MODE};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
+    CoInitializeEx, CoTaskMemFree, CoUninitialize,
+};
 use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows::Win32::UI::Controls::{
     TASKDIALOG_BUTTON, TASKDIALOGCONFIG, TDF_ALLOW_DIALOG_CANCELLATION,
     TDF_POSITION_RELATIVE_TO_WINDOW,
+};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FileOpenDialog, IFileOpenDialog,
+    SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     IDNO, IDYES, MB_DEFBUTTON1, MB_YESNOCANCEL, MESSAGEBOX_RESULT, MessageBoxW,
@@ -147,6 +158,92 @@ pub fn ask_unsaved(owner: isize) -> CloseChoice {
         return CloseChoice::Cancel;
     }
     choice_of(button)
+}
+
+/// Shows Windows' own Open dialog over `owner` (0 for none), filtered to PNG, JPG, BMP and
+/// WebP pictures. Blocks until the user chooses a file or cancels.
+///
+/// Safe to call from any thread (including MTA thread pools): if the calling thread is
+/// already in an MTA COM apartment, the dialog runs on a short-lived STA thread.
+pub fn open_picture_dialog(owner: isize) -> Option<PathBuf> {
+    // SAFETY: plain COM init on the calling thread; uninitialised on drop when owned.
+    let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    if hr == RPC_E_CHANGED_MODE {
+        return std::thread::Builder::new()
+            .name("facet-open-dialog".into())
+            .spawn(move || open_picture_dialog_sta(owner))
+            .ok()
+            .and_then(|t| t.join().ok())
+            .flatten();
+    }
+    if hr.is_err() {
+        tracing::warn!(code = hr.0, "open dialog: COM init failed");
+        return None;
+    }
+    struct Sta;
+    impl Drop for Sta {
+        fn drop(&mut self) {
+            // SAFETY: matches the successful `CoInitializeEx` on this thread.
+            unsafe { CoUninitialize() };
+        }
+    }
+    let _sta = Sta;
+    run_open_picture_dialog(owner)
+}
+
+fn open_picture_dialog_sta(owner: isize) -> Option<PathBuf> {
+    // SAFETY: fresh thread has no COM apartment yet.
+    let init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+    if let Err(e) = init.ok() {
+        tracing::warn!(code = e.code().0, "open dialog: STA COM init failed");
+        return None;
+    }
+    struct Sta;
+    impl Drop for Sta {
+        fn drop(&mut self) {
+            // SAFETY: matches the successful `CoInitializeEx` above.
+            unsafe { CoUninitialize() };
+        }
+    }
+    let _sta = Sta;
+    run_open_picture_dialog(owner)
+}
+
+fn run_open_picture_dialog(owner: isize) -> Option<PathBuf> {
+    let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain([0]).collect() };
+    let title = wide("Open a picture");
+    let label = wide("Pictures (PNG, JPG, BMP, WebP)");
+    let spec = wide("*.png;*.jpg;*.jpeg;*.bmp;*.webp");
+    let types = [COMDLG_FILTERSPEC {
+        pszName: PCWSTR(label.as_ptr()),
+        pszSpec: PCWSTR(spec.as_ptr()),
+    }];
+    let parent = (owner != 0).then_some(HWND(owner as *mut core::ffi::c_void));
+    // SAFETY: COM is initialised as STA on this thread; every string is NUL-terminated and
+    // outlives the dialog; a stale `owner` only makes `Show` fail.
+    unsafe {
+        let dialog: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+            .inspect_err(|e| tracing::warn!(code = e.code().0, "open dialog: create failed"))
+            .ok()?;
+        dialog.SetTitle(PCWSTR(title.as_ptr())).ok()?;
+        dialog.SetFileTypes(&types).ok()?;
+        dialog.SetFileTypeIndex(1).ok()?;
+        let options = dialog.GetOptions().ok()?;
+        dialog
+            .SetOptions(options | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM)
+            .ok()?;
+        if let Err(e) = dialog.Show(parent) {
+            if e.code() != ERROR_CANCELLED.to_hresult() {
+                tracing::warn!(code = e.code().0, "open dialog: show failed");
+            }
+            return None;
+        }
+        let item = dialog.GetResult().ok()?;
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH).ok()?;
+        let path = raw.to_string();
+        CoTaskMemFree(Some(raw.0.cast_const().cast()));
+        path.ok().map(PathBuf::from)
+    }
 }
 
 #[cfg(test)]

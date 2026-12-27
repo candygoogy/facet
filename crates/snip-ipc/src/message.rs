@@ -22,6 +22,13 @@ pub enum Request {
     /// Pin the picture on the clipboard to the screen ("Pin from clipboard"); refused while
     /// Pin to screen is off.
     PinClipboard,
+    /// Open a picture file (PNG, JPG, BMP or WebP) in the editor.
+    OpenPicture {
+        /// Path to the picture file on disk.
+        path: String,
+    },
+    /// Open the picture currently on the clipboard in the editor.
+    OpenClipboard,
     /// Start a recording.
     Record {
         /// The selection mode, or the remembered one.
@@ -182,6 +189,32 @@ pub enum Reply {
         /// The reason, for the user.
         reason: String,
     },
+    /// Opening a picture failed; Home shows the matching message.
+    OpenFailed {
+        /// Why the picture could not be opened.
+        error: OpenFailure,
+    },
+}
+
+/// Why Core could not open a picture in the editor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, tag = "kind")]
+pub enum OpenFailure {
+    /// Not a PNG, JPG, BMP or WebP file.
+    UnsupportedKind,
+    /// Valid WebP file, but Windows' WebP codec is not installed.
+    MissingWebpCodec,
+    /// Damaged, cut off, unreadable, or not a picture.
+    Broken,
+    /// Stated dimensions exceed what the editor can show.
+    TooLarge {
+        /// Width reported in the header.
+        width: u32,
+        /// Height reported in the header.
+        height: u32,
+    },
+    /// The clipboard holds no picture.
+    NoClipboardPicture,
 }
 
 /// The state of the "always use snip for Win+Shift+S" switch.

@@ -6,6 +6,7 @@ mod first_run;
 mod frames;
 mod home;
 mod main_window;
+mod open_picture;
 mod settings;
 mod start;
 mod updates;

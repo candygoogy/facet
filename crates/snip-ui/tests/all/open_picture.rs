@@ -1,0 +1,465 @@
+//! "Open a picture" in Home: button left of the gear, New's menu row, Ctrl+O, Ctrl+V,
+//! drag-and-drop (valid, wrong kind, several files), slow "Opening …" past 400 ms, and all
+//! problem InfoBars. Uses a stand-in Core and file dialog; touches no real files or clipboard.
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use gpui::{
+    Entity, ExternalPaths, FileDropEvent, InputEvent as _, KeyDownEvent, Keystroke, Modifiers,
+    TestAppContext, VisualTestContext, point, px,
+};
+use snip_ipc::{IpcError, OpenFailure, Reply, Request};
+use snip_ui::client::{CoreLink, SettingsStore};
+use snip_ui::home::{self, Home};
+use snip_ui::open_picture::{DragKind, OpenProblem};
+
+use crate::common::{self, Quiet, click, draw, leak, status};
+use crate::home::press;
+
+/// Stand-in Core recording every non-status request and returning a scripted reply.
+struct ScriptCore {
+    seen: Mutex<Vec<Request>>,
+    reply: Mutex<Reply>,
+}
+
+impl ScriptCore {
+    fn new(reply: Reply) -> Arc<Self> {
+        Arc::new(Self {
+            seen: Mutex::new(Vec::new()),
+            reply: Mutex::new(reply),
+        })
+    }
+
+    fn set_reply(&self, reply: Reply) {
+        *self.reply.lock().unwrap() = reply;
+    }
+
+    fn requests(&self) -> Vec<Request> {
+        self.seen.lock().unwrap().clone()
+    }
+}
+
+impl CoreLink for ScriptCore {
+    fn send(&self, request: Request) -> Result<Reply, IpcError> {
+        if matches!(request, Request::Status) {
+            return Ok(status(false, true));
+        }
+        self.seen.lock().unwrap().push(request);
+        Ok(self.reply.lock().unwrap().clone())
+    }
+
+    fn start_if_needed(&self) -> bool {
+        true
+    }
+}
+
+fn open_home<'a>(
+    cx: &'a mut TestAppContext,
+    tag: &str,
+    core: Arc<dyn CoreLink>,
+    picker: impl Fn(isize) -> Option<PathBuf> + Send + Sync + 'static,
+) -> (Entity<Home>, &'a mut VisualTestContext) {
+    let (dir, path) = common::scratch("open-picture", tag, Some("[general]\nonline = \"off\"\n"));
+    std::mem::forget(dir);
+    let store = SettingsStore::open(Some(path), Box::new(Quiet));
+    cx.update(snip_ui::init_keyboard);
+    let (home, cx) = cx.add_window_view(move |window, cx| {
+        Home::new(core, store, |_, _| {}, window, cx)
+            .clipboard_with(|| false)
+            .pick_file_with(picker)
+    });
+    cx.update(|window, _| window.activate_window());
+    draw(cx);
+    draw(cx);
+    (home, cx)
+}
+
+fn there(cx: &mut VisualTestContext, selector: &str) -> bool {
+    cx.debug_bounds(leak(selector.to_owned())).is_some()
+}
+
+/// Clicks `selector` when the click is expected to close the window (so calling `draw(cx)`
+/// afterward would panic with `window not found`).
+fn click_closing(cx: &mut VisualTestContext, selector: &str) {
+    let bounds = cx
+        .debug_bounds(leak(selector.to_owned()))
+        .unwrap_or_else(|| panic!("no {selector} in the window"));
+    cx.simulate_click(bounds.center(), Modifiers::default());
+    cx.run_until_parked();
+}
+
+/// Sends a single key-down event (used when the shortcut is expected to close the window).
+fn press_down(cx: &mut VisualTestContext, key: &'static str) {
+    let keystroke = Keystroke::parse(key).unwrap();
+    cx.simulate_event(KeyDownEvent {
+        keystroke,
+        is_held: false,
+        prefer_character_input: false,
+    });
+    cx.run_until_parked();
+}
+
+/// The Open button sits left of the Settings gear, opens the dialog, sends OpenPicture,
+/// and closes Home only after Core replies Ok.
+#[gpui::test]
+fn open_button_sits_left_of_gear_and_opens_chosen_file(cx: &mut TestAppContext) {
+    let core = ScriptCore::new(Reply::Ok);
+    let (_, cx) = open_home(cx, "btn", Arc::clone(&core) as Arc<dyn CoreLink>, |_| {
+        Some(PathBuf::from(r"D:\Photos\Harbour.png"))
+    });
+    let open_b = cx
+        .debug_bounds(home::OPEN_PICTURE_SELECTOR)
+        .expect("Open button");
+    let gear_b = cx.debug_bounds(home::SETTINGS_SELECTOR).expect("Gear");
+    assert!(
+        open_b.origin.x < gear_b.origin.x,
+        "Open button must sit left of Settings gear"
+    );
+
+    click_closing(cx, home::OPEN_PICTURE_SELECTOR);
+
+    assert_eq!(
+        core.requests(),
+        vec![Request::OpenPicture {
+            path: r"D:\Photos\Harbour.png".into()
+        }]
+    );
+    assert!(cx.windows().is_empty(), "Home closes once the editor opens");
+}
+
+/// New's options menu contains "Open a picture", and Ctrl+O opens the dialog too.
+#[gpui::test]
+fn new_menu_row_and_ctrl_o_open_a_picture(cx: &mut TestAppContext) {
+    let core = ScriptCore::new(Reply::Ok);
+    let (_, cx) = open_home(cx, "menu", Arc::clone(&core) as Arc<dyn CoreLink>, |_| {
+        Some(PathBuf::from(r"D:\Photos\Sunset.webp"))
+    });
+    click(cx, home::NEW_OPTIONS_SELECTOR);
+    assert!(there(cx, home::OPEN_PICTURE_ROW_SELECTOR));
+    click_closing(cx, home::OPEN_PICTURE_ROW_SELECTOR);
+    assert_eq!(
+        core.requests(),
+        vec![Request::OpenPicture {
+            path: r"D:\Photos\Sunset.webp".into()
+        }]
+    );
+    assert!(cx.windows().is_empty());
+
+    // Ctrl+O opens the dialog even without clicking.
+    let core2 = ScriptCore::new(Reply::Ok);
+    let (_, cx2) = open_home(
+        cx,
+        "ctrl-o",
+        Arc::clone(&core2) as Arc<dyn CoreLink>,
+        |_| Some(PathBuf::from(r"D:\Photos\Clip.bmp")),
+    );
+    press_down(cx2, "ctrl-o");
+    assert_eq!(
+        core2.requests(),
+        vec![Request::OpenPicture {
+            path: r"D:\Photos\Clip.bmp".into()
+        }]
+    );
+    assert!(cx2.windows().is_empty());
+}
+
+/// Cancelling the file dialog leaves Home open and sends nothing to Core.
+#[gpui::test]
+fn cancelled_dialog_leaves_home_open(cx: &mut TestAppContext) {
+    let core = ScriptCore::new(Reply::Ok);
+    let (_, cx) = open_home(cx, "cancel", Arc::clone(&core) as Arc<dyn CoreLink>, |_| {
+        None
+    });
+    click(cx, home::OPEN_PICTURE_SELECTOR);
+    cx.run_until_parked();
+    assert!(core.requests().is_empty());
+    assert!(!cx.windows().is_empty());
+}
+
+/// Dragging a supported file shows the drop frame and clears on exit; dropping sends it to Core.
+/// Dragging an unsupported file shows no drop frame; dropping shows the wrong-kind bar.
+/// Dropping several files shows the "one picture at a time" bar.
+#[gpui::test]
+fn drag_and_drop_handles_valid_wrong_and_multiple_files(cx: &mut TestAppContext) {
+    let core = ScriptCore::new(Reply::Ok);
+    let (home, cx) = open_home(cx, "dnd", Arc::clone(&core) as Arc<dyn CoreLink>, |_| None);
+
+    // 1. Valid drag enter -> drop frame shown; exit -> cleared.
+    let pos = point(px(300.0), px(250.0));
+    let good = ExternalPaths(
+        [PathBuf::from(r"D:\Photos\Harbour.png")]
+            .into_iter()
+            .collect(),
+    );
+    cx.update(|window, cx| {
+        window.dispatch_event(
+            FileDropEvent::Entered {
+                position: pos,
+                paths: good.clone(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+    });
+    draw(cx);
+    assert_eq!(
+        home.read_with(cx, |h, _| h.drag_over()),
+        Some(DragKind::Good)
+    );
+    cx.executor().advance_clock(Duration::from_millis(100));
+    draw(cx);
+    assert!(there(cx, home::DROP_FRAME_SELECTOR));
+
+    cx.update(|window, cx| {
+        window.dispatch_event(FileDropEvent::Exited.to_platform_input(), cx);
+    });
+    cx.executor().advance_clock(Duration::from_millis(300));
+    draw(cx);
+    assert_eq!(home.read_with(cx, |h, _| h.drag_over()), None);
+    assert!(!there(cx, home::DROP_FRAME_SELECTOR));
+
+    // 2. Wrong kind drag -> DragKind::Wrong, no drop frame; drop -> UnsupportedKind bar, no Core call.
+    let wrong = ExternalPaths([PathBuf::from(r"D:\Docs\Notes.txt")].into_iter().collect());
+    cx.update(|window, cx| {
+        window.dispatch_event(
+            FileDropEvent::Entered {
+                position: pos,
+                paths: wrong,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    });
+    draw(cx);
+    assert_eq!(
+        home.read_with(cx, |h, _| h.drag_over()),
+        Some(DragKind::Wrong)
+    );
+    assert!(!there(cx, home::DROP_FRAME_SELECTOR));
+    cx.update(|window, cx| {
+        window.dispatch_event(
+            FileDropEvent::Submit { position: pos }.to_platform_input(),
+            cx,
+        );
+    });
+    draw(cx);
+    assert_eq!(
+        home.read_with(cx, |h, _| h.open_problem().cloned()),
+        Some(OpenProblem::UnsupportedKind("Notes.txt".into()))
+    );
+    assert!(there(cx, home::OPEN_PROBLEM_SELECTOR));
+    assert!(there(cx, home::BAR_FIRST_SELECTOR), "Open another button");
+    assert!(core.requests().is_empty());
+
+    // 3. Multiple files dropped -> ManyFiles bar.
+    let many = ExternalPaths(
+        [
+            PathBuf::from(r"D:\Photos\a.png"),
+            PathBuf::from(r"D:\Photos\b.jpg"),
+        ]
+        .into_iter()
+        .collect(),
+    );
+    cx.update(|window, cx| {
+        window.dispatch_event(
+            FileDropEvent::Entered {
+                position: pos,
+                paths: many,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            FileDropEvent::Submit { position: pos }.to_platform_input(),
+            cx,
+        );
+    });
+    draw(cx);
+    assert_eq!(
+        home.read_with(cx, |h, _| h.open_problem().cloned()),
+        Some(OpenProblem::ManyFiles)
+    );
+    assert!(there(cx, home::BAR_FIRST_SELECTOR));
+    assert!(core.requests().is_empty());
+
+    // 4. Dropping a single valid file sends Request::OpenPicture and closes Home.
+    cx.update(|window, cx| {
+        window.dispatch_event(
+            FileDropEvent::Entered {
+                position: pos,
+                paths: good,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            FileDropEvent::Submit { position: pos }.to_platform_input(),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        core.requests(),
+        vec![Request::OpenPicture {
+            path: r"D:\Photos\Harbour.png".into()
+        }]
+    );
+    assert!(cx.windows().is_empty());
+}
+
+/// Core failures (broken, too large, missing WebP codec) keep Home open with the exact bar,
+/// and "Open another" opens the file dialog again.
+#[gpui::test]
+fn core_open_failures_keep_home_open_and_offer_open_another(cx: &mut TestAppContext) {
+    let picks = Arc::new(Mutex::new(vec![
+        PathBuf::from(r"D:\Photos\Harbour.png"),
+        PathBuf::from(r"D:\Photos\Poster.webp"),
+        PathBuf::from(r"D:\Photos\Cut off.jpg"),
+    ]));
+    let picks_fn = Arc::clone(&picks);
+    let core = ScriptCore::new(Reply::OpenFailed {
+        error: OpenFailure::Broken,
+    });
+    let (home, cx) = open_home(
+        cx,
+        "fail",
+        Arc::clone(&core) as Arc<dyn CoreLink>,
+        move |_| picks_fn.lock().unwrap().pop(),
+    );
+
+    // 1. Broken file.
+    click(cx, home::OPEN_PICTURE_SELECTOR);
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.read_with(cx, |h, _| h.open_problem().cloned()),
+        Some(OpenProblem::Broken("Cut off.jpg".into()))
+    );
+    assert!(!cx.windows().is_empty());
+
+    // 2. Click "Open another" -> TooLarge.
+    core.set_reply(Reply::OpenFailed {
+        error: OpenFailure::TooLarge {
+            width: 30_000,
+            height: 20_000,
+        },
+    });
+    click(cx, home::BAR_FIRST_SELECTOR);
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.read_with(cx, |h, _| h.open_problem().cloned()),
+        Some(OpenProblem::TooLarge {
+            name: "Poster.webp".into(),
+            width: 30_000,
+            height: 20_000,
+        })
+    );
+    assert!(!cx.windows().is_empty());
+
+    // 3. Click "Open another" -> Ok -> closes Home.
+    core.set_reply(Reply::Ok);
+    click_closing(cx, home::BAR_FIRST_SELECTOR);
+    assert!(cx.windows().is_empty());
+}
+
+/// Ctrl+V sends OpenClipboard; when empty, the caution bar has no button and leaves after 5 s.
+#[gpui::test]
+fn ctrl_v_handles_empty_clipboard_timeout_and_success(cx: &mut TestAppContext) {
+    let core = ScriptCore::new(Reply::OpenFailed {
+        error: OpenFailure::NoClipboardPicture,
+    });
+    let (home, cx) = open_home(cx, "paste", Arc::clone(&core) as Arc<dyn CoreLink>, |_| {
+        None
+    });
+
+    press(cx, "ctrl-v");
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(core.requests(), vec![Request::OpenClipboard]);
+    assert_eq!(
+        home.read_with(cx, |h, _| h.open_problem().cloned()),
+        Some(OpenProblem::NoClipboardPicture)
+    );
+    assert!(there(cx, home::OPEN_PROBLEM_SELECTOR));
+    assert!(
+        !there(cx, home::BAR_FIRST_SELECTOR),
+        "clipboard bar has no button"
+    );
+
+    // Still there at 4 s, gone past 5 s.
+    cx.executor().advance_clock(Duration::from_secs(4));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.read_with(cx, |h, _| h.open_problem().cloned()),
+        Some(OpenProblem::NoClipboardPicture)
+    );
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(home.read_with(cx, |h, _| h.open_problem().cloned()), None);
+
+    // Now Ctrl+V with a picture succeeds and closes Home.
+    core.set_reply(Reply::Ok);
+    press_down(cx, "ctrl-v");
+    assert!(cx.windows().is_empty());
+}
+
+/// "Opening …" appears only after 400 ms, and Home closes only once Core answers Ok.
+#[gpui::test]
+fn slow_open_shows_opening_only_after_400_ms_and_waits_for_core(cx: &mut TestAppContext) {
+    let (tx, rx) = async_channel::bounded(1);
+    let core = ScriptCore::new(Reply::Ok);
+    let (dir, path) = common::scratch(
+        "open-picture",
+        "slow",
+        Some("[general]\nonline = \"off\"\n"),
+    );
+    std::mem::forget(dir);
+    let store = SettingsStore::open(Some(path), Box::new(Quiet));
+    cx.update(snip_ui::init_keyboard);
+    let (home, cx) = cx.add_window_view(move |window, cx| {
+        Home::new(
+            Arc::clone(&core) as Arc<dyn CoreLink>,
+            store,
+            |_, _| {},
+            window,
+            cx,
+        )
+        .clipboard_with(|| false)
+        .pick_file_with(|_| Some(PathBuf::from(r"D:\Photos\Panorama.png")))
+        .open_wait_with(rx)
+    });
+    cx.update(|window, _| window.activate_window());
+    draw(cx);
+    draw(cx);
+
+    click(cx, home::OPEN_PICTURE_SELECTOR);
+    cx.executor().advance_clock(Duration::from_millis(200));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        !home.read_with(cx, |h, _| h.showing_opening()),
+        "under 400 ms must not show Opening…"
+    );
+    assert!(!cx.windows().is_empty(), "Home waits for Core");
+
+    cx.executor().advance_clock(Duration::from_millis(250));
+    cx.run_until_parked();
+    draw(cx);
+    assert!(
+        home.read_with(cx, |h, _| h.showing_opening()),
+        "past 400 ms must show Opening…"
+    );
+    assert!(!cx.windows().is_empty());
+
+    // Core finishes opening the editor -> Home closes.
+    tx.try_send(()).unwrap();
+    cx.run_until_parked();
+    assert!(cx.windows().is_empty());
+}

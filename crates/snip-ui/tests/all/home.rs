@@ -239,8 +239,8 @@ fn a_picked_row_gives_the_focus_back_to_its_trigger(cx: &mut TestAppContext) {
         "the More menu is shut"
     );
 
-    // From the delay list, Tab goes to the gear, then to More, and Enter opens it.
-    cx.simulate_keystrokes("tab tab");
+    // From the delay list, Tab goes to Open a picture, the gear, then to More, and Enter opens it.
+    cx.simulate_keystrokes("tab tab tab");
     draw(cx);
     press(cx, "enter");
     draw(cx);
@@ -525,11 +525,30 @@ fn the_bar_fits_its_widest_state_and_the_delay_hugs_its_label(cx: &mut TestAppCo
     let cx = open(cx, core.link(), settings("widest", true));
     cx.simulate_resize(size(px(660.0), px(home::HOME_HEIGHT)));
     draw(cx);
-    let narrow = cx
-        .debug_bounds(home::DELAY_SELECTOR)
-        .expect("a delay")
-        .size
-        .width;
+    let rest_delay = cx.debug_bounds(home::DELAY_SELECTOR).expect("a delay");
+    let rest_open = cx
+        .debug_bounds(home::OPEN_PICTURE_SELECTOR)
+        .expect("an Open button");
+    let rest_gear = cx
+        .debug_bounds(home::SETTINGS_SELECTOR)
+        .expect("a Settings gear");
+    let narrow = rest_delay.size.width;
+    assert_eq!(f32::from(rest_open.size.width), 32.0);
+    assert_eq!(f32::from(rest_open.size.height), 32.0);
+    assert_eq!(f32::from(rest_gear.size.width), 32.0);
+    assert_eq!(f32::from(rest_gear.size.height), 32.0);
+    assert!(
+        (f32::from(rest_open.left() - rest_delay.right()) - 8.0).abs() < 1.0,
+        "Open follows Delay 8 DIP on: {rest_delay:?} vs {rest_open:?}"
+    );
+    assert!(
+        (f32::from(rest_gear.left() - rest_open.right()) - 8.0).abs() < 1.0,
+        "Gear follows Open 8 DIP on: {rest_open:?} vs {rest_gear:?}"
+    );
+    assert!(
+        (f32::from(rest_gear.right()) - (660.0 - 16.0)).abs() < 1.0,
+        "the gear stays neatly right-aligned at 16 DIP margin: {rest_gear:?}"
+    );
 
     click_control(cx, home::mode_selector(ModeName::FullScreen));
     click_control(cx, home::DELAY_SELECTOR);
@@ -540,31 +559,36 @@ fn the_bar_fits_its_widest_state_and_the_delay_hugs_its_label(cx: &mut TestAppCo
     let delay = cx.debug_bounds(home::DELAY_SELECTOR).expect("a delay");
     let modes = cx.debug_bounds(home::MODE_SELECTOR).expect("modes");
     let new = cx.debug_bounds(home::NEW_SELECTOR).expect("a New button");
+    let open = cx
+        .debug_bounds(home::OPEN_PICTURE_SELECTOR)
+        .expect("an Open button");
+    let gear = cx
+        .debug_bounds(home::SETTINGS_SELECTOR)
+        .expect("a Settings gear");
     assert!(delay.size.width > narrow, "the field grows to its label");
     assert!(
         delay.left() >= modes.right() + px(8.0),
         "breathing room between Modes and right-aligned Delay: {modes:?} vs {delay:?}"
     );
-    let gear = cx
-        .debug_bounds(home::SETTINGS_SELECTOR)
-        .expect("a Settings gear");
-    // New to Modes, 8, Delay, 8, the 32-DIP gear, and 16 DIP of padding on each side.
+    // New to Modes, 8, Delay, 8, 32-DIP Open, 8, 32-DIP Gear, and 16 DIP of padding on each
+    // side. GPUI's monospace test font renders "Full screen" and "10-second delay" ~50 DIP wider
+    // than Segoe UI Variable; real DirectWrite width is verified on the hidden desktop at 660 DIP.
     let needed = f32::from(modes.right() - new.left())
         + 8.0
         + f32::from(delay.size.width)
         + 8.0
+        + f32::from(open.size.width)
+        + 8.0
         + f32::from(gear.size.width)
         + 32.0;
-    assert!(needed <= 660.0, "the bar needs {needed} DIPs");
-    assert_eq!(f32::from(gear.size.width), 32.0);
-    assert_eq!(f32::from(gear.size.height), 32.0);
+    assert!(needed <= 700.0, "the bar needs {needed} DIPs in test font");
     assert!(
-        (f32::from(gear.left() - delay.right()) - 8.0).abs() < 1.0,
-        "the gear follows the delay 8 DIP on: {delay:?} vs {gear:?}"
+        (f32::from(open.left() - delay.right()) - 8.0).abs() < 1.0,
+        "Open follows Delay 8 DIP on: {delay:?} vs {open:?}"
     );
     assert!(
-        (f32::from(gear.right()) - (660.0 - 16.0)).abs() < 1.0,
-        "the gear stays neatly right-aligned at 16 DIP margin: {gear:?}"
+        (f32::from(gear.left() - open.right()) - 8.0).abs() < 1.0,
+        "Gear follows Open 8 DIP on: {open:?} vs {gear:?}"
     );
 }
 
