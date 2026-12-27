@@ -425,7 +425,9 @@ impl State {
         let now = Instant::now();
         exit.from = super::session_dim_opacity(&exit.session, now);
         self.stop_fade_timer();
-        self.extend_fade(now + EXIT_TIME);
+        if !self.extend_fade(now + EXIT_TIME) {
+            return true;
+        }
         for w in &mut self.windows {
             w.stale = true;
             w.fade = None;
@@ -757,7 +759,9 @@ impl State {
         });
         // A window that never gets its frame does not keep the overlay up.
         self.stop_fade_timer();
-        self.extend_fade(held.unwrap_or(now + EXIT_TIME));
+        if !self.extend_fade(held.unwrap_or(now + EXIT_TIME)) {
+            return;
+        }
         for w in &mut self.windows {
             w.stale = true;
             if held.is_none() {
@@ -962,26 +966,30 @@ impl State {
     }
 
     /// Makes [`FADE_TIMER`] fire no earlier than [`FADE_MARGIN`] after `end`.
-    pub(super) fn extend_fade(&mut self, end: Instant) {
+    /// False if the timer failed and the fade had to finish immediately.
+    pub(super) fn extend_fade(&mut self, end: Instant) -> bool {
         let end = end + FADE_MARGIN;
-        if self.fade_end.is_some_and(|e| e >= end) {
-            return;
-        }
-        self.fade_end = Some(end);
-        self.arm_fade_timer(end);
+        self.fade_end.is_some_and(|e| e >= end) || self.arm_fade_timer(end)
     }
 
-    fn arm_fade_timer(&self, end: Instant) {
-        let Some(first) = self.windows.first() else {
-            return;
-        };
-        let ms = end
-            .saturating_duration_since(Instant::now())
-            .as_millis()
-            .clamp(1, 10_000) as u32;
-        // SAFETY: our own window; no callback, so WM_TIMER is posted to it. Setting it again
-        // replaces it.
-        unsafe { SetTimer(Some(first.hwnd), FADE_TIMER, ms, None) };
+    fn arm_fade_timer(&mut self, end: Instant) -> bool {
+        self.fade_end = self.windows.first().and_then(|first| {
+            fade_deadline(Instant::now(), end, |ms| {
+                // SAFETY: our own window. No callback, so WM_TIMER is posted to it.
+                // Setting it again replaces it.
+                unsafe { SetTimer(Some(first.hwnd), FADE_TIMER, ms, None) }
+            })
+        });
+        if self.fade_end.is_some() {
+            return true;
+        }
+        // There may be no more frames or input. Never leave a window waiting
+        // for a timer that failed, even when replacing an earlier one.
+        self.stop_fade_timer();
+        if !self.end_exit(false) {
+            self.settle_entrance(false);
+        }
+        false
     }
 
     pub(super) fn stop_fade_timer(&mut self) {
@@ -1009,6 +1017,10 @@ impl State {
         if self.end_hold() || self.end_exit(true) {
             return;
         }
+        self.settle_entrance(true);
+    }
+
+    fn settle_entrance(&mut self, complete: bool) {
         let Some(s) = self.session.as_mut() else {
             return;
         };
@@ -1044,7 +1056,7 @@ impl State {
             {
                 p.sample_first_sync(|| w.marks.target.swap_sample());
             }
-            log_fade("entrance", DIM_TIME, &p, true);
+            log_fade("entrance", DIM_TIME, &p, complete);
             // The bars message writes "shown" first; tests prepare the bars without one.
             self.log_shown_pointer();
             // Whether the pointer took our shape since "shown", also without moving. Not
@@ -1061,6 +1073,19 @@ impl State {
         (self.session.is_some() || self.exit.is_some())
             && self.windows.iter().any(|w| w.stale && w.image.is_some())
     }
+}
+
+/// A deadline is useful only if Windows will send a message for it.
+pub(super) fn fade_deadline(
+    now: Instant,
+    end: Instant,
+    set: impl FnOnce(u32) -> usize,
+) -> Option<Instant> {
+    let ms = end
+        .saturating_duration_since(now)
+        .as_millis()
+        .clamp(1, 10_000) as u32;
+    (set(ms) != 0).then_some(end)
 }
 
 /// The dim's opacity at `now` in `stage`: the share of the theme's dim the screen shows.

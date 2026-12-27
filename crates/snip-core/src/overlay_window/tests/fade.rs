@@ -1,6 +1,21 @@
 //! Which closes fade out, and the dim's curves.
 
+use super::super::fade::fade_deadline;
 use super::*;
+
+#[test]
+fn a_fade_with_no_timer_has_no_pending_deadline() {
+    let now = Instant::now();
+    let end = now + Duration::from_millis(32);
+    assert_eq!(fade_deadline(now, end, |_| 0), None);
+    assert_eq!(
+        fade_deadline(now, end, |ms| {
+            assert_eq!(ms, 32);
+            1
+        }),
+        Some(end)
+    );
+}
 
 /// Only the user's own closes fade out (Esc, Close, Discard, Alt+F4, a confirmed capture),
 /// and only with Windows' "Animation effects" on. Save as hides at once for its dialog;
