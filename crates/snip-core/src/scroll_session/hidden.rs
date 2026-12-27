@@ -1,7 +1,7 @@
 //! The session against a real page, and Facet's own windows of a run, on the hidden desktop
 //! only: nothing here shows on the user's screen, takes input or captures a monitor.
 //!
-//! A real Edge (its own throwaway profile, the network blocked, a local test page) is
+//! Full Chromium (its own throwaway profile, the network blocked, a local test page) is
 //! scrolled by the real session: UI Automation's reports, the mover's routes and the
 //! stitcher, with the frames taken from the window itself (`PrintWindow`) instead of the
 //! monitor, which a hidden desktop cannot give. The picture is then checked against the
@@ -46,13 +46,39 @@ use windows::core::{BOOL, PCWSTR, w};
 
 use super::*;
 
-const EDGE: &str = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+/// Full Playwright Chromium, never the default or signed-in system browser.
+fn chromium() -> PathBuf {
+    let path = std::env::var_os("SCROLL_CHROMIUM")
+        .map(PathBuf::from)
+        .expect("set SCROLL_CHROMIUM to the full Playwright Chromium chrome.exe");
+    assert!(
+        path.is_absolute() && path.is_file() && path.ends_with("chrome.exe"),
+        "SCROLL_CHROMIUM must point to the full Playwright Chromium chrome.exe"
+    );
+    path
+}
+
 fn scratch() -> PathBuf {
     std::env::var_os("SCROLL_SCRATCH")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp/scroll"))
 }
-const PAGES: &str = r"D:\Workspace\Agents\scratch\r1222\scrolling\pages";
+fn page_url(page: &str, suffix: &str) -> String {
+    let file = format!("{page}.html");
+    let path = std::env::var_os("SCROLL_PAGES_DIR")
+        .map(|dir| PathBuf::from(dir).join(&file))
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| scratch().join("pages").join(&file));
+    assert!(
+        path.is_file(),
+        "set SCROLL_PAGES_DIR to the local fixtures containing {file}"
+    );
+    let path = std::path::absolute(path).expect("absolute fixture path");
+    format!(
+        "file:///{}{suffix}",
+        path.to_string_lossy().replace('\\', "/")
+    )
+}
 
 fn object_name(h: HANDLE) -> String {
     let mut buf = [0u16; 256];
@@ -319,42 +345,30 @@ fn truth(h: HWND) -> Option<Truth> {
     })
 }
 
-/// A real Edge on a local page, in a profile of its own, with the network blocked. Closed
+/// Full Chromium on a local page, in a profile of its own, with the network blocked. Closed
 /// and its profile deleted when dropped.
-struct Edge {
+struct Chromium {
     child: Child,
     hwnd: HWND,
     profile: PathBuf,
 }
 
-impl Edge {
-    fn start(page: &str, scale: &str, name: &str) -> Result<Edge, String> {
-        Edge::start_at(page, "", scale, name)
+impl Chromium {
+    fn start(page: &str, scale: &str, name: &str) -> Result<Chromium, String> {
+        Chromium::start_at(page, "", scale, name)
     }
 
-    /// [`Edge::start`] with `suffix` after the page's address (`#ref`: our pages then hide
+    /// [`Chromium::start`] with `suffix` after the page's address (`#ref`: our pages then hide
     /// their fixed parts).
-    fn start_at(page: &str, suffix: &str, scale: &str, name: &str) -> Result<Edge, String> {
+    fn start_at(page: &str, suffix: &str, scale: &str, name: &str) -> Result<Chromium, String> {
         safe_desktop()?;
         let profiles = scratch().join("profiles");
         std::fs::create_dir_all(&profiles).map_err(|e| e.to_string())?;
         let profile = profiles.join(format!("{}-{name}", std::process::id()));
         std::fs::create_dir(&profile).map_err(|e| e.to_string())?;
-        let folder = if let Ok(dir) = std::env::var("SCROLL_PAGES_DIR")
-            && Path::new(&dir).join(format!("{page}.html")).exists()
-        {
-            dir
-        } else {
-            let own = scratch().join("pages").join(format!("{page}.html"));
-            if own.exists() {
-                scratch().join("pages").to_string_lossy().into_owned()
-            } else {
-                PAGES.to_string()
-            }
-        };
-        let url = format!("file:///{}/{page}.html{suffix}", folder.replace('\\', "/"));
+        let url = page_url(page, suffix);
         // A child started without a desktop of its own gets this process's: the hidden one.
-        let child = Command::new(EDGE)
+        let child = Command::new(chromium())
             .arg(format!("--user-data-dir={}", profile.display()))
             .args([
                 "--no-first-run",
@@ -368,7 +382,6 @@ impl Edge {
                 "--disable-client-side-phishing-detection",
                 "--disable-breakpad",
                 "--no-pings",
-                "--edge-skip-compat-layer-relaunch",
                 // A window on a desktop that is not shown counts as covered, and Chromium
                 // stops drawing it.
                 "--disable-features=CalculateNativeWinOcclusion",
@@ -390,8 +403,8 @@ impl Edge {
             .arg(format!("--force-device-scale-factor={scale}"))
             .arg(format!("--app={url}"))
             .spawn()
-            .map_err(|e| format!("Edge did not start: {e}"))?;
-        let mut edge = Edge {
+            .map_err(|e| format!("Chromium did not start: {e}"))?;
+        let mut browser = Chromium {
             child,
             hwnd: HWND::default(),
             profile,
@@ -401,14 +414,14 @@ impl Edge {
             if let Some(h) = browser_window()
                 && truth(h).is_some()
             {
-                edge.hwnd = h;
+                browser.hwnd = h;
                 // First paints and image loads.
                 std::thread::sleep(Duration::from_millis(1500));
-                return Ok(edge);
+                return Ok(browser);
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        Err("no Edge window with the test page".into())
+        Err("no Chromium window with the test page".into())
     }
 
     /// The window's client area on screen.
@@ -431,7 +444,7 @@ impl Edge {
     }
 }
 
-impl Drop for Edge {
+impl Drop for Chromium {
     fn drop(&mut self) {
         if !self.hwnd.is_invalid() {
             // SAFETY: plain call; a gone window fails.
@@ -522,7 +535,7 @@ fn part_at(reader: &ScrollReader, hwnd: HWND, at: Point) -> Option<(ScrollArea, 
 /// differ. `SCROLL_COVER=1`: a window of another program comes over the part for three
 /// seconds during the run; the run waits for it, says so and still gives the page.
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn a_real_page_scrolls_into_one_picture() {
     safe_desktop().expect("a hidden desktop");
     let (page, scale) = (setting("SCROLL_PAGE", "text"), setting("SCROLL_SCALE", "1"));
@@ -544,8 +557,8 @@ fn a_real_page_scrolls_into_one_picture() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let edge = Edge::start(&page, &scale, &name).expect("Edge with the test page");
-    let client = edge.client().expect("the window's client area");
+    let browser = Chromium::start(&page, &scale, &name).expect("Chromium with the test page");
+    let client = browser.client().expect("the window's client area");
     // As the product does: only what the monitor shows is picked.
     let monitor = snip_win::monitors()
         .expect("the monitors")
@@ -556,7 +569,7 @@ fn a_real_page_scrolls_into_one_picture() {
         .clone();
     let zone = client.intersect(&monitor.bounds).expect("on a monitor");
     let scale_percent = (scale.parse::<f64>().expect("a scale") * 100.0).round() as u32;
-    let hwnd = edge.hwnd.0 as isize;
+    let hwnd = browser.hwnd.0 as isize;
     let middle = Point {
         x: zone.left + (zone.width() / 2) as i32,
         y: zone.top + (zone.height() / 2) as i32,
@@ -568,7 +581,7 @@ fn a_real_page_scrolls_into_one_picture() {
 
     // Where the run begins.
     let reader = ScrollReader::new().expect("a reader");
-    let area = area_at(edge.hwnd, middle, scale_percent);
+    let area = area_at(browser.hwnd, middle, scale_percent);
     let owner = area.and_then(|area| reader.owner(&area).ok());
     let mut origin = 0.0;
     if let Some(owner) = &owner {
@@ -600,7 +613,7 @@ fn a_real_page_scrolls_into_one_picture() {
     let hover = setting("SCROLL_HOVER", "");
     let resting = Arc::new(std::sync::atomic::AtomicBool::new(!hover.is_empty()));
     let pointer = (!hover.is_empty()).then(|| {
-        let pointer = rest_pointer(edge.hwnd, Arc::clone(&resting));
+        let pointer = rest_pointer(browser.hwnd, Arc::clone(&resting));
         // Time for the address bubble to show.
         std::thread::sleep(Duration::from_millis(1500));
         pointer
@@ -756,7 +769,7 @@ fn a_real_page_scrolls_into_one_picture() {
             "the picture is as tall as the page from where the run began"
         );
     }
-    let said_by_page = truth(edge.hwnd).expect("the page's own word");
+    let said_by_page = truth(browser.hwnd).expect("the page's own word");
     println!(
         "{name}: the page says it is {} px tall, with {} moving boxes",
         said_by_page.height,
@@ -859,9 +872,9 @@ fn a_real_page_scrolls_into_one_picture() {
         .map(|b| (b.0 - shadow, b.1 - shadow, b.2 + shadow, b.3 + shadow))
         .collect();
     println!("{name}: fixed parts, in the crop: {fixed:?}");
-    drop(edge);
+    drop(browser);
     let reference =
-        Edge::start_at(&page, "#ref", &scale, &format!("{name}-ref")).expect("the reference");
+        Chromium::start_at(&page, "#ref", &scale, &format!("{name}-ref")).expect("the reference");
     let (_, owner) = part_at(&reader, reference.hwnd, middle).expect("the reference page");
     let mut frames = WindowFrames {
         hwnd: reference.hwnd.0 as isize,
@@ -939,9 +952,9 @@ fn a_real_page_scrolls_into_one_picture() {
 }
 
 /// A page that is scrolled sideways keeps its sideways place through a vertical move with
-/// the exact route. (With "no scroll" for that axis Edge threw it back to the left edge.)
+/// the exact route. (With "no scroll" for that axis the browser threw it back to the left edge.)
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn a_vertical_move_keeps_a_page_where_it_is_sideways() {
     safe_desktop().expect("a hidden desktop");
     // SAFETY: plain calls at the start of the test, on its own thread.
@@ -949,15 +962,16 @@ fn a_vertical_move_keeps_a_page_where_it_is_sideways() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let edge = Edge::start("wide", "1", "e2e-wide-move").expect("Edge with the wide page");
-    let zone = edge.client().expect("the window's client area");
+    let browser =
+        Chromium::start("wide", "1", "e2e-wide-move").expect("Chromium with the wide page");
+    let zone = browser.client().expect("the window's client area");
     let middle = Point {
         x: zone.left + (zone.width() / 2) as i32,
         y: zone.top + (zone.height() / 2) as i32,
     };
     let reader = ScrollReader::new().expect("a reader");
-    let (_, owner) = part_at(&reader, edge.hwnd, middle).expect("the page");
-    let before = truth(edge.hwnd).expect("the page's own word");
+    let (_, owner) = part_at(&reader, browser.hwnd, middle).expect("the page");
+    let before = truth(browser.hwnd).expect("the page's own word");
     assert_eq!(before.sx, Some(400), "the page scrolled itself sideways");
     let extent = reader
         .read(&owner, Instant::now() + Duration::from_millis(250))
@@ -966,7 +980,7 @@ fn a_vertical_move_keeps_a_page_where_it_is_sideways() {
         .expect("a range");
     for share in [0.3, 0.6] {
         put(&reader, &owner, (extent * share).round()).expect("a position");
-        let now = truth(edge.hwnd).expect("the page's own word");
+        let now = truth(browser.hwnd).expect("the page's own word");
         println!("wide: at {} px down, {:?} px sideways", now.sy, now.sx);
         assert!(now.sy > before.sy, "the page moved down");
         assert_eq!(now.sx, Some(400), "and stayed where it was sideways");
@@ -1390,7 +1404,7 @@ fn within(ms: u64, mut what: impl FnMut() -> bool) -> bool {
 /// picked window owns and which show. While they show the part counts as covered, half-way
 /// down the page and in its last view alike, and no longer once the pointer has left.
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn a_browsers_address_bubble_is_a_cover_while_it_shows() {
     safe_desktop().expect("a hidden desktop");
     // SAFETY: plain calls at the start of the test, on its own thread.
@@ -1398,15 +1412,16 @@ fn a_browsers_address_bubble_is_a_cover_while_it_shows() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let edge = Edge::start("links", "1", "e2e-link-bubble").expect("Edge with the links page");
-    let client = edge.client().expect("the window's client area");
+    let browser =
+        Chromium::start("links", "1", "e2e-link-bubble").expect("Chromium with the links page");
+    let client = browser.client().expect("the window's client area");
     let at = Point {
         x: client.left + 300,
         y: client.top + 300,
     };
     let reader = ScrollReader::new().expect("a reader");
-    let (_, owner) = part_at(&reader, edge.hwnd, at).expect("the page");
-    let window = PartWindow::of(edge.hwnd.0 as isize).expect("the picked window");
+    let (_, owner) = part_at(&reader, browser.hwnd, at).expect("the page");
+    let window = PartWindow::of(browser.hwnd.0 as isize).expect("the picked window");
     let extent = reader
         .read(&owner, Instant::now() + Duration::from_millis(250))
         .ok()
@@ -1419,17 +1434,17 @@ fn a_browsers_address_bubble_is_a_cover_while_it_shows() {
     ] {
         let stands = put(&reader, &owner, position).expect("a position");
         let resting = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let pointer = rest_pointer(edge.hwnd, Arc::clone(&resting));
+        let pointer = rest_pointer(browser.hwnd, Arc::clone(&resting));
         let shows = within(5000, || window.covered(client));
         println!("link bubble, {place} (at {stands} px): counted as a cover {shows}");
-        for line in windows_in_front(edge.hwnd) {
+        for line in windows_in_front(browser.hwnd) {
             println!("link bubble, {place}: in front: {line}");
         }
         resting.store(false, std::sync::atomic::Ordering::Relaxed);
         let _ = pointer.join();
         let gone = within(5000, || !window.covered(client));
         println!("link bubble, {place}: gone once the pointer has left {gone}");
-        for line in windows_in_front(edge.hwnd) {
+        for line in windows_in_front(browser.hwnd) {
             println!("link bubble, {place}: still in front: {line}");
         }
         assert!(shows, "{place}: the bubble shows and is no cover");
@@ -1446,7 +1461,7 @@ fn a_browsers_address_bubble_is_a_cover_while_it_shows() {
 /// run and is handed on: the page scrolls by that turn. Taken down, the place is the
 /// page's again.
 #[test]
-#[ignore = "hidden desktop: starts Edge and shows Facet's shield; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium and shows Facet's shield; run under hidden.exe"]
 fn the_shield_takes_the_pointers_place_and_hands_a_wheel_turn_on() {
     safe_desktop().expect("a hidden desktop");
     // SAFETY: plain calls at the start of the test, on its own thread.
@@ -1454,8 +1469,8 @@ fn the_shield_takes_the_pointers_place_and_hands_a_wheel_turn_on() {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let edge = Edge::start("text", "1", "e2e-shield").expect("Edge with the test page");
-    let client = edge.client().expect("the window's client area");
+    let browser = Chromium::start("text", "1", "e2e-shield").expect("Chromium with the test page");
+    let client = browser.client().expect("the window's client area");
     let at = POINT {
         x: client.left + (client.width() / 2) as i32,
         y: client.top + (client.height() / 2) as i32,
@@ -1486,7 +1501,7 @@ fn the_shield_takes_the_pointers_place_and_hands_a_wheel_turn_on() {
             std::thread::sleep(Duration::from_millis(10));
         }
     };
-    let before = truth(edge.hwnd).expect("the page's own word").sy;
+    let before = truth(browser.hwnd).expect("the page's own word").sy;
     // One notch towards the user, with the pointer's place on the screen, as Windows
     // sends it to the window under the pointer.
     let turn = WPARAM((((-120i16) as u16 as u32) << 16) as usize);
@@ -1499,13 +1514,13 @@ fn the_shield_takes_the_pointers_place_and_hands_a_wheel_turn_on() {
     }
     // Waited for, not looked at after a fixed time: on a busy PC the page was once seen to
     // move only 1.5 s after it had the turn. A turn that is lost still fails below.
-    while truth(edge.hwnd).is_some_and(|t| t.sy <= before)
+    while truth(browser.hwnd).is_some_and(|t| t.sy <= before)
         && sent.elapsed() < Duration::from_secs(10)
     {
         run(20);
     }
     let took = sent.elapsed().as_millis();
-    let after = truth(edge.hwnd).expect("the page's own word").sy;
+    let after = truth(browser.hwnd).expect("the page's own word").sy;
     println!(
         "shield: told {} time(s); the page went from {before} to {after} px, seen after {took} ms",
         told.get()
@@ -1528,14 +1543,14 @@ fn the_shield_takes_the_pointers_place_and_hands_a_wheel_turn_on() {
 /// is the same, the area is found again by its identity, and the call that times the exact
 /// route finds it too.
 #[test]
-#[ignore = "hidden desktop: starts Edge and shows Facet's shield; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium and shows Facet's shield; run under hidden.exe"]
 fn a_window_of_facets_over_the_page_changes_nothing_that_is_found() {
     enter();
-    let edge = Edge::start("text", "1", "e2e-timing").expect("Edge with the test page");
-    let client = edge.client().expect("the window's client area");
+    let browser = Chromium::start("text", "1", "e2e-timing").expect("Chromium with the test page");
+    let client = browser.client().expect("the window's client area");
     let reader = ScrollReader::new().expect("a reader");
-    let (area, _) = part_at(&reader, edge.hwnd, middle(client)).expect("the page");
-    let list = || look(edge.hwnd.0 as isize, 100).areas;
+    let (area, _) = part_at(&reader, browser.hwnd, middle(client)).expect("the page");
+    let list = || look(browser.hwnd.0 as isize, 100).areas;
     let before = list();
     let shield = crate::scroll_shield_window::ScrollShield::new(client, || {}).expect("the shield");
     shield.show();
@@ -1605,11 +1620,11 @@ fn with_a_second_window(
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
-    let edge = Edge::start("text", "1", name).expect("Edge with the test page");
+    let browser = Chromium::start("text", "1", name).expect("Chromium with the test page");
     // The same profile: the browser that runs opens the window and this launch ends.
-    let url = format!("file:///{}/text.html", PAGES.replace('\\', "/"));
-    let _ = Command::new(EDGE)
-        .arg(format!("--user-data-dir={}", edge.profile.display()))
+    let url = page_url("text", "");
+    let _ = Command::new(chromium())
+        .arg(format!("--user-data-dir={}", browser.profile.display()))
         .args([
             "--no-first-run",
             "--proxy-server=127.0.0.1:9",
@@ -1623,7 +1638,7 @@ fn with_a_second_window(
         .wait();
     let waited = Instant::now();
     let other = loop {
-        if let Some(h) = page_windows().into_iter().find(|h| h.0 != edge.hwnd.0) {
+        if let Some(h) = page_windows().into_iter().find(|h| h.0 != browser.hwnd.0) {
             break h;
         }
         assert!(
@@ -1644,23 +1659,23 @@ fn with_a_second_window(
         pid
     };
     assert_eq!(
-        process(edge.hwnd),
+        process(browser.hwnd),
         process(other),
         "one program, two windows"
     );
-    let client = edge.client().expect("the window's client area");
+    let client = browser.client().expect("the window's client area");
     let zone = Rect {
         right: right.unwrap_or(client.right),
         ..client
     };
     let at = |h: HWND| truth(h).expect("the page's own word").sy;
-    let before = (at(edge.hwnd), at(other));
+    let before = (at(browser.hwnd), at(other));
     let (bar, controls) = channel();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(12));
         let _ = bar.send(Control::Done);
     });
-    let hwnd = edge.hwnd.0 as isize;
+    let hwnd = browser.hwnd.0 as isize;
     let began = Instant::now();
     // Which of the two windows is in front, told whenever it changes: the call through UI
     // Automation that times the exact route brings the picked window to the front when it
@@ -1709,7 +1724,7 @@ fn with_a_second_window(
         })
     };
     let said: RefCell<Vec<&'static str>> = RefCell::new(Vec::new());
-    let area = area_at(edge.hwnd, middle(client), 100).expect("the page");
+    let area = area_at(browser.hwnd, middle(client), 100).expect("the page");
     let outcome = guarded(|| {
         live_with(
             area,
@@ -1733,7 +1748,7 @@ fn with_a_second_window(
     });
     watching.store(false, std::sync::atomic::Ordering::Relaxed);
     let _ = watch.join();
-    let after = (at(edge.hwnd), at(other));
+    let after = (at(browser.hwnd), at(other));
     println!(
         "{name}: end {:?}, says {:?}; the picked page went {} to {}, the other {} to {}",
         outcome.end, outcome.says, before.0, after.0, before.1, after.1
@@ -1751,7 +1766,7 @@ fn with_a_second_window(
 /// window that nothing covers: only the picked page moves. (Before, the other page was
 /// scrolled by a notch and the picked one stood still for four seconds.)
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn a_second_window_of_the_same_program_is_never_scrolled() {
     let (outcome, _, picked, other) = with_a_second_window("e2e-second-beside", Some(1080), false);
     assert_eq!(other, 0, "a window the user did not pick was scrolled");
@@ -1763,7 +1778,7 @@ fn a_second_window_of_the_same_program_is_never_scrolled() {
 /// the second one stays in front: it is a cover like any other program's window. The run
 /// looks at nothing, says what it waits for, ends with its line, and scrolls neither page.
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn a_second_window_of_the_same_program_over_the_part_is_a_cover() {
     let (outcome, said, picked, other) = with_a_second_window("e2e-second-over", None, true);
     assert_eq!((picked, other), (0, 0), "a page was scrolled under a cover");
@@ -1775,7 +1790,7 @@ fn a_second_window_of_the_same_program_over_the_part_is_a_cover() {
 /// Minor (review finding 6): an inner scroll box (`overflow-y: auto`) without `tabindex=0`
 /// must still be found and scrolled in Auto mode instead of being refused with `NOT_OFFERED`.
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn a_scroll_box_without_tabindex_is_found_and_scrolled() {
     safe_desktop().expect("a hidden desktop");
     // SAFETY: plain calls at the start of the test, on its own thread.
@@ -1806,25 +1821,25 @@ fn a_scroll_box_without_tabindex_is_found_and_scrolled() {
          s.addEventListener('scroll',tt,{{passive:true}});setInterval(tt,200);tt();</script>"
     );
     std::fs::write(dir.join("nofocus-box.html"), html).expect("write page");
-    // SAFETY: single-threaded test setup before launching Edge.
+    // SAFETY: single-threaded test setup before launching Chromium.
     unsafe {
         std::env::set_var("SCROLL_PAGES_DIR", &dir);
     }
-    let edge = Edge::start("nofocus-box", "1", "e2e-nofocus-box").expect("Edge");
-    let client = edge.client().expect("client area");
+    let browser = Chromium::start("nofocus-box", "1", "e2e-nofocus-box").expect("Chromium");
+    let client = browser.client().expect("client area");
     let middle = Point {
         x: client.left + (client.width() / 2) as i32,
         y: client.top + (client.height() / 2) as i32,
     };
     let reader = ScrollReader::new().expect("reader");
-    let (area, _) = part_at(&reader, edge.hwnd, middle)
+    let (area, _) = part_at(&reader, browser.hwnd, middle)
         .expect("a scroll box that takes no focus is no control element, and is listed");
     let (bar, controls) = channel();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(45));
         let _ = bar.send(Control::Done);
     });
-    let hwnd = edge.hwnd.0 as isize;
+    let hwnd = browser.hwnd.0 as isize;
     let outcome = guarded(|| {
         live_with(
             area,
@@ -1898,17 +1913,17 @@ fn wheel(hwnd: HWND, at: Point, pid: u32) -> MessageWheel {
 /// Repeat a capture in one browser. With SCROLL_TURN=1 send one wheel message
 /// and the corresponding input notification as soon as the picture grows.
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn over_and_over() {
     enter();
     let page = setting("SCROLL_PAGE", "text");
-    let edge =
-        Edge::start(&page, "1", &format!("over-{page}-{}", std::process::id())).expect("Edge");
+    let browser = Chromium::start(&page, "1", &format!("over-{page}-{}", std::process::id()))
+        .expect("Chromium");
     let reader = ScrollReader::new().expect("a reader");
     let _log = tracing::subscriber::set_default(Lines);
-    let zone = edge.client().expect("the client area");
+    let zone = browser.client().expect("the client area");
     let point = middle(zone);
-    let (area, owner) = part_at(&reader, edge.hwnd, point).expect("the page");
+    let (area, owner) = part_at(&reader, browser.hwnd, point).expect("the page");
     let turn = setting("SCROLL_TURN", "0") == "1";
     for rep in 0..setting("SCROLL_REPS", "5").parse::<u32>().unwrap() {
         put(&reader, &owner, 0.0).expect("back at the top");
@@ -1921,7 +1936,7 @@ fn over_and_over() {
             100,
             |crop| {
                 Some(WindowFrames {
-                    hwnd: edge.hwnd.0 as isize,
+                    hwnd: browser.hwnd.0 as isize,
                     crop,
                 })
             },
@@ -1934,7 +1949,7 @@ fn over_and_over() {
                     && height > zone.height()
                 {
                     interrupted.set(Some(height));
-                    wheel(edge.hwnd, point, owner.pid)
+                    wheel(browser.hwnd, point, owner.pid)
                         .send(1)
                         .expect("one turn");
                     bar.send(Control::UserScrolled).expect("wheel notification");
@@ -1946,7 +1961,7 @@ fn over_and_over() {
             "RUN {page} rep {rep} end {:?} says {:?} rows {rows:?} of {} time {:.1}",
             outcome.end,
             outcome.says,
-            truth(edge.hwnd).map_or(0, |t| t.height),
+            truth(browser.hwnd).map_or(0, |t| t.height),
             began.elapsed().as_secs_f64()
         );
         if turn {
@@ -1958,14 +1973,14 @@ fn over_and_over() {
 }
 
 /// One of the pages kept beside this file, opened from the scratch folder.
-fn shape(name: &str, html: &str, suffix: &str, scale: &str) -> Edge {
+fn shape(name: &str, html: &str, suffix: &str, scale: &str) -> Chromium {
     let dir = scratch().join("shapes");
     std::fs::create_dir_all(&dir).expect("the pages' folder");
     std::fs::write(dir.join(format!("{name}.html")), html).expect("the page");
-    // SAFETY: before Edge starts, and no other thread of the test reads it.
+    // SAFETY: before Chromium starts, and no other thread of the test reads it.
     unsafe { std::env::set_var("SCROLL_PAGES_DIR", &dir) };
     let profile = format!("shape-{name}-{}", std::process::id());
-    Edge::start_at(name, suffix, scale, &profile).expect("Edge with the page")
+    Chromium::start_at(name, suffix, scale, &profile).expect("Chromium with the page")
 }
 
 const X: &str = include_str!("pages/x-shape.html");
@@ -1973,8 +1988,8 @@ const D: &str = include_str!("pages/d-shape.html");
 
 /// The areas of the window once the list has not changed for a second, with the times the
 /// last looks took. The first one can be empty: that says nothing.
-fn settled(edge: &Edge, scale_percent: u32) -> Vec<ScrollArea> {
-    let list = || look(edge.hwnd.0 as isize, scale_percent);
+fn settled(browser: &Chromium, scale_percent: u32) -> Vec<ScrollArea> {
+    let list = || look(browser.hwnd.0 as isize, scale_percent);
     let first = list();
     println!(
         "first look: {} boxes, {:?} areas, {:.1} ms",
@@ -2031,12 +2046,12 @@ fn settled(edge: &Edge, scale_percent: u32) -> Vec<ScrollArea> {
 /// text fields and shortened posts that say they do. The one large box with
 /// `overflow: hidden` is listed too: nothing in the report tells it from a scroll box.
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn a_page_shaped_like_x_lists_the_page_and_its_scroll_boxes() {
     enter();
-    let edge = shape("x-shape", X, "", "1");
-    let client = edge.client().expect("the client area");
-    let areas = settled(&edge, 100);
+    let browser = shape("x-shape", X, "", "1");
+    let client = browser.client().expect("the client area");
+    let areas = settled(&browser, 100);
     let page = innermost(&areas, middle(client)).expect("the page");
     assert_eq!((page.depth, page.percent), (0, 0.0));
     // The browser draws the window's title bar in the client area too, above the page.
@@ -2058,12 +2073,12 @@ fn a_page_shaped_like_x_lists_the_page_and_its_scroll_boxes() {
 /// nor the clipped names in them. The clipped box round them says that it scrolls, as a real
 /// one would, and is listed round them: each of them comes before it.
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn a_page_shaped_like_discord_lists_its_lists() {
     enter();
-    let edge = shape("d-shape", D, "", "2");
-    let client = edge.client().expect("the client area");
-    let areas = settled(&edge, 200);
+    let browser = shape("d-shape", D, "", "2");
+    let client = browser.client().expect("the client area");
+    let areas = settled(&browser, 200);
     let widths: Vec<u32> = areas.iter().map(|a| a.rect.width()).collect();
     // Bars of 8 px at 100%, but for the servers, which hide theirs.
     let messages = client.width() - 2 * (72 + 240 + 240) - 16;
@@ -2085,8 +2100,8 @@ fn a_page_shaped_like_discord_lists_its_lists() {
     };
     assert_eq!(reader.owner(&gone).err(), Some(NoArea::Gone));
     // Started at its end: nothing is captured or moved, and the line says why.
-    let hwnd = edge.hwnd.0 as isize;
-    let before = truth(edge.hwnd).expect("the page's word").sy;
+    let hwnd = browser.hwnd.0 as isize;
+    let before = truth(browser.hwnd).expect("the page's word").sy;
     let (_bar, controls) = channel();
     let outcome = live_with(
         *messages,
@@ -2100,24 +2115,24 @@ fn a_page_shaped_like_discord_lists_its_lists() {
     assert_eq!(outcome.end, End::Early(Why::AtEnd));
     assert_eq!(outcome.says, Some(AT_END));
     assert!(outcome.picture.is_none());
-    assert_eq!(truth(edge.hwnd).expect("the page's word").sy, before);
+    assert_eq!(truth(browser.hwnd).expect("the page's word").sy, before);
 }
 
 /// Discord with no chat open, as it was measured: only its list of servers scrolls, and the
 /// clipped names beside it say that they do. Under the middle there is nothing to capture
 /// (the user's tries 3 to 5 fit this).
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn a_page_with_nothing_to_scroll_in_the_middle_says_so() {
     enter();
     let page = D
         .replace("start=q.has('start')", "start=true")
         .replace("<div class=spill></div>", "");
-    let edge = shape("d-start", &page, "", "2");
-    let areas = settled(&edge, 200);
+    let browser = shape("d-start", &page, "", "2");
+    let areas = settled(&browser, 200);
     let widths: Vec<u32> = areas.iter().map(|a| a.rect.width()).collect();
     assert_eq!(widths, [2 * 72], "the servers and nothing else");
-    let client = edge.client().expect("the client area");
+    let client = browser.client().expect("the client area");
     assert_eq!(innermost(&areas, middle(client)), None);
 }
 
@@ -2125,16 +2140,16 @@ fn a_page_with_nothing_to_scroll_in_the_middle_says_so() {
 /// lists that fill it) is listed: nothing in the report tells it from a scroll box. Started
 /// on it, the run finds that the wheel does not move it, goes no further and says so.
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn a_large_clipped_box_is_refused_once_the_wheel_does_not_move_it() {
     enter();
     let page = D.replace("start=q.has('start')", "start=true");
-    let edge = shape("d-clip", &page, "", "2");
-    let client = edge.client().expect("the client area");
-    let areas = settled(&edge, 200);
+    let browser = shape("d-clip", &page, "", "2");
+    let client = browser.client().expect("the client area");
+    let areas = settled(&browser, 200);
     let clipped = *innermost(&areas, middle(client)).expect("the clipped box");
     let _log = tracing::subscriber::set_default(Lines);
-    let hwnd = edge.hwnd.0 as isize;
+    let hwnd = browser.hwnd.0 as isize;
     let (_bar, controls) = channel();
     let began = Instant::now();
     let outcome = live_with(
@@ -2156,17 +2171,17 @@ fn a_large_clipped_box_is_refused_once_the_wheel_does_not_move_it() {
 /// One notch sent to a page moves it by one notch of the user's wheel setting, so the lowest
 /// frame that is offered can be scrolled.
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn one_notch_is_counted_once() {
     enter();
-    let edge = shape("x-shape", X, "", "1");
-    let client = edge.client().expect("the client area");
-    let area = area_at(edge.hwnd, middle(client), 100).expect("the page");
-    wheel(edge.hwnd, middle(client), area.pid)
+    let browser = shape("x-shape", X, "", "1");
+    let client = browser.client().expect("the client area");
+    let area = area_at(browser.hwnd, middle(client), 100).expect("the page");
+    wheel(browser.hwnd, middle(client), area.pid)
         .send(1)
         .expect("one notch");
     std::thread::sleep(Duration::from_millis(900));
-    let moved = truth(edge.hwnd).expect("the page's word").sy;
+    let moved = truth(browser.hwnd).expect("the page's word").sy;
     println!(
         "one notch moved {moved} px; the lowest frame is {} px",
         min_frame_height(100)
@@ -2181,15 +2196,15 @@ fn one_notch_is_counted_once() {
 /// The lowest frame that is offered can be scrolled and joined: messages of a chat, for eight
 /// seconds from near their start.
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn the_lowest_frame_is_captured() {
     enter();
     let scale = setting("SCROLL_SCALE", "1");
     let scale_percent = (scale.parse::<f64>().expect("a scale") * 100.0).round() as u32;
-    let edge = shape("d-shape", D, "", &scale);
-    let at = middle(edge.client().expect("the client area"));
+    let browser = shape("d-shape", D, "", &scale);
+    let at = middle(browser.client().expect("the client area"));
     let reader = ScrollReader::new().expect("a reader");
-    let area = area_at(edge.hwnd, at, scale_percent).expect("the messages");
+    let area = area_at(browser.hwnd, at, scale_percent).expect("the messages");
     let owner = reader.owner(&area).expect("the messages");
     put(&reader, &owner, 300.0).expect("near the start");
     let low = min_frame_height(scale_percent);
@@ -2198,7 +2213,7 @@ fn the_lowest_frame_is_captured() {
         bottom: at.y + low as i32,
         ..area.rect
     };
-    let hwnd = edge.hwnd.0 as isize;
+    let hwnd = browser.hwnd.0 as isize;
     let (bar, controls) = channel();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(8));
@@ -2236,15 +2251,15 @@ struct Ran {
 /// Opens the layout `kind`, picks the area that `which` says, waits until the page has done
 /// what it does by itself and runs a capture of the whole picked area for some seconds.
 fn on_panes(kind: &str, which: impl Fn(&ScrollArea) -> bool) -> Ran {
-    let edge = shape("panes", PANES, &format!("#{kind}"), "1");
+    let browser = shape("panes", PANES, &format!("#{kind}"), "1");
     let opened = Instant::now();
-    let client = edge.client().expect("the client area");
-    let areas = settled(&edge, 100);
+    let client = browser.client().expect("the client area");
+    let areas = settled(&browser, 100);
     let area = *areas.iter().find(|a| which(a)).expect("the area is listed");
     if kind == "shrinks" {
         std::thread::sleep(Duration::from_secs(6).saturating_sub(opened.elapsed()));
     }
-    let hwnd = edge.hwnd.0 as isize;
+    let hwnd = browser.hwnd.0 as isize;
     let (bar, controls) = channel();
     std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(3));
@@ -2266,7 +2281,7 @@ fn on_panes(kind: &str, which: impl Fn(&ScrollArea) -> bool) -> Ran {
         },
     );
     std::thread::sleep(Duration::from_millis(400));
-    let at = truth(edge.hwnd).expect("the page's word");
+    let at = truth(browser.hwnd).expect("the page's word");
     println!(
         "RUN {kind}: area {:?} crop {:?} end {:?} says {:?} rows {:?} moved {} other {:?}",
         area.rect,
@@ -2297,7 +2312,7 @@ fn size(a: &ScrollArea) -> (u32, u32) {
 /// The picked pane is cut off by the box it lies in, or has a list of its own at the right
 /// and no scroll bar: every turn goes to the picked pane and none to the other one.
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn a_wheel_turn_never_goes_to_another_pane() {
     enter();
     // 15 px at its right are the scroll bar of the box round it.
@@ -2314,7 +2329,7 @@ fn a_wheel_turn_never_goes_to_another_pane() {
 /// Between the pick and Start the box round the picked pane became narrower and another pane
 /// came beside it: what is captured and where the wheel goes is what shows at Start.
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn start_takes_the_part_as_it_shows_then() {
     enter();
     let ran = on_panes("shrinks", |a| size(a) == (800 - 15, 340));
@@ -2327,7 +2342,7 @@ fn start_takes_the_part_as_it_shows_then() {
 /// A pane that lies wholly under another one is not given where both are, and started all
 /// the same (the listing is older than the page) it is refused before anything moves.
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn a_covered_pane_is_refused_before_anything_moves() {
     enter();
     let ran = on_panes("stack", |a| size(a) == (360, 350));
@@ -2340,7 +2355,7 @@ fn a_covered_pane_is_refused_before_anything_moves() {
 /// from right to left, whose bar is at the left: each is listed with its whole content and
 /// without its bar, and captured exactly as it was listed.
 #[test]
-#[ignore = "hidden desktop: starts Edge on a local page; run under hidden.exe"]
+#[ignore = "hidden desktop: starts Chromium on a local page; run under hidden.exe"]
 fn a_part_keeps_its_content_and_loses_only_its_bar() {
     enter();
     let ran = on_panes("rail", |a| size(a) == (72, 560));

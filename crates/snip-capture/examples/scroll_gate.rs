@@ -1,4 +1,4 @@
-//! The scrolling capture's gate, for the hidden desktop only: a real Edge in its own new
+//! The scrolling capture's gate, for the hidden desktop only: full Chromium in its own new
 //! profile shows a local test page; UI Automation reports and scrolls it (`SetScrollPercent`,
 //! no input), `PrintWindow` takes the frames, and `snip-stitch` joins them. A second pass on
 //! the page's reference mode (no sticky or fixed parts, title = true position) gives the
@@ -9,8 +9,9 @@
 //! GATE_PLAIN opts a known text fixture into the shorter settle and half step.
 //! GATE_NOTCHES posts a fixed wheel distance to this test window instead of
 //! setting a percent. GATE_READS compares cache filters with test-support.
+//! Set SCROLL_CHROMIUM to the full Playwright Chromium chrome.exe.
 //! Run it only under `hidden.exe`: it refuses to start when its desktop is the input desktop.
-//! `scroll_gate <page.html> <out-dir> --scale <s> [--point <fx>,<fy>] [--edge <msedge.exe>]`
+//! `scroll_gate <page.html> <out-dir> --scale <s> [--point <fx>,<fy>]`
 #![allow(missing_docs, clippy::too_many_lines)]
 
 use std::fmt::Write as _;
@@ -45,7 +46,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR, PWSTR};
 
-const EDGE: &str = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
 const LIMIT: usize = 30_000;
 /// Policy: three matching captures 50 ms apart, 250 ms after the last move, up to 2 s.
 const CAPTURE_GAP: Duration = Duration::from_millis(50);
@@ -76,7 +76,13 @@ fn args() -> R<Args> {
     let mut it = std::env::args().skip(1);
     let page = PathBuf::from(it.next().ok_or("page")?);
     let out = PathBuf::from(it.next().ok_or("out dir")?);
-    let (mut scale, mut point, mut edge) = (1.0, (0.5, 0.5), EDGE.to_string());
+    let (mut scale, mut point) = (1.0, (0.5, 0.5));
+    let edge = std::env::var("SCROLL_CHROMIUM")
+        .map_err(|_| "set SCROLL_CHROMIUM to the full Playwright Chromium chrome.exe")?;
+    let executable = Path::new(&edge);
+    if !executable.is_absolute() || !executable.is_file() || !executable.ends_with("chrome.exe") {
+        return Err("SCROLL_CHROMIUM must point to the full Playwright Chromium chrome.exe".into());
+    }
     while let Some(a) = it.next() {
         let v = it.next().ok_or(format!("{a} needs a value"))?;
         match a.as_str() {
@@ -85,7 +91,6 @@ fn args() -> R<Args> {
                 let (x, y) = v.split_once(',').ok_or("point")?;
                 point = (x.parse().map_err(|_| "px")?, y.parse().map_err(|_| "py")?);
             }
-            "--edge" => edge = v,
             _ => return Err(format!("unknown {a}")),
         }
     }
@@ -113,7 +118,7 @@ fn run() -> R<()> {
     let reader = ScrollReader::new().map_err(|e| format!("uia: {e}"))?;
     let mut log = String::new();
     let run = {
-        let edge = Edge::start(&a, false, &mut log)?;
+        let edge = Chromium::start(&a, false, &mut log)?;
         let recording = std::env::var_os("GATE_RECORD").is_some();
         let r = auto_pass(&a, &edge, &reader, &mut log);
         edge.close();
@@ -135,7 +140,7 @@ fn run() -> R<()> {
         r?
     };
     let reference = {
-        let edge = Edge::start(&a, true, &mut log)?;
+        let edge = Chromium::start(&a, true, &mut log)?;
         let r = reference_pass(&a, &edge, &reader, &mut log);
         edge.close();
         if let Err(e) = &r {
@@ -263,7 +268,7 @@ fn safe_desktop() -> R<String> {
     Ok(own)
 }
 
-struct Edge {
+struct Chromium {
     process: HANDLE,
     pid: u32,
     hwnd: HWND,
@@ -273,11 +278,13 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
-impl Edge {
-    fn start(a: &Args, reference: bool, log: &mut String) -> R<Edge> {
+impl Chromium {
+    fn start(a: &Args, reference: bool, log: &mut String) -> R<Chromium> {
         let desktop = safe_desktop()?;
         let name = a.out.file_name().and_then(|n| n.to_str()).unwrap_or("case");
-        let profile = Path::new(r"D:\Workspace\Agents\scratch\r1222\scrolling\profiles")
+        let profile = std::path::absolute(&a.out)
+            .map_err(|e| e.to_string())?
+            .join("profiles")
             .join(format!("{name}-{}", if reference { "ref" } else { "run" }));
         std::fs::create_dir_all(profile.parent().ok_or("profile root")?)
             .map_err(|e| e.to_string())?;
@@ -303,7 +310,6 @@ impl Edge {
             "--disable-client-side-phishing-detection".into(),
             "--disable-breakpad".into(),
             "--no-pings".into(),
-            "--edge-skip-compat-layer-relaunch".into(),
             // A window on a desktop that is not shown counts as occluded, and Chromium stops
             // drawing it. On the user's screen the page is visible: say so.
             "--disable-features=CalculateNativeWinOcclusion".into(),
@@ -349,7 +355,7 @@ impl Edge {
         // SAFETY: the thread handle is ours and unused.
         let _ = unsafe { CloseHandle(pi.hThread) };
         let t0 = Instant::now();
-        let mut edge = Edge {
+        let mut edge = Chromium {
             process: pi.hProcess,
             pid: pi.dwProcessId,
             hwnd: HWND::default(),
@@ -373,7 +379,7 @@ impl Edge {
             std::thread::sleep(Duration::from_millis(50));
         }
         edge.close();
-        Err("no Edge window with the test page".into())
+        Err("no Chromium window with the test page".into())
     }
 
     fn close(&self) {
@@ -601,7 +607,7 @@ impl Mover {
 }
 
 struct Session<'a> {
-    edge: &'a Edge,
+    edge: &'a Chromium,
     reader: &'a ScrollReader,
     owner: ScrollOwner,
     crop: Rect,
@@ -777,7 +783,7 @@ struct RunOut {
     outcome: String,
 }
 
-fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> R<RunOut> {
+fn auto_pass(a: &Args, edge: &Chromium, reader: &ScrollReader, log: &mut String) -> R<RunOut> {
     let mut win = RECT::default();
     // SAFETY: plain read.
     unsafe { GetWindowRect(edge.hwnd, &mut win) }.map_err(|e| e.to_string())?;
@@ -838,7 +844,7 @@ fn auto_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> 
     let first = read_retry(reader, &owner).map_err(|e| format!("first read: {e:?}"))?;
     let t = truth(edge.hwnd).unwrap_or_default();
     let strip = (t.sb).max((16.0 * a.scale).ceil() as i64) as i32;
-    // GATE_TRIM=1: leave out the bottom row (an experiment: above 100% Edge draws a row there
+    // GATE_TRIM=1: leave out the bottom row (an experiment: above 100% Chromium draws a row there
     // that never scrolls and that no report covers).
     let trim = i32::from(std::env::var_os("GATE_TRIM").is_some());
     let crop = Rect {
@@ -1284,7 +1290,7 @@ struct RefOut {
     conflicts: usize,
 }
 
-fn reference_pass(a: &Args, edge: &Edge, reader: &ScrollReader, log: &mut String) -> R<RefOut> {
+fn reference_pass(a: &Args, edge: &Chromium, reader: &ScrollReader, log: &mut String) -> R<RefOut> {
     let mut win = RECT::default();
     // SAFETY: plain read.
     unsafe { GetWindowRect(edge.hwnd, &mut win) }.map_err(|e| e.to_string())?;
