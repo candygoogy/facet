@@ -42,6 +42,7 @@ impl Work {
     pub const DEVICE: Self = Self(6);
     /// Making an editor's picture or settling its saves.
     pub const PICTURE: Self = Self(7);
+    const STARTING: Self = Self(8);
 
     fn reason(self) -> &'static str {
         match self {
@@ -52,6 +53,7 @@ impl Work {
             Self::CAPTURE => "window thread hung handling a capture",
             Self::DEVICE => "window thread hung rebuilding graphics resources",
             Self::PICTURE => "window thread hung preparing or saving a picture",
+            Self::STARTING => "window thread hung starting Core",
             _ => "window thread hung handling a window message",
         }
     }
@@ -60,7 +62,7 @@ impl Work {
         match self {
             // A tall image or a device rebuild can take several normal limits. A driver
             // that never returns must still be recoverable.
-            Self::PICTURE | Self::DEVICE => Duration::from_secs(120),
+            Self::PICTURE | Self::DEVICE | Self::STARTING => Duration::from_secs(120),
             _ => LIMIT,
         }
     }
@@ -108,7 +110,8 @@ impl Watch {
         if !restart::restarts_on_crash() {
             return Self::default();
         }
-        let state = Arc::new(AtomicU64::new(Work::IDLE.0));
+        // Graphics warm-up and initial commands run before the first message wait.
+        let state = Arc::new(AtomicU64::new(Work::STARTING.0));
         let shared = Arc::clone(&state);
         let hwnd = hwnd.0 as isize;
         match thread::Builder::new()
@@ -234,10 +237,10 @@ impl Silence {
     fn hung(
         &mut self,
         state: u64,
-        now: Option<Duration>,
+        clock: impl Fn() -> Option<Duration>,
         probe_timed_out: impl FnOnce() -> bool,
     ) -> bool {
-        let Some(now) = now.filter(|_| watching(state)) else {
+        let Some(now) = clock().filter(|_| watching(state)) else {
             self.previous = None;
             return false;
         };
@@ -260,7 +263,16 @@ impl Silence {
             self.since = now;
             return false;
         }
-        elapsed >= limit
+        if elapsed < limit {
+            return false;
+        }
+        // The probe itself can span a scheduling stall or the debugger attaching.
+        // Recheck the clock immediately before committing to a restart.
+        if !clock().is_some_and(|end| end >= now && end - now <= LATE) {
+            self.previous = None;
+            return false;
+        }
+        true
     }
 }
 
@@ -276,7 +288,7 @@ fn observe(state: &AtomicU64, hwnd: HWND) {
             thread::park();
             continue;
         }
-        if silence.hung(sample, awake(), || timed_out(hwnd))
+        if silence.hung(sample, awake, || timed_out(hwnd))
             // The thread may have answered or begun shutdown during the last probe.
             && state.compare_exchange(sample, STOPPED, Ordering::AcqRel, Ordering::Acquire).is_ok()
         {
@@ -290,8 +302,8 @@ fn observe(state: &AtomicU64, hwnd: HWND) {
 mod tests {
     use super::*;
 
-    fn at(seconds: u64) -> Option<Duration> {
-        Some(Duration::from_secs(seconds))
+    fn at(seconds: u64) -> impl Fn() -> Option<Duration> {
+        move || Some(Duration::from_secs(seconds))
     }
 
     #[test]
@@ -348,7 +360,7 @@ mod tests {
         for second in 120..135 {
             assert!(!silence.hung(state, at(second), || true));
         }
-        assert!(!silence.hung(state, None, || true));
+        assert!(!silence.hung(state, || None, || true));
         for second in 135..150 {
             assert!(!silence.hung(state, at(second), || true));
         }
@@ -366,6 +378,24 @@ mod tests {
                 assert!(!silence.hung(work.0, at(second), || true));
             }
             assert!(silence.hung(work.0, at(120), || true));
+        }
+    }
+
+    #[test]
+    fn a_stall_or_debugger_during_the_last_probe_restarts_the_clock() {
+        let state = Work::MESSAGE.0;
+        for after in [None, Some(Duration::from_secs(60))] {
+            let mut silence = Silence::default();
+            for second in 0..15 {
+                assert!(!silence.hung(state, at(second), || true));
+            }
+            let now = std::cell::Cell::new(Some(LIMIT));
+            let missed = || {
+                now.set(after);
+                true
+            };
+            assert!(!silence.hung(state, || now.get(), missed));
+            assert!(!silence.hung(state, at(16), || true));
         }
     }
 }

@@ -1037,6 +1037,22 @@ thread_local! {
     static END_BLOCK: Cell<EndBlock> = const { Cell::new(EndBlock { reason_set: false }) };
 }
 
+/// Window procedures can run inside another message loop, without a borrow of App.
+fn with_window_watch(f: impl FnOnce(&Watch)) {
+    MAILBOX.with(|cell| {
+        if let Ok(slot) = cell.try_borrow()
+            && let Some(mailbox) = slot.as_ref()
+        {
+            f(&mailbox.watch);
+        }
+    });
+}
+
+/// The overlay noticed a device loss before the other windows could follow it.
+pub(crate) fn rebuilding_device() {
+    with_window_watch(|watch| watch.working(Work::DEVICE));
+}
+
 /// The keyboard hook's two routing switches, as Core uses them (see [`RoutingState`]).
 trait RouteKeys {
     /// The overlay's keys routed to Core.
@@ -1217,6 +1233,10 @@ impl UnderWay {
 pub(crate) struct CountedSave(Arc<UnderWay>);
 
 impl CountedSave {
+    fn pending() -> bool {
+        SAVES.with(|s| s.count.try_lock().map_or(true, |n| *n != 0))
+    }
+
     /// On the UI thread, before the save's thread starts.
     pub(crate) fn new() -> CountedSave {
         let saves = SAVES.with(Arc::clone);
@@ -4276,7 +4296,22 @@ impl App {
     }
 
     fn dispatch_message(&mut self, msg: &MSG) {
-        self.mailbox.watch.working(Work::MESSAGE);
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+        };
+        // Closing or saving over an older drawing can join its outstanding save.
+        let settling = !self.editors.is_empty()
+            && matches!(
+                msg.message,
+                WM_CLOSE | WM_SYSCOMMAND | WM_KEYDOWN | WM_SYSKEYDOWN | WM_LBUTTONUP
+            )
+            && CountedSave::pending()
+            && self.editors.iter().any(|e| e.hwnd() == msg.hwnd.0 as isize);
+        self.mailbox.watch.working(if settling {
+            Work::PICTURE
+        } else {
+            Work::MESSAGE
+        });
         let ours = msg.hwnd == self.hwnd;
         let wake = ours && msg.message == WM_SNIP_WAKE;
         self.woken |= wake;
@@ -4667,7 +4702,7 @@ impl App {
             || !self.pin_flattens.is_empty()
             || !self.pin_saves.is_empty()
             || self.pins.count() != 0
-            || SAVES.with(|s| s.count.try_lock().map_or(true, |n| *n != 0))
+            || CountedSave::pending()
             || self.unsaved_round.is_some()
             || self.editors.iter().any(Editor::blocks_update)
     }
@@ -10063,13 +10098,7 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
         }
         WM_ENDSESSION => {
             if wp.0 != 0 {
-                MAILBOX.with(|cell| {
-                    if let Ok(slot) = cell.try_borrow()
-                        && let Some(mailbox) = slot.as_ref()
-                    {
-                        mailbox.watch.stop();
-                    }
-                });
+                with_window_watch(Watch::stop);
                 let started = Instant::now();
                 // The session ends and the process may be ended without notice after this
                 // returns: render the clipboard now, without the picture of a capture still
