@@ -19,10 +19,10 @@ What I like about Snipping Tool is that it does what I ask and nothing else. Wha
 - **It catches what's on screen.** The picture freezes at the key press, so open menus, tooltips and notifications stay in the shot.
 - **It finds the edges for you.** Point at a window, a panel or a card on a web page and click to capture just that part.
 - **The rest is built in.** Draw, add text, hide private details, copy text from the screen, pick a colour, pin a capture on top of your windows, record a clip, trim it or turn it into a GIF.
-- **It stays on your PC.** Facet never goes online: no account, no telemetry, no update check ([Privacy](#privacy)).
+- **It stays on your PC.** Facet is offline until you allow it: no account, no telemetry, and your captures never leave your PC ([Privacy](#privacy)).
 - **It cleans up after itself.** Every Windows setting Facet changes goes back to its old value when you switch the feature off or uninstall.
 
-**Not in Facet yet:** scrolling capture, and languages other than English. **Left out for good**, because Facet never goes online: cloud upload and sharing, AI services and automatic updates.
+**Not in Facet yet:** scrolling capture, and languages other than English. **Left out for good:** cloud upload and sharing, AI services and automatic updates that install themselves.
 
 ## Install
 
@@ -34,7 +34,7 @@ Facet installs for your user only, into `%LOCALAPPDATA%\Programs\Facet`, and ask
 
 **Settings:** open Facet from the Start menu and click the gear at the top right.
 
-**Update:** run the newer installer. Your settings stay. Facet doesn't check for new versions, so look at the [releases](https://github.com/candygoogy/facet/releases) from time to time.
+**Update:** if you allow Facet to go online, it tells you in its window when a new version is out and downloads and installs it only when you choose to. You can also leave it offline and run a newer installer from the [releases](https://github.com/candygoogy/facet/releases) yourself; your settings stay.
 
 **Remove:** use Windows' Installed apps. The uninstaller puts back the Windows settings Facet changed and asks whether to delete your Facet settings too.
 
@@ -147,7 +147,7 @@ Both ran at normal priority on all cores on the same idle PC (AMD Ryzen 7 9800X3
 
 ## Privacy
 
-Facet's own code never opens a network connection. It doesn't check for updates, send telemetry or upload crash reports, and it uses no online service. A QR code's link opens in your browser only when you click it. Facet keeps no history of your captures.
+Facet is offline until you allow it. It asks once in its window; until you choose Allow, it opens no network connection. If you allow it, or turn **Allow Facet to go online** on under Settings > About, it asks GitHub once a day whether there is a newer version and downloads one only when you choose to. It sends no telemetry or crash reports, uses no other online service and keeps no history of your captures; captures never leave your PC. A QR code's link opens in your browser only when you click it.
 
 <details>
 <summary>What Facet keeps on your PC</summary>
@@ -160,6 +160,7 @@ Facet's own code never opens a network connection. It doesn't check for updates,
 | `%LOCALAPPDATA%\Facet\notifications` | The picture a Windows notification shows, deleted when Facet exits |
 | `%LOCALAPPDATA%\Facet\Recordings (temporary)` | Recordings made with automatic save off, which the clipboard holds as files. Each is deleted after a day |
 | `%LOCALAPPDATA%\Facet\gif` | The last three GIFs you copied from a clip window, because the clipboard holds them as files |
+| `%LOCALAPPDATA%\Facet\updates` | When updates are allowed: when Facet last checked, the last result and a downloaded installer until it is replaced or cancelled |
 | Your Screenshots folder, and `Videos\Screen Recordings` | Screenshots (if auto-save is on) and recordings. Both folders can be changed in Settings |
 
 </details>
@@ -177,11 +178,13 @@ All of them are for your user only:
 </details>
 
 <details>
-<summary>How to check that Facet stays offline</summary>
+<summary>How to check what can go online</summary>
 
-`facet.exe` and `facet-video.exe` contain no networking library. `facet-ui.exe` (the main window and Settings) is built with [GPUI](https://www.gpui.rs), which brings an HTTP client interface with it. Facet leaves that on GPUI's default, which fails every request, and no HTTP or TLS implementation is compiled in.
+Only `facet-update.exe` links a networking library (Windows' WinHTTP), and it only runs when `online = "on"` is in your `settings.toml`. It talks only to GitHub for releases and downloads, checks the minisign signature and SHA256 hash before anything can run, and never reads your captures.
 
-`cargo tree --target x86_64-pc-windows-msvc -e normal` lists everything that is.
+The three other programs still contain no networking code. `facet.exe` and `facet-video.exe` contain no networking library. `facet-ui.exe` (the main window and Settings) is built with [GPUI](https://www.gpui.rs), which brings an HTTP client interface with it; Facet leaves that on GPUI's default, which fails every request, and no HTTP or TLS implementation is compiled in.
+
+`cargo tree -p snip-core -p snip-ui -p snip-video --target x86_64-pc-windows-msvc -e normal` lists everything compiled into those three programs, and `cargo xtask shipped` checks their Windows import tables (direct and delay-loaded) for networking DLLs.
 
 </details>
 
@@ -233,6 +236,7 @@ cargo build --release
 | `facet.exe` | The part that always runs: keys, capture screen and editor |
 | `facet-ui.exe` | The main window, Settings and the Welcome page, built with [GPUI](https://www.gpui.rs), the UI framework of the Zed editor |
 | `facet-video.exe` | Recording and the clip window |
+| `facet-update.exe` | Optional update checks and downloads, run only when you allow Facet to go online |
 
 Everything that shows a capture is drawn by Facet's own Direct2D renderer. In the code, crates and environment variables keep the working name, `snip-*` and `SNIP_*`.
 
@@ -259,4 +263,6 @@ at your option.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any additional terms or conditions.
 
-Facet is not affiliated with Microsoft. Snipping Tool and Windows are trademarks of Microsoft Corporation.
+Facet reads text with the PP-OCRv6 models by PaddlePaddle (Apache-2.0), modified for Facet. [Where they come from and what was changed](crates/snip-ocr/models/SOURCE.md).
+
+Facet is not affiliated with Microsoft. Snipping Tool and Windows are trademarks of Microsoft Corporation. Other product names, here and on Facet's website, belong to their owners, and Facet is not affiliated with them.

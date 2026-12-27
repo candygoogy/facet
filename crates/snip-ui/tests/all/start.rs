@@ -30,7 +30,11 @@ fn data_dir(test: &str) -> PathBuf {
         .join(format!("snip-ui-start-{}-{test}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("settings.toml"), "# test settings\n").unwrap();
+    std::fs::write(
+        dir.join("settings.toml"),
+        "# test settings\n[general]\nonline = \"off\"\n",
+    )
+    .unwrap();
     dir
 }
 

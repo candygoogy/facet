@@ -202,13 +202,14 @@ impl Pattern<'_> {
         // the capture ends, alongside the settings helper's edit.
         let hints = if case == Case::Settings { 0 } else { 3 };
         ctx.apply_settings(format!(
-            "[general]\nstart_at_sign_in = false\n\
+            "{}\
              [shortcuts]\ntake_print_screen = false\ntake_record_key = false\n\
              [screenshots]\nmode = \"rectangle\"\nquick_markup = {quick}\nauto_save = {save}\n\
              folder = '{}'\npreview = false\ncopied_toast = false\nsound = false\n\
              start_tool = \"select\"\npins = true\npin_hint_shown = 3\nunified_overlay = {combined}\n\
              rectangle_zones = \"parts\"\nzones_light = \"settled\"\nzones_hint_shown = {hints}\n\
              magnifier_slow_pointer = false\nmagnifier_hint_shown = 3\n",
+            snip_e2e::TEST_GENERAL_SETTINGS,
             ctx.shots.display()
         ))?;
         let h = self.open(case == Case::Space)?;

@@ -30,11 +30,10 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, AppContext as _,
-    BoxShadow, ClickEvent, Context, ElementId, Entity, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, KeystrokeEvent, Modifiers, ParentElement as _, Render,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    WeakEntity, Window, div, px,
+    Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, ClickEvent,
+    Context, ElementId, Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
+    KeystrokeEvent, Modifiers, ParentElement as _, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, px,
 };
 use snip_geometry::design::keycap;
 use snip_geometry::design::menu;
@@ -138,7 +137,8 @@ pub const SETUP_TITLE: &str = "Setup isn\u{2019}t finished";
 pub const SETUP_MESSAGE: &str = "Facet\u{2019}s keys do nothing until you finish setup.";
 /// See [`SETUP_TITLE`].
 pub const FINISH_SETUP: &str = "Finish setup";
-/// The question asked once, while nothing else needs saying: title, message and answers.
+/// The question shown until answered, while nothing else needs saying: title, message and
+/// answers.
 pub const ONLINE_TITLE: &str = "Let Facet look for new versions?";
 /// See [`ONLINE_TITLE`].
 pub const ONLINE_MESSAGE: &str = "Once a day. Your captures never leave this PC.";
@@ -148,9 +148,6 @@ pub const ALLOW: &str = "Allow";
 pub const NO_THANKS: &str = "No thanks";
 /// A new version's bar: puts this version away; Settings still offers it.
 pub const NOT_NOW: &str = "Not now";
-/// The question has been asked once it has been in front of the user this long: from then on
-/// the settings say no, unless they answer.
-pub const QUESTION_SEEN: Duration = Duration::from_secs(3);
 /// The stage's headline.
 pub const HEADLINE: &str = "Capture anything on your screen";
 
@@ -367,7 +364,7 @@ enum Bar {
     Paused,
     /// An answer given here could not be written.
     NotSaved(Problem),
-    /// May Facet go online? Asked once.
+    /// May Facet go online? Shown until answered.
     Online,
     /// A new version, its download and its installation.
     Update(Now),
@@ -402,8 +399,6 @@ impl Bar {
 enum Choice {
     /// Allow, or No thanks.
     Online(bool),
-    /// The question was in front of the user; an answer already given stays.
-    Asked,
     /// Not now, for this version.
     NotNow(SharedString),
 }
@@ -414,8 +409,6 @@ impl Choice {
         match self {
             Choice::Online(true) => general.online = Online::On,
             Choice::Online(false) => general.online = Online::Off,
-            Choice::Asked if general.online == Online::Ask => general.online = Online::Off,
-            Choice::Asked => {}
             Choice::NotNow(version) => general.update_not_now = version.to_string(),
         }
     }
@@ -444,18 +437,13 @@ pub struct Home {
     updates: Entity<Updates>,
     /// The bar the updates ask for.
     update: Option<Now>,
-    /// The question waits to be asked, or shows: until it is answered, or this window closes.
+    /// The question waits to be asked, or shows: until it is answered.
     question: bool,
-    /// The question counts as asked, and that is (being) written.
-    asked: bool,
-    /// It is in front of the user, for [`QUESTION_SEEN`].
-    seen: Option<Task<()>>,
     /// Choices on their way to the settings file, one write at a time.
     choices: Vec<Choice>,
     saving: bool,
     /// The choice that could not be written, for Try again.
     not_saved: Option<(Problem, Choice)>,
-    window: AnyWindowHandle,
     /// Kept across the turn so Back can return to the gear.
     settings_focus: FocusHandle,
     /// The window shows this view (Settings shares the window): Ctrl+N works only then.
@@ -554,12 +542,9 @@ impl Home {
             updates,
             update: None,
             question: false,
-            asked: false,
-            seen: None,
             choices: Vec::new(),
             saving: false,
             not_saved: None,
-            window: this,
             settings_focus: cx.focus_handle().tab_stop(true),
             shown: true,
             delay_ix: 0,
@@ -611,12 +596,7 @@ impl Home {
 
     /// Whether the settings leave the question open.
     fn read_question(&mut self) {
-        self.question = match self.store.get().general.online {
-            Online::Ask => true,
-            Online::On => false,
-            // Written by this window as it asked: the question stays until it closes.
-            Online::Off => self.question && self.asked,
-        };
+        self.question = self.store.get().general.online == Online::Ask;
     }
 
     /// Takes what the window shows from the settings.
@@ -670,7 +650,6 @@ impl Home {
             self.change(Home::read_question, cx);
         }
         self.follow_updates(cx);
-        self.watch_question(cx);
         self.ask_status(cx);
     }
 
@@ -699,27 +678,6 @@ impl Home {
                 cx,
             );
         }
-    }
-
-    /// Counts the question as asked once it has been in front of the user for
-    /// [`QUESTION_SEEN`]: the settings then say no, and no later window asks again.
-    fn watch_question(&mut self, cx: &mut Context<Self>) {
-        if self.asked || self.seen.is_some() || self.current_bar() != Some(Bar::Online) {
-            return;
-        }
-        self.seen = Some(cx.spawn(async move |home, cx| {
-            cx.background_executor().timer(QUESTION_SEEN).await;
-            let _ = home.update(cx, |home, cx| {
-                home.seen = None;
-                if home.shown
-                    && home.current_bar() == Some(Bar::Online)
-                    && cx.active_window() == Some(home.window)
-                {
-                    home.asked = true;
-                    home.save(Choice::Asked, cx);
-                }
-            });
-        }));
     }
 
     /// Allow (`yes`) or No thanks.
@@ -787,11 +745,8 @@ impl Home {
             }
             Err(e) => {
                 warn!("home: {choice:?} not written: {e}");
-                // That the question was asked is nobody's concern: the next window asks.
-                if choice != Choice::Asked {
-                    let problem = settings_not_written(crate::settings::NOT_SAVED, &e);
-                    self.change(|home| home.not_saved = Some((problem, choice)), cx);
-                }
+                let problem = settings_not_written(crate::settings::NOT_SAVED, &e);
+                self.change(|home| home.not_saved = Some((problem, choice)), cx);
             }
         }
         self.write_choices(cx);
@@ -904,7 +859,6 @@ impl Home {
                 .detach();
             }
         }
-        self.watch_question(cx);
         cx.notify();
     }
 

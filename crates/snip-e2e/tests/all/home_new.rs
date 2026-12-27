@@ -136,11 +136,12 @@ fn homes_new_leaves_home_out_of_the_picture() {
     std::fs::write(
         data.join("settings.toml"),
         format!(
-            "[general]\nstart_at_sign_in = false\nfirst_run_done = true\n\
+            "{}first_run_done = true\n\
              [shortcuts]\ntake_print_screen = false\nprint_screen_full_screen = false\n\
              take_record_key = false\n\
              [screenshots]\nmode = \"full-screen\"\nquick_markup = false\nauto_save = true\n\
              folder = '{}'\npreview_seconds = 1\nsound = false\n",
+            snip_e2e::TEST_GENERAL_SETTINGS,
             shots.display()
         ),
     )

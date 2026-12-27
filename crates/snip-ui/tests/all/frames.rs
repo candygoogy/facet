@@ -39,7 +39,11 @@ fn settings_file() -> PathBuf {
     let dir = exe.parent().unwrap().join("snip-ui-frames");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("settings.toml");
-    std::fs::write(&path, "# frame measurement settings\n").unwrap();
+    std::fs::write(
+        &path,
+        "# frame measurement settings\n[general]\nonline = \"off\"\n",
+    )
+    .unwrap();
     path
 }
 
