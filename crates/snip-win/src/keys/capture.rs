@@ -166,6 +166,12 @@ impl Drop for KeyCapture {
     }
 }
 
+/// Whether the hook should keep waiting for the keys it took to come up.
+fn wait_for_key_ups(finished: bool, start_timer: impl FnOnce() -> usize) -> bool {
+    // Without a deadline, one lost key-up would keep this detached hook alive.
+    !finished && start_timer() != 0
+}
+
 fn capture_thread(
     on_key: Box<dyn Fn(u16, bool) + Send>,
     ready: &mpsc::Sender<Result<u32, WinError>>,
@@ -219,12 +225,13 @@ fn capture_thread(
                         t.state.finished()
                     })
                 });
-                if finished {
+                if !wait_for_key_ups(finished, || {
+                    let ms = u32::try_from(END_WAIT.as_millis()).unwrap_or(u32::MAX);
+                    // SAFETY: a thread timer (no window); its WM_TIMER comes to this loop.
+                    unsafe { SetTimer(None, 0, ms, None) }
+                }) {
                     break;
                 }
-                let ms = u32::try_from(END_WAIT.as_millis()).unwrap_or(u32::MAX);
-                // SAFETY: a thread timer (no window); its WM_TIMER comes to this loop.
-                let _ = unsafe { SetTimer(None, 0, ms, None) };
             }
             WM_TIMER => {
                 // SAFETY: the timer set above, on this thread's queue.
@@ -310,6 +317,22 @@ mod tests {
         // Shift was down before the capture started: its key-up goes to Windows.
         assert_eq!(c.on_event(SHIFT, false, false), Action::Pass);
         assert_eq!(c.on_event(1000, true, false), Action::Pass);
+    }
+
+    #[test]
+    fn a_failed_check_timer_cannot_leave_the_recorder_waiting_for_a_lost_key_up() {
+        let mut c = CaptureState::new();
+        c.on_event(S, true, false);
+        c.end();
+        assert!(wait_for_key_ups(c.finished(), || 9));
+        assert!(
+            !wait_for_key_ups(c.finished(), || 0),
+            "no timer can wake the thread"
+        );
+        c.on_event(S, false, false);
+        assert!(!wait_for_key_ups(c.finished(), || panic!(
+            "all keys are up"
+        )));
     }
 
     #[test]
