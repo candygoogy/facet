@@ -61,11 +61,17 @@ pub(super) fn receive_words(input: &mut impl Read, size: Size) -> io::Result<Rec
     // At most one four-byte Unicode scalar per step, 32768 reader pixels
     // total and eight pixels per step, with room for rounding up.
     let mut remaining = 20_000;
-    let mut result = Recognised::default();
+    let mut result = Recognised {
+        lines: Vec::with_capacity(n),
+    };
     for _ in 0..n {
         let count = number(input)? as usize;
         check((1..=remaining).contains(&count))?;
-        let mut line = Line::default();
+        // Avoid growing the vector once per doubling, but do not reserve
+        // a whole reply for a single untrusted length.
+        let mut line = Line {
+            words: Vec::with_capacity(count.min(32)),
+        };
         for _ in 0..count {
             let mut bounds = [[0; 4]; 5];
             input.read_exact(bounds.as_flattened_mut())?;
@@ -116,6 +122,29 @@ mod tests {
         assert_eq!(&bytes[..8], &[1, 1, 0, 0, 9, 0, 0, 0]);
         assert_eq!(&bytes[8..], picture.bgra);
         assert_eq!(receive_picture(&mut bytes.as_slice()).unwrap(), picture);
+    }
+
+    #[test]
+    fn a_long_line_can_grow_past_the_initial_word_reservation() {
+        let size = Size { w: 200, h: 20 };
+        let words = (0..65)
+            .map(|x| Word {
+                text: x.to_string(),
+                rect: RectF {
+                    left: x as f32,
+                    top: 0.,
+                    right: (x + 1) as f32,
+                    bottom: 10.,
+                },
+                height: None,
+            })
+            .collect();
+        let reply = Recognised {
+            lines: vec![Line { words }],
+        };
+        let mut bytes = Vec::new();
+        send_words(&mut bytes, &reply).unwrap();
+        assert_eq!(receive_words(&mut bytes.as_slice(), size).unwrap(), reply);
     }
 
     #[test]
