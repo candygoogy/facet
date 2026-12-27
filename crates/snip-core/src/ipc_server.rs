@@ -217,7 +217,9 @@ pub(crate) fn answer_client(
         Request::OpenPicture { path } => {
             crate::open_picture::serve_open_picture(app, Path::new(&path), client())
         }
-        Request::OpenClipboard => crate::open_picture::serve_open_clipboard(app, client()),
+        Request::OpenClipboard { sequence } => {
+            crate::open_picture::serve_open_clipboard(app, sequence, client())
+        }
         // The overlay on its Record side; Freeform becomes Rectangle there.
         Request::Record { mode } => match app.call(move |a| a.record_request(mode)) {
             Some(Ok(())) => Reply::Ok,

@@ -10,8 +10,8 @@ use windows::Win32::Foundation::{HWND, POINT};
 use windows::Win32::Graphics::Gdi::{BITMAP, GetObjectW, HBITMAP};
 use windows::Win32::System::DataExchange::{
     AddClipboardFormatListener, CloseClipboard, GetClipboardData, GetClipboardOwner,
-    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
-    RemoveClipboardFormatListener,
+    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, RemoveClipboardFormatListener,
 };
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -29,6 +29,13 @@ const CF_DIB: u32 = 8;
 
 /// `CF_DIBV5`, which Windows makes from either of the two above.
 const CF_DIBV5: u32 = 17;
+
+/// Windows' number of what the clipboard holds now: it changes with every copy, by any
+/// program. 0 when this process may not use the clipboard. Reads nothing of the content.
+pub fn clipboard_number() -> u32 {
+    // SAFETY: a plain call; the clipboard need not be open.
+    unsafe { GetClipboardSequenceNumber() }
+}
 
 /// Whether the clipboard holds a picture Facet can pin: a bitmap in any of Windows' forms
 /// (`CF_BITMAP`, `CF_DIB`, `CF_DIBV5`, each made from the others) or a "PNG". Only asks

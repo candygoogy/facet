@@ -40,7 +40,7 @@ pub const WRONG_DRAG_LINE: &str = "PNG, JPG, BMP and WebP pictures work";
 pub enum DragKind {
     /// One supported picture file (or multiple files, which drop into the "one at a time" bar).
     Good,
-    /// A file kind Facet does not open (or a folder).
+    /// An unsupported extension. Core checks the file itself off the UI thread.
     Wrong,
 }
 
@@ -62,7 +62,11 @@ pub enum StageWords {
 pub enum OpenProblem {
     /// The file or its folder does not exist.
     NotFound(SharedString),
-    /// Damaged, cut off, unreadable, or mislabelled file.
+    /// The file or clipboard could not be read.
+    Unavailable(SharedString),
+    /// A newer copy replaced the one Home asked for.
+    ClipboardChanged,
+    /// Damaged, cut off, or mislabelled file.
     Broken(SharedString),
     /// Unsupported file extension (dropped onto Home).
     UnsupportedKind(SharedString),
@@ -95,6 +99,8 @@ impl OpenProblem {
             OpenFailure::MissingWebpCodec => OpenProblem::MissingWebpCodec(name),
             OpenFailure::NotFound => OpenProblem::NotFound(name),
             OpenFailure::Broken => OpenProblem::Broken(name),
+            OpenFailure::Unavailable => OpenProblem::Unavailable(name),
+            OpenFailure::ClipboardChanged => OpenProblem::ClipboardChanged,
             OpenFailure::TooLarge { width, height } => OpenProblem::TooLarge {
                 name,
                 width,
@@ -107,8 +113,11 @@ impl OpenProblem {
     /// InfoBar severity.
     pub fn severity(&self) -> Severity {
         match self {
-            OpenProblem::ManyFiles | OpenProblem::NoClipboardPicture => Severity::Caution,
+            OpenProblem::ManyFiles
+            | OpenProblem::NoClipboardPicture
+            | OpenProblem::ClipboardChanged => Severity::Caution,
             OpenProblem::NotFound(_)
+            | OpenProblem::Unavailable(_)
             | OpenProblem::Broken(_)
             | OpenProblem::UnsupportedKind(_)
             | OpenProblem::MissingWebpCodec(_)
@@ -122,6 +131,7 @@ impl OpenProblem {
     pub fn title(&self) -> SharedString {
         match self {
             OpenProblem::NotFound(name)
+            | OpenProblem::Unavailable(name)
             | OpenProblem::Broken(name)
             | OpenProblem::TimedOut(name)
             | OpenProblem::Busy(name) => format!("Couldn\u{2019}t open {name}").into(),
@@ -130,6 +140,7 @@ impl OpenProblem {
             }
             OpenProblem::TooLarge { name, .. } => format!("{name} is too large to open").into(),
             OpenProblem::ManyFiles => "Facet opens one picture at a time".into(),
+            OpenProblem::ClipboardChanged => "The clipboard changed".into(),
             OpenProblem::NoClipboardPicture => "There\u{2019}s no picture on the clipboard".into(),
         }
     }
@@ -150,6 +161,12 @@ impl OpenProblem {
             )
             .into(),
             OpenProblem::ManyFiles => "Drop one of them.".into(),
+            OpenProblem::ClipboardChanged => {
+                "Press Ctrl + V again to paste the new picture.".into()
+            }
+            OpenProblem::Unavailable(_) => {
+                "The picture can\u{2019}t be read right now. Try again in a moment.".into()
+            }
             OpenProblem::NoClipboardPicture => "Copy one, then press Ctrl + V here.".into(),
             OpenProblem::TimedOut(_) => "It took too long to open. Try again.".into(),
             OpenProblem::Busy(_) => "Facet is busy right now. Try again in a moment.".into(),
@@ -158,7 +175,10 @@ impl OpenProblem {
 
     /// Whether this problem bar offers the "Open another" button.
     pub fn has_open_another(&self) -> bool {
-        !matches!(self, OpenProblem::NoClipboardPicture)
+        !matches!(
+            self,
+            OpenProblem::NoClipboardPicture | OpenProblem::ClipboardChanged
+        )
     }
 }
 
@@ -177,14 +197,8 @@ pub fn supported_picture_extension(path: &Path) -> bool {
 /// Classifies the paths currently being dragged over Home.
 pub fn classify_drag(paths: &[std::path::PathBuf]) -> DragKind {
     match paths {
-        [one] => {
-            if supported_picture_extension(one) && !one.is_dir() {
-                DragKind::Good
-            } else {
-                DragKind::Wrong
-            }
-        }
-        many if many.len() > 1 => DragKind::Good,
+        [one] if supported_picture_extension(one) => DragKind::Good,
+        [_, _, ..] => DragKind::Good,
         _ => DragKind::Wrong,
     }
 }

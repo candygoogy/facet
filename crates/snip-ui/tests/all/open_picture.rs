@@ -1,6 +1,6 @@
 //! "Open a picture" in Home: button left of the gear, New's menu row, Ctrl+O, Ctrl+V,
 //! drag-and-drop (valid, wrong kind, several files), slow "Opening …" past 400 ms, and all
-//! problem InfoBars. Uses a stand-in Core and file dialog; touches no real files or clipboard.
+//! problem InfoBars. Uses a stand-in Core, clipboard and file dialog with scratch files only.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -380,7 +380,10 @@ fn ctrl_v_handles_empty_clipboard_timeout_and_success(cx: &mut TestAppContext) {
     press(cx, "ctrl-v");
     cx.run_until_parked();
     draw(cx);
-    assert_eq!(core.requests(), vec![Request::OpenClipboard]);
+    assert_eq!(
+        core.requests(),
+        vec![Request::OpenClipboard { sequence: 1 }]
+    );
     assert_eq!(
         home.read_with(cx, |h, _| h.open_problem().cloned()),
         Some(OpenProblem::NoClipboardPicture)
@@ -479,7 +482,7 @@ fn ignores_repeated_open_inputs_while_a_picture_is_opening(cx: &mut TestAppConte
     let store = SettingsStore::open(Some(path), Box::new(Quiet));
     cx.update(snip_ui::init_keyboard);
     let core_link: Arc<dyn CoreLink> = Arc::clone(&core) as Arc<dyn CoreLink>;
-    let (_, cx) = cx.add_window_view(move |window, cx| {
+    let (home, cx) = cx.add_window_view(move |window, cx| {
         Home::new(core_link, store, |_, _| {}, window, cx)
             .clipboard_with(|| false)
             .pick_file_with(|_| Some(PathBuf::from(r"D:\Photos\Second.png")))
@@ -516,6 +519,10 @@ fn ignores_repeated_open_inputs_while_a_picture_is_opening(cx: &mut TestAppConte
             .to_platform_input(),
             cx,
         );
+    });
+    draw(cx);
+    assert_eq!(home.read_with(cx, |h, _| h.drag_over()), None);
+    cx.update(|window, cx| {
         window.dispatch_event(
             FileDropEvent::Submit { position: pos }.to_platform_input(),
             cx,
@@ -531,7 +538,7 @@ fn ignores_repeated_open_inputs_while_a_picture_is_opening(cx: &mut TestAppConte
 
     assert_eq!(
         core.requests(),
-        vec![Request::OpenClipboard],
+        vec![Request::OpenClipboard { sequence: 1 }],
         "only the first open request may reach Core while opening is in flight"
     );
     assert!(cx.windows().is_empty());
@@ -559,11 +566,20 @@ fn timeout_and_busy_do_not_report_file_as_damaged(cx: &mut TestAppContext) {
     let core = Arc::new(ErrCore {
         reply: Mutex::new(Err(IpcError::Timeout)),
     });
+    // A folder with a supported extension exposes a synchronous is_dir check:
+    // Home must pass it on to Core just like any other path with that name.
+    let (_folder, settings) = common::scratch("open-picture", "folder", None);
+    let path = settings.with_file_name("Slow.png");
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(
+        snip_ui::open_picture::classify_drag(std::slice::from_ref(&path)),
+        DragKind::Good
+    );
     let (home, cx) = open_home(
         cx,
         "timeout-busy",
         Arc::clone(&core) as Arc<dyn CoreLink>,
-        |_| Some(PathBuf::from(r"D:\Photos\Slow.png")),
+        move |_| Some(path.clone()),
     );
 
     click(cx, home::OPEN_PICTURE_SELECTOR);
@@ -595,4 +611,16 @@ fn timeout_and_busy_do_not_report_file_as_damaged(cx: &mut TestAppContext) {
         home.read_with(cx, |h, _| h.open_problem().cloned()),
         Some(OpenProblem::TimedOut("Slow.png".into()))
     );
+
+    *core.reply.lock().unwrap() = Err(IpcError::NoServer);
+    click(cx, home::OPEN_PICTURE_SELECTOR);
+    draw(cx);
+    assert!(there(cx, home::TRY_AGAIN_SELECTOR));
+    *core.reply.lock().unwrap() = Ok(Reply::OpenFailed {
+        error: OpenFailure::NotFound,
+    });
+    click(cx, home::OPEN_PICTURE_SELECTOR);
+    draw(cx);
+    assert!(there(cx, home::OPEN_PROBLEM_SELECTOR));
+    assert!(!there(cx, home::TRY_AGAIN_SELECTOR));
 }

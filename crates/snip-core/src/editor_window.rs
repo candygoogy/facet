@@ -1127,7 +1127,22 @@ impl Editor {
         file: Option<PathBuf>,
         options: EditorOptions,
     ) -> Result<Editor, WinError> {
-        Editor::open_with_hooks(picture, file, options, EditorForegroundHooks::default())
+        Editor::open_while(picture, file, options, &|| true)
+    }
+
+    pub(crate) fn open_while(
+        picture: Arc<Bitmap>,
+        file: Option<PathBuf>,
+        options: EditorOptions,
+        still_waiting: &dyn Fn() -> bool,
+    ) -> Result<Editor, WinError> {
+        Editor::open_with_hooks(
+            picture,
+            file,
+            options,
+            EditorForegroundHooks::default(),
+            still_waiting,
+        )
     }
 
     fn open_with_hooks(
@@ -1135,6 +1150,7 @@ impl Editor {
         file: Option<PathBuf>,
         options: EditorOptions,
         fg_hooks: EditorForegroundHooks,
+        still_waiting: &dyn Fn() -> bool,
     ) -> Result<Editor, WinError> {
         let opened = Instant::now();
         let renderer = match &options.renderer {
@@ -1227,6 +1243,14 @@ impl Editor {
             // are validated through the shared `decide_editor_foreground` guard so a switch
             // away from a game (or an earlier null read) can never target another app.
             let fs_before = (fg_hooks.full_screen_app)();
+            // Device recovery and setup can outlive an open request. Dropping
+            // the still-hidden editor destroys its window without taking focus.
+            if !still_waiting() {
+                return Err(WinError::new(
+                    "editor: caller left",
+                    windows::Win32::Foundation::E_ABORT.0,
+                ));
+            }
             (fg_hooks.show_window)(hwnd, SW_SHOWNORMAL);
             let after_fg = (fg_hooks.foreground)();
             match decide_editor_foreground(
@@ -12103,6 +12127,7 @@ mod tests {
             None,
             make_opts(),
             hooks,
+            &|| true,
         )
         .unwrap();
         assert_eq!(
@@ -12131,6 +12156,7 @@ mod tests {
             None,
             make_opts(),
             hooks,
+            &|| true,
         )
         .unwrap();
         assert_eq!(
@@ -12293,6 +12319,7 @@ mod tests {
             None,
             make_opts(),
             hooks,
+            &|| true,
         )
         .unwrap();
         assert!(
@@ -12513,6 +12540,7 @@ mod tests {
                 ..EditorOptions::default()
             },
             hooks,
+            &|| true,
         )
         .unwrap();
         assert!(

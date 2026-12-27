@@ -27,8 +27,11 @@ pub enum Request {
         /// Path to the picture file on disk.
         path: String,
     },
-    /// Open the picture currently on the clipboard in the editor.
-    OpenClipboard,
+    /// Open the picture that was on the clipboard when Home received Ctrl+V.
+    OpenClipboard {
+        /// Windows clipboard sequence at the key press.
+        sequence: u32,
+    },
     /// Start a recording.
     Record {
         /// The selection mode, or the remembered one.
@@ -206,7 +209,11 @@ pub enum OpenFailure {
     MissingWebpCodec,
     /// The file does not exist.
     NotFound,
-    /// Damaged, cut off, unreadable, or not a picture.
+    /// The file or clipboard could not be read right now.
+    Unavailable,
+    /// Another copy replaced the one Home asked for.
+    ClipboardChanged,
+    /// Damaged, cut off, or not a picture.
     Broken,
     /// Stated dimensions exceed what the editor can show.
     TooLarge {
