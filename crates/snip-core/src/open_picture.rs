@@ -90,6 +90,7 @@ pub(crate) fn map_open_error(error: OpenError) -> OpenFailure {
     match error {
         OpenError::UnsupportedKind => OpenFailure::UnsupportedKind,
         OpenError::MissingWebpCodec => OpenFailure::MissingWebpCodec,
+        OpenError::NotFound => OpenFailure::NotFound,
         OpenError::Broken => OpenFailure::Broken,
         OpenError::TooLarge { width, height } => OpenFailure::TooLarge { width, height },
     }
@@ -283,6 +284,9 @@ pub fn cli_error_message(path: &Path, error: &OpenFailure) -> String {
         OpenFailure::MissingWebpCodec => {
             format!("Facet can't open {name}. WebP pictures need Windows' WebP Image Extension.")
         }
+        OpenFailure::NotFound => {
+            format!("Couldn't open {name}. The file isn't there.")
+        }
         OpenFailure::Broken => {
             format!("Couldn't open {name}. The file is damaged or isn't a picture.")
         }
@@ -300,6 +304,7 @@ pub(crate) fn open_error_toast(error: &OpenFailure) -> &'static str {
     match error {
         OpenFailure::UnsupportedKind => "Facet can\u{2019}t open this kind of file",
         OpenFailure::MissingWebpCodec => "WebP pictures need Windows\u{2019} WebP Image Extension",
+        OpenFailure::NotFound => "The file isn\u{2019}t there",
         OpenFailure::Broken => "The file is damaged or isn\u{2019}t a picture",
         OpenFailure::TooLarge { .. } => "That picture is too large to open",
         OpenFailure::NoClipboardPicture => "There\u{2019}s no picture on the clipboard",
@@ -350,6 +355,10 @@ mod tests {
         assert_eq!(
             cli_error_message(Path::new("Cut off.jpg"), &OpenFailure::Broken),
             "Couldn't open Cut off.jpg. The file is damaged or isn't a picture."
+        );
+        assert_eq!(
+            cli_error_message(Path::new("gone.png"), &OpenFailure::NotFound),
+            "Couldn't open gone.png. The file isn't there."
         );
     }
 

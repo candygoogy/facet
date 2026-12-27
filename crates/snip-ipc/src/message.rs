@@ -204,6 +204,8 @@ pub enum OpenFailure {
     UnsupportedKind,
     /// Valid WebP file, but Windows' WebP codec is not installed.
     MissingWebpCodec,
+    /// The file does not exist.
+    NotFound,
     /// Damaged, cut off, unreadable, or not a picture.
     Broken,
     /// Stated dimensions exceed what the editor can show.

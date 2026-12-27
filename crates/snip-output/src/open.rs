@@ -16,7 +16,8 @@ use std::path::Path;
 use snip_geometry::{Bitmap, Size};
 use tracing::warn;
 use windows::Win32::Foundation::{
-    E_OUTOFMEMORY, GENERIC_READ, HANDLE, WINCODEC_ERR_COMPONENTNOTFOUND,
+    E_OUTOFMEMORY, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GENERIC_READ, HANDLE,
+    WINCODEC_ERR_COMPONENTNOTFOUND,
 };
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatJpeg,
@@ -86,6 +87,9 @@ pub enum OpenError {
     /// Valid WebP file, but Windows' WebP WIC codec is not installed.
     #[error("Windows WebP codec is not installed")]
     MissingWebpCodec,
+    /// The file or its folder does not exist.
+    #[error("file not found")]
+    NotFound,
     /// Unreadable, damaged, truncated, or mislabelled file.
     #[error("damaged or invalid picture")]
     Broken,
@@ -234,7 +238,15 @@ fn open_real_file(path: &Path) -> Result<File, OpenError> {
             None,
         )
     }
-    .map_err(|_| OpenError::Broken)?;
+    .map_err(|e| {
+        if e.code() == ERROR_FILE_NOT_FOUND.to_hresult()
+            || e.code() == ERROR_PATH_NOT_FOUND.to_hresult()
+        {
+            OpenError::NotFound
+        } else {
+            OpenError::Broken
+        }
+    })?;
     // SAFETY: `CreateFileW` succeeded and returned an owned OS file handle.
     let file = unsafe { File::from_raw_handle(handle.0) };
     verify_disk_file(&file)?;
@@ -1063,18 +1075,19 @@ fn inspect_png_extras<R: Read + Seek>(r: &mut R, total_len: u64) -> ExtraMetadat
         if tag == *b"IEND" {
             break;
         }
-        let next = pos.saturating_add(8).saturating_add(u64::from(len)).saturating_add(4);
+        let next = pos
+            .saturating_add(8)
+            .saturating_add(u64::from(len))
+            .saturating_add(4);
         if next > total_len {
             break;
         }
-        if tag == *b"eXIf" && (len as usize) <= MAX_METADATA_BYTES {
-            let mut buf = Vec::new();
-            if buf.try_reserve_exact(len as usize).is_ok() {
-                buf.resize(len as usize, 0);
-                if r.read_exact(&mut buf).is_ok() {
-                    extra.exif_orientation = parse_tiff_orientation(&buf);
-                }
-            }
+        if tag == *b"eXIf"
+            && (len as usize) <= MAX_METADATA_BYTES
+            && let Some(mut buf) = try_zeroed_vec(len as usize)
+            && r.read_exact(&mut buf).is_ok()
+        {
+            extra.exif_orientation = parse_tiff_orientation(&buf);
             break;
         }
         if r.seek(SeekFrom::Start(next)).is_err() {
@@ -1114,26 +1127,22 @@ fn inspect_webp_extras<R: Read + Seek>(r: &mut R, total_len: u64) -> ExtraMetada
         if data_end > riff_end {
             break;
         }
-        if fourcc == *b"EXIF" && extra.exif_orientation.is_none() && (len as usize) <= MAX_METADATA_BYTES
+        if fourcc == *b"EXIF"
+            && extra.exif_orientation.is_none()
+            && (len as usize) <= MAX_METADATA_BYTES
         {
-            let mut buf = Vec::new();
-            if buf.try_reserve_exact(len as usize).is_ok() {
-                buf.resize(len as usize, 0);
-                if r.read_exact(&mut buf).is_ok() {
-                    extra.exif_orientation = parse_tiff_orientation(&buf);
-                }
+            if let Some(mut buf) = try_zeroed_vec(len as usize)
+                && r.read_exact(&mut buf).is_ok()
+            {
+                extra.exif_orientation = parse_tiff_orientation(&buf);
             }
         } else if fourcc == *b"ICCP"
             && extra.icc_profile.is_none()
             && (len as usize) <= MAX_METADATA_BYTES
+            && let Some(mut buf) = try_zeroed_vec(len as usize)
+            && r.read_exact(&mut buf).is_ok()
         {
-            let mut buf = Vec::new();
-            if buf.try_reserve_exact(len as usize).is_ok() {
-                buf.resize(len as usize, 0);
-                if r.read_exact(&mut buf).is_ok() {
-                    extra.icc_profile = Some(buf);
-                }
-            }
+            extra.icc_profile = Some(buf);
         }
         if next >= riff_end || r.seek(SeekFrom::Start(next)).is_err() {
             break;
@@ -1331,6 +1340,18 @@ unsafe fn decode_frame(
     }
 }
 
+/// Fallibly allocates a zero-filled `Vec<u8>` of `len` bytes without aborting on OOM.
+#[allow(
+    clippy::slow_vector_initialization,
+    reason = "fallible allocation via try_reserve_exact avoids aborting Core on OOM"
+)]
+fn try_zeroed_vec(len: usize) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).ok()?;
+    buf.resize(len, 0);
+    Some(buf)
+}
+
 /// Allocates a `w x h` BGRA [`Bitmap`] fallibly, returning [`OpenError::TooLarge`] instead
 /// of aborting Core when memory is short.
 fn try_alloc_bitmap(w: u32, h: u32) -> Result<Bitmap, OpenError> {
@@ -1341,13 +1362,10 @@ fn try_alloc_bitmap(w: u32, h: u32) -> Result<Bitmap, OpenError> {
             width: w,
             height: h,
         })?;
-    let mut bgra = Vec::new();
-    bgra.try_reserve_exact(len)
-        .map_err(|_| OpenError::TooLarge {
-            width: w,
-            height: h,
-        })?;
-    bgra.resize(len, 0);
+    let bgra = try_zeroed_vec(len).ok_or(OpenError::TooLarge {
+        width: w,
+        height: h,
+    })?;
     Ok(Bitmap {
         size: Size { w, h },
         bgra,
@@ -2000,7 +2018,10 @@ mod tests {
         std::fs::rename(&replacement, &target).unwrap();
 
         let decoded = open_picture_handle(file).unwrap();
-        assert_eq!(decoded, first, "WIC must decode the checked open handle, not the replaced path");
+        assert_eq!(
+            decoded, first,
+            "WIC must decode the checked open handle, not the replaced path"
+        );
         // Handle was released before return: removing the original file succeeds immediately.
         std::fs::remove_file(&parked).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2022,7 +2043,11 @@ mod tests {
             "a\0.png",
         ] {
             let started = std::time::Instant::now();
-            assert_eq!(open_picture(Path::new(bad)), Err(OpenError::Broken), "{bad}");
+            assert_eq!(
+                open_picture(Path::new(bad)),
+                Err(OpenError::Broken),
+                "{bad}"
+            );
             assert!(
                 started.elapsed() < std::time::Duration::from_millis(500),
                 "{bad} stalled for {:?}",
@@ -2090,7 +2115,7 @@ mod tests {
         out.extend_from_slice(fourcc);
         out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         out.extend_from_slice(payload);
-        if payload.len() % 2 == 1 {
+        if !payload.len().is_multiple_of(2) {
             out.push(0);
         }
         out
@@ -2106,19 +2131,19 @@ mod tests {
     }
 
     fn webp_vp8l_chunk(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
-        let mut bits: u64 = 0;
+        let mut bits: u128 = 0;
         let mut cnt: u32 = 0;
-        let mut push = |val: u64, n: u32| {
-            bits |= (val & ((1u64 << n) - 1)) << cnt;
+        let mut push = |val: u128, n: u32| {
+            bits |= (val & ((1u128 << n) - 1)) << cnt;
             cnt += n;
         };
-        push(u64::from(w - 1), 14);
-        push(u64::from(h - 1), 14);
-        push(u64::from(a != 255), 1);
+        push(u128::from(w - 1), 14);
+        push(u128::from(h - 1), 14);
+        push(u128::from(a != 255), 1);
         push(0, 6);
         for sym in [g, r, b, a, 0] {
             push(5, 3);
-            push(u64::from(sym), 8);
+            push(u128::from(sym), 8);
         }
         let mut payload = vec![0x2F];
         let byte_len = (cnt as usize).div_ceil(8);
@@ -2146,7 +2171,7 @@ mod tests {
             w.write_chunk(png::chunk::ChunkType(*b"eXIf"), &tiff_orientation_bytes(6))
                 .unwrap();
             let mut rgba = Vec::with_capacity(24);
-            for p in src.bgra.chunks_exact(4) {
+            for p in src.bgra.as_chunks::<4>().0 {
                 rgba.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
             }
             w.write_image_data(&rgba).unwrap();
@@ -2215,7 +2240,10 @@ mod tests {
             if let Ok(got_webp) = open_picture_bytes(&webp_riff(&webp_body)) {
                 let webp_px = px_at(&got_webp, 0, 0);
                 assert_eq!(webp_px[3], 128);
-                assert_eq!(webp_px, icc_px, "WebP ICCP + alpha must match PNG iCCP + alpha");
+                assert_eq!(
+                    webp_px, icc_px,
+                    "WebP ICCP + alpha must match PNG iCCP + alpha"
+                );
             }
         }
 
@@ -2240,7 +2268,10 @@ mod tests {
                 .unwrap();
             w.write_image_data(&[255, 0, 0, 255].repeat(16)).unwrap();
         }
-        assert_eq!(px_at(&open_picture_bytes(&apng).unwrap(), 0, 0), [0, 0, 255, 255]);
+        assert_eq!(
+            px_at(&open_picture_bytes(&apng).unwrap(), 0, 0),
+            [0, 0, 255, 255]
+        );
 
         let mut anim_webp_body = Vec::new();
         anim_webp_body.extend_from_slice(&webp_vp8x_chunk(0x02, 4, 4));
@@ -2277,5 +2308,19 @@ mod tests {
             open_picture_bytes(&padded).unwrap().size,
             Size { w: 48, h: 32 }
         );
+    }
+
+    #[test]
+    fn missing_file_reports_not_found() {
+        let dir = scratch_dir("missing");
+        assert_eq!(
+            open_picture(&dir.join("gone.png")),
+            Err(OpenError::NotFound)
+        );
+        assert_eq!(
+            open_picture(&dir.join("no-such-dir").join("gone.png")),
+            Err(OpenError::NotFound)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

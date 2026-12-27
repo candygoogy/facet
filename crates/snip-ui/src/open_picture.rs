@@ -60,6 +60,8 @@ pub enum StageWords {
 /// An InfoBar shown in Home after opening a picture failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenProblem {
+    /// The file or its folder does not exist.
+    NotFound(SharedString),
     /// Damaged, cut off, unreadable, or mislabelled file.
     Broken(SharedString),
     /// Unsupported file extension (dropped onto Home).
@@ -91,6 +93,7 @@ impl OpenProblem {
         match failure {
             OpenFailure::UnsupportedKind => OpenProblem::UnsupportedKind(name),
             OpenFailure::MissingWebpCodec => OpenProblem::MissingWebpCodec(name),
+            OpenFailure::NotFound => OpenProblem::NotFound(name),
             OpenFailure::Broken => OpenProblem::Broken(name),
             OpenFailure::TooLarge { width, height } => OpenProblem::TooLarge {
                 name,
@@ -105,7 +108,8 @@ impl OpenProblem {
     pub fn severity(&self) -> Severity {
         match self {
             OpenProblem::ManyFiles | OpenProblem::NoClipboardPicture => Severity::Caution,
-            OpenProblem::Broken(_)
+            OpenProblem::NotFound(_)
+            | OpenProblem::Broken(_)
             | OpenProblem::UnsupportedKind(_)
             | OpenProblem::MissingWebpCodec(_)
             | OpenProblem::TooLarge { .. }
@@ -117,7 +121,8 @@ impl OpenProblem {
     /// Bold title in the InfoBar.
     pub fn title(&self) -> SharedString {
         match self {
-            OpenProblem::Broken(name)
+            OpenProblem::NotFound(name)
+            | OpenProblem::Broken(name)
             | OpenProblem::TimedOut(name)
             | OpenProblem::Busy(name) => format!("Couldn\u{2019}t open {name}").into(),
             OpenProblem::UnsupportedKind(name) | OpenProblem::MissingWebpCodec(name) => {
@@ -132,6 +137,7 @@ impl OpenProblem {
     /// Descriptive sentence in the InfoBar.
     pub fn message(&self) -> SharedString {
         match self {
+            OpenProblem::NotFound(_) => "The file isn\u{2019}t there.".into(),
             OpenProblem::Broken(_) => "The file is damaged or isn\u{2019}t a picture.".into(),
             OpenProblem::UnsupportedKind(_) => "It opens PNG, JPG, BMP and WebP pictures.".into(),
             OpenProblem::MissingWebpCodec(_) => {
@@ -387,6 +393,12 @@ mod tests {
             "The file is damaged or isn\u{2019}t a picture."
         );
         assert!(broken.has_open_another());
+
+        let missing = OpenProblem::from_failure("gone.png".into(), OpenFailure::NotFound);
+        assert_eq!(missing.severity(), Severity::Critical);
+        assert_eq!(missing.title(), "Couldn\u{2019}t open gone.png");
+        assert_eq!(missing.message(), "The file isn\u{2019}t there.");
+        assert!(missing.has_open_another());
 
         let kind = OpenProblem::UnsupportedKind("Notes.txt".into());
         assert_eq!(kind.severity(), Severity::Critical);
