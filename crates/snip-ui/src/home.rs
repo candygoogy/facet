@@ -30,33 +30,36 @@ use std::time::Duration;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, Animation, AnimationExt as _, AnyElement, App, AppContext as _, BoxShadow, Context,
-    ElementId, Entity, FocusHandle, FontWeight, InteractiveElement as _, IntoElement,
-    KeystrokeEvent, Modifiers, ParentElement as _, Render, Role, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, div, px,
+    Anchor, Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, AppContext as _,
+    BoxShadow, ClickEvent, Context, ElementId, Entity, FocusHandle, FontWeight,
+    InteractiveElement as _, IntoElement, KeystrokeEvent, Modifiers, ParentElement as _, Render,
+    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
+    WeakEntity, Window, div, px,
 };
 use snip_geometry::design::keycap;
 use snip_geometry::design::menu;
 use snip_ipc::{Reply, Request};
-use snip_settings::{MenuKeys, ModeName};
+use snip_settings::{MenuKeys, ModeName, Online, Settings};
 use tracing::warn;
 
-use crate::client::{CoreLink, SettingsStore};
+use crate::client::{CoreLink, SettingsStore, unknown_folder, write_change};
 use crate::theme::{RADIUS_CONTROL, TypeRamp as _, palette};
+use crate::updates::{self, DOWNLOAD, Now, Updates};
 use crate::widgets::controls::{
-    ACCENT_HOVER, ACCENT_PRESS, ButtonKind, PushButton, accent_surface, accent_veil, focus_ring,
-    shows_focus, swap_strengths,
+    ACCENT_HOVER, ACCENT_PRESS, ButtonKind, PushButton, TextLink, accent_surface, accent_veil,
+    focus_ring, shows_focus, swap_strengths,
 };
 use crate::widgets::dial::delay_fraction;
 use crate::widgets::facet_menu::{FacetSelect, MenuEntry, MenuItem};
 use crate::widgets::icon::glyph;
 use crate::widgets::icon::glyph::{ADD, CHEVRON_DOWN, MORE};
-use crate::widgets::info_bar::{InfoBar, Severity};
+use crate::widgets::info_bar::{InfoBar, Problem, Severity, settings_not_written};
 use crate::widgets::keycaps::{Keycaps, keys_of};
 use crate::widgets::menu_button::{MenuButton, MenuButtonKind};
 use crate::widgets::motion::{
     BUSY_AFTER, Transition, clear_pressed, hover_fade, set_hover, track_pressed, transition,
 };
+use crate::widgets::progress::ProgressLine;
 use crate::widgets::scene::{SCENE_H, SelectionScene};
 use crate::widgets::segmented::{Segment, Segmented};
 use crate::widgets::title_bar::{NATIVE_CAPTION, TITLE_BAR_HEIGHT, TitleBar};
@@ -135,6 +138,19 @@ pub const SETUP_TITLE: &str = "Setup isn\u{2019}t finished";
 pub const SETUP_MESSAGE: &str = "Facet\u{2019}s keys do nothing until you finish setup.";
 /// See [`SETUP_TITLE`].
 pub const FINISH_SETUP: &str = "Finish setup";
+/// The question asked once, while nothing else needs saying: title, message and answers.
+pub const ONLINE_TITLE: &str = "Let Facet look for new versions?";
+/// See [`ONLINE_TITLE`].
+pub const ONLINE_MESSAGE: &str = "Once a day. Your captures never leave this PC.";
+/// See [`ONLINE_TITLE`]: turns "Allow Facet to go online" on.
+pub const ALLOW: &str = "Allow";
+/// See [`ONLINE_TITLE`]: leaves it off, for good.
+pub const NO_THANKS: &str = "No thanks";
+/// A new version's bar: puts this version away; Settings still offers it.
+pub const NOT_NOW: &str = "Not now";
+/// The question has been asked once it has been in front of the user this long: from then on
+/// the settings say no, unless they answer.
+pub const QUESTION_SEEN: Duration = Duration::from_secs(3);
 /// The stage's headline.
 pub const HEADLINE: &str = "Capture anything on your screen";
 
@@ -279,6 +295,19 @@ pub const RESUME_SELECTOR: &str = "home-resume";
 pub const SETUP_SELECTOR: &str = "home-setup";
 /// See [`NEW_SELECTOR`]: that bar's "Finish setup".
 pub const FINISH_SETUP_SELECTOR: &str = "home-finish-setup";
+/// See [`NEW_SELECTOR`]: the question's bar.
+pub const ONLINE_SELECTOR: &str = "home-online";
+/// See [`NEW_SELECTOR`]: the bar that tells of a new version.
+pub const UPDATE_SELECTOR: &str = "home-update";
+/// See [`NEW_SELECTOR`]: the bar of an answer that could not be written.
+pub const NOT_SAVED_SELECTOR: &str = "home-not-saved";
+/// See [`NEW_SELECTOR`]: the first button of those three (Allow, Download, Cancel, Install,
+/// Try again).
+pub const BAR_FIRST_SELECTOR: &str = "home-bar-first";
+/// See [`BAR_FIRST_SELECTOR`]: the second (No thanks, Not now).
+pub const BAR_SECOND_SELECTOR: &str = "home-bar-second";
+/// See [`NEW_SELECTOR`]: "See what's new".
+pub const NEWS_SELECTOR: &str = "home-news";
 /// See [`NEW_SELECTOR`]: the stage's Ctrl+N hint, "in this window".
 pub const NEW_KEY_SELECTOR: &str = "home-keys-here";
 /// See [`NEW_SELECTOR`]: the InfoBar as it slides, coming or going.
@@ -336,6 +365,60 @@ enum Bar {
     Setup,
     /// The shortcuts are paused.
     Paused,
+    /// An answer given here could not be written.
+    NotSaved(Problem),
+    /// May Facet go online? Asked once.
+    Online,
+    /// A new version, its download and its installation.
+    Update(Now),
+}
+
+impl Bar {
+    /// Whether `other` takes this one's place without a fade: a download's bar counting on.
+    fn stays_as(&self, other: &Bar) -> bool {
+        match (self, other) {
+            (Bar::Update(a), Bar::Update(b)) => a.same_kind(b),
+            _ => self == other,
+        }
+    }
+
+    /// How many buttons take the focus through [`Home::bar_focus`].
+    fn buttons(&self) -> usize {
+        match self {
+            Bar::NotRunning | Bar::Setup | Bar::Paused => 0,
+            Bar::NotSaved(_) => 1,
+            Bar::Online => 2,
+            Bar::Update(now) => match now {
+                Now::Available { .. } | Now::Ready { .. } => 2,
+                Now::Installing { .. } => 0,
+                _ => 1,
+            },
+        }
+    }
+}
+
+/// What this window writes to the settings.
+#[derive(Debug, Clone, PartialEq)]
+enum Choice {
+    /// Allow, or No thanks.
+    Online(bool),
+    /// The question was in front of the user; an answer already given stays.
+    Asked,
+    /// Not now, for this version.
+    NotNow(SharedString),
+}
+
+impl Choice {
+    fn apply(&self, s: &mut Settings) {
+        let general = &mut s.general;
+        match self {
+            Choice::Online(true) => general.online = Online::On,
+            Choice::Online(false) => general.online = Online::Off,
+            Choice::Asked if general.online == Online::Ask => general.online = Online::Off,
+            Choice::Asked => {}
+            Choice::NotNow(version) => general.update_not_now = version.to_string(),
+        }
+    }
 }
 
 /// The home window's content.
@@ -355,6 +438,24 @@ pub struct Home {
     /// The keys New's options show beside each action.
     menu_keys: Rc<MenuKeys>,
     new_focus: FocusHandle,
+    /// The buttons of the question's and the updates' bars: one bar's hand the focus to the
+    /// next one's.
+    bar_focus: [FocusHandle; 2],
+    updates: Entity<Updates>,
+    /// The bar the updates ask for.
+    update: Option<Now>,
+    /// The question waits to be asked, or shows: until it is answered, or this window closes.
+    question: bool,
+    /// The question counts as asked, and that is (being) written.
+    asked: bool,
+    /// It is in front of the user, for [`QUESTION_SEEN`].
+    seen: Option<Task<()>>,
+    /// Choices on their way to the settings file, one write at a time.
+    choices: Vec<Choice>,
+    saving: bool,
+    /// The choice that could not be written, for Try again.
+    not_saved: Option<(Problem, Choice)>,
+    window: AnyWindowHandle,
     /// Kept across the turn so Back can return to the gear.
     settings_focus: FocusHandle,
     /// The window shows this view (Settings shares the window): Ctrl+N works only then.
@@ -397,6 +498,7 @@ pub struct Home {
     own_title_bar: bool,
     _activation: Subscription,
     _ctrl_n: Subscription,
+    _updates: Subscription,
 }
 
 impl Home {
@@ -436,6 +538,8 @@ impl Home {
                 });
             }
         });
+        let updates = updates::shared(cx);
+        let watch_updates = cx.observe(&updates, |home, _, cx| home.show_update(cx));
         let mut home = Home {
             core,
             store,
@@ -446,6 +550,16 @@ impl Home {
             clipboard: Rc::new(snip_win::clipboard_has_picture),
             menu_keys: Rc::default(),
             new_focus,
+            bar_focus: [cx.focus_handle(), cx.focus_handle()],
+            updates,
+            update: None,
+            question: false,
+            asked: false,
+            seen: None,
+            choices: Vec::new(),
+            saving: false,
+            not_saved: None,
+            window: this,
             settings_focus: cx.focus_handle().tab_stop(true),
             shown: true,
             delay_ix: 0,
@@ -467,8 +581,11 @@ impl Home {
             own_title_bar: true,
             _activation: activation,
             _ctrl_n: ctrl_n,
+            _updates: watch_updates,
         };
         home.show_settings(cx);
+        home.read_question();
+        home.follow_updates(cx);
         home.ask_status(cx);
         home
     }
@@ -490,6 +607,16 @@ impl Home {
     pub fn clipboard_with(mut self, has_picture: impl Fn() -> bool + 'static) -> Home {
         self.clipboard = Rc::new(has_picture);
         self
+    }
+
+    /// Whether the settings leave the question open.
+    fn read_question(&mut self) {
+        self.question = match self.store.get().general.online {
+            Online::Ask => true,
+            Online::On => false,
+            // Written by this window as it asked: the question stays until it closes.
+            Online::Off => self.question && self.asked,
+        };
     }
 
     /// Takes what the window shows from the settings.
@@ -540,9 +667,142 @@ impl Home {
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.store.reload() {
             self.show_settings(cx);
-            cx.notify();
+            self.change(Home::read_question, cx);
         }
+        self.follow_updates(cx);
+        self.watch_question(cx);
         self.ask_status(cx);
+    }
+
+    /// Hands the updates the switch as the settings have it; this window is in front.
+    fn follow_updates(&mut self, cx: &mut Context<Self>) {
+        self.updates.update(cx, |u, cx| {
+            u.follow(&self.store, cx);
+            u.window_in_front(&self.core, cx);
+        });
+    }
+
+    /// The updates changed: their bar, if any.
+    fn show_update(&mut self, cx: &mut Context<Self>) {
+        let (update, off) = {
+            let updates = self.updates.read(cx);
+            (updates.bar(), *updates.now() == Now::Off)
+        };
+        // The switch was turned on in Settings: that answers the question.
+        let question = self.question && off;
+        if self.update != update || self.question != question {
+            self.change(
+                |home| {
+                    home.update = update;
+                    home.question = question;
+                },
+                cx,
+            );
+        }
+    }
+
+    /// Counts the question as asked once it has been in front of the user for
+    /// [`QUESTION_SEEN`]: the settings then say no, and no later window asks again.
+    fn watch_question(&mut self, cx: &mut Context<Self>) {
+        if self.asked || self.seen.is_some() || self.current_bar() != Some(Bar::Online) {
+            return;
+        }
+        self.seen = Some(cx.spawn(async move |home, cx| {
+            cx.background_executor().timer(QUESTION_SEEN).await;
+            let _ = home.update(cx, |home, cx| {
+                home.seen = None;
+                if home.shown
+                    && home.current_bar() == Some(Bar::Online)
+                    && cx.active_window() == Some(home.window)
+                {
+                    home.asked = true;
+                    home.save(Choice::Asked, cx);
+                }
+            });
+        }));
+    }
+
+    /// Allow (`yes`) or No thanks.
+    fn answer(&mut self, yes: bool, cx: &mut Context<Self>) {
+        self.change(|home| home.question = false, cx);
+        self.save(Choice::Online(yes), cx);
+    }
+
+    /// Not now: this version's bar goes, for good.
+    fn not_now(&mut self, cx: &mut Context<Self>) {
+        if let Some(Now::Available { version, .. } | Now::Ready { version }) = self.update.clone() {
+            self.updates
+                .update(cx, |u, cx| u.put_away(version.clone(), cx));
+            self.save(Choice::NotNow(version), cx);
+        }
+    }
+
+    /// Writes `choice` off the UI thread, after those already on their way.
+    fn save(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        self.choices.push(choice);
+        self.write_choices(cx);
+    }
+
+    fn write_choices(&mut self, cx: &mut Context<Self>) {
+        if self.saving || self.choices.is_empty() {
+            return;
+        }
+        let choice = self.choices.remove(0);
+        let path = self.store.path();
+        let fallback = self.store.saved().clone();
+        self.saving = true;
+        // The write outlives the window: closing it right after a click keeps the answer.
+        let home = cx.entity();
+        crate::app::write_started(cx);
+        cx.spawn(async move |_, cx| {
+            let made = choice.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let path = path.ok_or_else(unknown_folder)?;
+                    write_change(&path, fallback, |s| made.apply(s))
+                })
+                .await;
+            let saved = result.is_ok();
+            home.update(cx, |home, cx| home.written(choice, result, cx));
+            cx.update(|cx| crate::app::write_finished(saved, cx));
+        })
+        .detach();
+    }
+
+    fn written(
+        &mut self,
+        choice: Choice,
+        result: Result<(Settings, bool), snip_settings::WriteError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.saving = false;
+        match result {
+            Ok((settings, wrote)) => {
+                self.store.settle(Some(settings), &[]);
+                if wrote {
+                    self.store.tell_changed();
+                }
+                self.follow_updates(cx);
+            }
+            Err(e) => {
+                warn!("home: {choice:?} not written: {e}");
+                // That the question was asked is nobody's concern: the next window asks.
+                if choice != Choice::Asked {
+                    let problem = settings_not_written(crate::settings::NOT_SAVED, &e);
+                    self.change(|home| home.not_saved = Some((problem, choice)), cx);
+                }
+            }
+        }
+        self.write_choices(cx);
+    }
+
+    /// The "not saved" bar's Try again.
+    fn save_again(&mut self, cx: &mut Context<Self>) {
+        if let Some((_, choice)) = self.not_saved.clone() {
+            self.change(|home| home.not_saved = None, cx);
+            self.save(choice, cx);
+        }
     }
 
     /// Asks Core's state off the UI thread, starting Core if it does not answer; one ask at
@@ -590,7 +850,20 @@ impl Home {
         if self.setup_done == Some(false) {
             return Some(Bar::Setup);
         }
-        (self.paused == Some(true)).then_some(Bar::Paused)
+        if self.paused == Some(true) {
+            return Some(Bar::Paused);
+        }
+        if let Some((problem, _)) = &self.not_saved {
+            return Some(Bar::NotSaved(*problem));
+        }
+        // Until Core has answered, one of the bars above may still be due.
+        if self.paused.is_none() || self.setup_done.is_none() {
+            return None;
+        }
+        if self.question {
+            return Some(Bar::Online);
+        }
+        self.update.clone().map(Bar::Update)
     }
 
     /// Changes the state with `f`: a bar that comes slides in, one that goes slides away
@@ -599,7 +872,13 @@ impl Home {
         let before = self.current_bar();
         f(self);
         let after = self.current_bar();
-        if before != after {
+        let stays = match (&before, &after) {
+            (Some(before), Some(after)) => before.stays_as(after),
+            (before, after) => before == after,
+        };
+        if stays {
+            self.bar_last = after.or(self.bar_last.take());
+        } else {
             self.bar_turns = self.bar_turns.wrapping_add(1);
             let swapped = before.is_some() && after.is_some();
             self.bar_last = after.clone().or(before.clone());
@@ -625,7 +904,24 @@ impl Home {
                 .detach();
             }
         }
+        self.watch_question(cx);
         cx.notify();
+    }
+
+    /// Keeps the keyboard's place as the bars change: with the bar's focused button gone, its
+    /// first one has the focus, and with none left, New.
+    fn keep_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let buttons = self.current_bar().map_or(0, |bar| bar.buttons());
+        let lost = self
+            .bar_focus
+            .iter()
+            .skip(buttons)
+            .any(|focus| focus.is_focused(window));
+        if lost {
+            let [first, _] = &self.bar_focus;
+            let to = if buttons > 0 { first } else { &self.new_focus };
+            window.focus(to, cx);
+        }
     }
 
     /// The mode shown as chosen.
@@ -1376,6 +1672,108 @@ impl Home {
                             .action(resume),
                     )
             }
+            Bar::NotSaved(problem) => {
+                let again =
+                    self.bar_button(0, TRY_AGAIN, showing, cx, |home, cx| home.save_again(cx));
+                div()
+                    .when(showing, |this| {
+                        this.debug_selector(|| NOT_SAVED_SELECTOR.into())
+                    })
+                    .child(
+                        InfoBar::new(Severity::Critical, problem.message)
+                            .title(problem.title)
+                            .action(again),
+                    )
+            }
+            Bar::Online => {
+                let yes = self.bar_button(0, ALLOW, showing, cx, |home, cx| home.answer(true, cx));
+                let no =
+                    self.bar_button(1, NO_THANKS, showing, cx, |home, cx| home.answer(false, cx));
+                told(showing, ONLINE_SELECTOR, ONLINE_TITLE, ONLINE_MESSAGE).child(
+                    InfoBar::new(Severity::Info, ONLINE_MESSAGE)
+                        .title(ONLINE_TITLE)
+                        .action(yes)
+                        .action(no),
+                )
+            }
+            Bar::Update(now) => self.update_view(&now, showing, cx),
+        }
+    }
+
+    /// The bar of a new version, its download and its installation.
+    fn update_view(&self, now: &Now, showing: bool, cx: &mut Context<Self>) -> gpui::Div {
+        let severity = match now {
+            Now::Failed(_) => Severity::Critical,
+            _ => Severity::Info,
+        };
+        let (title, line) = (now.title(), now.line());
+        // A download's numbers are its progress line's, which screen readers follow.
+        let said = if now.progress().is_some() {
+            SharedString::default()
+        } else {
+            line.clone()
+        };
+        let mut bar = InfoBar::new(severity, div().tnum().child(line)).title(title.clone());
+        if let Now::Available { .. } = now {
+            let updates = self.updates.clone();
+            bar = bar.link(
+                TextLink::new("news", updates::NEWS)
+                    .inert(!showing)
+                    .test_selector(NEWS_SELECTOR)
+                    .on_click(move |_, _, cx| updates.update(cx, |u, cx| u.show_news(cx))),
+            );
+        }
+        if let Some(value) = now.progress() {
+            bar = bar.progress(ProgressLine::new("download", title.clone(), value));
+        }
+        type Act = fn(&mut Updates, &mut Context<Updates>);
+        let action: Option<(&'static str, Act)> = match now {
+            Now::Available { .. } => Some((DOWNLOAD, Updates::download)),
+            Now::Downloading { .. }
+            | Now::WaitingForRecording { .. }
+            | Now::WaitingForPicture { .. } => Some((updates::CANCEL, Updates::cancel)),
+            Now::Ready { .. } => Some((updates::INSTALL, Updates::install)),
+            Now::Failed(_) => Some((TRY_AGAIN, Updates::try_again)),
+            _ => None,
+        };
+        if let Some((label, act)) = action {
+            bar = bar.action(self.bar_button(0, label, showing, cx, move |home, cx| {
+                home.updates.update(cx, act);
+            }));
+        }
+        if let Now::Available { .. } | Now::Ready { .. } = now {
+            bar = bar.action(self.bar_button(1, NOT_NOW, showing, cx, |home, cx| {
+                home.not_now(cx);
+            }));
+        }
+        told(showing, UPDATE_SELECTOR, &title, &said).child(bar)
+    }
+
+    /// The first (0) or second (1) button of a bar whose buttons change with it.
+    fn bar_button(
+        &self,
+        ix: usize,
+        label: &'static str,
+        showing: bool,
+        cx: &mut Context<Self>,
+        act: impl Fn(&mut Home, &mut Context<Home>) + 'static,
+    ) -> PushButton {
+        let (id, selector) = match ix {
+            0 => ("bar-first", BAR_FIRST_SELECTOR),
+            _ => ("bar-second", BAR_SECOND_SELECTOR),
+        };
+        let button = PushButton::new(id)
+            .label(label)
+            .kind(ButtonKind::Standard)
+            .on_click(cx.listener(move |home, e: &ClickEvent, _, cx| {
+                // The second click of a double click is for the button that was there first.
+                if e.click_count() <= 1 {
+                    act(home, cx);
+                }
+            }));
+        match self.bar_focus.get(ix) {
+            Some(focus) if showing => button.focus(focus).test_selector(selector),
+            _ => button.inert(),
         }
     }
 }
@@ -1564,6 +1962,7 @@ fn new_options_entries(home: &WeakEntity<Home>, offer: &Offer) -> Vec<MenuEntry>
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette(cx);
+        self.keep_focus(window, cx);
         let command_bar = self.command_bar(window, cx);
         let stage = self.stage(window, cx);
         let title_bar = (self.own_title_bar && NATIVE_CAPTION)
@@ -1599,6 +1998,23 @@ impl Render for Home {
             .child(sheet)
             .when(self.own_title_bar, |this| this.child(tip_trail()))
     }
+}
+
+/// A bar that says `title` and `line` to screen readers as it comes, while it shows.
+fn told(showing: bool, selector: &'static str, title: &str, line: &str) -> gpui::Div {
+    let words = format!("{title} {line}");
+    let holder = div();
+    if !showing {
+        return holder;
+    }
+    holder.debug_selector(|| selector.into()).child(
+        div()
+            .id(selector)
+            .role(Role::Status)
+            .aria_label(words.trim_end().to_owned())
+            .absolute()
+            .size_full(),
+    )
 }
 
 /// Takes the home window out of the picture and sends `request`. Cloaked by `hide`, the

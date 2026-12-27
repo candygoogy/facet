@@ -1,8 +1,8 @@
 //! An InfoBar, as WinUI draws one: a state worth knowing about that stays until it changes
 //! (snip's shortcuts are paused; Core can't be reached; a change couldn't be saved; a key
-//! doesn't work), a coloured glyph, a bold title, the message (a line or several) and at
-//! most one action at the right, on a tinted surface. It is the one design for "something
-//! went wrong" in every window.
+//! doesn't work), a coloured glyph, a bold title, the message (a line or several) and its
+//! actions at the right, on a tinted surface. It is the one design for "something went wrong"
+//! in every window, and for the few things Facet asks or tells there ([`Severity::Info`]).
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
@@ -86,6 +86,8 @@ pub fn settings_not_written(title: &'static str, e: &snip_settings::WriteError) 
 /// What kind of news an [`InfoBar`] brings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Severity {
+    /// A question or news.
+    Info,
     /// Something is off on purpose and worth remembering (paused).
     Caution,
     /// Something failed.
@@ -95,6 +97,7 @@ pub enum Severity {
 /// Segoe Fluent Icons: WinUI InfoBar's filled circle and the marks laid over it.
 const CIRCLE_FILL: &str = "\u{F136}";
 const CIRCLE_BANG: &str = "\u{F13C}";
+const CIRCLE_I: &str = "\u{F13F}";
 const CIRCLE_CROSS: &str = "\u{F13D}";
 
 /// The bar's tint and its glyph's colour (WinUI's SystemFillColor*Background and
@@ -106,6 +109,10 @@ fn colours(severity: Severity, p: &Palette) -> (Hsla, Hsla) {
         return (p.layer, p.text);
     }
     match (severity, p.dark) {
+        // WinUI's own (SystemFillColorAttentionBackground) is a veil, which would let the
+        // scene show through a bar over it: the same colour, opaque.
+        (Severity::Info, false) => (rgb(0xf4f5f7), rgb(0x005fb8)),
+        (Severity::Info, true) => (rgb(0x2f3132), rgb(0x60cdff)),
         (Severity::Caution, false) => (rgb(0xfff4ce), rgb(0x9d5d00)),
         (Severity::Caution, true) => (rgb(0x433519), rgb(0xfce100)),
         (Severity::Critical, false) => (rgb(0xfde7e9), rgb(0xc42b1c)),
@@ -113,14 +120,16 @@ fn colours(severity: Severity, p: &Palette) -> (Hsla, Hsla) {
     }
 }
 
-/// An InfoBar: a title, a message and an optional action.
+/// An InfoBar: a title, a message and its actions.
 #[derive(IntoElement)]
 pub struct InfoBar {
     severity: Severity,
     title: Option<SharedString>,
     message: AnyElement,
+    link: Option<AnyElement>,
     more: Vec<AnyElement>,
-    action: Option<AnyElement>,
+    progress: Option<AnyElement>,
+    actions: Vec<AnyElement>,
 }
 
 impl InfoBar {
@@ -130,8 +139,10 @@ impl InfoBar {
             severity,
             title: None,
             message: message.into_any_element(),
+            link: None,
             more: Vec::new(),
-            action: None,
+            progress: None,
+            actions: Vec::new(),
         }
     }
 
@@ -147,9 +158,21 @@ impl InfoBar {
         self
     }
 
-    /// The one action, at the right (a button).
+    /// A link right after the message ([`crate::widgets::controls::TextLink`]).
+    pub fn link(mut self, link: impl IntoElement) -> InfoBar {
+        self.link = Some(link.into_any_element());
+        self
+    }
+
+    /// How far it is, under the text and as wide ([`crate::widgets::progress::ProgressLine`]).
+    pub fn progress(mut self, line: impl IntoElement) -> InfoBar {
+        self.progress = Some(line.into_any_element());
+        self
+    }
+
+    /// An action at the right (a button), after any given before.
     pub fn action(mut self, action: impl IntoElement) -> InfoBar {
-        self.action = Some(action.into_any_element());
+        self.actions.push(action.into_any_element());
         self
     }
 }
@@ -159,6 +182,7 @@ impl RenderOnce for InfoBar {
         let p = palette(cx);
         let (tint, mark) = colours(self.severity, &p);
         let inner = match self.severity {
+            Severity::Info => CIRCLE_I,
             Severity::Caution => CIRCLE_BANG,
             Severity::Critical => CIRCLE_CROSS,
         };
@@ -185,7 +209,7 @@ impl RenderOnce for InfoBar {
                         Hsla::white()
                     })),
             );
-        let has_action = self.action.is_some();
+        let has_action = !self.actions.is_empty();
         div()
             .flex()
             .items_start()
@@ -200,7 +224,12 @@ impl RenderOnce for InfoBar {
                 if p.high_contrast {
                     this.border_2().border_color(p.text)
                 } else {
-                    this.border_1().border_color(p.card_stroke)
+                    this.border_1()
+                        .border_color(if self.severity == Severity::Info {
+                            p.ctrl_stroke
+                        } else {
+                            p.card_stroke
+                        })
                 }
             })
             .child(icon)
@@ -224,12 +253,31 @@ impl RenderOnce for InfoBar {
                             .when_some(self.title, |this, t| {
                                 this.child(div().type_body_strong().child(t))
                             })
-                            .child(div().child(self.message)),
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_x(px(4.0))
+                                    .min_w_0()
+                                    .child(self.message)
+                                    .children(self.link),
+                            ),
                     )
-                    .children(self.more),
+                    .children(self.more)
+                    // 9 under the text (WinUI's row gap of 2 and 7).
+                    .when_some(self.progress, |this, line| {
+                        this.child(div().w_full().pt(px(7.0)).child(line))
+                    }),
             )
-            .when_some(self.action, |this, a| {
-                this.child(div().flex_none().py(px(7.0)).child(a))
+            .when(has_action, |this| {
+                this.child(
+                    div()
+                        .flex()
+                        .flex_none()
+                        .gap(px(8.0))
+                        .py(px(7.0))
+                        .children(self.actions),
+                )
             })
     }
 }
@@ -318,7 +366,7 @@ mod tests {
             face_3d: [0x00, 0x00, 0x00],
         };
         let p = Palette::high_contrast(&hc);
-        for severity in [Severity::Caution, Severity::Critical] {
+        for severity in [Severity::Info, Severity::Caution, Severity::Critical] {
             assert_eq!(super::colours(severity, &p), (p.layer, p.text));
         }
         let mut dark = p;

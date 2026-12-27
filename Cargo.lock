@@ -5068,6 +5068,7 @@ dependencies = [
  "snip-ipc",
  "snip-settings",
  "snip-ui",
+ "snip-update",
  "snip-win",
  "tracing",
  "windows 0.62.2",

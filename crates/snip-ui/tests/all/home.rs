@@ -28,9 +28,13 @@ fn settings_file(tag: &str, text: &str) -> PathBuf {
     path
 }
 
-/// The settings with `recording.enabled` as given, in a file of the test's own.
+/// The settings with `recording.enabled` as given, in a file of the test's own; the question
+/// whether Facet may go online is answered.
 fn settings(tag: &str, recording: bool) -> SettingsStore {
-    let path = settings_file(tag, &format!("[recording]\nenabled = {recording}\n"));
+    let path = settings_file(
+        tag,
+        &format!("[general]\nonline = \"off\"\n[recording]\nenabled = {recording}\n"),
+    );
     SettingsStore::open(Some(path), Box::new(Quiet))
 }
 

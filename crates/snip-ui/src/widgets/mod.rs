@@ -29,6 +29,7 @@ pub mod keycaps;
 pub mod menu_button;
 pub mod motion;
 pub mod nav;
+pub mod progress;
 pub mod scrollbar;
 pub mod shortcut_recorder;
 pub mod smooth_scroll;

@@ -8,3 +8,4 @@ mod home;
 mod main_window;
 mod settings;
 mod start;
+mod updates;

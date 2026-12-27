@@ -30,7 +30,7 @@ use gpui::{
     div, px,
 };
 use snip_ipc::{Always, RecordingAudio, Reply, Request};
-use snip_settings::{Settings, Shortcut};
+use snip_settings::{Online, Settings, Shortcut};
 use snip_win::RegistryStore;
 use tracing::warn;
 
@@ -40,6 +40,7 @@ use crate::client::{
 };
 use crate::home::pause_shortcuts;
 use crate::theme::{TypeRamp as _, palette};
+use crate::updates;
 use crate::widgets::card::{CARD_GAP, SettingsCard};
 use crate::widgets::controls::{PushButton, Toggle};
 use crate::widgets::drill::{self, Pose, Turn, lowered};
@@ -355,7 +356,12 @@ impl Model {
     }
 
     fn queue(&mut self, change: Change, cx: &mut Context<Self>) {
+        let online = self.store.get().general.online;
         self.store.show(&change);
+        if online == Online::On && self.store.get().general.online != Online::On {
+            // At once, not when the file has it: a download under way ends here.
+            updates::shared(cx).update(cx, |u, cx| u.stop(cx));
+        }
         let off = audio_changes(std::iter::once(&change)).turned_off();
         if self.writing.is_some() && off != Default::default() {
             // Core hears of it now, not once the write under way ends: a recording started
@@ -446,8 +452,17 @@ impl Model {
                 self.ask_status(false, cx);
             }
         }
+        self.follow_updates(cx);
         self.write_queued(cx);
         cx.notify();
+    }
+
+    /// Hands the updates the switch as the settings have it; this window is in front.
+    fn follow_updates(&self, cx: &mut Context<Self>) {
+        updates::shared(cx).update(cx, |u, cx| {
+            u.follow(&self.store, cx);
+            u.window_in_front(&self.core, cx);
+        });
     }
 
     /// Says the change was not written, in words of its cause (the error goes to the log);
@@ -488,6 +503,7 @@ impl Model {
         if *self.store.get() != before {
             cx.notify();
         }
+        self.follow_updates(cx);
     }
 
     fn receive_status(
@@ -953,6 +969,13 @@ impl SettingsWindow {
         let observe = cx.observe_in(&model, window, |_, _, _, cx| {
             cx.notify();
         });
+        let updates = updates::shared(cx);
+        let about = page_index(Some(Page::About));
+        let watch_updates = cx.observe(&updates, move |this, _, cx| {
+            if this.shown && this.page_ix == about {
+                cx.notify();
+            }
+        });
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 // The recorder takes the whole keyboard: never while the user is elsewhere.
@@ -968,6 +991,7 @@ impl SettingsWindow {
         model.update(cx, |m, cx| {
             if shown {
                 m.recording_page = page == Some(Page::Recording);
+                m.follow_updates(cx);
                 m.ask_status(true, cx);
                 m.check_notified(cx);
             }
@@ -986,7 +1010,7 @@ impl SettingsWindow {
             shown,
             asked: shown,
             rise: (0.0, None),
-            _subscriptions: vec![observe, activation],
+            _subscriptions: vec![observe, activation, watch_updates],
         }
     }
 
@@ -1158,7 +1182,7 @@ impl SettingsWindow {
     }
 
     /// The cards of `page`, under its title.
-    fn body(&self, page: Page, cx: &App) -> Vec<AnyElement> {
+    fn body(&self, page: Page, cx: &mut App) -> Vec<AnyElement> {
         match page {
             Page::General => general::page(&self.model, cx),
             Page::Shortcuts => shortcuts::page(&self.model, cx),
@@ -1171,7 +1195,7 @@ impl SettingsWindow {
 
     /// The page at `ix` going, at `pose`, scrolled by `scroll_y` as it was: drawn under the
     /// new page and deaf to the pointer.
-    fn leaving_page(&self, ix: usize, scroll_y: Pixels, pose: Pose, cx: &App) -> AnyElement {
+    fn leaving_page(&self, ix: usize, scroll_y: Pixels, pose: Pose, cx: &mut App) -> AnyElement {
         let page = shown_pages().nth(ix).unwrap_or(Page::General);
         div()
             .flex()

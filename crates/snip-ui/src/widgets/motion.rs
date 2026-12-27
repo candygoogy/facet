@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, Bounds, ElementId, Entity, Hsla, InteractiveElement, IntoElement, MouseButton,
-    ParentElement as _, Pixels, RenderOnce, Rgba, Styled as _, Window, div, px,
+    ParentElement as _, Pixels, RenderOnce, Rgba, SharedString, Styled as _, Window, div, px,
 };
 use snip_geometry::design::motion as table;
 
@@ -178,6 +178,34 @@ struct TransitionState<T> {
     started_at: Instant,
     reversing_factor: f32,
     duration: Duration,
+}
+
+/// How much of new content shows, 0 to 1: it fades in over [`HOVER_FADE`] whenever `content`
+/// changes, and is simply there on the first frame. For content whose controls keep their
+/// identity (and the focus) through the change, which GPUI's `with_animation` would not give.
+pub fn fade_in_on_change(
+    id: impl Into<ElementId>,
+    content: SharedString,
+    window: &mut Window,
+    cx: &mut App,
+) -> f32 {
+    let id = ElementId::from((id.into(), "__content"));
+    let state = window.use_keyed_state(id, cx, |_, _| (content.clone(), None::<Instant>));
+    let now = cx.background_executor().now();
+    if state.read(cx).0 != content {
+        let from = (!cx.reduce_motion()).then_some(now);
+        state.update(cx, |s, _| *s = (content, from));
+    }
+    let Some(from) = state.read(cx).1 else {
+        return 1.0;
+    };
+    let t = now.saturating_duration_since(from).as_secs_f32() / HOVER_FADE.as_secs_f32();
+    if t >= 1.0 {
+        state.update(cx, |s, _| s.1 = None);
+        return 1.0;
+    }
+    window.request_animation_frame();
+    t
 }
 
 /// Returns the current value for a CSS-style transition toward `target`, keyed by `id`.
