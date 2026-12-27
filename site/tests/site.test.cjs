@@ -268,6 +268,11 @@ async function inspectExample(page, selector, check) {
   const button = page.locator(selector + ' .inspect');
   await button.press('Enter');
   assert.equal(await button.getAttribute('aria-expanded'),'true');
+  if (selector === '#text') {
+    // Opacity isolates the fading group. It has to blend with the slip itself.
+    const blend = await page.locator('.picked').evaluate(el => getComputedStyle(el).mixBlendMode);
+    assert.equal(blend,'multiply');
+  }
   await check();
   const next = page.locator(selector + ' .caption button');
   await next.click();
@@ -278,7 +283,142 @@ async function inspectExample(page, selector, check) {
   await check();
 }
 
+test('intro steps stay put and clear of the next link when jumping by keyboard', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+  for (const [width,height] of [[320,568],[1440,900]]) {
+    await page.setViewportSize({width,height});
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    const links = page.locator('.steps a');
+    await links.first().waitFor();
+    const positions = () => links.evaluateAll(links => {
+      const next = document.querySelector('.next').getBoundingClientRect();
+      return links.map(link => {
+        const {x,y,width,height} = link.getBoundingClientRect();
+        if (x < next.right || x + width > innerWidth || width < 24 || height < 44) throw Error('step target');
+        return [x,y,width,height];
+      });
+    });
+    const start = await positions();
+    assert.equal(start.length,6);
+    for (const hash of ['#copied','#desk','#top']) {
+      const link = page.locator('.steps [href="' + hash + '"]');
+      await link.press('Enter');
+      await page.waitForFunction(hash => {
+        const current = document.querySelectorAll('.steps [aria-current=step]');
+        return current.length === 1 && current[0].hash === hash &&
+          Math.abs(document.querySelector(hash).getBoundingClientRect().top) < 1;
+      },hash);
+      assert.deepEqual(await positions(),start);
+    }
+  }
+});
+
+test('the parcel slip lines up with the speed comparison with one section gap', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({reducedMotion:'reduce'});
+  await page.goto(file('index.html'));
+  await page.evaluate(() => document.fonts.ready);
+  for (const width of [320,390,1024,1440,2560,3840]) {
+    await page.setViewportSize({width,height:900});
+    const result = await page.evaluate(() => {
+      const box = sel => document.querySelector(sel).getBoundingClientRect();
+      const sample = box('#text .sample');
+      const space = box('#speed .intro').top - Math.max(box('#text .about').bottom,sample.bottom);
+      const inset = parseFloat(getComputedStyle(document.querySelector('#speed')).paddingTop);
+      return [sample.x - box('#speed .benchmark').x, space - inset];
+    });
+    assert.ok(result.every(n => Math.abs(n) < 1), width + ' px, offsets ' + result);
+  }
+});
+
+test('a vertical swipe on the slip scrolls the page and restores the selected words', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:390,height:844},hasTouch:true,isMobile:true,reducedMotion:'reduce'});
+  await page.goto(file('index.html'));
+  await page.evaluate(() => document.fonts.ready);
+  const slip = page.locator('.extract');
+  await slip.evaluate(el => el.scrollIntoView({block:'center',behavior:'instant'}));
+  const box = await slip.boundingBox();
+  const client = await page.context().newCDPSession(page);
+  const start = await page.evaluate(() => scrollY);
+  const text = page.locator('#text output');
+  const before = await text.textContent();
+  for (let dy = 0; dy <= 180; dy += 20) {
+    await client.send('Input.dispatchTouchEvent', {type:dy ? 'touchMove' : 'touchStart',
+      touchPoints:[{x:box.x + box.width/2,y:box.y + box.height*.7 - dy}]});
+  }
+  await client.send('Input.dispatchTouchEvent', {type:'touchEnd',touchPoints:[]});
+  assert.ok(await page.evaluate(() => scrollY) > start + 80);
+  assert.equal(await text.textContent(),before);
+});
+
+test('the slip marks selected words in forced colours', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({forcedColors:'active'});
+  await page.goto(file('index.html'));
+  const outlined = await page.locator('.picked span').evaluateAll(rows => rows.filter(row => {
+    const style = getComputedStyle(row);
+    return row.offsetWidth > 0 && parseFloat(style.outlineWidth) >= 2 && style.outlineStyle === 'solid';
+  }).length);
+  assert.equal(outlined,2);
+});
+
 for (const engine of [chromium, firefox, webkit]) {
+  test(engine.name() + ' moves the highlight with the text before another frame can draw', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:1000,height:800},reducedMotion:'reduce'});
+    await page.goto(file('how-we-tested.html'));
+    await page.evaluate(() => document.fonts.ready);
+    const heading = page.locator('#results-title');
+    const size = () => page.evaluate(() => [document.documentElement.scrollWidth,document.documentElement.scrollHeight]);
+    const before = await size();
+    await heading.evaluate(el => getSelection().selectAllChildren(el));
+    await page.waitForSelector('.selection span');
+    const offset = await heading.evaluate(el => {
+      const pill = document.querySelector('.selection span');
+      const gap = () => pill.getBoundingClientRect().top - el.getBoundingClientRect().top;
+      const start = gap();
+      scrollBy({top:120,behavior:'instant'});
+      return gap() - start;
+    });
+    assert.ok(Math.abs(offset) < 1, 'highlight drifted by ' + offset + ' px');
+    assert.deepEqual(await size(),before);
+  });
+
+  test(engine.name() + ' copies only the slip selection while it has focus', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({reducedMotion:'reduce'});
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    await page.locator('#text .about strong').evaluate(el => getSelection().selectAllChildren(el));
+    const slip = page.locator('.extract');
+    await slip.scrollIntoViewIfNeeded();
+    const box = await slip.boundingBox();
+    await page.mouse.click(box.x+box.width*.37,box.y+box.height*.65);
+    const copy = () => page.evaluate(() => {
+      // Only a synthetic event. No access to the system clipboard.
+      const event = new Event('copy', {bubbles:true,cancelable:true});
+      const data = {};
+      event.clipboardData = {setData(type,value) { data[type] = value; }};
+      document.activeElement.dispatchEvent(event);
+      return [event.defaultPrevented,data,getSelection().toString()];
+    });
+    assert.deepEqual(await copy(),[true,{'text/plain':'739'},'']);
+    await slip.press('Shift+ArrowRight');
+    assert.deepEqual(await copy(),[true,{'text/plain':'739 418'},'']);
+    await page.locator('.select-all').focus();
+    assert.deepEqual(await copy(),[false,{},'']);
+  });
+
   test(engine.name() + ' keeps the page still while selecting words and inspecting the parcel slip', async t => {
     const browser = await engine.launch();
     t.after(() => browser.close());

@@ -542,8 +542,9 @@ function explain(section, pause) {
   function show(step) {
     section.dataset.step = step + 1;
     steps.forEach((text,i) => text.setAttribute('aria-hidden', i !== step));
-    next.querySelector('span').textContent = (step + 1) + ' / ' + steps.length;
-    next.setAttribute('aria-label', step ? 'Previous step' : 'Next step');
+    const count = (step + 1) + ' / ' + steps.length;
+    next.querySelector('span').textContent = count;
+    next.setAttribute('aria-label', count + (step ? ', previous step' : ', next step'));
   }
   function toggle(open) {
     if (open) {
@@ -578,6 +579,10 @@ function parcelSlip(section) {
   const highlight = slip.querySelector('.picked');
   const output = section.querySelector('output');
   const selectAll = section.querySelector('.select-all');
+  slip.tabIndex = 0;
+  slip.setAttribute('role','group');
+  slip.setAttribute('aria-label','Select text on the parcel slip');
+  slip.setAttribute('aria-describedby','select-tip');
   // Facet's reading of pickup-slip.png. Each word has its original left, top,
   // right and bottom in the picture's 1080 by 520 coordinate space.
   const lines = [
@@ -676,6 +681,8 @@ function parcelSlip(section) {
   slip.onpointerdown = event => {
     if (event.button !== 0 || !event.isPrimary) return;
     dismiss();
+    getSelection().removeAllRanges();
+    slip.focus({preventScroll:true});
     const word = hit(event);
     drag = {id:event.pointerId, anchor, focus};
     slip.setPointerCapture(event.pointerId);
@@ -694,6 +701,13 @@ function parcelSlip(section) {
     select(drag.anchor,drag.focus);
     drag = null;
   };
+  // A non-editable picture has no native range. Some browsers direct its
+  // copy event to the body, so check focus before supplying any text.
+  document.addEventListener('copy', event => {
+    if (document.activeElement !== slip || !getSelection().isCollapsed || !event.clipboardData) return;
+    event.clipboardData.setData('text/plain',output.textContent);
+    event.preventDefault();
+  });
   slip.onkeydown = event => {
     if (event.altKey) return;
     const key = event.key;
@@ -712,10 +726,12 @@ function parcelSlip(section) {
       if (!Object.hasOwn(keys,key)) return;
       select(event.shiftKey ? anchor : keys[key],keys[key]);
     }
+    getSelection().removeAllRanges();
     dismiss();
     event.preventDefault();
   };
   selectAll.onclick = () => {
+    getSelection().removeAllRanges();
     dismiss();
     if (Math.abs(focus-anchor) === last) select(11,18);
     else select(0,last);

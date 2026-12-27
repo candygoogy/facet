@@ -146,12 +146,12 @@
       <div class="wrap rail">
         <a class="next" href="#capture"><svg><use href="#down"/></svg><span>Scroll to explore</span></a>
         <div class="steps" role="group" aria-label="Jump to a step">
-          <a href="#top" aria-label="Introduction" aria-current="step"></a>
-          <a href="#capture" aria-label="Shortcut"></a>
-          <a href="#press" aria-label="Keypress"></a>
-          <a href="#desk" aria-label="Screen freeze"></a>
-          <a href="#select" aria-label="Selection"></a>
-          <a href="#copied" aria-label="Clipboard"></a>
+          <a href="#top" aria-label="1. Introduction" aria-current="step"><span aria-hidden="true">1</span></a>
+          <a href="#capture" aria-label="2. Shortcut"><span aria-hidden="true">2</span></a>
+          <a href="#press" aria-label="3. Keypress"><span aria-hidden="true">3</span></a>
+          <a href="#desk" aria-label="4. Screen freeze"><span aria-hidden="true">4</span></a>
+          <a href="#select" aria-label="5. Selection"><span aria-hidden="true">5</span></a>
+          <a href="#copied" aria-label="6. Clipboard"><span aria-hidden="true">6</span></a>
         </div>
       </div>
     </div>
@@ -210,10 +210,10 @@
   </section>
   <div class="examples">
     <section id="text" class="block example" aria-labelledby="text-title">
-      <div class="wrap example-grid">
+      <div class="wrap split">
         <div class="about">
           <h2 id="text-title">Copy text you can’t select.</h2>
-          <p>Press <kbd>Win + Shift + T</kbd> and drag over the words you want to copy. Try it on this parcel slip.</p>
+          <p>Press <kbd>Win + Shift + T</kbd> and drag over the words you want to copy.<span class="try-slip"> Try it on this parcel slip.</span></p>
           <p>Facet uses <strong>PP-OCRv6</strong>, an open-source model by PaddlePaddle. It runs offline on your PC.</p>
           <button class="inspect" aria-controls="reading" aria-expanded="false"><svg aria-hidden="true"><use href="#inspect"/></svg>How PP-OCRv6 reads text</button>
           <p class="comparison">Windows and PP-OCRv6 both read clear text well. <a href="how-we-tested.html#accuracy">How we tested</a></p>
@@ -221,7 +221,7 @@
         <div class="sample">
           <div class="slip">
             <div class="merchant" aria-hidden="true"><svg><use href="#alder"/></svg>Alderform<span>Parcel pickup slip · #AF-4082</span><i></i></div>
-            <div class="extract" data-own-selection tabindex="0" role="group" aria-label="Select text on the parcel slip" aria-describedby="select-tip">
+            <div class="extract" data-own-selection>
               <img src="media/pickup-slip.png" width="1080" height="520" loading="lazy" decoding="async" draggable="false" alt="Pickup slip for Parcel Locker 14B, North Quay. 42 Alderford Road, Portvale PV4 2NT. Tracking AF-4082-9174-6620. Pickup code 739 418 (Bay C3). Hold until 14 October, 20:00.">
               <div class="picked" aria-hidden="true"></div>
               <svg viewBox="0 0 1080 520" aria-hidden="true">
@@ -234,7 +234,7 @@
                 <span>One model finds the lines of text in the picture.</span>
                 <span>Another reads each letter. Together they take 11.6&nbsp;MB.</span>
               </div>
-              <button aria-label="Next step in text recognition"><span>1 / 2</span><svg aria-hidden="true"><use href="#down"/></svg></button>
+              <button><span>1 / 2</span><svg aria-hidden="true"><use href="#down"/></svg></button>
             </div>
           </div>
           <span class="instruction" id="select-tip">Drag or tap to select text. Use left and right for words, up and down for lines. Hold Shift to extend the selection.</span>
