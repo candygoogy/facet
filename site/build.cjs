@@ -6,9 +6,9 @@ const {dirname, join} = require('node:path');
 const read = file => readFileSync(join(__dirname, file), 'utf8');
 
 // These files get a name made from their content, so they can be cached for a year.
-// motion.js names the two 3D scripts, so it comes after them. Scripts refer to
+// common.js and motion.js come after the scripts they load. Scripts refer to
 // everything else in media/ by its plain name, which stays revalidated.
-const fingerprinted = ['media/three.js', 'media/hardware.js', 'common.js', 'site.js', 'motion.js',
+const fingerprinted = ['media/three.js', 'media/hardware.js', 'selection.js', 'common.js', 'site.js', 'motion.js',
   'media/manrope.woff2', 'media/facet.png', 'media/facet.ico'];
 
 function releaseData(readme, published) {
@@ -124,7 +124,7 @@ function site(readme, published) {
   for (const path of fingerprinted) {
     let bytes = files.get(path);
     if (!bytes) throw Error('Missing ' + path);
-    if (path === 'motion.js') {
+    if (path === 'motion.js' || path === 'common.js') {
       let text = bytes.toString('utf8');
       for (const [from, to] of renamed) text = relink(text, from, to, used);
       bytes = Buffer.from(text);
@@ -136,8 +136,10 @@ function site(readme, published) {
   // The stylesheet goes into each page, one request fewer before the first paint.
   // The content security policy allows the block by its hash.
   const font = 'media/manrope.woff2';
-  const css = relink(files.get('style.css').toString('utf8'), font, renamed.get(font), used).replaceAll('\r\n', '\n').trimEnd();
-  files.delete('style.css');
+  const styles = ['style.css', 'selection.css'];
+  const css = styles.map(path => relink(files.get(path).toString('utf8'), font, renamed.get(font), used)
+    .replaceAll('\r\n', '\n').trimEnd()).join('\n');
+  for (const path of styles) files.delete(path);
   const link = '<link rel="stylesheet" href="style.css">';
   for (let [name, html] of Object.entries(render(readme, published))) {
     if (html.split(link).length !== 2) throw Error('Expected one stylesheet link in ' + name);

@@ -436,7 +436,6 @@ function motion() {
   root.classList.toggle('motion', !reduced.matches);
   const first = one('nav a');
   first.href = reduced.matches ? '#top' : '#capture';
-  first.textContent = reduced.matches ? 'Overview' : 'How it works';
   if (reduced.matches) {
     clearCover();
     autoPlay = false;
@@ -577,7 +576,6 @@ function parcelSlip(section) {
   const dismiss = explain(section);
   const slip = section.querySelector('.extract');
   const highlight = slip.querySelector('.picked');
-  const ends = slip.querySelector('.ends');
   const output = section.querySelector('output');
   const selectAll = section.querySelector('.select-all');
   // Facet's reading of pickup-slip.png. Each word has its original left, top,
@@ -601,39 +599,32 @@ function parcelSlip(section) {
     slip.querySelector(layer).append(rect);
   }
   const cap = Math.max(...words.map(word => word[4] - word[2])) + 10;
-  lines.forEach(line => {
+  lines.forEach((line,i) => {
     const top = Math.min(...line.map(word => word[2]));
     box('.lines', 45, top-6, line.at(-1)[3]+9, top-6+cap);
     for (const [,x,y,right,bottom] of line) box('.words', x, y, right, bottom);
-    box('.picked',45,0,45,0);
+    // Centre a pill on each printed line. The dividers are at 204 and 393.
+    const y = [40,119,229,308,417][i];
+    const mark = document.createElement('span');
+    mark.style.top = y / 520 * 100 + '%';
+    highlight.append(mark);
   });
 
-  // Rounded bands share an edge between adjacent lines. The two separators
-  // on the slip stay clear unless the selection itself crosses them.
   let bands, glide;
   function paint(next) {
     bands = next;
-    let first, final;
-    next.forEach(([left,top,right,bottom],i) => {
+    next.forEach(([left,right],i) => {
       const row = highlight.children[i];
-      row.setAttribute('x',left);
-      row.setAttribute('y',top);
-      row.setAttribute('width',right-left);
-      row.setAttribute('height',bottom-top);
-      row.setAttribute('rx',7);
-      if (right-left > 24) {
-        first ??= 'M' + left + ' ' + (top+15) + 'v-8q0-7 7-7h8';
-        final = 'M' + right + ' ' + (bottom-15) + 'v8q0 7-7 7h-8';
-      }
+      row.style.left = left / 1080 * 100 + '%';
+      row.style.width = (right-left) / 1080 * 100 + '%';
     });
-    ends.setAttribute('d', first ? first + final : '');
   }
   function move(next) {
     cancelAnimationFrame(glide);
     if (!bands || reduced.matches) return paint(next);
     const from = bands.map((row,i) => {
-      if (row[0] === row[2]) return [next[i][0],next[i][1],next[i][0],next[i][3]];
-      if (next[i][0] === next[i][2]) next[i] = [row[0],row[1],row[0],row[3]];
+      if (row[0] === row[1]) return [next[i][0],next[i][0]];
+      if (next[i][0] === next[i][1]) next[i] = [row[0],row[0]];
       return row;
     });
     const start = performance.now(), duration = drag ? 85 : 145;
@@ -653,12 +644,10 @@ function parcelSlip(section) {
     const text = [];
     const next = lines.map((line,i) => {
       const first = Math.max(starts[i],lo), end = Math.min(starts[i]+line.length-1,hi);
-      const top = [34,114,221,301,410][i];
-      if (first > end) return [45,top,45,top+80];
+      if (first > end) return [35,35];
       text.push(words.slice(first,end+1).map(word => word[0]).join(' '));
-      const left = first === starts[i] ? 45 : words[first][1]-5;
-      const right = words[end][3]+6;
-      return [left,first === lo ? top : top-7,right,end === hi ? top+80 : [121,228,308,417][i]];
+      const left = first === starts[i] ? 35 : words[first][1]-20;
+      return [left,words[end][3]+20];
     });
     if (bands && !reduced.matches) {
       for (const effect of output.getAnimations()) effect.cancel();

@@ -756,6 +756,167 @@ for (const engine of [chromium, firefox, webkit]) {
     assert.deepEqual(await asked(), ['pin']);
   });
 
+  test(engine.name() + ' frames the selected lines without moving the heading or joining table cells', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({reducedMotion:'reduce'});
+    for (const [name, selector] of [['index.html','h1'], ['how-we-tested.html','[aria-labelledby=results-title] table']]) {
+      await page.goto(file(name));
+      await page.evaluate(() => document.fonts.ready);
+      const target = page.locator(selector);
+      const before = await target.boundingBox();
+      await target.evaluate(el => getSelection().selectAllChildren(el));
+      await page.waitForSelector('.selection span');
+      assert.deepEqual(await target.boundingBox(), before);
+      for (const width of [390,1440,2560]) {
+        await page.setViewportSize({width, height:900});
+        for (const colorScheme of ['light','dark']) {
+          await page.emulateMedia({colorScheme});
+          const result = await target.evaluate(async el => {
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const layer = document.querySelector('.selection');
+            const boxes = [...layer.children].map(mark => mark.getBoundingClientRect());
+            const overlap = boxes.some((a,i) => boxes.slice(i+1).some(b =>
+              a.right > b.left && b.right > a.left && a.bottom > b.top && b.bottom > a.top));
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            const text = [...range.getClientRects()].filter(r => r.width && r.height);
+            const aligned = boxes.every(b => text.some(r => Math.abs(r.left - b.left) <= 14.1
+              && Math.abs(r.top + r.height / 2 - b.top - b.height / 2) < 2));
+            return {count:boxes.length, overlap, aligned, animations:layer.getAnimations({subtree:true}).length,
+              blend:getComputedStyle(layer.firstChild).mixBlendMode};
+          });
+          // The four row labels put their second half on a line of its own on phones.
+          assert.deepEqual(result, {count:selector === 'h1' ? 2 : width === 390 ? 20 : 16,
+            overlap:false, aligned:true, animations:0, blend:colorScheme === 'light' ? 'multiply' : 'screen'});
+        }
+      }
+      await target.evaluate(el => {
+        el.setAttribute('data-own-selection', '');
+        getSelection().removeAllRanges();
+        getSelection().selectAllChildren(el);
+      });
+      await page.waitForSelector('.selection', {state:'detached'});
+      assert.ok(await page.evaluate(() => !getSelection().isCollapsed && !document.documentElement.classList.contains('framed')));
+    }
+  });
+
+  test(engine.name() + ' keeps the slip selection separate from nearby page text', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:1440,height:900},reducedMotion:'reduce'});
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    await steadyExample(page, '#text', async check => {
+      const phrase = page.locator('#text .about strong');
+      const slip = page.locator('#text .extract');
+      assert.equal(await slip.getAttribute('data-own-selection'),'');
+      const output = page.locator('#text output');
+      const box = await slip.boundingBox();
+      const drag = async (x,y,right) => {
+        await page.mouse.move(x,y);
+        await page.mouse.down();
+        await page.mouse.move(right,y,{steps:10});
+        await page.mouse.up();
+      };
+      const selectPhrase = async () => {
+        const words = await phrase.boundingBox();
+        await drag(words.x+1,words.y+words.height/2,words.x+words.width-1);
+        await page.waitForSelector('.selection span');
+        assert.equal(await page.evaluate(() => getSelection().toString().trim()),'PP-OCRv6');
+        await check();
+      };
+      const before = await output.textContent();
+      await selectPhrase();
+      assert.equal(await output.textContent(),before);
+      await drag(box.x+.37*box.width,box.y+.65*box.height,box.x+.47*box.width);
+      assert.equal(await output.textContent(),'739 418');
+      const overlap = await page.evaluate(() => {
+        const slip = document.querySelector('.extract').getBoundingClientRect();
+        return [...document.querySelectorAll('.selection span')].some(span => {
+          const mark = span.getBoundingClientRect();
+          return mark.left < slip.right && mark.right > slip.left && mark.top < slip.bottom && mark.bottom > slip.top;
+        });
+      });
+      assert.equal(overlap,false);
+      await selectPhrase();
+      assert.equal(await output.textContent(),'739 418');
+      await page.locator('#text .select-all').click();
+      const pills = await slip.locator('.picked span').evaluateAll(rows => rows.map(row => {
+        const box = row.parentElement.getBoundingClientRect();
+        const {x,y,bottom,height} = row.getBoundingClientRect();
+        const radius = parseFloat(getComputedStyle(row).borderTopLeftRadius);
+        return {x,y:(y-box.y)*520/box.height,bottom:(bottom-box.y)*520/box.height,
+          rounded:Math.abs(radius - height*.3) < .1 && getComputedStyle(row).backgroundImage.startsWith('linear-gradient')};
+      }));
+      assert.equal(pills.length,5);
+      assert.ok(pills.every((p,i) => p.rounded && p.x === pills[0].x && (!i || pills[i-1].bottom < p.y)));
+      // The slip has two horizontal rules, each two pixels high.
+      assert.ok(pills[1].bottom < 204 && pills[2].y > 206);
+      assert.ok(pills[3].bottom < 393 && pills[4].y > 395);
+    });
+  });
+
+  test(engine.name() + ' a third click opens the paragraph from the exact selected word', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:1440,height:900}});
+    await page.goto(file('how-we-tested.html'));
+    await page.evaluate(() => getSelection().selectAllChildren(document.querySelector('h1')));
+    await page.waitForSelector('.selection span');
+    await page.evaluate(() => getSelection().removeAllRanges());
+    await page.waitForSelector('.selection', {state:'detached'});
+    const word = await page.locator('.lead').evaluate(el => {
+      const range = document.createRange(), start = el.firstChild.data.indexOf('Snipping');
+      range.setStart(el.firstChild, start);
+      range.setEnd(el.firstChild, start + 'Snipping'.length);
+      const {left,right,top,bottom} = range.getBoundingClientRect();
+      // Inspect the first frame even if the host is busy.
+      const animate = Element.prototype.animate;
+      Element.prototype.animate = function (...args) {
+        const animation = animate.apply(this, args);
+        if (this.closest('.selection')) { animation.pause(); animation.currentTime = 0; }
+        return animation;
+      };
+      return {left,right,x:(left+right)/2,y:(top+bottom)/2};
+    });
+    await page.mouse.move(word.x, word.y);
+    const press = async clickCount => {
+      await page.mouse.down({clickCount});
+      await page.mouse.up({clickCount});
+    };
+    for (const late of [false,true]) {
+      await press(1);
+      await press(2);
+      await page.waitForSelector('.selection span', {state:'attached'});
+      const band = page.locator('.selection span').first();
+      await band.evaluate(el => el.getAnimations().forEach(a => a.finish()));
+      const box = await band.boundingBox();
+      const radius = () => band.evaluate(el => parseFloat(getComputedStyle(el).borderTopLeftRadius));
+      assert.ok(Math.abs(await radius() - box.height*.3) < .1);
+      const pad = word.left - box.x;
+      assert.ok(pad > 4 && pad < 15 && Math.abs(box.x + box.width - word.right - pad) < 1);
+      if (late) {
+        // A resize can paint the new range before the browser delivers selectionchange.
+        await page.evaluate(() => document.addEventListener('selectionchange', event => {
+          event.stopImmediatePropagation();
+        }, {capture:true,once:true}));
+      }
+      await press(3);
+      if (late) await page.evaluate(() => dispatchEvent(new Event('resize')));
+      await page.waitForSelector('.selection span + span', {state:'attached'});
+      if (late) await page.evaluate(() => document.dispatchEvent(new Event('selectionchange')));
+      const from = await band.boundingBox();
+      assert.ok(Math.abs(from.x - box.x) < 1 && Math.abs(from.width - box.width) < 1);
+      await band.evaluate(el => el.getAnimations().forEach(a => a.finish()));
+      const expanded = await band.boundingBox();
+      assert.ok(expanded.width > box.width + 100);
+      assert.ok(Math.abs(await radius() - expanded.height*.3) < .1);
+      await page.evaluate(() => getSelection().removeAllRanges());
+      await page.waitForSelector('.selection', {state:'detached'});
+    }
+  });
+
   test(engine.name() + ' keeps the download section still as FAQ answers change', async t => {
     const browser = await engine.launch();
     t.after(() => browser.close());
@@ -860,6 +1021,32 @@ for (const engine of [chromium, firefox, webkit]) {
     assert.ok(before.every((value, i) => Math.abs(value - after[i]) <= 3), 'the same picture comes back');
   });
 }
+
+// The local fallback uses Windows' Arial. Force the late swap even on a warm cache.
+if (process.platform === 'win32') test('the headline stays put when Manrope arrives', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({reducedMotion:'reduce'});
+  await page.goto(file('index.html'));
+  for (const [width,height] of [[390,844],[1440,900],[1920,1080],[2560,1440]]) {
+    await page.setViewportSize({width,height});
+    const [before,after] = await page.evaluate(async () => {
+      async function lines() {
+        const range = document.createRange();
+        range.selectNodeContents(document.querySelector('h1'));
+        range.getBoundingClientRect();
+        await document.fonts.ready;
+        return [...range.getClientRects()].filter(r => r.width).map(r => [r.x,r.y,r.height]);
+      }
+      document.body.style.fontFamily = '"Manrope fallback",Arial,sans-serif';
+      const local = await lines();
+      document.body.style.fontFamily = '';
+      return [local, await lines()];
+    });
+    assert.equal(after.length,2);
+    assert.deepEqual(before,after,width + ' px');
+  }
+});
 
 test('the opening still fits the space it gets', async t => {
   const browser = await chromium.launch();
