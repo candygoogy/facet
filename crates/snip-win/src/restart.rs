@@ -9,7 +9,7 @@
 //!
 //! [`RestartGuard`] keeps the restarts in `<data_dir>\restarts.txt`, one Unix time per line,
 //! so that the count survives the process: at most [`MAX_RESTARTS`] in any
-//! [`RESTART_WINDOW_SECS`], then Core stays down.
+//! [`RESTART_WINDOW_SECS`] or in one chain of unsuccessful restarts.
 
 use std::cell::Cell;
 use std::fs::File;
@@ -106,13 +106,6 @@ impl RestartGuard {
     ///
     /// Allocates nothing and takes no lock, so a crash handler can call it.
     pub fn may_restart(&mut self, now_unix: u64) -> bool {
-        if self.unreadable {
-            self.unreadable = false;
-            self.times = [now_unix; MAX_RESTARTS];
-            self.len = MAX_RESTARTS;
-            let _ = self.write();
-            return false;
-        }
         // Keep the attempts still inside the window, before or after now: one less than a
         // window ahead (the clock went back a little) counts as recent, one further ahead
         // (it went back a long way) as stale.
@@ -125,6 +118,19 @@ impl RestartGuard {
             }
         }
         self.len = kept;
+        self.may_restart_again(now_unix)
+    }
+
+    /// An automatic replacement failed before proving healthy. Count the whole chain:
+    /// three slow hangs can span more than five minutes without a single healthy run.
+    pub fn may_restart_again(&mut self, now_unix: u64) -> bool {
+        if self.unreadable {
+            self.unreadable = false;
+            self.times = [now_unix; MAX_RESTARTS];
+            self.len = MAX_RESTARTS;
+            let _ = self.write();
+            return false;
+        }
         if self.len >= MAX_RESTARTS {
             return false;
         }
@@ -135,21 +141,6 @@ impl RestartGuard {
             return false;
         }
         true
-    }
-
-    /// Only a guard with previous attempts or damaged contents needs a healthy timer.
-    /// An empty file is already clear, and a crash ends the process that records it.
-    pub fn needs_clear(&self) -> bool {
-        self.len != 0 || self.unreadable
-    }
-
-    /// Forgets every attempt, in the file too. Called once Core has run well for a while.
-    pub fn clear(&mut self) {
-        self.len = 0;
-        self.unreadable = false;
-        if let Some(f) = &mut self.file {
-            let _ = f.set_len(0);
-        }
     }
 
     fn push(&mut self, t: u64) {
@@ -759,22 +750,21 @@ mod tests {
     fn clear_resets() {
         let file = guard_file("clear");
         let mut g = RestartGuard::open(&file);
-        assert!(!g.needs_clear());
         for t in [0, 10, 20] {
             assert!(g.may_restart(t));
         }
-        assert!(g.needs_clear());
-        g.clear();
+        // A whole healthy window clears all three, including on disk for the next copy.
+        assert!(g.may_restart(320));
         let mut again = RestartGuard::open(&file);
-        assert!(!again.needs_clear());
-        assert!(again.may_restart(30));
+        assert!(again.may_restart_again(321));
+        assert!(again.may_restart_again(322));
+        assert!(!again.may_restart_again(323));
     }
 
     #[test]
     fn unreadable_guard_file_allows_no_restart_loop() {
         let file = guard_file("garbage");
         std::fs::write(&file, b"\xff\x00 not a time\n12\n").unwrap();
-        assert!(RestartGuard::open(&file).needs_clear());
         assert!(!RestartGuard::open(&file).may_restart(1000));
         // The file now says three attempts just then: still none a minute later.
         assert!(!RestartGuard::open(&file).may_restart(1060));

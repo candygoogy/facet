@@ -27,7 +27,7 @@
 //! When Core crashes (a panic nothing catches, a Windows exception nothing handles) it writes
 //! the reason to `logs\panic.log`, removes its keyboard hook, and starts `snip --restarted`
 //! unless the loop guard (`restarts.txt` in the data folder) counts 3 restarts in the last 5
-//! minutes; then it stays down, and the keys behave as plain Windows. A `--restarted` start
+//! minutes or in one chain of failed starts. Then it stays down. A `--restarted` start
 //! shows nothing to the user.
 
 #![windows_subsystem = "windows"]
@@ -35,7 +35,7 @@
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, TryLockError};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use snip_core::logging::CrashLog;
@@ -65,8 +65,8 @@ const RESTARTED: &str = "--restarted";
 const RESTART_WAIT: Duration = Duration::from_secs(5);
 /// The loop guard's file, in the data folder.
 const RESTARTS_FILE: &str = "restarts.txt";
-/// No restart can expire early, even if each copy survives for more than a minute.
-const HEALTHY_AFTER: Duration = Duration::from_secs(snip_win::RESTART_WINDOW_SECS);
+/// Startup time never counts towards a healthy run.
+static READY: OnceLock<Instant> = OnceLock::new();
 /// How long a later launch waits for Core's answer over the pipe.
 const PIPE_TIMEOUT_MS: u32 = 5000;
 /// How long to wait for Core before cancelling the uninstall.
@@ -231,7 +231,7 @@ fn main() -> ExitCode {
     log_moves(&moves);
     // 3. `App::start_with` opens the journal and takes snip's entries over
     //    (`snip_win::legacy::reconcile`) BEFORE `apply_system` writes any Windows setting.
-    restart_after_crash(&data_dir, &logs_dir);
+    restart_after_crash(&data_dir, &logs_dir, restarted);
     if restarted {
         info!("Core restarted after a crash");
     }
@@ -260,6 +260,7 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let _ = READY.set(Instant::now());
     // After the overlay's warm-up (in `App::start_with`), on a thread of its own, which then
     // starts the copy threads, the clipboard's and, with the sound on, the sound's.
     if windows {
@@ -516,19 +517,30 @@ fn quit_core(instance: &str) -> bool {
     )
 }
 
-/// Sets up what happens on a crash, and forgets the restarts once Core has run for
-/// [`HEALTHY_AFTER`].
+/// A replacement that fails during startup or its first five minutes is still part
+/// of the same chain. A manual launch always uses the ordinary sliding window.
+fn allow_restart(
+    guard: &mut RestartGuard,
+    now: u64,
+    restarted: bool,
+    ready_for: Option<Duration>,
+) -> bool {
+    if restarted && ready_for.is_none_or(|age| age.as_secs() < snip_win::RESTART_WINDOW_SECS) {
+        guard.may_restart_again(now)
+    } else {
+        guard.may_restart(now)
+    }
+}
+
+/// Sets up what happens on a crash.
 ///
 /// What the crash handler needs (the guard's file, the log file, this program's path) is
 /// opened or found here, so that in the crash it only writes to open files, removes the
 /// hook and starts the new copy: the program it runs in may be broken.
-fn restart_after_crash(data_dir: &Path, logs_dir: &Path) {
-    let guard = RestartGuard::open(&data_dir.join(RESTARTS_FILE));
-    let needs_clear = guard.needs_clear();
-    let guard = Arc::new(Mutex::new(guard));
+fn restart_after_crash(data_dir: &Path, logs_dir: &Path, restarted: bool) {
+    let guard = Mutex::new(RestartGuard::open(&data_dir.join(RESTARTS_FILE)));
     let log = CrashLog::open(logs_dir);
     let exe = std::env::current_exe().ok();
-    let crash_guard = Arc::clone(&guard);
     install_crash_handlers(move |reason| {
         log.crashed(reason);
         // First of all, the keys go back to Windows.
@@ -537,15 +549,16 @@ fn restart_after_crash(data_dir: &Path, logs_dir: &Path) {
             log.outcome("not restarted: Core was quitting");
             return;
         }
-        let now = now_unix();
-        let allowed = match crash_guard.try_lock() {
-            Ok(mut g) => g.may_restart(now),
-            Err(TryLockError::Poisoned(p)) => p.into_inner().may_restart(now),
-            // Being cleared this very moment: no restart rather than a wait.
-            Err(TryLockError::WouldBlock) => false,
-        };
+        let allowed = guard.try_lock().is_ok_and(|mut g| {
+            allow_restart(
+                &mut g,
+                now_unix(),
+                restarted,
+                READY.get().map(Instant::elapsed),
+            )
+        });
         let outcome = match (&exe, allowed) {
-            (_, false) => "not restarted: 3 restarts in the last 5 minutes (or none recordable)",
+            (_, false) => "not restarted: 3 restarts in 5 minutes or in a row (or none recordable)",
             (None, true) => "not restarted: the path of facet.exe is unknown",
             (Some(exe), true) => match relaunch(exe, &[RESTARTED]) {
                 Ok(()) => "restarted",
@@ -554,18 +567,6 @@ fn restart_after_crash(data_dir: &Path, logs_dir: &Path) {
         };
         log.outcome(outcome);
     });
-    if !needs_clear {
-        return;
-    }
-    let spawned = std::thread::Builder::new()
-        .name("snip-healthy".into())
-        .spawn(move || {
-            std::thread::sleep(HEALTHY_AFTER);
-            guard.lock().unwrap_or_else(PoisonError::into_inner).clear();
-        });
-    if spawned.is_err() {
-        error!("restart guard: cannot start the timer that clears it");
-    }
 }
 
 /// UI Automation's DLL, which facet.exe delay-loads (build.rs).
@@ -881,18 +882,47 @@ mod tests {
 
     #[test]
     #[allow(clippy::unwrap_used)]
+    fn a_chain_of_slow_restarts_stops_after_three() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("core-slow-{}.txt", std::process::id()));
+        for (gap, ready_for) in [(121, Some(121)), (299, Some(299)), (600, None)] {
+            std::fs::File::create_new(&file).unwrap();
+            let allowed = (0..100)
+                .take_while(|&i| {
+                    allow_restart(
+                        &mut RestartGuard::open(&file),
+                        i * gap,
+                        i != 0,
+                        ready_for.map(Duration::from_secs),
+                    )
+                })
+                .count();
+            assert_eq!(allowed, 3);
+            assert!(allow_restart(
+                &mut RestartGuard::open(&file),
+                3 * gap + 300,
+                true,
+                Some(Duration::from_secs(300))
+            ));
+            std::fs::remove_file(&file).unwrap();
+        }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
     fn a_minute_between_failures_does_not_bypass_the_restart_limit() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join(format!("core-restarts-{}.txt", std::process::id()));
         std::fs::File::create_new(&file).unwrap();
-        // Reopen on each launch. Advance both the healthy timer and the guard's clock.
         let attempts = [0, 61, 122, 183].map(|now| {
-            let mut guard = RestartGuard::open(&file);
-            if now != 0 && Duration::from_secs(61) >= HEALTHY_AFTER {
-                guard.clear();
-            }
-            guard.may_restart(now)
+            allow_restart(
+                &mut RestartGuard::open(&file),
+                now,
+                now != 0,
+                Some(Duration::from_secs(61)),
+            )
         });
         std::fs::remove_file(file).unwrap();
         assert_eq!(attempts, [true, true, true, false]);
