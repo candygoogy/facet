@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::scroll_areas::{innermost, look};
+use crate::scroll_move::{MeasuredTurns, TurnResult};
 use snip_geometry::Point;
 use windows::Win32::Foundation::{HANDLE, LPARAM, WPARAM};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
@@ -191,6 +192,44 @@ fn list_without_a_range() {
                 assert!(sample.agreeing >= 10 && sample.agreeing <= sample.matched);
             }
         }
+        // The driver only changes window geometry. Advance its clock by hand,
+        // including a long pause before the first automatic turn.
+        let mut clock = Instant::now();
+        let mut turns = MeasuredTurns::default();
+        let mut sample = |elapsed: u64, y| {
+            clock += Duration::from_millis(elapsed);
+            let mut s = measure(y);
+            s.at = clock;
+            s.took = Duration::ZERO;
+            s
+        };
+        let idle = sample(10_000, 80);
+        assert_eq!(turns.observe(idle), TurnResult::Wait);
+        // A non-scrolling list or a list already at its end.
+        turns.posted(idle.at, 0);
+        assert_eq!(turns.observe(sample(250, 80)), TurnResult::Wait);
+        let retry = sample(1300, 80);
+        assert_eq!(turns.observe(retry), TurnResult::Retry);
+        turns.posted(retry.at, 0);
+        assert_eq!(turns.observe(sample(1550, 80)), TurnResult::Refused);
+
+        let mut turns = MeasuredTurns::default();
+        let first = sample(5, 80);
+        turns.posted(first.at, 0);
+        let moved = sample(100, 160);
+        assert_eq!(turns.observe(moved), TurnResult::Moved);
+        turns.posted(moved.at, 80);
+        let retry = sample(1550, 160);
+        assert_eq!(turns.observe(retry), TurnResult::Retry);
+        turns.posted(retry.at, 80);
+        // More content becomes available after the pause. The retry moves it.
+        let more = sample(200, 220);
+        assert_eq!(turns.observe(more), TurnResult::Moved);
+        turns.posted(more.at, 140);
+        let retry = sample(1550, 220);
+        assert_eq!(turns.observe(retry), TurnResult::Retry);
+        turns.posted(retry.at, 140);
+        assert_eq!(turns.observe(sample(1550, 220)), TurnResult::End);
         assert!(tracker.report().unwrap().extent().is_none());
         // A renderer can appear before its range. Even a fully populated
         // native list must then stay on the normal retry path.
