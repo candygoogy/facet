@@ -919,8 +919,14 @@ fn write_frames<W: Write>(
         if stop.load(Ordering::Relaxed) {
             return Err(MediaError::Cancelled);
         }
-        held.insert(seq, (f, delay));
-        while let Some((f, delay)) = held.remove(&next) {
+        // An in-order frame can go straight to the encoder. Hold only
+        // frames whose predecessors are still being quantised.
+        if seq != next {
+            held.insert(seq, (f, delay));
+            continue;
+        }
+        let mut ready = Some((f, delay));
+        while let Some((f, delay)) = ready {
             let frame = match f {
                 Some(f) => previous.insert(f),
                 None => match previous.as_mut() {
@@ -931,6 +937,7 @@ fn write_frames<W: Write>(
             frame.delay = delay;
             enc.write_lzw_pre_encoded_frame(frame).map_err(fail)?;
             next += 1;
+            ready = held.remove(&next);
         }
     }
     let sink = enc.into_inner().map_err(fail)?;
@@ -1664,6 +1671,29 @@ mod tests {
         release_gif_device();
         again.keep();
         assert!(!kept());
+    }
+
+    #[test]
+    fn direct_and_queued_gif_frames_keep_the_same_bytes_and_delays() {
+        let encode = |order: [usize; 6]| {
+            let (tx, rx) = sync_channel(order.len());
+            for n in order {
+                let frame = (n % 3 != 1).then(|| {
+                    let mut f = exact_palette_from_bgra(1, 1, &[7, n as u8, 41, 255]).unwrap();
+                    f.make_lzw_pre_encoded();
+                    f
+                });
+                tx.send((n, frame, 4 + n as u16)).unwrap();
+            }
+            drop(tx);
+            let stop = AtomicBool::new(false);
+            let (gif, _, count) = write_frames(Vec::new(), 1, 1, rx, &stop).unwrap();
+            assert_eq!(count, 6);
+            gif.inner
+        };
+        let ordered = encode([0, 1, 2, 3, 4, 5]);
+        assert_eq!(encode([1, 2, 0, 3, 5, 4]), ordered);
+        assert_eq!(encode([5, 4, 3, 2, 1, 0]), ordered);
     }
 
     #[test]

@@ -53,8 +53,8 @@ pub(super) fn find(model: &Model, b: &Bitmap) -> Option<(Vec<Strip>, usize)> {
     let grid = Grid::new(b.size.w as usize, b.size.h as usize);
     let Grid { w, h, dx, dy, pad } = grid;
     if w * h <= TILE_PIXELS {
-        let map = tile(model, b, &grid, 0, h)?;
-        return Some((regions(map.data()?, w, h, dx, dy, pad)?, w * h));
+        let mut map = tile(model, b, &grid, 0, h)?;
+        return Some((regions(map.data_mut()?, w, h, dx, dy, pad)?, w * h));
     }
     // Keep only the interior rows from each tile. Joining probabilities
     // before finding components lets a sloping line cross the seam once.
@@ -66,7 +66,7 @@ pub(super) fn find(model: &Model, b: &Bitmap) -> Option<(Vec<Strip>, usize)> {
     drop(upper);
     let lower = tile(model, b, &grid, split - CONTEXT, h - split + CONTEXT)?;
     map.extend_from_slice(&lower.data()?[CONTEXT * w..]);
-    Some((regions(&map, w, h, dx, dy, pad)?, w * (h + 2 * CONTEXT)))
+    Some((regions(&mut map, w, h, dx, dy, pad)?, w * (h + 2 * CONTEXT)))
 }
 
 fn tile(model: &Model, b: &Bitmap, grid: &Grid, top: usize, h: usize) -> Option<Tensor<f32>> {
@@ -102,29 +102,33 @@ fn tile(model: &Model, b: &Bitmap, grid: &Grid, top: usize, h: usize) -> Option<
 
 /// Eight-connected pixels above the model's DB threshold. Visit each once,
 /// irrespective of the number of holes or the shape of the component.
-fn regions(map: &[f32], w: usize, h: usize, dx: f32, dy: f32, pad: f32) -> Option<Vec<Strip>> {
-    let mut ink: Vec<bool> = map.iter().map(|&v| v > 0.2).collect();
+/// This pass consumes the map. Add each probability and clear it at
+/// enqueue time, preserving the summation order of the breadth-first walk.
+fn regions(map: &mut [f32], w: usize, h: usize, dx: f32, dy: f32, pad: f32) -> Option<Vec<Strip>> {
+    // Grid bounds both coordinates, even with padding and two tiles.
+    debug_assert!(w <= 2048 && h <= 2048);
+    let ink = |p: f32| p > 0.2;
     let mut queue = Vec::new();
     let mut lines = Vec::new();
-    for start in 0..ink.len() {
-        if !ink[start] {
+    for start in 0..map.len() {
+        if !ink(map[start]) {
             continue;
         }
         queue.clear();
-        queue.push(start);
-        ink[start] = false;
-        let mut sum = 0.;
+        queue.push(((start % w) as u16, (start / w) as u16));
+        let mut sum = std::mem::take(&mut map[start]);
         let mut next = 0;
         while next < queue.len() {
-            let at = queue[next];
+            let (x, y) = queue[next];
             next += 1;
-            let (x, y) = (at % w, at / w);
-            sum += map[at];
-            for v in y.saturating_sub(1)..=(y + 1).min(h - 1) {
-                for u in x.saturating_sub(1)..=(x + 1).min(w - 1) {
-                    let i = v * w + u;
-                    if std::mem::take(&mut ink[i]) {
-                        queue.push(i);
+            let (x, y) = (usize::from(x), usize::from(y));
+            let lo = x.saturating_sub(1);
+            let hi = (x + 2).min(w);
+            for v in y.saturating_sub(1)..(y + 2).min(h) {
+                for (offset, p) in map[v * w + lo..v * w + hi].iter_mut().enumerate() {
+                    if ink(*p) {
+                        sum += std::mem::take(p);
+                        queue.push(((lo + offset) as u16, v as u16));
                     }
                 }
             }
@@ -132,7 +136,7 @@ fn regions(map: &[f32], w: usize, h: usize, dx: f32, dy: f32, pad: f32) -> Optio
         if queue.len() < 12 || sum < 0.4 * queue.len() as f32 {
             continue;
         }
-        if let Some(strip) = fit(&queue, w, dx, dy, pad) {
+        if let Some(strip) = fit(&queue, dx, dy, pad) {
             if lines.len() == super::MAX_LINES {
                 return None;
             }
@@ -144,14 +148,11 @@ fn regions(map: &[f32], w: usize, h: usize, dx: f32, dy: f32, pad: f32) -> Optio
 
 /// Fit the baseline in picture coordinates. Project onto its two axes to recover
 /// the tight rectangle, then undo the shrink used in training (1.4 × area/perimeter).
-fn fit(pixels: &[usize], stride: usize, dx: f32, dy: f32, pad: f32) -> Option<Strip> {
+fn fit(pixels: &[(u16, u16)], dx: f32, dy: f32, pad: f32) -> Option<Strip> {
     let points = || {
-        pixels.iter().map(|i| {
-            (
-                (i % stride) as f32 * dx - pad,
-                (i / stride) as f32 * dy - pad,
-            )
-        })
+        pixels
+            .iter()
+            .map(|&(x, y)| (f32::from(x) * dx - pad, f32::from(y) * dy - pad))
     };
     let (mut sx, mut sy, mut xx, mut xy, mut yy) = (0., 0., 0., 0., 0.);
     for (x, y) in points() {
@@ -200,6 +201,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_diagonal_region_survives_the_tile_seam_and_stops_at_the_row_edge() {
+        let w = 2048;
+        let mut map = vec![0.; w * 64];
+        // Two blocks touch diagonally between rows 31 and 32. The stray
+        // pixels at the other edge of the image are a separate component.
+        for y in 29..35 {
+            let left = if y < 32 { w - 10 } else { w - 5 };
+            map[y * w + left..y * w + left + 5].fill(0.8);
+        }
+        map[33 * w..33 * w + 3].fill(0.9);
+        map[31 * w + w - 5] = 0.2;
+        map[32 * w + w - 6] = f32::NAN;
+        let lines = regions(&mut map, w, 64, 1., 1., 0.).unwrap();
+        assert_eq!(lines.len(), 1);
+        assert_eq!((lines[0].x, lines[0].y), (2042.5, 31.5));
+        assert_eq!(lines[0].sin, 0.);
+    }
+
+    #[test]
     fn excessive_or_faint_regions_do_not_reach_the_reader() {
         let mut mask = vec![0.; 128 * 128];
         for y in 0..128 {
@@ -209,10 +229,14 @@ mod tests {
                 }
             }
         }
-        assert!(regions(&mask, 128, 128, 1., 1., 0.).unwrap().is_empty());
+        assert!(
+            regions(&mut mask.clone(), 128, 128, 1., 1., 0.)
+                .unwrap()
+                .is_empty()
+        );
         for v in &mut mask {
             *v *= 2.;
         }
-        assert!(regions(&mask, 128, 128, 1., 1., 0.).is_none());
+        assert!(regions(&mut mask, 128, 128, 1., 1., 0.).is_none());
     }
 }

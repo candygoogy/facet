@@ -33,8 +33,8 @@ pub(super) fn receive_picture(input: &mut impl Read) -> io::Result<Bitmap> {
 }
 
 pub(super) fn send_picture(out: &mut impl Write, b: &Bitmap) -> io::Result<()> {
-    out.write_all(&b.size.w.to_le_bytes())?;
-    out.write_all(&b.size.h.to_le_bytes())?;
+    let dimensions = [b.size.w.to_le_bytes(), b.size.h.to_le_bytes()];
+    out.write_all(dimensions.as_flattened())?;
     out.write_all(&b.bgra)?;
     out.flush()
 }
@@ -61,20 +61,27 @@ pub(super) fn receive_words(input: &mut impl Read, size: Size) -> io::Result<Rec
     // At most one four-byte Unicode scalar per step, 32768 reader pixels
     // total and eight pixels per step, with room for rounding up.
     let mut remaining = 20_000;
-    let mut result = Recognised::default();
+    let mut result = Recognised {
+        lines: Vec::with_capacity(n),
+    };
     for _ in 0..n {
         let count = number(input)? as usize;
         check((1..=remaining).contains(&count))?;
-        let mut line = Line::default();
+        // Avoid growing the vector once per doubling, but do not reserve
+        // a whole reply for a single untrusted length.
+        let mut line = Line {
+            words: Vec::with_capacity(count.min(32)),
+        };
         for _ in 0..count {
-            let mut float = || number(input).map(f32::from_bits);
+            let mut bounds = [[0; 4]; 5];
+            input.read_exact(bounds.as_flattened_mut())?;
+            let [left, top, right, bottom, h] = bounds.map(f32::from_le_bytes);
             let r = RectF {
-                left: float()?,
-                top: float()?,
-                right: float()?,
-                bottom: float()?,
+                left,
+                top,
+                right,
+                bottom,
             };
-            let h = float()?;
             check(
                 r.left >= 0.
                     && r.left < r.right
@@ -105,6 +112,40 @@ pub(super) fn receive_words(input: &mut impl Read, size: Size) -> io::Result<Rec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_still_starts_with_two_little_endian_dimensions() {
+        let mut picture = Bitmap::new(Size { w: 257, h: 9 });
+        picture.bgra[0] = 13;
+        let mut bytes = Vec::new();
+        send_picture(&mut bytes, &picture).unwrap();
+        assert_eq!(&bytes[..8], &[1, 1, 0, 0, 9, 0, 0, 0]);
+        assert_eq!(&bytes[8..], picture.bgra);
+        assert_eq!(receive_picture(&mut bytes.as_slice()).unwrap(), picture);
+    }
+
+    #[test]
+    fn a_long_line_can_grow_past_the_initial_word_reservation() {
+        let size = Size { w: 200, h: 20 };
+        let words = (0..65)
+            .map(|x| Word {
+                text: x.to_string(),
+                rect: RectF {
+                    left: x as f32,
+                    top: 0.,
+                    right: (x + 1) as f32,
+                    bottom: 10.,
+                },
+                height: None,
+            })
+            .collect();
+        let reply = Recognised {
+            lines: vec![Line { words }],
+        };
+        let mut bytes = Vec::new();
+        send_words(&mut bytes, &reply).unwrap();
+        assert_eq!(receive_words(&mut bytes.as_slice(), size).unwrap(), reply);
+    }
 
     #[test]
     fn replies_round_trip_and_truncated_or_invalid_data_fails_closed() {

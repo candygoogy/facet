@@ -14,13 +14,14 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::core::HSTRING;
 
 use super::{
-    AudioIn, Head, VIDEO, Writer, is_idr_sample, only_stream, read_stored, seek, stored_h264,
-    transcode_with_fallback,
+    AudioIn, Head, VIDEO, Writer, copied_until, is_idr_sample, only_stream, read_stored, seek,
+    stored_h264, transcode_with_fallback,
 };
 use crate::MediaError;
 use crate::remux::reserve_media_path;
 use crate::timeline::{
-    TICKS_PER_SECOND, TOO_SHORT, Ticks, TrimRange, frame_count, nearest_frame, time_of, valid_trim,
+    TICKS_PER_SECOND, TOO_SHORT, Ticks, TrimRange, frame_count, last_time_of, nearest_frame,
+    time_of, valid_trim,
 };
 
 /// How far the head's file may put a frame from the source's time: its timescale's rounding
@@ -36,6 +37,7 @@ pub(super) fn try_smart(
     range: TrimRange,
     out: &Path,
     progress: &dyn Fn(f32) -> bool,
+    writer_fps: Option<u8>,
 ) -> Result<bool, MediaError> {
     let url = HSTRING::from(src.as_os_str());
     let reader = only_stream(&url, VIDEO)?;
@@ -84,7 +86,9 @@ pub(super) fn try_smart(
     let head = Head {
         until: key_time,
         // Encoded as the source was, so that its encoder writes the source's parameter sets.
-        writer_fps: super::stored_fps(src),
+        // The precheck is skipped for a cut at zero. Also retry here
+        // when it could not read the file or determine a rate.
+        writer_fps: writer_fps.or_else(|| super::stored_fps(src)),
     };
     let result = transcode_with_fallback(src, range, &head_path, &head_progress, Some(head))
         .and_then(|_| {
@@ -193,6 +197,7 @@ fn write_frames(
     let key_at = tail.key.0 - t0;
     let mut head = head_frames.into_iter();
     let mut key = Some(tail.key);
+    let last_tick = last_time_of(tail.last, tail.fps);
     // The frames in order, at times from the cut: the head's own (it starts at 0), then the
     // tail's. `None` at the end of the range; `continues` when the source goes on past it.
     let continues = std::cell::Cell::new(false);
@@ -205,7 +210,7 @@ fn write_frames(
             None => read_stored(tail.reader)?,
         };
         Ok(match next {
-            Some((t, s)) if nearest_frame(t, tail.fps) <= tail.last => Some((t - t0, s)),
+            Some((t, s)) if t <= last_tick => Some((t - t0, s)),
             Some(_) => {
                 continues.set(true);
                 None
@@ -221,14 +226,12 @@ fn write_frames(
             return Ok(false);
         }
         before = at;
-        // SAFETY: plain getter on a live sample.
-        let own = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
         let next = following()?;
-        let until = match &next {
-            Some((t, _)) => *t,
-            None if continues.get() || own <= 0 => span,
-            None => (at + own).min(span),
-        };
+        let next_time = next.as_ref().map(|(t, _)| *t);
+        let until = copied_until(at, next_time, continues.get(), span, || {
+            // SAFETY: plain getter on a live sample.
+            at + unsafe { sample.GetSampleDuration() }.unwrap_or(0).max(0)
+        });
         writer.video(&sample, at, (until - at).max(1))?;
         if let Some(a) = audio {
             a.copy_until(writer, until.min(span), t0, t1)?;

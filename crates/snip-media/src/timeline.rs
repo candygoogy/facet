@@ -37,9 +37,17 @@ pub fn fps_from_ratio(num: u32, den: u32) -> Option<u8> {
 /// Frame `n` of a clip is the last frame stored whose number is at most `n`: trim keeps it as
 /// frame `n`, the player shows it for frame `n` and a GIF takes it for that time.
 pub fn nearest_frame(t: Ticks, fps: u8) -> u64 {
-    let tps = i128::from(TICKS_PER_SECOND);
-    let n = (i128::from(t.max(0)) * i128::from(fps.max(1)) + tps / 2) / tps;
-    u64::try_from(n).unwrap_or(u64::MAX)
+    let ticks = t.max(0) as u64;
+    let rate = u64::from(fps.max(1));
+    let second = TICKS_PER_SECOND as u64;
+    // Even at 255 fps the rounded numerator fits for over 200 years.
+    if ticks <= (u64::MAX - second / 2) / u64::from(u8::MAX) {
+        (ticks * rate + second / 2) / second
+    } else {
+        // For the full signed tick range only the numerator needs more bits.
+        ((u128::from(ticks) * u128::from(rate) + u128::from(second / 2)) / u128::from(second))
+            as u64
+    }
 }
 
 /// Frames in a clip `duration` long: the number a frame starting at its end would have
@@ -229,12 +237,45 @@ mod tests {
     }
 
     #[test]
+    fn nearest_frame_keeps_rounding_across_the_wide_numerator_boundary() {
+        let second = TICKS_PER_SECOND as u64;
+        let limit = ((u64::MAX - second / 2) / 255) as Ticks;
+        for fps in 0..=u8::MAX {
+            for t in [Ticks::MIN, 0, limit - 1, limit, limit + 1, Ticks::MAX] {
+                let n = i128::from(t.max(0)) * i128::from(fps.max(1));
+                let rounded = (n + i128::from(second / 2)) / i128::from(second);
+                assert_eq!(nearest_frame(t, fps), rounded as u64);
+            }
+        }
+    }
+
+    #[test]
     fn last_time_is_the_end_of_the_frames_number() {
         assert_eq!(last_time_of(0, 60), 83_333);
         assert_eq!(nearest_frame(last_time_of(503, 60), 60), 503);
         assert_eq!(nearest_frame(last_time_of(503, 60) + 1, 60), 504);
         // A frame stored 3/8 of a frame late is still frame 7; the seek there shows it.
         assert!(time_of(7, 60) + frame_duration(60) * 3 / 8 <= last_time_of(7, 60));
+    }
+
+    #[test]
+    fn comparing_a_sample_with_the_last_tick_keeps_exactly_the_trimmed_frames() {
+        for fps in 0..=u8::MAX {
+            for last in [0, 1, 7, 503, 216_000, u64::MAX] {
+                let end = last_time_of(last, fps);
+                for t in [
+                    Ticks::MIN,
+                    -1,
+                    0,
+                    end - 1,
+                    end,
+                    end.saturating_add(1),
+                    Ticks::MAX,
+                ] {
+                    assert_eq!(t <= end, nearest_frame(t, fps) <= last);
+                }
+            }
+        }
     }
 
     #[test]
