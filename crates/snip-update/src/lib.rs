@@ -240,6 +240,11 @@ pub fn last_checked() -> Option<u64> {
     checked(&dir)
 }
 
+/// A clock correction must not postpone checks until the old time catches up.
+pub fn due(now: u64, last: u64) -> bool {
+    now.checked_sub(last).is_none_or(|age| age >= 86_400)
+}
+
 fn checked(dir: &std::path::Path) -> Option<u64> {
     let (_, stamp) = local::read(&dir.join("checked"), 8).ok()?;
     Some(u64::from_le_bytes(stamp.try_into().ok()?))

@@ -358,6 +358,7 @@ fn two_updaters_and_daily_limit() {
     let u = site.updater();
     assert!(matches!(Cache::open(site.dir.clone()), Err(Failure::Busy)));
     u.run(Job::Daily, 10).unwrap();
+    assert!(u.due(9), "the clock moved back");
     assert!(!u.due(86409));
     assert!(u.due(86410));
     u.run(Job::Daily, 86409).unwrap(); // server is gone

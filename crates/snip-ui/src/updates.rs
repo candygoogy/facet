@@ -660,7 +660,8 @@ impl Updates {
                 && cx
                     .background_executor()
                     .spawn(async move {
-                        let past = |at: u64| helper.now().saturating_sub(at) >= DAY;
+                        let now = helper.now();
+                        let past = |at: u64| snip_update::due(now, at);
                         looked.is_none_or(past)
                             && helper.last_checked().is_none_or(past)
                             && matches!(

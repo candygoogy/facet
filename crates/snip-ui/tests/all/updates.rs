@@ -361,6 +361,22 @@ fn restarting_keeps_the_offer_and_only_its_own_failure(cx: &mut TestAppContext) 
     }
 }
 
+#[gpui::test]
+fn a_clock_rollback_makes_both_last_looks_due(cx: &mut TestAppContext) {
+    let (updater, _dir, path) = world(cx, "rollback", Some("on"));
+    updater.get().checked = Some(TODAY + 1);
+    let (_, cx) = open_home(cx, &path, READY);
+    pass(cx, updates::QUIET + MOMENT);
+    assert_eq!(updater.started(), ["daily"]);
+    updater.ends(1, None);
+    pass(cx, MOMENT);
+    updater.get().now = TODAY - 1;
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    pass(cx, updates::QUIET + MOMENT);
+    assert_eq!(updater.started(), ["daily", "daily"]);
+}
+
 /// A `Consent` is what starting the updater takes, and only the word "on" in a file that
 /// reads well gives one.
 #[test]

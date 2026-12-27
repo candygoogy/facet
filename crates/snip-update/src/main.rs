@@ -263,7 +263,7 @@ impl Updater<'_> {
         else {
             return true;
         };
-        now.saturating_sub(last) >= 86400
+        snip_update::due(now, last)
     }
 
     fn run(&self, job: Job, now: u64) -> Result<()> {
