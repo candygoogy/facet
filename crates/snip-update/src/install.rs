@@ -76,7 +76,7 @@ pub enum Permission {
 
 pub fn permission(quit: bool) -> Result<Permission> {
     use snip_ipc::{Reply, Request, update};
-    let pipe = snip_ipc::session_pipe_name(None).map_err(|_| Core)?;
+    let pipe = snip_update::core_pipe().map_err(|_| Core)?;
     let request = Request::PrepareUpdate {
         quit,
         sent: update::counter(),

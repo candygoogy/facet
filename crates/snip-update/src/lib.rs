@@ -29,6 +29,12 @@ pub enum Job {
 /// [`last`]. Exit 0 means success, 2 means another job owns the cache.
 pub fn start(job: Job) -> io::Result<Child> {
     let mut cmd = Command::new(std::env::current_exe()?.with_file_name("facet-update.exe"));
+    // A test UI can sit beside a leftover shipping helper. Its argument parser
+    // will reject this invocation before opening the user's cache or pipe.
+    #[cfg(feature = "test-hooks")]
+    if data_dir_override().is_some() {
+        cmd.arg("--test-copy");
+    }
     match job {
         Job::Daily => cmd.arg("daily"),
         Job::Check => cmd.arg("check"),
@@ -209,9 +215,26 @@ impl Protocol for UpdateProtocol {
     ];
 }
 
+/// The same override as Core and the UI, absent from installed builds.
+pub fn data_dir_override() -> Option<PathBuf> {
+    #[cfg(any(test, feature = "test-hooks"))]
+    {
+        std::env::var_os("SNIP_DATA_DIR")
+            .filter(|dir| !dir.is_empty())
+            .map(PathBuf::from)
+    }
+    #[cfg(not(any(test, feature = "test-hooks")))]
+    None
+}
+
+/// The Core that belongs to this copy, including during Setup preparation.
+pub fn core_pipe() -> Result<String, IpcError> {
+    snip_ipc::session_pipe_name(data_dir_override().as_deref())
+}
+
 /// Pipe name for this user in this Windows session.
 pub fn pipe() -> Result<String, IpcError> {
-    Ok(format!("{}-update", snip_ipc::session_pipe_name(None)?))
+    Ok(format!("{}-update", core_pipe()?))
 }
 
 /// Live state. No server is normal between jobs and during process startup.
@@ -256,14 +279,18 @@ fn discard_in(dir: &std::path::Path, transfer: i64) -> Result<(), Failure> {
 
 /// Per-user cache. Does not read the app's settings or any capture folder.
 pub fn directory() -> io::Result<PathBuf> {
-    let path = PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(io::ErrorKind::NotFound)?);
+    let path = match data_dir_override() {
+        Some(dir) => dir,
+        None => PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or(io::ErrorKind::NotFound)?)
+            .join("Facet"),
+    };
     if !matches!(path.components().next(), Some(std::path::Component::Prefix(p))
         if matches!(p.kind(), std::path::Prefix::Disk(_)))
         || !path.is_absolute()
     {
         return Err(io::ErrorKind::InvalidInput.into());
     }
-    Ok(path.join("Facet").join("updates"))
+    Ok(path.join("updates"))
 }
 
 /// Last check attempt, including failed attempts, as Unix seconds.
@@ -362,6 +389,38 @@ fn cancellation_after_exit_cannot_take_an_earlier_or_later_package() {
     assert_eq!(saved.state, State::Cancelled);
     assert!(!saved.offer.unwrap().ready);
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn test_copy_uses_its_own_files_and_pipe() {
+    use std::os::windows::process::CommandExt;
+    let dir = PathBuf::from(r"D:\Facet test copy");
+    if std::env::var_os("FACET_TEST_CHILD").is_some() {
+        assert_eq!(directory().unwrap(), dir.join("updates"));
+        let core = snip_ipc::session_pipe_name(Some(&dir)).unwrap();
+        assert_eq!(core_pipe().unwrap(), core);
+        assert_eq!(pipe().unwrap(), format!("{core}-update"));
+        return;
+    }
+    // Keep the environment of other tests intact.
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "test_copy_uses_its_own_files_and_pipe",
+            "--nocapture",
+        ])
+        .env("FACET_TEST_CHILD", "1")
+        .env("SNIP_DATA_DIR", dir)
+        .env("LOCALAPPDATA", r"D:\Other")
+        .creation_flags(0x08000000)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[test]

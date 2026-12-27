@@ -369,7 +369,13 @@ fn execute() -> Result<()> {
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let job = match args.as_slice() {
+    let args = args.as_slice();
+    #[cfg(feature = "test-hooks")]
+    let args = match args {
+        ["--test-copy", rest @ ..] if snip_update::data_dir_override().is_some() => rest,
+        _ => args,
+    };
+    let job = match args {
         ["check"] => Job::Check,
         ["daily"] => Job::Daily,
         ["download", version] => Job::Download((*version).into()),

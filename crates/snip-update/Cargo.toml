@@ -10,6 +10,10 @@ license.workspace = true
 name = "facet-update"
 path = "src/main.rs"
 
+[features]
+# As in Core and the UI, the installer leaves this off.
+test-hooks = []
+
 [dependencies]
 minisign-verify = "=0.3.2"
 serde.workspace = true
