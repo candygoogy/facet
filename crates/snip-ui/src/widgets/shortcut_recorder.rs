@@ -235,7 +235,7 @@ pub fn conflicts(s: &Settings) -> Vec<(String, String)> {
     let k = &s.shortcuts;
     let recording = s.recording_offered();
     let live = |on: bool, key: Shortcut| on.then_some(key);
-    let held: Vec<(&str, Shortcut)> = [
+    let shortcuts = [
         ("screenshot", live(k.take_screenshot_key, k.screenshot)),
         // Plain PrtScn while Facet takes it over; the hook takes the first match, so a
         // shortcut set to it would leave one of the two dead.
@@ -254,15 +254,16 @@ pub fn conflicts(s: &Settings) -> Vec<(String, String)> {
         ),
         ("extra_screenshot", k.extra_screenshot),
         ("extra_record", k.extra_record.filter(|_| recording)),
-    ]
-    .into_iter()
-    .filter_map(|(name, shortcut)| shortcut.map(|sc| (name, sc)))
-    .collect();
+    ];
+    // Each live key is compared with the remaining ones, in settings-file order.
+    let mut held = shortcuts
+        .iter()
+        .filter_map(|&(name, shortcut)| shortcut.map(|sc| (name, sc)));
     let mut pairs = Vec::new();
-    for (i, (a, sa)) in held.iter().enumerate() {
-        for (b, sb) in held.iter().skip(i + 1) {
+    while let Some((a, sa)) = held.next() {
+        for (b, sb) in held.clone() {
             if sa == sb {
-                pairs.push(((*a).to_owned(), (*b).to_owned()));
+                pairs.push((a.to_owned(), b.to_owned()));
             }
         }
     }
@@ -372,6 +373,22 @@ mod tests {
         s.text.enabled = true;
         s.shortcuts.take_text_key = false;
         assert!(conflicts(&s).is_empty());
+    }
+
+    #[test]
+    fn three_matching_keys_list_each_pair_once_in_file_order() {
+        let mut s = Settings::default();
+        s.shortcuts.screenshot = PLAIN_PRINT_SCREEN;
+        s.shortcuts.take_print_screen = true;
+        s.shortcuts.extra_screenshot = Some(PLAIN_PRINT_SCREEN);
+        assert_eq!(
+            conflicts(&s),
+            [
+                ("screenshot".to_owned(), "PrtScn".to_owned()),
+                ("screenshot".to_owned(), "extra_screenshot".to_owned()),
+                ("PrtScn".to_owned(), "extra_screenshot".to_owned()),
+            ]
+        );
     }
 
     #[test]

@@ -38,14 +38,14 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_USAGE_STAGING, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread, ID3D11Texture2D,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT,
+    DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_MODE_ROTATION,
     DXGI_MODE_ROTATION_IDENTITY, DXGI_MODE_ROTATION_UNSPECIFIED, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE,
-    DXGI_ERROR_SESSION_DISCONNECTED, DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_ERROR_WAS_STILL_DRAWING, DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput, IDXGIOutput5,
-    IDXGIOutputDuplication,
+    DXGI_ERROR_ACCESS_DENIED, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_DEVICE_REMOVED,
+    DXGI_ERROR_DEVICE_RESET, DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_SESSION_DISCONNECTED,
+    DXGI_ERROR_UNSUPPORTED, DXGI_ERROR_WAIT_TIMEOUT, DXGI_ERROR_WAS_STILL_DRAWING,
+    DXGI_OUTDUPL_FRAME_INFO, IDXGIDevice, IDXGIOutput, IDXGIOutput5, IDXGIOutputDuplication,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC, CreateDIBSection,
@@ -796,7 +796,7 @@ fn freeze_methods(
     let find_output = |outputs: &mut Option<Vec<(HMONITOR, IDXGIOutput)>>,
                        handle: HMONITOR|
      -> Option<IDXGIOutput> {
-        let list = outputs.get_or_insert_with(|| adapter_outputs(device));
+        let list = outputs.get_or_insert_with(|| adapter_outputs(device, false));
         list.iter()
             .find(|(h, _)| *h == handle)
             .map(|(_, o)| o.clone())
@@ -1198,8 +1198,20 @@ pub(crate) fn screen_of(bounds: Rect) -> Result<Screen, CaptureError> {
     })
 }
 
-/// The outputs (monitors) of the adapter `device` was created on.
-pub(crate) fn adapter_outputs(device: &ID3D11Device) -> Vec<(HMONITOR, IDXGIOutput)> {
+/// Desktop Duplication supplies unrotated pixels. Only these orientations can use them as-is.
+fn upright(rotation: DXGI_MODE_ROTATION) -> bool {
+    matches!(
+        rotation,
+        DXGI_MODE_ROTATION_IDENTITY | DXGI_MODE_ROTATION_UNSPECIFIED
+    )
+}
+
+/// The outputs of `device`'s adapter. Only skip rotated outputs while warming.
+/// At capture time a mode may have changed, so try every output and check the session.
+pub(crate) fn adapter_outputs(
+    device: &ID3D11Device,
+    warming: bool,
+) -> Vec<(HMONITOR, IDXGIOutput)> {
     let Ok(dxgi) = device.cast::<IDXGIDevice>() else {
         return Vec::new();
     };
@@ -1213,7 +1225,7 @@ pub(crate) fn adapter_outputs(device: &ID3D11Device) -> Vec<(HMONITOR, IDXGIOutp
         .filter_map(|output| {
             // SAFETY: a plain getter on a valid output.
             let desc = unsafe { output.GetDesc() }.ok()?;
-            Some((desc.Monitor, output))
+            (!warming || upright(desc.Rotation)).then_some((desc.Monitor, output))
         })
         .collect()
 }
@@ -1268,7 +1280,7 @@ fn first_frame(
     let started = Instant::now();
     // SAFETY: a plain getter on a valid session.
     let rotation = unsafe { session.GetDesc() }.Rotation;
-    if rotation != DXGI_MODE_ROTATION_IDENTITY && rotation != DXGI_MODE_ROTATION_UNSPECIFIED {
+    if !upright(rotation) {
         // The frame would arrive unrotated; the next method delivers it upright.
         return Err(CaptureError::Unsupported);
     }
@@ -1494,25 +1506,42 @@ fn first_capture_frame(
     session
         .StartCapture()
         .map_err(|e| capture_error("StartCapture", &e))?;
+    let frame = wait_for_capture_frame(|| pool.TryGetNextFrame(), arrived)?;
+    let texture = frame
+        .Surface()
+        .and_then(|s| s.cast::<IDirect3DDxgiInterfaceAccess>())
+        // SAFETY: the frame's surface wraps a Direct3D 11 texture; it stays valid
+        // until the frame is closed below.
+        .and_then(|a| unsafe { a.GetInterface::<ID3D11Texture2D>() })
+        .map_err(|e| capture_error("capture frame texture", &e));
+    // Waited for, as before: the frame pool's surface is used again once the frame is
+    // closed, and Graphics Capture mostly runs on the worker, off the way to showing
+    // the overlay.
+    let shot = texture.and_then(|t| keep(gpu, &t, screen, bounds, true, &mut None));
+    let _ = frame.Close();
+    shot.map(|shot| Shot {
+        cursor_drawn,
+        ..shot
+    })
+}
+
+/// The pool can have no frame yet even after a notification.
+fn wait_for_capture_frame<T>(
+    mut next: impl FnMut() -> windows::core::Result<T>,
+    arrived: Option<&mpsc::Receiver<()>>,
+) -> Result<T, CaptureError> {
     let deadline = Instant::now() + FRAME_WAIT;
+    let lost = [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET];
     loop {
-        if let Ok(frame) = pool.TryGetNextFrame() {
-            let texture = frame
-                .Surface()
-                .and_then(|s| s.cast::<IDirect3DDxgiInterfaceAccess>())
-                // SAFETY: the frame's surface wraps a Direct3D 11 texture; it stays valid
-                // until the frame is closed below.
-                .and_then(|a| unsafe { a.GetInterface::<ID3D11Texture2D>() })
-                .map_err(|e| capture_error("capture frame texture", &e));
-            // Waited for, as before: the frame pool's surface is used again once the frame is
-            // closed, and Graphics Capture mostly runs on the worker, off the way to showing
-            // the overlay.
-            let shot = texture.and_then(|t| keep(gpu, &t, screen, bounds, true, &mut None));
-            let _ = frame.Close();
-            return shot.map(|shot| Shot {
-                cursor_drawn,
-                ..shot
-            });
+        match next() {
+            Ok(frame) => return Ok(frame),
+            // This pool cannot deliver another frame on a lost device. Let the
+            // caller close the session and try the next capture method now.
+            Err(e) if lost.contains(&e.code()) => {
+                return Err(capture_error("TryGetNextFrame", &e));
+            }
+            // An empty pool is also an Err (a null WinRT object). Keep waiting.
+            Err(_) => {}
         }
         let now = Instant::now();
         if now >= deadline {
@@ -1876,7 +1905,23 @@ pub fn sdr_white_level(monitor: isize) -> f32 {
 
 /// Cached SDR white levels per monitor GDI device name, invalidated on display changes
 /// ([`forget_sdr_white_levels`]).
-static SDR_WHITE_CACHE: Mutex<Vec<([u16; 32], f32)>> = Mutex::new(Vec::new());
+static SDR_WHITE_CACHE: Mutex<WhiteLevels> = Mutex::new(WhiteLevels {
+    generation: 0,
+    entries: Vec::new(),
+});
+
+#[derive(Default)]
+struct WhiteLevels {
+    generation: u64,
+    entries: Vec<([u16; 32], f32)>,
+}
+
+impl WhiteLevels {
+    fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.clear();
+    }
+}
 
 /// Clears cached SDR white levels when the display layout or settings change.
 pub(crate) fn forget_sdr_white_levels() {
@@ -1927,25 +1972,38 @@ pub fn release_staging_of(device: &ID3D11Device) {
 /// The monitor's SDR white level in nits ("SDR content brightness"), or 80 when it cannot be
 /// read. Cached per monitor device name until [`forget_sdr_white_levels`].
 fn sdr_white_nits(screen: &Screen) -> f32 {
-    {
-        let cache = SDR_WHITE_CACHE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(&(_, nits)) = cache.iter().find(|(dev, _)| same_name(dev, &screen.device)) {
+    cached_white_nits(&SDR_WHITE_CACHE, &screen.device, || {
+        query_sdr_white_nits(screen)
+    })
+}
+
+fn cached_white_nits(
+    levels: &Mutex<WhiteLevels>,
+    device: &[u16; 32],
+    query: impl FnOnce() -> f32,
+) -> f32 {
+    let generation = {
+        let cache = levels.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&(_, nits)) = cache.entries.iter().find(|(dev, _)| same_name(dev, device)) {
             return nits;
         }
+        cache.generation
+    };
+    // A worker can be querying the old layout while Core forgets it. Keep the system
+    // calls outside the lock, and never cache that answer for the new display.
+    let nits = query();
+    let mut cache = levels.lock().unwrap_or_else(PoisonError::into_inner);
+    if generation != cache.generation {
+        return nits;
     }
-    let nits = query_sdr_white_nits(screen);
-    let mut cache = SDR_WHITE_CACHE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
     if let Some(entry) = cache
+        .entries
         .iter_mut()
-        .find(|(dev, _)| same_name(dev, &screen.device))
+        .find(|(dev, _)| same_name(dev, device))
     {
         entry.1 = nits;
     } else {
-        cache.push((screen.device, nits));
+        cache.entries.push((*device, nits));
     }
     nits
 }
@@ -2194,9 +2252,10 @@ impl Gpu<'_> {
         // which goes back once its read is done ([`crate::staging`]).
         let (staging, lease) = if row.saturating_mul(h as usize) >= staging::KEEP_MIN {
             let need = staging::Shape::new(self.device, format, w, h);
-            let (shape, texture) = match staging::take(&need) {
-                Some(kept) => kept,
-                None => (need, self.texture(w, h, format, Use::Staging, None)?),
+            let (shape, kept) = staging::take(need);
+            let texture = match kept {
+                Some(texture) => texture,
+                None => self.texture(w, h, format, Use::Staging, None)?,
             };
             (texture.clone(), staging::Lease::keep(shape, texture))
         } else {
@@ -2558,9 +2617,43 @@ mod tests {
     }
 
     #[test]
+    fn only_upright_outputs_can_use_a_duplication_frame_as_is() {
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_MODE_ROTATION_ROTATE90, DXGI_MODE_ROTATION_ROTATE180, DXGI_MODE_ROTATION_ROTATE270,
+        };
+
+        assert!(upright(DXGI_MODE_ROTATION_UNSPECIFIED));
+        assert!(upright(DXGI_MODE_ROTATION_IDENTITY));
+        assert!(!upright(DXGI_MODE_ROTATION_ROTATE90));
+        assert!(!upright(DXGI_MODE_ROTATION_ROTATE180));
+        assert!(!upright(DXGI_MODE_ROTATION_ROTATE270));
+    }
+
+    #[test]
     fn duplication_is_skipped_on_another_adapter() {
         assert_eq!(methods_for(&Method::ALL, false).as_slice(), &[G, S]);
         assert!(methods_for(&[D], false).as_slice().is_empty());
+    }
+
+    #[test]
+    fn an_empty_pool_waits_but_device_loss_ends_the_frame_wait() {
+        use windows::core::Error;
+
+        // A notification is already queued. Only a genuinely empty pool should
+        // consume it and ask for another frame.
+        let after = |error| {
+            let (send, arrived) = mpsc::channel();
+            send.send(()).unwrap();
+            let mut first = Some(error);
+            let result = wait_for_capture_frame(|| first.take().map_or(Ok(7), Err), Some(&arrived));
+            (result, arrived.try_recv().is_ok())
+        };
+        assert_eq!(after(Error::empty()), (Ok(7), false));
+        for code in [DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET] {
+            let error = Error::from_hresult(code);
+            let expected = capture_error("TryGetNextFrame", &error);
+            assert_eq!(after(error), (Err(expected), true));
+        }
     }
 
     #[test]
@@ -2585,6 +2678,24 @@ mod tests {
         assert_eq!(desktop(D, &[S], true), TryNextSync);
         assert_eq!(desktop(D, &[], true), TryNextSync);
         assert_eq!(desktop(G, &[S], true), TryNextSync);
+    }
+
+    #[test]
+    fn a_late_hdr_query_cannot_restore_the_previous_displays_white_level() {
+        let levels = Mutex::new(WhiteLevels::default());
+        let device = [1; 32];
+        let old = cached_white_nits(&levels, &device, || {
+            // A display change and the new capture both happen while the clean
+            // worker is still querying the old monitor under the same name.
+            levels.lock().unwrap().clear();
+            assert_eq!(cached_white_nits(&levels, &device, || 160.0), 160.0);
+            240.0
+        });
+        assert_eq!(old, 240.0);
+        assert_eq!(
+            cached_white_nits(&levels, &device, || unreachable!()),
+            160.0
+        );
     }
 
     #[test]

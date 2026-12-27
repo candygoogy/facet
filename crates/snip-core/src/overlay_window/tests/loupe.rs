@@ -4,7 +4,7 @@
 use snip_render::LensZoom;
 use snip_settings::MagnifierMode;
 
-use super::super::loupe::{CTRL_HINT, CTRL_HOLD, CtrlHold, HINT_TIMES};
+use super::super::loupe::{CTRL_HINT, CTRL_HOLD, CtrlHold, HINT_TIMES, schedule_lens};
 use super::*;
 
 /// A hidden overlay over a grey 1280 x 720 screen in `mode`, Quick markup on, the
@@ -213,6 +213,20 @@ fn a_resize_reads_the_moving_corner_and_a_move_hides_it() {
     assert!(!loupe_showing(&overlay));
 }
 
+#[test]
+fn lens_timer_retries_after_both_clocks_refuse_a_deadline() {
+    let now = Instant::now();
+    let later = now + Duration::from_millis(5);
+    let mut armed = None;
+    schedule_lens(&mut armed, now, || false);
+    schedule_lens(&mut armed, later, || true);
+    assert_eq!(armed, Some(later));
+
+    schedule_lens(&mut armed, now, || true);
+    schedule_lens(&mut armed, later, || false);
+    assert_eq!(armed, Some(now), "keep the earlier wake-up");
+}
+
 // The pace: the magnifier shows once the pointer slows down near its target.
 
 use super::super::loupe::{DWELL, Pace, REST_DWELL};
@@ -292,6 +306,26 @@ fn the_pace_keeps_it_between_the_two_speeds() {
         .collect();
     paced(&mut pace, t0, &mid);
     assert!(!pace.shown());
+}
+
+#[test]
+fn the_pace_starts_each_drag_without_samples_or_dwell_from_the_last() {
+    let now = Instant::now();
+    let mut pace = Pace::default();
+    paced(&mut pace, now, &[(0, 0), (8, 8), (16, 16), (24, 24)]);
+    assert!(pace.tick(now + Duration::from_secs(1)));
+    assert!(pace.shown());
+    pace.forget();
+    assert_eq!(pace, Pace::default());
+    let mut fresh = Pace::default();
+    for ms in 0..100 {
+        let p = at(ms - 50, 100);
+        let t = now + Duration::from_millis(2000 + ms as u64);
+        let scale = if ms < 50 { 100 } else { 150 };
+        pace.sample(p, scale, t);
+        fresh.sample(p, scale, t);
+        assert_eq!(pace, fresh);
+    }
 }
 
 #[test]

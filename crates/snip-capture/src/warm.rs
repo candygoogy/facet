@@ -48,13 +48,12 @@ impl<S> WarmSet<S> {
     }
 
     /// Takes the value for the monitor with handle `monitor` and exactly these `bounds`: a
-    /// monitor whose place or size changed since is not the same picture.
+    /// monitor whose place or size changed since is not the same picture. Drop a stale
+    /// session before the caller tries DuplicateOutput1 again on this output.
     pub(crate) fn take(&mut self, monitor: isize, bounds: Rect) -> Option<S> {
-        let i = self
-            .entries
-            .iter()
-            .position(|(m, b, _)| *m == monitor && *b == bounds)?;
-        Some(self.entries.swap_remove(i).2)
+        let i = self.entries.iter().position(|(m, _, _)| *m == monitor)?;
+        let (_, previous, value) = self.entries.swap_remove(i);
+        (previous == bounds).then_some(value)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -79,14 +78,20 @@ pub struct WarmDuplication {
 }
 
 impl WarmDuplication {
-    /// Makes a session for every monitor of `layout` driven by `device`'s adapter, acquiring
-    /// no frame. Monitors whose session cannot be made are left out; the freeze makes theirs
-    /// as before. Call it on the thread that freezes with `device`.
+    /// Makes a session for each upright monitor on this adapter, acquiring no frame.
+    /// The freeze still tries every monitor, including those rotated or unavailable now.
+    /// Call it on the thread that freezes with `device`.
     pub fn make(device: &ID3D11Device, layout: &Layout) -> WarmDuplication {
         let started = Instant::now();
-        let outputs = adapter_outputs(device);
+        let outputs = adapter_outputs(device, true);
         let mut sessions = WarmSet::default();
-        for m in layout.monitors() {
+        // An adapter with no usable output cannot match any monitor.
+        let monitors = if outputs.is_empty() {
+            &[]
+        } else {
+            layout.monitors()
+        };
+        for m in monitors {
             let Ok(screen) = screen_of(m.bounds) else {
                 continue;
             };
@@ -119,6 +124,9 @@ impl WarmDuplication {
     /// otherwise wait for. They go with the sessions. Call it on the thread that freezes with
     /// the device. How many it made.
     pub fn make_pictures(&mut self, layout: &Layout) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
         let started = Instant::now();
         // SAFETY: a plain getter on a live device.
         let Ok(context) = (unsafe { self.device.GetImmediateContext() }) else {
@@ -129,15 +137,6 @@ impl WarmDuplication {
             context: &context,
             owns_context: true,
         };
-        let wanted: Vec<(isize, Rect, Use)> = self
-            .sessions
-            .keys()
-            .filter_map(|(monitor, bounds)| {
-                let m = layout.monitors().iter().find(|m| m.bounds == bounds)?;
-                let usage = if m.hdr { Use::Target } else { Use::Shown };
-                Some((monitor, bounds, usage))
-            })
-            .collect();
         let pixel = D3D11_BOX {
             left: 0,
             top: 0,
@@ -147,7 +146,11 @@ impl WarmDuplication {
             back: 1,
         };
         let black = [0u8; 4];
-        for (monitor, bounds, usage) in wanted {
+        for (monitor, bounds) in self.sessions.keys() {
+            let Some(m) = layout.monitors().iter().find(|m| m.bounds == bounds) else {
+                continue;
+            };
+            let usage = if m.hdr { Use::Target } else { Use::Shown };
             let Ok(texture) = gpu.texture(
                 bounds.width(),
                 bounds.height(),
@@ -223,12 +226,34 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_session_is_released_before_duplicating_the_same_output_again() {
+        use std::rc::Rc;
+        let mut set = WarmSet::default();
+        let session = Rc::new(());
+        let live = Rc::downgrade(&session);
+        set.push(1, rect(0, 1920), session);
+        set.push(2, rect(1920, 3840), Rc::new(()));
+        assert!(set.take(1, rect(-1920, 0)).is_none());
+        // DuplicateOutput1 would reject a second session for output 1.
+        assert!(
+            live.upgrade().is_none(),
+            "old session still owns the output"
+        );
+        assert!(set.take(2, rect(1920, 3840)).is_some());
+    }
+
+    #[test]
     fn a_monitor_that_moved_or_changed_size_gets_no_session() {
         let mut set = WarmSet::default();
         set.push(1, rect(0, 1920), ());
+        assert_eq!(set.take(7, rect(0, 1920)), None);
+        assert_eq!(
+            set.len(),
+            1,
+            "an unrelated monitor leaves the session alone"
+        );
         // Same handle, other bounds: the layout changed after the session was made.
         assert_eq!(set.take(1, rect(0, 2560)), None);
-        assert_eq!(set.take(7, rect(0, 1920)), None);
-        assert_eq!(set.len(), 1);
+        assert_eq!(set.len(), 0);
     }
 }

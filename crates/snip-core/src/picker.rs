@@ -331,30 +331,42 @@ impl Picker {
         frozen: Option<&Frozen>,
     ) -> bool {
         self.at = at;
-        let next = at.and_then(|at| {
-            let cells = self.cells(at, frozen, layout, false)?;
+        let changed = if let (Some(at), Pixels::Ready(desktop), Some((panel, cells))) =
+            (at, &self.pixels, &mut self.shown)
+        {
             let m = layout.nearest(at);
-            Some((magnifier(at, m.bounds, m.scale_percent), cells))
-        });
-        let changed = next != self.shown;
-        if self.shown.is_none() && next.is_some() {
-            // Its first appearance only: set again while shown, it stays as it is.
-            // Start one refresh earlier so the frame its pixels arrive already paints it.
-            let now = Instant::now();
-            let since = now.checked_sub(self.frame_period).unwrap_or(now);
-            self.entrance.set(true, since);
-            #[cfg(test)]
-            {
-                self.magnifier_first_at = Some(now);
+            let next = magnifier(at, m.bounds, m.scale_percent);
+            let pixels = refresh_cells(desktop, self.origin, at, cells);
+            let moved = *panel != next;
+            *panel = next;
+            pixels || moved
+        } else {
+            let next = at.and_then(|at| {
+                let cells = self.cells(at, frozen, layout, false)?;
+                let m = layout.nearest(at);
+                Some((magnifier(at, m.bounds, m.scale_percent), cells))
+            });
+            let changed = next != self.shown;
+            if self.shown.is_none() && next.is_some() {
+                // Its first appearance only: set again while shown, it stays as it is.
+                // Start one refresh earlier so the frame its pixels arrive already paints it.
+                let now = Instant::now();
+                let since = now.checked_sub(self.frame_period).unwrap_or(now);
+                self.entrance.set(true, since);
+                #[cfg(test)]
+                {
+                    self.magnifier_first_at = Some(now);
+                }
             }
-        }
-        if let Some((_, cells)) = &next {
+            self.shown = next;
+            changed
+        };
+        if let Some((_, cells)) = &self.shown {
             let c = centre(cells);
             if c[3] > 0 {
                 self.live = c;
             }
         }
-        self.shown = next;
         changed
     }
 
@@ -368,8 +380,10 @@ impl Picker {
         frozen: Option<&Frozen>,
         layout: &Layout,
     ) -> Option<bool> {
-        let cells = self.cells(at, frozen, layout, true)?;
-        let c = centre(&cells);
+        let c = match &self.pixels {
+            Pixels::Ready(desktop) => desktop_pixel(desktop, self.origin, at)?,
+            _ => centre(&self.cells(at, frozen, layout, true)?),
+        };
         if c[3] == 0 {
             return None;
         }
@@ -439,6 +453,39 @@ impl Picker {
     pub(crate) fn value(&self) -> Option<String> {
         (self.color[3] > 0).then(|| self.format.text(self.color))
     }
+}
+
+/// One pixel from the desktop already in memory, in virtual screen coordinates.
+fn desktop_pixel(desktop: &Bitmap, origin: Point, at: Point) -> Option<[u8; 4]> {
+    let x = u32::try_from(i64::from(at.x) - i64::from(origin.x)).ok()?;
+    let y = u32::try_from(i64::from(at.y) - i64::from(origin.y)).ok()?;
+    desktop.pixel(x, y)
+}
+
+/// Refresh the same cell bitmap as the pointer moves. Clip once to the virtual
+/// desktop, copying a row at a time and keeping off-screen cells transparent.
+fn refresh_cells(source: &Bitmap, origin: Point, at: Point, cells: &mut Bitmap) -> bool {
+    const N: usize = MAGNIFIER_CELLS as usize;
+    let mut next = [0; N * N * 4];
+    let (width, height) = (i64::from(source.size.w), i64::from(source.size.h));
+    let n = i64::from(MAGNIFIER_CELLS);
+    let x = i64::from(at.x) - i64::from(origin.x) - n / 2;
+    let y = i64::from(at.y) - i64::from(origin.y) - n / 2;
+    let left = x.max(0);
+    let right = (x + n).min(width);
+    if left < right {
+        let bytes = ((right - left) * 4) as usize;
+        for row in y.max(0)..(y + n).min(height) {
+            let from = ((row * width + left) * 4) as usize;
+            let to = (((row - y) * n + left - x) * 4) as usize;
+            next[to..to + bytes].copy_from_slice(&source.bgra[from..from + bytes]);
+        }
+    }
+    if cells.bgra == next {
+        return false;
+    }
+    cells.bgra.copy_from_slice(&next);
+    true
 }
 
 /// The pixel in the middle of `cells`.
@@ -655,5 +702,81 @@ pub(crate) fn bar_key(
             BarKey::Used
         }
         _ => BarKey::NotMine,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snip_geometry::{Mode, Monitor, MonitorId};
+
+    fn ready() -> (Picker, Layout) {
+        let monitor = |id, left, top, scale_percent| Monitor {
+            id: MonitorId(id),
+            bounds: Rect {
+                left,
+                top,
+                right: left + 640,
+                bottom: 320,
+            },
+            scale_percent,
+            hdr: false,
+        };
+        let layout = Layout::new(vec![monitor(1, -640, -64, 100), monitor(2, 0, 0, 150)]).unwrap();
+        let mut desktop = Bitmap::new(layout.virtual_bounds().size());
+        for (i, p) in desktop.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (x, y) = (i % 1280, i / 1280);
+            if x < 640 || y >= 64 {
+                *p = [x as u8, y as u8, 7, 255];
+            }
+        }
+        let format = ColorFormat::Hex;
+        let bar = snip_render::color_picker_bar(&layout.monitors()[0], [0; 4], format, false);
+        let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 4);
+        (
+            Picker::with(&layout, bar, blank, format, Pixels::Ready(desktop)),
+            layout,
+        )
+    }
+
+    #[test]
+    fn picker_moves_match_fresh_cells_across_seams_edges_and_gaps() {
+        let (mut picker, layout) = ready();
+        for (x, y) in [
+            (-32, 1),
+            (-1, 0),
+            (0, 0),
+            (0, 0),
+            (10, -5),
+            (639, 319),
+            (-640, -64),
+        ] {
+            let at = Point { x, y };
+            let Pixels::Ready(desktop) = &picker.pixels else {
+                unreachable!()
+            };
+            let m = layout.nearest(at);
+            let want = (
+                magnifier(at, m.bounds, m.scale_percent),
+                cells_around(desktop, picker.origin, at),
+            );
+            let changed = picker.shown.as_ref() != Some(&want);
+            assert_eq!(picker.follow(Some(at), &layout, None), changed);
+            assert_eq!(picker.shown.as_ref(), Some(&want));
+        }
+        assert!(picker.follow(None, &layout, None));
+        assert!(picker.shown.is_none());
+    }
+
+    #[test]
+    fn picker_click_reads_the_centre_and_keeps_the_last_colour_on_a_miss() {
+        let (mut picker, layout) = ready();
+        let at = Point { x: -640, y: -64 };
+        assert_eq!(picker.fix(at, None, &layout), Some(true));
+        assert_eq!(picker.fix(at, None, &layout), Some(false));
+        for (x, y) in [(0, -1), (-641, 10), (640, 1), (i32::MAX, i32::MIN)] {
+            assert_eq!(picker.fix(Point { x, y }, None, &layout), None);
+            assert_eq!(picker.color, [0, 0, 7, 255]);
+        }
     }
 }

@@ -510,11 +510,12 @@ pub struct LumaReadback {
 }
 
 /// Starts copying `bounds` from `frozen` into staging textures for 1-byte/px luma
-/// extraction without waiting for the GPU or faulting `reuse` up front.
+/// extraction without waiting for the GPU or faulting `reuse` up front. Pixels between
+/// monitors are zero, even when reusing a grid from another layout.
 pub fn start_luma_read(
     frozen: &Frozen,
     bounds: Rect,
-    reuse: Vec<u8>,
+    mut reuse: Vec<u8>,
 ) -> Result<LumaReadback, CaptureError> {
     let mut parts = Vec::new();
     for (monitor, texture) in frozen.parts() {
@@ -526,6 +527,14 @@ pub fn start_luma_read(
         }
     }
     frozen.flush();
+    if !reuse.is_empty() && !parts.is_empty() {
+        // Layout excludes overlap. Where the parts leave gaps, keep the allocation
+        // but let the first resize zero it on the thread that writes the grid.
+        let area = |r: Rect| u64::from(r.width()) * u64::from(r.height());
+        if parts.iter().map(|(r, _)| area(*r)).sum::<u64>() != area(bounds) {
+            reuse.clear();
+        }
+    }
     Ok(LumaReadback {
         bounds,
         parts,

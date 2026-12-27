@@ -36,6 +36,8 @@ pub(crate) struct Shape {
     /// The device it was made on, by address (a kept texture holds its device alive, so no
     /// other device can take that address while it is kept).
     device: usize,
+    /// Assigned at checkout. A map can outlive a trim and even a new read on this device.
+    generation: u64,
     format: DXGI_FORMAT,
     pub(crate) w: u32,
     pub(crate) h: u32,
@@ -45,6 +47,7 @@ impl Shape {
     pub(crate) fn new(device: &ID3D11Device, format: DXGI_FORMAT, w: u32, h: u32) -> Self {
         Shape {
             device: device.as_raw() as usize,
+            generation: 0,
             format,
             w,
             h,
@@ -71,36 +74,67 @@ struct Kept(Shape, ID3D11Texture2D);
 // and `KEPT_TEXTURES`'s lock is held while one is taken or put back.
 unsafe impl Send for Kept {}
 
-static KEPT_TEXTURES: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+struct Cache {
+    kept: Vec<Kept>,
+    /// Device address and generation, including while all its textures are in use.
+    devices: Vec<(usize, u64)>,
+    next: u64,
+}
 
-/// The smallest kept texture that can take a part of `need`'s size, taken out of the kept
-/// ones, with its shape.
-pub(crate) fn take(need: &Shape) -> Option<(Shape, ID3D11Texture2D)> {
-    let mut kept = KEPT_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner);
-    let at = kept
+static KEPT_TEXTURES: Mutex<Cache> = Mutex::new(Cache {
+    kept: Vec::new(),
+    devices: Vec::new(),
+    next: 0,
+});
+
+/// Take the smallest texture that fits, or mark the requested shape for a new one.
+/// Both get the current generation before the lock is released.
+pub(crate) fn take(mut need: Shape) -> (Shape, Option<ID3D11Texture2D>) {
+    let mut cache = KEPT_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(at) = cache
+        .kept
         .iter()
         .enumerate()
-        .filter(|(_, k)| k.0.holds(need))
+        .filter(|(_, k)| k.0.holds(&need))
         .min_by_key(|(_, k)| k.0.area())
-        .map(|(i, _)| i)?;
-    let Kept(shape, texture) = kept.swap_remove(at);
-    Some((shape, texture))
+        .map(|(i, _)| i)
+    {
+        let Kept(shape, texture) = cache.kept.swap_remove(at);
+        return (shape, Some(texture));
+    }
+    if let Some(&(_, generation)) = cache.devices.iter().find(|(d, _)| *d == need.device) {
+        need.generation = generation;
+    } else {
+        cache.next = cache.next.wrapping_add(1);
+        need.generation = cache.next;
+        cache.devices.push((need.device, need.generation));
+    }
+    (need, None)
 }
 
 /// Lets go of the kept textures of `device`, which each hold it, as its owner goes.
 pub(crate) fn release_of(device: &ID3D11Device) {
     let address = device.as_raw() as usize;
-    let mut kept = KEPT_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner);
-    let gone: Vec<Kept> = kept.extract_if(.., |k| k.0.device == address).collect();
+    let mut cache = KEPT_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.devices.retain(|(device, _)| *device != address);
+    let gone: Vec<Kept> = cache
+        .kept
+        .extract_if(.., |k| k.0.device == address)
+        .collect();
     // Released after the lock.
-    drop(kept);
+    drop(cache);
     drop(gone);
 }
 
 /// Keeps `texture`, which nothing uses any more, for a later read; if [`KEPT`] of its device
 /// are kept already, the smallest of those goes.
 pub(crate) fn put_back(shape: Shape, texture: ID3D11Texture2D) {
-    let mut kept = KEPT_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut cache = KEPT_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner);
+    if !cache.devices.contains(&(shape.device, shape.generation)) {
+        // The last map outlived the device's cache. Release it after unlocking.
+        return;
+    }
+    let kept = &mut cache.kept;
     kept.push(Kept(shape, texture));
     let same = |k: &&Kept| k.0.device == shape.device;
     if kept.iter().filter(same).count() > KEPT
@@ -113,9 +147,15 @@ pub(crate) fn put_back(shape: Shape, texture: ID3D11Texture2D) {
     {
         // Released after the lock.
         let gone = kept.swap_remove(at);
-        drop(kept);
+        drop(cache);
         drop(gone);
     }
+}
+
+fn take_all() -> Vec<Kept> {
+    let mut cache = KEPT_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner);
+    cache.devices.clear();
+    std::mem::take(&mut cache.kept)
 }
 
 /// Lets go of every kept texture, as [`trim_idle`], and has their devices free them now:
@@ -124,7 +164,7 @@ pub(crate) fn put_back(shape: Shape, texture: ID3D11Texture2D) {
 ///
 /// [`Gpu::owns_context`]: crate::freeze::Gpu::owns_context
 pub(crate) fn release_now() {
-    let gone = std::mem::take(&mut *KEPT_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner));
+    let gone = take_all();
     let mut contexts: Vec<(usize, ID3D11DeviceContext)> = Vec::new();
     for Kept(shape, texture) in gone {
         if contexts.iter().all(|c| c.0 != shape.device) {
@@ -142,8 +182,7 @@ pub(crate) fn release_now() {
 /// Lets go of every kept texture, for Core's idle trim, whose renderer flushes the device
 /// after it.
 pub(crate) fn trim_idle() {
-    let gone = std::mem::take(&mut *KEPT_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner));
-    drop(gone);
+    drop(take_all());
 }
 
 /// How many kept textures belong to `device`, for tests.
@@ -153,6 +192,7 @@ pub fn kept_on(device: &ID3D11Device) -> usize {
     KEPT_TEXTURES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
+        .kept
         .iter()
         .filter(|k| k.0.device == address)
         .count()
@@ -212,13 +252,7 @@ mod tests {
         }
     }
 
-    /// A large part's staging texture goes back only once its map is gone too, and a smaller
-    /// later read takes it, its part in the top-left corner with the source's pixels exactly;
-    /// a small read leaves it alone, and the idle trim lets go of it. The copies are waited
-    /// for in Map with no deadline, so a loaded machine slows the test down instead of failing.
-    #[test]
-    fn a_large_staging_texture_is_kept_after_its_last_map_and_serves_a_smaller_read() {
-        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+    fn software_device() -> (ID3D11Device, ID3D11DeviceContext) {
         let (mut device, mut context) = (None, None);
         // SAFETY: plain device creation; the out pointers are live locals.
         unsafe {
@@ -235,7 +269,64 @@ mod tests {
             )
         }
         .unwrap();
-        let (device, context) = (device.unwrap(), context.unwrap());
+        (device.unwrap(), context.unwrap())
+    }
+
+    fn square(device: &ID3D11Device, context: &ID3D11DeviceContext) -> crate::freeze::Staged {
+        let gpu = Gpu {
+            device,
+            context,
+            owns_context: true,
+        };
+        let format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        let source = gpu.texture(512, 512, format, Use::Shown, None).unwrap();
+        gpu.stage(&source, &area(0, 0, 512, 512), format)
+            .unwrap()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_late_map_cannot_put_a_retired_devices_texture_back() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let (device, context) = software_device();
+        let (other, second) = software_device();
+        let unrelated = square(&other, &second);
+        let staged = square(&device, &context);
+        let mapped = staged.map(true).unwrap().unwrap();
+        drop(staged);
+        release_of(&device);
+        drop(mapped);
+        drop(unrelated);
+        assert_eq!(kept_on(&device), 0, "the owner has already gone");
+        assert_eq!(kept_on(&other), 1, "the other device still takes returns");
+        release_of(&other);
+    }
+
+    #[test]
+    fn only_a_new_read_can_repopulate_a_trimmed_cache() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let (device, context) = software_device();
+        let read = || square(&device, &context);
+        for release in [trim_idle, release_now] {
+            let old = read();
+            release();
+            let fresh = read();
+            drop(old);
+            assert_eq!(kept_on(&device), 0);
+            drop(fresh);
+            assert_eq!(kept_on(&device), 1);
+        }
+        trim_idle();
+    }
+
+    /// A large part's staging texture goes back only once its map is gone too, and a smaller
+    /// later read takes it, its part in the top-left corner with the source's pixels exactly;
+    /// a small read leaves it alone, and the idle trim lets go of it. The copies are waited
+    /// for in Map with no deadline, so a loaded machine slows the test down instead of failing.
+    #[test]
+    fn a_large_staging_texture_is_kept_after_its_last_map_and_serves_a_smaller_read() {
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let (device, context) = software_device();
         let gpu = Gpu {
             device: &device,
             context: &context,
@@ -307,23 +398,7 @@ mod tests {
     #[test]
     fn only_the_largest_kept_textures_stay() {
         let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
-        let (mut device, mut context) = (None, None);
-        // SAFETY: plain device creation; the out pointers are live locals.
-        unsafe {
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_WARP,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-        }
-        .unwrap();
-        let (device, context) = (device.unwrap(), context.unwrap());
+        let (device, context) = software_device();
         let gpu = Gpu {
             device: &device,
             context: &context,
@@ -346,6 +421,7 @@ mod tests {
         let mut kept: Vec<(u32, u32)> = KEPT_TEXTURES
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
+            .kept
             .iter()
             .filter(|k| k.0.device == address)
             .map(|k| (k.0.w, k.0.h))
