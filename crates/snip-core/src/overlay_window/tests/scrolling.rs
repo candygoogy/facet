@@ -594,9 +594,27 @@ fn pick_review_wait_for_the_new_owner_to_paint() {
         }
         assert!(overlay.is_open(), "the new owner has not been painted yet");
         settle_frames(&mut overlay);
+        {
+            let state = overlay.state.borrow();
+            let s = state.session.as_ref().unwrap();
+            let expected = area(2, next).rect;
+            assert_eq!(
+                s.selection.hover_rect(),
+                Some(expected),
+                "new hover for {next:?}"
+            );
+            assert_eq!(
+                s.highlight_shown,
+                Some(Some(expected)),
+                "submission for {next:?}"
+            );
+        }
         click_at(&mut overlay, p);
+        let result = overlay.take_result();
         assert!(
-            matches!(overlay.take_result(),Some((OverlayResult::Scroll(f),_)) if f.area.owner==2)
+            matches!(&result,Some((OverlayResult::Scroll(f),_)) if f.area.owner==2),
+            "second press for {next:?} gave {:?}",
+            result.as_ref().map(|(r, _)| r)
         );
     }
 }

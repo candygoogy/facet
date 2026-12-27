@@ -119,6 +119,18 @@ impl Drop for PollTimer {
 }
 
 impl Hover {
+    pub(super) fn press(&mut self, point: Point, selection: &mut snip_geometry::Selection) {
+        self.press = Some(point);
+        // Keep the submitted highlight on screen for this press. Otherwise a
+        // new listing can paint during the press, when submissions are frozen,
+        // and leave nothing to repaint (or confirm) after release.
+        if let Some(shown) = self.shown
+            && shown.zone.contains(point)
+        {
+            selection.set_zone(Some(shown.zone));
+        }
+    }
+
     pub(super) fn cancel_pick(&mut self) {
         self.pending = None;
         self.press = None;

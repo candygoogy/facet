@@ -10464,6 +10464,10 @@ impl State {
             self.hover_scroll(p);
         }
         let Some(s) = &mut self.session else { return };
+        #[cfg(feature = "scrolling")]
+        if let Some(hover) = s.scroll.as_mut() {
+            hover.press(p, &mut s.selection);
+        }
         // A press on a lit zone is a click until it moves: its start snaps only once it is a
         // drag ([`State::let_go_zone`]).
         let fresh_drag = s.selection.mode() == Mode::Rectangle
@@ -10492,10 +10496,6 @@ impl State {
         } else {
             p
         };
-        #[cfg(feature = "scrolling")]
-        if let Some(hover) = self.session.as_mut().and_then(|s| s.scroll.as_mut()) {
-            hover.press = Some(p);
-        }
         self.press_zone(p);
         let Some(s) = &mut self.session else { return };
         let outcome = s.selection.on_pointer(Pointer::Down(start_pt));
