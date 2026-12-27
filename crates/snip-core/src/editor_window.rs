@@ -9815,7 +9815,9 @@ mod tests {
         assert_eq!(made(&e), (1, 1));
         let (area, picture) = {
             let s = e.state.borrow();
-            (s.toast_scene.as_ref().unwrap().area(), outer_px(s.shown()))
+            // On a small screen it opens fitted to the width and runs on below the canvas.
+            let picture = outer_px(s.shown()).intersect(&s.canvas()).unwrap();
+            (s.toast_scene.as_ref().unwrap().area(), picture)
         };
         // Repaints elsewhere leave it: the pointer over the command row, a stroke far
         // below the toast.

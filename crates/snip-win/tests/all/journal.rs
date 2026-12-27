@@ -84,6 +84,29 @@ impl Drop for Sandbox {
     }
 }
 
+/// Putting a value back leaves no key behind that was not there before, and keeps one that
+/// was, empty or not. Holds after a restart too.
+#[test]
+fn a_key_the_change_made_goes_with_it() {
+    let sandbox = Sandbox::new("new-key");
+    let mut store = RegistryStore;
+    let keys = ["Made", "Shared", "Empty"].map(|k| format!(r"{}\{k}", sandbox.key()));
+    let [_, shared, empty] = &keys;
+    store.write(empty, "x", Some("1"));
+    store.write(empty, "x", None);
+    let mut journal = sandbox.journal();
+    for key in &keys {
+        for data in ["on", "again"] {
+            journal
+                .change(&mut store, key, key, "Facet", Some(data))
+                .unwrap();
+        }
+    }
+    store.write(shared, "Other", Some("theirs"));
+    sandbox.journal().restore_all(&mut store).unwrap();
+    assert_eq!(keys.map(|k| store.has_key(&k)), [false, true, true]);
+}
+
 #[test]
 fn an_unsupported_original_refuses_the_whole_registration() {
     let sandbox = Sandbox::new("unsupported");
