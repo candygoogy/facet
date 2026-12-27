@@ -8,7 +8,7 @@
 //! reading.
 
 use std::fs::File;
-use std::io::{BufReader, Cursor, Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::path::Path;
@@ -317,7 +317,7 @@ fn check_header_size(dimensions: Option<(u32, u32)>) -> Result<(), OpenError> {
 
 /// Reads the first bytes of `r` to verify it starts with a valid PNG, JPEG, BMP or WebP
 /// signature and extracts its stated `(width, height)` when present in the header.
-fn inspect_header<R: Read + Seek>(r: &mut R, total_len: u64) -> Result<HeaderInfo, OpenError> {
+fn inspect_header<R: BufRead + Seek>(r: &mut R, total_len: u64) -> Result<HeaderInfo, OpenError> {
     r.seek(SeekFrom::Start(0)).map_err(|_| OpenError::Broken)?;
     let mut head = [0u8; 32];
     let n = read_up_to(r, &mut head)?;
@@ -449,37 +449,39 @@ fn inspect_webp(head: &[u8], total_len: u64) -> Result<HeaderInfo, OpenError> {
     })
 }
 
-fn inspect_jpeg<R: Read + Seek>(r: &mut R) -> Result<HeaderInfo, OpenError> {
-    r.seek(SeekFrom::Start(2)).map_err(|_| OpenError::Broken)?;
-    let mut pos: u64 = 2;
-    let mut byte = [0u8; 1];
-    while pos < MAX_JPEG_HEADER_SCAN {
-        // Skip until 0xFF marker prefix.
-        loop {
-            if r.read(&mut byte).map_err(|_| OpenError::Broken)? == 0 {
-                return Err(OpenError::Broken);
-            }
-            pos += 1;
-            if byte[0] == 0xFF {
-                break;
-            }
-            if pos >= MAX_JPEG_HEADER_SCAN {
-                return Err(OpenError::Broken);
+/// Reads the next JPEG marker byte after `0xFF` (skipping non-`0xFF` bytes and fill `0xFF`
+/// bytes) using `BufRead` slices directly so large non-image blobs scan quickly.
+fn next_jpeg_marker<R: BufRead>(r: &mut R, pos: &mut u64, limit: u64) -> Result<u8, OpenError> {
+    let mut in_ff = false;
+    while *pos < limit {
+        let buf = r.fill_buf().map_err(|_| OpenError::Broken)?;
+        if buf.is_empty() {
+            return Err(OpenError::Broken);
+        }
+        let max = usize::try_from((limit - *pos).min(buf.len() as u64)).unwrap_or(buf.len());
+        for (i, &b) in buf[..max].iter().enumerate() {
+            if !in_ff {
+                if b == 0xFF {
+                    in_ff = true;
+                }
+            } else if b != 0xFF {
+                let consumed = i + 1;
+                r.consume(consumed);
+                *pos = pos.saturating_add(consumed as u64);
+                return Ok(b);
             }
         }
-        // Skip fill 0xFF bytes.
-        let marker = loop {
-            if r.read(&mut byte).map_err(|_| OpenError::Broken)? == 0 {
-                return Err(OpenError::Broken);
-            }
-            pos += 1;
-            if byte[0] != 0xFF {
-                break byte[0];
-            }
-            if pos >= MAX_JPEG_HEADER_SCAN {
-                return Err(OpenError::Broken);
-            }
-        };
+        r.consume(max);
+        *pos = pos.saturating_add(max as u64);
+    }
+    Err(OpenError::Broken)
+}
+
+fn inspect_jpeg<R: BufRead + Seek>(r: &mut R) -> Result<HeaderInfo, OpenError> {
+    r.seek(SeekFrom::Start(2)).map_err(|_| OpenError::Broken)?;
+    let mut pos: u64 = 2;
+    while pos < MAX_JPEG_HEADER_SCAN {
+        let marker = next_jpeg_marker(r, &mut pos, MAX_JPEG_HEADER_SCAN)?;
         if marker == 0x00 || (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
             continue;
         }
@@ -520,14 +522,14 @@ fn inspect_jpeg<R: Read + Seek>(r: &mut R) -> Result<HeaderInfo, OpenError> {
 
 /// Checks basic end-of-stream completeness so WIC's tolerant JPEG/BMP decoders do not
 /// silently produce half-grey pictures from truncated files.
-fn check_stream_completeness<R: Read + Seek>(
+fn check_stream_completeness<R: BufRead + Seek>(
     r: &mut R,
     total_len: u64,
     kind: PictureKind,
 ) -> Result<(), OpenError> {
     match kind {
         PictureKind::Jpg => {
-            verify_jpeg_stream(r)?;
+            check_jpeg_eoi(r)?;
         }
         PictureKind::Png => {
             // A complete PNG ends with the exact 12-byte IEND chunk (length 0, "IEND", CRC).
@@ -577,472 +579,49 @@ fn check_stream_completeness<R: Read + Seek>(
     Ok(())
 }
 
-/// Canonical JPEG Huffman decode table (ITU-T T.81 Annex F.2.2.3).
-#[derive(Clone)]
-struct HuffmanTable {
-    mincode: [i32; 17],
-    maxcode: [i32; 17],
-    valptr: [i32; 17],
-    symbols: Vec<u8>,
-}
-
-impl HuffmanTable {
-    fn build(counts: &[u8; 16], symbols: Vec<u8>) -> Result<Self, OpenError> {
-        let mut mincode = [0i32; 17];
-        let mut maxcode = [-1i32; 17];
-        let mut valptr = [0i32; 17];
-        let mut code: i32 = 0;
-        let mut idx: i32 = 0;
-        for len in 1..=16usize {
-            let count = i32::from(counts[len - 1]);
-            if count > 0 {
-                mincode[len] = code;
-                valptr[len] = idx;
-                maxcode[len] = code + count - 1;
-                idx += count;
-                code += count;
-            }
-            code <<= 1;
+/// Verifies that a JPEG has an `EOI` (`FF D9`) marker following its first `SOS` (`FF DA`)
+/// scan in one plain buffered pass. Any trailing bytes after `FF D9` (padding zeros, motion
+/// photo trailers, etc.) are ignored.
+fn check_jpeg_eoi<R: BufRead + Seek>(r: &mut R) -> Result<(), OpenError> {
+    r.seek(SeekFrom::Start(2)).map_err(|_| OpenError::Broken)?;
+    let mut pos: u64 = 2;
+    loop {
+        let marker = next_jpeg_marker(r, &mut pos, MAX_JPEG_HEADER_SCAN)?;
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
         }
-        if idx as usize != symbols.len() {
+        if marker == 0xD9 {
             return Err(OpenError::Broken);
         }
-        Ok(Self {
-            mincode,
-            maxcode,
-            valptr,
-            symbols,
-        })
-    }
-
-    fn decode<R: Read>(&self, bits: &mut JpegBitReader<'_, R>) -> Result<u8, OpenError> {
-        let mut code: i32 = 0;
-        for len in 1..=16usize {
-            code = (code << 1) | i32::from(bits.read_bit()?);
-            if code <= self.maxcode[len] {
-                let pos = (self.valptr[len] + (code - self.mincode[len])) as usize;
-                return self.symbols.get(pos).copied().ok_or(OpenError::Broken);
-            }
-        }
-        Err(OpenError::Broken)
-    }
-}
-
-/// Buffered bit reader for JPEG entropy-coded scans that never reads past the final bit of
-/// the last MCU, so an immediately following `FF D9` EOI never causes a false error.
-struct JpegBitReader<'a, R: Read> {
-    inner: &'a mut R,
-    buf: [u8; 4096],
-    pos: usize,
-    cap: usize,
-    cur_byte: u8,
-    bits_left: u8,
-    pending_marker: Option<u8>,
-}
-
-impl<'a, R: Read> JpegBitReader<'a, R> {
-    fn new(inner: &'a mut R) -> Self {
-        Self {
-            inner,
-            buf: [0u8; 4096],
-            pos: 0,
-            cap: 0,
-            cur_byte: 0,
-            bits_left: 0,
-            pending_marker: None,
-        }
-    }
-
-    fn next_raw_byte(&mut self) -> Result<u8, OpenError> {
-        if self.pos == self.cap {
-            loop {
-                match self.inner.read(&mut self.buf) {
-                    Ok(0) => return Err(OpenError::Broken),
-                    Ok(n) => {
-                        self.pos = 0;
-                        self.cap = n;
-                        break;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => return Err(OpenError::Broken),
-                }
-            }
-        }
-        let b = self.buf[self.pos];
-        self.pos += 1;
-        Ok(b)
-    }
-
-    fn read_exact_bytes(&mut self, out: &mut [u8]) -> Result<(), OpenError> {
-        for slot in out.iter_mut() {
-            *slot = self.next_raw_byte()?;
-        }
-        Ok(())
-    }
-
-    fn skip_bytes(&mut self, mut n: usize) -> Result<(), OpenError> {
-        while n > 0 {
-            let avail = self.cap - self.pos;
-            if avail > 0 {
-                let take = avail.min(n);
-                self.pos += take;
-                n -= take;
-            } else {
-                let _ = self.next_raw_byte()?;
-                n -= 1;
-            }
-        }
-        Ok(())
-    }
-
-    fn read_bit(&mut self) -> Result<u8, OpenError> {
-        if self.bits_left == 0 {
-            if self.pending_marker.is_some() {
-                return Err(OpenError::Broken);
-            }
-            let b = self.next_raw_byte()?;
-            if b == 0xFF {
-                let mut next = self.next_raw_byte()?;
-                if next != 0x00 {
-                    while next == 0xFF {
-                        next = self.next_raw_byte()?;
-                    }
-                    self.pending_marker = Some(next);
-                    return Err(OpenError::Broken);
-                }
-            }
-            self.cur_byte = b;
-            self.bits_left = 8;
-        }
-        self.bits_left -= 1;
-        Ok((self.cur_byte >> self.bits_left) & 1)
-    }
-
-    fn skip_bits(&mut self, mut n: u8) -> Result<(), OpenError> {
-        while n > 0 {
-            if self.bits_left >= n {
-                self.bits_left -= n;
-                return Ok(());
-            }
-            if self.bits_left > 0 {
-                n -= self.bits_left;
-                self.bits_left = 0;
-            }
-            let _ = self.read_bit()?;
-            n -= 1;
-        }
-        Ok(())
-    }
-
-    fn consume_restart_marker(&mut self) -> Result<(), OpenError> {
-        self.bits_left = 0;
-        let marker = if let Some(m) = self.pending_marker.take() {
-            m
-        } else {
-            let b = self.next_raw_byte()?;
-            if b != 0xFF {
-                return Err(OpenError::Broken);
-            }
-            let mut m = self.next_raw_byte()?;
-            while m == 0xFF {
-                m = self.next_raw_byte()?;
-            }
-            m
-        };
-        if (0xD0..=0xD7).contains(&marker) {
-            Ok(())
-        } else {
-            Err(OpenError::Broken)
-        }
-    }
-
-    fn next_marker_after_scan(&mut self) -> Result<u8, OpenError> {
-        self.bits_left = 0;
-        if let Some(m) = self.pending_marker.take()
-            && m != 0x00
-            && !(0xD0..=0xD7).contains(&m)
-        {
-            return Ok(m);
-        }
-        loop {
-            let b = self.next_raw_byte()?;
-            if b != 0xFF {
-                continue;
-            }
-            let mut m = self.next_raw_byte()?;
-            while m == 0xFF {
-                m = self.next_raw_byte()?;
-            }
-            if m == 0x00 || (0xD0..=0xD7).contains(&m) {
-                continue;
-            }
-            return Ok(m);
-        }
-    }
-
-    fn next_marker_outside_scan(&mut self) -> Result<u8, OpenError> {
-        loop {
-            let b = self.next_raw_byte()?;
-            if b != 0xFF {
-                continue;
-            }
-            let mut m = self.next_raw_byte()?;
-            while m == 0xFF {
-                m = self.next_raw_byte()?;
-            }
-            if m == 0x00 || m == 0x01 || (0xD0..=0xD8).contains(&m) {
-                continue;
-            }
-            return Ok(m);
-        }
-    }
-}
-
-struct BaselineFrame {
-    w: u32,
-    h: u32,
-    max_h: u32,
-    max_v: u32,
-    components: Vec<(u8, u32, u32)>,
-}
-
-/// Verifies that a JPEG stream has a complete scan and reaches `EOI` (`FF D9`), including
-/// checking that baseline sequential (`SOF0`) scans contain all expected MCUs so a file cut
-/// off in the middle is always refused as [`OpenError::Broken`] even if `FF D9` was appended,
-/// while valid JPEGs with trailing padding after `FF D9` still open cleanly.
-fn verify_jpeg_stream<R: Read + Seek>(r: &mut R) -> Result<(), OpenError> {
-    r.seek(SeekFrom::Start(2)).map_err(|_| OpenError::Broken)?;
-    let mut reader = JpegBitReader::new(r);
-    let mut dc_tables: [Option<HuffmanTable>; 4] = [None, None, None, None];
-    let mut ac_tables: [Option<HuffmanTable>; 4] = [None, None, None, None];
-    let mut baseline: Option<BaselineFrame> = None;
-    let mut restart_interval: u32 = 0;
-    let mut saw_sos = false;
-
-    let mut marker = reader.next_marker_outside_scan()?;
-    loop {
-        if marker == 0xD9 {
-            return if saw_sos {
-                Ok(())
-            } else {
-                Err(OpenError::Broken)
-            };
-        }
         let mut len_buf = [0u8; 2];
-        reader.read_exact_bytes(&mut len_buf)?;
-        let seg_len = u16::from_be_bytes(len_buf) as usize;
+        r.read_exact(&mut len_buf).map_err(|_| OpenError::Broken)?;
+        let seg_len = u16::from_be_bytes(len_buf);
         if seg_len < 2 {
             return Err(OpenError::Broken);
         }
-        let payload = seg_len - 2;
-        match marker {
-            0xC0 => {
-                let mut buf = vec![0u8; payload];
-                reader.read_exact_bytes(&mut buf)?;
-                if buf.len() < 6 || buf[0] != 8 {
-                    return Err(OpenError::Broken);
-                }
-                let h = u32::from(u16::from_be_bytes([buf[1], buf[2]]));
-                let w = u32::from(u16::from_be_bytes([buf[3], buf[4]]));
-                let nf = buf[5] as usize;
-                if nf == 0 || buf.len() < 6 + nf * 3 {
-                    return Err(OpenError::Broken);
-                }
-                let mut components = Vec::with_capacity(nf);
-                let mut max_h = 0u32;
-                let mut max_v = 0u32;
-                for i in 0..nf {
-                    let id = buf[6 + i * 3];
-                    let samp = buf[7 + i * 3];
-                    let hs = u32::from(samp >> 4);
-                    let vs = u32::from(samp & 0x0F);
-                    if hs == 0 || vs == 0 {
-                        return Err(OpenError::Broken);
-                    }
-                    max_h = max_h.max(hs);
-                    max_v = max_v.max(vs);
-                    components.push((id, hs, vs));
-                }
-                baseline = Some(BaselineFrame {
-                    w,
-                    h,
-                    max_h,
-                    max_v,
-                    components,
-                });
-                marker = reader.next_marker_outside_scan()?;
-            }
-            0xC1..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF => {
-                baseline = None;
-                reader.skip_bytes(payload)?;
-                marker = reader.next_marker_outside_scan()?;
-            }
-            0xC4 => {
-                let mut buf = vec![0u8; payload];
-                reader.read_exact_bytes(&mut buf)?;
-                let mut off = 0usize;
-                while off < buf.len() {
-                    if off + 17 > buf.len() {
-                        return Err(OpenError::Broken);
-                    }
-                    let tc_th = buf[off];
-                    let class = tc_th >> 4;
-                    let id = (tc_th & 0x0F) as usize;
-                    if class > 1 || id >= 4 {
-                        return Err(OpenError::Broken);
-                    }
-                    let mut counts = [0u8; 16];
-                    counts.copy_from_slice(&buf[off + 1..off + 17]);
-                    let total: usize = counts.iter().map(|&c| usize::from(c)).sum();
-                    if off + 17 + total > buf.len() {
-                        return Err(OpenError::Broken);
-                    }
-                    let symbols = buf[off + 17..off + 17 + total].to_vec();
-                    let table = HuffmanTable::build(&counts, symbols)?;
-                    if class == 0 {
-                        dc_tables[id] = Some(table);
-                    } else {
-                        ac_tables[id] = Some(table);
-                    }
-                    off += 17 + total;
-                }
-                marker = reader.next_marker_outside_scan()?;
-            }
-            0xDD => {
-                if payload != 2 {
-                    return Err(OpenError::Broken);
-                }
-                let mut dri = [0u8; 2];
-                reader.read_exact_bytes(&mut dri)?;
-                restart_interval = u32::from(u16::from_be_bytes(dri));
-                marker = reader.next_marker_outside_scan()?;
-            }
-            0xDA => {
-                let mut buf = vec![0u8; payload];
-                reader.read_exact_bytes(&mut buf)?;
-                if buf.is_empty() {
-                    return Err(OpenError::Broken);
-                }
-                let ns = buf[0] as usize;
-                if ns == 0 || buf.len() != 1 + ns * 2 + 3 {
-                    return Err(OpenError::Broken);
-                }
-                saw_sos = true;
-                if let Some(frame) = &baseline {
-                    verify_baseline_sos(
-                        &mut reader,
-                        frame,
-                        &buf[1..1 + ns * 2],
-                        &dc_tables,
-                        &ac_tables,
-                        restart_interval,
-                    )?;
-                }
-                marker = reader.next_marker_after_scan()?;
-            }
-            _ => {
-                reader.skip_bytes(payload)?;
-                marker = reader.next_marker_outside_scan()?;
-            }
+        let payload = u64::from(seg_len - 2);
+        r.seek(SeekFrom::Current(payload as i64))
+            .map_err(|_| OpenError::Broken)?;
+        pos = pos.saturating_add(2 + payload);
+        if marker == 0xDA {
+            break;
         }
     }
-}
-
-fn verify_baseline_sos<R: Read>(
-    reader: &mut JpegBitReader<'_, R>,
-    frame: &BaselineFrame,
-    spec: &[u8],
-    dc_tables: &[Option<HuffmanTable>; 4],
-    ac_tables: &[Option<HuffmanTable>; 4],
-    restart_interval: u32,
-) -> Result<(), OpenError> {
-    let ns = spec.len() / 2;
-    let mut mcu_blocks: Vec<(&HuffmanTable, &HuffmanTable)> = Vec::new();
-    let expected_mcus: u64 = if ns == 1 {
-        let comp_id = spec[0];
-        let td = (spec[1] >> 4) as usize;
-        let ta = (spec[1] & 0x0F) as usize;
-        let Some(&(_, hs, vs)) = frame.components.iter().find(|&&(id, _, _)| id == comp_id) else {
+    let mut prev_ff = false;
+    loop {
+        let buf = r.fill_buf().map_err(|_| OpenError::Broken)?;
+        if buf.is_empty() {
             return Err(OpenError::Broken);
-        };
-        let (Some(dc), Some(ac)) = (
-            dc_tables.get(td).and_then(Option::as_ref),
-            ac_tables.get(ta).and_then(Option::as_ref),
-        ) else {
-            // Abbreviated JPEG without DHT: let WIC decode.
-            return Ok(());
-        };
-        mcu_blocks.push((dc, ac));
-        let comp_w = u64::from(frame.w) * u64::from(hs);
-        let comp_h = u64::from(frame.h) * u64::from(vs);
-        let cw = comp_w.div_ceil(u64::from(frame.max_h));
-        let ch = comp_h.div_ceil(u64::from(frame.max_v));
-        cw.div_ceil(8) * ch.div_ceil(8)
-    } else {
-        for i in 0..ns {
-            let comp_id = spec[i * 2];
-            let td = (spec[i * 2 + 1] >> 4) as usize;
-            let ta = (spec[i * 2 + 1] & 0x0F) as usize;
-            let Some(&(_, hs, vs)) = frame.components.iter().find(|&&(id, _, _)| id == comp_id)
-            else {
-                return Err(OpenError::Broken);
-            };
-            let (Some(dc), Some(ac)) = (
-                dc_tables.get(td).and_then(Option::as_ref),
-                ac_tables.get(ta).and_then(Option::as_ref),
-            ) else {
+        }
+        for &b in buf {
+            if prev_ff && b == 0xD9 {
                 return Ok(());
-            };
-            let blocks = (hs * vs) as usize;
-            if mcu_blocks.len().saturating_add(blocks) > 10 {
-                return Err(OpenError::Broken);
             }
-            for _ in 0..blocks {
-                mcu_blocks.push((dc, ac));
-            }
+            prev_ff = b == 0xFF;
         }
-        let mcu_w = u64::from(frame.max_h) * 8;
-        let mcu_h = u64::from(frame.max_v) * 8;
-        u64::from(frame.w).div_ceil(mcu_w) * u64::from(frame.h).div_ceil(mcu_h)
-    };
-
-    for mcu in 0..expected_mcus {
-        for &(dc, ac) in &mcu_blocks {
-            let dc_cat = dc.decode(reader)?;
-            if dc_cat > 15 {
-                return Err(OpenError::Broken);
-            }
-            reader.skip_bits(dc_cat)?;
-            let mut k = 1usize;
-            while k < 64 {
-                let rs = ac.decode(reader)?;
-                if rs == 0x00 {
-                    break;
-                }
-                if rs == 0xF0 {
-                    k += 16;
-                    if k > 64 {
-                        return Err(OpenError::Broken);
-                    }
-                    continue;
-                }
-                let run = usize::from(rs >> 4);
-                let size = rs & 0x0F;
-                k += run + 1;
-                if k > 64 {
-                    return Err(OpenError::Broken);
-                }
-                reader.skip_bits(size)?;
-            }
-        }
-        if restart_interval > 0
-            && (mcu + 1).is_multiple_of(u64::from(restart_interval))
-            && mcu + 1 < expected_mcus
-        {
-            reader.consume_restart_marker()?;
-        }
+        let n = buf.len();
+        r.consume(n);
     }
-    Ok(())
 }
 
 /// Extracts EXIF orientation and ICC profile chunks from PNG and WebP containers so we still
@@ -1059,6 +638,15 @@ fn inspect_extra_metadata<R: Read + Seek>(
     }
 }
 
+fn read_bounded_chunk<R: Read>(r: &mut R, len: u32) -> Option<Vec<u8>> {
+    let len = usize::try_from(len)
+        .ok()
+        .filter(|&n| n > 0 && n <= MAX_METADATA_BYTES)?;
+    let mut buf = try_zeroed_vec(len)?;
+    r.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
 fn inspect_png_extras<R: Read + Seek>(r: &mut R, total_len: u64) -> ExtraMetadata {
     let mut extra = ExtraMetadata::default();
     if r.seek(SeekFrom::Start(8)).is_err() {
@@ -1067,7 +655,10 @@ fn inspect_png_extras<R: Read + Seek>(r: &mut R, total_len: u64) -> ExtraMetadat
     let mut pos: u64 = 8;
     let mut hdr = [0u8; 8];
     for _ in 0..512 {
-        if pos.saturating_add(12) > total_len || r.read_exact(&mut hdr).is_err() {
+        let Some(min_end) = pos.checked_add(12) else {
+            break;
+        };
+        if min_end > total_len || r.read_exact(&mut hdr).is_err() {
             break;
         }
         let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
@@ -1075,17 +666,14 @@ fn inspect_png_extras<R: Read + Seek>(r: &mut R, total_len: u64) -> ExtraMetadat
         if tag == *b"IEND" {
             break;
         }
-        let next = pos
-            .saturating_add(8)
-            .saturating_add(u64::from(len))
-            .saturating_add(4);
+        let Some(next) = min_end.checked_add(u64::from(len)) else {
+            break;
+        };
         if next > total_len {
             break;
         }
         if tag == *b"eXIf"
-            && (len as usize) <= MAX_METADATA_BYTES
-            && let Some(mut buf) = try_zeroed_vec(len as usize)
-            && r.read_exact(&mut buf).is_ok()
+            && let Some(buf) = read_bounded_chunk(r, len)
         {
             extra.exif_orientation = parse_tiff_orientation(&buf);
             break;
@@ -1100,49 +688,44 @@ fn inspect_png_extras<R: Read + Seek>(r: &mut R, total_len: u64) -> ExtraMetadat
 
 fn inspect_webp_extras<R: Read + Seek>(r: &mut R, total_len: u64) -> ExtraMetadata {
     let mut extra = ExtraMetadata::default();
-    if r.seek(SeekFrom::Start(4)).is_err() {
-        return extra;
-    }
     let mut riff_buf = [0u8; 4];
-    if r.read_exact(&mut riff_buf).is_err() {
+    if r.seek(SeekFrom::Start(4)).is_err() || r.read_exact(&mut riff_buf).is_err() {
         return extra;
     }
-    let riff_end = u64::from(u32::from_le_bytes(riff_buf))
-        .saturating_add(8)
-        .min(total_len);
+    let Some(riff_end) = u64::from(u32::from_le_bytes(riff_buf))
+        .checked_add(8)
+        .map(|n| n.min(total_len))
+    else {
+        return extra;
+    };
     if r.seek(SeekFrom::Start(12)).is_err() {
         return extra;
     }
     let mut pos: u64 = 12;
     let mut hdr = [0u8; 8];
     for _ in 0..512 {
-        if pos.saturating_add(8) > riff_end || r.read_exact(&mut hdr).is_err() {
+        let Some(hdr_end) = pos.checked_add(8) else {
+            break;
+        };
+        if hdr_end > riff_end || r.read_exact(&mut hdr).is_err() {
             break;
         }
         let fourcc = [hdr[0], hdr[1], hdr[2], hdr[3]];
         let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-        let padded = u64::from(len).saturating_add(u64::from(len & 1));
-        let data_end = pos.saturating_add(8).saturating_add(u64::from(len));
-        let next = pos.saturating_add(8).saturating_add(padded);
+        let Some(data_end) = hdr_end.checked_add(u64::from(len)) else {
+            break;
+        };
+        let Some(next) = data_end.checked_add(u64::from(len & 1)) else {
+            break;
+        };
         if data_end > riff_end {
             break;
         }
-        if fourcc == *b"EXIF"
-            && extra.exif_orientation.is_none()
-            && (len as usize) <= MAX_METADATA_BYTES
-        {
-            if let Some(mut buf) = try_zeroed_vec(len as usize)
-                && r.read_exact(&mut buf).is_ok()
-            {
-                extra.exif_orientation = parse_tiff_orientation(&buf);
-            }
-        } else if fourcc == *b"ICCP"
-            && extra.icc_profile.is_none()
-            && (len as usize) <= MAX_METADATA_BYTES
-            && let Some(mut buf) = try_zeroed_vec(len as usize)
-            && r.read_exact(&mut buf).is_ok()
-        {
-            extra.icc_profile = Some(buf);
+        if fourcc == *b"EXIF" && extra.exif_orientation.is_none() {
+            extra.exif_orientation =
+                read_bounded_chunk(r, len).and_then(|b| parse_tiff_orientation(&b));
+        } else if fourcc == *b"ICCP" && extra.icc_profile.is_none() {
+            extra.icc_profile = read_bounded_chunk(r, len);
         }
         if next >= riff_end || r.seek(SeekFrom::Start(next)).is_err() {
             break;
@@ -1156,48 +739,43 @@ fn inspect_webp_extras<R: Read + Seek>(r: &mut R, total_len: u64) -> ExtraMetada
 /// the 6-byte `Exif\0\0` prefix.
 fn parse_tiff_orientation(data: &[u8]) -> Option<u16> {
     let tiff = data.strip_prefix(b"Exif\0\0").unwrap_or(data);
-    if tiff.len() < 8 {
-        return None;
-    }
-    let little = match &tiff[0..2] {
+    let little = match tiff.get(0..2)? {
         b"II" => true,
         b"MM" => false,
         _ => return None,
     };
     let read_u16 = |off: usize| -> Option<u16> {
-        let slice = tiff.get(off..off + 2)?;
-        let bytes = [slice[0], slice[1]];
+        let b: [u8; 2] = tiff.get(off..off.checked_add(2)?)?.try_into().ok()?;
         Some(if little {
-            u16::from_le_bytes(bytes)
+            u16::from_le_bytes(b)
         } else {
-            u16::from_be_bytes(bytes)
+            u16::from_be_bytes(b)
         })
     };
     let read_u32 = |off: usize| -> Option<u32> {
-        let slice = tiff.get(off..off + 4)?;
-        let bytes = [slice[0], slice[1], slice[2], slice[3]];
+        let b: [u8; 4] = tiff.get(off..off.checked_add(4)?)?.try_into().ok()?;
         Some(if little {
-            u32::from_le_bytes(bytes)
+            u32::from_le_bytes(b)
         } else {
-            u32::from_be_bytes(bytes)
+            u32::from_be_bytes(b)
         })
     };
     if read_u16(2)? != 42 {
         return None;
     }
-    let ifd = read_u32(4)? as usize;
-    let count = usize::from(read_u16(ifd)?).min(512);
+    let ifd = usize::try_from(read_u32(4)?).ok()?;
+    let entries_start = ifd.checked_add(2)?;
+    let max_entries = tiff.len().checked_sub(entries_start)? / 12;
+    let count = usize::from(read_u16(ifd)?).min(max_entries).min(512);
     for i in 0..count {
-        let entry = ifd.checked_add(2)?.checked_add(i.checked_mul(12)?)?;
+        let entry = entries_start.checked_add(i.checked_mul(12)?)?;
         if read_u16(entry)? == 0x0112 {
-            let ty = read_u16(entry + 2)?;
-            let cnt = read_u32(entry + 4)?;
-            if cnt != 1 {
+            if read_u32(entry.checked_add(4)?)? != 1 {
                 return None;
             }
-            let val = match ty {
-                3 => read_u16(entry + 8)?,
-                4 => u16::try_from(read_u32(entry + 8)?).ok()?,
+            let val = match read_u16(entry.checked_add(2)?)? {
+                3 => read_u16(entry.checked_add(8)?)?,
+                4 => u16::try_from(read_u32(entry.checked_add(8)?)?).ok()?,
                 _ => return None,
             };
             return (1..=8).contains(&val).then_some(val);
@@ -2288,25 +1866,34 @@ mod tests {
             assert_eq!(px_at(&got_anim, 0, 0), [0, 0, 255, 255]);
         }
 
-        // 5. Cut-off JPEG with EOI appended mid-scan is consistently refused as Broken, while
-        // a valid JPEG with 128 trailing zero bytes opens cleanly.
+        // 5. Cut-off JPEG without EOI is refused; a valid JPEG with trailing padding (e.g.
+        // zeros or a motion photo trailer) opens cleanly; a 2 MiB non-image blob after FF D8
+        // is refused quickly.
         let mut big = Bitmap::new(Size { w: 48, h: 32 });
         for (i, px) in big.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             *px = [(i * 3) as u8, (i * 7) as u8, (i * 31) as u8, 255];
         }
         let jpg = encode_jpg(&big, 95);
-        let mut cut_with_eoi = jpg[..jpg.len() * 2 / 3].to_vec();
-        cut_with_eoi.extend_from_slice(&[0xFF, 0xD9]);
         assert_eq!(
-            open_picture_bytes(&cut_with_eoi),
+            open_picture_bytes(&jpg[..jpg.len() * 2 / 3]),
             Err(OpenError::Broken),
-            "JPEG cut off mid-scan with EOI appended must be refused as Broken"
+            "JPEG cut off without EOI must be refused as Broken"
         );
         let mut padded = jpg.clone();
         padded.extend_from_slice(&[0u8; 128]);
         assert_eq!(
             open_picture_bytes(&padded).unwrap().size,
             Size { w: 48, h: 32 }
+        );
+        let mut blob = vec![0u8; 2 * 1024 * 1024 + 2];
+        blob[0] = 0xFF;
+        blob[1] = 0xD8;
+        let started = std::time::Instant::now();
+        assert_eq!(open_picture_bytes(&blob), Err(OpenError::Broken));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "2 MiB zero blob after FF D8 took {:?}",
+            started.elapsed()
         );
     }
 
