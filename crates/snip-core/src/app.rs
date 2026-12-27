@@ -1049,7 +1049,7 @@ fn with_window_watch(f: impl FnOnce(&Watch)) {
     });
 }
 
-/// The overlay noticed a device loss before the other windows could follow it.
+/// A window noticed a device loss before the other windows could follow it.
 pub(crate) fn rebuilding_device() {
     with_window_watch(|watch| watch.working(Work::DEVICE));
 }
@@ -1234,10 +1234,6 @@ impl UnderWay {
 pub(crate) struct CountedSave(Arc<UnderWay>);
 
 impl CountedSave {
-    fn pending() -> bool {
-        SAVES.with(|s| s.count.try_lock().map_or(true, |n| *n != 0))
-    }
-
     /// On the UI thread, before the save's thread starts.
     pub(crate) fn new() -> CountedSave {
         let saves = SAVES.with(Arc::clone);
@@ -2747,7 +2743,7 @@ impl App {
         let mailbox = Mailbox {
             tx,
             hwnd: hwnd.0 as isize,
-            watch: Watch::start(hwnd),
+            watch: Watch::default(),
         };
 
         let session = session_name();
@@ -3051,6 +3047,9 @@ impl App {
         }
         // After the notices above: a lock from here on stops the recording found.
         app.recorder.ask();
+        // A slow graphics warm-up is not a hung capture. Arm every mailbox clone
+        // together before announcing that Core can take the first command.
+        app.mailbox.watch.start(hwnd);
         // SAFETY: our own window, on this thread; the title is a static string.
         let _ = unsafe { SetWindowTextW(app.hwnd, READY_TITLE) };
         if !app.first_run_done && first_run_page {
@@ -3582,7 +3581,7 @@ impl App {
 
     /// Acts on a command line forwarded by a later launch, or given to this one.
     pub fn on_command(&mut self, command: Command) {
-        self.mailbox.watch.working(Work::REQUEST);
+        self.watch_work(Work::REQUEST);
         match command {
             // Started again while first run isn't done: the Welcome page comes back, so
             // Facet never waits silently for it.
@@ -3738,7 +3737,7 @@ impl App {
         let mut msg = MSG::default();
         let mut waits = Vec::new();
         while !self.quit {
-            self.mailbox.watch.working(Work::FRAME);
+            self.watch_work(Work::FRAME);
             self.woken = false;
             self.poll_reading(false);
             self.poll_pin_flattens();
@@ -3821,9 +3820,7 @@ impl App {
                 }
                 continue;
             }
-            self.mailbox
-                .watch
-                .waiting(self.window_open() || self.pins.count() > self.pins.hidden_count());
+            self.watch_work(Work::IDLE);
             let waiting = crate::turn_watch::wait_begins();
             // SAFETY: `msg` is a live local; the loop ends on WM_QUIT (0) or an error (-1).
             let got = unsafe { GetMessageW(&mut msg, None, 0, 0) };
@@ -4296,23 +4293,26 @@ impl App {
         SETTINGS_FLUSH.set(None);
     }
 
-    fn dispatch_message(&mut self, msg: &MSG) {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            WM_CLOSE, WM_KEYDOWN, WM_LBUTTONUP, WM_SYSCOMMAND, WM_SYSKEYDOWN,
-        };
-        // Closing or saving over an older drawing can join its outstanding save.
-        let settling = !self.editors.is_empty()
-            && matches!(
-                msg.message,
-                WM_CLOSE | WM_SYSCOMMAND | WM_KEYDOWN | WM_SYSKEYDOWN | WM_LBUTTONUP
-            )
-            && CountedSave::pending()
-            && self.editors.iter().any(|e| e.hwnd() == msg.hwnd.0 as isize);
-        self.mailbox.watch.working(if settling {
-            Work::PICTURE
+    /// Only a capture needs watching between messages. A blocked overlay should
+    /// clear quickly, unless restarting could discard an editor's work or a pin.
+    fn watch_work(&self, mut work: Work) {
+        let capture = self.capture_open();
+        if work == Work::IDLE && capture {
+            work = Work::CAPTURE;
+        }
+        let protect_editor = if capture {
+            self.editors.iter().any(Editor::blocks_update)
         } else {
-            Work::MESSAGE
-        });
+            !self.editors.is_empty()
+        };
+        if self.pins.count() != 0 || protect_editor {
+            work = work.with_picture();
+        }
+        self.mailbox.watch.working(work);
+    }
+
+    fn dispatch_message(&mut self, msg: &MSG) {
+        self.watch_work(Work::MESSAGE);
         let ours = msg.hwnd == self.hwnd;
         let wake = ours && msg.message == WM_SNIP_WAKE;
         self.woken |= wake;
@@ -4359,12 +4359,12 @@ impl App {
                 return;
             }
             if let Some((result, source)) = self.overlay.as_mut().and_then(Overlay::take_delivery) {
-                self.mailbox.watch.working(Work::CAPTURE);
+                self.watch_work(Work::CAPTURE);
                 self.sync_key_routing();
                 self.finish_capture(result, source);
                 continue;
             }
-            self.mailbox.watch.draining();
+            self.watch_work(Work::DRAIN);
             match self.events.try_recv() {
                 Ok(event) => self.handle_event(event),
                 Err(_) => break,
@@ -4400,26 +4400,13 @@ impl App {
         }
     }
 
-    /// The windows on this thread, apart from pins. A recording alone runs in
-    /// the video helper and needs no timed wake in Core.
-    fn window_open(&self) -> bool {
+    /// Whether a window that draws with the renderer is open, or a capture or recording is
+    /// under way ([`IdleTrim::on_turn`]).
+    fn renderer_in_use(&self) -> bool {
         #[cfg(feature = "scrolling")]
         if self.scroll.is_some() {
             return true;
         }
-        self.overlay
-            .as_ref()
-            .is_some_and(|o| o.is_open() || o.is_fading())
-            || !self.editors.is_empty()
-            || self.preview.as_ref().is_some_and(Preview::is_open)
-            || self.toast.as_ref().is_some_and(Toast::is_open)
-            || self.tray_menu.as_ref().is_some_and(TrayMenuWindow::is_open)
-            || self.pin_menu.as_ref().is_some_and(|m| m.1.is_open())
-    }
-
-    /// Whether a window that draws with the renderer is open, or a capture or recording is
-    /// under way ([`IdleTrim::on_turn`]).
-    fn renderer_in_use(&self) -> bool {
         // The overlay covers its lens; `reading`, the stage and `waiting` cover a picture
         // read back from the renderer's device and its copy, before the toast and card show.
         self.delay_pending
@@ -4428,7 +4415,15 @@ impl App {
             || self.stage.holds_windows()
             || self.waiting.toast.is_some()
             || self.waiting.card
-            || self.window_open()
+            || self
+                .overlay
+                .as_ref()
+                .is_some_and(|o| o.is_open() || o.is_fading())
+            || !self.editors.is_empty()
+            || self.preview.as_ref().is_some_and(Preview::is_open)
+            || self.toast.as_ref().is_some_and(Toast::is_open)
+            || self.tray_menu.as_ref().is_some_and(TrayMenuWindow::is_open)
+            || self.pin_menu.as_ref().is_some_and(|m| m.1.is_open())
             || self.recorder.active()
     }
 
@@ -4703,7 +4698,7 @@ impl App {
             || !self.pin_flattens.is_empty()
             || !self.pin_saves.is_empty()
             || self.pins.count() != 0
-            || CountedSave::pending()
+            || SAVES.with(|s| s.count.try_lock().map_or(true, |n| *n != 0))
             || self.unsaved_round.is_some()
             || self.editors.iter().any(Editor::blocks_update)
     }
@@ -5001,7 +4996,7 @@ impl App {
             }
             Event::AskUnsaved => self.ask_unsaved_editors(false),
             Event::Call(f) => {
-                self.mailbox.watch.working(Work::REQUEST);
+                self.watch_work(Work::REQUEST);
                 let _ipc_span = info_span!("ipc").entered();
                 f(self);
             }
@@ -5069,21 +5064,21 @@ impl App {
     /// A capture is under way: the overlay is open or a delayed capture waits. A command
     /// line's capture works while paused; a key's does not (see `on_trigger`).
     fn busy(&self) -> bool {
+        self.delay_pending || self.capture_open()
+    }
+
+    fn capture_open(&self) -> bool {
         #[cfg(feature = "scrolling")]
         if self.scroll_active() {
             return true;
         }
-        self.delay_pending || self.overlay.as_ref().is_some_and(Overlay::is_open)
+        self.overlay.as_ref().is_some_and(Overlay::is_open)
     }
 
     /// A capture holds the keys and the windows: the overlay is open, or a recording runs
     ///. New settings wait for its end ([`App::apply`]).
     fn capture_in_progress(&self) -> bool {
-        #[cfg(feature = "scrolling")]
-        if self.scroll_active() {
-            return true;
-        }
-        self.overlay.as_ref().is_some_and(Overlay::is_open) || self.recorder.active()
+        self.capture_open() || self.recorder.active()
     }
 
     // ---------- Screen recording ----------
@@ -5751,7 +5746,7 @@ impl App {
     }
 
     fn capture_now(&mut self, start: Start, warm: Option<WarmDuplication>) {
-        self.mailbox.watch.working(Work::CAPTURE);
+        self.watch_work(Work::CAPTURE);
         let warm_check = self.warm_fs_check.take();
         if self.busy() {
             let action = match start {
@@ -13355,6 +13350,109 @@ mod tests {
     fn headless_app(dir: &Path) -> App {
         let options = Options::headless(Box::new(Values::default()));
         App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap()
+    }
+
+    #[test]
+    fn an_editor_with_no_save_pending_can_wait_for_a_folder() {
+        let dir = scratch_dir("editor-wait");
+        let mut app = headless_app(&dir);
+        app.editors.push(hidden_editor(true));
+        assert_eq!(SAVES.with(|s| s.wait(Duration::ZERO)), 0);
+        app.mailbox.watch.start_for_test();
+        app.dispatch_message(&MSG {
+            hwnd: HWND(app.editors[0].hwnd() as *mut _),
+            ..MSG::default()
+        });
+        let watch = &app.mailbox.watch;
+        assert!(!watch.would_restart_after(60));
+        assert!(watch.would_restart_after(120));
+        app.watch_work(Work::IDLE);
+        assert!(!watch.would_restart_after(300));
+        watch.requested();
+        assert!(!watch.would_restart_after(60));
+        assert!(watch.would_restart_after(120));
+        for work in [Work::DRAIN, Work::FRAME, Work::REQUEST] {
+            app.watch_work(work);
+            assert!(!watch.would_restart_after(60));
+            assert!(watch.would_restart_after(120));
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_stuck_capture_clears_quickly_unless_it_would_cost_a_picture() {
+        let dir = scratch_dir("capture-wait");
+        let mut app = app_with_hidden_overlay(&dir);
+        let watch = app.mailbox.watch.clone();
+        watch.start_for_test();
+        let overlay = app.overlay.as_mut().unwrap();
+        let (bounds, layout) = single_monitor_layout();
+        let frozen = Frozen::from_pictures(
+            &overlay.device().unwrap(),
+            &layout,
+            &[Bitmap::new(bounds.size())],
+        )
+        .unwrap();
+        overlay
+            .show_with(
+                frozen,
+                Vec::new(),
+                Mode::Rectangle,
+                false,
+                Activation::Unfocused,
+            )
+            .unwrap();
+        app.watch_work(Work::IDLE);
+        assert!(watch.would_restart_after(15));
+
+        app.editors.push(hidden_editor(false));
+        app.watch_work(Work::IDLE);
+        assert!(!watch.would_restart_after(60), "untitled");
+        app.editors[0].file_saved(dir.join("saved.png"));
+        app.watch_work(Work::IDLE);
+        assert!(watch.would_restart_after(15), "saved");
+        app.editors[0].mark_modified_for_tests();
+        app.watch_work(Work::IDLE);
+        assert!(!watch.would_restart_after(60), "edited");
+        assert!(watch.would_restart_after(120));
+
+        app.editors.clear();
+        app.pins = PinManager::new(PinOptions {
+            show: false,
+            animate: Some(false),
+        });
+        app.pins
+            .pin_bitmap(
+                &app.overlay.as_ref().unwrap().renderer(),
+                &filled(100, 100, [0; 4]),
+                Point { x: 0, y: 0 },
+            )
+            .unwrap();
+        app.watch_work(Work::IDLE);
+        assert!(!watch.would_restart_after(60), "pin");
+        assert!(watch.would_restart_after(120));
+        app.overlay.as_mut().unwrap().close_for_tests();
+        app.watch_work(Work::IDLE);
+        assert!(
+            !watch.would_restart_after(300),
+            "a pin alone needs no timer"
+        );
+        app.watch_work(Work::MESSAGE);
+        assert!(!watch.would_restart_after(60));
+        assert!(watch.would_restart_after(120));
+        #[cfg(feature = "scrolling")]
+        {
+            let (running, _heard) = scroll::Running::for_test(bounds);
+            app.scroll = Some(running);
+            app.watch_work(Work::IDLE);
+            assert!(!watch.would_restart_after(60), "scrolling over a pin");
+            app.pins = PinManager::default();
+            app.watch_work(Work::IDLE);
+            assert!(watch.would_restart_after(15), "scrolling alone");
+        }
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

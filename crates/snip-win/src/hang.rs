@@ -2,8 +2,8 @@
 //! a timeout at rest. Only the window thread reports progress. Other threads can arm the
 //! watch for a queued request, but cannot keep an unresponsive Core alive by queuing more.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::thread::{self, Thread};
 use std::time::Duration;
 
@@ -28,8 +28,10 @@ const PROBE_MS: u32 = 200;
 pub struct Work(u64);
 
 impl Work {
-    const IDLE: Self = Self(0);
-    const WINDOW: Self = Self(1);
+    /// About to wait indefinitely, with no capture covering the screen.
+    pub const IDLE: Self = Self(0);
+    /// About to check for queued requests. Clear the pending bit before looking.
+    pub const DRAIN: Self = Self(1);
     /// Dispatching Windows messages.
     pub const MESSAGE: Self = Self(2);
     /// Turning the animation and readback loop.
@@ -42,35 +44,37 @@ impl Work {
     pub const DEVICE: Self = Self(6);
     /// Making an editor's picture or settling its saves.
     pub const PICTURE: Self = Self(7);
-    const STARTING: Self = Self(8);
+
+    /// Give an editor or pin time to finish a save, folder lookup or graphics reset.
+    pub fn with_picture(self) -> Self {
+        Self(self.0 | EXTENDED)
+    }
 
     fn reason(self) -> &'static str {
         match self {
             Self::IDLE => "window thread hung before taking a request",
-            Self::WINDOW => "window thread hung with a window open",
             Self::FRAME => "window thread hung updating a frame",
             Self::REQUEST => "window thread hung handling a request",
             Self::CAPTURE => "window thread hung handling a capture",
             Self::DEVICE => "window thread hung rebuilding graphics resources",
             Self::PICTURE => "window thread hung preparing or saving a picture",
-            Self::STARTING => "window thread hung starting Core",
             _ => "window thread hung handling a window message",
         }
     }
 
     fn limit(self) -> Duration {
-        match self {
-            // A tall image or a device rebuild can take several normal limits. A driver
-            // that never returns must still be recoverable.
-            Self::PICTURE | Self::DEVICE | Self::STARTING => Duration::from_secs(120),
-            _ => LIMIT,
+        if self.0 & EXTENDED != 0 || matches!(self, Self::PICTURE | Self::DEVICE) {
+            Duration::from_secs(120)
+        } else {
+            LIMIT
         }
     }
 }
 
 // One word so reporting progress, going idle and claiming a hang cannot cross. The
 // window thread advances the turn even when the kind of work doesn't change.
-const WORK: u64 = 0x0f;
+const WORK: u64 = 0x07;
+const EXTENDED: u64 = 0x08;
 const PENDING: u64 = 0x10;
 const STOPPED: u64 = 0x20;
 const TURN: u64 = 0x40;
@@ -101,30 +105,50 @@ impl Drop for Observer {
 /// One observer for the window thread. Clones in request senders share its state.
 /// A default watch does nothing, as in tests without Core's crash handlers.
 #[derive(Clone, Default)]
-pub struct Watch(Option<Arc<Observer>>);
+pub struct Watch(Arc<OnceLock<Observer>>);
 
 impl Watch {
-    /// Watches the thread that owns Core's hidden window. Failure to start the
-    /// observer leaves normal crash recovery intact.
-    pub fn start(hwnd: HWND) -> Self {
+    /// Exercise the real mailbox and deadline without starting a thread or ending a process.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn start_for_test(&self) {
+        let _ = self.0.set(Observer {
+            state: Arc::new(AtomicU64::new(Work::MESSAGE.0)),
+            thread: thread::current(),
+        });
+    }
+
+    /// One missed probe per awake second, with no change in Core's state.
+    #[cfg(feature = "test-support")]
+    pub fn would_restart_after(&self, seconds: u64) -> bool {
+        let Some(observer) = self.0.get() else {
+            return false;
+        };
+        let state = observer.state.load(Ordering::Acquire);
+        let mut silence = Silence::default();
+        (0..=seconds).any(|s| silence.hung(state, || Some(Duration::from_secs(s)), || true))
+    }
+
+    /// Arm all existing mailbox clones together, only after Core is ready. The first
+    /// turn covers requests queued during startup, before the loop drains them.
+    pub fn start(&self, hwnd: HWND) {
         if !restart::restarts_on_crash() {
-            return Self::default();
+            return;
         }
-        // Graphics warm-up and initial commands run before the first message wait.
-        let state = Arc::new(AtomicU64::new(Work::STARTING.0));
+        let state = Arc::new(AtomicU64::new(Work::MESSAGE.0));
         let shared = Arc::clone(&state);
         let hwnd = hwnd.0 as isize;
         match thread::Builder::new()
             .name("facet-window-watch".into())
             .spawn(move || observe(&shared, HWND(hwnd as *mut _)))
         {
-            Ok(worker) => Self(Some(Arc::new(Observer {
-                state,
-                thread: worker.thread().clone(),
-            }))),
+            Ok(worker) => {
+                let _ = self.0.set(Observer {
+                    state,
+                    thread: worker.thread().clone(),
+                });
+            }
             Err(error) => {
                 tracing::warn!("window hang detection unavailable: {error}");
-                Self::default()
             }
         }
     }
@@ -132,7 +156,7 @@ impl Watch {
     /// The sender posts a wake after queuing work. This bit remains set across
     /// the window thread's last transition to idle until it checks its mailbox.
     pub fn requested(&self) {
-        if let Some(observer) = &self.0 {
+        if let Some(observer) = self.0.get() {
             let old = observer.state.fetch_or(PENDING, Ordering::AcqRel);
             if old & (WORK | PENDING | STOPPED) == 0 {
                 observer.thread.unpark();
@@ -142,31 +166,10 @@ impl Watch {
 
     /// Reports progress from the window thread.
     pub fn working(&self, work: Work) {
-        self.progress(work, false);
-    }
-
-    /// About to check for queued requests. Clear the bit *before* looking, so a
-    /// request arriving just after the check cannot be lost to a transition to idle.
-    pub fn draining(&self) {
-        self.progress(Work::MESSAGE, true);
-    }
-
-    /// About to wait indefinitely for messages.
-    pub fn waiting(&self, window_open: bool) {
-        self.progress(
-            if window_open {
-                Work::WINDOW
-            } else {
-                Work::IDLE
-            },
-            false,
-        );
-    }
-
-    fn progress(&self, work: Work, draining: bool) {
-        let Some(observer) = &self.0 else {
+        let Some(observer) = self.0.get() else {
             return;
         };
+        let draining = work.0 & WORK == Work::DRAIN.0;
         let mut old = observer.state.load(Ordering::Acquire);
         while old & STOPPED == 0 {
             let pending = if draining { 0 } else { old & PENDING };
@@ -190,7 +193,7 @@ impl Watch {
 
     /// Terminal. The session, an update or a normal quit is committed.
     pub fn stop(&self) {
-        if let Some(observer) = &self.0 {
+        if let Some(observer) = self.0.get() {
             observer.stop();
         }
     }
@@ -254,7 +257,7 @@ impl Silence {
             self.since = now;
             return false;
         }
-        let limit = Work(state & WORK).limit();
+        let limit = Work(state & (WORK | EXTENDED)).limit();
         let elapsed = now - self.since;
         if elapsed < limit - LATE {
             return false;
@@ -307,32 +310,37 @@ mod tests {
     }
 
     #[test]
-    fn only_a_window_or_outstanding_work_needs_a_timed_wait() {
-        let state = Arc::new(AtomicU64::new(0));
-        let watch = Watch(Some(Arc::new(Observer {
-            state: Arc::clone(&state),
-            thread: thread::current(),
-        })));
-        let read = || state.load(Ordering::Acquire);
+    fn only_a_capture_or_outstanding_work_needs_a_timed_wait() {
+        let watch = Watch::default();
+        let sender = watch.clone();
+        let read = || watch.0.get().map_or(0, |o| o.state.load(Ordering::Acquire));
+        sender.requested();
+        watch.working(Work::DEVICE);
         assert!(!watching(read()));
-        watch.waiting(true);
+        watch.start_for_test();
+        assert!(watching(read()));
+        watch.working(Work::CAPTURE);
         assert!(watching(read()));
 
         // A sender on either side of the final idle transition must arm the watch.
         for before in [true, false] {
-            watch.draining();
+            watch.working(Work::DRAIN);
             if before {
-                watch.requested();
+                sender.requested();
             }
-            watch.waiting(false);
+            watch.working(Work::IDLE.with_picture());
             if !before {
                 assert!(!watching(read()));
-                watch.requested();
+                sender.requested();
             }
             assert!(watching(read()));
-            watch.draining();
+            assert_eq!(
+                Work(read() & (WORK | EXTENDED)).limit(),
+                Duration::from_secs(120)
+            );
+            watch.working(Work::DRAIN.with_picture());
             assert!(watching(read()));
-            watch.waiting(false);
+            watch.working(Work::IDLE);
             assert!(!watching(read()));
         }
 
@@ -373,7 +381,12 @@ mod tests {
         }
         assert!(silence.hung(state | TURN | PENDING, at(165), || true));
 
-        for work in [Work::PICTURE, Work::DEVICE] {
+        for work in [
+            Work::PICTURE,
+            Work::DEVICE,
+            Work::MESSAGE.with_picture(),
+            Work::CAPTURE.with_picture(),
+        ] {
             for second in 0..120 {
                 assert!(!silence.hung(work.0, at(second), || true));
             }
