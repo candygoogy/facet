@@ -8,8 +8,8 @@
 //!
 //! Nothing here runs while the switch is off: no thread, no timer, no file is read. On, the
 //! once-a-day look waits for one of Facet's windows to be in front for [`QUIET`], since its
-//! news shows only there: nothing wakes for it, and it never runs at sign-in or under a
-//! capture. While a job runs its state is asked for over the updater's pipe; what shows is
+//! news shows only there. Core must also report that it isn't recording.
+//! While a job runs we ask for its state over the updater's pipe. What shows is
 //! what the updater said, and a job that ends without a word, or stops answering, failed.
 
 use std::io;
@@ -687,7 +687,7 @@ impl Updates {
                     .await;
             let _ = me.update(cx, |m, cx| {
                 m.waiting = None;
-                if due && m.allowed && m.run.is_none() {
+                if due && cx.active_window().is_some() && m.allowed && m.run.is_none() {
                     m.looked = Some(m.helper.now());
                     m.start(Work::Daily, cx);
                 }
