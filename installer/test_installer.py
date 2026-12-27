@@ -1,5 +1,6 @@
 """Safety checks on the installer source. Never launch Setup or the uninstaller."""
 
+import re
 import unittest
 from pathlib import Path
 
@@ -30,6 +31,16 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("DelTree", cleanup)
         for name in ("setup.exe", "offer.json", "state.json", "checked", "pending", "update.lock"):
             self.assertIn(f"DeleteFile(Dir + '\\{name}')", cleanup)
+
+    def test_text_models_are_installed_and_restored_but_never_block_an_update(self):
+        for name in ("text-find.onnx", "text-read.onnx"):
+            self.assertIn(f'Source: "{{#FilesDir}}\\{name}"; DestDir: "{{app}}"', SCRIPT)
+        names = re.findall(r"Originals\[(\d+)\] := '([^']+)';", SCRIPT)
+        self.assertEqual([int(i) for i, _ in names], list(range(len(names))))
+        self.assertIn(f"Originals: array[0..{len(names) - 1}] of String;", SCRIPT)
+        optional = [name for i, name in names if int(i) >= 9]
+        self.assertEqual(optional, ["text-find.onnx", "text-read.onnx"])
+        self.assertEqual(SCRIPT.count("if (I >= 9) and not FileExists("), 2)
 
     def test_unattended_cleanup_and_quit_refusal_are_handled_before_removal(self):
         cleanup = SCRIPT.split("function RunCleanup(", 1)[1].split("\nend;", 1)[0]

@@ -1,6 +1,9 @@
-//! Text recognition with Windows' built-in recogniser (`Windows.Media.Ocr`).
+//! Offline text recognition with PP-OCRv6 for selections and Windows for
+//! large pictures, unsupported scripts and model failures.
 //!
-//! [`recognise`] reads the words of a picture, cutting it into overlapping tiles when it is
+//! A host that dispatches [`worker_main`] at startup can use the bundled
+//! models. Other hosts use the Windows path. [`recognise`] reads the words
+//! of a picture, cutting it into overlapping tiles on Windows when it is
 //! larger than the recogniser takes ([`plan_tiles`], [`merge_tiles`]) and scaling it up
 //! when it is smaller, each tile inside a margin matched to its edge, as the recogniser drops
 //! text touching the edge; a large picture is cut into horizontal bands that several threads
@@ -10,11 +13,13 @@
 
 mod bands;
 mod margin;
+mod model;
 mod pool;
 mod qr;
 mod recognise;
 mod thread;
 mod tiles;
+mod worker;
 
 pub use qr::read_qr;
 #[cfg(feature = "test-support")]
@@ -22,8 +27,9 @@ pub use recognise::recognise_in_bands;
 pub use recognise::{OcrError, error_message, languages, recognise};
 #[cfg(feature = "test-support")]
 pub use thread::calls;
-pub use thread::{Deliver, Done, Job, submit, submit_opaque};
+pub use thread::{Deliver, Done, Job, prepare, submit, submit_opaque};
 pub use tiles::{Tile, merge_tiles, plan_tiles};
+pub use worker::worker_main;
 
 /// A QR code found in a picture.
 #[derive(Debug, Clone, PartialEq, Eq)]

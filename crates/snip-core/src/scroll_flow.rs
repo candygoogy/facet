@@ -4,7 +4,8 @@
 //! feeds the stitcher; this only says what to do next. Time comes in as an `Instant`, so tests
 //! drive it with a fake clock.
 //!
-//! The policy is the stitcher author's (r1222 `scroll-astra.md`, "Policy for a Facet-driven
+//! Fallback for ambiguous frames, growth, pending media and recovery steps:
+//! the policy is the stitcher author's (r1222 `scroll-astra.md`, "Policy for a Facet-driven
 //! trial"): a capture counts only when the report on both sides of it is the same and three
 //! captures 50 ms apart match outside media, at least 250 ms after the last move (150 ms
 //! for verified plain text). Unresolved media get up to 2 s. A part of the page
@@ -207,6 +208,10 @@ enum Wait {
 pub(crate) struct ScrollFlow {
     policy: Policy,
     plain_text: bool,
+    /// This step already added rows verified against the moving picture.
+    rolling: bool,
+    manual: bool,
+    lost_place: bool,
     /// How long the page must have stood still at least ([`Self::set_rest`]).
     rest: Duration,
     phase: Phase,
@@ -251,6 +256,9 @@ impl ScrollFlow {
         ScrollFlow {
             policy,
             plain_text: false,
+            rolling: false,
+            manual: false,
+            lost_place: false,
             rest: Duration::ZERO,
             phase: Phase::Running,
             wait: Wait::Settle,
@@ -273,6 +281,46 @@ impl ScrollFlow {
             pending_since: None,
             unproven: false,
         }
+    }
+
+    /// Start following the user, or resume automatic moves after a fresh
+    /// capture. Never carry a calibration or retry across a takeover.
+    pub(crate) fn manual(&mut self, now: Instant, manual: bool) {
+        if self.manual == manual || self.phase != Phase::Running {
+            return;
+        }
+        self.manual = manual;
+        self.wait = Wait::Settle;
+        self.direction = None;
+        self.unsettled_since = None;
+        self.rolling = false;
+        self.stepped_back = false;
+        self.resized_since_move = false;
+        self.pending_since = None;
+        self.lost = 0;
+        self.gain.0 = Some(now);
+    }
+
+    pub(crate) fn lost_place(&self) -> bool {
+        self.lost_place
+    }
+
+    /// Only a forward step is eligible for joining in flight. A retry or a
+    /// change of layout always gets the full landing and recovery policy.
+    pub(crate) fn following(&self) -> bool {
+        matches!(self.wait, Wait::Move { back: false, .. })
+            && !self.resized_since_move
+            && !self.stepped_back
+            && self.lost == 0
+    }
+
+    /// Keep the wheel command outstanding. A measured strip is progress, not
+    /// evidence of where a notch lands or of where the page ends.
+    pub(crate) fn extended(&mut self, now: Instant, position: f64, offset: usize) {
+        self.rolling = true;
+        self.lost_place = false;
+        self.frontier = Some(position);
+        self.gain = (Some(now), offset);
     }
 
     /// The first move is on its way as wheel messages.
@@ -411,6 +459,30 @@ impl ScrollFlow {
             self.unsettled_since = None;
         }
         match self.phase {
+            Phase::Running if self.manual => {
+                // Scrolling back over the picture never shortens it. Keep
+                // looking at the last certain view, even after a large jump.
+                if let Some(frontier) = self.frontier {
+                    let distance = seen.position - frontier;
+                    if distance < 0.5 {
+                        self.lost_place = false;
+                        if self.pending_since.is_none() || distance < -0.5 {
+                            return Command::Wait(self.policy.capture_gap);
+                        }
+                    } else if distance + 2. > self.policy.clear_height {
+                        self.lost_place = true;
+                        return Command::Wait(self.policy.capture_gap);
+                    }
+                }
+                if (self.frontier.is_none() && seen.stable && !seen.moving)
+                    || settled
+                    || self.settled_enough(now, seen)
+                {
+                    self.wait = Wait::Push;
+                    return Command::Push;
+                }
+                Command::Wait(self.policy.capture_gap)
+            }
             Phase::Running => {
                 let since = *self.gain.0.get_or_insert(now);
                 if now.duration_since(since) >= self.policy.idle_max {
@@ -466,7 +538,20 @@ impl ScrollFlow {
                     if delta.is_sign_positive() != (target > from) && !self.resized_since_move {
                         return self.end(End::Early(Why::UserScrolled));
                     }
-                    if !settled && !self.settled_enough(now, seen) {
+                    // A pixel-confirmed frontier can release the next wheel
+                    // command without waiting for the entire view to go quiet.
+                    // Give a notch its animation time, and never calibrate from
+                    // a torn report, a short step or a frame ahead of its report.
+                    let caught_up = self.rolling
+                        && self.following()
+                        && seen.stable
+                        && !seen.moving
+                        && self.rest.is_zero()
+                        && self
+                            .frontier
+                            .is_some_and(|p| (p - seen.position).abs() < 0.5)
+                        && now.duration_since(sent) >= Duration::from_millis(240);
+                    if !caught_up && !settled && !self.settled_enough(now, seen) {
                         return Command::Wait(self.policy.capture_gap);
                     }
                     // Two rows are the minimum for a vertical detail check.
@@ -609,6 +694,20 @@ impl ScrollFlow {
         let Some(seen) = self.last_seen else {
             return Command::Capture;
         };
+        if self.manual && self.phase == Phase::Running {
+            self.wait = Wait::Settle;
+            match step {
+                Step::Limit => return self.end(End::Limit),
+                Step::Invalid => return self.end(End::Early(Why::Changed)),
+                Step::Accepted(offset) => {
+                    self.extended(now, seen.position, offset);
+                    self.pending_since = pending.then(|| self.pending_since.unwrap_or(now));
+                }
+                Step::Lost => self.lost_place = true,
+                Step::Wait => {}
+            }
+            return Command::Wait(self.policy.capture_gap);
+        }
         let before = self.wait;
         self.wait = Wait::Settle;
         (self.still, self.calm) = (0, 0);
@@ -686,6 +785,7 @@ impl ScrollFlow {
 
     fn send_move(&mut self, now: Instant, from: f64, target: f64, back: bool) -> Command {
         self.unsettled_since = None;
+        self.rolling = false;
         self.direction = Some((target - from).signum());
         self.resized_since_move = false;
         self.wait = Wait::Move {

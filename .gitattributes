@@ -1,2 +1,4 @@
 # Shell scripts keep LF on Windows checkouts too (core.autocrlf), or bash reads the CRs.
 *.sh text eol=lf
+# The text recognition models are checked byte for byte.
+*.onnx binary

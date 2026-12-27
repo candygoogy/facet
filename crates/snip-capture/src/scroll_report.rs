@@ -1,11 +1,12 @@
-//! The scroll report of one part, for the scrolling capture: UI Automation's Scroll pattern
-//! (position and view size) and the bounds of the parts the part shows, with stable identities.
+//! The scroll report of one part. Use UI Automation's Scroll pattern when available.
+//! Otherwise [`PartTracker`] measures signed displacement from visible identities.
 //!
 //! Only `BoundingRectangle`, `ControlType`, `IsOffscreen`, `RuntimeId` and the Scroll pattern's
 //! vertical values are read, in one cross-process call per report (`BuildUpdatedCache` with
 //! `TreeScope_Subtree`); never names or values. Make the reader on a worker thread in COM's
 //! multithreaded apartment and use it only there: a provider can take its full time limit.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use snip_geometry::Rect;
@@ -18,18 +19,23 @@ use windows::Win32::UI::Accessibility::{
     AutomationElementMode_Full, AutomationElementMode_None, CUIAutomation8, IUIAutomation,
     IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationScrollPattern,
     ScrollAmount_NoAmount, TreeScope_Subtree, UIA_BoundingRectanglePropertyId,
-    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_E_ELEMENTNOTAVAILABLE, UIA_E_TIMEOUT,
-    UIA_ImageControlTypeId, UIA_IsControlElementPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_ControlTypePropertyId, UIA_DataGridControlTypeId, UIA_DocumentControlTypeId,
+    UIA_E_ELEMENTNOTAVAILABLE, UIA_E_TIMEOUT, UIA_ImageControlTypeId,
+    UIA_IsControlElementPropertyId, UIA_IsOffscreenPropertyId, UIA_ListControlTypeId,
     UIA_ProcessIdPropertyId, UIA_RuntimeIdPropertyId, UIA_ScrollPatternId,
     UIA_ScrollVerticalScrollPercentPropertyId, UIA_ScrollVerticalViewSizePropertyId,
-    UIA_ScrollVerticallyScrollablePropertyId,
+    UIA_ScrollVerticallyScrollablePropertyId, UIA_TableControlTypeId, UIA_TreeControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowThreadProcessId};
 use windows::core::Interface;
 
 use crate::scroll_areas::{
-    LIST_DEADLINE, NoArea, ScrollArea, cut_to_window, is_there, visible, window_in,
+    LIST_DEADLINE, NoArea, ScrollArea, UNKNOWN_VIEW, browser_window, cut_to_root, cut_to_window,
+    is_there, visible, window_in,
 };
+
+#[cfg(test)]
+mod hidden;
 
 /// The longest one report may take. A slower provider is not offered for scrolling.
 pub const READ_DEADLINE: Duration = Duration::from_millis(250);
@@ -78,9 +84,9 @@ pub struct ScrollReport {
     pub owner: u64,
     /// The scrolled part's bounds on screen, physical pixels.
     pub rect: Rect,
-    /// `VerticalScrollPercent`, 0 to 100.
+    /// `VerticalScrollPercent`, 0 to 100, or -1 without a range.
     pub percent: f64,
-    /// `VerticalViewSize`: the visible share of the content in percent, above 0 and below 100.
+    /// `VerticalViewSize`: above 0 and below 100, or -1 without a range.
     pub view: f64,
     /// The parts that intersect [`Self::rect`], in tree order.
     pub parts: Vec<ReportPart>,
@@ -178,15 +184,193 @@ impl ScrollReport {
     }
 }
 
+/// One observation on a page with no range. Never use an unknown observation
+/// as a zero move or as evidence that the bottom was reached.
+#[derive(Clone, Copy, Debug)]
+pub struct MeasuredPosition {
+    /// Physical pixels down from the first reading. Negative above it.
+    pub position: Option<i64>,
+    /// Midpoint of the read. The provider may have sampled anywhere in the interval.
+    pub at: Instant,
+    /// Width of that interval, including the cached walk.
+    pub took: Duration,
+    /// Number of persistent parts supporting the move, out of `matched`.
+    /// The initial origin has no matches yet.
+    pub agreeing: usize,
+    /// Persistent, comparable identities, including fixed frame elements.
+    pub matched: usize,
+}
+
+impl MeasuredPosition {
+    /// Suggested next start on a separate reader thread. At most 30 Hz, with
+    /// three times the read cost left free between successive queries.
+    pub fn next_read(&self) -> Instant {
+        self.at + (self.took * 4).max(Duration::from_millis(34)) - self.took / 2
+    }
+}
+
+/// One per capture, on the reader's worker. Keep the last certain view through
+/// a jump or a torn report so scrolling back can regain overlap.
+#[derive(Default)]
+pub struct PartTracker {
+    last: Option<ScrollReport>,
+    position: i64,
+    /// Index in the last report and the row's first known content coordinate.
+    anchors: HashMap<u64, (usize, i64)>,
+}
+
+impl PartTracker {
+    /// Read only the picked subtree. The caller can keep sampling while no
+    /// wheel message is in flight. Never call this on a frame or UI thread.
+    pub fn measure(
+        &mut self,
+        reader: &ScrollReader,
+        owner: &ScrollOwner,
+        deadline: Instant,
+    ) -> Result<MeasuredPosition, ReportError> {
+        if !matches!(owner.source, Source::Parts(_)) {
+            return Err(ReportError::NotScrollable);
+        }
+        let start = Instant::now();
+        if start >= deadline {
+            return Err(ReportError::TimedOut);
+        }
+        let report = reader.read(owner, deadline)?;
+        let took = start.elapsed();
+        Ok(MeasuredPosition {
+            at: start + took / 2,
+            took,
+            ..self.observe(report)
+        })
+    }
+
+    /// Geometry for the last accepted reading. No extent or absolute position.
+    pub fn report(&self) -> Option<&ScrollReport> {
+        self.last.as_ref()
+    }
+
+    fn observe(&mut self, report: ScrollReport) -> MeasuredPosition {
+        let mut sample = MeasuredPosition {
+            position: None,
+            at: Instant::now(),
+            took: Duration::ZERO,
+            agreeing: 0,
+            matched: 0,
+        };
+        if report.truncated || report.parts.len() < MIN_ROWS {
+            return sample;
+        }
+        let mut anchors = HashMap::with_capacity(report.parts.len());
+        for (i, p) in report.parts.iter().enumerate() {
+            if anchors.insert(p.id, (i, i64::from(p.rect.top))).is_some() {
+                return sample;
+            }
+        }
+        if let Some(last) = &self.last {
+            if last.owner != report.owner || last.rect != report.rect {
+                return sample;
+            }
+            let mut moves = Vec::new();
+            let mut still = Vec::new();
+            for p in &report.parts {
+                let Some(&(index, origin)) = self.anchors.get(&p.id) else {
+                    continue;
+                };
+                let before = &last.parts[index];
+                let (a, b) = (before.rect, p.rect);
+                if before.control != p.control
+                    || a.left != b.left
+                    || a.right != b.right
+                    || a.height().abs_diff(b.height()) > 1
+                {
+                    continue;
+                }
+                sample.matched += 1;
+                if a.top == b.top {
+                    still.push(b.top);
+                } else {
+                    // Sum no rounded deltas: a 20/21 split followed by its
+                    // inverse must put every surviving row back at the origin.
+                    moves.push((origin - i64::from(b.top), b.top, p.id, origin));
+                }
+            }
+            // With little overlap, a fixed frame is all that may be left in common.
+            if sample.matched * 2 < last.parts.len().min(report.parts.len()) {
+                return sample;
+            }
+            let position = if moves.is_empty() {
+                if sample.matched * 4 < last.parts.len().max(report.parts.len()) * 3
+                    || !separate_rows(still)
+                {
+                    return sample;
+                }
+                sample.agreeing = sample.matched;
+                self.position
+            } else {
+                // Rounding can split the vote over adjacent integer distances.
+                // Reject a second moving group, even when it loses the vote.
+                moves.sort_unstable();
+                if moves.len() * 3 < sample.matched * 2
+                    || moves[0].0.abs_diff(moves[moves.len() - 1].0) > 1
+                    || !separate_rows(moves.iter().map(|m| m.1))
+                {
+                    return sample;
+                }
+                sample.agreeing = moves.len();
+                moves[moves.len() / 2].0
+            };
+            for (_, top) in anchors.values_mut() {
+                *top += position;
+            }
+            if position == self.position {
+                // A pause does not change subpixel rounding evidence.
+                for (id, (_, top)) in &mut anchors {
+                    if let Some(&(index, origin)) = self.anchors.get(id)
+                        && i64::from(last.parts[index].rect.top) + position == *top
+                    {
+                        *top = origin;
+                    }
+                }
+            }
+            for (_, _, id, origin) in moves {
+                if let Some((_, top)) = anchors.get_mut(&id) {
+                    *top = origin;
+                }
+            }
+            self.position = position;
+        } else if !separate_rows(report.parts.iter().map(|part| part.rect.top)) {
+            return sample;
+        }
+        self.anchors = anchors;
+        self.last = Some(report);
+        sample.position = Some(self.position);
+        sample
+    }
+}
+
+fn separate_rows(tops: impl IntoIterator<Item = i32>) -> bool {
+    let mut rows = Vec::with_capacity(MIN_ROWS);
+    for top in tops {
+        if !rows.contains(&top) {
+            rows.push(top);
+            if rows.len() == MIN_ROWS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The scrolled part, with a live reference to its element.
 pub struct ScrollOwner {
     element: IUIAutomationElement,
-    scroll: IUIAutomationScrollPattern,
+    source: Source,
     /// Identity of the part, as in [`ScrollReport::owner`].
     pub id: u64,
     /// Process that shows the part.
     pub pid: u32,
-    /// Client area, on screen, of that process's window under the part's middle at start.
+    /// Client area of the window under the part's middle at start (the top-level
+    /// window for measured lists, whose rows can be child windows themselves).
     /// The part's bounds are cut to the window's live client area (falling back to this):
     /// above 100% Edge reports one more row at the bottom than the page draws, and that row
     /// is its window edge, which never scrolls.
@@ -202,7 +386,19 @@ pub struct ScrollOwner {
     pub(crate) at: usize,
 }
 
+enum Source {
+    Reported(IUIAutomationScrollPattern),
+    Parts(IUIAutomationCacheRequest),
+}
+
 impl ScrollOwner {
+    fn pattern(&self) -> Result<&IUIAutomationScrollPattern, ReportError> {
+        match &self.source {
+            Source::Reported(pattern) => Ok(pattern),
+            Source::Parts(_) => Err(ReportError::NotScrollable),
+        }
+    }
+
     /// What showed of the part when it was found: cut to the window, to the screen and to
     /// every box it lies in. `None` when nothing did.
     pub fn shows(&self) -> Option<Rect> {
@@ -210,9 +406,10 @@ impl ScrollOwner {
     }
 }
 
-/// One box that says it scrolls vertically.
+/// One reported scroll box or a container with enough rows to measure a shift.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Found {
+    pub measured: bool,
     pub id: u64,
     pub pid: u32,
     /// As the program gives it.
@@ -317,43 +514,58 @@ impl ScrollReader {
         }
     }
 
-    /// The boxes of the top-level window `window` that say they scroll vertically, in tree
-    /// order. Empty when it answered and has none.
+    /// Only try measuring when the whole window reported no range. Never mix the
+    /// two sources: a measured child must not take over a reported area.
     pub(crate) fn boxes(&self, window: isize) -> Result<Vec<Found>, NoArea> {
-        Ok(self
-            .boxes_with(window, &self.boxes)?
-            .into_iter()
-            .map(|(found, _)| found)
-            .collect())
+        let mut boxes = self.boxes_with(window, &self.boxes)?;
+        if boxes.is_empty() && !browser_window(window) {
+            boxes = self.containers(window, false)?;
+        }
+        Ok(boxes.into_iter().map(|(found, _)| found).collect())
     }
 
     /// The very area that was listed: same window, same identity, still scrolling. The window
     /// is listed anew for it, so [`ScrollOwner::shows`] says what shows of it now.
     pub fn owner(&self, area: &ScrollArea) -> Result<ScrollOwner, NoArea> {
-        let (boxes, elements): (Vec<Found>, Vec<IUIAutomationElement>) = self
-            .boxes_with(area.window, &self.live_boxes)?
-            .into_iter()
-            .unzip();
+        let mut live = self.boxes_with(area.window, &self.live_boxes)?;
+        if area.needs_measurement() {
+            if !live.is_empty() || browser_window(area.window) {
+                return Err(NoArea::Gone);
+            }
+            live = self.containers(area.window, true)?;
+        }
+        let (boxes, elements): (Vec<Found>, Vec<IUIAutomationElement>) = live.into_iter().unzip();
         let at = boxes
             .iter()
             .position(|found| (found.id, found.pid) == (area.owner, area.pid))
             .ok_or(NoArea::Gone)?;
         let (found, element) = (boxes[at], elements[at].clone());
-        // SAFETY: plain COM call on the thread that made the client.
-        let scroll = unsafe {
-            element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
-        }
-        .map_err(|_| NoArea::Gone)?;
+        let source = if found.measured {
+            Source::Parts(self.part_request().map_err(|_| NoArea::Unavailable)?)
+        } else {
+            Source::Reported(
+                // SAFETY: plain COM call on the thread that made the client.
+                unsafe {
+                    element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                }
+                .map_err(|_| NoArea::Gone)?,
+            )
+        };
         let shows = visible(&boxes, at).unwrap_or(area.rect);
         let middle = snip_geometry::Point {
             x: shows.left + (shows.width() / 2) as i32,
             y: shows.top + (shows.height() / 2) as i32,
         };
-        let hwnd = window_in(HWND(area.window as *mut _), middle);
+        let root = HWND(area.window as *mut _);
+        let hwnd = if found.measured {
+            root
+        } else {
+            window_in(root, middle)
+        };
         let clip = client_rect_of(hwnd, found.pid);
         Ok(ScrollOwner {
             element,
-            scroll,
+            source,
             id: found.id,
             pid: found.pid,
             clip,
@@ -364,11 +576,35 @@ impl ScrollReader {
         })
     }
 
-    fn boxes_with(
+    /// Once the identity is known, only the visible picked subtree matters.
+    fn part_request(&self) -> windows::core::Result<IUIAutomationCacheRequest> {
+        // SAFETY: local COM calls on the reader's thread.
+        unsafe {
+            let request = self.uia.CreateCacheRequest()?;
+            for id in [
+                UIA_BoundingRectanglePropertyId,
+                UIA_RuntimeIdPropertyId,
+                UIA_ControlTypePropertyId,
+                UIA_IsOffscreenPropertyId,
+            ] {
+                request.AddProperty(id)?;
+            }
+            request.SetTreeScope(TreeScope_Subtree)?;
+            request.SetTreeFilter(
+                &self
+                    .uia
+                    .CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())?,
+            )?;
+            request.SetAutomationElementMode(AutomationElementMode_None)?;
+            Ok(request)
+        }
+    }
+
+    fn listing(
         &self,
         window: isize,
         cache: &IUIAutomationCacheRequest,
-    ) -> Result<Vec<(Found, IUIAutomationElement)>, NoArea> {
+    ) -> Result<IUIAutomationElement, NoArea> {
         if !is_there(window) {
             return Err(NoArea::Gone);
         }
@@ -391,7 +627,7 @@ impl ScrollReader {
                 .ElementFromHandleBuildCache(HWND(window as *mut _), cache)
         };
         wait(READ_DEADLINE);
-        let root = root.map_err(|e| {
+        root.map_err(|e| {
             if e.code().0 as u32 == UIA_E_TIMEOUT || began.elapsed() >= LIST_DEADLINE {
                 NoArea::TimedOut
             } else if e.code().0 as u32 == UIA_E_ELEMENTNOTAVAILABLE || !is_there(window) {
@@ -399,7 +635,15 @@ impl ScrollReader {
             } else {
                 NoArea::Unavailable
             }
-        })?;
+        })
+    }
+
+    fn boxes_with(
+        &self,
+        window: isize,
+        cache: &IUIAutomationCacheRequest,
+    ) -> Result<Vec<(Found, IUIAutomationElement)>, NoArea> {
+        let root = self.listing(window, cache)?;
         let mut boxes = Vec::new();
         // The window itself never counts: it is what the search began with.
         let mut stack = vec![(children(&root), None)];
@@ -419,7 +663,7 @@ impl ScrollReader {
                 continue;
             };
             let within = children(&element);
-            let found = cached_box(&element, window, parent);
+            let found = cached_box(&element, window, parent, false);
             let parent = match found {
                 Some(found) => {
                     boxes.push((found, element));
@@ -432,6 +676,99 @@ impl ScrollReader {
         Ok(boxes)
     }
 
+    /// A single cached walk, including non-control wrappers. Only a container
+    /// with distinct visible rows of its own can be picked. A document around
+    /// two lists does not inherit their rows.
+    fn containers(
+        &self,
+        window: isize,
+        live: bool,
+    ) -> Result<Vec<(Found, IUIAutomationElement)>, NoArea> {
+        // SAFETY: the clone and the snapshot are local to the reader's thread.
+        let request = unsafe {
+            let request = self.cache.Clone().map_err(|_| NoArea::Unavailable)?;
+            request
+                .AddProperty(UIA_ProcessIdPropertyId)
+                .map_err(|_| NoArea::Unavailable)?;
+            if live {
+                request
+                    .SetAutomationElementMode(AutomationElementMode_Full)
+                    .map_err(|_| NoArea::Unavailable)?;
+            }
+            request
+        };
+        let root = self.listing(window, &request)?;
+        let mut boxes: Vec<(Found, IUIAutomationElement)> = Vec::new();
+        let mut rows: Vec<Vec<i32>> = Vec::new();
+        let mut stack = vec![(children(&root), None::<usize>)];
+        let mut visits = 0;
+        while let Some((top, parent)) = stack.last_mut() {
+            let mut parent = *parent;
+            let Some((array, next, _)) = top.as_mut().filter(|(_, next, len)| next < len) else {
+                stack.pop();
+                continue;
+            };
+            visits += 1;
+            if visits > MAX_VISITS || boxes.len() >= MAX_BOXES {
+                return Err(NoArea::Unavailable);
+            }
+            let i = *next;
+            *next += 1;
+            // SAFETY: in bounds, cached reads from the snapshot built above.
+            let element = unsafe { array.GetElement(i) }.map_err(|_| NoArea::Unavailable)?;
+            // SAFETY: as above. If a range appeared between listings let the picker retry.
+            if unsafe { cached_f64(&element, UIA_ScrollVerticallyScrollablePropertyId, true) }
+                == Some(1.0)
+            {
+                return Ok(Vec::new());
+            }
+            let within = children(&element);
+            // SAFETY: only cached properties from the same snapshot.
+            let control = unsafe { element.CachedControlType() }.ok();
+            if within.is_some()
+                && control.is_some_and(|c| {
+                    [
+                        UIA_ListControlTypeId,
+                        UIA_TreeControlTypeId,
+                        UIA_DocumentControlTypeId,
+                        UIA_DataGridControlTypeId,
+                        UIA_TableControlTypeId,
+                    ]
+                    .contains(&c)
+                })
+                && let Some(mut found) = cached_box(&element, window, parent, true)
+            {
+                if let Some(p) = parent {
+                    found.shows = found.shows.and_then(|r| r.intersect(&boxes[p].0.shows?));
+                }
+                parent = Some(boxes.len());
+                boxes.push((found, element));
+                rows.push(Vec::new());
+            } else if let Some(p) = parent
+                && rows[p].len() < MIN_ROWS
+                && let Some(clip) = boxes[p].0.shows
+                && let Some(part) = cached_part(&element, clip)
+                && !rows[p].contains(&part.rect.top)
+            {
+                rows[p].push(part.rect.top);
+            }
+            stack.push((within, parent));
+        }
+        // Removing a wrapper keeps both its clipping and the nearest retained ancestor.
+        let mut indices = Vec::new();
+        let mut kept = Vec::new();
+        for ((mut found, element), rows) in boxes.into_iter().zip(rows) {
+            found.parent = found.parent.and_then(|p| indices[p]);
+            if rows.len() == MIN_ROWS {
+                indices.push(Some(kept.len()));
+                kept.push((found, element));
+            } else {
+                indices.push(found.parent);
+            }
+        }
+        Ok(kept)
+    }
+
     /// One report of `owner`, cut off at `deadline` (and at most [`READ_DEADLINE`] from now).
     pub fn read(
         &self,
@@ -439,8 +776,12 @@ impl ScrollReader {
         deadline: Instant,
     ) -> Result<ScrollReport, ReportError> {
         let deadline = deadline.min(Instant::now() + READ_DEADLINE);
+        let cache = match &owner.source {
+            Source::Parts(request) => request,
+            Source::Reported(_) => &self.cache,
+        };
         // SAFETY: plain COM call on the thread that made the client; a closed window fails.
-        let root = unsafe { owner.element.BuildUpdatedCache(&self.cache) }.map_err(|e| {
+        let root = unsafe { owner.element.BuildUpdatedCache(cache) }.map_err(|e| {
             let code = e.code();
             if code == E_ACCESSDENIED || code.0 as u32 == UIA_E_ELEMENTNOTAVAILABLE {
                 ReportError::Gone
@@ -451,17 +792,29 @@ impl ScrollReader {
             }
         })?;
         // SAFETY: cached reads stay in this process, on the same thread.
-        let (rect, scrollable, percent, view) = unsafe {
-            (
-                root.CachedBoundingRectangle()
-                    .map_err(|_| ReportError::Unavailable)?,
-                cached_f64(&root, UIA_ScrollVerticallyScrollablePropertyId, true),
-                cached_f64(&root, UIA_ScrollVerticalScrollPercentPropertyId, false),
-                cached_f64(&root, UIA_ScrollVerticalViewSizePropertyId, false),
-            )
-        };
-        let (Some(1.0), Some(percent), Some(view)) = (scrollable, percent, view) else {
-            return Err(ReportError::NotScrollable);
+        let rect =
+            unsafe { root.CachedBoundingRectangle() }.map_err(|_| ReportError::Unavailable)?;
+        // SAFETY: only cached properties from the request used above.
+        let (percent, view) = unsafe {
+            match owner.source {
+                Source::Parts(_) => {
+                    if cached_runtime_id(&root) != Some(owner.id) {
+                        return Err(ReportError::Gone);
+                    }
+                    (UNKNOWN_VIEW, UNKNOWN_VIEW)
+                }
+                Source::Reported(_) => {
+                    let scrollable =
+                        cached_f64(&root, UIA_ScrollVerticallyScrollablePropertyId, true);
+                    let percent =
+                        cached_f64(&root, UIA_ScrollVerticalScrollPercentPropertyId, false);
+                    let view = cached_f64(&root, UIA_ScrollVerticalViewSizePropertyId, false);
+                    let (Some(1.0), Some(percent), Some(view)) = (scrollable, percent, view) else {
+                        return Err(ReportError::NotScrollable);
+                    };
+                    (percent, view)
+                }
+            }
         };
         let rect = Rect {
             left: rect.left,
@@ -495,12 +848,11 @@ impl ScrollReader {
     /// takes -1 as 0 and throws a page that is scrolled sideways back to its left edge
     /// (seen with Edge 159, r1222).
     pub fn scroll_to(&self, owner: &ScrollOwner, percent: f64) -> Result<(), ReportError> {
+        let scroll = owner.pattern()?;
         // SAFETY: plain COM calls on the thread that made the client.
         unsafe {
-            let sideways = sideways_for(owner.scroll.CurrentHorizontalScrollPercent().ok());
-            owner
-                .scroll
-                .SetScrollPercent(sideways, percent.clamp(0.0, 100.0))
+            let sideways = sideways_for(scroll.CurrentHorizontalScrollPercent().ok());
+            scroll.SetScrollPercent(sideways, percent.clamp(0.0, 100.0))
         }
         .map_err(|_| ReportError::Unavailable)
     }
@@ -514,13 +866,10 @@ impl ScrollReader {
     /// cut short or goes back a little, and the call brings the part's window to the front
     /// (the third look, r1222). Only for a part that nothing else moves.
     pub fn scroll_nothing(&self, owner: &ScrollOwner) -> Result<(), ReportError> {
+        let scroll = owner.pattern()?;
         // SAFETY: plain COM call on the thread that made the client.
-        unsafe {
-            owner
-                .scroll
-                .Scroll(ScrollAmount_NoAmount, ScrollAmount_NoAmount)
-        }
-        .map_err(|_| ReportError::Unavailable)
+        unsafe { scroll.Scroll(ScrollAmount_NoAmount, ScrollAmount_NoAmount) }
+            .map_err(|_| ReportError::Unavailable)
     }
 }
 
@@ -537,6 +886,7 @@ fn cached_box(
     element: &IUIAutomationElement,
     window: isize,
     parent: Option<usize>,
+    measured: bool,
 ) -> Option<Found> {
     // SAFETY: cached reads stay in this process, on the thread that built the cache.
     unsafe {
@@ -549,15 +899,30 @@ fn cached_box(
         };
         let pid = element.CachedProcessId().ok()? as u32;
         Some(Found {
+            measured,
             id: cached_runtime_id(element)?,
             pid,
             rect,
             // A box that lies wholly outside the view comes with its edges swapped.
             shows: (rect.right > rect.left && rect.bottom > rect.top)
-                .then(|| cut_to_window(window, pid, rect))
+                .then(|| {
+                    if measured {
+                        cut_to_root(window, rect)
+                    } else {
+                        cut_to_window(window, pid, rect)
+                    }
+                })
                 .flatten(),
-            percent: cached_f64(element, UIA_ScrollVerticalScrollPercentPropertyId, false)?,
-            view: cached_f64(element, UIA_ScrollVerticalViewSizePropertyId, false)?,
+            percent: if measured {
+                UNKNOWN_VIEW
+            } else {
+                cached_f64(element, UIA_ScrollVerticalScrollPercentPropertyId, false)?
+            },
+            view: if measured {
+                UNKNOWN_VIEW
+            } else {
+                cached_f64(element, UIA_ScrollVerticalViewSizePropertyId, false)?
+            },
             page: element
                 .CachedControlType()
                 .is_ok_and(|t| t == UIA_DocumentControlTypeId),
@@ -591,6 +956,32 @@ pub(crate) fn client_rect_of(hwnd: HWND, pid: u32) -> Option<Rect> {
             bottom: origin.y + r.bottom,
         };
         (rect.width() > 0 && rect.height() > 0).then_some(rect)
+    }
+}
+
+/// A point or a single row of controls cannot establish a vertical move.
+const MIN_ROWS: usize = 3;
+
+fn cached_part(elem: &IUIAutomationElement, clip: Rect) -> Option<ReportPart> {
+    // SAFETY: cached properties on the thread that built the snapshot.
+    unsafe {
+        let r = elem.CachedBoundingRectangle().ok()?;
+        let rect = Rect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        };
+        if rect.is_empty() || rect.intersect(&clip).is_none() {
+            return None;
+        }
+        let control = elem.CachedControlType().map_or(0, |c| c.0);
+        Some(ReportPart {
+            id: cached_runtime_id(elem)?,
+            rect,
+            media: control == UIA_ImageControlTypeId.0,
+            control,
+        })
     }
 }
 
@@ -630,25 +1021,8 @@ fn walk(
         if offscreen {
             continue;
         }
-        // SAFETY: as above.
-        let (rect, control) = unsafe { (elem.CachedBoundingRectangle(), elem.CachedControlType()) };
-        let rect = rect.map_or(Rect::default(), |r| Rect {
-            left: r.left,
-            top: r.top,
-            right: r.right,
-            bottom: r.bottom,
-        });
-        if !rect.is_empty() && rect.intersect(&clip).is_some() {
-            // SAFETY: as above.
-            if let Some(id) = unsafe { cached_runtime_id(&elem) } {
-                let control = control.map_or(0, |c| c.0);
-                parts.push(ReportPart {
-                    id,
-                    rect,
-                    media: control == UIA_ImageControlTypeId.0,
-                    control,
-                });
-            }
+        if let Some(part) = cached_part(&elem, clip) {
+            parts.push(part);
         }
         stack.push(children(&elem));
     }
@@ -870,5 +1244,81 @@ mod tests {
     fn runtime_ids_hash_by_value() {
         assert_eq!(hash_ints(&[42, 7, 9]), hash_ints(&[42, 7, 9]));
         assert_ne!(hash_ints(&[42, 7, 9]), hash_ints(&[42, 9, 7]));
+    }
+
+    fn list(y: i32) -> ScrollReport {
+        let mut r = report(UNKNOWN_VIEW, UNKNOWN_VIEW);
+        r.parts = (0..100)
+            .map(|i| ReportPart {
+                id: i as u64,
+                rect: rect(160, i * 36 - y, 600, i * 36 + 32 - y),
+                media: false,
+                control: 50_020,
+            })
+            .filter(|p| p.rect.intersect(&r.rect).is_some())
+            .collect();
+        for i in 0..4 {
+            r.parts.push(ReportPart {
+                id: 200 + i as u64,
+                rect: rect(100, 250 + i * 100, 150, 305 + i * 100),
+                media: false,
+                control: 50_020,
+            });
+        }
+        r
+    }
+
+    #[test]
+    fn parts_follow_free_motion_in_both_directions_in_any_tree_order() {
+        for stride in [1, 2, 17, 100, 266, 267] {
+            let mut track = PartTracker::default();
+            for step in [0, 1, 2, 3, 2, 1, 0, -1, 0, 1] {
+                let mut r = list(350 + stride * step);
+                if step % 2 != 0 {
+                    r.parts.reverse();
+                }
+                assert_eq!(track.observe(r).position, Some(i64::from(stride * step)));
+            }
+        }
+    }
+
+    #[test]
+    fn competing_moves_and_recycled_rows_do_not_replace_the_last_good_view() {
+        let mut track = PartTracker::default();
+        assert_eq!(track.observe(list(0)).position, Some(0));
+        let mut split = list(80);
+        for p in &mut split.parts[..6] {
+            p.rect = p.rect.translate(0, 40);
+        }
+        assert_eq!(track.observe(split).position, None);
+        let mut duplicate = list(50);
+        duplicate.parts[0].id = duplicate.parts[1].id;
+        assert_eq!(track.observe(duplicate).position, None);
+        let mut cut = list(10);
+        cut.truncated = true;
+        assert_eq!(track.observe(cut).position, None);
+        // Only the four fixed parts survive a jump. Scrolling back restores overlap.
+        assert_eq!(track.observe(list(1300)).position, None);
+        assert_eq!(track.observe(list(150)).position, Some(150));
+        assert_eq!(track.observe(list(150)).position, Some(150));
+    }
+
+    #[test]
+    fn alternating_fractional_rows_return_to_the_same_origin() {
+        let mut track = PartTracker::default();
+        let mut first = list(0);
+        first.parts.truncate(12);
+        let mut half = first.clone();
+        for (i, p) in half.parts.iter_mut().enumerate() {
+            p.rect = p.rect.translate(0, -20 - (i % 2) as i32);
+        }
+        assert_eq!(track.observe(first.clone()).position, Some(0));
+        for _ in 0..10 {
+            assert!(matches!(
+                track.observe(half.clone()).position,
+                Some(20 | 21)
+            ));
+            assert_eq!(track.observe(first.clone()).position, Some(0));
+        }
     }
 }

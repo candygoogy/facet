@@ -83,6 +83,11 @@ pub const LAYOUT_GROUP: u16 = 51_026;
 /// Group like any other.
 pub const ITEM_GROUP: u16 = 52_026;
 
+/// A block of wrapped text in a web dialog. Its layout box is a target in
+/// its own right, even when shorter than the cutoff for generic Groups.
+/// Its Text child remains a separate wheel level.
+const DIALOG_PARAGRAPH: u16 = 53_026;
+
 /// True for UI Automation's Group (`UIA_GroupControlTypeId`) and the web Groups
 /// [`LAYOUT_GROUP`] and [`ITEM_GROUP`].
 pub fn is_group(control: u16) -> bool {
@@ -243,6 +248,9 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
     // covered. In the order of the dialogs, so a later wall has the last word on what an
     // earlier one in a page inside it brought back.
     let mut walls: Vec<(usize, usize, usize, Rect)> = Vec::new();
+    // Parents precede children. Until the first web dialog, no layout
+    // group can be a dialog paragraph.
+    let mut seen_dialog = false;
     for (i, part) in raw.iter().enumerate() {
         let parent_clip = match part.parent {
             None => Clip::root(root_clip),
@@ -285,19 +293,22 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
         if let Some(rect) = vis
             && part.control == 50_032
             && let Some(page) = parent_clip.page
-            && (scale.near(&page, &rect)
+        {
+            seen_dialog = true;
+            if scale.near(&page, &rect)
                 || scale.near(
                     &Rect {
                         right: page.right - scale.scrollbar_px as i32,
                         ..page
                     },
                     &rect,
-                ))
-        {
-            if let Some(old) = walls.iter().position(|w| w.0 == parent_clip.page_start) {
-                walls.remove(old);
+                )
+            {
+                if let Some(old) = walls.iter().position(|w| w.0 == parent_clip.page_start) {
+                    walls.remove(old);
+                }
+                walls.push((parent_clip.page_start, i, out.len(), rect));
             }
-            walls.push((parent_clip.page_start, i, out.len(), rect));
         }
         let control = if item.get(i).copied().unwrap_or(false) && is_group(part.control) {
             ITEM_GROUP
@@ -309,6 +320,15 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
         if let Some(rect) = vis.filter(zone_large_enough) {
             clip.depth = parent_clip.depth.saturating_add(1);
             clip.rect = rect;
+            let control = if seen_dialog
+                && control == LAYOUT_GROUP
+                && clip.page.is_some()
+                && dialog_paragraph(raw, &rects, i, rect, scale)
+            {
+                DIALOG_PARAGRAPH
+            } else {
+                control
+            };
             at_out.push(out.len() as u32);
             out.push(Zone {
                 rect,
@@ -344,6 +364,48 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
     }
     find_layers(raw, &clips, &at_out, &mut out);
     out
+}
+
+/// A short layout block with room for two lines and a single tall label.
+/// Only plain wrappers may separate it from the dialog, so a link or button
+/// still owns its label. The block supplies padding, never a new hit area.
+fn dialog_paragraph(
+    raw: &[RawPart],
+    rects: &[Rect],
+    mut i: usize,
+    rect: Rect,
+    scale: ZoneScale,
+) -> bool {
+    if rect.height() < 2 * scale.default_side_px
+        || rect.height() >= scale.group_side_px
+        || rect.width() < scale.group_side_px
+    {
+        return false;
+    }
+    let Some(text) = raw.get(i + 1) else {
+        return false;
+    };
+    if text.parent != Some(i)
+        || text.control != 50_020
+        || text.skip
+        || raw
+            .get(i + 2)
+            .and_then(|next| next.parent)
+            .is_some_and(|p| p >= i)
+        || !rects[i + 1].intersect(&rect).is_some_and(|r| {
+            r.height() > scale.default_side_px && scale.large_enough(&r) && !scale.near(&rect, &r)
+        })
+    {
+        return false;
+    }
+    while let Some(up) = raw[i].parent.filter(|&p| p < i) {
+        match raw[up].control {
+            50_032 => return true,
+            LAYOUT_GROUP => i = up,
+            _ => break,
+        }
+    }
+    false
 }
 
 /// Makes each empty box over a page a [`ZoneKind::Layer`]: a Group at least nine tenths as
@@ -761,7 +823,11 @@ const CONTROL_TYPES: [&str; 41] = [
 /// The everyday name of UI Automation ControlType `id`; "Area" for one outside
 /// [`CONTROL_TYPES`] (and for Custom).
 fn control_type_name(id: u16) -> &'static str {
-    let id = if is_group(id) { 50_026 } else { id };
+    let id = if is_group(id) || id == DIALOG_PARAGRAPH {
+        50_026
+    } else {
+        id
+    };
     id.checked_sub(50_000)
         .and_then(|i| CONTROL_TYPES.get(usize::from(i)))
         .copied()
@@ -804,9 +870,16 @@ pub struct ZoneTree {
     /// tree retains every candidate at the lowest intersecting scale.
     alternate: Vec<(Vec<Rect>, ZoneTree)>,
     native: Option<Box<NativeHits>>,
+    page: Option<Box<PageHits>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PageHits {
     /// With an empty layer in the tree ([`ZoneKind::Layer`]): the same zones without any, and
     /// the scale that says which level lights.
-    under_layers: Option<Box<(ZoneTree, ZoneScale)>>,
+    under_layers: Option<(ZoneTree, ZoneScale)>,
+    /// A web dialog's own contents, for where placement left only its frame.
+    dialogs: Vec<ZoneTree>,
 }
 
 #[derive(Debug, Clone)]
@@ -930,7 +1003,7 @@ impl ZoneTree {
             near_px: scale.near_px,
             alternate: Vec::new(),
             native: None,
-            under_layers: None,
+            page: None,
         }
     }
 
@@ -964,10 +1037,12 @@ impl ZoneTree {
         // Keep the worker's collected length across filtering. Most zones
         // survive the floor. Bound the reserve for arbitrary iterators.
         let mut input = Vec::with_capacity(inner.size_hint().0.min(4096));
+        let mut has_dialog = false;
         input.extend(
             inner
                 .filter_map(|z| {
                     let rect = z.rect.intersect(&window)?;
+                    has_dialog |= z.control == 50_032;
                     scale.large_enough(&rect).then_some(Zone { rect, ..z })
                 })
                 .enumerate(),
@@ -977,7 +1052,54 @@ impl ZoneTree {
         if input.is_empty() {
             return ZoneTree::bare(root, scale);
         }
-        ZoneTree::placed(root, input, scale)
+        if !has_dialog {
+            return Self::placed(root, input, scale);
+        }
+        let dialogs = Self::dialog_contents(&input, scale);
+        let mut tree = ZoneTree::placed(root, input, scale);
+        if !dialogs.is_empty() {
+            tree.page.get_or_insert_default().dialogs = dialogs;
+        }
+        tree
+    }
+
+    /// A deeper column behind a web dialog may hold its body but miss the frame.
+    /// Keep the dialog's own subtree before placement separates them. Consume the
+    /// whole subtree once, including any nested dialogs.
+    fn dialog_contents(input: &[(usize, Zone)], scale: ZoneScale) -> Vec<ZoneTree> {
+        let mut dialogs = Vec::new();
+        let mut i = 1;
+        while i < input.len() {
+            let (wrapper, dialog) = (&input[i - 1].1, &input[i].1);
+            if dialog.control == 50_032
+                && dialog.kind == ZoneKind::Part
+                && wrapper.control == LAYOUT_GROUP
+                && wrapper.rect == dialog.rect
+                && wrapper.raw_depth < dialog.raw_depth
+            {
+                // A filtered sibling can leave a deeper child next in the input.
+                // Every real descendant was clipped to the dialog.
+                let body: Vec<_> = input[i + 1..]
+                    .iter()
+                    .map(|&(_, z)| z)
+                    .take_while(|z| z.raw_depth > dialog.raw_depth && holds(&dialog.rect, &z.rect))
+                    .enumerate()
+                    .collect();
+                i += body.len();
+                if !body.is_empty() {
+                    dialogs.push(Self::placed(
+                        Zone {
+                            depth: 0,
+                            ..*dialog
+                        },
+                        body,
+                        scale,
+                    ));
+                }
+            }
+            i += 1;
+        }
+        dialogs
     }
 
     /// [`ZoneTree::at_scale`] for the zones left to place, each with its input order.
@@ -985,12 +1107,13 @@ impl ZoneTree {
         let window = root.rect;
         let count = input.len();
         let layer = |z: &Zone| z.kind == ZoneKind::Layer;
-        let under_layers = input.iter().any(|(_, z)| layer(z)).then(|| {
+        let page = input.iter().any(|(_, z)| layer(z)).then(|| {
             let rest = input.iter().map(|(_, z)| *z).filter(|z| !layer(z));
-            Box::new((
-                ZoneTree::placed(root, rest.enumerate().collect(), scale),
-                scale,
-            ))
+            let under = ZoneTree::placed(root, rest.enumerate().collect(), scale);
+            Box::new(PageHits {
+                under_layers: Some((under, scale)),
+                dialogs: Vec::new(),
+            })
         });
         // Larger first, so every parent is placed before its children; among equals, outer
         // kind and shallower source depth come first, then input order. Input orders are
@@ -1200,7 +1323,7 @@ impl ZoneTree {
             near_px: scale.near_px,
             alternate: Vec::new(),
             native: None,
-            under_layers,
+            page,
         }
     }
 
@@ -1303,8 +1426,37 @@ impl ZoneTree {
             }
         }
         out.clear();
+        let Some(page) = &self.page else {
+            return self.walk_into(p, out);
+        };
+        let at = self.page_chain(p, out, page);
+        // Never replace a level already on the wheel. Only extend a chain ending
+        // at the dialog itself, keeping its placed frame and depth.
+        if !page.dialogs.is_empty()
+            && let Some(&frame) = out.last()
+            && frame.control == 50_032
+            && frame.kind == ZoneKind::Part
+            && let Some(dialog) = page
+                .dialogs
+                .iter()
+                .rev()
+                .find(|d| d.window().rect == frame.rect)
+        {
+            let start = out.len() - 1;
+            out.pop();
+            let at = dialog.walk_into(at, out);
+            out[start] = frame;
+            for z in &mut out[start + 1..] {
+                z.depth = z.depth.saturating_add(frame.depth);
+            }
+            return at;
+        }
+        at
+    }
+
+    fn page_chain(&self, p: Point, out: &mut Vec<Zone>, page: &PageHits) -> Point {
         let at = self.walk_into(p, out);
-        let Some((under, scale)) = self.under_layers.as_deref() else {
+        let Some((under, scale)) = &page.under_layers else {
             return at;
         };
         let lit = out.iter().rposition(|z| scale.worth_default(z));
@@ -1329,6 +1481,19 @@ impl ZoneTree {
         if better { under } else { self }.walk_into(p, out)
     }
 
+    /// Reach a paragraph through its label. Its extra padding must not steal
+    /// a gap that previously led to the next row.
+    fn hit_rect(&self, index: usize) -> &Rect {
+        let node = &self.nodes[index];
+        if node.zone.control == DIALOG_PARAGRAPH && node.end - node.first == 1 {
+            let child = &self.nodes[node.first as usize].zone;
+            if child.control == 50_020 {
+                return &child.rect;
+            }
+        }
+        &node.zone.rect
+    }
+
     /// [`ZoneTree::chain_into`] in this tree alone, after what `out` holds.
     fn walk_into(&self, p: Point, out: &mut Vec<Zone>) -> Point {
         let mut at = 0usize;
@@ -1347,7 +1512,7 @@ impl ZoneTree {
             let mut hit = None;
             for c in (start..end).rev() {
                 let z = &self.nodes[c].zone;
-                if z.rect.contains(p) {
+                if self.hit_rect(c).contains(p) {
                     if z.kind != ZoneKind::Covered {
                         hit = Some(c);
                         break;
@@ -1378,7 +1543,7 @@ impl ZoneTree {
                 if self.nodes[c].zone.kind == ZoneKind::Covered {
                     continue;
                 }
-                let q = nearest_inside(&self.nodes[c].zone.rect, p);
+                let q = nearest_inside(self.hit_rect(c), p);
                 let d = p.x.abs_diff(q.x).max(p.y.abs_diff(q.y));
                 if d <= self.bridge_px && near.is_none_or(|(best, _, _)| d < best) {
                     near = Some((d, c, q));

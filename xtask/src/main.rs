@@ -87,9 +87,12 @@ fn main() -> ExitCode {
         ["paths"] => report(workspace_root().and_then(|root| check_paths(&root))),
         ["shipped"] => report(workspace_root().and_then(|root| check_shipped(&cargo(), &root))),
         ["check-payload"] => report(
-            workspace_root().and_then(|root| scan_shipped(&root.join("target/ci-installer/files"))),
+            workspace_root()
+                .and_then(|root| scan_shipped(&root, &root.join("target/ci-installer/files"))),
         ),
-        ["check-payload", dir] => report(scan_shipped(Path::new(dir))),
+        ["check-payload", dir] => {
+            report(workspace_root().and_then(|root| scan_shipped(&root, Path::new(dir))))
+        }
         ["bench-diff", rest @ ..] => report(bench_diff::run(&to_strings(rest))),
         ["e2e", rest @ ..] => report(workspace_root().and_then(|root| {
             e2e::e2e(
@@ -402,7 +405,7 @@ fn check_hooks(cargo: &OsString, root: &Path) -> Result<(), String> {
 /// ([`shipped::drive_paths`]).
 fn check_shipped(cargo: &OsString, root: &Path) -> Result<(), String> {
     let dir = e2e::build_shipped(cargo, root, false)?;
-    scan_shipped(&dir)
+    scan_shipped(root, &dir)
 }
 
 /// How many paths of one program are printed; the rest is only counted.
@@ -410,7 +413,8 @@ const PATHS_SHOWN: usize = 10;
 
 /// CI downloads the two independent builds. Apply the same guard to the
 /// staged payload that a local release applies to its freshly built binaries.
-fn scan_shipped(dir: &Path) -> Result<(), String> {
+fn scan_shipped(root: &Path, dir: &Path) -> Result<(), String> {
+    e2e::verify_models(root, dir)?;
     let mut found = 0;
     let mut paths = 0;
     let programs = [shipped::PROGRAMS.as_slice(), &["facet-update.exe"]].concat();

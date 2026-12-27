@@ -12,6 +12,8 @@ test-support = []
 
 [dependencies]
 tracing.workspace = true
+rten.workspace = true
+rten-tensor.workspace = true
 snip-geometry = { path = "../snip-geometry" }
 snip-text = { path = "../snip-text" }
 snip-win = { path = "../snip-win" }
@@ -27,7 +29,10 @@ features = [
     "Graphics_Imaging",
     "Media_Ocr",
     "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_SystemInformation",
     "Win32_System_WinRT",
 ]
 

@@ -1,0 +1,144 @@
+//! A single request at a time over the child's inherited pipes. No named
+//! endpoint, file names, or image decoder. All lengths are little-endian u32.
+
+use snip_geometry::{Bitmap, RectF, Size};
+use snip_text::{Line, Recognised, Word};
+use std::io::{self, Read, Write};
+
+use crate::model::{MAX_LINES, eligible};
+
+fn number(input: &mut impl Read) -> io::Result<u32> {
+    let mut bytes = [0; 4];
+    input.read_exact(&mut bytes)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn check(valid: bool) -> io::Result<()> {
+    if valid {
+        Ok(())
+    } else {
+        Err(io::ErrorKind::InvalidData.into())
+    }
+}
+
+pub(super) fn receive_picture(input: &mut impl Read) -> io::Result<Bitmap> {
+    let size = Size {
+        w: number(input)?,
+        h: number(input)?,
+    };
+    check(eligible(size))?;
+    let mut b = Bitmap::new(size);
+    input.read_exact(&mut b.bgra)?;
+    Ok(b)
+}
+
+pub(super) fn send_picture(out: &mut impl Write, b: &Bitmap) -> io::Result<()> {
+    out.write_all(&b.size.w.to_le_bytes())?;
+    out.write_all(&b.size.h.to_le_bytes())?;
+    out.write_all(&b.bgra)?;
+    out.flush()
+}
+
+pub(super) fn send_words(out: &mut impl Write, found: &Recognised) -> io::Result<()> {
+    out.write_all(&(found.lines.len() as u32).to_le_bytes())?;
+    for l in &found.lines {
+        out.write_all(&(l.words.len() as u32).to_le_bytes())?;
+        for w in &l.words {
+            let r = w.rect;
+            for n in [r.left, r.top, r.right, r.bottom, w.height.unwrap_or(0.)] {
+                out.write_all(&n.to_le_bytes())?;
+            }
+            out.write_all(&(w.text.len() as u32).to_le_bytes())?;
+            out.write_all(w.text.as_bytes())?;
+        }
+    }
+    out.flush()
+}
+
+pub(super) fn receive_words(input: &mut impl Read, size: Size) -> io::Result<Recognised> {
+    let n = number(input)? as usize;
+    check(n <= MAX_LINES)?;
+    // At most one four-byte Unicode scalar per step, 32768 reader pixels
+    // total and eight pixels per step, with room for rounding up.
+    let mut remaining = 20_000;
+    let mut result = Recognised::default();
+    for _ in 0..n {
+        let count = number(input)? as usize;
+        check((1..=remaining).contains(&count))?;
+        let mut line = Line::default();
+        for _ in 0..count {
+            let mut float = || number(input).map(f32::from_bits);
+            let r = RectF {
+                left: float()?,
+                top: float()?,
+                right: float()?,
+                bottom: float()?,
+            };
+            let h = float()?;
+            check(
+                r.left >= 0.
+                    && r.left < r.right
+                    && r.right <= size.w as f32
+                    && r.top >= 0.
+                    && r.top < r.bottom
+                    && r.bottom <= size.h as f32
+                    && (0.0..=4096.).contains(&h),
+            )?;
+            let len = number(input)? as usize;
+            check((1..=remaining).contains(&len))?;
+            remaining -= len;
+            let mut bytes = vec![0; len];
+            input.read_exact(&mut bytes)?;
+            let text = String::from_utf8(bytes).map_err(|_| io::ErrorKind::InvalidData)?;
+            check(!text.contains(char::is_control))?;
+            line.words.push(Word {
+                text,
+                rect: r,
+                height: (h > 0.).then_some(h),
+            });
+        }
+        result.lines.push(line);
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replies_round_trip_and_truncated_or_invalid_data_fails_closed() {
+        let size = Size { w: 200, h: 100 };
+        for height in [None, Some(12.)] {
+            for text in ["A", "è", "電車", "🚀"] {
+                let w = Word {
+                    text: text.into(),
+                    height,
+                    rect: RectF {
+                        left: 1.,
+                        top: 0.,
+                        right: 100.,
+                        bottom: 20.,
+                    },
+                };
+                let expected = Recognised {
+                    lines: vec![Line {
+                        words: vec![w.clone(), w],
+                    }],
+                };
+                let mut out = Vec::new();
+                send_words(&mut out, &expected).unwrap();
+                assert_eq!(receive_words(&mut out.as_slice(), size).unwrap(), expected);
+                for len in 0..out.len() {
+                    assert!(receive_words(&mut &out[..len], size).is_err());
+                }
+                for at in (0..=28).step_by(4) {
+                    let mut malformed = out.clone();
+                    malformed[at..at + 4].fill(0xff);
+                    assert!(receive_words(&mut malformed.as_slice(), size).is_err());
+                }
+            }
+        }
+        assert!(receive_picture(&mut &[255; 8][..]).is_err());
+    }
+}

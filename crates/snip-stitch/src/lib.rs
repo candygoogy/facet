@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 
+mod motion;
+pub use motion::measured_shift;
+
 /// Unclipped part bounds relative to the frame, in device pixels.
 #[derive(Clone, Debug)]
 pub struct Part {
@@ -728,6 +731,20 @@ impl Stitcher {
 
     /// Offer a packed frame. On a lost place, another frame can still bridge the gap.
     pub fn push(&mut self, pixels: &[u8], guide: Option<Guide>) -> Step {
+        self.join(pixels, guide, None)
+    }
+
+    /// Try a frame in flight. Its scroll report is only approximate. Require
+    /// the normal full comparison to independently confirm the measured shift
+    /// before touching the output. Waiting, standing or guessing cannot promote it.
+    pub fn push_moving(&mut self, pixels: &[u8], guide: Guide, shift: usize) -> Step {
+        if self.last.is_none() || self.doubt.is_some() || !self.pending.is_empty() || shift == 0 {
+            return Step::Wait;
+        }
+        self.join(pixels, Some(guide), Some(shift))
+    }
+
+    fn join(&mut self, pixels: &[u8], guide: Option<Guide>, moving: Option<usize>) -> Step {
         let stride = self.width * 4;
         if pixels.len() != stride * self.height || guide.as_ref().is_some_and(|g| !g.valid()) {
             return Step::Invalid;
@@ -769,6 +786,13 @@ impl Stitcher {
                 grown = (extent - self.extent).round() as i64;
                 let long = stood == Some(Stood::Long);
                 let place = self.place(old, &new, reported, grown);
+                if let Some(shift) = moving
+                    && (grown != 0
+                        || shift as i64 != reported
+                        || !matches!(place, Some(Place::At(d)) if d == reported))
+                {
+                    return Step::Wait;
+                }
                 // What is in doubt must show in this view, and in the next one unless this
                 // one ends the doubt.
                 let doubt = self.doubt;
@@ -831,6 +855,19 @@ impl Stitcher {
                 // view fits where it says.
                 astray = matches!(place, Some(Place::Found(_)));
                 if d != reported {
+                    // A translucent or repeating backdrop can make a neighbouring
+                    // row look brighter even on a settled page. When we correct
+                    // a report, require unique matching detail or flag the result.
+                    if grown.abs() <= 2 && (d - reported).abs() <= 2 {
+                        let votes = self.votes(old, &new, &self.mute(&[]));
+                        let support = |by: i64| {
+                            votes
+                                .get((by + self.height as i64) as usize)
+                                .copied()
+                                .unwrap_or(0)
+                        };
+                        unproven |= support(d) < ENOUGH || support(d) <= support(reported);
+                    }
                     if (d - reported).abs() > 2 {
                         // The report's parts need not be where this frame shows them, but for
                         // those that stay in their place.
@@ -2190,6 +2227,29 @@ impl Stitcher {
     /// one names is no proof of that, neither where it is nor in the page's own rows under it.
     fn sides(&self, old: &View, new: &View, d: usize) -> Vec<Cover> {
         let n = self.cells;
+        if d == 0 {
+            // A photo can load without another move. There is no shift to
+            // distinguish a panel from the page again. Keep the ones proved
+            // on the last move, only while every row in them is unchanged.
+            return old
+                .covers
+                .iter()
+                .filter(|c| {
+                    c.seen
+                        && !c.lower
+                        && c.y.len() == self.height
+                        && !new.covers.iter().any(|a| a.id == c.id)
+                })
+                .filter(|c| {
+                    let span = c.x.start / CELL..c.x.end.div_ceil(CELL);
+                    (0..self.height).all(|r| {
+                        let at = r * n + span.start..r * n + span.end;
+                        old.cells[at.clone()] == new.cells[at]
+                    })
+                })
+                .cloned()
+                .collect();
+        }
         // Bars at the view's edges are no columns: the seam goes past them. And only where
         // the old view shows the page's own row too, one that stood still is told from one
         // that looks like it: sections as tall as the step all look alike.
@@ -2473,7 +2533,10 @@ impl Stitcher {
             // At a fractional scale a view's last row is a mixture with what is below it.
             let whole = off + r + 1 < before;
             let better = pictures.iter().filter(|_| whole && off + r < doubted);
-            let keep = keep.iter().filter(|_| whole).chain(better);
+            let keep = keep
+                .iter()
+                .filter(|(_, y)| whole || (d == 0 && y.len() == self.height))
+                .chain(better);
             for (x, _) in keep.filter(|(_, y)| y.contains(&r)) {
                 kept.push((x.start * 4, row[x.start * 4..x.end * 4].to_vec()));
             }

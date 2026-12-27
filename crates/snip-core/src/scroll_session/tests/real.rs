@@ -784,7 +784,7 @@ struct Ending {
     took: Duration,
 }
 
-fn scrolled(seed: usize, set: Setting, keep: Option<&Path>) -> Ending {
+fn make_page(seed: usize, set: Setting) -> Real {
     let sheet = Sheet::new(seed, set);
     let mut r = Random::new(seed + 5_000_000);
     let mut head = Vec::new();
@@ -800,7 +800,7 @@ fn scrolled(seed: usize, set: Setting, keep: Option<&Path>) -> Ending {
     }
     let now = clock();
     let start = now.get();
-    let mut page = Real {
+    Real {
         now: Rc::clone(&now),
         start,
         set,
@@ -814,7 +814,13 @@ fn scrolled(seed: usize, set: Setting, keep: Option<&Path>) -> Ending {
         r,
         shows: Rc::default(),
         sheet,
-    };
+    }
+}
+
+fn scrolled(seed: usize, set: Setting, keep: Option<&Path>) -> Ending {
+    let mut page = make_page(seed, set);
+    let now = Rc::clone(&page.now);
+    let start = page.start;
     let mut clock = Time {
         now,
         until: start + Duration::from_secs(1500),
@@ -920,3 +926,5 @@ fn a_photo_seen_only_on_a_step_back_is_kept_or_reported() {
     assert_eq!(page.end, End::Bottom);
     assert!(!page.old || page.said, "a loaded photo was silently lost");
 }
+
+mod motion;

@@ -1,6 +1,6 @@
 ; Facet's installer, for Inno Setup 6.7. Built by build.ps1, which passes:
 ;   /DAppVersion=<x.y.z>   the version shown in Windows' installed-apps list
-;   /DFilesDir=<folder>    the four programs and THIRD-PARTY.txt
+;   /DFilesDir=<folder>    the four programs, the text recognition models and THIRD-PARTY.txt
 ;
 ; A per-user install into %LOCALAPPDATA%\Programs\Facet with no administrator prompt. The
 ; installer itself changes nothing in the registry but its own uninstall entry: every Windows
@@ -92,6 +92,8 @@ Source: "{#FilesDir}\facet.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FilesDir}\facet-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FilesDir}\facet-video.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FilesDir}\facet-update.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FilesDir}\text-find.onnx"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FilesDir}\text-read.onnx"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FilesDir}\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; Facet's own licence, beside the third-party notices (paths relative to this script).
 Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
@@ -123,7 +125,7 @@ const
 var
   DeleteSettings: Boolean;
   Updating, CoreStopped, Replacing, Installed: Boolean;
-  Originals: array[0..8] of String;
+  Originals: array[0..10] of String;
   { The folder of the copy installed before this Setup ran, from its uninstall entry, without
     a trailing backslash; empty when there is none. }
   PreviousDir: String;
@@ -315,10 +317,16 @@ begin
   Originals[6] := 'LICENSE-APACHE';
   Originals[7] := 'unins000.exe';
   Originals[8] := 'unins000.dat';
+  Originals[9] := 'text-find.onnx';
+  Originals[10] := 'text-read.onnx';
   Result := False;
   for I := 0 to GetArrayLength(Originals) - 1 do
   begin
     Name := Originals[I];
+    { Facet runs without the text recognition models, so a missing one
+      does not stop an update. }
+    if (I >= 9) and not FileExists(ExpandConstant('{app}\') + Name) then
+      Continue;
     if not CopyFile(ExpandConstant('{app}\') + Name,
       ExpandConstant('{tmp}\previous-') + Name, True) then
       Exit;
@@ -383,6 +391,8 @@ begin
     for I := 0 to GetArrayLength(Originals) - 1 do
     begin
       Source := ExpandConstant('{tmp}\previous-') + Originals[I];
+      if (I >= 9) and not FileExists(Source) then
+        Continue;
       Dest := ExpandConstant('{app}\') + Originals[I];
       { Replace in one rename on the same volume, also when the installation
         ran out of space. Never delete the destination to make room.
