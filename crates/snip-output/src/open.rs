@@ -15,7 +15,7 @@ use std::path::Path;
 
 use snip_geometry::{Bitmap, Size};
 use tracing::warn;
-use windows::Win32::Foundation::{E_OUTOFMEMORY, HANDLE, WINCODEC_ERR_COMPONENTNOTFOUND};
+use windows::Win32::Foundation::{E_OUTOFMEMORY, HANDLE};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatJpeg,
     GUID_ContainerFormatPng, GUID_ContainerFormatWebp, GUID_WICPixelFormat32bppBGRA,
@@ -247,6 +247,7 @@ fn open_picture_handle(mut file: File) -> Result<Bitmap, OpenError> {
     // Keep `file` open across WIC decoding so the exact checked handle is decoded, and drop
     // all WIC objects before `file` is dropped on return.
     decode_open_file_with_wic(&mut file, kind, &extra)
+        .map_err(|e| missing_or_broken(e, kind, reads_webp))
 }
 
 /// Decodes a PNG, JPEG, BMP or WebP picture from `bytes` into a premultiplied BGRA [`Bitmap`].
@@ -263,6 +264,7 @@ pub fn open_picture_bytes(bytes: &[u8]) -> Result<Bitmap, OpenError> {
     check_stream_completeness(&mut cursor, len, header.kind)?;
     let extra = inspect_extra_metadata(&mut cursor, len, header.kind);
     decode_bytes_with_wic(bytes, header.kind, &extra, openable_size)
+        .map_err(|e| missing_or_broken(e, header.kind, reads_webp))
 }
 
 /// A pasted PNG that needs turning or mirroring uses the same WIC path as Open.
@@ -782,7 +784,7 @@ fn decode_open_file_with_wic(
                 .map_err(|_| OpenError::Broken)?;
         let decoder = factory
             .CreateDecoderFromFileHandle(handle, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
-            .map_err(|e| map_decoder_error(e, expected))?;
+            .map_err(|_| OpenError::Broken)?;
         verify_decoder_container(&decoder, expected)?;
         decode_frame(&factory, &decoder, extra, openable_size)
     }
@@ -808,18 +810,33 @@ fn decode_bytes_with_wic(
             .map_err(|_| OpenError::Broken)?;
         let decoder = factory
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
-            .map_err(|e| map_decoder_error(e, expected))?;
+            .map_err(|_| OpenError::Broken)?;
         verify_decoder_container(&decoder, expected)?;
         decode_frame(&factory, &decoder, extra, fits)
     }
 }
 
-fn map_decoder_error(e: windows::core::Error, expected: PictureKind) -> OpenError {
-    if expected == PictureKind::Webp && e.code() == WINCODEC_ERR_COMPONENTNOTFOUND {
+/// A WebP that does not decode is damaged only if this Windows decodes WebP at all. Without
+/// the WebP Image Extension, WIC's error is not the same on every Windows.
+fn missing_or_broken(
+    error: OpenError,
+    kind: PictureKind,
+    reads_webp: impl FnOnce() -> bool,
+) -> OpenError {
+    if error == OpenError::Broken && kind == PictureKind::Webp && !reads_webp() {
         OpenError::MissingWebpCodec
     } else {
-        OpenError::Broken
+        error
     }
+}
+
+/// One lossless black pixel.
+const SAMPLE_WEBP: &[u8] =
+    b"RIFF\x1a\x00\x00\x00WEBPVP8L\x0d\x00\x00\x00/\x00\x00\x00\x00(@\x01\x0a\xd0\xff\x02\x00\x00";
+
+fn reads_webp() -> bool {
+    let extra = ExtraMetadata::default();
+    decode_bytes_with_wic(SAMPLE_WEBP, PictureKind::Webp, &extra, openable_size).is_ok()
 }
 
 /// Verifies that WIC's detected container format matches the format found by header checks.
@@ -1414,6 +1431,17 @@ mod tests {
             raw_px, cm_px,
             "embedded Adobe RGB ICC profile must change pixels when converted to sRGB"
         );
+    }
+
+    #[test]
+    fn a_webp_is_damaged_only_where_windows_reads_webp() {
+        use OpenError::{Broken, MissingWebpCodec, NotFound};
+        use PictureKind::{Png, Webp};
+        assert_eq!(missing_or_broken(Broken, Webp, || false), MissingWebpCodec);
+        assert_eq!(missing_or_broken(Broken, Webp, || true), Broken);
+        assert_eq!(missing_or_broken(Broken, Png, || false), Broken);
+        assert_eq!(missing_or_broken(NotFound, Webp, || false), NotFound);
+        assert_eq!(SAMPLE_WEBP, make_webp_1x1_rgba(0, 0, 0, 255));
     }
 
     #[test]
