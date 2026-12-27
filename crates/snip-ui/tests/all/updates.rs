@@ -651,6 +651,21 @@ fn the_daily_look_waits_for_its_day_and_a_quiet_moment(cx: &mut TestAppContext) 
     assert!(updater.started().is_empty(), "nobody looks at Facet");
 }
 
+#[gpui::test]
+fn returning_to_the_foreground_restarts_the_daily_wait(cx: &mut TestAppContext) {
+    let (updater, _dir, path) = world(cx, "daily-return", Some("on"));
+    let (_, cx) = open_home(cx, &path, READY);
+    let brief = Duration::from_millis(100);
+    pass(cx, brief);
+    cx.deactivate_window();
+    pass(cx, updates::QUIET - brief * 2);
+    cx.update(|window, _| window.activate_window());
+    pass(cx, updates::QUIET - brief);
+    assert!(updater.started().is_empty());
+    pass(cx, brief + MOMENT);
+    assert_eq!(updater.started(), ["daily"]);
+}
+
 /// A new version from its news to Setup, by Home's bar, each step on its own click.
 #[gpui::test]
 fn a_new_version_downloads_and_installs_by_the_bar(cx: &mut TestAppContext) {
