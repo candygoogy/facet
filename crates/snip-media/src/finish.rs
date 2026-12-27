@@ -697,7 +697,8 @@ fn sample_entry(stsd: &[u8], video: bool) -> Result<Option<usize>, InPlace> {
 struct Samples {
     /// Run-length encoded sample durations `(count, duration)` for `stts`.
     duration_runs: Vec<(u32, u32)>,
-    sizes: Vec<u32>,
+    /// Stored in file byte order so the stsz table can be copied in one go.
+    sizes: Vec<[u8; 4]>,
     /// `(0-based sample index, file offset)` for sync samples. Always tracked when
     /// `track_offsets` is true (video tracks needing IDR verification), and lazily backfilled
     /// on non-video tracks only if a non-sync sample appears.
@@ -947,13 +948,17 @@ fn read_trun(
         && !s.track_offsets
         && !s.has_non_sync
     {
-        for _ in 0..count {
-            let n = r.u32()?;
-            s.sizes.push(n);
-            at = at
-                .checked_add(u64::from(n))
-                .ok_or_else(|| InPlace::Refused("samples outside the media data".into()))?;
-        }
+        // A trun has at most u32::MAX sizes, each a u32. Their sum fits
+        // in u64, but adding it to a damaged base offset may not.
+        let words = r.take(count as usize * 4)?.as_chunks::<4>().0;
+        let bytes: u64 = words
+            .iter()
+            .map(|&v| u64::from(u32::from_be_bytes(v)))
+            .sum();
+        at = at
+            .checked_add(bytes)
+            .ok_or_else(|| InPlace::Refused("samples outside the media data".into()))?;
+        s.sizes.extend_from_slice(words);
         return Ok((start, at));
     }
     for k in 0..count {
@@ -980,7 +985,7 @@ fn read_trun(
             };
             s.push_cto(idx, 1, cto);
         }
-        s.sizes.push(n);
+        s.sizes.push(n.to_be_bytes());
         s.note_sync(idx, at, fl & NON_SYNC == 0);
         at = at
             .checked_add(u64::from(n))
@@ -1026,7 +1031,7 @@ impl Samples {
         let mut write = from;
         for read in from..self.sync_samples.len() {
             let (idx, at) = self.sync_samples[read];
-            let size = u64::from(self.sizes[idx as usize]);
+            let size = u64::from(u32::from_be_bytes(self.sizes[idx as usize]));
             let n = size.min(buf.len() as u64);
             let head = if at >= peek_start && at.saturating_add(n) <= peek_end {
                 let off = (at - peek_start) as usize;
@@ -1251,10 +1256,7 @@ fn sample_tables(out: &mut Vec<u8>, s: &Samples) -> Result<(), InPlace> {
     let at = full_box(out, b"stsz", 0, 0);
     put32(out, 0);
     put32(out, count);
-    out.reserve(s.sizes.len() * 4);
-    for &n in &s.sizes {
-        put32(out, n);
-    }
+    out.extend_from_slice(s.sizes.as_flattened());
     close(out, at)?;
     let wide = s.chunks.iter().any(|&(o, _)| o > u64::from(u32::MAX));
     let at = full_box(out, if wide { b"co64" } else { b"stco" }, 0, 0);
@@ -1484,7 +1486,7 @@ mod tests {
         let five_gb = 5u64 << 30;
         let mut s = Samples::new(true);
         s.push_duration(3, 1000);
-        s.sizes = vec![10, 20, 30];
+        s.sizes = [10, 20, 30].map(u32::to_be_bytes).to_vec();
         s.note_sync(0, 100, true);
         s.note_sync(1, five_gb, false);
         s.note_sync(2, five_gb + 20, true);
@@ -1510,7 +1512,7 @@ mod tests {
         let mut s = Samples::new(false);
         for (i, &d) in [5u32, 5, 6, 5].iter().enumerate() {
             s.push_duration(1, d);
-            s.sizes.push(10 + i as u32);
+            s.sizes.push((10 + i as u32).to_be_bytes());
         }
         assert_eq!(s.duration_runs, vec![(2, 5), (1, 6), (1, 5)]);
 
@@ -1524,7 +1526,7 @@ mod tests {
         // Lazy sync backfill on a non-video track when a non-sync sample appears late.
         let mut audio = Samples::new(false);
         for (i, &sync) in [true, true, false, true].iter().enumerate() {
-            audio.sizes.push(32);
+            audio.sizes.push(32u32.to_be_bytes());
             audio.push_duration(1, 1024);
             audio.note_sync(i as u32, 0, sync);
         }
@@ -1575,7 +1577,7 @@ mod tests {
             for i in 0..durs.len() {
                 s.push_duration(1, durs[i]);
                 s.push_cto(i as u32, 1, ctos[i]);
-                s.sizes.push(40 + i as u32 * 4);
+                s.sizes.push((40 + i as u32 * 4).to_be_bytes());
                 s.note_sync(i as u32, 1000 + i as u64 * 40, syncs[i]);
             }
             s.chunks = chunks.clone();
@@ -1633,8 +1635,8 @@ mod tests {
             let at = full_box(&mut expected, b"stsz", 0, 0);
             put32(&mut expected, 0);
             put32(&mut expected, s.sizes.len() as u32);
-            for &sz in &s.sizes {
-                put32(&mut expected, sz);
+            for i in 0..s.sizes.len() {
+                put32(&mut expected, 40 + i as u32 * 4);
             }
             close(&mut expected, at).unwrap();
             let wide = chunks.iter().any(|&(o, _)| o > u64::from(u32::MAX));
@@ -1858,6 +1860,15 @@ mod tests {
         assert!(!inside_mdat(&mdats, 150, 310));
         assert!(!inside_mdat(&mdats, 50, 60));
         assert!(!inside_mdat(&mdats, 390, 401));
+    }
+
+    #[test]
+    fn audio_sizes_keep_their_file_order_and_advance_the_byte_offset() {
+        let trun = [0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 1, 2, 0, 1, 2, 3];
+        let mut s = Samples::new(false);
+        let run = read_trun(&trun, 0, 20, (1024, 0, 0), &[(20, 70_000)], &mut s);
+        assert!(matches!(run, Ok((20, 66_329))));
+        assert_eq!(s.sizes.as_flattened(), &trun[8..]);
     }
 
     #[test]
