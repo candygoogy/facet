@@ -66,6 +66,7 @@ $outDir = if ($CiStage) { Join-Path $target 'ci-installer' }
     else { Join-Path $target 'installer' }
 $filesDir = Join-Path $outDir 'files'
 $script = Join-Path $PSScriptRoot 'snip.iss'
+$modelDir = Join-Path $root 'crates\snip-ocr\models'
 
 # Git for Windows' bash, beside its git.exe (...\Git\cmd\git.exe -> ...\Git\bin\bash.exe).
 # Never the `bash` on PATH, which may be WSL's.
@@ -247,6 +248,14 @@ function Get-LicenceText {
             Holder = 'The Rust Project Developers (see https://thanks.rust-lang.org)'
             Authors = @()
         })
+    # Apache-2.0 asks for the licence and a notice of what was changed: SOURCE.md.
+    [void]$parts.Add(@{
+            Name = 'PP-OCRv6 text recognition models by PaddlePaddle, modified'
+            Licence = 'Apache-2.0'
+            Files = @('LICENSE-APACHE', 'SOURCE.md' | ForEach-Object { Join-Path $modelDir $_ })
+            Holder = ''
+            Authors = @()
+        })
     foreach ($line in $Crates) {
         $id, $licence = $line -split ' \| ', 2
         # A proc-macro crate reads "name vX.Y.Z (proc-macro)".
@@ -360,6 +369,9 @@ try {
         Copy-Item -LiteralPath (Join-Path $source $p.Exe) -Destination $filesDir
     }
     if ($compileOnly) { return }
+    foreach ($model in 'text-find.onnx', 'text-read.onnx') {
+        Copy-Item -LiteralPath (Join-Path $modelDir $model) -Destination $filesDir
+    }
     # Scan the exact files ISCC will read: no test hook, no developer variable, no path of
     # the PC they were built on.
     Invoke-Cargo -Heavy -Arguments @('xtask', 'check-payload', $filesDir)
@@ -380,7 +392,7 @@ try {
     $names = ($programs | ForEach-Object { $_.Exe }) -join ', '
     $notices = Get-LicenceText -Crates $crates
     $lines = @(
-        "Third-party components in Facet ($names): the Rust standard library and Rust crates,",
+        "Third-party components in Facet ($names): the Rust standard library, the text recognition models and Rust crates,",
         'with name, version and licence, then each licence text with the components it came with.',
         'Each passes the licence check of Facet''s build (cargo xtask check).',
         ''
