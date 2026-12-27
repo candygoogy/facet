@@ -1749,6 +1749,24 @@ impl ZoneLevel {
                         && (outer.control != LAYOUT_GROUP
                             || outer.rect.height() < z.rect.height() - z.rect.height() / 4)
                 });
+            // A pane and its content can differ only by a narrow gutter on
+            // one side, such as a code editor's line numbers.
+            let gutter = inner.control == LAYOUT_GROUP
+                && outer.control == LAYOUT_GROUP
+                && inner.rect.top == outer.rect.top
+                && inner.rect.bottom == outer.rect.bottom
+                && (inner.rect.left == outer.rect.left || inner.rect.right == outer.rect.right)
+                && holds(&outer.rect, &inner.rect)
+                && inner.rect.width() >= outer.rect.width() - outer.rect.width() / 4
+                && outer.rect.width() - inner.rect.width() < scale.group_side_px
+                && chain[..up].iter().any(|z| {
+                    let doc = z.rect;
+                    z.control == 50_030
+                        && doc.top < outer.rect.top
+                        && doc.bottom > outer.rect.bottom
+                        && outer.rect.width() >= doc.width() - doc.width() / 4
+                        && outer.rect.height() >= doc.height() - doc.height() / 4
+                });
             // Empty space in a full-width row picks the combined app bar.
             // A real control in that row keeps its own default.
             let bare_row = outer.control == 50_040
@@ -1784,7 +1802,7 @@ impl ZoneLevel {
                 && table_cell(chain[up - 1], outer)
             {
                 self.default = up - 1;
-            } else if row_action || card_image || bare_row || table_cell(outer, inner) {
+            } else if gutter || row_action || card_image || bare_row || table_cell(outer, inner) {
                 self.default = up;
             }
         }
@@ -2555,6 +2573,37 @@ mod tests {
             let pick = level.build(&mut chain, ZoneScale::new(scale)).unwrap();
             assert_eq!(pick.rect, sc(image, scale));
             assert_eq!(level.wheel(&chain, 1).unwrap().rect, sc(column, scale));
+        }
+    }
+
+    #[test]
+    fn an_editor_with_a_narrow_gutter_lights_the_whole_pane() {
+        let pane = rect(22, 78, 1578, 898);
+        for scale in [100, 150, 200] {
+            // A full-height article margin stays outside the content.
+            let mut article = vec![
+                part(sc(rect(0, 0, 1600, 920), scale), 50_030),
+                part(sc(rect(245, 0, 1205, 920), scale), LAYOUT_GROUP),
+                part(sc(rect(269, 0, 1205, 920), scale), LAYOUT_GROUP),
+            ];
+            let pick = ZoneLevel::default().build(&mut article, ZoneScale::new(scale));
+            assert_eq!(pick, article.last().copied());
+            for (inside, expected) in [
+                (rect(65, 78, 1578, 898), pane),
+                (rect(22, 78, 1535, 898), pane),
+                (rect(322, 78, 1578, 898), rect(322, 78, 1578, 898)),
+                (rect(65, 99, 1578, 898), rect(65, 99, 1578, 898)),
+            ] {
+                let mut chain = vec![
+                    part(sc(rect(0, 0, 1600, 920), scale), 50_030),
+                    part(sc(pane, scale), LAYOUT_GROUP),
+                    part(sc(inside, scale), LAYOUT_GROUP),
+                ];
+                let mut level = ZoneLevel::default();
+                let pick = level.build(&mut chain, ZoneScale::new(scale)).unwrap();
+                assert_eq!(pick.rect, sc(expected, scale));
+                assert_eq!(level.wheel(&chain, -1).unwrap().rect, sc(inside, scale));
+            }
         }
     }
 

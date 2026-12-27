@@ -191,6 +191,19 @@ fn check_levels(input: &[Zone], scale: u32) -> Result<(), TestCaseError> {
         if outer.control == 50040 {
             prop_assert!(matches!(inner.control, 50010 | 50018 | 50021 | 50037));
             prop_assert_eq!((action.left, action.right), (row.left, row.right));
+        } else if outer.control == LAYOUT_GROUP && inner.control == LAYOUT_GROUP {
+            prop_assert!(held && row.top == action.top && row.bottom == action.bottom);
+            prop_assert!(row.left == action.left || row.right == action.right);
+            prop_assert!(action.width() * 4 >= row.width() * 3);
+            prop_assert!(!at_least_dip(row.width() - action.width(), 48, scale));
+            let pane = levels[..default].iter().any(|z| {
+                z.control == 50_030
+                    && z.rect.top < row.top
+                    && z.rect.bottom > row.bottom
+                    && row.width() * 4 >= z.rect.width() * 3
+                    && row.height() * 4 >= z.rect.height() * 3
+            });
+            prop_assert!(pane);
         } else if inner.control == 50006 {
             prop_assert!(matches!(outer.control, 50026 | LAYOUT_GROUP | ITEM_GROUP));
             prop_assert!(action.width() * action.height() * 2 <= row.width() * row.height());
@@ -265,6 +278,29 @@ fn a_table_row_whose_cell_is_narrower_than_three_quarters_still_passes_the_oracl
     let mut padded = input.to_vec();
     padded.push(zone(r(142, 110, 258, 290), false, LAYOUT_GROUP));
     check_levels(&padded, 100).unwrap();
+}
+
+#[test]
+fn an_editor_gutter_passes_the_level_oracle() {
+    let r = |left, top, right, bottom| Rect {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    let input = [
+        Zone {
+            rect: r(0, 0, 1600, 1000),
+            kind: ZoneKind::Window,
+            depth: 0,
+            raw_depth: 0,
+            control: 0,
+        },
+        zone(r(0, 80, 1600, 1000), false, 50_030),
+        zone(r(22, 158, 1578, 978), false, LAYOUT_GROUP),
+        zone(r(65, 158, 1578, 978), false, LAYOUT_GROUP),
+    ];
+    check_levels(&input, 100).unwrap();
 }
 
 proptest! {
