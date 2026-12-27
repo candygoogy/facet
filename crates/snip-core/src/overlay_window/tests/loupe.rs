@@ -4,7 +4,7 @@
 use snip_render::LensZoom;
 use snip_settings::MagnifierMode;
 
-use super::super::loupe::{CTRL_HINT, CTRL_HOLD, CtrlHold, HINT_TIMES};
+use super::super::loupe::{CTRL_HINT, CTRL_HOLD, CtrlHold, HINT_TIMES, schedule_lens};
 use super::*;
 
 /// A hidden overlay over a grey 1280 x 720 screen in `mode`, Quick markup on, the
@@ -211,6 +211,20 @@ fn a_resize_reads_the_moving_corner_and_a_move_hides_it() {
     assert!(!timer_set(&overlay));
     rest(&mut overlay);
     assert!(!loupe_showing(&overlay));
+}
+
+#[test]
+fn lens_timer_retries_after_both_clocks_refuse_a_deadline() {
+    let now = Instant::now();
+    let later = now + Duration::from_millis(5);
+    let mut armed = None;
+    schedule_lens(&mut armed, now, || false);
+    schedule_lens(&mut armed, later, || true);
+    assert_eq!(armed, Some(later));
+
+    schedule_lens(&mut armed, now, || true);
+    schedule_lens(&mut armed, later, || false);
+    assert_eq!(armed, Some(now), "keep the earlier wake-up");
 }
 
 // The pace: the magnifier shows once the pointer slows down near its target.

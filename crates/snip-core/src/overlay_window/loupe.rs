@@ -615,6 +615,15 @@ impl State {
     }
 }
 
+/// Keep an earlier wake-up. A move can push the deadline out many times per frame.
+pub(super) fn schedule_lens(armed: &mut Option<Instant>, due: Instant, arm: impl FnOnce() -> bool) {
+    if armed.is_some_and(|set| set <= due) {
+        return;
+    }
+    // If both clocks failed, the next move must be able to try again.
+    *armed = arm().then_some(due);
+}
+
 impl State {
     /// A move to `p`, the pointer's last position for the lens: during a press of the
     /// selection the pace takes it (*Auto* shows the lens by it, *Ctrl* its hint), and the
@@ -811,28 +820,26 @@ impl State {
             return;
         };
         let Some(s) = &mut self.session else { return };
-        if s.lens_timer.is_some_and(|set| set <= due) {
-            return;
-        }
-        s.lens_timer = Some(due);
-        // It needs no window: a test that gives the overlay one reads it.
-        if let Some(clock) = &mut self.lens_clock {
-            clock.arm(due);
-            if clock.armed().is_some() {
-                return;
+        schedule_lens(&mut s.lens_timer, due, || {
+            // It needs no window: a test that gives the overlay one reads it.
+            if let Some(clock) = &mut self.lens_clock {
+                clock.arm(due);
+                if clock.armed().is_some() {
+                    return true;
+                }
             }
-        }
-        if self.test_mode {
-            return;
-        }
-        let ms = u32::try_from(due.saturating_duration_since(now).as_millis())
-            .unwrap_or(u32::MAX)
-            .max(1);
-        if let Some(first) = self.windows.first() {
-            // SAFETY: our own window; no callback, so WM_TIMER is posted to it. Setting it
-            // again replaces it.
-            unsafe { SetTimer(Some(first.hwnd), LOUPE_TIMER, ms, None) };
-        }
+            if self.test_mode {
+                return true;
+            }
+            let ms = u32::try_from(due.saturating_duration_since(now).as_millis())
+                .unwrap_or(u32::MAX)
+                .max(1);
+            self.windows.first().is_some_and(|first| {
+                // SAFETY: our own window. No callback, so WM_TIMER is posted to it.
+                // Setting it again replaces it.
+                unsafe { SetTimer(Some(first.hwnd), LOUPE_TIMER, ms, None) != 0 }
+            })
+        });
     }
 
     /// When something about the lens is next due at `now`: *Auto*'s pace showing it after a
