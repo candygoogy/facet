@@ -451,6 +451,26 @@ fn check_video_trak(trak: &[u8], frame: u64) -> Option<bool> {
     Some(stss.binary_search(&shown).is_ok())
 }
 
+/// The following timestamp sets the end of a copied frame. Only at the end of
+/// the source do we need to ask the sample for its own duration. A cut through
+/// a longer source, or a missing duration, holds the picture to the end of the cut.
+fn copied_until(
+    at: Ticks,
+    next: Option<Ticks>,
+    continues: bool,
+    span: Ticks,
+    own_end: impl FnOnce() -> Ticks,
+) -> Ticks {
+    if let Some(t) = next {
+        return t;
+    }
+    if continues {
+        return span;
+    }
+    let end = own_end();
+    if end <= at { span } else { end.min(span) }
+}
+
 /// Lossless compressed H.264 stream-copy fast-path when `range.first` lands directly on a
 /// true IDR keyframe (e.g. `range.first == 0` tail trims or 1 s GOP boundaries on Facet's
 /// 0-B-frame recordings). Returns `Ok(true)` when the trimmed file was written losslessly,
@@ -506,19 +526,16 @@ fn try_stream_copy(
 
     let mut audio = AudioIn::open(&url, t0)?;
     let mut writer = Writer::open_passthrough(out, &native, audio.as_ref())?;
-    let mut prev_time = first_time;
-    // SAFETY: plain getter on a live sample.
-    let first_dur = unsafe { first_sample.GetSampleDuration() }.unwrap_or(0);
-    let mut cur = Some((0i64, first_sample, first_time + first_dur - t0));
+    // The first sample is shown at zero but may have started before the cut.
+    let mut cur = Some((0i64, first_time, first_sample));
 
-    while let Some((at, sample, end)) = cur.take() {
+    while let Some((at, time, sample)) = cur.take() {
         let (following, continues) = match next_sample.take() {
             Some((t, s)) => {
-                if t < prev_time {
+                if t < time {
                     // Reordered (B-frame) stream: fall back to frame-exact transcode.
                     return Ok(false);
                 }
-                prev_time = t;
                 if nearest_frame(t, fps) <= range.last {
                     (Some((t, s)), true)
                 } else {
@@ -527,11 +544,11 @@ fn try_stream_copy(
             }
             None => (None, false),
         };
-        let until = match &following {
-            Some((t, _)) => *t - t0,
-            None if continues || end <= at => span,
-            None => end.min(span),
-        };
+        let next = following.as_ref().map(|(t, _)| *t - t0);
+        let until = copied_until(at, next, continues, span, || {
+            // SAFETY: plain getter on a live sample.
+            time + unsafe { sample.GetSampleDuration() }.unwrap_or(0) - t0
+        });
         writer.video(&sample, at, (until - at).max(1))?;
         if let Some(a) = &mut audio {
             a.copy_until(&mut writer, until.min(span), t0, t1)?;
@@ -540,9 +557,7 @@ fn try_stream_copy(
             return Err(MediaError::Cancelled);
         }
         if let Some((t, s)) = following {
-            // SAFETY: plain getter on a live sample.
-            let d = unsafe { s.GetSampleDuration() }.unwrap_or(0);
-            cur = Some((t - t0, s, t + d - t0));
+            cur = Some((t - t0, t, s));
             next_sample = read_stored(&reader)?;
         }
     }
@@ -1698,6 +1713,32 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    #[test]
+    fn copying_only_queries_the_duration_at_the_end_of_the_source() {
+        let asked = std::cell::Cell::new(0);
+        let own_end = || {
+            asked.set(asked.get() + 1);
+            15
+        };
+        assert_eq!(copied_until(10, Some(21), true, 50, own_end), 21);
+        assert_eq!(copied_until(10, Some(21), false, 50, own_end), 21);
+        assert_eq!(copied_until(10, None, true, 50, own_end), 50);
+        assert_eq!(asked.get(), 0);
+        assert_eq!(copied_until(10, None, false, 50, own_end), 15);
+        assert_eq!(asked.get(), 1);
+        // The last sample may start before the cut, finish early, run past
+        // the cut, or carry no usable duration.
+        for (at, end, expected) in [
+            (0, 7, 7),
+            (10, 23, 23),
+            (10, 51, 50),
+            (10, 10, 50),
+            (0, -3, 50),
+        ] {
+            assert_eq!(copied_until(at, None, false, 50, || end), expected);
+        }
+    }
 
     fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
         let len = (8 + body.len()) as u32;

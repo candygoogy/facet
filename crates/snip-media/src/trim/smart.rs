@@ -14,8 +14,8 @@ use windows::Win32::Media::MediaFoundation::{
 use windows::core::HSTRING;
 
 use super::{
-    AudioIn, Head, VIDEO, Writer, is_idr_sample, only_stream, read_stored, seek, stored_h264,
-    transcode_with_fallback,
+    AudioIn, Head, VIDEO, Writer, copied_until, is_idr_sample, only_stream, read_stored, seek,
+    stored_h264, transcode_with_fallback,
 };
 use crate::MediaError;
 use crate::remux::reserve_media_path;
@@ -221,14 +221,12 @@ fn write_frames(
             return Ok(false);
         }
         before = at;
-        // SAFETY: plain getter on a live sample.
-        let own = unsafe { sample.GetSampleDuration() }.unwrap_or(0);
         let next = following()?;
-        let until = match &next {
-            Some((t, _)) => *t,
-            None if continues.get() || own <= 0 => span,
-            None => (at + own).min(span),
-        };
+        let next_time = next.as_ref().map(|(t, _)| *t);
+        let until = copied_until(at, next_time, continues.get(), span, || {
+            // SAFETY: plain getter on a live sample.
+            at + unsafe { sample.GetSampleDuration() }.unwrap_or(0).max(0)
+        });
         writer.video(&sample, at, (until - at).max(1))?;
         if let Some(a) = audio {
             a.copy_until(writer, until.min(span), t0, t1)?;
