@@ -107,6 +107,7 @@ pub struct Player {
     shared: Arc<Mutex<Shared>>,
     has_update: Arc<AtomicBool>,
     textures: [ID3D11Texture2D; SLOTS],
+    shown: Shown,
     duration: Ticks,
     frames: u64,
     fps: u8,
@@ -177,6 +178,7 @@ impl Player {
                 shared,
                 has_update,
                 textures: info.textures,
+                shown: Shown::default(),
                 duration: info.duration,
                 frames: info.frames,
                 fps: info.fps,
@@ -289,17 +291,7 @@ impl Player {
     /// The texture is one of three that are reused (an image made of each can be kept); it
     /// stays untouched until the next call that returns a frame.
     pub fn frame(&mut self) -> Option<&ID3D11Texture2D> {
-        let slot = {
-            let mut s = lock(&self.shared);
-            let ready = s.ready.take()?;
-            if ready.generation != s.generation {
-                return None;
-            }
-            s.front = Some(ready.slot);
-            s.front_frame = Some(ready.frame);
-            s.front_provisional = ready.provisional;
-            ready.slot
-        };
+        let slot = self.shown.take(&self.shared)?;
         self.textures.get(slot)
     }
 
@@ -307,14 +299,14 @@ impl Player {
     /// from [`Player::position_frame`] by a frame or more just after a pause, as a frame the
     /// player had made before the pause can still come.
     pub fn frame_shown(&self) -> Option<u64> {
-        lock(&self.shared).front_frame
+        self.shown.frame
     }
 
     /// Whether the frame [`Player::frame`] gave last is provisional: a seek's frame had not
     /// ticked yet, so its picture may still be the frame before. The real frame follows from
     /// [`Player::frame`]; until then the frame is not to be taken as shown.
     pub fn frame_is_provisional(&self) -> bool {
-        lock(&self.shared).front_provisional
+        self.shown.provisional
     }
 
     /// Registers a callback invoked from the player worker thread whenever a new frame is
@@ -388,11 +380,8 @@ fn lock(m: &Mutex<Shared>) -> MutexGuard<'_, Shared> {
 struct Shared {
     /// The newest frame written and not yet taken.
     ready: Option<Ready>,
-    /// The slot the caller shows, and its frame's number.
+    /// The worker must leave the caller's current texture alone.
     front: Option<usize>,
-    front_frame: Option<u64>,
-    /// The frame in front is provisional (see [`Player::frame_is_provisional`]).
-    front_provisional: bool,
     /// The caller's latest seek.
     generation: u64,
     position: Ticks,
@@ -410,6 +399,28 @@ struct Ready {
     /// The engine's picture handed over before the frame sought ticked: it may still be the
     /// frame before, and the real one follows.
     provisional: bool,
+}
+
+/// Only the caller reads the number and status of the picture it took.
+/// A seek or a newly published picture leaves them alone until the next take.
+#[derive(Default)]
+struct Shown {
+    frame: Option<u64>,
+    provisional: bool,
+}
+
+impl Shown {
+    fn take(&mut self, shared: &Mutex<Shared>) -> Option<usize> {
+        let mut s = lock(shared);
+        let ready = s.ready.take()?;
+        if ready.generation != s.generation {
+            return None;
+        }
+        s.front = Some(ready.slot);
+        self.frame = Some(ready.frame);
+        self.provisional = ready.provisional;
+        Some(ready.slot)
+    }
 }
 
 /// Commands from the caller and the engine's events, in one queue.
@@ -1736,6 +1747,48 @@ impl EngineHeld {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_taking_a_current_frame_changes_the_shown_picture() {
+        let shared = Mutex::new(Shared::default());
+        let mut shown = Shown::default();
+        assert_eq!(shown.take(&shared), None);
+        assert_eq!(shown.frame, None);
+        assert!(!shown.provisional);
+
+        let first = Ready {
+            slot: 1,
+            generation: 0,
+            frame: 17,
+            provisional: true,
+        };
+        lock(&shared).ready = Some(first);
+        assert_eq!(shown.take(&shared), Some(1));
+        assert_eq!(shown.frame, Some(17));
+        assert!(shown.provisional);
+
+        let next = Ready {
+            slot: 2,
+            frame: 25,
+            provisional: false,
+            ..first
+        };
+        lock(&shared).generation = 1;
+        lock(&shared).ready = Some(next);
+        assert_eq!(shown.take(&shared), None);
+        assert_eq!(shown.frame, Some(17));
+        assert!(shown.provisional);
+        assert_eq!(lock(&shared).front, Some(1));
+
+        lock(&shared).ready = Some(Ready {
+            generation: 1,
+            ..next
+        });
+        assert_eq!(shown.take(&shared), Some(2));
+        assert_eq!(shown.frame, Some(25));
+        assert!(!shown.provisional);
+        assert_eq!(lock(&shared).front, Some(2));
+    }
 
     /// Session 3: a one-frame step while paused whose frame ticked later than 40 ms. The
     /// engine's old picture must never stand as the new frame for good: it goes over as
