@@ -85,7 +85,13 @@ impl WarmDuplication {
         let started = Instant::now();
         let outputs = adapter_outputs(device, true);
         let mut sessions = WarmSet::default();
-        for m in layout.monitors() {
+        // An adapter with no usable output cannot match any monitor.
+        let monitors = if outputs.is_empty() {
+            &[]
+        } else {
+            layout.monitors()
+        };
+        for m in monitors {
             let Ok(screen) = screen_of(m.bounds) else {
                 continue;
             };
@@ -118,6 +124,9 @@ impl WarmDuplication {
     /// otherwise wait for. They go with the sessions. Call it on the thread that freezes with
     /// the device. How many it made.
     pub fn make_pictures(&mut self, layout: &Layout) -> usize {
+        if self.is_empty() {
+            return 0;
+        }
         let started = Instant::now();
         // SAFETY: a plain getter on a live device.
         let Ok(context) = (unsafe { self.device.GetImmediateContext() }) else {
