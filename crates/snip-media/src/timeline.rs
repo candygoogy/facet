@@ -238,6 +238,26 @@ mod tests {
     }
 
     #[test]
+    fn comparing_a_sample_with_the_last_tick_keeps_exactly_the_trimmed_frames() {
+        for fps in 0..=u8::MAX {
+            for last in [0, 1, 7, 503, 216_000, u64::MAX] {
+                let end = last_time_of(last, fps);
+                for t in [
+                    Ticks::MIN,
+                    -1,
+                    0,
+                    end - 1,
+                    end,
+                    end.saturating_add(1),
+                    Ticks::MAX,
+                ] {
+                    assert_eq!(t <= end, nearest_frame(t, fps) <= last);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fps_from_ratios() {
         assert_eq!(fps_from_ratio(60, 1), Some(60));
         assert_eq!(fps_from_ratio(30_000, 1001), Some(30));

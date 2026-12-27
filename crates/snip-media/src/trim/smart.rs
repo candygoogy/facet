@@ -20,7 +20,8 @@ use super::{
 use crate::MediaError;
 use crate::remux::reserve_media_path;
 use crate::timeline::{
-    TICKS_PER_SECOND, TOO_SHORT, Ticks, TrimRange, frame_count, nearest_frame, time_of, valid_trim,
+    TICKS_PER_SECOND, TOO_SHORT, Ticks, TrimRange, frame_count, last_time_of, nearest_frame,
+    time_of, valid_trim,
 };
 
 /// How far the head's file may put a frame from the source's time: its timescale's rounding
@@ -196,6 +197,7 @@ fn write_frames(
     let key_at = tail.key.0 - t0;
     let mut head = head_frames.into_iter();
     let mut key = Some(tail.key);
+    let last_tick = last_time_of(tail.last, tail.fps);
     // The frames in order, at times from the cut: the head's own (it starts at 0), then the
     // tail's. `None` at the end of the range; `continues` when the source goes on past it.
     let continues = std::cell::Cell::new(false);
@@ -208,7 +210,7 @@ fn write_frames(
             None => read_stored(tail.reader)?,
         };
         Ok(match next {
-            Some((t, s)) if nearest_frame(t, tail.fps) <= tail.last => Some((t - t0, s)),
+            Some((t, s)) if t <= last_tick => Some((t - t0, s)),
             Some(_) => {
                 continues.set(true);
                 None

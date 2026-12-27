@@ -37,7 +37,7 @@ use crate::mp4box::{Child, Reader, children, first, header_timescale};
 use crate::remux::reserve_media_path;
 use crate::timeline::{
     TICKS_PER_SECOND, TOO_SHORT, Ticks, TrimRange, bitrate_bps, fps_from_ratio, frame_count,
-    nearest_frame, time_of, valid_trim,
+    last_time_of, nearest_frame, time_of, valid_trim,
 };
 
 mod smart;
@@ -356,7 +356,7 @@ fn sample_table<const N: usize>(body: &[u8]) -> Option<&[[u8; N]]> {
 /// excluded tick is one past last_time_of. Invert the first rounding once,
 /// keeping the half-unit bias and the strict upper bound.
 fn last_unit_at(frame: u64, fps: u8, timescale: u32) -> u64 {
-    let after = i128::from(crate::timeline::last_time_of(frame, fps)) + 1;
+    let after = i128::from(last_time_of(frame, fps)) + 1;
     let scale = i128::from(timescale);
     let last = (after * scale - scale / 2 - 1) / i128::from(TICKS_PER_SECOND);
     u64::try_from(last).unwrap_or(u64::MAX)
@@ -513,6 +513,9 @@ fn try_stream_copy(
     let mut writer = Writer::open_passthrough(out, &native, audio.as_ref())?;
     // The first sample is shown at zero but may have started before the cut.
     let mut cur = Some((0i64, first_time, first_sample));
+    // Keep through the last tick numbered range.last, even for an uneven
+    // capture. The duration of the clip is still measured to t1.
+    let last_tick = last_time_of(range.last, fps);
 
     while let Some((at, time, sample)) = cur.take() {
         let (following, continues) = match next_sample.take() {
@@ -521,7 +524,7 @@ fn try_stream_copy(
                     // Reordered (B-frame) stream: fall back to frame-exact transcode.
                     return Ok(false);
                 }
-                if nearest_frame(t, fps) <= range.last {
+                if t <= last_tick {
                     (Some((t, s)), true)
                 } else {
                     (None, true)
@@ -716,9 +719,10 @@ fn encode(
             }
             let t0 = time_of(range.first, fps);
             let t1 = end_of(fps);
-            let kept = |t: Ticks| match head {
-                Some(h) => t < h.until,
-                None => nearest_frame(t, fps) <= range.last,
+            let last_tick = match head {
+                // The key frame is strictly after the cut and starts the tail.
+                Some(h) => h.until - 1,
+                None => last_time_of(range.last, fps),
             };
             if sound && t1 - t0 < TOO_SHORT {
                 let _ = meta_tx.send(Err(MediaError::TooShort));
@@ -757,7 +761,7 @@ fn encode(
                     return;
                 }
                 let (following, continues) = match next_frame.take() {
-                    Some(f) if kept(f.time) => (Some(f), true),
+                    Some(f) if f.time <= last_tick => (Some(f), true),
                     Some(_) => (None, true),
                     None => (None, false),
                 };
