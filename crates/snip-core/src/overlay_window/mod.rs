@@ -302,10 +302,6 @@ fn show_flags(focus: bool, early: bool) -> SET_WINDOW_POS_FLAGS {
 /// again itself: past it, a lost answer cannot keep the overlay from noticing.
 const FOREGROUND_HELPER_WAIT: Duration = Duration::from_millis(500);
 
-/// The shell can hand the foreground back more than once. Do not fight an app that
-/// keeps coming forward, even within the one-second opening grace.
-const MAX_HANDOVER_RETAKES: u8 = 2;
-
 /// Bounded grace period for a cancelled in-flight game helper job whose worker has not yet
 /// published its reply: past this bound, a stalled worker closes the game session with no
 /// result rather than blocking the user indefinitely.
@@ -2287,8 +2283,6 @@ struct Session {
     /// After that dismissal brought the overlay in front, while the shell hands the
     /// foreground back; ended by [`shell::HANDOVER_GRACE`] or the user's first press or key.
     handover: Option<Handover>,
-    /// Per capture. Repeated notifications of a refused HWND leave it in `shown_over`.
-    handover_retakes: u8,
     /// While opened [`Activation::Unfocused`]: detects a foreground game trapping the cursor
     /// at the screen's centre so the overlay can break out and take focus.
     cursor_trap: Option<cursor_trap::CursorTrap>,
@@ -5265,7 +5259,6 @@ impl State {
             deferred_times: None,
             post_show_pending: false,
             handover: None,
-            handover_retakes: 0,
             cursor_trap: (activation == Activation::Unfocused).then(cursor_trap::CursorTrap::new),
             last_pointer: cursor,
             windows_deferred,
@@ -6263,10 +6256,6 @@ impl State {
     /// windows hide at once, also when they are fading out. A capture with something drawn
     /// on it is not lost: it is copied ([`State::copy_drawing`]).
     fn cancel(&mut self, reason: CloseReason) {
-        self.cancel_with_reason(reason, reason.describe());
-    }
-
-    fn cancel_with_reason(&mut self, reason: CloseReason, detail: &'static str) {
         self.pending_game_pointer = None;
         if self.copy_drawing(reason) {
             self.end_exit(false);
@@ -6276,7 +6265,10 @@ impl State {
             self.revoke_all_restore();
         }
         if self.session.is_some() {
-            info!(reason = detail, "overlay closed without a capture");
+            info!(
+                reason = reason.describe(),
+                "overlay closed without a capture"
+            );
             if let Some(s) = &mut self.session {
                 s.zone_log.outcome = Some(reason.describe());
             }
@@ -6422,19 +6414,6 @@ impl State {
     /// the overlay lost the activation, only a cancel for the focus gone to another program
     /// ([`WatchStep::FocusLeft`]): the timer sees the rest, the overlay's entrance among it.
     fn focus_moved(&mut self, foreground: isize, timer: bool) {
-        let test_mode = self.test_mode;
-        self.focus_moved_with(foreground, timer, Instant::now, || {
-            !test_mode && snip_win::KeyboardHook::foreground_is_elevated()
-        });
-    }
-
-    fn focus_moved_with(
-        &mut self,
-        foreground: isize,
-        timer: bool,
-        clock: impl Fn() -> Instant,
-        foreground_elevated: impl FnOnce() -> bool,
-    ) {
         let game_active = self.is_game_session()
             || self
                 .exit
@@ -6466,12 +6445,11 @@ impl State {
                 return;
             }
             let handover = self.session.as_mut().and_then(|s| {
-                s.handover = s.handover.filter(|h| h.on(clock()));
+                s.handover = s.handover.filter(|h| h.on(Instant::now()));
                 s.handover
             });
             let ours = self.is_overlay_hwnd(foreground);
             let app = ours || (foreground != 0 && (self.owns_window)(foreground));
-            let mut checked_full_screen = None;
             let step = watch_step(
                 activation,
                 had_focus,
@@ -6480,7 +6458,7 @@ impl State {
                 ours,
                 app,
                 handover.is_some(),
-                || *checked_full_screen.get_or_insert_with(self.full_screen_check),
+                self.full_screen_check,
             );
             if !timer && !matches!(step, WatchStep::FocusLeft | WatchStep::Retake) {
                 return;
@@ -6520,37 +6498,6 @@ impl State {
                 WatchStep::Close(reason) => self.cancel(reason),
                 WatchStep::FocusLeft => self.cancel_by(Cancel::FocusLeft),
                 WatchStep::Retake => {
-                    // This exception is only for the existing shell handover. On an
-                    // ordinary focus loss even a silent hook cannot rule out a user switch.
-                    if !(self.desktop_check)() {
-                        self.cancel(CloseReason::DesktopSwitched);
-                        return;
-                    }
-                    let Some(s) = self.session.as_mut() else {
-                        return;
-                    };
-                    let refusal = if app {
-                        Some("another Core window during handover")
-                    } else if s.handover_retakes >= MAX_HANDOVER_RETAKES {
-                        Some("shell handover retry limit")
-                    } else if checked_full_screen
-                        .unwrap_or_else(self.full_screen_check)
-                        .is_some()
-                    {
-                        Some("full-screen window during handover")
-                    } else if foreground_elevated() {
-                        Some("elevated or unknown foreground during handover")
-                    } else if (self.foreground)() != foreground {
-                        Some("foreground changed during handover")
-                    } else {
-                        None
-                    };
-                    if let Some(why) = refusal {
-                        self.cancel_with_reason(CloseReason::ForegroundChanged, why);
-                        return;
-                    }
-                    s.handover_retakes += 1;
-                    let attempt = s.handover_retakes;
                     let tried = handover
                         .filter(|_| !self.test_mode)
                         .map(|h| snip_win::try_foreground(h.target));
@@ -6572,21 +6519,21 @@ impl State {
                     } else {
                         // Refused: its keys come from the hook over what is in front now,
                         // which the next tick then leaves alone.
-                        if let Some(s) = self.session.as_mut() {
+                        if !app && let Some(s) = self.session.as_mut() {
                             s.shown_over = foreground;
                         }
                         self.fallback_to_unfocused();
                     }
                     info!(
-                        attempt,
                         has_foreground = foreground != 0,
                         retaken,
                         keys_from_hook = !retaken,
                         attach_tried = tried.map(|t| t.attach_tried),
                         attached = tried.map(|t| t.attached),
                         set_foreground = tried.map(|t| t.set),
-                        since_in_front_ms = handover
-                            .map(|h| snip_capture::ms(clock().saturating_duration_since(h.since))),
+                        since_in_front_ms = handover.map(|h| snip_capture::ms(
+                            Instant::now().saturating_duration_since(h.since)
+                        )),
                         "overlay: focus left during the shell handover; kept"
                     );
                 }
