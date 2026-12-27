@@ -7,7 +7,7 @@ use std::io::Read;
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use rten::Model;
+use rten::{Model, ModelOptions};
 use windows::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 use windows::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_OPEN_REPARSE_POINT,
@@ -65,7 +65,11 @@ impl Weights {
         if !self.accepts(&data) {
             return None;
         }
-        Model::load(data).ok()
+        // Pack constant matrices once in the worker, not once per batch.
+        ModelOptions::with_all_ops()
+            .prepack_weights(true)
+            .load(data)
+            .ok()
     }
 }
 
