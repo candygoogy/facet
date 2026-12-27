@@ -702,7 +702,7 @@ for (const engine of [chromium, firefox, webkit]) {
             const range = document.createRange();
             range.selectNodeContents(el);
             const text = [...range.getClientRects()].filter(r => r.width && r.height);
-            const aligned = boxes.every(b => text.some(r => Math.abs(r.left - b.left) <= 8.1
+            const aligned = boxes.every(b => text.some(r => Math.abs(r.left - b.left) <= 14.1
               && Math.abs(r.top + r.height / 2 - b.top - b.height / 2) < 2));
             return {count:boxes.length, overlap, aligned, animations:layer.getAnimations({subtree:true}).length,
               blend:getComputedStyle(layer.firstChild).mixBlendMode};
@@ -756,7 +756,8 @@ for (const engine of [chromium, firefox, webkit]) {
     const band = page.locator('.selection span').first();
     await band.evaluate(el => el.getAnimations().forEach(a => a.finish()));
     const box = await band.boundingBox();
-    assert.ok(Math.abs(box.x - word.left + 3) < 1 && Math.abs(box.x + box.width - word.right - 3) < 1);
+    const pad = word.left - box.x;
+    assert.ok(pad > 4 && pad < 15 && Math.abs(box.x + box.width - word.right - pad) < 1);
     await press(3);
     await page.waitForSelector('.selection span + span', {state:'attached'});
     const from = await band.boundingBox();

@@ -52,7 +52,8 @@
       const cell = el.closest('th,td');
       const inHeader = header.contains(el);
       const inverse = !!el.closest('.btn,.metric [aria-pressed=true]');
-      const pad = Math.min(8, Math.max(3, size * .14));
+      // Room for the round ends beside the first and last letter.
+      const pad = Math.min(14, Math.max(5, size * .28));
       part.setStart(text, from);
       part.setEnd(text, to);
       for (const rect of part.getClientRects()) {
@@ -74,7 +75,7 @@
           line.top = Math.min(top, line.top);
           line.bottom = Math.max(bottom, line.bottom);
         } else {
-          lines.push({left, right, top, bottom, mid, size, cell, inHeader, inverse});
+          lines.push({left, right, top, bottom, mid, cell, inHeader, inverse});
           // Leave exceptionally long ranges to the browser.
           if (lines.length > 120) return null;
         }
@@ -86,19 +87,18 @@
   // A third click expands out from the selected word. Start the other lines
   // at the point directly above or below it, even on a short final line.
   function expand(mark, line, word) {
+    // Grow the width itself: scaling would squash the round ends.
     const width = line.right - line.left;
-    let scale = 0, origin = .5;
+    let start = 0, left = (line.left + line.right) / 2;
     if (word) {
       const here = word.mid >= line.top && word.mid <= line.bottom;
-      const middle = (word.left + word.right) / 2;
-      const left = here ? word.left : middle;
-      const start = here ? word.right - word.left : 0;
+      start = here ? word.right - word.left : 0;
+      left = here ? word.left : (word.left + word.right) / 2;
       if (start >= width) return;
-      scale = start / width;
-      origin = Math.max(0, Math.min(1, (left - line.left) / (width - start)));
+      left = Math.max(line.left, Math.min(left, line.right - start));
     }
-    mark.style.transformOrigin = origin * 100 + '% 50%';
-    mark.animate([{scale:scale + ' 1'}, {scale:'1 1'}], appear);
+    mark.animate([{width:start + 'px', translate:left + 'px ' + line.top + 'px'},
+      {width:width + 'px', translate:line.left + 'px ' + line.top + 'px'}], appear);
   }
 
   function clear() {
@@ -166,7 +166,6 @@
       mark.style.width = line.right - line.left + 'px';
       mark.style.height = line.bottom - line.top + 'px';
       mark.style.translate = line.left + 'px ' + line.top + 'px';
-      mark.style.setProperty('--arm', Math.min(11, line.size * .26) + 'px');
       // Select All paints at once. A drag tracks both edges from its first frame.
       if (reduced.matches || lines.length > 12) return;
       if (word || (fresh && clicks === 2)) expand(mark, line, word);

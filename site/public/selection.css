@@ -5,22 +5,15 @@
   }
 }
 
-/* The band blends with the paper so the letters keep their contrast. Only
-   the two ends of the range carry the corners of the viewfinder. */
+/* One pill a line. It blends with the paper so the letters keep their contrast. */
 .selection {pointer-events:none;user-select:none}
-.selection,[data-theme=dark] .selection .inverse {--tint:#c3e6ff;--corner:#0067c0;--blend:multiply}
-[data-theme=dark] .selection,.selection .inverse {--tint:#0b456a;--corner:#4cc2ff;--blend:screen}
+.selection,[data-theme=dark] .selection .inverse {--tint:#c3e6ff;--blend:multiply}
+[data-theme=dark] .selection,.selection .inverse {--tint:#0b456a;--blend:screen}
 .selection span {
-  position:fixed;inset:0 auto auto 0;z-index:9;border-radius:4px;overflow:clip;
+  position:fixed;inset:0 auto auto 0;z-index:9;border-radius:99px;
   background:var(--tint);mix-blend-mode:var(--blend)
 }
 .selection .in-header {z-index:11}
-.selection span:first-child::before,.selection span:last-child::after {
-  content:"";position:absolute;width:min(32%,var(--arm));height:var(--arm);
-  border:solid var(--corner)
-}
-.selection span:first-child::before {left:0;top:0;border-width:2px 0 0 2px;border-top-left-radius:4px}
-.selection span:last-child::after {right:0;bottom:0;border-width:0 2px 2px 0;border-bottom-right-radius:4px}
 .selection.clearing span {opacity:0;transition:opacity 110ms ease-out}
 @media print,(forced-colors:active) {
   .selection {display:none}
