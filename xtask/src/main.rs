@@ -416,6 +416,7 @@ fn scan_shipped(dir: &Path) -> Result<(), String> {
         let bytes =
             std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         e2e::verify_hooks_bytes(&path, &bytes, false)?;
+        shipped::check_offline(program, &bytes)?;
         let names = shipped::snip_names(&bytes);
         for name in &names {
             eprintln!("  {program}: {name}");

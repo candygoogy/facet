@@ -15,7 +15,14 @@
 //! installer's flags remap every folder source code comes from, so one is a folder of the PC
 //! the programs were built on.
 
-/// The shipped programs the guard scans, in the release folder.
+mod imports;
+
+/// Check both normal and delay-load PE imports of a program that must stay offline.
+pub fn check_offline(program: &str, bytes: &[u8]) -> Result<(), String> {
+    imports::check(program, bytes)
+}
+
+/// The offline programs, also used in the test harness with hooks enabled.
 pub const PROGRAMS: [&str; 3] = ["facet.exe", "facet-ui.exe", "facet-video.exe"];
 
 /// The prefix every developer or test variable's name starts with.

@@ -58,7 +58,8 @@ $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME }
     else { Join-Path $env:USERPROFILE '.cargo' }
 # Use the same path spelling as xtask's Windows remap, including in Git Bash.
 $cargoHome = $cargoHome.Replace('/', '\')
-$target = Join-Path $root 'target'
+$target = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) }
+    else { Join-Path $root 'target' }
 $releaseDir = Join-Path $target 'crt-static'
 $exeDir = Join-Path $releaseDir 'release'
 $outDir = if ($CiStage) { Join-Path $target 'ci-installer' }

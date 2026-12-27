@@ -148,7 +148,10 @@ fn release_args(target_dir: &str, packages: &[&str], hooks: bool) -> Vec<String>
 /// `target\crt-static`, with their `test-hooks` feature when `hooks` (the tools) or without
 /// it (as shipped, for `cargo xtask check`'s scan); returns the folder they are in.
 pub fn build_shipped(cargo: &OsString, root: &Path, hooks: bool) -> Result<PathBuf, String> {
-    let dir = root.join("target").join("crt-static");
+    let dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root.join("target"))
+        .join("crt-static");
     let dir_arg = dir.to_string_lossy().into_owned();
     let flags = shipped_rustflags(root, &cargo_home(), &sysroot(root)?);
     for packages in SHIPPED_INVOCATIONS {
@@ -199,7 +202,7 @@ pub fn build(cargo: &OsString, root: &Path, release: bool) -> Result<Programs, S
     let target = if release {
         let dir = build_shipped(cargo, root, true)?;
         let flags = shipped_rustflags(root, &cargo_home(), &sysroot(root)?);
-        let target_dir = root.join("target").join("crt-static");
+        let target_dir = dir.parent().ok_or("missing release parent")?;
         let args = release_args(&target_dir.to_string_lossy(), &["snip-e2e"], false);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         run_build(cargo, root, &args, Some(&flags))?;
