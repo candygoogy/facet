@@ -4,12 +4,12 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Facet · Free screenshots and screen recording for Windows 11</title>
-  <meta name="description" content="Capture a window, mark up a screenshot, copy text from an image or record a clip. Facet is a free, open-source alternative to Snipping Tool for Windows 11.">
+  <meta name="description" content="Take screenshots, edit pictures and record clips on Windows 11. Facet stays offline unless you allow update checks. It never uploads your captures.">
   <link rel="canonical" href="https://facet.candygoogy.dev/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Facet">
   <meta property="og:title" content="Facet · Free screenshots and screen recording for Windows 11">
-  <meta property="og:description" content="Capture a window, mark up a screenshot, copy text from an image or record a clip. Facet is a free, open-source alternative to Snipping Tool for Windows 11.">
+  <meta property="og:description" content="Take screenshots, edit pictures and record clips on Windows 11. Facet stays offline unless you allow update checks. It never uploads your captures.">
   <meta property="og:url" content="https://facet.candygoogy.dev/">
   <meta property="og:image" content="https://facet.candygoogy.dev/og.jpg">
   <meta property="og:image:width" content="1200">
@@ -17,7 +17,7 @@
   <meta property="og:image:alt" content="Facet. Screenshots without the wait. The Windows, Shift and S keys float above a light grey background.">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Facet · Free screenshots and screen recording for Windows 11">
-  <meta name="twitter:description" content="Capture a window, mark up a screenshot, copy text from an image or record a clip. Facet is a free, open-source alternative to Snipping Tool for Windows 11.">
+  <meta name="twitter:description" content="Take screenshots, edit pictures and record clips on Windows 11. Facet stays offline unless you allow update checks. It never uploads your captures.">
   <meta name="twitter:image" content="https://facet.candygoogy.dev/og.jpg">
   <meta name="twitter:image:alt" content="Facet. Screenshots without the wait. The Windows, Shift and S keys float above a light grey background.">
   <script type="application/ld+json">
@@ -25,7 +25,7 @@
     "@context": "https://schema.org",
     "@type": "SoftwareApplication",
     "name": "Facet",
-    "description": "Capture a window, mark up a screenshot, copy text from an image or record a clip. Facet is a free, open-source alternative to Snipping Tool for Windows 11.",
+    "description": "Take screenshots, edit pictures and record clips on Windows 11. Facet stays offline unless you allow update checks. It never uploads your captures.",
     "url": "https://facet.candygoogy.dev/",
     "image": "https://facet.candygoogy.dev/og.jpg",
     "screenshot": "https://facet.candygoogy.dev/media/zones.webp",
@@ -169,7 +169,7 @@
             <svg viewBox="0 0 24 24"><path d="M8 3H4a1 1 0 0 0-1 1v4m13-5h4a1 1 0 0 1 1 1v4M3 16v4a1 1 0 0 0 1 1h4m8 0h4a1 1 0 0 0 1-1v-4"/><rect x="7" y="7" width="10" height="10" rx="1"/></svg>
             <span>Select a panel</span><span class="short">Select</span>
           </button>
-          <div id="zones-info"><p>Click a chart to capture just that panel, or scroll to select the whole window.</p></div>
+          <div id="zones-info"><p>Click a chart, a picture or a table row to capture it. Scroll to select a larger area.</p></div>
           <button data-demo="markup" aria-pressed="false" aria-describedby="markup-info">
             <svg><use href="#pen"/></svg><span>Mark up a screenshot</span><span class="short">Mark up</span>
           </button>
@@ -248,12 +248,20 @@
           <p>Facet copies screenshots to the clipboard and saves them in your Screenshots folder by default. Recordings go to Screen Recordings under Videos. You can change either folder or turn off automatic saving in settings.</p>
         </details>
         <details name="faq">
+          <summary>Can I edit a picture I already have?</summary>
+          <p>Yes. In Facet’s main window, press <kbd>Ctrl + O</kbd>, drop a file or paste a picture with <kbd>Ctrl + V</kbd>. Facet opens PNG, JPG and BMP files, plus WebP with the Windows extension. Draw on the picture, crop it or hide a private detail, then save a copy.</p>
+        </details>
+        <details name="faq">
           <summary>How do I copy text from an image?</summary>
-          <p>Press <kbd>Win + Shift + T</kbd> and drag over the text. You can copy individual words or the whole selection. Facet uses the text recognition languages installed in Windows.</p>
+          <p>Press <kbd>Win + Shift + T</kbd> and drag over the words, or choose Scan text in the editor. Facet reads Latin script, Chinese and Japanese on your PC. It uses Windows for other scripts and very large images.</p>
         </details>
         <details name="faq">
           <summary>Does Facet upload my captures?</summary>
-          <p>No. Facet works offline and makes no network requests. Your files stay on your PC unless you share them or save them in a synced folder.</p>
+          <p>No. Facet never sends your pictures, recordings or the text it reads. If you save to a synced folder, your sync service can still upload the file.</p>
+        </details>
+        <details name="faq">
+          <summary>How do updates work?</summary>
+          <p>Facet starts offline and asks once if it can check GitHub for updates. You choose when to download and install each version. Change your answer any time in Settings under About.</p>
         </details>
         <details name="faq">
           <summary>Which Windows versions work?</summary>
@@ -269,7 +277,7 @@
   <section id="get" class="wrap split block" aria-labelledby="download-title">
     <div>
       <h2 id="download-title">Get Facet.</h2>
-      <p>Free, open source and entirely offline.</p>
+      <p>Free, open source and offline by default.</p>
       <div class="links">
         <a class="btn primary" href="{{installer}}"><svg><use href="#win"/></svg>Download for Windows</a>
         <a class="source" href="https://github.com/candygoogy/facet/releases/tag/v{{release}}">Release notes <svg><use href="#out"/></svg></a>

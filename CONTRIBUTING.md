@@ -6,11 +6,11 @@ Facet aims to behave like Windows 11's Snipping Tool, only faster. A change that
 
 ## Build and test
 
-You need Windows 11, [rustup](https://rustup.rs) and the MSVC build tools. `rust-toolchain.toml` pins the Rust version.
+You need Windows 11, [rustup](https://rustup.rs) and the MSVC build tools. `rust-toolchain.toml` pins the Rust version. For a build you run yourself, [copy the two text recognition files](README.md#build-from-source) beside `facet.exe`. Without them Facet uses Windows to read text.
 
 | Command | Does |
 |---|---|
-| `cargo build --release` | Builds `facet.exe`, `facet-ui.exe` and `facet-video.exe` into `target\release` |
+| `cargo build --release` | Builds `facet.exe`, `facet-ui.exe`, `facet-video.exe` and `facet-update.exe` into `target\release` |
 | `cargo xtask quick` | Runs formatting, both Clippy checks, tests, licences, boundaries and local-path checks during development. Leaves both release builds for the full check |
 | `cargo xtask check` | Formatter check, clippy (also on the shipped build), the tests, the licence check, the boundary check, the local-path check, and two build checks: the tools' build carries the `test-hooks` marker, and the shipped build carries neither the marker nor any `SNIP_` name. Must pass before every commit |
 | `cargo xtask boundaries` | Verifies pure crates (`snip-geometry`, `snip-draw`, `snip-text`) have no Windows dependencies and no crate pulls network client crates |
@@ -48,7 +48,7 @@ Timing numbers count only from a run you start yourself, from your own terminal,
 - Tests come with the change: one focused test for each fix, deterministic rather than timing-based. Picture tests compare against the reference pictures in `crates/snip-render/tests/pictures/`.
 - Every element that appears or disappears animates, and all animation stops when Windows' "Animation effects" setting is off.
 - Text a person reads uses the typographic apostrophe (’), which a test checks.
-- **No network.** Facet never opens a connection; no telemetry, update check or online service.
+- **Offline by default.** Only `facet-update.exe` may connect, only with permission and only to GitHub and its download servers for updates. Never send captures, recognised text, telemetry or crash reports. Keep networking libraries out of the other three programs. `cargo xtask shipped` checks their imports.
 - **Permissive dependencies only.** The licence check accepts MIT, MIT-0, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Zlib, Unicode-3.0, BSL-1.0, CC0-1.0, Unlicense and 0BSD, and MPL-2.0 for libraries used unmodified. No GPL or LGPL code.
 - Never: code injection into other programs, drivers, DRM bypass, bypassing an app's "exclude from capture" flag, or anything that needs Facet to run as administrator.
 
@@ -61,14 +61,15 @@ The programs are called Facet; the code keeps its working name, so crates are `s
 | `snip-core` | The `facet` program: the overlay, editor and preview windows, settings watch, logging |
 | `snip-ui` | The `facet-ui` program: Home, Settings and the first-run page, built with GPUI |
 | `snip-video` | The `facet-video` program: recording and the clip window |
+| `snip-update` | The `facet-update` program and the types it shares with the UI. Checks for new versions, verifies downloads and starts Setup |
 | `snip-media` | What the video side shares: timeline maths, the graphics device, sound capture and mixing |
 | `snip-render` | The Direct2D renderer, the control set, the capture bar and the overlay |
 | `snip-capture` | Freezing the screen, window snapshots and reading regions back |
 | `snip-draw` | Drawings on a capture, their undo history and the drawing tools. No Windows calls |
 | `snip-geometry` | Rectangles, bitmaps, monitor layout and the selection state machines. No Windows calls |
 | `snip-text` | Recognised text: selection, email and phone detection for redaction, QR code kinds. No Windows calls |
-| `snip-ocr` | Text recognition with Windows' built-in recogniser |
-| `snip-output` | Clipboard, PNG and JPEG encoding, file names and saving |
+| `snip-ocr` | Offline text recognition in a second copy of `facet.exe`, Windows fallback and QR codes. [Recognition files and sources](crates/snip-ocr/models/SOURCE.md) |
+| `snip-output` | Clipboard, opening pictures, PNG and JPEG encoding, file names and saving |
 | `snip-settings` | The settings file: schema, defaults, parsing and shortcut text |
 | `snip-ipc` | The messages the programs send each other over a named pipe |
 | `snip-win` | Single instance, system queries, the journal of Windows-setting changes, keys, restart after a crash |

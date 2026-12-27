@@ -4,6 +4,12 @@ The comparison with Snipping Tool, and how it was measured, is in the [README](.
 
 To measure your own PC, see `cargo xtask bench` in [CONTRIBUTING.md](../CONTRIBUTING.md#build-and-test).
 
+## Reading text
+
+On 133 test pictures in Latin script, the character error rate was **0.4%** with Facet's new reader and **13.1%** with the Windows reader in Facet 0.6.1. Windows had only English (UK) text recognition installed.
+
+We generated the pictures from known text, including menus, chat, code, tables, small type and accented words. We ignored spaces and line breaks and treated some punctuation alike, such as straight and curly quotes. We counted missing, extra and wrong characters, up to the length of the original text in each picture, then divided by the total number of original characters. The test excluded other scripts and full 4K screenshots.
+
 ## Dragging and drawing
 
 How evenly the capture screen and the editor follow the pointer on a 240 Hz monitor, in 53 scripted drags and strokes:

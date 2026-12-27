@@ -7,13 +7,15 @@ Use Git Bash at the repository root, a current [GitHub CLI](https://cli.github.c
 Set `version` under `[workspace.package]` in the root `Cargo.toml`, run `cargo build` to update `Cargo.lock`, and commit both after `cargo xtask check` passes. Push `main` and wait for green [CI](.github/workflows/ci.yml). Stay on that exact commit through publication.
 
 ```bash
-version=0.6.1
+version=0.7.0
 tag=v$version
 folder=target/draft-$tag
 packaging/sign-release.sh --download "$version"
 ```
 
-Install the verified file, try Facet and uninstall it. Each step fetches a fresh copy from successful CI on `main` for `HEAD`, verifies GitHub's attestation and checks that the run attempt stayed green.
+Install the verified file, try Facet and uninstall it. Check for `facet-update.exe` and [both text recognition files](crates/snip-ocr/models/SOURCE.md) beside `facet.exe`. Check that `THIRD-PARTY.txt` lists the recognition models and the `rten` crates. Try opening a saved picture and reading text with online access off.
+
+Each release script step fetches a fresh copy from successful CI on `main` for `HEAD`, verifies GitHub's attestation and checks that the run attempt stayed green.
 
 ## 2. Draft and sign
 
@@ -32,6 +34,8 @@ The script compares the draft installer with CI, signs `SHA256SUMS.txt` locally 
 ## 3. Publish
 
 Review the draft and notes. This command checks the same run attempt, local signature, tag, draft ID and exactly three remote files with matching SHA-256 digests, then publishes that ID. Avoid concurrent edits. GitHub handles verification and publication as separate requests.
+
+Keep the names `facet-setup-<version>.exe`, `SHA256SUMS.txt` and `SHA256SUMS.txt.minisig`, and the signed comment `facet v<version>`. The updater checks them before it offers the release.
 
 ```bash
 packaging/sign-release.sh --publish "$version" "$folder"
