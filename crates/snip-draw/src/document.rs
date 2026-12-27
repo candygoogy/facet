@@ -143,8 +143,13 @@ impl Document {
     /// Adds `objects` in front of the others, in order. One undo step for all of them, none
     /// when there are none. Their ids, in the same order.
     pub fn add_many(&mut self, objects: impl IntoIterator<Item = Object>) -> Vec<ObjectId> {
-        let mut ids = Vec::new();
-        let mut steps = Vec::new();
+        let objects = objects.into_iter();
+        // A text selection already knows its line count. Keep just that
+        // much room for the group for as long as it is in the history.
+        let (low, high) = objects.size_hint();
+        let count = if high == Some(low) { low } else { 0 };
+        let mut ids = Vec::with_capacity(count);
+        let mut steps = Vec::with_capacity(count);
         for o in objects {
             let id = ObjectId(self.next_id);
             self.next_id += 1;
@@ -477,6 +482,29 @@ mod tests {
         assert_eq!(d.remove_many(&[ObjectId(999)]), 0);
         assert!(d.undo());
         assert_eq!(ids(&d), all);
+    }
+
+    #[test]
+    fn grouped_add_works_with_and_without_a_known_length() {
+        let mut exact = doc();
+        let mut filtered = doc();
+        let mut partial = doc();
+        let marks = (0..13).map(|i| dot(i as f32, 3.0));
+        let added = exact.add_many(marks.clone());
+        let unknown = filtered.add_many(marks.clone().filter(|_| true));
+        let prefix = marks.clone().take(3);
+        let some = partial.add_many(prefix.chain(marks.skip(3).filter(|_| true)));
+        assert_eq!(some, added);
+        assert_eq!(unknown, added);
+        assert_eq!(some.capacity(), unknown.capacity());
+        assert!(exact.objects().eq(filtered.objects()));
+        assert!(exact.objects().eq(partial.objects()));
+        for drawing in [&mut exact, &mut filtered, &mut partial] {
+            assert!(drawing.undo());
+            assert!(drawing.objects().next().is_none());
+            assert!(drawing.redo());
+            assert_eq!(ids(drawing), added);
+        }
     }
 
     #[test]
