@@ -18,7 +18,7 @@ use snip_ui::main_window::{MainWindow, View};
 use snip_ui::settings::{SettingsWindow, setting_selector};
 use snip_ui::updates::{self, Consent, Failed, Helper, Now, Running};
 use snip_ui::{Open, Page};
-use snip_update::{Failure, Job, State};
+use snip_update::{FailedJob, Failure, Job, Known, Snapshot, State};
 
 use crate::common::{self, Quiet, Scratch, click, draw, leak, read, status};
 use crate::home::press;
@@ -34,6 +34,7 @@ const MB: u64 = 1 << 20;
 struct Script {
     status: Option<State>,
     last: Option<State>,
+    saved: Option<Snapshot>,
     checked: Option<u64>,
     now: u64,
     /// The running job's exit code, once it has one.
@@ -41,6 +42,7 @@ struct Script {
     started: Vec<String>,
     opened: Vec<String>,
     cancels: u32,
+    discarded: Vec<i64>,
     kills: u32,
     /// Every question of its pipe and its files.
     reads: u32,
@@ -107,10 +109,22 @@ impl Helper for Updater {
         s.status.as_ref().map(|_| State::Cancelled)
     }
 
+    fn discard(&self, transfer: i64) {
+        self.get().discarded.push(transfer);
+    }
+
     fn last(&self) -> Option<State> {
         let mut s = self.get();
         s.reads += 1;
         s.last.clone()
+    }
+
+    fn snapshot(&self) -> Option<Snapshot> {
+        let mut s = self.get();
+        s.reads += 1;
+        s.saved
+            .clone()
+            .or_else(|| s.last.clone().map(Snapshot::from))
     }
 
     fn last_checked(&self) -> Option<u64> {
@@ -242,6 +256,152 @@ fn ready() -> State {
     State::Ready {
         version: "99.7.1".into(),
     }
+}
+
+#[gpui::test]
+fn restarting_keeps_the_offer_and_only_its_own_failure(cx: &mut TestAppContext) {
+    let version = "99.7.1".to_owned();
+    for (tag, failed, ready, expected) in [
+        ("cancelled", None, false, None),
+        (
+            "daily",
+            Some(FailedJob::Daily {
+                version: env!("CARGO_PKG_VERSION").into(),
+            }),
+            true,
+            None,
+        ),
+        (
+            "check",
+            Some(FailedJob::Check {
+                version: env!("CARGO_PKG_VERSION").into(),
+            }),
+            false,
+            Some(Failed::Check),
+        ),
+        (
+            "old-check",
+            Some(FailedJob::Check {
+                version: "0.0.1".into(),
+            }),
+            false,
+            None,
+        ),
+        (
+            "download",
+            Some(FailedJob::Download {
+                version: version.clone(),
+            }),
+            false,
+            Some(Failed::Disk),
+        ),
+        (
+            "already-ready",
+            Some(FailedJob::Download {
+                version: version.clone(),
+            }),
+            true,
+            None,
+        ),
+        (
+            "install",
+            Some(FailedJob::Install {
+                version: version.clone(),
+            }),
+            true,
+            Some(Failed::Install),
+        ),
+        (
+            "other",
+            Some(FailedJob::Download {
+                version: "99.7.0".into(),
+            }),
+            true,
+            None,
+        ),
+    ] {
+        let (updater, _dir, path) = world(cx, tag, Some("on"));
+        updater.get().saved = Some(Snapshot {
+            state: if failed.is_some() {
+                State::Failed {
+                    reason: Failure::Disk,
+                }
+            } else {
+                State::Cancelled
+            },
+            offer: Some(Known {
+                version: version.clone(),
+                size: 22 * MB,
+                ready,
+            }),
+            failed,
+            transfer: None,
+        });
+        let cx = open_about(cx, &path);
+        pass(cx, MOMENT);
+        let offer = if ready {
+            Now::Ready {
+                version: version.clone().into(),
+            }
+        } else {
+            Now::Available {
+                version: version.clone().into(),
+                size: Some(22 * MB),
+            }
+        };
+        assert_eq!(
+            now(cx),
+            expected.map_or_else(|| offer.clone(), Now::Failed),
+            "{tag}"
+        );
+        if expected != Some(Failed::Install) {
+            assert_eq!(bar(cx), Some(offer), "{tag}");
+        }
+        click(cx, setting_selector(BUTTON));
+        pass(cx, MOMENT);
+        let action = match expected {
+            Some(Failed::Check) => "check",
+            _ if ready => "install 99.7.1",
+            _ => "download 99.7.1",
+        };
+        assert_eq!(updater.started(), [action], "{tag}");
+    }
+}
+
+#[gpui::test]
+fn a_clock_rollback_makes_both_last_looks_due(cx: &mut TestAppContext) {
+    let (updater, _dir, path) = world(cx, "rollback", Some("on"));
+    updater.get().checked = Some(TODAY + 1);
+    let (_, cx) = open_home(cx, &path, READY);
+    pass(cx, updates::QUIET + MOMENT);
+    assert_eq!(updater.started(), ["daily"]);
+    updater.ends(1, None);
+    pass(cx, MOMENT);
+    updater.get().now = TODAY - 1;
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    pass(cx, updates::QUIET + MOMENT);
+    assert_eq!(updater.started(), ["daily", "daily"]);
+}
+
+#[test]
+fn both_windows_explain_open_pictures_and_clips() {
+    let picture = Now::WaitingForPicture {
+        version: "99.7.1".into(),
+    };
+    assert_eq!(picture.title(), "Save or close your open pictures first");
+    assert_eq!(picture.line(), "Facet 99.7.1 installs after that.");
+    let recording = Now::WaitingForRecording {
+        version: "99.7.1".into(),
+    };
+    assert_eq!(
+        recording.title(),
+        "Facet 99.7.1 installs when your recording ends"
+    );
+    assert_eq!(
+        recording.line(),
+        "It waits by itself. An open clip counts too."
+    );
 }
 
 /// A `Consent` is what starting the updater takes, and only the word "on" in a file that
@@ -603,6 +763,24 @@ fn download<'a>(
 /// shows off at once; on again, nothing resumes by itself.
 #[gpui::test]
 fn the_switch_off_cancels_the_download(cx: &mut TestAppContext) {
+    // The helper may already have exited between the last poll and the click.
+    for (transfer, discard) in [(Some(i64::MAX), true), (Some(1), false), (None, false)] {
+        let (updater, _dir, path) = world(cx, &format!("late-{transfer:?}"), Some("on"));
+        let cx = download(cx, &updater, &path);
+        updater.ends(0, Some(ready()));
+        updater.get().saved = Some(Snapshot {
+            transfer,
+            ..Snapshot::from(ready())
+        });
+        click(cx, setting_selector(SWITCH));
+        pass(cx, MOMENT);
+        assert_eq!(now(cx), Now::Off);
+        assert_eq!(
+            updater.get().discarded,
+            transfer.filter(|_| discard).into_iter().collect::<Vec<_>>()
+        );
+    }
+
     let (updater, _dir, path) = world(cx, "switch-off", Some("on"));
     let cx = download(cx, &updater, &path);
     click(cx, setting_selector(SWITCH));

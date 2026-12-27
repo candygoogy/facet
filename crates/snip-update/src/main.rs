@@ -4,6 +4,7 @@
 mod cache;
 mod http;
 mod install;
+mod local;
 mod release;
 
 #[cfg(test)]
@@ -19,7 +20,7 @@ use cache::{ATTEMPT, Cache, OFFER, SETUP, STATE};
 use http::Http;
 use install::Permission;
 use release::{Offer, Version};
-use snip_update::{Failure, Job, Request, State, UpdateProtocol};
+use snip_update::{FailedJob, Failure, Job, Known, Request, Snapshot, State, UpdateProtocol};
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -101,22 +102,37 @@ impl Updater<'_> {
         };
         let digest = match offer.verify(self.keys, self.current) {
             Err(Failure::NotNewer) if release::version(&offer.version)? == self.current => {
-                self.cache.remove(SETUP)?;
-                self.cache.remove(OFFER)?;
-                return Ok(State::UpToDate { checked: now });
+                return self.finish_check(State::UpToDate { checked: now }, || {
+                    self.cache.remove(SETUP)?;
+                    self.cache.remove(OFFER)
+                });
             }
             result => result?,
         };
-        self.cache.store(
-            OFFER,
-            &serde_json::to_vec(&offer).map_err(|_| Failure::Disk)?,
-        )?;
-        let version = offer.version;
-        if self.cache.verified(size, digest).is_ok() {
-            return Ok(State::Ready { version });
+        let version = offer.version.clone();
+        let state = if self.cache.verified(size, digest).is_ok() {
+            State::Ready { version }
+        } else {
+            // A stale click or failed transfer must never destroy the old file.
+            State::Available { version, size }
+        };
+        self.finish_check(state, || {
+            self.cache.store(
+                OFFER,
+                &serde_json::to_vec(&offer).map_err(|_| Failure::Disk)?,
+            )
+        })
+    }
+
+    // Acknowledging Cancel and replacing the signed offer are mutually exclusive.
+    fn finish_check(&self, result: State, save: impl FnOnce() -> Result<()>) -> Result<State> {
+        let mut state = self.progress.state();
+        if *state == State::Cancelled {
+            return Err(Failure::Cancelled);
         }
-        self.cache.remove(SETUP)?;
-        Ok(State::Available { version, size })
+        save()?;
+        *state = result.clone();
+        Ok(result)
     }
 
     fn accepted(&self, version: &str) -> Result<(Offer, [u8; 32])> {
@@ -137,7 +153,6 @@ impl Updater<'_> {
             received: 0,
             size,
         })?;
-        self.cache.remove(SETUP)?;
         let bytes = self.http.asset(
             &version,
             &release::setup(&version),
@@ -149,10 +164,51 @@ impl Updater<'_> {
         if release::hash(&bytes)? != digest {
             return Err(Failure::Hash);
         }
-        self.cache.store(SETUP, &bytes)?;
+        // Keep the previous package until the window has had a chance to
+        // cancel this transfer, even if the helper exits before the next poll.
+        self.cache.store("pending", &bytes)?;
         drop(bytes);
-        self.cache.verified(size, digest)?;
+        self.cache.verify_file("pending", size, digest)?;
         Ok(State::Ready { version })
+    }
+
+    // The following job accepts the completed transfer. Until then only
+    // "pending" belongs to it, and cancellation never needs to touch SETUP.
+    fn accept_download(&self, job: &Job) -> Result<()> {
+        let Some(saved) = self
+            .cache
+            .load(STATE)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Snapshot>(&b).ok())
+            .filter(|s| s.transfer.is_some())
+        else {
+            return Ok(());
+        };
+        let State::Ready { version } = saved.state else {
+            return Ok(());
+        };
+        let Ok((offer, digest)) = self.accepted(&version) else {
+            // A new check can recover from bad or superseded metadata.
+            return Ok(());
+        };
+        if let Err(reason) = self.cache.verify_file("pending", offer.size, digest) {
+            // A damaged candidate must not cost us a different, earlier
+            // package. A prior promotion can also have completed before a crash.
+            if matches!(
+                reason,
+                Failure::Hash | Failure::Truncated | Failure::TooLarge
+            ) {
+                self.cache.remove("pending")?;
+            }
+            if matches!(job, Job::Install(v) if *v == version)
+                && self.cache.verified(offer.size, digest).is_err()
+            {
+                return Err(reason);
+            }
+            return Ok(());
+        }
+        std::fs::rename(self.cache.dir.join("pending"), self.cache.dir.join(SETUP))
+            .map_err(|_| Failure::Disk)
     }
 
     fn install(
@@ -187,16 +243,60 @@ impl Updater<'_> {
             return Err(Failure::Cancelled);
         }
         let installing = State::Installing { version };
-        self.persist(&installing)?;
+        self.persist(&installing, None, None)?;
         launch(&self.cache, &setup)?;
         *state = installing.clone();
         Ok(installing)
     }
 
-    fn persist(&self, state: &State) -> Result<()> {
+    fn persist(
+        &self,
+        state: &State,
+        failed: Option<FailedJob>,
+        transfer: Option<i64>,
+    ) -> Result<()> {
+        let offer = match state {
+            State::Available { version, size } => Some(Known {
+                version: version.clone(),
+                size: *size,
+                ready: false,
+            }),
+            State::Ready { version } | State::Installing { version } => {
+                let offer: Offer = serde_json::from_slice(&self.cache.load(OFFER)?)
+                    .map_err(|_| Failure::InvalidRelease)?;
+                Some(Known {
+                    version: version.clone(),
+                    size: offer.size,
+                    ready: true,
+                })
+            }
+            State::Failed { .. } | State::Cancelled => {
+                // A failed check tells us nothing about the previous offer. An
+                // install can, however, have discarded a damaged package.
+                let mut known = self
+                    .cache
+                    .load(STATE)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Snapshot>(&bytes).ok())
+                    .and_then(|saved| saved.offer);
+                if let Some(known) = &mut known {
+                    known.ready = known.ready
+                        && std::fs::symlink_metadata(self.cache.dir.join(SETUP))
+                            .is_ok_and(|m| m.is_file() && m.len() == known.size);
+                }
+                known
+            }
+            _ => None,
+        };
+        let saved = Snapshot {
+            state: state.clone(),
+            offer,
+            failed,
+            transfer,
+        };
         self.cache.store(
             STATE,
-            &serde_json::to_vec(state).map_err(|_| Failure::Disk)?,
+            &serde_json::to_vec(&saved).map_err(|_| Failure::Disk)?,
         )
     }
 
@@ -210,33 +310,54 @@ impl Updater<'_> {
         else {
             return true;
         };
-        now.saturating_sub(last) >= 86400
+        snip_update::due(now, last)
     }
 
+    #[cfg(test)]
     fn run(&self, job: Job, now: u64) -> Result<()> {
-        let downloading = matches!(job, Job::Download(_));
-        let result = match job {
-            Job::Daily if !self.due(now) => return Ok(()),
+        self.run_until_close(job, now, || {})
+    }
+
+    fn run_until_close(&self, job: Job, now: u64, close: impl FnOnce()) -> Result<()> {
+        if matches!(job, Job::Daily) && !self.due(now) {
+            return Ok(());
+        }
+        let accepted = self.accept_download(&job);
+        let download = accepted.is_ok() && matches!(job, Job::Download(_));
+        let result = accepted.and_then(|()| match &job {
             Job::Check | Job::Daily => self.check(now),
-            Job::Download(version) => self.download(version),
-            Job::Install(version) => {
-                self.install(version, || install::permission(false), install::launch)
-            }
-        };
+            Job::Download(version) => self.download(version.clone()),
+            Job::Install(version) => self.install(
+                version.clone(),
+                || install::permission(false),
+                install::launch,
+            ),
+        });
         if let Ok(State::Installing { .. }) = &result {
             return Ok(());
         }
-        let result = result.and_then(|state| self.progress.set(state));
-        if downloading && result.is_err() {
-            let _ = self.cache.remove(SETUP);
+        // Keep Downloading cancellable while the pipe drains. No accepted
+        // Cancel can race between the last check and publishing Ready.
+        if download {
+            close();
         }
+        let result = result.and_then(|state| self.progress.set(state));
         let mut state = self.progress.state();
         if let Err(reason) = result
             && *state != State::Cancelled
         {
             *state = State::Failed { reason };
         }
-        self.persist(&state)?;
+        let failed = matches!(*state, State::Failed { .. }).then(|| FailedJob::from(&job));
+        let transfer = (download && result.is_ok()).then(snip_ipc::update::counter);
+        if download && transfer.is_none() {
+            self.cache.remove("pending")?;
+        }
+        self.persist(&state, failed, transfer).inspect_err(|_| {
+            if download {
+                let _ = self.cache.remove("pending");
+            }
+        })?;
         result
     }
 }
@@ -248,7 +369,13 @@ fn execute() -> Result<()> {
         .map(|s| s.to_string_lossy().into_owned())
         .collect();
     let args: Vec<_> = args.iter().map(String::as_str).collect();
-    let job = match args.as_slice() {
+    let args = args.as_slice();
+    #[cfg(feature = "test-hooks")]
+    let args = match args {
+        ["--test-copy", rest @ ..] if snip_update::data_dir_override().is_some() => rest,
+        _ => args,
+    };
+    let job = match args {
         ["check"] => Job::Check,
         ["daily"] => Job::Daily,
         ["download", version] => Job::Download((*version).into()),
@@ -272,7 +399,7 @@ fn execute() -> Result<()> {
     let cache = Cache::open(snip_update::directory().map_err(|_| Failure::Disk)?)?;
     let progress = Progress(Arc::new(Mutex::new(State::Checking)));
     let listener = progress.clone();
-    let _server = snip_ipc::Server::listen_as::<UpdateProtocol>(
+    let server = snip_ipc::Server::listen_as::<UpdateProtocol>(
         &snip_update::pipe().map_err(|_| Failure::Core)?,
         move |request| listener.answer(request),
     )
@@ -289,7 +416,7 @@ fn execute() -> Result<()> {
         keys: &release::KEYS,
         progress,
     };
-    updater.run(job, now)
+    updater.run_until_close(job, now, || server.stop())
 }
 
 fn main() -> ExitCode {

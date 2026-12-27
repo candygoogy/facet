@@ -1056,7 +1056,34 @@ fn single_layout(client: Size, scale: u32) -> Result<Layout, WinError> {
     .map_err(|_| WinError::new("editor: layout", windows::Win32::Foundation::E_FAIL.0))
 }
 
+fn picture_blocks_update(open: bool, has_file: bool, modified: bool) -> bool {
+    open && (!has_file || modified)
+}
+
+#[test]
+fn update_waits_for_a_file_even_before_the_first_edit() {
+    assert!(picture_blocks_update(true, false, false));
+    assert!(picture_blocks_update(true, true, true));
+    assert!(!picture_blocks_update(true, true, false));
+    assert!(!picture_blocks_update(false, false, false));
+}
+
 impl Editor {
+    pub(crate) fn blocks_update(&self) -> bool {
+        let Ok(s) = self.state.try_borrow() else {
+            return true;
+        };
+        picture_blocks_update(
+            !s.closed,
+            s.file.is_some(),
+            self.is_modified()
+                || s.markup.editing_label()
+                || s.markup.pressed()
+                || s.markup.tools.in_progress().is_some()
+                || s.crop.is_some(),
+        )
+    }
+
     /// Makes the renderer the editor windows opened without one share
     /// ([`EditorOptions::renderer`]) ahead of the first one, so opening one does not wait
     /// for a graphics device. Not needed with Core's renderer.

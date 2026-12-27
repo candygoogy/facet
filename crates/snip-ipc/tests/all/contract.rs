@@ -48,13 +48,21 @@ fn check_core_frame(frame: &[u8], raw: &str) -> Vec<u8> {
 
 #[test]
 fn prepare_update_requires_an_explicit_quit_choice() {
-    let request = Request::PrepareUpdate { quit: false };
+    let request = Request::PrepareUpdate {
+        quit: false,
+        sent: 42,
+    };
     let body = check_core_frame(
         &encode_request(&request),
-        r#"{"type":"PrepareUpdate","quit":false}"#,
+        r#"{"type":"PrepareUpdate","quit":false,"sent":42}"#,
     );
     assert_eq!(decode_request(&body), Ok(request));
     assert!(decode_request(br#"{"type":"PrepareUpdate"}"#).is_err());
+    assert!(decode_request(br#"{"type":"PrepareUpdate","sent":42}"#).is_err());
+    assert!(decode_request(br#"{"type":"PrepareUpdate","quit":true}"#).is_err());
+    for bad in [i64::MIN, 0, 1, i64::MAX] {
+        assert!(snip_ipc::update::remaining(bad).is_none());
+    }
 }
 
 #[test]

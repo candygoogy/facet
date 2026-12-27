@@ -358,6 +358,7 @@ fn two_updaters_and_daily_limit() {
     let u = site.updater();
     assert!(matches!(Cache::open(site.dir.clone()), Err(Failure::Busy)));
     u.run(Job::Daily, 10).unwrap();
+    assert!(u.due(9), "the clock moved back");
     assert!(!u.due(86409));
     assert!(u.due(86410));
     u.run(Job::Daily, 86409).unwrap(); // server is gone
@@ -366,10 +367,70 @@ fn two_updaters_and_daily_limit() {
 }
 
 #[test]
+fn failed_and_cancelled_jobs_keep_the_last_offer() {
+    let mut replies = responses();
+    replies.push(ok(b"TEST installer"));
+    let site = Site::new(replies);
+    site.updater().run(Job::Check, 7).unwrap();
+    for reason in [Failure::Hash, Failure::Cancelled] {
+        let u = site.updater();
+        if reason == Failure::Cancelled {
+            u.progress.answer(Request::Cancel);
+            let before = u.cache.load(OFFER).unwrap();
+            assert_eq!(
+                u.finish_check(State::UpToDate { checked: 8 }, || u.cache.remove(OFFER)),
+                Err(Failure::Cancelled)
+            );
+            assert_eq!(u.cache.load(OFFER).unwrap(), before);
+        }
+        assert_eq!(u.run(Job::Download(VERSION.into()), 8), Err(reason));
+        drop(u);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(site.dir.join(STATE)).unwrap()).unwrap();
+        assert_eq!(saved["offer"]["version"], VERSION);
+        assert_eq!(saved["offer"]["size"], 14);
+        assert_eq!(saved["offer"]["ready"], false);
+        if reason == Failure::Hash {
+            assert_eq!(saved["state"]["reason"], "Hash");
+        } else {
+            assert_eq!(saved["state"]["type"], "Cancelled");
+        }
+    }
+    // The failed job can name a different version from the offer we kept.
+    for (job, kind, version) in [
+        (Job::Download("1.2.4".into()), "Download", "1.2.4"),
+        (Job::Install(VERSION.into()), "Install", VERSION),
+        (Job::Check, "Check", env!("CARGO_PKG_VERSION")),
+    ] {
+        assert!(site.updater().run(job, 8).is_err());
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(site.dir.join(STATE)).unwrap()).unwrap();
+        assert_eq!(saved["failed"]["job"], kind);
+        assert_eq!(saved["failed"]["version"], version);
+        assert_eq!(saved["offer"]["version"], VERSION);
+    }
+}
+
+#[test]
 fn no_network() {
     let mut site = Site::new(vec![]);
     site.worker.take().unwrap().join().unwrap();
     assert_eq!(site.updater().check(1), Err(Failure::Network));
+}
+
+#[test]
+fn stale_download_keeps_the_verified_package() {
+    let site = Site::new(responses());
+    let u = site.updater();
+    u.run(Job::Check, 7).unwrap();
+    u.cache.store(SETUP, PAYLOAD).unwrap();
+    assert_eq!(
+        u.run(Job::Download("1.2.4".into()), 8),
+        Err(Failure::Changed)
+    );
+    u.cache
+        .verified(PAYLOAD.len() as u64, release::hash(PAYLOAD).unwrap())
+        .unwrap();
 }
 
 #[test]
@@ -397,6 +458,44 @@ fn cancelling_over_the_pipe_stops_a_stalled_download_and_cleans_up() {
     assert_eq!(send(Request::Cancel), State::Cancelled);
     assert_eq!(job.join().unwrap(), Err(Failure::Cancelled));
     assert!(!site.dir.join(SETUP).exists() && !site.dir.join("pending").exists());
+
+    // The same cancellation at the end of the last read, while the pipe drains.
+    let mut replies = responses();
+    replies.extend([ok(PAYLOAD), ok(PAYLOAD)]);
+    let site = Site::new(replies);
+    let u = site.updater();
+    u.run(Job::Check, 7).unwrap();
+    u.cache.store(SETUP, PAYLOAD).unwrap();
+    let result = u.run_until_close(Job::Download(VERSION.into()), 8, || {
+        assert_eq!(fs::read(site.dir.join("pending")).unwrap(), PAYLOAD);
+        assert_eq!(u.progress.answer(Request::Cancel), State::Cancelled);
+    });
+    assert_eq!(result, Err(Failure::Cancelled));
+    assert!(!site.dir.join("pending").exists());
+    u.cache
+        .verified(PAYLOAD.len() as u64, release::hash(PAYLOAD).unwrap())
+        .unwrap();
+    drop(u);
+    // Without a cancellation a finished transfer survives until the next job.
+    let u = site.updater();
+    u.run(Job::Download(VERSION.into()), 9).unwrap();
+    assert_eq!(fs::read(site.dir.join("pending")).unwrap(), PAYLOAD);
+    u.accept_download(&Job::Install(VERSION.into())).unwrap();
+    assert!(!site.dir.join("pending").exists());
+    u.cache
+        .verified(PAYLOAD.len() as u64, release::hash(PAYLOAD).unwrap())
+        .unwrap();
+
+    // The next job also refuses a staged package changed between clicks,
+    // leaving a previous installer alone.
+    fs::write(site.dir.join("pending"), b"fake installer").unwrap();
+    fs::write(site.dir.join(SETUP), b"prior package").unwrap();
+    assert_eq!(
+        u.accept_download(&Job::Install(VERSION.into())),
+        Err(Failure::Hash)
+    );
+    assert!(!site.dir.join("pending").exists());
+    assert_eq!(fs::read(site.dir.join(SETUP)).unwrap(), b"prior package");
 }
 
 #[test]
@@ -419,12 +518,14 @@ fn signed_release_waits_and_hands_off_the_locked_file_only_on_install() {
     );
     assert!(!site.dir.join(SETUP).exists());
     assert_eq!(u.download("1.2.4".into()), Err(Failure::Changed));
+    u.run(Job::Download(VERSION.into()), 2).unwrap();
     assert_eq!(
-        u.download(VERSION.into()),
-        Ok(State::Ready {
+        u.progress.answer(Request::Status),
+        State::Ready {
             version: VERSION.into()
-        })
+        }
     );
+    u.accept_download(&Job::Install(VERSION.into())).unwrap();
     let mut calls = 0;
     let state = u.install(
         VERSION.into(),
@@ -473,7 +574,8 @@ fn cancellation_and_substitution_between_clicks() {
     let site = Site::new(replies);
     let u = site.updater();
     u.check(1).unwrap();
-    u.download(VERSION.into()).unwrap();
+    u.run(Job::Download(VERSION.into()), 2).unwrap();
+    u.accept_download(&Job::Install(VERSION.into())).unwrap();
     let mut waiting = false;
     assert_eq!(
         u.install(
