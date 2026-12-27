@@ -388,7 +388,13 @@ impl<'a> Ink<'a> {
         Some(Word {
             text,
             rect,
-            height: (strip.sin != 0.).then(|| if found { high - low + 1. } else { height }),
+            height: if strip.sin == 0. {
+                None
+            } else if found {
+                Some(high - low + 1.)
+            } else {
+                Some(height)
+            },
         })
     }
 }
