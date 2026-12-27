@@ -121,39 +121,73 @@ p {color:var(--sub);text-wrap:pretty;font-size:clamp(16px,1.3vw,21px)}
 .version {margin-top:14px;font-size:clamp(13px,.9vw,15px);font-weight:540}
 .rail {position:absolute;bottom:clamp(16px,4svh,56px);inset-inline:0;justify-content:space-between;font-size:clamp(12px,1vw,16px);font-weight:650}
 .next {gap:11px;height:44px}
-.steps {position:relative;user-select:none;-webkit-user-select:none}
-.steps a {display:grid;place-items:center;width:clamp(38px,3vw,54px);height:44px;border-radius:8px;outline-offset:0}
+.steps {
+  --key:clamp(28px,2.2vw,34px);--surface:var(--paper);
+  position:relative;white-space:nowrap;user-select:none;-webkit-user-select:none;font-variant-numeric:tabular-nums
+}
+[data-theme=dark] .steps {--surface:#24292f}
+.steps::before {content:"";position:absolute;right:calc(100% + 8px);width:1px;height:1.1em;background:var(--line)}
+.steps a {display:grid;place-items:center;width:clamp(24px,8.4vw,44px);height:44px}
+/* The current name has a fixed slot. Previewing a different step leaves it in place. */
+.steps a::before,.steps a::after {content:attr(data-name);position:absolute;pointer-events:none;opacity:0}
+.steps a::before {right:calc(100% + 28px);width:9em;text-align:right;transition:opacity 65ms linear}
+.steps [aria-current]::before {opacity:1;transition:opacity .1s linear 45ms}
 .steps a::after {
-  content:attr(aria-label);position:absolute;right:calc(100% + 13px);white-space:nowrap;pointer-events:none;
-  color:var(--sub);opacity:0;transition:opacity .07s
+  bottom:calc(100% + 3px);background:var(--ink);color:var(--bg);border-radius:7px;
+  padding:4px 10px;font-size:13px;font-weight:600;translate:0 2px;transition:opacity .09s,translate .14s var(--ease)
 }
-.steps a:focus-visible::after {opacity:1;transition-delay:.07s}
-@media (width > 650px) {
-  .steps:not(:has(:focus-visible)) [aria-current]::after {opacity:1;transition-delay:.07s}
-}
-/* The number stays still while the fill travels underneath it. */
+.steps a:last-child::after {right:0}
+.steps a:not([aria-current]):focus-visible::after {opacity:1;translate:none;transition-delay:55ms}
 .steps span {
-  display:grid;place-items:center;position:relative;isolation:isolate;overflow:clip;
-  width:calc(100% - 6px);height:clamp(28px,2.1vw,36px);border-radius:7px;
-  background:color-mix(in srgb,var(--ink) 6%,transparent);color:var(--sub);
-  box-shadow:inset 0 -1.5px #0001;transition:translate .15s var(--ease)
+  position:relative;isolation:isolate;overflow:clip;display:grid;place-items:center;
+  width:var(--key);height:var(--key);border-radius:30%;transition:scale .16s var(--ease)
 }
-.steps span::before {
-  content:"";position:absolute;inset:0;z-index:-1;background:color-mix(in srgb,var(--blue) 16%,transparent);
-  transform:scaleX(var(--fill,0));transform-origin:left
+.steps [aria-current] ~ a span {color:color-mix(in srgb,var(--ink) 60%,var(--bg))}
+.steps a:not([aria-current]) span::before {
+  content:"";position:absolute;inset:0;z-index:-1;border-radius:inherit;background:var(--surface);
+  box-shadow:inset 0 0 0 1px var(--line);opacity:0;transition:opacity .1s
 }
-.steps [aria-current] span {color:var(--bg);background:color-mix(in srgb,var(--blue) 65%,var(--ink))}
-.steps [aria-current] span::before {background:linear-gradient(var(--blue),color-mix(in srgb,var(--blue) 88%,var(--ink)));box-shadow:inset 0 -2px #0002}
-@media (width <= 650px) {
-  .steps a {width:clamp(24px,8.2vw,38px)}
-  .steps span {width:calc(100% - 4px);height:25px;border-radius:6px}
-  .steps a::after {right:0;bottom:100%;padding:4px 10px;background:var(--ink);color:var(--bg);border-radius:7px}
+.steps a:is(:focus-visible,:active) span::before {opacity:1}
+.steps [aria-current] span {
+  color:var(--blue);font-weight:750;background:var(--surface);
+  box-shadow:inset 0 0 0 1px var(--line),0 1px 2px #0000000e
+}
+/* Sweep the right half, then the left. Only the two small layers rotate as --fill changes. */
+.steps i {position:absolute;inset:0 0 0 50%;z-index:-1;overflow:clip}
+.steps i + i {inset-inline:0 50%;rotate:.5turn;--start:.5turn}
+.steps [aria-current] i::before {
+  content:"";position:absolute;inset:0 100% 0 -100%;background:var(--blue);transform-origin:right;
+  transform:rotate(clamp(0turn,var(--fill,1) * 1turn - var(--start,0turn),.5turn));will-change:transform
+}
+.steps [aria-current] span::after {
+  content:"";position:absolute;inset:2px;z-index:-1;background:var(--surface);border-radius:calc(30% - .8px);
+  transition:background-color .12s
+}
+.steps a:focus-visible {outline:none}
+.steps a:focus-visible span {outline:2px solid var(--ink);outline-offset:2px}
+.steps a:active span {scale:.94;transition-duration:65ms}
+@media (width <= 600px) {
+  .steps {--key:clamp(22px,7vw,28px);padding-bottom:14px}
+  .steps::before {display:none}
+  .steps a::before {inset:auto 0 0;width:auto;text-align:center}
+  .steps a::after {font-size:12px}
+  .next {align-self:end}
+}
+@supports (width:round(1px,1px)) {
+  .steps {--key:clamp(28px,round(2.2vw,2px),34px)}
+  @media (width <= 600px) {
+    .steps {--key:clamp(22px,round(7vw,2px),28px)}
+    .steps a {width:clamp(24px,round(8.4vw,1px),44px)}
+  }
 }
 @media (forced-colors:active) {
-  .steps span {border:1px solid ButtonText}
+  .steps,[data-theme=dark] .steps {
+    --ink:CanvasText;--bg:Canvas;--blue:Highlight;--line:CanvasText;--surface:Canvas;--paper:Canvas;
+    forced-color-adjust:none
+  }
+  .steps [aria-current] ~ a span {color:CanvasText}
   .steps a:has(~ [aria-current]) span {text-decoration:underline 2px}
-  .steps [aria-current] span {forced-color-adjust:none;background:Highlight;color:HighlightText}
-  .steps [aria-current] span::before {background:Highlight}
+  .steps [aria-current] span {outline:1px solid CanvasText;outline-offset:0}
 }
 html:not(.motion) .rail {display:none}
 @media (max-width:900px) {
@@ -552,8 +586,10 @@ footer .brand {margin-right:1.3vw;font-size:22px}
   .next:hover svg {translate:0 2px}
   .back:hover svg {translate:0 -2px}
   .choices button:hover svg {scale:1.04}
-  .steps a:hover span {translate:0 -2px}
-  .steps a:hover::after {opacity:1;transition-delay:.07s}
+  .steps a:hover span::before {opacity:1}
+  .steps [aria-current]:hover span {--surface:color-mix(in srgb,var(--paper) 92%,var(--ink))}
+  .steps a:not([aria-current]):hover span {color:var(--ink)}
+  .steps a:not([aria-current]):hover::after {opacity:1;translate:none;transition-delay:55ms}
   .steps:has(a:hover) a:not(:hover)::after {opacity:0;transition-delay:0s}
 }
 @media (hover:hover) and (min-width:901px) {

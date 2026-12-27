@@ -288,7 +288,7 @@ test('intro steps stay put and clear of the next link when jumping by keyboard',
   t.after(() => browser.close());
   const page = await browser.newPage();
   await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
-  for (const [width,height] of [[320,568],[1440,900]]) {
+  for (const [width,height] of [[320,568],[390,844],[1440,900]]) {
     await page.setViewportSize({width,height});
     await page.goto(file('index.html'));
     await page.evaluate(() => document.fonts.ready);
@@ -296,14 +296,24 @@ test('intro steps stay put and clear of the next link when jumping by keyboard',
     await links.first().waitFor();
     const positions = () => links.evaluateAll(links => {
       const next = document.querySelector('.next').getBoundingClientRect();
-      return links.map(link => {
+      const current = links.find(link => link.hasAttribute('aria-current'));
+      const name = getComputedStyle(current,'::before');
+      const targets = links.map((link,i) => {
         const {x,y,width,height} = link.getBoundingClientRect();
         if (x < next.right || x + width > innerWidth || width < 24 || height < 44) throw Error('step target');
+        if (link.ariaLabel !== (i+1) + '. ' + link.dataset.name) throw Error('step name');
         return [x,y,width,height];
       });
+      return {targets,name:[name.left,name.top,name.width,name.height]};
     });
     const start = await positions();
-    assert.equal(start.length,6);
+    assert.equal(start.targets.length,6);
+    await links.first().focus();
+    await page.keyboard.press('Tab');
+    await page.waitForFunction(() => {
+      const link = document.querySelector('.steps a:focus-visible');
+      return link?.hash === '#capture' && getComputedStyle(link,'::after').opacity === '1';
+    });
     for (const hash of ['#copied','#desk','#top']) {
       const link = page.locator('.steps [href="' + hash + '"]');
       await link.press('Enter');
@@ -312,6 +322,27 @@ test('intro steps stay put and clear of the next link when jumping by keyboard',
         return current.length === 1 && current[0].hash === hash &&
           Math.abs(document.querySelector(hash).getBoundingClientRect().top) < 1;
       },hash);
+      assert.deepEqual(await positions(),start);
+    }
+    // Stop on either side of the halfway point, going backwards on the second pass.
+    for (const fraction of [.8,.45]) {
+      await page.evaluate(fraction => {
+        const top = id => document.getElementById(id).getBoundingClientRect().top + scrollY;
+        scrollTo({top:top('desk') * (1-fraction) + top('select') * fraction,behavior:'instant'});
+      },fraction);
+      await page.waitForFunction(fraction => {
+        const link = document.querySelector('.steps [aria-current]');
+        return link?.hash === '#select' && Math.abs(link.style.getPropertyValue('--fill') - fraction) < .01;
+      },fraction);
+      const error = await links.nth(4).evaluate(link => {
+        let angle = 0;
+        for (const half of link.querySelectorAll('i')) {
+          const m = new DOMMatrixReadOnly(getComputedStyle(half,'::before').transform);
+          angle += Math.atan2(Math.abs(m.b),m.a);
+        }
+        return Math.abs(angle / (2*Math.PI) - link.style.getPropertyValue('--fill'));
+      });
+      assert.ok(error < .0001, 'the outline follows the scene');
       assert.deepEqual(await positions(),start);
     }
   }
