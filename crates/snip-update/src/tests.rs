@@ -1,0 +1,491 @@
+//! All HTTP in this target is hard-wired to loopback. Signed with a discarded
+//! throwaway key (fixtures/generate.py). Never start Setup or contact Core.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use super::*;
+use proptest::prelude::*;
+use std::{
+    fs,
+    io::{BufRead, BufReader, Write},
+    net::{TcpListener, TcpStream},
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    thread,
+    time::Duration,
+};
+
+const VERSION: &str = "1.2.3";
+const KEY: &str = include_str!("../fixtures/test.pub");
+const SIGNED: &str = include_str!("../fixtures/valid.minisig");
+const PAYLOAD: &[u8] = b"test installer";
+
+struct Site {
+    port: u16,
+    dir: PathBuf,
+    done: mpsc::Sender<()>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+enum Response {
+    Ok(Vec<u8>),
+    Raw(String),
+    Stall,
+    Pending(mpsc::Sender<()>),
+}
+
+fn ok(bytes: impl AsRef<[u8]>) -> Response {
+    Response::Ok(bytes.as_ref().to_vec())
+}
+
+fn json() -> String {
+    format!(
+        r#"{{"tag_name":"v1.2.3","draft":false,"prerelease":false,"assets":[
+        {{"name":"facet-setup-1.2.3.exe","size":{}}},
+        {{"name":"SHA256SUMS.txt","size":88}},
+        {{"name":"SHA256SUMS.txt.minisig","size":278}}]}}"#,
+        PAYLOAD.len()
+    )
+}
+
+fn sums(prefix: &str) -> String {
+    let digest: String = release::hash(PAYLOAD)
+        .unwrap()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("{digest}  {prefix}facet-setup-1.2.3.exe\n")
+}
+
+fn responses() -> Vec<Response> {
+    vec![ok(json()), ok(sums("")), ok(SIGNED)]
+}
+
+impl Site {
+    fn new(replies: Vec<Response>) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let root = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"));
+        let dir = std::path::absolute(root).unwrap().join("tmp").join(format!(
+            "facet-update-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done, stop) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            for reply in replies {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(3)))
+                    .unwrap();
+                let mut lines = BufReader::new(&socket).lines();
+                let Some(request) = lines.next() else {
+                    return;
+                };
+                let request = request.unwrap();
+                assert!(request.starts_with("GET /"));
+                assert!(
+                    request.contains("/candygoogy/facet/")
+                        || request.contains("/github-production-release-asset/")
+                );
+                let mut agent = false;
+                for line in lines {
+                    let line = line.unwrap().to_ascii_lowercase();
+                    if line.is_empty() {
+                        break;
+                    }
+                    assert!(!line.starts_with("cookie:") && !line.contains("authorization:"));
+                    if line.starts_with("user-agent:") {
+                        assert_eq!(line, "user-agent: facet");
+                        agent = true;
+                    }
+                }
+                assert!(agent);
+                match reply {
+                    Response::Ok(bytes) => {
+                        write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nSet-Cookie: id=abc\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
+                        let _ = socket.write_all(&bytes);
+                    }
+                    Response::Raw(data) => {
+                        let _ = socket.write_all(data.as_bytes());
+                    }
+                    Response::Stall => {
+                        let _ =
+                            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n{");
+                        let _ = stop.recv_timeout(Duration::from_secs(5));
+                    }
+                    Response::Pending(started) => {
+                        started.send(()).unwrap();
+                        let _ = stop.recv_timeout(Duration::from_secs(5));
+                    }
+                }
+            }
+        });
+        Self {
+            port,
+            dir,
+            done,
+            worker: Some(worker),
+        }
+    }
+
+    fn updater(&self) -> Updater<'static> {
+        Updater {
+            cache: Cache::open(self.dir.clone()).unwrap(),
+            http: Http {
+                port: self.port,
+                deadline: Some(Duration::from_secs(3)),
+            },
+            current: [1, 2, 2],
+            keys: &[KEY],
+            progress: Progress(Arc::new(Mutex::new(State::Checking))),
+        }
+    }
+}
+
+impl Drop for Site {
+    fn drop(&mut self) {
+        let _ = self.done.send(());
+        let result = self.worker.take().map(|worker| {
+            if !worker.is_finished() {
+                let _ = TcpStream::connect(("127.0.0.1", self.port));
+            }
+            worker.join()
+        });
+        let _ = fs::remove_dir_all(&self.dir);
+        if !thread::panicking()
+            && let Some(result) = result
+        {
+            result.unwrap();
+        }
+    }
+}
+
+fn rejected(replies: Vec<Response>, expected: Failure) {
+    let site = Site::new(replies);
+    let updater = site.updater();
+    assert_eq!(updater.run(Job::Check, 7), Err(expected));
+    assert!(!site.dir.join(OFFER).exists() && !site.dir.join(SETUP).exists());
+}
+
+#[test]
+fn published_binary_mode_checksum() {
+    let site = Site::new(vec![
+        ok(json()),
+        ok(sums("").replace("  facet-", " *facet-")),
+        ok(include_str!("../fixtures/binary.minisig")),
+    ]);
+    assert_eq!(
+        site.updater().check(1),
+        Ok(State::Available {
+            version: VERSION.into(),
+            size: 14
+        })
+    );
+}
+
+#[test]
+fn wrong_signature_and_unknown_key() {
+    rejected(
+        vec![
+            ok(json()),
+            ok(sums("").replace("facet", "facEt")),
+            ok(SIGNED),
+        ],
+        Failure::Signature,
+    );
+    let site = Site::new(responses());
+    let mut updater = site.updater();
+    updater.keys = &release::KEYS;
+    assert_eq!(updater.check(0), Err(Failure::Signature));
+}
+
+#[test]
+fn signed_older_and_equal_versions_never_download() {
+    for current in [[1, 2, 3], [1, 3, 0]] {
+        let site = Site::new(responses());
+        let mut u = site.updater();
+        u.current = current;
+        let result = u.check(42);
+        if current == [1, 2, 3] {
+            assert_eq!(result, Ok(State::UpToDate { checked: 42 }));
+        } else {
+            assert_eq!(result, Err(Failure::NotNewer));
+        }
+        let offer = Offer {
+            version: VERSION.into(),
+            sums: sums(""),
+            signature: SIGNED.into(),
+            size: 14,
+        };
+        u.cache
+            .store(OFFER, &serde_json::to_vec(&offer).unwrap())
+            .unwrap();
+        assert_eq!(u.download(VERSION.into()), Err(Failure::NotNewer));
+        assert!(!site.dir.join(SETUP).exists());
+    }
+}
+
+#[test]
+fn prerelease_draft_and_garbage_json() {
+    for bad in [
+        json().replace("false", "true"),
+        json().replace("v1.2.3", "v1.2.3-rc1"),
+    ] {
+        rejected(vec![ok(bad)], Failure::Prerelease);
+    }
+    rejected(vec![ok("[]junk")], Failure::InvalidRelease);
+}
+
+#[test]
+fn path_in_api_or_signed_filename() {
+    rejected(
+        vec![ok(json().replace("facet-setup", "../facet-setup"))],
+        Failure::InvalidRelease,
+    );
+    rejected(
+        vec![
+            ok(json()),
+            ok(sums("../")),
+            ok(include_str!("../fixtures/path.minisig")),
+        ],
+        Failure::InvalidRelease,
+    );
+}
+
+fn download_error(response: Response, expected: &[Failure], full: bool) {
+    let mut replies = responses();
+    replies.push(response);
+    let site = Site::new(replies);
+    let mut u = site.updater();
+    u.cache.full = full;
+    u.run(Job::Check, 0).unwrap();
+    let error = u.run(Job::Download(VERSION.into()), 1).unwrap_err();
+    assert!(expected.contains(&error), "{error:?}");
+    assert!(!site.dir.join(SETUP).exists() && !site.dir.join("pending").exists());
+}
+
+#[test]
+fn wrong_hash_cut_off_and_disk_full() {
+    download_error(ok(b"TEST installer"), &[Failure::Hash], false);
+    download_error(ok(b"test"), &[Failure::Truncated], false);
+    download_error(
+        Response::Raw("HTTP/1.1 200 OK\r\nContent-Length: 14\r\n\r\ntest".into()),
+        &[Failure::Truncated, Failure::Network],
+        false,
+    );
+    download_error(ok(PAYLOAD), &[Failure::Disk], true);
+}
+
+#[test]
+fn too_large_advertised_and_streamed() {
+    rejected(
+        vec![
+            ok(json().replace("\"size\":14", "\"size\":134217729")),
+            ok(sums("")),
+            ok(SIGNED),
+        ],
+        Failure::TooLarge,
+    );
+    download_error(
+        Response::Raw("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\ntest installer!".into()),
+        &[Failure::TooLarge],
+        false,
+    );
+}
+
+#[test]
+fn endless_response_has_a_whole_job_deadline() {
+    let site = Site::new(vec![Response::Stall]);
+    let mut u = site.updater();
+    u.http.deadline = Some(Duration::from_millis(250));
+    assert_eq!(u.check(0), Err(Failure::Timeout));
+}
+
+fn redirect(url: &str) -> Response {
+    Response::Raw(format!(
+        "HTTP/1.1 302 Found\r\nLocation: {url}\r\nContent-Length: 0\r\n\r\n"
+    ))
+}
+
+const CDN: &str = "https://release-assets.githubusercontent.com/github-production-release-asset/1484425222/67db7f3a-74c6-478e-853c-171e2cb50142?x=1";
+
+#[test]
+fn rejects_other_hosts_http_and_second_hops() {
+    for bad in [
+        CDN.replace("https:", "http:"),
+        CDN.replace(".com/", ".com.example/"),
+        CDN.replace(".com/", ".com@evil/"),
+        CDN.replace("1484425222", "1"),
+    ] {
+        rejected(vec![ok(json()), redirect(&bad)], Failure::Redirect);
+    }
+    rejected(
+        vec![ok(json()), redirect(CDN), redirect(CDN)],
+        Failure::Redirect,
+    );
+}
+
+#[test]
+fn two_updaters_and_daily_limit() {
+    let site = Site::new(responses());
+    let u = site.updater();
+    assert!(matches!(Cache::open(site.dir.clone()), Err(Failure::Busy)));
+    u.run(Job::Daily, 10).unwrap();
+    assert!(!u.due(86409));
+    assert!(u.due(86410));
+    u.run(Job::Daily, 86409).unwrap(); // server is gone
+    assert_eq!(u.run(Job::Check, 86409), Err(Failure::Network));
+    assert!(!u.due(86410));
+}
+
+#[test]
+fn no_network() {
+    let mut site = Site::new(vec![]);
+    site.worker.take().unwrap().join().unwrap();
+    assert_eq!(site.updater().check(1), Err(Failure::Network));
+}
+
+#[test]
+fn cancelling_over_the_pipe_stops_a_stalled_download_and_cleans_up() {
+    let (started, request) = mpsc::channel();
+    let mut replies = responses();
+    replies.push(Response::Pending(started));
+    let site = Site::new(replies);
+    let u = site.updater();
+    u.check(42).unwrap();
+    let name = format!(
+        "{}-update",
+        snip_ipc::session_pipe_name(Some(&site.dir)).unwrap()
+    );
+    let progress = u.progress.clone();
+    let _server =
+        snip_ipc::Server::listen_as::<UpdateProtocol>(&name, move |r| progress.answer(r)).unwrap();
+    let job = thread::spawn(move || u.run(Job::Download(VERSION.into()), 43));
+    request.recv_timeout(Duration::from_secs(3)).unwrap();
+    let send = |r| snip_ipc::send_as::<UpdateProtocol>(&name, &r, 1000).unwrap();
+    assert!(matches!(
+        send(Request::Status),
+        State::Downloading { size: 14, .. }
+    ));
+    assert_eq!(send(Request::Cancel), State::Cancelled);
+    assert_eq!(job.join().unwrap(), Err(Failure::Cancelled));
+    assert!(!site.dir.join(SETUP).exists() && !site.dir.join("pending").exists());
+}
+
+#[test]
+fn signed_release_waits_and_hands_off_the_locked_file_only_on_install() {
+    let site = Site::new(vec![
+        ok(json()),
+        redirect(CDN),
+        ok(sums("")),
+        ok(SIGNED),
+        ok(PAYLOAD),
+    ]);
+    let mut u = site.updater();
+    u.keys = &[release::KEYS[0], KEY];
+    assert_eq!(
+        u.check(1),
+        Ok(State::Available {
+            version: VERSION.into(),
+            size: 14
+        })
+    );
+    assert!(!site.dir.join(SETUP).exists());
+    assert_eq!(u.download("1.2.4".into()), Err(Failure::Changed));
+    assert_eq!(
+        u.download(VERSION.into()),
+        Ok(State::Ready {
+            version: VERSION.into()
+        })
+    );
+    let mut calls = 0;
+    let state = u.install(
+        VERSION.into(),
+        || {
+            calls += 1;
+            Ok(match calls {
+                1 => Permission::Recording,
+                2 => {
+                    assert!(matches!(
+                        *u.progress.state(),
+                        State::WaitingForRecording { .. }
+                    ));
+                    Permission::Picture
+                }
+                _ => {
+                    assert!(matches!(
+                        *u.progress.state(),
+                        State::WaitingForPicture { .. }
+                    ));
+                    Permission::Ready
+                }
+            })
+        },
+        |cache, _| {
+            let path = cache.dir.join(SETUP);
+            assert!(fs::write(&path, "other").is_err());
+            assert!(fs::rename(&path, cache.dir.join("other")).is_err());
+            assert!(fs::rename(&cache.dir, cache.dir.with_extension("other")).is_err());
+            assert_eq!(fs::read(path).unwrap(), PAYLOAD);
+            Ok(())
+        },
+    );
+    assert_eq!(
+        state,
+        Ok(State::Installing {
+            version: VERSION.into()
+        })
+    );
+    assert_eq!(calls, 3);
+}
+
+#[test]
+fn cancellation_and_substitution_between_clicks() {
+    let mut replies = responses();
+    replies.push(ok(PAYLOAD));
+    let site = Site::new(replies);
+    let u = site.updater();
+    u.check(1).unwrap();
+    u.download(VERSION.into()).unwrap();
+    let mut waiting = false;
+    assert_eq!(
+        u.install(
+            VERSION.into(),
+            || {
+                if waiting {
+                    assert_eq!(u.progress.answer(Request::Cancel), State::Cancelled);
+                }
+                waiting = true;
+                Ok(Permission::Recording)
+            },
+            |_, _| Err(Failure::Install)
+        ),
+        Err(Failure::Cancelled)
+    );
+    drop(u);
+    fs::write(site.dir.join(SETUP), b"fake installer").unwrap();
+    assert_eq!(
+        site.updater().install(
+            VERSION.into(),
+            || Ok(Permission::Ready),
+            |_, _| Err(Failure::Install)
+        ),
+        Err(Failure::Hash)
+    );
+    assert!(!site.dir.join(SETUP).exists());
+}
+
+proptest! {
+    #[test]
+    fn version_roundtrip_and_forbidden_suffixes(parts: [u32;3], suffix in "[^0-9]{1,6}") {
+        let text = format!("{}.{}.{}", parts[0], parts[1], parts[2]);
+        prop_assert_eq!(release::version(&text), Ok(parts));
+        prop_assert!(release::version(&(text + &suffix)).is_err());
+    }
+}

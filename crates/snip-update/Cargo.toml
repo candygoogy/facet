@@ -1,0 +1,34 @@
+[package]
+name = "snip-update"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "facet-update"
+path = "src/main.rs"
+
+[dependencies]
+minisign-verify = "=0.3.2"
+serde.workspace = true
+serde_json = "1"
+snip-ipc = { path = "../snip-ipc" }
+
+[dependencies.windows]
+workspace = true
+features = [
+    "Win32_Foundation",
+    "Win32_Networking_WinHttp",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Threading",
+]
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true
