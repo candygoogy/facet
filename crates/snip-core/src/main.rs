@@ -40,8 +40,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use snip_core::logging::CrashLog;
 use snip_core::{
-    App, Command, Options, Switch, USAGE, cleanup, core_pipe_name, keep_ipc, logging,
-    parse_command, ran_before, request_for, start_ui, system_store, test_registry,
+    App, Command, Options, Switch, USAGE, cleanup, cli_error_message, core_pipe_name, keep_ipc,
+    logging, parse_command, ran_before, request_for, start_ui, system_store, test_registry,
     video_helper_path, warm_capture_sound, window_may_carry,
 };
 use snip_ipc::{IpcError, Reply, Request, data_dir_instance};
@@ -69,6 +69,8 @@ const RESTARTS_FILE: &str = "restarts.txt";
 const HEALTHY_AFTER: Duration = Duration::from_secs(60);
 /// How long a later launch waits for Core's answer over the pipe.
 const PIPE_TIMEOUT_MS: u32 = 5000;
+/// How long `facet open <file>` waits for Core to decode a large picture and open the editor.
+const OPEN_PIPE_TIMEOUT_MS: u32 = 30_000;
 /// How long to wait for Core before cancelling the uninstall.
 const QUIT_WAIT: Duration = Duration::from_secs(5);
 /// Cleanup exit codes understood by installer/snip.iss.
@@ -127,6 +129,11 @@ fn main() -> ExitCode {
         args.pop();
     }
     let command = match parse_command(&args) {
+        Ok(Command::Open(path)) => {
+            // Resolve relative paths against this CLI launch's working directory, not Core's.
+            let resolved = std::path::absolute(&path).unwrap_or(path);
+            Command::Open(resolved)
+        }
         Ok(c) => c,
         // A link comes from outside: its text is never shown back.
         Err(e) if args.first().is_some_and(|a| a == "--uri") => {
@@ -164,14 +171,14 @@ fn main() -> ExitCode {
     if command == Command::UninstallCleanup {
         return uninstall_cleanup(&folders, silent_cleanup);
     }
-    if let Some(request) = request_for(command) {
-        if let Some(code) = send_to_core(&request, command) {
+    if let Some(request) = request_for(&command) {
+        if let Some(code) = send_to_core(&request, &command) {
             return code;
         }
-        // Quit, pause and the switch go only over the pipe (`window_may_carry`): a Core
+        // Quit, pause, open and the switch go only over the pipe (`window_may_carry`): a Core
         // still starting gets its pipe a moment after its instance.
         if !window_may_carry(&command)
-            && let Some(code) = wait_for_pipe(&request, command, &instance)
+            && let Some(code) = wait_for_pipe(&request, &command, &instance)
         {
             return code;
         }
@@ -183,8 +190,8 @@ fn main() -> ExitCode {
     }
     let guard = match single_instance(&instance, &args) {
         Ok(Launch::Forwarded) => {
-            if let Command::Screenclip(switch) = command {
-                wait_for_switch(switch == Switch::On);
+            if let Command::Screenclip(switch) = &command {
+                wait_for_switch(*switch == Switch::On);
                 print_switch();
             }
             return ExitCode::SUCCESS;
@@ -195,7 +202,7 @@ fn main() -> ExitCode {
             // (for example across desktops or tokens), check whether Core's IPC pipe is
             // healthy before surfacing a startup error.
             if command == Command::Start
-                && send_to_core(&Request::Status, Command::Start) == Some(ExitCode::SUCCESS)
+                && send_to_core(&Request::Status, &Command::Start) == Some(ExitCode::SUCCESS)
             {
                 return ExitCode::SUCCESS;
             }
@@ -269,12 +276,13 @@ fn main() -> ExitCode {
     // Tried again in the background while it cannot listen.
     let server = keep_ipc(Arc::new(app.handle()));
     guard.on_args(app.command_sender());
+    let print_switch_after = matches!(command, Command::Screenclip(_));
     // A plain start has done its work: the first-run page, if due, opened with Core. Only
     // a later launch's plain start opens it again.
     if command != Command::Start {
         app.on_command(command);
     }
-    if let Command::Screenclip(_) = command {
+    if print_switch_after {
         print_switch();
     }
     app.run();
@@ -300,15 +308,28 @@ fn main() -> ExitCode {
 ///
 /// Core gets this launch's right to bring a window to the front first, as the command
 /// line's forwarding gives it: a capture's overlay must take the focus.
-fn send_to_core(request: &snip_ipc::Request, command: Command) -> Option<ExitCode> {
+fn send_to_core(request: &snip_ipc::Request, command: &Command) -> Option<ExitCode> {
     let _ipc_span = info_span!("ipc").entered();
     let name = core_pipe_name().ok()?;
     let allow_front = |pid| {
         // SAFETY: plain call; it fails harmlessly when this launch holds no such right.
         let _ = unsafe { AllowSetForegroundWindow(pid) };
     };
-    match snip_ipc::send_command(&name, request, PIPE_TIMEOUT_MS, allow_front) {
+    let timeout = if matches!(command, Command::Open(_)) {
+        OPEN_PIPE_TIMEOUT_MS
+    } else {
+        PIPE_TIMEOUT_MS
+    };
+    match snip_ipc::send_command(&name, request, timeout, allow_front) {
         Err(IpcError::NoServer) => None,
+        Ok(Reply::OpenFailed { error }) => {
+            if let Command::Open(path) = command {
+                print_to_console(&format!("facet: {}\n", cli_error_message(path, &error)));
+            } else {
+                print_to_console("facet: couldn't open picture\n");
+            }
+            Some(ExitCode::FAILURE)
+        }
         Ok(Reply::Refused { reason }) if reason.is_empty() => {
             print_to_console("facet: Facet did not do that\n");
             Some(ExitCode::FAILURE)
@@ -336,7 +357,7 @@ const PIPE_POLL: Duration = Duration::from_millis(100);
 /// Sends `request` to a Core that holds the instance but does not listen yet (it is
 /// starting), asking again until it answers or [`PIPE_TIMEOUT_MS`] has passed. `None` once
 /// no Core holds the instance: this launch then starts Core, which runs the command itself.
-fn wait_for_pipe(request: &Request, command: Command, instance: &str) -> Option<ExitCode> {
+fn wait_for_pipe(request: &Request, command: &Command, instance: &str) -> Option<ExitCode> {
     let end = Instant::now() + Duration::from_millis(u64::from(PIPE_TIMEOUT_MS));
     while !wait_for_instance_free(instance, Duration::ZERO) {
         if Instant::now() >= end {

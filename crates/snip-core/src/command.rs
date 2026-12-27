@@ -1,5 +1,6 @@
 //! `facet.exe`'s command line, and the two mode types.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use snip_geometry::Mode;
@@ -8,7 +9,7 @@ use snip_win::notification::{EMBEDDING_ARG, TOAST_ACTIVATED_ARG};
 use snip_win::screenclip::{ClipRequest, parse_screenclip_uri};
 
 /// What a launch of `facet.exe` asks for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     /// No argument: start Core, or do nothing if it runs.
     Start,
@@ -40,6 +41,8 @@ pub enum Command {
     /// `home` or `settings`: open that window of the windows helper, `facet-ui.exe`, started
     /// from facet.exe's own folder with the same word.
     Window(UiWindow),
+    /// `open <file>`: open a PNG, JPG, BMP or WebP picture in the editor.
+    Open(PathBuf),
     /// `uninstall-cleanup`: what the uninstaller runs first. Ends the
     /// running Core, puts back every Windows setting the journal records, and exits. Run by
     /// its own launch, never handed to Core.
@@ -102,14 +105,14 @@ pub fn link_is_echo(last_hook: Option<Instant>, now: Instant) -> bool {
 
 /// The usage line shown for a command line that cannot be read.
 pub const USAGE: &str = "usage: facet [capture [rectangle|window|full-screen|freeform] \
-                         [--delay 3|5|10] | record [rectangle|window|full-screen] | pause \
-                         | resume | quit | screenclip on|off|status \
+                         [--delay 3|5|10] | record [rectangle|window|full-screen] | open <file> \
+                         | pause | resume | quit | screenclip on|off|status \
                          | --uri <ms-screenclip link> | uninstall-cleanup]";
 
 /// Whether `command` is taken when it arrives through the single-instance window, which
 /// cannot tell who sent it (any program on the desktop, another account's too, can send
-/// to it). What a link launch or a plain start needs is; quitting, pausing and the
-/// Win+Shift+S switch come only over the pipe, which checks the sender. A later launch
+/// to it). What a link launch or a plain start needs is; quitting, pausing, opening a file
+/// and the Win+Shift+S switch come only over the pipe, which checks the sender. A later launch
 /// sends those over the pipe first, and waits for it while Core is starting.
 pub fn window_may_carry(command: &Command) -> bool {
     !matches!(
@@ -117,6 +120,7 @@ pub fn window_may_carry(command: &Command) -> bool {
         Command::Pause
             | Command::Resume
             | Command::Quit
+            | Command::Open(_)
             | Command::Screenclip(Switch::On | Switch::Off)
     )
 }
@@ -142,6 +146,9 @@ pub fn parse_command(args: &[String]) -> Result<Command, String> {
         ["quit"] => Ok(Command::Quit),
         ["home"] => Ok(Command::Window(UiWindow::Home)),
         ["settings"] => Ok(Command::Window(UiWindow::Settings)),
+        ["open", file] if !file.is_empty() => Ok(Command::Open(PathBuf::from(file))),
+        ["open"] => Err("open takes a picture file".to_owned()),
+        ["open", ..] => Err("open takes one picture file".to_owned()),
         ["uninstall-cleanup"] => Ok(Command::UninstallCleanup),
         ["screenclip", "on"] => Ok(Command::Screenclip(Switch::On)),
         ["screenclip", "off"] => Ok(Command::Screenclip(Switch::Off)),
@@ -249,12 +256,30 @@ mod tests {
                 "{line}"
             );
         }
-        for line in ["quit", "pause", "resume", "screenclip on", "screenclip off"] {
+        for line in [
+            "quit",
+            "pause",
+            "resume",
+            "open photo.png",
+            "screenclip on",
+            "screenclip off",
+        ] {
             assert!(
                 !window_may_carry(&parse_command(&args(line)).unwrap()),
                 "{line}"
             );
         }
+    }
+
+    #[test]
+    fn open_command_is_read() {
+        assert_eq!(
+            parse_command(&["open".to_owned(), r"D:\Photos\Harbour 1.png".to_owned()]),
+            Ok(Command::Open(PathBuf::from(r"D:\Photos\Harbour 1.png")))
+        );
+        assert!(parse_command(&args("open")).is_err());
+        assert!(parse_command(&["open".to_owned(), String::new()]).is_err());
+        assert!(parse_command(&args("open a.png b.png")).is_err());
     }
 
     #[test]
@@ -341,7 +366,7 @@ mod tests {
         let link = "ms-screenclip:///?source=HotKey".to_owned();
         assert_eq!(
             parse_command(&["--uri".to_owned(), link.clone()]),
-            Ok(hotkey)
+            Ok(hotkey.clone())
         );
         assert_eq!(parse_command(&[link]), Ok(hotkey));
         assert!(parse_command(&args("--uri https://example.com")).is_err());
