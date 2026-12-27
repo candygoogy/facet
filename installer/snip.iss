@@ -755,6 +755,7 @@ begin
   DeleteFile(Dir + '\state.json');
   DeleteFile(Dir + '\checked');
   DeleteFile(Dir + '\pending');
+  DeleteFile(Dir + '\state.tmp');
   DeleteFile(Dir + '\update.lock');
   RemoveDir(Dir);
 end;

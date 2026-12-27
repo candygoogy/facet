@@ -77,7 +77,7 @@ class InstallerTests(unittest.TestCase):
         self.assertLess(steps.index("DeleteUpdates()"), steps.index("if DeleteSettings then"))
         cleanup = SCRIPT.split("procedure DeleteUpdates()", 1)[1].split("\nend;", 1)[0]
         self.assertNotIn("DelTree", cleanup)
-        for name in ("setup.exe", "facet-update-package.exe", "offer.json", "state.json", "checked", "pending", "update.lock"):
+        for name in ("setup.exe", "facet-update-package.exe", "offer.json", "state.json", "checked", "pending", "state.tmp", "update.lock"):
             self.assertIn(f"DeleteFile(Dir + '\\{name}')", cleanup)
 
     def test_text_models_are_installed_and_restored_but_never_block_an_update(self):
