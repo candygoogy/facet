@@ -703,7 +703,8 @@ impl SettingsReloader {
             }
             let read = std::fs::read_to_string(&self.path);
             if let Some((_, seen)) = &mut watching
-                && seen.unchanged(order, &read)
+                && self.write_gen.load(Ordering::Acquire) == write_gen
+                && seen.unchanged(order, write_gen, &read)
             {
                 return None;
             }
@@ -740,7 +741,7 @@ impl SettingsReloader {
                 }
             };
             if let Some((_, seen)) = watching {
-                seen.remember(order, read);
+                seen.remember(order, write_gen, read);
             }
             return Some(SettingsLook {
                 write_gen,
@@ -15796,6 +15797,44 @@ enabled = false
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn a_return_to_the_same_file_after_a_local_choice_counts() {
+        let dir = scratch_dir("watch-local");
+        let path = dir.join("settings.toml");
+        let original =
+            "[general]\nfirst_run_done = true\n[screenshots]\npicker_copy_on_click = false\n";
+        std::fs::write(&path, original).unwrap();
+        let mut app = headless_app(&dir);
+        // Drive the settled callback ourselves, independently of notification timing.
+        drop(app.watcher.take());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        let (mut seen, _) = Seen::at_start(&path);
+        let stop = AtomicBool::new(false);
+        let reloader = app.settings_reloader();
+        let mut changed = || reloader.load(Some((&stop, &mut seen)));
+        assert!(changed().is_none());
+
+        assert!(!app.settings.screenshots.picker_copy_on_click);
+        app.remember_copy_on_click(true);
+        app.settings_writer.flush();
+        assert!(app.settings.screenshots.picker_copy_on_click);
+        let written = std::fs::read_to_string(&path).unwrap();
+        let read = snip_settings::read(&written).unwrap();
+        assert!(read.settings.screenshots.picker_copy_on_click);
+        std::fs::write(&path, original).unwrap();
+        if let Some(look) = changed() {
+            app.apply_reloaded_settings(look);
+        }
+        let kept_local = app.settings.screenshots.picker_copy_on_click;
+        assert!(changed().is_none());
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+        assert!(
+            !kept_local,
+            "Core ignored the user's return to the original file"
+        );
     }
 
     #[test]

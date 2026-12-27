@@ -23,6 +23,7 @@ const SETTLE: Duration = Duration::from_millis(100);
 /// The settings file as last seen: what it holds, or why that could not be read.
 pub(crate) struct Seen {
     order: u64,
+    write_gen: u64,
     holds: Result<String, ErrorKind>,
 }
 
@@ -31,6 +32,7 @@ impl Seen {
     pub(crate) fn at_start(file: &Path) -> (Self, Option<snip_settings::Reading>) {
         let seen = Self {
             order: 0,
+            write_gen: 0,
             holds: std::fs::read_to_string(file).map_err(|e| e.kind()),
         };
         let read = seen
@@ -41,24 +43,32 @@ impl Seen {
         (seen, read)
     }
 
-    /// Only skip consecutive identical looks. A pipe request or retry in between may
-    /// have applied a different file, even if this one is back to the same bytes.
-    pub(crate) fn unchanged(&mut self, order: u64, read: &io::Result<String>) -> bool {
+    /// Only skip consecutive identical looks with no intervening Core write. A pipe
+    /// request, retry or local choice may have changed the settings already in use.
+    pub(crate) fn unchanged(
+        &mut self,
+        order: u64,
+        write_gen: u64,
+        read: &io::Result<String>,
+    ) -> bool {
+        if self.order.wrapping_add(1) != order || self.write_gen != write_gen {
+            return false;
+        }
         let same = match (&self.holds, read) {
             (Ok(before), Ok(now)) => before == now,
             (Err(ErrorKind::NotFound), Err(e)) => e.kind() == ErrorKind::NotFound,
             _ => false,
         };
-        if same && self.order.wrapping_add(1) == order {
+        if same {
             self.order = order;
-            return true;
         }
-        false
+        same
     }
 
     /// Commit only the read the reloader returns, never a discarded retry.
-    pub(crate) fn remember(&mut self, order: u64, read: io::Result<String>) {
+    pub(crate) fn remember(&mut self, order: u64, write_gen: u64, read: io::Result<String>) {
         self.order = order;
+        self.write_gen = write_gen;
         self.holds = read.map_err(|e| e.kind());
     }
 }
@@ -223,7 +233,7 @@ mod tests {
         let (mut seen, read) = Seen::at_start(&file);
         assert!(read.unwrap().settings.general.paused);
         std::fs::write(&file, A).unwrap();
-        let changed = !seen.unchanged(1, &std::fs::read_to_string(&file));
+        let changed = !seen.unchanged(1, 0, &std::fs::read_to_string(&file));
         std::fs::remove_file(file).unwrap();
         assert!(changed, "Core parsed B but the watcher still remembers A");
     }
@@ -243,9 +253,9 @@ mod tests {
         let mut changed = || {
             let read = std::fs::read_to_string(&file);
             let order = seen.order + 1;
-            let different = !seen.unchanged(order, &read);
+            let different = !seen.unchanged(order, 0, &read);
             if different {
-                seen.remember(order, read);
+                seen.remember(order, 0, read);
             }
             different
         };
