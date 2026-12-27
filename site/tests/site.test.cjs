@@ -431,11 +431,15 @@ test('the slip marks selected words in forced colours', async t => {
   t.after(() => browser.close());
   const page = await browser.newPage({forcedColors:'active'});
   await page.goto(file('index.html'));
-  const outlined = await page.locator('.picked span').evaluateAll(rows => rows.filter(row => {
+  const marks = await page.locator('.picked span').evaluateAll(rows => rows.map(row => {
     const style = getComputedStyle(row);
-    return row.offsetWidth > 0 && parseFloat(style.outlineWidth) >= 2 && style.outlineStyle === 'solid';
-  }).length);
-  assert.equal(outlined,2);
+    return {visible:style.opacity !== '0', width:row.offsetWidth,
+      outlined:parseFloat(style.outlineWidth) >= 2 && style.outlineStyle === 'solid',
+      transparent:style.backgroundColor.endsWith(', 0)')};
+  }));
+  const visible = marks.filter(mark => mark.visible);
+  assert.equal(visible.length,2);
+  assert.ok(visible.every(mark => mark.width > 0 && mark.outlined && mark.transparent));
 });
 
 for (const engine of [chromium, firefox, webkit]) {
@@ -461,6 +465,44 @@ for (const engine of [chromium, firefox, webkit]) {
     assert.deepEqual(await size(),before);
   });
 
+  test(engine.name() + ' marks each printed word on the slip without touching its neighbours', async t => {
+    // Ink extents measured from pickup-slip.png, independent of the recognition
+    // boxes. Each row has its top, bottom and the horizontal extent of each word.
+    const ink = [
+      [53,104,[59,205],[220,379],[390,481],[497,627],[639,759]],
+      [132,176,[58,114],[124,339],[353,480],[496,686],[699,783],[795,888]],
+      [241,292,[56,265],[278,785]],
+      [316,372,[59,211],[222,348],[365,454],[469,560],[578,678],[687,766]],
+      [430,474,[59,160],[174,273],[287,334],[345,541],[556,692]]
+    ];
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({reducedMotion:'reduce'});
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    const slip = page.locator('.extract');
+    for (const width of [320,390,1440,2560]) {
+      await page.setViewportSize({width,height:900});
+      await slip.evaluate(el => el.scrollIntoView({block:'center',behavior:'instant'}));
+      const box = await slip.boundingBox();
+      const x = n => box.x + n * box.width / 1080;
+      const y = n => box.y + n * box.height / 520;
+      for (const [top,bottom,...words] of ink) {
+        for (const [i,[start,end]] of words.entries()) {
+          await page.mouse.click(x((start+end)/2),y((top+bottom)/2));
+          const marks = await slip.locator('.picked span').evaluateAll(rows =>
+            rows.map(row => row.getBoundingClientRect()).filter(rect => rect.width).map(rect => rect.toJSON()));
+          assert.equal(marks.length,1);
+          const [{left,right,top:above,bottom:below}] = marks;
+          const where = width + 'px, word at ' + [start,top];
+          assert.ok(left < x(start) && right > x(end) && above < y(top) && below > y(bottom), 'cut ' + where);
+          assert.ok(!i || left > x(words[i-1][1]), 'covered previous word at ' + where);
+          assert.ok(i === words.length-1 || right < x(words[i+1][0]), 'covered next word at ' + where);
+        }
+      }
+    }
+  });
+
   test(engine.name() + ' copies what was last marked on the slip', async t => {
     const browser = await engine.launch();
     t.after(() => browser.close());
@@ -469,7 +511,7 @@ for (const engine of [chromium, firefox, webkit]) {
     await page.evaluate(() => document.fonts.ready);
     await page.locator('#text .about strong').evaluate(el => getSelection().selectAllChildren(el));
     const slip = page.locator('.extract');
-    await slip.scrollIntoViewIfNeeded();
+    await slip.evaluate(el => el.scrollIntoView({block:'center',behavior:'instant'}));
     const box = await slip.boundingBox();
     await page.mouse.click(box.x+box.width*.37,box.y+box.height*.65);
     const copy = () => page.evaluate(() => {
@@ -485,10 +527,31 @@ for (const engine of [chromium, firefox, webkit]) {
     assert.deepEqual(await slip.evaluate(el => [el.matches(':focus'),el.matches(':focus-visible')]),[true,false]);
     await slip.press('Shift+ArrowRight');
     assert.deepEqual(await copy(),[true,{'text/plain':'739 418'},'']);
+    // A drag in the margin stays on its line. A plain click there clears it.
+    await page.mouse.move(box.x+box.width*.28,box.y+box.height*.14);
+    await page.mouse.down();
+    await page.mouse.move(box.x+box.width*.96,box.y+box.height*.14);
+    await page.mouse.up();
+    assert.deepEqual(await copy(),[true,{'text/plain':'Locker 14B, North Quay'},'']);
+    await page.mouse.click(box.x+box.width*.96,box.y+box.height*.14);
+    assert.deepEqual(await copy(),[false,{},'']);
+    // Drag below the last line. WebKit can start a second, native range
+    // through the instructions and transcript even with pointer capture.
+    await page.mouse.move(box.x+box.width*.3,box.y+box.height*.65);
+    await page.mouse.down();
+    await page.mouse.move(box.x+box.width*.2,box.y+box.height+16,{steps:6});
+    await page.mouse.up();
+    const tail = 'code: 739 418 (Bay C3)\nHold until 14 October, 20:00';
+    assert.deepEqual(await copy(),[true,{'text/plain':tail},'']);
     await page.locator('.select-all').click();
     const [handled,all] = await copy();
     assert.ok(handled);
     assert.match(all['text/plain'],/^Parcel Locker[^]*20:00$/);
+    await page.getByRole('button',{name:'Clear',exact:true}).click();
+    assert.equal(await page.locator('#text output').textContent(),'');
+    assert.deepEqual(await copy(),[false,{},'']);
+    await slip.press('Home');
+    assert.deepEqual(await copy(),[true,{'text/plain':'Parcel'},'']);
     await page.locator('#text h2').click();
     assert.deepEqual(await copy(),[false,{},'']);
   });

@@ -23,7 +23,7 @@ header .selection {overflow:visible}
 .selection.clearing span {opacity:0;transition:opacity 110ms ease-out}
 @media (forced-colors:active) {
   .picked {mix-blend-mode:normal}
-  .picked span {outline:2px solid Highlight;outline-offset:-2px}
+  .picked span {background:transparent;outline:2px solid Highlight;outline-offset:-1px}
 }
 @media print,(forced-colors:active) {
   .selection {display:none}
