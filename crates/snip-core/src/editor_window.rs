@@ -473,6 +473,12 @@ pub(crate) fn uses_original_pixels(doc: &snip_draw::Document) -> bool {
     doc.crop().is_none() && doc.objects().next().is_none()
 }
 
+/// HEX and RGB show the colour at full opacity, even on translucent artwork.
+fn picker_colour(pixel: [u8; 4]) -> [u8; 4] {
+    let [b, g, r, _] = snip_output::encode::unpremultiply(pixel);
+    [b, g, r, 255]
+}
+
 /// What an editor window asks Core to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorRequest {
@@ -3156,10 +3162,14 @@ impl State {
                 bottom: self.client.h as i32,
             };
             let (pixels, origin) = self.painted();
-            (
-                magnifier(p, bounds, self.scale),
-                cells_around(&pixels, origin, px),
-            )
+            let mut cells = cells_around(&pixels, origin, px);
+            // Only the loupe needs opaque swatches. Leave empty cells clear.
+            for cell in cells.bgra.as_chunks_mut::<4>().0 {
+                if matches!(cell[3], 1..=254) {
+                    *cell = picker_colour(*cell);
+                }
+            }
+            (magnifier(p, bounds, self.scale), cells)
         });
         self.show_live();
     }
@@ -4521,7 +4531,7 @@ impl State {
         let Some(c) = pixels.pixel(x as u32, y as u32) else {
             return;
         };
-        let colour = [c[0], c[1], c[2], 0xff];
+        let colour = picker_colour(c);
         if colour != self.picked {
             self.copied.clear();
         }

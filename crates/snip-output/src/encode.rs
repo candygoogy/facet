@@ -63,7 +63,7 @@ pub(crate) const UNPREMUL_RECIP: [u32; 256] = {
 
 /// One premultiplied BGRA pixel with straight alpha. Fully transparent pixels become all zero.
 #[inline]
-pub(crate) fn unpremultiply([b, g, r, a]: [u8; 4]) -> [u8; 4] {
+pub fn unpremultiply([b, g, r, a]: [u8; 4]) -> [u8; 4] {
     match a {
         0 => [0, 0, 0, 0],
         255 => [b, g, r, 255],

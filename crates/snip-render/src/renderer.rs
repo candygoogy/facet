@@ -3655,16 +3655,6 @@ impl Target {
     /// The pixels last painted, as premultiplied BGRA. For a window, call it before
     /// [`Target::present`]. Fails for a surface, whose pixels cannot be read.
     pub fn read_back(&self) -> Result<Bitmap, WinError> {
-        self.read_back_inner(false)
-    }
-
-    /// Reads the target's pixels back into memory with straight alpha, fusing the opaque-fast
-    /// unpremultiply into each L1-resident row during the staging copy.
-    pub(crate) fn read_back_straight(&self) -> Result<Bitmap, WinError> {
-        self.read_back_inner(true)
-    }
-
-    fn read_back_inner(&self, straight: bool) -> Result<Bitmap, WinError> {
         self.pending.map_or(Ok(()), Err)?;
         self.dev.check()?;
         self.readable()?;
@@ -3696,7 +3686,7 @@ impl Target {
                 row,
                 rows,
             };
-            let bgra = copy_rows(mapped, straight, &|| false).unwrap_or_default();
+            let bgra = copy_rows(mapped, false, &|| false).unwrap_or_default();
             cpu.Unmap().map_err(win("render: ID2D1Bitmap1::Unmap"))?;
             bgra
         };
@@ -3939,13 +3929,13 @@ impl ReadBack {
     /// (ask again on a later turn). Never waits. Once it has given them, `None` until the
     /// read-back is started again.
     pub fn poll(&mut self) -> Result<Option<Bitmap>, WinError> {
-        self.take(false, false)
+        self.take(false)
     }
 
     /// [`ReadBack::poll`], waiting for the graphics card when it is not done yet: `None`
     /// only when no copy is under way.
     pub fn wait(&mut self) -> Result<Option<Bitmap>, WinError> {
-        self.take(true, false)
+        self.take(true)
     }
 
     /// Has `wake` called (on the copy thread) each time the copy thread has copied this
@@ -3959,13 +3949,8 @@ impl ReadBack {
         self.copy.is_some()
     }
 
-    /// [`ReadBack::poll`] / [`ReadBack::wait`] returning straight-alpha pixels by fusing
-    /// unpremultiply into each L1-resident row during the staging copy.
-    pub(crate) fn take_straight(&mut self, wait: bool) -> Result<Option<Bitmap>, WinError> {
-        self.take(wait, true)
-    }
-
-    fn take(&mut self, wait: bool, straight: bool) -> Result<Option<Bitmap>, WinError> {
+    /// [`ReadBack::wait`] or [`ReadBack::poll`], as requested by the flattening.
+    pub(crate) fn take(&mut self, wait: bool) -> Result<Option<Bitmap>, WinError> {
         if let Some(mut copy) = self.copy.take() {
             let got = if wait {
                 copy.wait().flatten()
@@ -4039,15 +4024,15 @@ impl ReadBack {
                     // SAFETY: the texture stays mapped until this job has ended: `take`
                     // unmaps it only once the job's result is in, and `settle` (dropping,
                     // reusing the texture) stops the job and waits for it first.
-                    unsafe { copy_rows(rows, straight, &|| stop.load(Ordering::Acquire)) }
+                    unsafe { copy_rows(rows, false, &|| stop.load(Ordering::Acquire)) }
                 },
                 self.wake.clone(),
             ));
             // The job may be done already (it ran here when the copy thread could not).
-            return self.take(false, straight);
+            return self.take(false);
         }
         // SAFETY: mapped until `unmap` below.
-        let bgra = unsafe { copy_rows(rows, straight, &|| false) };
+        let bgra = unsafe { copy_rows(rows, false, &|| false) };
         self.unmap();
         let bgra = bgra.ok_or(WinError::new("render: read-back copy", E_FAIL))?;
         Ok(Some(Bitmap {
@@ -4179,29 +4164,18 @@ unsafe fn copy_rows(
     let copy_band = |dst_band: &mut [u8], y0: usize| {
         // Capture `src` whole (`MappedRows: Sync`) rather than the bare `*const u8`.
         let mapped = &src;
-        if !straight && mapped.pitch == mapped.row {
-            // SAFETY: while mapped (the caller's promise), `mapped.data` holds `rows` rows of
-            // `row` bytes with no gap between them (`pitch == row`), and `dst_band.len()` is
-            // a whole number of rows inside `y0..rows`.
-            let src_slice = unsafe {
-                std::slice::from_raw_parts(mapped.data.add(y0 * mapped.row), dst_band.len())
+        // Keep the workers copying one row at a time even without padding.
+        // Copying a whole band at once slowed opaque editor readback.
+        for (dy, dst_row) in dst_band.chunks_exact_mut(mapped.row).enumerate() {
+            // SAFETY: while mapped (the caller's promise), `mapped.data` holds `rows` rows
+            // `pitch` apart, each at least `row` bytes long.
+            let line = unsafe {
+                std::slice::from_raw_parts(mapped.data.add((y0 + dy) * mapped.pitch), mapped.row)
             };
-            dst_band.copy_from_slice(src_slice);
-        } else {
-            for (dy, dst_row) in dst_band.chunks_exact_mut(mapped.row).enumerate() {
-                // SAFETY: while mapped (the caller's promise), `mapped.data` holds `rows` rows
-                // `pitch` apart, each at least `row` bytes long.
-                let line = unsafe {
-                    std::slice::from_raw_parts(
-                        mapped.data.add((y0 + dy) * mapped.pitch),
-                        mapped.row,
-                    )
-                };
-                if straight {
-                    crate::flatten::copy_row_straight(line, dst_row);
-                } else {
-                    dst_row.copy_from_slice(line);
-                }
+            if straight {
+                crate::flatten::copy_row_straight(line, dst_row);
+            } else {
+                dst_row.copy_from_slice(line);
             }
         }
     };
