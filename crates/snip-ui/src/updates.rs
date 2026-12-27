@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Global, SharedString, Task};
 use snip_ipc::Reply;
 use snip_settings::Online;
-use snip_update::{Failure, Job, Snapshot, State};
+use snip_update::{FailedJob, Failure, Job, Snapshot, State};
 use tracing::warn;
 
 use crate::client::{CoreLink, SettingsStore};
@@ -364,6 +364,22 @@ enum Work {
 }
 
 impl Work {
+    fn from_failure(failed: &FailedJob, offer: Option<&Offer>) -> Option<Self> {
+        let current = env!("CARGO_PKG_VERSION");
+        let target = |version: &str| {
+            let offer = offer.filter(|o| o.version == version)?;
+            Some(offer.version.clone())
+        };
+        Some(match failed {
+            FailedJob::Daily { version } if version == current => Work::Daily,
+            FailedJob::Check { version } if version == current => Work::Check,
+            // A redundant download cannot turn Try again into an Install click.
+            FailedJob::Download { version } if !offer?.ready => Work::Download(target(version)?),
+            FailedJob::Install { version } => Work::Install(target(version)?),
+            _ => return None,
+        })
+    }
+
     fn job(&self) -> Option<Job> {
         Some(match self {
             Work::Daily => Job::Daily,
@@ -382,7 +398,7 @@ impl Work {
             (Work::Install(_), _) | (_, Some(Failure::Install)) => Failed::Install,
             (Work::Download(_), Some(Failure::Disk)) => Failed::Disk,
             (Work::Download(_), _) => Failed::Download,
-            // The updater's record of a failure doesn't say what it was about.
+            // A helper that broke off before identifying its job.
             (Work::Found, _) => Failed::Check,
         }
     }
@@ -585,15 +601,17 @@ impl Updates {
                     return;
                 }
                 m.set_checked(checked, cx);
-                if let Some(last) = &last {
-                    m.restore_offer(last);
-                }
                 if let Some(live) = live {
+                    if let Some(last) = &last {
+                        m.restore_offer(last);
+                    }
                     m.watch(Work::Found, cx);
-                    m.report(&Work::Found, live, cx);
+                    if !matches!(live, State::Failed { .. }) {
+                        m.report(&Work::Found, live, cx);
+                    }
                 } else if let Some(last) = last {
                     m.clicked = false;
-                    m.ended(&Work::Found, Some(last.state), cx);
+                    m.ended(&Work::Found, Some(last), cx);
                 }
             });
             setup_runs(&me, &reader, cx).await;
@@ -818,28 +836,36 @@ impl Updates {
             self.catch_up(cx);
             return;
         }
-        let end = end.map(|saved| {
-            self.restore_offer(&saved);
-            saved.state
-        });
         // Cancelled, unless it was done first.
         let done = matches!(
-            end,
+            end.as_ref().map(|saved| &saved.state),
             Some(State::Ready { .. } | State::Installing { .. } | State::UpToDate { .. })
         );
         let end = if cancel && !done {
-            Some(State::Cancelled)
+            Some(Snapshot::from(State::Cancelled))
         } else {
             end
         };
         self.ended(&task, end, cx);
     }
 
-    fn ended(&mut self, task: &Work, end: Option<State>, cx: &mut Context<Self>) {
-        match end {
-            Some(state) => self.report(task, state, cx),
-            None => self.failed(task, None, cx),
+    fn ended(&mut self, task: &Work, end: Option<Snapshot>, cx: &mut Context<Self>) {
+        let Some(saved) = end else {
+            return self.failed(task, None, cx);
+        };
+        self.restore_offer(&saved);
+        if let (State::Failed { reason }, Some(failed)) = (&saved.state, &saved.failed) {
+            let Some(origin) = Work::from_failure(failed, self.offer.as_ref()) else {
+                self.set_now(self.offer.as_ref().map_or(Now::Unknown, Offer::now), cx);
+                return;
+            };
+            if *task != Work::Found && *task != origin {
+                // This job exited before it could replace an older failure.
+                return self.failed(task, None, cx);
+            }
+            return self.failed(&origin, Some(*reason), cx);
         }
+        self.report(task, saved.state, cx);
     }
 
     /// Shows what the updater said of `task`.
@@ -971,8 +997,8 @@ impl Updates {
         self.again = match (reason, version) {
             // The release changed under the offer: only a new look helps.
             (Some(Failure::Changed | Failure::InvalidRelease | Failure::NotNewer), _) => None,
-            (_, Some((version, true))) => Some(Work::Install(version)),
-            (_, Some((version, false))) => Some(Work::Download(version)),
+            (_, Some((version, true))) if what == Failed::Install => Some(Work::Install(version)),
+            (_, Some((version, _))) => Some(Work::Download(version)),
             (_, None) => None,
         }
         .filter(|_| what != Failed::Check);
@@ -1028,7 +1054,8 @@ async fn follow(
             heard = now;
             installing = matches!(state, State::Installing { .. });
             // A cancelled job shows as such once it has ended, so the next can start then.
-            if !cancel || installing {
+            // Only the saved result identifies which job and version failed.
+            if (!cancel || installing) && !matches!(state, State::Failed { .. }) {
                 let _ = me.update(cx, |m, cx| m.report(task, state, cx));
             }
         }
@@ -1085,7 +1112,7 @@ async fn setup_runs(me: &gpui::WeakEntity<Updates>, helper: &Arc<dyn Helper>, cx
         let reader = Arc::clone(helper);
         let last = cx
             .background_executor()
-            .spawn(async move { reader.last() })
+            .spawn(async move { reader.snapshot() })
             .await;
         let _ = me.update(cx, |m, cx| {
             if m.run.is_none() && matches!(m.now, Now::Installing { .. }) {

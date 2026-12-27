@@ -17,7 +17,7 @@ use snip_ui::client::{CoreLink, SettingsStore};
 use snip_ui::home::{self, Home};
 use snip_ui::settings::{SettingsWindow, setting_selector};
 use snip_ui::updates::{self, Consent, Failed, Helper, Now, Running};
-use snip_update::{Failure, Job, State};
+use snip_update::{FailedJob, Failure, Job, Known, Snapshot, State};
 
 use crate::common::{self, Quiet, Scratch, click, draw, leak, read, status};
 use crate::home::press;
@@ -33,6 +33,7 @@ const MB: u64 = 1 << 20;
 struct Script {
     status: Option<State>,
     last: Option<State>,
+    saved: Option<Snapshot>,
     checked: Option<u64>,
     now: u64,
     /// The running job's exit code, once it has one.
@@ -110,6 +111,14 @@ impl Helper for Updater {
         let mut s = self.get();
         s.reads += 1;
         s.last.clone()
+    }
+
+    fn snapshot(&self) -> Option<Snapshot> {
+        let mut s = self.get();
+        s.reads += 1;
+        s.saved
+            .clone()
+            .or_else(|| s.last.clone().map(Snapshot::from))
     }
 
     fn last_checked(&self) -> Option<u64> {
@@ -240,6 +249,115 @@ fn downloading(received: u64) -> State {
 fn ready() -> State {
     State::Ready {
         version: "99.7.1".into(),
+    }
+}
+
+#[gpui::test]
+fn restarting_keeps_the_offer_and_only_its_own_failure(cx: &mut TestAppContext) {
+    let version = "99.7.1".to_owned();
+    for (tag, failed, ready, expected) in [
+        ("cancelled", None, false, None),
+        (
+            "daily",
+            Some(FailedJob::Daily {
+                version: env!("CARGO_PKG_VERSION").into(),
+            }),
+            true,
+            None,
+        ),
+        (
+            "check",
+            Some(FailedJob::Check {
+                version: env!("CARGO_PKG_VERSION").into(),
+            }),
+            false,
+            Some(Failed::Check),
+        ),
+        (
+            "old-check",
+            Some(FailedJob::Check {
+                version: "0.0.1".into(),
+            }),
+            false,
+            None,
+        ),
+        (
+            "download",
+            Some(FailedJob::Download {
+                version: version.clone(),
+            }),
+            false,
+            Some(Failed::Disk),
+        ),
+        (
+            "already-ready",
+            Some(FailedJob::Download {
+                version: version.clone(),
+            }),
+            true,
+            None,
+        ),
+        (
+            "install",
+            Some(FailedJob::Install {
+                version: version.clone(),
+            }),
+            true,
+            Some(Failed::Install),
+        ),
+        (
+            "other",
+            Some(FailedJob::Download {
+                version: "99.7.0".into(),
+            }),
+            true,
+            None,
+        ),
+    ] {
+        let (updater, _dir, path) = world(cx, tag, Some("on"));
+        updater.get().saved = Some(Snapshot {
+            state: if failed.is_some() {
+                State::Failed {
+                    reason: Failure::Disk,
+                }
+            } else {
+                State::Cancelled
+            },
+            offer: Some(Known {
+                version: version.clone(),
+                size: 22 * MB,
+                ready,
+            }),
+            failed,
+        });
+        let cx = open_about(cx, &path);
+        pass(cx, MOMENT);
+        let offer = if ready {
+            Now::Ready {
+                version: version.clone().into(),
+            }
+        } else {
+            Now::Available {
+                version: version.clone().into(),
+                size: Some(22 * MB),
+            }
+        };
+        assert_eq!(
+            now(cx),
+            expected.map_or_else(|| offer.clone(), Now::Failed),
+            "{tag}"
+        );
+        if expected != Some(Failed::Install) {
+            assert_eq!(bar(cx), Some(offer), "{tag}");
+        }
+        click(cx, setting_selector(BUTTON));
+        pass(cx, MOMENT);
+        let action = match expected {
+            Some(Failed::Check) => "check",
+            _ if ready => "install 99.7.1",
+            _ => "download 99.7.1",
+        };
+        assert_eq!(updater.started(), [action], "{tag}");
     }
 }
 

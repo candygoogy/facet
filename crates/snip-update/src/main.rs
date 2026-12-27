@@ -20,7 +20,7 @@ use cache::{ATTEMPT, Cache, OFFER, SETUP, STATE};
 use http::Http;
 use install::Permission;
 use release::{Offer, Version};
-use snip_update::{Failure, Job, Known, Request, Snapshot, State, UpdateProtocol};
+use snip_update::{FailedJob, Failure, Job, Known, Request, Snapshot, State, UpdateProtocol};
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -202,13 +202,13 @@ impl Updater<'_> {
             return Err(Failure::Cancelled);
         }
         let installing = State::Installing { version };
-        self.persist(&installing)?;
+        self.persist(&installing, None)?;
         launch(&self.cache, &setup)?;
         *state = installing.clone();
         Ok(installing)
     }
 
-    fn persist(&self, state: &State) -> Result<()> {
+    fn persist(&self, state: &State, failed: Option<FailedJob>) -> Result<()> {
         let offer = match state {
             State::Available { version, size } => Some(Known {
                 version: version.clone(),
@@ -245,6 +245,7 @@ impl Updater<'_> {
         let saved = Snapshot {
             state: state.clone(),
             offer,
+            failed,
         };
         self.cache.store(
             STATE,
@@ -266,13 +267,15 @@ impl Updater<'_> {
     }
 
     fn run(&self, job: Job, now: u64) -> Result<()> {
-        let result = match job {
+        let result = match &job {
             Job::Daily if !self.due(now) => return Ok(()),
             Job::Check | Job::Daily => self.check(now),
-            Job::Download(version) => self.download(version),
-            Job::Install(version) => {
-                self.install(version, || install::permission(false), install::launch)
-            }
+            Job::Download(version) => self.download(version.clone()),
+            Job::Install(version) => self.install(
+                version.clone(),
+                || install::permission(false),
+                install::launch,
+            ),
         };
         if let Ok(State::Installing { .. }) = &result {
             return Ok(());
@@ -284,7 +287,8 @@ impl Updater<'_> {
         {
             *state = State::Failed { reason };
         }
-        self.persist(&state)?;
+        let failed = matches!(*state, State::Failed { .. }).then(|| FailedJob::from(&job));
+        self.persist(&state, failed)?;
         result
     }
 }

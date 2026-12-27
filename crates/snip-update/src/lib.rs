@@ -125,6 +125,32 @@ pub struct Known {
     pub ready: bool,
 }
 
+/// A failed look belongs to the running version, the two clicks to their targets.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[allow(
+    missing_docs,
+    reason = "matches Job, with the version involved in each case"
+)]
+#[serde(deny_unknown_fields, tag = "job")]
+pub enum FailedJob {
+    Daily { version: String },
+    Check { version: String },
+    Download { version: String },
+    Install { version: String },
+}
+
+impl From<&Job> for FailedJob {
+    fn from(job: &Job) -> Self {
+        let current = || env!("CARGO_PKG_VERSION").to_owned();
+        match job {
+            Job::Daily => Self::Daily { version: current() },
+            Job::Check => Self::Check { version: current() },
+            Job::Download(v) => Self::Download { version: v.clone() },
+            Job::Install(v) => Self::Install { version: v.clone() },
+        }
+    }
+}
+
 /// One atomic record of the last outcome and the offer it left in place.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -133,11 +159,17 @@ pub struct Snapshot {
     pub state: State,
     /// What the user can still download or install after a failure or cancellation.
     pub offer: Option<Known>,
+    /// Which job failed, independent of any previous offer.
+    pub failed: Option<FailedJob>,
 }
 
 impl From<State> for Snapshot {
     fn from(state: State) -> Self {
-        Self { state, offer: None }
+        Self {
+            state,
+            offer: None,
+            failed: None,
+        }
     }
 }
 
@@ -241,6 +273,9 @@ fn snapshot_in(dir: PathBuf, app: &std::path::Path) -> Option<Snapshot> {
             }
         }
         if !matches!(local::read(&dir.join("update.lock"), 0), Err(Failure::Busy)) {
+            saved.failed = Some(FailedJob::Install {
+                version: version.clone(),
+            });
             saved.state = State::Failed {
                 reason: Failure::Install,
             };

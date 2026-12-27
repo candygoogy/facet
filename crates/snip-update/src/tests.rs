@@ -395,6 +395,19 @@ fn failed_and_cancelled_jobs_keep_the_last_offer() {
             assert_eq!(saved["state"]["type"], "Cancelled");
         }
     }
+    // The failed job can name a different version from the offer we kept.
+    for (job, kind, version) in [
+        (Job::Download("1.2.4".into()), "Download", "1.2.4"),
+        (Job::Install(VERSION.into()), "Install", VERSION),
+        (Job::Check, "Check", env!("CARGO_PKG_VERSION")),
+    ] {
+        assert!(site.updater().run(job, 8).is_err());
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(site.dir.join(STATE)).unwrap()).unwrap();
+        assert_eq!(saved["failed"]["job"], kind);
+        assert_eq!(saved["failed"]["version"], version);
+        assert_eq!(saved["offer"]["version"], VERSION);
+    }
 }
 
 #[test]
