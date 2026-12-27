@@ -3,7 +3,7 @@
 //! Kept in its own module so Core's `app.rs` stays clean while other jobs edit it.
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use snip_geometry::Bitmap;
@@ -158,6 +158,7 @@ where
                 if !check() {
                     return Err(None);
                 }
+                let bitmap = bitmap.upgrade().ok_or(None)?;
                 a.open_editor_while(bitmap, None, None, &*check)
                     .map_err(|e| check().then_some(e))
             },
@@ -196,7 +197,7 @@ fn serve_open_inner<W, D, O>(
 where
     W: Fn() -> bool + Send + Sync + 'static,
     D: FnOnce() -> Result<Arc<Bitmap>, OpenFailure>,
-    O: FnOnce(Arc<Bitmap>, Duration, Arc<W>) -> Reply,
+    O: FnOnce(Weak<Bitmap>, Duration, Arc<W>) -> Reply,
 {
     if !still_waiting() {
         return Reply::Refused {
@@ -218,7 +219,9 @@ where
             reason: OPEN_TIMED_OUT.to_owned(),
         };
     }
-    open_editor(bitmap, remaining, still_waiting)
+    // Keep the pixels on the waiting thread. A timed-out UI call can stay queued
+    // indefinitely, but call_within waits for any call that actually starts.
+    open_editor(Arc::downgrade(&bitmap), remaining, still_waiting)
 }
 
 /// Formats `n` with commas (e.g. `30,000`).
@@ -415,6 +418,29 @@ mod tests {
         );
         assert!(!decoded.load(Ordering::Acquire));
         assert!(!opened2.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_timed_out_open_releases_its_picture_while_still_queued() {
+        let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 }));
+        let pixels = Arc::downgrade(&picture);
+        let mut queued = None;
+        serve_open_inner(
+            &Mutex::new(()),
+            Instant::now() + OPEN_BUDGET,
+            Arc::new(|| true),
+            || Ok(picture),
+            |pending, _, _| {
+                assert!(Weak::ptr_eq(&pending, &pixels));
+                assert!(pending.upgrade().is_some(), "still waiting for the UI");
+                queued = Some(pending);
+                Reply::Refused {
+                    reason: OPEN_TIMED_OUT.to_owned(),
+                }
+            },
+        );
+        assert!(queued.is_some());
+        assert_eq!(pixels.strong_count(), 0);
     }
 
     #[test]
