@@ -53,6 +53,12 @@ pub fn languages() -> Vec<String> {
     snip_win::ocr_languages()
 }
 
+pub(crate) fn valid_pixels(b: &Bitmap) -> bool {
+    (b.size.w as usize)
+        .checked_mul(b.size.h as usize)
+        .and_then(|n| n.checked_mul(4)) == Some(b.bgra.len())
+}
+
 /// Reads the words of `b`. Blocks, so never call it on a thread that runs a window;
 /// [`crate::submit`] runs it on the recognition thread. Word rectangles are in `b`'s
 /// pixels.
@@ -137,10 +143,7 @@ fn recognise_with(
 ) -> Result<Recognised, OcrError> {
     let b = source.bitmap();
     crate::thread::count_call();
-    let expected = (b.size.w as usize)
-        .checked_mul(b.size.h as usize)
-        .and_then(|n| n.checked_mul(4));
-    if expected != Some(b.bgra.len()) {
+    if !valid_pixels(b) {
         return Err(OcrError::Failed(WinError::new(
             "ocr: bitmap size",
             E_INVALIDARG.0,

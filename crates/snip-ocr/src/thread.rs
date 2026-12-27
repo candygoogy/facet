@@ -54,6 +54,9 @@ impl Job {
     /// Like [`Job::part`], skipping the full-bitmap transparency scan when `opaque` is true
     /// (for example, a rectangular single-monitor capture whose pixels are known opaque).
     pub fn part_assuming_opaque(&self, opaque: bool) -> Option<Cow<'_, Bitmap>> {
+        if !crate::recognise::valid_pixels(&self.picture) {
+            return None;
+        }
         let whole = Rect {
             left: 0,
             top: 0,
@@ -515,6 +518,17 @@ mod tests {
             },
             bgra,
         }
+    }
+
+    #[test]
+    fn a_truncated_picture_cannot_supply_a_crop_even_if_the_first_row_fits() {
+        let job = Job {
+            token: 1,
+            picture: Arc::new(Bitmap { size: Size { w: 40, h: 40 }, bgra: vec![255; 160] }),
+            crop: Some(Rect { left: 0, top: 0, right: 40, bottom: 1 }),
+            qr: false,
+        };
+        assert!(job.part().is_none());
     }
 
     #[test]
