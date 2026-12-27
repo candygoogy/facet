@@ -110,7 +110,7 @@ Keep a capture on top of your other windows, right where you took it. Drag it an
 
 Press Win+Shift+T and drag over some text, then pick the words you want or copy them all. In a picture, **Scan text** can also cover email addresses or phone numbers and let you open or copy what a QR code holds.
 
-Facet reads Latin script, Chinese and Japanese on your PC. It falls back to Windows for other scripts, very large pictures and text it's unsure about. On [133 test pictures in Latin script](docs/speed.md#reading-text), the character error rate was 0.4% with Facet and 13.1% with Windows, which had only English installed.
+Facet reads Latin script, Chinese and Japanese on your PC. It falls back to Windows for other scripts, very large pictures and text it's unsure about. On clear English text, both Windows and Facet get nearly every letter right. The difference shows in very small text and code: [how we tested](docs/speed.md#reading-text).
 
 <p align="center">
   <img src="docs/images/extractor.gif" width="720" alt="Win+Shift+T: the screen dims, a rectangle is dragged over a paragraph, a light runs around it while Facet reads it, and with &quot;Automatically copy text&quot; on, a 'Text copied' notice appears.">

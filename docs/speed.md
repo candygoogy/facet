@@ -6,9 +6,22 @@ To measure your own PC, see `cargo xtask bench` in [CONTRIBUTING.md](../CONTRIBU
 
 ## Reading text
 
-On 133 test pictures in Latin script, the character error rate was **0.4%** with Facet's new reader and **13.1%** with the Windows reader in Facet 0.6.1. Windows had only English (UK) text recognition installed.
+On clear English text, both the Windows reader (used by Facet 0.6.1) and Facet's new one get nearly every letter right. The difference shows when the text is very small, damaged or code:
 
-We generated the pictures from known text, including menus, chat, code, tables, small type and accented words. We ignored spaces and line breaks and treated some punctuation alike, such as straight and curly quotes. We counted missing, extra and wrong characters, up to the length of the original text in each picture, then divided by the total number of original characters. The test excluded other scripts and full 4K screenshots.
+| Test pictures | Pictures | Windows, letters wrong | **Facet, letters wrong** |
+|---|---:|---:|---:|
+| Clear English text: menus, chats, articles, common fonts, long lines | 42 | 1.2% | **under 0.1%** |
+| Tables and numbers | 9 | 7.5% | **0.4%** |
+| Code | 6 | 14.7% | **0.4%** |
+| Keys, links and file paths | 12 | 15.7% | **0.6%** |
+| Very small text (8 to 11 px) | 8 | 64.6% | **2.4%** |
+| Low-quality JPEG, shrunk or blurred | 12 | 27.6% | **0.4%** |
+| Faint, tilted, coloured or on a photo | 11 | 13.9% | **under 0.1%** |
+| Other European languages and accents* | 33 | 8.4% | **0.7%** |
+
+*\*Windows had only its English (UK) text recognition installed. It reads other languages better with their language pack.*
+
+These are our own pictures, made from known text, and many are hard on purpose, so an average over all of them says little about everyday use. We ignored spaces and line breaks and treated some punctuation alike, such as straight and curly quotes. We counted missing, extra and wrong characters, up to the length of the original text in each picture, then divided by the total number of original characters. The test excluded other scripts and full 4K screenshots.
 
 ## Dragging and drawing
 
