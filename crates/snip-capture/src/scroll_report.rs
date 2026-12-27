@@ -18,18 +18,23 @@ use windows::Win32::UI::Accessibility::{
     AutomationElementMode_Full, AutomationElementMode_None, CUIAutomation8, IUIAutomation,
     IUIAutomation2, IUIAutomationCacheRequest, IUIAutomationElement, IUIAutomationScrollPattern,
     ScrollAmount_NoAmount, TreeScope_Subtree, UIA_BoundingRectanglePropertyId,
-    UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_E_ELEMENTNOTAVAILABLE, UIA_E_TIMEOUT,
-    UIA_ImageControlTypeId, UIA_IsControlElementPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_ControlTypePropertyId, UIA_DataGridControlTypeId, UIA_DocumentControlTypeId,
+    UIA_E_ELEMENTNOTAVAILABLE, UIA_E_TIMEOUT, UIA_ImageControlTypeId,
+    UIA_IsControlElementPropertyId, UIA_IsOffscreenPropertyId, UIA_ListControlTypeId,
     UIA_ProcessIdPropertyId, UIA_RuntimeIdPropertyId, UIA_ScrollPatternId,
     UIA_ScrollVerticalScrollPercentPropertyId, UIA_ScrollVerticalViewSizePropertyId,
-    UIA_ScrollVerticallyScrollablePropertyId,
+    UIA_ScrollVerticallyScrollablePropertyId, UIA_TableControlTypeId, UIA_TreeControlTypeId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowThreadProcessId};
 use windows::core::Interface;
 
 use crate::scroll_areas::{
-    LIST_DEADLINE, NoArea, ScrollArea, cut_to_window, is_there, visible, window_in,
+    LIST_DEADLINE, NoArea, ScrollArea, UNKNOWN_VIEW, browser_window, cut_to_root, cut_to_window,
+    is_there, visible, window_in,
 };
+
+#[cfg(test)]
+mod hidden;
 
 /// The longest one report may take. A slower provider is not offered for scrolling.
 pub const READ_DEADLINE: Duration = Duration::from_millis(250);
@@ -181,7 +186,7 @@ impl ScrollReport {
 /// The scrolled part, with a live reference to its element.
 pub struct ScrollOwner {
     element: IUIAutomationElement,
-    scroll: IUIAutomationScrollPattern,
+    scroll: Option<IUIAutomationScrollPattern>,
     /// Identity of the part, as in [`ScrollReport::owner`].
     pub id: u64,
     /// Process that shows the part.
@@ -210,9 +215,10 @@ impl ScrollOwner {
     }
 }
 
-/// One box that says it scrolls vertically.
+/// One reported scroll box or a container with enough rows to measure a shift.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Found {
+    pub measured: bool,
     pub id: u64,
     pub pid: u32,
     /// As the program gives it.
@@ -317,39 +323,54 @@ impl ScrollReader {
         }
     }
 
-    /// The boxes of the top-level window `window` that say they scroll vertically, in tree
-    /// order. Empty when it answered and has none.
+    /// Only try measuring when the whole window reported no range. Never mix the
+    /// two sources: a measured child must not take over a reported area.
     pub(crate) fn boxes(&self, window: isize) -> Result<Vec<Found>, NoArea> {
-        Ok(self
-            .boxes_with(window, &self.boxes)?
-            .into_iter()
-            .map(|(found, _)| found)
-            .collect())
+        let mut boxes = self.boxes_with(window, &self.boxes)?;
+        if boxes.is_empty() && !browser_window(window) {
+            boxes = self.containers(window, false)?;
+        }
+        Ok(boxes.into_iter().map(|(found, _)| found).collect())
     }
 
     /// The very area that was listed: same window, same identity, still scrolling. The window
     /// is listed anew for it, so [`ScrollOwner::shows`] says what shows of it now.
     pub fn owner(&self, area: &ScrollArea) -> Result<ScrollOwner, NoArea> {
-        let (boxes, elements): (Vec<Found>, Vec<IUIAutomationElement>) = self
-            .boxes_with(area.window, &self.live_boxes)?
-            .into_iter()
-            .unzip();
+        let mut live = self.boxes_with(area.window, &self.live_boxes)?;
+        if area.needs_measurement() {
+            if !live.is_empty() || browser_window(area.window) {
+                return Err(NoArea::Gone);
+            }
+            live = self.containers(area.window, true)?;
+        }
+        let (boxes, elements): (Vec<Found>, Vec<IUIAutomationElement>) = live.into_iter().unzip();
         let at = boxes
             .iter()
             .position(|found| (found.id, found.pid) == (area.owner, area.pid))
             .ok_or(NoArea::Gone)?;
         let (found, element) = (boxes[at], elements[at].clone());
-        // SAFETY: plain COM call on the thread that made the client.
-        let scroll = unsafe {
-            element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
-        }
-        .map_err(|_| NoArea::Gone)?;
+        let scroll = if found.measured {
+            None
+        } else {
+            Some(
+                // SAFETY: plain COM call on the thread that made the client.
+                unsafe {
+                    element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                }
+                .map_err(|_| NoArea::Gone)?,
+            )
+        };
         let shows = visible(&boxes, at).unwrap_or(area.rect);
         let middle = snip_geometry::Point {
             x: shows.left + (shows.width() / 2) as i32,
             y: shows.top + (shows.height() / 2) as i32,
         };
-        let hwnd = window_in(HWND(area.window as *mut _), middle);
+        let root = HWND(area.window as *mut _);
+        let hwnd = if found.measured {
+            root
+        } else {
+            window_in(root, middle)
+        };
         let clip = client_rect_of(hwnd, found.pid);
         Ok(ScrollOwner {
             element,
@@ -364,11 +385,11 @@ impl ScrollReader {
         })
     }
 
-    fn boxes_with(
+    fn listing(
         &self,
         window: isize,
         cache: &IUIAutomationCacheRequest,
-    ) -> Result<Vec<(Found, IUIAutomationElement)>, NoArea> {
+    ) -> Result<IUIAutomationElement, NoArea> {
         if !is_there(window) {
             return Err(NoArea::Gone);
         }
@@ -391,7 +412,7 @@ impl ScrollReader {
                 .ElementFromHandleBuildCache(HWND(window as *mut _), cache)
         };
         wait(READ_DEADLINE);
-        let root = root.map_err(|e| {
+        root.map_err(|e| {
             if e.code().0 as u32 == UIA_E_TIMEOUT || began.elapsed() >= LIST_DEADLINE {
                 NoArea::TimedOut
             } else if e.code().0 as u32 == UIA_E_ELEMENTNOTAVAILABLE || !is_there(window) {
@@ -399,7 +420,15 @@ impl ScrollReader {
             } else {
                 NoArea::Unavailable
             }
-        })?;
+        })
+    }
+
+    fn boxes_with(
+        &self,
+        window: isize,
+        cache: &IUIAutomationCacheRequest,
+    ) -> Result<Vec<(Found, IUIAutomationElement)>, NoArea> {
+        let root = self.listing(window, cache)?;
         let mut boxes = Vec::new();
         // The window itself never counts: it is what the search began with.
         let mut stack = vec![(children(&root), None)];
@@ -419,7 +448,7 @@ impl ScrollReader {
                 continue;
             };
             let within = children(&element);
-            let found = cached_box(&element, window, parent);
+            let found = cached_box(&element, window, parent, false);
             let parent = match found {
                 Some(found) => {
                     boxes.push((found, element));
@@ -430,6 +459,99 @@ impl ScrollReader {
             stack.push((within, parent));
         }
         Ok(boxes)
+    }
+
+    /// A single cached walk, including non-control wrappers. Only a container
+    /// with distinct visible rows of its own can be picked. A document around
+    /// two lists does not inherit their rows.
+    fn containers(
+        &self,
+        window: isize,
+        live: bool,
+    ) -> Result<Vec<(Found, IUIAutomationElement)>, NoArea> {
+        // SAFETY: the clone and the snapshot are local to the reader's thread.
+        let request = unsafe {
+            let request = self.cache.Clone().map_err(|_| NoArea::Unavailable)?;
+            request
+                .AddProperty(UIA_ProcessIdPropertyId)
+                .map_err(|_| NoArea::Unavailable)?;
+            if live {
+                request
+                    .SetAutomationElementMode(AutomationElementMode_Full)
+                    .map_err(|_| NoArea::Unavailable)?;
+            }
+            request
+        };
+        let root = self.listing(window, &request)?;
+        let mut boxes: Vec<(Found, IUIAutomationElement)> = Vec::new();
+        let mut rows: Vec<Vec<i32>> = Vec::new();
+        let mut stack = vec![(children(&root), None::<usize>)];
+        let mut visits = 0;
+        while let Some((top, parent)) = stack.last_mut() {
+            let mut parent = *parent;
+            let Some((array, next, _)) = top.as_mut().filter(|(_, next, len)| next < len) else {
+                stack.pop();
+                continue;
+            };
+            visits += 1;
+            if visits > MAX_VISITS || boxes.len() >= MAX_BOXES {
+                return Err(NoArea::Unavailable);
+            }
+            let i = *next;
+            *next += 1;
+            // SAFETY: in bounds, cached reads from the snapshot built above.
+            let element = unsafe { array.GetElement(i) }.map_err(|_| NoArea::Unavailable)?;
+            // SAFETY: as above. If a range appeared between listings let the picker retry.
+            if unsafe { cached_f64(&element, UIA_ScrollVerticallyScrollablePropertyId, true) }
+                == Some(1.0)
+            {
+                return Ok(Vec::new());
+            }
+            let within = children(&element);
+            // SAFETY: only cached properties from the same snapshot.
+            let control = unsafe { element.CachedControlType() }.ok();
+            if within.is_some()
+                && control.is_some_and(|c| {
+                    [
+                        UIA_ListControlTypeId,
+                        UIA_TreeControlTypeId,
+                        UIA_DocumentControlTypeId,
+                        UIA_DataGridControlTypeId,
+                        UIA_TableControlTypeId,
+                    ]
+                    .contains(&c)
+                })
+                && let Some(mut found) = cached_box(&element, window, parent, true)
+            {
+                if let Some(p) = parent {
+                    found.shows = found.shows.and_then(|r| r.intersect(&boxes[p].0.shows?));
+                }
+                parent = Some(boxes.len());
+                boxes.push((found, element));
+                rows.push(Vec::new());
+            } else if let Some(p) = parent
+                && rows[p].len() < MIN_ROWS
+                && let Some(clip) = boxes[p].0.shows
+                && let Some(part) = cached_part(&element, clip)
+                && !rows[p].contains(&part.rect.top)
+            {
+                rows[p].push(part.rect.top);
+            }
+            stack.push((within, parent));
+        }
+        // Removing a wrapper keeps both its clipping and the nearest retained ancestor.
+        let mut indices = Vec::new();
+        let mut kept = Vec::new();
+        for ((mut found, element), rows) in boxes.into_iter().zip(rows) {
+            found.parent = found.parent.and_then(|p| indices[p]);
+            if rows.len() == MIN_ROWS {
+                indices.push(Some(kept.len()));
+                kept.push((found, element));
+            } else {
+                indices.push(found.parent);
+            }
+        }
+        Ok(kept)
     }
 
     /// One report of `owner`, cut off at `deadline` (and at most [`READ_DEADLINE`] from now).
@@ -495,12 +617,11 @@ impl ScrollReader {
     /// takes -1 as 0 and throws a page that is scrolled sideways back to its left edge
     /// (seen with Edge 159, r1222).
     pub fn scroll_to(&self, owner: &ScrollOwner, percent: f64) -> Result<(), ReportError> {
+        let scroll = owner.scroll.as_ref().ok_or(ReportError::NotScrollable)?;
         // SAFETY: plain COM calls on the thread that made the client.
         unsafe {
-            let sideways = sideways_for(owner.scroll.CurrentHorizontalScrollPercent().ok());
-            owner
-                .scroll
-                .SetScrollPercent(sideways, percent.clamp(0.0, 100.0))
+            let sideways = sideways_for(scroll.CurrentHorizontalScrollPercent().ok());
+            scroll.SetScrollPercent(sideways, percent.clamp(0.0, 100.0))
         }
         .map_err(|_| ReportError::Unavailable)
     }
@@ -514,13 +635,10 @@ impl ScrollReader {
     /// cut short or goes back a little, and the call brings the part's window to the front
     /// (the third look, r1222). Only for a part that nothing else moves.
     pub fn scroll_nothing(&self, owner: &ScrollOwner) -> Result<(), ReportError> {
+        let scroll = owner.scroll.as_ref().ok_or(ReportError::NotScrollable)?;
         // SAFETY: plain COM call on the thread that made the client.
-        unsafe {
-            owner
-                .scroll
-                .Scroll(ScrollAmount_NoAmount, ScrollAmount_NoAmount)
-        }
-        .map_err(|_| ReportError::Unavailable)
+        unsafe { scroll.Scroll(ScrollAmount_NoAmount, ScrollAmount_NoAmount) }
+            .map_err(|_| ReportError::Unavailable)
     }
 }
 
@@ -537,6 +655,7 @@ fn cached_box(
     element: &IUIAutomationElement,
     window: isize,
     parent: Option<usize>,
+    measured: bool,
 ) -> Option<Found> {
     // SAFETY: cached reads stay in this process, on the thread that built the cache.
     unsafe {
@@ -549,15 +668,30 @@ fn cached_box(
         };
         let pid = element.CachedProcessId().ok()? as u32;
         Some(Found {
+            measured,
             id: cached_runtime_id(element)?,
             pid,
             rect,
             // A box that lies wholly outside the view comes with its edges swapped.
             shows: (rect.right > rect.left && rect.bottom > rect.top)
-                .then(|| cut_to_window(window, pid, rect))
+                .then(|| {
+                    if measured {
+                        cut_to_root(window, rect)
+                    } else {
+                        cut_to_window(window, pid, rect)
+                    }
+                })
                 .flatten(),
-            percent: cached_f64(element, UIA_ScrollVerticalScrollPercentPropertyId, false)?,
-            view: cached_f64(element, UIA_ScrollVerticalViewSizePropertyId, false)?,
+            percent: if measured {
+                UNKNOWN_VIEW
+            } else {
+                cached_f64(element, UIA_ScrollVerticalScrollPercentPropertyId, false)?
+            },
+            view: if measured {
+                UNKNOWN_VIEW
+            } else {
+                cached_f64(element, UIA_ScrollVerticalViewSizePropertyId, false)?
+            },
             page: element
                 .CachedControlType()
                 .is_ok_and(|t| t == UIA_DocumentControlTypeId),
@@ -591,6 +725,32 @@ pub(crate) fn client_rect_of(hwnd: HWND, pid: u32) -> Option<Rect> {
             bottom: origin.y + r.bottom,
         };
         (rect.width() > 0 && rect.height() > 0).then_some(rect)
+    }
+}
+
+/// A point or a single row of controls cannot establish a vertical move.
+const MIN_ROWS: usize = 3;
+
+fn cached_part(elem: &IUIAutomationElement, clip: Rect) -> Option<ReportPart> {
+    // SAFETY: cached properties on the thread that built the snapshot.
+    unsafe {
+        let r = elem.CachedBoundingRectangle().ok()?;
+        let rect = Rect {
+            left: r.left,
+            top: r.top,
+            right: r.right,
+            bottom: r.bottom,
+        };
+        if rect.is_empty() || rect.intersect(&clip).is_none() {
+            return None;
+        }
+        let control = elem.CachedControlType().map_or(0, |c| c.0);
+        Some(ReportPart {
+            id: cached_runtime_id(elem)?,
+            rect,
+            media: control == UIA_ImageControlTypeId.0,
+            control,
+        })
     }
 }
 
@@ -630,25 +790,8 @@ fn walk(
         if offscreen {
             continue;
         }
-        // SAFETY: as above.
-        let (rect, control) = unsafe { (elem.CachedBoundingRectangle(), elem.CachedControlType()) };
-        let rect = rect.map_or(Rect::default(), |r| Rect {
-            left: r.left,
-            top: r.top,
-            right: r.right,
-            bottom: r.bottom,
-        });
-        if !rect.is_empty() && rect.intersect(&clip).is_some() {
-            // SAFETY: as above.
-            if let Some(id) = unsafe { cached_runtime_id(&elem) } {
-                let control = control.map_or(0, |c| c.0);
-                parts.push(ReportPart {
-                    id,
-                    rect,
-                    media: control == UIA_ImageControlTypeId.0,
-                    control,
-                });
-            }
+        if let Some(part) = cached_part(&elem, clip) {
+            parts.push(part);
         }
         stack.push(children(&elem));
     }

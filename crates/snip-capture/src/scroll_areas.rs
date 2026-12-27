@@ -22,18 +22,22 @@
 //!
 //! A browser builds a page's report only after it was first asked, and in steps: an empty
 //! list is no last word, and neither is a short one. Ask again ([`ASK_AGAIN`]).
+//!
+//! A native window with no reported ranges may instead offer a whole list, tree or
+//! document. Its position can only be measured after Start, from its moving parts.
 
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Point, Rect, dip_to_px};
-use windows::Win32::Foundation::{HWND, POINT};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT};
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, ChildWindowFromPointEx, GetWindowThreadProcessId,
-    IsIconic, IsWindow, SPI_GETWHEELSCROLLLINES, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SystemParametersInfoW,
+    CWP_SKIPDISABLED, CWP_SKIPINVISIBLE, ChildWindowFromPointEx, EnumChildWindows, GetClassNameW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, SPI_GETWHEELSCROLLLINES,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SystemParametersInfoW,
 };
+use windows::core::BOOL;
 
 use crate::scroll_aim::inside;
 use crate::scroll_bar::Bars;
@@ -56,7 +60,7 @@ const MIN_RANGE_DIP: f32 = 32.0;
 /// 150%, 267 at 200%).
 const LINE_DIP: f64 = 100.0 / 3.0;
 
-/// One area that scrolls vertically and can be read.
+/// One area with a reported range or enough parts to measure a vertical move.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ScrollArea {
     /// The top-level window that shows it.
@@ -69,13 +73,24 @@ pub struct ScrollArea {
     /// What shows of it, without its scroll bar where one shows ([`crate::scroll_bar`]),
     /// physical pixels on the virtual screen.
     pub rect: Rect,
-    /// `VerticalScrollPercent`, 0 to 100.
+    /// `VerticalScrollPercent`, 0 to 100, or -1 when measured.
     pub percent: f64,
-    /// `VerticalViewSize`: the visible share of its content, above 0 and below 100.
+    /// `VerticalViewSize`: above 0 and below 100, or -1 when measured.
     pub view: f64,
     /// How many of the listed areas it lies in.
     pub depth: u16,
 }
+
+impl ScrollArea {
+    /// No percent or extent. Follow this area by the displacement of its parts.
+    pub fn needs_measurement(&self) -> bool {
+        self.view == UNKNOWN_VIEW
+    }
+}
+
+/// Outside the provider's valid view sizes. Keep the existing area representation
+/// and equality (including the picker's repeated-listing check).
+pub(crate) const UNKNOWN_VIEW: f64 = -1.0;
 
 /// Why there is no area.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,7 +113,7 @@ pub struct Look {
     pub areas: Result<Vec<ScrollArea>, NoArea>,
     /// How long it took.
     pub took: Duration,
-    /// Boxes that say they scroll vertically.
+    /// Reported scroll boxes or, only in their absence, measurable containers.
     pub boxes: usize,
     /// Of those, left out because nothing of them shows.
     pub hidden: usize,
@@ -210,11 +225,13 @@ fn sort_out(
             small += 1;
             continue;
         }
-        if !worth_scrolling(rect.height(), one.view, scale_percent) {
+        let measured = one.measured;
+        if !measured && !worth_scrolling(rect.height(), one.view, scale_percent) {
             short += 1;
             continue;
         }
-        let rect = bars.off(at, rect);
+        // Without a range there is no predicted thumb to match against the picture.
+        let rect = if measured { rect } else { bars.off(at, rect) };
         if rect.width() < MIN_WIDTH {
             small += 1;
             continue;
@@ -226,7 +243,11 @@ fn sort_out(
                 pid: one.pid,
                 owner: one.id,
                 rect,
-                percent: one.percent.clamp(0.0, 100.0),
+                percent: if measured {
+                    UNKNOWN_VIEW
+                } else {
+                    one.percent.clamp(0.0, 100.0)
+                },
                 view: one.view,
                 depth: 0,
             },
@@ -287,6 +308,49 @@ pub(crate) fn is_there(window: isize) -> bool {
     unsafe { IsWindow(Some(hwnd)).as_bool() && !IsIconic(hwnd).as_bool() }
 }
 
+/// A browser can expose complete-looking lists before its ranges arrive. Leave the
+/// whole window on the existing retry path, including embedded renderers.
+pub(crate) fn browser_window(window: isize) -> bool {
+    fn browser_class(hwnd: HWND) -> bool {
+        let mut class = [0u16; 64];
+        // SAFETY: the name goes into the supplied buffer. Fail closed on a lost window.
+        let n = unsafe { GetClassNameW(hwnd, &mut class) };
+        if n <= 0 {
+            return true;
+        }
+        let class = &class[..n as usize];
+        [
+            "Chrome_WidgetWin_",
+            "Chrome_RenderWidgetHostHWND",
+            "MozillaWindowClass",
+        ]
+        .iter()
+        .any(|name| {
+            class
+                .iter()
+                .copied()
+                .take(name.len())
+                .eq(name.encode_utf16())
+        })
+    }
+    unsafe extern "system" fn child(hwnd: HWND, found: LPARAM) -> BOOL {
+        if browser_class(hwnd) {
+            // SAFETY: EnumChildWindows calls synchronously with a pointer to our bool.
+            unsafe { *(found.0 as *mut bool) = true };
+            return false.into();
+        }
+        true.into()
+    }
+    let root = HWND(window as *mut _);
+    if root.is_invalid() || browser_class(root) {
+        return true;
+    }
+    let mut found = false;
+    // SAFETY: the callback borrows found only during enumeration of this window.
+    let _ = unsafe { EnumChildWindows(Some(root), Some(child), LPARAM(&raw mut found as isize)) };
+    found
+}
+
 /// The window of `root`'s own tree that shows at `point` (screen pixels), whatever lies in
 /// front of `root`: `root` itself or the innermost child window there. Where nothing covers
 /// `root`, the one `WindowFromPoint` gives.
@@ -312,9 +376,9 @@ pub(crate) fn window_in(root: HWND, point: Point) -> HWND {
     at
 }
 
-/// What of `rect` shows in `window` when nothing covers it: cut to the client area of the
-/// child window it lies in, when `pid` owns that, and to the screen.
-pub(crate) fn cut_to_window(window: isize, pid: u32, rect: Rect) -> Option<Rect> {
+/// A row itself can be a child window. Clipping a measured list to the child
+/// under its middle would reduce it to one row.
+pub(crate) fn cut_to_root(window: isize, rect: Rect) -> Option<Rect> {
     let root = HWND(window as *mut _);
     let mut owner = 0u32;
     // SAFETY: a plain query; 0 for a handle that is no window.
@@ -324,6 +388,14 @@ pub(crate) fn cut_to_window(window: isize, pid: u32, rect: Rect) -> Option<Rect>
     if let Some(screen) = virtual_screen_bounds() {
         rect = rect.intersect(&screen)?;
     }
+    Some(rect)
+}
+
+/// What of `rect` shows in `window` when nothing covers it: cut to the client area of the
+/// child window it lies in, when `pid` owns that, and to the screen.
+pub(crate) fn cut_to_window(window: isize, pid: u32, rect: Rect) -> Option<Rect> {
+    let root = HWND(window as *mut _);
+    let rect = cut_to_root(window, rect)?;
     let middle = Point {
         x: rect.left + (rect.width() / 2) as i32,
         y: rect.top + (rect.height() / 2) as i32,
@@ -362,6 +434,7 @@ mod tests {
     fn a_box(id: u64, rect: Rect, range: f64, parent: Option<usize>) -> Found {
         let height = f64::from(rect.height());
         Found {
+            measured: false,
             id,
             pid: 7,
             rect,
@@ -401,6 +474,28 @@ mod tests {
         let area = look.areas.unwrap()[0];
         assert_eq!((area.window, area.pid), (9, 7));
         assert_eq!(area.rect, rect(62, 268, 1848, 1776));
+    }
+
+    #[test]
+    fn measured_lists_keep_the_size_floor_and_never_get_a_progress_fraction() {
+        let measured = |id, r| Found {
+            measured: true,
+            percent: UNKNOWN_VIEW,
+            view: UNKNOWN_VIEW,
+            ..a_box(id, r, 0.0, None)
+        };
+        let found = [
+            measured(1, rect(0, 0, 63, 600)),
+            measured(2, rect(64, 0, 400, 199)),
+            measured(3, rect(470, 0, 500, 600)),
+        ];
+        let got = listed(7, &found, 100, 200);
+        assert_eq!(owners(&got), [(3, 0)]);
+        assert_eq!(got.small, 2);
+        let area = got.areas.unwrap()[0];
+        assert!(area.needs_measurement());
+        assert_eq!((area.percent, area.view), (-1.0, -1.0));
+        assert_eq!(area.rect, found[2].rect);
     }
 
     /// Discord's start page as it was measured: names of 84 px that are clipped by 6. None of

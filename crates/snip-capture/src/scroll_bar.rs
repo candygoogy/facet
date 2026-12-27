@@ -418,6 +418,7 @@ mod tests {
             bottom,
         };
         let a_box = |rect, parent| Found {
+            measured: false,
             id: 1,
             pid: 7,
             rect,
