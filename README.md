@@ -8,7 +8,7 @@ Facet is a free, open source replacement for Windows 11's Snipping Tool. It take
   <img src="docs/images/hero.gif" width="800" alt="Win+Shift+S over a desktop with a document window: the screen dims, a rectangle is dragged over the document, a red arrow is drawn on its chart, and Enter copies it, with a 'Screenshot copied to clipboard' notice.">
 </p>
 
-**Status:** version 0.6.1, made by one person. For Windows 11 22H2 or later on x64 PCs. Licensed under MIT or Apache-2.0.
+**Status:** version 0.7.0, made by one person. For Windows 11 22H2 or later on x64 PCs. Licensed under MIT or Apache-2.0.
 
 ## Why Facet
 
@@ -18,11 +18,12 @@ What I like about Snipping Tool is that it does what I ask and nothing else. Wha
 - **You already know it.** The keys and the quick editing are the ones you're used to. You choose which keys Facet takes over, and Snipping Tool stays installed.
 - **It catches what's on screen.** The picture freezes at the key press, so open menus, tooltips and notifications stay in the shot.
 - **It finds the edges for you.** Point at a window, a panel or a card on a web page and click to capture just that part.
-- **The rest is built in.** Draw, add text, hide private details, copy text from the screen, pick a colour, pin a capture on top of your windows, record a clip, trim it or turn it into a GIF.
-- **It stays on your PC.** Facet is offline until you allow it: no account, no telemetry, and your captures never leave your PC ([Privacy](#privacy)).
+- **You can edit pictures you already have.** Open a file or paste a picture to draw on it, hide private details or copy the text in it.
+- **The rest is built in.** Pick a colour, pin a capture on top of your windows, record a clip, trim it or turn it into a GIF.
+- **It starts offline.** Facet asks once if it can check for updates. It never sends your captures. No account, no telemetry ([Privacy](#privacy)).
 - **It cleans up after itself.** Every Windows setting Facet changes goes back to its old value when you switch the feature off or uninstall.
 
-**Not in Facet yet:** scrolling capture, and languages other than English. **Left out for good:** cloud upload and sharing, AI services and automatic updates that install themselves.
+The interface is in English only. Facet doesn't yet take scrolling screenshots. I left out cloud upload, sharing, online AI services and updates that install themselves.
 
 ## Install
 
@@ -32,11 +33,15 @@ What I like about Snipping Tool is that it does what I ask and nothing else. Wha
 
 Facet installs for your user only, into `%LOCALAPPDATA%\Programs\Facet`, and asks for no administrator rights. It takes no key and changes no Windows setting until you click **Done** or close the Welcome page, which saves the choices on it too.
 
+[![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/facet/)
+
+If you use Rustyard, search for **Facet** and click **Install**, or run `rustyard install facet`.
+
 **Settings:** open Facet from the Start menu and click the gear at the top right.
 
 **Updating Facet**
 
-With online access on, Facet tells you about new versions in its window. Choose **Download**, then **Install** when you're ready. Save open pictures, close pins and finish any recording or clip first. The update waits for that work, then runs the usual installer silently and starts the new version. Pictures you can still open only from a notification go away when Facet quits, as usual.
+If you let Facet check for updates, it tells you about new versions in its window. Choose **Download**, then **Install** when you're ready. Save or close open pictures, close pins, stop recording and close the clip window. The [update](docs/guide.md#updating-facet) waits for you, then runs the usual installer silently and starts the new version. Pictures you can still open only from a notification go away when Facet quits, as usual.
 
 To update offline or finish an interrupted installation, run the installer again. You can get it from the [releases](https://github.com/candygoogy/facet/releases). Your settings stay.
 
@@ -52,6 +57,8 @@ To update offline or finish an interrupted installation, run the installer again
 | Win+Shift+T | Text extractor: drag over some text to copy it |
 | Win+Shift+C | Colour picker: click a pixel to copy its colour as HEX or RGB |
 | Alt+PrtScn | Windows copies the active window, as it always did. Facet adds a short message to confirm it |
+
+In Facet's main window, **Ctrl+O** opens a picture file and **Ctrl+V** opens a picture from the clipboard.
 
 On the capture screen:
 
@@ -75,7 +82,7 @@ The [user guide](docs/guide.md) covers all of this in detail.
 
 ### Screenshots
 
-Capture a rectangle, a window, the full screen or a freeform shape. In Rectangle mode, the part under the pointer lights up: click to take it, scroll to pick a larger or smaller one, or drag to draw your own.
+Capture a rectangle, a window, the full screen or a freeform shape. In Rectangle mode, point at a picture in an article or a row in a table. Click to take the part that lights up, scroll to pick a larger or smaller one, or drag to draw your own.
 
 The picture goes to the clipboard and, unless you turn that off, to your Screenshots folder as PNG or JPG. From Facet's window you can delay a capture by 3, 5 or 10 seconds.
 
@@ -87,6 +94,10 @@ Hide private details with blur, pixelation or a black box. For passwords, number
 
 Click the notification to open the capture in an editor window, which adds crop, zoom and a colour picker.
 
+### Open a picture
+
+Click **Open a picture** next to the gear in Facet's main window, drag a file onto the window or paste a picture. It opens in the same editor. Save your changes under a new name to keep the original. Facet reads PNG, JPG, BMP and, with Windows' WebP Image Extension, WebP.
+
 <p align="center">
   <img src="docs/images/editor.gif" width="720" alt="The editor window with a captured document: an arrow is chosen from the Shapes menu and drawn, a line of text is highlighted in yellow, then the picture is cropped.">
 </p>
@@ -97,10 +108,12 @@ Keep a capture on top of your other windows, right where you took it. Drag it an
 
 ### Text recognition
 
-Press Win+Shift+T and drag over some text, then pick the words you want or copy them all. In a capture, you can also cover every email address or phone number, and open or copy what a QR code holds. Facet uses the text recognition built into Windows, in the languages you have installed there.
+Press Win+Shift+T and drag over some text, then pick the words you want or copy them all. In a picture, **Scan text** can also cover email addresses or phone numbers and let you open or copy what a QR code holds.
+
+Facet reads Latin script, Chinese and Japanese on your PC. It falls back to Windows for other scripts, very large pictures and text it's unsure about. On [133 test pictures in Latin script](docs/speed.md#reading-text), Facet got 0.4% of the letters wrong, compared with 13.1% for Windows.
 
 <p align="center">
-  <img src="docs/images/extractor.gif" width="720" alt="Win+Shift+T: the screen dims, a rectangle is dragged over a paragraph, a light runs around it while Windows reads it, and with &quot;Automatically copy text&quot; on, a 'Text copied' notice appears.">
+  <img src="docs/images/extractor.gif" width="720" alt="Win+Shift+T: the screen dims, a rectangle is dragged over a paragraph, a light runs around it while Facet reads it, and with &quot;Automatically copy text&quot; on, a 'Text copied' notice appears.">
 </p>
 
 ### Screen recording
@@ -151,9 +164,9 @@ Both ran at normal priority on all cores on the same idle PC (AMD Ryzen 7 9800X3
 
 ## Privacy
 
-Facet starts offline and asks once for permission to go online. You can change **Allow Facet to go online** in Settings > About. When it's on, Facet checks GitHub automatically at most once a day, while a Facet window is in front and you're not recording. You can also choose **Check for updates**. When the switch is off, that button opens the releases page in your browser.
+Facet starts offline. Its main window asks once whether to look for new versions. Choose **Allow** or **No thanks**. You can change **Allow Facet to go online** in Settings > About. When it's on, Facet checks GitHub automatically at most once a day, while the main window or Settings is in front and you're not recording. You can also choose **Check for updates**. When the switch is off, that button opens the latest release in your browser.
 
-Facet sends no telemetry or crash reports, uses no other online service and keeps no history of your captures. Captures never leave your PC. A QR code's link opens in your browser only when you click it.
+Facet never sends your captures, recognised text, telemetry or crash reports. It keeps no capture history. A QR code's link opens in your browser only when you click it.
 
 <details>
 <summary>What Facet keeps on your PC</summary>
@@ -219,10 +232,10 @@ Each release lists the SHA256 hash of its installer in `SHA256SUMS.txt`, signed 
 
 If the release notes say a release was signed with the backup key, use [`packaging/keys/release-backup.pub`](packaging/keys/release-backup.pub) instead.
 
-From 0.6.0 on, the [GitHub CLI](https://cli.github.com/) can also check that Facet's CI built your installer on `main` from the tagged commit. Replace `0.6.1` with your version.
+From 0.6.0 on, the [GitHub CLI](https://cli.github.com/) can also check that Facet's CI built your installer on `main` from the tagged commit. Replace `0.7.0` with your version.
 
 ```powershell
-$version = '0.6.1'
+$version = '0.7.0'
 $commit = gh api "repos/candygoogy/facet/commits/tags/v$version" --jq .sha
 if ($LASTEXITCODE -ne 0) { throw 'Could not find the release tag' }
 gh attestation verify "facet-setup-$version.exe" --repo candygoogy/facet --signer-workflow candygoogy/facet/.github/workflows/ci.yml --source-ref refs/heads/main --source-digest $commit
@@ -236,12 +249,13 @@ You need Windows 11, [rustup](https://rustup.rs) and the MSVC build tools (Visua
 git clone https://github.com/candygoogy/facet
 cd facet
 cargo build --release
+Copy-Item .\crates\snip-ocr\models\*.onnx .\target\release\
 .\target\release\facet.exe
 ```
 
 | Program | What it is |
 |---|---|
-| `facet.exe` | The part that always runs: keys, capture screen and editor |
+| `facet.exe` | Keys, capture screen and editor. A second copy runs briefly to read text |
 | `facet-ui.exe` | The main window, Settings and the Welcome page, built with [GPUI](https://www.gpui.rs), the UI framework of the Zed editor |
 | `facet-video.exe` | Recording and the clip window |
 | `facet-update.exe` | Optional update checks and downloads, verification and local setup tasks |
