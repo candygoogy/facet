@@ -523,9 +523,9 @@ fn quit_core(instance: &str) -> bool {
 /// opened or found here, so that in the crash it only writes to open files, removes the
 /// hook and starts the new copy: the program it runs in may be broken.
 fn restart_after_crash(data_dir: &Path, logs_dir: &Path) {
-    let guard = Arc::new(Mutex::new(RestartGuard::open(
-        &data_dir.join(RESTARTS_FILE),
-    )));
+    let guard = RestartGuard::open(&data_dir.join(RESTARTS_FILE));
+    let needs_clear = guard.needs_clear();
+    let guard = Arc::new(Mutex::new(guard));
     let log = CrashLog::open(logs_dir);
     let exe = std::env::current_exe().ok();
     let crash_guard = Arc::clone(&guard);
@@ -554,6 +554,9 @@ fn restart_after_crash(data_dir: &Path, logs_dir: &Path) {
         };
         log.outcome(outcome);
     });
+    if !needs_clear {
+        return;
+    }
     let spawned = std::thread::Builder::new()
         .name("snip-healthy".into())
         .spawn(move || {

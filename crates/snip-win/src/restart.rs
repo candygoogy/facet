@@ -137,6 +137,12 @@ impl RestartGuard {
         true
     }
 
+    /// Only a guard with previous attempts or damaged contents needs a healthy timer.
+    /// An empty file is already clear, and a crash ends the process that records it.
+    pub fn needs_clear(&self) -> bool {
+        self.len != 0 || self.unreadable
+    }
+
     /// Forgets every attempt, in the file too. Called once Core has run well for a while.
     pub fn clear(&mut self) {
         self.len = 0;
@@ -753,11 +759,14 @@ mod tests {
     fn clear_resets() {
         let file = guard_file("clear");
         let mut g = RestartGuard::open(&file);
+        assert!(!g.needs_clear());
         for t in [0, 10, 20] {
             assert!(g.may_restart(t));
         }
+        assert!(g.needs_clear());
         g.clear();
         let mut again = RestartGuard::open(&file);
+        assert!(!again.needs_clear());
         assert!(again.may_restart(30));
     }
 
@@ -765,6 +774,7 @@ mod tests {
     fn unreadable_guard_file_allows_no_restart_loop() {
         let file = guard_file("garbage");
         std::fs::write(&file, b"\xff\x00 not a time\n12\n").unwrap();
+        assert!(RestartGuard::open(&file).needs_clear());
         assert!(!RestartGuard::open(&file).may_restart(1000));
         // The file now says three attempts just then: still none a minute later.
         assert!(!RestartGuard::open(&file).may_restart(1060));
