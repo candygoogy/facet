@@ -195,6 +195,8 @@ impl Default for PinOptions {
 pub struct ClosedPin {
     /// The picture.
     pub png: Arc<Vec<u8>>,
+    /// The picture came from a file or the clipboard, so its alpha is part of the artwork.
+    pub opened_picture: bool,
     /// Its view on the virtual desktop as it closed: the whole picture at its zoom, its
     /// window unless it was zoomed in past its monitor.
     pub rect: Rect,
@@ -210,6 +212,7 @@ pub struct ClosedPin {
 struct Pin {
     id: PinId,
     window: PinWindow,
+    opened_picture: bool,
     /// The picture as a PNG, for copying, saving or opening it in the editor; it comes a
     /// little after the pin, from a worker thread ([`PinManager::set_png`]).
     png: Option<Arc<Vec<u8>>>,
@@ -567,6 +570,7 @@ impl PinManager {
         self.pins.push_back(Pin {
             id,
             window,
+            opened_picture: false,
             png: None,
             waiting: None,
             thumb: None,
@@ -819,7 +823,7 @@ impl PinManager {
                     s.placed.get().view,
                     s.zoom.get(),
                     s.opacity.get(),
-                    (p.png.clone(), p.thumb.clone()),
+                    (p.png.clone(), p.thumb.clone(), p.opened_picture),
                     (s.through.get(), s.hidden.get()),
                 )
             })
@@ -831,7 +835,7 @@ impl PinManager {
         self.cover = None;
         let mut made = 0;
         let mut closed = Vec::new();
-        for (id, rect, zoom, opacity, (png, thumb), (through, hidden)) in old {
+        for (id, rect, zoom, opacity, (png, thumb, opened_picture), (through, hidden)) in old {
             let bitmap = png
                 .as_deref()
                 .and_then(|b| snip_output::encode::decode_png(b));
@@ -865,6 +869,7 @@ impl PinManager {
                     if let Some(p) = self.find_mut(id) {
                         p.png = png;
                         p.thumb = thumb;
+                        p.opened_picture = opened_picture;
                         if through {
                             window::click_through(p.window.hwnd, &p.window.state, true);
                         }
@@ -1196,11 +1201,23 @@ impl PinManager {
         if let Some(p) = self.find_mut(id) {
             p.png = Some(closed.png);
             p.thumb = closed.thumb;
+            p.opened_picture = closed.opened_picture;
             window::keep_on_screen(p.window.hwnd, &p.window.state);
         }
         self.show_all();
         info!(id = id.0, "pin: brought back");
         Ok(id)
+    }
+
+    /// Keep the source editor's scan background when this pin is edited later.
+    pub(crate) fn set_opened_picture(&mut self, id: PinId, opened: bool) {
+        if let Some(pin) = self.find_mut(id) {
+            pin.opened_picture = opened;
+        }
+    }
+
+    pub(crate) fn opened_picture(&self, id: PinId) -> bool {
+        self.find(id).is_some_and(|p| p.opened_picture)
     }
 
     /// The pin's picture as a PNG, once it has come ([`PinManager::set_png`]).
@@ -1460,6 +1477,7 @@ impl PinManager {
                         let s = &pin.window.state;
                         self.closed = pin.png.map(|png| ClosedPin {
                             png,
+                            opened_picture: pin.opened_picture,
                             rect: s.placed.get().view,
                             zoom: s.zoom.get(),
                             opacity: s.opacity.get(),
@@ -1487,7 +1505,7 @@ type Rebuilt = (
     Rect,
     f32,
     u8,
-    (Option<Arc<Vec<u8>>>, Option<Arc<Bitmap>>),
+    (Option<Arc<Vec<u8>>>, Option<Arc<Bitmap>>, bool),
     (bool, bool),
 );
 

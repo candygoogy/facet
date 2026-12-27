@@ -202,7 +202,7 @@ pub(crate) fn answer_client(
             mode,
             delay_seconds,
         } => ok(app.call(move |a| {
-            a.request_screenshot(mode, (delay_seconds > 0).then_some(delay_seconds), false);
+            a.request_screenshot(mode, (delay_seconds > 0).then_some(delay_seconds));
         })),
         Request::TextExtractor => match app.call(App::open_text_extractor) {
             Some(true) => Reply::Ok,

@@ -12,7 +12,7 @@ use snip_output::OpenError;
 use snip_output::clipboard::{PasteFailure, Pasted, paste_for_open};
 use tracing::{info, warn};
 
-use crate::app::AppHandle;
+use crate::app::{AppHandle, CountedSave};
 
 /// Maximum time Core spends opening a picture for an IPC caller before giving up, leaving a
 /// 1 s margin inside Home's and the CLI's 30 s pipe timeout so nothing opens after the caller
@@ -142,10 +142,25 @@ pub(crate) fn serve_open_clipboard(app: &AppHandle, sequence: u32, peer: Option<
     })
 }
 
-fn serve_open_with<F>(app: &AppHandle, peer: Option<Client>, deadline: Instant, decode: F) -> Reply
+pub(crate) fn serve_open_with<F>(
+    app: &AppHandle,
+    peer: Option<Client>,
+    deadline: Instant,
+    decode: F,
+) -> Reply
 where
     F: FnOnce() -> Result<Arc<Bitmap>, OpenFailure>,
 {
+    // Accept on Core's thread, in order with PrepareUpdate. The counter belongs
+    // to that thread. Hold it here through decode and the editor's reply.
+    let Some(_opening) = app.call_within(
+        |_| CountedSave::new(),
+        deadline.saturating_duration_since(Instant::now()),
+    ) else {
+        return Reply::Refused {
+            reason: CLOSING.to_owned(),
+        };
+    };
     let still_waiting =
         Arc::new(move || Instant::now() < deadline && peer.as_ref().is_none_or(Client::connected));
     serve_open_inner(

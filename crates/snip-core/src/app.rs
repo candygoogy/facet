@@ -532,7 +532,7 @@ enum Event {
     SettingsRechecked(SettingsLook),
     SettingsRetry,
     /// With the delay's number: one cancelled as its time was up starts nothing.
-    DelayOver(Option<ModeName>, u64, bool),
+    DelayOver(Option<ModeName>, u64),
     Saved {
         capture: u64,
         outcome: SaveOutcome,
@@ -1224,12 +1224,11 @@ impl UnderWay {
     }
 }
 
-/// One save on a thread of its own, counted among those the session's end waits for while it
-/// lives.
+/// A save or a picture on its way to a window. An update must wait for either.
 pub(crate) struct CountedSave(Arc<UnderWay>);
 
 impl CountedSave {
-    /// On the UI thread, before the save's thread starts.
+    /// Take the UI thread's counter before handing the work off.
     pub(crate) fn new() -> CountedSave {
         let saves = SAVES.with(Arc::clone);
         saves.change(|n| n + 1);
@@ -1519,6 +1518,20 @@ fn file_plan(
             Ok(f) => FilePlan::AutoInto(f),
             Err(reason) => FilePlan::Cannot(reason),
         }
+    }
+}
+
+/// Keep the meaning of transparent pixels with the window for Pin to screen.
+struct OpenEditor {
+    window: Editor,
+    opened_picture: bool,
+}
+
+impl std::ops::Deref for OpenEditor {
+    type Target = Editor;
+
+    fn deref(&self) -> &Editor {
+        &self.window
     }
 }
 
@@ -1917,14 +1930,10 @@ fn instant_game_record_target(
 /// takes the picture with no selection. Windows' own keys send neither, so only links that
 /// any page or program can open come here, and they always wait for the user, as Snipping
 /// Tool's do.
-fn link_mode(
-    named: Option<ModeName>,
-    remembered: Option<ModeName>,
-    saved: ModeName,
-) -> Option<ModeName> {
+fn link_mode(named: Option<ModeName>, remembered: Option<ModeName>, saved: ModeName) -> ModeName {
     match named.or(remembered).unwrap_or(saved) {
-        ModeName::FullScreen => Some(ModeName::Rectangle),
-        _ => named,
+        ModeName::FullScreen => ModeName::Rectangle,
+        mode => mode,
     }
 }
 
@@ -2287,6 +2296,13 @@ const FAST_READ_POLL_WINDOW: Duration = Duration::from_millis(2);
 /// returns at once or reports the lost device.
 const READ_LIMIT: Duration = Duration::from_secs(1);
 
+/// A large pin can finish after the editor that requested it has closed.
+#[derive(Clone, Copy)]
+struct PinEditor {
+    hwnd: isize,
+    opened_picture: bool,
+}
+
 /// What a flattening of an editor's picture for a pin is for ([`App::poll_pin_flattens`]).
 #[derive(Clone, Copy)]
 enum PinFlat {
@@ -2294,10 +2310,7 @@ enum PinFlat {
     Png(PinId),
     /// A picture too large for a pin's layer, scaled down and then pinned centred on
     /// `centre` ([`App::pin_large_from_editor`]); `editor` says so if still open.
-    Large {
-        editor: Option<isize>,
-        centre: Point,
-    },
+    Large { editor: PinEditor, centre: Point },
 }
 
 /// A flattening for a pin on its way back from the graphics card ([`App::pin_flattens`]).
@@ -2614,7 +2627,7 @@ pub struct App {
     /// When the Win+Shift prefix warms the overlay's first frame.
     prefix_warm: PrefixWarm,
     /// The open editor windows, each on its own picture ("Mark up").
-    editors: Vec<Editor>,
+    editors: Vec<OpenEditor>,
     /// The pictures pinned to the screen.
     pins: PinManager,
     /// The pin the next [`App::deliver`] reads the picture back for (auto-save and the pin's
@@ -3498,24 +3511,7 @@ impl App {
         self.overlay.as_ref()
     }
 
-    pub(crate) fn request_screenshot(
-        &mut self,
-        mode: Option<ModeName>,
-        delay: Option<u8>,
-        link: bool,
-    ) {
-        let (mode, link) = if link {
-            let fallback = self
-                .remembered
-                .map(|(m, _)| crate::command::name_from_mode(m))
-                .unwrap_or(self.settings.screenshots.mode);
-            (
-                link_mode(Some(mode.unwrap_or(fallback)), None, fallback),
-                false,
-            )
-        } else {
-            (mode, link)
-        };
+    pub(crate) fn request_screenshot(&mut self, mode: Option<ModeName>, delay: Option<u8>) {
         match delay {
             Some(seconds) if !self.busy() => {
                 self.delay_pending = true;
@@ -3530,7 +3526,7 @@ impl App {
                         .spawn(move || {
                             let wait = Duration::from_secs(u64::from(seconds));
                             if cancelled.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
-                                mb.send(Event::DelayOver(mode, id, link));
+                                mb.send(Event::DelayOver(mode, id));
                             }
                         });
                 if spawned.is_err() {
@@ -3542,25 +3538,9 @@ impl App {
             None => {
                 self.trigger_at = Some(Instant::now());
                 self.hook_ms = None;
-                self.open_screenshot(mode, link);
+                self.capture(Start::Overlay(mode));
             }
         }
-    }
-
-    fn open_screenshot(&mut self, mode: Option<ModeName>, link: bool) {
-        // Only a named mode overrides the remembered choice. Check the
-        // full-screen exception when the delay expires, after any reload.
-        let mode = if link {
-            link_mode(
-                mode,
-                self.remembered
-                    .map(|(m, _)| crate::command::name_from_mode(m)),
-                self.settings.screenshots.mode,
-            )
-        } else {
-            mode
-        };
-        self.capture(Start::Overlay(mode));
     }
 
     /// Acts on a command line forwarded by a later launch, or given to this one.
@@ -3575,7 +3555,7 @@ impl App {
                 }
             }
             Command::Capture { mode, delay } => {
-                self.request_screenshot(mode.map(crate::command::name_from_mode), delay, false)
+                self.request_screenshot(mode.map(crate::command::name_from_mode), delay)
             }
             Command::Record { mode } => {
                 if let Err(why) = self.record_request(mode) {
@@ -3634,11 +3614,16 @@ impl App {
                 self.on_trigger(Trigger::Screenshot);
             }
             // A link that names a mode or a delay is no key: it waits for a selection.
-            ClipKind::Screenshot => self.request_screenshot(
-                request.mode,
-                (request.delay_seconds > 0).then_some(request.delay_seconds),
-                true,
-            ),
+            ClipKind::Screenshot => {
+                let mode = link_mode(
+                    request.mode,
+                    self.remembered
+                        .map(|(m, _)| crate::command::name_from_mode(m)),
+                    self.settings.screenshots.mode,
+                );
+                let delay = (request.delay_seconds > 0).then_some(request.delay_seconds);
+                self.request_screenshot(Some(mode), delay);
+            }
             ClipKind::TextExtractor => self.on_trigger(Trigger::TextExtractor),
             // Win+Shift+R is not Facet's then, but the link is: it says why
             // nothing happens, as a Record request does.
@@ -3885,7 +3870,7 @@ impl App {
                 push_unique(h);
             }
         }
-        for h in self.editors.iter().filter_map(Editor::frame_waits) {
+        for h in self.editors.iter().filter_map(|e| e.frame_waits()) {
             active = true;
             push_unique(h);
         }
@@ -4261,7 +4246,7 @@ impl App {
             work = Work::CAPTURE;
         }
         let protect_editor = if capture {
-            self.editors.iter().any(Editor::blocks_update)
+            self.editors.iter().any(|e| e.blocks_update())
         } else {
             !self.editors.is_empty()
         };
@@ -4520,7 +4505,7 @@ impl App {
     /// an editor holds a press (then the timer fires again later).
     fn on_tool_timer(&mut self) {
         let busy = self.overlay.as_ref().is_some_and(Overlay::is_open)
-            || self.editors.iter().any(Editor::pressed);
+            || self.editors.iter().any(|e| e.pressed());
         if busy {
             return;
         }
@@ -4579,7 +4564,7 @@ impl App {
     ) -> Result<(), WinError> {
         self.mailbox.watch.working(Work::PICTURE);
         let options = EditorOptions {
-            show: true,
+            show: self.overlay.is_some(),
             opened_picture,
             auto_copy: self.settings.screenshots.auto_copy_edits,
             near,
@@ -4594,8 +4579,11 @@ impl App {
             picker_copy_format: self.settings.screenshots.picker_copy_format,
             pins: self.settings.screenshots.pins,
         };
-        let editor = Editor::open_while(picture, file, options, still_waiting)?;
-        self.editors.push(editor);
+        let window = Editor::open_while(picture, file, options, still_waiting)?;
+        self.editors.push(OpenEditor {
+            window,
+            opened_picture,
+        });
         // An open editor keeps the idle trim away; it reads nothing back through them. Those
         // of later captures stay: the next one is faster with them.
         snip_capture::release_kept_staging();
@@ -4606,11 +4594,13 @@ impl App {
     /// thread and opens the editor (or shows a short problem toast if the file cannot open).
     fn open_picture_command(&mut self, path: PathBuf) {
         let mb = self.mailbox.clone();
+        let opening = CountedSave::new();
         let spawned = std::thread::Builder::new()
             .name("facet-open-picture".into())
             .spawn(move || {
                 let outcome = crate::open_picture::read_picture_file(&path);
                 mb.send(Event::Call(Box::new(move |app: &mut App| {
+                    let _opening = opening;
                     if let Err(line) = crate::open_picture::finish_cold_open(outcome, |bitmap| {
                         app.open_picture_while(bitmap, &|| true)
                     }) {
@@ -4645,7 +4635,7 @@ impl App {
             match r {
                 EditorRequest::Pin => self.pin_from_editor(i),
                 EditorRequest::OpenFolder => {
-                    let hwnd = self.editors.get(i).map_or(0, Editor::hwnd);
+                    let hwnd = self.editors.get(i).map_or(0, |e| e.hwnd());
                     // Explorer starts on a thread; its failure comes back to the editor here.
                     let mb = self.mailbox.clone();
                     let failed = move |e: String| {
@@ -4667,7 +4657,7 @@ impl App {
             }
         }
         self.advance_unsaved();
-        self.editors.retain(Editor::is_open);
+        self.editors.retain(|e| e.is_open());
         let unsaved = self.editors.iter().filter(|e| e.is_modified()).count();
         UNSAVED_EDITORS.set(unsaved);
         let mut block = END_BLOCK.get();
@@ -4706,7 +4696,7 @@ impl App {
             || self.pins.count() != 0
             || SAVES.with(|s| s.count.try_lock().map_or(true, |n| *n != 0))
             || self.unsaved_round.is_some()
-            || self.editors.iter().any(Editor::blocks_update)
+            || self.editors.iter().any(|e| e.blocks_update())
     }
 
     pub(crate) fn video_blocks_update(&mut self) -> bool {
@@ -4759,12 +4749,12 @@ impl App {
                 self.unsaved_round = Some(round);
                 return;
             }
-            if round.quit && !self.editors.iter().all(Editor::settle_saves) {
+            if round.quit && !self.editors.iter().all(|e| e.settle_saves()) {
                 info!("quit: cancelled, a save failed");
                 return;
             }
             // One that only waits for its save closes by itself (the session's end).
-            let modified = |e: &&Editor| e.is_open() && !e.is_closing() && e.is_modified();
+            let modified = |e: &&OpenEditor| e.is_open() && !e.is_closing() && e.is_modified();
             let kept = self
                 .editors
                 .iter()
@@ -4920,8 +4910,8 @@ impl App {
             Event::Unlocked => self.set_locked(false),
             Event::Args(args) => match parse_command(&args) {
                 Ok(c) if crate::command::window_may_carry(&c) => self.on_command(c),
-                Ok(c) => warn!(?c, "command line: only taken over the pipe; dropped"),
-                Err(e) => warn!("command line: {e}"),
+                Ok(_) => warn!("command line: only taken over the pipe; dropped"),
+                Err(_) => warn!("command line: invalid arguments; dropped"),
             },
             Event::Tray(command) => self.on_tray(command),
             Event::TrayMenu(command) => {
@@ -4946,12 +4936,12 @@ impl App {
             }
             Event::SettingsRetry => self.reload_settings(),
             // Cancelled when its time was already up.
-            Event::DelayOver(_, id, _) if !self.delay_pending || id != self.delay_id => {}
-            Event::DelayOver(mode, _, link) => {
+            Event::DelayOver(_, id) if !self.delay_pending || id != self.delay_id => {}
+            Event::DelayOver(mode, _) => {
                 self.cancel_delay();
                 self.trigger_at = Some(Instant::now());
                 self.hook_ms = None;
-                self.open_screenshot(mode, link);
+                self.capture(Start::Overlay(mode));
             }
             Event::Saved { capture, outcome } => self.on_saved(capture, outcome),
             Event::Preview { capture, action } => self.on_preview(capture, action),
@@ -7639,7 +7629,7 @@ impl App {
                 // The card shows on the primary monitor's work area: the editor opens there.
                 match self.open_editor(from.picture, from.file, None) {
                     Ok(()) => {
-                        let hwnd = self.editors.last().map(Editor::hwnd);
+                        let hwnd = self.editors.last().map(|e| e.hwnd());
                         if let (true, Some(hwnd)) = (from.file_coming, hwnd)
                             && let Some(last) = self.last.as_mut().filter(|l| l.id == capture)
                         {
@@ -7725,6 +7715,7 @@ impl App {
             return false;
         }
         let mb = self.mailbox.clone();
+        let opening = CountedSave::new();
         let spawned = std::thread::Builder::new()
             .name("snip-pin-paste".into())
             .spawn(move || {
@@ -7755,6 +7746,7 @@ impl App {
                     }
                 };
                 mb.send(Event::Call(Box::new(move |app: &mut App| {
+                    let _opening = opening;
                     app.on_clipboard_picture(picture);
                 })));
             });
@@ -7816,6 +7808,7 @@ impl App {
                 return;
             }
         };
+        self.pins.set_opened_picture(id, true);
         info!(pin = id.0, zoom, "pin: pinned from the clipboard");
         if let Some(area) = self.pins.rect(id) {
             self.say_pinned(area);
@@ -8158,7 +8151,7 @@ impl App {
         match request {
             PinRequest::Copy(ticket) => self.copy_pin(png, area, ticket),
             PinRequest::SaveAs => self.save_pin_as(id, png, area),
-            PinRequest::Edit => self.edit_pin(png, area),
+            PinRequest::Edit => self.edit_pin(png, area, self.pins.opened_picture(id)),
             PinRequest::DragOut(at) => self.drag_pin_out(id, png, at),
         }
     }
@@ -8359,9 +8352,11 @@ impl App {
 
     /// "Open in editor": the pin's picture in a new editor window, near the pin; the pin
     /// stays. The picture is decoded off this thread.
-    fn edit_pin(&mut self, png: Arc<Vec<u8>>, area: Rect) {
+    fn edit_pin(&mut self, png: Arc<Vec<u8>>, area: Rect, opened_picture: bool) {
         self.decode_pin(png, move |app, bitmap| {
-            if let Err(e) = app.open_editor(bitmap, None, Some(area)) {
+            if let Err(e) =
+                app.open_editor_while(bitmap, None, Some(area), opened_picture, &|| true)
+            {
                 warn!("pin: cannot open the editor: {e}");
             }
         });
@@ -8371,8 +8366,12 @@ impl App {
     /// the graphics card, [`MAX_BITMAP_SIDE`]) either way: flattened now, scaled down to fit
     /// as a clipboard picture is ([`fit_bitmap_side`], on a worker thread) and pinned as one,
     /// zoomed out to fit the work area, centred where the editor shows it.
-    fn pin_large_from_editor(&mut self, i: usize, src: crate::PinSource, renderer: &Renderer) {
-        let editor = self.editors.get(i).map(Editor::hwnd);
+    fn pin_large_from_editor(
+        &mut self,
+        editor: PinEditor,
+        src: crate::PinSource,
+        renderer: &Renderer,
+    ) {
         let centre = Point {
             x: (src.shown.left + src.shown.right) / 2,
             y: (src.shown.top + src.shown.bottom) / 2,
@@ -8404,16 +8403,16 @@ impl App {
 
     /// A picture asked for with "Pin to screen" in `editor` never became a pin: the editor's
     /// toast says so (if it is still open), as nothing else would show it.
-    fn editor_pin_failed(&self, editor: Option<isize>, why: &dyn std::fmt::Display) {
+    fn editor_pin_failed(&self, editor: PinEditor, why: &dyn std::fmt::Display) {
         error!("editor: cannot pin the picture: {why}");
-        if let Some(e) = self.editors.iter().find(|e| Some(e.hwnd()) == editor) {
+        if let Some(e) = self.editors.iter().find(|e| e.hwnd() == editor.hwnd) {
             e.say_pin_failed();
         }
     }
 
     /// Scales a picture too large for a pin down to fit ([`fit_bitmap_side`], on a worker
     /// thread) and pins it ([`App::on_large_editor_pin`]).
-    fn fit_large_pin(&mut self, editor: Option<isize>, centre: Point, picture: LargePin) {
+    fn fit_large_pin(&mut self, editor: PinEditor, centre: Point, picture: LargePin) {
         let mb = self.mailbox.clone();
         let spawned = std::thread::Builder::new()
             .name("snip-pin-fit".into())
@@ -8439,7 +8438,7 @@ impl App {
     /// The scaled-down picture of [`App::pin_large_from_editor`], pinned centred on
     /// `centre` (kept on its monitor's work area) at the zoom that fits it as a clipboard
     /// picture's; the editor (`editor`, if still open) says so.
-    fn on_large_editor_pin(&mut self, editor: Option<isize>, bitmap: Bitmap, centre: Point) {
+    fn on_large_editor_pin(&mut self, editor: PinEditor, bitmap: Bitmap, centre: Point) {
         if !self.settings.screenshots.pins {
             // As the pins already open, which went with the setting: but not without a word.
             self.editor_pin_failed(editor, &"pins were turned off meanwhile");
@@ -8489,9 +8488,10 @@ impl App {
                 return;
             }
         };
+        self.pins.set_opened_picture(id, editor.opened_picture);
         info!(pin = id.0, zoom, "editor: pinned, scaled down");
         if self.settings.screenshots.copied_toast
-            && let Some(e) = self.editors.iter().find(|e| Some(e.hwnd()) == editor)
+            && let Some(e) = self.editors.iter().find(|e| e.hwnd() == editor.hwnd)
         {
             e.say_pinned();
         }
@@ -8505,15 +8505,19 @@ impl App {
         if !self.settings.screenshots.pins {
             return;
         }
-        let Some(src) = self.editors.get(i).and_then(Editor::pin_source) else {
+        let Some(window) = self.editors.get(i) else {
             return;
         };
-        let Some(renderer) = self.renderer.clone() else {
+        let (Some(src), Some(renderer)) = (window.pin_source(), self.renderer.clone()) else {
             return;
+        };
+        let editor = PinEditor {
+            hwnd: window.hwnd(),
+            opened_picture: window.opened_picture,
         };
         let size = src.part.size();
         if size.w > MAX_BITMAP_SIDE || size.h > MAX_BITMAP_SIDE {
-            self.pin_large_from_editor(i, src, &renderer);
+            self.pin_large_from_editor(editor, src, &renderer);
             return;
         }
         let at = Point {
@@ -8533,16 +8537,15 @@ impl App {
         let id = match pinned {
             Ok(id) => id,
             Err(e) => {
-                self.editor_pin_failed(self.editors.get(i).map(Editor::hwnd), &e);
+                self.editor_pin_failed(editor, &e);
                 return;
             }
         };
+        self.pins.set_opened_picture(id, editor.opened_picture);
         info!(pin = id.0, "editor: pinned");
         // The editor stays: its own toast under its command row says it, as its Copy does.
-        if self.settings.screenshots.copied_toast
-            && let Some(editor) = self.editors.get(i)
-        {
-            editor.say_pinned();
+        if self.settings.screenshots.copied_toast {
+            window.say_pinned();
         }
         if crate::editor_window::uses_original_pixels(&src.drawing) {
             self.encode_pin_png(id, src.picture);
@@ -11632,7 +11635,7 @@ mod tests {
             app.handle_event(Event::CloseOverlay(reason));
             assert!(!app.delay_pending, "{reason:?}");
             // Its time was up just then.
-            app.handle_event(Event::DelayOver(None, app.delay_id, false));
+            app.handle_event(Event::DelayOver(None, app.delay_id));
             assert_eq!(app.captures_started(), 0, "{reason:?}");
         }
         app.on_command(delayed());
@@ -12810,6 +12813,53 @@ mod tests {
         assert_eq!(fits.size, size(16_384, 3));
     }
 
+    #[test]
+    fn editing_a_pin_preserves_the_scan_background_of_the_original_editor() {
+        let dir = scratch_dir("pin-artwork");
+        let mut app = headless_app(&dir);
+        app.renderer = Some(Rc::new(
+            Renderer::new(snip_render::Backend::Software).unwrap(),
+        ));
+        app.pins = PinManager::new(PinOptions {
+            show: false,
+            animate: Some(false),
+        });
+        app.settings.screenshots.pins = true;
+        app.settings.screenshots.copied_toast = false;
+        app.settings.screenshots.auto_copy_edits = false;
+        let mut picture = filled(160, 48, [0; 4]);
+        picture.bgra[..4].fill(255);
+        for artwork in [true, false] {
+            let picture = Arc::new(picture.clone());
+            if artwork {
+                app.open_picture_while(picture, &|| true).unwrap();
+            } else {
+                app.open_editor(picture, None, None).unwrap();
+            }
+            app.pin_from_editor(0);
+            app.editors.clear();
+            let id = app.pins.ids().pop().unwrap();
+            app.pin_request(id, PinRequest::Edit);
+            while app.editors.is_empty() {
+                let event = app.events.recv_timeout(Duration::from_secs(5)).unwrap();
+                app.handle_event(event);
+            }
+            let editor = app.editors.pop().unwrap();
+            let job = snip_ocr::Job {
+                token: 1,
+                picture: editor.pin_source().unwrap().picture,
+                crop: None,
+                opened_picture: editor.opened_picture,
+                qr: false,
+            };
+            let scan = job.part().unwrap();
+            assert_eq!(scan.bgra[0], 255);
+            assert_eq!(scan.bgra[4], if artwork { 0 } else { 255 });
+        }
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// An editor's picture too tall for a pin's layer is pinned
     /// scaled down the same way, read from the editor's copy without taking it.
     #[test]
@@ -12932,7 +12982,10 @@ mod tests {
         let editor = hidden_editor(false);
         let mut pin = app.pin_flattens.pop().unwrap();
         pin.what = PinFlat::Large {
-            editor: Some(editor.hwnd()),
+            editor: PinEditor {
+                hwnd: editor.hwnd(),
+                opened_picture: false,
+            },
             centre: Point { x: 0, y: 0 },
         };
         let last = pin.since;
@@ -12974,7 +13027,10 @@ mod tests {
             },
         )
         .unwrap();
-        app.editors.push(editor);
+        app.editors.push(OpenEditor {
+            window: editor,
+            opened_picture: false,
+        });
         let mut new = app.settings().clone();
         new.text.pen_hides_words = false;
         assert!(!app.apply(new.clone()).deferred);
@@ -13013,8 +13069,18 @@ mod tests {
         };
         let editor = Editor::open_with(Arc::new(picture.clone()), None, options).unwrap();
         let hwnd = editor.hwnd();
-        app.editors.push(editor);
-        app.on_large_editor_pin(Some(hwnd), picture, Point { x: 0, y: 0 });
+        app.editors.push(OpenEditor {
+            window: editor,
+            opened_picture: false,
+        });
+        app.on_large_editor_pin(
+            PinEditor {
+                hwnd,
+                opened_picture: false,
+            },
+            picture,
+            Point { x: 0, y: 0 },
+        );
         assert_eq!(app.pin_count(), 0);
         assert_eq!(
             app.editors[0].toast().as_deref(),
@@ -13246,6 +13312,50 @@ mod tests {
         assert!(watch.would_restart_after(120));
         drop(app);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn update_waits_until_an_open_leaves_the_queue_even_on_failure() {
+        let dir = scratch_dir("update-open");
+        let mut app = headless_app(&dir);
+        let next_call = |app: &App| loop {
+            if let Event::Call(job) = app.events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                break job;
+            }
+        };
+        assert!(!app.has_unsaved_picture());
+        app.open_picture_command(dir.join("missing.png"));
+        assert!(app.has_unsaved_picture(), "cold open accepted");
+        let failed = next_call(&app);
+        assert!(app.has_unsaved_picture(), "completion still queued");
+        failed(&mut app);
+        assert!(!app.has_unsaved_picture());
+
+        let (entered, decoding) = mpsc::channel();
+        let (resume, wait) = mpsc::channel();
+        let handle = app.handle();
+        let end = Instant::now() + Duration::from_secs(5);
+        let worker = std::thread::spawn(move || {
+            crate::open_picture::serve_open_with(&handle, None, end, || {
+                entered.send(()).unwrap();
+                wait.recv().unwrap();
+                Ok(Arc::new(filled(4, 4, [255; 4])))
+            })
+        });
+        next_call(&app)(&mut app);
+        decoding.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(app.has_unsaved_picture(), "worker decoding");
+        resume.send(()).unwrap();
+        let waiting = next_call(&app);
+        assert!(app.has_unsaved_picture(), "worker waiting for the editor");
+        drop(waiting);
+        assert!(matches!(
+            worker.join().unwrap(),
+            snip_ipc::Reply::Refused { .. }
+        ));
+        assert!(!app.has_unsaved_picture());
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -14195,19 +14305,16 @@ mod tests {
     #[test]
     fn a_link_with_a_mode_or_a_delay_never_takes_the_whole_screen_by_itself() {
         use ModeName::{Freeform, FullScreen, Rectangle, Window};
-        assert_eq!(
-            link_mode(Some(FullScreen), None, Rectangle),
-            Some(Rectangle)
-        );
-        assert_eq!(link_mode(None, Some(FullScreen), Window), Some(Rectangle));
-        assert_eq!(link_mode(None, None, FullScreen), Some(Rectangle));
+        assert_eq!(link_mode(Some(FullScreen), None, Rectangle), Rectangle);
+        assert_eq!(link_mode(None, Some(FullScreen), Window), Rectangle);
+        assert_eq!(link_mode(None, None, FullScreen), Rectangle);
         assert_eq!(
             link_mode(Some(Window), Some(FullScreen), FullScreen),
-            Some(Window)
+            Window
         );
-        assert_eq!(link_mode(None, Some(Freeform), FullScreen), None);
-        assert_eq!(link_mode(None, None, Window), None);
-        assert_eq!(link_mode(None, None, Rectangle), None);
+        assert_eq!(link_mode(None, Some(Freeform), FullScreen), Freeform);
+        assert_eq!(link_mode(None, None, Window), Window);
+        assert_eq!(link_mode(None, None, Rectangle), Rectangle);
     }
 
     /// Windows may open the `ms-screenclip:` link for a press the keyboard hook
@@ -14365,7 +14472,7 @@ mod tests {
         app.editors[0].save_slowly_for_tests(&dir.join("a.png"), gate);
         release.send(()).unwrap();
         // The other window closes by itself once its file is written.
-        assert!(app.editors.iter().all(Editor::settle_saves));
+        assert!(app.editors.iter().all(|e| e.settle_saves()));
         app.serve_editors();
         assert!(!app.quit && app.editors.len() == 1);
         drop(app);
@@ -14440,7 +14547,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn hidden_editor(edited: bool) -> Editor {
+    fn hidden_editor(edited: bool) -> OpenEditor {
         let editor = Editor::open_with(
             Arc::new(Bitmap::new(snip_geometry::Size { w: 200, h: 100 })),
             None,
@@ -14454,7 +14561,10 @@ mod tests {
         if edited {
             editor.mark_modified_for_tests();
         }
-        editor
+        OpenEditor {
+            window: editor,
+            opened_picture: false,
+        }
     }
 
     #[test]

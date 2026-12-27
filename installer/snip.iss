@@ -310,6 +310,23 @@ begin
   Result := not FileExists(Lock) or DeleteFile(Lock);
 end;
 
+{ Only older releases need ordinary Quit. The trial also reported 0.6.1
+  but shipped the updater and text models. A missing updater alone proves nothing. }
+function LegacyCore(): Boolean;
+var
+  Dir, Version: String;
+  Installed, Last: Int64;
+begin
+  Dir := AddBackslash(PreviousDir);
+  Result := (PreviousDir <> '')
+    and RegQueryStringValue(HKA, UninstallKey, 'DisplayVersion', Version)
+    and StrToVersion(Version, Installed) and StrToVersion('0.6.1', Last)
+    and (ComparePackedVersion(Installed, Last) <= 0)
+    and not FileExists(Dir + 'facet-update.exe')
+    and not FileExists(Dir + 'text-find.onnx')
+    and not FileExists(Dir + 'text-read.onnx');
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
@@ -342,17 +359,18 @@ begin
   end
   else
   begin
+    Result := 'Save your work, close Facet and any open clips, then try again.';
     if not HandElevated() and not StopUpdater() then
       Exit;
-    { Core would close a picture that is not saved, or end a recording, without asking.
-      2: it did not agree to close, also when a dialog such as Save As keeps it busy. }
-    if CheckForMutexes('{#CoreMutex}') and (RunUpdater('prepare') = 2)
-      and not WaitForExit('{#CoreMutex}') then
+    if CheckForMutexes('{#CoreMutex}') then
     begin
-      Result := 'Facet is still in use. Save or close your pictures and pins, stop any recording, then try again.';
-      Exit;
+      if LegacyCore() then
+        QuitCore()
+      else if (RunUpdater('prepare') <> 0) or not WaitForExit('{#CoreMutex}') then
+        Exit;
     end;
-    QuitCore();
+    if CheckForMutexes('Local\snip-instance-snip-video') then
+      Exit;
   end;
   Result := '';
 end;
