@@ -65,8 +65,8 @@ const RESTARTED: &str = "--restarted";
 const RESTART_WAIT: Duration = Duration::from_secs(5);
 /// The loop guard's file, in the data folder.
 const RESTARTS_FILE: &str = "restarts.txt";
-/// How long Core runs before the restarts counted so far are forgotten.
-const HEALTHY_AFTER: Duration = Duration::from_secs(60);
+/// No restart can expire early, even if each copy survives for more than a minute.
+const HEALTHY_AFTER: Duration = Duration::from_secs(snip_win::RESTART_WINDOW_SECS);
 /// How long a later launch waits for Core's answer over the pipe.
 const PIPE_TIMEOUT_MS: u32 = 5000;
 /// How long to wait for Core before cancelling the uninstall.
@@ -823,6 +823,25 @@ mod tests {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_minute_between_failures_does_not_bypass_the_restart_limit() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("core-restarts-{}.txt", std::process::id()));
+        std::fs::File::create_new(&file).unwrap();
+        // Reopen on each launch. Advance both the healthy timer and the guard's clock.
+        let attempts = [0, 61, 122, 183].map(|now| {
+            let mut guard = RestartGuard::open(&file);
+            if now != 0 && Duration::from_secs(61) >= HEALTHY_AFTER {
+                guard.clear();
+            }
+            guard.may_restart(now)
+        });
+        std::fs::remove_file(file).unwrap();
+        assert_eq!(attempts, [true, true, true, false]);
+    }
 
     #[test]
     #[allow(clippy::unwrap_used, clippy::panic)]
