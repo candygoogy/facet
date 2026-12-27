@@ -10,9 +10,9 @@
 //! Only keys typed on the keyboard are taken; injected ones (Core's watchdog self-test,
 //! its dummy key, other programs' input) go on as usual. A key that was already down when
 //! the capture started gets its key-up passed on, so Windows never sees a key stuck. After
-//! [`KeyCapture::end`] new key-downs go on as usual too, while the key-ups of keys taken
-//! are still swallowed (Windows saw them go down), and the hook is removed once they are
-//! all up, or after [`END_WAIT`] at the latest.
+//! [`KeyCapture::end`] new presses go on as usual too. Repeats and key-ups of keys taken
+//! are still swallowed, since Windows never saw the original press. The hook is removed
+//! once they are all up, or after [`END_WAIT`] at the latest.
 
 use std::sync::mpsc;
 use std::thread::JoinHandle;
@@ -76,7 +76,12 @@ impl CaptureState {
         }
         if down {
             if self.ending {
-                return Action::Pass;
+                // A repeat must go to the same place as the key-up that ends it.
+                return if *held {
+                    Action::Swallow(None)
+                } else {
+                    Action::Pass
+                };
             }
             *held = true;
             Action::Swallow(Some((vk, true)))
@@ -88,7 +93,7 @@ impl CaptureState {
         }
     }
 
-    /// From now on only the key-ups of keys taken are swallowed.
+    /// From now on only repeats and releases of the keys taken are swallowed.
     pub(crate) fn end(&mut self) {
         self.ending = true;
     }
@@ -336,7 +341,24 @@ mod tests {
     }
 
     #[test]
-    fn after_the_end_only_the_ups_of_keys_taken_are_swallowed() {
+    fn a_held_recorded_key_cannot_send_a_repeat_without_its_key_up() {
+        let mut c = CaptureState::new();
+        assert_eq!(
+            c.on_event(S, true, false),
+            Action::Swallow(Some((0x53, true)))
+        );
+        c.end();
+        assert_eq!(c.on_event(S, true, true), Action::Pass);
+        assert_eq!(c.on_event(S, true, false), Action::Swallow(None));
+        assert_eq!(c.on_event(S, false, false), Action::Swallow(None));
+        assert!(c.finished());
+        // A fresh press after release belongs to the foreground program.
+        assert_eq!(c.on_event(S, true, false), Action::Pass);
+        assert_eq!(c.on_event(S, false, false), Action::Pass);
+    }
+
+    #[test]
+    fn after_the_end_new_presses_pass_and_the_keys_taken_come_up_silently() {
         let mut c = CaptureState::new();
         c.on_event(LWIN, true, false);
         c.on_event(SHIFT, true, false);
