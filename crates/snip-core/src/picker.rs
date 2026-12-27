@@ -380,8 +380,10 @@ impl Picker {
         frozen: Option<&Frozen>,
         layout: &Layout,
     ) -> Option<bool> {
-        let cells = self.cells(at, frozen, layout, true)?;
-        let c = centre(&cells);
+        let c = match &self.pixels {
+            Pixels::Ready(desktop) => desktop_pixel(desktop, self.origin, at)?,
+            _ => centre(&self.cells(at, frozen, layout, true)?),
+        };
         if c[3] == 0 {
             return None;
         }
@@ -451,6 +453,13 @@ impl Picker {
     pub(crate) fn value(&self) -> Option<String> {
         (self.color[3] > 0).then(|| self.format.text(self.color))
     }
+}
+
+/// One pixel from the desktop already in memory, in virtual screen coordinates.
+fn desktop_pixel(desktop: &Bitmap, origin: Point, at: Point) -> Option<[u8; 4]> {
+    let x = u32::try_from(i64::from(at.x) - i64::from(origin.x)).ok()?;
+    let y = u32::try_from(i64::from(at.y) - i64::from(origin.y)).ok()?;
+    desktop.pixel(x, y)
 }
 
 /// Refresh the same cell bitmap as the pointer moves. Clip once to the virtual
@@ -757,5 +766,17 @@ mod tests {
         }
         assert!(picker.follow(None, &layout, None));
         assert!(picker.shown.is_none());
+    }
+
+    #[test]
+    fn picker_click_reads_the_centre_and_keeps_the_last_colour_on_a_miss() {
+        let (mut picker, layout) = ready();
+        let at = Point { x: -640, y: -64 };
+        assert_eq!(picker.fix(at, None, &layout), Some(true));
+        assert_eq!(picker.fix(at, None, &layout), Some(false));
+        for (x, y) in [(0, -1), (-641, 10), (640, 1), (i32::MAX, i32::MIN)] {
+            assert_eq!(picker.fix(Point { x, y }, None, &layout), None);
+            assert_eq!(picker.color, [0, 0, 7, 255]);
+        }
     }
 }
