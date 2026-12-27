@@ -33,8 +33,8 @@ pub(super) fn receive_picture(input: &mut impl Read) -> io::Result<Bitmap> {
 }
 
 pub(super) fn send_picture(out: &mut impl Write, b: &Bitmap) -> io::Result<()> {
-    out.write_all(&b.size.w.to_le_bytes())?;
-    out.write_all(&b.size.h.to_le_bytes())?;
+    let dimensions = [b.size.w.to_le_bytes(), b.size.h.to_le_bytes()];
+    out.write_all(dimensions.as_flattened())?;
     out.write_all(&b.bgra)?;
     out.flush()
 }
@@ -67,14 +67,15 @@ pub(super) fn receive_words(input: &mut impl Read, size: Size) -> io::Result<Rec
         check((1..=remaining).contains(&count))?;
         let mut line = Line::default();
         for _ in 0..count {
-            let mut float = || number(input).map(f32::from_bits);
+            let mut bounds = [[0; 4]; 5];
+            input.read_exact(bounds.as_flattened_mut())?;
+            let [left, top, right, bottom, h] = bounds.map(f32::from_le_bytes);
             let r = RectF {
-                left: float()?,
-                top: float()?,
-                right: float()?,
-                bottom: float()?,
+                left,
+                top,
+                right,
+                bottom,
             };
-            let h = float()?;
             check(
                 r.left >= 0.
                     && r.left < r.right
@@ -105,6 +106,17 @@ pub(super) fn receive_words(input: &mut impl Read, size: Size) -> io::Result<Rec
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_picture_still_starts_with_two_little_endian_dimensions() {
+        let mut picture = Bitmap::new(Size { w: 257, h: 9 });
+        picture.bgra[0] = 13;
+        let mut bytes = Vec::new();
+        send_picture(&mut bytes, &picture).unwrap();
+        assert_eq!(&bytes[..8], &[1, 1, 0, 0, 9, 0, 0, 0]);
+        assert_eq!(&bytes[8..], picture.bgra);
+        assert_eq!(receive_picture(&mut bytes.as_slice()).unwrap(), picture);
+    }
 
     #[test]
     fn replies_round_trip_and_truncated_or_invalid_data_fails_closed() {
