@@ -373,6 +373,21 @@ fn no_network() {
 }
 
 #[test]
+fn stale_download_keeps_the_verified_package() {
+    let site = Site::new(responses());
+    let u = site.updater();
+    u.run(Job::Check, 7).unwrap();
+    u.cache.store(SETUP, PAYLOAD).unwrap();
+    assert_eq!(
+        u.run(Job::Download("1.2.4".into()), 8),
+        Err(Failure::Changed)
+    );
+    u.cache
+        .verified(PAYLOAD.len() as u64, release::hash(PAYLOAD).unwrap())
+        .unwrap();
+}
+
+#[test]
 fn cancelling_over_the_pipe_stops_a_stalled_download_and_cleans_up() {
     let (started, request) = mpsc::channel();
     let mut replies = responses();

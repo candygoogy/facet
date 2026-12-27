@@ -37,6 +37,10 @@
 ; The uninstall key it names is also read in [Code] (UninstallKey).
 AppId={{B442F59C-7CA6-4B9E-86FF-1ABAFE01D65C}
 AppName=Facet
+; A payload update leaves the original shortcut, uninstall log, numbered
+; uninstaller and Apps entry in place. Core commits only DisplayVersion.
+Uninstallable=OrdinaryInstall
+CreateUninstallRegKey=OrdinaryInstall
 SetupMutex=Local\Facet-Setup
 AppVersion={#AppVersion}
 AppVerName=Facet {#AppVersion}
@@ -67,11 +71,12 @@ WizardStyle=modern dynamic
 Compression=lzma2
 SolidCompression=yes
 OutputBaseFilename=facet-setup-{#AppVersion}
-; A running Core is asked to quit in PrepareToInstall (left to Restart Manager in a Setup
+; For an ordinary install a running Core is asked to quit (left to Restart Manager in a Setup
 ; started with "Run as administrator", see HandElevated); Restart Manager closes anything else
 ; that holds a file of [Files] or [InstallDelete] (an open window of an old snip-ui.exe, say;
 ; facet-video.exe, whose recording then ends as a fragmented clip that still plays).
-; Core is started again by [Run], not by Restart Manager.
+; Automatic updates have no Inno file replacements and pass /NOCLOSEAPPLICATIONS.
+; Core is started again by [Run].
 CloseApplications=yes
 RestartApplications=no
 
@@ -88,19 +93,22 @@ Type: files; Name: "{code:LegacyDir}\unins000.dat"; Check: HasLegacyDir
 Type: dirifempty; Name: "{code:LegacyDir}"; Check: HasLegacyDir
 
 [Files]
-Source: "{#FilesDir}\facet.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#FilesDir}\facet-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#FilesDir}\facet-video.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#FilesDir}\facet-update.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#FilesDir}\text-find.onnx"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#FilesDir}\text-read.onnx"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#FilesDir}\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FilesDir}\facet.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: OrdinaryInstall
+Source: "{#FilesDir}\facet-ui.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: OrdinaryInstall
+Source: "{#FilesDir}\facet-video.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: OrdinaryInstall
+Source: "{#FilesDir}\facet-update.exe"; DestDir: "{app}"; Flags: ignoreversion; Check: OrdinaryInstall
+Source: "{#FilesDir}\text-find.onnx"; DestDir: "{app}"; Flags: ignoreversion; Check: OrdinaryInstall
+Source: "{#FilesDir}\text-read.onnx"; DestDir: "{app}"; Flags: ignoreversion; Check: OrdinaryInstall
+Source: "{#FilesDir}\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion; Check: OrdinaryInstall
 ; Facet's own licence, beside the third-party notices (paths relative to this script).
-Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion; Check: OrdinaryInstall
+Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion; Check: OrdinaryInstall
 
 [Icons]
-Name: "{autoprograms}\Facet"; Filename: "{app}\facet-ui.exe"; Parameters: "home"; WorkingDir: "{app}"; AppUserModelID: "{#AppUserModelID}"; AppUserModelToastActivatorCLSID: "{#ToastActivatorCLSID}"
+Name: "{autoprograms}\Facet"; Filename: "{app}\facet-ui.exe"; Parameters: "home"; WorkingDir: "{app}"; AppUserModelID: "{#AppUserModelID}"; AppUserModelToastActivatorCLSID: "{#ToastActivatorCLSID}"; Check: OrdinaryInstall
+
+[UninstallDelete]
+Type: files; Name: "{app}\.facet-installed"
 
 [Run]
 ; Core starts at once, with the credentials of the user who started Setup. Never with more
@@ -121,11 +129,17 @@ const
   TOKEN_QUERY = $0008;
   TokenElevationType = 18;
   TokenElevationTypeDefault = 1;
+  OPEN_ALWAYS = 4;
+  FILE_FLAG_OPEN_REPARSE_POINT = $00200000;
+  FILE_FLAG_DELETE_ON_CLOSE = $04000000;
+  INVALID_HANDLE_VALUE = -1;
 
 var
+  InstallGuard, AppPin: THandle;
   DeleteSettings: Boolean;
-  Updating, CoreStopped, Replacing, Installed: Boolean;
-  Originals: array[0..10] of String;
+  Updating, CoreStopped, Installed: Boolean;
+  Payload: array[0..8] of String;
+  Stage, Active: String;
   { The folder of the copy installed before this Setup ran, from its uninstall entry, without
     a trailing backslash; empty when there is none. }
   PreviousDir: String;
@@ -142,6 +156,24 @@ function MoveFileEx(const ExistingName, NewName: String; Flags: DWORD): BOOL;
 external 'MoveFileExW@kernel32.dll stdcall';
 function FileAttributes(const Name: String): DWORD;
 external 'GetFileAttributesW@kernel32.dll stdcall';
+function CreateFile(const Name: String; Access, Share: DWORD; Security: THandle;
+  Disposition, Flags: DWORD; Template: THandle): THandle;
+external 'CreateFileW@kernel32.dll stdcall';
+
+{ One file for this profile, including its other Windows sessions. Keep
+  the handle until process exit, through all Setup and Uninstall cleanup.
+  The Local mutex is still the signal to the updater in this session. }
+function AcquireInstallGuard(): Boolean;
+begin
+  InstallGuard := CreateFile(ExpandConstant('{localappdata}\Facet.install.lock'),
+    $C0000000, 0, 0, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT or FILE_FLAG_DELETE_ON_CLOSE, 0);
+  Result := InstallGuard <> THandle(INVALID_HANDLE_VALUE);
+  if not Result then
+  begin
+    Log('Could not lock this installation');
+    SuppressibleMsgBox('Facet Setup or Uninstall is already running, or the installation is unavailable. Try again later.', mbError, MB_OK, IDOK);
+  end;
+end;
 
 { True when Setup or the uninstaller was started with "Run as administrator" (or from an
   administrator terminal) by an account whose programs otherwise run with fewer rights.
@@ -165,17 +197,36 @@ begin
   CloseHandle(Token);
 end;
 
+function OrdinaryInstall(): Boolean;
+begin
+  Result := not Updating;
+end;
+
+function CanMaintain(const Dir: String): Boolean;
+begin
+  Result := not DirExists(AddBackslash(Dir) + '.facet-repair');
+  if not Result then
+    SuppressibleMsgBox('Start Facet to finish the previous update, then try again.', mbError, MB_OK, IDOK);
+end;
+
 function InitializeSetup(): Boolean;
 var
   I: Integer;
   Before, After: Int64;
   Version: String;
 begin
+  Result := AcquireInstallGuard();
+  if not Result then
+    Exit;
   if RegQueryStringValue(HKA, UninstallKey, 'Inno Setup: App Path', PreviousDir) then
     PreviousDir := RemoveBackslashUnlessRoot(PreviousDir)
   else
     PreviousDir := '';
-  Log('Installed before in: ' + PreviousDir);
+  if (PreviousDir <> '') and not CanMaintain(PreviousDir) then
+  begin
+    Result := False;
+    Exit;
+  end;
   for I := 1 to ParamCount do
     if SameText(ParamStr(I), '/FACETUPDATE') then
       Updating := True;
@@ -301,34 +352,96 @@ begin
   Result := not CheckForMutexes('{#UpdateMutex}');
 end;
 
-{ Inno can remove newly installed files during rollback. Preserve the old
-  programs separately, before asking Core to close, in Setup's private temp. }
+function LinkFile(const NewName, ExistingName: String; Security: THandle): BOOL;
+external 'CreateHardLinkW@kernel32.dll stdcall';
+function FlushFile(Handle: THandle): BOOL;
+external 'FlushFileBuffers@kernel32.dll stdcall';
+
+function Flush(const Name: String): Boolean;
+var
+  F: THandle;
+begin
+  Result := False;
+  F := CreateFile(Name, $40000000, 0, 0, 3, FILE_FLAG_OPEN_REPARSE_POINT, 0);
+  if F = THandle(INVALID_HANDLE_VALUE) then
+    Exit;
+  Result := FlushFile(F);
+  CloseHandle(F);
+end;
+
+{ Only the fixed, inert staging names. Never remove an active backup. }
+procedure ClearStage();
+var
+  I: Integer;
+  Base: String;
+begin
+  if (Stage = '') or ((FileAttributes(Stage) and $400) <> 0) then
+    Exit;
+  for I := 0 to GetArrayLength(Payload) - 1 do
+  begin
+    Base := Stage + '\' + Payload[I];
+    DeleteFile(Base + '.old');
+    DeleteFile(Base + '.absent');
+    DeleteFile(Base + '.new');
+  end;
+  DeleteFile(Stage + '\version');
+  RemoveDir(Stage);
+end;
+
+{ Complete all allocations and verification before asking Core to quit.
+  Links preserve the old bytes on the same volume at no extra payload
+  cost. A missing model has its own rollback record. }
 function KeepOriginals(): Boolean;
 var
   I: Integer;
-  Name: String;
+  Name, Old, Base, Source: String;
 begin
-  Originals[0] := 'facet.exe';
-  Originals[1] := 'facet-ui.exe';
-  Originals[2] := 'facet-video.exe';
-  Originals[3] := 'facet-update.exe';
-  Originals[4] := 'THIRD-PARTY.txt';
-  Originals[5] := 'LICENSE-MIT';
-  Originals[6] := 'LICENSE-APACHE';
-  Originals[7] := 'unins000.exe';
-  Originals[8] := 'unins000.dat';
-  Originals[9] := 'text-find.onnx';
-  Originals[10] := 'text-read.onnx';
   Result := False;
-  for I := 0 to GetArrayLength(Originals) - 1 do
+  Payload[0] := 'facet-video.exe';
+  Payload[1] := 'facet-update.exe';
+  Payload[2] := 'THIRD-PARTY.txt';
+  Payload[3] := 'LICENSE-MIT';
+  Payload[4] := 'LICENSE-APACHE';
+  Payload[5] := 'text-find.onnx';
+  Payload[6] := 'text-read.onnx';
+  Payload[7] := 'facet-ui.exe';
+  Payload[8] := 'facet.exe';
+  if (FileAttributes(PreviousDir) and $400) <> 0 then
+    Exit;
+  { Open the application directory itself without delete sharing, through
+    the last replacement. FILE_LIST_DIRECTORY, share read and write. }
+  AppPin := CreateFile(PreviousDir, 1, 3, 0, 3, $02000000 or FILE_FLAG_OPEN_REPARSE_POINT, 0);
+  if AppPin = THandle(INVALID_HANDLE_VALUE) then
+    Exit;
+  Stage := ExpandConstant('{app}\.facet-stage');
+  Active := ExpandConstant('{app}\.facet-repair');
+  ClearStage();
+  if not CreateDir(Stage) then
+    Exit;
+  if not SaveStringToFile(Stage + '\version', '{#AppVersion}', False)
+    or not Flush(Stage + '\version') then
+    Exit;
+  for I := 0 to GetArrayLength(Payload) - 1 do
   begin
-    Name := Originals[I];
-    { Facet runs without the text recognition models, so a missing one
-      does not stop an update. }
-    if (I >= 9) and not FileExists(ExpandConstant('{app}\') + Name) then
-      Continue;
-    if not CopyFile(ExpandConstant('{app}\') + Name,
-      ExpandConstant('{tmp}\previous-') + Name, True) then
+    Name := Payload[I];
+    Old := ExpandConstant('{app}\') + Name;
+    Base := Stage + '\' + Name;
+    if ((Name = 'text-find.onnx') or (Name = 'text-read.onnx')) and not FileExists(Old) then
+    begin
+      if not SaveStringToFile(Base + '.absent', '1', False) or not Flush(Base + '.absent') then
+        Exit;
+    end
+    else
+    begin
+      if (FileAttributes(Old) and $400) <> 0 then
+        Exit;
+      if not LinkFile(Base + '.old', Old, 0) then
+        Exit;
+    end;
+    ExtractTemporaryFile(Name);
+    Source := ExpandConstant('{tmp}\') + Name;
+    if not CopyFile(Source, Base + '.new', True) or not Flush(Base + '.new')
+      or (GetSHA256OfFile(Source) <> GetSHA256OfFile(Base + '.new')) then
       Exit;
   end;
   Result := True;
@@ -336,7 +449,8 @@ end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Waited: Integer;
+  Waited, Code: Integer;
+  Prepared: Boolean;
 begin
   Result := 'Facet could not close safely.';
   if Updating then
@@ -346,8 +460,9 @@ begin
     { Recheck on Core's thread just before quitting. Never let Restart
       Manager override a refusal or a newly started recording. }
     CoreStopped := True;
-    if not RunUpdater('prepare') then
-      Exit;
+    { A lost reply can also mean Core is already exiting. Reconcile
+      that outcome before DeinitializeSetup decides whether to restart. }
+    Prepared := RunUpdater('prepare');
     Waited := 0;
     while CheckForMutexes('{#CoreMutex}') and (Waited < 5000) do
     begin
@@ -356,6 +471,24 @@ begin
     end;
     if CheckForMutexes('{#CoreMutex}') then
       Exit;
+    if not Prepared then
+      Exit;
+    { The settings helper drains writes and stays open on a save failure.
+      Never ask Restart Manager to end the viewer or override a refusal. }
+    if CheckForMutexes('Local\snip-instance-snip-ui') then
+    begin
+      if not Exec(ExpandConstant('{app}\facet-ui.exe'), 'uninstall', '', SW_HIDE,
+        ewWaitUntilTerminated, Code) or (Code <> 0) then
+        Exit;
+      Waited := 0;
+      while CheckForMutexes('Local\snip-instance-snip-ui') and (Waited < 5000) do
+      begin
+        Sleep(100);
+        Waited := Waited + 100;
+      end;
+      if CheckForMutexes('Local\snip-instance-snip-ui') then
+        Exit;
+    end;
   end
   else
   begin
@@ -366,13 +499,54 @@ begin
   Result := '';
 end;
 
+{ Activate the rollback record in one write-through rename. Each replacement
+  consumes one staged name. Core is always launchable and is replaced last:
+  if its staged name survives, Core rolls back, otherwise it commits. }
+function ReplacePayload(): Boolean;
+var
+  I, Attempt: Integer;
+  Source, Dest: String;
+begin
+  Result := False;
+  if not MoveFileEx(Stage, Active, $8) then
+    Exit;
+  { A Core starting after activation will wait on our guard. One that
+    started before activation must not see its siblings change. }
+  if CheckForMutexes('{#CoreMutex}') or CheckForMutexes('Local\snip-instance-snip-video') then
+  begin
+    MoveFileEx(Active, Stage, $8);
+    Exit;
+  end;
+  for I := 0 to GetArrayLength(Payload) - 1 do
+  begin
+    Source := Active + '\' + Payload[I] + '.new';
+    Dest := ExpandConstant('{app}\') + Payload[I];
+    if GetSHA256OfFile(Source) <> GetSHA256OfFile(ExpandConstant('{tmp}\') + Payload[I]) then
+      Exit;
+    Attempt := 0;
+    while not MoveFileEx(Source, Dest, $9) do
+    begin
+      Attempt := Attempt + 1;
+      if Attempt = 10 then
+        Exit;
+      Sleep(100);
+    end;
+    { Confirm every sibling in place before committing with the final
+      Core rename. On any failure its staged name still exists. }
+    if I < GetArrayLength(Payload) - 1 then
+      if GetSHA256OfFile(Dest) <> GetSHA256OfFile(ExpandConstant('{tmp}\') + Payload[I]) then
+        Exit;
+  end;
+  Result := True;
+end;
+
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if Updating and (CurStep = ssInstall) then
   begin
-    if CheckForMutexes('{#CoreMutex}') then
+    if CheckForMutexes('{#CoreMutex}') or CheckForMutexes('Local\snip-instance-snip-video')
+      or not ReplacePayload() then
       Abort;
-    Replacing := True;
   end;
   if CurStep = ssPostInstall then
     Installed := True;
@@ -380,34 +554,12 @@ end;
 
 procedure DeinitializeSetup();
 var
-  I, Code: Integer;
-  Source, Dest: String;
-  Restored: Boolean;
+  Code: Integer;
 begin
-  if not Updating or Installed or not CoreStopped then
+  if not Updating then
     Exit;
-  Restored := True;
-  if Replacing then
-    for I := 0 to GetArrayLength(Originals) - 1 do
-    begin
-      Source := ExpandConstant('{tmp}\previous-') + Originals[I];
-      if (I >= 9) and not FileExists(Source) then
-        Continue;
-      Dest := ExpandConstant('{app}\') + Originals[I];
-      { Replace in one rename on the same volume, also when the installation
-        ran out of space. Never delete the destination to make room.
-        MOVEFILE_REPLACE_EXISTING | COPY_ALLOWED | WRITE_THROUGH. }
-      if not MoveFileEx(Source, Dest, $B) then
-      begin
-        try
-          if not FileExists(Dest) or (GetSHA256OfFile(Dest) <> GetSHA256OfFile(Source)) then
-            Restored := False;
-        except
-          Restored := False;
-        end;
-      end;
-    end;
-  if Restored and not CheckForMutexes('{#CoreMutex}') then
+  ClearStage();
+  if CoreStopped and not Installed and not CheckForMutexes('{#CoreMutex}') then
     Exec(ExpandConstant('{app}\facet.exe'), '', '', SW_SHOW, ewNoWait, Code);
 end;
 
@@ -419,7 +571,11 @@ begin
   Result := not HandElevated();
   if Result then
   begin
-    CreateMutex('Local\Facet-Setup');
+    Result := AcquireInstallGuard();
+    if Result then
+      Result := CanMaintain(ExpandConstant('{app}'));
+    if Result then
+      CreateMutex('Local\Facet-Setup');
     Exit;
   end;
   Log('Started as administrator: nothing was changed');
@@ -594,6 +750,7 @@ begin
   if (FileAttributes(Dir) and $400) <> 0 then
     Exit;
   DeleteFile(Dir + '\setup.exe');
+  DeleteFile(Dir + '\facet-update-package.exe');
   DeleteFile(Dir + '\offer.json');
   DeleteFile(Dir + '\state.json');
   DeleteFile(Dir + '\checked');

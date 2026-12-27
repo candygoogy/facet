@@ -38,6 +38,8 @@ pub enum Request {
     PrepareUpdate {
         /// Close only when neither a recording nor an unsaved picture blocks it.
         quit: bool,
+        /// Performance counter at the sender, before connecting to the pipe.
+        sent: i64,
     },
     /// The settings file changed; read it again.
     SettingsChanged,
@@ -106,13 +108,35 @@ pub struct AudioChoice {
     pub at: i64,
 }
 
+/// Time left to commit a two-second update request, reserving 500 ms for
+/// the reply. Reject invalid timestamps, including those in the future.
+pub fn update_remaining(sent: i64) -> Option<std::time::Duration> {
+    let mut frequency = 0;
+    // SAFETY: the output is a live local.
+    unsafe { QueryPerformanceFrequency(&mut frequency) }.ok()?;
+    let age = counter().checked_sub(sent)?;
+    if sent <= 0 || age < 0 || frequency <= 0 {
+        return None;
+    }
+    let ms = age.checked_mul(1000)?.checked_div(frequency)?;
+    (ms < 1500).then(|| std::time::Duration::from_millis((1500 - ms) as u64))
+}
+
+/// Current performance counter on the shared Windows clock.
+pub fn counter() -> i64 {
+    let mut at = 0;
+    // SAFETY: the output is a live local. Zero fails the freshness check.
+    let _ = unsafe { QueryPerformanceCounter(&mut at) };
+    at
+}
+
 impl AudioChoice {
     /// Capture the order before handing the click to a worker.
     pub fn now(value: bool) -> Self {
-        let mut at = 0;
-        // SAFETY: at is a live local. On failure zero cannot beat a live choice.
-        let _ = unsafe { QueryPerformanceCounter(&mut at) };
-        Self { value, at }
+        Self {
+            value,
+            at: counter(),
+        }
     }
 }
 

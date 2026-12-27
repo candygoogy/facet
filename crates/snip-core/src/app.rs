@@ -2644,6 +2644,7 @@ pub struct App {
     /// Reads whether a full-screen app/game is in front ([`Options::full_screen_check`]).
     full_screen_check: fn() -> FullScreenCheck,
     quit: bool,
+    update_quit: bool,
 }
 
 impl App {
@@ -2662,6 +2663,12 @@ impl App {
     ) -> Result<App, WinError> {
         // Where the start's time goes, for the `Core started` line.
         let begun = Instant::now();
+        snip_ipc::maintenance::repair_if_needed().map_err(|e| {
+            WinError::new(
+                "Close the other Facet windows and start Facet again to finish the update",
+                e.raw_os_error().unwrap_or(1),
+            )
+        })?;
         let (mut renderer_ms, mut overlay_ms) = (None, None);
         let Options {
             keys,
@@ -2947,6 +2954,7 @@ impl App {
             display_held: false,
             full_screen_check,
             quit: false,
+            update_quit: false,
         };
         let made_ms = ms_since(begun);
         let t = Instant::now();
@@ -4280,6 +4288,9 @@ impl App {
     /// [`App::drain`]'s work.
     fn drain_events(&mut self) {
         loop {
+            if self.update_quit {
+                return;
+            }
             if let Some((result, source)) = self.overlay.as_mut().and_then(Overlay::take_delivery) {
                 self.sync_key_routing();
                 self.finish_capture(result, source);
@@ -4602,10 +4613,35 @@ impl App {
         }
     }
 
-    /// Called only on the main thread. Check the editors themselves, including
-    /// any changes since the last session-end snapshot.
+    /// An update must not discard a capture that has not reached a file yet.
+    /// Ordinary Quit continues to ask only about changed documents.
     pub(crate) fn has_unsaved_picture(&self) -> bool {
-        self.editors.iter().any(|e| e.is_open() && e.is_modified())
+        self.busy()
+            || self.reading.is_some()
+            || self.stage.holds_windows()
+            || self
+                .last
+                .as_ref()
+                .is_some_and(|c| c.saving || c.saved.is_none())
+            || !self.closed.is_empty()
+            || !self.pin_flattens.is_empty()
+            || !self.pin_saves.is_empty()
+            || self.pins.count() != 0
+            || SAVES.with(|s| s.count.try_lock().map_or(true, |n| *n != 0))
+            || self.unsaved_round.is_some()
+            || self.editors.iter().any(Editor::blocks_update)
+    }
+
+    pub(crate) fn video_blocks_update(&mut self) -> bool {
+        self.recorder.blocks_update(|| {
+            // Same instance as facet-video's link::instance_name.
+            let dir = snip_win::test_var_os!(DATA_DIR_VAR).filter(|d| !d.is_empty());
+            let name = dir.as_deref().map_or_else(
+                || "snip-video".to_owned(),
+                |d| format!("snip-video-{}", snip_ipc::data_dir_instance(Path::new(d))),
+            );
+            snip_win::wait_for_instance_free(&name, Duration::ZERO)
+        })
     }
 
     /// Asks each editor with unsaved edits to close (its unsaved question), one after the
@@ -4682,6 +4718,13 @@ impl App {
             info!(unsaved, "quit: cancelled, edits are unsaved");
             return;
         }
+        self.finish_quit(false);
+    }
+
+    /// After either quit check. No further dialogs or queued work can
+    /// separate the update deadline check from the decision.
+    pub(crate) fn finish_quit(&mut self, update: bool) {
+        self.update_quit = update;
         self.quit = true;
         // SAFETY: plain call; it ends this thread's message loop.
         unsafe { PostQuitMessage(0) };
@@ -7412,6 +7455,9 @@ impl App {
                     // Wait for compression and decode off this thread.
                     crate::notify::Picture::Decode(decode) => {
                         let mb = self.mailbox.clone();
+                        // Keep the picture protected until its editor takes
+                        // over, including while its opening is queued.
+                        let opening = CountedSave::new();
                         let spawned = std::thread::Builder::new()
                             .name("snip-notify-decode".into())
                             .spawn(move || {
@@ -7422,6 +7468,7 @@ impl App {
                                 let decode_ms = started.elapsed().as_secs_f64() * 1000.0;
                                 info!(capture, decode_ms, "notification: picture decoded");
                                 mb.send(Event::Call(Box::new(move |app: &mut App| {
+                                    let _opening = opening;
                                     app.open_notified_editor(picture, file);
                                 })));
                             });
@@ -13239,6 +13286,67 @@ mod tests {
     fn headless_app(dir: &Path) -> App {
         let options = Options::headless(Box::new(Values::default()));
         App::start_with(dir.join("settings.toml"), dir.join("data"), options).unwrap()
+    }
+
+    #[test]
+    fn update_waits_through_capture_readback_and_saves() {
+        let dir = update_test_dir("picture");
+        let mut app = headless_app(&dir);
+        assert!(!app.has_unsaved_picture());
+        app.delay_pending = true;
+        assert!(app.has_unsaved_picture());
+        app.delay_pending = false;
+        for stage in [Stage::Reading(1), Stage::Copying(1)] {
+            app.stage = stage;
+            assert!(app.has_unsaved_picture());
+        }
+        app.stage = Stage::Answered(1, true);
+        let save = CountedSave::new();
+        assert!(app.has_unsaved_picture());
+        drop(save);
+        assert!(!app.has_unsaved_picture());
+    }
+
+    fn update_test_dir(tag: &str) -> PathBuf {
+        std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+            .join("tmp")
+            .join(format!("update-{tag}-{}", std::process::id()))
+    }
+
+    #[test]
+    fn update_released_after_the_client_gave_up_cannot_quit() {
+        let dir = update_test_dir("timeout");
+        let mut app = headless_app(&dir);
+        let handle = app.handle();
+        let pipe = snip_ipc::session_pipe_name(Some(&dir)).unwrap();
+        let _server = snip_ipc::Server::listen_with_client::<snip_ipc::CoreProtocol>(
+            &pipe,
+            move |r, peer| crate::ipc_server::answer_client(&handle, r, peer),
+        )
+        .unwrap();
+        let client = std::thread::spawn(move || {
+            snip_ipc::send(
+                &pipe,
+                &snip_ipc::Request::PrepareUpdate {
+                    quit: true,
+                    sent: snip_ipc::update::counter(),
+                },
+                2000,
+            )
+        });
+        let job = loop {
+            if let Event::Call(f) = app.events.recv_timeout(Duration::from_secs(3)).unwrap() {
+                break f;
+            }
+        };
+        assert!(matches!(
+            client.join().unwrap(),
+            Err(snip_ipc::IpcError::Timeout) | Ok(snip_ipc::Reply::Refused { .. })
+        ));
+        job(&mut app);
+        assert!(!app.quit_requested());
     }
 
     /// The window tests supply their own pictures and stand-ins for system services.

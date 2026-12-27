@@ -51,6 +51,21 @@ fn status_server(name: &str) -> Server {
     .unwrap()
 }
 
+#[test]
+fn update_probe_distinguishes_a_live_caller_from_a_disconnected_one() {
+    let pipe = random_name();
+    let (tx, rx) = mpsc::channel();
+    let _server = Server::listen_with_client::<CoreProtocol>(&pipe, move |_, probe| {
+        let client = probe().unwrap();
+        assert!(client.connected());
+        tx.send(client).unwrap();
+        Reply::Ok
+    })
+    .unwrap();
+    assert_eq!(send(&pipe, &Request::Status, 2000), Ok(Reply::Ok));
+    assert!(!rx.recv().unwrap().connected());
+}
+
 /// A raw client end, as another program would open it.
 fn raw_client(name: &str) -> std::fs::File {
     std::fs::OpenOptions::new()

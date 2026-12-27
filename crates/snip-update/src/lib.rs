@@ -1,6 +1,8 @@
 //! Facet's offline client. Only the separate binary contains HTTP, the
 //! release verifier and the installer launch. Run client calls off the UI thread.
 
+mod local;
+
 use std::{
     io,
     path::PathBuf,
@@ -173,35 +175,125 @@ pub fn directory() -> io::Result<PathBuf> {
 
 /// Last check attempt, including failed attempts, as Unix seconds.
 pub fn last_checked() -> Option<u64> {
-    use std::io::Read;
-    let mut stamp = [0; 8];
-    std::fs::File::open(directory().ok()?.join("checked"))
-        .ok()?
-        .read_exact(&mut stamp)
-        .ok()?;
-    Some(u64::from_le_bytes(stamp))
+    let dir = directory().ok()?;
+    let _pins = local::pin(&dir, false).ok()?;
+    checked(&dir)
 }
 
-/// Last completed job, for display only. Never used to authorise an operation.
-/// The Setup loader holds the exclusive lock after the updater exits. When
-/// Setup has gone, an unchanged version means the installation failed.
+fn checked(dir: &std::path::Path) -> Option<u64> {
+    let (_, stamp) = local::read(&dir.join("checked"), 8).ok()?;
+    Some(u64::from_le_bytes(stamp.try_into().ok()?))
+}
+
+/// Last completed job, for display only. Only a committed payload has a
+/// receipt. Matching the running program's version alone proves nothing.
 pub fn last() -> Option<State> {
-    use std::io::Read;
-    let dir = directory().ok()?;
-    let file = std::fs::File::open(dir.join("state.json")).ok()?;
-    let state: State = serde_json::from_reader(file.take(4096)).ok()?;
+    last_in(directory().ok()?, std::env::current_exe().ok()?.parent()?)
+}
+
+fn last_in(dir: PathBuf, app: &std::path::Path) -> Option<State> {
+    let _pins = local::pin(&dir, false).ok()?;
+    let (_, data) = local::read(&dir.join("state.json"), 4096).ok()?;
+    let state: State = serde_json::from_slice(&data).ok()?;
     if let State::Installing { version } = &state {
         if version == env!("CARGO_PKG_VERSION") {
-            return Some(State::UpToDate {
-                checked: last_checked()?,
-            });
+            let _app = local::pin(app, false).ok()?;
+            if matches!(std::fs::symlink_metadata(app.join(".facet-repair")), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                && local::read(&app.join(".facet-installed"), 128)
+                    .is_ok_and(|(_, receipt)| receipt == version.as_bytes())
+            {
+                return Some(State::UpToDate {
+                    checked: checked(&dir)?,
+                });
+            }
         }
-        if !matches!(std::fs::File::open(dir.join("update.lock")), Err(e) if e.raw_os_error() == Some(32))
-        {
+        if !matches!(local::read(&dir.join("update.lock"), 0), Err(Failure::Busy)) {
             return Some(State::Failed {
                 reason: Failure::Install,
             });
         }
     }
     Some(state)
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn display_ignores_junctions_hard_links_and_missing_folders() {
+    use std::{fs, os::windows::process::CommandExt};
+    let root = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+        .join("tmp")
+        .join(format!("status-{}", std::process::id()));
+    let other = root.join("other");
+    let dir = root.join("updates");
+    fs::create_dir_all(&other).unwrap();
+    assert!(last_in(dir.clone(), &root).is_none());
+    assert!(!dir.exists());
+    fs::write(other.join("checked"), 812u64.to_le_bytes()).unwrap();
+    let state = State::Available {
+        version: "1.2.3".into(),
+        size: 14,
+    };
+    fs::write(
+        other.join("state.json"),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(last_in(other.clone(), &root), Some(state));
+    assert!(
+        Command::new("cmd.exe")
+            .current_dir(&root)
+            .args(["/d", "/c", "mklink", "/j", "updates", "other"])
+            .creation_flags(0x08000000)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    assert!(last_in(dir.clone(), &root).is_none());
+    assert!(local::pin(&dir, false).is_err());
+    fs::remove_dir(&dir).unwrap();
+    fs::create_dir(&dir).unwrap();
+    for file in ["checked", "state.json", "update.lock"] {
+        fs::hard_link(other.join("checked"), dir.join(file)).unwrap();
+        assert!(local::read(&dir.join(file), 4096).is_err());
+    }
+    assert!(checked(&dir).is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+#[allow(clippy::unwrap_used)]
+fn installing_is_not_a_receipt_even_on_the_target_version() {
+    let dir = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+        .join("tmp")
+        .join(format!("unfinished-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let state = State::Installing {
+        version: env!("CARGO_PKG_VERSION").into(),
+    };
+    std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+    std::fs::write(dir.join("checked"), 4321u64.to_le_bytes()).unwrap();
+    assert_eq!(
+        last_in(dir.clone(), &dir),
+        Some(State::Failed {
+            reason: Failure::Install
+        })
+    );
+    std::fs::write(dir.join(".facet-installed"), env!("CARGO_PKG_VERSION")).unwrap();
+    assert_eq!(
+        last_in(dir.clone(), &dir),
+        Some(State::UpToDate { checked: 4321 })
+    );
+    std::fs::create_dir(dir.join(".facet-repair")).unwrap();
+    assert_eq!(
+        last_in(dir.clone(), &dir),
+        Some(State::Failed {
+            reason: Failure::Install
+        })
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }

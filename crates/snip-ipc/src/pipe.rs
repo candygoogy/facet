@@ -168,6 +168,10 @@ enum ClientCheck {
     ImpersonationStuck,
 }
 
+pub(crate) fn regular_integrity() -> bool {
+    Identity::current().is_ok_and(|id| (0x2000..0x3000).contains(&id.integrity))
+}
+
 impl Identity {
     /// Cached identity for this process: session, user SID and integrity level do not change
     /// during the process's lifetime.
@@ -868,7 +872,21 @@ fn open(
 }
 
 /// Decodes one request frame, runs the server's handler, encodes its reply.
-type Handler = Box<dyn Fn(&[u8]) -> Served + Send + Sync>;
+type Handler = Box<dyn Fn(&[u8], &OwnedHandle) -> Served + Send + Sync>;
+
+/// A pending request can check that its client is still listening before
+/// committing an irreversible action. Cloning the pipe does not keep its
+/// other end open.
+pub struct Client(OwnedHandle);
+
+impl Client {
+    /// False on disconnect or an inconclusive probe. No data is consumed.
+    pub fn connected(&self) -> bool {
+        use windows::Win32::System::Pipes::PeekNamedPipe;
+        // SAFETY: live overlapped pipe handle, no buffer or outputs requested.
+        unsafe { PeekNamedPipe(raw(&self.0), None, 0, None, None, None) }.is_ok()
+    }
+}
 
 /// What a server's handler made of one request frame.
 #[allow(
@@ -1180,6 +1198,14 @@ impl Server {
         name: &str,
         handle: impl Fn(P::Request) -> P::Reply + Send + Sync + 'static,
     ) -> Result<Server, IpcError> {
+        Self::listen_with_client::<P>(name, move |r, _| handle(r))
+    }
+
+    /// Like [Self::listen_as], with a lazy probe for the requesting client.
+    pub fn listen_with_client<P: Protocol>(
+        name: &str,
+        handle: impl Fn(P::Request, &dyn Fn() -> Option<Client>) -> P::Reply + Send + Sync + 'static,
+    ) -> Result<Server, IpcError> {
         let me = Identity::current()?.clone();
         let descriptor = Descriptor::for_user(&me.user)?;
         let (name, first, published) = first_instance(&me, name, &descriptor)?;
@@ -1188,10 +1214,11 @@ impl Server {
             _published: published,
             descriptor,
             me,
-            handle: Box::new(move |body| match P::decode_request(body) {
+            handle: Box::new(move |body, pipe| match P::decode_request(body) {
                 Err(e) => Served::Refused(e),
                 Ok(request) => {
-                    match std::panic::catch_unwind(AssertUnwindSafe(|| handle(request))) {
+                    let probe = || pipe.try_clone().ok().map(Client);
+                    match std::panic::catch_unwind(AssertUnwindSafe(|| handle(request, &probe))) {
                         Ok(reply) => Served::Reply(encode_message_small(&reply)),
                         Err(_) => Served::Panicked,
                     }
@@ -1461,7 +1488,7 @@ fn serve(shared: &Shared, pipe: OwnedHandle) -> bool {
             return false;
         }
     }
-    let reply = match (shared.handle)(body.as_slice()) {
+    let reply = match (shared.handle)(body.as_slice(), &conn.pipe) {
         Served::Reply(reply) => reply,
         Served::Refused(e) => {
             shared.drops.note(|| format!("{e:?}"));
