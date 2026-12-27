@@ -232,6 +232,15 @@ impl Names {
     fn claim(&self) -> &[u16] {
         self.private.as_deref().unwrap_or(&self.legacy)
     }
+
+    /// Whether a new instance can claim this name. A legacy instance also
+    /// needs a message window we can hand a command to.
+    fn free(&self) -> bool {
+        mutex_free(self.claim())
+            && (self.private.is_none()
+                || mutex_free(&self.legacy)
+                || instance_window(&self.class).is_none())
+    }
 }
 
 /// Attempts to create and own the named instance mutex. Returns `Ok(Some(mutex))` if this
@@ -257,10 +266,13 @@ fn try_claim_mutex(mutex_name: &[u16]) -> Result<Option<OwnedHandle>, WinError> 
 /// ending: a launch of the program waits for it, or becomes the next first copy). An error
 /// when a copy was found but did not take them.
 pub fn forward_to_running(name: &str, args: &[String]) -> Result<bool, WinError> {
-    if wait_for_instance_free(name, Duration::ZERO) {
-        return Ok(false);
-    }
-    let class = Names::of(name).class;
+    let class = {
+        let names = Names::of(name);
+        if names.free() {
+            return Ok(false);
+        }
+        names.class
+    };
     if instance_window(&class).is_none() {
         return Ok(false);
     }
@@ -324,11 +336,7 @@ pub fn wait_for_instance_free(name: &str, timeout: Duration) -> bool {
     let names = Names::of(name);
     let end = Instant::now() + timeout;
     loop {
-        let free = mutex_free(names.claim())
-            && (names.private.is_none()
-                || mutex_free(&names.legacy)
-                || instance_window(&names.class).is_none());
-        if free {
+        if names.free() {
             return true;
         }
         if Instant::now() >= end {
