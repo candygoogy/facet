@@ -239,8 +239,6 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
     let rects: Vec<Rect> = raw.iter().map(|p| clamped(p.rect)).collect();
     let mut clips: Vec<Clip> = Vec::with_capacity(raw.len());
     let mut out: Vec<Zone> = Vec::with_capacity(raw.len());
-    // Per part: where it went in `out`, if it was emitted (`NONE` when omitted).
-    let mut at_out: Vec<u32> = Vec::with_capacity(raw.len());
     let item = items_of(raw, &rects, scale);
     let none = Rect::default();
     // Per page (by its first index in `out`): the last dialog over all of it, how much of
@@ -251,6 +249,7 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
     // Parents precede children. Until the first web dialog, no layout
     // group can be a dialog paragraph.
     let mut seen_dialog = false;
+    let mut seen_page = false;
     for (i, part) in raw.iter().enumerate() {
         let parent_clip = match part.parent {
             None => Clip::root(root_clip),
@@ -263,12 +262,13 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
             depth: parent_clip.depth,
             raw_depth: parent_clip.raw_depth.saturating_add(1),
             page: parent_clip.page,
-            page_start: parent_clip.page_start,
+            emitted: NONE,
+            wraps_layer: false,
+            filled: false,
         };
         let raw_rect = rects[i];
         if part.skip || pclip.is_empty() {
             clips.push(clip);
-            at_out.push(NONE);
             continue;
         }
         if raw_rect.is_empty() {
@@ -276,25 +276,20 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
             // and its contents keep stale bounds; a plain wrapper with none is structure.
             if !is_bar(part.control) {
                 clip.rect = pclip;
+                clip.wraps_layer = wraps_layer(part.control, parent_clip.wraps_layer);
             }
             clips.push(clip);
-            at_out.push(NONE);
             continue;
         }
         let vis = raw_rect.intersect(&pclip);
-        if let Some(rect) = vis
-            && part.control == 50_030
-        {
-            clip.page = Some(rect);
-            clip.page_start = out.len() + usize::from(zone_large_enough(&rect));
-        }
         // A dialog over the whole visible page (or all of it but its scrollbar) covers what
         // the page emitted before it, its own ancestors aside (applied after the pass).
         if let Some(rect) = vis
             && part.control == 50_032
-            && let Some(page) = parent_clip.page
+            && let Some(doc) = parent_clip.page
         {
             seen_dialog = true;
+            let page = out[doc].rect;
             if scale.near(&page, &rect)
                 || scale.near(
                     &Rect {
@@ -304,10 +299,10 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
                     &rect,
                 )
             {
-                if let Some(old) = walls.iter().position(|w| w.0 == parent_clip.page_start) {
+                if let Some(old) = walls.iter().position(|w| w.0 == doc + 1) {
                     walls.remove(old);
                 }
-                walls.push((parent_clip.page_start, i, out.len(), rect));
+                walls.push((doc + 1, i, out.len(), rect));
             }
         }
         let control = if item.get(i).copied().unwrap_or(false) && is_group(part.control) {
@@ -329,7 +324,12 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
             } else {
                 control
             };
-            at_out.push(out.len() as u32);
+            if control == 50_030 {
+                clip.page = Some(out.len());
+                seen_page = true;
+            }
+            clip.wraps_layer = wraps_layer(control, parent_clip.wraps_layer);
+            clip.emitted = out.len() as u32;
             out.push(Zone {
                 rect,
                 kind: ZoneKind::Part,
@@ -337,8 +337,6 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
                 raw_depth: clip.raw_depth,
                 control,
             });
-        } else {
-            at_out.push(NONE);
         }
         clips.push(clip);
     }
@@ -351,7 +349,7 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
         }
         let mut up = raw[dialog].parent.filter(|&q| q < dialog);
         while let Some(a) = up {
-            let k = at_out[a];
+            let k = clips[a].emitted;
             if k != NONE {
                 let k = k as usize;
                 if k < from {
@@ -362,7 +360,9 @@ pub fn clip_parts_to_ancestors(root_clip: Rect, raw: &[RawPart], scale: ZoneScal
             up = raw[a].parent.filter(|&q| q < a);
         }
     }
-    find_layers(raw, &clips, &at_out, &mut out);
+    if seen_page {
+        find_layers(raw, &mut clips, &mut out);
+    }
     out
 }
 
@@ -408,49 +408,40 @@ fn dialog_paragraph(
     false
 }
 
-/// Makes each empty box over a page a [`ZoneKind::Layer`]: a Group at least nine tenths as
-/// wide as its page's visible part and half its area, with nothing visible in it but other
-/// such boxes, and nothing but Groups and Panes between it and the page (an empty box in a
-/// link or a post is a part of that).
-fn find_layers(raw: &[RawPart], clips: &[Clip], at_out: &[u32], out: &mut [Zone]) {
-    if clips.iter().all(|c| c.page.is_none()) {
-        return;
-    }
-    let control = |i: usize, out: &[Zone]| match at_out[i] {
-        NONE => raw[i].control,
-        k => out[k as usize].control,
-    };
-    // Per part: only Groups and Panes between it and its page.
-    let mut loose = vec![false; raw.len()];
-    for (i, part) in raw.iter().enumerate() {
-        if let Some(up) = part.parent.filter(|&p| p < i) {
-            loose[i] = match control(up, out) {
-                50_030 => true,
-                50_033 => loose[up],
-                c => loose[up] && is_group(c) && c != ITEM_GROUP,
-            };
-        }
-    }
-    let mut filled = vec![false; raw.len()];
+/// Only Groups and Panes may separate a layer from its Document.
+fn wraps_layer(control: u16, parent_wraps: bool) -> bool {
+    control == 50_030
+        || parent_wraps && (control == 50_033 || is_group(control) && control != ITEM_GROUP)
+}
+
+/// Mark empty boxes over a page, children first. A group must cover at
+/// least nine tenths of the page width and half its visible area.
+fn find_layers(raw: &[RawPart], clips: &mut [Clip], out: &mut [Zone]) {
     for (i, part) in raw.iter().enumerate().rev() {
-        let mut shows = filled[i];
-        if at_out[i] != NONE {
-            let zone = &mut out[at_out[i] as usize];
+        let Some(up) = part.parent.filter(|&p| p < i) else {
+            continue;
+        };
+        let clip = &clips[i];
+        let mut shows = clip.filled;
+        if clip.emitted != NONE {
+            let k = clip.emitted as usize;
+            let zone = &out[k];
             let layer = !shows
-                && loose[i]
+                && clips[up].wraps_layer
                 && zone.kind == ZoneKind::Part
                 && is_group(zone.control)
-                && clips[i].page.is_some_and(|p| {
+                && clip.page.is_some_and(|doc| {
+                    let p = &out[doc].rect;
                     u64::from(zone.rect.width()) * 10 >= u64::from(p.width()) * 9
-                        && area(&zone.rect) >= area(&p) / 2
+                        && area(&zone.rect) >= area(p) / 2
                 });
             if layer {
-                zone.kind = ZoneKind::Layer;
+                out[k].kind = ZoneKind::Layer;
             }
             shows = !layer;
         }
-        if shows && let Some(up) = part.parent.filter(|&p| p < i) {
-            filled[up] = true;
+        if shows {
+            clips[up].filled = true;
         }
     }
 }
@@ -494,10 +485,14 @@ struct Clip {
     depth: u16,
     /// Raw pre-collapse depth it passes to its children.
     raw_depth: u16,
-    /// Inside a Document: the Document's visible rectangle.
-    page: Option<Rect>,
-    /// Inside a Document: where the page's contents start in the output.
-    page_start: usize,
+    /// Index of the visible Document in the output, if any.
+    page: Option<usize>,
+    /// This part's output index, or NONE if not emitted.
+    emitted: u32,
+    /// Its children have only plain wrappers between them and the Document.
+    wraps_layer: bool,
+    /// A visible descendant, set in the reverse pass.
+    filled: bool,
 }
 
 /// Per raw part: whether it is one item of a repeating list (a post of a feed, a card of a
@@ -681,7 +676,9 @@ impl Clip {
             depth: 0,
             raw_depth: 0,
             page: None,
-            page_start: 0,
+            emitted: NONE,
+            wraps_layer: false,
+            filled: false,
         }
     }
 }
@@ -3310,6 +3307,24 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn unbounded_wrappers_pass_on_the_page_but_a_link_owns_its_box() {
+        let page = rect(0, 0, 800, 600);
+        for (control, expected) in [(50_033, ZoneKind::Layer), (50_005, ZoneKind::Part)] {
+            let mut raw = vec![
+                raw_part(page, None, 50_030),
+                raw_part(Rect::default(), Some(0), control),
+                raw_part(Rect::default(), Some(1), 50_026),
+                raw_part(page, Some(2), 50_026),
+            ];
+            let clipped =
+                |input: &[RawPart]| clip_parts_to_ancestors(page, input, ZoneScale::new(100));
+            assert_eq!(clipped(&raw)[1].kind, expected);
+            raw.push(raw_part(rect(10, 10, 50, 50), Some(3), 50_000));
+            assert_eq!(clipped(&raw)[1].kind, ZoneKind::Part);
         }
     }
 
