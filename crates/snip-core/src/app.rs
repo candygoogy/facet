@@ -532,7 +532,7 @@ enum Event {
     SettingsRechecked(SettingsLook),
     SettingsRetry,
     /// With the delay's number: one cancelled as its time was up starts nothing.
-    DelayOver(Option<ModeName>, u64, bool),
+    DelayOver(Option<ModeName>, u64),
     Saved {
         capture: u64,
         outcome: SaveOutcome,
@@ -1930,14 +1930,10 @@ fn instant_game_record_target(
 /// takes the picture with no selection. Windows' own keys send neither, so only links that
 /// any page or program can open come here, and they always wait for the user, as Snipping
 /// Tool's do.
-fn link_mode(
-    named: Option<ModeName>,
-    remembered: Option<ModeName>,
-    saved: ModeName,
-) -> Option<ModeName> {
+fn link_mode(named: Option<ModeName>, remembered: Option<ModeName>, saved: ModeName) -> ModeName {
     match named.or(remembered).unwrap_or(saved) {
-        ModeName::FullScreen => Some(ModeName::Rectangle),
-        _ => named,
+        ModeName::FullScreen => ModeName::Rectangle,
+        mode => mode,
     }
 }
 
@@ -3515,24 +3511,7 @@ impl App {
         self.overlay.as_ref()
     }
 
-    pub(crate) fn request_screenshot(
-        &mut self,
-        mode: Option<ModeName>,
-        delay: Option<u8>,
-        link: bool,
-    ) {
-        let (mode, link) = if link {
-            let fallback = self
-                .remembered
-                .map(|(m, _)| crate::command::name_from_mode(m))
-                .unwrap_or(self.settings.screenshots.mode);
-            (
-                link_mode(Some(mode.unwrap_or(fallback)), None, fallback),
-                false,
-            )
-        } else {
-            (mode, link)
-        };
+    pub(crate) fn request_screenshot(&mut self, mode: Option<ModeName>, delay: Option<u8>) {
         match delay {
             Some(seconds) if !self.busy() => {
                 self.delay_pending = true;
@@ -3547,7 +3526,7 @@ impl App {
                         .spawn(move || {
                             let wait = Duration::from_secs(u64::from(seconds));
                             if cancelled.recv_timeout(wait) == Err(RecvTimeoutError::Timeout) {
-                                mb.send(Event::DelayOver(mode, id, link));
+                                mb.send(Event::DelayOver(mode, id));
                             }
                         });
                 if spawned.is_err() {
@@ -3559,25 +3538,9 @@ impl App {
             None => {
                 self.trigger_at = Some(Instant::now());
                 self.hook_ms = None;
-                self.open_screenshot(mode, link);
+                self.capture(Start::Overlay(mode));
             }
         }
-    }
-
-    fn open_screenshot(&mut self, mode: Option<ModeName>, link: bool) {
-        // Only a named mode overrides the remembered choice. Check the
-        // full-screen exception when the delay expires, after any reload.
-        let mode = if link {
-            link_mode(
-                mode,
-                self.remembered
-                    .map(|(m, _)| crate::command::name_from_mode(m)),
-                self.settings.screenshots.mode,
-            )
-        } else {
-            mode
-        };
-        self.capture(Start::Overlay(mode));
     }
 
     /// Acts on a command line forwarded by a later launch, or given to this one.
@@ -3592,7 +3555,7 @@ impl App {
                 }
             }
             Command::Capture { mode, delay } => {
-                self.request_screenshot(mode.map(crate::command::name_from_mode), delay, false)
+                self.request_screenshot(mode.map(crate::command::name_from_mode), delay)
             }
             Command::Record { mode } => {
                 if let Err(why) = self.record_request(mode) {
@@ -3651,11 +3614,16 @@ impl App {
                 self.on_trigger(Trigger::Screenshot);
             }
             // A link that names a mode or a delay is no key: it waits for a selection.
-            ClipKind::Screenshot => self.request_screenshot(
-                request.mode,
-                (request.delay_seconds > 0).then_some(request.delay_seconds),
-                true,
-            ),
+            ClipKind::Screenshot => {
+                let mode = link_mode(
+                    request.mode,
+                    self.remembered
+                        .map(|(m, _)| crate::command::name_from_mode(m)),
+                    self.settings.screenshots.mode,
+                );
+                let delay = (request.delay_seconds > 0).then_some(request.delay_seconds);
+                self.request_screenshot(Some(mode), delay);
+            }
             ClipKind::TextExtractor => self.on_trigger(Trigger::TextExtractor),
             // Win+Shift+R is not Facet's then, but the link is: it says why
             // nothing happens, as a Record request does.
@@ -4968,12 +4936,12 @@ impl App {
             }
             Event::SettingsRetry => self.reload_settings(),
             // Cancelled when its time was already up.
-            Event::DelayOver(_, id, _) if !self.delay_pending || id != self.delay_id => {}
-            Event::DelayOver(mode, _, link) => {
+            Event::DelayOver(_, id) if !self.delay_pending || id != self.delay_id => {}
+            Event::DelayOver(mode, _) => {
                 self.cancel_delay();
                 self.trigger_at = Some(Instant::now());
                 self.hook_ms = None;
-                self.open_screenshot(mode, link);
+                self.capture(Start::Overlay(mode));
             }
             Event::Saved { capture, outcome } => self.on_saved(capture, outcome),
             Event::Preview { capture, action } => self.on_preview(capture, action),
@@ -11667,7 +11635,7 @@ mod tests {
             app.handle_event(Event::CloseOverlay(reason));
             assert!(!app.delay_pending, "{reason:?}");
             // Its time was up just then.
-            app.handle_event(Event::DelayOver(None, app.delay_id, false));
+            app.handle_event(Event::DelayOver(None, app.delay_id));
             assert_eq!(app.captures_started(), 0, "{reason:?}");
         }
         app.on_command(delayed());
@@ -14337,19 +14305,16 @@ mod tests {
     #[test]
     fn a_link_with_a_mode_or_a_delay_never_takes_the_whole_screen_by_itself() {
         use ModeName::{Freeform, FullScreen, Rectangle, Window};
-        assert_eq!(
-            link_mode(Some(FullScreen), None, Rectangle),
-            Some(Rectangle)
-        );
-        assert_eq!(link_mode(None, Some(FullScreen), Window), Some(Rectangle));
-        assert_eq!(link_mode(None, None, FullScreen), Some(Rectangle));
+        assert_eq!(link_mode(Some(FullScreen), None, Rectangle), Rectangle);
+        assert_eq!(link_mode(None, Some(FullScreen), Window), Rectangle);
+        assert_eq!(link_mode(None, None, FullScreen), Rectangle);
         assert_eq!(
             link_mode(Some(Window), Some(FullScreen), FullScreen),
-            Some(Window)
+            Window
         );
-        assert_eq!(link_mode(None, Some(Freeform), FullScreen), None);
-        assert_eq!(link_mode(None, None, Window), None);
-        assert_eq!(link_mode(None, None, Rectangle), None);
+        assert_eq!(link_mode(None, Some(Freeform), FullScreen), Freeform);
+        assert_eq!(link_mode(None, None, Window), Window);
+        assert_eq!(link_mode(None, None, Rectangle), Rectangle);
     }
 
     /// Windows may open the `ms-screenclip:` link for a press the keyboard hook

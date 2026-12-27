@@ -157,18 +157,15 @@ impl Writer {
     /// Writes `edit` into the settings file soon, only if the file then reads back with
     /// `ok`; returns at once. A failure is logged with the key.
     pub fn write(&self, edit: Edit, ok: impl Fn(&Settings) -> bool + Send + 'static) {
-        self.enqueue([Queued {
+        let entry = Queued {
             edit,
             ok: Box::new(ok),
-        }]);
-    }
-
-    fn enqueue<const N: usize>(&self, entries: [Queued; N]) {
+        };
         if self.thread.is_none() {
-            write_batch(&self.shared, &self.path, Vec::from(entries), &self.refused);
+            write_batch(&self.shared, &self.path, vec![entry], &self.refused);
             return;
         }
-        self.shared.lock().queue.extend(entries);
+        self.shared.lock().queue.push(entry);
         self.shared.changed.notify_all();
     }
 
