@@ -4649,7 +4649,7 @@ impl App {
                     };
                     if let Err(e) = self
                         .screenshots_folder()
-                        .and_then(|f| open_folder(&f, failed))
+                        .and_then(|f| open_folder(f, failed))
                     {
                         self.editor_folder_failed(hwnd, &e);
                     }
@@ -5693,39 +5693,58 @@ impl App {
             );
             return;
         };
-        // A clip made with auto-save off lies in the temporary recordings folder.
-        let allowed = snip_ipc::is_temporary_clip(&path, &self.data_dir)
-            || snip_win::recordings_path(&self.settings.recording.folder)
-                .is_ok_and(|folder| snip_ipc::clip_path_allowed(&path, &folder));
-        // Saved in the recordings folder used before it was changed, or deleted since (its
-        // window's Delete, or Explorer): said, not silent. Explorer would open another
-        // folder for a file that is gone, and its copy would fail without a word.
-        let gone = allowed && !path.is_file();
-        if !allowed || gone {
-            if gone {
-                info!(id, "notification: the clip is no longer there");
-            } else {
-                warn!(id, "notification: the clip is not in the recordings folder");
-            }
-            self.show_endings(vec![Ending::Toast {
-                problem: true,
-                text: if gone {
-                    crate::record_flow::CLIP_GONE
-                } else {
-                    crate::record_flow::CLIP_ELSEWHERE
-                },
-                quiet_game: false,
-            }]);
-            return;
+        // Even a metadata check can wait for an unreachable share. A late answer
+        // must not reopen a forgotten clip or overwrite a more recent copy.
+        let temporary = snip_ipc::is_temporary_clip(&path, &self.data_dir);
+        let folder = self.settings.recording.folder.clone();
+        let sequence = (click == Click::CopyFile && self.overlay.is_some())
+            .then(snip_output::clipboard_number);
+        let mb = self.mailbox.clone();
+        let started = std::thread::Builder::new()
+            .name("snip-clip-check".into())
+            .spawn(move || {
+                let allowed = temporary
+                    || snip_win::recordings_path(&folder)
+                        .is_ok_and(|root| snip_ipc::clip_path_allowed(&path, &root));
+                let exists = allowed && path.is_file();
+                mb.send(Event::Call(Box::new(move |app| {
+                    if !app.clips.iter().any(|(i, p)| *i == id && *p == path) {
+                        return;
+                    }
+                    if !allowed || (!temporary && folder != app.settings.recording.folder) {
+                        warn!(id, "notification: the clip is not in the recordings folder");
+                        app.clip_problem(crate::record_flow::CLIP_ELSEWHERE);
+                    } else if !exists {
+                        info!(id, "notification: the clip is no longer there");
+                        app.clip_problem(crate::record_flow::CLIP_GONE);
+                    } else if sequence.is_none_or(|n| n == snip_output::clipboard_number()) {
+                        app.act_on_clip(id, click, &path);
+                    }
+                })));
+            });
+        if let Err(e) = started {
+            warn!("notification: cannot check the clip: {e}");
+            self.clip_problem(crate::record_flow::CANNOT_OPEN);
         }
+    }
+
+    fn clip_problem(&mut self, text: &'static str) {
+        self.show_endings(vec![Ending::Toast {
+            problem: true,
+            text,
+            quiet_game: false,
+        }]);
+    }
+
+    fn act_on_clip(&mut self, id: u64, click: Click, path: &Path) {
         info!(id, ?click, "notification: a recording's button");
         match click {
             Click::Clip | Click::Open => {
-                let endings = self.recorder.open_clip(&path);
+                let endings = self.recorder.open_clip(path);
                 self.show_endings(endings);
             }
-            Click::Folder => (self.reveal)(&path),
-            Click::CopyFile => self.copy_clip(&path, App::say_clip_copied),
+            Click::Folder => (self.reveal)(path),
+            Click::CopyFile => self.copy_clip(path, App::say_clip_copied),
             Click::SaveElsewhere => {}
         }
     }
@@ -9834,20 +9853,20 @@ fn select_in_explorer(file: &Path) {
     use std::os::windows::process::CommandExt;
     let mut command = std::process::Command::new("explorer.exe");
     command.raw_arg(format!("/select,\"{}\"", file.display()));
-    spawn_off_thread(command, |e| warn!("notification: {e}"));
+    if let Err(e) = spawn_off_thread(command, None, |e| warn!("notification: {e}")) {
+        warn!("notification: {e}");
+    }
 }
 
-/// Opens `folder` in Explorer; the user asked for it with a click. A folder that is not
-/// there fails at once: Explorer would open another one instead, saying nothing. Explorer
-/// that cannot start fails later, through `failed`, from another thread.
-fn open_folder(folder: &Path, failed: impl FnOnce(String) + Send + 'static) -> Result<(), String> {
-    if !folder.is_dir() {
-        return Err(format!("{} is not a folder", folder.display()));
-    }
+/// Check the folder on Explorer's worker too. A missing folder would silently
+/// open a different one, and a disconnected share can take seconds to answer.
+fn open_folder(
+    folder: PathBuf,
+    failed: impl FnOnce(String) + Send + 'static,
+) -> Result<(), String> {
     let mut command = std::process::Command::new("explorer.exe");
-    command.arg(folder);
-    spawn_off_thread(command, failed);
-    Ok(())
+    command.arg(&folder);
+    spawn_off_thread(command, Some(folder), failed)
 }
 
 /// Starts `command` (Explorer, 5 to 30 ms to create the process) on a thread of its own, as
@@ -9855,18 +9874,20 @@ fn open_folder(folder: &Path, failed: impl FnOnce(String) + Send + 'static) -> R
 /// it; `failed` hears why it did not start, on that thread.
 fn spawn_off_thread(
     mut command: std::process::Command,
+    folder: Option<PathBuf>,
     failed: impl FnOnce(String) + Send + 'static,
-) {
-    let started = std::thread::Builder::new()
+) -> Result<(), String> {
+    std::thread::Builder::new()
         .name("explorer-start".into())
         .spawn(move || {
-            if let Err(e) = command.spawn() {
+            if folder.is_some_and(|f| !f.is_dir()) {
+                failed("the folder is unavailable".into());
+            } else if let Err(e) = command.spawn() {
                 failed(format!("cannot start Explorer ({e})"));
             }
-        });
-    if let Err(e) = started {
-        warn!("cannot start Explorer: no thread ({e})");
-    }
+        })
+        .map(|_| ())
+        .map_err(|e| format!("cannot start Explorer: no thread ({e})"))
 }
 
 fn create_core_window() -> Result<HWND, WinError> {
@@ -11097,6 +11118,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_late_clip_check_respects_deletion_and_a_changed_folder() {
+        let dir = scratch_dir("clip-check");
+        let mut app = headless_app(&dir);
+        let clip = dir.join("clip.mp4");
+        app.clips.push_back((1, clip.clone()));
+        app.settings.recording.folder = dir.to_string_lossy().into_owned();
+        app.reveal = Box::new(|_| panic!("revealed a missing clip"));
+        app.copy_file = Box::new(|_, _| panic!("copied a missing clip"));
+        let answer = |app: &mut App| loop {
+            if let Event::Call(f) = app.events.recv_timeout(Duration::from_secs(3)).unwrap() {
+                f(app);
+                break;
+            }
+        };
+        std::fs::write(&clip, b"clip").unwrap();
+        std::fs::remove_file(&clip).unwrap();
+        for action in [PreviewAction::Folder, PreviewAction::Copy] {
+            app.on_clip_card(1, action);
+            assert!(
+                app.toasts_said.is_empty(),
+                "the check is off the window thread"
+            );
+            answer(&mut app);
+            assert_eq!(app.toasts_said.pop(), Some(crate::record_flow::CLIP_GONE));
+        }
+        std::fs::write(&clip, b"clip").unwrap();
+        app.on_clip_card(1, PreviewAction::Folder);
+        app.settings.recording.folder = dir.join("other").to_string_lossy().into_owned();
+        answer(&mut app);
+        assert_eq!(
+            app.toasts_said.pop(),
+            Some(crate::record_flow::CLIP_ELSEWHERE)
+        );
+        drop(app);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A temporary clip that ended before this Core heard of its recording is told of, and
     /// not copied: something newer may be on the clipboard. One this Core saw recording is.
     #[test]
@@ -12153,9 +12212,10 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let ui = std::thread::current().id();
         let command = std::process::Command::new("facet-test-no-such-program.exe");
-        spawn_off_thread(command, move |e| {
+        spawn_off_thread(command, None, move |e| {
             tx.send((e, std::thread::current().id())).unwrap();
-        });
+        })
+        .unwrap();
         let (why, on) = rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the failure came back");
@@ -14461,6 +14521,11 @@ mod tests {
         click(ControlId::MoreFolder);
         app.editors.push(editor);
         app.serve_editors();
+        assert!(app.editors[0].toast().is_none(), "the worker replies later");
+        while app.editors[0].toast().is_none() {
+            let event = app.events.recv_timeout(Duration::from_secs(3)).unwrap();
+            app.handle_event(event);
+        }
         assert_eq!(
             app.editors[0].toast().as_deref(),
             Some("Couldn\u{2019}t open screenshots folder")
