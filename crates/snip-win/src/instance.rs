@@ -141,7 +141,6 @@ thread_local! {
 /// the old window closes.
 pub fn single_instance(name: &str, args: &[String]) -> Result<Launch, WinError> {
     let names = Names::of(name);
-    let class = names.class.clone();
     let data = encode(args);
     let size = u32::try_from(data.len())
         .ok()
@@ -157,7 +156,7 @@ pub fn single_instance(name: &str, args: &[String]) -> Result<Launch, WinError> 
                     // gets the arguments as before. Anything else holding that name is
                     // passed over.
                     _ => {
-                        if let Some(hwnd) = instance_window(&class)
+                        if let Some(hwnd) = instance_window(&names.class)
                             && send_to_window(hwnd, &data, size).is_ok()
                         {
                             return Ok(Launch::Forwarded);
@@ -167,9 +166,9 @@ pub fn single_instance(name: &str, args: &[String]) -> Result<Launch, WinError> 
                 },
                 None => None,
             };
-            return InstanceGuard::start(class, mutex, sign).map(Launch::First);
+            return InstanceGuard::start(names.class, mutex, sign).map(Launch::First);
         }
-        if let Some(hwnd) = instance_window(&class) {
+        if let Some(hwnd) = instance_window(&names.class) {
             match send_to_window(hwnd, &data, size) {
                 Ok(()) => return Ok(Launch::Forwarded),
                 Err(e) if Instant::now() >= deadline => return Err(e),
@@ -203,11 +202,29 @@ struct Names {
 
 impl Names {
     fn of(name: &str) -> Names {
-        let safe = safe_name(name);
+        Self::with_namespace(name, snip_names::private)
+    }
+
+    fn with_namespace(name: &str, private: impl FnOnce(&str) -> Option<String>) -> Names {
+        const LOCAL: &str = "Local\\";
+        let label = if name.contains('\\') {
+            format!("snip-instance-{}", safe_name(name))
+        } else {
+            format!("snip-instance-{name}")
+        };
+        let private = private(&label).map(|n| wide(&n));
+        // Both buffers can live for the lifetime of the instance thread. Size them
+        // exactly and use the same NUL-terminated class for the session name.
+        let mut class = Vec::with_capacity(label.encode_utf16().count() + 1);
+        class.extend(label.encode_utf16());
+        class.push(0);
+        let mut legacy = Vec::with_capacity(LOCAL.len() + class.len());
+        legacy.extend(LOCAL.encode_utf16());
+        legacy.extend_from_slice(&class);
         Names {
-            private: snip_names::private(&format!("snip-instance-{safe}")).map(|n| wide(&n)),
-            legacy: wide(&format!("Local\\snip-instance-{safe}")),
-            class: wide(&format!("snip-instance-{safe}")),
+            private,
+            legacy,
+            class,
         }
     }
 
@@ -606,6 +623,27 @@ fn decode(bytes: &[u8]) -> Vec<String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn instance_names_match_the_window_and_both_mutexes() {
+        for (name, label) in [
+            ("snip", "snip-instance-snip"),
+            ("snip-ui", "snip-instance-snip-ui"),
+            ("", "snip-instance-"),
+            ("a\\ò\\日本😀", "snip-instance-a_ò_日本😀"),
+        ] {
+            let names = Names::with_namespace(name, |class| {
+                assert_eq!(class, label);
+                Some(format!("Private\\{class}-7"))
+            });
+            assert_eq!(names.class, wide(label));
+            assert_eq!(names.claim(), wide(&format!("Private\\{label}-7")));
+            assert_eq!(names.legacy, wide(&format!("Local\\{label}")));
+            let fallback = Names::with_namespace(name, |_| None);
+            assert_eq!(fallback.claim(), names.legacy);
+            assert_eq!(fallback.class, names.class);
+        }
+    }
 
     /// Acknowledging Quit is not permission to end the process. The editor may
     /// still be asking, or its user may already have cancelled.
