@@ -42,7 +42,6 @@ struct Script {
     started: Vec<String>,
     opened: Vec<String>,
     cancels: u32,
-    discarded: Vec<i64>,
     kills: u32,
     /// Every question of its pipe and its files.
     reads: u32,
@@ -107,10 +106,6 @@ impl Helper for Updater {
         let mut s = self.get();
         s.cancels += 1;
         s.status.as_ref().map(|_| State::Cancelled)
-    }
-
-    fn discard(&self, transfer: i64) {
-        self.get().discarded.push(transfer);
     }
 
     fn last(&self) -> Option<State> {
@@ -335,7 +330,6 @@ fn restarting_keeps_the_offer_and_only_its_own_failure(cx: &mut TestAppContext) 
                 ready,
             }),
             failed,
-            transfer: None,
         });
         let cx = open_about(cx, &path);
         pass(cx, MOMENT);

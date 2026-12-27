@@ -58,9 +58,7 @@ pub struct Consent(());
 impl Consent {
     /// The yes in the settings `file`: none unless it can be read and says `on`.
     pub fn read(file: Option<&Path>) -> Option<Consent> {
-        let text = std::fs::read_to_string(file?).ok()?;
-        let general = snip_settings::read(&text).ok()?.settings.general;
-        (general.online == Online::On).then_some(Consent(()))
+        snip_update::online(file?).then_some(Consent(()))
     }
 }
 
@@ -80,8 +78,6 @@ pub trait Helper: Send + Sync {
     fn status(&self) -> Option<State>;
     /// Cancels the running job: `Cancelled` when accepted, else its state.
     fn cancel(&self) -> Option<State>;
-    /// Cancel a newly completed download after the helper has closed its pipe.
-    fn discard(&self, _transfer: i64) {}
     /// How the last job ended.
     fn last(&self) -> Option<State>;
     /// The last job with any offer it left in place.
@@ -125,12 +121,6 @@ impl Helper for FacetUpdate {
 
     fn cancel(&self) -> Option<State> {
         snip_update::cancel().ok()
-    }
-
-    fn discard(&self, transfer: i64) {
-        if let Err(reason) = snip_update::discard_download(transfer) {
-            warn!("updates: cannot discard cancelled download: {reason:?}");
-        }
     }
 
     fn last(&self) -> Option<State> {
@@ -439,8 +429,6 @@ impl Offer {
 /// The job under way.
 struct Run {
     task: Work,
-    /// Do not discard an earlier completed download left by a different job.
-    began: i64,
     /// The user cancelled it, or turned the switch off.
     cancel: bool,
 }
@@ -786,7 +774,6 @@ impl Updates {
     fn watch(&mut self, task: Work, cx: &mut Context<Self>) {
         self.run = Some(Run {
             task: task.clone(),
-            began: snip_ipc::update::counter(),
             cancel: false,
         });
         let helper = Arc::clone(&self.helper);
@@ -843,36 +830,7 @@ impl Updates {
 
     /// The updater has ended; `end` is what it left, `None` when it left nothing.
     fn finish(&mut self, end: Option<Snapshot>, cx: &mut Context<Self>) {
-        // The helper may have exited between polls. Keep the run occupied
-        // until its own staged bytes have gone, including across off/on.
-        if let Some(Run {
-            task,
-            began,
-            cancel: true,
-        }) = &self.run
-            && let Some(Snapshot {
-                state: State::Ready { version },
-                transfer: Some(id),
-                ..
-            }) = &end
-            && id >= began
-            && (matches!(task, Work::Found)
-                || matches!(task, Work::Download(target) if *target == version.as_str()))
-        {
-            let id = *id;
-            let helper = Arc::clone(&self.helper);
-            cx.spawn(async move |me, cx| {
-                cx.background_executor()
-                    .spawn(async move { helper.discard(id) })
-                    .await;
-                let _ = me.update(cx, |m, cx| {
-                    m.finish(Some(Snapshot::from(State::Cancelled)), cx)
-                });
-            })
-            .detach();
-            return;
-        }
-        let Some(Run { task, cancel, .. }) = self.run.take() else {
+        let Some(Run { task, cancel }) = self.run.take() else {
             return;
         };
         if !self.allowed {

@@ -4,7 +4,7 @@
 use crate::Failure::{self, *};
 use std::{
     fs::{self, File, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Read},
     os::windows::{
         fs::{MetadataExt, OpenOptionsExt},
         io::AsRawHandle,
@@ -131,64 +131,4 @@ pub fn read(path: &Path, limit: u64) -> Result<(File, Vec<u8>), Failure> {
         return Err(TooLarge);
     }
     Ok((file, data))
-}
-
-pub fn lock(dir: &Path, create: bool) -> Result<File, Failure> {
-    let guard = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(create)
-        .truncate(false)
-        .share_mode(0)
-        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .open(dir.join("update.lock"))
-        .map_err(|e| {
-            if e.raw_os_error() == Some(32) {
-                Busy
-            } else {
-                Disk
-            }
-        })?;
-    validate(&guard, false)?;
-    Ok(guard)
-}
-
-pub fn remove(path: &Path) -> Result<(), Failure> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        _ => Err(Disk),
-    }
-}
-
-/// The caller owns update.lock. Never truncate an existing path, including
-/// a planted hard link. No unverified download can replace the last package.
-pub fn store(dir: &Path, name: &str, data: &[u8], full: bool) -> Result<(), Failure> {
-    let temp = dir.join(if name == "state.json" {
-        "state.tmp"
-    } else {
-        "pending"
-    });
-    remove(&temp)?;
-    let write = || -> io::Result<()> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .share_mode(0)
-            .open(&temp)?;
-        if full {
-            return Err(io::Error::from(io::ErrorKind::StorageFull));
-        }
-        file.write_all(data)?;
-        file.sync_all()?;
-        drop(file);
-        if name != "pending" {
-            fs::rename(&temp, dir.join(name))?;
-        }
-        Ok(())
-    };
-    write().map_err(|_| {
-        let _ = remove(&temp);
-        Disk
-    })
 }

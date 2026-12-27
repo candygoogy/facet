@@ -5181,6 +5181,7 @@ dependencies = [
  "serde",
  "serde_json",
  "snip-ipc",
+ "snip-settings",
  "windows 0.62.2",
 ]
 

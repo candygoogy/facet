@@ -80,8 +80,14 @@ impl Http {
                 let _ = tx.send(result);
             })
             .map_err(|_| Network)?;
+        // A synchronous receive may be stalled, even after the UI exits.
+        let mut checked = Instant::now();
         loop {
             progress.check()?;
+            if checked.elapsed() >= Duration::from_secs(1) {
+                progress.consent()?;
+                checked = Instant::now();
+            }
             let left = deadline
                 .checked_duration_since(Instant::now())
                 .ok_or(Timeout)?;
@@ -104,7 +110,7 @@ impl Http {
         let (mut host, mut path) = (host.to_owned(), path.to_owned());
         loop {
             progress.check()?;
-            let request = self.request(&host, &path)?;
+            let request = self.request(&host, &path, progress)?;
             match request.header(WINHTTP_QUERY_STATUS_CODE)?.as_deref() {
                 Some("200") => return request.read(limit, size, progress),
                 Some("301" | "302" | "303" | "307" | "308") if host == GITHUB => {
@@ -118,7 +124,7 @@ impl Http {
         }
     }
 
-    fn request(self, host: &str, path: &str) -> Result<Request> {
+    fn request(self, host: &str, path: &str, progress: &Progress) -> Result<Request> {
         #[cfg(not(test))]
         let (proxy, host, port, flags) = (
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -167,6 +173,7 @@ impl Http {
                 WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH,
             )?;
             request.option(WINHTTP_OPTION_MAX_RESPONSE_HEADER_SIZE, 64 * 1024)?;
+            progress.consent()?;
             WinHttpSendRequest(request.0, None, None, 0, 0, 0).map_err(network)?;
             WinHttpReceiveResponse(request.0, null_mut()).map_err(network)?;
             Ok(Request {

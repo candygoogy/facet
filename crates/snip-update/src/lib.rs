@@ -12,7 +12,7 @@ use std::{
 use serde::{Deserialize, Serialize};
 use snip_ipc::{IpcError, Protocol};
 
-/// A single allowed job. The caller owns consent. Never start a job while
+/// A single allowed job. Both processes check consent. Never start a job while
 /// offline, and only start Download and Install on separate explicit clicks.
 pub enum Job {
     /// Background check, subject to the 24-hour limit.
@@ -167,9 +167,6 @@ pub struct Snapshot {
     pub offer: Option<Known>,
     /// Which job failed, independent of any previous offer.
     pub failed: Option<FailedJob>,
-    /// Only a new download can leave a cancellable package. A check that
-    /// rediscovered an earlier package never gets a transfer identifier.
-    pub transfer: Option<i64>,
 }
 
 impl From<State> for Snapshot {
@@ -178,7 +175,6 @@ impl From<State> for Snapshot {
             state,
             offer: None,
             failed: None,
-            transfer: None,
         }
     }
 }
@@ -248,33 +244,24 @@ pub fn cancel() -> Result<State, IpcError> {
     snip_ipc::send_as::<UpdateProtocol>(&pipe()?, &Request::Cancel, 1000)
 }
 
-/// Finish a cancellation that lost the race with the helper's exit. A later
-/// job, even another download of the same version, owns a different record.
-pub fn discard_download(transfer: i64) -> Result<(), Failure> {
-    let dir = directory().map_err(|_| Failure::Disk)?;
-    let _pins = local::pin(&dir, false)?;
-    let _lock = local::lock(&dir, false)?;
-    discard_in(&dir, transfer)
-}
+/// Both the window and the worker need a current, explicit yes. Allow
+/// Settings to replace the file while we read, especially when turning off.
+pub fn online(path: &std::path::Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
 
-fn discard_in(dir: &std::path::Path, transfer: i64) -> Result<(), Failure> {
-    let (_, bytes) = local::read(&dir.join("state.json"), 4096)?;
-    let mut saved: Snapshot = serde_json::from_slice(&bytes).map_err(|_| Failure::Disk)?;
-    if saved.transfer != Some(transfer) {
-        return Ok(());
-    }
-    local::remove(&dir.join("pending"))?;
-    saved.state = State::Cancelled;
-    saved.transfer = None;
-    if let Some(known) = &mut saved.offer {
-        known.ready = false;
-    }
-    local::store(
-        dir,
-        "state.json",
-        &serde_json::to_vec(&saved).map_err(|_| Failure::Disk)?,
-        false,
-    )
+    let read = || {
+        let _pins = local::pin(path.parent()?, false).ok()?;
+        let file = std::fs::File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(path)
+            .ok()?;
+        local::validate(&file, false).ok()?;
+        let text = io::read_to_string(file).ok()?;
+        Some(snip_settings::read(&text).ok()?.settings.general.online)
+    };
+    read() == Some(snip_settings::Online::On)
 }
 
 /// Per-user cache. Does not read the app's settings or any capture folder.
@@ -342,43 +329,6 @@ fn snapshot_in(dir: PathBuf) -> Option<Snapshot> {
         }
     }
     Some(saved)
-}
-
-#[test]
-#[allow(clippy::unwrap_used)]
-fn cancellation_after_exit_cannot_take_an_earlier_or_later_package() {
-    let dir = std::env::var_os("CARGO_TARGET_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"))
-        .join("tmp")
-        .join(format!("late-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let saved = Snapshot {
-        state: State::Ready {
-            version: "1.2.3".into(),
-        },
-        offer: Some(Known {
-            version: "1.2.3".into(),
-            size: 3,
-            ready: true,
-        }),
-        failed: None,
-        transfer: Some(81),
-    };
-    let old = dir.join("facet-update-package.exe");
-    let staged = dir.join("pending");
-    std::fs::write(&old, b"old").unwrap();
-    std::fs::write(&staged, b"new").unwrap();
-    std::fs::write(dir.join("state.json"), serde_json::to_vec(&saved).unwrap()).unwrap();
-    discard_in(&dir, 80).unwrap();
-    assert_eq!(std::fs::read(&staged).unwrap(), b"new");
-    discard_in(&dir, 81).unwrap();
-    assert!(!staged.exists());
-    assert_eq!(std::fs::read(old).unwrap(), b"old");
-    let saved = snapshot_in(dir.clone()).unwrap();
-    assert_eq!(saved.state, State::Cancelled);
-    assert!(!saved.offer.unwrap().ready);
-    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
@@ -469,16 +419,34 @@ fn setup_finishes_when_the_new_version_starts_and_an_older_copy_can_retry() {
         .join("tmp")
         .join(format!("install-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let installing = |v: &str| State::Installing { version: v.to_owned() };
-    let save = |state| std::fs::write(dir.join("state.json"),
-        serde_json::to_vec(&Snapshot::from(state)).unwrap()).unwrap();
+    let installing = |v: &str| State::Installing {
+        version: v.to_owned(),
+    };
+    let save = |state| {
+        std::fs::write(
+            dir.join("state.json"),
+            serde_json::to_vec(&Snapshot::from(state)).unwrap(),
+        )
+        .unwrap()
+    };
     let read = || snapshot_in(dir.clone()).unwrap().state;
     std::fs::write(dir.join("checked"), 4321u64.to_le_bytes()).unwrap();
-    let lock = local::lock(&dir, true).unwrap();
+    use std::os::windows::fs::OpenOptionsExt;
+    let lock = std::fs::File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(dir.join("update.lock"))
+        .unwrap();
     save(installing("99.7.1"));
     assert_eq!(read(), installing("99.7.1"));
     drop(lock);
-    assert_eq!(read(), State::Failed { reason: Failure::Install });
+    assert_eq!(
+        read(),
+        State::Failed {
+            reason: Failure::Install
+        }
+    );
     save(installing(env!("CARGO_PKG_VERSION")));
     assert_eq!(read(), State::UpToDate { checked: 4321 });
     std::fs::remove_dir_all(dir).unwrap();
