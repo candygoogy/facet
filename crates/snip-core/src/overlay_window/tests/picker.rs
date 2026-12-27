@@ -843,10 +843,12 @@ fn the_key_opened_picker_stays_on_shift_click_or_with_copy_on_click_off() {
 /// is there at once.
 #[test]
 fn the_key_opened_picker_s_magnifier_fades_in() {
+    // From the frame it first appeared in, however long that frame took.
     let opacity = |overlay: &Overlay, ms: u64| {
         let state = overlay.state.borrow();
         let picker = state.session.as_ref().unwrap().picker().unwrap();
-        let now = Instant::now() + Duration::from_millis(ms);
+        let first = picker.magnifier_first_at().unwrap_or_else(Instant::now);
+        let now = first + Duration::from_millis(ms);
         (
             picker.view(now).map(|v| v.opacity),
             picker.magnifier_moving(now),

@@ -363,13 +363,24 @@ fn test_copy_uses_its_own_files_and_pipe() {
     );
 }
 
+/// Without `..`, which the reader refuses.
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+fn build_folder() -> PathBuf {
+    let crates = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent();
+    crates
+        .and_then(std::path::Path::parent)
+        .unwrap()
+        .join("target")
+}
+
 #[test]
 #[allow(clippy::unwrap_used)]
 fn display_ignores_junctions_hard_links_and_missing_folders() {
     use std::{fs, os::windows::process::CommandExt};
     let root = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+        .unwrap_or_else(build_folder)
         .join("tmp")
         .join(format!("status-{}", std::process::id()));
     let other = root.join("other");
@@ -415,7 +426,7 @@ fn display_ignores_junctions_hard_links_and_missing_folders() {
 fn setup_finishes_when_the_new_version_starts_and_an_older_copy_can_retry() {
     let dir = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+        .unwrap_or_else(build_folder)
         .join("tmp")
         .join(format!("install-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
