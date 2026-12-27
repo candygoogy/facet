@@ -34,6 +34,18 @@ impl Seen {
         }
     }
 
+    /// Once the notification is armed, parse exactly the bytes the watcher remembers.
+    fn at_start(file: &Path) -> (Self, Option<snip_settings::Reading>) {
+        let seen = Self::new(file);
+        let read = seen
+            .holds
+            .as_deref()
+            .ok()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|text| snip_settings::read(text).ok());
+        (seen, read)
+    }
+
     /// Whether the file holds something else than at the last look; one that is there and
     /// cannot be read may.
     fn changed(&mut self) -> bool {
@@ -55,12 +67,12 @@ pub struct SettingsWatcher {
 impl SettingsWatcher {
     /// Starts watching `file`. `on_change` runs on the watching thread once it has changed
     /// and its folder has been quiet for 100 ms, receiving a flag that turns `true` as soon
-    /// as the watcher is being dropped. `None` when the folder cannot be watched.
+    /// as the watcher is being dropped. Also returns the first reading after the folder
+    /// is watched. `None` when the folder cannot be watched.
     pub fn start(
         file: &Path,
         on_change: impl Fn(&AtomicBool) + Send + 'static,
-    ) -> Option<SettingsWatcher> {
-        let mut seen = Seen::new(file);
+    ) -> Option<(SettingsWatcher, Option<snip_settings::Reading>)> {
         let name: Vec<u16> = file
             .parent()?
             .as_os_str()
@@ -89,6 +101,7 @@ impl SettingsWatcher {
             }
         };
         let (change_n, stop_n) = (change.0 as isize, stop.0 as isize);
+        let (mut seen, read) = Seen::at_start(file);
         let stopping = Arc::new(AtomicBool::new(false));
         let thread_stopping = Arc::clone(&stopping);
         let spawned = std::thread::Builder::new()
@@ -104,11 +117,14 @@ impl SettingsWatcher {
                 let _ = unsafe { FindCloseChangeNotification(change) };
             });
         match spawned {
-            Ok(thread) => Some(SettingsWatcher {
-                stop: stop_n,
-                stopping,
-                thread: Some(thread),
-            }),
+            Ok(thread) => Some((
+                SettingsWatcher {
+                    stop: stop_n,
+                    stopping,
+                    thread: Some(thread),
+                },
+                read,
+            )),
             Err(_) => {
                 // SAFETY: both handles came from the calls above; no thread uses them.
                 unsafe {
@@ -181,6 +197,30 @@ impl Offset for windows::Win32::Foundation::WAIT_EVENT {
 mod tests {
     use super::*;
     use std::os::windows::fs::OpenOptionsExt;
+
+    const A: &str = "[general]\npaused = false\n";
+    const B: &str = "[general]\npaused = true\n";
+
+    fn settings_file(tag: &str, text: &str) -> PathBuf {
+        let file = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("watch-{tag}-{}.toml", std::process::id()));
+        std::fs::write(&file, text).unwrap();
+        file
+    }
+
+    #[test]
+    fn a_return_to_the_original_file_after_the_startup_reread_counts() {
+        let file = settings_file("startup", A);
+        // A first-run page finishes between Core's first read and watch registration.
+        std::fs::write(&file, B).unwrap();
+        let (mut seen, read) = Seen::at_start(&file);
+        assert!(read.unwrap().settings.general.paused);
+        std::fs::write(&file, A).unwrap();
+        let changed = seen.changed();
+        std::fs::remove_file(file).unwrap();
+        assert!(changed, "Core parsed B but the watcher still remembers A");
+    }
 
     /// Only the settings file's own changes count, each once: not the writer's temporary
     /// beside it, which comes and goes with a write the file does not take.

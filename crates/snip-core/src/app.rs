@@ -2820,9 +2820,16 @@ impl App {
                 }
             })
         };
-        if watcher.is_none() {
-            warn!("settings: the folder cannot be watched; changes need a restart");
-        }
+        let (watcher, reread) = match watcher {
+            Some((watcher, read)) => (Some(watcher), read),
+            None => {
+                warn!("settings: the folder cannot be watched; changes need a restart");
+                let read = std::fs::read_to_string(&settings_path)
+                    .ok()
+                    .and_then(|text| snip_settings::read(&text).ok());
+                (None, read)
+            }
+        };
 
         // Pause outlasts a restart: Core starts paused when it was paused as it ended.
         let paused = settings.general.paused;
@@ -2963,7 +2970,11 @@ impl App {
         app.apply_system();
         app.sync_clipboard_listener();
         app.sync_tray();
-        app.reread_after_watch_start();
+        // Pick up writes between settings_at_start and watch registration. Keep the
+        // first reading on error, just as when the watch could not be started.
+        if let Some(read) = reread {
+            app.apply_reading(read);
+        }
         let t = Instant::now();
         app.prepare_transients();
         let transients_ms = ms_since(t);
@@ -8784,19 +8795,6 @@ impl App {
                 );
                 self.settings_failed();
             }
-        }
-    }
-
-    /// Reads the settings file once more, now that the folder is watched, and applies it
-    /// ([`App::apply`]; nothing happens when it is as read at start). A write between the
-    /// first read and the watcher's start, such as "Done" on a first-run page an earlier
-    /// Core left open, would otherwise wait for the next change of the file. A file that
-    /// cannot be read or parsed is left alone here: the start already said so.
-    fn reread_after_watch_start(&mut self) {
-        if let Ok(text) = std::fs::read_to_string(&self.settings_path)
-            && let Ok(new) = snip_settings::read(&text)
-        {
-            self.apply_reading(new);
         }
     }
 
