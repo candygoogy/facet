@@ -41,6 +41,8 @@ tracing-appender = "0.2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 proptest = "1"
 regex-lite = "0.1.9"
+rten = { version = "0.28", default-features = false, features = ["onnx_format"] }
+rten-tensor = "0.28"
 # Build scripts: compiles the .rc that puts snip's app icon in snip.exe and snip-ui.exe.
 embed-resource = "3"
 
