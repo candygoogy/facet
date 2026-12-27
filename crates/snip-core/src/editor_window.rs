@@ -1655,6 +1655,10 @@ impl Editor {
             }
         }
         s.close_asked(true);
+        // No message to the window brought this, so nothing else paints the question.
+        if !s.closed {
+            s.after_message();
+        }
         s.closed
     }
 
@@ -8579,6 +8583,19 @@ mod tests {
         send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
         assert!(e.is_open() && e.asking(), "the question asks in the window");
         e
+    }
+
+    /// Quit asks without a message to the window, so nothing else would paint the question
+    /// while the window is in front already.
+    #[test]
+    fn the_question_quit_asks_is_painted_at_once() {
+        let e = plain_editor(None, false);
+        e.mark_modified_for_tests();
+        send(&e, WM_MOUSEMOVE, 0, Point { x: 5, y: 5 });
+        assert!(!e.state.borrow().whole, "nothing left to paint");
+        assert!(!e.ask_close() && e.asking());
+        let s = e.state.borrow();
+        assert!(!s.whole || s.deferred, "painted, or its next frame comes");
     }
 
     /// The unsaved question is a state of the window, not a modal call: it takes the keys
