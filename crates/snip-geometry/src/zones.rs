@@ -804,9 +804,16 @@ pub struct ZoneTree {
     /// tree retains every candidate at the lowest intersecting scale.
     alternate: Vec<(Vec<Rect>, ZoneTree)>,
     native: Option<Box<NativeHits>>,
+    page: Option<Box<PageHits>>,
+}
+
+#[derive(Debug, Clone, Default)]
+struct PageHits {
     /// With an empty layer in the tree ([`ZoneKind::Layer`]): the same zones without any, and
     /// the scale that says which level lights.
-    under_layers: Option<Box<(ZoneTree, ZoneScale)>>,
+    under_layers: Option<(ZoneTree, ZoneScale)>,
+    /// A web dialog's own contents, for where placement left only its frame.
+    dialogs: Vec<ZoneTree>,
 }
 
 #[derive(Debug, Clone)]
@@ -930,7 +937,7 @@ impl ZoneTree {
             near_px: scale.near_px,
             alternate: Vec::new(),
             native: None,
-            under_layers: None,
+            page: None,
         }
     }
 
@@ -964,10 +971,12 @@ impl ZoneTree {
         // Keep the worker's collected length across filtering. Most zones
         // survive the floor. Bound the reserve for arbitrary iterators.
         let mut input = Vec::with_capacity(inner.size_hint().0.min(4096));
+        let mut has_dialog = false;
         input.extend(
             inner
                 .filter_map(|z| {
                     let rect = z.rect.intersect(&window)?;
+                    has_dialog |= z.control == 50_032;
                     scale.large_enough(&rect).then_some(Zone { rect, ..z })
                 })
                 .enumerate(),
@@ -977,7 +986,54 @@ impl ZoneTree {
         if input.is_empty() {
             return ZoneTree::bare(root, scale);
         }
-        ZoneTree::placed(root, input, scale)
+        if !has_dialog {
+            return Self::placed(root, input, scale);
+        }
+        let dialogs = Self::dialog_contents(&input, scale);
+        let mut tree = ZoneTree::placed(root, input, scale);
+        if !dialogs.is_empty() {
+            tree.page.get_or_insert_default().dialogs = dialogs;
+        }
+        tree
+    }
+
+    /// A deeper column behind a web dialog may hold its body but miss the frame.
+    /// Keep the dialog's own subtree before placement separates them. Consume the
+    /// whole subtree once, including any nested dialogs.
+    fn dialog_contents(input: &[(usize, Zone)], scale: ZoneScale) -> Vec<ZoneTree> {
+        let mut dialogs = Vec::new();
+        let mut i = 1;
+        while i < input.len() {
+            let (wrapper, dialog) = (&input[i - 1].1, &input[i].1);
+            if dialog.control == 50_032
+                && dialog.kind == ZoneKind::Part
+                && wrapper.control == LAYOUT_GROUP
+                && wrapper.rect == dialog.rect
+                && wrapper.raw_depth < dialog.raw_depth
+            {
+                // A filtered sibling can leave a deeper child next in the input.
+                // Every real descendant was clipped to the dialog.
+                let body: Vec<_> = input[i + 1..]
+                    .iter()
+                    .map(|&(_, z)| z)
+                    .take_while(|z| z.raw_depth > dialog.raw_depth && holds(&dialog.rect, &z.rect))
+                    .enumerate()
+                    .collect();
+                i += body.len();
+                if !body.is_empty() {
+                    dialogs.push(Self::placed(
+                        Zone {
+                            depth: 0,
+                            ..*dialog
+                        },
+                        body,
+                        scale,
+                    ));
+                }
+            }
+            i += 1;
+        }
+        dialogs
     }
 
     /// [`ZoneTree::at_scale`] for the zones left to place, each with its input order.
@@ -985,12 +1041,13 @@ impl ZoneTree {
         let window = root.rect;
         let count = input.len();
         let layer = |z: &Zone| z.kind == ZoneKind::Layer;
-        let under_layers = input.iter().any(|(_, z)| layer(z)).then(|| {
+        let page = input.iter().any(|(_, z)| layer(z)).then(|| {
             let rest = input.iter().map(|(_, z)| *z).filter(|z| !layer(z));
-            Box::new((
-                ZoneTree::placed(root, rest.enumerate().collect(), scale),
-                scale,
-            ))
+            let under = ZoneTree::placed(root, rest.enumerate().collect(), scale);
+            Box::new(PageHits {
+                under_layers: Some((under, scale)),
+                dialogs: Vec::new(),
+            })
         });
         // Larger first, so every parent is placed before its children; among equals, outer
         // kind and shallower source depth come first, then input order. Input orders are
@@ -1200,7 +1257,7 @@ impl ZoneTree {
             near_px: scale.near_px,
             alternate: Vec::new(),
             native: None,
-            under_layers,
+            page,
         }
     }
 
@@ -1303,8 +1360,37 @@ impl ZoneTree {
             }
         }
         out.clear();
+        let Some(page) = &self.page else {
+            return self.walk_into(p, out);
+        };
+        let at = self.page_chain(p, out, page);
+        // Never replace a level already on the wheel. Only extend a chain ending
+        // at the dialog itself, keeping its placed frame and depth.
+        if !page.dialogs.is_empty()
+            && let Some(&frame) = out.last()
+            && frame.control == 50_032
+            && frame.kind == ZoneKind::Part
+            && let Some(dialog) = page
+                .dialogs
+                .iter()
+                .rev()
+                .find(|d| d.window().rect == frame.rect)
+        {
+            let start = out.len() - 1;
+            out.pop();
+            let at = dialog.walk_into(at, out);
+            out[start] = frame;
+            for z in &mut out[start + 1..] {
+                z.depth = z.depth.saturating_add(frame.depth);
+            }
+            return at;
+        }
+        at
+    }
+
+    fn page_chain(&self, p: Point, out: &mut Vec<Zone>, page: &PageHits) -> Point {
         let at = self.walk_into(p, out);
-        let Some((under, scale)) = self.under_layers.as_deref() else {
+        let Some((under, scale)) = &page.under_layers else {
             return at;
         };
         let lit = out.iter().rposition(|z| scale.worth_default(z));
