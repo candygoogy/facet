@@ -20,7 +20,7 @@ use crate::OcrError;
 use crate::tiles::Tile;
 
 /// How long a thread waits for more work before it ends.
-const IDLE: Duration = Duration::from_secs(30);
+pub(crate) const IDLE: Duration = Duration::from_secs(30);
 
 /// A set of numbered threads, each with its own queue of `T`.
 pub(crate) struct Workers<T> {

@@ -266,7 +266,11 @@ impl Work {
     fn queue(self) -> bool {
         WORKER
             .send(0, self, |work| {
-                work.run(crate::recognise::recognise_shared, read_qr);
+                let owner = work.interest.clone();
+                work.run(
+                    |b| crate::recognise::recognise_shared(b, owner.as_ref()),
+                    read_qr,
+                );
             })
             .is_ok()
     }
@@ -524,8 +528,16 @@ mod tests {
     fn a_truncated_picture_cannot_supply_a_crop_even_if_the_first_row_fits() {
         let job = Job {
             token: 1,
-            picture: Arc::new(Bitmap { size: Size { w: 40, h: 40 }, bgra: vec![255; 160] }),
-            crop: Some(Rect { left: 0, top: 0, right: 40, bottom: 1 }),
+            picture: Arc::new(Bitmap {
+                size: Size { w: 40, h: 40 },
+                bgra: vec![255; 160],
+            }),
+            crop: Some(Rect {
+                left: 0,
+                top: 0,
+                right: 40,
+                bottom: 1,
+            }),
             qr: false,
         };
         assert!(job.part().is_none());

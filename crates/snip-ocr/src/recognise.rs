@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::num::NonZero;
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, OnceLock, Weak, mpsc};
 
 use snip_geometry::{Bitmap, PointF, Rect, RectF, Size};
 use snip_text::{Line, Recognised, Word};
@@ -53,12 +53,6 @@ pub fn languages() -> Vec<String> {
     snip_win::ocr_languages()
 }
 
-pub(crate) fn valid_pixels(b: &Bitmap) -> bool {
-    (b.size.w as usize)
-        .checked_mul(b.size.h as usize)
-        .and_then(|n| n.checked_mul(4)) == Some(b.bgra.len())
-}
-
 /// Reads the words of `b`. Blocks, so never call it on a thread that runs a window;
 /// [`crate::submit`] runs it on the recognition thread. Word rectangles are in `b`'s
 /// pixels.
@@ -67,19 +61,59 @@ pub(crate) fn valid_pixels(b: &Bitmap) -> bool {
 /// (`band_count`), recognised at the same time, the first on this thread and the others
 /// on helper threads (`pool.rs`), and put back together in reading order.
 pub fn recognise(b: &Bitmap) -> Result<Recognised, OcrError> {
-    recognise_with(
-        Source::Borrowed(b),
-        any_language,
-        band_count(b.size, parallelism()),
-        None,
-    )
+    read(Source::Borrowed(b), None)
 }
 
 /// [`recognise`] for a shared [`Arc<Bitmap>`], allowing helper threads to prepare their
 /// own tiles and bands in parallel without blocking the recognition thread.
-pub(crate) fn recognise_shared(b: &Arc<Bitmap>) -> Result<Recognised, OcrError> {
+pub(crate) fn recognise_shared(
+    b: &Arc<Bitmap>,
+    owner: Option<&Weak<()>>,
+) -> Result<Recognised, OcrError> {
+    read(Source::Shared(b), owner)
+}
+
+pub(crate) fn valid_pixels(b: &Bitmap) -> bool {
+    (b.size.w as usize)
+        .checked_mul(b.size.h as usize)
+        .and_then(|n| n.checked_mul(4))
+        == Some(b.bgra.len())
+}
+
+fn read(source: Source<'_>, owner: Option<&Weak<()>>) -> Result<Recognised, OcrError> {
+    let b = source.bitmap();
+    if let Some(words) = crate::worker::read(b, owner) {
+        // Even a confident substitution of Latin lookalikes must not replace
+        // text the user's Windows recogniser reads in another script.
+        if crate::worker::wanted(owner)
+            && let Ok(e) = engine(any_language)
+            && let Ok(script) = e.RecognizerLanguage().and_then(|l| l.Script())
+            && !matches!(
+                script.to_string_lossy().as_str(),
+                "Latn" | "Hans" | "Hant" | "Jpan" | "Hani"
+            )
+            && let Ok(native) = recognise_with(source, any_language, 1, None)
+        {
+            if native
+                .lines
+                .iter()
+                .flat_map(|l| &l.words)
+                .any(|w| w.text.chars().any(|c| c.is_alphabetic() && c > '\u{02ff}'))
+            {
+                return Ok(native);
+            }
+            return Ok(words);
+        }
+        crate::thread::count_call();
+        return Ok(words);
+    }
+    if !crate::worker::wanted(owner) {
+        // A running job still returns its token. Do not start a second
+        // recogniser when the first one stopped because the owner left.
+        return Ok(Recognised::default());
+    }
     recognise_with(
-        Source::Shared(b),
+        source,
         any_language,
         band_count(b.size, parallelism()),
         None,

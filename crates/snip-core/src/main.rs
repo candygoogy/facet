@@ -106,6 +106,9 @@ fn main() -> ExitCode {
         );
     }
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(status) = snip_ocr::worker_main(&args) {
+        return status;
+    }
     let restarted = args.first().is_some_and(|a| a == RESTARTED);
     if restarted {
         args.remove(0);

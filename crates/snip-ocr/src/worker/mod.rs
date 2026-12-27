@@ -1,0 +1,161 @@
+//! Run the models in a second copy of this executable. RTen may abort the
+//! process on allocation failure and its global thread pool never shuts down.
+//! The parent keeps the original bitmap for Windows in either case.
+
+mod wire;
+
+use std::io::{self, BufReader, BufWriter};
+use std::os::windows::process::CommandExt;
+use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, Weak, mpsc};
+use std::time::{Duration, Instant};
+
+use snip_geometry::Bitmap;
+use snip_text::Recognised;
+use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+use crate::model::{self, Engine};
+
+const SWITCH: &str = "--text-worker";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static SESSION: Mutex<Option<Session>> = Mutex::new(None);
+
+/// Call once on startup, with the arguments after the program name, before
+/// single-instance handling, logging or crash recovery. A private worker
+/// launch returns its exit status here. Other launches merely register that
+/// the executable understands the worker switch. No model or thread starts.
+pub fn worker_main(args: &[String]) -> Option<ExitCode> {
+    if args == [SWITCH] {
+        return Some(if serve().is_some() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
+    ENABLED.store(true, Ordering::Relaxed);
+    None
+}
+
+fn serve() -> Option<()> {
+    let path = std::env::current_exe().ok()?;
+    let engine = Engine::load(path.parent()?)?;
+    let mut input = io::stdin().lock();
+    let mut out = BufWriter::new(io::stdout().lock());
+    while let Ok(picture) = wire::receive_picture(&mut input) {
+        let words = engine.recognise(&picture).unwrap_or_default();
+        wire::send_words(&mut out, &words).ok()?;
+    }
+    Some(())
+}
+
+fn memory_available() -> bool {
+    let mut status = MEMORYSTATUSEX {
+        dwLength: size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the size field describes the writable local structure.
+    unsafe { GlobalMemoryStatusEx(&mut status) }.is_ok()
+        && status.ullAvailPhys.min(status.ullAvailPageFile) >= 512 * 1024 * 1024
+}
+
+pub(super) fn wanted(owner: Option<&Weak<()>>) -> bool {
+    owner.is_none_or(|o| o.strong_count() != 0)
+}
+
+/// None selects the existing Windows path, including any failure to spawn,
+/// authenticate, run, or get a complete valid response. Never queue another
+/// picture behind a busy worker (the app already serialises scans).
+pub(super) fn read(b: &Bitmap, interest: Option<&Weak<()>>) -> Option<Recognised> {
+    if !model::eligible(b.size)
+        || !ENABLED.load(Ordering::Relaxed)
+        || !wanted(interest)
+        || !crate::recognise::valid_pixels(b)
+    {
+        return None;
+    }
+    let mut slot = SESSION.try_lock().ok()?;
+    if !memory_available() {
+        *slot = None;
+        return None;
+    }
+    let mut session = match slot.take() {
+        Some(s) if s.control.send(Signal::Start(interest.cloned())).is_ok() => s,
+        _ => Session::start(interest.cloned())?,
+    };
+    wire::send_picture(&mut session.input, b).ok()?;
+    let words = wire::receive_words(&mut session.output, b.size).ok()?;
+    if session.control.send(Signal::Idle).is_ok() {
+        *slot = Some(session);
+    }
+    (!words.is_empty()).then_some(words)
+}
+
+struct Session {
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    control: mpsc::Sender<Signal>,
+}
+
+enum Signal {
+    Start(Option<Weak<()>>),
+    Idle,
+}
+
+impl Session {
+    fn start(interest: Option<Weak<()>>) -> Option<Self> {
+        let exe = std::env::current_exe().ok()?;
+        let mut child = Command::new(exe)
+            .arg(SWITCH)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .ok()?;
+        let input = child.stdin.take()?;
+        let output = BufReader::new(child.stdout.take()?);
+        let (control, rx) = mpsc::channel();
+        std::thread::Builder::new()
+            .name("snip-ocr-watch".into())
+            .spawn(move || supervise(child, rx, interest))
+            .ok()?;
+        Some(Self {
+            input,
+            output,
+            control,
+        })
+    }
+}
+
+/// Killing only our own child closes its pipe ends and unblocks even a
+/// stalled write. The watcher owns the process handle and reaps it on exit.
+fn supervise(mut child: Child, rx: mpsc::Receiver<Signal>, interest: Option<Weak<()>>) {
+    let mut busy = Some((Instant::now(), interest));
+    loop {
+        let wait = if let Some((since, owner)) = &busy {
+            if !wanted(owner.as_ref()) || since.elapsed() >= TIMEOUT {
+                break;
+            }
+            if owner.is_some() {
+                Duration::from_millis(12)
+            } else {
+                TIMEOUT
+            }
+        } else {
+            crate::pool::IDLE
+        };
+        match rx.recv_timeout(wait) {
+            Ok(Signal::Idle) => busy = None,
+            Ok(Signal::Start(owner)) => busy = Some((Instant::now(), owner)),
+            Err(mpsc::RecvTimeoutError::Timeout) if busy.is_some() => continue,
+            Err(_) => break,
+        }
+    }
+    drop(rx);
+    let _ = child.kill();
+    let _ = child.wait();
+}
