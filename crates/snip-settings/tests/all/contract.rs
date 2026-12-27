@@ -8,8 +8,8 @@
 
 use snip_settings::{
     AfterStop, FirstRun, GameHudMode, General, ImageFormat, MagnifierMode, ModeName, Notification,
-    PickerCopyFormat, Recording, RectangleZones, Screenshots, Settings, Shortcut, Shortcuts,
-    StartTool, TextRecognition, ToolName, ZonesLight, first_run, parse, to_toml,
+    Online, PickerCopyFormat, Recording, RectangleZones, Screenshots, Settings, Shortcut,
+    Shortcuts, StartTool, TextRecognition, ToolName, ZonesLight, first_run, parse, to_toml,
 };
 
 #[test]
@@ -83,6 +83,9 @@ extractor_remove_line_breaks = false
             tray_icon: true,
             first_run_done: true,
             paused: false,
+            // Newer than v0.1.3: not asked, so off.
+            online: Online::Ask,
+            update_not_now: String::new(),
         },
         shortcuts: Shortcuts {
             screenshot: "Win+Shift+S".parse::<Shortcut>().unwrap(),
