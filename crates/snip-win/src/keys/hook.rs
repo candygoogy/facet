@@ -196,6 +196,12 @@ pub struct KeyboardHook {
 }
 
 impl KeyboardHook {
+    /// An elevated foreground or an unreadable token means the hook cannot be relied on
+    /// there. Recheck the foreground afterwards if acting on a particular window.
+    pub fn foreground_is_elevated() -> bool {
+        super::foreground_is_elevated()
+    }
+
     /// Installs the hook on a new thread. `on_event` runs on the hook thread, inside the
     /// hook's callback, once per fired binding, once per key forwarded to the overlay (see
     /// [`KeyRouting::set`]), once per [`HookEvent::Prefix`] change and once
