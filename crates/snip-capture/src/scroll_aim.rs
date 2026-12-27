@@ -283,7 +283,8 @@ fn places(boxes: &[Found], picked: usize, within: Rect, scale_percent: u32) -> V
         .filter(|&i| i != picked && !inside(boxes, picked, i))
         .filter_map(|i| Some((boxes[i], visible(boxes, i)?)))
         .filter(|(one, shows)| {
-            one.rect.width() > 8 && worth_scrolling(shows.height(), one.view, scale_percent)
+            one.rect.width() > 8
+                && (one.measured || worth_scrolling(shows.height(), one.view, scale_percent))
         })
         .map(|(_, shows)| shows)
         .collect();
@@ -323,6 +324,7 @@ mod tests {
 
     fn a_box(id: u64, at: Rect, parent: Option<usize>) -> Found {
         Found {
+            measured: false,
             id,
             pid: 7,
             rect: at,

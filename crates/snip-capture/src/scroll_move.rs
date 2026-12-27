@@ -31,7 +31,7 @@ use std::time::{Duration, Instant};
 use snip_geometry::{Point, Rect};
 
 use crate::scroll_areas::{ScrollArea, is_there, window_in};
-use crate::scroll_report::{READ_DEADLINE, ScrollReader};
+use crate::scroll_report::{MeasuredPosition, READ_DEADLINE, ScrollReader};
 use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HWND, LPARAM, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -72,6 +72,76 @@ const BARELY_MOVED: Duration = Duration::from_secs(1);
 /// After this many steps that did stay short, the page has its own idea of where to stop
 /// (it snaps to its sections), and none is waited for any more.
 const SHORT_STEPS: u8 = 2;
+
+/// When the first automatic turn and its confirmation moved nothing.
+pub const NO_MEASURED_MOVE: &str = "Facet can't scroll this part, or it is already at the end";
+
+/// What a position measured after a successful automatic wheel post proves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TurnResult {
+    /// No outstanding turn, or its result is not yet clear.
+    Wait,
+    /// A fresh measurement shows motion since the post.
+    Moved,
+    /// Try a second turn after giving a slow page time to add rows.
+    Retry,
+    /// No turn ever moved the content. Discard the first view and say [`NO_MEASURED_MOVE`].
+    Refused,
+    /// Two attempts at the same place after earlier progress.
+    End,
+}
+
+/// For areas with no range, never infer an end from idle time by itself.
+/// Use a fresh instance when entering automatic mode.
+#[derive(Default)]
+pub struct MeasuredTurns {
+    pending: Option<(Instant, i64)>,
+    retry: Option<i64>,
+    moved: bool,
+}
+
+impl MeasuredTurns {
+    /// Call only after a turn went out, with the position it started from.
+    pub fn posted(&mut self, at: Instant, from: i64) {
+        self.pending = Some((at, from));
+        if self.retry != Some(from) {
+            self.retry = None;
+        }
+    }
+
+    /// Call on fresh samples, with the same clock as `posted`. A torn or late
+    /// report cannot confirm stillness. The session owns the no-answer timeout.
+    pub fn observe(&mut self, sample: MeasuredPosition) -> TurnResult {
+        let Some((started, from)) = self.pending else {
+            return TurnResult::Wait;
+        };
+        if sample.at - sample.took / 2 < started {
+            return TurnResult::Wait;
+        }
+        let Some(position) = sample.position.filter(|_| sample.agreeing > 0) else {
+            self.pending = Some((sample.at, from));
+            return TurnResult::Wait;
+        };
+        if position != from {
+            self.pending = None;
+            self.retry = None;
+            self.moved = true;
+            return TurnResult::Moved;
+        }
+        if sample.at.duration_since(started) < STALLED {
+            return TurnResult::Wait;
+        }
+        self.pending = None;
+        if self.retry.take() != Some(from) {
+            self.retry = Some(from);
+            TurnResult::Retry
+        } else if self.moved {
+            TurnResult::End
+        } else {
+            TurnResult::Refused
+        }
+    }
+}
 
 /// How the part is moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -477,6 +547,9 @@ impl Wheel for InputWheel {
 /// area is gone or the call fails: the percent route is then not taken.
 pub fn timed_scroll(area: ScrollArea) -> Receiver<Duration> {
     let (tx, rx) = channel();
+    if area.needs_measurement() {
+        return rx;
+    }
     // Without a thread there is no answer, and the percent route is not taken.
     let _ = std::thread::Builder::new()
         .name("snip-scroll-timing".into())
@@ -651,6 +724,39 @@ fn taskbar_sliver(class: &str, window: Rect, crop: Rect) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_or_uncertain_samples_never_confirm_an_end() {
+        let start = Instant::now();
+        let still = |ms| MeasuredPosition {
+            at: start + Duration::from_millis(ms),
+            position: Some(0),
+            took: Duration::from_millis(20),
+            agreeing: 40,
+            matched: 40,
+        };
+        let mut turns = MeasuredTurns::default();
+        turns.posted(start, 0);
+        let stale = MeasuredPosition {
+            position: Some(10),
+            ..still(5)
+        };
+        assert_eq!(turns.observe(stale), TurnResult::Wait);
+        let torn = MeasuredPosition {
+            position: None,
+            ..still(1600)
+        };
+        assert_eq!(turns.observe(torn), TurnResult::Wait);
+        assert_eq!(turns.observe(still(1700)), TurnResult::Wait);
+        assert_eq!(turns.observe(still(3200)), TurnResult::Retry);
+        assert_eq!(turns.observe(still(5200)), TurnResult::Wait);
+        turns.posted(start + Duration::from_millis(5300), 0);
+        let loaded = MeasuredPosition {
+            position: Some(40),
+            ..still(5800)
+        };
+        assert_eq!(turns.observe(loaded), TurnResult::Moved);
+    }
 
     fn routes(percent: Percent, message: bool, input: bool) -> Routes {
         Routes {
