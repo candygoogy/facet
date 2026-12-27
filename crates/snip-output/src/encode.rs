@@ -63,7 +63,7 @@ pub(crate) const UNPREMUL_RECIP: [u32; 256] = {
 
 /// One premultiplied BGRA pixel with straight alpha. Fully transparent pixels become all zero.
 #[inline]
-pub(crate) fn unpremultiply([b, g, r, a]: [u8; 4]) -> [u8; 4] {
+pub fn unpremultiply([b, g, r, a]: [u8; 4]) -> [u8; 4] {
     match a {
         0 => [0, 0, 0, 0],
         255 => [b, g, r, 255],
@@ -534,17 +534,16 @@ pub fn pastable(w: u32, h: u32) -> bool {
 /// turned into premultiplied BGRA where they lie (backwards for fewer than 4 bytes a pixel,
 /// so no pixel is overwritten before it is read); opaque pixels only swap red and blue.
 pub fn decode_png(bytes: &[u8]) -> Option<Bitmap> {
-    decode_png_if(bytes, decodable)
+    decode_png_from(bytes, false)
 }
 
-/// [`decode_png`] of a PNG from outside (the clipboard): `None`, before anything is
-/// allocated, when its header claims more than [`pastable`] allows.
+/// A clipboard PNG, oriented as when opened from a file. Refuse a header larger
+/// than [`pastable`] allows before allocating pixels or applying orientation.
 pub fn decode_pasted_png(bytes: &[u8]) -> Option<Bitmap> {
-    decode_png_if(bytes, pastable)
+    decode_png_from(bytes, true)
 }
 
-/// [`decode_png`], refusing from the header alone a picture whose size `fits` rejects.
-fn decode_png_if(bytes: &[u8], fits: fn(u32, u32) -> bool) -> Option<Bitmap> {
+fn decode_png_from(bytes: &[u8], pasted: bool) -> Option<Bitmap> {
     // The default limit (64 MiB) is below a picture spanning several 4K monitors.
     let limits = png::Limits { bytes: 1 << 30 };
     let mut decoder = png::Decoder::new_with_limits(Cursor::new(bytes), limits);
@@ -553,8 +552,12 @@ fn decode_png_if(bytes: &[u8], fits: fn(u32, u32) -> bool) -> Option<Bitmap> {
     // png's limits leave out the output buffer, sized from the header alone.
     let (w, h) = (reader.info().width, reader.info().height);
     let len = reader.output_buffer_size()?;
+    let fits = if pasted { pastable } else { decodable };
     if !fits(w, h) || len as u64 > MAX_DECODED_BYTES {
         return None;
+    }
+    if pasted && let Some(bitmap) = crate::open::oriented_paste(bytes).ok()? {
+        return Some(bitmap);
     }
     // Zeroed by the system as it is first touched, not by a pass of its own.
     let mut bgra = vec![0; (w as usize * h as usize * 4).max(len)];

@@ -636,7 +636,11 @@ fn the_magnifier_shows_a_blur_as_painted_never_what_it_hides() {
     for (i, px) in b.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let (x, y) = (i % 400, i / 400);
         let v = if (x + y) % 2 == 0 { 0 } else { 0xff };
-        *px = [v, v, v, 0xff];
+        *px = if x >= 370 {
+            [20, 40, 60, 128]
+        } else {
+            [v, v, v, 0xff]
+        };
     }
     let e = hidden(Arc::new(b));
     click(&e, ControlId::Blur);
@@ -653,6 +657,17 @@ fn the_magnifier_shows_a_blur_as_painted_never_what_it_hides() {
     assert!(
         c[..3].iter().all(|&v| (100..=156).contains(&v)),
         "{c:?}: the checkerboard's own pixel shows"
+    );
+    // Outside the blur the magnifier and picker show the straight RGB value.
+    let p = on_picture(&e, 380.5, 230.5);
+    send(&e, WM_MOUSEMOVE, 0, p);
+    let colour = [40, 80, 120, 255];
+    assert_eq!(e.magnifier_centre(), Some(colour));
+    send(&e, WM_LBUTTONDOWN, 1, p);
+    send(&e, WM_LBUTTONUP, 0, p);
+    assert_eq!(
+        e.picker_bar().unwrap().ink,
+        vec![(ControlId::HexValue, colour)]
     );
 }
 

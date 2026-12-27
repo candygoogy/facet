@@ -33,7 +33,7 @@ use windows::Win32::System::Variant::{VT_I2, VT_I4, VT_UI1, VT_UI2, VT_UI4};
 use windows::core::{Interface, w};
 
 use crate::com::Com;
-use crate::encode::MAX_DECODED_BYTES;
+use crate::encode::{MAX_DECODED_BYTES, pastable};
 
 /// The most bytes a decoded picture may take (1 GiB of BGRA pixels = 268,435,456 pixels),
 /// matching [`crate::encode::MAX_DECODED_BYTES`] and the editor's tiled renderer.
@@ -239,7 +239,7 @@ fn open_picture_handle(mut file: File) -> Result<Bitmap, OpenError> {
     let (kind, extra) = {
         let mut reader = BufReader::new(&mut file);
         let header = inspect_header(&mut reader, file_len)?;
-        check_header_size(header.dimensions)?;
+        check_size(header.dimensions, openable_size)?;
         check_stream_completeness(&mut reader, file_len, header.kind)?;
         let extra = inspect_extra_metadata(&mut reader, file_len, header.kind);
         (header.kind, extra)
@@ -259,17 +259,28 @@ pub fn open_picture_bytes(bytes: &[u8]) -> Result<Bitmap, OpenError> {
     let mut cursor = Cursor::new(bytes);
     let len = bytes.len() as u64;
     let header = inspect_header(&mut cursor, len)?;
-    check_header_size(header.dimensions)?;
+    check_size(header.dimensions, openable_size)?;
     check_stream_completeness(&mut cursor, len, header.kind)?;
     let extra = inspect_extra_metadata(&mut cursor, len, header.kind);
-    decode_bytes_with_wic(bytes, header.kind, &extra)
+    decode_bytes_with_wic(bytes, header.kind, &extra, openable_size)
 }
 
-fn check_header_size((w, h): (u32, u32)) -> Result<(), OpenError> {
+/// A pasted PNG that needs turning or mirroring uses the same WIC path as Open.
+/// Leave upright pictures to the one-pass PNG decoder, including Facet's own copies.
+pub(crate) fn oriented_paste(bytes: &[u8]) -> Result<Option<Bitmap>, OpenError> {
+    let extra = inspect_png_extras(&mut Cursor::new(bytes), bytes.len() as u64);
+    if matches!(extra.exif_orientation, Some(2..=8)) {
+        decode_bytes_with_wic(bytes, PictureKind::Png, &extra, pastable).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+fn check_size((w, h): (u32, u32), fits: fn(u32, u32) -> bool) -> Result<(), OpenError> {
     if w == 0 || h == 0 {
         return Err(OpenError::Broken);
     }
-    if !openable_size(w, h) {
+    if !fits(w, h) {
         return Err(OpenError::TooLarge {
             width: w,
             height: h,
@@ -773,7 +784,7 @@ fn decode_open_file_with_wic(
             .CreateDecoderFromFileHandle(handle, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .map_err(|e| map_decoder_error(e, expected))?;
         verify_decoder_container(&decoder, expected)?;
-        decode_frame(&factory, &decoder, extra)
+        decode_frame(&factory, &decoder, extra, openable_size)
     }
 }
 
@@ -781,7 +792,10 @@ fn decode_bytes_with_wic(
     bytes: &[u8],
     expected: PictureKind,
     extra: &ExtraMetadata,
+    fits: fn(u32, u32) -> bool,
 ) -> Result<Bitmap, OpenError> {
+    // IWICStream takes a 32-bit length. The binding panics if it cannot narrow it.
+    u32::try_from(bytes.len()).map_err(|_| OpenError::Broken)?;
     let _com = Com::init(COINIT_MULTITHREADED).map_err(|_| OpenError::Broken)?;
     // SAFETY: COM is initialised on this thread; `bytes` outlives `stream` and `decoder`.
     unsafe {
@@ -796,7 +810,7 @@ fn decode_bytes_with_wic(
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
             .map_err(|e| map_decoder_error(e, expected))?;
         verify_decoder_container(&decoder, expected)?;
-        decode_frame(&factory, &decoder, extra)
+        decode_frame(&factory, &decoder, extra, fits)
     }
 }
 
@@ -833,6 +847,7 @@ unsafe fn decode_frame(
     factory: &IWICImagingFactory,
     decoder: &IWICBitmapDecoder,
     extra: &ExtraMetadata,
+    fits: fn(u32, u32) -> bool,
 ) -> Result<Bitmap, OpenError> {
     // SAFETY: caller holds COM and valid `factory` and `decoder`.
     unsafe {
@@ -841,7 +856,7 @@ unsafe fn decode_frame(
         frame
             .GetSize(&mut w, &mut h)
             .map_err(|_| OpenError::Broken)?;
-        check_header_size((w, h))?;
+        check_size((w, h), fits)?;
 
         let mut source: IWICBitmapSource = frame.cast().map_err(|_| OpenError::Broken)?;
 
@@ -890,7 +905,7 @@ unsafe fn decode_frame(
         source
             .GetSize(&mut out_w, &mut out_h)
             .map_err(|_| OpenError::Broken)?;
-        check_header_size((out_w, out_h))?;
+        check_size((out_w, out_h), fits)?;
 
         let stride = out_w.checked_mul(4).ok_or(OpenError::Broken)?;
         let mut bitmap = try_alloc_bitmap(out_w, out_h)?;
@@ -1843,6 +1858,25 @@ mod tests {
         drop(writer);
         std::fs::remove_dir_all(dir).unwrap();
         assert_eq!(got, Err(OpenError::Unavailable));
+    }
+
+    #[test]
+    fn pasting_a_png_orients_its_pixels_as_opening_it_does() {
+        for orientation in 1..=8 {
+            let mut png = Vec::new();
+            {
+                let mut w = png::Encoder::new(&mut png, 3, 2).write_header().unwrap();
+                w.write_chunk(
+                    png::chunk::ChunkType(*b"eXIf"),
+                    &tiff_orientation_bytes(orientation),
+                )
+                .unwrap();
+                w.write_image_data(&[10, 20, 30, 40, 50, 60]).unwrap();
+            }
+            let opened = open_picture_bytes(&png).unwrap();
+            let pasted = crate::encode::decode_pasted_png(&png).unwrap();
+            assert_eq!(pasted, opened, "orientation {orientation}");
+        }
     }
 
     #[test]

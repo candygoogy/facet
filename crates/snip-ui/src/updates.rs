@@ -655,12 +655,14 @@ impl Updates {
             return;
         }
         self.set_checked(self.checked, cx);
-        if self.run.is_some() || self.waiting.is_some() {
+        if self.run.is_some() {
             return;
         }
         let core = Arc::clone(core);
         let helper = Arc::clone(&self.helper);
         let looked = self.looked;
+        // Replacing the task cancels the previous wait. Each return to the
+        // foreground needs the full two seconds, even if the old timer was close.
         self.waiting = Some(cx.spawn(async move |me, cx| {
             cx.background_executor().timer(QUIET).await;
             let in_front = cx.update(|cx| cx.active_window().is_some());

@@ -149,7 +149,7 @@ pub const FINISH_SETUP: &str = "Finish setup";
 /// answers.
 pub const ONLINE_TITLE: &str = "Let Facet look for new versions?";
 /// See [`ONLINE_TITLE`].
-pub const ONLINE_MESSAGE: &str = "Once a day. Your captures never leave this PC.";
+pub const ONLINE_MESSAGE: &str = "Once a day. Update checks never send your captures.";
 /// See [`ONLINE_TITLE`]: turns "Allow Facet to go online" on.
 pub const ALLOW: &str = "Allow";
 /// See [`ONLINE_TITLE`]: leaves it off, for good.

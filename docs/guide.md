@@ -108,7 +108,7 @@ Pins are captured like any other window, and they go when Facet quits.
 
 ## Text recognition
 
-Facet reads Latin script, Chinese and Japanese on your PC. For other scripts, including Greek and Cyrillic, it can use the text recognition languages installed in Windows. Windows also takes over for very large pictures, dense pages and some hard-to-read text. If a whole page gives poor results, try selecting just the lines you need.
+Facet uses PP-OCRv6 by PaddlePaddle to read Latin script, Chinese and Japanese on your PC. For other scripts, including Greek and Cyrillic, it can use the text recognition languages installed in Windows. Windows also takes over for very large pictures, dense pages and some hard-to-read text. If a whole page gives poor results, try selecting just the lines you need.
 
 The languages listed under Settings > Text recognition are the ones Windows has installed. **Open Windows settings** takes you to the language settings. Neither reader needs an internet connection.
 

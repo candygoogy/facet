@@ -32,14 +32,20 @@ impl Languages {
         if list.is_empty() {
             Self::Empty
         } else {
-            Self::Installed(format!("Built-in engine, plus Windows: {}", list.join(", ")).into())
+            Self::Installed(
+                format!(
+                    "PP-OCRv6 by PaddlePaddle, plus Windows ({})",
+                    list.join(", ")
+                )
+                .into(),
+            )
         }
     }
 
     fn subtitle(&self) -> SharedString {
         match self {
             Self::Unread | Self::Loading => "Looking for Windows languages\u{2026}".into(),
-            Self::Empty => "Built-in engine only. No Windows languages installed".into(),
+            Self::Empty => "PP-OCRv6 by PaddlePaddle. No Windows languages installed".into(),
             Self::Installed(summary) => summary.clone(),
         }
     }
@@ -168,12 +174,12 @@ mod tests {
         );
         assert_eq!(
             Languages::loaded(&[]).subtitle(),
-            "Built-in engine only. No Windows languages installed"
+            "PP-OCRv6 by PaddlePaddle. No Windows languages installed"
         );
         let langs = vec!["en-GB".to_owned(), "it-IT".to_owned()];
         assert_eq!(
             Languages::loaded(&langs).subtitle(),
-            "Built-in engine, plus Windows: en-GB, it-IT"
+            "PP-OCRv6 by PaddlePaddle, plus Windows (en-GB, it-IT)"
         );
     }
 }

@@ -7,7 +7,9 @@
 use crate::common::{p, paint_offscreen, rect};
 use snip_draw::{Color, Document, Object, Shape, ShapeKind, Stroke};
 use snip_geometry::{Bitmap, FreeformPath, Point, PointF, Rect, Region, Size};
-use snip_render::{Backend, Renderer, ViewTransform, flatten, flatten_image, paint_document};
+use snip_render::{
+    Backend, Renderer, ViewTransform, flatten, flatten_image, paint_document, start_flatten_image,
+};
 
 const RED: Color = Color {
     r: 255,
@@ -74,6 +76,32 @@ fn flattening_onto_an_image_already_made_gives_the_same_pixels() {
         let a = flattened(&r, &b, &doc, out);
         let c = flatten_image(&r, &b, &image, &doc, Point { x: 0, y: 0 }, &region).unwrap();
         assert_eq!(a, c, "{out:?}");
+    }
+}
+
+#[test]
+fn an_edit_keeps_untouched_pixels_premultiplied_for_save_copy_and_pin() {
+    let r = Renderer::new(Backend::Software).unwrap();
+    let origin = Point { x: 0, y: 0 };
+    let pixel = [20, 40, 60, 128];
+    for h in [32, 16_401] {
+        let size = Size { w: 32, h };
+        let picture = std::sync::Arc::new(Bitmap {
+            size,
+            bgra: pixel.repeat((size.w * h) as usize),
+        });
+        let image = r.image_of(&picture).unwrap();
+        let mut doc = Document::new(size);
+        doc.add(dot(p(4.5, 4.5), 4.0));
+        let out = Region::Rect(rect(0, 0, 32, h as i32));
+        let saved = flatten_image(&r, &picture, &image, &doc, origin, &out).unwrap();
+        let mut copy = start_flatten_image(&r, &picture, &image, &doc, origin, &out, None).unwrap();
+        for flat in [saved, copy.wait().unwrap().unwrap()] {
+            assert_eq!(flat.pixel(4, 4), Some(RED_BGRA));
+            // In a tall picture these sample both a painted band and an unmarked one.
+            assert_eq!(flat.pixel(28, 28), Some(pixel));
+            assert_eq!(flat.pixel(28, h - 1), Some(pixel));
+        }
     }
 }
 

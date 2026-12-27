@@ -14,7 +14,7 @@ use crate::renderer::{BandRows, Image, ReadBack, Renderer, Target, copy_rows_int
 /// The picture `base`, whose top-left pixel sits at `origin` in drawing coordinates, with
 /// `doc`'s objects painted over it, cut to `out` (in drawing coordinates).
 ///
-/// The result has the size of `out`'s bounds, with straight alpha. Parts of `out` that
+/// The result has the size of `out`'s bounds, with premultiplied alpha. Parts of `out` that
 /// `base` does not cover are transparent; with a [`Region::Path`] the pixels outside the
 /// shape are transparent too, drawings included. A drawing with no objects is copied on the
 /// CPU without the graphics card, so a plain capture costs nothing extra.
@@ -175,7 +175,7 @@ impl Flattening {
                 }
             }
         } else if let Some(rb) = &mut self.reading {
-            match rb.take_straight(wait) {
+            match rb.take(wait) {
                 Ok(Some(b)) => b,
                 Ok(None) => return Ok(None),
                 Err(e) => {
@@ -415,7 +415,7 @@ fn needs_bands(size: Size) -> bool {
 }
 
 /// `image` (`base` pixels, its top-left at `origin`) with `doc` painted over it, cut to
-/// `bounds`, read back with straight alpha.
+/// `bounds`, keeping the premultiplied pixels the encoders expect.
 fn paint(
     r: &Renderer,
     base: Size,
@@ -428,7 +428,7 @@ fn paint(
         return paint_in_bands(r, base, image, doc, origin, bounds, BANDS);
     }
     let target = paint_into(r, base, image, doc, origin, bounds)?;
-    target.read_back_straight()
+    target.read_back()
 }
 
 /// [`paint`] of `bounds` in bands ([`Bands`]), waiting for each.
@@ -461,7 +461,7 @@ const AHEAD: usize = 2;
 ///
 /// [`Bands::step`] moves it on without waiting: it paints the next band and starts its read
 /// back, and once a band's pixels are back, the copy thread copies them straight into the
-/// picture (unpremultiplied) while the card paints the next. The calling thread only paints
+/// picture while the card paints the next. The calling thread only paints
 /// and maps, a band at a time, so a picture of any size never holds it for long.
 struct Bands {
     // Declared first, so dropped first: the copy thread stops reading the mapped rows of
@@ -744,7 +744,7 @@ impl Bands {
                 // unmaps it only once the job's result is in, and dropping a `BandCopy`
                 // stops and waits for its job before its read-back goes.
                 let whole = unsafe {
-                    copy_rows_into(rows, dst, stride, true, &|| {
+                    copy_rows_into(rows, dst, stride, false, &|| {
                         stop.load(std::sync::atomic::Ordering::Acquire)
                     })
                 };
@@ -1309,7 +1309,7 @@ mod tests {
             target.resize(part.size()).unwrap();
             let origin = Point { x: 0, y: 0 };
             paint_band(&mut target, base, image, doc, origin, part, Some(bounds)).unwrap();
-            let got = target.read_back_straight().unwrap();
+            let got = target.read_back().unwrap();
             let at = y0 as usize * stride;
             flat.bgra[at..at + got.bgra.len()].copy_from_slice(&got.bgra);
         }
