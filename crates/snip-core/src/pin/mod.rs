@@ -220,6 +220,19 @@ struct Pin {
     thumb: Option<Arc<Bitmap>>,
 }
 
+/// New pins get increasing ids. Rebuilding keeps their order and removals only
+/// leave gaps. Keep a short scan for a few pins and the first hit for Close all.
+fn pin_index<T>(pins: &VecDeque<T>, id: PinId, mut key: impl FnMut(&T) -> PinId) -> Option<usize> {
+    // At twelve pins, a scan averages six or seven comparisons on a hit.
+    if pins.len() <= 12 {
+        return pins.iter().position(|p| key(p) == id);
+    }
+    if pins.front().is_some_and(|p| key(p) == id) {
+        return Some(0);
+    }
+    pins.binary_search_by_key(&id, key).ok()
+}
+
 /// Owns the pins, on the thread that made it (Core's UI thread), which must run a message
 /// loop. Dropping it closes every pin at once.
 pub struct PinManager {
@@ -849,7 +862,7 @@ impl PinManager {
             });
             match again {
                 Ok(()) => {
-                    if let Some(p) = self.pins.iter_mut().find(|p| p.id == id) {
+                    if let Some(p) = self.find_mut(id) {
                         p.png = png;
                         p.thumb = thumb;
                         if through {
@@ -967,7 +980,13 @@ impl PinManager {
     }
 
     fn find(&self, id: PinId) -> Option<&Pin> {
-        self.pins.iter().find(|p| p.id == id)
+        let at = pin_index(&self.pins, id, |p| p.id)?;
+        self.pins.get(at)
+    }
+
+    fn find_mut(&mut self, id: PinId) -> Option<&mut Pin> {
+        let at = pin_index(&self.pins, id, |p| p.id)?;
+        self.pins.get_mut(at)
     }
 
     /// The pin's chrome window's rect on the virtual desktop: its frame shows from the
@@ -1174,7 +1193,7 @@ impl PinManager {
         let parts = [(&image, Point { x: 0, y: 0 })];
         self.make(renderer, id, &parts, None, &region, &[], look)?;
         self.next_id += 1;
-        if let Some(p) = self.pins.iter_mut().find(|p| p.id == id) {
+        if let Some(p) = self.find_mut(id) {
             p.png = Some(closed.png);
             p.thumb = closed.thumb;
             window::keep_on_screen(p.window.hwnd, &p.window.state);
@@ -1194,14 +1213,14 @@ impl PinManager {
     /// Returns what was asked of the pin while it waited for it
     /// ([`PinManager::wait_for_png`]), to be done now.
     pub fn set_png(&mut self, id: PinId, png: Arc<Vec<u8>>) -> Option<PinRequest> {
-        let p = self.pins.iter_mut().find(|p| p.id == id)?;
+        let p = self.find_mut(id)?;
         p.png = Some(png);
         p.waiting.take()
     }
 
     /// Keeps `thumb`, the pin's picture scaled down on a worker thread, as its drag image.
     pub fn set_thumb(&mut self, id: PinId, thumb: Bitmap) {
-        if let Some(p) = self.pins.iter_mut().find(|p| p.id == id) {
+        if let Some(p) = self.find_mut(id) {
             p.thumb = Some(Arc::new(thumb));
         }
     }
@@ -1215,11 +1234,7 @@ impl PinManager {
     /// to hand back; it replaces one kept before (one request waits per pin). False when
     /// there is no such pin, or it is closing.
     pub fn wait_for_png(&mut self, id: PinId, request: PinRequest) -> bool {
-        match self
-            .pins
-            .iter_mut()
-            .find(|p| p.id == id && !p.window.state.closing.get())
-        {
+        match self.find_mut(id).filter(|p| !p.window.state.closing.get()) {
             Some(p) => {
                 p.waiting = Some(request);
                 true
@@ -1437,7 +1452,7 @@ impl PinManager {
                 Note::Event(e) => events.push(e),
                 Note::Failed => self.failed = true,
                 Note::Gone(id) => {
-                    if let Some(at) = self.pins.iter().position(|p| p.id == id)
+                    if let Some(at) = pin_index(&self.pins, id, |p| p.id)
                         && let Some(pin) = self.pins.remove(at)
                     {
                         // The latest closed, to bring back; one without its picture yet
@@ -1521,6 +1536,25 @@ fn pin_rect(at: Point, size: Size, zoom: f32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_of_pin_events_finds_ids_after_gaps_and_queue_wrap() {
+        let mut ids = VecDeque::with_capacity(32);
+        ids.extend((1..=32).map(PinId));
+        ids.drain(..19);
+        ids.extend((33..=49).map(PinId));
+        assert_eq!(ids.remove(6), Some(PinId(26)));
+        assert_eq!(ids.remove(24), Some(PinId(45)));
+        loop {
+            for id in (0..=50).map(PinId) {
+                let expected = ids.iter().position(|&i| i == id);
+                assert_eq!(pin_index(&ids, id, |&i| i), expected);
+            }
+            if ids.pop_front().is_none() {
+                break;
+            }
+        }
+    }
 
     #[test]
     fn a_batch_of_pin_events_keeps_order_and_reports_each_failure_once() {
