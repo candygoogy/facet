@@ -71,6 +71,20 @@ impl Document {
         self.canvas
     }
 
+    /// A snapshot for painting, with the same object order, stamps and crop. The
+    /// editor keeps its undo and redo stacks, including any erased strokes. The
+    /// snapshot starts with no editing history of its own.
+    pub fn copy_for_painting(&self) -> Document {
+        Document {
+            canvas: self.canvas,
+            objects: self.objects.clone(),
+            ordered_by_id: self.ordered_by_id,
+            crop: self.crop,
+            next_id: self.next_id,
+            history: History::new(),
+        }
+    }
+
     /// The objects, back to front.
     pub fn objects(&self) -> impl DoubleEndedIterator<Item = (ObjectId, &Object)> {
         self.objects.iter().map(|(id, s)| (*id, &s.object))
@@ -129,8 +143,13 @@ impl Document {
     /// Adds `objects` in front of the others, in order. One undo step for all of them, none
     /// when there are none. Their ids, in the same order.
     pub fn add_many(&mut self, objects: impl IntoIterator<Item = Object>) -> Vec<ObjectId> {
-        let mut ids = Vec::new();
-        let mut steps = Vec::new();
+        let objects = objects.into_iter();
+        // A text selection already knows its line count. Keep just that
+        // much room for the group for as long as it is in the history.
+        let (low, high) = objects.size_hint();
+        let count = if high == Some(low) { low } else { 0 };
+        let mut ids = Vec::with_capacity(count);
+        let mut steps = Vec::with_capacity(count);
         for o in objects {
             let id = ObjectId(self.next_id);
             self.next_id += 1;
@@ -195,7 +214,7 @@ impl Document {
             back,
             ordered: false,
         };
-        self.toggle(&mut step, &mut Vec::new());
+        self.toggle(&mut step, &mut |_| {});
         self.history.push(step);
         true
     }
@@ -252,11 +271,11 @@ impl Document {
 
     /// Undoes the last step.
     pub fn undo(&mut self) -> bool {
-        self.undo_onto(&mut Vec::new())
+        self.undo_onto(&mut |_| {})
     }
 
-    /// [`Document::undo`], adding to `changed` the areas it painted differently.
-    pub(crate) fn undo_onto(&mut self, changed: &mut Vec<RectF>) -> bool {
+    /// [`Document::undo`], reporting each area to repaint as it is found.
+    pub(crate) fn undo_onto(&mut self, changed: &mut dyn FnMut(RectF)) -> bool {
         let Some(mut step) = self.history.done.pop() else {
             return false;
         };
@@ -267,11 +286,11 @@ impl Document {
 
     /// Redoes the last undone step.
     pub fn redo(&mut self) -> bool {
-        self.redo_onto(&mut Vec::new())
+        self.redo_onto(&mut |_| {})
     }
 
-    /// [`Document::redo`], adding to `changed` the areas it painted differently.
-    pub(crate) fn redo_onto(&mut self, changed: &mut Vec<RectF>) -> bool {
+    /// [`Document::redo`], reporting each area to repaint as it is found.
+    pub(crate) fn redo_onto(&mut self, changed: &mut dyn FnMut(RectF)) -> bool {
         let Some(mut step) = self.history.undone.pop() else {
             return false;
         };
@@ -326,19 +345,19 @@ impl Document {
         covered_by(self.objects[front..].iter().map(|(_, s)| &s.object), area)
     }
 
-    /// Swaps what the step holds with what the document holds: undo and redo alike. Adds to
-    /// `changed` the areas that paint differently after it.
-    fn toggle(&mut self, step: &mut Step, changed: &mut Vec<RectF>) {
+    /// Swaps what the step holds with what the document holds, reporting the areas
+    /// that paint differently in the same order as the swaps.
+    fn toggle(&mut self, step: &mut Step, changed: &mut dyn FnMut(RectF)) {
         match step {
             Step::Presence { index, id, held } => match held.take() {
                 Some(object) => {
                     let area = bounds(&object.object);
                     self.objects.insert(*index, (*id, object));
-                    changed.push(self.seen_through(*index + 1, area));
+                    changed(self.seen_through(*index + 1, area));
                 }
                 None => {
                     let object = self.objects.remove(*index).1;
-                    changed.push(self.seen_through(*index, bounds(&object.object)));
+                    changed(self.seen_through(*index, bounds(&object.object)));
                     *held = Some(object);
                 }
             },
@@ -346,23 +365,25 @@ impl Document {
                 let now = &mut self.objects[*index].1;
                 let both = bounds(&now.object).union(&bounds(&other.object));
                 std::mem::swap(now, other);
-                changed.push(self.seen_through(*index + 1, both));
+                changed(self.seen_through(*index + 1, both));
             }
             Step::Reorder { back, ordered } => {
                 self.objects.swap(*back, *back + 1);
                 std::mem::swap(&mut self.ordered_by_id, ordered);
                 let [a, b] = [*back, *back + 1].map(|i| bounds(&self.objects[i].1.object));
-                changed.push(self.seen_through(*back + 2, a.union(&b)));
+                changed(self.seen_through(*back + 2, a.union(&b)));
             }
             Step::Clear { held } => {
                 // One side is empty: everything drawn came or went.
                 std::mem::swap(&mut self.objects, held);
                 let all = self.objects.iter().chain(held.iter());
-                changed.extend(all.map(|(_, s)| bounds(&s.object)));
+                for (_, s) in all {
+                    changed(bounds(&s.object));
+                }
             }
             Step::Crop { other } => {
                 std::mem::swap(&mut self.crop, other);
-                changed.push(RectF {
+                changed(RectF {
                     left: 0.0,
                     top: 0.0,
                     right: self.canvas.w as f32,
@@ -408,6 +429,32 @@ mod tests {
     }
 
     #[test]
+    fn a_painting_copy_keeps_the_layers_and_crop_without_the_undo_stacks() {
+        let mut d = doc();
+        let back = d.add(dot(4.0, 3.0));
+        d.add(dot(8.0, 5.0));
+        assert!(d.reorder(back, true));
+        d.set_crop(Some(Rect {
+            left: 2,
+            top: 0,
+            right: 12,
+            bottom: 10,
+        }));
+        d.add(dot(20.0, 6.0));
+        assert!(d.undo());
+
+        let copy = d.copy_for_painting();
+        assert_eq!(copy.canvas(), d.canvas());
+        assert_eq!(copy.crop(), d.crop());
+        assert_eq!(copy.get(back), d.get(back));
+        assert!(copy.stamped().eq(d.stamped()));
+        assert!(!copy.can_undo() && !copy.can_redo());
+        assert!(d.can_undo() && d.redo());
+        assert_eq!(copy.objects().count(), 2);
+        assert_eq!(d.objects().count(), 3);
+    }
+
+    #[test]
     fn clear_is_one_step() {
         let mut d = doc();
         let added: Vec<_> = (0..3).map(|i| d.add(dot(i as f32, 4.0))).collect();
@@ -442,6 +489,29 @@ mod tests {
         assert_eq!(d.remove_many(&[ObjectId(999)]), 0);
         assert!(d.undo());
         assert_eq!(ids(&d), all);
+    }
+
+    #[test]
+    fn grouped_add_works_with_and_without_a_known_length() {
+        let mut exact = doc();
+        let mut filtered = doc();
+        let mut partial = doc();
+        let marks = (0..13).map(|i| dot(i as f32, 3.0));
+        let added = exact.add_many(marks.clone());
+        let unknown = filtered.add_many(marks.clone().filter(|_| true));
+        let prefix = marks.clone().take(3);
+        let some = partial.add_many(prefix.chain(marks.skip(3).filter(|_| true)));
+        assert_eq!(some, added);
+        assert_eq!(unknown, added);
+        assert_eq!(some.capacity(), unknown.capacity());
+        assert!(exact.objects().eq(filtered.objects()));
+        assert!(exact.objects().eq(partial.objects()));
+        for drawing in [&mut exact, &mut filtered, &mut partial] {
+            assert!(drawing.undo());
+            assert!(drawing.objects().next().is_none());
+            assert!(drawing.redo());
+            assert_eq!(ids(drawing), added);
+        }
     }
 
     #[test]

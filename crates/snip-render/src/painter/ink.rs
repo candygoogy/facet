@@ -47,7 +47,7 @@ use windows::Win32::Graphics::Direct2D::Common::{D2D1_FIGURE_BEGIN_HOLLOW, D2D1_
 use windows::Win32::Graphics::Direct2D::{
     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE, D2D1_ELLIPSE, D2D1_LAYER_OPTIONS1_NONE,
     D2D1_LAYER_PARAMETERS1, D2D1_QUADRATIC_BEZIER_SEGMENT, ID2D1Factory1, ID2D1GeometryRealization,
-    ID2D1PathGeometry1, ID2D1StrokeStyle,
+    ID2D1PathGeometry1,
 };
 
 use super::{Painter, rect};
@@ -97,7 +97,6 @@ pub(crate) struct InkCache {
 /// A chunk as painted: tessellated, or (the last chunk of a stroke being drawn, a curve with
 /// a tight turn, or a device context that cannot make realizations) its geometry, stroked
 /// plainly.
-#[derive(Clone)]
 enum Kept {
     Realized(ID2D1GeometryRealization),
     Plain(ID2D1PathGeometry1),
@@ -122,8 +121,8 @@ impl Summary {
         let dot = points
             .first()
             .is_some_and(|&f| points.iter().all(|&q| q == f));
-        let mut chunks = Vec::new();
         let last = points.len().saturating_sub(1);
+        let mut chunks = Vec::with_capacity(last.div_ceil(CHUNK));
         let mut start = 0;
         while start < last {
             let end = (start + CHUNK).min(last);
@@ -147,9 +146,9 @@ impl InkCache {
         self.summaries.clear();
     }
 
-    /// The chunk `key` names as kept for the tolerance nearest to `tolerance`, the finer
-    /// first, within [`NEAR_FINER`] and [`NEAR_COARSER`].
-    fn near(&mut self, key: InkKey, tolerance: f32) -> Option<Kept> {
+    /// Draws the chunk kept for the tolerance nearest to `tolerance`, the finer first,
+    /// within [`NEAR_FINER`] and [`NEAR_COARSER`]. Returns whether one was found.
+    fn draw_near(&mut self, key: InkKey, tolerance: f32, draw: impl FnOnce(&Kept)) -> bool {
         let frame = self.frame;
         for k in 1..=NEAR_FINER {
             let by = (1_u32 << k) as f32;
@@ -159,11 +158,12 @@ impl InkCache {
                 other[3] = tolerance_key(t);
                 if let Some((kept, used)) = self.chunks.get_mut(&other) {
                     *used = frame;
-                    return Some(kept.clone());
+                    draw(kept);
+                    return true;
                 }
             }
         }
-        None
+        false
     }
 
     /// How many stroke summaries were made.
@@ -313,11 +313,6 @@ impl<'a> Painter<'a> {
         live: Option<&snip_draw::InkPoints>,
     ) {
         let tolerance = tolerance_at(self.scale());
-        let style = if highlighter {
-            self.target.res.flat.clone()
-        } else {
-            self.target.res.round.clone()
-        };
         self.set_color(bgra);
         let last = points.len() - 1;
         let mut start = 0;
@@ -343,19 +338,12 @@ impl<'a> Painter<'a> {
             // The stroke in progress has no summary; its last chunk grows until it has all
             // its segments (the tools repaint it whole then). Skip hashing while growing.
             let growing = summary.is_none() && start == last && chunk.len() <= CHUNK;
-            let kept = if growing {
-                curve_geometry(&self.target.res.factory, chunk)
-                    .map(Kept::Plain)
-                    .map_err(win("render: ink"))
-            } else {
+            let key = (!growing).then(|| {
                 let hash = kept.map_or_else(|| snip_draw::ink_hash(chunk), |(_, h)| h);
-                let key = key(hash, chunk.len(), width, highlighter, tolerance);
-                self.finished_chunk(key, chunk, width, tolerance, &style)
-            };
-            match kept {
-                Ok(Kept::Realized(made)) => self.draw_realization(&made),
-                Ok(Kept::Plain(geometry)) => self.stroke_geometry(&geometry, width, &style),
-                Err(e) => return self.fail(e),
+                key(hash, chunk.len(), width, highlighter, tolerance)
+            });
+            if let Err(e) = self.paint_chunk(key, chunk, width, tolerance, highlighter) {
+                return self.fail(e);
             }
         }
     }
@@ -367,34 +355,53 @@ impl<'a> Painter<'a> {
         self.target.res.ink.may_make = most;
     }
 
-    /// The finished chunk as kept, or made now and kept: its realization when its curve
-    /// has no tight turn and the device context can make one, else its geometry.
-    fn finished_chunk(
+    /// Draws straight from the cache without taking another COM reference to the style,
+    /// context or geometry. A growing chunk has no key and is never kept.
+    fn paint_chunk(
         &mut self,
-        key: InkKey,
+        key: Option<InkKey>,
         chunk: &[PointF],
         width: f32,
         tolerance: f32,
-        style: &ID2D1StrokeStyle,
-    ) -> Result<Kept, snip_win::WinError> {
+        highlighter: bool,
+    ) -> Result<(), snip_win::WinError> {
         let res = &mut self.target.res;
+        let style = if highlighter { &res.flat } else { &res.round };
+        let draw = |kept: &Kept| match kept {
+            Kept::Realized(made) => {
+                if let Some(ctx1) = &res.ctx1 {
+                    // SAFETY: this device's realization and brush, between BeginDraw and EndDraw.
+                    unsafe { ctx1.DrawGeometryRealization(made, &res.brush) };
+                }
+            }
+            Kept::Plain(geometry) => {
+                // SAFETY: a closed geometry and live resources between BeginDraw and EndDraw.
+                unsafe { res.ctx.DrawGeometry(geometry, &res.brush, width, style) };
+            }
+        };
+        let curve = || curve_geometry(&res.factory, chunk).map_err(win("render: ink"));
+        let Some(key) = key else {
+            draw(&Kept::Plain(curve()?));
+            return Ok(());
+        };
         let frame = res.ink.frame;
         if let Some((kept, used)) = res.ink.chunks.get_mut(&key) {
             *used = frame;
-            return Ok(kept.clone());
+            draw(kept);
+            return Ok(());
         }
         match &mut res.ink.may_make {
             Some(0) => {
-                if let Some(kept) = res.ink.near(key, tolerance) {
+                if res.ink.draw_near(key, tolerance, draw) {
                     res.ink.stood_in = true;
-                    return Ok(kept);
+                    return Ok(());
                 }
             }
             Some(n) => *n -= 1,
             None => {}
         }
-        let geometry = curve_geometry(&res.factory, chunk).map_err(win("render: ink"))?;
-        let kept = match res.ctx1.clone().filter(|_| !has_tight_turn(chunk, width)) {
+        let geometry = curve()?;
+        let kept = match res.ctx1.as_ref().filter(|_| !has_tight_turn(chunk, width)) {
             Some(ctx1) => {
                 // SAFETY: the geometry is closed before it is realized.
                 unsafe { ctx1.CreateStrokedGeometryRealization(&geometry, tolerance, width, style) }
@@ -403,34 +410,13 @@ impl<'a> Painter<'a> {
             }
             None => Kept::Plain(geometry),
         };
-        res.ink.chunks.insert(key, (kept.clone(), frame));
+        draw(&kept);
+        res.ink.chunks.insert(key, (kept, frame));
         #[cfg(feature = "test-support")]
         {
             res.ink.chunks_made += 1;
         }
-        Ok(kept)
-    }
-
-    /// A chunk's curve stroked plainly.
-    fn stroke_geometry(
-        &mut self,
-        geometry: &ID2D1PathGeometry1,
-        width: f32,
-        style: &ID2D1StrokeStyle,
-    ) {
-        let res = &self.target.res;
-        // SAFETY: drawing a closed geometry with live resources between BeginDraw and
-        // EndDraw.
-        unsafe { res.ctx.DrawGeometry(geometry, &res.brush, width, style) };
-    }
-
-    fn draw_realization(&mut self, made: &ID2D1GeometryRealization) {
-        let res = &self.target.res;
-        if let Some(ctx1) = &res.ctx1 {
-            // SAFETY: a realization of this device context, drawn between BeginDraw and
-            // EndDraw with a live brush.
-            unsafe { ctx1.DrawGeometryRealization(made, &res.brush) };
-        }
+        Ok(())
     }
 
     /// The scale of the current transform (painters only move and scale).
@@ -591,6 +577,27 @@ mod tests {
                 PointF { x, y }
             })
             .collect()
+    }
+
+    #[test]
+    fn stroke_summaries_fit_the_segments_including_a_shared_endpoint() {
+        for (n, expected) in [
+            (1, 0),
+            (2, 1),
+            (CHUNK + 1, 1),
+            (CHUNK + 2, 2),
+            (5 * CHUNK, 5),
+        ] {
+            let points = line(n, |i| (i, i * 0.5));
+            let summary = Summary::of(&points, 3.0);
+            assert_eq!(summary.chunks.len(), expected);
+            assert_eq!(summary.chunks.capacity(), expected);
+            for (i, (_, hash)) in summary.chunks.iter().enumerate() {
+                let start = i * CHUNK;
+                let end = (start + CHUNK).min(n - 1);
+                assert_eq!(*hash, snip_draw::ink_hash(&points[start..=end]));
+            }
+        }
     }
 
     #[test]

@@ -4267,21 +4267,31 @@ unsafe fn copy_rows(
     Some(bgra)
 }
 
+/// A band to copy out of a painting, or straight from the picture where nothing is drawn.
+pub(crate) enum BandRows {
+    Mapped(MappedRows),
+    Picture(Arc<Bitmap>, Rect),
+}
+
 /// Copies the rows of `src` into `dst`, one row every `pitch` bytes from its start, with
 /// straight alpha when `straight`, shared among [`snip_win::split`]'s threads [`BAND`] rows
 /// at a time. False once `stop` says so (looked at every [`BAND`] rows) or when `dst` is too
 /// short for the rows; what was written by then stays.
 ///
 /// # Safety
-/// `src` stays mapped until this returns: `rows` rows of `row` bytes, `src.pitch` apart.
+/// A mapped source must stay mapped until this returns. Its `rows` rows must each
+/// hold `row` bytes, spaced by the source's pitch, independent of the destination.
 pub(crate) unsafe fn copy_rows_into(
-    src: MappedRows,
+    src: BandRows,
     dst: &mut [u8],
     pitch: usize,
     straight: bool,
     stop: &(dyn Fn() -> bool + Sync),
 ) -> bool {
-    let (row, rows) = (src.row, src.rows);
+    let (row, rows) = match &src {
+        BandRows::Mapped(m) => (m.row, m.rows),
+        BandRows::Picture(_, part) => (part.width() as usize * 4, part.height() as usize),
+    };
     if rows == 0 {
         return true;
     }
@@ -4293,13 +4303,19 @@ pub(crate) unsafe fn copy_rows_into(
         return false;
     }
     let copy_chunk = |chunk: &mut [u8], y0: usize| {
-        let mapped = &src;
         for k in 0..BAND.min(rows - y0) {
             let y = y0 + k;
-            // SAFETY: while mapped (the caller's promise), `mapped.data` holds `rows` rows
-            // `mapped.pitch` apart, each at least `row` bytes long, and `y < rows`.
-            let line =
-                unsafe { std::slice::from_raw_parts(mapped.data.add(y * mapped.pitch), row) };
+            let line = match &src {
+                BandRows::Mapped(mapped) => {
+                    // SAFETY: while mapped (the caller's promise), `mapped.data` holds `rows` rows
+                    // `mapped.pitch` apart, each at least `row` bytes long, and `y < rows`.
+                    unsafe { std::slice::from_raw_parts(mapped.data.add(y * mapped.pitch), row) }
+                }
+                BandRows::Picture(b, part) => {
+                    let at = ((part.top as usize + y) * b.size.w as usize + part.left as usize) * 4;
+                    &b.bgra[at..at + row]
+                }
+            };
             let Some(d) = chunk.get_mut(k * pitch..k * pitch + row) else {
                 return;
             };

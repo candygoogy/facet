@@ -68,7 +68,7 @@ pub fn drag_thumbnail(picture: &Bitmap) -> Bitmap {
     };
     let mut out = Bitmap::new(size);
     let stride = w as usize * 4;
-    if stride == 0 {
+    if stride == 0 || h == 0 {
         return out;
     }
     // The pixels of the picture that pixel `i` of `n` covers along a side of `of` pixels.
@@ -80,20 +80,23 @@ pub fn drag_thumbnail(picture: &Bitmap) -> Bitmap {
     let cols: Vec<std::ops::Range<usize>> = (0..size.w).map(|x| span(x, size.w, w)).collect();
     let base_cw = (w / size.w) as usize;
     let out_stride = cols.len() * 4;
+    // Each span covers ceil(h / size.h) rows, possibly one more at a partial
+    // edge. Allow for that row within the space a short span would grow to.
+    let short = (h.div_ceil(size.h) as usize).max(4);
+    let row_slots = (short + 1).min(short.next_power_of_two());
 
     let render_band = |band: &mut [u8], first_y: usize| {
         let mut columns_u16 = vec![0u16; stride];
         let mut columns_u32 = Vec::new();
-        let mut row_ptrs: Vec<&[u8]> = Vec::new();
+        let mut row_ptrs: Vec<&[u8]> = Vec::with_capacity(row_slots);
 
         for (dy, out_row) in band.chunks_exact_mut(out_stride).enumerate() {
             let y = (first_y + dy) as u32;
             let rows = span(y, size.h, h);
             let ry = rows.len();
             row_ptrs.clear();
-            for row in picture.bgra[rows.start * stride..rows.end * stride].chunks_exact(stride) {
-                row_ptrs.push(row);
-            }
+            row_ptrs
+                .extend(picture.bgra[rows.start * stride..rows.end * stride].chunks_exact(stride));
             // `span` widths along a row lie in `base_cw..=base_cw + 2`: precompute up to 3
             // reciprocals per row instead of dividing 4 times per output pixel.
             let n0 = ((ry * base_cw) as u64).max(1);
@@ -421,6 +424,9 @@ mod tests {
             (1, 777),
             (1201, 701),
             (33, 600),
+            (7, 1281),
+            (7, 1729),
+            (3, 61_441),
         ] {
             let mut seed = 0x2545_F491u32;
             let bgra = (0..w as usize * h as usize * 4)

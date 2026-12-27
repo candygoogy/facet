@@ -40,7 +40,7 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use snip_draw::{Effect, Mods, Style, Tool, default_style};
@@ -456,7 +456,7 @@ pub struct PinSource {
     pub image: Image,
     /// The same picture in memory, for reading the pinned picture back.
     pub picture: Arc<Bitmap>,
-    /// Its drawing.
+    /// Its drawing, without the editor's undo history.
     pub drawing: snip_draw::Document,
     /// The part pinned, in picture pixels: the crop, else the whole picture.
     pub part: Rect,
@@ -489,6 +489,29 @@ pub enum EditorRequest {
 struct PaintedKey {
     revision: u64,
     crop: Option<Rect>,
+}
+
+/// A save or copy worker may still be encoding these pixels. Only reuse them
+/// for the exact document revision, including its crop. Never keep a picture
+/// alive just in case another request follows.
+#[derive(Default)]
+struct SharedOutput {
+    revision: u64,
+    pixels: Weak<Bitmap>,
+}
+
+impl SharedOutput {
+    fn remember(&mut self, revision: u64, pixels: &Arc<Bitmap>) {
+        self.revision = revision;
+        self.pixels = Arc::downgrade(pixels);
+    }
+
+    fn get(&self, revision: u64) -> Option<Arc<Bitmap>> {
+        if self.revision != revision {
+            return None;
+        }
+        self.pixels.upgrade()
+    }
 }
 
 /// The answers to this window's copies and scans, filled on the clipboard's and the
@@ -807,7 +830,8 @@ struct State {
     auto_ticket: ClipTicket,
     /// The automatic copy's picture on its way back from the graphics card, taken without
     /// waiting at a later message or [`COPY_TIMER`] ([`State::poll_copy`]).
-    copy_back: Option<Flattening>,
+    copy_back: Option<(u64, Flattening)>,
+    shared_output: SharedOutput,
     /// An automatic copy is held until [`AUTO_COPY_TIMER`] fires ([`State::auto_copy_soon`]).
     copy_due: bool,
     /// A pending automatic copy can share the pixels already flattened for Save,
@@ -1413,6 +1437,7 @@ impl Editor {
             auto_ticket: ClipTicket::now(),
             auto_copy: options.auto_copy,
             copy_back: None,
+            shared_output: SharedOutput::default(),
             copy_due: false,
             saved_copy: None,
             copy_hold: AUTO_COPY_HOLD,
@@ -1705,7 +1730,7 @@ impl Editor {
         Some(PinSource {
             image,
             picture: Arc::clone(&s.picture),
-            drawing: s.markup.doc.clone(),
+            drawing: s.markup.doc.copy_for_painting(),
             part,
             shown,
         })
@@ -4567,6 +4592,27 @@ impl State {
 
     // ---------- Clipboard and files ----------
 
+    /// Two requests for the same edit can share the one read-back, even
+    /// while one is being written to a file and the other to the clipboard.
+    fn output_pixels(&mut self) -> Option<Arc<Bitmap>> {
+        let revision = self.markup.doc.revision();
+        #[cfg(test)]
+        if self.fail_flatten {
+            return self.flattened();
+        }
+        if let Some(b) = self.shared_output.get(revision)
+            && self.image.is_some()
+            && !self.needs_recovery()
+        {
+            return Some(b);
+        }
+        let b = self.flattened()?;
+        if !Arc::ptr_eq(&b, &self.picture) {
+            self.shared_output.remember(revision, &b);
+        }
+        Some(b)
+    }
+
     /// The picture with its drawing, cut to the crop.
     fn flattened(&self) -> Option<Arc<Bitmap>> {
         let image = self.image.as_ref()?;
@@ -4631,7 +4677,7 @@ impl State {
             return;
         }
         let ticket = ClipTicket::now();
-        let Some(b) = self.flattened() else {
+        let Some(b) = self.output_pixels() else {
             warn!("editor: nothing copied: the picture could not be flattened");
             self.show_toast(ToastKind::Problem, COPY_FAILED.into());
             return;
@@ -4704,7 +4750,7 @@ impl State {
             return;
         }
         self.auto.held_copy_starts();
-        match self.take_saved_copy().or_else(|| self.flattened()) {
+        match self.take_saved_copy().or_else(|| self.output_pixels()) {
             Some(b) => self.send_copy(b, self.auto_ticket, false),
             None => {
                 self.auto.not_copied();
@@ -4731,7 +4777,7 @@ impl State {
             self.send_copy(Arc::clone(&self.picture), self.auto_ticket, false);
             return;
         }
-        let keep = self.copy_back.take().and_then(Flattening::into_kept);
+        let keep = self.copy_back.take().and_then(|(_, f)| f.into_kept());
         let started = Instant::now();
         let made = self.image.as_ref().map(|image| {
             start_flatten_image(
@@ -4775,7 +4821,7 @@ impl State {
                     "editor: auto-copy flattening started"
                 );
                 let ready = f.is_ready();
-                self.copy_back = Some(f);
+                self.copy_back = Some((self.markup.doc.revision(), f));
                 if ready {
                     // Made on the processor (no drawing): it goes at once.
                     self.poll_copy();
@@ -4802,7 +4848,7 @@ impl State {
         if self.hold_read_back {
             return;
         }
-        let Some(f) = &mut self.copy_back else {
+        let Some((revision, f)) = &mut self.copy_back else {
             return;
         };
         let started = Instant::now();
@@ -4822,8 +4868,10 @@ impl State {
             ms = started.elapsed().as_secs_f64() * 1000.0,
             "editor: auto-copy read back"
         );
+        let b = Arc::new(b);
+        self.shared_output.remember(*revision, &b);
         self.drop_copy_back();
-        self.send_copy(Arc::new(b), self.auto_ticket, false);
+        self.send_copy(b, self.auto_ticket, false);
     }
 
     /// Drops the automatic copy on its way back from the graphics card, with its staging
@@ -5028,7 +5076,7 @@ impl State {
     /// comes through [`Answers::saves`] ([`State::saved`]): true once it is under way. Saves
     /// are written in the order asked for, so an older drawing never lands on a newer one.
     fn save_to(&mut self, path: PathBuf, format: ImageFormat, how: Saving) -> bool {
-        let Some(b) = self.flattened() else {
+        let Some(b) = self.output_pixels() else {
             self.save_failed();
             return false;
         };
@@ -6514,6 +6562,7 @@ impl State {
     fn recover(&mut self) -> bool {
         self.target = None;
         self.image = None;
+        self.shared_output = SharedOutput::default();
         // An automatic copy on the lost device never comes: the next step copies again.
         if self.drop_copy_back() {
             self.auto.not_copied();
@@ -8775,6 +8824,32 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(s.copy_back.is_none(), "the picture came back");
+    }
+
+    #[test]
+    fn output_pixels_are_shared_only_while_owned_and_for_the_exact_edit() {
+        let size = Size { w: 70, h: 60 };
+        let mut doc = snip_draw::Document::new(size);
+        let mark = |x| snip_draw::Object::Redaction(snip_draw::Redaction { rect: redaction(x) });
+        let id = doc.add(mark(2.0));
+        let mut shared = SharedOutput::default();
+        let pixels = Arc::new(Bitmap::new(size));
+        let first = doc.revision();
+        shared.remember(first, &pixels);
+        assert_eq!(Arc::strong_count(&pixels), 1);
+        doc.mark_saved();
+        assert!(Arc::ptr_eq(&pixels, &shared.get(doc.revision()).unwrap()));
+        assert!(doc.set_crop(Some(rect(1, 2, 60, 53))));
+        assert!(shared.get(doc.revision()).is_none());
+        assert!(doc.undo());
+        assert!(Arc::ptr_eq(&pixels, &shared.get(doc.revision()).unwrap()));
+        assert!(doc.replace_again(id, mark(7.0)));
+        assert!(shared.get(doc.revision()).is_none());
+        shared.remember(doc.revision(), &pixels);
+        assert!(doc.replace_again(id, mark(12.0)));
+        assert!(shared.get(doc.revision()).is_none());
+        drop(pixels);
+        assert!(shared.get(shared.revision).is_none());
     }
 
     fn redaction(left: f32) -> RectF {

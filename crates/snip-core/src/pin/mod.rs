@@ -220,11 +220,25 @@ struct Pin {
     thumb: Option<Arc<Bitmap>>,
 }
 
+/// New pins get increasing ids. Rebuilding keeps their order and removals only
+/// leave gaps. Keep a short scan for a few pins and the first hit for Close all.
+fn pin_index<T>(pins: &VecDeque<T>, id: PinId, mut key: impl FnMut(&T) -> PinId) -> Option<usize> {
+    // At twelve pins, a scan averages six or seven comparisons on a hit.
+    if pins.len() <= 12 {
+        return pins.iter().position(|p| key(p) == id);
+    }
+    if pins.front().is_some_and(|p| key(p) == id) {
+        return Some(0);
+    }
+    pins.binary_search_by_key(&id, key).ok()
+}
+
 /// Owns the pins, on the thread that made it (Core's UI thread), which must run a message
 /// loop. Dropping it closes every pin at once.
 pub struct PinManager {
     options: PinOptions,
-    pins: Vec<Pin>,
+    /// Creation order. Closing them all usually removes the front each time.
+    pins: VecDeque<Pin>,
     /// A hidden window with its layer, ready for the next pin.
     spare: Option<PinWindow>,
     /// The windows' notes, read by [`PinManager::take_events`].
@@ -267,7 +281,7 @@ impl PinManager {
     pub fn new(options: PinOptions) -> Self {
         PinManager {
             options,
-            pins: Vec::new(),
+            pins: VecDeque::new(),
             spare: None,
             notes: Rc::new(RefCell::new(VecDeque::new())),
             refill: false,
@@ -550,7 +564,7 @@ impl PinManager {
             );
         }
         window::made(window.hwnd);
-        self.pins.push(Pin {
+        self.pins.push_back(Pin {
             id,
             window,
             png: None,
@@ -848,7 +862,7 @@ impl PinManager {
             });
             match again {
                 Ok(()) => {
-                    if let Some(p) = self.pins.iter_mut().find(|p| p.id == id) {
+                    if let Some(p) = self.find_mut(id) {
                         p.png = png;
                         p.thumb = thumb;
                         if through {
@@ -966,7 +980,13 @@ impl PinManager {
     }
 
     fn find(&self, id: PinId) -> Option<&Pin> {
-        self.pins.iter().find(|p| p.id == id)
+        let at = pin_index(&self.pins, id, |p| p.id)?;
+        self.pins.get(at)
+    }
+
+    fn find_mut(&mut self, id: PinId) -> Option<&mut Pin> {
+        let at = pin_index(&self.pins, id, |p| p.id)?;
+        self.pins.get_mut(at)
     }
 
     /// The pin's chrome window's rect on the virtual desktop: its frame shows from the
@@ -1173,7 +1193,7 @@ impl PinManager {
         let parts = [(&image, Point { x: 0, y: 0 })];
         self.make(renderer, id, &parts, None, &region, &[], look)?;
         self.next_id += 1;
-        if let Some(p) = self.pins.iter_mut().find(|p| p.id == id) {
+        if let Some(p) = self.find_mut(id) {
             p.png = Some(closed.png);
             p.thumb = closed.thumb;
             window::keep_on_screen(p.window.hwnd, &p.window.state);
@@ -1193,14 +1213,14 @@ impl PinManager {
     /// Returns what was asked of the pin while it waited for it
     /// ([`PinManager::wait_for_png`]), to be done now.
     pub fn set_png(&mut self, id: PinId, png: Arc<Vec<u8>>) -> Option<PinRequest> {
-        let p = self.pins.iter_mut().find(|p| p.id == id)?;
+        let p = self.find_mut(id)?;
         p.png = Some(png);
         p.waiting.take()
     }
 
     /// Keeps `thumb`, the pin's picture scaled down on a worker thread, as its drag image.
     pub fn set_thumb(&mut self, id: PinId, thumb: Bitmap) {
-        if let Some(p) = self.pins.iter_mut().find(|p| p.id == id) {
+        if let Some(p) = self.find_mut(id) {
             p.thumb = Some(Arc::new(thumb));
         }
     }
@@ -1214,11 +1234,7 @@ impl PinManager {
     /// to hand back; it replaces one kept before (one request waits per pin). False when
     /// there is no such pin, or it is closing.
     pub fn wait_for_png(&mut self, id: PinId, request: PinRequest) -> bool {
-        match self
-            .pins
-            .iter_mut()
-            .find(|p| p.id == id && !p.window.state.closing.get())
-        {
+        match self.find_mut(id).filter(|p| !p.window.state.closing.get()) {
             Some(p) => {
                 p.waiting = Some(request);
                 true
@@ -1424,24 +1440,30 @@ impl PinManager {
     /// What happened to the pins since the last call, oldest first; settles the closes
     /// that ended (a gone pin's window waits as the spare, or is destroyed).
     pub fn take_events(&mut self) -> Vec<PinEvent> {
-        let notes: Vec<Note> = self.notes.borrow_mut().drain(..).collect();
-        let mut events = Vec::with_capacity(notes.len());
-        for note in notes {
+        // Parking or destroying a window may post more notes. Leave those
+        // for the next turn and never borrow the queue across a window call.
+        let count = self.notes.borrow().len();
+        let mut events = Vec::with_capacity(count);
+        for _ in 0..count {
+            let Some(note) = self.notes.borrow_mut().pop_front() else {
+                break;
+            };
             match note {
                 Note::Event(e) => events.push(e),
                 Note::Failed => self.failed = true,
                 Note::Gone(id) => {
-                    if let Some(at) = self.pins.iter().position(|p| p.id == id) {
-                        let pin = self.pins.remove(at);
+                    if let Some(at) = pin_index(&self.pins, id, |p| p.id)
+                        && let Some(pin) = self.pins.remove(at)
+                    {
                         // The latest closed, to bring back; one without its picture yet
                         // cannot be, and an older one is not the latest.
                         let s = &pin.window.state;
-                        self.closed = pin.png.clone().map(|png| ClosedPin {
+                        self.closed = pin.png.map(|png| ClosedPin {
                             png,
                             rect: s.placed.get().view,
                             zoom: s.zoom.get(),
                             opacity: s.opacity.get(),
-                            thumb: pin.thumb.clone(),
+                            thumb: pin.thumb,
                         });
                         // A destroyed window is never reused.
                         if self.spare.is_none() && !pin.window.state.destroyed.get() {
@@ -1514,6 +1536,50 @@ fn pin_rect(at: Point, size: Size, zoom: f32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_of_pin_events_finds_ids_after_gaps_and_queue_wrap() {
+        let mut ids = VecDeque::with_capacity(32);
+        ids.extend((1..=32).map(PinId));
+        ids.drain(..19);
+        ids.extend((33..=49).map(PinId));
+        assert_eq!(ids.remove(6), Some(PinId(26)));
+        assert_eq!(ids.remove(24), Some(PinId(45)));
+        loop {
+            for id in (0..=50).map(PinId) {
+                let expected = ids.iter().position(|&i| i == id);
+                assert_eq!(pin_index(&ids, id, |&i| i), expected);
+            }
+            if ids.pop_front().is_none() {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_batch_of_pin_events_keeps_order_and_reports_each_failure_once() {
+        let mut pins = PinManager::new(PinOptions {
+            show: false,
+            animate: Some(false),
+        });
+        for turn in 0..3 {
+            let events: Vec<_> = (0..64)
+                .map(|i| PinEvent::Closing(PinId(64 * turn + i)))
+                .collect();
+            for event in &events {
+                pins.notes
+                    .borrow_mut()
+                    .push_back(Note::Event(event.clone()));
+            }
+            // A window may already be gone after a graphics reset.
+            pins.notes.borrow_mut().push_back(Note::Gone(PinId(1)));
+            pins.notes.borrow_mut().push_back(Note::Failed);
+            assert_eq!(pins.take_events(), events);
+            assert!(pins.take_events().is_empty());
+            assert!(pins.take_failed());
+            assert!(!pins.take_failed());
+        }
+    }
 
     /// The overlay lets go of a pin's chrome before its window is destroyed, and of nothing
     /// else it owns: it knows a chrome window by its class.
