@@ -3,7 +3,7 @@
 //! Kept in its own module so Core's `app.rs` stays clean while other jobs edit it.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use snip_geometry::Bitmap;
@@ -23,6 +23,55 @@ pub(crate) const OPEN_BUDGET: Duration = Duration::from_secs(29);
 pub(crate) const OPEN_TIMED_OUT: &str = "Opening took too long";
 /// Refusal reason returned when Core's UI thread cannot accept the open request in time.
 const CLOSING: &str = "Facet is busy or closing";
+
+/// Serializes picture decodes across IPC and cold-start threads so Core never decodes
+/// multiple large pictures side by side.
+struct DecodeGate {
+    busy: Mutex<bool>,
+    wake: Condvar,
+}
+
+impl DecodeGate {
+    const fn new() -> Self {
+        Self {
+            busy: Mutex::new(false),
+            wake: Condvar::new(),
+        }
+    }
+
+    /// Waits for the single decode slot while `still_waiting()` stays true. Returns `None`
+    /// immediately if the caller timed out or disconnected before acquiring the slot.
+    fn acquire(&self, still_waiting: &dyn Fn() -> bool) -> Option<DecodeGuard<'_>> {
+        let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        while *busy {
+            if !still_waiting() {
+                return None;
+            }
+            let (guard, _) = self
+                .wake
+                .wait_timeout(busy, Duration::from_millis(50))
+                .unwrap_or_else(PoisonError::into_inner);
+            busy = guard;
+        }
+        if !still_waiting() {
+            return None;
+        }
+        *busy = true;
+        Some(DecodeGuard(self))
+    }
+}
+
+struct DecodeGuard<'a>(&'a DecodeGate);
+
+impl Drop for DecodeGuard<'_> {
+    fn drop(&mut self) {
+        let mut busy = self.0.busy.lock().unwrap_or_else(PoisonError::into_inner);
+        *busy = false;
+        self.0.wake.notify_one();
+    }
+}
+
+static DECODE_GATE: DecodeGate = DecodeGate::new();
 
 /// Whether `path` is a Windows UNC network path (`\\server\share`, `//server/share`,
 /// `\\?\UNC\...`, `\\.\UNC\...`). Used to refuse network fetches on paste.
@@ -46,8 +95,13 @@ pub(crate) fn map_open_error(error: OpenError) -> OpenFailure {
     }
 }
 
-/// Reads and decodes `path` off Core's UI thread.
+/// Reads and decodes `path` off Core's UI thread, serialized through [`DECODE_GATE`].
 pub(crate) fn read_picture_file(path: &Path) -> Result<Arc<Bitmap>, OpenFailure> {
+    let _guard = DECODE_GATE.acquire(&|| true);
+    read_picture_file_unlocked(path)
+}
+
+fn read_picture_file_unlocked(path: &Path) -> Result<Arc<Bitmap>, OpenFailure> {
     let started = std::time::Instant::now();
     match snip_output::open_picture(path) {
         Ok(bitmap) => {
@@ -70,12 +124,13 @@ pub(crate) fn read_picture_file(path: &Path) -> Result<Arc<Bitmap>, OpenFailure>
     }
 }
 
-/// Reads and decodes a picture from the clipboard off Core's UI thread.
+/// Reads and decodes a picture from the clipboard off Core's UI thread (caller holds
+/// [`DECODE_GATE`]).
 ///
 /// Reads only image data (`PNG`, `CF_DIBV5`, `CF_DIB`) or a single local picture file
 /// copied in Explorer (`CF_HDROP`, never a UNC network path). Never reads `CF_UNICODETEXT`,
 /// so pasted URLs or UNC paths never cause any network access.
-pub(crate) fn read_clipboard_picture() -> Result<Arc<Bitmap>, OpenFailure> {
+fn read_clipboard_picture_unlocked() -> Result<Arc<Bitmap>, OpenFailure> {
     let started = std::time::Instant::now();
     match paste_result() {
         Ok((bitmap, format)) => {
@@ -102,7 +157,7 @@ pub(crate) fn read_clipboard_picture() -> Result<Arc<Bitmap>, OpenFailure> {
         && !is_unc_path(&files[0])
         && snip_output::supported_extension(&files[0])
     {
-        return read_picture_file(&files[0]);
+        return read_picture_file_unlocked(&files[0]);
     }
     info!(
         ms = started.elapsed().as_secs_f64() * 1000.0,
@@ -115,7 +170,7 @@ pub(crate) fn read_clipboard_picture() -> Result<Arc<Bitmap>, OpenFailure> {
 /// only if the caller is still connected and within [`OPEN_BUDGET`].
 pub(crate) fn serve_open_picture(app: &AppHandle, path: &Path, peer: Option<Client>) -> Reply {
     serve_open_with(app, peer, Instant::now() + OPEN_BUDGET, || {
-        read_picture_file(path)
+        read_picture_file_unlocked(path)
     })
 }
 
@@ -126,16 +181,11 @@ pub(crate) fn serve_open_clipboard(app: &AppHandle, peer: Option<Client>) -> Rep
         app,
         peer,
         Instant::now() + OPEN_BUDGET,
-        read_clipboard_picture,
+        read_clipboard_picture_unlocked,
     )
 }
 
-fn serve_open_with<F>(
-    app: &AppHandle,
-    peer: Option<Client>,
-    deadline: Instant,
-    decode: F,
-) -> Reply
+fn serve_open_with<F>(app: &AppHandle, peer: Option<Client>, deadline: Instant, decode: F) -> Reply
 where
     F: FnOnce() -> Result<Arc<Bitmap>, OpenFailure>,
 {
@@ -144,41 +194,41 @@ where
         Instant::now() < deadline && peer.as_deref().is_none_or(Client::connected)
     });
     serve_open_inner(
+        &DECODE_GATE,
         deadline,
         still_waiting,
         decode,
-        move |bitmap, remaining, check| {
-            match app.call_within(
-                move |a| {
-                    if !check() {
-                        return Err(None);
-                    }
-                    a.open_picture_bitmap(bitmap).map_err(Some)
+        move |bitmap, remaining, check| match app.call_within(
+            move |a| {
+                if !check() {
+                    return Err(None);
+                }
+                a.open_picture_bitmap(bitmap).map_err(Some)
+            },
+            remaining,
+        ) {
+            Some(Ok(())) => Reply::Ok,
+            Some(Err(None)) => Reply::Refused {
+                reason: OPEN_TIMED_OUT.to_owned(),
+            },
+            Some(Err(Some(_))) => Reply::OpenFailed {
+                error: OpenFailure::Broken,
+            },
+            None => Reply::Refused {
+                reason: if Instant::now() >= deadline {
+                    OPEN_TIMED_OUT.to_owned()
+                } else {
+                    CLOSING.to_owned()
                 },
-                remaining,
-            ) {
-                Some(Ok(())) => Reply::Ok,
-                Some(Err(None)) => Reply::Refused {
-                    reason: OPEN_TIMED_OUT.to_owned(),
-                },
-                Some(Err(Some(_))) => Reply::OpenFailed {
-                    error: OpenFailure::Broken,
-                },
-                None => Reply::Refused {
-                    reason: if Instant::now() >= deadline {
-                        OPEN_TIMED_OUT.to_owned()
-                    } else {
-                        CLOSING.to_owned()
-                    },
-                },
-            }
+            },
         },
     )
 }
 
-/// Core logic for bounded picture opening, separated from [`AppHandle`] for deterministic
-/// unit tests of timeout and caller-disconnect cancellation.
+/// Core logic for bounded, serialized picture opening, separated from [`AppHandle`] for
+/// deterministic unit tests of timeout, caller-disconnect and single-decode serialization.
 fn serve_open_inner<W, D, O>(
+    gate: &DecodeGate,
     deadline: Instant,
     still_waiting: Arc<W>,
     decode: D,
@@ -189,11 +239,11 @@ where
     D: FnOnce() -> Result<Arc<Bitmap>, OpenFailure>,
     O: FnOnce(Arc<Bitmap>, Duration, Arc<W>) -> Reply,
 {
-    if !still_waiting() {
+    let Some(_guard) = gate.acquire(&*still_waiting) else {
         return Reply::Refused {
             reason: OPEN_TIMED_OUT.to_owned(),
         };
-    }
+    };
     let bitmap = match decode() {
         Ok(bitmap) => bitmap,
         Err(error) => return Reply::OpenFailed { error },
@@ -307,12 +357,14 @@ mod tests {
     fn late_or_disconnected_open_never_opens_an_editor() {
         use std::sync::atomic::{AtomicBool, Ordering};
 
+        let gate = DecodeGate::new();
         // 1. Caller disconnects while decode is running -> editor callback never runs.
         let connected = Arc::new(AtomicBool::new(true));
         let opened = Arc::new(AtomicBool::new(false));
         let connected_for_decode = Arc::clone(&connected);
         let opened_for_cb = Arc::clone(&opened);
         let reply = serve_open_inner(
+            &gate,
             Instant::now() + Duration::from_secs(10),
             Arc::new(move || connected.load(Ordering::Acquire)),
             move || {
@@ -343,6 +395,7 @@ mod tests {
         let opened2_for_cb = Arc::clone(&opened2);
         let past = Instant::now() - Duration::from_millis(1);
         let reply2 = serve_open_inner(
+            &gate,
             past,
             Arc::new(move || Instant::now() < past),
             move || {
@@ -362,5 +415,74 @@ mod tests {
         );
         assert!(!decoded.load(Ordering::Acquire));
         assert!(!opened2.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn decode_gate_runs_one_picture_at_a_time_and_drops_cancelled_waiters() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let gate = Arc::new(DecodeGate::new());
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_in_flight = Arc::new(AtomicUsize::new(0));
+        let completed = Arc::new(AtomicUsize::new(0));
+
+        let mut threads = Vec::new();
+        for _ in 0..4 {
+            let gate = Arc::clone(&gate);
+            let in_flight = Arc::clone(&in_flight);
+            let max_in_flight = Arc::clone(&max_in_flight);
+            let completed = Arc::clone(&completed);
+            threads.push(std::thread::spawn(move || {
+                let reply = serve_open_inner(
+                    &gate,
+                    Instant::now() + Duration::from_secs(5),
+                    Arc::new(|| true),
+                    move || {
+                        let cur = in_flight.fetch_add(1, Ordering::AcqRel) + 1;
+                        max_in_flight.fetch_max(cur, Ordering::AcqRel);
+                        std::thread::sleep(Duration::from_millis(15));
+                        in_flight.fetch_sub(1, Ordering::AcqRel);
+                        completed.fetch_add(1, Ordering::AcqRel);
+                        Ok(Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 })))
+                    },
+                    |_, _, _| Reply::Ok,
+                );
+                assert_eq!(reply, Reply::Ok);
+            }));
+        }
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(max_in_flight.load(Ordering::Acquire), 1);
+        assert_eq!(completed.load(Ordering::Acquire), 4);
+
+        // A waiter whose caller disconnects while the gate is busy leaves without decoding.
+        let holder = gate.acquire(&|| true).unwrap();
+        let waiting = Arc::new(AtomicBool::new(true));
+        let waiting_for_thread = Arc::clone(&waiting);
+        let decoded = Arc::new(AtomicBool::new(false));
+        let decoded_for_thread = Arc::clone(&decoded);
+        let gate_for_thread = Arc::clone(&gate);
+        let t = std::thread::spawn(move || {
+            serve_open_inner(
+                &gate_for_thread,
+                Instant::now() + Duration::from_secs(5),
+                Arc::new(move || waiting_for_thread.load(Ordering::Acquire)),
+                move || {
+                    decoded_for_thread.store(true, Ordering::Release);
+                    Ok(Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 })))
+                },
+                |_, _, _| Reply::Ok,
+            )
+        });
+        waiting.store(false, Ordering::Release);
+        assert_eq!(
+            t.join().unwrap(),
+            Reply::Refused {
+                reason: OPEN_TIMED_OUT.to_owned()
+            }
+        );
+        assert!(!decoded.load(Ordering::Acquire));
+        drop(holder);
     }
 }

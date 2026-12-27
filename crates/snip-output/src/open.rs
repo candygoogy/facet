@@ -15,7 +15,9 @@ use std::path::Path;
 
 use snip_geometry::{Bitmap, Size};
 use tracing::warn;
-use windows::Win32::Foundation::{GENERIC_READ, HANDLE, WINCODEC_ERR_COMPONENTNOTFOUND};
+use windows::Win32::Foundation::{
+    E_OUTOFMEMORY, GENERIC_READ, HANDLE, WINCODEC_ERR_COMPONENTNOTFOUND,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatJpeg,
     GUID_ContainerFormatPng, GUID_ContainerFormatWebp, GUID_WICPixelFormat32bppBGRA,
@@ -650,16 +652,16 @@ unsafe fn decode_frame(
         {
             let rotator = factory
                 .CreateBitmapFlipRotator()
-                .map_err(|_| OpenError::Broken)?;
+                .map_err(|e| map_wic_error(e, w, h))?;
             rotator
                 .Initialize(&source, transform)
-                .map_err(|_| OpenError::Broken)?;
+                .map_err(|e| map_wic_error(e, w, h))?;
             source = rotator.cast().map_err(|_| OpenError::Broken)?;
         }
 
         // 3. Convert to premultiplied BGRA (keeping transparency, handling grey and 16-bit).
         let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &source)
-            .map_err(|_| OpenError::Broken)?;
+            .map_err(|e| map_wic_error(e, w, h))?;
 
         let (mut out_w, mut out_h) = (0u32, 0u32);
         source
@@ -668,11 +670,42 @@ unsafe fn decode_frame(
         check_header_size(Some((out_w, out_h)))?;
 
         let stride = out_w.checked_mul(4).ok_or(OpenError::Broken)?;
-        let mut bitmap = Bitmap::new(Size { w: out_w, h: out_h });
+        let mut bitmap = try_alloc_bitmap(out_w, out_h)?;
         source
             .CopyPixels(std::ptr::null(), stride, &mut bitmap.bgra)
-            .map_err(|_| OpenError::Broken)?;
+            .map_err(|e| map_wic_error(e, out_w, out_h))?;
         Ok(bitmap)
+    }
+}
+
+/// Allocates a `w x h` BGRA [`Bitmap`] fallibly, returning [`OpenError::TooLarge`] instead
+/// of aborting Core when memory is short.
+fn try_alloc_bitmap(w: u32, h: u32) -> Result<Bitmap, OpenError> {
+    let len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(OpenError::TooLarge {
+            width: w,
+            height: h,
+        })?;
+    let mut bgra = Vec::new();
+    bgra.try_reserve_exact(len)
+        .map_err(|_| OpenError::TooLarge {
+            width: w,
+            height: h,
+        })?;
+    bgra.resize(len, 0);
+    Ok(Bitmap {
+        size: Size { w, h },
+        bgra,
+    })
+}
+
+fn map_wic_error(e: windows::core::Error, width: u32, height: u32) -> OpenError {
+    if e.code() == E_OUTOFMEMORY {
+        OpenError::TooLarge { width, height }
+    } else {
+        OpenError::Broken
     }
 }
 
@@ -1346,5 +1379,26 @@ mod tests {
         let verbatim = PathBuf::from(format!(r"\\?\{}", real.display()));
         assert_eq!(open_picture(&verbatim).unwrap(), asymmetric_3x2());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallible_allocation_and_oom_report_too_large_instead_of_aborting() {
+        // 4 TiB fits in 64-bit usize so try_reserve_exact actually asks the allocator and
+        // must fail cleanly with OpenError::TooLarge instead of aborting the process.
+        let huge = 1u32 << 20;
+        assert_eq!(
+            try_alloc_bitmap(huge, huge),
+            Err(OpenError::TooLarge {
+                width: huge,
+                height: huge
+            })
+        );
+        assert_eq!(
+            map_wic_error(windows::core::Error::from(E_OUTOFMEMORY), 16_000, 16_000),
+            OpenError::TooLarge {
+                width: 16_000,
+                height: 16_000
+            }
+        );
     }
 }
