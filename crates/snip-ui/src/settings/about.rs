@@ -73,6 +73,7 @@ fn updates_row(cx: &mut App) -> SettingsCard {
         .icon(glyph::SYNC)
         .tnum()
         .description(line)
+        .wrap_description()
         .fresh(content)
         .test_selector(super::setting_selector("about.updates"));
     if let Now::Available { .. } = now {

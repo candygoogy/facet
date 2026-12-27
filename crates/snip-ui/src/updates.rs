@@ -535,12 +535,18 @@ impl Updates {
     /// The switch goes off: at once, before the settings file has it. A job under way is
     /// cancelled, which deletes a download.
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
-        self.allowed = false;
+        let allowed = std::mem::replace(&mut self.allowed, false);
         self.waiting = None;
         self.offer = None;
         self.again = None;
         if let Some(run) = &mut self.run {
             run.cancel = true;
+        } else if allowed {
+            // One an earlier copy of this program left running may not have been seen yet.
+            let helper = Arc::clone(&self.helper);
+            cx.background_executor()
+                .spawn(async move { drop(helper.cancel()) })
+                .detach();
         }
         self.set_now(Now::Off, cx);
     }

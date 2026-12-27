@@ -546,6 +546,21 @@ fn the_switch_off_cancels_the_download(cx: &mut TestAppContext) {
     assert_eq!(updater.started(), ["download 99.7.1"]);
 }
 
+/// So does one an earlier window left running, even before this one has seen it.
+#[gpui::test]
+fn the_switch_off_cancels_an_unseen_download(cx: &mut TestAppContext) {
+    let (updater, _dir, path) = world(cx, "switch-off-unseen", Some("on"));
+    updater.get().checked = Some(TODAY);
+    let cx = open_about(cx, &path);
+    pass(cx, MOMENT);
+    updater.says(downloading(MB));
+    click(cx, setting_selector(SWITCH));
+    pass(cx, MOMENT);
+    assert!(updater.get().cancels > 0);
+    assert!(updater.started().is_empty());
+    assert_eq!(now(cx), Now::Off);
+}
+
 /// Cancel goes back to the offer, once the updater has let go.
 #[gpui::test]
 fn cancel_goes_back_to_the_offer(cx: &mut TestAppContext) {
