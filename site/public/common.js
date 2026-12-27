@@ -147,3 +147,20 @@ if (sections.length) {
 }
 addEventListener('scroll', updateHeader, {passive:true});
 updateHeader();
+
+// Keep the first view and touch devices free of the text selection script.
+const selectionPointer = matchMedia('(hover:hover) and (pointer:fine) and (forced-colors:none)');
+addEventListener('load', () => {
+  const later = window.requestIdleCallback || (fn => setTimeout(fn, 0));
+  function loadSelection() {
+    if (!selectionPointer.matches) {
+      selectionPointer.addEventListener('change', loadSelection, {once:true});
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'selection.js';
+    script.fetchPriority = 'low';
+    document.head.append(script);
+  }
+  later(loadSelection);
+});

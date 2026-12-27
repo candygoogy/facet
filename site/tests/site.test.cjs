@@ -677,6 +677,94 @@ for (const engine of [chromium, firefox, webkit]) {
     assert.deepEqual(await asked(), ['pin']);
   });
 
+  test(engine.name() + ' frames the selected lines without moving the heading or joining table cells', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({reducedMotion:'reduce'});
+    for (const [name, selector] of [['index.html','h1'], ['how-we-tested.html','table']]) {
+      await page.goto(file(name));
+      await page.evaluate(() => document.fonts.ready);
+      const target = page.locator(selector);
+      const before = await target.boundingBox();
+      await target.evaluate(el => getSelection().selectAllChildren(el));
+      await page.waitForSelector('.selection span');
+      assert.deepEqual(await target.boundingBox(), before);
+      for (const width of [390,1440,2560]) {
+        await page.setViewportSize({width, height:900});
+        for (const colorScheme of ['light','dark']) {
+          await page.emulateMedia({colorScheme});
+          const result = await target.evaluate(async el => {
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const layer = document.querySelector('.selection');
+            const boxes = [...layer.children].map(mark => mark.getBoundingClientRect());
+            const overlap = boxes.some((a,i) => boxes.slice(i+1).some(b =>
+              a.right > b.left && b.right > a.left && a.bottom > b.top && b.bottom > a.top));
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            const text = [...range.getClientRects()].filter(r => r.width && r.height);
+            const aligned = boxes.every(b => text.some(r => Math.abs(r.left - b.left) <= 8.1
+              && Math.abs(r.top + r.height / 2 - b.top - b.height / 2) < 2));
+            return {count:boxes.length, overlap, aligned, animations:layer.getAnimations({subtree:true}).length,
+              blend:getComputedStyle(layer.firstChild).mixBlendMode};
+          });
+          // The four row labels put their second half on a line of its own on phones.
+          assert.deepEqual(result, {count:selector === 'h1' ? 2 : width === 390 ? 20 : 16,
+            overlap:false, aligned:true, animations:0, blend:colorScheme === 'light' ? 'multiply' : 'screen'});
+        }
+      }
+      await target.evaluate(el => {
+        el.setAttribute('data-own-selection', '');
+        getSelection().removeAllRanges();
+        getSelection().selectAllChildren(el);
+      });
+      await page.waitForSelector('.selection', {state:'detached'});
+      assert.ok(await page.evaluate(() => !getSelection().isCollapsed && !document.documentElement.classList.contains('framed')));
+    }
+  });
+
+  test(engine.name() + ' a third click opens the paragraph from the exact selected word', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:1440,height:900}});
+    await page.goto(file('how-we-tested.html'));
+    await page.evaluate(() => getSelection().selectAllChildren(document.querySelector('h1')));
+    await page.waitForSelector('.selection span');
+    await page.evaluate(() => getSelection().removeAllRanges());
+    await page.waitForSelector('.selection', {state:'detached'});
+    const word = await page.locator('.lead').evaluate(el => {
+      const range = document.createRange(), start = el.firstChild.data.indexOf('Snipping');
+      range.setStart(el.firstChild, start);
+      range.setEnd(el.firstChild, start + 'Snipping'.length);
+      const {left,right,top,bottom} = range.getBoundingClientRect();
+      // Inspect the first frame even if the host is busy.
+      const animate = Element.prototype.animate;
+      Element.prototype.animate = function (...args) {
+        const animation = animate.apply(this, args);
+        if (this.closest('.selection')) { animation.pause(); animation.currentTime = 0; }
+        return animation;
+      };
+      return {left,right,x:(left+right)/2,y:(top+bottom)/2};
+    });
+    await page.mouse.move(word.x, word.y);
+    const press = async clickCount => {
+      await page.mouse.down({clickCount});
+      await page.mouse.up({clickCount});
+    };
+    await press(1);
+    await press(2);
+    await page.waitForSelector('.selection span', {state:'attached'});
+    const band = page.locator('.selection span').first();
+    await band.evaluate(el => el.getAnimations().forEach(a => a.finish()));
+    const box = await band.boundingBox();
+    assert.ok(Math.abs(box.x - word.left + 3) < 1 && Math.abs(box.x + box.width - word.right - 3) < 1);
+    await press(3);
+    await page.waitForSelector('.selection span + span', {state:'attached'});
+    const from = await band.boundingBox();
+    assert.ok(Math.abs(from.x - box.x) < 1 && Math.abs(from.width - box.width) < 1);
+    await band.evaluate(el => el.getAnimations().forEach(a => a.finish()));
+    assert.ok((await band.boundingBox()).width > box.width + 100);
+  });
+
   test(engine.name() + ' keeps the download section still as FAQ answers change', async t => {
     const browser = await engine.launch();
     t.after(() => browser.close());
