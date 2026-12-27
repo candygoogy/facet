@@ -121,8 +121,8 @@ impl Summary {
         let dot = points
             .first()
             .is_some_and(|&f| points.iter().all(|&q| q == f));
-        let mut chunks = Vec::new();
         let last = points.len().saturating_sub(1);
+        let mut chunks = Vec::with_capacity(last.div_ceil(CHUNK));
         let mut start = 0;
         while start < last {
             let end = (start + CHUNK).min(last);
@@ -577,6 +577,27 @@ mod tests {
                 PointF { x, y }
             })
             .collect()
+    }
+
+    #[test]
+    fn stroke_summaries_fit_the_segments_including_a_shared_endpoint() {
+        for (n, expected) in [
+            (1, 0),
+            (2, 1),
+            (CHUNK + 1, 1),
+            (CHUNK + 2, 2),
+            (5 * CHUNK, 5),
+        ] {
+            let points = line(n, |i| (i, i * 0.5));
+            let summary = Summary::of(&points, 3.0);
+            assert_eq!(summary.chunks.len(), expected);
+            assert_eq!(summary.chunks.capacity(), expected);
+            for (i, (_, hash)) in summary.chunks.iter().enumerate() {
+                let start = i * CHUNK;
+                let end = (start + CHUNK).min(n - 1);
+                assert_eq!(*hash, snip_draw::ink_hash(&points[start..=end]));
+            }
+        }
     }
 
     #[test]
