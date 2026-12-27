@@ -115,7 +115,8 @@ impl Updater<'_> {
         if self.cache.verified(size, digest).is_ok() {
             return Ok(State::Ready { version });
         }
-        self.cache.remove(SETUP)?;
+        // The next successful transfer replaces the old file atomically.
+        // A stale click or failed transfer must never destroy it.
         Ok(State::Available { version, size })
     }
 
@@ -137,7 +138,6 @@ impl Updater<'_> {
             received: 0,
             size,
         })?;
-        self.cache.remove(SETUP)?;
         let bytes = self.http.asset(
             &version,
             &release::setup(&version),
@@ -214,7 +214,6 @@ impl Updater<'_> {
     }
 
     fn run(&self, job: Job, now: u64) -> Result<()> {
-        let downloading = matches!(job, Job::Download(_));
         let result = match job {
             Job::Daily if !self.due(now) => return Ok(()),
             Job::Check | Job::Daily => self.check(now),
@@ -227,9 +226,6 @@ impl Updater<'_> {
             return Ok(());
         }
         let result = result.and_then(|state| self.progress.set(state));
-        if downloading && result.is_err() {
-            let _ = self.cache.remove(SETUP);
-        }
         let mut state = self.progress.state();
         if let Err(reason) = result
             && *state != State::Cancelled
