@@ -591,15 +591,16 @@ fn thumbnail_of(src: &Bitmap, part: Rect, max: Size) -> Bitmap {
     if sw == 0 || sh == 0 || mw == 0 || mh == 0 || !fits {
         return empty();
     }
+    // Rounding can leave the short side unchanged even when the long side is too big.
+    if sw <= mw && sh <= mh {
+        return src.crop(part).unwrap_or_else(empty);
+    }
     // The tighter of the two limits decides; the other side is rounded.
     let (dw, dh) = if mw * sh <= mh * sw {
         (mw, (sh * mw + sw / 2) / sw)
     } else {
         ((sw * mh + sh / 2) / sh, mh)
     };
-    if dw >= sw || dh >= sh {
-        return src.crop(part).unwrap_or_else(empty);
-    }
     let (dw, dh) = (dw.max(1), dh.max(1));
     let size = Size {
         w: u32::try_from(dw).unwrap_or(1),
@@ -2095,7 +2096,7 @@ mod tests {
         } else {
             ((sw * mh + sh / 2) / sh, mh)
         };
-        if dw >= sw || dh >= sh {
+        if dw >= sw && dh >= sh {
             return part;
         }
         let size = Size {

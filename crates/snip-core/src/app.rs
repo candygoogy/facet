@@ -12830,6 +12830,15 @@ mod tests {
     }
 
     #[test]
+    fn a_rounded_short_side_does_not_leave_a_pin_over_the_limit() {
+        let size = |w, h| snip_geometry::Size { w, h };
+        let tall = Bitmap::new(size(32, 16_385));
+        let wide = Bitmap::new(size(16_385, 32));
+        assert_eq!(fit_bitmap_side_of(&tall).size, size(32, 16_384));
+        assert_eq!(fit_bitmap_side(wide).size, size(16_384, 32));
+    }
+
+    #[test]
     fn editing_a_pin_preserves_the_scan_background_of_the_original_editor() {
         let dir = scratch_dir("pin-artwork");
         let mut app = headless_app(&dir);
