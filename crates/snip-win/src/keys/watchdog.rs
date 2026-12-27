@@ -96,6 +96,16 @@ impl Selftest {
         self.pending.is_none() && quiet && used
     }
 
+    /// Records a sent key and the result of arming its check.
+    fn sent(&mut self, before: u32, timer: usize) {
+        self.pending = (timer != 0).then_some(before);
+        if timer == 0 {
+            // No check will take another input reading after our own key has
+            // landed. Let the next tick set a new baseline so it cannot count as use.
+            self.input = None;
+        }
+    }
+
     /// The check 2 s after a key, from the hook's seen-counter and [`last_input`] now, which
     /// has our own key in it: that is nobody's use.
     fn check(&mut self, seen: u32, input: Option<u32>) -> Outcome {
@@ -403,9 +413,9 @@ fn start_selftest(hwnd: HWND) {
         tracing::debug!(sent, "keyboard hook self-test skipped: SendInput blocked");
         return;
     }
-    with_dog(|d| d.selftest.pending = Some(before));
     // SAFETY: `hwnd` is this thread's window; no callback, so WM_TIMER is posted.
-    unsafe { SetTimer(Some(hwnd), TIMER_CHECK, SELFTEST_WAIT_MS, None) };
+    let timer = unsafe { SetTimer(Some(hwnd), TIMER_CHECK, SELFTEST_WAIT_MS, None) };
+    with_dog(|d| d.selftest.sent(before, timer));
 }
 
 fn check_selftest(hwnd: HWND) {
@@ -616,6 +626,19 @@ mod tests {
             Outcome::Ok,
             "dropped by the re-install"
         );
+    }
+
+    #[test]
+    fn a_failed_check_timer_does_not_disable_future_selftests() {
+        let mut test = Selftest::default();
+        test.restart(0, Some(0));
+        assert!(test.due(0, Some(30_000)));
+        test.sent(4, 0);
+        assert!(!test.due(0, Some(30_016)), "our own key is not activity");
+        assert!(test.due(0, Some(90_000)), "another use can be tested");
+        test.sent(4, 1);
+        assert!(!test.due(0, Some(90_100)), "a live check is pending");
+        assert_eq!(test.check(4, Some(90_100)), Outcome::Reinstall);
     }
 
     /// Windows failing to tell when it last had input is nobody's use, going or coming back.
