@@ -56,7 +56,7 @@ use tracing::{error, info, info_span, warn};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::System::LibraryLoader::{LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW};
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, MB_ICONERROR, MB_OK, MessageBoxW,
+    AllowSetForegroundWindow, FindWindowExW, MB_ICONERROR, MB_OK, MessageBoxW,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
@@ -419,10 +419,12 @@ fn uninstall_cleanup(folders: &Folders, silent: bool) -> ExitCode {
     let exe = std::env::current_exe().ok();
     let mut handler_removed = false;
     for _ in 0..CLEANUP_TRIES {
-        if let Err(code) = prepare_removal(instance, &ui, &video, silent, quit_core) {
+        if let Err(code) =
+            prepare_removal(instance, &ui, &video, silent, clip_window_open, quit_core)
+        {
             return ExitCode::from(code);
         }
-        // Interactive removal also closes any remaining clip windows.
+        // Interactive removal can end a lingering helper once its clips are closed.
         if !silent && end_helpers && !end_video_helper() {
             return ExitCode::from(STILL_RUNNING);
         }
@@ -476,15 +478,26 @@ fn finish_cleanup(always: &AlwaysStatus, handler_removed: bool, test: bool, sile
     print_to_console("facet: every Windows setting Facet changed is back as it was\n");
 }
 
-/// Both modes ask Core to quit normally. Only then can we tell whether the
-/// video helper is finishing a recording. Settings drains its own writes.
+/// The helper can also be prewarmed or finishing a recording. Only a clip has
+/// this top-level window, including while its first frame loads (snip-video's ClipWindow).
+fn clip_window_open() -> bool {
+    // SAFETY: static class name, no window title requested.
+    unsafe { FindWindowExW(None, None, w!("FacetClipWindow"), PCWSTR::null()) }.is_ok()
+}
+
+/// Check for clips before closing either application. The recording helper
+/// may need Core to quit before it can finish. Settings drains its own writes.
 fn prepare_removal(
     instance: &str,
     ui: &str,
     video: &str,
     silent: bool,
+    clip_open: impl Fn() -> bool,
     quit: impl FnOnce(&str) -> bool,
 ) -> Result<(), u8> {
+    if !wait_for_instance_free(video, Duration::ZERO) && clip_open() {
+        return Err(STILL_RUNNING);
+    }
     if !wait_for_instance_free(instance, Duration::ZERO) && !quit(instance) {
         print_to_console("facet: Facet is still running\n");
         return Err(STILL_RUNNING);
@@ -504,7 +517,7 @@ fn prepare_removal(
         }
     }
     let video_gone = wait_for_instance_free(video, HELPER_WAIT);
-    if silent && !video_gone {
+    if !video_gone && (silent || clip_open()) {
         return Err(STILL_RUNNING);
     }
     Ok(())
@@ -985,22 +998,61 @@ mod tests {
         let mut asked = 0;
         for silent in [true, false] {
             assert_eq!(
-                prepare_removal(&instance, &ui, &video, silent, |_| {
-                    asked += 1;
-                    false
-                }),
+                prepare_removal(
+                    &instance,
+                    &ui,
+                    &video,
+                    silent,
+                    || false,
+                    |_| {
+                        asked += 1;
+                        false
+                    }
+                ),
                 Err(STILL_RUNNING)
             );
             assert!(!wait_for_instance_free(&instance, Duration::ZERO));
         }
         assert_eq!(asked, 2);
         assert_eq!(
-            prepare_removal(&instance, &ui, &video, true, |name| {
-                drop(core);
-                wait_for_instance_free(name, Duration::ZERO)
-            }),
+            prepare_removal(
+                &instance,
+                &ui,
+                &video,
+                true,
+                || false,
+                |name| {
+                    drop(core);
+                    wait_for_instance_free(name, Duration::ZERO)
+                }
+            ),
             Ok(())
         );
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn uninstall_leaves_core_alone_when_a_clip_is_open() {
+        let instance = format!("uninstall-clip-core-{}", std::process::id());
+        let ui = format!("uninstall-clip-ui-{}", std::process::id());
+        let video = format!("uninstall-clip-{}", std::process::id());
+        let Launch::First(_core) = single_instance(&instance, &[]).unwrap() else {
+            panic!("test instance already taken");
+        };
+        let Launch::First(_helper) = single_instance(&video, &[]).unwrap() else {
+            panic!("test video helper already running");
+        };
+        for silent in [true, false] {
+            let result = prepare_removal(
+                &instance,
+                &ui,
+                &video,
+                silent,
+                || true,
+                |_| panic!("unexpected Quit"),
+            );
+            assert_eq!(result, Err(11));
+        }
     }
 
     #[test]
@@ -1016,14 +1068,21 @@ mod tests {
             panic!("test video helper already running");
         };
         std::thread::scope(|scope| {
-            let result = prepare_removal(&instance, &ui, &video, true, |_| {
-                drop(core);
-                scope.spawn(move || {
-                    std::thread::sleep(Duration::from_millis(80));
-                    drop(helper);
-                });
-                true
-            });
+            let result = prepare_removal(
+                &instance,
+                &ui,
+                &video,
+                true,
+                || false,
+                |_| {
+                    drop(core);
+                    scope.spawn(move || {
+                        std::thread::sleep(Duration::from_millis(80));
+                        drop(helper);
+                    });
+                    true
+                },
+            );
             assert_eq!(result, Ok(()));
         });
     }
@@ -1043,14 +1102,14 @@ mod tests {
         });
         let unexpected = |_: &str| -> bool { panic!("unexpected Quit") };
         assert_eq!(
-            prepare_removal(&instance, &ui, &video, true, unexpected),
+            prepare_removal(&instance, &ui, &video, true, || false, unexpected),
             Err(SETTINGS_OPEN)
         );
         assert_eq!(rx.try_recv().unwrap(), ["uninstall"]);
         assert!(!wait_for_instance_free(&ui, Duration::ZERO));
         drop(settings);
         assert_eq!(
-            prepare_removal(&instance, &ui, &video, true, unexpected),
+            prepare_removal(&instance, &ui, &video, true, || false, unexpected),
             Ok(())
         );
     }

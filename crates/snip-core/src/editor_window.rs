@@ -388,14 +388,26 @@ fn own_renderer() -> Result<Rc<Renderer>, WinError> {
     })
 }
 
+/// A file and a paste both keep artwork transparency. Only the paste starts
+/// without another copy the user can go back to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditorSource {
+    /// A capture, including one opened from a pin.
+    Capture,
+    /// A picture opened from a file or an artwork pin.
+    Artwork,
+    /// Pixels pasted into a new window.
+    Paste,
+}
+
 /// How an editor window opens.
 #[derive(Debug, Clone)]
 pub struct EditorOptions {
     /// Show the window. Off for tests that drive it with messages and never show it; such
     /// a window also never takes the mouse capture.
     pub show: bool,
-    /// Opened from a file or paste. Captures can have transparent masks of their own.
-    pub opened_picture: bool,
+    /// Where the picture came from.
+    pub source: EditorSource,
     /// `auto_copy_edits`: each finished edit goes to the clipboard.
     pub auto_copy: bool,
     /// The area to open near (the corner card's): the window is centred on its monitor's
@@ -436,7 +448,7 @@ impl Default for EditorOptions {
     fn default() -> EditorOptions {
         EditorOptions {
             show: true,
-            opened_picture: false,
+            source: EditorSource::Capture,
             auto_copy: true,
             near: None,
             style: None,
@@ -455,6 +467,8 @@ impl Default for EditorOptions {
 
 /// What an editor window's "Pin to screen" pins ([`Editor::pin_source`]).
 pub struct PinSource {
+    /// Transparent pixels are artwork, not a capture mask.
+    pub opened_picture: bool,
     /// The picture, on Core's graphics device.
     pub image: Image,
     /// The same picture in memory, for reading the pinned picture back.
@@ -671,6 +685,7 @@ struct State {
     image: Option<Image>,
     picture: Arc<Bitmap>,
     file: Option<PathBuf>,
+    pasted: bool,
     markup: Markup,
     /// The client area as one "monitor", which flyouts and tooltips stay inside.
     layout: Layout,
@@ -1049,7 +1064,7 @@ impl FlyoutScene {
 }
 
 /// An editor window on one picture. Dropping it closes the window (unsaved changes are
-/// dropped: Core asks before that, see [`Editor::is_modified`]).
+/// dropped: Core asks before that, see [`Editor::needs_save_on_exit`]).
 pub struct Editor {
     state: Box<RefCell<State>>,
 }
@@ -1109,7 +1124,7 @@ impl Editor {
         picture_blocks_update(
             !s.closed,
             s.file.is_some(),
-            self.is_modified()
+            s.is_modified()
                 || s.markup.editing_label()
                 || s.markup.pressed()
                 || s.markup.tools.in_progress().is_some()
@@ -1379,7 +1394,7 @@ impl Editor {
         markup.start_from(&options.tools.clone().unwrap_or_default());
         markup.set_text_tools(text_tools_for(options.text));
         let mut text = TextActions::new(options.text);
-        text.opened_picture = options.opened_picture;
+        text.opened_picture = options.source != EditorSource::Capture;
         text.set_pen_hides(options.pen_hides);
         let animations = options
             .animations
@@ -1392,6 +1407,7 @@ impl Editor {
             image: Some(image),
             picture,
             file,
+            pasted: options.source == EditorSource::Paste,
             markup,
             layout: single_layout(client, scale)?,
             scale,
@@ -1578,13 +1594,18 @@ impl Editor {
     /// Quit must consult this editor while a save can still change its clean point,
     /// even if Undo has taken it back to the previous one.
     pub fn is_modified(&self) -> bool {
-        self.state.try_borrow().is_ok_and(|s| {
-            s.saves_out != 0 || s.markup.doc.is_modified() || s.markup.label_modified()
+        self.state.try_borrow().is_ok_and(|s| s.is_modified())
+    }
+
+    /// When Facet itself ends, a paste without a file needs the same question
+    /// as a modified drawing. The window's own close button only asks about edits.
+    pub(crate) fn needs_save_on_exit(&self) -> bool {
+        self.state.try_borrow().map_or(true, |s| {
+            !s.closed && (s.is_modified() || s.unsaved_paste())
         })
     }
 
-    /// Brings the window forward and asks to close it, as its close button does: with
-    /// unsaved changes the unsaved question asks first (Core quitting, the session ending).
+    /// Brings the window forward and asks to close it when Core or the session ends.
     /// True when the window closed; false while the question asks ([`Editor::asking`]),
     /// when the user cancelled, a save failed, or the window is busy (inside a dialog of
     /// its own).
@@ -1633,7 +1654,7 @@ impl Editor {
                 }
             }
         }
-        s.close_asked();
+        s.close_asked(true);
         s.closed
     }
 
@@ -1762,6 +1783,7 @@ impl Editor {
             bottom: origin.y + b.y.round() as i32,
         };
         Some(PinSource {
+            opened_picture: s.text.opened_picture,
             image,
             picture: Arc::clone(&s.picture),
             drawing: s.markup.doc.copy_for_painting(),
@@ -2778,7 +2800,7 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_CLOSE => {
-                self.close_asked();
+                self.close_asked(false);
                 Some(LRESULT(0))
             }
             _ => None,
@@ -5140,7 +5162,7 @@ impl State {
             let before = Arc::new(Mutex::new(self.save_running.take()));
             let earlier = Arc::clone(&before);
             // The session's end waits for it.
-            let counted = crate::app::CountedSave::new();
+            let counted = crate::app::CountedWork::save();
             let background = request.clone();
             let pixels = Arc::clone(&b);
             let job = move || {
@@ -5240,17 +5262,25 @@ impl State {
 
     // ---------- Closing ----------
 
+    fn is_modified(&self) -> bool {
+        self.saves_out != 0 || self.markup.doc.is_modified() || self.markup.label_modified()
+    }
+
+    fn unsaved_paste(&self) -> bool {
+        self.pasted && self.file.is_none()
+    }
+
     /// The window's close button, Alt+F4: with unsaved changes, asks first (the question in
     /// the window, Windows' task dialog when its swap chain is lost); Save without a file
     /// is Save as. While a save of the drawing as it is still runs, the window only hides, and
     /// closes once the file is written; should that fail, it comes back and says so. A save of
     /// an older drawing is waited for first: the question comes after it.
-    fn close_asked(&mut self) {
+    fn close_asked(&mut self, ending: bool) {
         if self.asking() || self.closing || self.close_after_save() || !self.finish_saves() {
             return;
         }
         self.auto.note(self.markup.finish_label(true));
-        if self.markup.doc.is_modified() {
+        if self.markup.doc.is_modified() || (ending && self.unsaved_paste()) {
             self.end_press();
             if self.can_ask_in_window() {
                 self.ask_unsaved();
@@ -5326,7 +5356,7 @@ impl State {
         }
         self.whole = true;
         if saved {
-            self.close_asked();
+            self.close_asked(false);
         }
     }
 
@@ -8237,7 +8267,7 @@ mod tests {
             assert!(e.state.borrow_mut().markup.doc.redo());
             assert!(!e.is_modified(), "the removal is what was written");
             assert!(e.state.borrow_mut().markup.doc.undo());
-            e.state.borrow_mut().close_asked();
+            e.state.borrow_mut().close_asked(false);
             assert!(e.is_open() && e.asking());
         }
         let _ = std::fs::remove_dir_all(dir);
@@ -8450,7 +8480,7 @@ mod tests {
         let close = |e: &Editor| {
             // As a shown window for the calls that hide it; the window itself stays hidden.
             e.state.borrow_mut().show = true;
-            e.state.borrow_mut().close_asked();
+            e.state.borrow_mut().close_asked(false);
             e.state.borrow_mut().show = false;
         };
         let answered = |e: &Editor| {
@@ -8766,7 +8796,7 @@ mod tests {
             redact_step(&mut s, redaction(120.0));
             assert!(s.copy_due);
             s.markup.doc.mark_saved();
-            s.close_asked();
+            s.close_asked(false);
         }
         assert!(!e.is_open());
         let sent = pictures();
@@ -8798,7 +8828,7 @@ mod tests {
             ImageFormat::Png,
             Saving::Background
         ));
-        s.close_asked();
+        s.close_asked(false);
         assert!(s.closing);
         release.send(()).unwrap();
         s.save_running.take().unwrap().join().unwrap();
@@ -8835,7 +8865,7 @@ mod tests {
             s.renderer.simulate_device_lost();
             assert!(s.recover());
             s.fail_flatten = true;
-            s.close_asked();
+            s.close_asked(false);
             let sent = pictures();
             assert_eq!(sent.len(), usize::from(!cancel));
             if !cancel {
@@ -9010,7 +9040,7 @@ mod tests {
             // Saved, so closing asks nothing. Closed straight away: a message would first
             // take the picture should the graphics card be done.
             s.markup.doc.mark_saved();
-            s.close_asked();
+            s.close_asked(false);
             assert!(s.copy_back.is_none());
             assert_eq!(s.renderer.staging_textures(), 0);
         }
