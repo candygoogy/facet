@@ -5,10 +5,10 @@
 //! uninstall-cleanup]`. `home` and `settings` start the windows helper, `facet-ui.exe`, from
 //! this program's folder with the same word, and exit; they need no Core. With no argument
 //! it starts Core, or does nothing if Core runs. While Core runs, a later launch sends `capture`,
-//! `pause`, `resume`, `quit` and `screenclip on|off` over Core's named pipe and exits once
-//! Core has answered; `--uri` (and a launch that finds no pipe, such as one while Core is
-//! still starting) hands its arguments to the running Core through the single-instance
-//! window. `screenclip status` only prints where the "Always use this tool for
+//! `open`, `pause`, `resume`, `quit` and `screenclip on|off` over Core's named pipe and exits
+//! once Core has answered. Only commands allowed by `window_may_carry`, including `--uri`,
+//! may go through the single-instance window instead.
+//! `screenclip status` only prints where the "Always use this tool for
 //! Win+Shift+S" switch stands; `screenclip on|off` prints it once Core has applied it.
 //! `--uri` is what Windows runs for an `ms-screenclip:` link once snip handles them.
 //! `uninstall-cleanup` is what the uninstaller runs first: it ends the running Core and puts
@@ -49,7 +49,8 @@ use snip_win::legacy::{self, FolderMove};
 use snip_win::screenclip::{self, AlwaysStatus};
 use snip_win::{
     Launch, RestartGuard, end_instance, end_programs_at, install_crash_handlers, open_address,
-    print_to_console, relaunch, remove_keyboard_hooks, single_instance, wait_for_instance_free,
+    print_to_console, relaunch, remove_keyboard_hooks, single_instance, try_claim_instance,
+    wait_for_instance_free,
 };
 use tracing::{error, info, info_span, warn};
 use windows::Win32::Foundation::HMODULE;
@@ -171,46 +172,9 @@ fn main() -> ExitCode {
     if command == Command::UninstallCleanup {
         return uninstall_cleanup(&folders, silent_cleanup);
     }
-    if let Some(request) = request_for(&command) {
-        if let Some(code) = send_to_core(&request, &command) {
-            return code;
-        }
-        // Quit, pause, open and the switch go only over the pipe (`window_may_carry`): a Core
-        // still starting gets its pipe a moment after its instance.
-        if !window_may_carry(&command)
-            && let Some(code) = wait_for_pipe(&request, &command, &instance)
-        {
-            return code;
-        }
-    }
-    if restarted {
-        // The copy that crashed started this one and is ending; until it has, the instance
-        // is still its own. Past the wait another copy runs, and this launch goes to it.
-        let _ = wait_for_instance_free(&instance, RESTART_WAIT);
-    }
-    let guard = match single_instance(&instance, &args) {
-        Ok(Launch::Forwarded) => {
-            if let Command::Screenclip(switch) = &command {
-                wait_for_switch(*switch == Switch::On);
-                print_switch();
-            }
-            return ExitCode::SUCCESS;
-        }
-        Ok(Launch::First(guard)) => guard,
-        Err(e) => {
-            // If a plain start raced or could not see the running copy's message window
-            // (for example across desktops or tokens), check whether Core's IPC pipe is
-            // healthy before surfacing a startup error.
-            if command == Command::Start
-                && send_to_core(&Request::Status, &Command::Start) == Some(ExitCode::SUCCESS)
-            {
-                return ExitCode::SUCCESS;
-            }
-            if !restarted {
-                message(&format!("Facet could not start: {e}"));
-            }
-            return ExitCode::FAILURE;
-        }
+    let guard = match launch(&instance, &args, &command, restarted, send_to_core) {
+        Ok(guard) => guard,
+        Err(code) => return code,
     };
     if command == Command::Quit {
         // Nothing runs that could be ended.
@@ -304,6 +268,68 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Only the first copy continues into Core. Later copies exit with the outcome of delivery.
+fn launch(
+    instance: &str,
+    args: &[String],
+    command: &Command,
+    restarted: bool,
+    mut send: impl FnMut(&Request, &Command) -> Option<ExitCode>,
+) -> Result<snip_win::InstanceGuard, ExitCode> {
+    let request = request_for(command);
+    if let Some(request) = &request
+        && let Some(code) = send(request, command)
+    {
+        return Err(code);
+    }
+    if restarted {
+        // The copy that crashed started this one and is ending.
+        let _ = wait_for_instance_free(instance, RESTART_WAIT);
+    }
+    let result = if let Some(request) = &request
+        && !window_may_carry(command)
+    {
+        // A free-instance check would race another cold start. Claim it directly or
+        // keep trying the resolved request while the winner starts its pipe.
+        let end = Instant::now() + Duration::from_millis(u64::from(PIPE_TIMEOUT_MS));
+        loop {
+            match try_claim_instance(instance) {
+                Ok(Some(guard)) => return Ok(guard),
+                Ok(None) => {}
+                Err(e) => break Err(e),
+            }
+            if Instant::now() >= end {
+                print_to_console("Facet did not answer\n");
+                return Err(ExitCode::FAILURE);
+            }
+            std::thread::sleep(PIPE_POLL);
+            if let Some(code) = send(request, command) {
+                return Err(code);
+            }
+        }
+    } else {
+        single_instance(instance, args)
+    };
+    match result {
+        Ok(Launch::Forwarded) => Err(ExitCode::SUCCESS),
+        Ok(Launch::First(guard)) => Ok(guard),
+        Err(e) => {
+            // If a plain start raced or could not see the running copy's message window
+            // (for example across desktops or tokens), check whether Core's IPC pipe is
+            // healthy before surfacing a startup error.
+            if *command == Command::Start
+                && send(&Request::Status, &Command::Start) == Some(ExitCode::SUCCESS)
+            {
+                return Err(ExitCode::SUCCESS);
+            }
+            if !restarted {
+                message(&format!("Facet could not start: {e}"));
+            }
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
 /// Sends a later launch's `request` to the running Core over its pipe, and returns how the
 /// launch ends. `None` when no Core listens there that this launch trusts (none runs, or one
 /// is still starting): the launch then goes on as before, starting Core or handing it the
@@ -355,26 +381,8 @@ fn send_to_core(request: &snip_ipc::Request, command: &Command) -> Option<ExitCo
     }
 }
 
-/// How often [`wait_for_pipe`] asks again.
+/// How often [`launch`] asks a starting Core again.
 const PIPE_POLL: Duration = Duration::from_millis(100);
-
-/// Sends `request` to a Core that holds the instance but does not listen yet (it is
-/// starting), asking again until it answers or [`PIPE_TIMEOUT_MS`] has passed. `None` once
-/// no Core holds the instance: this launch then starts Core, which runs the command itself.
-fn wait_for_pipe(request: &Request, command: &Command, instance: &str) -> Option<ExitCode> {
-    let end = Instant::now() + Duration::from_millis(u64::from(PIPE_TIMEOUT_MS));
-    while !wait_for_instance_free(instance, Duration::ZERO) {
-        if Instant::now() >= end {
-            print_to_console("Facet did not answer\n");
-            return Some(ExitCode::FAILURE);
-        }
-        std::thread::sleep(PIPE_POLL);
-        if let Some(code) = send_to_core(request, command) {
-            return Some(code);
-        }
-    }
-    None
-}
 
 /// `uninstall-cleanup`: ask Core and Settings to quit. Once both exit, close the recording
 /// helper beside this program ([`end_video_helper`]), then put back
@@ -747,19 +755,6 @@ fn log_moves(moves: &[(PathBuf, FolderMove)]) {
     }
 }
 
-/// How long `screenclip on|off` waits for the running Core to apply it.
-const SWITCH_WAIT: Duration = Duration::from_secs(3);
-
-/// Waits, up to [`SWITCH_WAIT`], until snip's `ms-screenclip:` handler is registered (`on`)
-/// or gone.
-fn wait_for_switch(on: bool) {
-    let end = Instant::now() + SWITCH_WAIT;
-    let store = system_store();
-    while screenclip::is_registered(store.as_ref()) != on && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-}
-
 /// Prints where the "Always use this tool for Win+Shift+S" switch stands to the terminal
 /// that ran this launch.
 fn print_switch() {
@@ -900,6 +895,35 @@ mod tests {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
     use super::*;
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::panic)]
+    fn a_losing_cold_open_waits_for_the_pipe_reply_and_never_forwards_the_path() {
+        let instance = format!("open-race-{}", std::process::id());
+        let args = ["open".to_owned(), "probe.png".to_owned()];
+        let command = Command::Open(PathBuf::from(r"D:\fixtures\probe.png"));
+        let Launch::First(winner) = single_instance(&instance, &[]).unwrap() else {
+            panic!("test instance already taken");
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        winner.on_args(move |args| tx.send(args).unwrap());
+        for reply in [ExitCode::FAILURE, ExitCode::SUCCESS] {
+            let mut attempts = 0;
+            let result = launch(&instance, &args, &command, false, |request, _| {
+                assert_eq!(
+                    request,
+                    &Request::OpenPicture {
+                        path: r"D:\fixtures\probe.png".into()
+                    }
+                );
+                attempts += 1;
+                (attempts == 2).then_some(reply)
+            });
+            assert_eq!(result.err(), Some(reply));
+            assert_eq!(attempts, 2);
+            assert!(rx.try_recv().is_err());
+        }
+    }
 
     #[test]
     #[allow(clippy::unwrap_used)]

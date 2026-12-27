@@ -122,7 +122,7 @@ pub use hidden_window::{
     hiding_over,
 };
 pub use instance::{
-    InstanceGuard, Launch, end_instance, forward_to_running, single_instance,
+    InstanceGuard, Launch, end_instance, forward_to_running, single_instance, try_claim_instance,
     wait_for_instance_free,
 };
 pub use journal::{Journal, RegistryStore, Store, TestRegistryStore};

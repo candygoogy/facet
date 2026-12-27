@@ -4920,8 +4920,8 @@ impl App {
             Event::Unlocked => self.set_locked(false),
             Event::Args(args) => match parse_command(&args) {
                 Ok(c) if crate::command::window_may_carry(&c) => self.on_command(c),
-                Ok(c) => warn!(?c, "command line: only taken over the pipe; dropped"),
-                Err(e) => warn!("command line: {e}"),
+                Ok(_) => warn!("command line: only taken over the pipe; dropped"),
+                Err(_) => warn!("command line: invalid arguments; dropped"),
             },
             Event::Tray(command) => self.on_tray(command),
             Event::TrayMenu(command) => {

@@ -149,24 +149,9 @@ pub fn single_instance(name: &str, args: &[String]) -> Result<Launch, WinError> 
     let deadline = Instant::now() + FIND_TIMEOUT;
     loop {
         if let Some(mutex) = try_claim_mutex(names.claim())? {
-            let sign = match &names.private {
-                Some(_) => match try_claim_mutex(&names.legacy) {
-                    Ok(Some(held)) => Some(Sign::new(names.legacy, Some(held))),
-                    // A copy of an older version, which claims only the session name: it
-                    // gets the arguments as before. Anything else holding that name is
-                    // passed over.
-                    _ => {
-                        if let Some(hwnd) = instance_window(&names.class)
-                            && send_to_window(hwnd, &data, size).is_ok()
-                        {
-                            return Ok(Launch::Forwarded);
-                        }
-                        Some(Sign::new(names.legacy, None))
-                    }
-                },
-                None => None,
-            };
-            return InstanceGuard::start(names.class, mutex, sign).map(Launch::First);
+            return names
+                .start(mutex, |hwnd| send_to_window(hwnd, &data, size).is_ok())
+                .map(|guard| guard.map_or(Launch::Forwarded, Launch::First));
         }
         if let Some(hwnd) = instance_window(&names.class) {
             match send_to_window(hwnd, &data, size) {
@@ -187,6 +172,16 @@ pub fn single_instance(name: &str, args: &[String]) -> Result<Launch, WinError> 
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// Claims the instance once, without sending anything to another copy's window.
+/// On `Ok(None)` the caller can retry its request over the pipe.
+pub fn try_claim_instance(name: &str) -> Result<Option<InstanceGuard>, WinError> {
+    let names = Names::of(name);
+    let Some(mutex) = try_claim_mutex(names.claim())? else {
+        return Ok(None);
+    };
+    names.start(mutex, |_| true)
 }
 
 /// The names of one instance.
@@ -231,6 +226,25 @@ impl Names {
     /// The name whose owner is the first copy.
     fn claim(&self) -> &[u16] {
         self.private.as_deref().unwrap_or(&self.legacy)
+    }
+
+    /// With the private name claimed, an older copy can still hold the session name.
+    /// Yield to its window if the caller accepts it. Ignore other holders as usual.
+    fn start(
+        self,
+        mutex: OwnedHandle,
+        yield_to_legacy: impl FnOnce(HWND) -> bool,
+    ) -> Result<Option<InstanceGuard>, WinError> {
+        let sign = if self.private.is_some() {
+            let held = try_claim_mutex(&self.legacy).ok().flatten();
+            if held.is_none() && instance_window(&self.class).is_some_and(yield_to_legacy) {
+                return Ok(None);
+            }
+            Some(Sign::new(self.legacy, held))
+        } else {
+            None
+        };
+        InstanceGuard::start(self.class, mutex, sign).map(Some)
     }
 
     /// Whether a new instance can claim this name. A legacy instance also
