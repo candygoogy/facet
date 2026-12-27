@@ -27,7 +27,7 @@ pub use recognise::recognise_in_bands;
 pub use recognise::{OcrError, error_message, languages, recognise};
 #[cfg(feature = "test-support")]
 pub use thread::calls;
-pub use thread::{Deliver, Done, Job, submit, submit_opaque};
+pub use thread::{Deliver, Done, Job, prepare, submit, submit_opaque};
 pub use tiles::{Tile, merge_tiles, plan_tiles};
 pub use worker::worker_main;
 

@@ -66,26 +66,31 @@ pub(super) fn wanted(owner: Option<&Weak<()>>) -> bool {
     owner.is_none_or(|o| o.strong_count() != 0)
 }
 
+pub(super) fn enabled() -> bool {
+    ENABLED.load(Ordering::Relaxed)
+}
+
+/// No Idle signal until a real scan finishes. An abandoned drag therefore
+/// loses its speculative child after TIMEOUT, even if no scan ever arrives.
+pub(super) fn prepare() {
+    if let Ok(mut slot) = SESSION.try_lock() {
+        *slot = Session::acquire(slot.take(), None);
+    }
+}
+
 /// None selects the existing Windows path, including any failure to spawn,
 /// authenticate, run, or get a complete valid response. Never queue another
 /// picture behind a busy worker (the app already serialises scans).
 pub(super) fn read(b: &Bitmap, interest: Option<&Weak<()>>) -> Option<Recognised> {
     if !model::eligible(b.size)
-        || !ENABLED.load(Ordering::Relaxed)
+        || !enabled()
         || !wanted(interest)
         || !crate::recognise::valid_pixels(b)
     {
         return None;
     }
     let mut slot = SESSION.try_lock().ok()?;
-    if !memory_available() {
-        *slot = None;
-        return None;
-    }
-    let mut session = match slot.take() {
-        Some(s) if s.control.send(Signal::Start(interest.cloned())).is_ok() => s,
-        _ => Session::start(interest.cloned())?,
-    };
+    let mut session = Session::acquire(slot.take(), interest)?;
     wire::send_picture(&mut session.input, b).ok()?;
     let words = wire::receive_words(&mut session.output, b.size).ok()?;
     if session.control.send(Signal::Idle).is_ok() {
@@ -106,6 +111,16 @@ enum Signal {
 }
 
 impl Session {
+    fn acquire(previous: Option<Self>, interest: Option<&Weak<()>>) -> Option<Self> {
+        if !memory_available() {
+            return None;
+        }
+        match previous {
+            Some(s) if s.control.send(Signal::Start(interest.cloned())).is_ok() => Some(s),
+            _ => Self::start(interest.cloned()),
+        }
+    }
+
     fn start(interest: Option<Weak<()>>) -> Option<Self> {
         let exe = std::env::current_exe().ok()?;
         let mut child = Command::new(exe)
