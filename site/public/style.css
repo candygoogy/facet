@@ -20,6 +20,7 @@ body {font:470 16px/1.6 Manrope,"Manrope fallback",Arial,sans-serif;background:v
 button,a {font:inherit;color:inherit;touch-action:manipulation;-webkit-tap-highlight-color:transparent}
 a {text-decoration:none}
 button {background:none;border:0;padding:0;cursor:pointer}
+button,.btn,.source {user-select:none;-webkit-user-select:none}
 svg {width:1.2em;height:1.2em;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;fill:none;flex:none;vertical-align:middle}
 .symbols {position:absolute;width:0;height:0}
 :focus-visible {outline:3px solid var(--blue);outline-offset:5px}
@@ -619,7 +620,7 @@ footer .brand {margin-right:1.3vw;font-size:22px}
 .extract svg {position:absolute;inset:0;width:100%;height:100%;pointer-events:none;mix-blend-mode:multiply}
 .picked {position:absolute;inset:0;pointer-events:none;transition:opacity .14s}
 .picked span {
-  --band:calc(100cqi * 71 / 1080);position:absolute;height:var(--band);border-radius:calc(var(--band) * .3)
+  --band:calc(100cqi * 71 / 1080);position:absolute;height:var(--band);border-radius:min(7px,var(--band) * .25)
 }
 .extract g {stroke:none;fill:#c3e6ff;transition:opacity .14s}
 .extract .lines {fill:#e9f4fc;stroke:#0067c0;stroke-width:3}

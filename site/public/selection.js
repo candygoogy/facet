@@ -53,10 +53,9 @@
       const spacing = parseFloat(style.lineHeight);
       const cell = el.closest('th,td');
       const host = el.closest('header,.stage') || document.body;
-      const inverse = !!el.closest('.btn,.metric [aria-pressed=true]') ||
-        (root.dataset.theme !== 'dark' && !!el.closest('.example .caption'));
-      // Room for the round ends beside the first and last letter.
-      const pad = Math.min(14, Math.max(5, size * .28));
+      const inverse = root.dataset.theme !== 'dark' && !!el.closest('.example .caption');
+      // The same small margin at every size keeps a heading and its text in line.
+      const pad = 5;
       part.setStart(text, from);
       part.setEnd(text, to);
       for (const rect of part.getClientRects()) {
@@ -102,7 +101,7 @@
   // A third click expands out from the selected word. Start the other lines
   // at the point directly above or below it, even on a short final line.
   function expand(mark, line, word) {
-    // Grow the width itself: scaling would squash the round ends.
+    // Grow the width itself: scaling would squash the corners.
     const width = line.right - line.left;
     let start = 0, left = (line.left + line.right) / 2;
     if (word) {
@@ -189,7 +188,7 @@
       mark.style.width = line.right - line.left + 'px';
       const height = line.bottom - line.top;
       mark.style.height = height + 'px';
-      mark.style.borderRadius = height * .3 + 'px';
+      mark.style.borderRadius = Math.min(7, height * .25) + 'px';
       mark.style.translate = line.left + 'px ' + line.top + 'px';
       // Select All paints at once. A drag tracks both edges from its first frame.
       if (reduced.matches || lines.length > 12) continue;

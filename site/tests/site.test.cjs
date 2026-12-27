@@ -1021,7 +1021,7 @@ for (const engine of [chromium, firefox, webkit]) {
         const {x,y,bottom,height} = row.getBoundingClientRect();
         const radius = parseFloat(getComputedStyle(row).borderTopLeftRadius);
         return {x,y:(y-box.y)*520/box.height,bottom:(bottom-box.y)*520/box.height,
-          rounded:Math.abs(radius - height*.3) < .1 && getComputedStyle(row).backgroundImage.startsWith('linear-gradient')};
+          rounded:Math.abs(radius - Math.min(7,height*.25)) < .1};
       }));
       assert.equal(pills.length,5);
       assert.ok(pills.every((p,i) => p.rounded && p.x === pills[0].x && (!i || pills[i-1].bottom < p.y)));
@@ -1067,7 +1067,7 @@ for (const engine of [chromium, firefox, webkit]) {
       await band.evaluate(el => el.getAnimations().forEach(a => a.finish()));
       const box = await band.boundingBox();
       const radius = () => band.evaluate(el => parseFloat(getComputedStyle(el).borderTopLeftRadius));
-      assert.ok(Math.abs(await radius() - box.height*.3) < .1);
+      assert.ok(Math.abs(await radius() - Math.min(7,box.height*.25)) < .1);
       const pad = word.left - box.x;
       assert.ok(pad > 4 && pad < 15 && Math.abs(box.x + box.width - word.right - pad) < 1);
       if (late) {
@@ -1085,7 +1085,7 @@ for (const engine of [chromium, firefox, webkit]) {
       await band.evaluate(el => el.getAnimations().forEach(a => a.finish()));
       const expanded = await band.boundingBox();
       assert.ok(expanded.width > box.width + 100);
-      assert.ok(Math.abs(await radius() - expanded.height*.3) < .1);
+      assert.ok(Math.abs(await radius() - Math.min(7,expanded.height*.25)) < .1);
       await page.evaluate(() => getSelection().removeAllRanges());
       await page.waitForSelector('.selection', {state:'detached'});
     }

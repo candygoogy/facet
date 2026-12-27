@@ -1,24 +1,23 @@
 @media (forced-colors:none) {
   ::selection {background:#9fd5ff;color:#081d41}
-  .btn,.metric [aria-pressed=true] {--selected-text:var(--bg)}
   .example .caption {--selected-text:white}
   .framed :not(input,textarea,select,[contenteditable],[contenteditable] *,dialog *,[data-own-selection],[data-own-selection] *,.player *)::selection {
     background:transparent;color:var(--selected-text,var(--ink))
   }
 }
 
-/* Light the top of each line like the keys on the home page.
+/* One flat, quiet blue, so the words stay the clearest thing in it.
    The printed slip stays light in either theme. */
 body {position:relative}
 .selection {position:absolute;inset:0;overflow:clip;pointer-events:none;user-select:none}
 header .selection {overflow:visible}
 .selection,.picked,[data-theme=dark] .selection .inverse {
-  --tint:linear-gradient(#d6eeff,#b4dcfb);--rim:inset 0 -1.5px 0 #8fc4ef;--blend:multiply
+  --tint:#c6e3fc;--blend:multiply
 }
 [data-theme=dark] .selection,.selection .inverse {
-  --tint:linear-gradient(#125a88,#083a5b);--rim:inset 0 1px 0 #2f86bd;--blend:screen
+  --tint:#0b3c60;--blend:screen
 }
-.selection span,.picked span {background:var(--tint);box-shadow:var(--rim)}
+.selection span,.picked span {background:var(--tint)}
 .selection span,.picked {mix-blend-mode:var(--blend)}
 .selection span {position:absolute;inset:0 auto auto 0;z-index:9}
 .selection.clearing span {opacity:0;transition:opacity 110ms ease-out}
