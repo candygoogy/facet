@@ -141,6 +141,12 @@ pub trait CoreLink: Send + Sync {
     /// Sends `request` and waits for Core's answer.
     fn send(&self, request: Request) -> Result<Reply, IpcError>;
 
+    /// Sends `request` with a custom `timeout_ms` (for slow operations such as decoding a
+    /// large picture file). Defaults to [`CoreLink::send`].
+    fn send_with_timeout(&self, request: Request, _timeout_ms: u32) -> Result<Reply, IpcError> {
+        self.send(request)
+    }
+
     /// True when Core answers, after starting it if it did not.
     fn start_if_needed(&self) -> bool;
 
@@ -206,10 +212,15 @@ impl CoreClient {
     /// gives it: the overlay of a capture asked for here must take the focus, after the
     /// window that asked has closed.
     pub fn send(&self, r: Request) -> Result<Reply, IpcError> {
+        self.send_with_timeout(r, REQUEST_TIMEOUT_MS)
+    }
+
+    /// Sends `r` to Core and waits up to `timeout_ms` for its answer.
+    pub fn send_with_timeout(&self, r: Request, timeout_ms: u32) -> Result<Reply, IpcError> {
         let Some(pipe) = &self.pipe else {
             return Err(IpcError::NoServer);
         };
-        snip_ipc::send_with(pipe, &r, REQUEST_TIMEOUT_MS, allow_front)
+        snip_ipc::send_with(pipe, &r, timeout_ms, allow_front)
     }
 
     /// True when Core answers, after starting it if it did not: `facet.exe` from snip-ui's
@@ -257,6 +268,10 @@ impl CoreLink for CoreClient {
 
     fn send(&self, request: Request) -> Result<Reply, IpcError> {
         CoreClient::send(self, request)
+    }
+
+    fn send_with_timeout(&self, request: Request, timeout_ms: u32) -> Result<Reply, IpcError> {
+        CoreClient::send_with_timeout(self, request, timeout_ms)
     }
 
     fn start_if_needed(&self) -> bool {

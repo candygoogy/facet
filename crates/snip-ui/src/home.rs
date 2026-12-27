@@ -24,6 +24,7 @@
 //! windows is open (New closes the home window). The window starts
 //! Core when it does not answer; if that fails it says so and stays.
 
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,18 +32,23 @@ use std::time::Duration;
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     Anchor, Animation, AnimationExt as _, AnyElement, AnyWindowHandle, App, AppContext as _,
-    BoxShadow, ClickEvent, Context, ElementId, Entity, FocusHandle, FontWeight,
-    InteractiveElement as _, IntoElement, KeystrokeEvent, Modifiers, ParentElement as _, Render,
-    Role, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Task,
-    WeakEntity, Window, div, px,
+    BoxShadow, ClickEvent, Context, DragMoveEvent, ElementId, Entity, ExternalPaths, FocusHandle,
+    FontWeight, InteractiveElement as _, IntoElement, KeystrokeEvent, Modifiers,
+    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Task, WeakEntity, Window, canvas, div, px,
 };
 use snip_geometry::design::keycap;
 use snip_geometry::design::menu;
-use snip_ipc::{Reply, Request};
+use snip_ipc::{IpcError, OpenFailure, Reply, Request};
 use snip_settings::{MenuKeys, ModeName, Online, Settings};
 use tracing::warn;
 
 use crate::client::{CoreLink, SettingsStore, unknown_folder, write_change};
+use crate::open_picture::{
+    DROP_DASH_PERIOD, DROP_HEADLINE, DROP_LINE, DragKind, OPEN_ANOTHER, OPEN_PICTURE,
+    OPEN_PICTURE_TIP, OpenProblem, StageWords, WRONG_DRAG_HEADLINE, WRONG_DRAG_LINE, classify_drag,
+    display_file_name, drop_frame_rect, paint_drop_frame, supported_picture_extension,
+};
 use crate::theme::{RADIUS_CONTROL, TypeRamp as _, palette};
 use crate::updates::{self, DOWNLOAD, Now, Updates};
 use crate::widgets::controls::{
@@ -57,7 +63,8 @@ use crate::widgets::info_bar::{InfoBar, Problem, Severity, settings_not_written}
 use crate::widgets::keycaps::{Keycaps, keys_of};
 use crate::widgets::menu_button::{MenuButton, MenuButtonKind};
 use crate::widgets::motion::{
-    BUSY_AFTER, Transition, clear_pressed, hover_fade, set_hover, track_pressed, transition,
+    BUSY_AFTER, FAST, HOVER_FADE, NORMAL, Transition, clear_pressed, decelerate, glide, hover_fade,
+    set_hover, track_pressed, transition,
 };
 use crate::widgets::progress::ProgressLine;
 use crate::widgets::scene::{SCENE_H, SelectionScene};
@@ -151,6 +158,12 @@ pub const NOT_NOW: &str = "Not now";
 /// The question has been asked once it has been in front of the user this long: from then on
 /// the settings say no, unless they answer.
 pub const QUESTION_SEEN: Duration = Duration::from_secs(3);
+/// How long the "no picture on the clipboard" InfoBar stays before leaving by itself.
+pub const CLIPBOARD_BAR_HOLD: Duration = Duration::from_secs(5);
+/// Timeout (ms) for opening and decoding a large picture file in Core.
+const OPEN_TIMEOUT_MS: u32 = 30_000;
+/// Step interval for the drop frame's marching accent dashes (10-px period = 640 ms).
+const DROP_MARCH_STEP: Duration = Duration::from_millis(64);
 /// The stage's headline.
 pub const HEADLINE: &str = "Capture anything on your screen";
 
@@ -283,6 +296,18 @@ pub const PROBLEM_SELECTOR: &str = "home-problem";
 pub const TRY_AGAIN_SELECTOR: &str = "home-try-again";
 /// See [`NEW_SELECTOR`]: the More menu button.
 pub const MORE_SELECTOR: &str = "home-more";
+/// The Open a picture button left of the Settings gear.
+pub const OPEN_PICTURE_SELECTOR: &str = "home-open-picture";
+/// New's options: the Open a picture row.
+pub const OPEN_PICTURE_ROW_SELECTOR: &str = "home-open-picture-row";
+/// The InfoBar shown when opening a picture failed.
+pub const OPEN_PROBLEM_SELECTOR: &str = "home-open-problem";
+/// The expanding accent drop frame while dragging a picture over Home.
+pub const DROP_FRAME_SELECTOR: &str = "home-drop-frame";
+/// The stage's headline (rest, drop, wrong kind, or slow "Opening …").
+pub const HEADLINE_SELECTOR: &str = "home-headline";
+/// The stage's subtitle / keys line under the headline.
+pub const STAGE_LINE_SELECTOR: &str = "home-stage-line";
 /// The Settings gear at the command bar's right end.
 pub const SETTINGS_SELECTOR: &str = "home-settings";
 /// See [`NEW_SELECTOR`]: the stage's scene.
@@ -355,12 +380,25 @@ pub(crate) fn mode_icon(mode: ModeName) -> &'static [u8] {
 
 /// What the Settings item does.
 type OpenSettings = Rc<dyn Fn(&mut Window, &mut App)>;
+/// Shows Windows' Open dialog over `owner` (0 for none); tests plug in a stand-in.
+type PickFile = Arc<dyn Fn(isize) -> Option<PathBuf> + Send + Sync>;
+
+/// An in-flight picture open waiting on Core.
+#[derive(Debug, Clone)]
+struct Opening {
+    /// Short display name for "Opening <name>…" after 400 ms.
+    name: SharedString,
+    /// True once [`BUSY_AFTER`] (400 ms) has elapsed and Core has not answered yet.
+    shown: bool,
+}
 
 /// The InfoBar over the stage.
 #[derive(Debug, Clone, PartialEq)]
 enum Bar {
     /// Core can't be reached, nor started.
     NotRunning,
+    /// Opening a picture failed (damaged, wrong kind, too large, several files, or empty clipboard).
+    OpenProblem(OpenProblem),
     /// First run isn't done: Core takes no key.
     Setup,
     /// The shortcuts are paused.
@@ -386,6 +424,7 @@ impl Bar {
     fn buttons(&self) -> usize {
         match self {
             Bar::NotRunning | Bar::Setup | Bar::Paused => 0,
+            Bar::OpenProblem(p) => usize::from(p.has_open_another()),
             Bar::NotSaved(_) => 1,
             Bar::Online => 2,
             Bar::Update(now) => match now {
@@ -492,6 +531,28 @@ pub struct Home {
     scene: Entity<SelectionScene>,
     /// How New takes the window out of the picture.
     hide: Arc<dyn Hide>,
+    /// Opens Windows' file dialog (or a test stand-in).
+    pick_file: PickFile,
+    /// True while Windows' Open dialog is showing.
+    dialog_open: bool,
+    /// Active file drag hovering over Home.
+    drag_over: Option<DragKind>,
+    /// True only when a hidden-desktop picture maker locks `drag_over` without an OS drag.
+    drag_preview: bool,
+    /// Marching phase (0..10) of the accent drop frame while dragging a supported picture.
+    drop_phase: u8,
+    /// Timer advancing `drop_phase` while `drag_over == Some(DragKind::Good)`.
+    drop_march: Option<Task<()>>,
+    /// In-flight picture open waiting on Core.
+    opening: Option<Opening>,
+    /// Generation counter for in-flight opens and auto-dismissing bars.
+    open_gen: u64,
+    /// Failure bar from opening a picture (cleared on next open or after 5 s for clipboard).
+    open_problem: Option<OpenProblem>,
+    /// Auto-dismiss timer for [`OpenProblem::NoClipboardPicture`].
+    clipboard_bar_timer: Option<Task<()>>,
+    /// Optional async gate awaited before asking Core to open a picture (tests).
+    open_gate: Option<async_channel::Receiver<()>>,
     /// Whether `Home` renders its own integrated 48-DIP TitleBar (standalone mode);
     /// `MainWindow` sets this to `false` because `MainWindow` hosts the fixed TitleBar above
     /// the drill-in content box.
@@ -521,21 +582,39 @@ impl Home {
                 home.refresh(cx);
             }
         });
-        // Ctrl+N runs New wherever the focus is, even where no element has it (a menu just
-        // closed), as in Snipping Tool: taken before any element sees it.
+        // Ctrl+N, Ctrl+O and Ctrl+V work wherever the focus is in Home (even when a menu
+        // just closed or global shortcuts are paused): taken before any element sees them.
         let this = window.window_handle();
         let me = cx.entity().downgrade();
         let ctrl_n = cx.intercept_keystrokes(move |e: &KeystrokeEvent, window, cx| {
-            if window.window_handle() == this
-                && e.keystroke.key == "n"
-                && e.keystroke.modifiers == Modifiers::control()
-            {
-                let _ = me.update(cx, |home, cx| {
-                    if home.shown {
-                        cx.stop_propagation();
-                        home.capture(window, cx);
+            if window.window_handle() == this && e.keystroke.modifiers == Modifiers::control() {
+                match e.keystroke.key.as_str() {
+                    "n" => {
+                        let _ = me.update(cx, |home, cx| {
+                            if home.shown {
+                                cx.stop_propagation();
+                                home.capture(window, cx);
+                            }
+                        });
                     }
-                });
+                    "o" => {
+                        let _ = me.update(cx, |home, cx| {
+                            if home.shown {
+                                cx.stop_propagation();
+                                home.pick_picture(window, cx);
+                            }
+                        });
+                    }
+                    "v" => {
+                        let _ = me.update(cx, |home, cx| {
+                            if home.shown {
+                                cx.stop_propagation();
+                                home.paste_picture(window, cx);
+                            }
+                        });
+                    }
+                    _ => {}
+                }
             }
         });
         let updates = updates::shared(cx);
@@ -578,6 +657,17 @@ impl Home {
             print_screen: false,
             scene,
             hide: Arc::new(Dwm),
+            pick_file: Arc::new(snip_win::open_picture_dialog),
+            dialog_open: false,
+            drag_over: None,
+            drag_preview: false,
+            drop_phase: 0,
+            drop_march: None,
+            opening: None,
+            open_gen: 0,
+            open_problem: None,
+            clipboard_bar_timer: None,
+            open_gate: None,
             own_title_bar: true,
             _activation: activation,
             _ctrl_n: ctrl_n,
@@ -607,6 +697,61 @@ impl Home {
     pub fn clipboard_with(mut self, has_picture: impl Fn() -> bool + 'static) -> Home {
         self.clipboard = Rc::new(has_picture);
         self
+    }
+
+    /// Opens Windows' file dialog with `picker` instead of the real shell dialog (tests).
+    pub fn pick_file_with(
+        mut self,
+        picker: impl Fn(isize) -> Option<PathBuf> + Send + Sync + 'static,
+    ) -> Home {
+        self.pick_file = Arc::new(picker);
+        self
+    }
+
+    /// Waits on `gate` before sending an open-picture request to Core (tests for the 400 ms
+    /// "Opening …" threshold without blocking GPUI's single-threaded test executor).
+    pub fn open_wait_with(mut self, gate: async_channel::Receiver<()>) -> Home {
+        self.open_gate = Some(gate);
+        self
+    }
+
+    /// Drives the drag-over state directly for hidden-desktop visual captures.
+    pub fn set_drag_preview(&mut self, kind: Option<DragKind>, cx: &mut Context<Self>) {
+        self.drag_preview = kind.is_some();
+        self.set_drag_over(kind, cx);
+    }
+
+    /// Shows an [`OpenProblem`] bar directly (or clears it) for hidden-desktop visual captures.
+    pub fn set_open_problem_preview(
+        &mut self,
+        problem: Option<OpenProblem>,
+        cx: &mut Context<Self>,
+    ) {
+        self.change(|home| home.open_problem = problem, cx);
+    }
+
+    /// Shows the slow "Opening <name>…" stage state directly for hidden-desktop visual captures.
+    pub fn set_opening_preview(&mut self, name: Option<SharedString>, cx: &mut Context<Self>) {
+        self.opening = name.map(|n| Opening {
+            name: crate::open_picture::short_file_name(&n).into(),
+            shown: true,
+        });
+        cx.notify();
+    }
+
+    /// Current open-picture problem bar, if any (for tests).
+    pub fn open_problem(&self) -> Option<&OpenProblem> {
+        self.open_problem.as_ref()
+    }
+
+    /// Current drag-over classification, if any (for tests).
+    pub fn drag_over(&self) -> Option<DragKind> {
+        self.drag_over
+    }
+
+    /// Whether the slow "Opening …" stage line is visible (for tests).
+    pub fn showing_opening(&self) -> bool {
+        self.opening.as_ref().is_some_and(|o| o.shown)
     }
 
     /// Whether the settings leave the question open.
@@ -847,6 +992,9 @@ impl Home {
         if self.down {
             return Some(Bar::NotRunning);
         }
+        if let Some(problem) = &self.open_problem {
+            return Some(Bar::OpenProblem(problem.clone()));
+        }
         if self.setup_done == Some(false) {
             return Some(Bar::Setup);
         }
@@ -982,6 +1130,221 @@ impl Home {
     /// Text extractor.
     fn extract_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.leave(Request::TextExtractor, Via::Options, window, cx);
+    }
+
+    /// Opens Windows' file dialog (button left of gear, New's menu row, Ctrl+O, or "Open another").
+    fn pick_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog_open || self.leaving {
+            return;
+        }
+        self.dialog_open = true;
+        let owner = crate::app::hwnd(window).unwrap_or(0);
+        let picker = Arc::clone(&self.pick_file);
+        cx.spawn_in(window, async move |home, cx| {
+            let chosen = cx
+                .background_executor()
+                .spawn(async move { (picker)(owner) })
+                .await;
+            let _ = home.update_in(cx, |home, window, cx| {
+                home.dialog_open = false;
+                if let Some(path) = chosen {
+                    home.open_path(path, window, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Updates the drag-over state when OS files move over Home.
+    fn on_drag_kind(&mut self, kind: DragKind, cx: &mut Context<Self>) {
+        if !self.shown {
+            return;
+        }
+        self.set_drag_over(Some(kind), cx);
+    }
+
+    /// Handles OS files dropped onto Home.
+    fn on_drop_paths(
+        &mut self,
+        paths: &ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.drag_preview = false;
+        self.set_drag_over(None, cx);
+        if !self.shown || self.leaving {
+            return;
+        }
+        let list = paths.paths();
+        if list.is_empty() {
+            return;
+        }
+        if list.len() > 1 {
+            self.clipboard_bar_timer = None;
+            self.change(|home| home.open_problem = Some(OpenProblem::ManyFiles), cx);
+            return;
+        }
+        self.open_path(list[0].clone(), window, cx);
+    }
+
+    /// Sets `drag_over`, keeping the scene's marks and the accent drop frame's march in sync.
+    fn set_drag_over(&mut self, kind: Option<DragKind>, cx: &mut Context<Self>) {
+        if self.drag_over == kind {
+            return;
+        }
+        self.drag_over = kind;
+        let dragging = kind.is_some();
+        self.scene
+            .update(cx, |sc, cx| sc.set_dragging(dragging, cx));
+        if kind == Some(DragKind::Good) && !cx.reduce_motion() {
+            if self.drop_march.is_none() {
+                self.drop_march = Some(cx.spawn(async move |home, cx| {
+                    loop {
+                        cx.background_executor().timer(DROP_MARCH_STEP).await;
+                        let keep = home.update(cx, |home, cx| {
+                            if home.drag_over == Some(DragKind::Good) && !cx.reduce_motion() {
+                                home.drop_phase = (home.drop_phase + 1) % DROP_DASH_PERIOD;
+                                cx.notify();
+                                true
+                            } else {
+                                home.drop_march = None;
+                                false
+                            }
+                        });
+                        if !matches!(keep, Ok(true)) {
+                            break;
+                        }
+                    }
+                }));
+            }
+        } else {
+            self.drop_march = None;
+        }
+        cx.notify();
+    }
+
+    /// Opens `path` in Core's editor. Home stays open until Core confirms the editor opened,
+    /// shows "Opening <name>…" only past 400 ms, and shows the matching InfoBar on failure.
+    pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leaving {
+            return;
+        }
+        let name = display_file_name(&path);
+        if !supported_picture_extension(&path) || path.is_dir() {
+            self.clipboard_bar_timer = None;
+            self.change(
+                |home| home.open_problem = Some(OpenProblem::UnsupportedKind(name)),
+                cx,
+            );
+            return;
+        }
+        let path_str = path.to_string_lossy().into_owned();
+        self.send_open(name, Request::OpenPicture { path: path_str }, window, cx);
+    }
+
+    /// Ctrl + V in Home: asks Core to open the picture on the clipboard in the editor.
+    fn paste_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.leaving {
+            return;
+        }
+        self.send_open(
+            SharedString::new_static("picture"),
+            Request::OpenClipboard,
+            window,
+            cx,
+        );
+    }
+
+    /// Common path for opening a picture file or clipboard picture through Core.
+    fn send_open(
+        &mut self,
+        name: SharedString,
+        request: Request,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_gen = self.open_gen.wrapping_add(1);
+        let seq = self.open_gen;
+        self.clipboard_bar_timer = None;
+        self.change(
+            |home| {
+                home.open_problem = None;
+                home.opening = Some(Opening {
+                    name: name.clone(),
+                    shown: false,
+                });
+            },
+            cx,
+        );
+        // Only show "Opening <name>…" if Core hasn't answered within 400 ms.
+        cx.spawn(async move |home, cx| {
+            cx.background_executor().timer(BUSY_AFTER).await;
+            let _ = home.update(cx, |home, cx| {
+                if home.open_gen == seq
+                    && let Some(opening) = home.opening.as_mut()
+                {
+                    opening.shown = true;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+
+        let core = Arc::clone(&self.core);
+        let gate = self.open_gate.clone();
+        cx.spawn_in(window, async move |home, cx| {
+            if let Some(gate) = gate {
+                let _ = gate.recv().await;
+            }
+            let reply = cx
+                .background_executor()
+                .spawn(async move {
+                    if !core.start_if_needed() {
+                        return Err(IpcError::NoServer);
+                    }
+                    core.send_with_timeout(request, OPEN_TIMEOUT_MS)
+                })
+                .await;
+            let _ = home.update_in(cx, |home, window, cx| {
+                if home.open_gen != seq {
+                    return;
+                }
+                home.opening = None;
+                match reply {
+                    Ok(Reply::Ok) => {
+                        window.remove_window();
+                    }
+                    Ok(Reply::OpenFailed { error }) => {
+                        let problem = OpenProblem::from_failure(name, error.clone());
+                        home.change(|h| h.open_problem = Some(problem), cx);
+                        if error == OpenFailure::NoClipboardPicture {
+                            home.clipboard_bar_timer = Some(cx.spawn(async move |home, cx| {
+                                cx.background_executor().timer(CLIPBOARD_BAR_HOLD).await;
+                                let _ = home.update(cx, |home, cx| {
+                                    if home.open_gen == seq
+                                        && home.open_problem
+                                            == Some(OpenProblem::NoClipboardPicture)
+                                    {
+                                        home.change(|h| h.open_problem = None, cx);
+                                    }
+                                });
+                            }));
+                        }
+                    }
+                    Err(IpcError::NoServer) => {
+                        home.change(|h| h.down = true, cx);
+                    }
+                    Ok(Reply::Refused { reason }) => {
+                        warn!("home: Core refused open picture: {reason}");
+                        home.change(|h| h.open_problem = Some(OpenProblem::Broken(name)), cx);
+                    }
+                    Ok(_) | Err(_) => {
+                        home.change(|h| h.open_problem = Some(OpenProblem::Broken(name)), cx);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     /// Pin from clipboard: sent to Core (started if need be); the window stays, and the pin
@@ -1142,6 +1505,7 @@ impl Home {
         });
         let new = self.new_button(window, cx);
         let delay = self.delay_combo(cx);
+        let open_btn = self.open_button(cx);
         let gear = self.settings_button(cx);
         let fallback_more = (!NATIVE_CAPTION).then(|| self.more_button(false, cx));
         div()
@@ -1151,22 +1515,55 @@ impl Home {
             .h(px(BAR_H))
             .px(px(16.0))
             .items_center()
+            .justify_between()
             .gap(px(8.0))
             .debug_selector(|| COMMAND_BAR_SELECTOR.into())
-            .child(new)
             .child(
                 div()
+                    .flex()
                     .flex_none()
-                    .w(px(1.0))
-                    .h(px(18.0))
-                    .mx(px(2.0))
-                    .bg(palette(cx).divider),
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(new)
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(1.0))
+                            .h(px(18.0))
+                            .mx(px(2.0))
+                            .bg(palette(cx).divider),
+                    )
+                    .child(div().debug_selector(|| MODE_SELECTOR.into()).child(modes)),
             )
-            .child(div().debug_selector(|| MODE_SELECTOR.into()).child(modes))
-            .child(div().flex_1())
-            .child(delay)
-            .child(gear)
-            .when_some(fallback_more, |this, more| this.child(more))
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(delay)
+                    .child(open_btn)
+                    .child(gear)
+                    .when_some(fallback_more, |this, more| this.child(more)),
+            )
+            .into_any_element()
+    }
+
+    /// Subtle 32x32 "Open a picture" button left of the Settings gear (choice 5A).
+    fn open_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("home-open-tip")
+            .flex_none()
+            .tooltip(tip(OPEN_PICTURE_TIP))
+            .tooltip_show_delay(tip_delay_in(cx))
+            .child(
+                PushButton::new(OPEN_PICTURE_SELECTOR)
+                    .kind(ButtonKind::Subtle)
+                    .icon(glyph::FOLDER_OPEN)
+                    .accessible_label(OPEN_PICTURE)
+                    .test_selector(OPEN_PICTURE_SELECTOR)
+                    .on_click(cx.listener(|home, _, window, cx| home.pick_picture(window, cx))),
+            )
             .into_any_element()
     }
 
@@ -1395,6 +1792,22 @@ impl Home {
             .into_any_element()
     }
 
+    /// The stage words shown right now (rest, dragging, wrong kind, or slow "Opening …").
+    fn stage_words(&self) -> StageWords {
+        if let Some(kind) = self.drag_over {
+            return match kind {
+                DragKind::Good => StageWords::Drop,
+                DragKind::Wrong => StageWords::WrongKind,
+            };
+        }
+        if let Some(opening) = &self.opening
+            && opening.shown
+        {
+            return StageWords::Opening(opening.name.clone());
+        }
+        StageWords::Rest
+    }
+
     /// The stage: the scene, the headline and the keys, centred; while an InfoBar shows over
     /// its top, the block moves to 12 below it (250 ms), so the bar never touches the scene.
     fn stage(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -1404,52 +1817,96 @@ impl Home {
         let keys_alpha = transition(
             "home-keys-dim",
             if paused { keycap::PAUSED } else { 1.0 },
-            Transition::new(FADE_IN).easing(crate::widgets::motion::decelerate()),
+            Transition::new(FADE_IN).easing(decelerate()),
             window,
             cx,
         );
-        // One row, two scopes: the global keys ("anywhere"), which dim while paused, then past
-        // a divider New's Ctrl+N ("in this window"), which still works then, so stays full.
-        let row = || div().flex().items_center().gap(px(10.0));
-        let mut global = row().opacity(keys_alpha);
-        if let Some(key) = &self.key {
-            let key_for_sel = key.clone();
-            global = global.child(
-                div()
-                    .debug_selector(move || keys_selector(&key_for_sel))
-                    .child(Keycaps::new(keys_of(key))),
-            );
-        }
-        if self.print_screen {
-            if self.key.is_some() {
-                global = global.child("or");
+        // Scene dims to 38 % while dragging a file over Home (167 ms, decelerate).
+        let scene_alpha = transition(
+            "home-scene-drag",
+            if self.drag_over.is_some() {
+                0.38_f32
+            } else {
+                1.0
+            },
+            Transition::new(FAST).easing(decelerate()),
+            window,
+            cx,
+        );
+        // Drop frame expands from the scene's selection to 13 DIP inside the sheet (250 ms, glide)
+        // and fades in/out over 83 ms linear, reversing smoothly from wherever it got to.
+        let good_drag = self.drag_over == Some(DragKind::Good);
+        let drop_expand = transition(
+            "home-drop-expand",
+            if good_drag { 1.0_f32 } else { 0.0 },
+            glide(NORMAL),
+            window,
+            cx,
+        );
+        let drop_alpha = transition(
+            "home-drop-alpha",
+            if good_drag { 1.0_f32 } else { 0.0 },
+            Transition::new(HOVER_FADE),
+            window,
+            cx,
+        );
+
+        let rest_keys = || {
+            let row = || div().flex().items_center().gap(px(10.0));
+            let mut global = row().opacity(keys_alpha);
+            if let Some(key) = &self.key {
+                let key_for_sel = key.clone();
+                global = global.child(
+                    div()
+                        .debug_selector(move || keys_selector(&key_for_sel))
+                        .child(Keycaps::new(keys_of(key))),
+                );
             }
-            global = global.child(
-                div()
-                    .debug_selector(|| keys_selector("PrtScn"))
-                    .child(Keycaps::new(vec![SharedString::new_static("PrtScn")])),
-            );
+            if self.print_screen {
+                if self.key.is_some() {
+                    global = global.child("or");
+                }
+                global = global.child(
+                    div()
+                        .debug_selector(|| keys_selector("PrtScn"))
+                        .child(Keycaps::new(vec![SharedString::new_static("PrtScn")])),
+                );
+            }
+            let any_global = self.key.is_some() || self.print_screen;
+            div()
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(14.0))
+                .h(px(26.0))
+                .type_caption()
+                .text_color(p.text_secondary)
+                .when(any_global, |this| {
+                    this.child(global.child(KEYS_ANYWHERE))
+                        .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(p.divider))
+                })
+                .child(
+                    row()
+                        .debug_selector(|| NEW_KEY_SELECTOR.into())
+                        .child(Keycaps::new(keys_of(NEW_KEY)))
+                        .child(KEYS_HERE),
+                )
+        };
+
+        let words_now = self.stage_words();
+        let words_state = window.use_keyed_state("home-stage-words", cx, |_, _| StageWordsStep {
+            current: words_now.clone(),
+            before: None,
+            turns: 0,
+        });
+        if words_state.read(cx).current != words_now {
+            let reduced = cx.reduce_motion();
+            words_state.update(cx, |s, _| s.follow(words_now.clone(), reduced));
         }
-        let any_global = self.key.is_some() || self.print_screen;
-        let keys = div()
-            .flex()
-            .items_center()
-            .justify_center()
-            .gap(px(14.0))
-            .mt(px(12.0))
-            .h(px(26.0))
-            .type_caption()
-            .text_color(p.text_secondary)
-            .when(any_global, |this| {
-                this.child(global.child(KEYS_ANYWHERE))
-                    .child(div().flex_none().w(px(1.0)).h(px(16.0)).bg(p.divider))
-            })
-            .child(
-                row()
-                    .debug_selector(|| NEW_KEY_SELECTOR.into())
-                    .child(Keycaps::new(keys_of(NEW_KEY)))
-                    .child(KEYS_HERE),
-            );
+        let words_step = words_state.read(cx).clone();
+        let headline_el = stage_headline(&words_step, &p);
+        let keys_el = stage_line(&words_step, rest_keys, &p);
+
         let secs = self.delay_seconds();
         let bar = self.bar(window, cx);
         // Centred in the stage as tall as the window makes it (the window can be resized);
@@ -1463,15 +1920,19 @@ impl Home {
             } else {
                 0.0
             },
-            Transition::new(crate::widgets::motion::NORMAL).easing(crate::widgets::motion::open()),
+            Transition::new(NORMAL).easing(crate::widgets::motion::open()),
             window,
             cx,
         );
         let top = centred + (BLOCK_TOP_UNDER_BAR - centred) * under;
         let countdown = transition(
             "home-countdown",
-            if secs > 0 { 1.0_f32 } else { 0.0 },
-            Transition::new(FADE_IN).easing(crate::widgets::motion::decelerate()),
+            if secs > 0 && words_now == StageWords::Rest {
+                1.0_f32
+            } else {
+                0.0
+            },
+            Transition::new(FADE_IN).easing(decelerate()),
             window,
             cx,
         );
@@ -1490,6 +1951,35 @@ impl Home {
             step.update(cx, |step, _| step.follow(secs));
         }
         let step = *step.read(cx);
+        let drop_phase = self.drop_phase;
+        let drop_layer = (drop_alpha > 0.001).then(|| {
+            div()
+                .absolute()
+                .inset_0()
+                .debug_selector(|| DROP_FRAME_SELECTOR.into())
+                .child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, (), window, _| {
+                            let rect = drop_frame_rect(
+                                f32::from(bounds.size.width),
+                                f32::from(bounds.size.height),
+                                top,
+                                drop_expand,
+                            );
+                            paint_drop_frame(
+                                bounds.origin,
+                                rect,
+                                drop_phase,
+                                drop_alpha,
+                                &p,
+                                window,
+                            );
+                        },
+                    )
+                    .size_full(),
+                )
+        });
         div()
             .relative()
             .flex()
@@ -1502,16 +1992,11 @@ impl Home {
             .child(
                 div()
                     .debug_selector(|| SCENE_SELECTOR.into())
+                    .when(scene_alpha < 1.0, |this| this.opacity(scene_alpha))
                     .child(self.scene.clone()),
             )
-            .child(
-                div()
-                    .mt(px(20.0))
-                    .type_subtitle()
-                    .text_color(p.text)
-                    .child(HEADLINE),
-            )
-            .child(keys)
+            .child(headline_el)
+            .child(keys_el)
             .child(
                 div()
                     .mt(px(10.0))
@@ -1525,6 +2010,7 @@ impl Home {
                         this.child(countdown_line(secs, step))
                     }),
             )
+            .when_some(drop_layer, |this, layer| this.child(layer))
             .when_some(bar, |this, bar| {
                 this.child(
                     div()
@@ -1672,9 +2158,26 @@ impl Home {
                             .action(resume),
                     )
             }
+            Bar::OpenProblem(problem) => {
+                let title = problem.title();
+                let line = problem.message();
+                let mut bar = InfoBar::new(problem.severity(), div().tnum().child(line.clone()))
+                    .title(title.clone());
+                if problem.has_open_another() {
+                    bar = bar.action(self.bar_button(
+                        0,
+                        OPEN_ANOTHER,
+                        showing,
+                        cx,
+                        |home, window, cx| home.pick_picture(window, cx),
+                    ));
+                }
+                told(showing, OPEN_PROBLEM_SELECTOR, &title, &line).child(bar)
+            }
             Bar::NotSaved(problem) => {
-                let again =
-                    self.bar_button(0, TRY_AGAIN, showing, cx, |home, cx| home.save_again(cx));
+                let again = self.bar_button(0, TRY_AGAIN, showing, cx, |home, _, cx| {
+                    home.save_again(cx);
+                });
                 div()
                     .when(showing, |this| {
                         this.debug_selector(|| NOT_SAVED_SELECTOR.into())
@@ -1686,9 +2189,12 @@ impl Home {
                     )
             }
             Bar::Online => {
-                let yes = self.bar_button(0, ALLOW, showing, cx, |home, cx| home.answer(true, cx));
-                let no =
-                    self.bar_button(1, NO_THANKS, showing, cx, |home, cx| home.answer(false, cx));
+                let yes = self.bar_button(0, ALLOW, showing, cx, |home, _, cx| {
+                    home.answer(true, cx);
+                });
+                let no = self.bar_button(1, NO_THANKS, showing, cx, |home, _, cx| {
+                    home.answer(false, cx);
+                });
                 told(showing, ONLINE_SELECTOR, ONLINE_TITLE, ONLINE_MESSAGE).child(
                     InfoBar::new(Severity::Info, ONLINE_MESSAGE)
                         .title(ONLINE_TITLE)
@@ -1737,12 +2243,12 @@ impl Home {
             _ => None,
         };
         if let Some((label, act)) = action {
-            bar = bar.action(self.bar_button(0, label, showing, cx, move |home, cx| {
+            bar = bar.action(self.bar_button(0, label, showing, cx, move |home, _, cx| {
                 home.updates.update(cx, act);
             }));
         }
         if let Now::Available { .. } | Now::Ready { .. } = now {
-            bar = bar.action(self.bar_button(1, NOT_NOW, showing, cx, |home, cx| {
+            bar = bar.action(self.bar_button(1, NOT_NOW, showing, cx, |home, _, cx| {
                 home.not_now(cx);
             }));
         }
@@ -1756,7 +2262,7 @@ impl Home {
         label: &'static str,
         showing: bool,
         cx: &mut Context<Self>,
-        act: impl Fn(&mut Home, &mut Context<Home>) + 'static,
+        act: impl Fn(&mut Home, &mut Window, &mut Context<Home>) + 'static,
     ) -> PushButton {
         let (id, selector) = match ix {
             0 => ("bar-first", BAR_FIRST_SELECTOR),
@@ -1765,10 +2271,10 @@ impl Home {
         let button = PushButton::new(id)
             .label(label)
             .kind(ButtonKind::Standard)
-            .on_click(cx.listener(move |home, e: &ClickEvent, _, cx| {
+            .on_click(cx.listener(move |home, e: &ClickEvent, window, cx| {
                 // The second click of a double click is for the button that was there first.
                 if e.click_count() <= 1 {
-                    act(home, cx);
+                    act(home, window, cx);
                 }
             }));
         match self.bar_focus.get(ix) {
@@ -1793,6 +2299,143 @@ pub(crate) fn setup_bar(id: &'static str, selector: Option<&'static str>) -> Inf
     InfoBar::new(Severity::Caution, SETUP_MESSAGE)
         .title(SETUP_TITLE)
         .action(finish)
+}
+
+/// Tracks the previous stage headline/subtitle so transitions cross-fade over 83 ms in place.
+#[derive(Clone)]
+struct StageWordsStep {
+    current: StageWords,
+    before: Option<StageWords>,
+    turns: usize,
+}
+
+impl StageWordsStep {
+    fn follow(&mut self, next: StageWords, reduced: bool) {
+        if self.current != next {
+            self.before = (!reduced).then(|| std::mem::replace(&mut self.current, next.clone()));
+            self.current = next;
+            if !reduced {
+                self.turns = self.turns.wrapping_add(1);
+            }
+        }
+    }
+}
+
+fn headline_text(words: &StageWords) -> SharedString {
+    match words {
+        StageWords::Rest => SharedString::new_static(HEADLINE),
+        StageWords::Drop => SharedString::new_static(DROP_HEADLINE),
+        StageWords::WrongKind => SharedString::new_static(WRONG_DRAG_HEADLINE),
+        StageWords::Opening(name) => format!("Opening {name}\u{2026}").into(),
+    }
+}
+
+fn stage_headline(step: &StageWordsStep, p: &crate::theme::Palette) -> AnyElement {
+    let text = headline_text(&step.current);
+    let base = div()
+        .relative()
+        .mt(px(20.0))
+        .h(px(28.0))
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .type_subtitle()
+        .text_color(p.text)
+        .debug_selector(|| HEADLINE_SELECTOR.into());
+    if step.turns == 0 {
+        return base.child(text).into_any_element();
+    }
+    let ease = crate::widgets::motion::decelerate_at;
+    base.child(div().whitespace_nowrap().child(text).with_animation(
+        ("home-head-in", step.turns),
+        Animation::new(HOVER_FADE).with_easing(ease),
+        |this, t| this.opacity(t),
+    ))
+    .when_some(step.before.as_ref(), |this, prev| {
+        this.child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .whitespace_nowrap()
+                .child(headline_text(prev))
+                .with_animation(
+                    ("home-head-out", step.turns),
+                    Animation::new(HOVER_FADE).with_easing(ease),
+                    |this, t| this.opacity(1.0 - t),
+                ),
+        )
+    })
+    .into_any_element()
+}
+
+fn stage_line(
+    step: &StageWordsStep,
+    rest_keys: impl Fn() -> gpui::Div,
+    p: &crate::theme::Palette,
+) -> AnyElement {
+    let line_for = |words: &StageWords| -> gpui::Div {
+        match words {
+            StageWords::Rest => rest_keys(),
+            StageWords::Drop => div()
+                .h(px(26.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .type_caption()
+                .text_color(p.text_secondary)
+                .whitespace_nowrap()
+                .child(DROP_LINE),
+            StageWords::WrongKind => div()
+                .h(px(26.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .type_caption()
+                .text_color(p.text_secondary)
+                .whitespace_nowrap()
+                .child(WRONG_DRAG_LINE),
+            StageWords::Opening(_) => div().h(px(26.0)),
+        }
+    };
+    let base = div()
+        .relative()
+        .mt(px(12.0))
+        .h(px(26.0))
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .debug_selector(|| STAGE_LINE_SELECTOR.into());
+    if step.turns == 0 {
+        return base.child(line_for(&step.current)).into_any_element();
+    }
+    let ease = crate::widgets::motion::decelerate_at;
+    base.child(line_for(&step.current).with_animation(
+        ("home-line-in", step.turns),
+        Animation::new(HOVER_FADE).with_easing(ease),
+        |this, t| this.opacity(t),
+    ))
+    .when_some(step.before.as_ref(), |this, prev| {
+        this.child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(line_for(prev))
+                .with_animation(
+                    ("home-line-out", step.turns),
+                    Animation::new(HOVER_FADE).with_easing(ease),
+                    |this, t| this.opacity(1.0 - t),
+                ),
+        )
+    })
+    .into_any_element()
 }
 
 /// The countdown line's last changes: the delay it shows, and the one before, for a
@@ -1956,11 +2599,28 @@ fn new_options_entries(home: &WeakEntity<Home>, offer: &Offer) -> Vec<MenuEntry>
                 }),
         ));
     }
+    entries.push(MenuEntry::Separator);
+    let home = home.clone();
+    entries.push(MenuEntry::Item(
+        MenuItem::new(OPEN_PICTURE)
+            .glyph(glyph::FOLDER_OPEN)
+            // In-window shortcut (like Ctrl+N): still works while global shortcuts are paused.
+            .keys(keys_of("Ctrl+O"), false)
+            .test_selector(OPEN_PICTURE_ROW_SELECTOR)
+            .on_select(move |window, cx| {
+                let _ = home.update(cx, |h, cx| h.pick_picture(window, cx));
+            }),
+    ));
     entries
 }
 
 impl Render for Home {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.drag_preview && !cx.has_active_drag() && self.drag_over.is_some() {
+            self.drag_over = None;
+            self.drop_march = None;
+            self.scene.update(cx, |sc, cx| sc.set_dragging(false, cx));
+        }
         let p = palette(cx);
         self.keep_focus(window, cx);
         let command_bar = self.command_bar(window, cx);
@@ -1991,6 +2651,15 @@ impl Render for Home {
             .flex()
             .flex_col()
             .size_full()
+            .on_drag_move::<ExternalPaths>(cx.listener(
+                |home, e: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    let kind = classify_drag(e.drag(cx).paths());
+                    home.on_drag_kind(kind, cx);
+                },
+            ))
+            .on_drop::<ExternalPaths>(cx.listener(|home, paths: &ExternalPaths, window, cx| {
+                home.on_drop_paths(paths, window, cx);
+            }))
             .when(p.high_contrast, |this| this.bg(p.layer))
             .text_color(p.text)
             .when_some(title_bar, |this, bar| this.child(bar))
