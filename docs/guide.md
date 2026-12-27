@@ -1,6 +1,6 @@
 # Facet user guide
 
-The details behind the [README](../README.md), for Facet 0.6.1.
+The details behind the [README](../README.md), for Facet 0.7.0.
 
 ## The capture screen
 
@@ -10,7 +10,7 @@ Because the picture is frozen at the key press, you can also select inside the S
 
 ### Rectangle
 
-- **Click what is lit.** The window or the part of it under the pointer lights up: a panel, a sidebar, a button, a card on a web page. Click to take it. Scroll to pick a larger or smaller part; a small label names the part and gives its size.
+- **Click what is lit.** Point at a window, a button, a picture in an article or a row in a table. Click to take the part that lights up. Scroll to pick a larger or smaller part. For example, you can step from a picture to the column around it. A small label names the part and gives its size.
 - **Use it without clicking.** With a part lit, Ctrl+C copies it, Ctrl+S saves it and Ctrl+T pins it. Space lights the part under the pointer when nothing is lit, and turns the lighting off or on again after that.
 - **Or drag your own.** The rectangle has handles on its edges and corners, and a label with its size.
 - **Place it to the pixel.** Hold Ctrl while you select for a magnifier on the pixel under the corner you are placing. Ctrl+scroll switches between ×4, ×6 and ×10. The arrow keys move the pointer one pixel at a time, or ten with Shift.
@@ -74,6 +74,16 @@ With words selected, Ctrl+C copies those words. Otherwise it copies the picture,
 
 Click the notification to open the capture in an editor window. It has the same tools, plus crop, zoom and a colour picker that copies a pixel's colour as HEX or RGB. While **Automatically copy changes** is on, each finished edit goes to the clipboard. The "…" menu can pin the picture, open your Screenshots folder and open Settings.
 
+### Open a picture
+
+Open Facet from the Start menu. In its main window you can:
+
+- Click **Open a picture** next to the gear, press Ctrl+O or choose **Open a picture** from the menu beside **New**.
+- Drop one picture file onto the window.
+- Press Ctrl+V to paste a picture or a single picture file copied in File Explorer.
+
+Facet opens PNG, JPG, BMP and WebP files. WebP needs Windows' WebP Image Extension. The picture opens in a new editor window. Press Ctrl+S and choose a new name to save a copy.
+
 ## Colour picker
 
 Win+Shift+C opens the colour picker. Click a pixel to copy its colour as HEX or RGB and close. Shift+click copies and keeps picking. It is also under **More tools** on the capture bar.
@@ -98,14 +108,16 @@ Pins are captured like any other window, and they go when Facet quits.
 
 ## Text recognition
 
-Facet uses the recogniser built into Windows, in the languages installed there.
+Facet reads Latin script, Chinese and Japanese on your PC. For other scripts, including Greek and Cyrillic, it can use the text recognition languages installed in Windows. Windows also takes over for very large pictures, dense pages and some hard-to-read text. If a whole page gives poor results, try selecting just the lines you need.
+
+The languages listed under Settings > Text recognition are the ones Windows has installed. **Open Windows settings** takes you to the language settings. Neither reader needs an internet connection.
 
 **Text extractor.** Press Win+Shift+T, or click **Text extractor** on the capture bar, and drag a rectangle over some text. The words in it stay highlighted. Drag over the ones you want and press Ctrl+C, or right-click them and choose **Copy text**. **Copy all text** takes everything. Two switches on its bar, which Facet remembers:
 
 - **Automatically copy text** sends the text straight to the clipboard when you release the mouse.
 - **Remove line breaks** joins the lines into one.
 
-**Scan text.** On a capture, this button lets you select words and copy them, and open or copy what a QR code holds. **Quick redact** covers every email address or every phone number.
+**Scan text.** On a capture or a picture you opened, this button lets you select words and copy them, and open or copy what a QR code holds. **Quick redact** covers the email addresses or phone numbers it finds. Check the picture before sharing it. A misread letter or digit can leave an address or number visible.
 
 ## Screen recording
 
@@ -144,11 +156,24 @@ If setup was cut short, Facet's window and Settings say so and offer **Finish se
 
 Each of Facet's keys has its own switch under Settings > Shortcuts, and you can change the Win+Shift ones. You can also add an extra shortcut for screenshots and one for recordings. **PrtScn takes the whole screen at once** makes that key skip the capture screen.
 
-Turning off **Shortcuts** in the "…" menu pauses all of Facet's keys until you turn it on again, even across a restart.
+Turning off **Shortcuts** in the "…" menu pauses Facet's global shortcuts until you turn it on again, even across a restart. Ctrl+O and Ctrl+V still work in Facet's main window.
 
 ### Keys over administrator windows
 
 Facet doesn't run as administrator, so Windows doesn't pass it keys pressed over a window that does. To have Win+Shift+S open Facet there too, turn on **Always use this tool for Win + Shift + S** under Settings > Shortcuts, then pick Facet in Windows' Default apps.
+
+## Updating Facet
+
+Facet starts offline. The main window asks **Let Facet look for new versions?** Choose **Allow** or **No thanks**. Facet remembers your answer. You can change **Allow Facet to go online** in Settings > About. Facet never sends your pictures, recordings or recognised text.
+
+With permission, Facet checks GitHub at most once a day when you bring the main window or Settings to the front for two seconds and you're not recording. **Check for updates** starts a check right away. With permission off, that button opens the latest release in your browser instead.
+
+1. Choose **Download** when Facet offers a new version. **Not now** hides the offer in the main window. You can still find it in Settings > About.
+2. Save any picture you can still open only from a notification. Those pictures go away when Facet quits.
+3. Choose **Install** when you're ready. Finish any capture, save or close unsaved pictures and close all pins. Stop recording and close the clip window. The update waits for you and for any saves to finish. You can choose **Cancel** while it waits.
+4. Facet closes, runs Setup silently and opens again with your settings.
+
+You can also run Setup yourself from the [latest release](https://github.com/candygoogy/facet/releases/latest), including after an interrupted update. If the installed version is 0.7.0 or later and Facet is still in use, Setup asks you to save or close pictures and pins, stop recording and try again. An open clip also counts. Earlier versions don't have this check.
 
 ## Command line
 
@@ -165,6 +190,7 @@ cd $env:LOCALAPPDATA\Programs\Facet
 |---|---|
 | `capture [rectangle\|window\|full-screen\|freeform] [--delay 3\|5\|10]` | Takes a screenshot |
 | `record [rectangle\|window\|full-screen]` | Opens the capture screen ready to record |
+| `open <file>` | Opens a picture in the editor. Put quotes around paths with spaces |
 | `pause`, `resume` | Gives Facet's keys back to Windows, or takes them again |
 | `home`, `settings` | Opens Facet's window or Settings |
 | `quit` | Ends Facet |
