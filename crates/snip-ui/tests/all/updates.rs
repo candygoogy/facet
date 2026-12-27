@@ -42,7 +42,6 @@ struct Script {
     started: Vec<String>,
     opened: Vec<String>,
     cancels: u32,
-    discarded: Vec<i64>,
     kills: u32,
     /// Every question of its pipe and its files.
     reads: u32,
@@ -107,10 +106,6 @@ impl Helper for Updater {
         let mut s = self.get();
         s.cancels += 1;
         s.status.as_ref().map(|_| State::Cancelled)
-    }
-
-    fn discard(&self, transfer: i64) {
-        self.get().discarded.push(transfer);
     }
 
     fn last(&self) -> Option<State> {
@@ -335,7 +330,6 @@ fn restarting_keeps_the_offer_and_only_its_own_failure(cx: &mut TestAppContext) 
                 ready,
             }),
             failed,
-            transfer: None,
         });
         let cx = open_about(cx, &path);
         pass(cx, MOMENT);
@@ -390,7 +384,10 @@ fn both_windows_explain_open_pictures_and_clips() {
         version: "99.7.1".into(),
     };
     assert_eq!(picture.title(), "Save or close your open pictures first");
-    assert_eq!(picture.line(), "Facet 99.7.1 installs after that.");
+    assert_eq!(
+        picture.line(),
+        "Close any pins. Facet 99.7.1 installs after that."
+    );
     let recording = Now::WaitingForRecording {
         version: "99.7.1".into(),
     };
@@ -759,28 +756,26 @@ fn download<'a>(
     cx
 }
 
-/// Turning the switch off cancels the running download (the updater then deletes it) and
+#[gpui::test]
+fn retry_after_a_missing_offer_checks_first(cx: &mut TestAppContext) {
+    let (updater, _dir, path) = world(cx, "offer-gone", Some("on"));
+    let cx = download(cx, &updater, &path);
+    updater.ends(
+        1,
+        Some(State::Failed {
+            reason: Failure::Changed,
+        }),
+    );
+    pass(cx, MOMENT);
+    click(cx, setting_selector(BUTTON));
+    pass(cx, MOMENT);
+    assert_eq!(updater.started(), ["download 99.7.1", "check"]);
+}
+
+/// Turning the switch off cancels the running download and
 /// shows off at once; on again, nothing resumes by itself.
 #[gpui::test]
 fn the_switch_off_cancels_the_download(cx: &mut TestAppContext) {
-    // The helper may already have exited between the last poll and the click.
-    for (transfer, discard) in [(Some(i64::MAX), true), (Some(1), false), (None, false)] {
-        let (updater, _dir, path) = world(cx, &format!("late-{transfer:?}"), Some("on"));
-        let cx = download(cx, &updater, &path);
-        updater.ends(0, Some(ready()));
-        updater.get().saved = Some(Snapshot {
-            transfer,
-            ..Snapshot::from(ready())
-        });
-        click(cx, setting_selector(SWITCH));
-        pass(cx, MOMENT);
-        assert_eq!(now(cx), Now::Off);
-        assert_eq!(
-            updater.get().discarded,
-            transfer.filter(|_| discard).into_iter().collect::<Vec<_>>()
-        );
-    }
-
     let (updater, _dir, path) = world(cx, "switch-off", Some("on"));
     let cx = download(cx, &updater, &path);
     click(cx, setting_selector(SWITCH));
@@ -795,6 +790,35 @@ fn the_switch_off_cancels_the_download(cx: &mut TestAppContext) {
     pass(cx, MOMENT);
     assert_eq!(now(cx), Now::Unknown);
     assert_eq!(updater.started(), ["download 99.7.1"]);
+}
+
+#[gpui::test]
+fn failed_off_write_stays_off_until_retry(cx: &mut TestAppContext) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (updater, _dir, path) = world(cx, "failed-off", Some("on"));
+    let cx = download(cx, &updater, &path);
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    click(cx, setting_selector(SWITCH));
+    pass(cx, MOMENT);
+    assert_eq!(read(&path).general.online, Online::On);
+    assert!(updater.get().cancels > 0);
+    updater.ends(3, Some(State::Cancelled));
+    pass(cx, MOMENT);
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    pass(cx, updates::QUIET + MOMENT);
+    assert_eq!(now(cx), Now::Off);
+    assert!(there(cx, snip_ui::settings::RETRY_SELECTOR));
+    assert_eq!(updater.started(), ["download 99.7.1"]);
+    drop(lock);
+    click(cx, snip_ui::settings::RETRY_SELECTOR);
+    pass(cx, MOMENT);
+    assert_eq!(read(&path).general.online, Online::Off);
+    assert_eq!(now(cx), Now::Off);
 }
 
 /// So does one an earlier window left running, even before this one has seen it.

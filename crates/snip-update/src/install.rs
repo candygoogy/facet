@@ -106,7 +106,7 @@ pub fn launch(cache: &Cache, setup: &File) -> Result<()> {
     let mut cmd: Vec<_> = std::iter::once(b'"' as u16)
         .chain(path.as_os_str().encode_wide())
         .chain(
-            "\" /FACETUPDATE /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS /SP-\0"
+            "\" /RELAUNCH /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS /SP-\0"
                 .encode_utf16(),
         )
         .collect();
