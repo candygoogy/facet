@@ -1,7 +1,11 @@
 """Safety checks on the installer source. Never launch Setup or the uninstaller."""
 
+import ctypes
+import os
 import re
+import tempfile
 import unittest
+from ctypes import wintypes
 from pathlib import Path
 
 
@@ -9,6 +13,47 @@ SCRIPT = Path(__file__).with_name("snip.iss").read_text(encoding="utf-8")
 
 
 class InstallerTests(unittest.TestCase):
+    def test_setup_and_uninstall_both_require_the_same_exclusive_handle(self):
+        for entry in ("InitializeSetup", "InitializeUninstall"):
+            body = SCRIPT.split(f"function {entry}()", 1)[1].split("\nend;", 1)[0]
+            self.assertIn("AcquireInstallGuard()", body)
+        guard = SCRIPT.split("function AcquireInstallGuard()", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("CreateFile", guard)
+        self.assertIn("OPEN_ALWAYS", guard)
+        self.assertIn("FILE_FLAG_OPEN_REPARSE_POINT", guard)
+        self.assertIn("INVALID_HANDLE_VALUE", guard)
+        self.assertIn("already", guard)
+        self.assertIn("$C0000000, 0, 0, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT or FILE_FLAG_DELETE_ON_CLOSE, 0", guard)
+        self.assertNotIn("CloseHandle(InstallGuard)", SCRIPT)
+
+    @unittest.skipUnless(os.name == "nt", "Windows sharing semantics")
+    def test_an_existing_guard_denies_both_launch_orders_until_exit(self):
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+                           wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+        create.restype = wintypes.HANDLE
+        close = kernel.CloseHandle
+        close.argtypes = [wintypes.HANDLE]
+        invalid = wintypes.HANDLE(-1).value
+        root = Path(os.environ.get("CARGO_TARGET_DIR", Path(__file__).resolve().parents[1] / "target")) / "tmp"
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=root) as folder:
+            path = Path(folder) / "Facet.install.lock"
+
+            def acquire():
+                return create(str(path), 0xC0000000, 0, None, 4, 0x04200000, None)
+
+            for _ in range(2):
+                first = acquire()
+                self.assertNotEqual(first, invalid)
+                try:
+                    self.assertEqual(acquire(), invalid)
+                    self.assertIn(ctypes.get_last_error(), (5, 32))
+                finally:
+                    self.assertTrue(close(first))
+                self.assertFalse(path.exists())
+
     def test_silent_update_must_preserve_files_and_get_a_safe_quit(self):
         setup = SCRIPT.split("function InitializeSetup()", 1)[1].split("\nend;", 1)[0]
         self.assertIn("not IsAdmin()", setup)

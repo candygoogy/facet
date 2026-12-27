@@ -121,8 +121,13 @@ const
   TOKEN_QUERY = $0008;
   TokenElevationType = 18;
   TokenElevationTypeDefault = 1;
+  OPEN_ALWAYS = 4;
+  FILE_FLAG_OPEN_REPARSE_POINT = $00200000;
+  FILE_FLAG_DELETE_ON_CLOSE = $04000000;
+  INVALID_HANDLE_VALUE = -1;
 
 var
+  InstallGuard: THandle;
   DeleteSettings: Boolean;
   Updating, CoreStopped, Replacing, Installed: Boolean;
   Originals: array[0..10] of String;
@@ -142,6 +147,24 @@ function MoveFileEx(const ExistingName, NewName: String; Flags: DWORD): BOOL;
 external 'MoveFileExW@kernel32.dll stdcall';
 function FileAttributes(const Name: String): DWORD;
 external 'GetFileAttributesW@kernel32.dll stdcall';
+function CreateFile(const Name: String; Access, Share: DWORD; Security: THandle;
+  Disposition, Flags: DWORD; Template: THandle): THandle;
+external 'CreateFileW@kernel32.dll stdcall';
+
+{ One file for this profile, including its other Windows sessions. Keep
+  the handle until process exit, through all Setup and Uninstall cleanup.
+  The Local mutex is still the signal to the updater in this session. }
+function AcquireInstallGuard(): Boolean;
+begin
+  InstallGuard := CreateFile(ExpandConstant('{localappdata}\Facet.install.lock'),
+    $C0000000, 0, 0, OPEN_ALWAYS, FILE_FLAG_OPEN_REPARSE_POINT or FILE_FLAG_DELETE_ON_CLOSE, 0);
+  Result := InstallGuard <> THandle(INVALID_HANDLE_VALUE);
+  if not Result then
+  begin
+    Log('Could not lock this installation');
+    SuppressibleMsgBox('Facet Setup or Uninstall is already running, or the installation is unavailable. Try again later.', mbError, MB_OK, IDOK);
+  end;
+end;
 
 { True when Setup or the uninstaller was started with "Run as administrator" (or from an
   administrator terminal) by an account whose programs otherwise run with fewer rights.
@@ -171,6 +194,9 @@ var
   Before, After: Int64;
   Version: String;
 begin
+  Result := AcquireInstallGuard();
+  if not Result then
+    Exit;
   if RegQueryStringValue(HKA, UninstallKey, 'Inno Setup: App Path', PreviousDir) then
     PreviousDir := RemoveBackslashUnlessRoot(PreviousDir)
   else
@@ -419,7 +445,9 @@ begin
   Result := not HandElevated();
   if Result then
   begin
-    CreateMutex('Local\Facet-Setup');
+    Result := AcquireInstallGuard();
+    if Result then
+      CreateMutex('Local\Facet-Setup');
     Exit;
   end;
   Log('Started as administrator: nothing was changed');
