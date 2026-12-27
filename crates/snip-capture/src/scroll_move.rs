@@ -74,7 +74,7 @@ const BARELY_MOVED: Duration = Duration::from_secs(1);
 const SHORT_STEPS: u8 = 2;
 
 /// When the first automatic turn and its confirmation moved nothing.
-pub const NO_MEASURED_MOVE: &str = "Facet can't scroll this part, or it is already at the end";
+pub const NO_MEASURED_MOVE: &str = "Facet can’t scroll this part, or it is already at the end";
 
 /// What a position measured after a successful automatic wheel post proves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
