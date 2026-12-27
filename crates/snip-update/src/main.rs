@@ -4,6 +4,7 @@
 mod cache;
 mod http;
 mod install;
+mod local;
 mod release;
 
 #[cfg(test)]

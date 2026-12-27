@@ -2663,6 +2663,12 @@ impl App {
     ) -> Result<App, WinError> {
         // Where the start's time goes, for the `Core started` line.
         let begun = Instant::now();
+        snip_ipc::maintenance::repair_if_needed().map_err(|e| {
+            WinError::new(
+                "Close the other Facet windows and start Facet again to finish the update",
+                e.raw_os_error().unwrap_or(1),
+            )
+        })?;
         let (mut renderer_ms, mut overlay_ms) = (None, None);
         let Options {
             keys,

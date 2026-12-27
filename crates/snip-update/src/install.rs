@@ -93,11 +93,22 @@ pub fn permission(quit: bool) -> Result<Permission> {
 /// in the Setup loader until it exits. This process must exit so Setup can
 /// replace facet-update.exe. Inno may reopen its payload by name.
 pub fn launch(cache: &Cache, setup: &File) -> Result<()> {
+    let mut system = [0u16; 32768];
+    // SAFETY: the buffer stays alive, including the terminating NUL.
+    let n = unsafe {
+        windows::Win32::System::SystemInformation::GetSystemDirectoryW(Some(&mut system))
+    };
+    if n == 0 || n as usize >= system.len() {
+        return Err(Install);
+    }
     let path = cache.dir.join(SETUP);
     let application: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
     let mut cmd: Vec<_> = std::iter::once(b'"' as u16)
         .chain(path.as_os_str().encode_wide())
-        .chain("\" /FACETUPDATE /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP-\0".encode_utf16())
+        .chain(
+            "\" /FACETUPDATE /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /NOCLOSEAPPLICATIONS /SP-\0"
+                .encode_utf16(),
+        )
         .collect();
     let handles: Vec<_> = cache
         .locks
@@ -145,7 +156,7 @@ pub fn launch(cache: &Cache, setup: &File) -> Result<()> {
                 true,
                 EXTENDED_STARTUPINFO_PRESENT,
                 None,
-                PCWSTR::null(),
+                PCWSTR(system.as_ptr()),
                 &startup.StartupInfo,
                 &mut info,
             )

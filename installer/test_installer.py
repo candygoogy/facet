@@ -77,18 +77,41 @@ class InstallerTests(unittest.TestCase):
         self.assertLess(steps.index("DeleteUpdates()"), steps.index("if DeleteSettings then"))
         cleanup = SCRIPT.split("procedure DeleteUpdates()", 1)[1].split("\nend;", 1)[0]
         self.assertNotIn("DelTree", cleanup)
-        for name in ("setup.exe", "offer.json", "state.json", "checked", "pending", "update.lock"):
+        for name in ("setup.exe", "facet-update-package.exe", "offer.json", "state.json", "checked", "pending", "update.lock"):
             self.assertIn(f"DeleteFile(Dir + '\\{name}')", cleanup)
 
     def test_text_models_are_installed_and_restored_but_never_block_an_update(self):
         for name in ("text-find.onnx", "text-read.onnx"):
             self.assertIn(f'Source: "{{#FilesDir}}\\{name}"; DestDir: "{{app}}"', SCRIPT)
-        names = re.findall(r"Originals\[(\d+)\] := '([^']+)';", SCRIPT)
+        names = re.findall(r"Payload\[(\d+)\] := '([^']+)';", SCRIPT)
         self.assertEqual([int(i) for i, _ in names], list(range(len(names))))
-        self.assertIn(f"Originals: array[0..{len(names) - 1}] of String;", SCRIPT)
-        optional = [name for i, name in names if int(i) >= 9]
+        self.assertIn(f"Payload: array[0..{len(names) - 1}] of String;", SCRIPT)
+        optional = re.findall(r"\(Name = '([^']+)'\)", SCRIPT)
         self.assertEqual(optional, ["text-find.onnx", "text-read.onnx"])
-        self.assertEqual(SCRIPT.count("if (I >= 9) and not FileExists("), 2)
+        self.assertIn("and not FileExists(Old) then", SCRIPT)
+        self.assertIn("SaveStringToFile(Base + '.absent'", SCRIPT)
+        self.assertIn("if not LinkFile(Base + '.old', Old, 0) then", SCRIPT)
+        payload = [name for _, name in names]
+        self.assertEqual(payload[-1], "facet.exe")
+        shipped = re.findall(r'Source: "(?:\{#FilesDir\}|\.\.)\\([^"]+)"; DestDir: "\{app\}"', SCRIPT)
+        self.assertCountEqual(shipped, payload)
+        recovery = (Path(__file__).resolve().parents[1] / "crates/snip-ipc/src/maintenance.rs").read_text(encoding="utf-8")
+        listing = recovery.split("const FILES: &[&str] = &[", 1)[1].split("];", 1)[0]
+        self.assertEqual(re.findall(r'"([^"]+)"', listing), payload)
+        self.assertIn('format!("{name}.absent")', recovery)
+
+    def test_payload_updates_leave_registration_and_shortcut_out_of_inno_rollback(self):
+        self.assertIn("Uninstallable=OrdinaryInstall", SCRIPT)
+        self.assertIn("CreateUninstallRegKey=OrdinaryInstall", SCRIPT)
+        self.assertIn("function OrdinaryInstall(): Boolean;\nbegin\n  Result := not Updating;", SCRIPT)
+        for line in SCRIPT.splitlines():
+            if line.startswith(("Source:", 'Name: "{autoprograms}\\Facet"')):
+                self.assertIn("Check: OrdinaryInstall", line)
+        update = SCRIPT.split("function KeepOriginals()", 1)[1].split("function InitializeUninstall()", 1)[0]
+        self.assertNotIn("unins000", update)
+        self.assertIn("Flush(Base + '.new')", update)
+        self.assertLess(update.index("MoveFileEx(Stage, Active, $8)"), update.index("MoveFileEx(Source, Dest, $9)"))
+        self.assertNotIn("DelTree", update)
 
     def test_unattended_cleanup_and_quit_refusal_are_handled_before_removal(self):
         cleanup = SCRIPT.split("function RunCleanup(", 1)[1].split("\nend;", 1)[0]
