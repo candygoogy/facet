@@ -6,9 +6,9 @@ To measure your own PC, see `cargo xtask bench` in [CONTRIBUTING.md](../CONTRIBU
 
 ## Reading text
 
-On clear English text, both the Windows reader (used by Facet 0.6.1) and Facet's new one get nearly every letter right. The difference shows when the text is very small, damaged or code:
+On clear English text, both the reader built into Windows (used by Facet 0.6.1) and PP-OCRv6, the open-source model by PaddlePaddle that Facet now uses, get nearly every letter right. The difference shows when the text is very small, damaged or code:
 
-| Test pictures | Pictures | Windows, letters wrong | **Facet, letters wrong** |
+| Test pictures | Pictures | Windows, letters wrong | **PP-OCRv6 in Facet, letters wrong** |
 |---|---:|---:|---:|
 | Clear English text: menus, chats, articles, common fonts, long lines | 42 | 1.2% | **under 0.1%** |
 | Tables and numbers | 9 | 7.5% | **0.4%** |
