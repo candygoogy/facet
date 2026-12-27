@@ -7,6 +7,7 @@
   const story = document.querySelector('.story');
   const captions = [...story.querySelectorAll('article')];
   const steps = [...story.querySelectorAll('.steps a')];
+  const line = story.querySelector('.step-line path');
   const next = story.querySelector('.next');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   // Timings are distance along the scroll path. Give the panel a still
@@ -603,15 +604,75 @@
   const header = document.querySelector('header');
   const posters = ['shortcut','desk-board','desk-board','desk-map','map-selected','map-copied'];
   const widths = {shortcut:1612, 'desk-board':1088, 'desk-map':1590, 'map-selected':1690, 'map-copied':1690};
-  const fills = [];
   let positions, raises, dip, glide, lastFine = -Infinity;
   let scene, pending = false, lost = false, frame, lastTime, active = -1;
   let start, end, distance, target = 0, progress = 0, velocity = 0;
-  let offscreen = false;
+  let offscreen = false, place = 0, keys, trace, marked = -1, wrap = 0, way = 1;
 
+  // One line marks the current step. It unwinds from the old number, runs along the bottom
+  // to the new one and wraps round it, always as long as one outline.
+  // From the middle of a number's bottom edge once round it.
+  function outline(s) {
+    const {half,round:r} = keys, side = 2*(half-r);
+    const turn = (dx,dy) => 'a' + [r,r,0,0,+(s < 0),s*dx*r,dy*r].join(' ');
+    return 'h' + s*side/2 + turn(1,-1) + 'v' + -side + turn(-1,-1) +
+      'h' + -s*side + turn(-1,1) + 'v' + side + turn(1,1) + 'h' + s*side/2;
+  }
+  // The points of the present path between two lengths, in either direction.
+  function retrace(from, to) {
+    const count = Math.ceil(Math.abs(to-from)) || 1;
+    return Array.from({length:count+1},(_,i) => {
+      const {x,y} = line.getPointAtLength(from+(to-from)*i/count);
+      return x + ' ' + y;
+    }).join('L');
+  }
+  function drawLine(path) {
+    line.setAttribute('d',path);
+    line.style.strokeDasharray = keys.length + ' 9999';
+    trace?.cancel();
+    // The last outline on the path is where the line comes to rest.
+    wrap = Math.max(0,line.getTotalLength()-keys.length);
+    line.style.strokeDashoffset = -wrap;
+  }
+  function restLine() {
+    drawLine('M' + keys.centres[Math.max(0,marked)] + ' ' + keys.bottom + outline(1));
+  }
+  function measureKeys() {
+    const area = steps[0].parentElement.getBoundingClientRect();
+    const boxes = steps.map(el => el.firstElementChild.getBoundingClientRect());
+    const half = boxes[0].width/2 - 1, round = boxes[0].width*.3 - 1;
+    const now = {half, round, bottom:boxes[0].bottom-area.top-1, length:8*(half-round)+2*Math.PI*round,
+      centres:boxes.map(box => box.left-area.left+box.width/2)};
+    if (JSON.stringify(now) === JSON.stringify(keys)) return;
+    keys = now;
+    restLine();
+  }
+  function moveLine(index) {
+    if (index === marked) return;
+    const {centres,bottom,length} = keys, last = marked;
+    marked = index;
+    if (last < 0 || reduced.matches) return restLine();
+    let x = centres[last], s = Math.sign(index-last), path = 'M' + x + ' ' + bottom + outline(s);
+    if (trace?.playState === 'running') {
+      // Keep what is on screen and lead its front to the new number. A front already on
+      // its way round the old one finishes the outline, or goes back the way it came.
+      const from = -parseFloat(getComputedStyle(line).strokeDashoffset), front = from+length;
+      path = 'M' + retrace(from,front);
+      if (front > wrap) path += 'L' + retrace(front,s === way ? wrap+length : wrap);
+      else {
+        x = line.getPointAtLength(front).x;
+        s = Math.sign(centres[index]-x) || s;
+      }
+    }
+    way = s;
+    drawLine(path + 'H' + centres[index] + outline(s));
+    trace = line.animate([{strokeDashoffset:0},{strokeDashoffset:-wrap}],
+      {duration:1300,easing:'cubic-bezier(.4,.1,.15,1)'});
+  }
   function caption(t) {
     const index = boundaries.findLastIndex(p => p <= t);
     if (active !== index) {
+      moveLine(index);
       captions.forEach((el,i) => {
         el.inert = i !== index;
       });
@@ -636,12 +697,6 @@
       active = index;
     }
     view.classList.toggle('copied', t >= liftEnd);
-    for(const [i,link] of steps.entries()){
-      const fill = i===0 ? 1 : clamp((t-stops[i-1])/(stops[i]-stops[i-1]));
-      if (fills[i] === fill) continue;
-      fills[i] = fill;
-      link.style.setProperty('--fill',fill);
-    }
   }
 
   // On phones, the desk and the copied map sit midway between their caption and the
@@ -746,6 +801,12 @@
     }
   }
   function scroll() {
+    // How far the reader is through the intro, to find the same spot in a new layout.
+    // Past the last stop, the stage scrolls away over the rest of its height.
+    // Rounding must not add up when the window is dragged through many sizes.
+    const along = ((positions.find(y => Math.abs(y-scrollY) <= 1) ?? scrollY)-start)/distance;
+    if (!reduced.matches) place = scrollY >= end ? 0 : along <= 1 ? along :
+      1+(scrollY-start-distance)/stage.offsetHeight;
     const value = reduced.matches ? 0 : sceneAt(clamp((scrollY-start)/distance)*scrollLength)/duration;
     const past = scrollY >= end;
     if(value===target && past===offscreen) return;
@@ -759,13 +820,21 @@
   }
   function measure() {
     const offset=Math.max(0,-parseFloat(getComputedStyle(stage).top)||0);
+    const before=[start,distance].join();
     measureRaises();
+    measureKeys();
     start=story.getBoundingClientRect().top+scrollY+offset;
     end=start-offset+story.offsetHeight;
     distance=Math.max(1,story.offsetHeight-stage.offsetHeight);
     positions = stops.map(t => start + distance*(scrollAt(t)/scrollLength));
     for(const [i,mark] of [...story.querySelectorAll('.mark')].entries())
       mark.style.top=(positions[i+1]-start+offset)+'px';
+    if (place > 0 && before !== [start,distance].join()) {
+      cancelGlide();
+      scrollTo({top:reduced.matches ? start : start + Math.min(1,place)*distance +
+        Math.max(0,place-1)*stage.offsetHeight,behavior:'instant'});
+      place = 0;
+    }
     scroll();
     if (!glide) {
       progress=target;

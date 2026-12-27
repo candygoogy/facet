@@ -73,7 +73,6 @@ if (one('.method')) {
   const overview = one('nav a');
   function setOverviewLink() {
     overview.href = reduced.matches ? 'index.html#top' : 'index.html#capture';
-    overview.textContent = reduced.matches ? 'Overview' : 'How it works';
   }
   reduced.addEventListener('change', setOverviewLink);
   setOverviewLink();
@@ -114,6 +113,9 @@ if (sections.length) {
   function measureSections() {
     const threshold = Math.max(header.offsetHeight + 1, innerHeight * .35);
     sectionStarts = sections.map(section => section.getBoundingClientRect().top + scrollY - threshold);
+    // On tall displays the download section can stop below the threshold.
+    const bottom = root.scrollHeight - innerHeight;
+    if (bottom > 0) sectionStarts[sections.length - 1] = Math.min(sectionStarts.at(-1), bottom - 1);
     updateHeader();
   }
   const layout = new ResizeObserver(measureSections);
@@ -147,3 +149,20 @@ if (sections.length) {
 }
 addEventListener('scroll', updateHeader, {passive:true});
 updateHeader();
+
+// Keep the first view and touch devices free of the text selection script.
+const selectionPointer = matchMedia('(hover:hover) and (pointer:fine) and (forced-colors:none)');
+addEventListener('load', () => {
+  const later = window.requestIdleCallback || (fn => setTimeout(fn, 0));
+  function loadSelection() {
+    if (!selectionPointer.matches) {
+      selectionPointer.addEventListener('change', loadSelection, {once:true});
+      return;
+    }
+    const script = document.createElement('script');
+    script.src = 'selection.js';
+    script.fetchPriority = 'low';
+    document.head.append(script);
+  }
+  later(loadSelection);
+});

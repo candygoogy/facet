@@ -436,7 +436,6 @@ function motion() {
   root.classList.toggle('motion', !reduced.matches);
   const first = one('nav a');
   first.href = reduced.matches ? '#top' : '#capture';
-  first.textContent = reduced.matches ? 'Overview' : 'How it works';
   if (reduced.matches) {
     clearCover();
     autoPlay = false;
@@ -532,3 +531,254 @@ const reveal = new IntersectionObserver(entries => {
   }
 }, {threshold:.1});
 all('.showcase,.results,.key').forEach(element => reveal.observe(element));
+
+// An explanation is a layer over the example. Opening it never changes the
+// selection, moves the picture or sends focus to another part of the page.
+function explain(section, pause) {
+  const button = section.querySelector('.inspect');
+  const panel = section.querySelector('.caption');
+  const steps = panel.querySelectorAll(':scope > div > span');
+  const next = panel.querySelector('button');
+  function show(step) {
+    section.dataset.step = step + 1;
+    steps.forEach((text,i) => text.setAttribute('aria-hidden', i !== step));
+    const count = (step + 1) + ' / ' + steps.length;
+    next.querySelector('span').textContent = count;
+    next.setAttribute('aria-label', count + (step ? ', previous step' : ', next step'));
+  }
+  function toggle(open) {
+    if (open) {
+      pause?.();
+      show(0);
+    } else {
+      delete section.dataset.step;
+      if (panel.contains(document.activeElement)) button.focus({preventScroll:true});
+    }
+    button.setAttribute('aria-expanded', open);
+    panel.inert = !open;
+  }
+  // Some browsers leave focus on the page after a button click. Keep Escape
+  // local to the explanation the visitor last touched.
+  button.onclick = () => {
+    button.focus({preventScroll:true});
+    toggle(panel.inert);
+  };
+  next.onclick = () => {
+    next.focus({preventScroll:true});
+    show(Number(section.dataset.step) % steps.length);
+  };
+  section.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !panel.inert) toggle(false);
+  });
+  return () => { if (!panel.inert) toggle(false); };
+}
+
+function parcelSlip(section) {
+  const dismiss = explain(section);
+  const slip = section.querySelector('.extract');
+  const highlight = slip.querySelector('.picked');
+  const output = section.querySelector('output');
+  const selectAll = section.querySelector('.select-all');
+  slip.tabIndex = 0;
+  slip.setAttribute('role','group');
+  slip.setAttribute('aria-label','Select text on the parcel slip');
+  slip.setAttribute('aria-describedby','select-tip');
+  // Facet's reading of pickup-slip.png. Each word has its original left, top,
+  // right and bottom in the picture's 1080 by 520 coordinate space.
+  const lines = [
+    [["Parcel",59,53,205,92],["Locker",220,54,379,92],["14B,",390,54,481,98],["North",497,54,627,92],["Quay",639,53,759,104]],
+    [["42",58,132,114,170],["Alderford",124,132,339,171],["Road,",353,133,479,176],["Portvale",496,132,686,171],["PV4",699,133,783,170],["2NT",795,132,888,170]],
+    [["Tracking:",56,242,264,290],["AF-4082-9174-6620",278,241,785,280]],
+    [["Pickup",59,322,211,371],["code:",222,322,348,360],["739",365,321,454,360],["418",470,321,560,360],["(Bay",579,316,678,371],["C3)",687,316,766,368]],
+    [["Hold",59,430,160,469],["until",174,430,273,469],["14",287,431,334,468],["October,",345,430,541,474],["20:00",556,430,691,469]]
+  ];
+  const words = lines.flat();
+  const last = words.length - 1;
+  let anchor, focus, drag, chosen;
+  function box(layer, left, top, right, bottom) {
+    const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    for (const [key,value] of Object.entries({x:left,y:top,width:right-left,height:bottom-top,rx:4})) {
+      rect.setAttribute(key, value);
+    }
+    slip.querySelector(layer).append(rect);
+  }
+  const cap = Math.max(...words.map(word => word[4] - word[2])) + 10;
+  const band = 68;
+  highlight.style.setProperty('--band', band / 1080 * 100 + 'cqi');
+  const rows = lines.map((line,i) => {
+    const top = Math.min(...line.map(word => word[2]));
+    box('.lines', 45, top-6, line.at(-1)[3]+9, top-6+cap);
+    for (const [,x,y,right,bottom] of line) box('.words', x, y, right, bottom);
+
+    // The print advances 79.5 units per line, plus 30 at each horizontal rule.
+    // Share each space equally. The pointer and the blue use the same edges.
+    const mid = 76 + i*79.5 + Math.floor(i/2)*30;
+    const edges = [46];
+    for (let j = 1; j < line.length; j++) edges.push((line[j-1][3]+line[j][1])/2);
+    edges.push(line.at(-1)[3]+10);
+    const mark = document.createElement('span');
+    mark.style.top = (mid-band/2) / 520 * 100 + '%';
+    highlight.append(mark);
+    const start = words.indexOf(line[0]);
+    return {start,end:start+line.length-1,mid,edges,mark};
+  });
+
+  // Only the tint eases. A sliding edge would cross unselected ink. A quick
+  // reversal picks up the opacity already on screen.
+  function fade(row, show) {
+    const {mark} = row;
+    let from = show ? .5 : 1;
+    if (row.fade && row.fade.playState !== 'finished') {
+      from = Number(getComputedStyle(mark).opacity);
+      row.fade.cancel();
+    }
+    if (show) {
+      row.fade = mark.animate({opacity:[from,1]}, {duration:145,easing:'cubic-bezier(0,0,0,1)'});
+    } else {
+      const width = mark.style.width;
+      row.fade = mark.animate({width:[width,width],opacity:[from,0]}, {duration:90,easing:'ease-out'});
+    }
+  }
+  // A range includes both end words. -1 means the visitor cleared it.
+  function select(a,b = a) {
+    if (anchor === a && focus === b) return;
+    const lo = Math.min(a,b), hi = Math.max(a,b);
+    const animate = anchor !== undefined && !reduced.matches;
+    const fresh = animate && (lo > Math.max(anchor,focus) || hi < Math.min(anchor,focus));
+    anchor = a;
+    focus = b;
+    const text = [];
+    for (const row of rows) {
+      const {start,end,edges,mark} = row;
+      const first = Math.max(start,lo), final = Math.min(end,hi);
+      // Even a zero-width box can draw an outline in forced colours.
+      mark.style.opacity = first <= final ? 1 : 0;
+      if (first > final) {
+        if (animate && mark.style.width) fade(row,false);
+        mark.style.width = '';
+        continue;
+      }
+      text.push(words.slice(first,final+1).map(word => word[0]).join(' '));
+      const left = edges[first-start], right = edges[final-start+1];
+      if (animate && (!mark.style.width || fresh)) fade(row,true);
+      mark.style.left = left / 1080 * 100 + '%';
+      mark.style.width = (right-left) / 1080 * 100 + '%';
+    }
+    if (fresh && text.length) {
+      for (const effect of output.getAnimations()) effect.cancel();
+      output.animate({opacity:[.75,1]}, {duration:125,easing:'ease-out'});
+    }
+    output.textContent = text.join('\n');
+    const full = lo === 0 && hi === last;
+    selectAll.firstElementChild.setAttribute('aria-hidden', full);
+    selectAll.lastElementChild.setAttribute('aria-hidden', !full);
+  }
+  function hit(event) {
+    const rect = slip.getBoundingClientRect();
+    const x = (event.clientX - rect.left) / rect.width * 1080;
+    const y = (event.clientY - rect.top) / rect.height * 520;
+    // Choose the line first, even far into the margin of a short line.
+    if (y < rows[0].mid-band/2) return {word:0,inside:false};
+    if (y > rows.at(-1).mid+band/2) return {word:last,inside:false};
+    const row = rows.find((r,i) => !rows[i+1] || y < (r.mid+rows[i+1].mid)/2);
+    const {mid,start,end,edges} = row;
+    const inside = Math.abs(y-mid) <= band/2 && x >= edges[0] && x <= edges.at(-1);
+    let word = start;
+    while (word < end && x >= edges[word-start+1]) word++;
+    return {word,inside};
+  }
+  // WebKit can start a native range when a drag leaves the picture. Keep
+  // the normal press so the browser still gives the slip keyboard focus.
+  slip.onselectstart = event => event.preventDefault();
+  slip.onpointerdown = event => {
+    if (drag || event.button !== 0 || !event.isPrimary) return;
+    dismiss();
+    getSelection().removeAllRanges();
+    const {word,inside} = hit(event);
+    const extend = event.shiftKey && anchor >= 0;
+    const from = extend ? anchor : word;
+    const touch = event.pointerType === 'touch';
+    const marked = word >= Math.min(anchor,focus) && word <= Math.max(anchor,focus);
+    // As in any text, a click only clears. A tap picks a word, and clears one already marked.
+    const tap = extend ? [from,word] : touch && inside && !marked ? [word] : [-1];
+    drag = {id:event.pointerId,anchor,focus,from,tap,x:event.clientX,y:event.clientY,tracking:false};
+    slip.setPointerCapture(event.pointerId);
+    // Wait for a tap or horizontal drag before changing anything on touch.
+    if (!touch) select(...tap);
+  };
+  slip.onpointermove = slip.onpointerup = event => {
+    if (drag?.id !== event.pointerId) return;
+    const up = event.type === 'pointerup';
+    const dx = Math.abs(event.clientX-drag.x), dy = Math.abs(event.clientY-drag.y);
+    if (!drag.tracking && Math.max(dx,dy) < 3) {
+      if (!up) return;
+      select(...drag.tap);
+    } else if (drag.tracking || event.pointerType !== 'touch' || dx >= dy) {
+      drag.tracking = true;
+      select(drag.from,hit(event).word);
+    }
+    if (up) drag = null;
+  };
+  slip.ondblclick = event => {
+    const {word,inside} = hit(event);
+    if (inside) select(word);
+  };
+  slip.onlostpointercapture = slip.onpointercancel = event => {
+    if (drag?.id !== event.pointerId) return;
+    select(drag.anchor,drag.focus);
+    drag = null;
+  };
+  reduced.addEventListener('change', () => {
+    if (!reduced.matches) return;
+    for (const row of rows) {
+      row.fade?.cancel();
+      row.fade = null;
+    }
+    for (const effect of output.getAnimations()) effect.cancel();
+  });
+  // A picture has no native range. Copy its words like one: they count from the
+  // moment the slip is used until the visitor presses somewhere else.
+  slip.onfocus = () => { chosen = true; };
+  document.addEventListener('pointerdown', event => {
+    chosen = slip.contains(event.target) || selectAll.contains(event.target);
+  }, true);
+  document.addEventListener('copy', event => {
+    if (!chosen || !output.textContent || !getSelection().isCollapsed || !event.clipboardData) return;
+    event.clipboardData.setData('text/plain',output.textContent);
+    event.preventDefault();
+  });
+  slip.onkeydown = event => {
+    if (event.altKey) return;
+    const key = event.key;
+    if ((event.ctrlKey || event.metaKey) && key === 'a') {
+      select(0,last);
+    } else if (event.ctrlKey || event.metaKey) return;
+    else if (key === 'ArrowUp' || key === 'ArrowDown') {
+      const row = rows.findLastIndex(r => r.start <= focus);
+      const step = key === 'ArrowUp' ? -1 : 1;
+      const {start,end} = rows[Math.max(0,Math.min(row+step,rows.length-1))];
+      if (event.shiftKey && anchor >= 0) select(anchor,step < 0 ? start : end);
+      else select(start,end);
+    } else {
+      const keys = {Home:0,End:last,ArrowLeft:Math.max(0,focus-1),ArrowRight:Math.min(last,focus+1)};
+      if (!Object.hasOwn(keys,key)) return;
+      select(event.shiftKey && anchor >= 0 ? anchor : keys[key],keys[key]);
+    }
+    getSelection().removeAllRanges();
+    dismiss();
+    event.preventDefault();
+  };
+  selectAll.onclick = () => {
+    chosen = true;
+    getSelection().removeAllRanges();
+    dismiss();
+    if (Math.abs(focus-anchor) === last) select(-1);
+    else select(0,last);
+  };
+  const sizing = document.createElement('span');
+  sizing.setAttribute('aria-hidden','true');
+  sizing.textContent = lines.map(line => line.map(word => word[0]).join(' ')).join('\n');
+  output.after(sizing);
+  select(11,18);
+}
+parcelSlip(one('#text'));

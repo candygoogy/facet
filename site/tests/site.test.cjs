@@ -242,7 +242,434 @@ test('the packed terrain decodes to the same heights', async () => {
   assert.equal(createHash('sha256').update(heights).digest('hex'), '3a2d7ebc0bd195bee41810e006f5b5337399bef7d6c1497a5e8de5e9d62e7d5c');
 });
 
+async function steadyExample(page, selector, interact) {
+  await page.evaluate(async selector => {
+    const section = document.querySelector(selector);
+    section.scrollIntoView({block:'center',behavior:'instant'});
+  }, selector);
+  await page.waitForFunction(selector => [...document.querySelectorAll(selector+' img')]
+    .every(img => img.complete && img.naturalWidth), selector);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const positions = () => page.evaluate(selector => {
+    const parts = [selector,selector+' .about',selector+' .inspect',selector+' img','#speed','#faq','#get','footer'];
+    return [scrollX,scrollY,document.documentElement.scrollWidth,document.body.scrollHeight,...parts.flatMap(part => {
+      const {x,y,width,height} = document.querySelector(part).getBoundingClientRect();
+      return [x,y,width,height];
+    })];
+  }, selector);
+  assert.equal(await page.locator('nav [aria-current=location]').getAttribute('href'),'#features');
+  const start = await positions();
+  const check = async () => assert.deepEqual(await positions(),start,selector + ' moved at ' + page.viewportSize().width);
+  await interact(check);
+  await check();
+}
+
+async function inspectExample(page, selector, check) {
+  const button = page.locator(selector + ' .inspect');
+  await button.press('Enter');
+  assert.equal(await button.getAttribute('aria-expanded'),'true');
+  if (selector === '#text') {
+    // Opacity isolates the fading group. It has to blend with the slip itself.
+    const blend = await page.locator('.picked').evaluate(el => getComputedStyle(el).mixBlendMode);
+    assert.equal(blend,'multiply');
+  }
+  await check();
+  const next = page.locator(selector + ' .caption button');
+  await next.click();
+  assert.equal(await page.locator(selector).getAttribute('data-step'),'2');
+  await check();
+  await page.keyboard.press('Escape');
+  assert.equal(await button.getAttribute('aria-expanded'),'false');
+  await check();
+}
+
+test('intro steps stay put and clear of the next link when jumping by keyboard', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+  for (const [width,height] of [[320,568],[390,844],[1440,900]]) {
+    await page.setViewportSize({width,height});
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    const links = page.locator('.steps a');
+    await links.first().waitFor();
+    const positions = () => links.evaluateAll(links => {
+      const next = document.querySelector('.next').getBoundingClientRect();
+      const current = links.find(link => link.hasAttribute('aria-current'));
+      const name = getComputedStyle(current,'::before');
+      const targets = links.map((link,i) => {
+        const {x,y,width,height} = link.getBoundingClientRect();
+        if (x < next.right || x + width > innerWidth || width < 24 || height < 44) throw Error('step target');
+        if (link.ariaLabel !== (i+1) + '. ' + link.dataset.name) throw Error('step name');
+        return [x,y,width,height];
+      });
+      return {targets,name:[name.left,name.top,name.width,name.height]};
+    });
+    const start = await positions();
+    assert.equal(start.targets.length,6);
+    // The first number has its line before anything moves.
+    const first = await page.evaluate(() => {
+      const {width,height} = document.querySelector('.step-line path').getBBox();
+      return [width + 2,height + 2,document.querySelector('.steps span').offsetWidth];
+    });
+    assert.ok(first.every(size => Math.abs(size - first[2]) < 1),'first line ' + first);
+    await links.first().focus();
+    await page.keyboard.press('Tab');
+    await page.waitForFunction(() => {
+      const link = document.querySelector('.steps a:focus-visible');
+      return link?.hash === '#capture' && getComputedStyle(link,'::after').opacity === '1';
+    });
+    for (const hash of ['#copied','#desk','#top']) {
+      const link = page.locator('.steps [href="' + hash + '"]');
+      await link.press('Enter');
+      await page.waitForFunction(hash => {
+        const current = document.querySelectorAll('.steps [aria-current=step]');
+        return current.length === 1 && current[0].hash === hash &&
+          Math.abs(document.querySelector(hash).getBoundingClientRect().top) < 1;
+      },hash);
+      assert.deepEqual(await positions(),start);
+    }
+    // The line leaves the old number, forwards and back, and closes round the new one.
+    for (const hash of ['#capture','#press','#capture','#copied']) {
+      const {from,ends} = await page.evaluate(async hash => {
+        const area = document.querySelector('.steps'), line = area.querySelector('.step-line path');
+        const settle = () => area.getAnimations({subtree:true}).forEach(a => a.finish());
+        const middle = link => {
+          const {left,bottom,width} = link.firstElementChild.getBoundingClientRect(), {left:x,top:y} = area.getBoundingClientRect();
+          return [left - x + width/2,bottom - y - 1];
+        };
+        const at = length => { const {x,y} = line.getPointAtLength(length); return [x,y]; };
+        const apart = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1]);
+        settle();
+        const old = middle(area.querySelector('[aria-current]'));
+        scrollTo({top:document.querySelector(hash).getBoundingClientRect().top + scrollY,behavior:'instant'});
+        const link = area.querySelector('[href="' + hash + '"]');
+        while (!link.hasAttribute('aria-current')) await new Promise(requestAnimationFrame);
+        const from = apart(at(0),old);
+        settle();
+        const start = -parseFloat(getComputedStyle(line).strokeDashoffset), front = start + parseFloat(line.style.strokeDasharray);
+        // Lengths past the end of the path also give its last point, so check that the line fits.
+        return {from,ends:[...[start,front].map(length => apart(at(length),middle(link))),front - line.getTotalLength()]};
+      },hash);
+      // A long jump passes other numbers, so its line may already be a little on its way.
+      assert.ok(from < 20 && ends.every(off => off < .1),hash + ': ' + [from,...ends]);
+      assert.deepEqual(await positions(),start);
+    }
+  }
+});
+
+test('the step line turns back from where it is', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:1200,height:760}});
+  await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+  await page.goto(file('index.html'));
+  await page.waitForSelector('.steps [aria-current]');
+  const jumps = await page.evaluate(async () => {
+    const line = document.querySelector('.step-line path');
+    const shown = () => {
+      const from = -parseFloat(getComputedStyle(line).strokeDashoffset), length = parseFloat(line.style.strokeDasharray);
+      return Array.from({length:101},(_,i) => line.getPointAtLength(from + length*i/100));
+    };
+    const apart = (a,b) => Math.max(...a.map(p => Math.min(...b.map(q => Math.hypot(p.x-q.x,p.y-q.y)))));
+    const go = async (hash,time) => {
+      scrollTo({top:document.querySelector(hash).getBoundingClientRect().top + scrollY,behavior:'instant'});
+      while (!document.querySelector('.steps [href="' + hash + '"][aria-current]')) await new Promise(requestAnimationFrame);
+      const [move] = line.getAnimations();
+      move.playbackRate = 0;
+      const start = shown();
+      move.currentTime = time;
+      return start;
+    };
+    const jumps = [];
+    // From unwinding, from the run along the bottom and from halfway round the new number.
+    for (const time of [150,450,750]) {
+      await go('#press',time);
+      // One step at a time, so nothing moves on the way past other numbers.
+      for (const hash of ['#capture','#top','#capture']) {
+        const before = shown(), after = await go(hash,time);
+        jumps.push(Math.max(apart(before,after),apart(after,before)));
+      }
+      await go('#top',0);
+      line.getAnimations()[0].cancel();
+    }
+    return jumps;
+  });
+  assert.ok(jumps.every(jump => jump < 2),'jumps ' + jumps);
+});
+
+test('the intro keeps its step when the layout changes', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:1440,height:900}});
+  await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+  await page.goto(file('index.html'));
+  const at = hash => page.waitForFunction(hash => document.querySelector('.steps [aria-current]').hash === hash &&
+    Math.abs(document.querySelector(hash).getBoundingClientRect().top) <= 1, hash, {timeout:5000});
+  await page.evaluate(() => document.querySelector('#select').scrollIntoView({behavior:'instant'}));
+  await at('#select');
+  for (const [width,height] of [[880,900],[720,450],[390,844],[844,390],[1440,900]]) {
+    await page.setViewportSize({width,height});
+    await at('#select');
+  }
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await page.waitForFunction(() => Math.abs(document.querySelector('.story').getBoundingClientRect().top) <= 1);
+});
+
+test('full-width sections alternate and the slip lines up with the speed comparison', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({reducedMotion:'reduce'});
+  await page.goto(file('index.html'));
+  await page.evaluate(() => document.fonts.ready);
+  for (const width of [320,390,1024,1440,2560,3840]) {
+    await page.setViewportSize({width,height:900});
+    const result = await page.evaluate(() => {
+      const box = sel => document.querySelector(sel).getBoundingClientRect();
+      const sample = box('#text .sample');
+      const space = box('#speed .intro').top - Math.max(box('#text .about').bottom,sample.bottom);
+      const sections = ['.story','#features','#text','#speed','#faq','#get','footer'];
+      const style = sel => getComputedStyle(document.querySelector(sel));
+      const inset = parseFloat(style('#speed').paddingTop);
+      const offsets = [sample.x - box('#speed .benchmark').x, space - 2*inset];
+      const colours = sections.map(sel => style(sel).backgroundColor);
+      return {offsets, colours, widths:sections.map(sel => box(sel).width)};
+    });
+    assert.ok(result.offsets.every(n => Math.abs(n) < 1), width + ' px, offsets ' + result.offsets);
+    assert.ok(result.widths.every(n => n === width));
+    const [pageColour,paper] = result.colours;
+    assert.notEqual(pageColour,paper);
+    assert.deepEqual(result.colours,[pageColour,paper,pageColour,paper,pageColour,paper,pageColour]);
+  }
+
+  // On a tall screen the last section cannot reach the top of the viewport.
+  await page.setViewportSize({width:2560,height:1440});
+  await page.locator('header .compact').click();
+  await page.waitForFunction(() => scrollY + innerHeight >= document.documentElement.scrollHeight - 1);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.locator('nav [aria-current=location]').getAttribute('href'),'#get');
+});
+
+test('contrast themes keep the speed bars and idle checkbox visible', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({forcedColors:'active',reducedMotion:'reduce'});
+  await page.goto(file('index.html'));
+  const painted = await page.evaluate(() => {
+    const css = sel => getComputedStyle(document.querySelector(sel));
+    return css('.track i').backgroundColor !== css('.track').backgroundColor &&
+      css('.settings input').appearance !== 'none' && css('.axis').backgroundImage !== 'none';
+  });
+  assert.ok(painted);
+  // Chromium paints ordinary backgrounds in the page colour.
+  await page.setViewportSize({width:390,height:844});
+  const signs = await page.evaluate(() => [['#menu span','::before'],['summary','::before'],['summary','::after']].map(([sel,part]) =>
+    getComputedStyle(document.querySelector(sel),part).backgroundColor !== getComputedStyle(document.body).backgroundColor));
+  assert.deepEqual(signs,[true,true,true]);
+});
+
+test('a vertical swipe on the slip scrolls the page and restores the selected words', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:390,height:844},hasTouch:true,isMobile:true,reducedMotion:'reduce'});
+  await page.goto(file('index.html'));
+  await page.evaluate(() => document.fonts.ready);
+  const slip = page.locator('.extract');
+  await slip.evaluate(el => el.scrollIntoView({block:'center',behavior:'instant'}));
+  const box = await slip.boundingBox();
+  const client = await page.context().newCDPSession(page);
+  const start = await page.evaluate(() => scrollY);
+  const text = page.locator('#text output');
+  const before = await text.textContent();
+  for (let dy = 0; dy <= 180; dy += 20) {
+    await client.send('Input.dispatchTouchEvent', {type:dy ? 'touchMove' : 'touchStart',
+      touchPoints:[{x:box.x + box.width/2,y:box.y + box.height*.7 - dy}]});
+  }
+  await client.send('Input.dispatchTouchEvent', {type:'touchEnd',touchPoints:[]});
+  assert.ok(await page.evaluate(() => scrollY) > start + 80);
+  assert.equal(await text.textContent(),before);
+});
+
+test('the slip marks selected words in forced colours', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({forcedColors:'active'});
+  await page.goto(file('index.html'));
+  const marks = await page.locator('.picked span').evaluateAll(rows => rows.map(row => {
+    const style = getComputedStyle(row);
+    return {visible:style.opacity !== '0', width:row.offsetWidth,
+      outlined:parseFloat(style.outlineWidth) >= 2 && style.outlineStyle === 'solid',
+      transparent:style.backgroundColor.endsWith(', 0)')};
+  }));
+  const visible = marks.filter(mark => mark.visible);
+  assert.equal(visible.length,2);
+  assert.ok(visible.every(mark => mark.width > 0 && mark.outlined && mark.transparent));
+});
+
 for (const engine of [chromium, firefox, webkit]) {
+  test(engine.name() + ' moves the highlight with the text before another frame can draw', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:1000,height:800},reducedMotion:'reduce'});
+    await page.goto(file('how-we-tested.html'));
+    await page.evaluate(() => document.fonts.ready);
+    const heading = page.locator('#results-title');
+    const size = () => page.evaluate(() => [document.documentElement.scrollWidth,document.documentElement.scrollHeight]);
+    const before = await size();
+    await heading.evaluate(el => getSelection().selectAllChildren(el));
+    await page.waitForSelector('.selection span');
+    const offset = await heading.evaluate(el => {
+      const pill = document.querySelector('.selection span');
+      const gap = () => pill.getBoundingClientRect().top - el.getBoundingClientRect().top;
+      const start = gap();
+      scrollBy({top:120,behavior:'instant'});
+      return gap() - start;
+    });
+    assert.ok(Math.abs(offset) < 1, 'highlight drifted by ' + offset + ' px');
+    assert.deepEqual(await size(),before);
+  });
+
+  test(engine.name() + ' marks each printed word on the slip without touching its neighbours', async t => {
+    // Ink extents measured from pickup-slip.png, independent of the recognition
+    // boxes. Each row has its top, bottom and the horizontal extent of each word.
+    const ink = [
+      [53,104,[59,205],[220,379],[390,481],[497,627],[639,759]],
+      [132,176,[58,114],[124,339],[353,480],[496,686],[699,783],[795,888]],
+      [241,292,[56,265],[278,785]],
+      [316,372,[59,211],[222,348],[365,454],[469,560],[578,678],[687,766]],
+      [430,474,[59,160],[174,273],[287,334],[345,541],[556,692]]
+    ];
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({reducedMotion:'reduce'});
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    const slip = page.locator('.extract');
+    for (const width of [320,390,1440,2560]) {
+      await page.setViewportSize({width,height:900});
+      await slip.evaluate(el => el.scrollIntoView({block:'center',behavior:'instant'}));
+      const box = await slip.boundingBox();
+      const x = n => box.x + n * box.width / 1080;
+      const y = n => box.y + n * box.height / 520;
+      for (const [top,bottom,...words] of ink) {
+        for (const [i,[start,end]] of words.entries()) {
+          await page.mouse.dblclick(x((start+end)/2),y((top+bottom)/2));
+          const marks = await slip.locator('.picked span').evaluateAll(rows =>
+            rows.map(row => row.getBoundingClientRect()).filter(rect => rect.width).map(rect => rect.toJSON()));
+          assert.equal(marks.length,1);
+          const [{left,right,top:above,bottom:below}] = marks;
+          const where = width + 'px, word at ' + [start,top];
+          assert.ok(left < x(start) && right > x(end) && above < y(top) && below > y(bottom), 'cut ' + where);
+          assert.ok(!i || left > x(words[i-1][1]), 'covered previous word at ' + where);
+          assert.ok(i === words.length-1 || right < x(words[i+1][0]), 'covered next word at ' + where);
+        }
+      }
+    }
+  });
+
+  test(engine.name() + ' copies what was last marked on the slip', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({reducedMotion:'reduce'});
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    await page.locator('#text .about strong').evaluate(el => getSelection().selectAllChildren(el));
+    const slip = page.locator('.extract');
+    await slip.evaluate(el => el.scrollIntoView({block:'center',behavior:'instant'}));
+    const box = await slip.boundingBox();
+    const code = [box.x+box.width*.37,box.y+box.height*.65];
+    await page.mouse.dblclick(...code);
+    const copy = () => page.evaluate(() => {
+      // Only a synthetic event. No access to the system clipboard.
+      const event = new Event('copy', {bubbles:true,cancelable:true});
+      const data = {};
+      event.clipboardData = {setData(type,value) { data[type] = value; }};
+      document.activeElement.dispatchEvent(event);
+      return [event.defaultPrevented,data,getSelection().toString()];
+    });
+    assert.deepEqual(await copy(),[true,{'text/plain':'739'},'']);
+    // A press gives it the focus for the arrow keys, without the keyboard's frame.
+    assert.deepEqual(await slip.evaluate(el => [el.matches(':focus'),el.matches(':focus-visible')]),[true,false]);
+    await slip.press('Shift+ArrowRight');
+    assert.deepEqual(await copy(),[true,{'text/plain':'739 418'},'']);
+    // A click never leaves a word marked, on the selection or away from it.
+    for (const at of [code,[box.x+box.width*.28,box.y+box.height*.14]]) {
+      await page.mouse.click(...at);
+      assert.deepEqual(await copy(),[false,{},'']);
+    }
+    // A drag in the margin stays on its line. A plain click there clears it.
+    await page.mouse.move(box.x+box.width*.28,box.y+box.height*.14);
+    await page.mouse.down();
+    await page.mouse.move(box.x+box.width*.96,box.y+box.height*.14);
+    await page.mouse.up();
+    assert.deepEqual(await copy(),[true,{'text/plain':'Locker 14B, North Quay'},'']);
+    await page.mouse.click(box.x+box.width*.96,box.y+box.height*.14);
+    assert.deepEqual(await copy(),[false,{},'']);
+    // Drag below the last line. WebKit can start a second, native range
+    // through the instructions and transcript even with pointer capture.
+    await page.mouse.move(box.x+box.width*.3,box.y+box.height*.65);
+    await page.mouse.down();
+    await page.mouse.move(box.x+box.width*.2,box.y+box.height+16,{steps:6});
+    await page.mouse.up();
+    const tail = 'code: 739 418 (Bay C3)\nHold until 14 October, 20:00';
+    assert.deepEqual(await copy(),[true,{'text/plain':tail},'']);
+    await page.locator('.select-all').click();
+    const [handled,all] = await copy();
+    assert.ok(handled);
+    assert.match(all['text/plain'],/^Parcel Locker[^]*20:00$/);
+    await page.getByRole('button',{name:'Clear',exact:true}).click();
+    assert.equal(await page.locator('#text output').textContent(),'');
+    assert.deepEqual(await copy(),[false,{},'']);
+    await slip.press('Home');
+    assert.deepEqual(await copy(),[true,{'text/plain':'Parcel'},'']);
+    await page.locator('#text h2').click();
+    assert.deepEqual(await copy(),[false,{},'']);
+  });
+
+  test(engine.name() + ' keeps the page still while selecting words and inspecting the parcel slip', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({reducedMotion:'reduce', hasTouch:true});
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    const slip = page.locator('.extract');
+    const text = page.locator('.transcript output');
+    const full = 'Parcel Locker 14B, North Quay\n42 Alderford Road, Portvale PV4 2NT\n' +
+      'Tracking: AF-4082-9174-6620\nPickup code: 739 418 (Bay C3)\nHold until 14 October, 20:00';
+    for (const [width,height] of [[390,844],[1440,900],[1920,1080],[2560,1440]]) {
+      await page.setViewportSize({width,height});
+      await steadyExample(page, '#text', async check => {
+        await inspectExample(page, '#text', check);
+        const box = await slip.boundingBox();
+        const point = (x,y) => [box.x+box.width*x,box.y+box.height*y];
+        // The code is marked when the page opens, and again after Select all below.
+        await page.touchscreen.tap(...point(.37,.65));
+        assert.equal(await text.textContent(),'');
+        await page.touchscreen.tap(...point(.37,.65));
+        assert.equal(await text.textContent(),'739');
+        await check();
+        await page.mouse.move(...point(.1,.14));
+        await page.mouse.down();
+        for (const [x,y] of [[.8,.29],[.51,.49],[.67,.66],[.6,.86]]) {
+          await page.mouse.move(...point(x,y));
+          await check();
+        }
+        assert.equal(await text.textContent(),full);
+        await page.mouse.move(...point(.1,.14));
+        await page.mouse.up();
+        assert.equal(await text.textContent(),'Parcel');
+        await slip.press('Shift+End');
+        assert.equal(await text.textContent(),full);
+        await slip.press('ArrowUp');
+        assert.equal(await text.textContent(),'Pickup code: 739 418 (Bay C3)');
+        await page.locator('.select-all').click();
+        assert.equal(await text.textContent(),full);
+        await check();
+      });
+    }
+  });
+
   test(engine.name() + ' wheel steps through the intro and releases the page', async t => {
     const browser = await engine.launch();
     t.after(() => browser.close());
@@ -432,7 +859,10 @@ for (const engine of [chromium, firefox, webkit]) {
     assert.equal(await page.locator('details[open]').count(), 1);
     await page.locator('.resources a:first-child').click();
     await page.waitForSelector('.method table');
-    assert.equal(await page.locator('tbody tr').count(), 4);
+    assert.equal(await page.locator('[aria-labelledby=results-title] tbody tr').count(), 4);
+    assert.equal(await page.locator('#accuracy tbody tr').count(), 3);
+    assert.deepEqual(await page.locator('#accuracy td').allTextContents(),
+      ['0.01%','1.2%','0.4%','14.7%','2.4%','64.6%']);
     await page.setViewportSize({width:320,height:568});
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await menu.tap();
@@ -677,6 +1107,167 @@ for (const engine of [chromium, firefox, webkit]) {
     assert.deepEqual(await asked(), ['pin']);
   });
 
+  test(engine.name() + ' frames the selected lines without moving the heading or joining table cells', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({reducedMotion:'reduce'});
+    for (const [name, selector] of [['index.html','h1'], ['how-we-tested.html','[aria-labelledby=results-title] table']]) {
+      await page.goto(file(name));
+      await page.evaluate(() => document.fonts.ready);
+      const target = page.locator(selector);
+      const before = await target.boundingBox();
+      await target.evaluate(el => getSelection().selectAllChildren(el));
+      await page.waitForSelector('.selection span');
+      assert.deepEqual(await target.boundingBox(), before);
+      for (const width of [390,1440,2560]) {
+        await page.setViewportSize({width, height:900});
+        for (const colorScheme of ['light','dark']) {
+          await page.emulateMedia({colorScheme});
+          const result = await target.evaluate(async el => {
+            await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+            const layer = document.querySelector('.selection');
+            const boxes = [...layer.children].map(mark => mark.getBoundingClientRect());
+            const overlap = boxes.some((a,i) => boxes.slice(i+1).some(b =>
+              a.right > b.left && b.right > a.left && a.bottom > b.top && b.bottom > a.top));
+            const range = document.createRange();
+            range.selectNodeContents(el);
+            const text = [...range.getClientRects()].filter(r => r.width && r.height);
+            const aligned = boxes.every(b => text.some(r => Math.abs(r.left - b.left) <= 14.1
+              && Math.abs(r.top + r.height / 2 - b.top - b.height / 2) < 2));
+            return {count:boxes.length, overlap, aligned, animations:layer.getAnimations({subtree:true}).length,
+              blend:getComputedStyle(layer.firstChild).mixBlendMode};
+          });
+          // The four row labels put their second half on a line of its own on phones.
+          assert.deepEqual(result, {count:selector === 'h1' ? 2 : width === 390 ? 20 : 16,
+            overlap:false, aligned:true, animations:0, blend:colorScheme === 'light' ? 'multiply' : 'screen'});
+        }
+      }
+      await target.evaluate(el => {
+        el.setAttribute('data-own-selection', '');
+        getSelection().removeAllRanges();
+        getSelection().selectAllChildren(el);
+      });
+      await page.waitForSelector('.selection', {state:'detached'});
+      assert.ok(await page.evaluate(() => !getSelection().isCollapsed && !document.documentElement.classList.contains('framed')));
+    }
+  });
+
+  test(engine.name() + ' keeps the slip selection separate from nearby page text', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:1440,height:900},reducedMotion:'reduce'});
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    await steadyExample(page, '#text', async check => {
+      const phrase = page.locator('#text .about strong');
+      const slip = page.locator('#text .extract');
+      assert.equal(await slip.getAttribute('data-own-selection'),'');
+      const output = page.locator('#text output');
+      const box = await slip.boundingBox();
+      const drag = async (x,y,right) => {
+        await page.mouse.move(x,y);
+        await page.mouse.down();
+        await page.mouse.move(right,y,{steps:10});
+        await page.mouse.up();
+      };
+      const selectPhrase = async () => {
+        const words = await phrase.boundingBox();
+        await drag(words.x+1,words.y+words.height/2,words.x+words.width-1);
+        await page.waitForSelector('.selection span');
+        assert.equal(await page.evaluate(() => getSelection().toString().trim()),'PP-OCRv6');
+        await check();
+      };
+      const before = await output.textContent();
+      await selectPhrase();
+      assert.equal(await output.textContent(),before);
+      await drag(box.x+.37*box.width,box.y+.65*box.height,box.x+.47*box.width);
+      assert.equal(await output.textContent(),'739 418');
+      const overlap = await page.evaluate(() => {
+        const slip = document.querySelector('.extract').getBoundingClientRect();
+        return [...document.querySelectorAll('.selection span')].some(span => {
+          const mark = span.getBoundingClientRect();
+          return mark.left < slip.right && mark.right > slip.left && mark.top < slip.bottom && mark.bottom > slip.top;
+        });
+      });
+      assert.equal(overlap,false);
+      await selectPhrase();
+      assert.equal(await output.textContent(),'739 418');
+      await page.locator('#text .select-all').click();
+      const pills = await slip.locator('.picked span').evaluateAll(rows => rows.map(row => {
+        const box = row.parentElement.getBoundingClientRect();
+        const {x,y,bottom,height} = row.getBoundingClientRect();
+        const radius = parseFloat(getComputedStyle(row).borderTopLeftRadius);
+        return {x,y:(y-box.y)*520/box.height,bottom:(bottom-box.y)*520/box.height,
+          rounded:Math.abs(radius - Math.min(7,height*.25)) < .1};
+      }));
+      assert.equal(pills.length,5);
+      assert.ok(pills.every((p,i) => p.rounded && p.x === pills[0].x && (!i || pills[i-1].bottom < p.y)));
+      // The slip has two horizontal rules, each two pixels high.
+      assert.ok(pills[1].bottom < 204 && pills[2].y > 206);
+      assert.ok(pills[3].bottom < 393 && pills[4].y > 395);
+    });
+  });
+
+  test(engine.name() + ' a third click opens the paragraph from the exact selected word', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:1440,height:900}});
+    await page.goto(file('how-we-tested.html'));
+    await page.evaluate(() => getSelection().selectAllChildren(document.querySelector('h1')));
+    await page.waitForSelector('.selection span');
+    await page.evaluate(() => getSelection().removeAllRanges());
+    await page.waitForSelector('.selection', {state:'detached'});
+    const word = await page.locator('.lead').evaluate(el => {
+      const range = document.createRange(), start = el.firstChild.data.indexOf('Snipping');
+      range.setStart(el.firstChild, start);
+      range.setEnd(el.firstChild, start + 'Snipping'.length);
+      const {left,right,top,bottom} = range.getBoundingClientRect();
+      // Inspect the first frame even if the host is busy.
+      const animate = Element.prototype.animate;
+      Element.prototype.animate = function (...args) {
+        const animation = animate.apply(this, args);
+        if (this.closest('.selection')) { animation.pause(); animation.currentTime = 0; }
+        return animation;
+      };
+      return {left,right,x:(left+right)/2,y:(top+bottom)/2};
+    });
+    await page.mouse.move(word.x, word.y);
+    const press = async clickCount => {
+      await page.mouse.down({clickCount});
+      await page.mouse.up({clickCount});
+    };
+    for (const late of [false,true]) {
+      await press(1);
+      await press(2);
+      await page.waitForSelector('.selection span', {state:'attached'});
+      const band = page.locator('.selection span').first();
+      await band.evaluate(el => el.getAnimations().forEach(a => a.finish()));
+      const box = await band.boundingBox();
+      const radius = () => band.evaluate(el => parseFloat(getComputedStyle(el).borderTopLeftRadius));
+      assert.ok(Math.abs(await radius() - Math.min(7,box.height*.25)) < .1);
+      const pad = word.left - box.x;
+      assert.ok(pad > 4 && pad < 15 && Math.abs(box.x + box.width - word.right - pad) < 1);
+      if (late) {
+        // A resize can paint the new range before the browser delivers selectionchange.
+        await page.evaluate(() => document.addEventListener('selectionchange', event => {
+          event.stopImmediatePropagation();
+        }, {capture:true,once:true}));
+      }
+      await press(3);
+      if (late) await page.evaluate(() => dispatchEvent(new Event('resize')));
+      await page.waitForSelector('.selection span + span', {state:'attached'});
+      if (late) await page.evaluate(() => document.dispatchEvent(new Event('selectionchange')));
+      const from = await band.boundingBox();
+      assert.ok(Math.abs(from.x - box.x) < 1 && Math.abs(from.width - box.width) < 1);
+      await band.evaluate(el => el.getAnimations().forEach(a => a.finish()));
+      const expanded = await band.boundingBox();
+      assert.ok(expanded.width > box.width + 100);
+      assert.ok(Math.abs(await radius() - Math.min(7,expanded.height*.25)) < .1);
+      await page.evaluate(() => getSelection().removeAllRanges());
+      await page.waitForSelector('.selection', {state:'detached'});
+    }
+  });
+
   test(engine.name() + ' keeps the download section still as FAQ answers change', async t => {
     const browser = await engine.launch();
     t.after(() => browser.close());
@@ -781,6 +1372,32 @@ for (const engine of [chromium, firefox, webkit]) {
     assert.ok(before.every((value, i) => Math.abs(value - after[i]) <= 3), 'the same picture comes back');
   });
 }
+
+// The local fallback uses Windows' Arial. Force the late swap even on a warm cache.
+if (process.platform === 'win32') test('the headline stays put when Manrope arrives', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({reducedMotion:'reduce'});
+  await page.goto(file('index.html'));
+  for (const [width,height] of [[390,844],[1440,900],[1920,1080],[2560,1440]]) {
+    await page.setViewportSize({width,height});
+    const [before,after] = await page.evaluate(async () => {
+      async function lines() {
+        const range = document.createRange();
+        range.selectNodeContents(document.querySelector('h1'));
+        range.getBoundingClientRect();
+        await document.fonts.ready;
+        return [...range.getClientRects()].filter(r => r.width).map(r => [r.x,r.y,r.height]);
+      }
+      document.body.style.fontFamily = '"Manrope fallback",Arial,sans-serif';
+      const local = await lines();
+      document.body.style.fontFamily = '';
+      return [local, await lines()];
+    });
+    assert.equal(after.length,2);
+    assert.deepEqual(before,after,width + ' px');
+  }
+});
 
 test('the opening still fits the space it gets', async t => {
   const browser = await chromium.launch();

@@ -77,6 +77,8 @@
   <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="4"/></symbol>
   <symbol id="repeat" viewBox="0 0 24 24"><path d="M4 10a8.3 8.3 0 1 1 1 7M4 4v6h6"/></symbol>
   <symbol id="pen" viewBox="0 0 24 24"><path d="M3 21l5-1L21 7l-4-4L4 16zM14 6l4 4M4 16l4 4"/></symbol>
+  <symbol id="alder" viewBox="0 0 24 24"><path d="M5 19h14M12 19V9m0 0-5-5m5 5 5-5"/><circle cx="12" cy="9" r="2" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="inspect" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M7.5 12h9M12 7.5v9"/></symbol>
 </svg>
 <a class="skip" href="#features">Skip animation</a>
 <header>
@@ -84,7 +86,7 @@
   <div class="wrap bar">
     <a class="brand" href="#top" aria-label="Facet home"><img width="32" height="32" src="media/facet.png" alt="">Facet</a>
     <nav id="nav" aria-label="Main">
-      <a href="#capture">How it works</a>
+      <a href="#capture"><span>How it works</span><span>Overview</span></a>
       <a href="#features">Features</a>
       <a href="#speed">Speed</a>
       <a href="#faq">FAQ</a>
@@ -144,12 +146,13 @@
       <div class="wrap rail">
         <a class="next" href="#capture"><svg><use href="#down"/></svg><span>Scroll to explore</span></a>
         <div class="steps" role="group" aria-label="Jump to a step">
-          <a href="#top" aria-label="Introduction" aria-current="step"></a>
-          <a href="#capture" aria-label="Shortcut"></a>
-          <a href="#press" aria-label="Keypress"></a>
-          <a href="#desk" aria-label="Screen freeze"></a>
-          <a href="#select" aria-label="Selection"></a>
-          <a href="#copied" aria-label="Clipboard"></a>
+          <svg class="step-line" aria-hidden="true"><path/></svg>
+          <a href="#top" aria-label="1. Introduction" aria-current="step" data-name="Introduction"><span aria-hidden="true">1</span></a>
+          <a href="#capture" aria-label="2. Shortcut" data-name="Shortcut"><span aria-hidden="true">2</span></a>
+          <a href="#press" aria-label="3. Keypress" data-name="Keypress"><span aria-hidden="true">3</span></a>
+          <a href="#desk" aria-label="4. Screen freeze" data-name="Screen freeze"><span aria-hidden="true">4</span></a>
+          <a href="#select" aria-label="5. Selection" data-name="Selection"><span aria-hidden="true">5</span></a>
+          <a href="#copied" aria-label="6. Clipboard" data-name="Clipboard"><span aria-hidden="true">6</span></a>
         </div>
       </div>
     </div>
@@ -177,7 +180,7 @@
           <button data-demo="extractor" aria-pressed="false" aria-describedby="extractor-info">
             <svg viewBox="0 0 24 24"><path d="M4 8V5h16v3m-8-3v14m-4 0h8"/></svg><span>Copy text from an image</span><span class="short">Text</span>
           </button>
-          <div id="extractor-info"><p>Press <kbd>Win + Shift + T</kbd> and drag over the words you want to copy.</p></div>
+          <div id="extractor-info"><p>Press <kbd>Win + Shift + T</kbd> and drag over some text. This clip has automatic copying turned on.</p></div>
           <button data-demo="pin" aria-pressed="false" aria-describedby="pin-info">
             <svg viewBox="0 0 24 24"><path d="m13 3 8 8m-7-7L8 9l-3 1-1 1 9 9 1-1 1-3 5-6M3 21l5.5-5.5"/></svg><span>Pin a reference</span><span class="short">Pin</span>
           </button>
@@ -206,32 +209,74 @@
       <dialog aria-label="Enlarged demonstration"></dialog>
     </div>
   </section>
-  <section id="speed" class="wrap split block" aria-labelledby="speed-title">
-    <div class="intro">
-      <h2 id="speed-title">How fast is Facet?</h2>
-      <p>In warm runs, the capture screen appeared in <strong>{{warmFacet}} ms</strong> with Facet and <strong>{{warmSnip}} ms</strong> with Snipping Tool.</p>
-      <a class="source" href="how-we-tested.html">How we tested <svg><use href="#down"/></svg></a>
-    </div>
-    <div class="benchmark">
-      <div class="settings">
-        <div class="metric" role="group" aria-label="Measure time to">
-          <button aria-pressed="true">Capture</button>
-          <button aria-pressed="false">Clipboard</button>
+  <div class="examples">
+    <section id="text" class="block example" aria-labelledby="text-title">
+      <div class="wrap split">
+        <div class="about">
+          <h2 id="text-title">Copy text you can’t select.</h2>
+          <p>Press <kbd>Win + Shift + T</kbd> and drag over some text. Select the words you want and press <kbd>Ctrl + C</kbd>.<span class="try-slip"> Try it on this parcel slip.</span></p>
+          <p>Facet uses <strong>PP-OCRv6</strong>, an open-source model by PaddlePaddle. It runs offline on your PC.</p>
+          <button class="inspect" aria-controls="reading" aria-expanded="false"><svg aria-hidden="true"><use href="#inspect"/></svg>How PP-OCRv6 reads text</button>
+          <p class="comparison">Windows and PP-OCRv6 both read clear text well. <a href="how-we-tested.html#accuracy">How we tested</a></p>
         </div>
-        <label><input type="checkbox">15 s idle</label>
+        <div class="sample">
+          <div class="slip">
+            <div class="merchant" aria-hidden="true"><svg><use href="#alder"/></svg>Alderform<span>Parcel pickup slip · #AF-4082</span><i></i></div>
+            <div class="extract" data-own-selection>
+              <img src="media/pickup-slip.png" width="1080" height="520" loading="lazy" decoding="async" draggable="false" alt="Pickup slip for Parcel Locker 14B, North Quay. 42 Alderford Road, Portvale PV4 2NT. Tracking AF-4082-9174-6620. Pickup code 739 418 (Bay C3). Hold until 14 October, 20:00.">
+              <div class="picked" aria-hidden="true"></div>
+              <svg viewBox="0 0 1080 520" aria-hidden="true">
+                <g class="lines"></g>
+                <g class="words"></g>
+              </svg>
+            </div>
+            <div class="caption" id="reading" inert>
+              <div aria-live="polite" aria-atomic="true">
+                <span>One model finds the lines of text in the picture.</span>
+                <span>Another reads each letter. Together they take 11.6&nbsp;MB.</span>
+              </div>
+              <button><span>1 / 2</span><svg aria-hidden="true"><use href="#down"/></svg></button>
+            </div>
+          </div>
+          <span class="instruction" id="select-tip">Drag, double-click or tap to select text. Use left and right for words, up and down for lines. Hold Shift to extend the selection.</span>
+          <div class="transcript">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4M8 9h8m-8 3h8m-8 3h5"/></svg>
+            <output aria-label="Selected text">Tracking: AF-4082-9174-6620
+Pickup code: 739 418 (Bay C3)</output>
+            <button class="select-all"><span>Select all</span><span aria-hidden="true">Clear</span></button>
+          </div>
+        </div>
       </div>
-      <div class="results" aria-live="polite" aria-atomic="true">
-        <p>Shortcut to first dimmed frame</p>
-        <div class="reading">Facet <small>{{tested}}</small><strong>{{warmFacet}} ms</strong></div>
-        <div class="track"><i></i></div>
-        <div class="reading">Snipping Tool <small>{{snipping}}</small><strong>{{warmSnip}} ms</strong></div>
-        <div class="track"><i></i></div>
-        <div class="axis" aria-hidden="true"></div>
+    </section>
+  </div>
+  <section id="speed" class="paper block" aria-labelledby="speed-title">
+    <div class="wrap split">
+      <div class="intro">
+        <h2 id="speed-title">How fast is Facet?</h2>
+        <p>In warm runs, the capture screen appeared in <strong>{{warmFacet}} ms</strong> with Facet and <strong>{{warmSnip}} ms</strong> with Snipping Tool.</p>
+        <a class="source" href="how-we-tested.html">How we tested <svg><use href="#down"/></svg></a>
       </div>
-      <p class="note">Median time in milliseconds on Windows 11 with one 4K display at 240&nbsp;Hz. Shorter bars are faster.</p>
+      <div class="benchmark">
+        <div class="settings">
+          <div class="metric" role="group" aria-label="Measure time to">
+            <button aria-pressed="true">Capture</button>
+            <button aria-pressed="false">Clipboard</button>
+          </div>
+          <label><input type="checkbox">15 s idle</label>
+        </div>
+        <div class="results" aria-live="polite" aria-atomic="true">
+          <p>Shortcut to first dimmed frame</p>
+          <div class="reading">Facet <small>{{tested}}</small><strong>{{warmFacet}} ms</strong></div>
+          <div class="track"><i></i></div>
+          <div class="reading">Snipping Tool <small>{{snipping}}</small><strong>{{warmSnip}} ms</strong></div>
+          <div class="track"><i></i></div>
+          <div class="axis" aria-hidden="true"></div>
+        </div>
+        <p class="note">Median time in milliseconds on Windows 11 with one 4K display at 240&nbsp;Hz. Shorter bars are faster.</p>
+      </div>
     </div>
   </section>
-  <section class="paper block" id="faq" aria-labelledby="faq-title">
+  <section class="block" id="faq" aria-labelledby="faq-title">
     <div class="wrap answers">
       <h2 id="faq-title">Common questions.</h2>
       <div class="questions">
@@ -253,7 +298,7 @@
         </details>
         <details name="faq">
           <summary>How do I copy text from an image?</summary>
-          <p>Press <kbd>Win + Shift + T</kbd> and drag over the words, or choose Scan text in the editor. Facet reads Latin script, Chinese and Japanese on your PC. It uses Windows for other scripts and very large images.</p>
+          <p>Press <kbd>Win + Shift + T</kbd> and drag over some text, or choose Scan text in the editor. Then select the words you want and press <kbd>Ctrl + C</kbd>. Facet can also copy everything it reads automatically. It reads Latin script, Chinese and Japanese on your PC with PP-OCRv6 by PaddlePaddle, and uses Windows for other scripts and very large images.</p>
         </details>
         <details name="faq">
           <summary>Does Facet upload my captures?</summary>
@@ -278,17 +323,19 @@
       </div>
     </div>
   </section>
-  <section id="get" class="wrap split block" aria-labelledby="download-title">
-    <div>
-      <h2 id="download-title">Get Facet.</h2>
-      <p>Free, open source and offline by default.</p>
-      <div class="links">
-        <a class="btn primary" href="{{installer}}"><svg><use href="#win"/></svg>Download for Windows</a>
-        <a class="source" href="https://github.com/candygoogy/facet/releases/tag/v{{release}}">Release notes <svg><use href="#out"/></svg></a>
+  <section id="get" class="paper block" aria-labelledby="download-title">
+    <div class="wrap split download">
+      <div>
+        <h2 id="download-title">Get Facet.</h2>
+        <p>Free, open source and offline by default.</p>
+        <div class="links">
+          <a class="btn primary" href="{{installer}}"><svg><use href="#win"/></svg>Download for Windows</a>
+          <a class="source" href="https://github.com/candygoogy/facet/releases/tag/v{{release}}">Release notes <svg><use href="#out"/></svg></a>
+        </div>
+        <span class="version">v{{release}}{{sizeLabel}} · Windows 11 22H2+ · x64</span>
       </div>
-      <span class="version">v{{release}}{{sizeLabel}} · Windows 11 22H2+ · x64</span>
+      <div class="key"><img src="media/shortcut-end.webp" alt="" width="1440" height="720" loading="lazy"></div>
     </div>
-    <div class="key"><img src="media/shortcut-end.webp" alt="" width="1440" height="720" loading="lazy"></div>
   </section>
 </main>
 <footer>

@@ -1,0 +1,32 @@
+@media (forced-colors:none) {
+  ::selection {background:#9fd5ff;color:#081d41}
+  /* WebKit lets the page show through, so dark surfaces need light words. */
+  [data-theme=dark] ::selection,.caption ::selection {background:#1d5f96;color:white}
+  .example .caption {--selected-text:white}
+  .framed :not(input,textarea,select,[contenteditable],[contenteditable] *,dialog *,[data-own-selection],[data-own-selection] *,.player *)::selection {
+    background:transparent;color:var(--selected-text,var(--ink))
+  }
+}
+
+/* One flat, quiet blue, so the words stay the clearest thing in it.
+   The printed slip stays light in either theme. */
+body {position:relative}
+.selection {position:absolute;inset:0;overflow:clip;pointer-events:none;user-select:none}
+header .selection {overflow:visible}
+.selection,.picked,[data-theme=dark] .selection .inverse {
+  --tint:#c6e3fc;--blend:multiply
+}
+[data-theme=dark] .selection,.selection .inverse {
+  --tint:#0b3c60;--blend:screen
+}
+.selection span,.picked span {background:var(--tint)}
+.selection span,.picked {mix-blend-mode:var(--blend)}
+.selection span {position:absolute;inset:0 auto auto 0;z-index:9}
+.selection.clearing span {opacity:0;transition:opacity 110ms ease-out}
+@media (forced-colors:active) {
+  .picked {mix-blend-mode:normal}
+  .picked span {background:transparent;outline:2px solid Highlight;outline-offset:-1px}
+}
+@media print,(forced-colors:active) {
+  .selection {display:none}
+}
