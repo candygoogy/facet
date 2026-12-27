@@ -92,6 +92,44 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bundled_files_read_two_selectable_words() {
+        use snip_geometry::RectF;
+        use snip_render::{Backend, Renderer, TextAlign, TextStyle, UI_FONT};
+
+        let engine = Engine::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("models")).unwrap();
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let mut target = renderer.offscreen(Size { w: 200, h: 60 }).unwrap();
+        let mut painter = target.begin().unwrap();
+        painter.clear([255; 4]);
+        let style = TextStyle {
+            family: UI_FONT,
+            size: 24.,
+            weight: 400,
+            align: TextAlign::Start,
+        };
+        painter.text(
+            "Quiet maple",
+            RectF {
+                left: 12.,
+                top: 5.,
+                right: 195.,
+                bottom: 55.,
+            },
+            &style,
+            [0, 0, 0, 255],
+        );
+        painter.finish().unwrap();
+        let found = engine.recognise(&target.read_back().unwrap()).unwrap();
+        assert_eq!(found.lines.len(), 1);
+        let words = &found.lines[0].words;
+        assert_eq!(words.len(), 2);
+        assert_eq!(words[0].text, "Quiet");
+        assert_eq!(words[1].text, "maple");
+        assert!(words[0].rect.left < 20. && words[0].rect.right < words[1].rect.left);
+        assert!(words[1].rect.right > 120. && words[1].rect.right < 180.);
+    }
+
+    #[test]
     fn small_selections_only() {
         for (w, h, small) in [
             (3, 40, false),
