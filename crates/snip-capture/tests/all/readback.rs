@@ -98,6 +98,36 @@ fn poll_until_ready(frozen: &Frozen, region: &Region) -> Picture {
 }
 
 #[test]
+fn a_reused_luma_grid_has_no_old_edges_between_monitors() {
+    let layout = two_monitors(rect(-1024, -256, 0, 512), rect(0, 0, 576, 512));
+    let bounds = layout.virtual_bounds();
+    let frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
+    let reference = start_luma_read(&frozen, bounds, Vec::new())
+        .unwrap()
+        .wait()
+        .unwrap();
+    assert_eq!(reference.sample(1024, 255), Some(0));
+    for poll in [false, true] {
+        let old = vec![211; reference.luma.len()];
+        let mut read = start_luma_read(&frozen, bounds, old).unwrap();
+        let grid = if poll {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(grid) = read.poll().unwrap() {
+                    break grid;
+                }
+                assert!(Instant::now() < deadline, "luma read never finished");
+                std::thread::yield_now();
+            }
+        } else {
+            read.wait().unwrap()
+        };
+        assert_eq!(grid.sample(1024, 255), Some(0), "above the right monitor");
+        assert!(grid == reference, "poll={poll}");
+    }
+}
+
+#[test]
 fn a_polled_readback_gives_the_pixels_a_waited_one_does() {
     let layout = layout();
     let frozen = Frozen::from_pictures(&device(), &layout, &pictures(&layout)).unwrap();
