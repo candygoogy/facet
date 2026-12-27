@@ -609,7 +609,8 @@ fn send_to_window(hwnd: HWND, data: &[u8], size: u32) -> Result<(), WinError> {
 
 /// Each argument as UTF-8 followed by a NUL byte. Command-line arguments cannot hold NUL.
 fn encode(args: &[String]) -> Vec<u8> {
-    let mut out = Vec::new();
+    let bytes = args.iter().map(|arg| arg.len() + 1).sum();
+    let mut out = Vec::with_capacity(bytes);
     for a in args {
         out.extend_from_slice(a.as_bytes());
         out.push(0);
@@ -631,6 +632,15 @@ fn decode(bytes: &[u8]) -> Vec<String> {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::panic)]
     use super::*;
+
+    #[test]
+    fn instance_arguments_keep_empty_values_and_utf8_terminators() {
+        assert!(encode(&[]).is_empty());
+        let args = ["settings", "", "日本語", ""].map(str::to_owned);
+        let bytes = encode(&args);
+        assert_eq!(bytes, "settings\0\0日本語\0\0".as_bytes());
+        assert_eq!(decode(&bytes), args);
+    }
 
     #[test]
     fn instance_names_match_the_window_and_both_mutexes() {
