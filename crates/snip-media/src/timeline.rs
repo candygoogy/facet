@@ -37,9 +37,17 @@ pub fn fps_from_ratio(num: u32, den: u32) -> Option<u8> {
 /// Frame `n` of a clip is the last frame stored whose number is at most `n`: trim keeps it as
 /// frame `n`, the player shows it for frame `n` and a GIF takes it for that time.
 pub fn nearest_frame(t: Ticks, fps: u8) -> u64 {
-    let tps = i128::from(TICKS_PER_SECOND);
-    let n = (i128::from(t.max(0)) * i128::from(fps.max(1)) + tps / 2) / tps;
-    u64::try_from(n).unwrap_or(u64::MAX)
+    let ticks = t.max(0) as u64;
+    let rate = u64::from(fps.max(1));
+    let second = TICKS_PER_SECOND as u64;
+    // Even at 255 fps the rounded numerator fits for over 200 years.
+    if ticks <= (u64::MAX - second / 2) / u64::from(u8::MAX) {
+        (ticks * rate + second / 2) / second
+    } else {
+        // For the full signed tick range only the numerator needs more bits.
+        ((u128::from(ticks) * u128::from(rate) + u128::from(second / 2)) / u128::from(second))
+            as u64
+    }
 }
 
 /// Frames in a clip `duration` long: the number a frame starting at its end would have
@@ -226,6 +234,19 @@ mod tests {
         assert_eq!(nearest_frame(time_of(503, 60) + 80_000, 60), 503);
         assert_eq!(nearest_frame(time_of(503, 60) - 90_000, 60), 502);
         assert_eq!(nearest_frame(-5, 60), 0);
+    }
+
+    #[test]
+    fn nearest_frame_keeps_rounding_across_the_wide_numerator_boundary() {
+        let second = TICKS_PER_SECOND as u64;
+        let limit = ((u64::MAX - second / 2) / 255) as Ticks;
+        for fps in 0..=u8::MAX {
+            for t in [Ticks::MIN, 0, limit - 1, limit, limit + 1, Ticks::MAX] {
+                let n = i128::from(t.max(0)) * i128::from(fps.max(1));
+                let rounded = (n + i128::from(second / 2)) / i128::from(second);
+                assert_eq!(nearest_frame(t, fps), rounded as u64);
+            }
+        }
     }
 
     #[test]
