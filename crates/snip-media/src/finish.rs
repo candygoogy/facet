@@ -945,7 +945,9 @@ fn read_trun(
         for _ in 0..count {
             let n = r.u32()?;
             s.sizes.push(n);
-            at += u64::from(n);
+            at = at
+                .checked_add(u64::from(n))
+                .ok_or_else(|| InPlace::Refused("samples outside the media data".into()))?;
         }
         return Ok((start, at));
     }
@@ -975,7 +977,9 @@ fn read_trun(
         }
         s.sizes.push(n);
         s.note_sync(idx, at, fl & NON_SYNC == 0);
-        at += u64::from(n);
+        at = at
+            .checked_add(u64::from(n))
+            .ok_or_else(|| InPlace::Refused("samples outside the media data".into()))?;
     }
     Ok((start, at))
 }
@@ -1817,6 +1821,18 @@ mod tests {
         assert!(!inside_mdat(&mdats, 150, 310));
         assert!(!inside_mdat(&mdats, 50, 60));
         assert!(!inside_mdat(&mdats, 390, 401));
+    }
+
+    #[test]
+    fn a_run_of_variable_sizes_cannot_wrap_past_the_end_of_the_file() {
+        // A damaged base offset must not turn a nonempty run into an empty
+        // or backwards range before the containing mdat is checked.
+        let trun = [0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 5];
+        for video in [false, true] {
+            let mut s = Samples::new(video);
+            let run = read_trun(&trun, 0, u64::MAX - 6, (1000, 0, 0), &[(16, 512)], &mut s);
+            assert!(matches!(run, Err(InPlace::Refused(_))));
+        }
     }
 
     /// A corrupted trun count without per-sample sizes is refused before any table grows:
