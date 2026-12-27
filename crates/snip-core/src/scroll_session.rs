@@ -175,6 +175,41 @@ pub(crate) struct Options {
     pub max_height: u32,
 }
 
+/// Live status for a bar that supports hand scrolling. The existing bar
+/// uses only ScrollEvent. Both receive the stop reason in ScrollEvent::Ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Status {
+    Following,
+    Lost,
+    AtEnd,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Progress {
+    pub height: u32,
+    /// Relative to the picture's first row. Can be negative above the start.
+    pub view_top: i64,
+    pub status: Status,
+    pub automatic: bool,
+}
+
+pub(crate) struct Tracking {
+    /// Set before Start and toggle during the run. User input turns it off.
+    pub automatic: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub update: Box<dyn Fn(Progress) + Send>,
+}
+
+impl Tracking {
+    fn automatic(&self) -> bool {
+        self.automatic.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn take_over(&self) {
+        self.automatic
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// The line that goes with an end.
 fn says(end: End, missing: Option<&'static str>, doubtful: bool) -> Option<&'static str> {
     match end {
@@ -196,6 +231,9 @@ struct Sample {
     frame: Vec<u8>,
     position: f64,
     extent: f64,
+    /// The position read on the other side of the frame. Only comparable
+    /// when the range and the owner stayed the same.
+    after: Option<f64>,
 }
 
 /// The last capture the stitcher took.
@@ -361,14 +399,99 @@ fn shows_more(stitcher: &Stitcher, taken: Option<&Joined>, last: Option<&Sample>
     })
 }
 
+/// Accept a measured position only near a report on the same layout. Do
+/// not transfer every reported rectangle to a frame from another instant:
+/// move only shared parts demonstrably travelling with the page, keep fixed
+/// parts fixed, and leave an ambiguous layout for the next sample.
+fn motion_guide(
+    previous: &Joined,
+    sample: &Sample,
+    guide: Option<&Guide>,
+    width: u32,
+    height: u32,
+) -> Option<(usize, Guide)> {
+    let guide = guide?;
+    let after = sample.after?;
+    let reported = sample.position - previous.position;
+    if height < 192
+        || (sample.extent - previous.extent).abs() >= 0.5
+        || reported.max(after - previous.position) < 1.
+    {
+        return None;
+    }
+    let shift = snip_stitch::measured_shift(width as usize, &previous.frame, &sample.frame)?;
+    let position = previous.position + shift as f64;
+    let error = position - sample.position;
+    let aligned = error.abs() < 0.5;
+    // Tiny shifts are poor evidence around gutters and sticky bars. Let the
+    // normal landing check take the last couple of lines.
+    if shift < 48
+        || (!aligned && shift < height as usize / 8)
+        || position > guide.extent + 0.5
+        || error.abs().min((position - after).abs()) > f64::from(height) / 8.
+    {
+        return None;
+    }
+    let mut measured = guide.clone();
+    if !aligned {
+        if reported < 3. || after < sample.position + 0.5 {
+            return None;
+        }
+        // A newly appearing part can be fixed. Don't infer its bounds.
+        measured.parts.retain_mut(|p| {
+            let Some(q) = previous.guide.parts.iter().find(|q| q.id == p.id) else {
+                return false;
+            };
+            let dy = f64::from(q.y.start - p.y.start);
+            if (dy - reported).abs() <= 1. && q.y.len() == p.y.len() {
+                p.y = q.y.start - shift as i32..q.y.end - shift as i32;
+                true
+            } else {
+                q.y == p.y
+            }
+        });
+    }
+    measured.position = position.min(guide.extent);
+    Some((shift, measured))
+}
+
+/// Only for pacing: a small band that changes in the very same rows on
+/// successive stationary captures can be a playing box omitted by the app.
+/// Never mask these pixels for a join, a renewal or a Done check.
+fn activity_band(width: u32, a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
+    let stride = width as usize * 4;
+    if width < 64 || a.len() != b.len() {
+        return None;
+    }
+    let mut rows = a
+        .chunks_exact(stride)
+        .zip(b.chunks_exact(stride))
+        .enumerate();
+    let (first, _) = rows.find(|(_, (x, y))| x != y)?;
+    let (last, _) = rows.rfind(|(_, (x, y))| x != y)?;
+    (last - first < a.len() / stride / 2).then_some((first, last))
+}
+
 /// Runs one scrolling capture to its end. `emit` gets the progress; the outcome is
 /// returned (and not emitted).
-pub(crate) fn run(
+#[cfg(test)]
+fn run(
     page: &mut dyn Page,
     clock: &mut dyn Clock,
     controls: &Receiver<Control>,
     options: Options,
     emit: &mut dyn FnMut(ScrollEvent),
+) -> Outcome {
+    run_tracked(page, clock, controls, options, emit, None)
+}
+
+fn run_tracked(
+    page: &mut dyn Page,
+    clock: &mut dyn Clock,
+    controls: &Receiver<Control>,
+    options: Options,
+    emit: &mut dyn FnMut(ScrollEvent),
+    tracking: Option<&Tracking>,
 ) -> Outcome {
     let crop = page.crop();
     let (width, height) = (crop.width(), crop.height());
@@ -432,16 +555,45 @@ pub(crate) fn run(
     // Done may need one more look at unconfirmed rows.
     let mut leaving: Option<Instant> = None;
     let mut need_final_view = false;
+    let mut frame_started = clock.now();
+    let mut activity = None;
+    let mut manual = false;
+    let mut reported = None;
+    let mut hand_turn = None;
+    let mut frame_no = 0_u64;
+    let mut sent = 0_u64;
     let end = loop {
         let now = run_time(clock, hidden);
-        let more = shows_more(&stitcher, taken.as_ref(), last.as_ref());
+        if let Some(tracker) = tracking {
+            if input == Input::UserScrolled && leaving.is_none() {
+                tracker.take_over();
+                hand_turn = last.as_ref().map(|l| l.position);
+                input = Input::Tick;
+            }
+            let by_hand = !tracker.automatic();
+            if manual != by_hand && leaving.is_none() {
+                manual = by_hand;
+                flow.manual(now, manual);
+                held = None;
+                mover = None;
+                // The old command may have been computed for the other mode.
+                if matches!(input, Input::Pushed { .. }) {
+                    input = Input::Tick;
+                }
+            }
+        }
+        let more = || shows_more(&stitcher, taken.as_ref(), last.as_ref());
         let mut leave = |input: Input, halted: bool| {
-            if input == Input::Done && !halted && (stitcher.in_doubt() || more) && leaving.is_none()
+            if input == Input::Done
+                && !halted
+                && (manual || stitcher.in_doubt() || more())
+                && leaving.is_none()
             {
                 // Done can arrive just before the next sample. Go through the
                 // usual cover, rectangle and frame checks once more, even if
                 // the previous view was already joined.
                 leaving = Some(clock.now());
+                need_final_view |= manual;
                 if covered_since.is_some() {
                     return Input::Done;
                 }
@@ -456,7 +608,7 @@ pub(crate) fn run(
                     || waited >= SHOWN_AFTER * 5 / 4
                     || (!need_final_view
                         && !stitcher.in_doubt()
-                        && (!more || waited >= MORE_AT_DONE))
+                        && (!more() || waited >= MORE_AT_DONE))
                 {
                     return Input::Done;
                 }
@@ -481,7 +633,7 @@ pub(crate) fn run(
             )
         });
         let notch = top / (total / 400).max(1);
-        if (joined, notch, total) != shown {
+        if command != Command::Push && (joined, notch, total) != shown {
             shown = (joined, notch, total);
             emit(ScrollEvent::Progress {
                 height: joined,
@@ -490,12 +642,48 @@ pub(crate) fn run(
                 total,
             });
         }
+        if command != Command::Push
+            && sent != frame_no
+            && let (Some(tracker), Some(view)) = (tracking, last.as_ref())
+        {
+            sent = frame_no;
+            let at_end = view.report.at_end()
+                && same_spot_here >= 2
+                && taken
+                    .as_ref()
+                    .is_some_and(|t| (view.position - t.position).abs() < 0.5)
+                && !stitcher.in_doubt()
+                && stitcher.pending_media().is_empty();
+            let status = if flow.lost_place() {
+                Status::Lost
+            } else if at_end {
+                Status::AtEnd
+            } else {
+                Status::Following
+            };
+            let update = Progress {
+                height: joined,
+                view_top: taken.as_ref().map_or(0, |t| {
+                    t.offset as i64 + (view.position - t.position).round() as i64
+                }),
+                status,
+                automatic: !manual,
+            };
+            if reported != Some(update) {
+                (tracker.update)(update);
+                reported = Some(update);
+            }
+        }
         // Check after reporting progress so a wheel turn that arrived with the
         // update can still stop the next move.
         if !matches!(command, Command::Push | Command::End(_))
             && let Ok(control) = controls.try_recv()
         {
             halted |= control == Control::Halt;
+            if control == Control::UserScrolled && tracking.is_some() {
+                input = Input::UserScrolled;
+                continue;
+            }
             command = flow.on(now, leave(control_input(control), halted));
         }
         if leaving.is_some() {
@@ -505,13 +693,26 @@ pub(crate) fn run(
         }
         input = match command {
             Command::End(end) => break end,
-            Command::Wait(d) => match clock.wait(d, controls) {
-                Some(control) => {
-                    halted |= control == Control::Halt;
-                    control_input(control)
+            Command::Wait(mut d) => {
+                if matches!(input, Input::Seen(_))
+                    && (manual || flow.following())
+                    && width >= 64
+                    && height >= 192
+                {
+                    // Start-to-start cadence. Never queue old frames behind a slow read.
+                    d = d.min(
+                        Duration::from_millis(33)
+                            .saturating_sub(clock.now().duration_since(frame_started)),
+                    );
                 }
-                None => Input::Tick,
-            },
+                match clock.wait(d, controls) {
+                    Some(control) => {
+                        halted |= control == Control::Halt;
+                        control_input(control)
+                    }
+                    None => Input::Tick,
+                }
+            }
             Command::Capture => {
                 // A move that was held back goes first, when a place to aim at is free.
                 let mut blocked = false;
@@ -582,6 +783,7 @@ pub(crate) fn run(
                     }
                 } else {
                     let began = clock.now();
+                    frame_started = began;
                     // Facet has moved nothing yet and its first turn is on its way.
                     let tried = joined <= height && mover.is_some();
                     let (sample, stable, moving) = match capture(page, &mut start) {
@@ -653,8 +855,22 @@ pub(crate) fn run(
                         same_spot_here = 0;
                         Input::Tick
                     } else {
+                        frame_no += 1;
+                        if hand_turn.is_some_and(|p| (p - sample.position).abs() >= 0.5) {
+                            hand_turn = None;
+                        }
                         if leaving.is_some() {
-                            need_final_view = moving;
+                            need_final_view = moving
+                                || (manual
+                                    && (hand_turn.is_some()
+                                        || leaving.is_some_and(|at| {
+                                            clock.now().duration_since(at)
+                                                < Duration::from_millis(150)
+                                        })
+                                        || !stable
+                                        || taken
+                                            .as_ref()
+                                            .is_none_or(|t| sample.position - t.position >= 0.5)));
                         }
                         covered_since = None;
                         told_cover = false;
@@ -704,6 +920,43 @@ pub(crate) fn run(
                                 guide.as_ref(),
                             );
                         }
+                        #[cfg(test)]
+                        trace::seen(&sample, stable, still);
+                        if (manual
+                            || (flow.following()
+                                && mover
+                                    .as_ref()
+                                    .is_some_and(|m| m.route() == Route::WheelMessage)))
+                            && let Some(previous) = taken.as_mut()
+                            && let Some((shift, measured)) =
+                                motion_guide(previous, &sample, guide.as_ref(), width, height)
+                        {
+                            match stitcher.push_moving(&sample.frame, measured.clone(), shift) {
+                                Step::Accepted(offset) => {
+                                    #[cfg(test)]
+                                    trace::pushed(Some(&measured), Step::Accepted(offset), true);
+                                    flow.extended(
+                                        run_time(clock, hidden),
+                                        measured.position,
+                                        offset,
+                                    );
+                                    joined = joined.max((offset as u32).saturating_add(height));
+                                    previous.position = measured.position;
+                                    previous.offset = offset;
+                                    previous.guide = measured;
+                                    previous.frame.clone_from(&sample.frame);
+                                    if !told_near
+                                        && f64::from(joined) >= f64::from(limit) * NEAR_LIMIT_SHARE
+                                    {
+                                        told_near = true;
+                                        emit(ScrollEvent::Say(NEAR_LIMIT));
+                                    }
+                                }
+                                Step::Limit => break End::Limit,
+                                Step::Invalid => break End::Early(Why::Changed),
+                                Step::Wait | Step::Lost => {}
+                            }
+                        }
                         // The faster pace is for plain text only: a whole, steady report with no
                         // picture in it and nothing still loading.
                         flow.set_plain_text(
@@ -740,15 +993,19 @@ pub(crate) fn run(
                                 Some((sample.position, now, 0))
                             }
                         };
+                        let band = last
+                            .as_ref()
+                            .filter(|_| stable && same_spot && !still)
+                            .and_then(|l| activity_band(width, &l.frame, &sample.frame));
+                        let playing = band.is_some() && band == activity;
+                        activity = band;
                         let seen = Seen {
                             position: sample.position,
                             extent: sample.extent,
                             stable,
                             moving,
-                            still,
+                            still: still || playing,
                         };
-                        #[cfg(test)]
-                        trace::seen(&sample, stable, still);
                         last = Some(sample);
                         Input::Seen(seen)
                     }
@@ -894,6 +1151,10 @@ pub(crate) fn run(
                 }
             }
             Command::ScrollTo(target) => {
+                if tracking.is_some_and(|t| !t.automatic()) {
+                    input = Input::Tick;
+                    continue;
+                }
                 // The flow moves on with pictures still blank only when their time is
                 // over: what showed whole is taken as it is before it leaves the view.
                 if !stitcher.pending_media().is_empty() {
@@ -1014,7 +1275,7 @@ pub(crate) fn run(
                     && (l.report.at_end() || t.extent - t.position > l.extent - l.position + 2.0)
                     && t.frame != l.frame
             });
-            let last_uncertain = need_final_view || collapsed;
+            let last_uncertain = need_final_view || collapsed || flow.lost_place();
             let missing = match (missed_start, left_out, last_uncertain) {
                 (true, true, _) | (true, _, true) => {
                     Some("The first and last parts may be missing")
@@ -1087,6 +1348,10 @@ fn capture(page: &mut dyn Page, start: &mut Option<f64>) -> Result<(Sample, bool
         .is_none_or(|at| (at - position).abs() >= 0.5);
     Ok((
         Sample {
+            after: after.position().filter(|_| {
+                before.owner == after.owner
+                    && after.extent().is_some_and(|e| (e - extent).abs() < 0.5)
+            }),
             report: before,
             frame,
             position,
@@ -1226,6 +1491,11 @@ impl<F: FrameSource> Page for LivePage<F> {
     }
 
     fn routes(&mut self) -> Routes {
+        // A run that began by hand may ask for its first automatic step later.
+        if self.percent == Percent::NotTimed && self.wheel.is_none() {
+            self.timing = Some(timed_scroll(self.area));
+            self.percent = Percent::Trying;
+        }
         if let Some(timing) = &self.timing {
             match timing.try_recv() {
                 Ok(took) => {
@@ -1385,6 +1655,17 @@ pub(crate) fn start(
     options: Options,
     sink: impl Fn(ScrollEvent) + Send + 'static,
 ) -> Option<Session> {
+    start_tracking(pick, options, sink, None)
+}
+
+/// Start with the live bar's tracking channel. Without it, preserve the
+/// current automatic bar's stop-on-input contract.
+pub(crate) fn start_tracking(
+    pick: Pick,
+    options: Options,
+    sink: impl Fn(ScrollEvent) + Send + 'static,
+    tracking: Option<Tracking>,
+) -> Option<Session> {
     let (controls, rx) = channel();
     std::thread::Builder::new()
         .name("snip-scroll".into())
@@ -1393,7 +1674,7 @@ pub(crate) fn start(
             let entered = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
             // Whatever happens in there, the end is told: the App stays busy, and Esc and
             // Enter stay taken, until it hears it.
-            let outcome = guarded(|| live(pick, options, &rx, &sink));
+            let outcome = guarded(|| live(pick, options, &rx, &sink, tracking.as_ref()));
             sink(ScrollEvent::Ended(outcome));
             if entered {
                 // SAFETY: pairs with the successful CoInitializeEx above; `live` dropped
@@ -1410,6 +1691,7 @@ fn live(
     options: Options,
     controls: &Receiver<Control>,
     sink: &dyn Fn(ScrollEvent),
+    tracking: Option<&Tracking>,
 ) -> Outcome {
     let Pick {
         area,
@@ -1427,7 +1709,7 @@ fn live(
         frame,
         monitor.scale_percent,
         |crop| MonitorFrames::new(&device, monitor, crop),
-        options,
+        (options, tracking),
         controls,
         sink,
     )
@@ -1517,7 +1799,7 @@ fn live_with<F: FrameSource>(
     frame: Rect,
     scale_percent: u32,
     frames: impl FnOnce(Rect) -> Option<F>,
-    options: Options,
+    (options, tracking): (Options, Option<&Tracking>),
     controls: &Receiver<Control>,
     sink: &dyn Fn(ScrollEvent),
 ) -> Outcome {
@@ -1585,7 +1867,9 @@ fn live_with<F: FrameSource>(
     // here, so that by the first move the run knows whether the exact route is fast. That
     // call cannot be called back: should the run end or the user take the page within its
     // two seconds, it still arrives (it moves nothing on a page at rest).
-    let timing = times_the_exact_route(usize::from(wheel.is_some())).then(|| timed_scroll(area));
+    let timing = (tracking.is_none_or(Tracking::automatic)
+        && times_the_exact_route(usize::from(wheel.is_some())))
+    .then(|| timed_scroll(area));
     let mut page = LivePage {
         picked_position: first.position(),
         reader,
@@ -1617,7 +1901,14 @@ fn live_with<F: FrameSource>(
         "scroll: started"
     );
     sink(ScrollEvent::Started { crop });
-    let outcome = run(&mut page, &mut Real, controls, options, &mut |e| sink(e));
+    let outcome = run_tracked(
+        &mut page,
+        &mut Real,
+        controls,
+        options,
+        &mut |e| sink(e),
+        tracking,
+    );
     info!(
         end = ?outcome.end,
         says = ?outcome.says,

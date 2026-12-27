@@ -10473,6 +10473,9 @@ impl State {
         let fresh_drag = s.selection.mode() == Mode::Rectangle
             && s.selection.zone().is_none()
             && (s.selection.region().is_none() || s.selection.press_restarts(p));
+        if s.is_extractor() && self.text.enabled() {
+            snip_ocr::prepare();
+        }
         s.press = Some(Press::Selection);
         s.drag = Some(DragFrames::starting());
         let start_pt = if self.magnetic_edges

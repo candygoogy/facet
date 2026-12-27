@@ -662,7 +662,7 @@ fn a_real_page_scrolls_into_one_picture() {
                     written: 0,
                 })
             },
-            Options { max_height: 30_000 },
+            (Options { max_height: 30_000 }, None),
             &controls,
             &|event| match event {
                 ScrollEvent::Started { crop } => {
@@ -1747,7 +1747,7 @@ fn with_a_second_window(
             zone,
             100,
             |crop| Some(WindowFrames { hwnd, crop }),
-            Options { max_height: 30_000 },
+            (Options { max_height: 30_000 }, None),
             &controls,
             &|event| match event {
                 ScrollEvent::Progress { height, top, .. } => println!(
@@ -1862,7 +1862,7 @@ fn a_scroll_box_without_tabindex_is_found_and_scrolled() {
             client,
             100,
             |crop| Some(WindowFrames { hwnd, crop }),
-            Options { max_height: 30_000 },
+            (Options { max_height: 30_000 }, None),
             &controls,
             &|_| {},
         )
@@ -1956,7 +1956,7 @@ fn over_and_over() {
                     crop,
                 })
             },
-            Options { max_height: 30_000 },
+            (Options { max_height: 30_000 }, None),
             &controls,
             &|event| {
                 if let ScrollEvent::Progress { height, .. } = event
@@ -2124,7 +2124,7 @@ fn a_page_shaped_like_discord_lists_its_lists() {
         messages.rect,
         200,
         |crop| Some(WindowFrames { hwnd, crop }),
-        Options { max_height: 30_000 },
+        (Options { max_height: 30_000 }, None),
         &controls,
         &|event| panic!("a run began: {event:?}"),
     );
@@ -2173,7 +2173,7 @@ fn a_large_clipped_box_is_refused_once_the_wheel_does_not_move_it() {
         clipped.rect,
         200,
         |crop| Some(WindowFrames { hwnd, crop }),
-        Options { max_height: 30_000 },
+        (Options { max_height: 30_000 }, None),
         &controls,
         &|_| {},
     );
@@ -2241,7 +2241,7 @@ fn the_lowest_frame_is_captured() {
         frame,
         scale_percent,
         |crop| Some(WindowFrames { hwnd, crop }),
-        Options { max_height: 30_000 },
+        (Options { max_height: 30_000 }, None),
         &controls,
         &|_| {},
     );
@@ -2288,7 +2288,7 @@ fn on_panes(kind: &str, which: impl Fn(&ScrollArea) -> bool) -> Ran {
         area.rect,
         100,
         |crop| Some(WindowFrames { hwnd, crop }),
-        Options { max_height: 30_000 },
+        (Options { max_height: 30_000 }, None),
         &controls,
         &|event| {
             if let ScrollEvent::Started { crop: at } = event {

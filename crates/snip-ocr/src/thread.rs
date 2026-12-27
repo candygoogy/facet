@@ -1,4 +1,4 @@
-//! The recognition thread: started by the first [`submit`], ended after a while without
+//! The recognition thread: started by [`prepare`] or [`submit`], ended after a while without
 //! work, started again by the next.
 
 use std::borrow::Cow;
@@ -54,6 +54,9 @@ impl Job {
     /// Like [`Job::part`], skipping the full-bitmap transparency scan when `opaque` is true
     /// (for example, a rectangular single-monitor capture whose pixels are known opaque).
     pub fn part_assuming_opaque(&self, opaque: bool) -> Option<Cow<'_, Bitmap>> {
+        if !crate::recognise::valid_pixels(&self.picture) {
+            return None;
+        }
         let whole = Rect {
             left: 0,
             top: 0,
@@ -261,11 +264,7 @@ struct Work {
 
 impl Work {
     fn queue(self) -> bool {
-        WORKER
-            .send(0, self, |work| {
-                work.run(crate::recognise::recognise_shared, read_qr);
-            })
-            .is_ok()
+        WORKER.send(0, Request::Read(self), Request::run).is_ok()
     }
 
     fn run(
@@ -335,7 +334,34 @@ pub(crate) fn count_call() {
 
 /// The recognition thread, which starts on the first job and ends after a while without
 /// one, dropping its engine ([`crate::pool`]).
-static WORKER: Workers<Work> = Workers::new("snip-ocr");
+static WORKER: Workers<Request> = Workers::new("snip-ocr");
+
+enum Request {
+    Prepare,
+    Read(Work),
+}
+
+impl Request {
+    fn run(self) {
+        let Self::Read(work) = self else {
+            return crate::worker::prepare();
+        };
+        let owner = work.interest.clone();
+        work.run(
+            |b| crate::recognise::recognise_shared(b, owner.as_ref()),
+            read_qr,
+        );
+    }
+}
+
+/// Start loading the models while the user draws a text selection. No
+/// picture is read. Queue alongside scans so even a quick release can
+/// reuse the child as it starts, without waiting on the window thread.
+pub fn prepare() {
+    if crate::worker::enabled() {
+        let _ = WORKER.send(0, Request::Prepare, Request::run);
+    }
+}
 
 /// Reads `job`'s words with `recognise` and, when the job asks for them, its QR codes on a
 /// second thread at the same time (a 4K picture costs ~110 ms of QR reading, which would
@@ -515,6 +541,25 @@ mod tests {
             },
             bgra,
         }
+    }
+
+    #[test]
+    fn a_truncated_picture_cannot_supply_a_crop_even_if_the_first_row_fits() {
+        let job = Job {
+            token: 1,
+            picture: Arc::new(Bitmap {
+                size: Size { w: 40, h: 40 },
+                bgra: vec![255; 160],
+            }),
+            crop: Some(Rect {
+                left: 0,
+                top: 0,
+                right: 40,
+                bottom: 1,
+            }),
+            qr: false,
+        };
+        assert!(job.part().is_none());
     }
 
     #[test]

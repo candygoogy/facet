@@ -145,6 +145,36 @@ fn release_args(target_dir: &str, packages: &[&str], hooks: bool) -> Vec<String>
     args
 }
 
+/// The text recognition models: `facet.exe` reads them from its own folder.
+pub const MODELS: [&str; 2] = ["text-find.onnx", "text-read.onnx"];
+
+/// Puts the models beside the programs in `dir`, as the installer does.
+fn copy_models(root: &Path, dir: &Path) -> Result<(), String> {
+    for name in MODELS {
+        let to = dir.join(name);
+        std::fs::copy(root.join("crates/snip-ocr/models").join(name), &to)
+            .map_err(|e| format!("cannot write {}: {e}", to.display()))?;
+    }
+    Ok(())
+}
+
+/// Checks that the models in `dir` are the repository's, byte for byte: Facet reads no others
+/// and would silently go without them.
+pub fn verify_models(root: &Path, dir: &Path) -> Result<(), String> {
+    for name in MODELS {
+        let read = |path: PathBuf| {
+            std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+        };
+        if read(dir.join(name))? != read(root.join("crates/snip-ocr/models").join(name))? {
+            return Err(format!(
+                "{name} in {} is not the repository's",
+                dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn target_dir(root: &Path) -> PathBuf {
     std::env::var_os("CARGO_TARGET_DIR").map_or_else(|| root.join("target"), PathBuf::from)
 }
@@ -164,7 +194,9 @@ pub fn build_shipped(cargo: &OsString, root: &Path, hooks: bool) -> Result<PathB
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
         run_build(cargo, root, &args, Some(&flags))?;
     }
-    Ok(dir.join("release"))
+    let dir = dir.join("release");
+    copy_models(root, &dir)?;
+    Ok(dir)
 }
 
 /// Checks that the loaded program `bytes` (at `path`) were built with the test hooks
@@ -220,7 +252,9 @@ pub fn build(cargo: &OsString, root: &Path, release: bool) -> Result<Programs, S
         args.extend(["--features", TEST_HOOKS]);
         run_build(cargo, root, &args, None)?;
         run_build(cargo, root, &["build", "-p", "snip-e2e"], None)?;
-        target_dir(root).join("debug")
+        let dir = target_dir(root).join("debug");
+        copy_models(root, &dir)?;
+        dir
     };
     verify_hooks(&target, true)?;
     Ok(Programs {
