@@ -356,7 +356,8 @@ fn execute() -> Result<()> {
         ["prepare"] => {
             return match install::permission(true)? {
                 Permission::Ready => Ok(()),
-                _ => Err(Failure::Core),
+                // Setup tells this from a Core that doesn't answer by the exit code.
+                Permission::Recording | Permission::Picture => Err(Failure::Busy),
             };
         }
         _ => return Err(Failure::InvalidRelease),

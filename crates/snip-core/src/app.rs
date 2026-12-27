@@ -13347,6 +13347,24 @@ mod tests {
             .join(format!("update-{tag}-{}", std::process::id()))
     }
 
+    /// A dialog such as Save As holds the window's thread for longer than the updater waits
+    /// for an answer.
+    #[test]
+    fn update_keeps_waiting_while_a_dialog_is_open() {
+        let dir = update_test_dir("dialog");
+        let app = headless_app(&dir);
+        let ask = snip_ipc::Request::PrepareUpdate {
+            quit: false,
+            sent: snip_ipc::update::counter(),
+        };
+        assert_eq!(
+            crate::ipc_server::answer(&app.handle(), ask),
+            snip_ipc::Reply::Refused {
+                reason: snip_ipc::update::UNSAVED.to_owned()
+            }
+        );
+    }
+
     #[test]
     fn update_released_after_the_client_gave_up_cannot_quit() {
         let dir = update_test_dir("timeout");

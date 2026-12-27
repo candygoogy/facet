@@ -267,17 +267,16 @@ begin
     Log('Core still runs after 5 s');
 end;
 
-{ Both commands are local only. Never run a user program elevated. }
-function RunUpdater(const Command: String): Boolean;
+{ The updater's exit code, or -1 when it did not run. Both commands are local only.
+  Never run a user program elevated. }
+function RunUpdater(const Command: String): Integer;
 var
   Exe: String;
-  Code: Integer;
 begin
   Exe := ExpandConstant('{app}\facet-update.exe');
-  Result := False;
-  if HandElevated() or not FileExists(Exe) then
-    Exit;
-  Result := Exec(Exe, Command, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  if HandElevated() or not FileExists(Exe)
+    or not Exec(Exe, Command, '', SW_HIDE, ewWaitUntilTerminated, Result) then
+    Result := -1;
 end;
 
 { Never follow a junction in place of the data or updates folder. }
@@ -299,7 +298,7 @@ var
 begin
   Result := False;
   if CheckForMutexes('{#UpdateMutex}') then
-    if not RunUpdater('cancel') or not WaitForExit('{#UpdateMutex}') then
+    if (RunUpdater('cancel') <> 0) or not WaitForExit('{#UpdateMutex}') then
       Exit;
   { A worker in a different Windows session cannot hear our cancel.
     It holds this cache file exclusively until its last write. }
@@ -326,7 +325,7 @@ begin
     RestartOnFailure := True;
     { A lost reply can also mean Core is already exiting. Reconcile
       that outcome before DeinitializeSetup decides whether to restart. }
-    Prepared := RunUpdater('prepare');
+    Prepared := RunUpdater('prepare') = 0;
     if not WaitForExit('{#CoreMutex}') or not Prepared
       or CheckForMutexes('Local\snip-instance-snip-video') then
       Exit;
@@ -345,14 +344,34 @@ begin
   begin
     if not HandElevated() and not StopUpdater() then
       Exit;
+    { Core would close a picture that is not saved, or end a recording, without asking.
+      Every other answer, such as none from a hung Core, goes on as before. }
+    if CheckForMutexes('{#CoreMutex}') and (RunUpdater('prepare') = 2) then
+    begin
+      Result := 'Facet has a picture that is not saved, or a recording is running. Save the picture or stop the recording, then try again.';
+      Exit;
+    end;
     QuitCore();
   end;
   Result := '';
 end;
 
-{ A failed silent upgrade can leave the old copy ready to retry. }
+{ A failed silent upgrade can leave the old copy ready to retry. After a Setup the user
+  started, a download has no more use: offline, nothing else would remove it. }
 procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Dir: String;
 begin
+  if (CurStep = ssPostInstall) and not Relaunch and not HandElevated() then
+  begin
+    Dir := UpdatesDir();
+    if Dir <> '' then
+    begin
+      DeleteFile(Dir + '\facet-update-package.exe');
+      DeleteFile(Dir + '\offer.json');
+      DeleteFile(Dir + '\state.json');
+    end;
+  end;
   if CurStep = ssDone then
     RestartOnFailure := False;
 end;

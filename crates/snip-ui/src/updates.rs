@@ -452,6 +452,8 @@ pub struct Updates {
     checked: Option<u64>,
     checked_text: SharedString,
     run: Option<Run>,
+    /// What the user clicked while the once-a-day look ran, which gives way to it.
+    next: Option<Work>,
     /// The once-a-day look waits for its quiet moment.
     waiting: Option<Task<()>>,
     /// When this copy last started the once-a-day look: a disk that can't keep the updater's
@@ -494,6 +496,7 @@ impl Updates {
             checked: None,
             checked_text: NOT_CHECKED.into(),
             run: None,
+            next: None,
             waiting: None,
             looked: None,
         }
@@ -565,6 +568,7 @@ impl Updates {
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
         let allowed = std::mem::replace(&mut self.allowed, false);
         self.waiting = None;
+        self.next = None;
         self.offer = None;
         self.again = None;
         if let Some(run) = &mut self.run {
@@ -720,6 +724,7 @@ impl Updates {
 
     /// "Cancel": the running download or a waiting installation.
     pub fn cancel(&mut self, _: &mut Context<Self>) {
+        self.next = None;
         if let Some(run) = &mut self.run {
             run.cancel = true;
         }
@@ -759,10 +764,19 @@ impl Updates {
         }
     }
 
-    /// Starts the updater on `task`; false while the switch is off or a job runs.
+    /// Starts the updater on `task`; false while the switch is off or a job runs. The
+    /// once-a-day look, which nothing shows, makes way for a click.
     fn start(&mut self, task: Work, cx: &mut Context<Self>) -> bool {
-        if !self.allowed || self.run.is_some() {
+        if !self.allowed {
             return false;
+        }
+        if let Some(run) = &mut self.run {
+            if run.task != Work::Daily || run.cancel {
+                return false;
+            }
+            run.cancel = true;
+            self.next = Some(task);
+            return true;
         }
         self.clicked = task != Work::Daily;
         self.waiting = None;
@@ -836,7 +850,8 @@ impl Updates {
         if !self.allowed {
             return;
         }
-        if cancel && self.now == Now::Unknown {
+        let next = self.next.take();
+        if cancel && next.is_none() && self.now == Now::Unknown {
             // The switch went off and on again while the job was ending.
             self.catch_up(cx);
             return;
@@ -852,6 +867,14 @@ impl Updates {
             end
         };
         self.ended(&task, end, cx);
+        match next {
+            Some(Work::Check) if !done => self.check(cx),
+            // Unless the look found a newer one just before it stopped.
+            Some(Work::Download(v) | Work::Install(v))
+                if self.offer.as_ref().is_none_or(|o| o.version != v) => {}
+            Some(task @ (Work::Download(_) | Work::Install(_))) => self.begin(task, cx),
+            _ => {}
+        }
     }
 
     fn ended(&mut self, task: &Work, end: Option<Snapshot>, cx: &mut Context<Self>) {

@@ -698,6 +698,50 @@ fn a_new_version_downloads_and_installs_by_the_bar(cx: &mut TestAppContext) {
     );
 }
 
+/// The once-a-day look runs unseen, so a click must not get lost behind it.
+#[gpui::test]
+fn a_click_stops_the_daily_look_and_goes_ahead(cx: &mut TestAppContext) {
+    let (updater, _dir, path) = world(cx, "daily-click", Some("on"));
+    {
+        let mut s = updater.get();
+        s.checked = Some(TODAY - DAY);
+        s.last = Some(ready());
+    }
+    let (_, cx) = open_home(cx, &path, READY);
+    pass(cx, updates::QUIET + MOMENT);
+    updater.says(State::Checking);
+    pass(cx, MOMENT);
+    click(cx, home::BAR_FIRST_SELECTOR);
+    pass(cx, MOMENT);
+    assert!(updater.get().cancels > 0);
+    assert_eq!(updater.started(), ["daily"], "one job at a time");
+    updater.ends(3, Some(ready()));
+    pass(cx, MOMENT);
+    assert_eq!(updater.started(), ["daily", "install 99.7.1"]);
+}
+
+/// Home closed and opened again while an installation waits still offers Cancel.
+#[gpui::test]
+fn a_new_home_shows_the_installation_that_waits(cx: &mut TestAppContext) {
+    let (updater, _dir, path) = world(cx, "reopened", Some("on"));
+    {
+        let mut s = updater.get();
+        s.checked = Some(TODAY);
+        s.last = Some(ready());
+    }
+    let (_, first) = open_home(cx, &path, READY);
+    pass(first, MOMENT);
+    updater.says(State::WaitingForPicture {
+        version: "99.7.1".into(),
+    });
+    click(first, home::BAR_FIRST_SELECTOR);
+    pass(first, MOMENT);
+    first.update(|window, _| window.remove_window());
+    let (_, second) = open_home(cx, &path, READY);
+    pass(second, MOMENT);
+    assert!(there(second, home::BAR_FIRST_SELECTOR));
+}
+
 /// "Not now" hides this version from Home for good, not from Settings, and not the next one.
 #[gpui::test]
 fn not_now_puts_one_version_away(cx: &mut TestAppContext) {

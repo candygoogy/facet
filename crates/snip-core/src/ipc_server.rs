@@ -272,7 +272,16 @@ pub(crate) fn answer_client(
                 },
                 wait,
             )
-            .unwrap_or_else(|| refused(CLOSING))
+            // Asked without quitting while a dialog such as Save As holds the window's
+            // thread: the picture still waits. Once Core has gone, the next question finds
+            // no one.
+            .unwrap_or_else(|| {
+                refused(if quit {
+                    CLOSING
+                } else {
+                    snip_ipc::update::UNSAVED
+                })
+            })
         }
         // Answered once the file's settings are applied, so the `Status` asked next reads
         // them: a read that a write of Core's overtook is read again.

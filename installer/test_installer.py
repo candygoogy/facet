@@ -22,17 +22,18 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("ComparePackedVersion(After, Before) > 0", setup)
         prepare = SCRIPT.split("function PrepareToInstall(", 1)[1].split("\nend;", 1)[0]
         update, manual = prepare.split("\n  else\n", 1)
-        self.assertIn("Prepared := RunUpdater('prepare');", update)
+        self.assertIn("Prepared := RunUpdater('prepare') = 0;", update)
         self.assertLess(update.index("RunUpdater('prepare')"), update.index("WaitForExit('{#CoreMutex}')"))
         self.assertIn("not Prepared", update)
         self.assertIn("snip-instance-snip-ui", update)
         self.assertIn("'uninstall'", update)
         self.assertNotIn("QuitCore()", update)
-        self.assertIn("QuitCore()", manual)
+        # A Setup the user starts stops too, before anything can close the picture.
+        self.assertLess(manual.index("(RunUpdater('prepare') = 2)"), manual.index("QuitCore()"))
 
     def test_offline_uninstall_does_not_launch_updater_and_cleans_only_known_files(self):
         stop = SCRIPT.split("function StopUpdater()", 1)[1].split("\nend;", 1)[0]
-        self.assertRegex(stop, r"if CheckForMutexes\('\{#UpdateMutex\}'\) then\s+if not RunUpdater\('cancel'\)")
+        self.assertRegex(stop, r"if CheckForMutexes\('\{#UpdateMutex\}'\) then\s+if \(RunUpdater\('cancel'\) <> 0\)")
         steps = SCRIPT.split("usUninstall:", 1)[1]
         self.assertLess(steps.index("StopUpdater()"), steps.index("RunCleanup(Code)"))
         self.assertLess(steps.index("DeleteUpdates()"), steps.index("if DeleteSettings then"))
