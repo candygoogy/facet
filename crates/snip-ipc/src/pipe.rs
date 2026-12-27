@@ -168,10 +168,6 @@ enum ClientCheck {
     ImpersonationStuck,
 }
 
-pub(crate) fn regular_integrity() -> bool {
-    Identity::current().is_ok_and(|id| (0x2000..0x3000).contains(&id.integrity))
-}
-
 impl Identity {
     /// Cached identity for this process: session, user SID and integrity level do not change
     /// during the process's lifetime.

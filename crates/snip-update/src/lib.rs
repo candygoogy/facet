@@ -310,33 +310,28 @@ fn checked(dir: &std::path::Path) -> Option<u64> {
     Some(u64::from_le_bytes(stamp.try_into().ok()?))
 }
 
-/// Last completed job, for display only. Only a committed payload has a
-/// receipt. Matching the running program's version alone proves nothing.
+/// Last completed job, for display only.
 pub fn last() -> Option<State> {
     snapshot().map(|saved| saved.state)
 }
 
 /// Read the outcome and the last known offer together, without starting a job.
 pub fn snapshot() -> Option<Snapshot> {
-    snapshot_in(directory().ok()?, std::env::current_exe().ok()?.parent()?)
+    snapshot_in(directory().ok()?)
 }
 
-fn snapshot_in(dir: PathBuf, app: &std::path::Path) -> Option<Snapshot> {
+fn snapshot_in(dir: PathBuf) -> Option<Snapshot> {
     let _pins = local::pin(&dir, false).ok()?;
     let (_, data) = local::read(&dir.join("state.json"), 4096).ok()?;
     let mut saved: Snapshot = serde_json::from_slice(&data).ok()?;
     if let State::Installing { version } = &saved.state {
         if version == env!("CARGO_PKG_VERSION") {
-            let _app = local::pin(app, false).ok()?;
-            if matches!(std::fs::symlink_metadata(app.join(".facet-repair")), Err(e) if e.kind() == io::ErrorKind::NotFound)
-                && local::read(&app.join(".facet-installed"), 128)
-                    .is_ok_and(|(_, receipt)| receipt == version.as_bytes())
-            {
-                return Some(Snapshot::from(State::UpToDate {
-                    checked: checked(&dir)?,
-                }));
-            }
+            return Some(Snapshot::from(State::UpToDate {
+                checked: checked(&dir)?,
+            }));
         }
+        // The Setup loader inherits the job lock. Once it is gone, an
+        // older copy still running can offer the same verified file again.
         if !matches!(local::read(&dir.join("update.lock"), 0), Err(Failure::Busy)) {
             saved.failed = Some(FailedJob::Install {
                 version: version.clone(),
@@ -347,11 +342,6 @@ fn snapshot_in(dir: PathBuf, app: &std::path::Path) -> Option<Snapshot> {
         }
     }
     Some(saved)
-}
-
-#[cfg(test)]
-fn last_in(dir: PathBuf, app: &std::path::Path) -> Option<State> {
-    snapshot_in(dir, app).map(|saved| saved.state)
 }
 
 #[test]
@@ -385,7 +375,7 @@ fn cancellation_after_exit_cannot_take_an_earlier_or_later_package() {
     discard_in(&dir, 81).unwrap();
     assert!(!staged.exists());
     assert_eq!(std::fs::read(old).unwrap(), b"old");
-    let saved = snapshot_in(dir.clone(), &dir).unwrap();
+    let saved = snapshot_in(dir.clone()).unwrap();
     assert_eq!(saved.state, State::Cancelled);
     assert!(!saved.offer.unwrap().ready);
     std::fs::remove_dir_all(dir).unwrap();
@@ -435,7 +425,7 @@ fn display_ignores_junctions_hard_links_and_missing_folders() {
     let other = root.join("other");
     let dir = root.join("updates");
     fs::create_dir_all(&other).unwrap();
-    assert!(last_in(dir.clone(), &root).is_none());
+    assert!(snapshot_in(dir.clone()).is_none());
     assert!(!dir.exists());
     fs::write(other.join("checked"), 812u64.to_le_bytes()).unwrap();
     let state = State::Available {
@@ -447,7 +437,7 @@ fn display_ignores_junctions_hard_links_and_missing_folders() {
         serde_json::to_vec(&Snapshot::from(state.clone())).unwrap(),
     )
     .unwrap();
-    assert_eq!(last_in(other.clone(), &root), Some(state));
+    assert_eq!(snapshot_in(other.clone()).map(|s| s.state), Some(state));
     assert!(
         Command::new("cmd.exe")
             .current_dir(&root)
@@ -458,7 +448,7 @@ fn display_ignores_junctions_hard_links_and_missing_folders() {
             .status
             .success()
     );
-    assert!(last_in(dir.clone(), &root).is_none());
+    assert!(snapshot_in(dir.clone()).is_none());
     assert!(local::pin(&dir, false).is_err());
     fs::remove_dir(&dir).unwrap();
     fs::create_dir(&dir).unwrap();
@@ -472,39 +462,24 @@ fn display_ignores_junctions_hard_links_and_missing_folders() {
 
 #[test]
 #[allow(clippy::unwrap_used)]
-fn installing_is_not_a_receipt_even_on_the_target_version() {
+fn setup_finishes_when_the_new_version_starts_and_an_older_copy_can_retry() {
     let dir = std::env::var_os("CARGO_TARGET_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target"))
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target"))
         .join("tmp")
-        .join(format!("unfinished-{}", std::process::id()));
+        .join(format!("install-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    let state = State::Installing {
-        version: env!("CARGO_PKG_VERSION").into(),
-    };
-    std::fs::write(
-        dir.join("state.json"),
-        serde_json::to_vec(&Snapshot::from(state)).unwrap(),
-    )
-    .unwrap();
+    let installing = |v: &str| State::Installing { version: v.to_owned() };
+    let save = |state| std::fs::write(dir.join("state.json"),
+        serde_json::to_vec(&Snapshot::from(state)).unwrap()).unwrap();
+    let read = || snapshot_in(dir.clone()).unwrap().state;
     std::fs::write(dir.join("checked"), 4321u64.to_le_bytes()).unwrap();
-    assert_eq!(
-        last_in(dir.clone(), &dir),
-        Some(State::Failed {
-            reason: Failure::Install
-        })
-    );
-    std::fs::write(dir.join(".facet-installed"), env!("CARGO_PKG_VERSION")).unwrap();
-    assert_eq!(
-        last_in(dir.clone(), &dir),
-        Some(State::UpToDate { checked: 4321 })
-    );
-    std::fs::create_dir(dir.join(".facet-repair")).unwrap();
-    assert_eq!(
-        last_in(dir.clone(), &dir),
-        Some(State::Failed {
-            reason: Failure::Install
-        })
-    );
+    let lock = local::lock(&dir, true).unwrap();
+    save(installing("99.7.1"));
+    assert_eq!(read(), installing("99.7.1"));
+    drop(lock);
+    assert_eq!(read(), State::Failed { reason: Failure::Install });
+    save(installing(env!("CARGO_PKG_VERSION")));
+    assert_eq!(read(), State::UpToDate { checked: 4321 });
     std::fs::remove_dir_all(dir).unwrap();
 }
