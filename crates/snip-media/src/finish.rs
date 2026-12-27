@@ -1147,11 +1147,20 @@ fn build_moov(head: &MoovHead<'_>, tracks: &[Samples]) -> Result<Vec<u8>, InPlac
             / u128::from(t.timescale)
     };
     let mut longest = 0u64;
+    let mut capacity = 8 + head.mvhd.len();
     for (t, s) in head.tracks.iter().zip(tracks) {
         longest = longest.max(u64::try_from(movie(t, s)).unwrap_or(u64::MAX));
+        // Four containers, the headers copied as-is, and the sample tables.
+        capacity += 4 * 8
+            + t.tkhd.len()
+            + t.mdhd.len()
+            + t.hdlr.len()
+            + t.media_header.len()
+            + t.dinf.len()
+            + t.stsd.len()
+            + sample_table_bytes(s);
     }
-    let mut out =
-        Vec::with_capacity(4096 + tracks.iter().map(|s| s.sizes.len() * 6).sum::<usize>());
+    let mut out = Vec::with_capacity(capacity);
     let moov = open(&mut out, b"moov");
     // mvhd: duration after creation and modification times and the timescale.
     append_with_duration(&mut out, head.mvhd, 12, 20, longest)?;
@@ -1175,7 +1184,26 @@ fn build_moov(head: &MoovHead<'_>, tracks: &[Samples]) -> Result<Vec<u8>, InPlac
         close(&mut out, trak)?;
     }
     close(&mut out, moov)?;
+    debug_assert_eq!(out.len(), capacity);
     Ok(out)
+}
+
+/// Bytes written by [`sample_tables`]. The two optional tables may be absent,
+/// and many equal-sized chunks share a single stsc entry.
+fn sample_table_bytes(s: &Samples) -> usize {
+    let chunk_runs = s.chunks.chunk_by(|a, b| a.1 == b.1).count();
+    let wide = s.chunks.iter().any(|&(o, _)| o > u64::from(u32::MAX));
+    let mut bytes = 16 + 8 * s.duration_runs.len() // stts
+        + 16 + 12 * chunk_runs // stsc
+        + 20 + 4 * s.sizes.len() // stsz
+        + 16 + s.chunks.len() * if wide { 8 } else { 4 }; // co64 or stco
+    if !s.cto_runs.is_empty() {
+        bytes += 16 + 8 * s.cto_runs.len();
+    }
+    if s.has_non_sync {
+        bytes += 16 + 4 * s.sync_samples.len();
+    }
+    bytes
 }
 
 /// `stts`, `ctts`, `stsc`, `stsz`, `stco` or `co64`, and `stss`, in the copy's order.
@@ -1464,6 +1492,7 @@ mod tests {
         s.time = 3000;
         let mut out = Vec::new();
         sample_tables(&mut out, &s).unwrap();
+        assert_eq!(out.len(), sample_table_bytes(&s));
         let kids = children(&out).unwrap();
         let kinds: Vec<&[u8; 4]> = kids.iter().map(|c| &c.kind).collect();
         assert_eq!(kinds, [b"stts", b"stsc", b"stsz", b"co64", b"stss"]);
@@ -1552,6 +1581,7 @@ mod tests {
             s.chunks = chunks.clone();
             let mut got = Vec::new();
             sample_tables(&mut got, &s).unwrap();
+            assert_eq!(got.len(), sample_table_bytes(&s));
 
             // Reference builder using flat Vecs and naive run-length encoding.
             let mut expected = Vec::new();
