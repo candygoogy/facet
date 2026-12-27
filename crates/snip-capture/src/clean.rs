@@ -115,7 +115,7 @@ impl<T> Slot<T> {
     /// Has `fill` put the value as the first [`Slot::wait_take`] begins, on the thread that
     /// waits: a test's value that comes to whoever waits for it, never to one who does not,
     /// however slow the run.
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     pub(crate) fn on_wait(&self, fill: impl FnOnce(&Slot<T>) + Send + 'static) {
         self.state
             .lock()
