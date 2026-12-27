@@ -33,6 +33,12 @@ pub enum Request {
     Resume,
     /// Quit Core.
     Quit,
+    /// Ask whether an update is safe. Setup asks again with `quit` set to close
+    /// Core in the same main-thread turn as the check.
+    PrepareUpdate {
+        /// Close only when neither a recording nor an unsaved picture blocks it.
+        quit: bool,
+    },
     /// The settings file changed; read it again.
     SettingsChanged,
     /// Switch the "always" setting on or off; answered with `Status`.

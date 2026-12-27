@@ -4518,6 +4518,12 @@ impl App {
         }
     }
 
+    /// Called only on the main thread. Check the editors themselves, including
+    /// any changes since the last session-end snapshot.
+    pub(crate) fn has_unsaved_picture(&self) -> bool {
+        self.editors.iter().any(|e| e.is_open() && e.is_modified())
+    }
+
     /// Asks each editor with unsaved edits to close (its unsaved question), one after the
     /// other, then quits when `quit` and none is left modified. A round already under way
     /// goes on (quitting at its end if either asked for it).

@@ -10,6 +10,14 @@ mod pipe;
 mod published;
 pub mod video;
 
+/// Fixed refusal codes for [`Request::PrepareUpdate`]. Other refusals are errors.
+pub mod update {
+    /// Recording, including countdown and finalisation.
+    pub const RECORDING: &str = "recording";
+    /// There are unsaved editor changes.
+    pub const UNSAVED: &str = "unsaved";
+}
+
 pub use frame::{
     CoreProtocol, IpcError, MAX_FRAME, Protocol, VideoProtocol, decode_reply, decode_request,
     encode_reply, encode_request, read_frame,

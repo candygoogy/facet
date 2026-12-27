@@ -220,6 +220,19 @@ pub fn answer(app: &AppHandle, request: Request) -> Reply {
             app.post(|a| a.on_command(Command::Quit));
             Reply::Ok
         }
+        Request::PrepareUpdate { quit } => app
+            .call(move |a| {
+                let reply = update_permission(a.recording(), a.has_unsaved_picture());
+                if quit && reply == Reply::Ok {
+                    // The ordinary quit path also waits for pending saves to succeed.
+                    a.on_command(Command::Quit);
+                    if !a.quit_requested() {
+                        return refused(CLOSING);
+                    }
+                }
+                reply
+            })
+            .unwrap_or_else(|| refused(CLOSING)),
         // Answered once the file's settings are applied, so the `Status` asked next reads
         // them: a read that a write of Core's overtook is read again.
         Request::SettingsChanged => {
@@ -280,6 +293,14 @@ pub fn answer(app: &AppHandle, request: Request) -> Reply {
     }
 }
 
+fn update_permission(recording: bool, unsaved: bool) -> Reply {
+    match (recording, unsaved) {
+        (true, _) => refused(snip_ipc::update::RECORDING),
+        (_, true) => refused(snip_ipc::update::UNSAVED),
+        _ => Reply::Ok,
+    }
+}
+
 fn refused(reason: &str) -> Reply {
     Reply::Refused {
         reason: reason.to_owned(),
@@ -324,6 +345,15 @@ mod tests {
     use snip_geometry::Mode;
 
     use super::*;
+
+    #[test]
+    fn update_waits_for_both_a_recording_and_unsaved_edits() {
+        for unsaved in [true, false] {
+            assert_eq!(update_permission(true, unsaved), refused("recording"));
+        }
+        assert_eq!(update_permission(false, true), refused("unsaved"));
+        assert_eq!(update_permission(false, false), Reply::Ok);
+    }
 
     #[test]
     fn a_command_line_and_its_request_mean_the_same() {
