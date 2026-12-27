@@ -122,19 +122,32 @@ impl HalfToSrgb8 {
 
     /// The tables for one SDR white level.
     pub(crate) fn new(sdr_white_nits: f32) -> Self {
-        let white = white_scale(sdr_white_nits);
-        // Negative half floats (`0x8000..=0xFFFF`) and positive NaNs (`0x7C01..=0x7FFF`) all
-        // map to 0. Positive half floats (`0x0000..=0x7C00`) are strictly monotonic, so once
-        // `half_to_f32(h) / white >= 1.0`, every remaining entry up to `+inf` clips to 255.
-        let mut v = vec![0u8; 65_536];
-        for h in 0x0000u16..=0x7c00 {
-            let linear = half_to_f32(h) / white;
-            if linear >= 1.0 {
-                v[usize::from(h)..=0x7c00].fill(255);
-                break;
+        // From +0 to +infinity, half bits and the resulting bytes are both ordered.
+        // Equal bounds cover an entire run of one byte. Split only where the byte can
+        // change, evaluating the usual curve directly for the last few entries.
+        fn fill(out: &mut [u8], start: usize, low: u8, high: u8, at: &impl Fn(usize) -> u8) {
+            if low == high {
+                out.fill(low);
+                return;
             }
-            v[usize::from(h)] = encode(linear);
+            if out.len() <= 8 {
+                for (i, byte) in out.iter_mut().enumerate() {
+                    *byte = at(start + i);
+                }
+                return;
+            }
+            let mid = out.len() / 2;
+            let (left, right) = out.split_at_mut(mid);
+            let value = at(start + mid);
+            fill(left, start, low, value, at);
+            fill(right, start + mid, value, high, at);
         }
+
+        let white = white_scale(sdr_white_nits);
+        let at = |h: usize| encode(half_to_f32(h as u16) / white);
+        // Negative values and NaNs stay zero.
+        let mut v = vec![0u8; 65_536];
+        fill(&mut v[..=0x7c00], 0, 0, 255, &at);
         let colour: Box<[u8; 65_536]> = v
             .into_boxed_slice()
             .try_into()
@@ -244,7 +257,19 @@ mod tests {
             );
         }
 
-        for nits in [80.0, 200.0, 400.0, 0.001, 10_000.0, f32::NAN] {
+        for nits in [
+            80.0,
+            200.0,
+            400.0,
+            0.001,
+            10_000.0,
+            f32::from_bits(1),
+            f32::MAX,
+            0.0,
+            -1.0,
+            f32::INFINITY,
+            f32::NAN,
+        ] {
             let white = white_scale(nits);
             let table = HalfToSrgb8::new(nits);
             for h in 0..=u16::MAX {
