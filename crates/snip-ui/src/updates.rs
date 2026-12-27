@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Global, SharedString, Task};
 use snip_ipc::Reply;
 use snip_settings::Online;
-use snip_update::{Failure, Job, State};
+use snip_update::{Failure, Job, Snapshot, State};
 use tracing::warn;
 
 use crate::client::{CoreLink, SettingsStore};
@@ -82,6 +82,10 @@ pub trait Helper: Send + Sync {
     fn cancel(&self) -> Option<State>;
     /// How the last job ended.
     fn last(&self) -> Option<State>;
+    /// The last job with any offer it left in place.
+    fn snapshot(&self) -> Option<Snapshot> {
+        self.last().map(Snapshot::from)
+    }
     /// When GitHub was last asked, in seconds since 1970.
     fn last_checked(&self) -> Option<u64>;
     /// Now, in seconds since 1970.
@@ -123,6 +127,10 @@ impl Helper for FacetUpdate {
 
     fn last(&self) -> Option<State> {
         snip_update::last()
+    }
+
+    fn snapshot(&self) -> Option<Snapshot> {
+        snip_update::snapshot()
     }
 
     fn last_checked(&self) -> Option<u64> {
@@ -490,7 +498,7 @@ impl Updates {
             Now::Off | Now::Unknown | Now::UpToDate => None,
             Now::Checking | Now::Failed(Failed::Check) => news(),
             Now::Available { .. } | Now::Ready { .. } => news(),
-            Now::Failed(_) if !self.clicked => None,
+            Now::Failed(_) if !self.clicked => news(),
             now => Some(now.clone()),
         }
     }
@@ -570,19 +578,22 @@ impl Updates {
         cx.spawn(async move |me, cx| {
             let (live, last, checked) = cx
                 .background_executor()
-                .spawn(async move { (helper.status(), helper.last(), helper.last_checked()) })
+                .spawn(async move { (helper.status(), helper.snapshot(), helper.last_checked()) })
                 .await;
             let _ = me.update(cx, |m, cx| {
                 if !m.allowed || m.run.is_some() {
                     return;
                 }
                 m.set_checked(checked, cx);
+                if let Some(last) = &last {
+                    m.restore_offer(last);
+                }
                 if let Some(live) = live {
                     m.watch(Work::Found, cx);
                     m.report(&Work::Found, live, cx);
                 } else if let Some(last) = last {
                     m.clicked = false;
-                    m.ended(&Work::Found, Some(last), cx);
+                    m.ended(&Work::Found, Some(last.state), cx);
                 }
             });
             setup_runs(&me, &reader, cx).await;
@@ -778,11 +789,11 @@ impl Updates {
             let reader = Arc::clone(&helper);
             let (last, checked) = cx
                 .background_executor()
-                .spawn(async move { (reader.last(), reader.last_checked()) })
+                .spawn(async move { (reader.snapshot(), reader.last_checked()) })
                 .await;
             let end = match end {
                 End::Said => last,
-                End::Failed => last.filter(|s| matches!(s, State::Failed { .. })),
+                End::Failed => last.filter(|s| matches!(s.state, State::Failed { .. })),
                 End::Broken => None,
             };
             let _ = me.update(cx, |m, cx| {
@@ -795,7 +806,7 @@ impl Updates {
     }
 
     /// The updater has ended; `end` is what it left, `None` when it left nothing.
-    fn finish(&mut self, end: Option<State>, cx: &mut Context<Self>) {
+    fn finish(&mut self, end: Option<Snapshot>, cx: &mut Context<Self>) {
         let Some(Run { task, cancel }) = self.run.take() else {
             return;
         };
@@ -807,6 +818,10 @@ impl Updates {
             self.catch_up(cx);
             return;
         }
+        let end = end.map(|saved| {
+            self.restore_offer(&saved);
+            saved.state
+        });
         // Cancelled, unless it was done first.
         let done = matches!(
             end,
@@ -912,9 +927,22 @@ impl Updates {
         }
     }
 
+    fn restore_offer(&mut self, saved: &Snapshot) {
+        if let Some(known) = &saved.offer
+            && let Some(version) = newer(&known.version)
+        {
+            self.heard_of(version, Some(known.size), known.ready);
+        }
+    }
+
     /// Notes the new version; its size stays known where the updater doesn't repeat it.
     fn heard_of(&mut self, version: SharedString, size: Option<u64>, ready: bool) {
-        let size = size.or_else(|| self.offer.as_ref().and_then(|o| o.size));
+        let size = size.or_else(|| {
+            self.offer
+                .as_ref()
+                .filter(|o| o.version == version)
+                .and_then(|o| o.size)
+        });
         self.offer = Some(Offer {
             version,
             size,

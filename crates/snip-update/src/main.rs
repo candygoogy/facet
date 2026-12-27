@@ -20,7 +20,7 @@ use cache::{ATTEMPT, Cache, OFFER, SETUP, STATE};
 use http::Http;
 use install::Permission;
 use release::{Offer, Version};
-use snip_update::{Failure, Job, Request, State, UpdateProtocol};
+use snip_update::{Failure, Job, Known, Request, Snapshot, State, UpdateProtocol};
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -102,23 +102,37 @@ impl Updater<'_> {
         };
         let digest = match offer.verify(self.keys, self.current) {
             Err(Failure::NotNewer) if release::version(&offer.version)? == self.current => {
-                self.cache.remove(SETUP)?;
-                self.cache.remove(OFFER)?;
-                return Ok(State::UpToDate { checked: now });
+                return self.finish_check(State::UpToDate { checked: now }, || {
+                    self.cache.remove(SETUP)?;
+                    self.cache.remove(OFFER)
+                });
             }
             result => result?,
         };
-        self.cache.store(
-            OFFER,
-            &serde_json::to_vec(&offer).map_err(|_| Failure::Disk)?,
-        )?;
-        let version = offer.version;
-        if self.cache.verified(size, digest).is_ok() {
-            return Ok(State::Ready { version });
+        let version = offer.version.clone();
+        let state = if self.cache.verified(size, digest).is_ok() {
+            State::Ready { version }
+        } else {
+            // A stale click or failed transfer must never destroy the old file.
+            State::Available { version, size }
+        };
+        self.finish_check(state, || {
+            self.cache.store(
+                OFFER,
+                &serde_json::to_vec(&offer).map_err(|_| Failure::Disk)?,
+            )
+        })
+    }
+
+    // Acknowledging Cancel and replacing the signed offer are mutually exclusive.
+    fn finish_check(&self, result: State, save: impl FnOnce() -> Result<()>) -> Result<State> {
+        let mut state = self.progress.state();
+        if *state == State::Cancelled {
+            return Err(Failure::Cancelled);
         }
-        // The next successful transfer replaces the old file atomically.
-        // A stale click or failed transfer must never destroy it.
-        Ok(State::Available { version, size })
+        save()?;
+        *state = result.clone();
+        Ok(result)
     }
 
     fn accepted(&self, version: &str) -> Result<(Offer, [u8; 32])> {
@@ -195,9 +209,46 @@ impl Updater<'_> {
     }
 
     fn persist(&self, state: &State) -> Result<()> {
+        let offer = match state {
+            State::Available { version, size } => Some(Known {
+                version: version.clone(),
+                size: *size,
+                ready: false,
+            }),
+            State::Ready { version } | State::Installing { version } => {
+                let offer: Offer = serde_json::from_slice(&self.cache.load(OFFER)?)
+                    .map_err(|_| Failure::InvalidRelease)?;
+                Some(Known {
+                    version: version.clone(),
+                    size: offer.size,
+                    ready: true,
+                })
+            }
+            State::Failed { .. } | State::Cancelled => {
+                // A failed check tells us nothing about the previous offer. An
+                // install can, however, have discarded a damaged package.
+                let mut known = self
+                    .cache
+                    .load(STATE)
+                    .ok()
+                    .and_then(|bytes| serde_json::from_slice::<Snapshot>(&bytes).ok())
+                    .and_then(|saved| saved.offer);
+                if let Some(known) = &mut known {
+                    known.ready = known.ready
+                        && std::fs::symlink_metadata(self.cache.dir.join(SETUP))
+                            .is_ok_and(|m| m.is_file() && m.len() == known.size);
+                }
+                known
+            }
+            _ => None,
+        };
+        let saved = Snapshot {
+            state: state.clone(),
+            offer,
+        };
         self.cache.store(
             STATE,
-            &serde_json::to_vec(state).map_err(|_| Failure::Disk)?,
+            &serde_json::to_vec(&saved).map_err(|_| Failure::Disk)?,
         )
     }
 

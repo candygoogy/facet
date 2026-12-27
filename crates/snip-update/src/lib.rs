@@ -113,6 +113,34 @@ pub enum State {
     Cancelled,
 }
 
+/// Display information only. Both clicks still require a verified signed offer.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Known {
+    /// The version last offered.
+    pub version: String,
+    /// Download size in bytes.
+    pub size: u64,
+    /// The package was verified on disk.
+    pub ready: bool,
+}
+
+/// One atomic record of the last outcome and the offer it left in place.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Snapshot {
+    /// What the last job reported.
+    pub state: State,
+    /// What the user can still download or install after a failure or cancellation.
+    pub offer: Option<Known>,
+}
+
+impl From<State> for Snapshot {
+    fn from(state: State) -> Self {
+        Self { state, offer: None }
+    }
+}
+
 /// Only queries and cancellation travel over the pipe. A pipe client cannot
 /// cause the helper to fetch a URL or run a file.
 #[derive(Serialize, Deserialize)]
@@ -188,32 +216,42 @@ fn checked(dir: &std::path::Path) -> Option<u64> {
 /// Last completed job, for display only. Only a committed payload has a
 /// receipt. Matching the running program's version alone proves nothing.
 pub fn last() -> Option<State> {
-    last_in(directory().ok()?, std::env::current_exe().ok()?.parent()?)
+    snapshot().map(|saved| saved.state)
 }
 
-fn last_in(dir: PathBuf, app: &std::path::Path) -> Option<State> {
+/// Read the outcome and the last known offer together, without starting a job.
+pub fn snapshot() -> Option<Snapshot> {
+    snapshot_in(directory().ok()?, std::env::current_exe().ok()?.parent()?)
+}
+
+fn snapshot_in(dir: PathBuf, app: &std::path::Path) -> Option<Snapshot> {
     let _pins = local::pin(&dir, false).ok()?;
     let (_, data) = local::read(&dir.join("state.json"), 4096).ok()?;
-    let state: State = serde_json::from_slice(&data).ok()?;
-    if let State::Installing { version } = &state {
+    let mut saved: Snapshot = serde_json::from_slice(&data).ok()?;
+    if let State::Installing { version } = &saved.state {
         if version == env!("CARGO_PKG_VERSION") {
             let _app = local::pin(app, false).ok()?;
             if matches!(std::fs::symlink_metadata(app.join(".facet-repair")), Err(e) if e.kind() == io::ErrorKind::NotFound)
                 && local::read(&app.join(".facet-installed"), 128)
                     .is_ok_and(|(_, receipt)| receipt == version.as_bytes())
             {
-                return Some(State::UpToDate {
+                return Some(Snapshot::from(State::UpToDate {
                     checked: checked(&dir)?,
-                });
+                }));
             }
         }
         if !matches!(local::read(&dir.join("update.lock"), 0), Err(Failure::Busy)) {
-            return Some(State::Failed {
+            saved.state = State::Failed {
                 reason: Failure::Install,
-            });
+            };
         }
     }
-    Some(state)
+    Some(saved)
+}
+
+#[cfg(test)]
+fn last_in(dir: PathBuf, app: &std::path::Path) -> Option<State> {
+    snapshot_in(dir, app).map(|saved| saved.state)
 }
 
 #[test]
@@ -237,7 +275,7 @@ fn display_ignores_junctions_hard_links_and_missing_folders() {
     };
     fs::write(
         other.join("state.json"),
-        serde_json::to_vec(&state).unwrap(),
+        serde_json::to_vec(&Snapshot::from(state.clone())).unwrap(),
     )
     .unwrap();
     assert_eq!(last_in(other.clone(), &root), Some(state));
@@ -275,7 +313,11 @@ fn installing_is_not_a_receipt_even_on_the_target_version() {
     let state = State::Installing {
         version: env!("CARGO_PKG_VERSION").into(),
     };
-    std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
+    std::fs::write(
+        dir.join("state.json"),
+        serde_json::to_vec(&Snapshot::from(state)).unwrap(),
+    )
+    .unwrap();
     std::fs::write(dir.join("checked"), 4321u64.to_le_bytes()).unwrap();
     assert_eq!(
         last_in(dir.clone(), &dir),

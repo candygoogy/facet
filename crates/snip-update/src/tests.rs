@@ -366,6 +366,38 @@ fn two_updaters_and_daily_limit() {
 }
 
 #[test]
+fn failed_and_cancelled_jobs_keep_the_last_offer() {
+    let mut replies = responses();
+    replies.push(ok(b"TEST installer"));
+    let site = Site::new(replies);
+    site.updater().run(Job::Check, 7).unwrap();
+    for reason in [Failure::Hash, Failure::Cancelled] {
+        let u = site.updater();
+        if reason == Failure::Cancelled {
+            u.progress.answer(Request::Cancel);
+            let before = u.cache.load(OFFER).unwrap();
+            assert_eq!(
+                u.finish_check(State::UpToDate { checked: 8 }, || u.cache.remove(OFFER)),
+                Err(Failure::Cancelled)
+            );
+            assert_eq!(u.cache.load(OFFER).unwrap(), before);
+        }
+        assert_eq!(u.run(Job::Download(VERSION.into()), 8), Err(reason));
+        drop(u);
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(site.dir.join(STATE)).unwrap()).unwrap();
+        assert_eq!(saved["offer"]["version"], VERSION);
+        assert_eq!(saved["offer"]["size"], 14);
+        assert_eq!(saved["offer"]["ready"], false);
+        if reason == Failure::Hash {
+            assert_eq!(saved["state"]["reason"], "Hash");
+        } else {
+            assert_eq!(saved["state"]["type"], "Cancelled");
+        }
+    }
+}
+
+#[test]
 fn no_network() {
     let mut site = Site::new(vec![]);
     site.worker.take().unwrap().join().unwrap();
