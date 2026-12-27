@@ -1297,12 +1297,21 @@ impl Home {
                     Err(IpcError::NoServer) => {
                         home.change(|h| h.down = true, cx);
                     }
+                    Err(IpcError::Timeout) => {
+                        warn!("home: opening picture timed out");
+                        home.change(|h| h.open_problem = Some(OpenProblem::TimedOut(name)), cx);
+                    }
                     Ok(Reply::Refused { reason }) => {
                         warn!("home: Core refused open picture: {reason}");
-                        home.change(|h| h.open_problem = Some(OpenProblem::Broken(name)), cx);
+                        let problem = if reason.contains("too long") {
+                            OpenProblem::TimedOut(name)
+                        } else {
+                            OpenProblem::Busy(name)
+                        };
+                        home.change(|h| h.open_problem = Some(problem), cx);
                     }
                     Ok(_) | Err(_) => {
-                        home.change(|h| h.open_problem = Some(OpenProblem::Broken(name)), cx);
+                        home.change(|h| h.open_problem = Some(OpenProblem::Busy(name)), cx);
                     }
                 }
             });

@@ -79,6 +79,10 @@ pub enum OpenProblem {
     ManyFiles,
     /// Ctrl + V pressed with no picture on the clipboard (auto-dismisses after 5 s).
     NoClipboardPicture,
+    /// Opening took longer than Home waits for Core.
+    TimedOut(SharedString),
+    /// Core was busy or could not take the open request right now.
+    Busy(SharedString),
 }
 
 impl OpenProblem {
@@ -104,14 +108,18 @@ impl OpenProblem {
             OpenProblem::Broken(_)
             | OpenProblem::UnsupportedKind(_)
             | OpenProblem::MissingWebpCodec(_)
-            | OpenProblem::TooLarge { .. } => Severity::Critical,
+            | OpenProblem::TooLarge { .. }
+            | OpenProblem::TimedOut(_)
+            | OpenProblem::Busy(_) => Severity::Critical,
         }
     }
 
     /// Bold title in the InfoBar.
     pub fn title(&self) -> SharedString {
         match self {
-            OpenProblem::Broken(name) => format!("Couldn\u{2019}t open {name}").into(),
+            OpenProblem::Broken(name)
+            | OpenProblem::TimedOut(name)
+            | OpenProblem::Busy(name) => format!("Couldn\u{2019}t open {name}").into(),
             OpenProblem::UnsupportedKind(name) | OpenProblem::MissingWebpCodec(name) => {
                 format!("Facet can\u{2019}t open {name}").into()
             }
@@ -137,6 +145,8 @@ impl OpenProblem {
             .into(),
             OpenProblem::ManyFiles => "Drop one of them.".into(),
             OpenProblem::NoClipboardPicture => "Copy one, then press Ctrl + V here.".into(),
+            OpenProblem::TimedOut(_) => "It took too long to open. Try again.".into(),
+            OpenProblem::Busy(_) => "Facet is busy right now. Try again in a moment.".into(),
         }
     }
 

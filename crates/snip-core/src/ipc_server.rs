@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use snip_ipc::{Always, IpcError, OpenFailure, Reply, Request, Server, session_pipe_name};
+use snip_ipc::{Always, IpcError, Reply, Request, Server, session_pipe_name};
 use snip_win::WinError;
 use snip_win::screenclip::AlwaysStatus;
 use tracing::{error, info};
@@ -215,27 +215,9 @@ pub(crate) fn answer_client(
             None => refused(CLOSING),
         },
         Request::OpenPicture { path } => {
-            match crate::open_picture::read_picture_file(Path::new(&path)) {
-                Ok(bitmap) => match app.call(move |a| a.open_picture_bitmap(bitmap)) {
-                    Some(Ok(())) => Reply::Ok,
-                    Some(Err(_)) => Reply::OpenFailed {
-                        error: OpenFailure::Broken,
-                    },
-                    None => refused(CLOSING),
-                },
-                Err(error) => Reply::OpenFailed { error },
-            }
+            crate::open_picture::serve_open_picture(app, Path::new(&path), client())
         }
-        Request::OpenClipboard => match crate::open_picture::read_clipboard_picture() {
-            Ok(bitmap) => match app.call(move |a| a.open_picture_bitmap(bitmap)) {
-                Some(Ok(())) => Reply::Ok,
-                Some(Err(_)) => Reply::OpenFailed {
-                    error: OpenFailure::Broken,
-                },
-                None => refused(CLOSING),
-            },
-            Err(error) => Reply::OpenFailed { error },
-        },
+        Request::OpenClipboard => crate::open_picture::serve_open_clipboard(app, client()),
         // The overlay on its Record side; Freeform becomes Rectangle there.
         Request::Record { mode } => match app.call(move |a| a.record_request(mode)) {
             Some(Ok(())) => Reply::Ok,

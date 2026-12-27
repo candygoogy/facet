@@ -536,3 +536,63 @@ fn ignores_repeated_open_inputs_while_a_picture_is_opening(cx: &mut TestAppConte
     );
     assert!(cx.windows().is_empty());
 }
+
+/// Core returning Timeout or Refused (busy) must show truthful timeout/busy messages, never
+/// claiming the file is damaged.
+#[gpui::test]
+fn timeout_and_busy_do_not_report_file_as_damaged(cx: &mut TestAppContext) {
+    struct ErrCore {
+        reply: Mutex<Result<Reply, IpcError>>,
+    }
+    impl CoreLink for ErrCore {
+        fn send(&self, request: Request) -> Result<Reply, IpcError> {
+            if matches!(request, Request::Status) {
+                return Ok(status(false, true));
+            }
+            self.reply.lock().unwrap().clone()
+        }
+        fn start_if_needed(&self) -> bool {
+            true
+        }
+    }
+
+    let core = Arc::new(ErrCore {
+        reply: Mutex::new(Err(IpcError::Timeout)),
+    });
+    let (home, cx) = open_home(
+        cx,
+        "timeout-busy",
+        Arc::clone(&core) as Arc<dyn CoreLink>,
+        |_| Some(PathBuf::from(r"D:\Photos\Slow.png")),
+    );
+
+    click(cx, home::OPEN_PICTURE_SELECTOR);
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.read_with(cx, |h, _| h.open_problem().cloned()),
+        Some(OpenProblem::TimedOut("Slow.png".into()))
+    );
+
+    *core.reply.lock().unwrap() = Ok(Reply::Refused {
+        reason: "Facet is busy or closing".into(),
+    });
+    click(cx, home::BAR_FIRST_SELECTOR);
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.read_with(cx, |h, _| h.open_problem().cloned()),
+        Some(OpenProblem::Busy("Slow.png".into()))
+    );
+
+    *core.reply.lock().unwrap() = Ok(Reply::Refused {
+        reason: "Opening took too long".into(),
+    });
+    click(cx, home::BAR_FIRST_SELECTOR);
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.read_with(cx, |h, _| h.open_problem().cloned()),
+        Some(OpenProblem::TimedOut("Slow.png".into()))
+    );
+}
