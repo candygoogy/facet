@@ -32,7 +32,7 @@ class InstallerTests(unittest.TestCase):
 
     def test_offline_uninstall_does_not_launch_updater_and_cleans_only_known_files(self):
         stop = SCRIPT.split("function StopUpdater()", 1)[1].split("\nend;", 1)[0]
-        self.assertRegex(stop, r"not CheckForMutexes\('\{#UpdateMutex\}'\);\s+if Result then\s+Exit;")
+        self.assertRegex(stop, r"if CheckForMutexes\('\{#UpdateMutex\}'\) then\s+if not RunUpdater\('cancel'\)")
         steps = SCRIPT.split("usUninstall:", 1)[1]
         self.assertLess(steps.index("StopUpdater()"), steps.index("RunCleanup(Code)"))
         self.assertLess(steps.index("DeleteUpdates()"), steps.index("if DeleteSettings then"))
@@ -40,6 +40,12 @@ class InstallerTests(unittest.TestCase):
         self.assertNotIn("DelTree", cleanup)
         for name in ("setup.exe", "facet-update-package.exe", "offer.json", "state.json", "checked", "pending", "state.tmp", "update.lock"):
             self.assertIn(f"DeleteFile(Dir + '\\{name}')", cleanup)
+
+    def test_a_worker_in_another_session_can_still_block_removal(self):
+        stop = SCRIPT.split("function StopUpdater()", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("Lock := Dir + '\\update.lock';", stop)
+        self.assertIn("not FileExists(Lock) or DeleteFile(Lock)", stop)
+        self.assertLess(stop.index("RunUpdater('cancel')"), stop.index("DeleteFile(Lock)"))
 
     def test_unattended_cleanup_and_quit_refusal_are_handled_before_removal(self):
         cleanup = SCRIPT.split("function RunCleanup(", 1)[1].split("\nend;", 1)[0]

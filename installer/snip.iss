@@ -280,14 +280,35 @@ begin
   Result := Exec(Exe, Command, '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
 end;
 
-{ No helper launch on an offline machine. Wait for the worker itself,
-  including its partial-file cleanup, after it acknowledges cancellation. }
-function StopUpdater(): Boolean;
+{ Never follow a junction in place of the data or updates folder. }
+function UpdatesDir(): String;
 begin
-  Result := not CheckForMutexes('{#UpdateMutex}');
+  Result := ExpandConstant('{localappdata}\Facet');
+  if (FileAttributes(Result) and $400) = 0 then
+  begin
+    Result := Result + '\updates';
+    if (FileAttributes(Result) and $400) = 0 then
+      Exit;
+  end;
+  Result := '';
+end;
+
+function StopUpdater(): Boolean;
+var
+  Dir, Lock: String;
+begin
+  Result := False;
+  if CheckForMutexes('{#UpdateMutex}') then
+    if not RunUpdater('cancel') or not WaitForExit('{#UpdateMutex}') then
+      Exit;
+  { A worker in a different Windows session cannot hear our cancel.
+    It holds this cache file exclusively until its last write. }
+  Dir := UpdatesDir();
+  Result := Dir = '';
   if Result then
     Exit;
-  Result := RunUpdater('cancel') and WaitForExit('{#UpdateMutex}');
+  Lock := Dir + '\update.lock';
+  Result := not FileExists(Lock) or DeleteFile(Lock);
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -514,17 +535,13 @@ begin
   end;
 end;
 
-{ The cache uses fixed names. Keep unrelated files and never follow a
-  junction in place of the data or updates folder. }
+{ The cache uses fixed names. Keep unrelated files. }
 procedure DeleteUpdates();
 var
   Dir: String;
 begin
-  Dir := ExpandConstant('{localappdata}\Facet');
-  if (FileAttributes(Dir) and $400) <> 0 then
-    Exit;
-  Dir := Dir + '\updates';
-  if (FileAttributes(Dir) and $400) <> 0 then
+  Dir := UpdatesDir();
+  if Dir = '' then
     Exit;
   DeleteFile(Dir + '\setup.exe');
   DeleteFile(Dir + '\facet-update-package.exe');
