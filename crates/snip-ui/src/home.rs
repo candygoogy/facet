@@ -39,7 +39,7 @@ use gpui::{
 };
 use snip_geometry::design::keycap;
 use snip_geometry::design::menu;
-use snip_ipc::{IpcError, OpenFailure, Reply, Request};
+use snip_ipc::{IpcError, Reply, Request};
 use snip_settings::{MenuKeys, ModeName, Online, Settings};
 use tracing::warn;
 
@@ -468,6 +468,8 @@ pub struct Home {
     pins: bool,
     /// Whether the clipboard holds a picture, asked as New's options open.
     clipboard: Rc<dyn Fn() -> bool>,
+    /// Clipboard sequence at the instant Ctrl+V is handled.
+    clipboard_number: fn() -> u32,
     /// The keys New's options show beside each action.
     menu_keys: Rc<MenuKeys>,
     new_focus: FocusHandle,
@@ -538,7 +540,7 @@ pub struct Home {
     open_gen: u64,
     /// Failure bar from opening a picture (cleared on next open or after 5 s for clipboard).
     open_problem: Option<OpenProblem>,
-    /// Auto-dismiss timer for [`OpenProblem::NoClipboardPicture`].
+    /// Auto-dismiss timer for clipboard hints.
     clipboard_bar_timer: Option<Task<()>>,
     /// Optional async gate awaited before asking Core to open a picture (tests).
     open_gate: Option<async_channel::Receiver<()>>,
@@ -616,6 +618,7 @@ impl Home {
             text: false,
             pins: true,
             clipboard: Rc::new(snip_win::clipboard_has_picture),
+            clipboard_number: snip_win::clipboard_number,
             menu_keys: Rc::default(),
             new_focus,
             bar_focus: [cx.focus_handle(), cx.focus_handle()],
@@ -689,6 +692,7 @@ impl Home {
     /// never look at the user's clipboard).
     pub fn clipboard_with(mut self, has_picture: impl Fn() -> bool + 'static) -> Home {
         self.clipboard = Rc::new(has_picture);
+        self.clipboard_number = || 1;
         self
     }
 
@@ -1094,9 +1098,13 @@ impl Home {
         self.leave(Request::TextExtractor, Via::Options, window, cx);
     }
 
+    fn can_open(&self) -> bool {
+        !self.leaving && !self.dialog_open && self.opening.is_none()
+    }
+
     /// Opens Windows' file dialog (button left of gear, New's menu row, Ctrl+O, or "Open another").
     fn pick_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_open || self.leaving {
+        if !self.can_open() {
             return;
         }
         self.dialog_open = true;
@@ -1119,10 +1127,7 @@ impl Home {
 
     /// Updates the drag-over state when OS files move over Home.
     fn on_drag_kind(&mut self, kind: DragKind, cx: &mut Context<Self>) {
-        if !self.shown {
-            return;
-        }
-        self.set_drag_over(Some(kind), cx);
+        self.set_drag_over((self.shown && self.can_open()).then_some(kind), cx);
     }
 
     /// Handles OS files dropped onto Home.
@@ -1134,7 +1139,7 @@ impl Home {
     ) {
         self.drag_preview = false;
         self.set_drag_over(None, cx);
-        if !self.shown || self.leaving {
+        if !self.shown || !self.can_open() {
             return;
         }
         let list = paths.paths();
@@ -1188,11 +1193,11 @@ impl Home {
     /// Opens `path` in Core's editor. Home stays open until Core confirms the editor opened,
     /// shows "Opening <name>…" only past 400 ms, and shows the matching InfoBar on failure.
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leaving {
+        if !self.can_open() {
             return;
         }
         let name = display_file_name(&path);
-        if !supported_picture_extension(&path) || path.is_dir() {
+        if !supported_picture_extension(&path) {
             self.clipboard_bar_timer = None;
             self.change(
                 |home| home.open_problem = Some(OpenProblem::UnsupportedKind(name)),
@@ -1206,12 +1211,14 @@ impl Home {
 
     /// Ctrl + V in Home: asks Core to open the picture on the clipboard in the editor.
     fn paste_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leaving {
+        if !self.can_open() {
             return;
         }
         self.send_open(
             SharedString::new_static("picture"),
-            Request::OpenClipboard,
+            Request::OpenClipboard {
+                sequence: (self.clipboard_number)(),
+            },
             window,
             cx,
         );
@@ -1225,6 +1232,7 @@ impl Home {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.set_drag_over(None, cx);
         self.open_gen = self.open_gen.wrapping_add(1);
         let seq = self.open_gen;
         self.clipboard_bar_timer = None;
@@ -1272,38 +1280,59 @@ impl Home {
                     return;
                 }
                 home.opening = None;
-                match reply {
+                let replied = reply.is_ok();
+                let problem = match reply {
                     Ok(Reply::Ok) => {
                         window.remove_window();
+                        return;
                     }
                     Ok(Reply::OpenFailed { error }) => {
-                        let problem = OpenProblem::from_failure(name, error.clone());
-                        home.change(|h| h.open_problem = Some(problem), cx);
-                        if error == OpenFailure::NoClipboardPicture {
+                        let problem = OpenProblem::from_failure(name, error);
+                        if matches!(
+                            problem,
+                            OpenProblem::NoClipboardPicture | OpenProblem::ClipboardChanged
+                        ) {
+                            let hint = problem.clone();
                             home.clipboard_bar_timer = Some(cx.spawn(async move |home, cx| {
                                 cx.background_executor().timer(CLIPBOARD_BAR_HOLD).await;
                                 let _ = home.update(cx, |home, cx| {
                                     if home.open_gen == seq
-                                        && home.open_problem
-                                            == Some(OpenProblem::NoClipboardPicture)
+                                        && home.open_problem.as_ref() == Some(&hint)
                                     {
                                         home.change(|h| h.open_problem = None, cx);
                                     }
                                 });
                             }));
                         }
+                        problem
                     }
                     Err(IpcError::NoServer) => {
                         home.change(|h| h.down = true, cx);
+                        return;
+                    }
+                    Err(IpcError::Timeout) => {
+                        warn!("home: opening picture timed out");
+                        OpenProblem::TimedOut(name)
                     }
                     Ok(Reply::Refused { reason }) => {
                         warn!("home: Core refused open picture: {reason}");
-                        home.change(|h| h.open_problem = Some(OpenProblem::Broken(name)), cx);
+                        if reason.contains("too long") {
+                            OpenProblem::TimedOut(name)
+                        } else {
+                            OpenProblem::Busy(name)
+                        }
                     }
-                    Ok(_) | Err(_) => {
-                        home.change(|h| h.open_problem = Some(OpenProblem::Broken(name)), cx);
-                    }
-                }
+                    Ok(_) | Err(_) => OpenProblem::Busy(name),
+                };
+                home.change(
+                    |h| {
+                        if replied {
+                            h.down = false;
+                        }
+                        h.open_problem = Some(problem);
+                    },
+                    cx,
+                );
             });
         })
         .detach();

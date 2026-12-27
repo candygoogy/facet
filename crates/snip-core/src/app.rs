@@ -4526,6 +4526,16 @@ impl App {
         file: Option<PathBuf>,
         near: Option<Rect>,
     ) -> Result<(), WinError> {
+        self.open_editor_while(picture, file, near, &|| true)
+    }
+
+    pub(crate) fn open_editor_while(
+        &mut self,
+        picture: Arc<Bitmap>,
+        file: Option<PathBuf>,
+        near: Option<Rect>,
+        still_waiting: &dyn Fn() -> bool,
+    ) -> Result<(), WinError> {
         let options = EditorOptions {
             show: true,
             auto_copy: self.settings.screenshots.auto_copy_edits,
@@ -4541,18 +4551,12 @@ impl App {
             picker_copy_format: self.settings.screenshots.picker_copy_format,
             pins: self.settings.screenshots.pins,
         };
-        let editor = Editor::open_with(picture, file, options)?;
+        let editor = Editor::open_while(picture, file, options, still_waiting)?;
         self.editors.push(editor);
         // An open editor keeps the idle trim away; it reads nothing back through them. Those
         // of later captures stay: the next one is faster with them.
         snip_capture::release_kept_staging();
         Ok(())
-    }
-
-    /// Opens an already-decoded picture in a new editor window with `file = None`, so any
-    /// existing editor stays untouched and Save writes a new file under Facet's usual name.
-    pub(crate) fn open_picture_bitmap(&mut self, picture: Arc<Bitmap>) -> Result<(), WinError> {
-        self.open_editor(picture, None, None)
     }
 
     /// Handles `facet open <file>` when this launch started Core cold: decodes off the UI
@@ -4565,7 +4569,7 @@ impl App {
                 let outcome = crate::open_picture::read_picture_file(&path);
                 mb.send(Event::Call(Box::new(move |app: &mut App| match outcome {
                     Ok(bitmap) => {
-                        if let Err(e) = app.open_picture_bitmap(bitmap) {
+                        if let Err(e) = app.open_editor(bitmap, None, None) {
                             warn!("open: cannot open the editor: {e}");
                         }
                     }

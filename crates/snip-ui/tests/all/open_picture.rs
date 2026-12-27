@@ -1,6 +1,6 @@
 //! "Open a picture" in Home: button left of the gear, New's menu row, Ctrl+O, Ctrl+V,
 //! drag-and-drop (valid, wrong kind, several files), slow "Opening …" past 400 ms, and all
-//! problem InfoBars. Uses a stand-in Core and file dialog; touches no real files or clipboard.
+//! problem InfoBars. Uses a stand-in Core, clipboard and file dialog with scratch files only.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -380,7 +380,10 @@ fn ctrl_v_handles_empty_clipboard_timeout_and_success(cx: &mut TestAppContext) {
     press(cx, "ctrl-v");
     cx.run_until_parked();
     draw(cx);
-    assert_eq!(core.requests(), vec![Request::OpenClipboard]);
+    assert_eq!(
+        core.requests(),
+        vec![Request::OpenClipboard { sequence: 1 }]
+    );
     assert_eq!(
         home.read_with(cx, |h, _| h.open_problem().cloned()),
         Some(OpenProblem::NoClipboardPicture)
@@ -462,4 +465,162 @@ fn slow_open_shows_opening_only_after_400_ms_and_waits_for_core(cx: &mut TestApp
     tx.try_send(()).unwrap();
     cx.run_until_parked();
     assert!(cx.windows().is_empty());
+}
+
+/// Pressing or holding Ctrl+V, Ctrl+O, or dropping another file while a picture is already
+/// opening sends only one request to Core.
+#[gpui::test]
+fn ignores_repeated_open_inputs_while_a_picture_is_opening(cx: &mut TestAppContext) {
+    let (tx, rx) = async_channel::bounded(4);
+    let core = ScriptCore::new(Reply::Ok);
+    let (dir, path) = common::scratch(
+        "open-picture",
+        "one-at-a-time",
+        Some("[general]\nonline = \"off\"\n"),
+    );
+    std::mem::forget(dir);
+    let store = SettingsStore::open(Some(path), Box::new(Quiet));
+    cx.update(snip_ui::init_keyboard);
+    let core_link: Arc<dyn CoreLink> = Arc::clone(&core) as Arc<dyn CoreLink>;
+    let (home, cx) = cx.add_window_view(move |window, cx| {
+        Home::new(core_link, store, |_, _| {}, window, cx)
+            .clipboard_with(|| false)
+            .pick_file_with(|_| Some(PathBuf::from(r"D:\Photos\Second.png")))
+            .open_wait_with(rx)
+    });
+    cx.update(|window, _| window.activate_window());
+    draw(cx);
+    draw(cx);
+
+    // First Ctrl+V starts opening and blocks on `gate`.
+    press(cx, "ctrl-v");
+    // Repeated Ctrl+V (including held key-repeat), Ctrl+O, and drop while opening must be ignored.
+    for _ in 0..3 {
+        let keystroke = Keystroke::parse("ctrl-v").unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke,
+            is_held: true,
+            prefer_character_input: false,
+        });
+    }
+    press(cx, "ctrl-o");
+    let pos = point(px(300.0), px(250.0));
+    let drop_file = ExternalPaths(
+        [PathBuf::from(r"D:\Photos\Third.png")]
+            .into_iter()
+            .collect(),
+    );
+    cx.update(|window, cx| {
+        window.dispatch_event(
+            FileDropEvent::Entered {
+                position: pos,
+                paths: drop_file,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    });
+    draw(cx);
+    assert_eq!(home.read_with(cx, |h, _| h.drag_over()), None);
+    cx.update(|window, cx| {
+        window.dispatch_event(
+            FileDropEvent::Submit { position: pos }.to_platform_input(),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    // Release gate for any tasks that got spawned.
+    for _ in 0..4 {
+        let _ = tx.try_send(());
+    }
+    cx.run_until_parked();
+
+    assert_eq!(
+        core.requests(),
+        vec![Request::OpenClipboard { sequence: 1 }],
+        "only the first open request may reach Core while opening is in flight"
+    );
+    assert!(cx.windows().is_empty());
+}
+
+/// Core returning Timeout or Refused (busy) must show truthful timeout/busy messages, never
+/// claiming the file is damaged.
+#[gpui::test]
+fn timeout_and_busy_do_not_report_file_as_damaged(cx: &mut TestAppContext) {
+    struct ErrCore {
+        reply: Mutex<Result<Reply, IpcError>>,
+    }
+    impl CoreLink for ErrCore {
+        fn send(&self, request: Request) -> Result<Reply, IpcError> {
+            if matches!(request, Request::Status) {
+                return Ok(status(false, true));
+            }
+            self.reply.lock().unwrap().clone()
+        }
+        fn start_if_needed(&self) -> bool {
+            true
+        }
+    }
+
+    let core = Arc::new(ErrCore {
+        reply: Mutex::new(Err(IpcError::Timeout)),
+    });
+    // A folder with a supported extension exposes a synchronous is_dir check:
+    // Home must pass it on to Core just like any other path with that name.
+    let (_folder, settings) = common::scratch("open-picture", "folder", None);
+    let path = settings.with_file_name("Slow.png");
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(
+        snip_ui::open_picture::classify_drag(std::slice::from_ref(&path)),
+        DragKind::Good
+    );
+    let (home, cx) = open_home(
+        cx,
+        "timeout-busy",
+        Arc::clone(&core) as Arc<dyn CoreLink>,
+        move |_| Some(path.clone()),
+    );
+
+    click(cx, home::OPEN_PICTURE_SELECTOR);
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.read_with(cx, |h, _| h.open_problem().cloned()),
+        Some(OpenProblem::TimedOut("Slow.png".into()))
+    );
+
+    *core.reply.lock().unwrap() = Ok(Reply::Refused {
+        reason: "Facet is busy or closing".into(),
+    });
+    click(cx, home::BAR_FIRST_SELECTOR);
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.read_with(cx, |h, _| h.open_problem().cloned()),
+        Some(OpenProblem::Busy("Slow.png".into()))
+    );
+
+    *core.reply.lock().unwrap() = Ok(Reply::Refused {
+        reason: "Opening took too long".into(),
+    });
+    click(cx, home::BAR_FIRST_SELECTOR);
+    cx.run_until_parked();
+    draw(cx);
+    assert_eq!(
+        home.read_with(cx, |h, _| h.open_problem().cloned()),
+        Some(OpenProblem::TimedOut("Slow.png".into()))
+    );
+
+    *core.reply.lock().unwrap() = Err(IpcError::NoServer);
+    click(cx, home::OPEN_PICTURE_SELECTOR);
+    draw(cx);
+    assert!(there(cx, home::TRY_AGAIN_SELECTOR));
+    *core.reply.lock().unwrap() = Ok(Reply::OpenFailed {
+        error: OpenFailure::NotFound,
+    });
+    click(cx, home::OPEN_PICTURE_SELECTOR);
+    draw(cx);
+    assert!(there(cx, home::OPEN_PROBLEM_SELECTOR));
+    assert!(!there(cx, home::TRY_AGAIN_SELECTOR));
 }

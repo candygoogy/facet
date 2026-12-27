@@ -8,27 +8,29 @@
 //! reading.
 
 use std::fs::File;
-use std::io::{Cursor, Read, Seek, SeekFrom};
-use std::os::windows::ffi::OsStrExt;
+use std::io::{BufRead, BufReader, Cursor, Read, Seek, SeekFrom};
+use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 
 use snip_geometry::{Bitmap, Size};
 use tracing::warn;
-use windows::Win32::Foundation::{GENERIC_READ, WINCODEC_ERR_COMPONENTNOTFOUND};
+use windows::Win32::Foundation::{E_OUTOFMEMORY, HANDLE, WINCODEC_ERR_COMPONENTNOTFOUND};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatBmp, GUID_ContainerFormatJpeg,
     GUID_ContainerFormatPng, GUID_ContainerFormatWebp, GUID_WICPixelFormat32bppBGRA,
     GUID_WICPixelFormat32bppPBGRA, IWICBitmapDecoder, IWICBitmapFrameDecode, IWICBitmapSource,
-    IWICColorContext, IWICImagingFactory, WICBitmapTransformFlipHorizontal,
+    IWICColorContext, IWICImagingFactory, WICBitmapCacheOnLoad, WICBitmapTransformFlipHorizontal,
     WICBitmapTransformFlipVertical, WICBitmapTransformOptions, WICBitmapTransformRotate0,
     WICBitmapTransformRotate90, WICBitmapTransformRotate180, WICBitmapTransformRotate270,
     WICColorContextExifColorSpace, WICColorContextProfile, WICConvertBitmapSource,
     WICDecodeMetadataCacheOnDemand,
 };
+use windows::Win32::Storage::FileSystem::{FILE_TYPE_DISK, GetFileType, SECURITY_ANONYMOUS};
 use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance};
 use windows::Win32::System::Variant::{VT_I2, VT_I4, VT_UI1, VT_UI2, VT_UI4};
-use windows::core::{Interface, PCWSTR, w};
+use windows::core::{Interface, w};
 
 use crate::com::Com;
 use crate::encode::MAX_DECODED_BYTES;
@@ -45,6 +47,17 @@ pub const MAX_OPEN_SIDE: u32 = 65_536;
 /// Maximum header bytes scanned when looking for a JPEG SOF marker so a huge non-image
 /// blob after `FF D8` cannot stall header inspection.
 const MAX_JPEG_HEADER_SCAN: u64 = 2 * 1024 * 1024;
+
+/// Maximum metadata chunk size (EXIF / ICCP) read from PNG or WebP chunks.
+const MAX_METADATA_BYTES: usize = 4 * 1024 * 1024;
+
+/// Optional fallback metadata parsed from container chunks that Windows' WIC codecs do not
+/// always surface (PNG `eXIf`, `Exif\0\0`-prefixed WebP `EXIF`, and WebP `ICCP`).
+#[derive(Default)]
+struct ExtraMetadata {
+    exif_orientation: Option<u16>,
+    icc_profile: Option<Vec<u8>>,
+}
 
 /// Supported picture container formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +81,13 @@ pub enum OpenError {
     /// Valid WebP file, but Windows' WebP WIC codec is not installed.
     #[error("Windows WebP codec is not installed")]
     MissingWebpCodec,
-    /// Unreadable, damaged, truncated, or mislabelled file.
+    /// The file or its folder does not exist.
+    #[error("file not found")]
+    NotFound,
+    /// The file could not be opened for reading.
+    #[error("file unavailable")]
+    Unavailable,
+    /// Damaged, truncated, or mislabelled file.
     #[error("damaged or invalid picture")]
     Broken,
     /// Stated dimensions exceed what the editor can hold.
@@ -107,7 +126,7 @@ pub fn supported_extension(path: &Path) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct HeaderInfo {
     kind: PictureKind,
-    dimensions: Option<(u32, u32)>,
+    dimensions: (u32, u32),
 }
 
 /// Opens a picture file at `path` into a premultiplied BGRA [`Bitmap`].
@@ -116,21 +135,118 @@ struct HeaderInfo {
 /// dimensions before decoding, decodes with WIC (honouring EXIF orientation, transparency
 /// and embedded ICC colour profiles), and releases all handles before returning.
 pub fn open_picture(path: &Path) -> Result<Bitmap, OpenError> {
+    if is_device_or_reserved_path(path) {
+        return Err(OpenError::Broken);
+    }
     if !supported_extension(path) {
         return Err(OpenError::UnsupportedKind);
     }
-    let mut file = File::open(path).map_err(|_| OpenError::Broken)?;
-    let meta = file.metadata().map_err(|_| OpenError::Broken)?;
+    let file = open_real_file(path)?;
+    open_picture_handle(file)
+}
+
+/// Returns true for Windows device paths (`\\.\...`, non-disk `\\?\...`), reserved DOS
+/// device/console names (`CON`, `NUL`, `AUX`, `PRN`, `COM1`..`COM9`, `LPT1`..`LPT9`,
+/// `CONIN$`, `CONOUT$`), or paths containing interior NUL bytes. Allows normal local paths,
+/// `\\?\<drive>:\...`, and UNC network paths (`\\server\share\...`, `\\?\UNC\...`).
+fn is_device_or_reserved_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.is_empty() || bytes.contains(&0) {
+        return true;
+    }
+    if bytes.len() >= 4
+        && (bytes[0] == b'\\' || bytes[0] == b'/')
+        && (bytes[1] == b'\\' || bytes[1] == b'/')
+        && (bytes[3] == b'\\' || bytes[3] == b'/')
+    {
+        if bytes[2] == b'.' {
+            return true;
+        }
+        if bytes[2] == b'?' {
+            let rb = &bytes[4..];
+            let is_drive = rb.len() >= 3
+                && rb[0].is_ascii_alphabetic()
+                && rb[1] == b':'
+                && (rb[2] == b'\\' || rb[2] == b'/');
+            let is_unc = rb.len() >= 4
+                && rb[..3].eq_ignore_ascii_case(b"UNC")
+                && (rb[3] == b'\\' || rb[3] == b'/');
+            if !is_drive && !is_unc {
+                return true;
+            }
+        }
+    }
+    if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
+        let base = file_name
+            .split('.')
+            .next()
+            .unwrap_or(file_name)
+            .trim_end_matches(' ');
+        if is_dos_device_name(base) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_dos_device_name(name: &str) -> bool {
+    if name.eq_ignore_ascii_case("CON")
+        || name.eq_ignore_ascii_case("PRN")
+        || name.eq_ignore_ascii_case("AUX")
+        || name.eq_ignore_ascii_case("NUL")
+        || name.eq_ignore_ascii_case("CONIN$")
+        || name.eq_ignore_ascii_case("CONOUT$")
+    {
+        return true;
+    }
+    let bytes = name.as_bytes();
+    bytes.len() == 4
+        && (b'1'..=b'9').contains(&bytes[3])
+        && (bytes[..3].eq_ignore_ascii_case(b"COM") || bytes[..3].eq_ignore_ascii_case(b"LPT"))
+}
+
+/// Let Rust handle long Windows paths and normal read/write/delete sharing. Setting
+/// the security flags also sets SECURITY_SQOS_PRESENT if a reparse point leads to a pipe.
+fn open_real_file(path: &Path) -> Result<File, OpenError> {
+    File::options()
+        .read(true)
+        .security_qos_flags(SECURITY_ANONYMOUS.0)
+        .open(path)
+        .map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => OpenError::NotFound,
+            std::io::ErrorKind::PermissionDenied if path.is_dir() => OpenError::UnsupportedKind,
+            _ => OpenError::Unavailable,
+        })
+}
+
+fn verify_disk_file(file: &File) -> Result<(), OpenError> {
+    // SAFETY: `file` owns a live OS handle; `GetFileType` queries only its kernel file type.
+    if unsafe { GetFileType(HANDLE(file.as_raw_handle())) } != FILE_TYPE_DISK {
+        return Err(OpenError::Broken);
+    }
+    Ok(())
+}
+
+/// Inspects and decodes an already-open [`File`] using the same OS handle for both header
+/// checks and WIC decoding, closing the handle before returning.
+fn open_picture_handle(mut file: File) -> Result<Bitmap, OpenError> {
+    verify_disk_file(&file)?;
+    let meta = file.metadata().map_err(|_| OpenError::Unavailable)?;
     if !meta.is_file() || meta.len() == 0 {
         return Err(OpenError::Broken);
     }
     let file_len = meta.len();
-    let header = inspect_header(&mut file, file_len)?;
-    check_header_size(header.dimensions)?;
-    check_stream_completeness(&mut file, file_len, header.kind)?;
-    // Drop our Rust handle before WIC opens its own, and WIC drops its handle before return.
-    drop(file);
-    decode_file_with_wic(path, header.kind)
+    let (kind, extra) = {
+        let mut reader = BufReader::new(&mut file);
+        let header = inspect_header(&mut reader, file_len)?;
+        check_header_size(header.dimensions)?;
+        check_stream_completeness(&mut reader, file_len, header.kind)?;
+        let extra = inspect_extra_metadata(&mut reader, file_len, header.kind);
+        (header.kind, extra)
+    };
+    // Keep `file` open across WIC decoding so the exact checked handle is decoded, and drop
+    // all WIC objects before `file` is dropped on return.
+    decode_open_file_with_wic(&mut file, kind, &extra)
 }
 
 /// Decodes a PNG, JPEG, BMP or WebP picture from `bytes` into a premultiplied BGRA [`Bitmap`].
@@ -145,13 +261,11 @@ pub fn open_picture_bytes(bytes: &[u8]) -> Result<Bitmap, OpenError> {
     let header = inspect_header(&mut cursor, len)?;
     check_header_size(header.dimensions)?;
     check_stream_completeness(&mut cursor, len, header.kind)?;
-    decode_bytes_with_wic(bytes, header.kind)
+    let extra = inspect_extra_metadata(&mut cursor, len, header.kind);
+    decode_bytes_with_wic(bytes, header.kind, &extra)
 }
 
-fn check_header_size(dimensions: Option<(u32, u32)>) -> Result<(), OpenError> {
-    let Some((w, h)) = dimensions else {
-        return Ok(());
-    };
+fn check_header_size((w, h): (u32, u32)) -> Result<(), OpenError> {
     if w == 0 || h == 0 {
         return Err(OpenError::Broken);
     }
@@ -165,8 +279,8 @@ fn check_header_size(dimensions: Option<(u32, u32)>) -> Result<(), OpenError> {
 }
 
 /// Reads the first bytes of `r` to verify it starts with a valid PNG, JPEG, BMP or WebP
-/// signature and extracts its stated `(width, height)` when present in the header.
-fn inspect_header<R: Read + Seek>(r: &mut R, total_len: u64) -> Result<HeaderInfo, OpenError> {
+/// signature and extracts its stated dimensions.
+fn inspect_header<R: BufRead + Seek>(r: &mut R, total_len: u64) -> Result<HeaderInfo, OpenError> {
     r.seek(SeekFrom::Start(0)).map_err(|_| OpenError::Broken)?;
     let mut head = [0u8; 32];
     let n = read_up_to(r, &mut head)?;
@@ -214,7 +328,7 @@ fn inspect_png(head: &[u8]) -> Result<HeaderInfo, OpenError> {
     let h = u32::from_be_bytes([head[20], head[21], head[22], head[23]]);
     Ok(HeaderInfo {
         kind: PictureKind::Png,
-        dimensions: Some((w, h)),
+        dimensions: (w, h),
     })
 }
 
@@ -249,7 +363,7 @@ fn inspect_bmp(head: &[u8], total_len: u64) -> Result<HeaderInfo, OpenError> {
     };
     Ok(HeaderInfo {
         kind: PictureKind::Bmp,
-        dimensions: Some((w, h)),
+        dimensions: (w, h),
     })
 }
 
@@ -270,7 +384,7 @@ fn inspect_webp(head: &[u8], total_len: u64) -> Result<HeaderInfo, OpenError> {
             let h =
                 (u32::from(head[27]) | (u32::from(head[28]) << 8) | (u32::from(head[29]) << 16))
                     + 1;
-            Some((w, h))
+            (w, h)
         }
         b"VP8 " if head.len() >= 30 => {
             // Keyframe start code at chunk payload + 3 (= offset 23).
@@ -279,7 +393,7 @@ fn inspect_webp(head: &[u8], total_len: u64) -> Result<HeaderInfo, OpenError> {
             }
             let w = u32::from(u16::from_le_bytes([head[26], head[27]]) & 0x3FFF);
             let h = u32::from(u16::from_le_bytes([head[28], head[29]]) & 0x3FFF);
-            Some((w, h))
+            (w, h)
         }
         b"VP8L" if head.len() >= 25 => {
             if head[20] != 0x2F {
@@ -288,7 +402,7 @@ fn inspect_webp(head: &[u8], total_len: u64) -> Result<HeaderInfo, OpenError> {
             let bits = u32::from_le_bytes([head[21], head[22], head[23], head[24]]);
             let w = (bits & 0x3FFF) + 1;
             let h = ((bits >> 14) & 0x3FFF) + 1;
-            Some((w, h))
+            (w, h)
         }
         _ => return Err(OpenError::Broken),
     };
@@ -298,37 +412,39 @@ fn inspect_webp(head: &[u8], total_len: u64) -> Result<HeaderInfo, OpenError> {
     })
 }
 
-fn inspect_jpeg<R: Read + Seek>(r: &mut R) -> Result<HeaderInfo, OpenError> {
-    r.seek(SeekFrom::Start(2)).map_err(|_| OpenError::Broken)?;
-    let mut pos: u64 = 2;
-    let mut byte = [0u8; 1];
-    while pos < MAX_JPEG_HEADER_SCAN {
-        // Skip until 0xFF marker prefix.
-        loop {
-            if r.read(&mut byte).map_err(|_| OpenError::Broken)? == 0 {
-                return Err(OpenError::Broken);
-            }
-            pos += 1;
-            if byte[0] == 0xFF {
-                break;
-            }
-            if pos >= MAX_JPEG_HEADER_SCAN {
-                return Err(OpenError::Broken);
+/// Reads the next JPEG marker byte after `0xFF` (skipping non-`0xFF` bytes and fill `0xFF`
+/// bytes) using `BufRead` slices directly so large non-image blobs scan quickly.
+fn next_jpeg_marker<R: BufRead>(r: &mut R, pos: &mut u64, limit: u64) -> Result<u8, OpenError> {
+    let mut in_ff = false;
+    while *pos < limit {
+        let buf = r.fill_buf().map_err(|_| OpenError::Broken)?;
+        if buf.is_empty() {
+            return Err(OpenError::Broken);
+        }
+        let max = usize::try_from((limit - *pos).min(buf.len() as u64)).unwrap_or(buf.len());
+        for (i, &b) in buf[..max].iter().enumerate() {
+            if !in_ff {
+                if b == 0xFF {
+                    in_ff = true;
+                }
+            } else if b != 0xFF {
+                let consumed = i + 1;
+                r.consume(consumed);
+                *pos = pos.saturating_add(consumed as u64);
+                return Ok(b);
             }
         }
-        // Skip fill 0xFF bytes.
-        let marker = loop {
-            if r.read(&mut byte).map_err(|_| OpenError::Broken)? == 0 {
-                return Err(OpenError::Broken);
-            }
-            pos += 1;
-            if byte[0] != 0xFF {
-                break byte[0];
-            }
-            if pos >= MAX_JPEG_HEADER_SCAN {
-                return Err(OpenError::Broken);
-            }
-        };
+        r.consume(max);
+        *pos = pos.saturating_add(max as u64);
+    }
+    Err(OpenError::Broken)
+}
+
+fn inspect_jpeg<R: BufRead + Seek>(r: &mut R) -> Result<HeaderInfo, OpenError> {
+    r.seek(SeekFrom::Start(2)).map_err(|_| OpenError::Broken)?;
+    let mut pos: u64 = 2;
+    while pos < MAX_JPEG_HEADER_SCAN {
+        let marker = next_jpeg_marker(r, &mut pos, MAX_JPEG_HEADER_SCAN)?;
         if marker == 0x00 || (0xD0..=0xD8).contains(&marker) || marker == 0x01 {
             continue;
         }
@@ -357,7 +473,7 @@ fn inspect_jpeg<R: Read + Seek>(r: &mut R) -> Result<HeaderInfo, OpenError> {
             let w = u32::from(u16::from_be_bytes([sof[3], sof[4]]));
             return Ok(HeaderInfo {
                 kind: PictureKind::Jpg,
-                dimensions: Some((w, h)),
+                dimensions: (w, h),
             });
         }
         r.seek(SeekFrom::Current(payload as i64))
@@ -369,23 +485,14 @@ fn inspect_jpeg<R: Read + Seek>(r: &mut R) -> Result<HeaderInfo, OpenError> {
 
 /// Checks basic end-of-stream completeness so WIC's tolerant JPEG/BMP decoders do not
 /// silently produce half-grey pictures from truncated files.
-fn check_stream_completeness<R: Read + Seek>(
+fn check_stream_completeness<R: BufRead + Seek>(
     r: &mut R,
     total_len: u64,
     kind: PictureKind,
 ) -> Result<(), OpenError> {
     match kind {
         PictureKind::Jpg => {
-            // A complete JPEG ends with EOI (0xFF 0xD9), allowing up to 64 trailing pad bytes.
-            let tail_len = total_len.min(66) as usize;
-            r.seek(SeekFrom::Start(total_len - tail_len as u64))
-                .map_err(|_| OpenError::Broken)?;
-            let mut tail = [0u8; 66];
-            r.read_exact(&mut tail[..tail_len])
-                .map_err(|_| OpenError::Broken)?;
-            if !tail[..tail_len].windows(2).any(|w| w == [0xFF, 0xD9]) {
-                return Err(OpenError::Broken);
-            }
+            check_jpeg_eoi(r)?;
         }
         PictureKind::Png => {
             // A complete PNG ends with the exact 12-byte IEND chunk (length 0, "IEND", CRC).
@@ -435,26 +542,246 @@ fn check_stream_completeness<R: Read + Seek>(
     Ok(())
 }
 
-fn decode_file_with_wic(path: &Path, expected: PictureKind) -> Result<Bitmap, OpenError> {
+/// Verifies that a JPEG has an `EOI` (`FF D9`) marker following its first `SOS` (`FF DA`)
+/// scan in one plain buffered pass. Any trailing bytes after `FF D9` (padding zeros, motion
+/// photo trailers, etc.) are ignored.
+fn check_jpeg_eoi<R: BufRead + Seek>(r: &mut R) -> Result<(), OpenError> {
+    r.seek(SeekFrom::Start(2)).map_err(|_| OpenError::Broken)?;
+    let mut pos: u64 = 2;
+    loop {
+        let marker = next_jpeg_marker(r, &mut pos, MAX_JPEG_HEADER_SCAN)?;
+        if marker == 0x00 || marker == 0x01 || (0xD0..=0xD8).contains(&marker) {
+            continue;
+        }
+        if marker == 0xD9 {
+            return Err(OpenError::Broken);
+        }
+        let mut len_buf = [0u8; 2];
+        r.read_exact(&mut len_buf).map_err(|_| OpenError::Broken)?;
+        let seg_len = u16::from_be_bytes(len_buf);
+        if seg_len < 2 {
+            return Err(OpenError::Broken);
+        }
+        let payload = u64::from(seg_len - 2);
+        r.seek(SeekFrom::Current(payload as i64))
+            .map_err(|_| OpenError::Broken)?;
+        pos = pos.saturating_add(2 + payload);
+        if marker == 0xDA {
+            break;
+        }
+    }
+    let mut prev_ff = false;
+    loop {
+        let buf = r.fill_buf().map_err(|_| OpenError::Broken)?;
+        if buf.is_empty() {
+            return Err(OpenError::Broken);
+        }
+        for &b in buf {
+            if prev_ff && b == 0xD9 {
+                return Ok(());
+            }
+            prev_ff = b == 0xFF;
+        }
+        let n = buf.len();
+        r.consume(n);
+    }
+}
+
+/// Extracts EXIF orientation and ICC profile chunks from PNG and WebP containers so we still
+/// honour them when Windows' WIC codecs ignore those chunks.
+fn inspect_extra_metadata<R: Read + Seek>(
+    r: &mut R,
+    total_len: u64,
+    kind: PictureKind,
+) -> ExtraMetadata {
+    match kind {
+        PictureKind::Png => inspect_png_extras(r, total_len),
+        PictureKind::Webp => inspect_webp_extras(r, total_len),
+        PictureKind::Jpg | PictureKind::Bmp => ExtraMetadata::default(),
+    }
+}
+
+fn read_bounded_chunk<R: Read>(r: &mut R, len: u32) -> Option<Vec<u8>> {
+    let len = usize::try_from(len)
+        .ok()
+        .filter(|&n| n > 0 && n <= MAX_METADATA_BYTES)?;
+    let mut buf = try_zeroed_vec(len)?;
+    r.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+fn inspect_png_extras<R: Read + Seek>(r: &mut R, total_len: u64) -> ExtraMetadata {
+    let mut extra = ExtraMetadata::default();
+    if r.seek(SeekFrom::Start(8)).is_err() {
+        return extra;
+    }
+    let mut pos: u64 = 8;
+    let mut hdr = [0u8; 8];
+    // A large PNG can have thousands of IDATs before eXIf. Bound even empty IDATs
+    // while allowing a full 1 GiB picture split into typical 8 KiB chunks.
+    let mut metadata = 0;
+    for _ in 0..(MAX_OPEN_BYTES / 8192 + 512) {
+        let Some(min_end) = pos.checked_add(12) else {
+            break;
+        };
+        if min_end > total_len || r.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let len = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
+        let tag = [hdr[4], hdr[5], hdr[6], hdr[7]];
+        if tag != *b"IDAT" {
+            metadata += 1;
+        }
+        if tag == *b"IEND" || metadata > 512 {
+            break;
+        }
+        let Some(next) = min_end.checked_add(u64::from(len)) else {
+            break;
+        };
+        if next > total_len {
+            break;
+        }
+        if tag == *b"eXIf"
+            && let Some(buf) = read_bounded_chunk(r, len)
+        {
+            extra.exif_orientation = parse_tiff_orientation(&buf);
+            break;
+        }
+        if r.seek(SeekFrom::Start(next)).is_err() {
+            break;
+        }
+        pos = next;
+    }
+    extra
+}
+
+fn inspect_webp_extras<R: Read + Seek>(r: &mut R, total_len: u64) -> ExtraMetadata {
+    let mut extra = ExtraMetadata::default();
+    let mut riff_buf = [0u8; 4];
+    if r.seek(SeekFrom::Start(4)).is_err() || r.read_exact(&mut riff_buf).is_err() {
+        return extra;
+    }
+    let Some(riff_end) = u64::from(u32::from_le_bytes(riff_buf))
+        .checked_add(8)
+        .map(|n| n.min(total_len))
+    else {
+        return extra;
+    };
+    if r.seek(SeekFrom::Start(12)).is_err() {
+        return extra;
+    }
+    let mut pos: u64 = 12;
+    let mut hdr = [0u8; 8];
+    for _ in 0..512 {
+        let Some(hdr_end) = pos.checked_add(8) else {
+            break;
+        };
+        if hdr_end > riff_end || r.read_exact(&mut hdr).is_err() {
+            break;
+        }
+        let fourcc = [hdr[0], hdr[1], hdr[2], hdr[3]];
+        let len = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
+        let Some(data_end) = hdr_end.checked_add(u64::from(len)) else {
+            break;
+        };
+        let Some(next) = data_end.checked_add(u64::from(len & 1)) else {
+            break;
+        };
+        if data_end > riff_end {
+            break;
+        }
+        if fourcc == *b"EXIF" && extra.exif_orientation.is_none() {
+            extra.exif_orientation =
+                read_bounded_chunk(r, len).and_then(|b| parse_tiff_orientation(&b));
+        } else if fourcc == *b"ICCP" && extra.icc_profile.is_none() {
+            extra.icc_profile = read_bounded_chunk(r, len);
+        }
+        if next >= riff_end || r.seek(SeekFrom::Start(next)).is_err() {
+            break;
+        }
+        pos = next;
+    }
+    extra
+}
+
+/// Parses TIFF EXIF orientation tag 274 (`0x0112`), accepting both raw TIFF (`II`/`MM`) and
+/// the 6-byte `Exif\0\0` prefix.
+fn parse_tiff_orientation(data: &[u8]) -> Option<u16> {
+    let tiff = data.strip_prefix(b"Exif\0\0").unwrap_or(data);
+    let little = match tiff.get(0..2)? {
+        b"II" => true,
+        b"MM" => false,
+        _ => return None,
+    };
+    let read_u16 = |off: usize| -> Option<u16> {
+        let b: [u8; 2] = tiff.get(off..off.checked_add(2)?)?.try_into().ok()?;
+        Some(if little {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        })
+    };
+    let read_u32 = |off: usize| -> Option<u32> {
+        let b: [u8; 4] = tiff.get(off..off.checked_add(4)?)?.try_into().ok()?;
+        Some(if little {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        })
+    };
+    if read_u16(2)? != 42 {
+        return None;
+    }
+    let ifd = usize::try_from(read_u32(4)?).ok()?;
+    let entries_start = ifd.checked_add(2)?;
+    let max_entries = tiff.len().checked_sub(entries_start)? / 12;
+    let count = usize::from(read_u16(ifd)?).min(max_entries).min(512);
+    for i in 0..count {
+        let entry = entries_start.checked_add(i.checked_mul(12)?)?;
+        if read_u16(entry)? == 0x0112 {
+            if read_u32(entry.checked_add(4)?)? != 1 {
+                return None;
+            }
+            let val = match read_u16(entry.checked_add(2)?)? {
+                3 => read_u16(entry.checked_add(8)?)?,
+                4 => u16::try_from(read_u32(entry.checked_add(8)?)?).ok()?,
+                _ => return None,
+            };
+            return (1..=8).contains(&val).then_some(val);
+        }
+    }
+    None
+}
+
+fn decode_open_file_with_wic(
+    file: &mut File,
+    expected: PictureKind,
+    extra: &ExtraMetadata,
+) -> Result<Bitmap, OpenError> {
+    file.seek(SeekFrom::Start(0))
+        .map_err(|_| OpenError::Broken)?;
     let _com = Com::init(COINIT_MULTITHREADED).map_err(|_| OpenError::Broken)?;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: COM is initialised on this thread for the duration of this function; `wide` is
-    // NUL-terminated and outlives `InitializeFromFilename`. Every WIC object is dropped before
-    // returning, closing the underlying file handle immediately.
+    let handle = file.as_raw_handle() as usize;
+    // SAFETY: COM is initialised on this thread for the duration of this function; `file`
+    // remains open and alive until `decoder` and every derived WIC object are dropped before
+    // this function returns (per Microsoft's `CreateDecoderFromFileHandle` contract).
     unsafe {
         let factory: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
                 .map_err(|_| OpenError::Broken)?;
-        let stream = factory.CreateStream().map_err(|_| OpenError::Broken)?;
-        stream
-            .InitializeFromFilename(PCWSTR(wide.as_ptr()), GENERIC_READ.0)
-            .map_err(|_| OpenError::Broken)?;
-        let decoder = create_decoder(&factory, &stream, expected)?;
-        decode_frame(&factory, &decoder)
+        let decoder = factory
+            .CreateDecoderFromFileHandle(handle, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .map_err(|e| map_decoder_error(e, expected))?;
+        verify_decoder_container(&decoder, expected)?;
+        decode_frame(&factory, &decoder, extra)
     }
 }
 
-fn decode_bytes_with_wic(bytes: &[u8], expected: PictureKind) -> Result<Bitmap, OpenError> {
+fn decode_bytes_with_wic(
+    bytes: &[u8],
+    expected: PictureKind,
+    extra: &ExtraMetadata,
+) -> Result<Bitmap, OpenError> {
     let _com = Com::init(COINIT_MULTITHREADED).map_err(|_| OpenError::Broken)?;
     // SAFETY: COM is initialised on this thread; `bytes` outlives `stream` and `decoder`.
     unsafe {
@@ -465,30 +792,28 @@ fn decode_bytes_with_wic(bytes: &[u8], expected: PictureKind) -> Result<Bitmap, 
         stream
             .InitializeFromMemory(bytes)
             .map_err(|_| OpenError::Broken)?;
-        let decoder = create_decoder(&factory, &stream, expected)?;
-        decode_frame(&factory, &decoder)
+        let decoder = factory
+            .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+            .map_err(|e| map_decoder_error(e, expected))?;
+        verify_decoder_container(&decoder, expected)?;
+        decode_frame(&factory, &decoder, extra)
     }
 }
 
-/// Creates a WIC decoder from `stream`, mapping a missing WebP codec explicitly and
-/// verifying that WIC's detected container format matches one of the four allowed formats.
-unsafe fn create_decoder(
-    factory: &IWICImagingFactory,
-    stream: &windows::Win32::Graphics::Imaging::IWICStream,
-    expected: PictureKind,
-) -> Result<IWICBitmapDecoder, OpenError> {
-    // SAFETY: caller holds COM and valid `factory` and `stream`.
-    let decoder = unsafe {
-        factory.CreateDecoderFromStream(stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+fn map_decoder_error(e: windows::core::Error, expected: PictureKind) -> OpenError {
+    if expected == PictureKind::Webp && e.code() == WINCODEC_ERR_COMPONENTNOTFOUND {
+        OpenError::MissingWebpCodec
+    } else {
+        OpenError::Broken
     }
-    .map_err(|e| {
-        if expected == PictureKind::Webp && e.code() == WINCODEC_ERR_COMPONENTNOTFOUND {
-            OpenError::MissingWebpCodec
-        } else {
-            OpenError::Broken
-        }
-    })?;
-    // SAFETY: `decoder` is live.
+}
+
+/// Verifies that WIC's detected container format matches the format found by header checks.
+unsafe fn verify_decoder_container(
+    decoder: &IWICBitmapDecoder,
+    expected: PictureKind,
+) -> Result<(), OpenError> {
+    // SAFETY: caller holds COM and valid `decoder`.
     let container = unsafe { decoder.GetContainerFormat() }.map_err(|_| OpenError::Broken)?;
     let allowed = match expected {
         PictureKind::Png => container == GUID_ContainerFormatPng,
@@ -499,15 +824,15 @@ unsafe fn create_decoder(
     if !allowed {
         return Err(OpenError::Broken);
     }
-    Ok(decoder)
+    Ok(())
 }
 
 /// Decodes frame 0 of `decoder`: validates size before pixel allocation, applies embedded
-/// ICC colour profile -> sRGB conversion, applies EXIF orientation, and converts to
-/// premultiplied 32bpp BGRA.
+/// ICC colour profile -> sRGB conversion, converts to premultiplied BGRA, then orients it.
 unsafe fn decode_frame(
     factory: &IWICImagingFactory,
     decoder: &IWICBitmapDecoder,
+    extra: &ExtraMetadata,
 ) -> Result<Bitmap, OpenError> {
     // SAFETY: caller holds COM and valid `factory` and `decoder`.
     unsafe {
@@ -516,44 +841,103 @@ unsafe fn decode_frame(
         frame
             .GetSize(&mut w, &mut h)
             .map_err(|_| OpenError::Broken)?;
-        check_header_size(Some((w, h)))?;
+        check_header_size((w, h))?;
 
         let mut source: IWICBitmapSource = frame.cast().map_err(|_| OpenError::Broken)?;
 
         // 1. Embedded ICC colour profile -> sRGB (straight 32bppBGRA before premultiplying).
-        if let Some(transformed) = apply_color_profile(factory, &frame, &source) {
+        if let Some(transformed) =
+            apply_color_profile(factory, &frame, &source, extra.icc_profile.as_deref())
+        {
             source = transformed;
         }
 
-        // 2. EXIF orientation (phone photos, etc.).
-        if let Some(transform) = read_exif_transform(&frame)
+        // Cache at most four bytes per pixel, even for a 16-bit source.
+        source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &source)
+            .map_err(|e| map_wic_error(e, w, h))?;
+
+        // 2. EXIF orientation (phone photos, PNG eXIf, WebP EXIF).
+        let transform = read_exif_transform(&frame)
+            .or_else(|| extra.exif_orientation.map(exif_orientation_to_wic));
+        if let Some(transform) = transform
             && transform != WICBitmapTransformRotate0
         {
+            // Asking a lazy decoder for columns or rows in reverse can restart it
+            // for every row. Upright pictures and horizontal flips read forwards.
+            if transform != WICBitmapTransformFlipHorizontal {
+                source = factory
+                    .CreateBitmapFromSource(&source, WICBitmapCacheOnLoad)
+                    .map_err(|e| map_wic_error(e, w, h))?
+                    .into();
+                #[cfg(test)]
+                assert!(
+                    source
+                        .cast::<windows::Win32::Graphics::Imaging::IWICBitmap>()
+                        .is_ok(),
+                    "backward and column reads need cached pixels"
+                );
+            }
             let rotator = factory
                 .CreateBitmapFlipRotator()
-                .map_err(|_| OpenError::Broken)?;
+                .map_err(|e| map_wic_error(e, w, h))?;
             rotator
                 .Initialize(&source, transform)
-                .map_err(|_| OpenError::Broken)?;
+                .map_err(|e| map_wic_error(e, w, h))?;
             source = rotator.cast().map_err(|_| OpenError::Broken)?;
         }
-
-        // 3. Convert to premultiplied BGRA (keeping transparency, handling grey and 16-bit).
-        let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &source)
-            .map_err(|_| OpenError::Broken)?;
 
         let (mut out_w, mut out_h) = (0u32, 0u32);
         source
             .GetSize(&mut out_w, &mut out_h)
             .map_err(|_| OpenError::Broken)?;
-        check_header_size(Some((out_w, out_h)))?;
+        check_header_size((out_w, out_h))?;
 
         let stride = out_w.checked_mul(4).ok_or(OpenError::Broken)?;
-        let mut bitmap = Bitmap::new(Size { w: out_w, h: out_h });
+        let mut bitmap = try_alloc_bitmap(out_w, out_h)?;
         source
             .CopyPixels(std::ptr::null(), stride, &mut bitmap.bgra)
-            .map_err(|_| OpenError::Broken)?;
+            .map_err(|e| map_wic_error(e, out_w, out_h))?;
         Ok(bitmap)
+    }
+}
+
+/// Fallibly allocates a zero-filled `Vec<u8>` of `len` bytes without aborting on OOM.
+#[allow(
+    clippy::slow_vector_initialization,
+    reason = "fallible allocation via try_reserve_exact avoids aborting Core on OOM"
+)]
+fn try_zeroed_vec(len: usize) -> Option<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).ok()?;
+    buf.resize(len, 0);
+    Some(buf)
+}
+
+/// Allocates a `w x h` BGRA [`Bitmap`] fallibly, returning [`OpenError::TooLarge`] instead
+/// of aborting Core when memory is short.
+fn try_alloc_bitmap(w: u32, h: u32) -> Result<Bitmap, OpenError> {
+    let len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or(OpenError::TooLarge {
+            width: w,
+            height: h,
+        })?;
+    let bgra = try_zeroed_vec(len).ok_or(OpenError::TooLarge {
+        width: w,
+        height: h,
+    })?;
+    Ok(Bitmap {
+        size: Size { w, h },
+        bgra,
+    })
+}
+
+fn map_wic_error(e: windows::core::Error, width: u32, height: u32) -> OpenError {
+    if e.code() == E_OUTOFMEMORY {
+        OpenError::TooLarge { width, height }
+    } else {
+        OpenError::Broken
     }
 }
 
@@ -564,49 +948,64 @@ unsafe fn apply_color_profile(
     factory: &IWICImagingFactory,
     frame: &IWICBitmapFrameDecode,
     source: &IWICBitmapSource,
+    fallback_icc: Option<&[u8]>,
 ) -> Option<IWICBitmapSource> {
     // SAFETY: caller holds COM and valid WIC interfaces.
     unsafe {
+        let mut src_ctx: Option<IWICColorContext> = None;
         let mut count = 0u32;
-        if frame.GetColorContexts(&mut [], &mut count).is_err() || count == 0 {
-            return None;
-        }
-        let mut contexts: Vec<Option<IWICColorContext>> = (0..count)
-            .map(|_| factory.CreateColorContext().ok())
-            .collect();
-        if contexts.iter().any(Option::is_none) {
-            return None;
-        }
-        let mut actual = 0u32;
-        if frame.GetColorContexts(&mut contexts, &mut actual).is_err() {
-            return None;
-        }
-        let src_ctx = contexts
-            .into_iter()
-            .take(actual as usize)
-            .flatten()
-            .find(|ctx| match ctx.GetType() {
-                Ok(t) if t == WICColorContextProfile => true,
-                Ok(t) if t == WICColorContextExifColorSpace => {
-                    // 1 is sRGB; 2 is Adobe RGB (needs transform).
-                    ctx.GetExifColorSpace().is_ok_and(|space| space != 1)
+        if frame.GetColorContexts(&mut [], &mut count).is_ok() && count > 0 {
+            let mut contexts: Vec<Option<IWICColorContext>> = (0..count)
+                .map(|_| factory.CreateColorContext().ok())
+                .collect();
+            if contexts.iter().all(Option::is_some) {
+                let mut actual = 0u32;
+                if frame.GetColorContexts(&mut contexts, &mut actual).is_ok() {
+                    src_ctx = contexts
+                        .into_iter()
+                        .take(actual as usize)
+                        .flatten()
+                        .find(|ctx| match ctx.GetType() {
+                            Ok(t) if t == WICColorContextProfile => true,
+                            Ok(t) if t == WICColorContextExifColorSpace => {
+                                // 1 is sRGB; 2 is Adobe RGB (needs transform).
+                                ctx.GetExifColorSpace().is_ok_and(|space| space != 1)
+                            }
+                            _ => false,
+                        });
                 }
-                _ => false,
-            })?;
+            }
+        }
+        if src_ctx.is_none()
+            && let Some(icc) = fallback_icc
+            && !icc.is_empty()
+            && icc.len() <= u32::MAX as usize
+            && let Ok(ctx) = factory.CreateColorContext()
+            && ctx.InitializeFromMemory(icc).is_ok()
+        {
+            src_ctx = Some(ctx);
+        }
+        let src_ctx = src_ctx?;
 
         let dst_ctx = factory.CreateColorContext().ok()?;
         // EXIF colour space 1 = standard sRGB.
         dst_ctx.InitializeFromExifColorSpace(1).ok()?;
 
-        let transform = factory.CreateColorTransformer().ok()?;
-        if transform
-            .Initialize(source, &src_ctx, &dst_ctx, &GUID_WICPixelFormat32bppBGRA)
-            .is_ok()
-        {
-            return transform.cast().ok();
+        // Convert premultiplied sources to straight 32bppBGRA first so colour transformation
+        // operates on straight RGB and preserves alpha cleanly.
+        let straight_first = source
+            .GetPixelFormat()
+            .is_ok_and(|fmt| fmt == GUID_WICPixelFormat32bppPBGRA);
+        if !straight_first {
+            let transform = factory.CreateColorTransformer().ok()?;
+            if transform
+                .Initialize(source, &src_ctx, &dst_ctx, &GUID_WICPixelFormat32bppBGRA)
+                .is_ok()
+            {
+                return transform.cast().ok();
+            }
         }
-        // Indexed or unusual pixel formats can fail direct transform; convert to 32bppBGRA
-        // first and retry.
+        // Indexed, premultiplied, or unusual pixel formats: convert to straight 32bppBGRA first.
         let straight = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, source).ok()?;
         let transform = factory.CreateColorTransformer().ok()?;
         if transform
@@ -693,8 +1092,13 @@ mod tests {
     use crate::encode::{encode_jpg, encode_png};
 
     fn scratch_dir(tag: &str) -> PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("snip-output-open-{}-{tag}", std::process::id()));
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .unwrap()
+            .join("target")
+            .join("tmp")
+            .join(format!("snip-output-open-{}-{tag}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
@@ -755,92 +1159,14 @@ mod tests {
 
     /// Builds a minimal valid 1x1 lossless WebP (VP8L) containing one RGBA pixel.
     fn make_webp_1x1_rgba(r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
-        // VP8L bitstream writer (LSB-first).
-        struct Bits {
-            out: Vec<u8>,
-            cur: u64,
-            nbits: u32,
-        }
-        impl Bits {
-            fn new() -> Self {
-                Self {
-                    out: Vec::new(),
-                    cur: 0,
-                    nbits: 0,
-                }
-            }
-            fn push(&mut self, val: u64, n: u32) {
-                self.cur |= (val & ((1u64 << n) - 1)) << self.nbits;
-                self.nbits += n;
-                while self.nbits >= 8 {
-                    self.out.push((self.cur & 0xFF) as u8);
-                    self.cur >>= 8;
-                    self.nbits -= 8;
-                }
-            }
-            fn finish(mut self) -> Vec<u8> {
-                if self.nbits > 0 {
-                    self.out.push((self.cur & 0xFF) as u8);
-                }
-                self.out
-            }
-        }
-        let mut bs = Bits::new();
-        // 14-bit (width-1)=0, 14-bit (height-1)=0, 1-bit alpha_is_used=1, 3-bit version=0.
-        bs.push(0, 14);
-        bs.push(0, 14);
-        bs.push(1, 1);
-        bs.push(0, 3);
-        // No transforms (1 bit = 0).
-        bs.push(0, 1);
-        // No color cache (1 bit = 0).
-        bs.push(0, 1);
-        // No meta-prefix codes (1 bit = 0).
-        bs.push(0, 1);
-        // 5 prefix code groups: Green, Red, Blue, Alpha, Distance.
-        // Each is a 1-symbol simple code: is_simple=1, num_symbols_minus_1=0, is_first_8bits=1, symbol(8).
-        for sym in [u64::from(g), u64::from(r), u64::from(b), u64::from(a), 0] {
-            bs.push(1, 1); // simple code
-            bs.push(0, 1); // 1 symbol
-            bs.push(1, 1); // 8-bit symbol
-            bs.push(sym, 8);
-        }
-        // Image data: 0 bits needed because every Huffman tree has 1 symbol (0-bit code)!
-        let mut payload = Vec::new();
-        payload.push(0x2F);
-        payload.extend_from_slice(&bs.finish());
-        let chunk_len = payload.len() as u32;
-        let pad = payload.len() % 2;
-        let riff_len = 4 + 8 + chunk_len + pad as u32;
-        let mut webp = Vec::new();
-        webp.extend_from_slice(b"RIFF");
-        webp.extend_from_slice(&riff_len.to_le_bytes());
-        webp.extend_from_slice(b"WEBP");
-        webp.extend_from_slice(b"VP8L");
-        webp.extend_from_slice(&chunk_len.to_le_bytes());
-        webp.extend_from_slice(&payload);
-        if pad == 1 {
-            webp.push(0);
-        }
-        webp
+        webp_riff(&webp_vp8l_chunk(1, 1, r, g, b, a))
     }
 
     /// Inserts an EXIF APP1 segment with Orientation = `orientation` right after JPEG SOI.
     fn with_exif_orientation(jpg: &[u8], orientation: u16) -> Vec<u8> {
         assert_eq!(&jpg[..2], &[0xFF, 0xD8]);
-        // Little-endian TIFF header + 1 IFD entry (tag 0x0112, SHORT=3, count=1, value=orientation).
-        let mut tiff = Vec::new();
-        tiff.extend_from_slice(b"Exif\0\0");
-        tiff.extend_from_slice(b"II");
-        tiff.extend_from_slice(&42u16.to_le_bytes());
-        tiff.extend_from_slice(&8u32.to_le_bytes()); // offset to IFD0
-        tiff.extend_from_slice(&1u16.to_le_bytes()); // 1 entry
-        tiff.extend_from_slice(&0x0112u16.to_le_bytes()); // Orientation
-        tiff.extend_from_slice(&3u16.to_le_bytes()); // SHORT
-        tiff.extend_from_slice(&1u32.to_le_bytes()); // count
-        tiff.extend_from_slice(&orientation.to_le_bytes());
-        tiff.extend_from_slice(&0u16.to_le_bytes()); // padding
-        tiff.extend_from_slice(&0u32.to_le_bytes()); // next IFD = 0
+        let mut tiff = b"Exif\0\0".to_vec();
+        tiff.extend_from_slice(&tiff_orientation_bytes(orientation));
 
         let mut out = Vec::with_capacity(jpg.len() + tiff.len() + 4);
         out.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE1]);
@@ -1160,6 +1486,391 @@ mod tests {
         std::fs::write(&disguised, encode_png(&asymmetric_3x2())).unwrap();
         assert_eq!(open_picture(&disguised), Err(OpenError::UnsupportedKind));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn decodes_from_the_same_open_handle_even_if_path_is_replaced() {
+        let dir = scratch_dir("same-handle");
+        let target = dir.join("pic.png");
+        let replacement = dir.join("other.png");
+        let first = asymmetric_3x2();
+        let second = Bitmap::new(Size { w: 10, h: 10 });
+        std::fs::write(&target, encode_png(&first)).unwrap();
+        std::fs::write(&replacement, encode_png(&second)).unwrap();
+
+        let file = File::open(&target).unwrap();
+        // Move a different picture into `target`'s path while `file` is open.
+        let parked = dir.join("parked.png");
+        std::fs::rename(&target, &parked).unwrap();
+        std::fs::rename(&replacement, &target).unwrap();
+
+        let decoded = open_picture_handle(file).unwrap();
+        assert_eq!(
+            decoded, first,
+            "WIC must decode the checked open handle, not the replaced path"
+        );
+        // Handle was released before return: removing the original file succeeds immediately.
+        std::fs::remove_file(&parked).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refuses_pipes_devices_and_console_names_at_once() {
+        for bad in [
+            r"\\.\NUL.png",
+            r"D:\NUL.png",
+            "CON.png",
+            r"D:\CON.png",
+            "CONIN$.png",
+            "COM1.jpg",
+            "LPT1.webp",
+            r"\\.\pipe\snip-test-nonexistent.png",
+            r"\\?\pipe\snip-test-nonexistent.png",
+            r"\\?\GLOBALROOT\Device\Null.png",
+            "a\0.png",
+        ] {
+            let started = std::time::Instant::now();
+            assert_eq!(
+                open_picture(Path::new(bad)),
+                Err(OpenError::Broken),
+                "{bad}"
+            );
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(500),
+                "{bad} stalled for {:?}",
+                started.elapsed()
+            );
+        }
+
+        // Even if a non-disk handle (like NUL) reached handle validation, GetFileType rejects it.
+        let nul = File::open("NUL").unwrap();
+        assert_eq!(verify_disk_file(&nul), Err(OpenError::Broken));
+
+        // Normal verbatim drive paths (`\\?\...`) and UNC paths stay allowed by the path check.
+        assert!(!is_device_or_reserved_path(Path::new(
+            r"\\server\share\photo.png"
+        )));
+        assert!(!is_device_or_reserved_path(Path::new(
+            r"\\?\UNC\server\share\photo.png"
+        )));
+        let dir = scratch_dir("verbatim-disk");
+        let real = dir.join("ok.png");
+        std::fs::write(&real, encode_png(&asymmetric_3x2())).unwrap();
+        let verbatim = PathBuf::from(format!(r"\\?\{}", real.display()));
+        assert_eq!(open_picture(&verbatim).unwrap(), asymmetric_3x2());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fallible_allocation_and_oom_report_too_large_instead_of_aborting() {
+        // 4 TiB fits in 64-bit usize so try_reserve_exact actually asks the allocator and
+        // must fail cleanly with OpenError::TooLarge instead of aborting the process.
+        let huge = 1u32 << 20;
+        assert_eq!(
+            try_alloc_bitmap(huge, huge),
+            Err(OpenError::TooLarge {
+                width: huge,
+                height: huge
+            })
+        );
+        assert_eq!(
+            map_wic_error(windows::core::Error::from(E_OUTOFMEMORY), 16_000, 16_000),
+            OpenError::TooLarge {
+                width: 16_000,
+                height: 16_000
+            }
+        );
+    }
+
+    fn tiff_orientation_bytes(orientation: u16) -> Vec<u8> {
+        let mut tiff = Vec::new();
+        tiff.extend_from_slice(b"II");
+        tiff.extend_from_slice(&42u16.to_le_bytes());
+        tiff.extend_from_slice(&8u32.to_le_bytes());
+        tiff.extend_from_slice(&1u16.to_le_bytes());
+        tiff.extend_from_slice(&0x0112u16.to_le_bytes());
+        tiff.extend_from_slice(&3u16.to_le_bytes());
+        tiff.extend_from_slice(&1u32.to_le_bytes());
+        tiff.extend_from_slice(&orientation.to_le_bytes());
+        tiff.extend_from_slice(&0u16.to_le_bytes());
+        tiff.extend_from_slice(&0u32.to_le_bytes());
+        tiff
+    }
+
+    fn webp_chunk(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(8 + payload.len() + 1);
+        out.extend_from_slice(fourcc);
+        out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        out.extend_from_slice(payload);
+        if !payload.len().is_multiple_of(2) {
+            out.push(0);
+        }
+        out
+    }
+
+    fn webp_riff(chunks: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(12 + chunks.len());
+        out.extend_from_slice(b"RIFF");
+        out.extend_from_slice(&((4 + chunks.len()) as u32).to_le_bytes());
+        out.extend_from_slice(b"WEBP");
+        out.extend_from_slice(chunks);
+        out
+    }
+
+    fn webp_vp8l_chunk(w: u32, h: u32, r: u8, g: u8, b: u8, a: u8) -> Vec<u8> {
+        let mut bits: u128 = 0;
+        let mut cnt: u32 = 0;
+        let mut push = |val: u128, n: u32| {
+            bits |= (val & ((1u128 << n) - 1)) << cnt;
+            cnt += n;
+        };
+        push(u128::from(w - 1), 14);
+        push(u128::from(h - 1), 14);
+        push(u128::from(a != 255), 1);
+        push(0, 6);
+        for sym in [g, r, b, a, 0] {
+            push(5, 3);
+            push(u128::from(sym), 8);
+        }
+        let mut payload = vec![0x2F];
+        let byte_len = (cnt as usize).div_ceil(8);
+        payload.extend_from_slice(&bits.to_le_bytes()[..byte_len]);
+        webp_chunk(b"VP8L", &payload)
+    }
+
+    fn webp_vp8x_chunk(flags: u8, w: u32, h: u32) -> Vec<u8> {
+        let mut body = vec![flags, 0, 0, 0];
+        body.extend_from_slice(&(w - 1).to_le_bytes()[..3]);
+        body.extend_from_slice(&(h - 1).to_le_bytes()[..3]);
+        webp_chunk(b"VP8X", &body)
+    }
+
+    #[test]
+    fn honours_png_and_webp_exif_orientation_icc_with_alpha_animation_and_cutoff_jpeg() {
+        // 1. PNG eXIf orientation (6 and 8 swap 3x2 -> 2x3).
+        let src = asymmetric_3x2();
+        let mut png_exif6 = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut png_exif6, 3, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_chunk(png::chunk::ChunkType(*b"eXIf"), &tiff_orientation_bytes(6))
+                .unwrap();
+            let mut rgba = Vec::with_capacity(24);
+            for p in src.bgra.as_chunks::<4>().0 {
+                rgba.extend_from_slice(&[p[2], p[1], p[0], p[3]]);
+            }
+            w.write_image_data(&rgba).unwrap();
+        }
+        let got_png_rot = open_picture_bytes(&png_exif6).unwrap();
+        assert_eq!(got_png_rot.size, Size { w: 2, h: 3 });
+
+        // 2. WebP EXIF orientation (both raw TIFF and Exif\0\0-prefixed) swaps 6x4 -> 4x6.
+        let vp8l = webp_vp8l_chunk(6, 4, 200, 100, 50, 128);
+        for prefixed in [false, true] {
+            let mut exif = Vec::new();
+            if prefixed {
+                exif.extend_from_slice(b"Exif\0\0");
+            }
+            exif.extend_from_slice(&tiff_orientation_bytes(6));
+            let mut body = Vec::new();
+            body.extend_from_slice(&webp_vp8x_chunk(0x18, 6, 4));
+            body.extend_from_slice(&vp8l);
+            body.extend_from_slice(&webp_chunk(b"EXIF", &exif));
+            let webp = webp_riff(&body);
+            match open_picture_bytes(&webp) {
+                Ok(got) => assert_eq!(got.size, Size { w: 4, h: 6 }, "prefixed={prefixed}"),
+                Err(OpenError::MissingWebpCodec) => {}
+                Err(e) => panic!("webp exif prefixed={prefixed}: {e:?}"),
+            }
+        }
+
+        // 3. Embedded AdobeRGB ICC profile with alpha=128 shifts colour on both PNG and WebP
+        // while keeping premultiplied alpha=128.
+        let icc_path = Path::new(r"C:\Windows\System32\spool\drivers\color\AdobeRGB1998.icc");
+        if let Ok(icc) = std::fs::read(icc_path) {
+            let mut compressed = Vec::new();
+            {
+                let mut enc = flate2::write::ZlibEncoder::new(
+                    &mut compressed,
+                    flate2::Compression::default(),
+                );
+                enc.write_all(&icc).unwrap();
+                enc.finish().unwrap();
+            }
+            let mut iccp = b"AdobeRGB\0\0".to_vec();
+            iccp.extend_from_slice(&compressed);
+
+            let mut png_plain = Vec::new();
+            let mut png_icc = Vec::new();
+            for (buf, embed) in [(&mut png_plain, false), (&mut png_icc, true)] {
+                let mut enc = png::Encoder::new(buf, 2, 2);
+                enc.set_color(png::ColorType::Rgba);
+                enc.set_depth(png::BitDepth::Eight);
+                let mut w = enc.write_header().unwrap();
+                if embed {
+                    w.write_chunk(png::chunk::ChunkType(*b"iCCP"), &iccp)
+                        .unwrap();
+                }
+                w.write_image_data(&[200, 100, 50, 128].repeat(4)).unwrap();
+            }
+            let plain_px = px_at(&open_picture_bytes(&png_plain).unwrap(), 0, 0);
+            let icc_px = px_at(&open_picture_bytes(&png_icc).unwrap(), 0, 0);
+            assert_eq!(icc_px[3], 128);
+            assert_ne!(plain_px, icc_px);
+
+            let mut webp_body = Vec::new();
+            webp_body.extend_from_slice(&webp_vp8x_chunk(0x30, 6, 4));
+            webp_body.extend_from_slice(&webp_chunk(b"ICCP", &icc));
+            webp_body.extend_from_slice(&vp8l);
+            if let Ok(got_webp) = open_picture_bytes(&webp_riff(&webp_body)) {
+                let webp_px = px_at(&got_webp, 0, 0);
+                assert_eq!(webp_px[3], 128);
+                assert_eq!(
+                    webp_px, icc_px,
+                    "WebP ICCP + alpha must match PNG iCCP + alpha"
+                );
+            }
+        }
+
+        // 4. First frame of animated PNG (frame 0 red, frame 1 green) and animated WebP.
+        let mut apng = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut apng, 4, 4);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            let mut w = enc.write_header().unwrap();
+            w.write_chunk(png::chunk::ChunkType(*b"acTL"), &[0, 0, 0, 2, 0, 0, 0, 0])
+                .unwrap();
+            let mut fctl = Vec::new();
+            fctl.extend_from_slice(&0u32.to_be_bytes());
+            fctl.extend_from_slice(&4u32.to_be_bytes());
+            fctl.extend_from_slice(&4u32.to_be_bytes());
+            fctl.extend_from_slice(&[0u8; 8]);
+            fctl.extend_from_slice(&1u16.to_be_bytes());
+            fctl.extend_from_slice(&2u16.to_be_bytes());
+            fctl.extend_from_slice(&[0u8, 0u8]);
+            w.write_chunk(png::chunk::ChunkType(*b"fcTL"), &fctl)
+                .unwrap();
+            w.write_image_data(&[255, 0, 0, 255].repeat(16)).unwrap();
+        }
+        assert_eq!(
+            px_at(&open_picture_bytes(&apng).unwrap(), 0, 0),
+            [0, 0, 255, 255]
+        );
+
+        let mut anim_webp_body = Vec::new();
+        anim_webp_body.extend_from_slice(&webp_vp8x_chunk(0x02, 4, 4));
+        anim_webp_body.extend_from_slice(&webp_chunk(b"ANIM", &[0u8; 6]));
+        for (r, g) in [(255u8, 0u8), (0u8, 255u8)] {
+            let mut anmf = vec![0u8; 6];
+            anmf.extend_from_slice(&3u32.to_le_bytes()[..3]);
+            anmf.extend_from_slice(&3u32.to_le_bytes()[..3]);
+            anmf.extend_from_slice(&250u32.to_le_bytes());
+            anmf.extend_from_slice(&webp_vp8l_chunk(4, 4, r, g, 0, 255));
+            anim_webp_body.extend_from_slice(&webp_chunk(b"ANMF", &anmf));
+        }
+        if let Ok(got_anim) = open_picture_bytes(&webp_riff(&anim_webp_body)) {
+            assert_eq!(px_at(&got_anim, 0, 0), [0, 0, 255, 255]);
+        }
+
+        // 5. Cut-off JPEG without EOI is refused; a valid JPEG with trailing padding (e.g.
+        // zeros or a motion photo trailer) opens cleanly; a 2 MiB non-image blob after FF D8
+        // is refused quickly.
+        let mut big = Bitmap::new(Size { w: 48, h: 32 });
+        for (i, px) in big.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *px = [(i * 3) as u8, (i * 7) as u8, (i * 31) as u8, 255];
+        }
+        let jpg = encode_jpg(&big, 95);
+        assert_eq!(
+            open_picture_bytes(&jpg[..jpg.len() * 2 / 3]),
+            Err(OpenError::Broken),
+            "JPEG cut off without EOI must be refused as Broken"
+        );
+        let mut padded = jpg.clone();
+        padded.extend_from_slice(&[0u8; 128]);
+        assert_eq!(
+            open_picture_bytes(&padded).unwrap().size,
+            Size { w: 48, h: 32 }
+        );
+        let mut blob = vec![0u8; 2 * 1024 * 1024 + 2];
+        blob[0] = 0xFF;
+        blob[1] = 0xD8;
+        let started = std::time::Instant::now();
+        assert_eq!(open_picture_bytes(&blob), Err(OpenError::Broken));
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(200),
+            "2 MiB zero blob after FF D8 took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn unicode_names_are_not_dos_devices() {
+        for name in ["più.png", "a猫.png", "olé.v1.jpg", "🧁.bmp", "àè.webp"] {
+            assert!(!is_device_or_reserved_path(Path::new(name)), "{name}");
+        }
+        assert!(is_device_or_reserved_path(Path::new(r"\\?\più\photo.png")));
+        assert!(is_device_or_reserved_path(Path::new("lpt9.png")));
+    }
+
+    #[test]
+    fn opens_ordinary_paths_longer_than_max_path() {
+        let dir = scratch_dir("long");
+        let nested = dir.join("a".repeat(120)).join("b".repeat(120));
+        std::fs::create_dir_all(&nested).unwrap();
+        let path = nested.join("image.png");
+        let src = asymmetric_3x2();
+        std::fs::write(&path, encode_png(&src)).unwrap();
+        let got = open_picture(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(got.unwrap(), src);
+    }
+
+    #[test]
+    fn an_exclusive_writer_does_not_mean_damaged_bytes() {
+        let dir = scratch_dir("locked");
+        let path = dir.join("picture.png");
+        std::fs::write(&path, encode_png(&asymmetric_3x2())).unwrap();
+        let writer = File::options()
+            .write(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let got = open_picture(&path);
+        drop(writer);
+        std::fs::remove_dir_all(dir).unwrap();
+        assert_eq!(got, Err(OpenError::Unavailable));
+    }
+
+    #[test]
+    fn trailing_png_orientation_survives_many_image_chunks() {
+        let mut png = Vec::new();
+        {
+            let mut w = png::Encoder::new(&mut png, 2, 1).write_header().unwrap();
+            for _ in 0..511 {
+                w.write_chunk(png::chunk::ChunkType(*b"IDAT"), &[]).unwrap();
+            }
+            w.write_image_data(&[0, 255]).unwrap();
+            w.write_chunk(png::chunk::ChunkType(*b"eXIf"), &tiff_orientation_bytes(6))
+                .unwrap();
+        }
+        assert_eq!(open_picture_bytes(&png).unwrap().size, Size { w: 1, h: 2 });
+    }
+
+    #[test]
+    fn missing_file_reports_not_found() {
+        let dir = scratch_dir("missing");
+        assert_eq!(
+            open_picture(&dir.join("gone.png")),
+            Err(OpenError::NotFound)
+        );
+        assert_eq!(
+            open_picture(&dir.join("no-such-dir").join("gone.png")),
+            Err(OpenError::NotFound)
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

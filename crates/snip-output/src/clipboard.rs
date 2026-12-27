@@ -18,14 +18,14 @@ use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Size};
 use snip_win::WinError;
+pub use snip_win::clipboard_number;
 use windows::Win32::Foundation::{
     E_FAIL, E_INVALIDARG, ERROR_CLASS_ALREADY_EXISTS, GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM,
     LRESULT, SetLastError, WIN32_ERROR, WPARAM,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardOwner,
-    GetClipboardSequenceNumber, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
@@ -82,8 +82,7 @@ impl ClipTicket {
     pub fn now() -> ClipTicket {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         ClipTicket {
-            // SAFETY: a plain query.
-            sequence: unsafe { GetClipboardSequenceNumber() },
+            sequence: clipboard_number(),
             order: NEXT.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -104,8 +103,7 @@ impl ClipTicket {
     fn check(self, hwnd: HWND) -> Result<(), ClipError> {
         // SAFETY: plain queries; the clipboard is open on this thread.
         let own = unsafe { GetClipboardOwner() }.is_ok_and(|o| o == hwnd);
-        // SAFETY: as above.
-        let sequence = unsafe { GetClipboardSequenceNumber() };
+        let sequence = clipboard_number();
         if self.may_replace(own, sequence, PLACED.load(Ordering::Relaxed)) {
             Ok(())
         } else {
@@ -331,13 +329,6 @@ pub fn copy_file_then(path: PathBuf, done: impl FnOnce(Result<(), ClipError>) + 
     );
 }
 
-/// Windows' number of what the clipboard holds now: it changes with every copy, by any
-/// program. 0 when this process may not use the clipboard. Reads nothing of the content.
-pub fn clipboard_number() -> u32 {
-    // SAFETY: a plain call; the clipboard need not be open.
-    unsafe { GetClipboardSequenceNumber() }
-}
-
 /// The files the clipboard holds now, none when it holds something else (that is asked
 /// without opening it). `None` when they cannot be read, as while another program has it
 /// open. The paths are the user's: to compare in memory, never to log or store.
@@ -406,6 +397,8 @@ pub fn paste_image() -> Option<Bitmap> {
 /// The last useful reason no supported format yielded an image.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasteFailure {
+    /// The clipboard changed since Home asked for this paste.
+    Changed,
     /// Opening the clipboard exhausted its retries.
     Busy,
     /// None of the picture formats was offered.
@@ -418,26 +411,69 @@ pub enum PasteFailure {
 
 /// Read lazily, preserving the original PNG, DIBV5 and DIB preference.
 pub fn paste_result() -> Result<(Bitmap, &'static str), PasteFailure> {
-    let open = open_clipboard(None).map_err(|e| match e {
+    read_image_formats(&open_for_paste()?)
+}
+
+fn open_for_paste() -> Result<Opened, PasteFailure> {
+    open_clipboard(None).map_err(|e| match e {
         ClipError::Busy => PasteFailure::Busy,
         ClipError::Win(_) | ClipError::Newer | ClipError::Unknown => PasteFailure::Read,
-    })?;
-    let read = |format| {
-        if let Some(bytes) = open.bytes(format) {
-            return Ok(Some(bytes));
-        }
-        // SAFETY: only query the format we just failed to obtain. No rendering.
-        if unsafe { IsClipboardFormatAvailable(format) }.is_ok() {
-            Err(PasteFailure::Read)
-        } else {
-            Ok(None)
-        }
-    };
+    })
+}
+
+fn read_image_formats(open: &Opened) -> Result<(Bitmap, &'static str), PasteFailure> {
     read_picture(
-        || read(png_format()),
-        || read(u32::from(CF_DIBV5.0)),
-        || read(u32::from(CF_DIB.0)),
+        || open.read_format(png_format()),
+        || open.read_format(u32::from(CF_DIBV5.0)),
+        || open.read_format(u32::from(CF_DIB.0)),
     )
+}
+
+/// What Home can open on Ctrl+V, in order of preference.
+#[derive(Debug)]
+pub enum Pasted {
+    /// A decoded picture and the format it came from.
+    Image(Bitmap, &'static str),
+    /// A file copied in Explorer, still to be checked by Core.
+    File(PathBuf),
+}
+
+/// Check the sequence after opening and before requesting any delayed format (rendering
+/// can itself advance the sequence). Keep the clipboard open through the file fallback.
+pub fn paste_for_open(sequence: u32) -> Result<Pasted, PasteFailure> {
+    let open = open_for_paste()?;
+    requested_paste(
+        sequence,
+        clipboard_number(),
+        || read_image_formats(&open),
+        || {
+            open.read_format(u32::from(CF_HDROP.0))?
+                .map(|bytes| parse_drop_files(bytes.as_ref()).ok_or(PasteFailure::Read))
+                .transpose()
+        },
+    )
+}
+
+fn requested_paste(
+    sequence: u32,
+    current: u32,
+    image: impl FnOnce() -> Result<(Bitmap, &'static str), PasteFailure>,
+    files: impl FnOnce() -> Result<Option<Vec<PathBuf>>, PasteFailure>,
+) -> Result<Pasted, PasteFailure> {
+    if sequence == 0 || current == 0 {
+        return Err(PasteFailure::Read);
+    }
+    if sequence != current {
+        return Err(PasteFailure::Changed);
+    }
+    match image() {
+        Ok((bitmap, format)) => Ok(Pasted::Image(bitmap, format)),
+        Err(why @ (PasteFailure::Empty | PasteFailure::Read)) => match files()? {
+            Some(mut files) if files.len() == 1 => Ok(Pasted::File(files.remove(0))),
+            _ => Err(why),
+        },
+        Err(why) => Err(why),
+    }
 }
 
 fn read_picture<B: AsRef<[u8]>>(
@@ -1441,6 +1477,18 @@ struct LockedBytes<'a> {
 }
 
 impl Opened {
+    fn read_format(&self, format: u32) -> Result<Option<LockedBytes<'_>>, PasteFailure> {
+        if let Some(bytes) = self.bytes(format) {
+            return Ok(Some(bytes));
+        }
+        // SAFETY: only query the format we just failed to obtain. No rendering.
+        if unsafe { IsClipboardFormatAvailable(format) }.is_ok() {
+            Err(PasteFailure::Read)
+        } else {
+            Ok(None)
+        }
+    }
+
     fn bytes(&self, format: u32) -> Option<LockedBytes<'_>> {
         // SAFETY: the clipboard is open and owns the block. The guard borrows this
         // Opened and keeps the block locked for every read through AsRef.
@@ -2710,6 +2758,29 @@ mod tests {
     }
 
     #[test]
+    fn paste_refuses_a_new_copy_before_reading_any_format() {
+        let image = || Ok((Bitmap::new(Size { w: 1, h: 1 }), "png"));
+        let file = || Ok(Some(vec![PathBuf::from("new.png")]));
+        let empty = || Err(PasteFailure::Empty);
+        assert_eq!(
+            requested_paste(1, 2, image, file).err(),
+            Some(PasteFailure::Changed)
+        );
+        assert_eq!(
+            requested_paste(1, 2, empty, file).err(),
+            Some(PasteFailure::Changed)
+        );
+        assert!(matches!(
+            requested_paste(1, 1, empty, file),
+            Ok(Pasted::File(_))
+        ));
+        assert_eq!(
+            requested_paste(0, 0, image, file).err(),
+            Some(PasteFailure::Read)
+        );
+    }
+
+    #[test]
     fn paste_failures_distinguish_empty_read_and_invalid() {
         assert!(matches!(
             open_failure(windows::Win32::Foundation::E_ACCESSDENIED),
@@ -2718,6 +2789,12 @@ mod tests {
         assert!(
             matches!(open_failure(E_INVALIDARG), ClipError::Win(e) if e.code == E_INVALIDARG.0)
         );
+        for why in [PasteFailure::Busy, PasteFailure::Read] {
+            assert_eq!(
+                requested_paste(1, 1, || Err(why), || Ok(None)).err(),
+                Some(why)
+            );
+        }
         let absent = || Ok(None::<Vec<u8>>);
         assert_eq!(
             read_picture(absent, absent, absent).err(),

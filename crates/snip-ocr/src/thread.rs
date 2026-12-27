@@ -46,7 +46,7 @@ impl Job {
 
     /// The pixels read: the crop of the picture, every fully transparent pixel white
     /// (outside a freeform shape, between monitors). Borrows the picture when it is read
-    /// whole and has no such pixel; `None` when the crop does not lie inside the picture.
+    /// whole and has no such pixel. Returns `None` for an invalid crop or allocation failure.
     pub fn part(&self) -> Option<Cow<'_, Bitmap>> {
         self.part_assuming_opaque(false)
     }
@@ -77,7 +77,11 @@ impl Job {
             }
             Cow::Borrowed(borrowed) => {
                 if let Some(first) = first_transparent_pixel(&borrowed.bgra) {
-                    whiten_transparent(&mut part.to_mut().bgra[first * 4..]);
+                    // A retained editor picture can be 1 GiB. Use the fallible crop
+                    // allocation for a whole copy too, without changing its source.
+                    let mut copy = borrowed.crop(whole)?;
+                    whiten_transparent(&mut copy.bgra[first * 4..]);
+                    part = Cow::Owned(copy);
                 }
             }
         }

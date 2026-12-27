@@ -40,7 +40,7 @@ pub const WRONG_DRAG_LINE: &str = "PNG, JPG, BMP and WebP pictures work";
 pub enum DragKind {
     /// One supported picture file (or multiple files, which drop into the "one at a time" bar).
     Good,
-    /// A file kind Facet does not open (or a folder).
+    /// An unsupported extension. Core checks the file itself off the UI thread.
     Wrong,
 }
 
@@ -60,7 +60,13 @@ pub enum StageWords {
 /// An InfoBar shown in Home after opening a picture failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OpenProblem {
-    /// Damaged, cut off, unreadable, or mislabelled file.
+    /// The file or its folder does not exist.
+    NotFound(SharedString),
+    /// The file or clipboard could not be read.
+    Unavailable(SharedString),
+    /// A newer copy replaced the one Home asked for.
+    ClipboardChanged,
+    /// Damaged, cut off, or mislabelled file.
     Broken(SharedString),
     /// Unsupported file extension (dropped onto Home).
     UnsupportedKind(SharedString),
@@ -79,6 +85,10 @@ pub enum OpenProblem {
     ManyFiles,
     /// Ctrl + V pressed with no picture on the clipboard (auto-dismisses after 5 s).
     NoClipboardPicture,
+    /// Opening took longer than Home waits for Core.
+    TimedOut(SharedString),
+    /// Core was busy or could not take the open request right now.
+    Busy(SharedString),
 }
 
 impl OpenProblem {
@@ -87,7 +97,10 @@ impl OpenProblem {
         match failure {
             OpenFailure::UnsupportedKind => OpenProblem::UnsupportedKind(name),
             OpenFailure::MissingWebpCodec => OpenProblem::MissingWebpCodec(name),
+            OpenFailure::NotFound => OpenProblem::NotFound(name),
             OpenFailure::Broken => OpenProblem::Broken(name),
+            OpenFailure::Unavailable => OpenProblem::Unavailable(name),
+            OpenFailure::ClipboardChanged => OpenProblem::ClipboardChanged,
             OpenFailure::TooLarge { width, height } => OpenProblem::TooLarge {
                 name,
                 width,
@@ -100,23 +113,34 @@ impl OpenProblem {
     /// InfoBar severity.
     pub fn severity(&self) -> Severity {
         match self {
-            OpenProblem::ManyFiles | OpenProblem::NoClipboardPicture => Severity::Caution,
-            OpenProblem::Broken(_)
+            OpenProblem::ManyFiles
+            | OpenProblem::NoClipboardPicture
+            | OpenProblem::ClipboardChanged => Severity::Caution,
+            OpenProblem::NotFound(_)
+            | OpenProblem::Unavailable(_)
+            | OpenProblem::Broken(_)
             | OpenProblem::UnsupportedKind(_)
             | OpenProblem::MissingWebpCodec(_)
-            | OpenProblem::TooLarge { .. } => Severity::Critical,
+            | OpenProblem::TooLarge { .. }
+            | OpenProblem::TimedOut(_)
+            | OpenProblem::Busy(_) => Severity::Critical,
         }
     }
 
     /// Bold title in the InfoBar.
     pub fn title(&self) -> SharedString {
         match self {
-            OpenProblem::Broken(name) => format!("Couldn\u{2019}t open {name}").into(),
+            OpenProblem::NotFound(name)
+            | OpenProblem::Unavailable(name)
+            | OpenProblem::Broken(name)
+            | OpenProblem::TimedOut(name)
+            | OpenProblem::Busy(name) => format!("Couldn\u{2019}t open {name}").into(),
             OpenProblem::UnsupportedKind(name) | OpenProblem::MissingWebpCodec(name) => {
                 format!("Facet can\u{2019}t open {name}").into()
             }
             OpenProblem::TooLarge { name, .. } => format!("{name} is too large to open").into(),
             OpenProblem::ManyFiles => "Facet opens one picture at a time".into(),
+            OpenProblem::ClipboardChanged => "The clipboard changed".into(),
             OpenProblem::NoClipboardPicture => "There\u{2019}s no picture on the clipboard".into(),
         }
     }
@@ -124,6 +148,7 @@ impl OpenProblem {
     /// Descriptive sentence in the InfoBar.
     pub fn message(&self) -> SharedString {
         match self {
+            OpenProblem::NotFound(_) => "The file isn\u{2019}t there.".into(),
             OpenProblem::Broken(_) => "The file is damaged or isn\u{2019}t a picture.".into(),
             OpenProblem::UnsupportedKind(_) => "It opens PNG, JPG, BMP and WebP pictures.".into(),
             OpenProblem::MissingWebpCodec(_) => {
@@ -136,13 +161,24 @@ impl OpenProblem {
             )
             .into(),
             OpenProblem::ManyFiles => "Drop one of them.".into(),
+            OpenProblem::ClipboardChanged => {
+                "Press Ctrl + V again to paste the new picture.".into()
+            }
+            OpenProblem::Unavailable(_) => {
+                "The picture can\u{2019}t be read right now. Try again in a moment.".into()
+            }
             OpenProblem::NoClipboardPicture => "Copy one, then press Ctrl + V here.".into(),
+            OpenProblem::TimedOut(_) => "It took too long to open. Try again.".into(),
+            OpenProblem::Busy(_) => "Facet is busy right now. Try again in a moment.".into(),
         }
     }
 
     /// Whether this problem bar offers the "Open another" button.
     pub fn has_open_another(&self) -> bool {
-        !matches!(self, OpenProblem::NoClipboardPicture)
+        !matches!(
+            self,
+            OpenProblem::NoClipboardPicture | OpenProblem::ClipboardChanged
+        )
     }
 }
 
@@ -161,14 +197,8 @@ pub fn supported_picture_extension(path: &Path) -> bool {
 /// Classifies the paths currently being dragged over Home.
 pub fn classify_drag(paths: &[std::path::PathBuf]) -> DragKind {
     match paths {
-        [one] => {
-            if supported_picture_extension(one) && !one.is_dir() {
-                DragKind::Good
-            } else {
-                DragKind::Wrong
-            }
-        }
-        many if many.len() > 1 => DragKind::Good,
+        [one] if supported_picture_extension(one) => DragKind::Good,
+        [_, _, ..] => DragKind::Good,
         _ => DragKind::Wrong,
     }
 }
@@ -377,6 +407,12 @@ mod tests {
             "The file is damaged or isn\u{2019}t a picture."
         );
         assert!(broken.has_open_another());
+
+        let missing = OpenProblem::from_failure("gone.png".into(), OpenFailure::NotFound);
+        assert_eq!(missing.severity(), Severity::Critical);
+        assert_eq!(missing.title(), "Couldn\u{2019}t open gone.png");
+        assert_eq!(missing.message(), "The file isn\u{2019}t there.");
+        assert!(missing.has_open_another());
 
         let kind = OpenProblem::UnsupportedKind("Notes.txt".into());
         assert_eq!(kind.severity(), Severity::Critical);

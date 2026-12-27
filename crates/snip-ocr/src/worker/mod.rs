@@ -7,7 +7,7 @@ mod wire;
 use std::io::{self, BufReader, BufWriter};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak, mpsc};
 use std::time::{Duration, Instant};
 
@@ -22,6 +22,7 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 
 /// Call once on startup, with the arguments after the program name, before
@@ -45,9 +46,9 @@ fn serve() -> Option<()> {
     let engine = Engine::load(path.parent()?)?;
     let mut input = io::stdin().lock();
     let mut out = BufWriter::new(io::stdout().lock());
-    while let Ok(picture) = wire::receive_picture(&mut input) {
+    while let Ok((id, picture)) = wire::receive_picture(&mut input) {
         let words = engine.recognise(&picture).unwrap_or_default();
-        wire::send_words(&mut out, &words).ok()?;
+        wire::send_words(&mut out, id, &words).ok()?;
     }
     Some(())
 }
@@ -93,8 +94,9 @@ pub(super) fn read(b: &Bitmap, interest: Option<&Weak<()>>) -> Option<Recognised
     let session = Session::acquire(slot.take(), interest)?;
     let pipes = session.pipes.upgrade()?;
     let mut io = pipes.try_lock().ok()?;
-    wire::send_picture(&mut io.input, b).ok()?;
-    let words = wire::receive_words(&mut io.output, b.size).ok()?;
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    wire::send_picture(&mut io.input, id, b).ok()?;
+    let words = wire::receive_words(&mut io.output, id, b.size).ok()?;
     if session.control.send(Signal::Idle).is_ok() {
         *slot = Some(session);
     }

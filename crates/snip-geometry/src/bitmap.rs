@@ -41,7 +41,7 @@ impl Bitmap {
         <[u8; 4]>::try_from(px).ok()
     }
 
-    /// A copy of the part under `r`. `None` if `r` is empty or not wholly inside the bitmap.
+    /// A copy of the part under `r`. `None` if empty, outside the bitmap or too large to allocate.
     pub fn crop(&self, r: Rect) -> Option<Bitmap> {
         let x = u32::try_from(r.left).ok()?;
         let y = u32::try_from(r.top).ok()?;
@@ -58,7 +58,9 @@ impl Bitmap {
             stride * self.size.h as usize,
             "source bitmap byte length must equal width * height * 4"
         );
-        let mut bgra = Vec::with_capacity(row_len * size.h as usize);
+        let mut bgra = Vec::new();
+        bgra.try_reserve_exact(row_len.checked_mul(size.h as usize)?)
+            .ok()?;
         for row in y..bottom {
             let start = row as usize * stride + x as usize * 4;
             bgra.extend_from_slice(self.bgra.get(start..start + row_len)?);

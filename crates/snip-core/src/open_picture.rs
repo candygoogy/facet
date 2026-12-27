@@ -3,13 +3,38 @@
 //! Kept in its own module so Core's `app.rs` stays clean while other jobs edit it.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, Instant};
 
 use snip_geometry::Bitmap;
-use snip_ipc::OpenFailure;
+use snip_ipc::{Client, OpenFailure, Reply};
 use snip_output::OpenError;
-use snip_output::clipboard::{PasteFailure, paste_result};
+use snip_output::clipboard::{PasteFailure, Pasted, paste_for_open};
 use tracing::{info, warn};
+
+use crate::app::AppHandle;
+
+/// Maximum time Core spends opening a picture for an IPC caller before giving up, leaving a
+/// 1 s margin inside Home's and the CLI's 30 s pipe timeout so nothing opens after the caller
+/// already gave up.
+pub(crate) const OPEN_BUDGET: Duration = Duration::from_secs(29);
+/// Refusal reason returned when an IPC picture open exceeds [`OPEN_BUDGET`] or the caller
+/// disconnected before the editor opened.
+pub(crate) const OPEN_TIMED_OUT: &str = "Opening took too long";
+/// Refusal reason returned when Core's UI thread cannot accept the open request in time.
+const CLOSING: &str = "Facet is busy or closing";
+
+/// A slow read can outlive its caller. Never queue another open behind it or
+/// allocate two large pictures at once, including during cold start.
+static DECODE_GATE: Mutex<()> = Mutex::new(());
+
+fn try_decode(gate: &Mutex<()>) -> Option<MutexGuard<'_, ()>> {
+    match gate.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(err)) => Some(err.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
 
 /// Whether `path` is a Windows UNC network path (`\\server\share`, `//server/share`,
 /// `\\?\UNC\...`, `\\.\UNC\...`). Used to refuse network fetches on paste.
@@ -28,13 +53,20 @@ pub(crate) fn map_open_error(error: OpenError) -> OpenFailure {
     match error {
         OpenError::UnsupportedKind => OpenFailure::UnsupportedKind,
         OpenError::MissingWebpCodec => OpenFailure::MissingWebpCodec,
+        OpenError::NotFound => OpenFailure::NotFound,
+        OpenError::Unavailable => OpenFailure::Unavailable,
         OpenError::Broken => OpenFailure::Broken,
         OpenError::TooLarge { width, height } => OpenFailure::TooLarge { width, height },
     }
 }
 
-/// Reads and decodes `path` off Core's UI thread.
+/// Reads and decodes `path` off Core's UI thread, serialized through [`DECODE_GATE`].
 pub(crate) fn read_picture_file(path: &Path) -> Result<Arc<Bitmap>, OpenFailure> {
+    let _guard = try_decode(&DECODE_GATE).ok_or(OpenFailure::Unavailable)?;
+    read_picture_file_unlocked(path)
+}
+
+fn read_picture_file_unlocked(path: &Path) -> Result<Arc<Bitmap>, OpenFailure> {
     let started = std::time::Instant::now();
     match snip_output::open_picture(path) {
         Ok(bitmap) => {
@@ -57,15 +89,16 @@ pub(crate) fn read_picture_file(path: &Path) -> Result<Arc<Bitmap>, OpenFailure>
     }
 }
 
-/// Reads and decodes a picture from the clipboard off Core's UI thread.
+/// Reads and decodes a picture from the clipboard off Core's UI thread (caller holds
+/// [`DECODE_GATE`]).
 ///
 /// Reads only image data (`PNG`, `CF_DIBV5`, `CF_DIB`) or a single local picture file
 /// copied in Explorer (`CF_HDROP`, never a UNC network path). Never reads `CF_UNICODETEXT`,
 /// so pasted URLs or UNC paths never cause any network access.
-pub(crate) fn read_clipboard_picture() -> Result<Arc<Bitmap>, OpenFailure> {
-    let started = std::time::Instant::now();
-    match paste_result() {
-        Ok((bitmap, format)) => {
+fn read_clipboard_picture_unlocked(sequence: u32) -> Result<Arc<Bitmap>, OpenFailure> {
+    let started = Instant::now();
+    match paste_for_open(sequence) {
+        Ok(Pasted::Image(bitmap, format)) => {
             info!(
                 format,
                 w = bitmap.size.w,
@@ -73,29 +106,113 @@ pub(crate) fn read_clipboard_picture() -> Result<Arc<Bitmap>, OpenFailure> {
                 ms = started.elapsed().as_secs_f64() * 1000.0,
                 "open: clipboard picture decoded"
             );
-            return Ok(Arc::new(bitmap));
+            Ok(Arc::new(bitmap))
         }
-        Err(PasteFailure::Invalid) => {
-            warn!(
-                ms = started.elapsed().as_secs_f64() * 1000.0,
-                "open: clipboard picture could not be decoded"
-            );
-            return Err(OpenFailure::Broken);
+        Ok(Pasted::File(path))
+            if !is_unc_path(&path) && snip_output::supported_extension(&path) =>
+        {
+            read_picture_file_unlocked(&path)
         }
-        Err(PasteFailure::Empty | PasteFailure::Busy | PasteFailure::Read) => {}
+        Ok(Pasted::File(_)) | Err(PasteFailure::Empty) => Err(OpenFailure::NoClipboardPicture),
+        Err(PasteFailure::Invalid) => Err(OpenFailure::Broken),
+        Err(PasteFailure::Busy | PasteFailure::Read) => Err(OpenFailure::Unavailable),
+        Err(PasteFailure::Changed) => Err(OpenFailure::ClipboardChanged),
     }
-    if let Some(files) = snip_output::clipboard_files()
-        && files.len() == 1
-        && !is_unc_path(&files[0])
-        && snip_output::supported_extension(&files[0])
-    {
-        return read_picture_file(&files[0]);
+}
+
+/// Serves `Request::OpenPicture`: decodes `path` off Core's UI thread and opens the editor
+/// only if the caller is still connected and within [`OPEN_BUDGET`].
+pub(crate) fn serve_open_picture(app: &AppHandle, path: &Path, peer: Option<Client>) -> Reply {
+    serve_open_with(app, peer, Instant::now() + OPEN_BUDGET, || {
+        read_picture_file_unlocked(path)
+    })
+}
+
+/// Serves `Request::OpenClipboard`: reads the clipboard picture off Core's UI thread and
+/// opens the editor only if the caller is still connected and within [`OPEN_BUDGET`].
+pub(crate) fn serve_open_clipboard(app: &AppHandle, sequence: u32, peer: Option<Client>) -> Reply {
+    serve_open_with(app, peer, Instant::now() + OPEN_BUDGET, || {
+        read_clipboard_picture_unlocked(sequence)
+    })
+}
+
+fn serve_open_with<F>(app: &AppHandle, peer: Option<Client>, deadline: Instant, decode: F) -> Reply
+where
+    F: FnOnce() -> Result<Arc<Bitmap>, OpenFailure>,
+{
+    let still_waiting =
+        Arc::new(move || Instant::now() < deadline && peer.as_ref().is_none_or(Client::connected));
+    serve_open_inner(
+        &DECODE_GATE,
+        deadline,
+        still_waiting,
+        decode,
+        move |bitmap, remaining, check| match app.call_within(
+            move |a| {
+                if !check() {
+                    return Err(None);
+                }
+                a.open_editor_while(bitmap, None, None, &*check)
+                    .map_err(|e| check().then_some(e))
+            },
+            remaining,
+        ) {
+            Some(Ok(())) => Reply::Ok,
+            Some(Err(None)) => Reply::Refused {
+                reason: OPEN_TIMED_OUT.to_owned(),
+            },
+            Some(Err(Some(e))) => {
+                warn!("open: cannot open the editor: {e}");
+                Reply::Refused {
+                    reason: CLOSING.to_owned(),
+                }
+            }
+            None => Reply::Refused {
+                reason: if Instant::now() >= deadline {
+                    OPEN_TIMED_OUT.to_owned()
+                } else {
+                    CLOSING.to_owned()
+                },
+            },
+        },
+    )
+}
+
+/// Core logic for bounded, serialized picture opening, separated from [`AppHandle`] for
+/// deterministic unit tests of timeout, caller-disconnect and single-decode serialization.
+fn serve_open_inner<W, D, O>(
+    gate: &Mutex<()>,
+    deadline: Instant,
+    still_waiting: Arc<W>,
+    decode: D,
+    open_editor: O,
+) -> Reply
+where
+    W: Fn() -> bool + Send + Sync + 'static,
+    D: FnOnce() -> Result<Arc<Bitmap>, OpenFailure>,
+    O: FnOnce(Arc<Bitmap>, Duration, Arc<W>) -> Reply,
+{
+    if !still_waiting() {
+        return Reply::Refused {
+            reason: OPEN_TIMED_OUT.to_owned(),
+        };
     }
-    info!(
-        ms = started.elapsed().as_secs_f64() * 1000.0,
-        "open: no picture on the clipboard"
-    );
-    Err(OpenFailure::NoClipboardPicture)
+    let Some(_guard) = try_decode(gate) else {
+        return Reply::Refused {
+            reason: CLOSING.to_owned(),
+        };
+    };
+    let bitmap = match decode() {
+        Ok(bitmap) => bitmap,
+        Err(error) => return Reply::OpenFailed { error },
+    };
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() || !still_waiting() {
+        return Reply::Refused {
+            reason: OPEN_TIMED_OUT.to_owned(),
+        };
+    }
+    open_editor(bitmap, remaining, still_waiting)
 }
 
 /// Formats `n` with commas (e.g. `30,000`).
@@ -124,6 +241,11 @@ pub fn cli_error_message(path: &Path, error: &OpenFailure) -> String {
         OpenFailure::MissingWebpCodec => {
             format!("Facet can't open {name}. WebP pictures need Windows' WebP Image Extension.")
         }
+        OpenFailure::NotFound => {
+            format!("Couldn't open {name}. The file isn't there.")
+        }
+        OpenFailure::Unavailable => format!("Couldn't read {name}. Try again in a moment."),
+        OpenFailure::ClipboardChanged => "The clipboard changed. Paste again.".to_owned(),
         OpenFailure::Broken => {
             format!("Couldn't open {name}. The file is damaged or isn't a picture.")
         }
@@ -141,6 +263,9 @@ pub(crate) fn open_error_toast(error: &OpenFailure) -> &'static str {
     match error {
         OpenFailure::UnsupportedKind => "Facet can\u{2019}t open this kind of file",
         OpenFailure::MissingWebpCodec => "WebP pictures need Windows\u{2019} WebP Image Extension",
+        OpenFailure::NotFound => "The file isn\u{2019}t there",
+        OpenFailure::Unavailable => "Couldn\u{2019}t read the picture. Try again in a moment",
+        OpenFailure::ClipboardChanged => "The clipboard changed. Paste again",
         OpenFailure::Broken => "The file is damaged or isn\u{2019}t a picture",
         OpenFailure::TooLarge { .. } => "That picture is too large to open",
         OpenFailure::NoClipboardPicture => "There\u{2019}s no picture on the clipboard",
@@ -192,5 +317,94 @@ mod tests {
             cli_error_message(Path::new("Cut off.jpg"), &OpenFailure::Broken),
             "Couldn't open Cut off.jpg. The file is damaged or isn't a picture."
         );
+        assert_eq!(
+            cli_error_message(Path::new("gone.png"), &OpenFailure::NotFound),
+            "Couldn't open gone.png. The file isn't there."
+        );
+    }
+
+    #[test]
+    fn late_or_disconnected_open_never_opens_an_editor() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let gate = Mutex::new(());
+        // 1. Caller disconnects while decode is running -> editor callback never runs.
+        let connected = Arc::new(AtomicBool::new(true));
+        let opened = Arc::new(AtomicBool::new(false));
+        let connected_for_decode = Arc::clone(&connected);
+        let opened_for_cb = Arc::clone(&opened);
+        let reply = serve_open_inner(
+            &gate,
+            Instant::now() + Duration::from_secs(10),
+            Arc::new(move || connected.load(Ordering::Acquire)),
+            move || {
+                // Simulate Home timing out and closing the pipe while Core was decoding.
+                connected_for_decode.store(false, Ordering::Release);
+                Ok(Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 })))
+            },
+            move |_, _, _| {
+                opened_for_cb.store(true, Ordering::Release);
+                Reply::Ok
+            },
+        );
+        assert_eq!(
+            reply,
+            Reply::Refused {
+                reason: OPEN_TIMED_OUT.to_owned()
+            }
+        );
+        assert!(
+            !opened.load(Ordering::Acquire),
+            "editor must never open after caller disconnected"
+        );
+
+        // 2. Deadline already expired -> neither decode nor editor runs.
+        let decoded = Arc::new(AtomicBool::new(false));
+        let decoded_for_cb = Arc::clone(&decoded);
+        let opened2 = Arc::new(AtomicBool::new(false));
+        let opened2_for_cb = Arc::clone(&opened2);
+        let past = Instant::now() - Duration::from_millis(1);
+        let reply2 = serve_open_inner(
+            &gate,
+            past,
+            Arc::new(move || Instant::now() < past),
+            move || {
+                decoded_for_cb.store(true, Ordering::Release);
+                Ok(Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 })))
+            },
+            move |_, _, _| {
+                opened2_for_cb.store(true, Ordering::Release);
+                Reply::Ok
+            },
+        );
+        assert_eq!(
+            reply2,
+            Reply::Refused {
+                reason: OPEN_TIMED_OUT.to_owned()
+            }
+        );
+        assert!(!decoded.load(Ordering::Acquire));
+        assert!(!opened2.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn a_stalled_decode_refuses_the_next_open_until_it_finishes() {
+        let gate = Mutex::new(());
+        let holder = try_decode(&gate).unwrap();
+        let reply = serve_open_inner(
+            &gate,
+            Instant::now() + OPEN_BUDGET,
+            Arc::new(|| true),
+            || Err(OpenFailure::Broken),
+            |_, _, _| Reply::Ok,
+        );
+        assert_eq!(
+            reply,
+            Reply::Refused {
+                reason: CLOSING.to_owned()
+            }
+        );
+        drop(holder);
+        assert!(try_decode(&gate).is_some());
     }
 }
