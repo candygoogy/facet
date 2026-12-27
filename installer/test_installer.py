@@ -8,6 +8,29 @@ SCRIPT = Path(__file__).with_name("snip.iss").read_text(encoding="utf-8")
 
 
 class InstallerTests(unittest.TestCase):
+    def test_silent_update_must_preserve_files_and_get_a_safe_quit(self):
+        setup = SCRIPT.split("function InitializeSetup()", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("not IsAdmin()", setup)
+        self.assertIn("ComparePackedVersion(After, Before) > 0", setup)
+        prepare = SCRIPT.split("function PrepareToInstall(", 1)[1].split("\nend;", 1)[0]
+        update, manual = prepare.split("\n  else\n", 1)
+        self.assertLess(update.index("not KeepOriginals()"), update.index("RunUpdater('prepare')"))
+        self.assertRegex(update, r"if not RunUpdater\('prepare'\) then\s+Exit;")
+        self.assertRegex(update, r"if CheckForMutexes\('\{#CoreMutex\}'\) then\s+Exit;")
+        self.assertNotIn("QuitCore()", update)
+        self.assertIn("QuitCore()", manual)
+
+    def test_offline_uninstall_does_not_launch_updater_and_cleans_only_known_files(self):
+        stop = SCRIPT.split("function StopUpdater()", 1)[1].split("\nend;", 1)[0]
+        self.assertRegex(stop, r"not CheckForMutexes\('\{#UpdateMutex\}'\);\s+if Result then\s+Exit;")
+        steps = SCRIPT.split("usUninstall:", 1)[1]
+        self.assertLess(steps.index("StopUpdater()"), steps.index("RunCleanup(Code)"))
+        self.assertLess(steps.index("DeleteUpdates()"), steps.index("if DeleteSettings then"))
+        cleanup = SCRIPT.split("procedure DeleteUpdates()", 1)[1].split("\nend;", 1)[0]
+        self.assertNotIn("DelTree", cleanup)
+        for name in ("setup.exe", "offer.json", "state.json", "checked", "pending", "update.lock"):
+            self.assertIn(f"DeleteFile(Dir + '\\{name}')", cleanup)
+
     def test_unattended_cleanup_and_quit_refusal_are_handled_before_removal(self):
         cleanup = SCRIPT.split("function RunCleanup(", 1)[1].split("\nend;", 1)[0]
         self.assertRegex(cleanup, r"if UninstallSilent\(\) then\s+Args := Args \+ ' --silent';")
