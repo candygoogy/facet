@@ -210,9 +210,8 @@ fn mp4_might_have_keyframe_at(path: &Path, frame: u64) -> bool {
     mp4_reader_might_have_keyframe_at(&mut file, len, frame).unwrap_or(true)
 }
 
-fn read_box_header<R: Read + Seek>(r: &mut R, limit: u64) -> Option<(u64, [u8; 4], u64, u64)> {
-    let start = r.stream_position().ok()?;
-    if start + 8 > limit {
+fn read_box_header<R: Read>(r: &mut R, start: u64, limit: u64) -> Option<([u8; 4], u64, u64)> {
+    if limit.checked_sub(start)? < 8 {
         return None;
     }
     let mut hdr = [0u8; 8];
@@ -222,7 +221,7 @@ fn read_box_header<R: Read + Seek>(r: &mut R, limit: u64) -> Option<(u64, [u8; 4
     let (total, hdr_len) = match size32 {
         0 => (limit.saturating_sub(start), 8u64),
         1 => {
-            if start + 16 > limit {
+            if limit - start < 16 {
                 return None;
             }
             let mut ext = [0u8; 8];
@@ -234,7 +233,7 @@ fn read_box_header<R: Read + Seek>(r: &mut R, limit: u64) -> Option<(u64, [u8; 4
     if total < hdr_len || start.checked_add(total)? > limit {
         return None;
     }
-    Some((start, kind, start + hdr_len, start + total))
+    Some((kind, start + hdr_len, start + total))
 }
 
 fn mp4_reader_might_have_keyframe_at<R: Read + Seek>(
@@ -269,15 +268,14 @@ fn read_moov<R: Read + Seek>(r: &mut R, len: u64) -> Option<Moov> {
     const MAX_BOXES: usize = 256;
     /// The largest `moov` read.
     const MAX_MOOV: u64 = 64 << 20;
-    r.seek(SeekFrom::Start(0)).ok()?;
     let mut moov: Option<(u64, u64)> = None;
     let mut pos = 0u64;
     for _ in 0..MAX_BOXES {
         if pos >= len {
             break;
         }
-        r.seek(SeekFrom::Start(pos)).ok()?;
-        let (_, kind, body, end) = read_box_header(r, len)?;
+        let start = r.seek(SeekFrom::Start(pos)).ok()?;
+        let (kind, body, end) = read_box_header(r, start, len)?;
         if kind == *b"moof" {
             return Some(Moov::Fragmented);
         }
@@ -1805,6 +1803,21 @@ mod tests {
         );
         assert_eq!(audio_cut(s, 1024, 48_000, 0, s + s / 100), Some((0, 480)));
         assert_eq!(audio_cut(s, 1024, 48_000, 2 * s, 3 * s), None);
+    }
+
+    #[test]
+    fn an_extended_header_uses_the_position_already_returned_by_seek() {
+        // A slice has no seek or position query. The header starts beyond 4 GiB.
+        let start = 1u64 << 33;
+        let mut header = b"\0\0\0\x01mdat".to_vec();
+        header.extend_from_slice(&24u64.to_be_bytes());
+        assert_eq!(
+            read_box_header(&mut header.as_slice(), start, start + 24),
+            Some((*b"mdat", start + 16, start + 24))
+        );
+        for limit in [start - 1, start + 7, start + 15, start + 23] {
+            assert_eq!(read_box_header(&mut header.as_slice(), start, limit), None);
+        }
     }
 
     #[test]
