@@ -224,7 +224,8 @@ struct Pin {
 /// loop. Dropping it closes every pin at once.
 pub struct PinManager {
     options: PinOptions,
-    pins: Vec<Pin>,
+    /// Creation order. Closing them all usually removes the front each time.
+    pins: VecDeque<Pin>,
     /// A hidden window with its layer, ready for the next pin.
     spare: Option<PinWindow>,
     /// The windows' notes, read by [`PinManager::take_events`].
@@ -267,7 +268,7 @@ impl PinManager {
     pub fn new(options: PinOptions) -> Self {
         PinManager {
             options,
-            pins: Vec::new(),
+            pins: VecDeque::new(),
             spare: None,
             notes: Rc::new(RefCell::new(VecDeque::new())),
             refill: false,
@@ -550,7 +551,7 @@ impl PinManager {
             );
         }
         window::made(window.hwnd);
-        self.pins.push(Pin {
+        self.pins.push_back(Pin {
             id,
             window,
             png: None,
@@ -1424,24 +1425,30 @@ impl PinManager {
     /// What happened to the pins since the last call, oldest first; settles the closes
     /// that ended (a gone pin's window waits as the spare, or is destroyed).
     pub fn take_events(&mut self) -> Vec<PinEvent> {
-        let notes: Vec<Note> = self.notes.borrow_mut().drain(..).collect();
-        let mut events = Vec::with_capacity(notes.len());
-        for note in notes {
+        // Parking or destroying a window may post more notes. Leave those
+        // for the next turn and never borrow the queue across a window call.
+        let count = self.notes.borrow().len();
+        let mut events = Vec::with_capacity(count);
+        for _ in 0..count {
+            let Some(note) = self.notes.borrow_mut().pop_front() else {
+                break;
+            };
             match note {
                 Note::Event(e) => events.push(e),
                 Note::Failed => self.failed = true,
                 Note::Gone(id) => {
-                    if let Some(at) = self.pins.iter().position(|p| p.id == id) {
-                        let pin = self.pins.remove(at);
+                    if let Some(at) = self.pins.iter().position(|p| p.id == id)
+                        && let Some(pin) = self.pins.remove(at)
+                    {
                         // The latest closed, to bring back; one without its picture yet
                         // cannot be, and an older one is not the latest.
                         let s = &pin.window.state;
-                        self.closed = pin.png.clone().map(|png| ClosedPin {
+                        self.closed = pin.png.map(|png| ClosedPin {
                             png,
                             rect: s.placed.get().view,
                             zoom: s.zoom.get(),
                             opacity: s.opacity.get(),
-                            thumb: pin.thumb.clone(),
+                            thumb: pin.thumb,
                         });
                         // A destroyed window is never reused.
                         if self.spare.is_none() && !pin.window.state.destroyed.get() {
@@ -1514,6 +1521,31 @@ fn pin_rect(at: Point, size: Size, zoom: f32) -> Rect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_batch_of_pin_events_keeps_order_and_reports_each_failure_once() {
+        let mut pins = PinManager::new(PinOptions {
+            show: false,
+            animate: Some(false),
+        });
+        for turn in 0..3 {
+            let events: Vec<_> = (0..64)
+                .map(|i| PinEvent::Closing(PinId(64 * turn + i)))
+                .collect();
+            for event in &events {
+                pins.notes
+                    .borrow_mut()
+                    .push_back(Note::Event(event.clone()));
+            }
+            // A window may already be gone after a graphics reset.
+            pins.notes.borrow_mut().push_back(Note::Gone(PinId(1)));
+            pins.notes.borrow_mut().push_back(Note::Failed);
+            assert_eq!(pins.take_events(), events);
+            assert!(pins.take_events().is_empty());
+            assert!(pins.take_failed());
+            assert!(!pins.take_failed());
+        }
+    }
 
     /// The overlay lets go of a pin's chrome before its window is destroyed, and of nothing
     /// else it owns: it knows a chrome window by its class.
