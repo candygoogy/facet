@@ -514,6 +514,111 @@ footer .brand {margin-right:1.3vw;font-size:22px}
   nav a:hover {color:var(--ink);background-color:color-mix(in srgb,var(--ink) 6%,transparent)}
 }
 .btn:active,.disc:active,.back:active,.transport button:active {transform:translateY(1px) scale(.98);transition-duration:.07s}
+/* The two captions share a grid cell on the picture. Neither changes its size. */
+.example-grid {display:grid;grid-template-columns:54fr 38fr;gap:8%;align-items:center}
+.example-grid > * {min-width:0}
+.example img {display:block;width:100%;height:auto;user-select:none;pointer-events:none}
+.about p {max-width:24em;font-size:clamp(1.0625rem,1.3vw,1.4375rem);margin-top:clamp(20px,2.1vw,36px)}
+.about strong {color:var(--ink);font-weight:680}
+.about p + p {margin-top:.7em}
+.inspect {
+  display:flex;align-items:center;gap:.55em;min-height:44px;margin-top:1em;font-size:clamp(.9375rem,1.07vw,1.1875rem);
+  font-weight:690;letter-spacing:-.012em;text-align:left
+}
+.inspect svg {width:1.28em;height:1.28em;color:var(--blue);transition:rotate .22s var(--ease)}
+.inspect[aria-expanded=true] svg {rotate:45deg}
+.inspect[aria-expanded=true],.inspect:hover {color:var(--blue)}
+.merchant {
+  display:flex;align-items:center;gap:1.6cqi;padding:0 3.6cqi;height:8.6cqi;border-bottom:1px solid #e4e0d6;
+  background:#f3f0e8;color:#171a1f;font-weight:740;font-size:3.4cqi;letter-spacing:-.03em;line-height:1
+}
+.merchant svg {width:1.12em;height:1.12em;color:#1f7a54}
+.merchant span {margin-left:auto;font-size:2.35cqi;font-weight:630;letter-spacing:0;color:#545b66}
+.caption {
+  position:absolute;z-index:1;bottom:0;left:0;right:0;display:flex;align-items:center;gap:1em;
+  padding:clamp(12px,1.35vw,22px) 5%;background:#12243a;color:white;
+  font-size:clamp(1rem,1.25vw,1.3125rem);line-height:1.45;font-weight:560;letter-spacing:-.01em;
+  opacity:1;visibility:visible;transition:opacity .16s,visibility 0s
+}
+.caption[inert] {opacity:0;visibility:hidden;transition-delay:0s,.16s;pointer-events:none}
+.caption div {display:grid;align-items:center;flex:1}
+.caption div span {grid-area:1/1;text-wrap:pretty;transition:opacity .15s,visibility 0s}
+.caption div span[aria-hidden=true] {opacity:0;visibility:hidden;transition-delay:0s,.15s}
+.caption button {
+  display:flex;gap:.7em;align-items:center;justify-content:center;min-height:44px;
+  font-variant-numeric:tabular-nums;font-weight:660;font-size:clamp(.875rem,1.05vw,1.125rem)
+}
+.caption button svg {rotate:-90deg;width:2.5em;height:2.5em;background:#ffffff20;border-radius:50%;padding:.55em}
+.example[data-step="2"] .caption button svg {rotate:90deg}
+.caption button:hover svg {background:#ffffff40}
+.caption button:focus-visible {outline-color:white}
+
+#text .about {grid-column:2;grid-row:1}
+#text .comparison {margin-top:1.4em;font-size:clamp(.875rem,1vw,1.0625rem);max-width:29em}
+.comparison a {color:var(--ink);white-space:nowrap;font-weight:640;text-decoration:underline;text-underline-offset:.2em;text-decoration-color:var(--sub)}
+.comparison a:hover {color:var(--blue)}
+.sample {grid-row:1;container-type:inline-size}
+#reading {position:relative;grid-area:1/1;font-size:clamp(.875rem,1.08vw,1.125rem);padding:.38em 4.7%;line-height:1.35}
+#reading button {flex-direction:row;gap:.45em}
+#reading button svg {width:2em;height:2em;padding:.35em}
+#reading button:focus-visible {outline-offset:0}
+.slip {
+  display:grid;grid-template-columns:100%;position:relative;overflow:hidden;border-radius:6px;box-shadow:0 14px 34px -16px #10182738,0 2px 6px #10182712;
+  background:white;border:1px solid #1723371c
+}
+.slip .merchant {grid-area:1/1;min-height:9cqi;height:auto;padding-inline:4.7cqi}
+.merchant i {
+  height:3.8cqi;width:9cqi;margin-left:1.5cqi;opacity:.5;
+  background:repeating-linear-gradient(90deg,currentColor 0 .8cqi,transparent .8cqi 1.3cqi,currentColor 1.3cqi 1.7cqi,transparent 1.7cqi 2.2cqi)
+}
+.extract {position:relative;cursor:text;outline-offset:-3px;touch-action:pinch-zoom;user-select:none;-webkit-user-select:none;-webkit-touch-callout:none}
+.extract:focus-visible {outline-color:#075bc9}
+.extract svg {position:absolute;inset:0;width:100%;height:100%;pointer-events:none;mix-blend-mode:multiply}
+.extract g {stroke:none;fill:#c3e6ff;transition:opacity .14s}
+.extract .ends {fill:none;stroke:#0067c0;stroke-width:2;vector-effect:non-scaling-stroke;transition:opacity .14s}
+.extract .lines {fill:#e9f4fc;stroke:#0067c0;stroke-width:3}
+.extract :is(.lines,.words),#text[data-step] :is(.picked,.ends) {opacity:0}
+#text[data-step="1"] .lines,#text[data-step="2"] .words {opacity:1}
+.instruction {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+.transcript {
+  display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:start;gap:.65em;
+  margin-top:1.4em;margin-bottom:max(-3lh,calc(var(--block-space) * -.5));min-height:5lh;
+  font-size:clamp(.9375rem,1.18vw,1.25rem);line-height:1.5;letter-spacing:-.01em;font-weight:570
+}
+.transcript svg {color:var(--blue);width:1.3em;height:1.3em;margin-top:.12em}
+.transcript output,.transcript > span {grid-area:1/2;white-space:pre-line;overflow-wrap:anywhere}
+.transcript > span {visibility:hidden}
+.transcript output {width:fit-content;max-width:100%;user-select:all;-webkit-user-select:all}
+.select-all {grid-area:1/3;display:grid;align-items:center;min-height:44px;margin-top:calc(.75em - 22px);font-size:.92em;font-weight:670;color:var(--blue)}
+.select-all span {grid-area:1/1}
+.select-all span[aria-hidden=true] {visibility:hidden}
+.select-all:hover {text-decoration:underline;text-underline-offset:.22em}
+#text:not(.paper) .example-grid {border-bottom:1px solid var(--line);padding-bottom:var(--block-space)}
+#text:not(.paper) {padding-bottom:0}
+@media (width <= 900px) {
+  .example-grid {grid-template-columns:minmax(0,1fr);gap:28px;max-width:670px}
+  .about p {max-width:34em;margin-top:14px;font-size:1rem}
+  .inspect {margin-top:8px}
+  #text .comparison {margin-top:.75em;max-width:none}
+  #text .about,.sample {grid-row:auto;grid-column:auto}
+}
+@media (width <= 600px) {
+  .transcript {font-size:clamp(.8125rem,4cqi,1rem);gap:.45em}
+  .caption {padding:3% 4%;font-size:.875rem;gap:.6em}
+  .caption button {gap:.12em;flex-direction:column-reverse;font-size:.8125rem;min-width:44px}
+  .caption button svg {width:2em;height:2em;padding:.35em}
+  .slip .merchant span {font-size:3cqi}
+  .slip .merchant {font-size:4.3cqi}
+}
+@container (width < 341px) {
+  #reading button {flex-direction:column-reverse;gap:0}
+  .transcript > svg {display:none}
+  .transcript {grid-template-columns:0 minmax(0,1fr) auto;column-gap:.25em}
+}
+@media (scripting:none) {
+  .inspect,.transcript {display:none}
+  .extract {touch-action:auto}
+}
 @media (scripting:none) {
   #theme,#menu,.transport,.settings,.track,.axis,.actions::before {display:none}
   .bar:has(.menu-download) .compact {display:inline-flex}

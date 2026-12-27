@@ -3,29 +3,29 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Facet vs. Snipping Tool · How we tested capture speed</title>
-  <meta name="description" content="Compare screenshot and clipboard times for Facet and Snipping Tool on Windows 11. See the hardware, timing method and results for warm and idle runs.">
+  <title>How we tested capture speed and text recognition · Facet</title>
+  <meta name="description" content="Compare capture times in Facet and Snipping Tool on Windows 11, and see how PP-OCRv6 by PaddlePaddle and Windows read text in pictures.">
   <link rel="canonical" href="https://facet.candygoogy.dev/how-we-tested">
   <meta property="og:type" content="article">
   <meta property="og:site_name" content="Facet">
-  <meta property="og:title" content="Facet vs. Snipping Tool · How we tested capture speed">
-  <meta property="og:description" content="Compare screenshot and clipboard times for Facet and Snipping Tool on Windows 11. See the hardware, timing method and results for warm and idle runs.">
+  <meta property="og:title" content="How we tested capture speed and text recognition · Facet">
+  <meta property="og:description" content="Compare capture times in Facet and Snipping Tool on Windows 11, and see how PP-OCRv6 by PaddlePaddle and Windows read text in pictures.">
   <meta property="og:url" content="https://facet.candygoogy.dev/how-we-tested">
   <meta property="og:image" content="https://facet.candygoogy.dev/og-testing.jpg">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
   <meta property="og:image:alt" content="How we tested Facet and Snipping Tool with the Windows, Shift and S keys.">
   <meta name="twitter:card" content="summary_large_image">
-  <meta name="twitter:title" content="Facet vs. Snipping Tool · How we tested capture speed">
-  <meta name="twitter:description" content="Compare screenshot and clipboard times for Facet and Snipping Tool on Windows 11. See the hardware, timing method and results for warm and idle runs.">
+  <meta name="twitter:title" content="How we tested capture speed and text recognition · Facet">
+  <meta name="twitter:description" content="Compare capture times in Facet and Snipping Tool on Windows 11, and see how PP-OCRv6 by PaddlePaddle and Windows read text in pictures.">
   <meta name="twitter:image" content="https://facet.candygoogy.dev/og-testing.jpg">
   <meta name="twitter:image:alt" content="How we tested Facet and Snipping Tool with the Windows, Shift and S keys.">
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
     "@type": "TechArticle",
-    "headline": "Facet vs. Snipping Tool · How we tested capture speed",
-    "description": "Compare screenshot and clipboard times for Facet and Snipping Tool on Windows 11. See the hardware, timing method and results for warm and idle runs.",
+    "headline": "How we tested capture speed and text recognition · Facet",
+    "description": "Compare capture times in Facet and Snipping Tool on Windows 11, and see how PP-OCRv6 by PaddlePaddle and Windows read text in pictures.",
     "url": "https://facet.candygoogy.dev/how-we-tested",
     "image": "https://facet.candygoogy.dev/og-testing.jpg",
     "about": {
@@ -123,6 +123,21 @@
     <p>Hardware, display settings and background activity can all affect these times. To inspect the test, look for <code>cargo xtask bench</code> in the <a href="https://github.com/candygoogy/facet/tree/v{{tested}}">source for the tested release</a>.</p>
   </section>
   <a class="source" href="index.html#speed"><svg><use href="#down"/></svg>Back to the comparison</a>
+  <section id="accuracy" aria-labelledby="accuracy-title">
+    <h2 id="accuracy-title">Reading text from pictures</h2>
+    <p>On clear English text, Windows and PP-OCRv6 both got nearly every letter right. Small type and code were harder. We tested the same generated pictures with Windows’ built-in reader and with PP-OCRv6, the open-source model by PaddlePaddle that Facet uses.</p>
+    <table>
+      <caption>Letters read incorrectly</caption>
+      <thead><tr><th scope="col">English text</th><th scope="col">PP-OCRv6</th><th scope="col">Windows</th></tr></thead>
+      <tbody>
+        <tr><th scope="row">Clear text <span>42 pictures</span></th><td>0.01%</td><td>1.2%</td></tr>
+        <tr><th scope="row">Code <span>6 pictures</span></th><td>0.4%</td><td>14.7%</td></tr>
+        <tr><th scope="row">Very small text <span>8 pictures</span></th><td>2.4%</td><td>64.6%</td></tr>
+      </tbody>
+    </table>
+    <p>Clear text included menus, chats and articles. The smallest type was 8 to 11 pixels high. Windows had only its English (UK) text recognition installed.</p>
+    <a class="source" href="index.html#text"><svg><use href="#down"/></svg>Back to text recognition</a>
+  </section>
   <section id="map" aria-labelledby="map-title">
     <h2 id="map-title">Map credits</h2>
     <p>The map in the introduction shows the Dolomites in Italy. The terrain uses the <a href="https://registry.opendata.aws/copernicus-dem/">Copernicus GLO-30 elevation model</a> with exaggerated relief, simulated lighting and illustrated vegetation.</p>

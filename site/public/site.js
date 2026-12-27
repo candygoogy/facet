@@ -532,3 +532,209 @@ const reveal = new IntersectionObserver(entries => {
   }
 }, {threshold:.1});
 all('.showcase,.results,.key').forEach(element => reveal.observe(element));
+
+// An explanation is a layer over the example. Opening it never changes the
+// selection, moves the picture or sends focus to another part of the page.
+function explain(section, pause) {
+  const button = section.querySelector('.inspect');
+  const panel = section.querySelector('.caption');
+  const steps = panel.querySelectorAll(':scope > div > span');
+  const next = panel.querySelector('button');
+  function show(step) {
+    section.dataset.step = step + 1;
+    steps.forEach((text,i) => text.setAttribute('aria-hidden', i !== step));
+    next.querySelector('span').textContent = (step + 1) + ' / ' + steps.length;
+    next.setAttribute('aria-label', step ? 'Previous step' : 'Next step');
+  }
+  function toggle(open) {
+    if (open) {
+      pause?.();
+      show(0);
+    } else {
+      delete section.dataset.step;
+      if (panel.contains(document.activeElement)) button.focus({preventScroll:true});
+    }
+    button.setAttribute('aria-expanded', open);
+    panel.inert = !open;
+  }
+  // Some browsers leave focus on the page after a button click. Keep Escape
+  // local to the explanation the visitor last touched.
+  button.onclick = () => {
+    button.focus({preventScroll:true});
+    toggle(panel.inert);
+  };
+  next.onclick = () => {
+    next.focus({preventScroll:true});
+    show(Number(section.dataset.step) % steps.length);
+  };
+  section.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && !panel.inert) toggle(false);
+  });
+  return () => { if (!panel.inert) toggle(false); };
+}
+
+function parcelSlip(section) {
+  const dismiss = explain(section);
+  const slip = section.querySelector('.extract');
+  const highlight = slip.querySelector('.picked');
+  const ends = slip.querySelector('.ends');
+  const output = section.querySelector('output');
+  const selectAll = section.querySelector('.select-all');
+  // Facet's reading of pickup-slip.png. Each word has its original left, top,
+  // right and bottom in the picture's 1080 by 520 coordinate space.
+  const lines = [
+    [["Parcel",59,53,205,92],["Locker",220,54,379,92],["14B,",390,54,481,98],["North",497,54,627,92],["Quay",639,53,759,104]],
+    [["42",58,132,114,170],["Alderford",124,132,339,171],["Road,",353,133,479,176],["Portvale",496,132,686,171],["PV4",699,133,783,170],["2NT",795,132,888,170]],
+    [["Tracking:",56,242,264,290],["AF-4082-9174-6620",278,241,785,280]],
+    [["Pickup",59,322,211,371],["code:",222,322,348,360],["739",365,321,454,360],["418",470,321,560,360],["(Bay",579,316,678,371],["C3)",687,316,766,368]],
+    [["Hold",59,430,160,469],["until",174,430,273,469],["14",287,431,334,468],["October,",345,430,541,474],["20:00",556,430,691,469]]
+  ];
+  const words = lines.flat();
+  const starts = lines.map(line => words.indexOf(line[0]));
+  const last = words.length - 1;
+  let anchor, focus, drag;
+  function box(layer, left, top, right, bottom) {
+    const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
+    for (const [key,value] of Object.entries({x:left,y:top,width:right-left,height:bottom-top,rx:4})) {
+      rect.setAttribute(key, value);
+    }
+    slip.querySelector(layer).append(rect);
+  }
+  const cap = Math.max(...words.map(word => word[4] - word[2])) + 10;
+  lines.forEach(line => {
+    const top = Math.min(...line.map(word => word[2]));
+    box('.lines', 45, top-6, line.at(-1)[3]+9, top-6+cap);
+    for (const [,x,y,right,bottom] of line) box('.words', x, y, right, bottom);
+    box('.picked',45,0,45,0);
+  });
+
+  // Rounded bands share an edge between adjacent lines. The two separators
+  // on the slip stay clear unless the selection itself crosses them.
+  let bands, glide;
+  function paint(next) {
+    bands = next;
+    let first, final;
+    next.forEach(([left,top,right,bottom],i) => {
+      const row = highlight.children[i];
+      row.setAttribute('x',left);
+      row.setAttribute('y',top);
+      row.setAttribute('width',right-left);
+      row.setAttribute('height',bottom-top);
+      row.setAttribute('rx',7);
+      if (right-left > 24) {
+        first ??= 'M' + left + ' ' + (top+15) + 'v-8q0-7 7-7h8';
+        final = 'M' + right + ' ' + (bottom-15) + 'v8q0 7-7 7h-8';
+      }
+    });
+    ends.setAttribute('d', first ? first + final : '');
+  }
+  function move(next) {
+    cancelAnimationFrame(glide);
+    if (!bands || reduced.matches) return paint(next);
+    const from = bands.map((row,i) => {
+      if (row[0] === row[2]) return [next[i][0],next[i][1],next[i][0],next[i][3]];
+      if (next[i][0] === next[i][2]) next[i] = [row[0],row[1],row[0],row[3]];
+      return row;
+    });
+    const start = performance.now(), duration = drag ? 85 : 145;
+    function tick(now) {
+      const t = Math.max(0,(now-start)/duration);
+      if (t >= 1 || reduced.matches) return paint(next);
+      paint(next.map((row,i) => row.map((x,j) => x + (from[i][j]-x)*(1-t)**4)));
+      glide = requestAnimationFrame(tick);
+    }
+    glide = requestAnimationFrame(tick);
+  }
+  function select(a,b) {
+    if (anchor === a && focus === b) return;
+    anchor = a;
+    focus = b;
+    const lo = Math.min(a,b), hi = Math.max(a,b);
+    const text = [];
+    const next = lines.map((line,i) => {
+      const first = Math.max(starts[i],lo), end = Math.min(starts[i]+line.length-1,hi);
+      const top = [34,114,221,301,410][i];
+      if (first > end) return [45,top,45,top+80];
+      text.push(words.slice(first,end+1).map(word => word[0]).join(' '));
+      const left = first === starts[i] ? 45 : words[first][1]-5;
+      const right = words[end][3]+6;
+      return [left,first === lo ? top : top-7,right,end === hi ? top+80 : [121,228,308,417][i]];
+    });
+    if (bands && !reduced.matches) {
+      for (const effect of output.getAnimations()) effect.cancel();
+      output.animate([{opacity:.68},{opacity:1}], {duration:125,easing:'ease-out'});
+    }
+    move(next);
+    output.textContent = text.join('\n');
+    const full = lo === 0 && hi === last;
+    selectAll.firstElementChild.setAttribute('aria-hidden', full);
+    selectAll.lastElementChild.setAttribute('aria-hidden', !full);
+  }
+  function hit(event) {
+    const rect = slip.getBoundingClientRect();
+    const x = (event.clientX - rect.left) / rect.width * 1080;
+    const y = (event.clientY - rect.top) / rect.height * 520;
+    let closest, distance = Infinity;
+    words.forEach(([,left,top,right,bottom],index) => {
+      const gap = Math.max(0, left-x, x-right) + Math.max(0, top-y, y-bottom) * 10;
+      if (gap < distance) {
+        closest = index;
+        distance = gap;
+      }
+    });
+    return closest;
+  }
+  slip.onpointerdown = event => {
+    if (event.button !== 0 || !event.isPrimary) return;
+    dismiss();
+    const word = hit(event);
+    drag = {id:event.pointerId, anchor, focus};
+    slip.setPointerCapture(event.pointerId);
+    select(event.shiftKey ? anchor : word,word);
+  };
+  slip.onpointermove = event => {
+    if (drag?.id === event.pointerId) select(anchor,hit(event));
+  };
+  slip.onpointerup = event => {
+    if (drag?.id !== event.pointerId) return;
+    select(anchor,hit(event));
+    drag = null;
+  };
+  slip.onlostpointercapture = slip.onpointercancel = event => {
+    if (drag?.id !== event.pointerId) return;
+    select(drag.anchor,drag.focus);
+    drag = null;
+  };
+  slip.onkeydown = event => {
+    if (event.altKey) return;
+    const key = event.key;
+    if ((event.ctrlKey || event.metaKey) && key === 'a') {
+      select(0,last);
+    } else if (event.ctrlKey || event.metaKey) return;
+    else if (key === 'ArrowUp' || key === 'ArrowDown') {
+      const row = starts.findLastIndex(i => i <= focus);
+      const step = key === 'ArrowUp' ? -1 : 1;
+      const i = Math.max(0,Math.min(row+step,lines.length-1));
+      const end = starts[i] + lines[i].length - 1;
+      if (event.shiftKey) select(anchor,step < 0 ? starts[i] : end);
+      else select(starts[i],end);
+    } else {
+      const keys = {Home:0,End:last,ArrowLeft:Math.max(0,focus-1),ArrowRight:Math.min(last,focus+1)};
+      if (!Object.hasOwn(keys,key)) return;
+      select(event.shiftKey ? anchor : keys[key],keys[key]);
+    }
+    dismiss();
+    event.preventDefault();
+  };
+  selectAll.onclick = () => {
+    dismiss();
+    if (Math.abs(focus-anchor) === last) select(11,18);
+    else select(0,last);
+  };
+  const sizing = document.createElement('span');
+  sizing.setAttribute('aria-hidden','true');
+  sizing.textContent = lines.map(line => line.map(word => word[0]).join(' ')).join('\n');
+  output.after(sizing);
+  select(11,18);
+}
+parcelSlip(one('#text'));

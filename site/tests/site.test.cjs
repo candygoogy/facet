@@ -242,7 +242,83 @@ test('the packed terrain decodes to the same heights', async () => {
   assert.equal(createHash('sha256').update(heights).digest('hex'), '3a2d7ebc0bd195bee41810e006f5b5337399bef7d6c1497a5e8de5e9d62e7d5c');
 });
 
+async function steadyExample(page, selector, interact) {
+  await page.evaluate(async selector => {
+    const section = document.querySelector(selector);
+    section.scrollIntoView({block:'center',behavior:'instant'});
+  }, selector);
+  await page.waitForFunction(selector => [...document.querySelectorAll(selector+' img')]
+    .every(img => img.complete && img.naturalWidth), selector);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const positions = () => page.evaluate(selector => {
+    const parts = [selector,selector+' .about',selector+' .inspect',selector+' img','#speed','#faq','#get','footer'];
+    return [scrollX,scrollY,document.documentElement.scrollWidth,document.body.scrollHeight,...parts.flatMap(part => {
+      const {x,y,width,height} = document.querySelector(part).getBoundingClientRect();
+      return [x,y,width,height];
+    })];
+  }, selector);
+  assert.equal(await page.locator('nav [aria-current=location]').getAttribute('href'),'#features');
+  const start = await positions();
+  const check = async () => assert.deepEqual(await positions(),start,selector + ' moved at ' + page.viewportSize().width);
+  await interact(check);
+  await check();
+}
+
+async function inspectExample(page, selector, check) {
+  const button = page.locator(selector + ' .inspect');
+  await button.press('Enter');
+  assert.equal(await button.getAttribute('aria-expanded'),'true');
+  await check();
+  const next = page.locator(selector + ' .caption button');
+  await next.click();
+  assert.equal(await page.locator(selector).getAttribute('data-step'),'2');
+  await check();
+  await page.keyboard.press('Escape');
+  assert.equal(await button.getAttribute('aria-expanded'),'false');
+  await check();
+}
+
 for (const engine of [chromium, firefox, webkit]) {
+  test(engine.name() + ' keeps the page still while selecting words and inspecting the parcel slip', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({reducedMotion:'reduce', hasTouch:true});
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    const slip = page.locator('.extract');
+    const text = page.locator('.transcript output');
+    const full = 'Parcel Locker 14B, North Quay\n42 Alderford Road, Portvale PV4 2NT\n' +
+      'Tracking: AF-4082-9174-6620\nPickup code: 739 418 (Bay C3)\nHold until 14 October, 20:00';
+    for (const [width,height] of [[390,844],[1440,900],[1920,1080],[2560,1440]]) {
+      await page.setViewportSize({width,height});
+      await steadyExample(page, '#text', async check => {
+        await inspectExample(page, '#text', check);
+        const box = await slip.boundingBox();
+        const point = (x,y) => [box.x+box.width*x,box.y+box.height*y];
+        await page.touchscreen.tap(...point(.37,.65));
+        assert.equal(await text.textContent(),'739');
+        await check();
+        await page.mouse.move(...point(.1,.14));
+        await page.mouse.down();
+        for (const [x,y] of [[.8,.29],[.51,.49],[.67,.66],[.6,.86]]) {
+          await page.mouse.move(...point(x,y));
+          await check();
+        }
+        assert.equal(await text.textContent(),full);
+        await page.mouse.move(...point(.1,.14));
+        await page.mouse.up();
+        assert.equal(await text.textContent(),'Parcel');
+        await slip.press('Shift+End');
+        assert.equal(await text.textContent(),full);
+        await slip.press('ArrowUp');
+        assert.equal(await text.textContent(),'Pickup code: 739 418 (Bay C3)');
+        await page.locator('.select-all').click();
+        assert.equal(await text.textContent(),full);
+        await check();
+      });
+    }
+  });
+
   test(engine.name() + ' wheel steps through the intro and releases the page', async t => {
     const browser = await engine.launch();
     t.after(() => browser.close());
@@ -432,7 +508,10 @@ for (const engine of [chromium, firefox, webkit]) {
     assert.equal(await page.locator('details[open]').count(), 1);
     await page.locator('.resources a:first-child').click();
     await page.waitForSelector('.method table');
-    assert.equal(await page.locator('tbody tr').count(), 4);
+    assert.equal(await page.locator('[aria-labelledby=results-title] tbody tr').count(), 4);
+    assert.equal(await page.locator('#accuracy tbody tr').count(), 3);
+    assert.deepEqual(await page.locator('#accuracy td').allTextContents(),
+      ['0.01%','1.2%','0.4%','14.7%','2.4%','64.6%']);
     await page.setViewportSize({width:320,height:568});
     assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
     await menu.tap();

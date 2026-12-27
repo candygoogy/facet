@@ -77,6 +77,8 @@
   <symbol id="pause" viewBox="0 0 24 24"><path d="M8 5v14m8-14v14" stroke-width="4"/></symbol>
   <symbol id="repeat" viewBox="0 0 24 24"><path d="M4 10a8.3 8.3 0 1 1 1 7M4 4v6h6"/></symbol>
   <symbol id="pen" viewBox="0 0 24 24"><path d="M3 21l5-1L21 7l-4-4L4 16zM14 6l4 4M4 16l4 4"/></symbol>
+  <symbol id="alder" viewBox="0 0 24 24"><path d="M5 19h14M12 19V9m0 0-5-5m5 5 5-5"/><circle cx="12" cy="9" r="2" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="inspect" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9.5"/><path d="M7.5 12h9M12 7.5v9"/></symbol>
 </svg>
 <a class="skip" href="#features">Skip animation</a>
 <header>
@@ -206,6 +208,47 @@
       <dialog aria-label="Enlarged demonstration"></dialog>
     </div>
   </section>
+  <div class="examples">
+    <section id="text" class="block example" aria-labelledby="text-title">
+      <div class="wrap example-grid">
+        <div class="about">
+          <h2 id="text-title">Copy text you can’t select.</h2>
+          <p>Press <kbd>Win + Shift + T</kbd> and drag over the words you want to copy. Try it on this parcel slip.</p>
+          <p>Facet uses <strong>PP-OCRv6</strong>, an open-source model by PaddlePaddle. It runs offline on your PC.</p>
+          <button class="inspect" aria-controls="reading" aria-expanded="false"><svg aria-hidden="true"><use href="#inspect"/></svg>How PP-OCRv6 reads text</button>
+          <p class="comparison">Windows and PP-OCRv6 both read clear text well. <a href="how-we-tested.html#accuracy">How we tested</a></p>
+        </div>
+        <div class="sample">
+          <div class="slip">
+            <div class="merchant" aria-hidden="true"><svg><use href="#alder"/></svg>Alderform<span>Parcel pickup slip · #AF-4082</span><i></i></div>
+            <div class="extract" data-own-selection tabindex="0" role="group" aria-label="Select text on the parcel slip" aria-describedby="select-tip">
+              <img src="media/pickup-slip.png" width="1080" height="520" loading="lazy" decoding="async" draggable="false" alt="Pickup slip for Parcel Locker 14B, North Quay. 42 Alderford Road, Portvale PV4 2NT. Tracking AF-4082-9174-6620. Pickup code 739 418 (Bay C3). Hold until 14 October, 20:00.">
+              <svg viewBox="0 0 1080 520" aria-hidden="true">
+                <g class="picked"></g>
+                <path class="ends"/>
+                <g class="lines"></g>
+                <g class="words"></g>
+              </svg>
+            </div>
+            <div class="caption" id="reading" inert>
+              <div aria-live="polite" aria-atomic="true">
+                <span>One model finds the lines of text in the picture.</span>
+                <span>Another reads each letter. Together they take 11.6&nbsp;MB.</span>
+              </div>
+              <button aria-label="Next step in text recognition"><span>1 / 2</span><svg aria-hidden="true"><use href="#down"/></svg></button>
+            </div>
+          </div>
+          <span class="instruction" id="select-tip">Drag or tap to select text. Use left and right for words, up and down for lines. Hold Shift to extend the selection.</span>
+          <div class="transcript">
+            <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M8 4H4v4m12-4h4v4M4 16v4h4m12-4v4h-4M8 9h8m-8 3h8m-8 3h5"/></svg>
+            <output aria-label="Selected text">Tracking: AF-4082-9174-6620
+Pickup code: 739 418 (Bay C3)</output>
+            <button class="select-all"><span>Select all</span><span>Reset</span></button>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
   <section id="speed" class="wrap split block" aria-labelledby="speed-title">
     <div class="intro">
       <h2 id="speed-title">How fast is Facet?</h2>
