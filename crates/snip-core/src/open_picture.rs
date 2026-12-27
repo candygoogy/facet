@@ -23,6 +23,8 @@ pub(crate) const OPEN_BUDGET: Duration = Duration::from_secs(29);
 pub(crate) const OPEN_TIMED_OUT: &str = "Opening took too long";
 /// Refusal reason returned when Core's UI thread cannot accept the open request in time.
 const CLOSING: &str = "Facet is busy or closing";
+/// Home's retry hint, without the final stop as on other problem toasts.
+pub(crate) const OPEN_BUSY: &str = "Facet is busy right now. Try again in a moment";
 
 /// A slow read can outlive its caller. Never queue another open behind it or
 /// allocate two large pictures at once, including during cold start.
@@ -63,7 +65,11 @@ pub(crate) fn map_open_error(error: OpenError) -> OpenFailure {
 /// Reads and decodes `path` off Core's UI thread, serialized through [`DECODE_GATE`].
 pub(crate) fn read_picture_file(path: &Path) -> Result<Arc<Bitmap>, OpenFailure> {
     let _guard = try_decode(&DECODE_GATE).ok_or(OpenFailure::Unavailable)?;
-    read_picture_file_unlocked(path)
+    // The IPC server catches a failed decoder for warm opens. A cold launch has no caller.
+    snip_win::catch_panic(|| read_picture_file_unlocked(path)).unwrap_or_else(|_| {
+        warn!("open: picture decoder panicked");
+        Err(OpenFailure::Unavailable)
+    })
 }
 
 fn read_picture_file_unlocked(path: &Path) -> Result<Arc<Bitmap>, OpenFailure> {
@@ -258,8 +264,19 @@ pub fn cli_error_message(path: &Path, error: &OpenFailure) -> String {
     }
 }
 
-/// Short toast line shown when `facet open <file>` started Core cold and opening failed.
-pub(crate) fn open_error_toast(error: &OpenFailure) -> &'static str {
+/// Finish a cold start on the UI thread, returning the problem toast on failure.
+pub(crate) fn finish_cold_open(
+    decoded: Result<Arc<Bitmap>, OpenFailure>,
+    open_editor: impl FnOnce(Arc<Bitmap>) -> Result<(), snip_win::WinError>,
+) -> Result<(), &'static str> {
+    let bitmap = decoded.map_err(open_error_toast)?;
+    open_editor(bitmap).map_err(|e| {
+        warn!("open: cannot open the editor: {e}");
+        OPEN_BUSY
+    })
+}
+
+fn open_error_toast(error: OpenFailure) -> &'static str {
     match error {
         OpenFailure::UnsupportedKind => "Facet can\u{2019}t open this kind of file",
         OpenFailure::MissingWebpCodec => "WebP pictures need Windows\u{2019} WebP Image Extension",
@@ -275,6 +292,19 @@ pub(crate) fn open_error_toast(error: &OpenFailure) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_open_reports_a_failed_editor_and_preserves_read_errors() {
+        let picture = Arc::new(Bitmap::new(snip_geometry::Size { w: 1, h: 1 }));
+        let failed = finish_cold_open(Ok(picture), |_| {
+            Err(snip_win::WinError::new("editor unavailable", 1))
+        });
+        assert_eq!(failed, Err("Facet is busy right now. Try again in a moment"));
+        assert_eq!(
+            finish_cold_open(Err(OpenFailure::NotFound), |_| unreachable!()),
+            Err("The file isn\u{2019}t there")
+        );
+    }
 
     #[test]
     fn detects_unc_paths_and_allows_local_paths() {
