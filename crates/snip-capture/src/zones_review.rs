@@ -670,3 +670,43 @@ fn dialog_rows_stay_inside_the_dialog_over_a_deeper_column() {
     let out = misses("dialog", &page, &checks);
     assert!(out.is_empty(), "\n{out}");
 }
+
+#[test]
+fn a_short_dialog_paragraph_keeps_its_label_on_the_wheel() {
+    let paragraph = [498, 838, 1102, 878];
+    let text = [498, 839, 1058, 876];
+    let line = [498, 658, 1102, 678];
+    let line_text = [498, 659, 1010, 676];
+    let body = [474, 164, 1126, 992];
+    let above = [498, 722, 1102, 822];
+    let flush = [498, 590, 1102, 630];
+    let inset = [499, 591, 1101, 629];
+    let contents = || {
+        g(
+            body,
+            vec![
+                g(flush, vec![leaf(TEXT, inset)]),
+                g(line, vec![leaf(TEXT, line_text)]),
+                g(above, vec![]),
+                g(paragraph, vec![leaf(TEXT, text)]),
+            ],
+        )
+    };
+    let dialog = n(WINDOW, [450, 80, 1150, 1000], vec![contents()]);
+    let mut out = misses(
+        "dialog",
+        &browser(vec![dialog]),
+        &[
+            want([670, 870], &[paragraph], &[body, text]),
+            want([670, 670], &[body], &[line_text]),
+            want([670, 610], &[body], &[inset]),
+            want([1090, 830], &[above], &[above]),
+        ],
+    );
+    out += &misses(
+        "plain",
+        &browser(vec![contents()]),
+        &[want([670, 870], &[body], &[text])],
+    );
+    assert!(out.is_empty(), "\n{out}");
+}
