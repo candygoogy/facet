@@ -36,6 +36,7 @@ pub(super) fn try_smart(
     range: TrimRange,
     out: &Path,
     progress: &dyn Fn(f32) -> bool,
+    writer_fps: Option<u8>,
 ) -> Result<bool, MediaError> {
     let url = HSTRING::from(src.as_os_str());
     let reader = only_stream(&url, VIDEO)?;
@@ -84,7 +85,9 @@ pub(super) fn try_smart(
     let head = Head {
         until: key_time,
         // Encoded as the source was, so that its encoder writes the source's parameter sets.
-        writer_fps: super::stored_fps(src),
+        // The precheck is skipped for a cut at zero. Also retry here
+        // when it could not read the file or determine a rate.
+        writer_fps: writer_fps.or_else(|| super::stored_fps(src)),
     };
     let result = transcode_with_fallback(src, range, &head_path, &head_progress, Some(head))
         .and_then(|_| {

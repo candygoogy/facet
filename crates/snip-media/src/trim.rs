@@ -33,7 +33,7 @@ use windows::core::{GUID, HSTRING, Interface};
 
 use crate::MediaError;
 use crate::encoder::{MfRuntime, attributes, loaded_hardware_encoder, mf, mf_write, video_type};
-use crate::mp4box::{Reader, children, first, header_timescale};
+use crate::mp4box::{Child, Reader, children, first, header_timescale};
 use crate::remux::reserve_media_path;
 use crate::timeline::{
     TICKS_PER_SECOND, TOO_SHORT, Ticks, TrimRange, bitrate_bps, fps_from_ratio, frame_count,
@@ -104,7 +104,8 @@ pub fn trim_by(
     let _mf = MfRuntime::start()?;
     let mut temp = reserve_media_path(dst)?;
     let mut done = None;
-    if mp4_might_have_keyframe_at(src, range.first) {
+    let (may_copy, writer_fps) = mp4_trim_info(src, range.first).unwrap_or((true, None));
+    if may_copy {
         match try_stream_copy(src, range, &temp, &progress) {
             Ok(true) => done = Some(Ok(TrimRoute::Copy)),
             Err(MediaError::Cancelled) => done = Some(Err(MediaError::Cancelled)),
@@ -115,7 +116,7 @@ pub fn trim_by(
     // whole encode then writes to a fresh temporary, and the old one goes at the end.
     let mut given_up = None;
     if done.is_none() && smart {
-        match smart::try_smart(src, range, &temp, &progress) {
+        match smart::try_smart(src, range, &temp, &progress, writer_fps) {
             Ok(true) => done = Some(Ok(TrimRoute::Smart)),
             Err(MediaError::Cancelled) => done = Some(Err(MediaError::Cancelled)),
             Ok(false) => {}
@@ -193,21 +194,17 @@ fn transcode_with_fallback(
     r.map(|()| TrimRoute::Encoded)
 }
 
-/// Fast pure-Rust ISO BMFF (`stss` + `stts` + `mdhd`) check that skips `try_stream_copy`'s
-/// `IMFSourceReader` open/seek (~110 ms) when `frame` is provably not a sync sample.
-/// Fails open (`true`) for `frame == 0`, fragmented MP4s, B-frame (`ctts`) clips, missing
-/// `stss`, or any unexpected/truncated box layout.
-fn mp4_might_have_keyframe_at(path: &Path, frame: u64) -> bool {
+/// Whether the cut might start on a key frame and the stored rate for
+/// encoding a new head. A definite miss avoids opening and seeking a
+/// source reader just for stream copy. Missing information leaves the
+/// copy attempt enabled.
+fn mp4_trim_info(path: &Path, frame: u64) -> Option<(bool, Option<u8>)> {
     if frame == 0 {
-        return true;
+        return None;
     }
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return true;
-    };
-    let Ok(len) = file.metadata().map(|m| m.len()) else {
-        return true;
-    };
-    mp4_reader_might_have_keyframe_at(&mut file, len, frame).unwrap_or(true)
+    let mut file = std::fs::File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    trim_info(&mut file, len, frame)
 }
 
 fn read_box_header<R: Read>(r: &mut R, start: u64, limit: u64) -> Option<([u8; 4], u64, u64)> {
@@ -236,22 +233,27 @@ fn read_box_header<R: Read>(r: &mut R, start: u64, limit: u64) -> Option<([u8; 4
     Some((kind, start + hdr_len, start + total))
 }
 
-fn mp4_reader_might_have_keyframe_at<R: Read + Seek>(
-    r: &mut R,
-    len: u64,
-    frame: u64,
-) -> Option<bool> {
+fn trim_info<R: Read + Seek>(r: &mut R, len: u64, frame: u64) -> Option<(bool, Option<u8>)> {
     let moov = match read_moov(r, len)? {
-        Moov::Fragmented => return Some(true),
+        Moov::Fragmented => return Some((true, None)),
         Moov::Plain(moov) => moov,
     };
     let kids = children(&moov).ok()?;
     if first(&kids, b"mvex").is_some() {
-        return Some(true);
+        return Some((true, None));
     }
-    kids.iter()
+    // The encoder needs the first video track's stored rate, even if an
+    // incomplete sample table makes us check a later track for key frames.
+    let mut first_scale = None;
+    let may_copy = kids
+        .iter()
         .filter(|c| c.kind == *b"trak")
-        .find_map(|trak| check_video_trak(trak.body, frame))
+        .find_map(|trak| {
+            let (timescale, mdia) = video_track(trak.body)?;
+            first_scale.get_or_insert(timescale);
+            check_video_trak(&mdia, timescale, frame)
+        })?;
+    Some((may_copy, first_scale.and_then(stored_fps_of)))
 }
 
 /// What [`read_moov`] found.
@@ -307,10 +309,10 @@ fn stored_fps(path: &Path) -> Option<u8> {
         return None;
     };
     let kids = children(&moov).ok()?;
-    let timescale = kids
+    let (timescale, _) = kids
         .iter()
         .filter(|c| c.kind == *b"trak")
-        .find_map(|trak| video_timescale(trak.body))?;
+        .find_map(|trak| video_track(trak.body))?;
     stored_fps_of(timescale)
 }
 
@@ -322,8 +324,8 @@ fn stored_fps_of(timescale: u32) -> Option<u8> {
     u8::try_from(timescale / 1000).ok().filter(|&f| f > 0)
 }
 
-/// The timescale of a picture track (`None` for another kind or a damaged one).
-fn video_timescale(trak: &[u8]) -> Option<u32> {
+/// The timescale and media boxes of a picture track (`None` for another kind or a damaged one).
+fn video_track(trak: &[u8]) -> Option<(u32, Vec<Child<'_>>)> {
     let trak = children(trak).ok()?;
     let mdia = children(first(&trak, b"mdia")?).ok()?;
     let mut hdlr = Reader::new(first(&mdia, b"hdlr")?);
@@ -332,7 +334,8 @@ fn video_timescale(trak: &[u8]) -> Option<u32> {
     if hdlr.kind().ok()? != *b"vide" {
         return None;
     }
-    header_timescale(first(&mdia, b"mdhd")?, 12, 20).ok()
+    let timescale = header_timescale(first(&mdia, b"mdhd")?, 12, 20).ok()?;
+    Some((timescale, mdia))
 }
 
 /// The entries of a sample table box (`stts`, `stss`): version and flags, a count, then the
@@ -375,18 +378,8 @@ fn last_sample_at(stts: impl IntoIterator<Item = (u32, u32)>, mut until: u64) ->
     (before > 0).then_some(before)
 }
 
-fn check_video_trak(trak: &[u8], frame: u64) -> Option<bool> {
-    let trak = children(trak).ok()?;
-    let mdia = children(first(&trak, b"mdia")?).ok()?;
-    let mut hdlr = Reader::new(first(&mdia, b"hdlr")?);
-    hdlr.full().ok()?;
-    hdlr.u32().ok()?;
-    if hdlr.kind().ok()? != *b"vide" {
-        return None;
-    }
-    let timescale = header_timescale(first(&mdia, b"mdhd")?, 12, 20).ok()?;
-
-    let minf = children(first(&mdia, b"minf")?).ok()?;
+fn check_video_trak(mdia: &[Child<'_>], timescale: u32, frame: u64) -> Option<bool> {
+    let minf = children(first(mdia, b"minf")?).ok()?;
     let stbl = children(first(&minf, b"stbl")?).ok()?;
     if first(&stbl, b"ctts").is_some() {
         // Composition time offsets (B-frames): fail open to `try_stream_copy`.
@@ -1834,11 +1827,42 @@ mod tests {
     }
 
     #[test]
+    fn a_smart_cut_reuses_the_stored_rate_even_with_frames_left_out() {
+        // Only ten pictures a second on average. The track still uses
+        // the recorder's 60,000-unit clock and the encoder must use 60.
+        let bytes = synthetic_mp4_timed(&[(90, 6000)], Some(&[1, 61]), false);
+        assert_eq!(
+            trim_info(&mut Cursor::new(&bytes), bytes.len() as u64, 30),
+            Some((false, Some(60)))
+        );
+    }
+
+    #[test]
+    fn a_later_sample_table_does_not_override_the_first_video_rate() {
+        let mut mdhd = [0; 24];
+        mdhd[12..16].copy_from_slice(&30_000u32.to_be_bytes());
+        let mut hdlr = [0; 16];
+        hdlr[8..12].copy_from_slice(b"vide");
+        let mut mdia = mp4_box(b"mdhd", &mdhd);
+        mdia.extend(mp4_box(b"hdlr", &hdlr));
+        let mut tracks = mp4_box(b"trak", &mp4_box(b"mdia", &mdia));
+
+        // The second video track has a complete table and a 60 fps clock.
+        let second = synthetic_mp4(Some(&[1, 61]), false);
+        tracks.extend_from_slice(first(&children(&second).unwrap(), b"moov").unwrap());
+        let bytes = mp4_box(b"moov", &tracks);
+        assert_eq!(
+            trim_info(&mut Cursor::new(&bytes), bytes.len() as u64, 30),
+            Some((false, Some(30)))
+        );
+    }
+
+    #[test]
     fn stss_keyframe_precheck_skips_mid_gop_and_keeps_idr() {
         let bytes = synthetic_mp4(Some(&[1, 61, 121]), false);
         let check = |frame| {
             let mut cur = Cursor::new(&bytes);
-            mp4_reader_might_have_keyframe_at(&mut cur, bytes.len() as u64, frame)
+            trim_info(&mut cur, bytes.len() as u64, frame).map(|info| info.0)
         };
         assert_eq!(check(0), Some(true));
         assert_eq!(check(60), Some(true));
@@ -1850,13 +1874,13 @@ mod tests {
         // Missing `stss` or fragmented MP4 must fail open (`true`).
         let no_stss = synthetic_mp4(None, false);
         assert_eq!(
-            mp4_reader_might_have_keyframe_at(&mut Cursor::new(&no_stss), no_stss.len() as u64, 30),
-            Some(true)
+            trim_info(&mut Cursor::new(&no_stss), no_stss.len() as u64, 30),
+            Some((true, Some(60)))
         );
         let frag = synthetic_mp4(Some(&[1]), true);
         assert_eq!(
-            mp4_reader_might_have_keyframe_at(&mut Cursor::new(&frag), frag.len() as u64, 30),
-            Some(true)
+            trim_info(&mut Cursor::new(&frag), frag.len() as u64, 30),
+            Some((true, None))
         );
     }
 
@@ -1873,7 +1897,7 @@ mod tests {
         );
         let check = |frame| {
             let mut cur = Cursor::new(&bytes);
-            mp4_reader_might_have_keyframe_at(&mut cur, bytes.len() as u64, frame)
+            trim_info(&mut cur, bytes.len() as u64, frame).map(|info| info.0)
         };
         assert_eq!(check(29), Some(true));
         assert_eq!(check(33), Some(true));
@@ -1883,8 +1907,8 @@ mod tests {
         // A count no clip has fails open.
         let huge = synthetic_mp4_timed(&[(u32::MAX, 1)], Some(&[1]), false);
         assert_eq!(
-            mp4_reader_might_have_keyframe_at(&mut Cursor::new(&huge), huge.len() as u64, 30),
-            Some(true)
+            trim_info(&mut Cursor::new(&huge), huge.len() as u64, 30),
+            Some((true, Some(60)))
         );
     }
 
