@@ -594,7 +594,7 @@ function parcelSlip(section) {
   ];
   const words = lines.flat();
   const last = words.length - 1;
-  let anchor, focus, drag, chosen;
+  let anchor, focus, drag, chosen, slop;
   function box(layer, left, top, right, bottom) {
     const rect = document.createElementNS('http://www.w3.org/2000/svg', 'rect');
     for (const [key,value] of Object.entries({x:left,y:top,width:right-left,height:bottom-top,rx:4})) {
@@ -698,6 +698,8 @@ function parcelSlip(section) {
     const extend = event.shiftKey && anchor >= 0;
     const from = extend ? anchor : word;
     const touch = event.pointerType === 'touch';
+    // A finger rolls a little during a tap. A swipe that scrolls is cancelled instead.
+    slop = touch ? 10 : 3;
     const marked = word >= Math.min(anchor,focus) && word <= Math.max(anchor,focus);
     // As in any text, a click only clears. A tap picks a word, and clears one already marked.
     const tap = extend ? [from,word] : touch && inside && !marked ? [word] : [-1];
@@ -710,7 +712,7 @@ function parcelSlip(section) {
     if (drag?.id !== event.pointerId) return;
     const up = event.type === 'pointerup';
     const dx = Math.abs(event.clientX-drag.x), dy = Math.abs(event.clientY-drag.y);
-    if (!drag.tracking && Math.max(dx,dy) < 3) {
+    if (!drag.tracking && (Math.max(dx,dy) < slop || up && dy > dx)) {
       if (!up) return;
       select(...drag.tap);
     } else if (drag.tracking || event.pointerType !== 'touch' || dx >= dy) {
@@ -721,7 +723,8 @@ function parcelSlip(section) {
   };
   slip.ondblclick = event => {
     const {word,inside} = hit(event);
-    if (inside) select(word);
+    // Two quick taps have already picked the word and cleared it.
+    if (inside && slop === 3) select(word);
   };
   slip.onlostpointercapture = slip.onpointercancel = event => {
     if (drag?.id !== event.pointerId) return;
