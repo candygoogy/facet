@@ -92,6 +92,7 @@ impl Site {
                 assert!(
                     request.contains("/candygoogy/facet/")
                         || request.contains("/github-production-release-asset/")
+                        || request.contains("/another-layout/")
                 );
                 let mut agent = false;
                 for line in lines {
@@ -321,7 +322,12 @@ fn rejects_other_hosts_http_and_second_hops() {
         CDN.replace("https:", "http:"),
         CDN.replace(".com/", ".com.example/"),
         CDN.replace(".com/", ".com@evil/"),
-        CDN.replace("1484425222", "1"),
+        CDN.replace(".com/", ".com:8443/"),
+        CDN.replace("https://release-assets.", "https://"),
+        CDN.replace("https://release-assets.", "https://evil.example/."),
+        CDN.replace("https://release-assets.", "https://user@release-assets."),
+        CDN.replace("https://release-assets.", "https://a.release-assets."),
+        CDN.replace("?x=1", "?x=1\\y"),
     ] {
         rejected(vec![ok(json()), redirect(&bad)], Failure::Redirect);
     }
@@ -329,6 +335,21 @@ fn rejects_other_hosts_http_and_second_hops() {
         vec![ok(json()), redirect(CDN), redirect(CDN)],
         Failure::Redirect,
     );
+}
+
+/// GitHub has renamed its download servers before. The signature makes a file safe, so a new
+/// name or path there must not strand the updaters already installed.
+#[test]
+fn another_github_download_server_is_followed() {
+    let moved = "https://objects-2.githubusercontent.com/another-layout/1?sig=a%2Bb";
+    let site = Site::new(vec![
+        ok(json()),
+        redirect(moved),
+        ok(sums("")),
+        redirect(moved),
+        ok(SIGNED),
+    ]);
+    assert!(site.updater().check(0).is_ok());
 }
 
 #[test]

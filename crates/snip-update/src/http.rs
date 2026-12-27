@@ -19,8 +19,9 @@ use crate::{
 
 const API: &str = "api.github.com";
 const GITHUB: &str = "github.com";
-const CDN: &str = "release-assets.githubusercontent.com";
-const ASSETS: &str = "/github-production-release-asset/1484425222/";
+/// GitHub's download servers, `release-assets` in 2026. The name and the path have changed
+/// before, so any one of them is followed: the signature decides what may run.
+const CDN: &str = ".githubusercontent.com";
 
 #[derive(Clone, Copy, Default)]
 pub struct Http {
@@ -94,22 +95,22 @@ impl Http {
 
     fn fetch(
         self,
-        mut host: &'static str,
+        host: &str,
         path: &str,
         limit: u64,
         size: Option<u64>,
         progress: &Progress,
     ) -> Result<Vec<u8>> {
-        let mut path = path.to_owned();
+        let (mut host, mut path) = (host.to_owned(), path.to_owned());
         loop {
             progress.check()?;
-            let request = self.request(host, &path)?;
+            let request = self.request(&host, &path)?;
             match request.header(WINHTTP_QUERY_STATUS_CODE)?.as_deref() {
                 Some("200") => return request.read(limit, size, progress),
                 Some("301" | "302" | "303" | "307" | "308") if host == GITHUB => {
                     let location = request.header(WINHTTP_QUERY_LOCATION)?.ok_or(Redirect)?;
-                    path = redirect(&location)?.to_owned();
-                    host = CDN;
+                    let (server, rest) = redirect(&location)?;
+                    (host, path) = (server.to_owned(), rest.to_owned());
                 }
                 Some(code) if code.starts_with('3') => return Err(Redirect),
                 _ => return Err(Network),
@@ -127,7 +128,7 @@ impl Http {
         );
         #[cfg(test)]
         let (proxy, host, port, flags) = {
-            assert!(matches!(host, API | GITHUB | CDN));
+            assert!(matches!(host, API | GITHUB) || host.ends_with(CDN));
             assert_ne!(self.port, 0);
             (
                 WINHTTP_ACCESS_TYPE_NO_PROXY,
@@ -177,34 +178,24 @@ impl Http {
     }
 }
 
-/// A single hop to the repository's asset container. Pass only the path and
-/// signed query to WinHTTP, never the received authority.
-fn redirect(location: &str) -> Result<&str> {
-    let path = location
-        .strip_prefix("https://")
-        .and_then(|s| s.strip_prefix(CDN))
-        .ok_or(Redirect)?;
-    let id = path
-        .strip_prefix(ASSETS)
-        .ok_or(Redirect)?
-        .split('?')
-        .next()
-        .ok_or(Redirect)?;
-    if id.len() != 36
-        || !id.bytes().enumerate().all(|(i, b)| {
-            if matches!(i, 8 | 13 | 18 | 23) {
-                b == b'-'
-            } else {
-                b.is_ascii_hexdigit()
-            }
-        })
+/// The host and path of the single hop from github.com to one of its download servers: HTTPS
+/// on the usual port, one plain name before [`CDN`], and no characters WinHTTP could read
+/// differently.
+fn redirect(location: &str) -> Result<(&str, &str)> {
+    let rest = location.strip_prefix("https://").ok_or(Redirect)?;
+    let (host, path) = rest.split_at(rest.find('/').ok_or(Redirect)?);
+    let name = host.strip_suffix(CDN).ok_or(Redirect)?;
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         || !path
             .bytes()
             .all(|b| b.is_ascii_graphic() && b != b'\\' && b != b'#')
     {
         return Err(Redirect);
     }
-    Ok(path)
+    Ok((host, path))
 }
 
 fn network(e: windows::core::Error) -> Failure {
