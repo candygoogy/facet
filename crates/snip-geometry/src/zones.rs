@@ -1534,16 +1534,31 @@ impl ZoneTree {
             if under.is_some_and(|(c, _)| self.under_piece(c, p, &node.zone).is_some()) {
                 break;
             }
-            // Topmost first; a strictly nearer child replaces it.
+            // Only rectangles intersecting this square can bridge the gap.
             let mut near: Option<(u32, usize, Point)> = None;
+            let top = p.y.saturating_sub_unsigned(self.bridge_px);
+            let bottom = p.y.saturating_add_unsigned(self.bridge_px);
+            let left = p.x.saturating_sub_unsigned(self.bridge_px);
+            let right = p.x.saturating_add_unsigned(self.bridge_px);
+            // Topmost first. Only a strictly nearer child replaces it.
             for c in (start..end).rev() {
-                if self.nodes[c].zone.kind == ZoneKind::Covered {
+                let r = self.hit_rect(c);
+                if r.top > bottom
+                    || r.bottom <= top
+                    || r.left > right
+                    || r.right <= left
+                    || self.nodes[c].zone.kind == ZoneKind::Covered
+                {
                     continue;
                 }
-                let q = nearest_inside(self.hit_rect(c), p);
+                let q = nearest_inside(r, p);
                 let d = p.x.abs_diff(q.x).max(p.y.abs_diff(q.y));
-                if d <= self.bridge_px && near.is_none_or(|(best, _, _)| d < best) {
+                if near.is_none_or(|(best, _, _)| d < best) {
                     near = Some((d, c, q));
+                    // The direct pass found no hit, so one pixel is the closest possible.
+                    if d == 1 {
+                        break;
+                    }
                 }
             }
             match near {
@@ -2971,6 +2986,19 @@ mod tests {
             vec![Some(row), Some(icons[1])],
             "row to icon, never the panel, the bar or the sidebar"
         );
+    }
+
+    #[test]
+    fn equidistant_one_pixel_gap_keeps_the_topmost_child_at_either_screen_edge() {
+        for x in [i32::MIN, i32::MAX - 300] {
+            let window = rect(x, 0, x + 300, 200);
+            let left = rect(x + 10, 10, x + 100, 100);
+            let right = rect(x + 101, 10, x + 191, 100);
+            for (below, above) in [(left, right), (right, left)] {
+                let tree = ZoneTree::new(window, [part(below, 50_000), part(above, 50_000)]);
+                assert_eq!(rects(&tree.chain(point(x + 100, 35))), [window, above]);
+            }
+        }
     }
 
     #[test]
