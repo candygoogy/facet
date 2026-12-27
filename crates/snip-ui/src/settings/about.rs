@@ -36,8 +36,8 @@ const COPIED_FOR: Duration = Duration::from_millis(1600);
 /// The switch that decides alone whether anything of Facet's goes online.
 pub const ONLINE: &str = "Allow Facet to go online";
 /// See [`ONLINE`].
-pub const ONLINE_LINE: &str = "Asks GitHub for a new version once a day, and downloads one \
-    only when you choose to. Your captures never leave this PC";
+pub const ONLINE_LINE: &str = "Checks GitHub once a day and downloads updates only when you \
+    choose to. Update checks never send your captures";
 /// The updates row's button while there is nothing new.
 pub const CHECK: &str = "Check for updates";
 /// See [`CHECK`]: what it says meanwhile.
