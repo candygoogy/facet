@@ -308,6 +308,12 @@ test('intro steps stay put and clear of the next link when jumping by keyboard',
     });
     const start = await positions();
     assert.equal(start.targets.length,6);
+    // The first number has its line before anything moves.
+    const first = await page.evaluate(() => {
+      const {width,height} = document.querySelector('.step-line path').getBBox();
+      return [width + 2,height + 2,document.querySelector('.steps span').offsetWidth];
+    });
+    assert.ok(first.every(size => Math.abs(size - first[2]) < 1),'first line ' + first);
     await links.first().focus();
     await page.keyboard.press('Tab');
     await page.waitForFunction(() => {
@@ -324,25 +330,28 @@ test('intro steps stay put and clear of the next link when jumping by keyboard',
       },hash);
       assert.deepEqual(await positions(),start);
     }
-    // The box settles on the new number, and its outline runs the way the step went.
-    for (const [hash,way] of [['#capture',-1],['#press',-1],['#capture',1]]) {
-      const run = await page.evaluate(async hash => {
-        const settle = () => document.querySelector('.steps').getAnimations({subtree:true}).forEach(a => a.finish());
+    // The line leaves the old number, forwards and back, and closes round the new one.
+    for (const hash of ['#capture','#press','#capture','#copied']) {
+      const {from,ends} = await page.evaluate(async hash => {
+        const area = document.querySelector('.steps'), line = area.querySelector('.step-line path');
+        const settle = () => area.getAnimations({subtree:true}).forEach(a => a.finish());
+        const middle = link => {
+          const {left,bottom,width} = link.firstElementChild.getBoundingClientRect(), {left:x,top:y} = area.getBoundingClientRect();
+          return [left - x + width/2,bottom - y - 1];
+        };
+        const at = length => { const {x,y} = line.getPointAtLength(length); return [x,y]; };
+        const apart = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1]);
         settle();
-        const mark = document.querySelector(hash);
-        scrollTo({top:mark.getBoundingClientRect().top + scrollY,behavior:'instant'});
-        const outline = document.querySelector('.step-box path');
-        const link = document.querySelector('.steps [href="' + hash + '"]');
+        const old = middle(area.querySelector('[aria-current]'));
+        scrollTo({top:document.querySelector(hash).getBoundingClientRect().top + scrollY,behavior:'instant'});
+        const link = area.querySelector('[href="' + hash + '"]');
         while (!link.hasAttribute('aria-current')) await new Promise(requestAnimationFrame);
-        const [trace] = outline.getAnimations();
-        const [from,gone,to] = trace.effect.getKeyframes().map(k => parseFloat(k.strokeDashoffset));
+        const from = apart(at(0),old);
         settle();
-        const box = document.querySelector('.step-box').getBoundingClientRect();
-        const number = link.firstElementChild.getBoundingClientRect();
-        return {from,gone,to,off:Math.hypot(box.x-number.x,box.y-number.y),rest:parseFloat(getComputedStyle(outline).strokeDashoffset)};
+        const start = -parseFloat(getComputedStyle(line).strokeDashoffset);
+        return {from,ends:[start,start + parseFloat(line.style.strokeDasharray)].map(length => apart(at(length),middle(link)))};
       },hash);
-      assert.ok(run.off < .1, hash + ': the box is ' + run.off + ' px off');
-      assert.deepEqual([run.from,run.gone,run.to,run.rest],[0,way,2*way,0]);
+      assert.ok(from < .1 && ends.every(off => off < .1),hash + ': ' + [from,...ends]);
       assert.deepEqual(await positions(),start);
     }
   }

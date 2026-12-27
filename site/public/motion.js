@@ -7,7 +7,7 @@
   const story = document.querySelector('.story');
   const captions = [...story.querySelectorAll('article')];
   const steps = [...story.querySelectorAll('.steps a')];
-  const key = story.querySelector('.step-box'), outline = key.querySelector('path');
+  const line = story.querySelector('.step-line path');
   const next = story.querySelector('.next');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   // Timings are distance along the scroll path. Give the panel a still
@@ -607,28 +607,68 @@
   let positions, raises, dip, glide, lastFine = -Infinity;
   let scene, pending = false, lost = false, frame, lastTime, active = -1;
   let start, end, distance, target = 0, progress = 0, velocity = 0;
-  let offscreen = false, trace;
+  let offscreen = false, keys, route, trace;
 
-  // The box glides to the new number. Its outline runs off the way it is going, then draws
-  // itself again. A dash offset of 0 or any even number is the whole outline, an odd one none.
-  function moveKey(index) {
-    key.style.setProperty('--at',index);
-    if (active < 0) return;
-    const way = index > active ? -1 : 1;
-    const from = parseFloat(getComputedStyle(outline).strokeDashoffset) || 0;
-    const gone = way * (2*Math.floor((from*way+1)/2) + 1);
+  // One line marks the current step. It unwinds from the old number, runs along the bottom
+  // to the new one and wraps round it, always as long as one outline.
+  function drawRoute() {
+    const {half,round:r,bottom,centres} = keys, side = 2*(half-r);
+    let d = 'M' + centres[route[0]] + ' ' + bottom;
+    for (const [i,step] of route.entries()) {
+      const x = centres[step], s = Math.sign(route[1]-route[0]) || 1;
+      const turn = (dx,dy) => 'a' + [r,r,0,0,+(s < 0),s*dx*r,dy*r].join(' ');
+      d += 'H' + x + 'h' + s*side/2 + turn(1,-1) + 'v' + -side + turn(-1,-1) +
+        'h' + -s*side + turn(-1,1) + 'v' + side + turn(1,1) + 'H' + x;
+    }
+    line.setAttribute('d',d);
+    line.style.strokeDasharray = keys.length + ' 9999';
+  }
+  // How far along its route the line starts when it is wrapped round the last number.
+  function reach(route) {
+    return route.slice(1).reduce((sum,step,i) =>
+      sum + keys.length + Math.abs(keys.centres[step]-keys.centres[route[i]]),0);
+  }
+  function measureKeys() {
+    const area = steps[0].parentElement.getBoundingClientRect();
+    const boxes = steps.map(el => el.firstElementChild.getBoundingClientRect());
+    const half = boxes[0].width/2 - 1, round = boxes[0].width*.3 - 1;
+    const now = {half, round, bottom:boxes[0].bottom-area.top-1, length:8*(half-round)+2*Math.PI*round,
+      centres:boxes.map(box => box.left-area.left+box.width/2)};
+    if (JSON.stringify(now) === JSON.stringify(keys)) return;
+    keys = now;
     trace?.cancel();
-    if (reduced.matches) return;
-    trace = outline.animate([
-      {strokeDashoffset:from,easing:'cubic-bezier(.4,0,.8,.6)'},
-      {strokeDashoffset:gone,offset:.3,easing:'cubic-bezier(.3,.3,.2,1)'},
-      {strokeDashoffset:gone+way}
-    ],{duration:1300});
+    route = [Math.max(0,active)];
+    line.style.strokeDashoffset = 0;
+    drawRoute();
+  }
+  function moveLine(index) {
+    if (active < 0) {
+      route = [index];
+      return drawRoute();
+    }
+    let from = 0;
+    if (trace?.playState === 'running') from = -parseFloat(getComputedStyle(line).strokeDashoffset);
+    else route = [active];
+    if (!route.includes(index)) {
+      // Under way already: head for the new number if the front of the line has not reached
+      // the old one, or go on from there. Otherwise start again from the step just left.
+      const last = route.at(-1), before = route.at(-2);
+      const instead = [...route.slice(0,-1),index], front = from + keys.length;
+      if (route.length > 1 && (index-before)*(last-before) > 0 && front <= Math.min(reach(route),reach(instead))) route = instead;
+      else if (route.length === 1 || (index-last)*(last-before) > 0) route = [...route,index];
+      else { route = [active,index]; from = 0; }
+      drawRoute();
+    }
+    const to = reach(route.slice(0,route.indexOf(index)+1));
+    trace?.cancel();
+    line.style.strokeDashoffset = -to;
+    if (!reduced.matches) trace = line.animate([{strokeDashoffset:-from},{strokeDashoffset:-to}],
+      {duration:1300,easing:'cubic-bezier(.4,.1,.15,1)'});
   }
   function caption(t) {
     const index = boundaries.findLastIndex(p => p <= t);
     if (active !== index) {
-      moveKey(index);
+      moveLine(index);
       captions.forEach((el,i) => {
         el.inert = i !== index;
       });
@@ -771,6 +811,7 @@
   function measure() {
     const offset=Math.max(0,-parseFloat(getComputedStyle(stage).top)||0);
     measureRaises();
+    measureKeys();
     start=story.getBoundingClientRect().top+scrollY+offset;
     end=start-offset+story.offsetHeight;
     distance=Math.max(1,story.offsetHeight-stage.offsetHeight);
