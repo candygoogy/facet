@@ -232,6 +232,7 @@ fn submit_delivers_the_jobs_token() {
         token: 7,
         picture: std::sync::Arc::new(white(Size { w: 200, h: 100 })),
         crop: None,
+        opened_picture: false,
         qr: false,
     };
     let queued = submit(
@@ -372,6 +373,7 @@ fn recognition_time_4k_dense_text() {
             token: run,
             picture: std::sync::Arc::new(picture.clone()),
             crop: None,
+            opened_picture: false,
             qr: true,
         };
         let tx = tx.clone();
@@ -454,6 +456,7 @@ fn memory_returns_after_idle() {
             token: 1,
             picture: std::sync::Arc::new(picture),
             crop: None,
+            opened_picture: false,
             qr: true,
         };
         let start = Instant::now();

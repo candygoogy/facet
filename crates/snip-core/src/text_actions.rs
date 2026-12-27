@@ -150,6 +150,8 @@ pub(crate) enum ScanMask {
 /// drops the others.
 #[derive(Debug)]
 pub struct TextActions {
+    /// Only opened pictures use a contrasting background for recognition.
+    pub(crate) opened_picture: bool,
     /// `[text] enabled`: scans may run.
     enabled: bool,
     /// `[text] pen_hides_words`: solid lines over a word or a code hide it.
@@ -184,6 +186,7 @@ impl TextActions {
     /// As [`TextActions::new`], queueing jobs with `submit`.
     pub(crate) fn with_submit(enabled: bool, submit: Submit) -> TextActions {
         TextActions {
+            opened_picture: false,
             enabled,
             pen_hides: true,
             state: TextState::Off,
@@ -253,8 +256,8 @@ impl TextActions {
     }
 
     /// [`TextActions::start`] on the part `crop` of a picture the window keeps (all of it
-    /// with `None`), without copying it here: the recognition thread cuts it out and reads
-    /// its transparent pixels as white ([`Job::part`]). The words come back in the crop's
+    /// with `None`), without copying it here: the recognition thread cuts it out and prepares
+    /// its transparent pixels ([`Job::part`]). The words come back in the crop's
     /// pixels.
     pub fn start_shared(
         &mut self,
@@ -301,6 +304,7 @@ impl TextActions {
             token,
             picture,
             crop,
+            opened_picture: self.opened_picture,
             qr,
         };
         let interest = Arc::new(());
@@ -1533,6 +1537,33 @@ mod tests {
         assert!(lines.next().is_none(), "{events}");
         assert_eq!(b.copy_all(&[]).as_deref(), Some("restored"));
         assert!(other.upgrade().is_none());
+    }
+
+    #[test]
+    fn only_opened_artwork_chooses_contrast_from_the_crop() {
+        let picture = Arc::new(Bitmap {
+            size: Size { w: 3, h: 1 },
+            bgra: [[0, 0, 0, 255], [80; 4], [0; 4]].concat(),
+        });
+        let crop = Rect {
+            left: 1,
+            top: 0,
+            right: 3,
+            bottom: 1,
+        };
+        for opened_picture in [false, true] {
+            let mut t = actions();
+            t.opened_picture = opened_picture;
+            t.start_shared(Arc::clone(&picture), Some(crop), &sink())
+                .unwrap();
+            let job = jobs().pop().unwrap();
+            let scan = job.part().unwrap();
+            if opened_picture {
+                assert_eq!(scan.bgra, [80, 80, 80, 255, 0, 0, 0, 255]);
+            } else {
+                assert_eq!(scan.bgra, [80, 80, 80, 80, 255, 255, 255, 255]);
+            }
+        }
     }
 
     #[test]

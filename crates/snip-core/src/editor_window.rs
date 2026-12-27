@@ -394,6 +394,8 @@ pub struct EditorOptions {
     /// Show the window. Off for tests that drive it with messages and never show it; such
     /// a window also never takes the mouse capture.
     pub show: bool,
+    /// Opened from a file or paste. Captures can have transparent masks of their own.
+    pub opened_picture: bool,
     /// `auto_copy_edits`: each finished edit goes to the clipboard.
     pub auto_copy: bool,
     /// The area to open near (the corner card's): the window is centred on its monitor's
@@ -434,6 +436,7 @@ impl Default for EditorOptions {
     fn default() -> EditorOptions {
         EditorOptions {
             show: true,
+            opened_picture: false,
             auto_copy: true,
             near: None,
             style: None,
@@ -1370,6 +1373,7 @@ impl Editor {
         markup.start_from(&options.tools.clone().unwrap_or_default());
         markup.set_text_tools(text_tools_for(options.text));
         let mut text = TextActions::new(options.text);
+        text.opened_picture = options.opened_picture;
         text.set_pen_hides(options.pen_hides);
         let animations = options
             .animations
@@ -3691,8 +3695,7 @@ impl State {
             y: part.top,
         });
         let sink = self.text_sink();
-        // The picture is shared, not copied: the recognition thread cuts the crop out and
-        // whitens what is transparent ([`snip_ocr::Job::part`]).
+        // The recognition thread crops and prepares transparent pixels ([`snip_ocr::Job::part`]).
         let crop = (part != full).then_some(part);
         if self
             .text

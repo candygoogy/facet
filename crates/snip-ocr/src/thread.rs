@@ -14,9 +14,8 @@ use crate::{OcrError, QrHit, read_qr};
 /// Recognitions and QR reads so far in this process.
 static CALLS: AtomicUsize = AtomicUsize::new(0);
 
-/// A picture to read: [`Job::part`] of it, with fully transparent pixels read as white
-/// paper. Shared, so the window that asks copies nothing on its own thread; the
-/// recognition thread cuts and whitens it when it must.
+/// A picture to read. The recognition thread prepares [`Job::part`] so the window
+/// that asks copies nothing on its own thread.
 #[derive(Debug, Clone)]
 pub struct Job {
     /// Comes back in [`Done::token`], so the caller can tell whether it still wants the
@@ -27,6 +26,8 @@ pub struct Job {
     /// The part of `picture` to read, in its pixels; `None` reads all of it. Words and
     /// codes come back in this part's pixels.
     pub crop: Option<Rect>,
+    /// File or paste artwork. A capture's clear pixels instead mark the area outside it.
+    pub opened_picture: bool,
     /// Read QR codes too.
     pub qr: bool,
 }
@@ -44,9 +45,9 @@ impl Job {
         .queue()
     }
 
-    /// The pixels read: the crop of the picture, every fully transparent pixel white
-    /// (outside a freeform shape, between monitors). Borrows the picture when it is read
-    /// whole and has no such pixel. Returns `None` for an invalid crop or allocation failure.
+    /// The crop to read. Clear pixels outside a capture are white. Opened artwork
+    /// gets a contrasting background. Borrows whole opaque pictures and returns
+    /// `None` for an invalid crop or allocation failure.
     pub fn part(&self) -> Option<Cow<'_, Bitmap>> {
         self.part_assuming_opaque(false)
     }
@@ -70,6 +71,9 @@ impl Job {
         if opaque {
             return Some(part);
         }
+        if self.opened_picture {
+            return artwork_for_scan(part, whole);
+        }
         match &mut part {
             Cow::Owned(owned) => {
                 // Already owned from cropping: whiten transparent pixels in a single pass.
@@ -87,6 +91,33 @@ impl Job {
         }
         Some(part)
     }
+}
+
+/// Compare premultiplied luma with half the alpha to weight visible ink by its
+/// coverage. Composite over black for light ink, over white for dark ink.
+fn artwork_for_scan(part: Cow<'_, Bitmap>, whole: Rect) -> Option<Cow<'_, Bitmap>> {
+    let pixels = part.bgra.as_chunks::<4>().0;
+    if pixels.iter().all(|p| p[3] == 255) {
+        return Some(part);
+    }
+    let lightness: i64 = pixels
+        .iter()
+        .filter(|p| p[3] != 0)
+        .map(|&p| 2 * i64::from(snip_geometry::luma_bgra(p)) - i64::from(p[3]))
+        .sum();
+    let mut scan = match part {
+        Cow::Borrowed(source) => source.crop(whole)?,
+        Cow::Owned(crop) => crop,
+    };
+    for pixel in scan.bgra.as_chunks_mut::<4>().0 {
+        let alpha = pixel[3];
+        let under = if lightness > 0 { 0 } else { 255 - alpha };
+        for channel in &mut pixel[..3] {
+            *channel = (*channel).min(alpha) + under;
+        }
+        pixel[3] = 255;
+    }
+    Some(Cow::Owned(scan))
 }
 
 /// Index (in pixels) of the first BGRA pixel whose alpha byte is 0, or `None`.
@@ -392,6 +423,7 @@ fn work_with(
     // The overlay hands off its entire readback. Whiten it once after dequeue, before
     // sharing with QR. A retained editor image still uses the copy-on-write path below.
     if !opaque
+        && !job.opened_picture
         && job.crop.is_none()
         && let Some(picture) = Arc::get_mut(&mut job.picture)
     {
@@ -561,6 +593,7 @@ mod tests {
                 right: 40,
                 bottom: 1,
             }),
+            opened_picture: false,
             qr: false,
         };
         assert!(job.part().is_none());
@@ -604,6 +637,7 @@ mod tests {
                         token: 1,
                         picture: Arc::new(picture),
                         crop: None,
+                        opened_picture: false,
                         qr: true,
                     },
                     opaque: true,
@@ -636,6 +670,7 @@ mod tests {
             token: 3,
             picture: Arc::new(code_picture("https://example.com/no-language")),
             crop: None,
+            opened_picture: false,
             qr: true,
         };
         let done = work(job, |_| Err(OcrError::NoLanguage));
@@ -693,6 +728,7 @@ mod tests {
                     token: 11,
                     picture: Arc::new(code_picture("x")),
                     crop: None,
+                    opened_picture: false,
                     qr: true,
                 },
                 opaque: true,
@@ -718,6 +754,7 @@ mod tests {
             token: 9,
             picture: Arc::new(code_picture("https://example.com/stuck")),
             crop: None,
+            opened_picture: false,
             qr: true,
         };
         let (tx, rx) = std::sync::mpsc::channel();
@@ -760,6 +797,7 @@ mod tests {
             token: 4,
             picture: Arc::new(whole),
             crop: Some(crop),
+            opened_picture: false,
             qr: true,
         };
         let part = job.part().unwrap();
@@ -793,6 +831,7 @@ mod tests {
             token: 5,
             picture: Arc::new(code_picture("x")),
             crop: None,
+            opened_picture: false,
             qr: false,
         };
         assert!(matches!(job.part(), Some(Cow::Borrowed(_))));
@@ -808,6 +847,37 @@ mod tests {
         assert!(outside.part().is_none());
         let done = work(outside, |_| Ok(Recognised::default()));
         assert!(matches!(done.text, Err(OcrError::Failed(_))));
+    }
+
+    #[test]
+    fn opened_pictures_keep_light_and_dark_ink_visible_for_the_scan_only() {
+        let black = [0, 0, 0, 255];
+        let white = [255; 4];
+        for (ink, background, expected) in [
+            (white, [0; 4], black),
+            (black, [0, 0, 0, 112], [143, 143, 143, 255]),
+            (black, [0; 4], white),
+            (black, white, white),
+        ] {
+            let picture = Arc::new(Bitmap {
+                size: Size { w: 2, h: 1 },
+                bgra: [ink, background].concat(),
+            });
+            let job = Job {
+                token: 1,
+                picture: Arc::clone(&picture),
+                crop: None,
+                opened_picture: true,
+                qr: false,
+            };
+            let done = work_shared(job, false, |scan| {
+                assert_eq!(scan.bgra, [ink, expected].concat());
+                assert_eq!(Arc::ptr_eq(scan, &picture), background == white);
+                Ok(Recognised::default())
+            });
+            assert!(done.text.is_ok());
+            assert_eq!(picture.bgra, [ink, background].concat());
+        }
     }
 
     #[test]
@@ -830,6 +900,7 @@ mod tests {
                 token: 7,
                 picture: source,
                 crop: None,
+                opened_picture: false,
                 qr: false,
             };
             let done = work_shared(job, false, |read| {
@@ -853,6 +924,7 @@ mod tests {
             token: 6,
             picture: Arc::clone(&picture),
             crop: None,
+            opened_picture: false,
             qr: false,
         };
         // Default path detects alpha==0 and copies/whitens.

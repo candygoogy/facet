@@ -4526,18 +4526,29 @@ impl App {
         file: Option<PathBuf>,
         near: Option<Rect>,
     ) -> Result<(), WinError> {
-        self.open_editor_while(picture, file, near, &|| true)
+        self.open_editor_while(picture, file, near, false, &|| true)
     }
 
-    pub(crate) fn open_editor_while(
+    /// File and paste opens have no save target. Their alpha belongs to the artwork.
+    pub(crate) fn open_picture_while(
+        &mut self,
+        picture: Arc<Bitmap>,
+        still_waiting: &dyn Fn() -> bool,
+    ) -> Result<(), WinError> {
+        self.open_editor_while(picture, None, None, true, still_waiting)
+    }
+
+    fn open_editor_while(
         &mut self,
         picture: Arc<Bitmap>,
         file: Option<PathBuf>,
         near: Option<Rect>,
+        opened_picture: bool,
         still_waiting: &dyn Fn() -> bool,
     ) -> Result<(), WinError> {
         let options = EditorOptions {
             show: true,
+            opened_picture,
             auto_copy: self.settings.screenshots.auto_copy_edits,
             near,
             style: None,
@@ -4567,27 +4578,25 @@ impl App {
             .name("facet-open-picture".into())
             .spawn(move || {
                 let outcome = crate::open_picture::read_picture_file(&path);
-                mb.send(Event::Call(Box::new(move |app: &mut App| match outcome {
-                    Ok(bitmap) => {
-                        if let Err(e) = app.open_editor(bitmap, None, None) {
-                            warn!("open: cannot open the editor: {e}");
-                        }
-                    }
-                    Err(error) => {
-                        let area = app.toast_area();
-                        app.show_toast(
-                            area,
-                            ToastSays::Say(
-                                snip_render::ToastKind::Problem,
-                                crate::open_picture::open_error_toast(&error),
-                            ),
-                        );
+                mb.send(Event::Call(Box::new(move |app: &mut App| {
+                    if let Err(line) = crate::open_picture::finish_cold_open(outcome, |bitmap| {
+                        app.open_picture_while(bitmap, &|| true)
+                    }) {
+                        app.tell_open_problem(line);
                     }
                 })));
             });
         if let Err(e) = spawned {
             warn!("open: cannot start decode thread: {e}");
+            self.tell_open_problem(crate::open_picture::OPEN_BUSY);
         }
+    }
+
+    fn tell_open_problem(&mut self, line: &'static str) {
+        self.show_toast(
+            self.toast_area(),
+            ToastSays::Say(snip_render::ToastKind::Problem, line),
+        );
     }
 
     /// Answers the editor windows' requests (the screenshots folder, which the asking
