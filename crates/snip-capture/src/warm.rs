@@ -48,13 +48,12 @@ impl<S> WarmSet<S> {
     }
 
     /// Takes the value for the monitor with handle `monitor` and exactly these `bounds`: a
-    /// monitor whose place or size changed since is not the same picture.
+    /// monitor whose place or size changed since is not the same picture. Drop a stale
+    /// session before the caller tries DuplicateOutput1 again on this output.
     pub(crate) fn take(&mut self, monitor: isize, bounds: Rect) -> Option<S> {
-        let i = self
-            .entries
-            .iter()
-            .position(|(m, b, _)| *m == monitor && *b == bounds)?;
-        Some(self.entries.swap_remove(i).2)
+        let i = self.entries.iter().position(|(m, _, _)| *m == monitor)?;
+        let (_, previous, value) = self.entries.swap_remove(i);
+        (previous == bounds).then_some(value)
     }
 
     pub(crate) fn len(&self) -> usize {
@@ -223,12 +222,34 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_session_is_released_before_duplicating_the_same_output_again() {
+        use std::rc::Rc;
+        let mut set = WarmSet::default();
+        let session = Rc::new(());
+        let live = Rc::downgrade(&session);
+        set.push(1, rect(0, 1920), session);
+        set.push(2, rect(1920, 3840), Rc::new(()));
+        assert!(set.take(1, rect(-1920, 0)).is_none());
+        // DuplicateOutput1 would reject a second session for output 1.
+        assert!(
+            live.upgrade().is_none(),
+            "old session still owns the output"
+        );
+        assert!(set.take(2, rect(1920, 3840)).is_some());
+    }
+
+    #[test]
     fn a_monitor_that_moved_or_changed_size_gets_no_session() {
         let mut set = WarmSet::default();
         set.push(1, rect(0, 1920), ());
+        assert_eq!(set.take(7, rect(0, 1920)), None);
+        assert_eq!(
+            set.len(),
+            1,
+            "an unrelated monitor leaves the session alone"
+        );
         // Same handle, other bounds: the layout changed after the session was made.
         assert_eq!(set.take(1, rect(0, 2560)), None);
-        assert_eq!(set.take(7, rect(0, 1920)), None);
-        assert_eq!(set.len(), 1);
+        assert_eq!(set.len(), 0);
     }
 }
