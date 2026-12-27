@@ -130,10 +130,6 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
             any::<u8>(),
             any::<u8>(),
         ),
-        #[cfg(feature = "scrolling")]
-        (any::<bool>(), any::<u8>(), 2_000u32..=100_000),
-        #[cfg(not(feature = "scrolling"))]
-        Just(()),
     )
         .prop_map(
             |(
@@ -159,14 +155,9 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
                 preview_seconds,
                 (start_tool, last_tool),
                 (notification, rectangle_zones, zones_light, zones_hint_shown, pin_hint_shown),
-                _scroll_options,
             )| Screenshots {
                 quick_markup,
                 mode,
-                #[cfg(feature = "scrolling")]
-                scrolling: _scroll_options.0,
-                #[cfg(feature = "scrolling")]
-                scroll_hint_shown: _scroll_options.1,
                 auto_save,
                 folder,
                 format,
@@ -191,8 +182,6 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
                 zones_hint_shown,
                 pin_hint_shown,
                 pins,
-                #[cfg(feature = "scrolling")]
-                scroll_max_height: _scroll_options.2,
             },
         )
 }

@@ -445,24 +445,6 @@ macro_rules! diff_opt_shortcuts {
     };
 }
 
-#[cfg(feature = "scrolling")]
-/// The two keys form one choice. Include both even if only one differed
-/// when Settings opened, since a capture can have changed either meanwhile.
-pub(crate) fn area_edits(mode: crate::ModeName, scrolling: bool) -> [Edit; 2] {
-    [
-        Edit::Set {
-            section: "screenshots",
-            key: "mode",
-            value: toml_quoted(mode.as_str()),
-        },
-        Edit::Set {
-            section: "screenshots",
-            key: "scrolling",
-            value: toml_bool(&scrolling),
-        },
-    ]
-}
-
 /// The keys whose values differ between `old` and `new`, as edits: a key that is set in
 /// `new` is a `Set`, an optional key that is none in `new` but not in `old` a `Remove`.
 pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
@@ -494,20 +476,8 @@ pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
         extra_record,
         pin_clipboard,
     );
-    #[cfg(feature = "scrolling")]
-    if old.screenshots.mode != new.screenshots.mode
-        || old.screenshots.scrolling != new.screenshots.scrolling
-    {
-        edits.extend(area_edits(new.screenshots.mode, new.screenshots.scrolling));
-    }
-    #[cfg(not(feature = "scrolling"))]
     diff_fields!(edits, "screenshots", old.screenshots, new.screenshots;
         mode => |v: &crate::ModeName| toml_quoted(v.as_str()),
-    );
-    #[cfg(feature = "scrolling")]
-    diff_fields!(edits, "screenshots", old.screenshots, new.screenshots;
-        scroll_hint_shown => toml_u8,
-        scroll_max_height => |v: &u32| v.to_string(),
     );
     diff_fields!(edits, "screenshots", old.screenshots, new.screenshots;
         quick_markup => toml_bool,
@@ -1035,12 +1005,6 @@ mod tests {
         new.shortcuts.pin_clipboard = Some(alt_key);
         new.screenshots.quick_markup = !old.screenshots.quick_markup;
         new.screenshots.mode = ModeName::FullScreen;
-        #[cfg(feature = "scrolling")]
-        {
-            new.screenshots.scrolling = true;
-            new.screenshots.scroll_hint_shown = 2;
-            new.screenshots.scroll_max_height = 12_000;
-        }
         new.screenshots.auto_save = !old.screenshots.auto_save;
         new.screenshots.folder = r#"D:\Snips\"Quoted""#.to_owned();
         new.screenshots.format = crate::ImageFormat::Jpg;

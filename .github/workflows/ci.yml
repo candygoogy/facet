@@ -100,9 +100,6 @@ jobs:
       - name: cargo clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: cargo clippy (scrolling)
-        run: cargo clippy --workspace --all-targets --locked --features scrolling -- -D warnings
-
       # The shipped programs' code without the tests' `test-hooks` feature.
       - name: cargo clippy (shipped programs)
         run: cargo clippy -p snip-core -p snip-ui -p snip-video -p snip-update --locked -- -D warnings
@@ -152,20 +149,6 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: junit
-          path: target/nextest/ci/junit.xml
-          if-no-files-found: warn
-
-      # nextest builds the workspace, including the program targets. Keep
-      # the reports separate because both runs write the same JUnit path.
-      - name: Build and test with scrolling capture
-        id: scrolling
-        run: cargo nextest run --workspace --locked --features scrolling
-
-      - name: Upload the scrolling JUnit report
-        if: ${{ !cancelled() && steps.scrolling.outcome != 'skipped' }}
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: junit-scrolling
           path: target/nextest/ci/junit.xml
           if-no-files-found: warn
 

@@ -104,11 +104,6 @@ use crate::overlay_window::{
 use crate::pin::{PinEvent, PinId, PinManager, PinOptions, PinRequest};
 use crate::prefix_warm::{self, PrefixWarm};
 use crate::preview_window::Preview;
-#[cfg(feature = "scrolling")]
-mod scroll;
-#[cfg(feature = "scrolling")]
-mod scroll_frame;
-
 use crate::record_flow::{
     ALREADY_RUNNING, Ending, RECORDING_OFF, RecordOptions, RecordRefusal, RecordSelection,
     Recorder, VideoEvent,
@@ -1831,8 +1826,7 @@ fn should_defer_clean(check: Option<&FullScreenCheck>) -> bool {
 
 /// Whether the capture `start` opens asks the zones' worker for the top-level windows at
 /// the key press ([`Overlay::zone_windows_ahead`]): the overlay opens (Snip or Record side)
-/// in a mode that brings no window list of its own. Even with zones off, Scrolling
-/// can be chosen after the freeze. `remembered` is the
+/// in a mode that brings no window list of its own. `remembered` is the
 /// mode of the last capture of this run, `saved` the settings' one. Window mode lists
 /// the windows itself before it shows; the tools opened by their own key show no zones.
 fn lists_windows_ahead(
@@ -1846,8 +1840,7 @@ fn lists_windows_ahead(
         Start::Record(mode) => mode,
         _ => return false,
     };
-    (cfg!(feature = "scrolling") || zones != RectangleZones::Off)
-        && mode.or(remembered).unwrap_or(saved) != Mode::Window
+    zones != RectangleZones::Off && mode.or(remembered).unwrap_or(saved) != Mode::Window
 }
 
 /// Whether the overlay opened over a full-screen game (and its monitor rect if known),
@@ -2627,9 +2620,6 @@ pub struct App {
     data_dir: PathBuf,
     /// The screen recording: the helper, and where the recording is.
     recorder: Recorder,
-    #[cfg(feature = "scrolling")]
-    /// The scrolling capture under way, if any ([`scroll`]).
-    scroll: Option<scroll::Running>,
     /// The clips a click on their notification can still open, newest last.
     clips: std::collections::VecDeque<(u64, PathBuf)>,
     /// The recording's corner card showing (or asked for, in a run without windows): its
@@ -2928,8 +2918,6 @@ impl App {
             notifier,
             kept: KeptCaptures::default(),
             session,
-            #[cfg(feature = "scrolling")]
-            scroll: None,
             recorder: {
                 let mb = video_mailbox;
                 Recorder::new(
@@ -3469,7 +3457,6 @@ impl App {
         delay: Option<u8>,
         link: bool,
     ) {
-        #[cfg(not(feature = "scrolling"))]
         let (mode, link) = if link {
             let fallback = self
                 .remembered
@@ -3549,14 +3536,6 @@ impl App {
             }
             Command::Pause => self.set_paused(true),
             Command::Resume => self.set_paused(false),
-            // A scrolling capture under way is kept first, and Core stays ([`scroll`]).
-            #[cfg(feature = "scrolling")]
-            Command::Quit if self.framing_scroll() => {
-                self.close_frame(None);
-                self.ask_unsaved_editors(true);
-            }
-            #[cfg(feature = "scrolling")]
-            Command::Quit if self.scroll_active() => self.keep_scroll_before_quit(),
             // Each modified editor asks first; Core quits once they are answered, and a
             // cancel keeps it running.
             Command::Quit => self.ask_unsaved_editors(true),
@@ -3856,14 +3835,6 @@ impl App {
                 push_unique(h);
             }
         }
-        // A scrolling capture's bar and border, while they enter or leave.
-        #[cfg(feature = "scrolling")]
-        for handles in self.scroll.iter().flat_map(scroll::Running::frame_waits) {
-            active = true;
-            for h in handles {
-                push_unique(h);
-            }
-        }
         for h in self.editors.iter().filter_map(Editor::frame_waits) {
             active = true;
             push_unique(h);
@@ -3968,8 +3939,6 @@ impl App {
                 self.tray_menu = None;
             }
         }
-        #[cfg(feature = "scrolling")]
-        self.scroll_on_frame(signalled);
         if let Some((_, menu)) = &self.pin_menu {
             menu.on_frame(signalled);
             if !menu.is_open() {
@@ -4190,13 +4159,6 @@ impl App {
     pub fn shutdown(&mut self) {
         // A recording under way is finished and kept (at most a few seconds' wait).
         self.recorder.finish_for_quit();
-        // A scrolling capture under way cannot be kept here: its picture would open in an
-        // editor that is about to go (a forced end, or the session's). The log says so.
-        #[cfg(feature = "scrolling")]
-        if self.scroll_active() {
-            warn!("scroll: Core ends during a run; the joined part is not kept");
-            self.tell_scroll(crate::scroll_session::Control::Cancel);
-        }
         self.sync_display_hold();
         let unsaved = self.editors.iter().filter(|e| e.is_modified()).count();
         if unsaved > 0 {
@@ -4329,10 +4291,6 @@ impl App {
     /// Whether a window that draws with the renderer is open, or a capture or recording is
     /// under way ([`IdleTrim::on_turn`]).
     fn renderer_in_use(&self) -> bool {
-        #[cfg(feature = "scrolling")]
-        if self.scroll.is_some() {
-            return true;
-        }
         // The overlay covers its lens; `reading`, the stage and `waiting` cover a picture
         // read back from the renderer's device and its copy, before the toast and card show.
         self.delay_pending
@@ -4770,18 +4728,9 @@ impl App {
     /// open, and routes Esc only during a recording countdown or a pending game foreground
     /// acquisition.
     fn sync_key_routing(&mut self) {
-        #[cfg(feature = "scrolling")]
-        let running = self.scroll_takes_enter();
-        #[cfg(not(feature = "scrolling"))]
-        let running = false;
-        self.route_keys(running);
-    }
-
-    fn route_keys(&mut self, scroll: bool) {
         // During a recording's countdown or a pending game foreground acquisition, the hook
         // takes Esc only so Esc never reaches the game before ownership arrives.
-        let escape_only = scroll
-            || self.recorder.counting_down()
+        let escape_only = self.recorder.counting_down()
             || self
                 .overlay
                 .as_ref()
@@ -4802,11 +4751,6 @@ impl App {
         // The pin setting can change without reinstalling the hook.
         if wanted && let Some(r) = &self.keys.routing {
             r.set_pins(self.settings.screenshots.pins);
-        }
-        // From Start on we also consume Enter, even while the session is opening.
-        #[cfg(feature = "scrolling")]
-        if let Some(r) = &self.keys.routing {
-            r.set_enter_too(scroll);
         }
         #[cfg(test)]
         let routing: Option<&dyn RouteKeys> = self
@@ -4835,26 +4779,6 @@ impl App {
     fn handle_event(&mut self, event: Event) {
         match event {
             Event::Trigger(t, hooked) => self.on_trigger_from(t, hooked),
-            // Esc throws a scrolling capture away (the hook routes Esc while it runs).
-            #[cfg(feature = "scrolling")]
-            Event::OverlayKey(key)
-                if self.scroll_takes_enter()
-                    && key.vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE.0 =>
-            {
-                info!("scroll: Esc");
-                self.scroll_action(crate::scroll_bar_window::BarAction::Cancel);
-            }
-            // Enter keeps it.
-            #[cfg(feature = "scrolling")]
-            Event::OverlayKey(key)
-                if self.scroll_takes_enter()
-                    && key.vk == windows::Win32::UI::Input::KeyboardAndMouse::VK_RETURN.0 =>
-            {
-                if self.scroll.as_ref().is_some_and(|r| r.started) {
-                    info!("scroll: Enter");
-                    self.scroll_action(crate::scroll_bar_window::BarAction::Done);
-                }
-            }
             // Esc during the countdown throws the recording away (the hook routes the keys
             // while it runs).
             Event::OverlayKey(key)
@@ -4885,9 +4809,6 @@ impl App {
                 if reason == CloseReason::SessionLocked {
                     self.set_locked(true);
                 }
-                // A scrolling capture ends with what it has joined.
-                #[cfg(feature = "scrolling")]
-                self.halt_scroll_for(reason);
                 // The user left: the capture would start at a moment nobody chose, over
                 // whatever is there after the return. A monitor change alone is no leaving.
                 if self.delay_pending
@@ -5026,20 +4947,12 @@ impl App {
     /// A capture is under way: the overlay is open or a delayed capture waits. A command
     /// line's capture works while paused; a key's does not (see `on_trigger`).
     fn busy(&self) -> bool {
-        #[cfg(feature = "scrolling")]
-        if self.scroll_active() {
-            return true;
-        }
         self.delay_pending || self.overlay.as_ref().is_some_and(Overlay::is_open)
     }
 
     /// A capture holds the keys and the windows: the overlay is open, or a recording runs
     ///. New settings wait for its end ([`App::apply`]).
     fn capture_in_progress(&self) -> bool {
-        #[cfg(feature = "scrolling")]
-        if self.scroll_active() {
-            return true;
-        }
         self.overlay.as_ref().is_some_and(Overlay::is_open) || self.recorder.active()
     }
 
@@ -5978,14 +5891,6 @@ impl App {
         overlay.set_zones_light(s.zones_light);
         overlay.set_pins(s.pins);
         overlay.set_zones_hint_shown(s.zones_hint_shown);
-        #[cfg(feature = "scrolling")]
-        overlay.set_scrolling(
-            matches!(start, Start::Overlay(Some(ModeName::Scrolling)))
-                || (matches!(start, Start::Overlay(None) | Start::Record(None))
-                    && mode == Mode::Rectangle
-                    && s.scrolling),
-            s.scroll_hint_shown,
-        );
         overlay.set_text(t.enabled, self.mailbox.text_sink());
         overlay.set_pen_hides(t.pen_hides_words);
         overlay.set_extractor_options(ExtractorOptions {
@@ -6127,24 +6032,6 @@ impl App {
 
     fn finish_capture(&mut self, result: OverlayResult, source: CaptureSource) {
         let choices = self.overlay.as_ref().and_then(Overlay::last_choices);
-        #[cfg(feature = "scrolling")]
-        let choices = {
-            let scroll = self.overlay.as_mut().and_then(Overlay::take_scroll_changes);
-            if let Some((_, Some(times))) = scroll {
-                self.remember_scroll_hint(times);
-            }
-            // Only persist a choice made in this session, not a previous one
-            // retained across a direct Record, picker or extractor opening.
-            choices.zip(scroll).map(|((mode, quick), (enabled, _))| {
-                let area = if enabled && mode == Mode::Rectangle {
-                    ModeName::Scrolling
-                } else {
-                    crate::command::name_from_mode(mode)
-                };
-                (area, quick)
-            })
-        };
-        #[cfg(not(feature = "scrolling"))]
         let choices = choices.map(|(mode, quick)| (crate::command::name_from_mode(mode), quick));
         let copy_on_click = self
             .overlay
@@ -6175,16 +6062,6 @@ impl App {
         let delivered_now = !matches!(result, OverlayResult::Copy(..));
         match result {
             OverlayResult::Cancelled => {}
-            #[cfg(feature = "scrolling")]
-            OverlayResult::Scroll(frame) => {
-                if !self.overlay.as_ref().is_some_and(Overlay::scroll_cancelled) {
-                    self.frame_scroll(frame);
-                }
-                let framed = self.framing_scroll();
-                if let Some(overlay) = &mut self.overlay {
-                    overlay.finish_scroll_handoff(framed);
-                }
-            }
             OverlayResult::Record(selection) => {
                 // Before the recording's job is made from the settings.
                 if let Some(sound) = record_sound {
@@ -6268,17 +6145,6 @@ impl App {
         );
     }
 
-    #[cfg(feature = "scrolling")]
-    fn remember_scroll_hint(&mut self, times: u8) {
-        self.remember(|s| s.screenshots.scroll_hint_shown = times);
-        self.write_setting(
-            "screenshots",
-            "scroll_hint_shown",
-            &times.to_string(),
-            move |s| s.screenshots.scroll_hint_shown == times,
-        );
-    }
-
     fn persist_overlay_choices(
         &mut self,
         choices: Option<(ModeName, bool)>,
@@ -6316,12 +6182,6 @@ impl App {
             changed_choices(&self.settings.screenshots, area, quick_markup);
         if mode_changed {
             self.remember(|s| s.screenshots.set_area(area));
-            #[cfg(feature = "scrolling")]
-            {
-                self.settings_writer.write_area(area);
-                self.settings_write_gen.fetch_add(1, Ordering::AcqRel);
-            }
-            #[cfg(not(feature = "scrolling"))]
             {
                 let value = format!("\"{}\"", area.as_str());
                 self.write_setting("screenshots", "mode", &value, move |s| {
@@ -9042,10 +8902,7 @@ impl App {
     /// Starts the workers of Rectangle mode's zones once, at launch or when the setting is
     /// turned on, so no capture pays for their threads, COM or the UI Automation client.
     fn start_zones(&mut self) {
-        // Scrolling can be chosen after the freeze even with small zones off.
-        if !cfg!(feature = "scrolling")
-            && self.settings.screenshots.rectangle_zones == RectangleZones::Off
-        {
+        if self.settings.screenshots.rectangle_zones == RectangleZones::Off {
             return;
         }
         let Some(overlay) = self.overlay.as_mut() else {
@@ -11645,173 +11502,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A scrolling capture counts as busy and takes Enter while it runs. A lock ends it
-    /// with what it has joined: the run is told once, its line waits for the unlock (nothing
-    /// shows on the lock screen), and Facet is free again when the run says it is over. A
-    /// monitor change does the same; another window coming to the front does not.
-    #[cfg(feature = "scrolling")]
-    #[test]
-    fn a_lock_ends_a_scrolling_capture_with_what_it_has_and_says_so_after_the_unlock() {
-        use crate::scroll_flow::End;
-        use crate::scroll_session::{Control, FAILED, HALTED, Outcome, ScrollEvent};
-        let zone = Rect {
-            left: 100,
-            top: 100,
-            right: 900,
-            bottom: 700,
-        };
-        let ended = |says| {
-            ScrollEvent::Ended(Outcome {
-                end: End::Done,
-                picture: None,
-                says: Some(says),
-            })
-        };
-        let dir = app_test_path("scroll-lock");
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut app = headless_app(&dir);
-        assert!(!app.busy());
-        let (running, heard) = scroll::Running::for_test(zone);
-        app.scroll = Some(running);
-        assert!(app.busy() && app.capture_in_progress() && app.scroll_takes_enter());
-
-        app.handle_event(Event::CloseOverlay(CloseReason::ForegroundChanged));
-        assert!(
-            heard.try_recv().is_err(),
-            "another window in front is no reason"
-        );
-        app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
-        assert_eq!(heard.try_recv(), Ok(Control::Halt));
-        assert!(heard.try_recv().is_err(), "told once");
-        // The session ends with what it joined and its line.
-        app.on_scroll_event(ended(HALTED));
-        assert!(!app.busy() && !app.scroll_takes_enter());
-        assert!(app.toasts_said.is_empty(), "nothing on the lock screen");
-        app.handle_event(Event::Unlocked);
-        assert_eq!(app.toasts_said, [HALTED]);
-
-        // The monitors changed, the display went off, the PC goes to sleep: the same.
-        for reason in [
-            CloseReason::DisplayChanged,
-            CloseReason::DisplayOff,
-            CloseReason::Suspending,
-            CloseReason::SessionDisconnected,
-            CloseReason::DesktopSwitched,
-        ] {
-            let (running, heard) = scroll::Running::for_test(zone);
-            app.scroll = Some(running);
-            app.handle_event(Event::CloseOverlay(reason));
-            assert_eq!(heard.try_recv(), Ok(Control::Halt), "{reason:?}");
-        }
-        // A run that broke (its thread panicked) ends like any other: Facet is free again
-        // and one line says so.
-        app.on_scroll_event(ended(FAILED));
-        assert!(!app.busy());
-        assert_eq!(app.toasts_said.last(), Some(&FAILED));
-
-        // Quit asked during a run: the run is told Done, and nothing is said yet. With a
-        // picture kept, one line says so and Core stays; with nothing joined (as here)
-        // there is nothing to keep, no line claims otherwise, and the quit goes ahead.
-        use crate::scroll_session::{NOTHING, QUIT_HELD};
-        assert_eq!(scroll::after_quit_asked(true), Some(QUIT_HELD));
-        assert_eq!(scroll::after_quit_asked(false), None);
-        let (running, heard) = scroll::Running::for_test(zone);
-        app.scroll = Some(running);
-        app.on_command(Command::Quit);
-        assert_eq!(heard.try_recv(), Ok(Control::Done));
-        assert!(!app.quit_requested());
-        assert!(!app.toasts_said.contains(&QUIT_HELD));
-        app.on_scroll_event(ended(NOTHING));
-        assert!(app.quit_requested());
-        assert_eq!(app.toasts_said.last(), Some(&NOTHING));
-        assert!(!app.toasts_said.contains(&QUIT_HELD));
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(feature = "scrolling")]
-    #[test]
-    fn scrolling_and_the_hint_count_survive_settings_writes_and_leaving_the_mode() {
-        let dir = app_test_path("scroll-choice");
-        let _ = std::fs::remove_dir_all(&dir);
-        let mut app = headless_app(&dir);
-        let path = dir.join("settings.toml");
-        let read = || {
-            snip_settings::parse(&std::fs::read_to_string(&path).unwrap())
-                .unwrap()
-                .screenshots
-        };
-        app.write_choices(ModeName::Window, false);
-        app.write_choices(ModeName::Scrolling, true);
-        app.remember_scroll_hint(2);
-        app.settings_writer.flush();
-        let choice = read();
-        assert_eq!(choice.mode, snip_settings::ModeName::Rectangle);
-        assert!(choice.quick_markup && choice.scrolling);
-        assert_eq!(choice.scroll_hint_shown, 2);
-        app.write_choices(ModeName::Rectangle, true);
-        app.settings_writer.flush();
-        let choice = read();
-        assert!(!choice.scrolling);
-        assert_eq!(choice.scroll_hint_shown, 2);
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(feature = "scrolling")]
-    #[test]
-    fn scrolling_frame_takes_keys_and_quit_without_a_session_or_a_picture() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_RETURN};
-        let dir = app_test_path("scroll-frame");
-        let mut app = headless_app(&dir);
-        let zone = Rect {
-            left: 10,
-            top: 50,
-            right: 510,
-            bottom: 750,
-        };
-        let ready = || scroll::Running::framed(scroll_frame::Ready::for_test(zone), None, None);
-        let key = |vk| {
-            Event::OverlayKey(snip_win::OverlayKey {
-                vk,
-                ctrl: false,
-                shift: false,
-                alt: false,
-                ctrl_used: false,
-            })
-        };
-        app.scroll = Some(ready());
-        assert!(app.busy() && !app.scroll_takes_enter() && app.capture_in_progress());
-        app.handle_event(Event::CloseOverlay(CloseReason::ForegroundChanged));
-        assert!(app.framing_scroll());
-        app.handle_event(key(VK_ESCAPE.0));
-        app.handle_event(key(VK_RETURN.0));
-        assert!(app.framing_scroll(), "hook messages do not drive the bar");
-        app.scroll_action(crate::scroll_bar_window::BarAction::Cancel);
-        assert!(!app.busy() && app.toasts_said.is_empty());
-        let (mut opening, heard) = scroll::Running::for_test(zone);
-        opening.started = false;
-        app.scroll = Some(opening);
-        assert!(app.scroll_takes_enter());
-        app.handle_event(key(VK_RETURN.0));
-        assert!(heard.try_recv().is_err());
-        app.handle_event(key(VK_ESCAPE.0));
-        assert_eq!(heard.try_recv(), Ok(crate::scroll_session::Control::Cancel));
-        app.scroll = Some(ready());
-        app.scroll_action(crate::scroll_bar_window::BarAction::Start);
-        assert!(!app.busy(), "Start refuses a window that no longer exists");
-        assert_eq!(app.toasts_said.len(), 1);
-        app.scroll = Some(ready());
-        app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
-        assert!(!app.busy());
-        app.handle_event(Event::Unlocked);
-        app.scroll = Some(ready());
-        app.on_command(Command::Quit);
-        assert!(app.quit_requested() && !app.framing_scroll());
-        drop(app);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
     /// A delay cancelled just as its time was up does not start the capture of the next one.
     #[test]
     fn a_cancelled_delay_never_starts_the_next_ones_capture() {
@@ -12979,7 +12669,7 @@ mod tests {
         assert_eq!(fits.size, size(16_384, 3));
     }
 
-    /// An editor's picture too tall for a pin's layer (a scrolling capture's) is pinned
+    /// An editor's picture too tall for a pin's layer is pinned
     /// scaled down the same way, read from the editor's copy without taking it.
     #[test]
     fn an_editor_picture_too_tall_for_a_pin_is_scaled_down_from_its_copy() {
@@ -14265,17 +13955,6 @@ mod tests {
         assert!(due.borrow().is_none());
     }
 
-    #[cfg(feature = "scrolling")]
-    #[test]
-    fn pick_review_lists_early_even_with_rectangle_zones_off() {
-        assert!(lists_windows_ahead(
-            Start::Overlay(None),
-            None,
-            Mode::Rectangle,
-            RectangleZones::Off
-        ));
-    }
-
     /// Links always wait for a selection, even if Full screen is remembered.
     #[test]
     fn a_link_with_a_mode_or_a_delay_never_takes_the_whole_screen_by_itself() {
@@ -15121,11 +14800,12 @@ enabled = false
             window,
             Parts
         ));
-        // Only Scrolling still needs the early list with small zones off.
-        assert_eq!(
-            lists_windows_ahead(Start::Overlay(None), None, rectangle, Off),
-            cfg!(feature = "scrolling")
-        );
+        assert!(!lists_windows_ahead(
+            Start::Overlay(None),
+            None,
+            rectangle,
+            Off
+        ));
         for start in [
             Start::FullScreenNow,
             Start::TextExtractor,

@@ -18,18 +18,6 @@ mod hdr_gpu;
 mod panels;
 mod patch;
 mod read;
-#[cfg(feature = "scrolling")]
-pub mod scroll_aim;
-#[cfg(feature = "scrolling")]
-pub mod scroll_areas;
-#[cfg(feature = "scrolling")]
-mod scroll_bar;
-#[cfg(feature = "scrolling")]
-pub mod scroll_frames;
-#[cfg(feature = "scrolling")]
-pub mod scroll_move;
-#[cfg(feature = "scrolling")]
-pub mod scroll_report;
 mod staging;
 mod uia;
 mod warm;

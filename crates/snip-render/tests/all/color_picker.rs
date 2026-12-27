@@ -185,10 +185,7 @@ fn more_tools_lists_the_colour_picker() {
     bar.click(centre(button(&bar, ModeMenu)));
     assert!(bar.menu_open());
     assert_eq!(bar.menu.button, ModeMenu);
-    assert_eq!(
-        bar.menu.items.len(),
-        if cfg!(feature = "scrolling") { 5 } else { 4 }
-    );
+    assert_eq!(bar.menu.items.len(), 4);
 }
 
 #[test]

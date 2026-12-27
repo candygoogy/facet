@@ -165,43 +165,12 @@ const DROP_MARCH_STEP: Duration = Duration::from_millis(64);
 /// The stage's headline.
 pub const HEADLINE: &str = "Capture anything on your screen";
 
-#[cfg(feature = "scrolling")]
-#[test]
-fn screenshot_area_choices_follow_the_overlay() -> Result<(), snip_ipc::IpcError> {
-    assert_eq!(
-        MODES.map(|(_, name)| name).as_slice(),
-        &[
-            "Rectangle",
-            "Window",
-            "Full screen",
-            "Scrolling",
-            "Freeform"
-        ]
-    );
-    let request = Request::Capture {
-        mode: Some(MODES[3].0),
-        delay_seconds: 3,
-    };
-    let frame = snip_ipc::encode_request(&request);
-    let body = snip_ipc::read_frame(&mut frame.as_slice())?;
-    assert_eq!(
-        snip_ipc::decode_request(&body),
-        Ok(Request::Capture {
-            mode: Some(ModeName::Scrolling),
-            delay_seconds: 3,
-        })
-    );
-    Ok(())
-}
-
 /// The selection modes, in Snipping Tool's order, with their labels
 /// (`snippingMode*DropDownOption`).
-pub(crate) const MODES: [(ModeName, &str); 4 + cfg!(feature = "scrolling") as usize] = [
+pub(crate) const MODES: [(ModeName, &str); 4] = [
     (ModeName::Rectangle, "Rectangle"),
     (ModeName::Window, "Window"),
     (ModeName::FullScreen, "Full screen"),
-    #[cfg(feature = "scrolling")]
-    (ModeName::Scrolling, "Scrolling"),
     (ModeName::Freeform, "Freeform"),
 ];
 
@@ -351,8 +320,6 @@ pub fn mode_selector(mode: ModeName) -> &'static str {
         ModeName::Rectangle => "home-mode-rectangle",
         ModeName::Window => "home-mode-window",
         ModeName::FullScreen => "home-mode-full-screen",
-        #[cfg(feature = "scrolling")]
-        ModeName::Scrolling => "home-mode-scrolling",
         ModeName::Freeform => "home-mode-freeform",
     }
 }
@@ -361,8 +328,6 @@ pub fn mode_selector(mode: ModeName) -> &'static str {
 const ICON_RECT: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="2.2" y="3.2" width="11.6" height="9.6" rx="1.6" fill="none" stroke="#fff" stroke-width="1.3" stroke-dasharray="2.3 1.6"/></svg>"##;
 const ICON_WINDOW: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="2.2" y="3.2" width="11.6" height="9.6" rx="1.6" fill="none" stroke="#fff" stroke-width="1.3"/><path d="M2.2 6h11.6" stroke="#fff" stroke-width="1.3"/></svg>"##;
 const ICON_FULL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect x="1.8" y="2.8" width="12.4" height="8.6" rx="1.4" fill="none" stroke="#fff" stroke-width="1.3"/><path d="M6 13.6h4" stroke="#fff" stroke-width="1.3" stroke-linecap="round"/></svg>"##;
-#[cfg(feature = "scrolling")]
-const ICON_SCROLL: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16" fill="none" stroke="#fff" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"><path d="M2 5V2h3m6 0h3v3M2 11v3h3m6 0h3v-3M8 3v10m-3-3 3 3 3-3"/></svg>"##;
 const ICON_FREE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><path d="M3.2 9.5c-.8-3 1.6-6.2 5-6.2 3.3 0 5.3 2.3 4.5 4.7-.7 2.2-3 2-4 3.6-.8 1.3-.6 2.4-2.1 2.4-1.6 0-2.8-1.7-3.4-4.5z" fill="none" stroke="#fff" stroke-width="1.3" stroke-dasharray="2.3 1.6"/></svg>"##;
 
 pub(crate) fn mode_icon(mode: ModeName) -> &'static [u8] {
@@ -370,8 +335,6 @@ pub(crate) fn mode_icon(mode: ModeName) -> &'static [u8] {
         ModeName::Rectangle => ICON_RECT,
         ModeName::Window => ICON_WINDOW,
         ModeName::FullScreen => ICON_FULL,
-        #[cfg(feature = "scrolling")]
-        ModeName::Scrolling => ICON_SCROLL,
         ModeName::Freeform => ICON_FREE,
     }
 }
@@ -763,15 +726,7 @@ impl Home {
         self.text = s.text.enabled;
         self.pins = s.screenshots.pins;
         self.menu_keys = Rc::new(s.shortcuts.menu_keys());
-        #[cfg(feature = "scrolling")]
-        if self.remembered != s.screenshots.area() {
-            self.mode = None;
-            self.remembered = s.screenshots.area();
-        }
-        #[cfg(not(feature = "scrolling"))]
-        {
-            self.remembered = s.screenshots.mode;
-        }
+        self.remembered = s.screenshots.mode;
         let shown = self.shown_mode();
         self.scene.update(cx, |sc, cx| sc.set_mode(shown, cx));
         let k = &s.shortcuts;
@@ -1084,11 +1039,6 @@ impl Home {
     /// New recording: a recording in the chosen mode.
     fn record(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mode = self.mode;
-        #[cfg(feature = "scrolling")]
-        let mode = mode.map(|m| match m {
-            ModeName::Scrolling => ModeName::Rectangle,
-            other => other,
-        });
         let request = Request::Record { mode };
         self.leave(request, Via::Options, window, cx);
     }
@@ -1472,7 +1422,7 @@ impl Home {
     }
 
     /// Home's balanced 44-DIP command bar inside the top of the unified `LayerOnMicaBaseAlt`
-    /// sheet: `[+ New v]` + `[Rect | Win | Full | Scrolling | Freeform]` on the left, open breathing space
+    /// sheet: `[+ New v]` + `[Rect | Win | Full | Freeform]` on the left, open breathing space
     /// in the middle, and lifted `[No delay v]` plus the Settings gear right-aligned on the right
     /// (separated from the stage below by a whisper-light 1 px divider).
     fn command_bar(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
