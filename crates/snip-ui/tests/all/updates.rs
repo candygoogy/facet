@@ -798,6 +798,35 @@ fn the_switch_off_cancels_the_download(cx: &mut TestAppContext) {
     assert_eq!(updater.started(), ["download 99.7.1"]);
 }
 
+#[gpui::test]
+fn failed_off_write_stays_off_until_retry(cx: &mut TestAppContext) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (updater, _dir, path) = world(cx, "failed-off", Some("on"));
+    let cx = download(cx, &updater, &path);
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    click(cx, setting_selector(SWITCH));
+    pass(cx, MOMENT);
+    assert_eq!(read(&path).general.online, Online::On);
+    assert!(updater.get().cancels > 0);
+    updater.ends(3, Some(State::Cancelled));
+    pass(cx, MOMENT);
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    pass(cx, updates::QUIET + MOMENT);
+    assert_eq!(now(cx), Now::Off);
+    assert!(there(cx, snip_ui::settings::RETRY_SELECTOR));
+    assert_eq!(updater.started(), ["download 99.7.1"]);
+    drop(lock);
+    click(cx, snip_ui::settings::RETRY_SELECTOR);
+    pass(cx, MOMENT);
+    assert_eq!(read(&path).general.online, Online::Off);
+    assert_eq!(now(cx), Now::Off);
+}
+
 /// So does one an earlier window left running, even before this one has seen it.
 #[gpui::test]
 fn the_switch_off_cancels_an_unseen_download(cx: &mut TestAppContext) {

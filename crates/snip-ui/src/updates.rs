@@ -450,8 +450,9 @@ pub struct Updates {
     helper: Arc<dyn Helper>,
     /// The settings file, which [`Consent`] is read from.
     file: Option<PathBuf>,
-    /// The switch, as the settings file last said.
     allowed: bool,
+    /// Neither Home nor Settings may restore an old yes while saving Off.
+    pub(crate) off_pending: bool,
     /// The version "Not now" put away in Home.
     not_now: SharedString,
     now: Now,
@@ -496,6 +497,7 @@ impl Updates {
             helper,
             file: None,
             allowed: false,
+            off_pending: false,
             not_now: SharedString::default(),
             now: Now::Off,
             offer: None,
@@ -547,7 +549,9 @@ impl Updates {
         let general = &store.saved().general;
         // Both: a switch just turned off is off before the file has it, and one just turned
         // on is on only once the file has it.
-        let allowed = general.online == Online::On && store.get().general.online == Online::On;
+        let allowed = !self.off_pending
+            && general.online == Online::On
+            && store.get().general.online == Online::On;
         if !allowed && !self.allowed {
             return;
         }
@@ -569,7 +573,7 @@ impl Updates {
     }
 
     /// The switch goes off: at once, before the settings file has it. A job under way is
-    /// cancelled, which deletes a download.
+    /// cancelled, including when the write itself fails.
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
         let allowed = std::mem::replace(&mut self.allowed, false);
         self.waiting = None;
