@@ -638,6 +638,7 @@ fn a_closed_pin_comes_back_no_larger_than_its_monitor() {
     let view = rect(0, 0, 8000, 4);
     let closed = snip_core::ClosedPin {
         png,
+        opened_picture: false,
         rect: view,
         zoom: 2.0,
         opacity: 100,
