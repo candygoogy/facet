@@ -104,8 +104,6 @@ impl State {
         }
         self.arm_tip(None);
         self.picker_bar();
-        #[cfg(feature = "scrolling")]
-        self.sync_scrolling(false);
         // The pointer may rest where the menu item was: the magnifier shows at once.
         if let Some(p) = (self.pointer_now)() {
             self.picker_move(p);
@@ -233,8 +231,6 @@ impl State {
             s.bar.hover(pointer);
             s.markup.hover(pointer);
         }
-        #[cfg(feature = "scrolling")]
-        self.sync_scrolling(false);
         self.redraw();
     }
 

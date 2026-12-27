@@ -423,9 +423,6 @@ fn scan_shipped(root: &Path, dir: &Path) -> Result<(), String> {
         let bytes =
             std::fs::read(&path).map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         e2e::verify_hooks_bytes(&path, &bytes, false)?;
-        if let Some(marker) = shipped::scrolling_leak(&bytes) {
-            return Err(format!("{program} contains scrolling capture ({marker:?})"));
-        }
         if shipped::PROGRAMS.contains(&program) {
             shipped::check_offline(program, &bytes)?;
         }
@@ -448,7 +445,7 @@ fn scan_shipped(root: &Path, dir: &Path) -> Result<(), String> {
     }
     if found == 0 {
         println!(
-            "xtask: no networking imports in {}. No scrolling capture, developer or test variable and no local path in {}",
+            "xtask: no networking imports in {}. No developer or test variable and no local path in {}",
             shipped::PROGRAMS.join(", "),
             programs.join(", ")
         );

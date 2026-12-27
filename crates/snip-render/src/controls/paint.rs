@@ -575,20 +575,16 @@ fn contrast_look(c: &Contrast, id: ControlId, state: ControlState) -> Look {
 }
 
 fn labelled(id: ControlId) -> bool {
-    match id {
-        ControlId::RecStart | ControlId::RecStop | ControlId::RecordSelection => true,
-        #[cfg(feature = "scrolling")]
-        ControlId::ScrollDone => true,
-        _ => false,
-    }
+    matches!(
+        id,
+        ControlId::RecStart | ControlId::RecStop | ControlId::RecordSelection
+    )
 }
 
 /// The label of a labelled button: Start's, Stop's, or combined mode's Record button.
 pub(crate) fn button_label(id: ControlId) -> &'static str {
     match id {
         ControlId::RecStop => STOP_LABEL,
-        #[cfg(feature = "scrolling")]
-        ControlId::ScrollDone => super::record_bar::DONE_LABEL,
         ControlId::RecordSelection => RECORD_LABEL,
         _ => START_LABEL,
     }
@@ -1520,9 +1516,6 @@ impl Painting<'_> {
         match c.id {
             // Not a button: `paint_record_bar` paints the time.
             ControlId::RecTime => return,
-            // Not a button: `paint_scroll_bar` paints the height.
-            #[cfg(feature = "scrolling")]
-            ControlId::ScrollHeight => return,
             // Not a button: the Start bar's zone size, in the time's place and style.
             ControlId::RecZoneSize(size) => {
                 paint_zone_size(p, r, self.bar.scale_percent, size, t);

@@ -40,7 +40,7 @@ use crate::encode::MAX_DECODED_BYTES;
 pub const MAX_OPEN_BYTES: u64 = MAX_DECODED_BYTES;
 
 /// The most pixels an opened picture may have along either side (16 tiles of 4,096 px in
-/// `snip-render`'s tiled bitmap renderer, keeping tall scrolling panoramas openable while
+/// `snip-render`'s tiled bitmap renderer, keeping tall panoramas openable while
 /// blocking degenerate 1 x 200,000,000 shapes that would allocate tens of thousands of tiles).
 pub const MAX_OPEN_SIDE: u32 = 65_536;
 

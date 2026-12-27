@@ -22,8 +22,6 @@ mod preview;
 mod recording;
 mod renderer;
 mod rotation;
-#[cfg(feature = "scrolling")]
-mod scroll_bar;
 mod tall;
 mod text_controls;
 mod text_layer;

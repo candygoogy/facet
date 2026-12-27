@@ -81,26 +81,6 @@ pub(super) fn dwm_flush_win32() -> bool {
 }
 
 impl Overlay {
-    #[cfg(feature = "scrolling")]
-    pub(crate) fn scroll_cancelled(&self) -> bool {
-        self.state
-            .borrow()
-            .scroll_handoff
-            .as_ref()
-            .is_some_and(|(_, cancelled)| *cancelled)
-    }
-
-    #[cfg(feature = "scrolling")]
-    pub(crate) fn finish_scroll_handoff(&mut self, framed: bool) {
-        let mut state = self.state.borrow_mut();
-        if let Some((mut session, _)) = state.scroll_handoff.take() {
-            if framed {
-                session.revoke_restore();
-            }
-            state.hide(*session);
-        }
-    }
-
     /// Finish the copy's exit on the same turn, whether the first poll had pixels or not.
     /// True if this call took the pending exit.
     pub(crate) fn finish_copy_exit(&mut self) -> bool {
@@ -211,8 +191,6 @@ impl State {
         // confirm hands the pointer to the program under them, which may give it another
         // shape just as the pin's windows show (suspected cause of a pin's rare 9.4 ms more).
         let click_through_now = !matches!(result, OverlayResult::Pin(..));
-        #[cfg(feature = "scrolling")]
-        let handoff = matches!(result, OverlayResult::Scroll(_)) && !self.test_mode;
         if let Some(frozen) = session.frozen.take() {
             self.commit_result(
                 result,
@@ -225,11 +203,6 @@ impl State {
             );
         }
         log_highlight(&session, self);
-        #[cfg(feature = "scrolling")]
-        if handoff {
-            self.scroll_handoff = Some((Box::new(session), false));
-            return;
-        }
         if fade {
             self.start_exit(
                 session,
@@ -464,10 +437,6 @@ impl State {
                 .as_ref()
                 .and_then(|src| src.report(trigger, now))
         };
-        #[cfg(feature = "scrolling")]
-        if let Some(hover) = session.scroll.take() {
-            session.zones = hover.paused;
-        }
         self.end_zones(&mut session);
         // The wheel goes back to the program in front at once, not after the fade.
         session.wheel_sink = None;
@@ -484,21 +453,7 @@ impl State {
         match &session.mode {
             SessionMode::Snip { quick_markup, .. } => {
                 self.last_choices = Some((session.bar.mode, *quick_markup));
-                #[cfg(feature = "scrolling")]
-                {
-                    self.picker_state.last_scrolling = Some(session.bar.scrolling());
-                }
             }
-            #[cfg(feature = "scrolling")]
-            SessionMode::Record {
-                saved_quick_markup, ..
-            } => {
-                if let Some(mode) = session.photo_choice {
-                    self.last_choices = Some((mode, *saved_quick_markup));
-                    self.picker_state.last_scrolling = Some(session.photo_scrolling);
-                }
-            }
-            #[cfg(not(feature = "scrolling"))]
             SessionMode::Record { .. } => {}
             SessionMode::Extractor {
                 return_to_snip: None,
@@ -509,10 +464,6 @@ impl State {
                 ..
             } => {
                 self.last_choices = Some((ret.capture_bar.mode, ret.quick_markup));
-                #[cfg(feature = "scrolling")]
-                {
-                    self.picker_state.last_scrolling = Some(ret.capture_bar.scrolling());
-                }
             }
             SessionMode::Picker {
                 picker,
@@ -522,10 +473,6 @@ impl State {
                 // Opened by its own key, its unseen capture bar was nobody's choice.
                 if picker.can_return {
                     self.last_choices = Some((picker.capture_bar.mode, *quick_markup));
-                    #[cfg(feature = "scrolling")]
-                    {
-                        self.picker_state.last_scrolling = Some(picker.capture_bar.scrolling());
-                    }
                 }
                 self.picker_format = picker.format;
             }
@@ -1129,9 +1076,6 @@ pub(super) fn fades_out(
         && how == Closing::User
         && match result {
             OverlayResult::SaveAs(..) => false,
-            // The windows must be gone before the first frame of the page is taken.
-            #[cfg(feature = "scrolling")]
-            OverlayResult::Scroll(..) => false,
             OverlayResult::Record(..) => record_fades,
             _ => true,
         }

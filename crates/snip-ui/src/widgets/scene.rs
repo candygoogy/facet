@@ -792,8 +792,6 @@ fn overlay(mode: ModeName, phase: u8, marks_alpha: f32, p: &Palette) -> Div {
                 )
             }),
         ModeName::Window => window(0.0, "Window"),
-        #[cfg(feature = "scrolling")]
-        ModeName::Scrolling => window(22.0, "Scrolling"),
         ModeName::FullScreen => div().absolute().inset_0().when(show_marks, |this| {
             this.child(
                 div()
@@ -847,12 +845,10 @@ pub const FULL_SCREEN_CHIP_SELECTOR: &str = "scene-full-screen-chip";
 pub const WINDOW_SELECTORS: [&str; 2] = ["scene-window-a", "scene-window-b"];
 
 /// The modes, each with an overlay of its own.
-const SCENE_MODES: [ModeName; 4 + cfg!(feature = "scrolling") as usize] = [
+const SCENE_MODES: [ModeName; 4] = [
     ModeName::Rectangle,
     ModeName::Window,
     ModeName::FullScreen,
-    #[cfg(feature = "scrolling")]
-    ModeName::Scrolling,
     ModeName::Freeform,
 ];
 
@@ -862,8 +858,6 @@ pub fn overlay_selector(mode: ModeName) -> &'static str {
         ModeName::Rectangle => "scene-overlay-rectangle",
         ModeName::Window => "scene-overlay-window",
         ModeName::FullScreen => "scene-overlay-full-screen",
-        #[cfg(feature = "scrolling")]
-        ModeName::Scrolling => "scene-overlay-scrolling",
         ModeName::Freeform => "scene-overlay-freeform",
     }
 }

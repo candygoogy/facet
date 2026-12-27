@@ -503,11 +503,7 @@ fn bar_on_desktop_with(
 #[test]
 fn bar_design_pictures() {
     const BAR: Size = Size { w: 1040, h: 200 };
-    let (menu, h) = if cfg!(feature = "scrolling") {
-        ("bar-menu-scrolling", 560)
-    } else {
-        ("bar-menu", 480)
-    };
+    const MENU: Size = Size { w: 1040, h: 480 };
     for (dark, theme) in [(true, "dark"), (false, "light")] {
         assert_picture(
             &format!("bar-stage1-{theme}"),
@@ -534,8 +530,8 @@ fn bar_design_pictures() {
             assert_eq!(bar.menu.highlight, Some(ControlId::ModeWindow));
         };
         assert_picture(
-            &format!("{menu}-{theme}"),
-            &bar_on_desktop(Size { w: 1040, h }, dark, false, true, open),
+            &format!("bar-menu-{theme}"),
+            &bar_on_desktop(MENU, dark, false, true, open),
         );
     }
 }

@@ -179,12 +179,6 @@ pub struct Screenshots {
     pub quick_markup: bool,
     /// The selection mode the overlay opens in; the last one used. Default Rectangle.
     pub mode: ModeName,
-    #[cfg(feature = "scrolling")]
-    /// Scrolling uses Rectangle as the fallback for older readers.
-    pub scrolling: bool,
-    #[cfg(feature = "scrolling")]
-    /// How often the remembered Scrolling mode has explained the pick.
-    pub scroll_hint_shown: u8,
     /// Save every screenshot to `folder` too, besides the clipboard. Default on, as
     /// Snipping Tool's "Automatically save original screenshots".
     pub auto_save: bool,
@@ -260,28 +254,13 @@ pub struct Screenshots {
     /// the editor's "Pin to screen", "Pin from clipboard" and the pin rows of the tray menu.
     /// Default on; off hides them all and closes the pins that are open.
     pub pins: bool,
-    #[cfg(feature = "scrolling")]
-    /// The tallest picture a scrolling capture takes, in pixels; it stops there and keeps
-    /// what it has. Default 30,000; values outside 2,000 to 100,000 are clamped.
-    pub scroll_max_height: u32,
 }
-
-#[cfg(feature = "scrolling")]
-/// The default and the range of `[screenshots] scroll_max_height`.
-pub const SCROLL_MAX_HEIGHT: u32 = 30_000;
-#[cfg(feature = "scrolling")]
-/// See [`SCROLL_MAX_HEIGHT`].
-pub const SCROLL_MAX_HEIGHT_RANGE: std::ops::RangeInclusive<u32> = 2_000..=100_000;
 
 impl Default for Screenshots {
     fn default() -> Self {
         Self {
             quick_markup: true,
             mode: ModeName::Rectangle,
-            #[cfg(feature = "scrolling")]
-            scrolling: false,
-            #[cfg(feature = "scrolling")]
-            scroll_hint_shown: 0,
             auto_save: true,
             folder: String::new(),
             format: ImageFormat::Png,
@@ -306,8 +285,6 @@ impl Default for Screenshots {
             zones_hint_shown: 0,
             pin_hint_shown: 0,
             pins: true,
-            #[cfg(feature = "scrolling")]
-            scroll_max_height: SCROLL_MAX_HEIGHT,
         }
     }
 }
@@ -417,31 +394,17 @@ pub enum ModeName {
     FullScreen,
     /// Draw a closed shape.
     Freeform,
-    #[cfg(feature = "scrolling")]
-    /// Home's area and IPC choice. On disk this is Rectangle plus scrolling.
-    Scrolling,
 }
 
 impl Screenshots {
     /// The area selected on Home and in Settings.
     pub fn area(&self) -> ModeName {
-        #[cfg(feature = "scrolling")]
-        if self.mode == ModeName::Rectangle && self.scrolling {
-            return ModeName::Scrolling;
-        }
         self.mode
     }
 
-    /// Keep a mode older readers recognise. Every other choice ends Scrolling.
+    /// Set the area selected on Home and in Settings.
     pub fn set_area(&mut self, area: ModeName) {
         self.mode = area;
-        #[cfg(feature = "scrolling")]
-        {
-            self.scrolling = area == ModeName::Scrolling;
-            if self.scrolling {
-                self.mode = ModeName::Rectangle;
-            }
-        }
     }
 }
 
@@ -453,8 +416,6 @@ impl ModeName {
             ModeName::Window => "window",
             ModeName::FullScreen => "full-screen",
             ModeName::Freeform => "freeform",
-            #[cfg(feature = "scrolling")]
-            ModeName::Scrolling => "rectangle",
         }
     }
 }
@@ -1120,10 +1081,6 @@ pub fn read(text: &str) -> Result<Reading, SettingsError> {
 }
 
 fn validate(mut settings: Settings) -> Result<Settings, SettingsError> {
-    #[cfg(feature = "scrolling")]
-    if settings.screenshots.mode == ModeName::Scrolling {
-        settings.screenshots.set_area(ModeName::Scrolling);
-    }
     if !matches!(settings.recording.fps, 30 | 60) {
         return Err(SettingsError::Invalid {
             key: "recording.fps".to_owned(),
@@ -1131,13 +1088,6 @@ fn validate(mut settings: Settings) -> Result<Settings, SettingsError> {
         });
     }
     settings.screenshots.preview_seconds = settings.screenshots.preview_seconds.clamp(1, 30);
-    #[cfg(feature = "scrolling")]
-    {
-        settings.screenshots.scroll_max_height = settings.screenshots.scroll_max_height.clamp(
-            *SCROLL_MAX_HEIGHT_RANGE.start(),
-            *SCROLL_MAX_HEIGHT_RANGE.end(),
-        );
-    }
     Ok(settings)
 }
 
@@ -1452,16 +1402,6 @@ mod tests {
         ));
     }
 
-    #[cfg(feature = "scrolling")]
-    #[test]
-    fn scroll_max_height_defaults_to_30000_and_is_clamped() {
-        assert_eq!(Settings::default().screenshots.scroll_max_height, 30_000);
-        let read = |v: &str| parse(&format!("[screenshots]\nscroll_max_height = {v}\n")).unwrap();
-        assert_eq!(read("12000").screenshots.scroll_max_height, 12_000);
-        assert_eq!(read("10").screenshots.scroll_max_height, 2_000);
-        assert_eq!(read("5000000").screenshots.scroll_max_height, 100_000);
-    }
-
     /// The file format: each key is read by its name into its own field, and every key the
     /// file leaves out keeps its default (an older file has fewer keys).
     #[test]
@@ -1537,54 +1477,16 @@ mod tests {
         assert!(other.screenshots.magnetic_edges);
     }
 
-    #[cfg(feature = "scrolling")]
     #[test]
-    fn choosing_another_area_always_ends_scrolling() {
-        let mut settings = Settings::default();
-        for next in [
-            ModeName::Rectangle,
-            ModeName::FullScreen,
-            ModeName::Window,
-            ModeName::Freeform,
-        ] {
-            settings.screenshots.set_area(ModeName::Scrolling);
-            assert_eq!(settings.screenshots.mode, ModeName::Rectangle);
-            assert_eq!(
-                parse(&to_toml(&settings)).unwrap().screenshots.area(),
-                ModeName::Scrolling
-            );
-            settings.screenshots.set_area(next);
-            assert_eq!(settings.screenshots.area(), next);
-            assert!(!settings.screenshots.scrolling);
-        }
-    }
-
-    #[cfg(feature = "scrolling")]
-    #[test]
-    fn scrolling_survives_without_an_unknown_mode_in_older_facet() {
-        let old = parse("[screenshots]\nmode = 'rectangle'").unwrap();
-        assert!(!to_toml(&old).contains("scrolling = true"));
-        let new =
-            parse("[screenshots]\nmode = 'rectangle'\nscrolling = true\nscroll_hint_shown = 2")
-                .unwrap();
-        let text = to_toml(&new);
-        assert!(text.contains("scrolling = true"));
-        assert!(text.contains("scroll_hint_shown = 2"));
-        assert!(text.contains("mode = \"rectangle\""));
-        assert_eq!(parse(&text).unwrap(), new);
-    }
-
-    #[cfg(not(feature = "scrolling"))]
-    #[test]
-    fn scrolling_settings_open_as_rectangle_without_losing_other_choices() {
-        let file = "[screenshots]\nmode = 'rectangle'\nscrolling = true\nscroll_hint_shown = 2\nscroll_max_height = 8000\nquick_markup = false";
+    fn unknown_area_options_leave_the_mode_and_other_choices_intact() {
+        let file = "[screenshots]\nmode = 'rectangle'\nfuture_area = true\nfuture_hint_shown = 2\nfuture_limit = 8000\nquick_markup = false";
         let result = read(file).unwrap();
         assert!(result.wrong.is_empty());
         let mut expected = Settings::default();
         expected.screenshots.quick_markup = false;
         assert_eq!(result.settings, expected);
         assert_eq!(parse(file).unwrap(), expected);
-        assert!(!to_toml(&expected).contains("scroll"));
+        assert!(!to_toml(&expected).contains("future_"));
     }
 
     #[test]

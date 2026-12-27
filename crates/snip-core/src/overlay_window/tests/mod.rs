@@ -38,8 +38,6 @@ mod present;
 mod record;
 mod redact;
 mod scan;
-#[cfg(feature = "scrolling")]
-mod scrolling;
 mod selection;
 mod session_mode;
 mod show;

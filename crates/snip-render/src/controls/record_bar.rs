@@ -37,17 +37,6 @@ use crate::easing::{decelerate, glide};
 use crate::painter::{ICON_FONT, Painter, TextAlign, TextStyle, UI_FONT, measure_width};
 use crate::renderer::{Dot, DotOpacity, pulse_opacity};
 
-#[cfg(feature = "scrolling")]
-mod scroll_bar;
-#[cfg(feature = "scrolling")]
-pub(crate) use scroll_bar::DONE_LABEL;
-#[cfg(feature = "scrolling")]
-pub use scroll_bar::{
-    SCROLL_BAR_NAME, SCROLL_RAIL_DIP, SCROLL_RAIL_GAP_DIP, ScrollBarState, ScrollBarView,
-    ScrollRail, paint_scroll_bar, paint_scroll_rail, scroll_bar, scroll_rail_spans, scroll_slot_px,
-    scroll_slot_text, scroll_start_bar,
-};
-
 /// The microphone switch's state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RecMic {

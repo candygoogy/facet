@@ -7,7 +7,6 @@ publish.workspace = true
 license.workspace = true
 
 [features]
-scrolling = []
 # Test support: `assert_picture` (which panics by design) and `Renderer::simulate_device_lost`.
 # This crate's own tests turn it on through the dev-dependency on itself below.
 test-support = ["dep:png"]
