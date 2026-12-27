@@ -23,7 +23,7 @@ What I like about Snipping Tool is that it does what I ask and nothing else. Wha
 - **It starts offline.** Facet asks once if it can check for updates. It never sends your captures. No account, no telemetry ([Privacy](#privacy)).
 - **It cleans up after itself.** Every Windows setting Facet changes goes back to its old value when you switch the feature off or uninstall.
 
-The interface is in English only. Facet doesn't yet take scrolling screenshots. I left out cloud upload, sharing, online AI services and updates that install themselves.
+The interface is in English only. I left out cloud upload, sharing, online AI services and updates that install themselves.
 
 ## Install
 
