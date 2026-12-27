@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
 
+mod motion;
+pub use motion::measured_shift;
+
 /// Unclipped part bounds relative to the frame, in device pixels.
 #[derive(Clone, Debug)]
 pub struct Part {
@@ -728,6 +731,20 @@ impl Stitcher {
 
     /// Offer a packed frame. On a lost place, another frame can still bridge the gap.
     pub fn push(&mut self, pixels: &[u8], guide: Option<Guide>) -> Step {
+        self.join(pixels, guide, None)
+    }
+
+    /// Try a frame in flight. Its scroll report is only approximate. Require
+    /// the normal full comparison to independently confirm the measured shift
+    /// before touching the output. Waiting, standing or guessing cannot promote it.
+    pub fn push_moving(&mut self, pixels: &[u8], guide: Guide, shift: usize) -> Step {
+        if self.last.is_none() || self.doubt.is_some() || !self.pending.is_empty() || shift == 0 {
+            return Step::Wait;
+        }
+        self.join(pixels, Some(guide), Some(shift))
+    }
+
+    fn join(&mut self, pixels: &[u8], guide: Option<Guide>, moving: Option<usize>) -> Step {
         let stride = self.width * 4;
         if pixels.len() != stride * self.height || guide.as_ref().is_some_and(|g| !g.valid()) {
             return Step::Invalid;
@@ -769,6 +786,13 @@ impl Stitcher {
                 grown = (extent - self.extent).round() as i64;
                 let long = stood == Some(Stood::Long);
                 let place = self.place(old, &new, reported, grown);
+                if let Some(shift) = moving
+                    && (grown != 0
+                        || shift as i64 != reported
+                        || !matches!(place, Some(Place::At(d)) if d == reported))
+                {
+                    return Step::Wait;
+                }
                 // What is in doubt must show in this view, and in the next one unless this
                 // one ends the doubt.
                 let doubt = self.doubt;

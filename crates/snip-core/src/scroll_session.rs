@@ -196,6 +196,9 @@ struct Sample {
     frame: Vec<u8>,
     position: f64,
     extent: f64,
+    /// The position read on the other side of the frame. Only comparable
+    /// when the range and the owner stayed the same.
+    after: Option<f64>,
 }
 
 /// The last capture the stitcher took.
@@ -361,6 +364,79 @@ fn shows_more(stitcher: &Stitcher, taken: Option<&Joined>, last: Option<&Sample>
     })
 }
 
+/// Accept a measured position only near a report on the same layout. Do
+/// not transfer every reported rectangle to a frame from another instant:
+/// move only shared parts demonstrably travelling with the page, keep fixed
+/// parts fixed, and leave an ambiguous layout for the next sample.
+fn motion_guide(
+    previous: &Joined,
+    sample: &Sample,
+    guide: Option<&Guide>,
+    width: u32,
+    height: u32,
+) -> Option<(usize, Guide)> {
+    let guide = guide?;
+    let after = sample.after?;
+    let reported = sample.position - previous.position;
+    if height < 192
+        || (sample.extent - previous.extent).abs() >= 0.5
+        || reported.max(after - previous.position) < 1.
+    {
+        return None;
+    }
+    let shift = snip_stitch::measured_shift(width as usize, &previous.frame, &sample.frame)?;
+    let position = previous.position + shift as f64;
+    let error = position - sample.position;
+    let aligned = error.abs() < 0.5;
+    // Tiny shifts are poor evidence around gutters and sticky bars. Let the
+    // normal landing check take the last couple of lines.
+    if shift < 48
+        || (!aligned && shift < height as usize / 8)
+        || position > guide.extent + 0.5
+        || error.abs().min((position - after).abs()) > f64::from(height) / 8.
+    {
+        return None;
+    }
+    let mut measured = guide.clone();
+    if !aligned {
+        if reported < 3. || after < sample.position + 0.5 {
+            return None;
+        }
+        // A newly appearing part can be fixed. Don't infer its bounds.
+        measured.parts.retain_mut(|p| {
+            let Some(q) = previous.guide.parts.iter().find(|q| q.id == p.id) else {
+                return false;
+            };
+            let dy = f64::from(q.y.start - p.y.start);
+            if (dy - reported).abs() <= 1. && q.y.len() == p.y.len() {
+                p.y = q.y.start - shift as i32..q.y.end - shift as i32;
+                true
+            } else {
+                q.y == p.y
+            }
+        });
+    }
+    measured.position = position.min(guide.extent);
+    Some((shift, measured))
+}
+
+/// Only for pacing: a small band that changes in the very same rows on
+/// successive stationary captures can be a playing box omitted by the app.
+/// Never mask these pixels for a join, a renewal or a Done check.
+fn activity_band(width: u32, a: &[u8], b: &[u8]) -> Option<(usize, usize)> {
+    let stride = width as usize * 4;
+    if width < 64 || a.len() != b.len() {
+        return None;
+    }
+    let mut rows = a
+        .chunks_exact(stride)
+        .zip(b.chunks_exact(stride))
+        .enumerate();
+    let (first, _) = rows.find(|(_, (x, y))| x != y)?;
+    let (last, _) = rows.rfind(|(_, (x, y))| x != y)?;
+    (last - first < a.len() / stride / 2).then_some((first, last))
+}
+
 /// Runs one scrolling capture to its end. `emit` gets the progress; the outcome is
 /// returned (and not emitted).
 pub(crate) fn run(
@@ -432,11 +508,16 @@ pub(crate) fn run(
     // Done may need one more look at unconfirmed rows.
     let mut leaving: Option<Instant> = None;
     let mut need_final_view = false;
+    let mut frame_started = clock.now();
+    let mut activity = None;
     let end = loop {
         let now = run_time(clock, hidden);
-        let more = shows_more(&stitcher, taken.as_ref(), last.as_ref());
+        let more = || shows_more(&stitcher, taken.as_ref(), last.as_ref());
         let mut leave = |input: Input, halted: bool| {
-            if input == Input::Done && !halted && (stitcher.in_doubt() || more) && leaving.is_none()
+            if input == Input::Done
+                && !halted
+                && (stitcher.in_doubt() || more())
+                && leaving.is_none()
             {
                 // Done can arrive just before the next sample. Go through the
                 // usual cover, rectangle and frame checks once more, even if
@@ -456,7 +537,7 @@ pub(crate) fn run(
                     || waited >= SHOWN_AFTER * 5 / 4
                     || (!need_final_view
                         && !stitcher.in_doubt()
-                        && (!more || waited >= MORE_AT_DONE))
+                        && (!more() || waited >= MORE_AT_DONE))
                 {
                     return Input::Done;
                 }
@@ -481,7 +562,7 @@ pub(crate) fn run(
             )
         });
         let notch = top / (total / 400).max(1);
-        if (joined, notch, total) != shown {
+        if command != Command::Push && (joined, notch, total) != shown {
             shown = (joined, notch, total);
             emit(ScrollEvent::Progress {
                 height: joined,
@@ -505,13 +586,26 @@ pub(crate) fn run(
         }
         input = match command {
             Command::End(end) => break end,
-            Command::Wait(d) => match clock.wait(d, controls) {
-                Some(control) => {
-                    halted |= control == Control::Halt;
-                    control_input(control)
+            Command::Wait(mut d) => {
+                if matches!(input, Input::Seen(_))
+                    && flow.following()
+                    && width >= 64
+                    && height >= 192
+                {
+                    // Start-to-start cadence. Never queue old frames behind a slow read.
+                    d = d.min(
+                        Duration::from_millis(33)
+                            .saturating_sub(clock.now().duration_since(frame_started)),
+                    );
                 }
-                None => Input::Tick,
-            },
+                match clock.wait(d, controls) {
+                    Some(control) => {
+                        halted |= control == Control::Halt;
+                        control_input(control)
+                    }
+                    None => Input::Tick,
+                }
+            }
             Command::Capture => {
                 // A move that was held back goes first, when a place to aim at is free.
                 let mut blocked = false;
@@ -582,6 +676,7 @@ pub(crate) fn run(
                     }
                 } else {
                     let began = clock.now();
+                    frame_started = began;
                     // Facet has moved nothing yet and its first turn is on its way.
                     let tried = joined <= height && mover.is_some();
                     let (sample, stable, moving) = match capture(page, &mut start) {
@@ -704,6 +799,38 @@ pub(crate) fn run(
                                 guide.as_ref(),
                             );
                         }
+                        if flow.following()
+                            && mover
+                                .as_ref()
+                                .is_some_and(|m| m.route() == Route::WheelMessage)
+                            && let Some(previous) = taken.as_mut()
+                            && let Some((shift, measured)) =
+                                motion_guide(previous, &sample, guide.as_ref(), width, height)
+                        {
+                            match stitcher.push_moving(&sample.frame, measured.clone(), shift) {
+                                Step::Accepted(offset) => {
+                                    flow.extended(
+                                        run_time(clock, hidden),
+                                        measured.position,
+                                        offset,
+                                    );
+                                    joined = joined.max((offset as u32).saturating_add(height));
+                                    previous.position = measured.position;
+                                    previous.offset = offset;
+                                    previous.guide = measured;
+                                    previous.frame.clone_from(&sample.frame);
+                                    if !told_near
+                                        && f64::from(joined) >= f64::from(limit) * NEAR_LIMIT_SHARE
+                                    {
+                                        told_near = true;
+                                        emit(ScrollEvent::Say(NEAR_LIMIT));
+                                    }
+                                }
+                                Step::Limit => break End::Limit,
+                                Step::Invalid => break End::Early(Why::Changed),
+                                Step::Wait | Step::Lost => {}
+                            }
+                        }
                         // The faster pace is for plain text only: a whole, steady report with no
                         // picture in it and nothing still loading.
                         flow.set_plain_text(
@@ -740,12 +867,18 @@ pub(crate) fn run(
                                 Some((sample.position, now, 0))
                             }
                         };
+                        let band = last
+                            .as_ref()
+                            .filter(|_| stable && same_spot && !still)
+                            .and_then(|l| activity_band(width, &l.frame, &sample.frame));
+                        let playing = band.is_some() && band == activity;
+                        activity = band;
                         let seen = Seen {
                             position: sample.position,
                             extent: sample.extent,
                             stable,
                             moving,
-                            still,
+                            still: still || playing,
                         };
                         #[cfg(test)]
                         trace::seen(&sample, stable, still);
@@ -1087,6 +1220,10 @@ fn capture(page: &mut dyn Page, start: &mut Option<f64>) -> Result<(Sample, bool
         .is_none_or(|at| (at - position).abs() >= 0.5);
     Ok((
         Sample {
+            after: after.position().filter(|_| {
+                before.owner == after.owner
+                    && after.extent().is_some_and(|e| (e - extent).abs() < 0.5)
+            }),
             report: before,
             frame,
             position,

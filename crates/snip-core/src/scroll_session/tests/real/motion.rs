@@ -91,7 +91,6 @@ impl Page for Stream {
 }
 
 #[test]
-#[ignore = "offline replay of ten views per page"]
 fn replay_motion() {
     for (seed, hz, playing) in [(80004, 30, false), (80006, 60, true), (80003, 60, false)] {
         let mut stream = Stream::new(seed, hz, playing);
@@ -120,6 +119,11 @@ fn replay_motion() {
             outcome.says
         );
         assert!(stream.torn > 0);
-        assert!(wrong.is_empty() && missing == 0 || outcome.says.is_some());
+        assert_eq!(outcome.end, End::Bottom);
+        assert!(wrong.is_empty() && missing == 0);
+        assert!(
+            elapsed < Duration::from_secs(20),
+            "seed {seed}: {elapsed:?}"
+        );
     }
 }

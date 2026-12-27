@@ -4,7 +4,8 @@
 //! feeds the stitcher; this only says what to do next. Time comes in as an `Instant`, so tests
 //! drive it with a fake clock.
 //!
-//! The policy is the stitcher author's (r1222 `scroll-astra.md`, "Policy for a Facet-driven
+//! Fallback for ambiguous frames, growth, pending media and recovery steps:
+//! the policy is the stitcher author's (r1222 `scroll-astra.md`, "Policy for a Facet-driven
 //! trial"): a capture counts only when the report on both sides of it is the same and three
 //! captures 50 ms apart match outside media, at least 250 ms after the last move (150 ms
 //! for verified plain text). Unresolved media get up to 2 s. A part of the page
@@ -207,6 +208,8 @@ enum Wait {
 pub(crate) struct ScrollFlow {
     policy: Policy,
     plain_text: bool,
+    /// This step already added rows verified against the moving picture.
+    rolling: bool,
     /// How long the page must have stood still at least ([`Self::set_rest`]).
     rest: Duration,
     phase: Phase,
@@ -251,6 +254,7 @@ impl ScrollFlow {
         ScrollFlow {
             policy,
             plain_text: false,
+            rolling: false,
             rest: Duration::ZERO,
             phase: Phase::Running,
             wait: Wait::Settle,
@@ -273,6 +277,23 @@ impl ScrollFlow {
             pending_since: None,
             unproven: false,
         }
+    }
+
+    /// Only a forward step is eligible for joining in flight. A retry or a
+    /// change of layout always gets the full landing and recovery policy.
+    pub(crate) fn following(&self) -> bool {
+        matches!(self.wait, Wait::Move { back: false, .. })
+            && !self.resized_since_move
+            && !self.stepped_back
+            && self.lost == 0
+    }
+
+    /// Keep the wheel command outstanding. A measured strip is progress, not
+    /// evidence of where a notch lands or of where the page ends.
+    pub(crate) fn extended(&mut self, now: Instant, position: f64, offset: usize) {
+        self.rolling = true;
+        self.frontier = Some(position);
+        self.gain = (Some(now), offset);
     }
 
     /// The first move is on its way as wheel messages.
@@ -466,7 +487,20 @@ impl ScrollFlow {
                     if delta.is_sign_positive() != (target > from) && !self.resized_since_move {
                         return self.end(End::Early(Why::UserScrolled));
                     }
-                    if !settled && !self.settled_enough(now, seen) {
+                    // A pixel-confirmed frontier can release the next wheel
+                    // command without waiting for the entire view to go quiet.
+                    // Give a notch its animation time, and never calibrate from
+                    // a torn report, a short step or a frame ahead of its report.
+                    let caught_up = self.rolling
+                        && self.following()
+                        && seen.stable
+                        && !seen.moving
+                        && self.rest.is_zero()
+                        && self
+                            .frontier
+                            .is_some_and(|p| (p - seen.position).abs() < 0.5)
+                        && now.duration_since(sent) >= Duration::from_millis(240);
+                    if !caught_up && !settled && !self.settled_enough(now, seen) {
                         return Command::Wait(self.policy.capture_gap);
                     }
                     // Two rows are the minimum for a vertical detail check.
@@ -686,6 +720,7 @@ impl ScrollFlow {
 
     fn send_move(&mut self, now: Instant, from: f64, target: f64, back: bool) -> Command {
         self.unsettled_since = None;
+        self.rolling = false;
         self.direction = Some((target - from).signum());
         self.resized_since_move = false;
         self.wait = Wait::Move {
