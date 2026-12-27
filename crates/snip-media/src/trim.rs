@@ -33,7 +33,7 @@ use windows::core::{GUID, HSTRING, Interface};
 
 use crate::MediaError;
 use crate::encoder::{MfRuntime, attributes, loaded_hardware_encoder, mf, mf_write, video_type};
-use crate::mp4box::{Malformed, Reader, children, first, header_timescale};
+use crate::mp4box::{Reader, children, first, header_timescale};
 use crate::remux::reserve_media_path;
 use crate::timeline::{
     TICKS_PER_SECOND, TOO_SHORT, Ticks, TrimRange, bitrate_bps, fps_from_ratio, frame_count,
@@ -337,10 +337,7 @@ fn video_timescale(trak: &[u8]) -> Option<u32> {
 
 /// The entries of a sample table box (`stts`, `stss`): version and flags, a count, then the
 /// entries; `None` when the box is short or holds over 100,000 entries.
-fn sample_table<'a, T>(
-    body: &'a [u8],
-    entry: impl Fn(&mut Reader<'a>) -> Result<T, Malformed>,
-) -> Option<Vec<T>> {
+fn sample_table<const N: usize>(body: &[u8]) -> Option<&[[u8; N]]> {
     const MAX_ENTRIES: usize = 100_000;
     let mut r = Reader::new(body);
     r.full().ok()?;
@@ -348,16 +345,19 @@ fn sample_table<'a, T>(
     if count > MAX_ENTRIES {
         return None;
     }
-    (0..count).map(|_| entry(&mut r).ok()).collect()
+    Some(r.take(count * N).ok()?.as_chunks::<N>().0)
 }
 
 /// The last sample (counted from 1) before the first one that is `late`, by its time: the sum
 /// of the durations before it in `stts`, runs of (count, duration). Every sample after a late
 /// one is late too, so a run is searched and not walked, however many samples it claims.
 /// `None` for none, or when `late` cannot tell for the sample after it.
-fn last_sample_until(stts: &[(u32, u32)], late: impl Fn(u64) -> Option<bool>) -> Option<u64> {
+fn last_sample_until(
+    stts: impl IntoIterator<Item = (u32, u32)>,
+    late: impl Fn(u64) -> Option<bool>,
+) -> Option<u64> {
     let (mut before, mut start) = (0u64, 0u64);
-    for &(count, delta) in stts {
+    for (count, delta) in stts {
         let time = |i: u32| start.checked_add(u64::from(i) * u64::from(delta));
         let is_late = |i: u32| late(time(i)?);
         let (mut from, mut to) = (0, count);
@@ -400,18 +400,23 @@ fn check_video_trak(trak: &[u8], frame: u64) -> Option<bool> {
         // No `stss` box means every sample is a sync sample in ISO BMFF.
         return Some(true);
     };
-    let stts = sample_table(first(&stbl, b"stts")?, |r| Ok((r.u32()?, r.u32()?)))?;
-    let stss = sample_table(stss, Reader::u32)?;
+    let stts = sample_table::<8>(first(&stbl, b"stts")?)?;
+    let stss = sample_table::<4>(stss)?;
     if stts.is_empty() || stss.is_empty() {
         return Some(true);
     }
 
-    // Compute fps from the first non-zero `stts` entry (constant-rate Facet recordings have
-    // one entry, or all entries with the same nominal frame delta). If variable-rate, check
-    // actual sync sample presentation times against both the nominal fps and sample index.
+    // The average rate needs all runs. Walk the bytes a second time only
+    // when the sample number alone cannot settle the cut.
     let mut total_samples = 0u64;
     let mut total_dur = 0u64;
-    for &(count, delta) in &stts {
+    let runs = stts.iter().map(|&[a, b, c, d, e, f, g, h]| {
+        (
+            u32::from_be_bytes([a, b, c, d]),
+            u32::from_be_bytes([e, f, g, h]),
+        )
+    });
+    for (count, delta) in runs.clone() {
         total_samples = total_samples.checked_add(u64::from(count))?;
         total_dur = total_dur.checked_add(u64::from(count).checked_mul(u64::from(delta))?)?;
     }
@@ -429,24 +434,22 @@ fn check_video_trak(trak: &[u8], frame: u64) -> Option<bool> {
         return Some(true);
     }
     // Sample-index match (exact for a clip with every frame stored): fail open.
-    let wanted_1based = frame.saturating_add(1);
-    if stss
-        .binary_search(&u32::try_from(wanted_1based).unwrap_or(u32::MAX))
-        .is_ok()
-    {
+    // Big-endian bytes sort in the same order as unsigned sample numbers.
+    let wanted = u32::try_from(frame.saturating_add(1)).unwrap_or(u32::MAX);
+    if stss.binary_search(&wanted.to_be_bytes()).is_ok() {
         return Some(true);
     }
     // The frame shown at `frame` is the last sample whose time is numbered at most `frame` (a
     // key frame stored a little after its slot, or before frames left out, is still the one
     // shown there). It must be a sync sample.
-    let shown = last_sample_until(&stts, |pts_units| {
+    let shown = last_sample_until(runs, |pts_units| {
         let ticks = (i128::from(pts_units) * i128::from(TICKS_PER_SECOND)
             + i128::from(timescale) / 2)
             / i128::from(timescale);
         Some(nearest_frame(Ticks::try_from(ticks).ok()?, fps) > frame)
     });
     let shown = u32::try_from(shown?).ok()?;
-    Some(stss.binary_search(&shown).is_ok())
+    Some(stss.binary_search(&shown.to_be_bytes()).is_ok())
 }
 
 /// The following timestamp sets the end of a copied frame. Only at the end of
@@ -1821,6 +1824,25 @@ mod tests {
     }
 
     #[test]
+    fn sample_tables_borrow_only_complete_bounded_entries() {
+        let mut bytes = vec![0; 4];
+        bytes.extend_from_slice(&2u32.to_be_bytes());
+        bytes.extend_from_slice(&255u32.to_be_bytes());
+        bytes.extend_from_slice(&256u32.to_be_bytes());
+        let samples = sample_table::<4>(&bytes).unwrap_or_default();
+        assert_eq!(samples, [255u32.to_be_bytes(), 256u32.to_be_bytes()]);
+        assert_eq!(samples.as_flattened().as_ptr(), bytes[8..].as_ptr());
+        assert_eq!(samples.binary_search(&256u32.to_be_bytes()), Ok(1));
+        assert!(sample_table::<4>(&bytes[..15]).is_none());
+        assert!(sample_table::<8>(&bytes).is_none());
+        bytes.resize(8 + 4 * 100_001, 0);
+        bytes[4..8].copy_from_slice(&100_000u32.to_be_bytes());
+        assert_eq!(sample_table::<4>(&bytes).map(<[_]>::len), Some(100_000));
+        bytes[4..8].copy_from_slice(&100_001u32.to_be_bytes());
+        assert!(sample_table::<4>(&bytes).is_none());
+    }
+
+    #[test]
     fn stss_keyframe_precheck_skips_mid_gop_and_keeps_idr() {
         let bytes = synthetic_mp4(Some(&[1, 61, 121]), false);
         let check = |frame| {
@@ -1881,7 +1903,7 @@ mod tests {
     fn the_sample_shown_is_found_without_visiting_each() {
         let asked = std::cell::Cell::new(0);
         let count = 1 << 24;
-        let shown = last_sample_until(&[(count, 3), (count, 1)], |t| {
+        let shown = last_sample_until([(count, 3), (count, 1)], |t| {
             asked.set(asked.get() + 1);
             Some(t > 3 * u64::from(count) + 1000)
         });
@@ -1897,11 +1919,11 @@ mod tests {
                     time += u64::from(delta);
                 }
             }
-            let found = last_sample_until(&runs, |t| Some(t > until));
+            let found = last_sample_until(runs, |t| Some(t > until));
             assert_eq!(found, Some(walked), "until {until}");
         }
-        assert_eq!(last_sample_until(&runs, |_| Some(true)), None);
-        assert_eq!(last_sample_until(&runs, |t| (t < 5).then_some(false)), None);
+        assert_eq!(last_sample_until(runs, |_| Some(true)), None);
+        assert_eq!(last_sample_until(runs, |t| (t < 5).then_some(false)), None);
     }
 
     #[test]
