@@ -16,6 +16,8 @@ use crate::widgets::icon::glyph;
 /// Windows' Language & region page (Microsoft's "Launch Windows Settings" list,
 /// Time and language > Language).
 const LANGUAGE_SETTINGS: &str = "ms-settings:regionlanguage";
+/// Description under the main Text recognition switch.
+const TEXT_DESCRIPTION: &str = "Read text and QR\u{a0}codes in screenshots and pictures";
 
 /// The language list is requested once. Keep only the subtitle for later renders.
 pub(super) enum Languages {
@@ -30,14 +32,14 @@ impl Languages {
         if list.is_empty() {
             Self::Empty
         } else {
-            Self::Installed(format!("Languages: {}", list.join(", ")).into())
+            Self::Installed(format!("Built-in engine, plus Windows: {}", list.join(", ")).into())
         }
     }
 
     fn subtitle(&self) -> SharedString {
         match self {
-            Self::Unread | Self::Loading => "Looking for installed languages\u{2026}".into(),
-            Self::Empty => "No text recognition languages installed".into(),
+            Self::Unread | Self::Loading => "Looking for Windows languages\u{2026}".into(),
+            Self::Empty => "Built-in engine only. No Windows languages installed".into(),
             Self::Installed(summary) => summary.clone(),
         }
     }
@@ -102,7 +104,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             )
             .icon(glyph::FONT)
             .wrap_description()
-            .description("Use Windows OCR for screenshots"),
+            .description(TEXT_DESCRIPTION),
         )
         // These mean nothing while recognition is off: they fold away.
         .row_if(
@@ -155,22 +157,23 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
 
 #[cfg(test)]
 mod tests {
-    use super::Languages;
+    use super::{Languages, TEXT_DESCRIPTION};
 
     #[test]
     fn languages_summary_handles_loading_empty_and_loaded() {
+        assert!(!TEXT_DESCRIPTION.contains("Windows OCR"));
         assert_eq!(
             Languages::Loading.subtitle(),
-            "Looking for installed languages\u{2026}"
+            "Looking for Windows languages\u{2026}"
         );
         assert_eq!(
             Languages::loaded(&[]).subtitle(),
-            "No text recognition languages installed"
+            "Built-in engine only. No Windows languages installed"
         );
         let langs = vec!["en-GB".to_owned(), "it-IT".to_owned()];
         assert_eq!(
             Languages::loaded(&langs).subtitle(),
-            "Languages: en-GB, it-IT"
+            "Built-in engine, plus Windows: en-GB, it-IT"
         );
     }
 }

@@ -13,6 +13,12 @@ fn number(input: &mut impl Read) -> io::Result<u32> {
     Ok(u32::from_le_bytes(bytes))
 }
 
+fn request_id(input: &mut impl Read) -> io::Result<u64> {
+    let mut bytes = [0; 8];
+    input.read_exact(&mut bytes)?;
+    Ok(u64::from_le_bytes(bytes))
+}
+
 fn check(valid: bool) -> io::Result<()> {
     if valid {
         Ok(())
@@ -21,7 +27,8 @@ fn check(valid: bool) -> io::Result<()> {
     }
 }
 
-pub(super) fn receive_picture(input: &mut impl Read) -> io::Result<Bitmap> {
+pub(super) fn receive_picture(input: &mut impl Read) -> io::Result<(u64, Bitmap)> {
+    let id = request_id(input)?;
     let size = Size {
         w: number(input)?,
         h: number(input)?,
@@ -29,17 +36,19 @@ pub(super) fn receive_picture(input: &mut impl Read) -> io::Result<Bitmap> {
     check(eligible(size))?;
     let mut b = Bitmap::new(size);
     input.read_exact(&mut b.bgra)?;
-    Ok(b)
+    Ok((id, b))
 }
 
-pub(super) fn send_picture(out: &mut impl Write, b: &Bitmap) -> io::Result<()> {
+pub(super) fn send_picture(out: &mut impl Write, id: u64, b: &Bitmap) -> io::Result<()> {
+    out.write_all(&id.to_le_bytes())?;
     let dimensions = [b.size.w.to_le_bytes(), b.size.h.to_le_bytes()];
     out.write_all(dimensions.as_flattened())?;
     out.write_all(&b.bgra)?;
     out.flush()
 }
 
-pub(super) fn send_words(out: &mut impl Write, found: &Recognised) -> io::Result<()> {
+pub(super) fn send_words(out: &mut impl Write, id: u64, found: &Recognised) -> io::Result<()> {
+    out.write_all(&id.to_le_bytes())?;
     out.write_all(&(found.lines.len() as u32).to_le_bytes())?;
     for l in &found.lines {
         out.write_all(&(l.words.len() as u32).to_le_bytes())?;
@@ -55,7 +64,12 @@ pub(super) fn send_words(out: &mut impl Write, found: &Recognised) -> io::Result
     out.flush()
 }
 
-pub(super) fn receive_words(input: &mut impl Read, size: Size) -> io::Result<Recognised> {
+pub(super) fn receive_words(
+    input: &mut impl Read,
+    expected_id: u64,
+    size: Size,
+) -> io::Result<Recognised> {
+    check(request_id(input)? == expected_id)?;
     let n = number(input)? as usize;
     check(n <= MAX_LINES)?;
     // At most one four-byte Unicode scalar per step, 32768 reader pixels
@@ -114,14 +128,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_picture_still_starts_with_two_little_endian_dimensions() {
+    fn a_picture_starts_with_request_id_and_two_little_endian_dimensions() {
         let mut picture = Bitmap::new(Size { w: 257, h: 9 });
         picture.bgra[0] = 13;
         let mut bytes = Vec::new();
-        send_picture(&mut bytes, &picture).unwrap();
-        assert_eq!(&bytes[..8], &[1, 1, 0, 0, 9, 0, 0, 0]);
-        assert_eq!(&bytes[8..], picture.bgra);
-        assert_eq!(receive_picture(&mut bytes.as_slice()).unwrap(), picture);
+        send_picture(&mut bytes, 42, &picture).unwrap();
+        assert_eq!(&bytes[..8], &42u64.to_le_bytes());
+        assert_eq!(&bytes[8..16], &[1, 1, 0, 0, 9, 0, 0, 0]);
+        assert_eq!(&bytes[16..], picture.bgra);
+        assert_eq!(
+            receive_picture(&mut bytes.as_slice()).unwrap(),
+            (42, picture)
+        );
     }
 
     #[test]
@@ -143,8 +161,11 @@ mod tests {
             lines: vec![Line { words }],
         };
         let mut bytes = Vec::new();
-        send_words(&mut bytes, &reply).unwrap();
-        assert_eq!(receive_words(&mut bytes.as_slice(), size).unwrap(), reply);
+        send_words(&mut bytes, 7, &reply).unwrap();
+        assert_eq!(
+            receive_words(&mut bytes.as_slice(), 7, size).unwrap(),
+            reply
+        );
     }
 
     #[test]
@@ -168,18 +189,50 @@ mod tests {
                     }],
                 };
                 let mut out = Vec::new();
-                send_words(&mut out, &expected).unwrap();
-                assert_eq!(receive_words(&mut out.as_slice(), size).unwrap(), expected);
+                send_words(&mut out, 3, &expected).unwrap();
+                assert_eq!(
+                    receive_words(&mut out.as_slice(), 3, size).unwrap(),
+                    expected
+                );
                 for len in 0..out.len() {
-                    assert!(receive_words(&mut &out[..len], size).is_err());
+                    assert!(receive_words(&mut &out[..len], 3, size).is_err());
                 }
-                for at in (0..=28).step_by(4) {
+                for at in (0..=36).step_by(4) {
                     let mut malformed = out.clone();
                     malformed[at..at + 4].fill(0xff);
-                    assert!(receive_words(&mut malformed.as_slice(), size).is_err());
+                    assert!(receive_words(&mut malformed.as_slice(), 3, size).is_err());
                 }
             }
         }
-        assert!(receive_picture(&mut &[255; 8][..]).is_err());
+        assert!(receive_picture(&mut &[255; 16][..]).is_err());
+    }
+
+    #[test]
+    fn a_late_reply_cannot_be_read_as_the_next_picture() {
+        let size = Size { w: 100, h: 40 };
+        let one = Recognised {
+            lines: vec![Line {
+                words: vec![Word {
+                    text: "stale".into(),
+                    rect: RectF {
+                        left: 1.,
+                        top: 1.,
+                        right: 30.,
+                        bottom: 12.,
+                    },
+                    height: None,
+                }],
+            }],
+        };
+        let mut bytes = Vec::new();
+        // Worker sends two replies tagged for request 1; request 2 must reject the leftover one.
+        send_words(&mut bytes, 1, &one).unwrap();
+        send_words(&mut bytes, 1, &one).unwrap();
+        let mut stream = bytes.as_slice();
+        assert_eq!(receive_words(&mut stream, 1, size).unwrap(), one);
+        assert!(
+            receive_words(&mut stream, 2, size).is_err(),
+            "a late or extra reply for an earlier request ID must be rejected"
+        );
     }
 }
