@@ -144,6 +144,7 @@ pub use tray_menu::{
 };
 
 use snip_geometry::{Mode, Point, Rect, Size};
+use std::sync::Arc;
 
 /// What a control or menu item does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -468,6 +469,29 @@ pub struct Bar {
     pub menu_aside: Option<Menu>,
     /// The ink colour shown under a pen or highlighter button, `[b, g, r, a]`.
     pub ink: Vec<(ControlId, [u8; 4])>,
+    /// The keys that open its tools from anywhere ([`Bar::with_tool_keys`]).
+    pub tool_keys: Option<Arc<ToolKeys>>,
+}
+
+/// The keys that open the capture bar's tools from anywhere, as the settings have them, one
+/// keycap each ("Win", "Shift", "T"); empty for a tool without one.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct ToolKeys {
+    /// The Text extractor's.
+    pub text_extractor: Vec<String>,
+    /// The colour picker's.
+    pub color_picker: Vec<String>,
+}
+
+impl ToolKeys {
+    /// The keys of tool `id`; none for any other control.
+    pub fn of(&self, id: ControlId) -> &[String] {
+        match id {
+            ControlId::ToolTextExtractor => &self.text_extractor,
+            ControlId::ToolColorPicker => &self.color_picker,
+            _ => &[],
+        }
+    }
 }
 
 // Appearing keeps the last frame for a fade-out. Reuse its buffers when a button
@@ -479,6 +503,7 @@ impl Clone for Bar {
             menu: self.menu.clone(),
             menu_aside: self.menu_aside.clone(),
             ink: self.ink.clone(),
+            tool_keys: self.tool_keys.clone(),
             ..*self
         }
     }
@@ -491,10 +516,18 @@ impl Clone for Bar {
         self.menu.clone_from(&source.menu);
         self.menu_aside.clone_from(&source.menu_aside);
         self.ink.clone_from(&source.ink);
+        self.tool_keys.clone_from(&source.tool_keys);
     }
 }
 
 impl Bar {
+    /// The keys that open its tool `id` from anywhere, as its tooltip has them ("Win +
+    /// Shift + T"); `None` without any.
+    pub fn tool_shortcut(&self, id: ControlId) -> Option<String> {
+        let keys = self.tool_keys.as_ref()?.of(id);
+        (!keys.is_empty()).then(|| keys.join(" + "))
+    }
+
     /// A copy moved by `dx`, `dy`, menu included.
     pub fn translate(&self, dx: i32, dy: i32) -> Bar {
         let mut b = self.clone();

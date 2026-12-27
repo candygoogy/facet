@@ -194,6 +194,7 @@ pub(crate) fn menu_at(
         open: false,
         highlight: None,
         button,
+        tool_keys: None,
     }
 }
 

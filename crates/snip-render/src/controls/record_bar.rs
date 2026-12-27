@@ -544,6 +544,7 @@ fn recording_row(
         menu: Menu::none(),
         menu_aside: None,
         ink: Vec::new(),
+        tool_keys: None,
     };
     bar.translate(at.x - rect.left, at.y - rect.top)
 }

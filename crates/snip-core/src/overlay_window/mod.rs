@@ -26,8 +26,8 @@ use snip_render::{
     ControlId, ControlState, CopiedCheck, DIM_DARK_CENTER, FlyoutLooks, Footprint, Image, Layers,
     LensMotion, LensZoom, MarkupView, MenuKey, Motion, OverlayView, Presence, RecordAction,
     Renderer, START_OVER_AGAIN_HINT, START_OVER_HINT, SelectionAnimations, SnapGuides, TIP, Target,
-    Tooltip, capture_bar, color_picker_bar_for, dim_for_theme, extractor_bar, prepare_flyout,
-    prepare_overlay_with, prepare_picker_overlay, warm_up,
+    ToolKeys, Tooltip, capture_bar, color_picker_bar_for, dim_for_theme, extractor_bar,
+    prepare_flyout, prepare_overlay_with, prepare_picker_overlay, warm_up,
 };
 use snip_settings::{MagnifierMode, PickerCopyFormat, RectangleZones, ZonesLight};
 use snip_text::QR_TEXT_COPIED;
@@ -3070,6 +3070,8 @@ struct State {
     /// `extractor_remove_line_breaks`), used when Text extractor is opened from the capture
     /// bar.
     extractor_options: ExtractorOptions,
+    /// The keys the capture bar shows with its tools ([`Overlay::set_tool_keys`]).
+    tool_keys: Arc<ToolKeys>,
     /// A Text extractor switch changed on its bar since Core last asked: both as they are
     /// now, for Core to write to the settings.
     extractor_changed: Option<ExtractorOptions>,
@@ -3308,6 +3310,7 @@ impl Overlay {
                 auto_copy: false,
                 remove_line_breaks: true,
             },
+            tool_keys: Arc::default(),
             extractor_changed: None,
             record_sound: (true, false),
             record_sound_changed: None,
@@ -4072,6 +4075,15 @@ impl Overlay {
     /// bar.
     pub fn set_extractor_options(&mut self, options: ExtractorOptions) {
         self.state.borrow_mut().extractor_options = options;
+    }
+
+    /// The keys that open the capture bar's tools from anywhere, from the settings
+    /// (`[shortcuts]`): the next capture's bar shows them.
+    pub fn set_tool_keys(&mut self, keys: ToolKeys) {
+        let mut s = self.state.borrow_mut();
+        if *s.tool_keys != keys {
+            s.tool_keys = Arc::new(keys);
+        }
     }
 
     /// A recognition's result, delivered through the sink of [`Overlay::set_text`]: kept
@@ -4952,7 +4964,8 @@ impl State {
                 self.video_available && !self.unified_overlay,
                 video,
                 self.text.enabled(),
-            ),
+            )
+            .with_tool_keys(&self.tool_keys, &monitor),
         };
         let reach = dip_to_px(HANDLE_REACH_DIP, monitor.scale_percent);
         let look = *self.system_look.get_or_insert_with(SystemLook::query);

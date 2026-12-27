@@ -1174,13 +1174,15 @@ pub struct MenuKeys {
     pub record: Vec<String>,
     /// Text extractor's.
     pub text: Vec<String>,
+    /// The colour picker's.
+    pub color_picker: Vec<String>,
     /// Pin from clipboard's, while its key is set and taken.
     pub pin_clipboard: Vec<String>,
 }
 
 impl Shortcuts {
-    /// The keys menus show for New screenshot, New recording, Text extractor and Pin from
-    /// clipboard.
+    /// The keys menus show for New screenshot, New recording, Text extractor, the colour
+    /// picker and Pin from clipboard.
     pub fn menu_keys(&self) -> MenuKeys {
         let parts = |k: Shortcut| {
             let mut out = Vec::with_capacity(5);
@@ -1215,6 +1217,11 @@ impl Shortcuts {
             } else {
                 Vec::new()
             },
+            color_picker: if self.take_picker_key {
+                parts(self.color_picker)
+            } else {
+                Vec::new()
+            },
             pin_clipboard: match self.pin_clipboard {
                 Some(k) if self.take_pin_clipboard_key => parts(k),
                 _ => Vec::new(),
@@ -1227,6 +1234,14 @@ impl Shortcuts {
 mod tests {
     use super::*;
     use crate::Shortcut;
+
+    #[test]
+    fn the_colour_pickers_menu_keys_are_there_while_its_key_is_taken() {
+        let mut keys = Shortcuts::default();
+        assert_eq!(keys.menu_keys().color_picker, ["Win", "Shift", "C"]);
+        keys.take_picker_key = false;
+        assert!(keys.menu_keys().color_picker.is_empty());
+    }
 
     #[test]
     fn defaults_match_spec() {

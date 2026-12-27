@@ -837,6 +837,7 @@ pub(crate) fn paint_bar_moving(
     Painting {
         bar,
         t: theme(dark),
+        dark,
         accent: crate::contrast::accent(accent),
         focus,
         motion,
@@ -865,6 +866,7 @@ pub fn paint_command_row(
     Painting {
         bar,
         t: theme(dark),
+        dark,
         accent: crate::contrast::accent(accent),
         focus,
         motion,
@@ -908,6 +910,7 @@ impl<'a> Insides<'a> {
         Painting {
             bar,
             t: theme(self.dark),
+            dark: self.dark,
             accent: crate::contrast::accent(self.accent),
             focus: self.focus,
             motion: self.motion,
@@ -1025,6 +1028,7 @@ fn paint_morph_panel(
     let painter = Painting {
         bar: to,
         t: theme(dark),
+        dark,
         accent: crate::contrast::accent(accent),
         focus: None,
         motion: &Motion::SETTLED,
@@ -1197,6 +1201,7 @@ pub(crate) fn paint_strip_morph(
 struct Painting<'v> {
     bar: &'v Bar,
     t: &'v Theme,
+    dark: bool,
     accent: [u8; 4],
     focus: Option<ControlId>,
     motion: &'v Motion,
@@ -1925,6 +1930,10 @@ impl Painting<'_> {
                 ..r
             };
             p.text(item.tooltip, label, &label_style, color);
+            let keys = menu.tool_keys.as_ref().map_or(&[][..], |k| k.of(item.id));
+            if !keys.is_empty() {
+                paint_keycaps(p, keys, r, self.dark, self.bar.scale_percent);
+            }
         }
     }
 }
@@ -2370,6 +2379,7 @@ fn accessibility_picker_uses_highlight_text_for_the_value_and_format() {
         Painting {
             bar: &bar,
             t: &contrast_theme(palette),
+            dark: false,
             accent: palette.highlight,
             focus: None,
             motion: &Motion::SETTLED,

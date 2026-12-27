@@ -1,10 +1,12 @@
 //! The mode menu, the bar's input handling and text context menus.
 
+use std::sync::Arc;
+
 use snip_draw::default_style;
 use snip_geometry::{Mode, Point, Rect};
 
 use super::flyout::{Flyout, FlyoutKind, flyout};
-use super::{Bar, Control, ControlId, ControlState};
+use super::{Bar, Control, ControlId, ControlState, ToolKeys};
 
 /// Commands for editable captions, distinct from recognised text actions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -107,12 +109,16 @@ pub struct Menu {
     pub highlight: Option<ControlId>,
     /// The drop-down button that opens it.
     pub button: ControlId,
+    /// The keys its tools' rows show. Its bar's, kept here too: a menu fades out over the
+    /// bar that takes its place.
+    pub tool_keys: Option<Arc<ToolKeys>>,
 }
 
 impl Clone for Menu {
     fn clone(&self) -> Self {
         Self {
             items: self.items.clone(),
+            tool_keys: self.tool_keys.clone(),
             ..*self
         }
     }
@@ -123,6 +129,7 @@ impl Clone for Menu {
         self.open = source.open;
         self.highlight = source.highlight;
         self.button = source.button;
+        self.tool_keys.clone_from(&source.tool_keys);
     }
 }
 
@@ -135,6 +142,7 @@ impl Menu {
             open: false,
             highlight: None,
             button: ControlId::ModeMenu,
+            tool_keys: None,
         }
     }
 }

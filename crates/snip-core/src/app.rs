@@ -45,7 +45,7 @@ use snip_output::{Kind, LocalTime, SaveOutcome, file_name};
 use snip_render::window::transient::{HostSlot, primary_work_area};
 use snip_render::window::{ShowSteps, StagedToast, Toast};
 use snip_render::{
-    Flattening, PreviewAction, PreviewNote, Renderer, ToastSays, TrayItem, flatten,
+    Flattening, PreviewAction, PreviewNote, Renderer, ToastSays, ToolKeys, TrayItem, flatten,
     start_flatten_parts,
 };
 use snip_settings::{
@@ -5768,6 +5768,16 @@ impl App {
         overlay.set_extractor_options(ExtractorOptions {
             auto_copy: t.extractor_auto_copy,
             remove_line_breaks: t.extractor_remove_line_breaks,
+        });
+        // Paused, none of them opens anything.
+        overlay.set_tool_keys(if self.paused {
+            ToolKeys::default()
+        } else {
+            let keys = self.settings.shortcuts.menu_keys();
+            ToolKeys {
+                text_extractor: keys.text,
+                color_picker: keys.color_picker,
+            }
         });
         overlay.set_tool_memory(&self.tools);
         overlay.set_full_screen_app(overlay_quiet_game_recording(

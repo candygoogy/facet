@@ -150,7 +150,8 @@ impl State {
                 available,
                 video,
                 self.text.enabled(),
-            );
+            )
+            .with_tool_keys(&self.tool_keys, &monitor);
             s.bar.hover(s.last_pointer);
         }
         if video {

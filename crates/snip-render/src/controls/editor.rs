@@ -249,6 +249,7 @@ pub fn command_row(bar: &Bar, width: i32) -> Bar {
         menu: bar.menu.clone(),
         menu_aside: bar.menu_aside.clone(),
         ink: bar.ink.clone(),
+        tool_keys: None,
     }
 }
 

@@ -5,11 +5,14 @@
 //! <https://learn.microsoft.com/en-us/windows/apps/design/iconography/segoe-fluent-icons-font>.
 //! Segoe MDL2 Assets, the fallback, has the same code points.
 
+use std::sync::Arc;
+
+use snip_geometry::design::menu::COMMAND_WIDTH;
 use snip_geometry::{Mode, Monitor, Rect, dip_to_px};
 
 use super::layout::{BUTTON_DIP, Group, MENU_WIDTH_DIP, menu, menu_at, place_toolbar, row};
 use super::magnifier::ColorFormat;
-use super::{Bar, CaptionCommand, Control, ControlId, ControlState, Menu, TextMenuItem};
+use super::{Bar, CaptionCommand, Control, ControlId, ControlState, Menu, TextMenuItem, ToolKeys};
 
 /// Space between the top of the monitor and the bar, in DIPs.
 // TODO(F7 observe): "Bar position, look and animation": the default.
@@ -388,7 +391,7 @@ pub fn capture_bar(
     let more_menu = controls
         .iter()
         .find(|c| c.id == ControlId::MoreTools)
-        .map(|button| more_tools_menu(button.rect, rect, b, scale));
+        .map(|button| more_tools_menu(button.rect, rect, b, scale, None));
     let mut bar = Bar {
         rect,
         menu: menu(items, rect, scale),
@@ -397,26 +400,64 @@ pub fn capture_bar(
         scale_percent: scale,
         mode,
         ink: Vec::new(),
+        tool_keys: None,
     };
     bar.set_mode(mode);
     bar
 }
 
-/// The More tools menu: "Colour picker", centred under its `button`, inside `bounds`. Pinning tools
-/// to the bar, the pin limit and the "New" badge are left out.
-fn more_tools_menu(button: Rect, bar: Rect, bounds: Rect, scale: u32) -> Menu {
-    let width = dip_to_px(MENU_WIDTH_DIP, scale);
+impl Bar {
+    /// This capture bar, just laid out on `monitor`, showing `keys` with its tools: the Text
+    /// extractor's in its tooltip, the colour picker's in the More tools menu.
+    #[must_use]
+    pub fn with_tool_keys(mut self, keys: &Arc<ToolKeys>, monitor: &Monitor) -> Bar {
+        if let Some(aside) = &mut self.menu_aside
+            && let Some(button) = self.controls.iter().find(|c| c.id == aside.button)
+        {
+            *aside = more_tools_menu(
+                button.rect,
+                self.rect,
+                monitor.bounds,
+                self.scale_percent,
+                Some(keys),
+            );
+        }
+        self.tool_keys = Some(Arc::clone(keys));
+        self
+    }
+}
+
+/// The More tools menu: "Colour picker" with its key, centred under its `button`, inside
+/// `bounds`. Pinning tools to the bar, the pin limit and the "New" badge are left out.
+fn more_tools_menu(
+    button: Rect,
+    bar: Rect,
+    bounds: Rect,
+    scale: u32,
+    keys: Option<&Arc<ToolKeys>>,
+) -> Menu {
+    // The width of the other menus with such keys: a key the user set may be long.
+    let width_dip = if keys.is_some_and(|k| !k.color_picker.is_empty()) {
+        COMMAND_WIDTH
+    } else {
+        MENU_WIDTH_DIP
+    };
+    let width = dip_to_px(width_dip, scale);
     let left = ((button.left + button.right) / 2 - width / 2)
         .min(bounds.right - width)
         .max(bounds.left);
-    menu_at(
+    let menu = menu_at(
         vec![control(ControlId::ToolColorPicker, ControlState::Normal)],
         ControlId::MoreTools,
         left,
         bar.bottom,
-        MENU_WIDTH_DIP,
+        width_dip,
         scale,
-    )
+    );
+    Menu {
+        tool_keys: keys.cloned(),
+        ..menu
+    }
 }
 
 /// The Text extractor's capture bar where the capture bar is on `monitor`: Back (only
@@ -481,6 +522,7 @@ pub fn extractor_bar(
         scale_percent: scale,
         mode: Mode::Rectangle,
         ink: Vec::new(),
+        tool_keys: None,
     }
 }
 
@@ -588,6 +630,7 @@ pub fn color_picker_bar_for(
         scale_percent: scale,
         mode: Mode::Rectangle,
         ink: vec![(value_id, color)],
+        tool_keys: None,
     }
 }
 
@@ -631,6 +674,7 @@ pub fn selection_strip(monitor: &Monitor, selection: Rect) -> Bar {
         menu: Menu::none(),
         menu_aside: None,
         ink: Vec::new(),
+        tool_keys: None,
     };
     bar.translate(at.x - rect.left, at.y - rect.top)
 }

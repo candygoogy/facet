@@ -576,11 +576,21 @@ fn paint_hint_body(
 }
 
 /// The tooltip of `hovered` on `bar`, centred 6 DIPs below it (above it when it does not
-/// fit below), kept inside `bounds`, as wide as its measured text and WinUI's padding.
+/// fit below), kept inside `bounds`, as wide as its measured text and WinUI's padding. A tool
+/// that opens from anywhere has its key after its name ([`Bar::with_tool_keys`]).
 /// `None` for a control without text.
 pub fn tooltip_for(bar: &Bar, hovered: ControlId, bounds: Rect) -> Option<Tooltip> {
     let c = bar.controls.iter().find(|c| c.id == hovered)?;
-    tooltip_below(c, bar.scale_percent, bounds)
+    match bar.tool_shortcut(hovered) {
+        Some(keys) => Some(control_tip(
+            format!("{} ({keys})", c.tooltip).into(),
+            c.rect,
+            true,
+            bar.scale_percent,
+            bounds,
+        )),
+        None => tooltip_below(c, bar.scale_percent, bounds),
+    }
 }
 
 /// The tooltip of control `c` at `scale` percent, placed as [`tooltip_for`] places a bar

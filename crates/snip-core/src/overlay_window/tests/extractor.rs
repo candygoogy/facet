@@ -447,6 +447,38 @@ fn snip_with_text(mode: Mode, quick_markup: bool, options: ExtractorOptions) -> 
     overlay
 }
 
+#[test]
+fn the_capture_bars_text_extractor_button_shows_the_key_that_opens_it() {
+    let options = ExtractorOptions {
+        auto_copy: false,
+        remove_line_breaks: true,
+    };
+    let mut overlay = snip_with_text(Mode::Rectangle, true, options);
+    let tip = |overlay: &mut Overlay| {
+        let p = bar_point(overlay, ControlId::ToolTextExtractor);
+        overlay.state.borrow_mut().on_move(p, false);
+        overlay.state.borrow_mut().show_tip();
+        let state = overlay.state.borrow();
+        let shown = state.session.as_ref().unwrap().tip.shown.as_ref();
+        shown.map(|t| t.text.to_string())
+    };
+    assert_eq!(tip(&mut overlay).as_deref(), Some("Text extractor"));
+    overlay.cancel(CloseReason::DisplayChanged);
+    settle_frames(&mut overlay);
+    overlay.set_tool_keys(snip_render::ToolKeys {
+        text_extractor: vec!["Ctrl".into(), "Alt".into(), "T".into()],
+        color_picker: Vec::new(),
+    });
+    let layout = overlay.state.borrow().layout.clone();
+    show_grey(&mut overlay, &layout, Mode::Rectangle, true);
+    settle_frames(&mut overlay);
+    assert_eq!(
+        tip(&mut overlay).as_deref(),
+        Some("Text extractor (Ctrl + Alt + T)")
+    );
+    settle_frames(&mut overlay);
+}
+
 fn bar_ids(overlay: &Overlay) -> Vec<ControlId> {
     let state = overlay.state.borrow();
     let bar = &state.session.as_ref().unwrap().bar;

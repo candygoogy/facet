@@ -237,6 +237,7 @@ fn build(
         menu: Menu::none(),
         menu_aside: None,
         ink: Vec::new(),
+        tool_keys: None,
     };
     bar.translate(-rect.left, -rect.top)
 }

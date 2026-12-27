@@ -175,8 +175,9 @@ pub(crate) struct Element {
     pub parent: Option<usize>,
     pub name: Cow<'static, str>,
     pub help: Option<&'static str>,
-    /// Its shortcut, from the tooltip's brackets ("Ctrl + C").
-    pub accelerator: Option<&'static str>,
+    /// Its shortcut, from the tooltip's brackets ("Ctrl + C") or the bar's
+    /// [`Bar::tool_shortcut`].
+    pub accelerator: Option<Cow<'static, str>>,
     /// Its access key, as Windows writes a key tip sequence ("Alt, E, R").
     pub access_key: Option<&'static str>,
     pub role: Role,
@@ -407,7 +408,9 @@ fn element(c: &Control, group: Group, parent: usize, video: bool, bar: &Bar) -> 
         name,
         // `LiveAnnotationButton/AutomationProperties/Hint`.
         help: (c.id == ControlId::QuickMarkup).then_some("Use shortcut"),
-        accelerator,
+        accelerator: accelerator
+            .map(Cow::Borrowed)
+            .or_else(|| bar.tool_shortcut(c.id).map(Cow::Owned)),
         access_key: (group != Group::Menu && bar.menu.button != ControlId::ColorFormat)
             .then(|| access_keys(c.id).and_then(access_key_text))
             .flatten(),
@@ -970,7 +973,11 @@ impl IRawElementProviderSimple_Impl for Node_Impl {
                 UIA_ControlTypePropertyId => variant_i4(e.role.control_type().0),
                 UIA_NamePropertyId => variant_str(&e.name),
                 UIA_HelpTextPropertyId => e.help.map(variant_str).unwrap_or_default(),
-                UIA_AcceleratorKeyPropertyId => e.accelerator.map(variant_str).unwrap_or_default(),
+                UIA_AcceleratorKeyPropertyId => e
+                    .accelerator
+                    .as_deref()
+                    .map(variant_str)
+                    .unwrap_or_default(),
                 UIA_AccessKeyPropertyId => e.access_key.map(variant_str).unwrap_or_default(),
                 UIA_AutomationIdPropertyId => variant_str(&automation_id(e.key)),
                 UIA_IsEnabledPropertyId => variant_bool(e.enabled),
@@ -1569,7 +1576,7 @@ mod tests {
         assert_eq!(mode.access_key, Some("Alt, A"));
         let quick = get(&t, "Quick mark-up");
         assert_eq!((quick.role, quick.checked), (Role::Toggle, Some(true)));
-        assert_eq!(quick.accelerator, Some("Ctrl + E"));
+        assert_eq!(quick.accelerator.as_deref(), Some("Ctrl + E"));
         assert_eq!(quick.help, Some("Use shortcut"));
         assert_eq!(get(&t, "Screenshot").checked, Some(true));
         assert_eq!(get(&t, "Record").checked, Some(false));
@@ -1581,9 +1588,23 @@ mod tests {
             .find(|c| c.id == ControlId::Close)
             .unwrap();
         assert_eq!((close.role, close.rect), (Role::Button, drawn.rect));
-        assert_eq!(close.accelerator, Some("Esc"));
+        assert_eq!(close.accelerator.as_deref(), Some("Esc"));
         assert_eq!(close.access_key, Some("Alt, X"));
         assert_eq!(t.focus, None);
+    }
+
+    #[test]
+    fn a_tool_that_opens_from_anywhere_says_its_key() {
+        let keys = snip_render::ToolKeys {
+            text_extractor: vec!["Win".into(), "Shift".into(), "T".into()],
+            color_picker: Vec::new(),
+        };
+        let bar = capture_bar(&monitor(), Mode::Rectangle, true, false, false, true)
+            .with_tool_keys(&std::sync::Arc::new(keys), &monitor());
+        let t = tree(&inputs(Some(&bar), None, false));
+        let tool = get(&t, "Text extractor");
+        assert_eq!(tool.accelerator.as_deref(), Some("Win + Shift + T"));
+        assert_eq!(get(&t, "More tools").accelerator, None);
     }
 
     #[test]
@@ -1600,7 +1621,10 @@ mod tests {
                 "Cancel recording",
             ]
         );
-        assert_eq!(get(&t, "Cancel recording").accelerator, Some("Esc"));
+        assert_eq!(
+            get(&t, "Cancel recording").accelerator.as_deref(),
+            Some("Esc")
+        );
     }
 
     #[test]
@@ -1683,9 +1707,12 @@ mod tests {
         assert_eq!(add_text.access_key, Some("Alt, T, A"));
         assert_eq!(get(&t, "Highlighter").checked, Some(false));
         let undo = get(&t, "Undo");
-        assert_eq!((undo.enabled, undo.accelerator), (false, Some("Ctrl + Z")));
+        assert_eq!(
+            (undo.enabled, undo.accelerator.as_deref()),
+            (false, Some("Ctrl + Z"))
+        );
         assert!(get(&t, "Redo").enabled);
-        assert_eq!(get(&t, "Copy").accelerator, Some("Ctrl + C"));
+        assert_eq!(get(&t, "Copy").accelerator.as_deref(), Some("Ctrl + C"));
         assert_eq!(
             t.focus,
             t.find(Key::Control(Group::Toolbar, ControlId::Undo))

@@ -9,8 +9,8 @@ use crate::common::{centre, ids, inside, monitor, on_grey, rect};
 use snip_geometry::{Bitmap, Mode, Point, Rect, Size};
 use snip_render::{
     Backdrop, Backend, Bar, BarResponse, ColorFormat, ControlId, ControlState, MAGNIFIER_CELLS,
-    Magnifier, Renderer, assert_picture, capture_bar, cells_around, color_picker_bar, format_hex,
-    format_rgb, magnifier, paint_bar, paint_magnifier, tooltip_for,
+    Magnifier, Renderer, ToolKeys, assert_picture, capture_bar, cells_around, color_picker_bar,
+    format_hex, format_rgb, magnifier, paint_bar, paint_magnifier, tooltip_for,
 };
 
 fn button(bar: &Bar, id: ControlId) -> Rect {
@@ -226,6 +226,39 @@ fn more_tools_tooltip_and_video() {
     assert!(!video.controls.iter().any(|c| c.id == ControlId::MoreTools));
 }
 
+#[test]
+fn the_tools_show_the_keys_that_open_them_from_anywhere() {
+    let keys = |keys: &[&str]| keys.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
+    let m = monitor(rect(0, 0, 1920, 1080), 100);
+    let big = rect(-5000, -5000, 5000, 5000);
+    let bar = |tools: ToolKeys| {
+        capture_bar(&m, Mode::Rectangle, true, true, false, true)
+            .with_tool_keys(&std::sync::Arc::new(tools), &m)
+    };
+    let tip = |bar: &Bar, id| tooltip_for(bar, id, big).unwrap().text;
+    let menu = |bar: &Bar| {
+        let menu = bar.menu_aside.as_ref().unwrap();
+        (menu.rect.right - menu.rect.left, menu.items[0].tooltip)
+    };
+    let with = bar(ToolKeys {
+        text_extractor: keys(&["Win", "Shift", "T"]),
+        color_picker: keys(&["Win", "Shift", "C"]),
+    });
+    assert_eq!(
+        tip(&with, ControlId::ToolTextExtractor),
+        "Text extractor (Win + Shift + T)"
+    );
+    assert_eq!(tip(&with, ControlId::MoreTools), "More tools");
+    assert_eq!(menu(&with), (292, "Colour picker"));
+    // Without keys (switched off in the settings), as before.
+    let without = bar(ToolKeys::default());
+    assert_eq!(
+        tip(&without, ControlId::ToolTextExtractor),
+        "Text extractor"
+    );
+    assert_eq!(menu(&without), (200, "Colour picker"));
+}
+
 // ---------- the picker's bar ----------
 
 const PICKED: [u8; 4] = [0x66, 0x5d, 0xdc, 0xff];
@@ -316,9 +349,18 @@ fn colour_picker_pictures() {
     // Before a pick: the colour under the pointer, live (secondary ink, Copy disabled).
     let mut live = color_picker_bar(&m, [0; 4], ColorFormat::Hex, false);
     live.ink = vec![(ControlId::HexValue, PICKED)];
+    // With the picker's key: its caps end the row.
+    let keys = std::sync::Arc::new(ToolKeys {
+        color_picker: ["Win", "Shift", "C"].map(String::from).to_vec(),
+        ..ToolKeys::default()
+    });
+    let mut keyed =
+        capture_bar(&m, Mode::Rectangle, false, true, false, false).with_tool_keys(&keys, &m);
+    keyed.click(centre(button(&keyed, ControlId::MoreTools)));
     for (dark, theme) in [(true, "dark"), (false, "light")] {
         for (name, bar, area) in [
             ("more-tools", &more, size),
+            ("more-tools-keys", &keyed, size),
             ("colour-picker-bar", &picker, size),
             ("colour-picker-format", &rgb, wide),
             ("colour-picker-live", &live, size),

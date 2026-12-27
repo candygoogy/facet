@@ -123,6 +123,7 @@ pub(crate) fn plain_bar(rect: Rect, controls: Vec<Control>, scale_percent: u32) 
         menu: Menu::none(),
         menu_aside: None,
         ink: Vec::new(),
+        tool_keys: None,
     }
 }
 
