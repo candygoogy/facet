@@ -1876,7 +1876,23 @@ pub fn sdr_white_level(monitor: isize) -> f32 {
 
 /// Cached SDR white levels per monitor GDI device name, invalidated on display changes
 /// ([`forget_sdr_white_levels`]).
-static SDR_WHITE_CACHE: Mutex<Vec<([u16; 32], f32)>> = Mutex::new(Vec::new());
+static SDR_WHITE_CACHE: Mutex<WhiteLevels> = Mutex::new(WhiteLevels {
+    generation: 0,
+    entries: Vec::new(),
+});
+
+#[derive(Default)]
+struct WhiteLevels {
+    generation: u64,
+    entries: Vec<([u16; 32], f32)>,
+}
+
+impl WhiteLevels {
+    fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.entries.clear();
+    }
+}
 
 /// Clears cached SDR white levels when the display layout or settings change.
 pub(crate) fn forget_sdr_white_levels() {
@@ -1927,25 +1943,38 @@ pub fn release_staging_of(device: &ID3D11Device) {
 /// The monitor's SDR white level in nits ("SDR content brightness"), or 80 when it cannot be
 /// read. Cached per monitor device name until [`forget_sdr_white_levels`].
 fn sdr_white_nits(screen: &Screen) -> f32 {
-    {
-        let cache = SDR_WHITE_CACHE
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(&(_, nits)) = cache.iter().find(|(dev, _)| same_name(dev, &screen.device)) {
+    cached_white_nits(&SDR_WHITE_CACHE, &screen.device, || {
+        query_sdr_white_nits(screen)
+    })
+}
+
+fn cached_white_nits(
+    levels: &Mutex<WhiteLevels>,
+    device: &[u16; 32],
+    query: impl FnOnce() -> f32,
+) -> f32 {
+    let generation = {
+        let cache = levels.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(&(_, nits)) = cache.entries.iter().find(|(dev, _)| same_name(dev, device)) {
             return nits;
         }
+        cache.generation
+    };
+    // A worker can be querying the old layout while Core forgets it. Keep the system
+    // calls outside the lock, and never cache that answer for the new display.
+    let nits = query();
+    let mut cache = levels.lock().unwrap_or_else(PoisonError::into_inner);
+    if generation != cache.generation {
+        return nits;
     }
-    let nits = query_sdr_white_nits(screen);
-    let mut cache = SDR_WHITE_CACHE
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
     if let Some(entry) = cache
+        .entries
         .iter_mut()
-        .find(|(dev, _)| same_name(dev, &screen.device))
+        .find(|(dev, _)| same_name(dev, device))
     {
         entry.1 = nits;
     } else {
-        cache.push((screen.device, nits));
+        cache.entries.push((*device, nits));
     }
     nits
 }
@@ -2585,6 +2614,24 @@ mod tests {
         assert_eq!(desktop(D, &[S], true), TryNextSync);
         assert_eq!(desktop(D, &[], true), TryNextSync);
         assert_eq!(desktop(G, &[S], true), TryNextSync);
+    }
+
+    #[test]
+    fn a_late_hdr_query_cannot_restore_the_previous_displays_white_level() {
+        let levels = Mutex::new(WhiteLevels::default());
+        let device = [1; 32];
+        let old = cached_white_nits(&levels, &device, || {
+            // A display change and the new capture both happen while the clean
+            // worker is still querying the old monitor under the same name.
+            levels.lock().unwrap().clear();
+            assert_eq!(cached_white_nits(&levels, &device, || 160.0), 160.0);
+            240.0
+        });
+        assert_eq!(old, 240.0);
+        assert_eq!(
+            cached_white_nits(&levels, &device, || unreachable!()),
+            160.0
+        );
     }
 
     #[test]
