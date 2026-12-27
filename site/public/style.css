@@ -365,7 +365,7 @@ dialog video {box-shadow:none;background:transparent}
 .reading small,.axis,.note {font-size:clamp(12px,.9vw,16px);letter-spacing:0;color:var(--sub);font-weight:550}
 .reading strong {margin-left:auto;font-size:clamp(25px,2.22vw,40px);font-weight:680;letter-spacing:-.03em;font-variant-numeric:tabular-nums}
 .reading:first-of-type strong {color:var(--blue)}
-.track {height:10px;background:color-mix(in srgb,var(--ink) 10%,transparent);margin:14px 0 clamp(24px,2.5vw,40px);border-radius:2px}
+.track {height:10px;overflow:clip;background:color-mix(in srgb,var(--ink) 10%,transparent);margin:14px 0 clamp(24px,2.5vw,40px);border-radius:2px}
 .track i {display:block;height:100%;transform-origin:left;background:var(--ink);border-radius:2px;transition:transform .38s var(--ease)}
 .reading:first-of-type+.track i {background:var(--blue)}
 .track:has(+.axis) {margin-bottom:13px}
@@ -373,6 +373,13 @@ dialog video {box-shadow:none;background:transparent}
 .axis span {flex:1;text-align:center}
 .axis span:first-child,.axis span:last-child {flex:.5;text-align:start}
 .axis span:last-child {text-align:end}
+@media (forced-colors:active) {
+  .metric [aria-pressed=true] {forced-color-adjust:none;background:Highlight;color:HighlightText}
+  .settings input {appearance:auto;width:18px;height:18px}
+  .settings input::before {display:none}
+  .track,.axis {forced-color-adjust:none;--ink:CanvasText;--blue:Highlight;--line:GrayText;color:CanvasText}
+  .track {background:Canvas;outline:1px solid GrayText}
+}
 .note {display:block;margin-top:28px;max-width:48em}
 #faq {overflow-anchor:none;padding-block-end:max(24px,calc(var(--block-space) - var(--answer,0px)))}
 .answers {max-width:960px}
@@ -397,7 +404,7 @@ details a {text-decoration:underline;text-underline-offset:.2em;color:var(--ink)
   details::details-content {height:0;opacity:0;overflow:clip;transition:height .38s var(--ease),opacity .28s,content-visibility .38s allow-discrete}
   details[open]::details-content {height:auto;opacity:1}
 }
-#get {align-items:center;grid-template-columns:48fr 44fr}
+.download {align-items:center;grid-template-columns:48fr 44fr}
 #get h2 {font-size:clamp(52px,5.3vw,94px)}
 #get .links {flex-wrap:wrap}
 .key {width:106%;justify-self:center}
@@ -410,7 +417,7 @@ details a {text-decoration:underline;text-underline-offset:.2em;color:var(--ink)
 @media (max-width:900px) {
   .block,#features {--block-space:clamp(44px,9vw,68px);padding-block:var(--block-space)}
   .block h2,#features-title,#get h2 {font-size:clamp(29px,8vw,46px);line-height:1.12;letter-spacing:-.034em}
-  .split,.showcase,#get {grid-template-columns:1fr;gap:36px}
+  .split,.showcase {grid-template-columns:1fr;gap:36px}
 
   .intro p {max-width:34em}
   .showcase {gap:16px}
@@ -431,7 +438,7 @@ details a {text-decoration:underline;text-underline-offset:.2em;color:var(--ink)
 
 }
 @media (max-width:600px) {
-  .split,#get {gap:24px}
+  .split {gap:24px}
   #features-title {margin-bottom:12px}
   .choices button {font-size:clamp(12px,3.55vw,15px);line-height:1.25;min-height:46px;padding:12px 0}
   .choices button svg {display:none}
@@ -471,7 +478,7 @@ footer .brand {margin-right:1.3vw;font-size:22px}
 }
 [data-theme=dark] .visual.still-map img {mask-image:none}
 .stage .version[href="#speed"] {font-size:clamp(14px,1vw,17px);color:var(--ink);font-weight:650;margin-top:22px}
-#get {min-height:min(760px,calc(100svh - var(--header) - 108px))}
+#get {display:flex;align-items:center;min-height:min(760px,calc(100svh - var(--header) - 108px))}
 #speed .source,.method .source {gap:.6em}
 .method {max-width:850px;padding-block:calc(var(--header) + clamp(48px,6vw,120px)) clamp(80px,8vw,140px)}
 .method .source {display:inline-flex;font-size:15px}
@@ -630,7 +637,6 @@ footer .brand {margin-right:1.3vw;font-size:22px}
 .select-all span {grid-area:1/1}
 .select-all span[aria-hidden=true] {visibility:hidden}
 .select-all:hover {text-decoration:underline;text-underline-offset:.22em}
-#text {padding-bottom:0}
 @media (width <= 900px) {
   .about p {max-width:34em;margin-top:14px;font-size:1rem}
   .inspect {margin-top:8px}

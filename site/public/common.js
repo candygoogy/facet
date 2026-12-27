@@ -113,6 +113,9 @@ if (sections.length) {
   function measureSections() {
     const threshold = Math.max(header.offsetHeight + 1, innerHeight * .35);
     sectionStarts = sections.map(section => section.getBoundingClientRect().top + scrollY - threshold);
+    // On tall displays the download section can stop below the threshold.
+    const bottom = root.scrollHeight - innerHeight;
+    if (bottom > 0) sectionStarts[sections.length - 1] = Math.min(sectionStarts.at(-1), bottom - 1);
     updateHeader();
   }
   const layout = new ResizeObserver(measureSections);

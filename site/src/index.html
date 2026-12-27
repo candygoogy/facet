@@ -248,32 +248,34 @@ Pickup code: 739 418 (Bay C3)</output>
       </div>
     </section>
   </div>
-  <section id="speed" class="wrap split block" aria-labelledby="speed-title">
-    <div class="intro">
-      <h2 id="speed-title">How fast is Facet?</h2>
-      <p>In warm runs, the capture screen appeared in <strong>{{warmFacet}} ms</strong> with Facet and <strong>{{warmSnip}} ms</strong> with Snipping Tool.</p>
-      <a class="source" href="how-we-tested.html">How we tested <svg><use href="#down"/></svg></a>
-    </div>
-    <div class="benchmark">
-      <div class="settings">
-        <div class="metric" role="group" aria-label="Measure time to">
-          <button aria-pressed="true">Capture</button>
-          <button aria-pressed="false">Clipboard</button>
+  <section id="speed" class="paper block" aria-labelledby="speed-title">
+    <div class="wrap split">
+      <div class="intro">
+        <h2 id="speed-title">How fast is Facet?</h2>
+        <p>In warm runs, the capture screen appeared in <strong>{{warmFacet}} ms</strong> with Facet and <strong>{{warmSnip}} ms</strong> with Snipping Tool.</p>
+        <a class="source" href="how-we-tested.html">How we tested <svg><use href="#down"/></svg></a>
+      </div>
+      <div class="benchmark">
+        <div class="settings">
+          <div class="metric" role="group" aria-label="Measure time to">
+            <button aria-pressed="true">Capture</button>
+            <button aria-pressed="false">Clipboard</button>
+          </div>
+          <label><input type="checkbox">15 s idle</label>
         </div>
-        <label><input type="checkbox">15 s idle</label>
+        <div class="results" aria-live="polite" aria-atomic="true">
+          <p>Shortcut to first dimmed frame</p>
+          <div class="reading">Facet <small>{{tested}}</small><strong>{{warmFacet}} ms</strong></div>
+          <div class="track"><i></i></div>
+          <div class="reading">Snipping Tool <small>{{snipping}}</small><strong>{{warmSnip}} ms</strong></div>
+          <div class="track"><i></i></div>
+          <div class="axis" aria-hidden="true"></div>
+        </div>
+        <p class="note">Median time in milliseconds on Windows 11 with one 4K display at 240&nbsp;Hz. Shorter bars are faster.</p>
       </div>
-      <div class="results" aria-live="polite" aria-atomic="true">
-        <p>Shortcut to first dimmed frame</p>
-        <div class="reading">Facet <small>{{tested}}</small><strong>{{warmFacet}} ms</strong></div>
-        <div class="track"><i></i></div>
-        <div class="reading">Snipping Tool <small>{{snipping}}</small><strong>{{warmSnip}} ms</strong></div>
-        <div class="track"><i></i></div>
-        <div class="axis" aria-hidden="true"></div>
-      </div>
-      <p class="note">Median time in milliseconds on Windows 11 with one 4K display at 240&nbsp;Hz. Shorter bars are faster.</p>
     </div>
   </section>
-  <section class="paper block" id="faq" aria-labelledby="faq-title">
+  <section class="block" id="faq" aria-labelledby="faq-title">
     <div class="wrap answers">
       <h2 id="faq-title">Common questions.</h2>
       <div class="questions">
@@ -316,17 +318,19 @@ Pickup code: 739 418 (Bay C3)</output>
       </div>
     </div>
   </section>
-  <section id="get" class="wrap split block" aria-labelledby="download-title">
-    <div>
-      <h2 id="download-title">Get Facet.</h2>
-      <p>Free, open source and offline by default.</p>
-      <div class="links">
-        <a class="btn primary" href="{{installer}}"><svg><use href="#win"/></svg>Download for Windows</a>
-        <a class="source" href="https://github.com/candygoogy/facet/releases/tag/v{{release}}">Release notes <svg><use href="#out"/></svg></a>
+  <section id="get" class="paper block" aria-labelledby="download-title">
+    <div class="wrap split download">
+      <div>
+        <h2 id="download-title">Get Facet.</h2>
+        <p>Free, open source and offline by default.</p>
+        <div class="links">
+          <a class="btn primary" href="{{installer}}"><svg><use href="#win"/></svg>Download for Windows</a>
+          <a class="source" href="https://github.com/candygoogy/facet/releases/tag/v{{release}}">Release notes <svg><use href="#out"/></svg></a>
+        </div>
+        <span class="version">v{{release}}{{sizeLabel}} · Windows 11 22H2+ · x64</span>
       </div>
-      <span class="version">v{{release}}{{sizeLabel}} · Windows 11 22H2+ · x64</span>
+      <div class="key"><img src="media/shortcut-end.webp" alt="" width="1440" height="720" loading="lazy"></div>
     </div>
-    <div class="key"><img src="media/shortcut-end.webp" alt="" width="1440" height="720" loading="lazy"></div>
   </section>
 </main>
 <footer>

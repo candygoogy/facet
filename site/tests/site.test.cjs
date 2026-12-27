@@ -317,7 +317,7 @@ test('intro steps stay put and clear of the next link when jumping by keyboard',
   }
 });
 
-test('the parcel slip lines up with the speed comparison with one section gap', async t => {
+test('full-width sections alternate and the slip lines up with the speed comparison', async t => {
   const browser = await chromium.launch();
   t.after(() => browser.close());
   const page = await browser.newPage({reducedMotion:'reduce'});
@@ -329,11 +329,39 @@ test('the parcel slip lines up with the speed comparison with one section gap', 
       const box = sel => document.querySelector(sel).getBoundingClientRect();
       const sample = box('#text .sample');
       const space = box('#speed .intro').top - Math.max(box('#text .about').bottom,sample.bottom);
-      const inset = parseFloat(getComputedStyle(document.querySelector('#speed')).paddingTop);
-      return [sample.x - box('#speed .benchmark').x, space - inset];
+      const sections = ['.story','#features','#text','#speed','#faq','#get','footer'];
+      const style = sel => getComputedStyle(document.querySelector(sel));
+      const inset = parseFloat(style('#speed').paddingTop);
+      const offsets = [sample.x - box('#speed .benchmark').x, space - 2*inset];
+      const colours = sections.map(sel => style(sel).backgroundColor);
+      return {offsets, colours, widths:sections.map(sel => box(sel).width)};
     });
-    assert.ok(result.every(n => Math.abs(n) < 1), width + ' px, offsets ' + result);
+    assert.ok(result.offsets.every(n => Math.abs(n) < 1), width + ' px, offsets ' + result.offsets);
+    assert.ok(result.widths.every(n => n === width));
+    const [pageColour,paper] = result.colours;
+    assert.notEqual(pageColour,paper);
+    assert.deepEqual(result.colours,[pageColour,paper,pageColour,paper,pageColour,paper,pageColour]);
   }
+
+  // On a tall screen the last section cannot reach the top of the viewport.
+  await page.setViewportSize({width:2560,height:1440});
+  await page.locator('header .compact').click();
+  await page.waitForFunction(() => scrollY + innerHeight >= document.documentElement.scrollHeight - 1);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  assert.equal(await page.locator('nav [aria-current=location]').getAttribute('href'),'#get');
+});
+
+test('contrast themes keep the speed bars and idle checkbox visible', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({forcedColors:'active',reducedMotion:'reduce'});
+  await page.goto(file('index.html'));
+  const painted = await page.evaluate(() => {
+    const css = sel => getComputedStyle(document.querySelector(sel));
+    return css('.track i').backgroundColor !== css('.track').backgroundColor &&
+      css('.settings input').appearance !== 'none' && css('.axis').backgroundImage !== 'none';
+  });
+  assert.ok(painted);
 });
 
 test('a vertical swipe on the slip scrolls the page and restores the selected words', async t => {
