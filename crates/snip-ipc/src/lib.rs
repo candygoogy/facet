@@ -5,7 +5,6 @@
 //! not exactly one known message is an [`IpcError`] for the caller to drop.
 
 mod frame;
-pub mod maintenance;
 mod message;
 mod pipe;
 mod published;

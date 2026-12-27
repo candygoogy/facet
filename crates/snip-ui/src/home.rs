@@ -667,6 +667,8 @@ impl Home {
         home.show_settings(cx);
         home.read_question();
         home.follow_updates(cx);
+        // A job an earlier window started may be waiting, with nothing new to say.
+        home.show_update(cx);
         home.ask_status(cx);
         home
     }

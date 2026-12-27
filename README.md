@@ -34,7 +34,11 @@ Facet installs for your user only, into `%LOCALAPPDATA%\Programs\Facet`, and ask
 
 **Settings:** open Facet from the Start menu and click the gear at the top right.
 
-**Update:** if you allow Facet to go online, it tells you in its window when a new version is out and downloads and installs it only when you choose to. You can also leave it offline and run a newer installer from the [releases](https://github.com/candygoogy/facet/releases) yourself; your settings stay.
+**Updating Facet**
+
+With online access on, Facet tells you about new versions in its window. Choose **Download**, then **Install** when you're ready. Save open pictures, close pins and finish any recording or clip first. The update waits for that work, then runs the usual installer silently and starts the new version. Pictures you can still open only from a notification go away when Facet quits, as usual.
+
+To update offline or finish an interrupted installation, run the installer again. You can get it from the [releases](https://github.com/candygoogy/facet/releases). Your settings stay.
 
 **Remove:** use Windows' Installed apps. The uninstaller puts back the Windows settings Facet changed and asks whether to delete your Facet settings too.
 
@@ -147,7 +151,9 @@ Both ran at normal priority on all cores on the same idle PC (AMD Ryzen 7 9800X3
 
 ## Privacy
 
-Facet is offline until you allow it. It asks once in its window; until you choose Allow, it opens no network connection. If you allow it, or turn **Allow Facet to go online** on under Settings > About, it asks GitHub once a day whether there is a newer version and downloads one only when you choose to. It sends no telemetry or crash reports, uses no other online service and keeps no history of your captures; captures never leave your PC. A QR code's link opens in your browser only when you click it.
+Facet starts offline and asks once for permission to go online. You can change **Allow Facet to go online** in Settings > About. When it's on, Facet checks GitHub automatically at most once a day, while a Facet window is in front and you're not recording. You can also choose **Check for updates**. When the switch is off, that button opens the releases page in your browser.
+
+Facet sends no telemetry or crash reports, uses no other online service and keeps no history of your captures. Captures never leave your PC. A QR code's link opens in your browser only when you click it.
 
 <details>
 <summary>What Facet keeps on your PC</summary>
@@ -160,7 +166,7 @@ Facet is offline until you allow it. It asks once in its window; until you choos
 | `%LOCALAPPDATA%\Facet\notifications` | The picture a Windows notification shows, deleted when Facet exits |
 | `%LOCALAPPDATA%\Facet\Recordings (temporary)` | Recordings made with automatic save off, which the clipboard holds as files. Each is deleted after a day |
 | `%LOCALAPPDATA%\Facet\gif` | The last three GIFs you copied from a clip window, because the clipboard holds them as files |
-| `%LOCALAPPDATA%\Facet\updates` | When updates are allowed: when Facet last checked, the last result and a downloaded installer until it is replaced or cancelled |
+| `%LOCALAPPDATA%\Facet\updates` | The last check time, update result and signed checksums. A completed download can stay here when you switch updates off. Uninstall removes these files. |
 | Your Screenshots folder, and `Videos\Screen Recordings` | Screenshots (if auto-save is on) and recordings. Both folders can be changed in Settings |
 
 </details>
@@ -180,7 +186,9 @@ All of them are for your user only:
 <details>
 <summary>How to check what can go online</summary>
 
-Only `facet-update.exe` links a networking library (Windows' WinHTTP), and it only runs when `online = "on"` is in your `settings.toml`. It talks only to GitHub for releases and downloads, checks the minisign signature and SHA256 hash before anything can run, and never reads your captures.
+Only `facet-update.exe` links a networking library (Windows' WinHTTP). It reads `settings.toml` before each request and about once a second during a download. Unless it finds `online = "on"` under `[general]`, it stops and discards any unfinished download. Setup can also run it locally to stop a download or ask Facet to quit safely.
+
+The updater contacts only GitHub and its download servers. It checks the minisign signature on the checksum list and the SHA256 hash of the installer. It repeats these checks for **Install**, accepts only a newer version and keeps the verified file open while starting it. It never reads your captures.
 
 The three other programs still contain no networking code. `facet.exe` and `facet-video.exe` contain no networking library. `facet-ui.exe` (the main window and Settings) is built with [GPUI](https://www.gpui.rs), which brings an HTTP client interface with it; Facet leaves that on GPUI's default, which fails every request, and no HTTP or TLS implementation is compiled in.
 
@@ -236,7 +244,7 @@ cargo build --release
 | `facet.exe` | The part that always runs: keys, capture screen and editor |
 | `facet-ui.exe` | The main window, Settings and the Welcome page, built with [GPUI](https://www.gpui.rs), the UI framework of the Zed editor |
 | `facet-video.exe` | Recording and the clip window |
-| `facet-update.exe` | Optional update checks and downloads, run only when you allow Facet to go online |
+| `facet-update.exe` | Optional update checks and downloads, verification and local setup tasks |
 
 Everything that shows a capture is drawn by Facet's own Direct2D renderer. In the code, crates and environment variables keep the working name, `snip-*` and `SNIP_*`.
 

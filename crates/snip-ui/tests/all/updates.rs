@@ -42,7 +42,6 @@ struct Script {
     started: Vec<String>,
     opened: Vec<String>,
     cancels: u32,
-    discarded: Vec<i64>,
     kills: u32,
     /// Every question of its pipe and its files.
     reads: u32,
@@ -107,10 +106,6 @@ impl Helper for Updater {
         let mut s = self.get();
         s.cancels += 1;
         s.status.as_ref().map(|_| State::Cancelled)
-    }
-
-    fn discard(&self, transfer: i64) {
-        self.get().discarded.push(transfer);
     }
 
     fn last(&self) -> Option<State> {
@@ -335,7 +330,6 @@ fn restarting_keeps_the_offer_and_only_its_own_failure(cx: &mut TestAppContext) 
                 ready,
             }),
             failed,
-            transfer: None,
         });
         let cx = open_about(cx, &path);
         pass(cx, MOMENT);
@@ -390,7 +384,10 @@ fn both_windows_explain_open_pictures_and_clips() {
         version: "99.7.1".into(),
     };
     assert_eq!(picture.title(), "Save or close your open pictures first");
-    assert_eq!(picture.line(), "Facet 99.7.1 installs after that.");
+    assert_eq!(
+        picture.line(),
+        "Close any pins. Facet 99.7.1 installs after that."
+    );
     let recording = Now::WaitingForRecording {
         version: "99.7.1".into(),
     };
@@ -701,6 +698,60 @@ fn a_new_version_downloads_and_installs_by_the_bar(cx: &mut TestAppContext) {
     );
 }
 
+/// The once-a-day look runs unseen, so a click must not get lost behind it.
+#[gpui::test]
+fn a_click_stops_the_daily_look_and_goes_ahead(cx: &mut TestAppContext) {
+    let newer = State::Available {
+        version: "99.7.2".into(),
+        size: 22 * MB,
+    };
+    for (tag, code, end, then) in [
+        ("stopped", 3, ready(), vec!["daily", "install 99.7.1"]),
+        // It found a newer one just before it stopped: the click was for the other.
+        ("found", 0, newer, vec!["daily"]),
+    ] {
+        let (updater, _dir, path) = world(cx, &format!("daily-click-{tag}"), Some("on"));
+        {
+            let mut s = updater.get();
+            s.checked = Some(TODAY - DAY);
+            s.last = Some(ready());
+        }
+        let (_, cx) = open_home(cx, &path, READY);
+        pass(cx, updates::QUIET + MOMENT);
+        updater.says(State::Checking);
+        pass(cx, MOMENT);
+        click(cx, home::BAR_FIRST_SELECTOR);
+        pass(cx, MOMENT);
+        assert!(updater.get().cancels > 0, "{tag}");
+        assert_eq!(updater.started(), ["daily"], "{tag}: one job at a time");
+        updater.ends(code, Some(end));
+        pass(cx, MOMENT);
+        assert_eq!(updater.started(), then, "{tag}");
+    }
+}
+
+/// Home closed and opened again while an installation waits still offers Cancel.
+#[gpui::test]
+fn a_new_home_shows_the_installation_that_waits(cx: &mut TestAppContext) {
+    let (updater, _dir, path) = world(cx, "reopened", Some("on"));
+    {
+        let mut s = updater.get();
+        s.checked = Some(TODAY);
+        s.last = Some(ready());
+    }
+    let (_, first) = open_home(cx, &path, READY);
+    pass(first, MOMENT);
+    updater.says(State::WaitingForPicture {
+        version: "99.7.1".into(),
+    });
+    click(first, home::BAR_FIRST_SELECTOR);
+    pass(first, MOMENT);
+    first.update(|window, _| window.remove_window());
+    let (_, second) = open_home(cx, &path, READY);
+    pass(second, MOMENT);
+    assert!(there(second, home::BAR_FIRST_SELECTOR));
+}
+
 /// "Not now" hides this version from Home for good, not from Settings, and not the next one.
 #[gpui::test]
 fn not_now_puts_one_version_away(cx: &mut TestAppContext) {
@@ -759,28 +810,26 @@ fn download<'a>(
     cx
 }
 
-/// Turning the switch off cancels the running download (the updater then deletes it) and
+#[gpui::test]
+fn retry_after_a_missing_offer_checks_first(cx: &mut TestAppContext) {
+    let (updater, _dir, path) = world(cx, "offer-gone", Some("on"));
+    let cx = download(cx, &updater, &path);
+    updater.ends(
+        1,
+        Some(State::Failed {
+            reason: Failure::Changed,
+        }),
+    );
+    pass(cx, MOMENT);
+    click(cx, setting_selector(BUTTON));
+    pass(cx, MOMENT);
+    assert_eq!(updater.started(), ["download 99.7.1", "check"]);
+}
+
+/// Turning the switch off cancels the running download and
 /// shows off at once; on again, nothing resumes by itself.
 #[gpui::test]
 fn the_switch_off_cancels_the_download(cx: &mut TestAppContext) {
-    // The helper may already have exited between the last poll and the click.
-    for (transfer, discard) in [(Some(i64::MAX), true), (Some(1), false), (None, false)] {
-        let (updater, _dir, path) = world(cx, &format!("late-{transfer:?}"), Some("on"));
-        let cx = download(cx, &updater, &path);
-        updater.ends(0, Some(ready()));
-        updater.get().saved = Some(Snapshot {
-            transfer,
-            ..Snapshot::from(ready())
-        });
-        click(cx, setting_selector(SWITCH));
-        pass(cx, MOMENT);
-        assert_eq!(now(cx), Now::Off);
-        assert_eq!(
-            updater.get().discarded,
-            transfer.filter(|_| discard).into_iter().collect::<Vec<_>>()
-        );
-    }
-
     let (updater, _dir, path) = world(cx, "switch-off", Some("on"));
     let cx = download(cx, &updater, &path);
     click(cx, setting_selector(SWITCH));
@@ -795,6 +844,35 @@ fn the_switch_off_cancels_the_download(cx: &mut TestAppContext) {
     pass(cx, MOMENT);
     assert_eq!(now(cx), Now::Unknown);
     assert_eq!(updater.started(), ["download 99.7.1"]);
+}
+
+#[gpui::test]
+fn failed_off_write_stays_off_until_retry(cx: &mut TestAppContext) {
+    use std::os::windows::fs::OpenOptionsExt;
+    let (updater, _dir, path) = world(cx, "failed-off", Some("on"));
+    let cx = download(cx, &updater, &path);
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    click(cx, setting_selector(SWITCH));
+    pass(cx, MOMENT);
+    assert_eq!(read(&path).general.online, Online::On);
+    assert!(updater.get().cancels > 0);
+    updater.ends(3, Some(State::Cancelled));
+    pass(cx, MOMENT);
+    cx.deactivate_window();
+    cx.update(|window, _| window.activate_window());
+    pass(cx, updates::QUIET + MOMENT);
+    assert_eq!(now(cx), Now::Off);
+    assert!(there(cx, snip_ui::settings::RETRY_SELECTOR));
+    assert_eq!(updater.started(), ["download 99.7.1"]);
+    drop(lock);
+    click(cx, snip_ui::settings::RETRY_SELECTOR);
+    pass(cx, MOMENT);
+    assert_eq!(read(&path).general.online, Online::Off);
+    assert_eq!(now(cx), Now::Off);
 }
 
 /// So does one an earlier window left running, even before this one has seen it.

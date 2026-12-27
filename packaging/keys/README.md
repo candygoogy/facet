@@ -1,10 +1,10 @@
 # Release keys
 
-Each release's `SHA256SUMS.txt` is signed with [minisign](https://jedisct1.github.io/minisign/), so anyone can check a download by hand (README, "Verify your download"). Facet itself never checks anything online; these keys are only for people.
+Each release's `SHA256SUMS.txt` is signed with [minisign](https://jedisct1.github.io/minisign/). Facet's updater accepts either public key below. It checks the signature, the version in the signed comment and the installer name, then matches the downloaded file to its SHA256 digest. It verifies them again before starting setup. You can also [verify a download by hand](../../README.md#verify-your-download).
 
 A good signature says that the maintainer's key signed the list, so the file did not change on its way from there to you. It is as trustworthy as the maintainer's keeping of the key, and says nothing about the code itself.
 
-This folder holds the public keys:
+The updater includes both public keys at build time.
 
 - `release.pub`: the main key. Every release is signed with it.
 - `release-backup.pub`: the backup key, for when the main one is lost.
@@ -18,7 +18,7 @@ minisign -G -p packaging/keys/release.pub -s <folder outside the repo>/facet-rel
 minisign -G -p packaging/keys/release-backup.pub -s <folder outside the repo>/facet-release-backup.key
 ```
 
-minisign asks for a password for each secret key. Then:
+minisign asks for a password for each secret key.
 
 - Commit the two `.pub` files. Nothing else from this step goes into the repository.
 - The secret keys and their passwords stay with the maintainer. They never go into the repository, onto GitHub or into a workflow. GitHub Actions uses its own identity to attest the installer build.

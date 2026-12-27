@@ -32,6 +32,7 @@ struct Site {
 enum Response {
     Ok(Vec<u8>),
     Raw(String),
+    RedirectAfterOff,
     Stall,
     Pending(mpsc::Sender<()>),
 }
@@ -74,6 +75,9 @@ impl Site {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
+        fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("settings.toml");
+        fs::write(&settings, "[general]\nonline = \"on\"").unwrap();
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
         let (done, stop) = mpsc::channel();
@@ -107,7 +111,14 @@ impl Site {
                     }
                 }
                 assert!(agent);
+                let reply = if matches!(reply, Response::RedirectAfterOff) {
+                    fs::write(&settings, "[general]\nonline = \"off\"").unwrap();
+                    redirect(CDN)
+                } else {
+                    reply
+                };
                 match reply {
+                    Response::RedirectAfterOff => unreachable!(),
                     Response::Ok(bytes) => {
                         write!(socket, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nSet-Cookie: id=abc\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
                         let _ = socket.write_all(&bytes);
@@ -144,7 +155,7 @@ impl Site {
             },
             current: [1, 2, 2],
             keys: &[KEY],
-            progress: Progress(Arc::new(Mutex::new(State::Checking))),
+            progress: Progress::new(self.dir.join("settings.toml")),
         }
     }
 }
@@ -227,7 +238,7 @@ fn signed_older_and_equal_versions_never_download() {
         u.cache
             .store(OFFER, &serde_json::to_vec(&offer).unwrap())
             .unwrap();
-        assert_eq!(u.download(VERSION.into()), Err(Failure::NotNewer));
+        assert_eq!(u.download(VERSION.into(), || {}), Err(Failure::NotNewer));
         assert!(!site.dir.join(SETUP).exists());
     }
 }
@@ -412,6 +423,83 @@ fn failed_and_cancelled_jobs_keep_the_last_offer() {
 }
 
 #[test]
+fn queued_request_needs_current_consent() {
+    for value in [
+        None,
+        Some(""),
+        Some("online = \"on\""),
+        Some("[general]\nonline = true"),
+        Some("[general]\nonline = \"off\""),
+        Some("[general]\nonline = \"On\""),
+        Some("[general]\nonline = \"on\"\n["),
+    ] {
+        let site = Site::new(responses());
+        let u = site.updater();
+        let file = site.dir.join("settings.toml");
+        match value {
+            Some(text) => fs::write(file, text).unwrap(),
+            None => fs::remove_file(file).unwrap(),
+        }
+        assert_eq!(u.run(Job::Check, 7), Err(Failure::Cancelled), "{value:?}");
+        assert!(!site.dir.join(ATTEMPT).exists());
+    }
+}
+
+#[test]
+fn off_stops_a_redirect_and_a_stalled_receive_without_a_window() {
+    rejected(
+        vec![ok(json()), Response::RedirectAfterOff],
+        Failure::Cancelled,
+    );
+
+    let (started, request) = mpsc::channel();
+    let mut replies = responses();
+    replies.push(Response::Pending(started));
+    let site = Site::new(replies);
+    let u = site.updater();
+    u.run(Job::Check, 7).unwrap();
+    let job = thread::spawn(move || u.run(Job::Download(VERSION.into()), 8));
+    request.recv_timeout(Duration::from_secs(3)).unwrap();
+    fs::write(
+        site.dir.join("settings.toml"),
+        "[general]\nonline = \"off\"",
+    )
+    .unwrap();
+    assert_eq!(job.join().unwrap(), Err(Failure::Cancelled));
+    assert!(!site.dir.join(SETUP).exists() && !site.dir.join("pending").exists());
+}
+
+#[test]
+fn detached_transfer_rechecks_after_the_pipe_closes() {
+    let mut replies = responses();
+    replies.push(ok(PAYLOAD));
+    let site = Site::new(replies);
+    let u = site.updater();
+    u.run(Job::Check, 7).unwrap();
+    u.cache.store(SETUP, b"prior package").unwrap();
+    let result = u.run_until_close(Job::Download(VERSION.into()), 8, || {
+        assert_eq!(fs::read(site.dir.join("pending")).unwrap(), PAYLOAD);
+        fs::remove_file(site.dir.join("settings.toml")).unwrap();
+    });
+    assert_eq!(result, Err(Failure::Cancelled));
+    assert!(!site.dir.join("pending").exists());
+    assert_eq!(fs::read(site.dir.join(SETUP)).unwrap(), b"prior package");
+    assert_eq!(*u.progress.state(), State::Cancelled);
+}
+
+#[test]
+fn missing_offer_requires_a_new_check() {
+    let site = Site::new(responses());
+    let u = site.updater();
+    u.run(Job::Check, 7).unwrap();
+    u.cache.remove(OFFER).unwrap();
+    assert_eq!(
+        u.run(Job::Download(VERSION.into()), 8),
+        Err(Failure::Changed)
+    );
+}
+
+#[test]
 fn no_network() {
     let mut site = Site::new(vec![]);
     site.worker.take().unwrap().join().unwrap();
@@ -461,7 +549,7 @@ fn cancelling_over_the_pipe_stops_a_stalled_download_and_cleans_up() {
 
     // The same cancellation at the end of the last read, while the pipe drains.
     let mut replies = responses();
-    replies.extend([ok(PAYLOAD), ok(PAYLOAD)]);
+    replies.extend([ok(PAYLOAD), ok(PAYLOAD), ok(PAYLOAD)]);
     let site = Site::new(replies);
     let u = site.updater();
     u.run(Job::Check, 7).unwrap();
@@ -476,26 +564,20 @@ fn cancelling_over_the_pipe_stops_a_stalled_download_and_cleans_up() {
         .verified(PAYLOAD.len() as u64, release::hash(PAYLOAD).unwrap())
         .unwrap();
     drop(u);
-    // Without a cancellation a finished transfer survives until the next job.
     let u = site.updater();
     u.run(Job::Download(VERSION.into()), 9).unwrap();
-    assert_eq!(fs::read(site.dir.join("pending")).unwrap(), PAYLOAD);
-    u.accept_download(&Job::Install(VERSION.into())).unwrap();
     assert!(!site.dir.join("pending").exists());
     u.cache
         .verified(PAYLOAD.len() as u64, release::hash(PAYLOAD).unwrap())
         .unwrap();
 
-    // The next job also refuses a staged package changed between clicks,
-    // leaving a previous installer alone.
-    fs::write(site.dir.join("pending"), b"fake installer").unwrap();
-    fs::write(site.dir.join(SETUP), b"prior package").unwrap();
-    assert_eq!(
-        u.accept_download(&Job::Install(VERSION.into())),
-        Err(Failure::Hash)
-    );
+    // A changed file must never replace a previously verified installer.
+    let result = u.run_until_close(Job::Download(VERSION.into()), 10, || {
+        fs::write(site.dir.join("pending"), b"fake installer").unwrap();
+    });
+    assert_eq!(result, Err(Failure::Hash));
     assert!(!site.dir.join("pending").exists());
-    assert_eq!(fs::read(site.dir.join(SETUP)).unwrap(), b"prior package");
+    assert_eq!(fs::read(site.dir.join(SETUP)).unwrap(), PAYLOAD);
 }
 
 #[test]
@@ -517,7 +599,7 @@ fn signed_release_waits_and_hands_off_the_locked_file_only_on_install() {
         })
     );
     assert!(!site.dir.join(SETUP).exists());
-    assert_eq!(u.download("1.2.4".into()), Err(Failure::Changed));
+    assert_eq!(u.download("1.2.4".into(), || {}), Err(Failure::Changed));
     u.run(Job::Download(VERSION.into()), 2).unwrap();
     assert_eq!(
         u.progress.answer(Request::Status),
@@ -525,7 +607,6 @@ fn signed_release_waits_and_hands_off_the_locked_file_only_on_install() {
             version: VERSION.into()
         }
     );
-    u.accept_download(&Job::Install(VERSION.into())).unwrap();
     let mut calls = 0;
     let state = u.install(
         VERSION.into(),
@@ -575,7 +656,6 @@ fn cancellation_and_substitution_between_clicks() {
     let u = site.updater();
     u.check(1).unwrap();
     u.run(Job::Download(VERSION.into()), 2).unwrap();
-    u.accept_download(&Job::Install(VERSION.into())).unwrap();
     let mut waiting = false;
     assert_eq!(
         u.install(

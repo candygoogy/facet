@@ -356,9 +356,14 @@ impl Model {
     fn queue(&mut self, change: Change, cx: &mut Context<Self>) {
         let online = self.store.get().general.online;
         self.store.show(&change);
-        if online == Online::On && self.store.get().general.online != Online::On {
-            // At once, not when the file has it: a download under way ends here.
-            updates::shared(cx).update(cx, |u, cx| u.stop(cx));
+        let next = self.store.get().general.online;
+        if next != online {
+            updates::shared(cx).update(cx, |u, cx| {
+                u.off_pending = next == Online::Off;
+                if u.off_pending {
+                    u.stop(cx);
+                }
+            });
         }
         let off = audio_changes(std::iter::once(&change)).turned_off();
         if self.writing.is_some() && off != Default::default() {
@@ -384,6 +389,11 @@ impl Model {
             self.not_written(&unknown_folder(), None);
             return;
         };
+        // A subsequent successful write clears Try again. Include a still
+        // unsaved Off in that write, too.
+        if self.retry.is_some() && updates::shared(cx).read(cx).off_pending {
+            self.queued.push(Self::turn_off());
+        }
         let batch = std::mem::take(&mut self.queued);
         self.writing = Some(batch.clone());
         let fallback = self.store.saved().clone();
@@ -438,6 +448,9 @@ impl Model {
         let batch = self.writing.take();
         match result {
             Ok((settings, status)) => {
+                if settings.general.online == Online::Off {
+                    updates::shared(cx).update(cx, |u, _| u.off_pending = false);
+                }
                 self.store.settle(Some(settings), &self.queued);
                 self.problem = None;
                 self.retry = None;
@@ -455,9 +468,23 @@ impl Model {
         cx.notify();
     }
 
-    /// Hands the updates the switch as the settings have it; this window is in front.
-    fn follow_updates(&self, cx: &mut Context<Self>) {
+    fn turn_off() -> Change {
+        Change::Other(Arc::new(|s| s.general.online = Online::Off))
+    }
+
+    fn follow_updates(&mut self, cx: &mut Context<Self>) {
         updates::shared(cx).update(cx, |u, cx| {
+            if u.off_pending {
+                // A failed save or a refresh reads the old yes from disk.
+                self.store.show(&Self::turn_off());
+                if self.writing.is_none() && self.queued.is_empty() {
+                    self.retry.get_or_insert_with(|| vec![Self::turn_off()]);
+                    self.problem = Some((Problem {
+                        title: "Online access is off in this window",
+                        message: "Facet couldn\u{2019}t save this choice. Try again before closing.",
+                    }, true));
+                }
+            }
             u.follow(&self.store, cx);
             u.window_in_front(&self.core, cx);
         });

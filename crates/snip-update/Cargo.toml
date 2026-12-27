@@ -19,6 +19,7 @@ minisign-verify = "=0.3.2"
 serde.workspace = true
 serde_json = "1"
 snip-ipc = { path = "../snip-ipc" }
+snip-settings = { path = "../snip-settings" }
 
 [dependencies.windows]
 workspace = true

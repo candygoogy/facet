@@ -8,8 +8,8 @@
 //!
 //! Nothing here runs while the switch is off: no thread, no timer, no file is read. On, the
 //! once-a-day look waits for one of Facet's windows to be in front for [`QUIET`], since its
-//! news shows only there: nothing wakes for it, and it never runs at sign-in or under a
-//! capture. While a job runs its state is asked for over the updater's pipe; what shows is
+//! news shows only there. Core must also report that it isn't recording.
+//! While a job runs we ask for its state over the updater's pipe. What shows is
 //! what the updater said, and a job that ends without a word, or stops answering, failed.
 
 use std::io;
@@ -58,9 +58,7 @@ pub struct Consent(());
 impl Consent {
     /// The yes in the settings `file`: none unless it can be read and says `on`.
     pub fn read(file: Option<&Path>) -> Option<Consent> {
-        let text = std::fs::read_to_string(file?).ok()?;
-        let general = snip_settings::read(&text).ok()?.settings.general;
-        (general.online == Online::On).then_some(Consent(()))
+        snip_update::online(file?).then_some(Consent(()))
     }
 }
 
@@ -80,8 +78,6 @@ pub trait Helper: Send + Sync {
     fn status(&self) -> Option<State>;
     /// Cancels the running job: `Cancelled` when accepted, else its state.
     fn cancel(&self) -> Option<State>;
-    /// Cancel a newly completed download after the helper has closed its pipe.
-    fn discard(&self, _transfer: i64) {}
     /// How the last job ended.
     fn last(&self) -> Option<State>;
     /// The last job with any offer it left in place.
@@ -125,12 +121,6 @@ impl Helper for FacetUpdate {
 
     fn cancel(&self) -> Option<State> {
         snip_update::cancel().ok()
-    }
-
-    fn discard(&self, transfer: i64) {
-        if let Err(reason) = snip_update::discard_download(transfer) {
-            warn!("updates: cannot discard cancelled download: {reason:?}");
-        }
     }
 
     fn last(&self) -> Option<State> {
@@ -286,7 +276,7 @@ impl Now {
                 "It waits by itself. An open clip counts too.".into()
             }
             Now::WaitingForPicture { version } => {
-                format!("Facet {version} installs after that.").into()
+                format!("Close any pins. Facet {version} installs after that.").into()
             }
             Now::Installing { .. } => "Facet opens again in a moment.".into(),
             Now::Failed(Failed::Check) => {
@@ -439,8 +429,6 @@ impl Offer {
 /// The job under way.
 struct Run {
     task: Work,
-    /// Do not discard an earlier completed download left by a different job.
-    began: i64,
     /// The user cancelled it, or turned the switch off.
     cancel: bool,
 }
@@ -450,8 +438,9 @@ pub struct Updates {
     helper: Arc<dyn Helper>,
     /// The settings file, which [`Consent`] is read from.
     file: Option<PathBuf>,
-    /// The switch, as the settings file last said.
     allowed: bool,
+    /// Neither Home nor Settings may restore an old yes while saving Off.
+    pub(crate) off_pending: bool,
     /// The version "Not now" put away in Home.
     not_now: SharedString,
     now: Now,
@@ -463,6 +452,8 @@ pub struct Updates {
     checked: Option<u64>,
     checked_text: SharedString,
     run: Option<Run>,
+    /// What the user clicked while the once-a-day look ran, which gives way to it.
+    next: Option<Work>,
     /// The once-a-day look waits for its quiet moment.
     waiting: Option<Task<()>>,
     /// When this copy last started the once-a-day look: a disk that can't keep the updater's
@@ -496,6 +487,7 @@ impl Updates {
             helper,
             file: None,
             allowed: false,
+            off_pending: false,
             not_now: SharedString::default(),
             now: Now::Off,
             offer: None,
@@ -504,6 +496,7 @@ impl Updates {
             checked: None,
             checked_text: NOT_CHECKED.into(),
             run: None,
+            next: None,
             waiting: None,
             looked: None,
         }
@@ -547,7 +540,9 @@ impl Updates {
         let general = &store.saved().general;
         // Both: a switch just turned off is off before the file has it, and one just turned
         // on is on only once the file has it.
-        let allowed = general.online == Online::On && store.get().general.online == Online::On;
+        let allowed = !self.off_pending
+            && general.online == Online::On
+            && store.get().general.online == Online::On;
         if !allowed && !self.allowed {
             return;
         }
@@ -569,10 +564,11 @@ impl Updates {
     }
 
     /// The switch goes off: at once, before the settings file has it. A job under way is
-    /// cancelled, which deletes a download.
+    /// cancelled, including when the write itself fails.
     pub(crate) fn stop(&mut self, cx: &mut Context<Self>) {
         let allowed = std::mem::replace(&mut self.allowed, false);
         self.waiting = None;
+        self.next = None;
         self.offer = None;
         self.again = None;
         if let Some(run) = &mut self.run {
@@ -687,7 +683,7 @@ impl Updates {
                     .await;
             let _ = me.update(cx, |m, cx| {
                 m.waiting = None;
-                if due && m.allowed && m.run.is_none() {
+                if due && cx.active_window().is_some() && m.allowed && m.run.is_none() {
                     m.looked = Some(m.helper.now());
                     m.start(Work::Daily, cx);
                 }
@@ -728,6 +724,7 @@ impl Updates {
 
     /// "Cancel": the running download or a waiting installation.
     pub fn cancel(&mut self, _: &mut Context<Self>) {
+        self.next = None;
         if let Some(run) = &mut self.run {
             run.cancel = true;
         }
@@ -767,10 +764,19 @@ impl Updates {
         }
     }
 
-    /// Starts the updater on `task`; false while the switch is off or a job runs.
+    /// Starts the updater on `task`; false while the switch is off or a job runs. The
+    /// once-a-day look, which nothing shows, makes way for a click.
     fn start(&mut self, task: Work, cx: &mut Context<Self>) -> bool {
-        if !self.allowed || self.run.is_some() {
+        if !self.allowed {
             return false;
+        }
+        if let Some(run) = &mut self.run {
+            if run.task != Work::Daily || run.cancel {
+                return false;
+            }
+            run.cancel = true;
+            self.next = Some(task);
+            return true;
         }
         self.clicked = task != Work::Daily;
         self.waiting = None;
@@ -782,7 +788,6 @@ impl Updates {
     fn watch(&mut self, task: Work, cx: &mut Context<Self>) {
         self.run = Some(Run {
             task: task.clone(),
-            began: snip_ipc::update::counter(),
             cancel: false,
         });
         let helper = Arc::clone(&self.helper);
@@ -839,42 +844,14 @@ impl Updates {
 
     /// The updater has ended; `end` is what it left, `None` when it left nothing.
     fn finish(&mut self, end: Option<Snapshot>, cx: &mut Context<Self>) {
-        // The helper may have exited between polls. Keep the run occupied
-        // until its own staged bytes have gone, including across off/on.
-        if let Some(Run {
-            task,
-            began,
-            cancel: true,
-        }) = &self.run
-            && let Some(Snapshot {
-                state: State::Ready { version },
-                transfer: Some(id),
-                ..
-            }) = &end
-            && id >= began
-            && (matches!(task, Work::Found)
-                || matches!(task, Work::Download(target) if *target == version.as_str()))
-        {
-            let id = *id;
-            let helper = Arc::clone(&self.helper);
-            cx.spawn(async move |me, cx| {
-                cx.background_executor()
-                    .spawn(async move { helper.discard(id) })
-                    .await;
-                let _ = me.update(cx, |m, cx| {
-                    m.finish(Some(Snapshot::from(State::Cancelled)), cx)
-                });
-            })
-            .detach();
-            return;
-        }
-        let Some(Run { task, cancel, .. }) = self.run.take() else {
+        let Some(Run { task, cancel }) = self.run.take() else {
             return;
         };
         if !self.allowed {
             return;
         }
-        if cancel && self.now == Now::Unknown {
+        let next = self.next.take();
+        if cancel && next.is_none() && self.now == Now::Unknown {
             // The switch went off and on again while the job was ending.
             self.catch_up(cx);
             return;
@@ -882,7 +859,12 @@ impl Updates {
         // Cancelled, unless it was done first.
         let done = matches!(
             end.as_ref().map(|saved| &saved.state),
-            Some(State::Ready { .. } | State::Installing { .. } | State::UpToDate { .. })
+            Some(
+                State::Available { .. }
+                    | State::Ready { .. }
+                    | State::Installing { .. }
+                    | State::UpToDate { .. }
+            )
         );
         let end = if cancel && !done {
             Some(Snapshot::from(State::Cancelled))
@@ -890,6 +872,14 @@ impl Updates {
             end
         };
         self.ended(&task, end, cx);
+        match next {
+            Some(Work::Check) if !done => self.check(cx),
+            // Unless the look found a newer one just before it stopped.
+            Some(Work::Download(v) | Work::Install(v))
+                if self.offer.as_ref().is_none_or(|o| o.version != v) => {}
+            Some(task @ (Work::Download(_) | Work::Install(_))) => self.begin(task, cx),
+            _ => {}
+        }
     }
 
     fn ended(&mut self, task: &Work, end: Option<Snapshot>, cx: &mut Context<Self>) {
