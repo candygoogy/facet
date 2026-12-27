@@ -81,18 +81,39 @@ pub(crate) struct HalfToSrgb8 {
     alpha: &'static [u8; 65_536],
 }
 
-fn build_alpha_table() -> Box<[u8; 65_536]> {
-    // Negative half floats (`0x8000..=0xFFFF`) and positive NaNs (`0x7C01..=0x7FFF`) all map to 0;
-    // `[1.0, +inf]` (`0x3C00..=0x7C00`) all map to 255.
-    let mut v = vec![0u8; 65_536];
-    for h in 0x0000u16..0x3c00 {
-        v[usize::from(h)] = alpha8(half_to_f32(h));
+/// A monotone channel on positive half floats, from 0 at +0 to 255 at +infinity.
+fn channel_table(at: impl Fn(usize) -> u8) -> Box<[u8; 65_536]> {
+    // From +0 to +infinity, half bits and the resulting bytes are both ordered.
+    // Equal bounds cover an entire run of one byte. Split only where the byte can
+    // change, evaluating the usual curve directly for the last few entries.
+    fn fill(out: &mut [u8], start: usize, low: u8, high: u8, at: &impl Fn(usize) -> u8) {
+        if low == high {
+            out.fill(low);
+            return;
+        }
+        if out.len() <= 8 {
+            for (i, byte) in out.iter_mut().enumerate() {
+                *byte = at(start + i);
+            }
+            return;
+        }
+        let mid = out.len() / 2;
+        let (left, right) = out.split_at_mut(mid);
+        let value = at(start + mid);
+        fill(left, start, low, value, at);
+        fill(right, start + mid, value, high, at);
     }
-    v[0x3c00..=0x7c00].fill(255);
-    // SAFETY-FREE: `v` has length 65_536.
+
+    // Negative values and NaNs stay zero.
+    let mut v = vec![0u8; 65_536];
+    fill(&mut v[..=0x7c00], 0, 0, 255, &at);
     v.into_boxed_slice()
         .try_into()
         .unwrap_or_else(|_| unreachable!())
+}
+
+fn build_alpha_table() -> Box<[u8; 65_536]> {
+    channel_table(|h| alpha8(half_to_f32(h as u16)))
 }
 
 fn alpha_table() -> &'static [u8; 65_536] {
@@ -122,36 +143,8 @@ impl HalfToSrgb8 {
 
     /// The tables for one SDR white level.
     pub(crate) fn new(sdr_white_nits: f32) -> Self {
-        // From +0 to +infinity, half bits and the resulting bytes are both ordered.
-        // Equal bounds cover an entire run of one byte. Split only where the byte can
-        // change, evaluating the usual curve directly for the last few entries.
-        fn fill(out: &mut [u8], start: usize, low: u8, high: u8, at: &impl Fn(usize) -> u8) {
-            if low == high {
-                out.fill(low);
-                return;
-            }
-            if out.len() <= 8 {
-                for (i, byte) in out.iter_mut().enumerate() {
-                    *byte = at(start + i);
-                }
-                return;
-            }
-            let mid = out.len() / 2;
-            let (left, right) = out.split_at_mut(mid);
-            let value = at(start + mid);
-            fill(left, start, low, value, at);
-            fill(right, start + mid, value, high, at);
-        }
-
         let white = white_scale(sdr_white_nits);
-        let at = |h: usize| encode(half_to_f32(h as u16) / white);
-        // Negative values and NaNs stay zero.
-        let mut v = vec![0u8; 65_536];
-        fill(&mut v[..=0x7c00], 0, 0, 255, &at);
-        let colour: Box<[u8; 65_536]> = v
-            .into_boxed_slice()
-            .try_into()
-            .unwrap_or_else(|_| unreachable!());
+        let colour = channel_table(|h| encode(half_to_f32(h as u16) / white));
         HalfToSrgb8 {
             colour,
             alpha: alpha_table(),
