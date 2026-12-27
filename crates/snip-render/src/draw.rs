@@ -1321,6 +1321,40 @@ mod tests {
         })
     }
 
+    #[test]
+    fn a_cached_blur_needs_only_the_paint_list_visible_blurs_and_results() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let size = Size { w: 80, h: 64 };
+        let image = r.image(&patterned_bitmap(size.w, size.h)).unwrap();
+        let mut target = r.offscreen(size).unwrap();
+        let mut doc = Document::new(size);
+        doc.add(blur_obj(4., 7., 60., 55., BlurLook::Pixelate));
+        let backing = Backing {
+            image: &image,
+            origin: Point { x: 0, y: 0 },
+        };
+        let mut frame = || {
+            let mut p = target.begin().unwrap();
+            p.clear([255; 4]);
+            let allocations = crate::allocations::during(|| {
+                paint_document(
+                    &mut p,
+                    Some(&backing),
+                    &doc,
+                    None,
+                    None,
+                    ViewTransform::IDENTITY,
+                );
+            });
+            p.finish().unwrap();
+            (target.read_back().unwrap(), allocations)
+        };
+        let (first, _) = frame();
+        let (again, allocations) = frame();
+        assert!(first.bgra == again.bgra);
+        assert!(allocations <= 3, "{allocations} allocations");
+    }
+
     fn render_doc(
         r: &Renderer,
         target: &mut crate::renderer::Target,

@@ -403,6 +403,21 @@ const NEAR_EDGE: f64 = 1.0 / 256.0;
 /// goes, in picture pixels, and the blocks it takes, each from and to.
 type Span = [(f32, f32); 3];
 
+/// At 1:1 an ordinary pixelation needs just one drawing along each axis.
+enum Spans {
+    One(Span),
+    Many(Vec<Span>),
+}
+
+impl Spans {
+    fn as_slice(&self) -> &[Span] {
+        match self {
+            Self::One(span) => std::slice::from_ref(span),
+            Self::Many(spans) => spans,
+        }
+    }
+}
+
 /// The drawings that blow the `count` blocks of side `n` from `start` on up along one axis,
 /// for the part `inner`, the target at `scale` and `offset`. Each reaches a block past what
 /// it shows, so that no edge is drawn softened at a zoom, and is moved by [`NEAR_EDGE`] when
@@ -413,7 +428,7 @@ fn spans(
     (start, n, count): (i32, i32, i32),
     inner: (i32, i32),
     (scale, offset): (f32, f32),
-) -> Vec<Span> {
+) -> Spans {
     // Then no edge can be drawn softened either.
     let on_pixels = scale == 1.0 && offset.fract() == 0.0;
     let long = if on_pixels {
@@ -446,7 +461,12 @@ fn spans(
         });
         let by = (clear.unwrap_or(0.0) / scale) as f32;
         let (a, b) = ((first - 1).max(0), (end + 1).min(count));
-        out.push([all, (place(a) + by, place(b) + by), (a as f32, b as f32)]);
+        let span = [all, (place(a) + by, place(b) + by), (a as f32, b as f32)];
+        // All the blocks fit and no edge needs a separate drawing below.
+        if first == 0 && end == count && on_pixels && clear.is_some() {
+            return Spans::One(span);
+        }
+        out.push(span);
         for edge in first..=end {
             let reach = match (edge == 0 || edge == count, clear) {
                 (true, _) if !on_pixels => 0.5 + near,
@@ -462,7 +482,7 @@ fn spans(
             }
         }
     }
-    out
+    Spans::Many(out)
 }
 
 /// The picture pixels `b` covers: its rectangle rounded outwards. `None` when empty.
@@ -1349,6 +1369,7 @@ impl Painter<'_> {
         let across = spans(across, (shown.left, shown.right), (m[0], m[4]));
         let down = (dest.top, n, h as i32);
         let down = spans(down, (shown.top, shown.bottom), (m[3], m[5]));
+        let (across, down) = (across.as_slice(), down.as_slice());
         let both = |x: (f32, f32), y: (f32, f32)| RectF {
             left: x.0,
             top: y.0,
@@ -1379,8 +1400,8 @@ impl Painter<'_> {
         };
         let mode = D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR;
         if few {
-            for y in &down {
-                for x in &across {
+            for y in down {
+                for x in across {
                     self.draw_part_of(&o.bitmap, [0, 1, 2].map(|i| both(x[i], y[i])), mode);
                 }
             }
@@ -1394,7 +1415,7 @@ impl Painter<'_> {
             // A pixel further than what shows: which pixel is the outermost is decided once,
             // when the strip is drawn. The sums round otherwise here than there.
             let (first, last, px) = (shown.left as f32, shown.right as f32, 1.0 / m[0]);
-            for &[(a, b), dest, src] in &across {
+            for &[(a, b), dest, src] in across {
                 let a = if a == first { a - px } else { a };
                 let b = if b == last { b + px } else { b };
                 p.draw_part_of(
@@ -1407,7 +1428,7 @@ impl Painter<'_> {
         if drawn {
             self.set_transform([1.0, 0.0, 0.0, m[3], left, m[5]]);
             let whole = (0.0, wide);
-            for &[shown, dest, src] in &down {
+            for &[shown, dest, src] in down {
                 let shown = both((from - left, to - left), shown);
                 self.draw_part_of(&bitmap, [shown, both(whole, dest), both(whole, src)], mode);
             }
