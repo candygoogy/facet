@@ -1094,7 +1094,7 @@ impl Home {
 
     /// Opens Windows' file dialog (button left of gear, New's menu row, Ctrl+O, or "Open another").
     fn pick_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog_open || self.leaving {
+        if self.dialog_open || self.leaving || self.opening.is_some() {
             return;
         }
         self.dialog_open = true;
@@ -1132,7 +1132,7 @@ impl Home {
     ) {
         self.drag_preview = false;
         self.set_drag_over(None, cx);
-        if !self.shown || self.leaving {
+        if !self.shown || self.leaving || self.dialog_open || self.opening.is_some() {
             return;
         }
         let list = paths.paths();
@@ -1186,7 +1186,7 @@ impl Home {
     /// Opens `path` in Core's editor. Home stays open until Core confirms the editor opened,
     /// shows "Opening <name>…" only past 400 ms, and shows the matching InfoBar on failure.
     pub fn open_path(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leaving {
+        if self.leaving || self.dialog_open || self.opening.is_some() {
             return;
         }
         let name = display_file_name(&path);
@@ -1204,7 +1204,7 @@ impl Home {
 
     /// Ctrl + V in Home: asks Core to open the picture on the clipboard in the editor.
     fn paste_picture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.leaving {
+        if self.leaving || self.dialog_open || self.opening.is_some() {
             return;
         }
         self.send_open(
@@ -1223,6 +1223,9 @@ impl Home {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.leaving || self.dialog_open || self.opening.is_some() {
+            return;
+        }
         self.open_gen = self.open_gen.wrapping_add(1);
         let seq = self.open_gen;
         self.clipboard_bar_timer = None;

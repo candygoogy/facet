@@ -463,3 +463,76 @@ fn slow_open_shows_opening_only_after_400_ms_and_waits_for_core(cx: &mut TestApp
     cx.run_until_parked();
     assert!(cx.windows().is_empty());
 }
+
+/// Pressing or holding Ctrl+V, Ctrl+O, or dropping another file while a picture is already
+/// opening sends only one request to Core.
+#[gpui::test]
+fn ignores_repeated_open_inputs_while_a_picture_is_opening(cx: &mut TestAppContext) {
+    let (tx, rx) = async_channel::bounded(4);
+    let core = ScriptCore::new(Reply::Ok);
+    let (dir, path) = common::scratch(
+        "open-picture",
+        "one-at-a-time",
+        Some("[general]\nonline = \"off\"\n"),
+    );
+    std::mem::forget(dir);
+    let store = SettingsStore::open(Some(path), Box::new(Quiet));
+    cx.update(snip_ui::init_keyboard);
+    let core_link: Arc<dyn CoreLink> = Arc::clone(&core) as Arc<dyn CoreLink>;
+    let (_, cx) = cx.add_window_view(move |window, cx| {
+        Home::new(core_link, store, |_, _| {}, window, cx)
+            .clipboard_with(|| false)
+            .pick_file_with(|_| Some(PathBuf::from(r"D:\Photos\Second.png")))
+            .open_wait_with(rx)
+    });
+    cx.update(|window, _| window.activate_window());
+    draw(cx);
+    draw(cx);
+
+    // First Ctrl+V starts opening and blocks on `gate`.
+    press(cx, "ctrl-v");
+    // Repeated Ctrl+V (including held key-repeat), Ctrl+O, and drop while opening must be ignored.
+    for _ in 0..3 {
+        let keystroke = Keystroke::parse("ctrl-v").unwrap();
+        cx.simulate_event(KeyDownEvent {
+            keystroke,
+            is_held: true,
+            prefer_character_input: false,
+        });
+    }
+    press(cx, "ctrl-o");
+    let pos = point(px(300.0), px(250.0));
+    let drop_file = ExternalPaths(
+        [PathBuf::from(r"D:\Photos\Third.png")]
+            .into_iter()
+            .collect(),
+    );
+    cx.update(|window, cx| {
+        window.dispatch_event(
+            FileDropEvent::Entered {
+                position: pos,
+                paths: drop_file,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            FileDropEvent::Submit { position: pos }.to_platform_input(),
+            cx,
+        );
+    });
+    cx.run_until_parked();
+
+    // Release gate for any tasks that got spawned.
+    for _ in 0..4 {
+        let _ = tx.try_send(());
+    }
+    cx.run_until_parked();
+
+    assert_eq!(
+        core.requests(),
+        vec![Request::OpenClipboard],
+        "only the first open request may reach Core while opening is in flight"
+    );
+    assert!(cx.windows().is_empty());
+}
