@@ -19,7 +19,67 @@ const MAX_WIDTH: usize = 4096;
 const MAX_BATCH_WIDTH: usize = 6656;
 const TOTAL_WIDTH: usize = 32768;
 
-pub(super) fn lines(engine: &Engine, picture: &Bitmap, strips: Vec<Strip>) -> Option<Recognised> {
+// Measured in reader columns. At about 12 us per padded column a batch
+// setup costs another 350, and 160 finder pixels cost about one. Leave
+// room for pipe and setup time in a 300 ms warm scan.
+const BATCH_COST: usize = 350;
+const SCAN_BUDGET: usize = 24_000;
+
+struct Batch {
+    cost: usize,
+    count: usize,
+    stride: usize,
+}
+
+/// Cheapest way to read each prefix of the width-sorted strips. Padding
+/// every short line to the width of one outlier can cost more than an
+/// extra batch. Choose all the cuts before running the reader even once.
+fn plan(
+    widths: impl ExactSizeIterator<Item = usize>,
+    pixels: usize,
+    small: bool,
+) -> Option<Vec<Batch>> {
+    // Tables can have dozens of tiny cells. Trim their right padding,
+    // still charging the full 320 columns against the hard limit.
+    let minimum = if !small && widths.len() >= 32 {
+        160
+    } else {
+        320
+    };
+    let mut best = vec![Batch {
+        cost: pixels.div_ceil(160),
+        count: 0,
+        stride: 0,
+    }];
+    for (i, w) in widths.enumerate() {
+        let stride = w.max(minimum).next_multiple_of(STEP);
+        let limit = (i + 1).min(MAX_BATCH_WIDTH / stride);
+        // Padding affects the network's predictions. Preserve the old
+        // six-line batches for small crops, especially short links.
+        let counts = if small {
+            let count = limit.min(6);
+            count..=count
+        } else {
+            1..=limit.min(10)
+        };
+        let batch = counts
+            .map(|count| Batch {
+                cost: best[i + 1 - count].cost + count * stride + BATCH_COST,
+                count,
+                stride,
+            })
+            .min_by_key(|b| b.cost)?;
+        best.push(batch);
+    }
+    (best.last()?.cost <= SCAN_BUDGET).then_some(best)
+}
+
+pub(super) fn lines(
+    engine: &Engine,
+    picture: &Bitmap,
+    strips: Vec<Strip>,
+    pixels: usize,
+) -> Option<Recognised> {
     let mut pending = Vec::new();
     let mut left = TOTAL_WIDTH;
     for strip in strips {
@@ -31,12 +91,21 @@ pub(super) fn lines(engine: &Engine, picture: &Bitmap, strips: Vec<Strip>) -> Op
         pending.push((w, strip));
     }
     pending.sort_unstable_by_key(|&(w, _)| w);
+    let small = picture.size.w as usize * picture.size.h as usize <= super::NATIVE_PIXELS;
+    let batches = plan(pending.iter().map(|p| p.0), pixels, small)?;
     let mut found = Vec::new();
-    while !pending.is_empty() {
-        let largest = pending.last()?.0.max(320).next_multiple_of(STEP);
-        let count = pending.len().min(6).min(MAX_BATCH_WIDTH / largest);
-        let batch = pending.split_off(pending.len() - count);
-        recognise_batch(engine, picture, &batch, largest, &mut found)?;
+    let mut end = pending.len();
+    while end != 0 {
+        let batch = &batches[end];
+        let start = end - batch.count;
+        recognise_batch(
+            engine,
+            picture,
+            &pending[start..end],
+            batch.stride,
+            &mut found,
+        )?;
+        end = start;
     }
     Some(ordered(found))
 }
@@ -325,6 +394,19 @@ fn ordered(mut found: Vec<(Strip, Line)>) -> Recognised {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn charged_for_padding_and_finder_work_before_reading() {
+        let widths = [80, 120, 1100];
+        let batches = plan(widths.into_iter(), 800_000, false).unwrap();
+        assert_eq!(batches[3].count, 1);
+        assert_eq!(batches[2].count, 2);
+        assert_eq!(plan(widths.into_iter(), 80_000, true).unwrap()[3].count, 3);
+        let lines = || std::iter::repeat_n(1000, 18);
+        assert!(plan(lines(), 500_000, false).is_some());
+        assert!(plan(lines(), 900_000, false).is_none());
+        assert!(plan(std::iter::repeat_n(400, 18), 900_000, false).is_some());
+    }
 
     #[test]
     fn a_gap_can_end_at_the_last_column() {

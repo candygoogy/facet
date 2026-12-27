@@ -6,21 +6,79 @@ use snip_geometry::Bitmap;
 
 use super::{Strip, sample};
 
-pub(super) fn find(model: &Model, b: &Bitmap) -> Option<Vec<Strip>> {
-    let (width, height) = (b.size.w as usize, b.size.h as usize);
-    // Without a border the finder can miss a tightly cropped single button.
-    let margin = if width.min(height) < 48 { 16 } else { 0 };
-    let scale = if width.max(height) < 200 { 2 } else { 1 };
-    let stride = |n: usize| (((n + 2 * margin) * scale + 16) / 32).max(1) * 32;
-    let (w, h) = (stride(width), stride(height));
-    let dx = (width + 2 * margin) as f32 / w as f32;
-    let dy = (height + 2 * margin) as f32 / h as f32;
-    let pad = margin as f32;
+const TILE_PIXELS: usize = 600_000;
+const CONTEXT: usize = 32;
+
+/// One scale and sampling origin across the entire probability map. Only
+/// the finder sees the smaller image. The reader samples original pixels.
+struct Grid {
+    w: usize,
+    h: usize,
+    dx: f32,
+    dy: f32,
+    pad: f32,
+}
+
+impl Grid {
+    fn new(width: usize, height: usize) -> Self {
+        // Without a border the finder can miss a tightly cropped single button.
+        let margin = if width.min(height) < 48 { 16 } else { 0 };
+        let longest = width.max(height);
+        let scale = if longest < 200 {
+            2.
+        } else {
+            // Retain at least half resolution for small type until the
+            // two-tile limit. A 1080p selection fits in a single tile.
+            let area = (width * height) as f32;
+            let target = (area / 4.).clamp(super::NATIVE_PIXELS as f32, 800_000.);
+            (target / area)
+                .sqrt()
+                .min(2048. / (longest + 2 * margin) as f32)
+                .min(1.)
+        };
+        let stride = |n: usize| (((n as f32 * scale) as usize + 16) / 32).max(1) * 32;
+        let (width, height) = (width + 2 * margin, height + 2 * margin);
+        let (w, h) = (stride(width), stride(height));
+        Self {
+            w,
+            h,
+            dx: width as f32 / w as f32,
+            dy: height as f32 / h as f32,
+            pad: margin as f32,
+        }
+    }
+}
+
+pub(super) fn find(model: &Model, b: &Bitmap) -> Option<(Vec<Strip>, usize)> {
+    let grid = Grid::new(b.size.w as usize, b.size.h as usize);
+    let Grid { w, h, dx, dy, pad } = grid;
+    if w * h <= TILE_PIXELS {
+        let map = tile(model, b, &grid, 0, h)?;
+        return Some((regions(map.data()?, w, h, dx, dy, pad)?, w * h));
+    }
+    // Keep only the interior rows from each tile. Joining probabilities
+    // before finding components lets a sloping line cross the seam once.
+    // Run one tile at a time: each already occupies the inference pool.
+    let split = h / 64 * 32;
+    let mut map = Vec::with_capacity(w * h);
+    let upper = tile(model, b, &grid, 0, split + CONTEXT)?;
+    map.extend_from_slice(&upper.data()?[..split * w]);
+    drop(upper);
+    let lower = tile(model, b, &grid, split - CONTEXT, h - split + CONTEXT)?;
+    map.extend_from_slice(&lower.data()?[CONTEXT * w..]);
+    Some((regions(&map, w, h, dx, dy, pad)?, w * (h + 2 * CONTEXT)))
+}
+
+fn tile(model: &Model, b: &Bitmap, grid: &Grid, top: usize, h: usize) -> Option<Tensor<f32>> {
+    let Grid { w, dx, dy, pad, .. } = *grid;
+    if w * h > TILE_PIXELS {
+        return None;
+    }
     let mut input = vec![0.; 3 * w * h];
     let (blue, rest) = input.split_at_mut(w * h);
     let (green, red) = rest.split_at_mut(w * h);
     for y in 0..h {
-        let v = (y as f32 + 0.5) * dy - 0.5 - pad;
+        let v = ((top + y) as f32 + 0.5) * dy - 0.5 - pad;
         for x in 0..w {
             let [b, g, r] = sample(b, (x as f32 + 0.5) * dx - 0.5 - pad, v);
             let i = y * w + x;
@@ -38,7 +96,7 @@ pub(super) fn find(model: &Model, b: &Bitmap) -> Option<Vec<Strip>> {
     if out.shape() != [1, 1, h, w] {
         return None;
     }
-    regions(out.data()?, w, h, dx, dy, pad)
+    Some(out)
 }
 
 /// Eight-connected pixels above the model's DB threshold. Visit each once,

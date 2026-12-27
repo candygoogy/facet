@@ -11,11 +11,13 @@ use snip_text::Recognised;
 use std::path::Path;
 
 pub(super) const MAX_LINES: usize = 96;
+/// Keep the original finder resolution and reader padding on small crops.
+const NATIVE_PIXELS: usize = 210_000;
 
-/// Windows already splits large pictures at 600,000 pixels. A long but
-/// shallow selection can stay on the model path, up to 2048 pixels wide.
+/// Bound the bitmap sent through the pipes before starting a child. The
+/// reader makes a second decision once it knows how much text there is.
 pub(super) fn eligible(Size { w, h }: Size) -> bool {
-    (4..=2048).contains(&w) && (4..=2048).contains(&h) && w * h < 600_000
+    (4..=2560).contains(&w) && (4..=2560).contains(&h) && w * h <= 2560 * 1440
 }
 
 pub(super) struct Engine {
@@ -43,8 +45,8 @@ impl Engine {
         if !eligible(b.size) || !crate::recognise::valid_pixels(b) {
             return None;
         }
-        let strips = find::find(&self.finder, b)?;
-        read::lines(self, b, strips)
+        let (strips, pixels) = find::find(&self.finder, b)?;
+        read::lines(self, b, strips, pixels)
     }
 }
 
@@ -98,55 +100,72 @@ mod tests {
 
         let engine = Engine::load(&Path::new(env!("CARGO_MANIFEST_DIR")).join("models")).unwrap();
         let renderer = Renderer::new(Backend::Software).unwrap();
-        let mut target = renderer.offscreen(Size { w: 200, h: 60 }).unwrap();
-        let mut painter = target.begin().unwrap();
-        painter.clear([255; 4]);
-        let style = TextStyle {
-            family: UI_FONT,
-            size: 24.,
-            weight: 400,
-            align: TextAlign::Start,
-        };
-        painter.text(
-            "Quiet maple",
-            RectF {
-                left: 12.,
-                top: 5.,
-                right: 195.,
-                bottom: 55.,
-            },
-            &style,
-            [0, 0, 0, 255],
-        );
-        painter.finish().unwrap();
-        let found = engine.recognise(&target.read_back().unwrap()).unwrap();
-        assert_eq!(found.lines.len(), 1);
-        let words = &found.lines[0].words;
-        assert_eq!(words.len(), 2);
-        assert_eq!(words[0].text, "Quiet");
-        assert_eq!(words[1].text, "maple");
-        assert!(words[0].rect.left < 20. && words[0].rect.right < words[1].rect.left);
-        assert!(words[1].rect.right > 120. && words[1].rect.right < 180.);
+        // The larger picture places the line across the join between tiles. It
+        // must be returned once, with boxes in the original coordinates.
+        for size in [Size { w: 200, h: 60 }, Size { w: 2400, h: 1280 }] {
+            let x = (size.w - 200) as f32 / 2.;
+            let y = (size.h - 60) as f32 / 2.;
+            let mut target = renderer.offscreen(size).unwrap();
+            let mut painter = target.begin().unwrap();
+            painter.clear([255; 4]);
+            let style = TextStyle {
+                family: UI_FONT,
+                size: 24.,
+                weight: 400,
+                align: TextAlign::Start,
+            };
+            painter.text(
+                "Quiet maple",
+                RectF {
+                    left: x + 12.,
+                    top: y + 5.,
+                    right: x + 195.,
+                    bottom: y + 55.,
+                },
+                &style,
+                [0, 0, 0, 255],
+            );
+            painter.finish().unwrap();
+            let found = engine.recognise(&target.read_back().unwrap()).unwrap();
+            assert_eq!(found.lines.len(), 1);
+            let words = &found.lines[0].words;
+            assert_eq!(words.len(), 2);
+            assert_eq!(words[0].text, "Quiet");
+            assert_eq!(words[1].text, "maple");
+            assert!(words[0].rect.left < x + 20. && words[0].rect.right < words[1].rect.left);
+            assert!(words[1].rect.right > x + 120. && words[1].rect.right < x + 180.);
+            assert!(
+                words
+                    .iter()
+                    .all(|word| word.rect.top >= y && word.rect.bottom <= y + 60.)
+            );
+        }
     }
 
     #[test]
-    fn small_selections_only() {
-        for (w, h, small) in [
+    fn finder_accepts_larger_selections_but_skips_4k() {
+        for (w, h, accepted) in [
             (3, 40, false),
             (4, 40, true),
             (90, 22, true),
             (1120, 400, true),
             (2048, 80, true),
-            (2049, 80, false),
+            (2049, 80, true),
             (80, 2048, true),
-            (80, 2049, false),
+            (80, 2049, true),
             (1000, 599, true),
-            (1000, 600, false),
-            (1000, 601, false),
+            (1000, 600, true),
+            (1000, 601, true),
+            (1920, 1080, true),
+            (2560, 1440, true),
+            (1440, 2560, true),
+            (2560, 1441, false),
+            (2561, 80, false),
+            (80, 2561, false),
             (3840, 2160, false),
             (u32::MAX, u32::MAX, false),
         ] {
-            assert_eq!(eligible(Size { w, h }), small);
+            assert_eq!(eligible(Size { w, h }), accepted, "{w} by {h}");
         }
     }
 }
