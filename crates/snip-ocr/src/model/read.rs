@@ -184,8 +184,11 @@ impl<'a> Ink<'a> {
         let mut split = x.clamp(left, right);
         let mut best = 0.;
         let mut start = left;
-        for i in left..=right {
-            if i == right || self.columns[i] {
+        // A sentinel after the last column closes a trailing gap even when
+        // the search ends at the edge of the strip.
+        let columns = self.columns[left..right].iter().copied().chain([true]);
+        for (i, ink) in (left..).zip(columns) {
+            if ink {
                 if start < i {
                     let mid = (start + i) / 2;
                     let score = (i - start) as f32 - 0.5 * mid.abs_diff(x) as f32;
@@ -322,6 +325,20 @@ fn ordered(mut found: Vec<(Strip, Line)>) -> Recognised {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gap_can_end_at_the_last_column() {
+        let picture = Bitmap::new(snip_geometry::Size { w: 6, h: 1 });
+        let ink = Ink {
+            picture: &picture,
+            background: [0; 3],
+            columns: vec![true, false, true, false, false, false],
+        };
+        assert_eq!(ink.gap(5, 0, 6), 4);
+        assert_eq!(ink.gap(4, 3, 5), 4);
+        assert_eq!(ink.gap(6, 6, 6), 6);
+    }
+
     #[test]
     fn blank_separates_repeated_letters_and_keeps_spaces() {
         let mut scores = Vec::new();
