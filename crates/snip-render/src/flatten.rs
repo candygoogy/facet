@@ -539,7 +539,7 @@ impl Bands {
             copying: None,
             target: r.offscreen(first)?,
             image: image.cloned(),
-            doc: doc.clone(),
+            doc: doc.copy_for_painting(),
             base,
             origin,
             bounds,

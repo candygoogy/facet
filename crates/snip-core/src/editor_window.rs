@@ -456,7 +456,7 @@ pub struct PinSource {
     pub image: Image,
     /// The same picture in memory, for reading the pinned picture back.
     pub picture: Arc<Bitmap>,
-    /// Its drawing.
+    /// Its drawing, without the editor's undo history.
     pub drawing: snip_draw::Document,
     /// The part pinned, in picture pixels: the crop, else the whole picture.
     pub part: Rect,
@@ -1678,7 +1678,7 @@ impl Editor {
         Some(PinSource {
             image,
             picture: Arc::clone(&s.picture),
-            drawing: s.markup.doc.clone(),
+            drawing: s.markup.doc.copy_for_painting(),
             part,
             shown,
         })

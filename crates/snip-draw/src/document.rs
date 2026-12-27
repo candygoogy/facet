@@ -71,6 +71,20 @@ impl Document {
         self.canvas
     }
 
+    /// A snapshot for painting, with the same object order, stamps and crop. The
+    /// editor keeps its undo and redo stacks, including any erased strokes. The
+    /// snapshot starts with no editing history of its own.
+    pub fn copy_for_painting(&self) -> Document {
+        Document {
+            canvas: self.canvas,
+            objects: self.objects.clone(),
+            ordered_by_id: self.ordered_by_id,
+            crop: self.crop,
+            next_id: self.next_id,
+            history: History::new(),
+        }
+    }
+
     /// The objects, back to front.
     pub fn objects(&self) -> impl DoubleEndedIterator<Item = (ObjectId, &Object)> {
         self.objects.iter().map(|(id, s)| (*id, &s.object))
@@ -405,6 +419,27 @@ mod tests {
 
     fn ids(d: &Document) -> Vec<ObjectId> {
         d.objects().map(|(id, _)| id).collect()
+    }
+
+    #[test]
+    fn a_painting_copy_keeps_the_layers_and_crop_without_the_undo_stacks() {
+        let mut d = doc();
+        let back = d.add(dot(4.0, 3.0));
+        d.add(dot(8.0, 5.0));
+        assert!(d.reorder(back, true));
+        d.set_crop(Some(Rect { left: 2, top: 0, right: 12, bottom: 10 }));
+        d.add(dot(20.0, 6.0));
+        assert!(d.undo());
+
+        let copy = d.copy_for_painting();
+        assert_eq!(copy.canvas(), d.canvas());
+        assert_eq!(copy.crop(), d.crop());
+        assert_eq!(copy.get(back), d.get(back));
+        assert!(copy.stamped().eq(d.stamped()));
+        assert!(!copy.can_undo() && !copy.can_redo());
+        assert!(d.can_undo() && d.redo());
+        assert_eq!(copy.objects().count(), 2);
+        assert_eq!(d.objects().count(), 3);
     }
 
     #[test]
