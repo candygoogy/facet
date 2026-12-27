@@ -128,15 +128,6 @@ impl WarmDuplication {
             context: &context,
             owns_context: true,
         };
-        let wanted: Vec<(isize, Rect, Use)> = self
-            .sessions
-            .keys()
-            .filter_map(|(monitor, bounds)| {
-                let m = layout.monitors().iter().find(|m| m.bounds == bounds)?;
-                let usage = if m.hdr { Use::Target } else { Use::Shown };
-                Some((monitor, bounds, usage))
-            })
-            .collect();
         let pixel = D3D11_BOX {
             left: 0,
             top: 0,
@@ -146,7 +137,11 @@ impl WarmDuplication {
             back: 1,
         };
         let black = [0u8; 4];
-        for (monitor, bounds, usage) in wanted {
+        for (monitor, bounds) in self.sessions.keys() {
+            let Some(m) = layout.monitors().iter().find(|m| m.bounds == bounds) else {
+                continue;
+            };
+            let usage = if m.hdr { Use::Target } else { Use::Shown };
             let Ok(texture) = gpu.texture(
                 bounds.width(),
                 bounds.height(),
