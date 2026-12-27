@@ -17,22 +17,38 @@ use crate::widgets::icon::glyph;
 /// Time and language > Language).
 const LANGUAGE_SETTINGS: &str = "ms-settings:regionlanguage";
 
-/// The subtitle on Text recognition's summary card: installed languages or a status note.
-fn languages_summary(languages: Option<&[String]>) -> SharedString {
-    match languages {
-        None => "Looking for installed languages\u{2026}".into(),
-        Some([]) => "No text recognition languages installed".into(),
-        Some(list) => format!("Languages: {}", list.join(", ")).into(),
-    }
+/// The language list is requested once. Keep only the subtitle for later renders.
+pub(super) enum Languages {
+    Unread,
+    Loading,
+    Empty,
+    Installed(SharedString),
 }
 
-/// How Text recognition's summary card looks: Off while it is off (the title says so), and
-/// Attention while it is on with no recognition language installed.
-pub(super) fn text_hero(enabled: bool, languages: Option<&[String]>) -> HeroState {
-    match (enabled, languages) {
-        (false, _) => HeroState::Off,
-        (true, Some([])) => HeroState::Attention,
-        (true, _) => HeroState::Active,
+impl Languages {
+    pub(super) fn loaded(list: &[String]) -> Self {
+        if list.is_empty() {
+            Self::Empty
+        } else {
+            Self::Installed(format!("Languages: {}", list.join(", ")).into())
+        }
+    }
+
+    fn subtitle(&self) -> SharedString {
+        match self {
+            Self::Unread | Self::Loading => "Looking for installed languages\u{2026}".into(),
+            Self::Empty => "No text recognition languages installed".into(),
+            Self::Installed(summary) => summary.clone(),
+        }
+    }
+
+    /// The title says Off. Attention is only for a completed, empty language list.
+    pub(super) fn hero(&self, enabled: bool) -> HeroState {
+        match (enabled, self) {
+            (false, _) => HeroState::Off,
+            (true, Self::Empty) => HeroState::Attention,
+            (true, _) => HeroState::Active,
+        }
     }
 }
 
@@ -45,8 +61,8 @@ fn summary(m: &Model, enabled: bool) -> AnyElement {
         "Text recognition is off"
     };
     let tag = if enabled { "on" } else { "off" };
-    let subtitle = languages_summary(m.languages.as_deref());
-    let state = text_hero(enabled, m.languages.as_deref());
+    let subtitle = m.languages.subtitle();
+    let state = m.languages.hero(enabled);
     let status = div()
         .tnum()
         .debug_selector(move || setting_selector(&format!("text.summary.{tag}")))
@@ -139,19 +155,22 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
 
 #[cfg(test)]
 mod tests {
-    use super::languages_summary;
+    use super::Languages;
 
     #[test]
     fn languages_summary_handles_loading_empty_and_loaded() {
         assert_eq!(
-            languages_summary(None),
+            Languages::Loading.subtitle(),
             "Looking for installed languages\u{2026}"
         );
         assert_eq!(
-            languages_summary(Some(&[])),
+            Languages::loaded(&[]).subtitle(),
             "No text recognition languages installed"
         );
         let langs = vec!["en-GB".to_owned(), "it-IT".to_owned()];
-        assert_eq!(languages_summary(Some(&langs)), "Languages: en-GB, it-IT");
+        assert_eq!(
+            Languages::loaded(&langs).subtitle(),
+            "Languages: en-GB, it-IT"
+        );
     }
 }

@@ -253,9 +253,8 @@ pub(crate) struct Model {
     queued: Vec<Change>,
     /// Changes being written now, off the UI thread; `None` while no write runs.
     writing: Option<Vec<Change>>,
-    /// The installed text recognition languages; `None` until read (first shown).
-    languages: Option<Vec<String>>,
-    languages_asked: bool,
+    /// Requested on the first visit to Text recognition.
+    languages: text::Languages,
     /// The Windows Screenshots folder, read the first time it is shown.
     windows_folder: OnceCell<String>,
     /// The Screen Recordings folder in Videos, read the first time it is shown.
@@ -316,8 +315,7 @@ impl Model {
             retry: None,
             queued: Vec::new(),
             writing: None,
-            languages: None,
-            languages_asked: false,
+            languages: text::Languages::Unread,
             windows_folder: OnceCell::new(),
             recordings_folder: OnceCell::new(),
             screenshots_folder_cache: RefCell::new(None),
@@ -732,17 +730,17 @@ impl Model {
 
     /// Reads the installed recognition languages off the UI thread, once.
     fn load_languages(&mut self, cx: &mut Context<Self>) {
-        if self.languages_asked {
+        if !matches!(self.languages, text::Languages::Unread) {
             return;
         }
-        self.languages_asked = true;
+        self.languages = text::Languages::Loading;
         cx.spawn(async move |model, cx| {
-            let list = cx
+            let languages = cx
                 .background_executor()
-                .spawn(async move { snip_win::ocr_languages() })
+                .spawn(async move { text::Languages::loaded(&snip_win::ocr_languages()) })
                 .await;
             let _ = model.update(cx, |m, cx| {
-                m.languages = Some(list);
+                m.languages = languages;
                 cx.notify();
             });
         })
@@ -1274,7 +1272,7 @@ impl Render for SettingsWindow {
         let page = shown_pages().nth(self.page_ix).unwrap_or(Page::General);
         // The recognition languages are read the first time their page shows, off the UI
         // thread.
-        if page == Page::Text && !self.model.read(cx).languages_asked {
+        if page == Page::Text && matches!(self.model.read(cx).languages, text::Languages::Unread) {
             let model = self.model.clone();
             cx.defer(move |cx| model.update(cx, |m, cx| m.load_languages(cx)));
         }
@@ -1854,7 +1852,7 @@ mod hero_tests {
     use super::recording::recording_hero;
     use super::screenshots::{AUTO_SAVE_OFF, screenshots_hero};
     use super::shortcuts::key_hero;
-    use super::text::text_hero;
+    use super::text::Languages;
     use crate::widgets::card::HeroState;
 
     /// Every page maps its own state onto the one `HeroState`, and says Off in words only
@@ -1891,10 +1889,10 @@ mod hero_tests {
 
         // Text recognition: the title says on or off.
         let langs = ["en-GB".to_owned()];
-        assert_eq!(text_hero(true, None), HeroState::Active);
-        assert_eq!(text_hero(true, Some(&langs)), HeroState::Active);
-        assert_eq!(text_hero(true, Some(&[])), HeroState::Attention);
-        assert_eq!(text_hero(false, Some(&[])), HeroState::Off);
+        assert_eq!(Languages::Loading.hero(true), HeroState::Active);
+        assert_eq!(Languages::loaded(&langs).hero(true), HeroState::Active);
+        assert_eq!(Languages::loaded(&[]).hero(true), HeroState::Attention);
+        assert_eq!(Languages::loaded(&[]).hero(false), HeroState::Off);
 
         // Shortcuts: (core down, take on, setup done, key failed, paused, hook alive).
         let on = Some(true);
