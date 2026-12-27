@@ -648,6 +648,18 @@ for (const engine of [chromium, firefox, webkit]) {
         assert.equal(await text.textContent(),'');
         await page.touchscreen.tap(...point(.37,.65));
         assert.equal(await text.textContent(),'739');
+        // A tap that rolls down a little still counts, and so does each of two quick ones.
+        await slip.evaluate((el,[clientX,clientY]) => {
+          const send = (type,y = 0,extra = {}) => el.dispatchEvent(new PointerEvent(type,
+            {pointerId:71,pointerType:'touch',isPrimary:true,bubbles:true,clientX,clientY:clientY+y,...extra}));
+          el.setPointerCapture = () => {};
+          for (const y of [4,4,0,0]) { send('pointerdown'); send('pointermove',y); send('pointerup',y); }
+          el.dispatchEvent(new MouseEvent('dblclick',{bubbles:true,clientX,clientY}));
+          delete el.setPointerCapture;
+        },point(.24,.14));
+        assert.equal(await text.textContent(),'');
+        await page.touchscreen.tap(...point(.37,.65));
+        assert.equal(await text.textContent(),'739');
         await check();
         await page.mouse.move(...point(.1,.14));
         await page.mouse.down();
