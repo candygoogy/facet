@@ -79,7 +79,14 @@ fn on(c: &[u8; 4], picture: &Bitmap) -> usize {
 /// below, the closed bar with the drop-down hovered, Video pressed, Quick markup disabled
 /// and the keyboard focus on Close.
 fn capture_bar_sheet(palette: Contrast) -> Bitmap {
-    let size = Size { w: 400, h: 360 };
+    let size = Size {
+        w: 400,
+        h: if cfg!(feature = "scrolling") {
+            360
+        } else {
+            320
+        },
+    };
     picture(palette, size, SCREEN, |_, p| {
         let m = Monitor {
             id: MonitorId(1),
@@ -104,7 +111,7 @@ fn capture_bar_sheet(palette: Contrast) -> Bitmap {
                 _ => c.state,
             };
         }
-        let closed = closed.translate(0, 288);
+        let closed = closed.translate(0, size.h as i32 - 72);
         paint_bar(p, &closed, true, ACCENT, Some(ControlId::Close));
     })
 }
@@ -119,7 +126,12 @@ fn capture_bar_and_menu_follow_the_contrast_theme() {
             on(&palette.highlight, &shown) > 0,
             "hover and the menu's item in Highlight"
         );
-        assert_picture(&format!("contrast-capture-bar-{name}"), &shown);
+        let bar = if cfg!(feature = "scrolling") {
+            "contrast-capture-bar-scrolling"
+        } else {
+            "contrast-capture-bar"
+        };
+        assert_picture(&format!("{bar}-{name}"), &shown);
     }
 }
 

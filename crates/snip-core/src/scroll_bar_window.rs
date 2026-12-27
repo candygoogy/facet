@@ -786,9 +786,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     use windows::Win32::UI::WindowsAndMessaging::{
         GWL_EXSTYLE, MA_ACTIVATE, WM_MOUSEACTIVATE, WS_EX_NOACTIVATE,
     };
-    // SAFETY: style of the window handling its own activation. The running
-    // bar keeps the transient host's default behaviour.
+    // The running bar keeps the transient host's default behaviour.
     if msg == WM_MOUSEACTIVATE
+        // SAFETY: reading the style of the window handling its own activation.
         && unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } & WS_EX_NOACTIVATE.0 as isize == 0
     {
         return LRESULT(MA_ACTIVATE as isize);

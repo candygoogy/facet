@@ -358,6 +358,7 @@ fn the_zone_line_shows_nothing_beyond_its_reach_round_the_lit_zone() {
     assert!(!w.stack.highlight_closing(), "scaled while it rests");
 }
 
+#[cfg(feature = "scrolling")]
 #[test]
 fn remembered_scrolling_uses_only_the_early_window_list() {
     let (mut overlay, layout) = zone_fixture();
@@ -386,6 +387,7 @@ fn remembered_scrolling_uses_only_the_early_window_list() {
     assert!(requests.borrow().is_empty() && ahead.borrow().is_empty());
 }
 
+#[cfg(feature = "scrolling")]
 #[test]
 fn scrolling_stops_zone_reads_highlighting_and_wheel_until_rectangle_returns() {
     let (overlay, layout) = zone_fixture();
@@ -4188,6 +4190,7 @@ fn hover_to_another_zone_fades_the_breadcrumb_where_it_was() {
     assert_eq!(leaving.rect, shown, "it fades where it was");
 }
 
+#[cfg(feature = "scrolling")]
 #[test]
 fn pick_review_space_survives_mode_switch() {
     let o = overlay_with_zones(false, RectangleZones::Parts);

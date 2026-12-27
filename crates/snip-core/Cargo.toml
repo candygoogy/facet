@@ -11,6 +11,13 @@ name = "facet"
 path = "src/main.rs"
 
 [features]
+scrolling = [
+    "dep:snip-stitch",
+    "snip-capture/scrolling",
+    "snip-render/scrolling",
+    "snip-settings/scrolling",
+    "snip-win/scrolling",
+]
 # `snip --crash-test panic|exception` (or `SNIP_CRASH_TEST`) crashes Core 1 s after it starts,
 # for `tests/crash.rs`. Never in the shipped program.
 crash-test = []
@@ -36,7 +43,7 @@ snip-output = { path = "../snip-output" }
 snip-render = { path = "../snip-render" }
 snip-settings = { path = "../snip-settings" }
 # The scrolling capture's stitcher.
-snip-stitch = { path = "../snip-stitch" }
+snip-stitch = { path = "../snip-stitch", optional = true }
 snip-text = { path = "../snip-text" }
 snip-win = { path = "../snip-win" }
 # For the `#[implement]` macro (the overlay's UI Automation provider, `uia.rs`): its

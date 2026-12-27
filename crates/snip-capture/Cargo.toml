@@ -7,13 +7,18 @@ publish.workspace = true
 license.workspace = true
 
 [features]
+scrolling = [
+    "dep:snip-stitch",
+    "windows/Win32_Storage_Xps",
+    "windows/Win32_UI_Input_KeyboardAndMouse",
+]
 # `Frozen::from_pictures`, for tests that must not capture the real screen.
 test-support = []
 
 [dependencies]
 snip-geometry = { path = "../snip-geometry" }
 # The scroll report's guide for the scrolling capture.
-snip-stitch = { path = "../snip-stitch" }
+snip-stitch = { path = "../snip-stitch", optional = true }
 snip-win = { path = "../snip-win" }
 thiserror.workspace = true
 
@@ -33,7 +38,6 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
-    "Win32_Storage_Xps",
     "Win32_System_Com",
     "Win32_System_Ole",
     "Win32_System_Variant",
@@ -41,9 +45,12 @@ features = [
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility",
-    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ]
+
+[[example]]
+name = "scroll_gate"
+required-features = ["scrolling"]
 
 [dev-dependencies]
 # The scrolling-capture gate example writes its pictures as PNG.

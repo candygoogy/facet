@@ -22,12 +22,19 @@ mod prefix_warm;
 mod preview_window;
 mod record_flow;
 mod scan_state;
+#[cfg(feature = "scrolling")]
 mod scroll_bar_window;
+#[cfg(feature = "scrolling")]
 mod scroll_border_window;
+#[cfg(feature = "scrolling")]
 mod scroll_flow;
+#[cfg(feature = "scrolling")]
 mod scroll_layer;
+#[cfg(feature = "scrolling")]
 mod scroll_pick;
+#[cfg(feature = "scrolling")]
 mod scroll_session;
+#[cfg(feature = "scrolling")]
 mod scroll_shield_window;
 mod sound;
 mod text_actions;

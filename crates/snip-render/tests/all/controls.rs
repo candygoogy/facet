@@ -73,7 +73,11 @@ fn bar_is_centred_and_scaled() {
     assert_eq!(stage_1.rect.width(), 233);
     assert_eq!(stage_1.menu.rect.left, stage_1.rect.left);
     assert_eq!(stage_1.menu.rect.width(), 200);
-    assert_eq!(stage_1.menu.rect.height(), 4 + 4 * 36 + 3 * 2 + 4);
+    let rows = if cfg!(feature = "scrolling") { 5 } else { 4 };
+    assert_eq!(
+        stage_1.menu.rect.height(),
+        4 + rows * 36 + (rows - 1) * 2 + 4
+    );
     use ControlId::*;
     assert_eq!(
         ids(&bar),
@@ -426,10 +430,15 @@ fn capture_bar_pictures() {
     let r = Renderer::new(Backend::Software).unwrap();
     let closed = closed_bar();
     let open = open_menu();
-    assert!(open.menu.rect.bottom <= 268, "{:?}", open.menu.rect);
+    let (menu, h) = if cfg!(feature = "scrolling") {
+        ("capture-bar-menu-scrolling", 280)
+    } else {
+        ("capture-bar-menu", 240)
+    };
+    assert!(open.menu.rect.bottom <= h - 12, "{:?}", open.menu.rect);
     for (name, bar, h, focus) in [
         ("capture-bar", &closed, 80, Some(ControlId::Close)),
-        ("capture-bar-menu", &open, 280, None),
+        (menu, &open, h as u32, None),
     ] {
         for (theme, dark) in [("dark", true), ("light", false)] {
             let picture = paint_offscreen(&r, Size { w: 400, h }, |p| {

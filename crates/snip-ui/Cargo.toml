@@ -13,6 +13,7 @@ path = "src/main.rs"
 test = false
 
 [features]
+scrolling = ["snip-settings/scrolling"]
 # Developer and test environment variables (`SNIP_DATA_DIR`, `SNIP_NO_SYSTEM_CHANGES`, ...):
 # read only with this feature. On for every build the tools make (`cargo test`, nextest,
 # `cargo xtask e2e|bench|smooth|demo|soak|rec-test`); off in the installer's build, so the

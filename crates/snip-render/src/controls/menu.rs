@@ -282,6 +282,7 @@ impl Bar {
         }
     }
 
+    #[cfg(feature = "scrolling")]
     /// Makes Scrolling current. A part is picked as in Rectangle mode, so [`Bar::mode`] is
     /// Rectangle; Scrolling is the item checked, and its icon is on the drop-down button.
     /// Any mode set afterwards ([`Bar::set_mode`]) ends it.
@@ -321,6 +322,7 @@ impl Bar {
         }
     }
 
+    #[cfg(feature = "scrolling")]
     /// Scrolling is the current mode ([`Bar::set_scrolling`]).
     pub fn scrolling(&self) -> bool {
         std::iter::once(&self.menu)
@@ -405,7 +407,9 @@ impl Bar {
     fn pick(&mut self, id: ControlId) -> BarResponse {
         if let Some(mode) = id.mode() {
             self.set_mode(mode);
-        } else if id == ControlId::ModeScrolling {
+        }
+        #[cfg(feature = "scrolling")]
+        if id == ControlId::ModeScrolling {
             self.set_scrolling();
         }
         self.close_menu();
@@ -418,6 +422,7 @@ mod tests {
     use super::CaptionCommand::*;
     use super::*;
 
+    #[cfg(feature = "scrolling")]
     /// Scrolling is its own row: checked while on, with Rectangle as the bar's mode (the
     /// part is picked as a rectangle), its icon on the drop-down button; any mode set
     /// afterwards ends it, and on the Record side the row cannot be made current.

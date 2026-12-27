@@ -105,7 +105,9 @@ extractor_remove_line_breaks = false
         screenshots: Screenshots {
             quick_markup: false,
             mode: ModeName::Window,
+            #[cfg(feature = "scrolling")]
             scrolling: false,
+            #[cfg(feature = "scrolling")]
             scroll_hint_shown: 0,
             auto_save: true,
             folder: r"D:\Pictures\Snips".to_owned(),
@@ -132,6 +134,7 @@ extractor_remove_line_breaks = false
             pin_hint_shown: 1,
             pins: true,
             // Not in that file: the default.
+            #[cfg(feature = "scrolling")]
             scroll_max_height: 30_000,
         },
         recording: Recording {

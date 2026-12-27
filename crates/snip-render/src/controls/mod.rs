@@ -119,6 +119,7 @@ pub use record_bar::{
     paint_time_slot, paused_word_share, record_bar, record_dot, size_text, start_bar, start_size,
     time_slot_repaint_ms,
 };
+#[cfg(feature = "scrolling")]
 pub use record_bar::{
     SCROLL_BAR_NAME, SCROLL_RAIL_DIP, SCROLL_RAIL_GAP_DIP, ScrollBarState, ScrollBarView,
     ScrollRail, paint_scroll_bar, paint_scroll_rail, scroll_bar, scroll_rail_spans, scroll_slot_px,
@@ -164,6 +165,7 @@ pub enum ControlId {
     ModeFullScreen,
     /// Freeform mode (a menu item).
     ModeFreeform,
+    #[cfg(feature = "scrolling")]
     /// Scrolling capture (a menu item): a part picked as in Rectangle mode is scrolled and
     /// joined into one tall picture.
     ModeScrolling,
@@ -339,9 +341,11 @@ pub enum ControlId {
     RecStop,
     /// "Discard recording", on the record bar.
     RecDiscard,
+    #[cfg(feature = "scrolling")]
     /// The scroll bar's front slot: the picture's height so far and who scrolls. Not a
     /// button; `paint_scroll_bar` paints it.
     ScrollHeight,
+    #[cfg(feature = "scrolling")]
     /// "Done", on the scroll bar: keep the picture.
     ScrollDone,
     /// The record bar's system sound switch.

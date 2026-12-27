@@ -1647,6 +1647,7 @@ impl State {
                     s.zone_log.submitted.get_or_insert_with(Instant::now);
                 }
                 s.highlight_shown = Some(h);
+                #[cfg(feature = "scrolling")]
                 if let Some(hover) = &mut s.scroll {
                     hover.submitted(h, now);
                 }

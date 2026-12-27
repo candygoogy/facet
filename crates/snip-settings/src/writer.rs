@@ -163,6 +163,7 @@ impl Writer {
         }]);
     }
 
+    #[cfg(feature = "scrolling")]
     /// The fallback mode and Scrolling flag must reach disk in the same rename.
     pub fn write_area(&self, area: crate::ModeName) {
         let mut choice = crate::Screenshots::default();
@@ -288,35 +289,45 @@ fn write_batch(shared: &Shared, path: &Path, mut batch: Vec<Queued>, refused: &R
     let split = batch.len() > 1 && matches!(all, Err(WriteError::WouldNotRead));
     // If an unrelated key fails, retry the two area keys as a pair.
     // Keep the original baselines, including keys absent on the first read.
-    let pair: Vec<_> = batch
-        .iter()
-        .enumerate()
-        .filter(|(_, q)| matches!(q.edit.key(), ("screenshots", "mode" | "scrolling")))
-        .map(|(i, _)| i)
-        .collect();
-    let mut pair_said = said
-        .as_ref()
-        .map(|values| pair.iter().map(|&i| values[i].clone()).collect::<Vec<_>>());
-    let together = (split && pair.len() == 2).then(|| {
-        let both = pair.iter().map(|&i| edits[i].clone()).collect::<Vec<_>>();
-        write_values_with(
-            path,
-            &both,
-            |s| pair.iter().all(|&i| (batch[i].ok)(s)),
-            &mut pair_said,
-            || (),
-        )
-    });
+    #[cfg(feature = "scrolling")]
+    let (pair, pair_said, together) = {
+        let pair: Vec<_> = batch
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| split && matches!(q.edit.key(), ("screenshots", "mode" | "scrolling")))
+            .map(|(i, _)| i)
+            .collect();
+        let mut pair_said = said
+            .as_ref()
+            .map(|values| pair.iter().map(|&i| values[i].clone()).collect::<Vec<_>>());
+        let together = (split && pair.len() == 2).then(|| {
+            let both = pair.iter().map(|&i| edits[i].clone()).collect::<Vec<_>>();
+            write_values_with(
+                path,
+                &both,
+                |s| pair.iter().all(|&i| (batch[i].ok)(s)),
+                &mut pair_said,
+                || (),
+            )
+        });
+        (pair, pair_said, together)
+    };
     let mut left_out = false;
     for (i, q) in batch.iter().enumerate() {
         let mut said = said.as_ref().map(|s| vec![s[i].clone()]);
         let one = std::slice::from_ref(&q.edit);
-        let paired = together.as_ref().filter(|_| pair.contains(&i));
-        if paired.is_some()
-            && let Some(n) = pair.iter().position(|&index| index == i)
-        {
-            said = pair_said.as_ref().map(|v| vec![v[n].clone()]);
-        }
+        #[cfg(not(feature = "scrolling"))]
+        let paired = None;
+        #[cfg(feature = "scrolling")]
+        let paired = {
+            let paired = together.as_ref().filter(|_| pair.contains(&i));
+            if paired.is_some()
+                && let Some(n) = pair.iter().position(|&index| index == i)
+            {
+                said = pair_said.as_ref().map(|v| vec![v[n].clone()]);
+            }
+            paired
+        };
         let alone = (split && paired.is_none())
             .then(|| write_values_with(path, one, &q.ok, &mut said, || ()));
         let key = q.edit.key();
@@ -390,6 +401,7 @@ mod tests {
         dir
     }
 
+    #[cfg(feature = "scrolling")]
     #[test]
     fn refusing_a_flag_cannot_restore_scrolling_by_writing_only_rectangle() {
         let file = scratch("pair").join("settings.toml");

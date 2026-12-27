@@ -18,6 +18,29 @@
 /// The shipped programs the guard scans, in the release folder.
 pub const PROGRAMS: [&str; 3] = ["facet.exe", "facet-ui.exe", "facet-video.exe"];
 
+/// Strings that belong only to scrolling capture. Ordinary scrolling in
+/// Settings and wheel input in the editor must remain available.
+pub fn scrolling_leak(bytes: &[u8]) -> Option<&'static str> {
+    [
+        "Scrolling",
+        "scroll_max_height",
+        "scroll_hint_shown",
+        "home-mode-scrolling",
+        "scene-overlay-scrolling",
+        "M2 5V2h3m6 0h3v3M2 11v3h3m6 0h3v-3M8 3v10",
+        "scroll_session.rs",
+        "scroll_areas.rs",
+        "snip-stitch",
+        "Looking for a scrolling area",
+        "Kept the part before it",
+    ]
+    .into_iter()
+    .find(|name| {
+        let wide: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        find(bytes, name.as_bytes()).is_some() || find(bytes, &wide).is_some()
+    })
+}
+
 /// The prefix every developer or test variable's name starts with.
 const PREFIX: &str = "SNIP_";
 /// [`PREFIX`] encoded as UTF-16LE.
@@ -227,6 +250,20 @@ mod tests {
             bytes.extend_from_slice(&after);
             prop_assert_eq!(find(&bytes, &needle), reference(&bytes));
         }
+    }
+
+    #[test]
+    fn scrolling_capture_is_distinct_from_ordinary_wheel_input() {
+        assert_eq!(
+            scrolling_leak(b"Scroll to pick a larger or smaller part"),
+            None
+        );
+        assert_eq!(scrolling_leak(b"fooScrollingbar"), Some("Scrolling"));
+        let wide: Vec<_> = "scroll_max_height"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(scrolling_leak(&wide), Some("scroll_max_height"));
     }
 
     #[test]

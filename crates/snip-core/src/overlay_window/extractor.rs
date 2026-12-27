@@ -472,6 +472,7 @@ impl State {
         s.ink = None;
         s.markup_at = None;
         s.highlight_shown = None;
+        #[cfg(feature = "scrolling")]
         self.sync_scrolling(false);
         self.hide_hint();
         self.arm_tip(None);
@@ -555,6 +556,7 @@ impl State {
         s.markup_at = None;
         s.highlight_shown = None;
         self.hide_hint();
+        #[cfg(feature = "scrolling")]
         self.sync_scrolling(false);
         self.arm_tip(None);
         self.reset_latches();

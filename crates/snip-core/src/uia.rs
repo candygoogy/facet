@@ -1644,6 +1644,7 @@ mod tests {
             .iter()
             .map(|&j| t.elements[j].name.as_ref())
             .collect();
+        #[cfg(feature = "scrolling")]
         assert_eq!(
             items,
             [
@@ -1654,7 +1655,10 @@ mod tests {
                 "Freeform"
             ]
         );
+        #[cfg(feature = "scrolling")]
         assert_eq!(get(&t, "Scrolling").role, Role::MenuItem);
+        #[cfg(not(feature = "scrolling"))]
+        assert_eq!(items, ["Rectangle", "Window", "Full screen", "Freeform"]);
         assert_eq!(get(&t, "Window").checked, Some(true));
         assert_eq!(get(&t, "Window").role, Role::MenuItem);
         assert_eq!(

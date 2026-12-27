@@ -229,9 +229,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             event(EdgeEvent::Lost);
             return LRESULT(0);
         }
-        // SAFETY: this thread's capture and this window's message.
         if msg == WM_LBUTTONDOWN
-            || (matches!(msg, WM_MOUSEMOVE | WM_LBUTTONUP) && unsafe { GetCapture() } == hwnd)
+            || (matches!(msg, WM_MOUSEMOVE | WM_LBUTTONUP)
+                // SAFETY: query this thread's own capture for the grip's message.
+                && unsafe { GetCapture() } == hwnd)
         {
             let mut r = windows::Win32::Foundation::RECT::default();
             // SAFETY: our window and a live output rectangle.

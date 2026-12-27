@@ -117,6 +117,7 @@ pub use controls::{
     paint_game_hud, paint_game_hud_with,
 };
 pub use controls::{SCAN_GLOW_DELAY, glow_reach_px, paint_extractor_glow, scan_glow};
+#[cfg(feature = "scrolling")]
 pub use controls::{
     SCROLL_BAR_NAME, SCROLL_RAIL_DIP, SCROLL_RAIL_GAP_DIP, ScrollBarState, ScrollBarView,
     ScrollRail, paint_scroll_bar, paint_scroll_rail, scroll_bar, scroll_rail_spans, scroll_slot_px,

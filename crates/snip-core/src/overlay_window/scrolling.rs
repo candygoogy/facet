@@ -14,6 +14,15 @@ use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 use super::{OverlayResult, State, over_capture_bar};
 use crate::scroll_pick::{Frame, WindowStamp, middle, window_stamp};
 
+#[derive(Default)]
+pub(super) struct Picker {
+    pub(super) scroll_worker: Option<Worker>,
+    pub(super) scrolling_next: bool,
+    pub(super) last_scrolling: Option<bool>,
+    pub(super) scroll_hint_shown: u8,
+    pub(super) scroll_hint_changed: Option<u8>,
+}
+
 pub(super) const TIMER: usize = 0x534E_5343;
 // Chromium can list an outer area several seconds before its children.
 const COLD: Duration = Duration::from_secs(8);
@@ -322,10 +331,10 @@ impl State {
                 // SAFETY: our own window. No callback, just WM_TIMER on this thread.
                 if unsafe { SetTimer(Some(hwnd), TIMER, 40, None) } != 0 {
                     hover.timer = Some(PollTimer(hwnd));
-                    if self.scroll_worker.is_none() {
-                        self.scroll_worker = Worker::start();
+                    if self.picker_state.scroll_worker.is_none() {
+                        self.picker_state.scroll_worker = Worker::start();
                     }
-                    hover.worker = self.scroll_worker.clone();
+                    hover.worker = self.picker_state.scroll_worker.clone();
                 } else {
                     tracing::warn!("scroll: cannot schedule area lookup");
                 }
@@ -340,11 +349,13 @@ impl State {
         let p = s.last_pointer.unwrap_or_else(|| middle(s.bar.rect));
         let remembered = std::mem::take(&mut s.remembered_scroll);
         if chosen
-            || (remembered && self.scroll_hint_shown < 3 && self.scroll_hint_changed.is_none())
+            || (remembered
+                && self.picker_state.scroll_hint_shown < 3
+                && self.picker_state.scroll_hint_changed.is_none())
         {
             if !chosen {
-                self.scroll_hint_shown += 1;
-                self.scroll_hint_changed = Some(self.scroll_hint_shown);
+                self.picker_state.scroll_hint_shown += 1;
+                self.picker_state.scroll_hint_changed = Some(self.picker_state.scroll_hint_shown);
             }
             self.scroll_hint(HOW, p);
         }
@@ -539,7 +550,17 @@ impl State {
         } else {
             reason
         };
-        tracing::info!(reason,ms=elapsed.as_millis(),read_ms=answer.map(|a|a.took.as_millis()),drawn=?pick.drawn.map(|r|r.size()),window=?window.map(|w|w.bounds.size()),area=?area.map(|r|r.size()),monitor=?monitor.size(),clipped=?area.and_then(|r| r.intersect(&monitor)).map(|r|r.size()),"scroll: refused pick");
+        tracing::info!(
+            reason,
+            ms = elapsed.as_millis(),
+            read_ms = answer.map(|a| a.took.as_millis()),
+            drawn = ?pick.drawn.map(|r| r.size()),
+            window = ?window.map(|w| w.bounds.size()),
+            area = ?area.map(|r| r.size()),
+            monitor = ?monitor.size(),
+            clipped = ?area.and_then(|r| r.intersect(&monitor)).map(|r| r.size()),
+            "scroll: refused pick"
+        );
         self.scroll_hint(
             if failed || (known && area.is_none_or(|_| elapsed < PICK_WAIT)) {
                 NONE
@@ -624,7 +645,7 @@ mod tests {
                 rect: bounds,
                 percent: 0.,
                 view: 10.,
-                depth: 1,
+                depth: 0,
             }]),
             took: RETRY,
         })
@@ -642,7 +663,7 @@ mod tests {
                 frame.area,
                 ScrollArea {
                     owner: 11,
-                    depth: 2,
+                    depth: 1,
                     ..frame.area
                 },
             ]),

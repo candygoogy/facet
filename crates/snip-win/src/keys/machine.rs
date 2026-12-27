@@ -188,6 +188,7 @@ pub struct KeyMachine {
     /// A recording counts down: only Esc comes from the hook (it discards), every other
     /// key goes on to the program in front.
     escape_only: bool,
+    #[cfg(feature = "scrolling")]
     /// While only Esc is taken, plain Enter is taken too: a scrolling capture, which Enter
     /// finishes.
     enter_too: bool,
@@ -215,6 +216,7 @@ impl KeyMachine {
             win_fired: false,
             routing: false,
             escape_only: false,
+            #[cfg(feature = "scrolling")]
             enter_too: false,
             keyboard_selection: false,
             pins: false,
@@ -266,6 +268,7 @@ impl KeyMachine {
         self.escape_only = on;
     }
 
+    #[cfg(feature = "scrolling")]
     /// While only Esc is taken ([`KeyMachine::set_escape_only`]), takes plain Enter (no
     /// modifier held) too: a scrolling capture, which Enter finishes and Esc throws away.
     pub fn set_enter_too(&mut self, on: bool) {
@@ -287,10 +290,13 @@ impl KeyMachine {
     /// The press of `vk` for the overlay, when routing is on and the overlay uses it (or
     /// Esc, while only Esc is taken).
     fn for_overlay(&self, vk: u16, ctrl_used: bool) -> Option<OverlayKey> {
-        let escape = self.escape_only
-            && self.held & WIN == 0
-            && (vk == VK_ESCAPE
-                || (self.enter_too && vk == VK_RETURN && self.held & (CTRL | SHIFT | ALT) == 0));
+        let escape = self.escape_only && vk == VK_ESCAPE && self.held & WIN == 0;
+        #[cfg(feature = "scrolling")]
+        let escape = escape
+            || (self.escape_only
+                && self.enter_too
+                && vk == VK_RETURN
+                && self.held & (WIN | CTRL | SHIFT | ALT) == 0);
         ((self.routing && is_overlay_key(vk, self.held, self.keyboard_selection, self.pins))
             || escape)
             .then_some(OverlayKey {
@@ -723,6 +729,7 @@ mod tests {
         assert_eq!(run(&mut m, &[down(0x0D), up(0x0D)]), [Pass, Pass]);
     }
 
+    #[cfg(feature = "scrolling")]
     #[test]
     fn scrolling_keeps_enter_from_starting_or_finishing_on_auto_repeat() {
         let mut m = with_prt_scn();
@@ -748,6 +755,7 @@ mod tests {
         assert_eq!(m.on_event(down(VK_RETURN)), press);
     }
 
+    #[cfg(feature = "scrolling")]
     /// A scrolling capture takes Esc and plain Enter, nothing else, and Enter with a
     /// modifier stays the program's.
     #[test]

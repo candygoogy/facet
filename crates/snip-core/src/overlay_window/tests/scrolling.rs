@@ -108,7 +108,7 @@ fn area(owner: u64, mut rect: Rect) -> ScrollArea {
         rect,
         percent: 100.,
         view: 10.,
-        depth: owner as u16,
+        depth: 0,
     }
 }
 
@@ -150,7 +150,10 @@ fn scrolling_empty_then_late_answer_lights_the_innermost_under_a_resting_pointer
     };
     assert_eq!(lit(), None);
     let outer = area(1, rect(100, 100, 1150, 990));
-    let inner = area(2, rect(200, 150, 900, 950));
+    let inner = ScrollArea {
+        depth: 1,
+        ..area(2, rect(200, 150, 900, 950))
+    };
     answer(&overlay, Ok(vec![outer, inner]));
     assert_eq!(lit(), Some(rect(200, 150, 883, 950)));
     overlay.state.borrow_mut().on_down(at);
@@ -224,7 +227,10 @@ fn scrolling_hint_is_shown_three_times_from_memory_and_always_from_the_menu() {
         show_grey(&mut overlay, &layout, Mode::Rectangle, false);
         let mut state = overlay.state.borrow_mut();
         assert_eq!(state.session.as_ref().unwrap().hint.is_some(), count < 3);
-        assert_eq!(state.scroll_hint_changed, (count < 3).then_some(count + 1));
+        assert_eq!(
+            state.picker_state.scroll_hint_changed,
+            (count < 3).then_some(count + 1)
+        );
         state.activate(ControlId::ModeScrolling);
         assert!(state.session.as_ref().unwrap().hint.is_some());
     }
@@ -287,7 +293,10 @@ fn scrolling_click_keeps_the_lit_owner_even_if_a_fresh_list_arrives() {
         &overlay,
         Ok(vec![
             area(1, rect(100, 100, 1100, 950)),
-            area(2, rect(300, 180, 900, 920)),
+            ScrollArea {
+                depth: 1,
+                ..area(2, rect(300, 180, 900, 920))
+            },
         ]),
     );
     overlay.state.borrow_mut().on_down(point);
@@ -552,22 +561,44 @@ fn pick_review_chosen_then_returned_hint_count() {
     st.activate(ControlId::ModeScrolling);
     st.activate(ControlId::Video);
     st.activate(ControlId::Photo);
-    assert_eq!(st.scroll_hint_changed, None, "not opened from memory");
+    assert_eq!(
+        st.picker_state.scroll_hint_changed, None,
+        "not opened from memory"
+    );
 }
 
 #[test]
 fn pick_review_wait_for_the_new_owner_to_paint() {
-    let mut overlay = scrolling_overlay();
-    let p = at(500, 500);
-    overlay.state.borrow_mut().on_move(p, false);
-    answer(&overlay, Ok(vec![area(1, rect(120, 130, 940, 920))]));
-    settle_frames(&mut overlay);
-    answer(&overlay, Ok(vec![area(2, rect(200, 150, 700, 780))]));
-    click_at(&mut overlay, p);
-    assert!(overlay.is_open(), "the new owner has not been painted yet");
-    settle_frames(&mut overlay);
-    click_at(&mut overlay, p);
-    assert!(matches!(overlay.take_result(),Some((OverlayResult::Scroll(f),_)) if f.area.owner==2));
+    let outer = rect(120, 130, 940, 920);
+    for next in [rect(200, 150, 700, 780), outer] {
+        let mut overlay = scrolling_overlay();
+        let p = at(500, 500);
+        overlay.state.borrow_mut().on_move(p, false);
+        let first = area(1, outer);
+        answer(&overlay, Ok(vec![first]));
+        settle_frames(&mut overlay);
+        {
+            // Deliver the new listing between frames. The usual answer()
+            // helper also redraws, which can submit it before the press.
+            let mut state = overlay.state.borrow_mut();
+            let bounds = state.layout.virtual_bounds();
+            let s = state.session.as_mut().unwrap();
+            assert_eq!(s.highlight_shown, Some(Some(first.rect)));
+            s.scroll
+                .as_mut()
+                .unwrap()
+                .answer(bounds, Ok(vec![area(2, next)]));
+            let press = at(p.x + 1, p.y);
+            state.on_down(press);
+            state.on_up(press);
+        }
+        assert!(overlay.is_open(), "the new owner has not been painted yet");
+        settle_frames(&mut overlay);
+        click_at(&mut overlay, p);
+        assert!(
+            matches!(overlay.take_result(),Some((OverlayResult::Scroll(f),_)) if f.area.owner==2)
+        );
+    }
 }
 
 #[test]

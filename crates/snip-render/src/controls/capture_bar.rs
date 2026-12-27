@@ -39,6 +39,7 @@ fn face(id: ControlId) -> (&'static str, char) {
         ControlId::ModeFullScreen => ("Full screen", '\u{E740}'),
         // `snippingModeFreeformDropDownOption/Text`; FreeFormClipping.
         ControlId::ModeFreeform => ("Freeform", '\u{F408}'),
+        #[cfg(feature = "scrolling")]
         // Facet's own (Snipping Tool has no scrolling capture); ScrollUpDown.
         ControlId::ModeScrolling => ("Scrolling", '\u{EC8F}'),
         // `SnipLabel` says "Snip"; Facet says screenshot everywhere. Camera.
@@ -198,7 +199,9 @@ fn face(id: ControlId) -> (&'static str, char) {
         // `DiscardRecordingButtonToolTip`; Delete, as Discard screenshot.
         ControlId::RecDiscard => ("Discard recording", '\u{E74D}'),
         // The scroll bar's height slot is not a button. Done uses the CheckMark glyph.
+        #[cfg(feature = "scrolling")]
         ControlId::ScrollHeight => ("", '\u{0}'),
+        #[cfg(feature = "scrolling")]
         ControlId::ScrollDone => ("Done (Enter)", '\u{E73E}'),
         // `UnmutedSystemAudioButtonLabel`; Volume. `record_bar` gives the muted face.
         ControlId::RecSystemSound => ("Mute system audio", '\u{E767}'),
@@ -311,7 +314,10 @@ pub fn capture_bar(
 ) -> Bar {
     let video = video_selected;
     let normal_or_disabled = |id| {
-        if video && matches!(id, ControlId::ModeFreeform | ControlId::ModeScrolling) {
+        let photo_only = id == ControlId::ModeFreeform;
+        #[cfg(feature = "scrolling")]
+        let photo_only = photo_only || id == ControlId::ModeScrolling;
+        if video && photo_only {
             ControlState::Disabled
         } else {
             ControlState::Normal
@@ -322,6 +328,7 @@ pub fn capture_bar(
         ControlId::ModeRectangle,
         ControlId::ModeWindow,
         ControlId::ModeFullScreen,
+        #[cfg(feature = "scrolling")]
         ControlId::ModeScrolling,
         ControlId::ModeFreeform,
     ]

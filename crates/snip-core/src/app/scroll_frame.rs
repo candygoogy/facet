@@ -103,11 +103,10 @@ impl App {
                         && let (Some(ready), Some(bar), Some(border)) =
                             (&mut r.ready, &r.bar, &mut r.border)
                         && ready.since == since
+                        && let Err(e) = ready.adjust(h, event, bar, border)
                     {
-                        if let Err(e) = ready.adjust(h, event, bar, border) {
-                            warn!("scroll: could not resize frame: {e}");
-                            app.close_frame(Some(FAILED));
-                        }
+                        warn!("scroll: could not resize frame: {e}");
+                        app.close_frame(Some(FAILED));
                     }
                 })));
             })?);
