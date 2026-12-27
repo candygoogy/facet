@@ -390,7 +390,10 @@ fn both_windows_explain_open_pictures_and_clips() {
         version: "99.7.1".into(),
     };
     assert_eq!(picture.title(), "Save or close your open pictures first");
-    assert_eq!(picture.line(), "Facet 99.7.1 installs after that.");
+    assert_eq!(
+        picture.line(),
+        "Close any pins. Facet 99.7.1 installs after that."
+    );
     let recording = Now::WaitingForRecording {
         version: "99.7.1".into(),
     };

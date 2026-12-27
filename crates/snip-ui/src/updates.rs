@@ -286,7 +286,7 @@ impl Now {
                 "It waits by itself. An open clip counts too.".into()
             }
             Now::WaitingForPicture { version } => {
-                format!("Facet {version} installs after that.").into()
+                format!("Close any pins. Facet {version} installs after that.").into()
             }
             Now::Installing { .. } => "Facet opens again in a moment.".into(),
             Now::Failed(Failed::Check) => {
