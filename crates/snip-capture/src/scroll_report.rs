@@ -1,11 +1,12 @@
-//! The scroll report of one part, for the scrolling capture: UI Automation's Scroll pattern
-//! (position and view size) and the bounds of the parts the part shows, with stable identities.
+//! The scroll report of one part. Use UI Automation's Scroll pattern when available.
+//! Otherwise [`PartTracker`] measures signed displacement from visible identities.
 //!
 //! Only `BoundingRectangle`, `ControlType`, `IsOffscreen`, `RuntimeId` and the Scroll pattern's
 //! vertical values are read, in one cross-process call per report (`BuildUpdatedCache` with
 //! `TreeScope_Subtree`); never names or values. Make the reader on a worker thread in COM's
 //! multithreaded apartment and use it only there: a provider can take its full time limit.
 
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use snip_geometry::Rect;
@@ -83,9 +84,9 @@ pub struct ScrollReport {
     pub owner: u64,
     /// The scrolled part's bounds on screen, physical pixels.
     pub rect: Rect,
-    /// `VerticalScrollPercent`, 0 to 100.
+    /// `VerticalScrollPercent`, 0 to 100, or -1 without a range.
     pub percent: f64,
-    /// `VerticalViewSize`: the visible share of the content in percent, above 0 and below 100.
+    /// `VerticalViewSize`: above 0 and below 100, or -1 without a range.
     pub view: f64,
     /// The parts that intersect [`Self::rect`], in tree order.
     pub parts: Vec<ReportPart>,
@@ -183,15 +184,193 @@ impl ScrollReport {
     }
 }
 
+/// One observation on a page with no range. Never use an unknown observation
+/// as a zero move or as evidence that the bottom was reached.
+#[derive(Clone, Copy, Debug)]
+pub struct MeasuredPosition {
+    /// Physical pixels down from the first reading. Negative above it.
+    pub position: Option<i64>,
+    /// Midpoint of the read. The provider may have sampled anywhere in the interval.
+    pub at: Instant,
+    /// Width of that interval, including the cached walk.
+    pub took: Duration,
+    /// Number of persistent parts supporting the move, out of `matched`.
+    /// The initial origin has no matches yet.
+    pub agreeing: usize,
+    /// Persistent, comparable identities, including fixed frame elements.
+    pub matched: usize,
+}
+
+impl MeasuredPosition {
+    /// Suggested next start on a separate reader thread. At most 30 Hz, with
+    /// three times the read cost left free between successive queries.
+    pub fn next_read(&self) -> Instant {
+        self.at + (self.took * 4).max(Duration::from_millis(34)) - self.took / 2
+    }
+}
+
+/// One per capture, on the reader's worker. Keep the last certain view through
+/// a jump or a torn report so scrolling back can regain overlap.
+#[derive(Default)]
+pub struct PartTracker {
+    last: Option<ScrollReport>,
+    position: i64,
+    /// Index in the last report and the row's first known content coordinate.
+    anchors: HashMap<u64, (usize, i64)>,
+}
+
+impl PartTracker {
+    /// Read only the picked subtree. The caller can keep sampling while no
+    /// wheel message is in flight. Never call this on a frame or UI thread.
+    pub fn measure(
+        &mut self,
+        reader: &ScrollReader,
+        owner: &ScrollOwner,
+        deadline: Instant,
+    ) -> Result<MeasuredPosition, ReportError> {
+        if !matches!(owner.source, Source::Parts(_)) {
+            return Err(ReportError::NotScrollable);
+        }
+        let start = Instant::now();
+        if start >= deadline {
+            return Err(ReportError::TimedOut);
+        }
+        let report = reader.read(owner, deadline)?;
+        let took = start.elapsed();
+        Ok(MeasuredPosition {
+            at: start + took / 2,
+            took,
+            ..self.observe(report)
+        })
+    }
+
+    /// Geometry for the last accepted reading. No extent or absolute position.
+    pub fn report(&self) -> Option<&ScrollReport> {
+        self.last.as_ref()
+    }
+
+    fn observe(&mut self, report: ScrollReport) -> MeasuredPosition {
+        let mut sample = MeasuredPosition {
+            position: None,
+            at: Instant::now(),
+            took: Duration::ZERO,
+            agreeing: 0,
+            matched: 0,
+        };
+        if report.truncated || report.parts.len() < MIN_ROWS {
+            return sample;
+        }
+        let mut anchors = HashMap::with_capacity(report.parts.len());
+        for (i, p) in report.parts.iter().enumerate() {
+            if anchors.insert(p.id, (i, i64::from(p.rect.top))).is_some() {
+                return sample;
+            }
+        }
+        if let Some(last) = &self.last {
+            if last.owner != report.owner || last.rect != report.rect {
+                return sample;
+            }
+            let mut moves = Vec::new();
+            let mut still = Vec::new();
+            for p in &report.parts {
+                let Some(&(index, origin)) = self.anchors.get(&p.id) else {
+                    continue;
+                };
+                let before = &last.parts[index];
+                let (a, b) = (before.rect, p.rect);
+                if before.control != p.control
+                    || a.left != b.left
+                    || a.right != b.right
+                    || a.height().abs_diff(b.height()) > 1
+                {
+                    continue;
+                }
+                sample.matched += 1;
+                if a.top == b.top {
+                    still.push(b.top);
+                } else {
+                    // Sum no rounded deltas: a 20/21 split followed by its
+                    // inverse must put every surviving row back at the origin.
+                    moves.push((origin - i64::from(b.top), b.top, p.id, origin));
+                }
+            }
+            // With little overlap, a fixed frame is all that may be left in common.
+            if sample.matched * 2 < last.parts.len().min(report.parts.len()) {
+                return sample;
+            }
+            let position = if moves.is_empty() {
+                if sample.matched * 4 < last.parts.len().max(report.parts.len()) * 3
+                    || !separate_rows(still)
+                {
+                    return sample;
+                }
+                sample.agreeing = sample.matched;
+                self.position
+            } else {
+                // Rounding can split the vote over adjacent integer distances.
+                // Reject a second moving group, even when it loses the vote.
+                moves.sort_unstable();
+                if moves.len() * 3 < sample.matched * 2
+                    || moves[0].0.abs_diff(moves[moves.len() - 1].0) > 1
+                    || !separate_rows(moves.iter().map(|m| m.1))
+                {
+                    return sample;
+                }
+                sample.agreeing = moves.len();
+                moves[moves.len() / 2].0
+            };
+            for (_, top) in anchors.values_mut() {
+                *top += position;
+            }
+            if position == self.position {
+                // A pause does not change subpixel rounding evidence.
+                for (id, (_, top)) in &mut anchors {
+                    if let Some(&(index, origin)) = self.anchors.get(id)
+                        && i64::from(last.parts[index].rect.top) + position == *top
+                    {
+                        *top = origin;
+                    }
+                }
+            }
+            for (_, _, id, origin) in moves {
+                if let Some((_, top)) = anchors.get_mut(&id) {
+                    *top = origin;
+                }
+            }
+            self.position = position;
+        } else if !separate_rows(report.parts.iter().map(|part| part.rect.top)) {
+            return sample;
+        }
+        self.anchors = anchors;
+        self.last = Some(report);
+        sample.position = Some(self.position);
+        sample
+    }
+}
+
+fn separate_rows(tops: impl IntoIterator<Item = i32>) -> bool {
+    let mut rows = Vec::with_capacity(MIN_ROWS);
+    for top in tops {
+        if !rows.contains(&top) {
+            rows.push(top);
+            if rows.len() == MIN_ROWS {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// The scrolled part, with a live reference to its element.
 pub struct ScrollOwner {
     element: IUIAutomationElement,
-    scroll: Option<IUIAutomationScrollPattern>,
+    source: Source,
     /// Identity of the part, as in [`ScrollReport::owner`].
     pub id: u64,
     /// Process that shows the part.
     pub pid: u32,
-    /// Client area, on screen, of that process's window under the part's middle at start.
+    /// Client area of the window under the part's middle at start (the top-level
+    /// window for measured lists, whose rows can be child windows themselves).
     /// The part's bounds are cut to the window's live client area (falling back to this):
     /// above 100% Edge reports one more row at the bottom than the page draws, and that row
     /// is its window edge, which never scrolls.
@@ -207,7 +386,19 @@ pub struct ScrollOwner {
     pub(crate) at: usize,
 }
 
+enum Source {
+    Reported(IUIAutomationScrollPattern),
+    Parts(IUIAutomationCacheRequest),
+}
+
 impl ScrollOwner {
+    fn pattern(&self) -> Result<&IUIAutomationScrollPattern, ReportError> {
+        match &self.source {
+            Source::Reported(pattern) => Ok(pattern),
+            Source::Parts(_) => Err(ReportError::NotScrollable),
+        }
+    }
+
     /// What showed of the part when it was found: cut to the window, to the screen and to
     /// every box it lies in. `None` when nothing did.
     pub fn shows(&self) -> Option<Rect> {
@@ -349,10 +540,10 @@ impl ScrollReader {
             .position(|found| (found.id, found.pid) == (area.owner, area.pid))
             .ok_or(NoArea::Gone)?;
         let (found, element) = (boxes[at], elements[at].clone());
-        let scroll = if found.measured {
-            None
+        let source = if found.measured {
+            Source::Parts(self.part_request().map_err(|_| NoArea::Unavailable)?)
         } else {
-            Some(
+            Source::Reported(
                 // SAFETY: plain COM call on the thread that made the client.
                 unsafe {
                     element.GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
@@ -374,7 +565,7 @@ impl ScrollReader {
         let clip = client_rect_of(hwnd, found.pid);
         Ok(ScrollOwner {
             element,
-            scroll,
+            source,
             id: found.id,
             pid: found.pid,
             clip,
@@ -383,6 +574,30 @@ impl ScrollReader {
             boxes,
             at,
         })
+    }
+
+    /// Once the identity is known, only the visible picked subtree matters.
+    fn part_request(&self) -> windows::core::Result<IUIAutomationCacheRequest> {
+        // SAFETY: local COM calls on the reader's thread.
+        unsafe {
+            let request = self.uia.CreateCacheRequest()?;
+            for id in [
+                UIA_BoundingRectanglePropertyId,
+                UIA_RuntimeIdPropertyId,
+                UIA_ControlTypePropertyId,
+                UIA_IsOffscreenPropertyId,
+            ] {
+                request.AddProperty(id)?;
+            }
+            request.SetTreeScope(TreeScope_Subtree)?;
+            request.SetTreeFilter(
+                &self
+                    .uia
+                    .CreatePropertyCondition(UIA_IsOffscreenPropertyId, &false.into())?,
+            )?;
+            request.SetAutomationElementMode(AutomationElementMode_None)?;
+            Ok(request)
+        }
     }
 
     fn listing(
@@ -561,8 +776,12 @@ impl ScrollReader {
         deadline: Instant,
     ) -> Result<ScrollReport, ReportError> {
         let deadline = deadline.min(Instant::now() + READ_DEADLINE);
+        let cache = match &owner.source {
+            Source::Parts(request) => request,
+            Source::Reported(_) => &self.cache,
+        };
         // SAFETY: plain COM call on the thread that made the client; a closed window fails.
-        let root = unsafe { owner.element.BuildUpdatedCache(&self.cache) }.map_err(|e| {
+        let root = unsafe { owner.element.BuildUpdatedCache(cache) }.map_err(|e| {
             let code = e.code();
             if code == E_ACCESSDENIED || code.0 as u32 == UIA_E_ELEMENTNOTAVAILABLE {
                 ReportError::Gone
@@ -573,17 +792,29 @@ impl ScrollReader {
             }
         })?;
         // SAFETY: cached reads stay in this process, on the same thread.
-        let (rect, scrollable, percent, view) = unsafe {
-            (
-                root.CachedBoundingRectangle()
-                    .map_err(|_| ReportError::Unavailable)?,
-                cached_f64(&root, UIA_ScrollVerticallyScrollablePropertyId, true),
-                cached_f64(&root, UIA_ScrollVerticalScrollPercentPropertyId, false),
-                cached_f64(&root, UIA_ScrollVerticalViewSizePropertyId, false),
-            )
-        };
-        let (Some(1.0), Some(percent), Some(view)) = (scrollable, percent, view) else {
-            return Err(ReportError::NotScrollable);
+        let rect =
+            unsafe { root.CachedBoundingRectangle() }.map_err(|_| ReportError::Unavailable)?;
+        // SAFETY: only cached properties from the request used above.
+        let (percent, view) = unsafe {
+            match owner.source {
+                Source::Parts(_) => {
+                    if cached_runtime_id(&root) != Some(owner.id) {
+                        return Err(ReportError::Gone);
+                    }
+                    (UNKNOWN_VIEW, UNKNOWN_VIEW)
+                }
+                Source::Reported(_) => {
+                    let scrollable =
+                        cached_f64(&root, UIA_ScrollVerticallyScrollablePropertyId, true);
+                    let percent =
+                        cached_f64(&root, UIA_ScrollVerticalScrollPercentPropertyId, false);
+                    let view = cached_f64(&root, UIA_ScrollVerticalViewSizePropertyId, false);
+                    let (Some(1.0), Some(percent), Some(view)) = (scrollable, percent, view) else {
+                        return Err(ReportError::NotScrollable);
+                    };
+                    (percent, view)
+                }
+            }
         };
         let rect = Rect {
             left: rect.left,
@@ -617,7 +848,7 @@ impl ScrollReader {
     /// takes -1 as 0 and throws a page that is scrolled sideways back to its left edge
     /// (seen with Edge 159, r1222).
     pub fn scroll_to(&self, owner: &ScrollOwner, percent: f64) -> Result<(), ReportError> {
-        let scroll = owner.scroll.as_ref().ok_or(ReportError::NotScrollable)?;
+        let scroll = owner.pattern()?;
         // SAFETY: plain COM calls on the thread that made the client.
         unsafe {
             let sideways = sideways_for(scroll.CurrentHorizontalScrollPercent().ok());
@@ -635,7 +866,7 @@ impl ScrollReader {
     /// cut short or goes back a little, and the call brings the part's window to the front
     /// (the third look, r1222). Only for a part that nothing else moves.
     pub fn scroll_nothing(&self, owner: &ScrollOwner) -> Result<(), ReportError> {
-        let scroll = owner.scroll.as_ref().ok_or(ReportError::NotScrollable)?;
+        let scroll = owner.pattern()?;
         // SAFETY: plain COM call on the thread that made the client.
         unsafe { scroll.Scroll(ScrollAmount_NoAmount, ScrollAmount_NoAmount) }
             .map_err(|_| ReportError::Unavailable)
@@ -1013,5 +1244,81 @@ mod tests {
     fn runtime_ids_hash_by_value() {
         assert_eq!(hash_ints(&[42, 7, 9]), hash_ints(&[42, 7, 9]));
         assert_ne!(hash_ints(&[42, 7, 9]), hash_ints(&[42, 9, 7]));
+    }
+
+    fn list(y: i32) -> ScrollReport {
+        let mut r = report(UNKNOWN_VIEW, UNKNOWN_VIEW);
+        r.parts = (0..100)
+            .map(|i| ReportPart {
+                id: i as u64,
+                rect: rect(160, i * 36 - y, 600, i * 36 + 32 - y),
+                media: false,
+                control: 50_020,
+            })
+            .filter(|p| p.rect.intersect(&r.rect).is_some())
+            .collect();
+        for i in 0..4 {
+            r.parts.push(ReportPart {
+                id: 200 + i as u64,
+                rect: rect(100, 250 + i * 100, 150, 305 + i * 100),
+                media: false,
+                control: 50_020,
+            });
+        }
+        r
+    }
+
+    #[test]
+    fn parts_follow_free_motion_in_both_directions_in_any_tree_order() {
+        for stride in [1, 2, 17, 100, 266, 267] {
+            let mut track = PartTracker::default();
+            for step in [0, 1, 2, 3, 2, 1, 0, -1, 0, 1] {
+                let mut r = list(350 + stride * step);
+                if step % 2 != 0 {
+                    r.parts.reverse();
+                }
+                assert_eq!(track.observe(r).position, Some(i64::from(stride * step)));
+            }
+        }
+    }
+
+    #[test]
+    fn competing_moves_and_recycled_rows_do_not_replace_the_last_good_view() {
+        let mut track = PartTracker::default();
+        assert_eq!(track.observe(list(0)).position, Some(0));
+        let mut split = list(80);
+        for p in &mut split.parts[..6] {
+            p.rect = p.rect.translate(0, 40);
+        }
+        assert_eq!(track.observe(split).position, None);
+        let mut duplicate = list(50);
+        duplicate.parts[0].id = duplicate.parts[1].id;
+        assert_eq!(track.observe(duplicate).position, None);
+        let mut cut = list(10);
+        cut.truncated = true;
+        assert_eq!(track.observe(cut).position, None);
+        // Only the four fixed parts survive a jump. Scrolling back restores overlap.
+        assert_eq!(track.observe(list(1300)).position, None);
+        assert_eq!(track.observe(list(150)).position, Some(150));
+        assert_eq!(track.observe(list(150)).position, Some(150));
+    }
+
+    #[test]
+    fn alternating_fractional_rows_return_to_the_same_origin() {
+        let mut track = PartTracker::default();
+        let mut first = list(0);
+        first.parts.truncate(12);
+        let mut half = first.clone();
+        for (i, p) in half.parts.iter_mut().enumerate() {
+            p.rect = p.rect.translate(0, -20 - (i % 2) as i32);
+        }
+        assert_eq!(track.observe(first.clone()).position, Some(0));
+        for _ in 0..10 {
+            assert!(matches!(
+                track.observe(half.clone()).position,
+                Some(20 | 21)
+            ));
+            assert_eq!(track.observe(first.clone()).position, Some(0));
+        }
     }
 }

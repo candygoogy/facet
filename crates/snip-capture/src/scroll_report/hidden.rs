@@ -11,9 +11,9 @@ use windows::Win32::System::StationsAndDesktops::{
 };
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, MSG, PostThreadMessageW,
-    SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, WM_QUIT, WS_CHILD, WS_EX_NOACTIVATE,
-    WS_POPUP, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
+    PostThreadMessageW, RegisterClassW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos,
+    WM_QUIT, WNDCLASSW, WS_CHILD, WS_EX_NOACTIVATE, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::w;
 
@@ -85,11 +85,18 @@ impl List {
                     .unwrap()
                 };
                 let list = child(root, w!("LISTBOX"), 100, 40, 550, 520);
-                let rows = (0..32)
-                    .map(|i| child(list, w!("STATIC"), 30, i * 24, 450, 20).0 as isize)
+                // 267 elements counting root and list. Five parts per moving row,
+                // a fixed strip and a second column outside the picked subtree.
+                let rows = (0..160)
+                    .map(|i| {
+                        child(list, w!("STATIC"), 30 + (i % 5) * 90, i / 5 * 24, 80, 20).0 as isize
+                    })
                     .collect();
-                for i in 0..4 {
-                    child(list, w!("STATIC"), 0, i * 100, 20, 20);
+                for i in 0..15 {
+                    child(list, w!("STATIC"), 0, i * 32, 20, 20);
+                }
+                for i in 0..90 {
+                    child(root, w!("STATIC"), 10, i * 6, 60, 5);
                 }
                 tx.send(Self {
                     window: root.0 as isize,
@@ -114,8 +121,8 @@ impl List {
                 SetWindowPos(
                     HWND(row as *mut _),
                     None,
-                    30,
-                    i as i32 * 24 - y,
+                    30 + (i as i32 % 5) * 90,
+                    i as i32 / 5 * 24 - y,
                     0,
                     0,
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
@@ -161,7 +168,115 @@ fn list_without_a_range() {
         assert_eq!(owner.shows(), Some(area.rect));
         let aim = crate::scroll_aim::aim(&owner, area.rect, None, 100).unwrap();
         assert!(area.rect.contains(aim));
+        let mut tracker = PartTracker::default();
+        if std::env::var_os("SCROLL_MEASURE_READS").is_some() {
+            time_reads(&reader, &owner, area.rect, &list);
+        }
+        let mut measure = |y| {
+            list.move_to(y);
+            let sample = tracker
+                .measure(&reader, &owner, Instant::now() + READ_DEADLINE)
+                .unwrap();
+            assert_eq!(sample.position, Some(i64::from(y - 80)));
+            assert!(sample.at <= Instant::now());
+            sample
+        };
+        // A 160 ms animation in 20 ms frames, a pause, a reversal and a return.
+        // The driver places the rows directly. No real wheel or wall-clock sleeps.
+        for y in [
+            80, 84, 98, 131, 167, 193, 205, 211, 213, 213, 188, 107, 50, 80,
+        ] {
+            let sample = measure(y);
+            if y != 80 {
+                assert!(sample.agreeing >= 10 && sample.agreeing <= sample.matched);
+            }
+        }
+        assert!(tracker.report().unwrap().extent().is_none());
+        // A renderer can appear before its range. Even a fully populated
+        // native list must then stay on the normal retry path.
+        let name = w!("Chrome_RenderWidgetHostHWND");
+        unsafe extern "system" fn proc(
+            hwnd: HWND,
+            msg: u32,
+            wp: WPARAM,
+            lp: LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            // SAFETY: forward the untouched window procedure arguments.
+            unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+        }
+        // SAFETY: local class and child window on the verified hidden desktop.
+        unsafe {
+            let class = WNDCLASSW {
+                lpfnWndProc: Some(proc),
+                lpszClassName: name,
+                ..Default::default()
+            };
+            assert_ne!(RegisterClassW(&class), 0);
+            let child = CreateWindowExW(
+                Default::default(),
+                name,
+                w!(""),
+                WS_CHILD,
+                0,
+                0,
+                5,
+                5,
+                Some(HWND(list.window as *mut _)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            assert!(browser_window(list.window));
+            assert!(reader.boxes(list.window).unwrap().is_empty());
+            assert_eq!(reader.owner(area).err(), Some(NoArea::Gone));
+            DestroyWindow(child).unwrap();
+        }
     }
     // SAFETY: pairs with the successful initialization above.
     unsafe { CoUninitialize() };
+}
+
+/// Paired reads with the same four properties. Check both produce identical visible
+/// rows and measure the UIA call and cached walk, leaving window moves out.
+fn time_reads(reader: &ScrollReader, owner: &ScrollOwner, clip: Rect, list: &List) {
+    let request = reader.part_request().unwrap();
+    let mut full = Vec::new();
+    let mut selected = Vec::new();
+    let whole = || {
+        let start = Instant::now();
+        let root = reader.listing(list.window, &request).unwrap();
+        let (mut parts, cut) = walk(&root, clip, Instant::now() + READ_DEADLINE).unwrap();
+        assert!(!cut);
+        parts.retain(|p| p.id != owner.id);
+        (parts, start.elapsed())
+    };
+    let picked = || {
+        let start = Instant::now();
+        let report = reader.read(owner, start + READ_DEADLINE).unwrap();
+        assert!(!report.truncated);
+        (report.parts, start.elapsed())
+    };
+    for i in 0..10 {
+        list.move_to(80 + i * 7);
+        let (a, b) = if i % 2 == 0 {
+            (whole(), picked())
+        } else {
+            let b = picked();
+            (whole(), b)
+        };
+        assert!(a.0 == b.0 && b.0.len() > 100);
+        full.push(a.1);
+        selected.push(b.1);
+    }
+    list.move_to(80);
+    full.sort_unstable();
+    selected.sort_unstable();
+    eprintln!(
+        "10 paired reads, median and slowest. Whole {:?} {:?}, selected {:?} {:?}",
+        (full[4] + full[5]) / 2,
+        full[9],
+        (selected[4] + selected[5]) / 2,
+        selected[9]
+    );
 }
