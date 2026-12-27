@@ -137,6 +137,39 @@ fn check_levels(input: &[Zone], scale: u32) -> Result<(), TestCaseError> {
     let Some(default) = levels.iter().position(|z| Some(*z) == picked) else {
         return Err(TestCaseError::fail("the pick is not a level"));
     };
+    // When a row wins over a cell's contents, check both steps. First
+    // verify exactly what can yield to the cell, then apply the ordinary
+    // cell-to-row checks below.
+    if default + 1 < expect
+        && levels[default].control == 50_029
+        && levels[default + 1].control == 50_029
+        && levels[default + 1].kind != ZoneKind::Covered
+    {
+        let cell = levels[default + 1].rect;
+        let inside = levels[expect];
+        let r = inside.rect;
+        prop_assert!(
+            levels[default + 2..expect]
+                .iter()
+                .all(|z| z.kind == ZoneKind::Covered)
+        );
+        prop_assert!(
+            cell.left <= r.left
+                && cell.top <= r.top
+                && cell.right >= r.right
+                && cell.bottom >= r.bottom
+        );
+        if inside.control == LAYOUT_GROUP {
+            prop_assert!(r.width() * 4 >= cell.width() * 3);
+            prop_assert!(r.height() * 2 >= cell.height());
+        } else {
+            prop_assert_eq!(inside.control, 50_008);
+            prop_assert!(!at_least_dip(r.height(), 48, scale));
+            let tail: Vec<_> = levels[expect + 1..].iter().map(|z| z.control).collect();
+            prop_assert!(matches!(tail.as_slice(), [50_006] | [50_007, 50_006]));
+        }
+        expect = default + 1;
+    }
     // Inset actions, card illustrations, app bar rows and table cells can yield to their
     // parent, the nearest level around them that is not underneath.
     if default != expect {
@@ -229,6 +262,9 @@ fn a_table_row_whose_cell_is_narrower_than_three_quarters_still_passes_the_oracl
         zone(r(135, 100, 265, 300), false, 50_029),
     ];
     check_levels(&input, 100).unwrap();
+    let mut padded = input.to_vec();
+    padded.push(zone(r(142, 110, 258, 290), false, LAYOUT_GROUP));
+    check_levels(&padded, 100).unwrap();
 }
 
 proptest! {

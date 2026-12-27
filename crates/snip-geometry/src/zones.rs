@@ -1759,12 +1759,32 @@ impl ZoneLevel {
             // row: the row lights, the cell one wheel step below. An item inside another
             // that is no cell of it keeps its own default.
             let tol = scale.near_px.max(NEAR_RECT_PX);
-            let table_cell = inner.control == 50_029
-                && outer.control == 50_029
+            let table_cell = |outer: Zone, inner: Zone| {
+                inner.control == 50_029
+                    && outer.control == 50_029
+                    && holds(&outer.rect, &inner.rect)
+                    && inner.rect.top.abs_diff(outer.rect.top) <= tol
+                    && inner.rect.bottom.abs_diff(outer.rect.bottom) <= tol
+            };
+            // The cell can have a padded text block or a compact list of
+            // avatars. Neither should stop the walk up to the whole row.
+            let avatar_list = outer.control == 50_029
+                && inner.control == 50_008
+                && inner.rect.height() < scale.group_side_px
                 && holds(&outer.rect, &inner.rect)
-                && inner.rect.top.abs_diff(outer.rect.top) <= tol
-                && inner.rect.bottom.abs_diff(outer.rect.bottom) <= tol;
-            if row_action || card_image || bare_row || table_cell {
+                && match &chain[self.default + 1..] {
+                    [image] => image.control == 50_006,
+                    [item, image] => item.control == 50_007 && image.control == 50_006,
+                    _ => false,
+                };
+            if outer.control == 50_029
+                && ((row_action && inner.control == LAYOUT_GROUP) || avatar_list)
+                && up > 0
+                && real(&chain[up - 1])
+                && table_cell(chain[up - 1], outer)
+            {
+                self.default = up - 1;
+            } else if row_action || card_image || bare_row || table_cell(outer, inner) {
                 self.default = up;
             }
         }
@@ -2466,6 +2486,57 @@ mod tests {
             level.reset();
             let mut chain = vec![document, parent, child];
             assert_eq!(level.build(&mut chain, scale), Some(child));
+        }
+    }
+
+    #[test]
+    fn a_small_avatar_list_in_a_table_cell_keeps_the_row_lit() {
+        let row = rect(344, 541, 1262, 579);
+        let cell = rect(1000, 541, 1136, 579);
+        let list = rect(1004, 544, 1082, 577);
+        let avatar = rect(1029, 548, 1057, 573);
+        for scale in [100, 150, 200] {
+            let mut chain = vec![
+                zone(ZoneKind::Window, sc(rect(0, 0, 1600, 920), scale)),
+                part(sc(rect(344, 0, 1262, 920), scale), 50_036),
+                part(sc(row, scale), 50_029),
+                part(sc(cell, scale), 50_029),
+                part(sc(list, scale), 50_008),
+                part(sc(avatar, scale), 50_006),
+            ];
+            let mut level = ZoneLevel::default();
+            let rule = ZoneScale::new(scale);
+            assert_eq!(level.build(&mut chain, rule).unwrap().rect, sc(row, scale));
+            for target in [cell, list, avatar] {
+                assert_eq!(level.wheel(&chain, -1).unwrap().rect, sc(target, scale));
+            }
+        }
+    }
+
+    #[test]
+    fn a_padded_table_cell_lights_the_row_except_on_a_control() {
+        let row = rect(385, 730, 1185, 795);
+        let cell = rect(889, 730, 1185, 795);
+        let content = rect(898, 735, 1177, 790);
+        let link = rect(908, 740, 1008, 766);
+        for scale in [100, 150, 200] {
+            let rules = ZoneScale::new(scale);
+            let mut chain = vec![
+                part(sc(row, scale), 50_029),
+                part(sc(cell, scale), 50_029),
+                part(sc(content, scale), LAYOUT_GROUP),
+            ];
+            let mut level = ZoneLevel::default();
+            assert_eq!(level.build(&mut chain, rules).unwrap().rect, sc(row, scale));
+            for target in [cell, content] {
+                assert_eq!(level.wheel(&chain, -1).unwrap().rect, sc(target, scale));
+            }
+            level.reset();
+            chain.push(part(sc(link, scale), 50_005));
+            assert_eq!(
+                level.build(&mut chain, rules).unwrap().rect,
+                sc(link, scale)
+            );
         }
     }
 
