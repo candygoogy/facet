@@ -355,15 +355,15 @@ fn sample_table<const N: usize>(body: &[u8]) -> Option<&[[u8; N]]> {
     Some(r.take(count * N).ok()?.as_chunks::<N>().0)
 }
 
-/// Last track unit numbered at most `frame`. Media Foundation rounds track
-/// units to ticks, then Facet rounds ticks to the nearest frame. The first
-/// excluded tick is one past last_time_of. Invert the first rounding once,
-/// keeping the half-unit bias and the strict upper bound.
-fn last_unit_at(frame: u64, fps: u8, timescale: u32) -> u64 {
-    let after = i128::from(last_time_of(frame, fps)) + 1;
+/// Last track unit numbered at most `frame` when the reader rounds or truncates
+/// to 100 ns ticks. The MP4 source can truncate, so a rounded time alone may
+/// miss a key frame at the very end of the cut's frame.
+fn last_units_at(frame: u64, fps: u8, timescale: u32) -> (u64, u64) {
     let scale = i128::from(timescale);
-    let last = (after * scale - scale / 2 - 1) / i128::from(TICKS_PER_SECOND);
-    u64::try_from(last).unwrap_or(u64::MAX)
+    let limit = (i128::from(last_time_of(frame, fps)) + 1) * scale - 1;
+    let last =
+        |bias| u64::try_from((limit - bias) / i128::from(TICKS_PER_SECOND)).unwrap_or(u64::MAX);
+    (last(scale / 2), last(0))
 }
 
 /// Last sample (one-based) whose start is at most `until` in track units.
@@ -399,7 +399,7 @@ fn check_video_trak(mdia: &[Child<'_>], timescale: u32, frame: u64) -> Option<bo
         return Some(true);
     }
 
-    // The average rate needs all runs. Walk the bytes a second time only
+    // The average rate needs all runs. Revisit the bytes only
     // when the sample number alone cannot settle the cut.
     let mut total_samples = 0u64;
     let mut total_dur = 0u64;
@@ -435,9 +435,14 @@ fn check_video_trak(mdia: &[Child<'_>], timescale: u32, frame: u64) -> Option<bo
     // The frame shown at `frame` is the last sample whose time is numbered at most `frame` (a
     // key frame stored a little after its slot, or before frames left out, is still the one
     // shown there). It must be a sync sample.
-    let shown = last_sample_at(runs, last_unit_at(frame, fps, timescale));
-    let shown = u32::try_from(shown?).ok()?;
-    Some(stss.binary_search(&shown.to_be_bytes()).is_ok())
+    // When the two conversions disagree, let the actual reader and IDR check
+    // in try_stream_copy settle the cut if either one could be a key frame.
+    let on_key = |until| {
+        let shown = u32::try_from(last_sample_at(runs.clone(), until)?).ok()?;
+        Some(stss.binary_search(&shown.to_be_bytes()).is_ok())
+    };
+    let (rounded, truncated) = last_units_at(frame, fps, timescale);
+    Some(on_key(truncated)? || (rounded != truncated && on_key(rounded)?))
 }
 
 /// The following timestamp sets the end of a copied frame. Only at the end of
@@ -1952,19 +1957,37 @@ mod tests {
     }
 
     #[test]
-    fn the_cut_in_track_units_agrees_with_rounding_twice() {
+    fn the_precheck_keeps_a_key_frame_on_the_last_tick_of_a_frame() {
+        // The MP4 reader gives sample 61 at 59500/60000 s as 9_916_666 ticks,
+        // the last tick of frame 59. Rounding up puts it in frame 60 instead.
+        let bytes = synthetic_mp4_timed(
+            &[(59, 1000), (1, 500), (1, 1500), (419, 1000)],
+            Some(&[1, 61, 121]),
+            false,
+        );
+        let check = |frame| trim_info(&mut Cursor::new(&bytes), bytes.len() as u64, frame);
+        assert_eq!(check(58), Some((false, Some(60))));
+        assert_eq!(check(59), Some((true, Some(60))));
+        assert_eq!(check(60), Some((true, Some(60))));
+        assert_eq!(check(61), Some((false, Some(60))));
+    }
+
+    #[test]
+    fn the_cut_in_track_units_agrees_with_both_tick_conversions() {
         for fps in [1, 24, 30, 59, 60, 120, 255] {
             for scale in [1, 1000, 29_971, 60_000, 90_000, 10_000_000, u32::MAX] {
                 for frame in [0, 1, 13, 30, 59, 2700, 216_000] {
-                    let number = |unit: u64| {
-                        let time = (i128::from(unit) * i128::from(TICKS_PER_SECOND)
-                            + i128::from(scale) / 2)
-                            / i128::from(scale);
-                        nearest_frame(time as Ticks, fps)
-                    };
-                    let end = last_unit_at(frame, fps, scale);
-                    assert!(number(end) <= frame);
-                    assert!(number(end + 1) > frame);
+                    let (rounded, truncated) = last_units_at(frame, fps, scale);
+                    for (end, bias) in [(rounded, scale / 2), (truncated, 0)] {
+                        let number = |unit: u64| {
+                            let time = (i128::from(unit) * i128::from(TICKS_PER_SECOND)
+                                + i128::from(bias))
+                                / i128::from(scale);
+                            nearest_frame(time as Ticks, fps)
+                        };
+                        assert!(number(end) <= frame);
+                        assert!(number(end + 1) > frame);
+                    }
                 }
             }
         }

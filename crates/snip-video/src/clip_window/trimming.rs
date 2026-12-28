@@ -207,9 +207,26 @@ fn trim_temp_path(src: &Path) -> PathBuf {
     src.with_file_name(format!("~facet.{pid}-{n}.facet-trim"))
 }
 
+fn trim_feedback(cancel: &AtomicBool, percent: &dyn Fn(u32)) -> impl Fn(f32) -> bool {
+    let told = std::cell::Cell::new(0u32);
+    move |share| {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let p = ((share * 100.0).floor() as u32).min(100);
+        // A retry can start at zero after a partial encode. Keep checking
+        // for cancellation while it catches up with the progress already shown.
+        if p > told.get() {
+            told.set(p);
+            percent(p);
+        }
+        true
+    }
+}
+
 /// The trim job, as the window's worker runs it: frames `range` of `src` into a temporary
 /// file beside it, then placed as "<name> (trimmed).mp4" ([`place_trimmed`]);
-/// `percent` is told each time the whole percent done changes; `cancel` stops it. A
+/// `percent` is told each time the whole percent done advances; `cancel` stops it. A
 /// cancelled or failed job leaves no file, even one that finished as it was cancelled.
 pub fn run_trim(
     src: &Path,
@@ -220,19 +237,7 @@ pub fn run_trim(
     let (temp, reservation) = snip_media::reserve_temporary(|| trim_temp_path(src))
         .map_err(|e| MediaError::Disk(format!("cannot reserve a trimmed copy: {e}")))?;
     drop(reservation);
-    let told = std::cell::Cell::new(0u32);
-    trim(src, range, &temp, |share| {
-        if cancel.load(Ordering::Relaxed) {
-            return false;
-        }
-        let p = ((share * 100.0).floor() as u32).min(100);
-        if p != told.get() {
-            told.set(p);
-            percent(p);
-        }
-        true
-    })
-    .inspect_err(|_| {
+    trim(src, range, &temp, trim_feedback(cancel, percent)).inspect_err(|_| {
         let _ = std::fs::remove_file(&temp);
     })?;
     if cancel.load(Ordering::Relaxed) {
@@ -841,6 +846,20 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::test_dir::TestDir;
+
+    #[test]
+    fn trim_feedback_stays_in_order_when_the_encoder_starts_again() {
+        let cancel = AtomicBool::new(false);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let tell = |p| seen.borrow_mut().push(p);
+        let feedback = trim_feedback(&cancel, &tell);
+        for share in [0., 0.125, 0.25, 0., 0.125, 0.25, 0.5, 1.] {
+            assert!(feedback(share));
+        }
+        assert_eq!(*seen.borrow(), [12, 25, 50, 100]);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(!feedback(0.25));
+    }
 
     #[test]
     fn a_trim_drag_uses_the_release_point_even_without_a_last_move() {

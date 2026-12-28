@@ -17,7 +17,7 @@ mod screenshots;
 mod shortcuts;
 mod text;
 
-use std::cell::{OnceCell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -225,6 +225,9 @@ pub(crate) struct Model {
     /// A reply explicitly lacked audio. Before any reply or when offline, use the file.
     audio_unavailable: bool,
     recording_page: bool,
+    /// The last frame's page. Before the first frame and while two pages share
+    /// the window, any change may need a redraw.
+    drawn_page: Cell<Option<Page>>,
     /// Core's shortcuts are paused, as Core last said (or as just asked); `None` until it
     /// answers.
     paused: Option<bool>,
@@ -303,6 +306,7 @@ impl Model {
             held_write: None,
             audio_unavailable: false,
             recording_page: false,
+            drawn_page: Cell::new(None),
             paused: None,
             answered: false,
             core_down: false,
@@ -553,7 +557,9 @@ impl Model {
             _ => None,
         };
         self.audio_unavailable = reply.is_some() && self.audio.is_none();
-        if self.shown_audio() != before {
+        if matches!(self.drawn_page.get(), None | Some(Page::Recording))
+            && self.shown_audio() != before
+        {
             cx.notify();
         }
         self.show_status(reply, cx);
@@ -667,6 +673,12 @@ impl Model {
         {
             return;
         }
+        // The setup bar can appear on any page. Only General and Shortcuts
+        // show the other changes in this reply.
+        let redraw = matches!(
+            self.drawn_page.get(),
+            None | Some(Page::General | Page::Shortcuts)
+        ) || (self.setup_done == Some(false)) != (setup_done == Some(false));
         self.hook_alive = hook_alive;
         self.paused = paused;
         self.answered = answered;
@@ -674,7 +686,9 @@ impl Model {
         self.setup_done = setup_done;
         self.always = always;
         self.failed = failed;
-        cx.notify();
+        if redraw {
+            cx.notify();
+        }
     }
 
     /// The pause switch: shows the new state at once, sends `Pause` or `Resume`, then shows
@@ -709,18 +723,39 @@ impl Model {
                 })
                 .await;
             let _ = model.update(cx, |m, cx| {
-                if m.notified != Some(notified)
-                    || m.startup_off != Some(startup_off)
-                    || m.powertoys_picker != powertoys_picker
-                {
-                    m.notified = Some(notified);
-                    m.startup_off = Some(startup_off);
-                    m.powertoys_picker = powertoys_picker;
-                    cx.notify();
-                }
+                m.show_windows_status(notified, startup_off, powertoys_picker, cx);
             });
         })
         .detach();
+    }
+
+    fn show_windows_status(
+        &mut self,
+        notified: bool,
+        startup_off: bool,
+        powertoys_picker: Option<crate::powertoys::PowerToysKey>,
+        cx: &mut Context<Self>,
+    ) {
+        let redraw = match self.drawn_page.get() {
+            None => {
+                self.notified != Some(notified)
+                    || self.startup_off != Some(startup_off)
+                    || self.powertoys_picker != powertoys_picker
+            }
+            // Until Windows answers, neither warning is shown.
+            Some(Page::General) => {
+                self.notified.unwrap_or(true) != notified
+                    || self.startup_off.unwrap_or(false) != startup_off
+            }
+            Some(Page::Shortcuts) => self.powertoys_picker != powertoys_picker,
+            _ => false,
+        };
+        self.notified = Some(notified);
+        self.startup_off = Some(startup_off);
+        self.powertoys_picker = powertoys_picker;
+        if redraw {
+            cx.notify();
+        }
     }
 
     /// Opens Windows' Notifications page, where priority notifications are set. Windows
@@ -1328,6 +1363,10 @@ impl Render for SettingsWindow {
         } else {
             self.turn = None;
         }
+        self.model
+            .read(cx)
+            .drawn_page
+            .set(turn.is_none().then_some(page));
         self.drawn = true;
         // The page coming: on its turn's pose while one runs, else where Settings' rise has it.
         let page_pose = turn.map_or(
@@ -1706,6 +1745,44 @@ mod audio_tests {
             .debug_bounds("setting-recording.microphone.knob")
             .expect("knob disappeared");
         f32::from(knob.center().x - track.center().x)
+    }
+
+    #[gpui::test]
+    fn only_status_shown_on_the_current_page_redraws_it(cx: &mut TestAppContext) {
+        let store = SettingsStore::open(None, Box::new(Fake));
+        let model = cx.new(|_| Model::new(Arc::new(Fake), store));
+        let notified = Rc::new(std::cell::Cell::new(false));
+        let seen = Rc::clone(&notified);
+        let _watch = cx.update(|cx| cx.observe(&model, move |_, _| seen.set(true)));
+
+        model.update(cx, |m, cx| {
+            m.drawn_page.set(Some(Page::Screenshots));
+            m.show_status(Fake.status(), cx);
+            m.show_windows_status(false, true, None, cx);
+        });
+        assert!(!notified.get(), "nothing on Screenshots changed");
+        model.update(cx, |m, cx| {
+            assert_eq!(m.notified, Some(false), "General still needs the answer");
+            assert_eq!(m.startup_off, Some(true));
+            let mut status = Fake.status().unwrap();
+            if let Reply::Status { first_run_done, .. } = &mut status {
+                *first_run_done = false;
+            }
+            m.show_status(Some(status), cx);
+        });
+        assert!(notified.replace(false), "setup is visible on every page");
+
+        model.update(cx, |m, cx| {
+            m.drawn_page.set(Some(Page::General));
+            m.show_windows_status(true, true, None, cx);
+        });
+        assert!(notified.replace(false), "the notification setting changed");
+
+        model.update(cx, |m, cx| {
+            m.drawn_page.set(None);
+            m.show_windows_status(true, false, None, cx);
+        });
+        assert!(notified.get(), "the page fading out can still change");
     }
 
     #[gpui::test]

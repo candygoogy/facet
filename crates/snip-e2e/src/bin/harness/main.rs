@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! harness e2e    --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder>
-//!                [--unfocused] [--only zones]
+//!                [--unfocused] [--only zones|pointer]
 //! harness bench  --snip <facet.exe> --pattern <pattern.exe> --dir <scratch folder> --out <file>
 //!                [--runs 100] [--idle-minutes 60] [--tool snip|snipping-tool] [--unfocused]
 //!                [--gap-seconds N] [--region full]
@@ -60,6 +60,7 @@
 mod bench_action;
 mod demo;
 mod memory;
+mod pointer;
 mod rec_test;
 mod record;
 mod smooth;
@@ -166,7 +167,7 @@ struct Args {
     /// `bench --region full`: whole-screen captures (PrtScn) instead of a 400 x 300 one.
     full_screen: bool,
     snipping_tool: bool,
-    /// `smooth`: only the scenarios whose names contain one of these. `e2e`: zones only.
+    /// `smooth`: only the scenarios whose names contain one of these. `e2e`: `zones` or `pointer`.
     only: Vec<String>,
     /// `smooth`: the drag scenarios only, without the Desktop Duplication recorder.
     no_recorder: bool,
@@ -371,8 +372,8 @@ fn parse_args_from(mut it: impl Iterator<Item = String>) -> Result<Args, String>
                 _ => return Err("--tool takes snip or snipping-tool".to_owned()),
             },
             "--only" => {
-                if args.command == "e2e" && value != "zones" {
-                    return Err("e2e takes --only zones".to_owned());
+                if args.command == "e2e" && !matches!(value.as_str(), "zones" | "pointer") {
+                    return Err("e2e takes --only zones or --only pointer".to_owned());
                 }
                 args.only = value
                     .split(',')
@@ -1087,7 +1088,7 @@ fn e2e(args: &Args) -> Result<bool, String> {
     let snip = ctx.start_snip(args)?;
     snip_e2e::rec_guard::run_then_clean(
         &mut Vec::new(),
-        |_| e2e_cases(ctx, snip, !args.only.is_empty()),
+        |_| e2e_cases(ctx, snip, args.only.first().map(String::as_str)),
         || {
             sys::empty_clipboard();
             remove_scratch(&args.dir);
@@ -1154,7 +1155,7 @@ fn remove_scratch(dir: &Path) {
     }
 }
 
-fn e2e_cases(ctx: Ctx, snip: Proc, zones_only: bool) -> Result<bool, String> {
+fn e2e_cases(ctx: Ctx, snip: Proc, only: Option<&str>) -> Result<bool, String> {
     let mut all_passed = true;
     let mut report = |name: String, result: Result<(), String>| match result {
         Ok(()) => println!("PASS {name}"),
@@ -1166,8 +1167,13 @@ fn e2e_cases(ctx: Ctx, snip: Proc, zones_only: bool) -> Result<bool, String> {
             ctx.check_after_failure();
         }
     };
-    zones::run(&ctx, snip.pid(), &mut report)?;
-    if zones_only {
+    if only != Some("pointer") {
+        zones::run(&ctx, snip.pid(), &mut report)?;
+    }
+    if only != Some("zones") {
+        pointer::run(&ctx, snip.pid(), &mut report);
+    }
+    if only.is_some() {
         ctx.stop_snip(snip);
         return Ok(all_passed);
     }
@@ -1985,10 +1991,22 @@ fn check_blur(
 /// primary monitor fixes its colour; a click on the value copies it: the clipboard's text
 /// is that pixel as HEX, and the overlay is closed.
 fn run_colour_picker_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
-    use snip_render::ControlId;
     ctx.write_settings("rectangle", true)?;
     wait_idle(pid);
-    trigger_and_wait_for_overlay(ctx, pid, true)?;
+    let p = ctx.primary().bounds;
+    pick_colour(
+        ctx,
+        pid,
+        (p.left + 100, p.top + 100),
+        (p.left + 300, p.top + 200),
+    )
+}
+
+/// The overlay opened with the pointer at `opened`, the colour picker from More tools, a
+/// click at `picked`, and the pattern's colour there copied as HEX.
+fn pick_colour(ctx: &Ctx, pid: u32, opened: (i32, i32), picked: (i32, i32)) -> Result<(), String> {
+    use snip_render::ControlId;
+    trigger_at(ctx, pid, true, opened)?;
     let m = ctx.primary().clone();
     let centre = |r: Rect| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
     let mut bar = capture_bar_model(&m);
@@ -2011,7 +2029,7 @@ fn run_colour_picker_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
         .ok_or("no Colour picker item")?
         .rect;
     click(centre(item).0, centre(item).1)?;
-    let (px, py) = (m.bounds.left + 300, m.bounds.top + 200);
+    let (px, py) = picked;
     click(px, py)?;
     let want_color = ctx.expected(px, py);
     let picker =
