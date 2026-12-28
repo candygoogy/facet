@@ -13,7 +13,7 @@ use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use snip_geometry::{Bitmap, Size};
@@ -563,9 +563,46 @@ pub fn windows_notifier() -> NotifierFactory {
     })
 }
 
+/// A withdrawal may reach Core while Windows is still busy with an earlier
+/// banner. Only the worker or the withdrawal takes this picture, never both.
+struct QueuedNotice {
+    capture: u64,
+    notice: Mutex<Option<Notice>>,
+    withdrawn: AtomicBool,
+}
+
+impl QueuedNotice {
+    fn withdraw(&self) {
+        self.withdrawn.store(true, Ordering::Release);
+        drop(self.take());
+    }
+
+    fn withdrawn(&self) -> bool {
+        self.withdrawn.load(Ordering::Acquire)
+    }
+
+    /// Even a notice already being built may lose its click target while
+    /// Windows is quiet or while the worker is checking the session.
+    fn pass(&self, gate: &Gate, locks: u64, lock_now: impl FnOnce() -> Option<bool>) -> Pass {
+        let pass = gate.pass(locks, lock_now);
+        if self.withdrawn() {
+            Pass::Withdrawn
+        } else {
+            pass
+        }
+    }
+
+    fn take(&self) -> Option<Notice> {
+        self.notice
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+}
+
 enum Job {
     /// With the gate's lock count as the notice was given ([`Gate::locks`]).
-    Show(Notice, u64),
+    Show(Arc<QueuedNotice>, u64),
     Withdraw(u64),
     /// The banners on screen leave it; the log's word for why.
     HideBanners(&'static str),
@@ -579,6 +616,8 @@ enum Job {
 /// this run's and deletes their pictures.
 struct WindowsNotifier {
     jobs: Option<Sender<Job>>,
+    /// Do not keep a picture alive after the worker took it or stopped.
+    waiting: Vec<Weak<QueuedNotice>>,
     ended: Receiver<()>,
     available: Arc<AtomicBool>,
     gate: Arc<Gate>,
@@ -606,6 +645,7 @@ enum Pass {
     /// Back to Core ([`RefusedSink`]).
     Back,
     Ended,
+    Withdrawn,
 }
 
 impl Gate {
@@ -677,6 +717,7 @@ impl WindowsNotifier {
         match spawned {
             Ok(_) => Some(WindowsNotifier {
                 jobs: Some(jobs),
+                waiting: Vec::new(),
                 ended,
                 available,
                 gate,
@@ -703,10 +744,27 @@ impl Notifier for WindowsNotifier {
 
     fn show(&mut self, notice: Notice) {
         let locks = self.gate.locks();
-        self.send(Job::Show(notice, locks));
+        self.waiting.retain(|n| n.strong_count() != 0);
+        let queued = Arc::new(QueuedNotice {
+            capture: notice.capture,
+            notice: Mutex::new(Some(notice)),
+            withdrawn: AtomicBool::new(false),
+        });
+        self.waiting.push(Arc::downgrade(&queued));
+        self.send(Job::Show(queued, locks));
     }
 
     fn withdraw(&mut self, capture: u64) {
+        self.waiting.retain(|weak| {
+            let Some(queued) = weak.upgrade() else {
+                return false;
+            };
+            if queued.capture == capture {
+                queued.withdraw();
+                return false;
+            }
+            true
+        });
         self.send(Job::Withdraw(capture));
     }
 
@@ -762,9 +820,12 @@ impl Worker {
         let mut banners = Banners::new();
         while let Ok(job) = inbox.recv() {
             match job {
-                Job::Show(notice, locks) => {
+                Job::Show(queued, locks) => {
+                    let Some(notice) = queued.take() else {
+                        continue;
+                    };
                     let capture = notice.capture;
-                    if let Some(shown) = self.show(&toasts, notice, locks) {
+                    if let Some(shown) = self.show(&toasts, notice, locks, &queued) {
                         banners.shown(capture, Instant::now(), shown);
                     }
                 }
@@ -793,7 +854,7 @@ impl Worker {
 
     /// Shows `n`'s notification; the notification shown, for its banner to be taken off
     /// the screen later ([`Banners`]).
-    fn show(&self, toasts: &Toasts, n: Notice, locks: u64) -> Option<Shown> {
+    fn show(&self, toasts: &Toasts, n: Notice, locks: u64, queued: &QueuedNotice) -> Option<Shown> {
         let capture = n.capture;
         let started = Instant::now();
         let png = notice_png(&n);
@@ -814,14 +875,21 @@ impl Worker {
         // Wait (from the hand-over) until Windows would show a banner, at most QUIET_WAIT.
         let state_first = user_notification_state();
         let mut state = state_first;
-        while state.is_some_and(|s| s != ACCEPTS_NOTIFICATIONS) && started.elapsed() < QUIET_WAIT {
+        while state.is_some_and(|s| s != ACCEPTS_NOTIFICATIONS)
+            && started.elapsed() < QUIET_WAIT
+            && !queued.withdrawn()
+        {
             std::thread::sleep(QUIET_POLL);
             state = user_notification_state();
+        }
+        if queued.withdrawn() {
+            // The matching Withdraw job also removes this notice's picture file.
+            return None;
         }
         let waited_ms = ms_since(started) - built_ms;
         let mut pass = Pass::Go;
         let last = || {
-            pass = self.gate.pass(locks, snip_win::session_lock);
+            pass = queued.pass(&self.gate, locks, snip_win::session_lock);
             pass == Pass::Go
         };
         let shown = Instant::now();
@@ -1627,6 +1695,84 @@ mod tests {
             copied_at: None,
             clip: None,
         }
+    }
+
+    /// Hold the worker at its inbox. No COM registration or desktop is needed.
+    fn queued_notifier() -> (WindowsNotifier, Receiver<Job>) {
+        let (jobs, inbox) = mpsc::channel();
+        let (_, ended) = mpsc::channel();
+        let notifier = WindowsNotifier {
+            jobs: Some(jobs),
+            waiting: Vec::new(),
+            ended,
+            available: Arc::new(AtomicBool::new(true)),
+            gate: Arc::new(Gate::default()),
+        };
+        (notifier, inbox)
+    }
+
+    #[test]
+    fn withdrawing_a_queued_notice_frees_its_picture_before_the_worker_resumes() {
+        let (mut notifier, inbox) = queued_notifier();
+        let mut pictures = Vec::new();
+        for capture in 1..=12 {
+            if capture > KEPT as u64 {
+                notifier.withdraw(capture - KEPT as u64);
+            }
+            let mut n = notice(PreviewNote::None, false);
+            n.capture = capture;
+            pictures.push(Arc::downgrade(&n.picture));
+            notifier.show(n);
+        }
+        let held: Vec<_> = pictures
+            .iter()
+            .enumerate()
+            .filter(|(_, picture)| picture.strong_count() > 0)
+            .map(|(i, _)| i + 1)
+            .collect();
+        assert_eq!(held, [10, 11, 12]);
+        let withdrawn: Vec<_> = inbox
+            .try_iter()
+            .filter_map(|job| match job {
+                Job::Withdraw(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        // Always remove an earlier visible copy from the notification centre too.
+        assert_eq!(withdrawn, (1..=9).collect::<Vec<_>>());
+        assert!(pictures.iter().all(|p| p.strong_count() == 0));
+    }
+
+    #[test]
+    fn a_withdrawal_during_the_final_check_stops_this_notice_and_spares_newer_ones() {
+        let (mut notifier, inbox) = queued_notifier();
+        notifier.show(notice(PreviewNote::None, false));
+        let Job::Show(first, locks) = inbox.try_recv().unwrap() else {
+            unreachable!()
+        };
+        let being_shown = first.take().unwrap();
+        notifier.show(notice(PreviewNote::CopyFailed, false));
+        notifier.show(notice(PreviewNote::None, true));
+        assert_eq!(first.pass(&notifier.gate, locks, || Some(false)), Pass::Go);
+        let gate = Arc::clone(&notifier.gate);
+        let pass = first.pass(&gate, locks, || {
+            notifier.withdraw(7);
+            Some(false)
+        });
+        assert_eq!(pass, Pass::Withdrawn);
+        notifier.show(notice(PreviewNote::None, false));
+        assert_eq!(being_shown.capture, 7);
+        let mut jobs = inbox.try_iter();
+        for _ in 0..2 {
+            assert!(matches!(jobs.next(), Some(Job::Show(n, _)) if n.take().is_none()));
+        }
+        assert!(matches!(jobs.next(), Some(Job::Withdraw(7))));
+        let Some(Job::Show(new, _)) = jobs.next() else {
+            unreachable!()
+        };
+        assert_eq!(new.take().unwrap().capture, 7);
+        assert!(new.take().is_none());
+        assert!(jobs.next().is_none());
     }
 
     #[test]
