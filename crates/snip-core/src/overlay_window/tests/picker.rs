@@ -426,11 +426,12 @@ fn the_check_fades_in_only_with_animation_effects_on() {
     for animations in [true, false] {
         let mut overlay = picker_overlay(false, animations);
         overlay.set_picker_options(true, PickerCopyFormat::Hex);
+        // The fade is read as of before the click, so a slow PC can't outlast it.
+        let now = Instant::now();
         click_at(&mut overlay, at(300, 200));
         let fading = {
             let mut state = overlay.state.borrow_mut();
             let s = state.session.as_mut().unwrap();
-            let now = Instant::now();
             s.copied.mark(&mut s.bar.controls, now);
             s.motion.update(&s.bar, None, now);
             s.motion

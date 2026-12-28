@@ -10767,12 +10767,13 @@ mod tests {
             e.state.borrow_mut().copy_text = record_copy;
             e.set_picker_options(true, PickerCopyFormat::Hex);
             click(&e, ControlId::ColorPick);
+            // The fade is read as of before the click, so a slow PC can't outlast it.
+            let now = Instant::now();
             click_at(&e, over(&e, 30.5, 250.5));
             e.state.borrow_mut().schedule();
             let fading = {
                 let mut s = e.state.borrow_mut();
                 let k = s.picker.as_mut().unwrap();
-                let now = Instant::now();
                 k.motion.update(&k.bar, None, now);
                 k.motion.motion(now).copy_fades
             };
