@@ -681,8 +681,7 @@ pub fn tooltip_above(
 }
 
 /// Paints `t` at `opacity` (0.0 to 1.0) in WinUI's ToolTip look ([`paint_hint_with`],
-/// opaque). Its shadow is made again each time: windows that paint tooltips often use
-/// [`paint_tooltip_with`].
+/// opaque). Preview windows share the device's small set of shadow masks.
 pub fn paint_tooltip(
     p: &mut Painter<'_>,
     t: &Tooltip,
@@ -690,7 +689,8 @@ pub fn paint_tooltip(
     scale_percent: u32,
     opacity: f32,
 ) {
-    paint_tooltip_with(p, t, dark, scale_percent, opacity, &Backdrop::new(0.0));
+    let backdrop = p.control_shadows();
+    paint_tooltip_with(p, t, dark, scale_percent, opacity, &backdrop);
 }
 
 /// [`paint_tooltip`], its shadow kept in `backdrop` (the window's) between frames.
@@ -743,6 +743,41 @@ mod tests {
 
     const PANEL_TEXT: &str = "Window \u{203a} Panel \u{203a} Image 350 \u{d7} 350";
     const BUTTON_TEXT: &str = "Edge \u{203a} Panel \u{203a} Button 320 \u{d7} 48";
+
+    #[test]
+    fn preview_windows_share_only_the_shadow_of_a_tooltip() {
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let draw = |text, shared| {
+            let tip = Tooltip {
+                text: Cow::Borrowed(text),
+                rect: Rect {
+                    left: 80,
+                    top: 72,
+                    right: 360,
+                    bottom: 116,
+                },
+                crumb: None,
+            };
+            let mut t = renderer.offscreen(Size { w: 440, h: 200 }).unwrap();
+            let mut p = t.begin().unwrap();
+            p.clear([0; 4]);
+            if shared {
+                paint_tooltip(&mut p, &tip, true, 150, 1.0);
+            } else {
+                paint_tooltip_with(&mut p, &tip, true, 150, 1.0, &Backdrop::new(0.0));
+            }
+            p.finish().unwrap();
+            t.read_back().unwrap()
+        };
+        let first = draw("Open folder", true);
+        renderer.trim_idle(0, true);
+        let next = draw("Copy", true);
+        assert_ne!(first, next);
+        assert_eq!(next, draw("Copy", false));
+        let dev = renderer.dev();
+        let made = dev.control_shadows.get().map_or(0, |b| b.shadows_made());
+        assert_eq!(made, 1, "expected one shared shadow across both previews");
+    }
 
     fn sample_crumb(text: &str, picked: &str, size: &str) -> Crumb {
         let start = text.find(picked).unwrap() as u16;
