@@ -967,6 +967,16 @@ unsafe fn decode_frame(
     }
 }
 
+/// Stride and rows per strip. If a single row exceeds the 4 MiB budget
+/// for either buffer, leave the turn to the original WIC path.
+fn sideways_strip(w: u32) -> Option<(u32, usize)> {
+    let stride = w.checked_mul(4)?;
+    let rows = (4_usize * 1024 * 1024)
+        .checked_div(stride as usize)?
+        .min(64);
+    (rows > 0).then_some((stride, rows))
+}
+
 /// Read sideways photos in order, while a worker turns the preceding rows.
 /// Keep both the decoder and all COM calls on the opening thread. If either
 /// side fails, discard the partial picture and use the usual WIC rotator.
@@ -980,9 +990,7 @@ fn read_sideways(
     use windows::Win32::Graphics::Imaging::WICRect;
 
     let orientation = (5..=8).find(|n| exif_orientation_to_wic(*n) == transform)?;
-    let stride = w.checked_mul(4)?;
-    // Bound the two staging buffers even for panoramas.
-    let rows = (4 * 1024 * 1024 / stride as usize).clamp(1, 64);
+    let (stride, rows) = sideways_strip(w)?;
     let len = rows * stride as usize;
     let (free, available) = sync_channel(2);
     let (filled, incoming) = sync_channel::<Vec<u8>>(2);
@@ -1561,6 +1569,15 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn sideways_strips_stay_bounded_for_very_wide_pasted_pictures() {
+        // Paste limits the pixel count but, unlike Open, has no side limit.
+        let width = 1024 * 1024;
+        assert!(pastable(width + 1, 8));
+        assert_eq!(sideways_strip(width), Some((4 * width, 1)));
+        assert_eq!(sideways_strip(width + 1), None);
     }
 
     #[test]
