@@ -15098,9 +15098,9 @@ mod tests {
         let original = Arc::new(filled(23, 17, [17, 81, 200, 255]));
         let (release, gate) = mpsc::channel();
         let mut kept = Kept::new(1, Arc::clone(&original), None, true);
-        kept.let_go_with(move |source| {
+        kept.let_go_with(move |source, stop| {
             gate.recv().unwrap();
-            snip_output::encode::encode_png_fast(source, || false)
+            snip_output::encode::encode_png_fast(source, stop)
         });
         let (post, events) = mpsc::channel();
         let worker = SaveWorker::start_with(move |event| post.send(event).unwrap()).unwrap();

@@ -412,12 +412,12 @@ impl Kept {
     /// runs once the newer capture's notification is handed over). Kept whole if neither
     /// can be had.
     fn let_go(&mut self) {
-        self.let_go_with(|source| snip_output::encode::encode_png_fast(source, || false));
+        self.let_go_with(|source, stop| snip_output::encode::encode_png_fast(source, stop));
     }
 
     pub(crate) fn let_go_with(
         &mut self,
-        encode: impl FnOnce(&Bitmap) -> Option<Vec<u8>> + Send + 'static,
+        encode: impl FnOnce(&Bitmap, &dyn Fn() -> bool) -> Option<Vec<u8>> + Send + 'static,
     ) {
         let Picture::Whole(whole) = &self.picture else {
             return;
@@ -450,7 +450,10 @@ impl Kept {
             .spawn(move || {
                 // A panic in the encoder keeps the picture whole; `catch_panic` tells Core's
                 // crash handler that it is handled.
-                let png = snip_win::catch_panic(AssertUnwindSafe(|| encode(&source)));
+                // Every queued save and click owns a strong reference too. Once only the
+                // publisher remains, there's no way to acquire another reader.
+                let abandoned = || Arc::strong_count(&publish) == 1;
+                let png = snip_win::catch_panic(AssertUnwindSafe(|| encode(&source, &abandoned)));
                 // Drop the raw pixels before waking any waiting readers.
                 let encoded = png.ok().flatten().ok_or(source);
                 let _ = publish.set(encoded);
@@ -1872,10 +1875,37 @@ mod tests {
     }
 
     #[test]
+    fn evicting_a_notification_stops_compression_unless_a_click_still_needs_it() {
+        let limit = Duration::from_secs(5);
+        for clicked in [true, false] {
+            let original = Arc::new(Bitmap::new(Size { w: 17, h: 13 }));
+            let mut kept = Kept::new(1, Arc::clone(&original), None, true);
+            let (send, stage) = mpsc::channel();
+            let (resume, wait) = mpsc::channel();
+            kept.let_go_with(move |source, stop| {
+                send.send(stop()).unwrap();
+                wait.recv_timeout(limit).unwrap();
+                let png = snip_output::encode::encode_png_fast(source, stop);
+                send.send(png.is_none()).unwrap();
+                png
+            });
+            assert!(!stage.recv_timeout(limit).unwrap());
+            let click = clicked.then(|| kept.picture());
+            drop(kept);
+            resume.send(()).unwrap();
+            let cancelled = stage.recv_timeout(limit).unwrap();
+            assert_eq!(cancelled, !clicked);
+            if let Some(click) = click {
+                assert_eq!(click.get().unwrap(), original);
+            }
+        }
+    }
+
+    #[test]
     fn failed_compression_keeps_the_original_for_every_click() {
         let original = Arc::new(Bitmap::new(Size { w: 4, h: 2 }));
         let mut kept = Kept::new(1, Arc::clone(&original), None, true);
-        kept.let_go_with(|_| None);
+        kept.let_go_with(|_, _| None);
         for _ in 0..2 {
             assert!(Arc::ptr_eq(&original, &kept.picture().get().unwrap()));
         }
