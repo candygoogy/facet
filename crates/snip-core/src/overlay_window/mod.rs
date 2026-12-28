@@ -5921,11 +5921,9 @@ impl State {
         all
     }
 
-    /// A pointer-free picture came in ([`WM_OVERLAY_CLEAN`]): it replaces its monitor's
-    /// first picture (or is kept beside it while the screenshot shows its pointer), and what
-    /// was made from that picture is made again (the image, the bars' blurred backdrops and
-    /// shadows), the monitor repainted whole once. The windows stay out of captures until they
-    /// are retired ([`State::hide`]).
+    /// Check for clean pictures on [`WM_OVERLAY_CLEAN`] and on the watch timer.
+    /// After a replacement, rebuild the image, bar backdrops and shadows, then repaint
+    /// the monitor once. Windows stay out of captures until [`State::hide`].
     fn take_clean(&mut self) {
         self.swap_clean(false);
     }
@@ -6340,6 +6338,8 @@ impl State {
         }
         self.focus_moved((self.foreground)(), true);
         self.repair_focus();
+        // A lost worker message must not leave the edge grid waiting past its deadline.
+        self.take_clean();
     }
 
     /// A focused session whose window is in front but without the keyboard focus (the

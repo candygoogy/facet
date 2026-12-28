@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use crate::{read_region, start_luma_read, start_read, start_read_without_pointer};
+use crate::{CleanFit, read_region, start_luma_read, start_read, start_read_without_pointer};
 use snip_geometry::{Bitmap, Layout, Monitor, MonitorId, Region};
 use windows::Win32::Foundation::{HMODULE, POINT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
@@ -168,7 +168,7 @@ fn separate_pointer_crosses_a_seam_and_is_clipped_only_for_output() {
     for (i, m) in f.monitors.iter_mut().enumerate() {
         m.method = Method::Duplication;
         m.hdr = i == 1;
-        m.obscured = (i == 1).then_some(m.bounds);
+        m.pointer_in_picture = i == 1;
         m.duplication_pointer = Some(DuplicationPointer {
             updated: true,
             separate: i == 0,
@@ -209,11 +209,11 @@ fn the_final_copy_waits_only_for_clean_pixels_it_will_use() {
     let original = [picture(left, Some(mark)), picture(right, None)];
 
     for (include_pointer, show, bounds, expected) in [
-        (true, true, left, vec![]),
+        (true, true, left, vec![MonitorId(1)]),
         (true, false, left, vec![MonitorId(1)]),
         (false, false, left, vec![MonitorId(1)]),
         (false, false, right, vec![MonitorId(2)]),
-        (true, true, both, vec![MonitorId(2)]),
+        (true, true, both, vec![MonitorId(1), MonitorId(2)]),
         (false, false, both, vec![MonitorId(1), MonitorId(2)]),
     ] {
         let mut f = frozen(&[left, right], &original);
@@ -255,12 +255,11 @@ fn a_preview_can_read_the_first_picture_without_caching_it_for_replacement() {
         if hide_first {
             f.show_pointer(false);
         }
-        // The magnifier can preview the first frame. Retained analysis uses the
-        // pending area to decide whether to defer its own read.
+        // The magnifier can preview the first frame anywhere on the pending monitor.
         assert!(f.clean_pending_in(mark));
         assert_eq!(analysis(&f, bounds), shown);
         let away = rect(40, 12, 72, 39);
-        assert!(!f.clean_pending_in(away));
+        assert!(f.clean_pending_in(away));
         assert_eq!(analysis(&f, away), picture(away, None));
         assert!(f.clean_pending());
         assert_eq!(f.settle(), [MonitorId(1)]);
@@ -279,10 +278,7 @@ fn an_expired_worker_allows_reads_of_the_original_frame() {
     f.clean_when_waited_for(0, picture(bounds, None)).unwrap();
     assert!(f.clean_pending_in(mark));
     // Let polling encounter an expired deadline without a real-time sleep.
-    let Clean::Pending { since, .. } = &mut f.monitors[0].clean else {
-        unreachable!();
-    };
-    *since -= super::super::CLEAN_WAIT;
+    f.expire_clean_for_test(0);
     assert_eq!(f.take_clean(), [MonitorId(1)]);
     assert!(!f.clean_pending_in(mark));
     assert_eq!(
@@ -291,6 +287,83 @@ fn an_expired_worker_allows_reads_of_the_original_frame() {
     );
     assert_eq!(analysis(&f, bounds), shown);
     assert_eq!(luma(&f, bounds), expected);
+}
+
+#[test]
+fn hdr_screenshot_and_analysis_keep_the_same_scene_outside_the_pointer() {
+    let bounds = rect(0, 0, 640, 480);
+    let mark = rect(100, 100, 132, 132);
+    let far = rect(400, 260, 490, 290);
+    let mut first = picture(bounds, Some(mark));
+    let mut clean = picture(bounds, None);
+    for y in far.top..far.bottom {
+        let start = y as usize * bounds.width() as usize + far.left as usize;
+        for (frame, value) in [(&mut first, 101), (&mut clean, 202)] {
+            let pixels = frame.bgra.as_chunks_mut::<4>().0;
+            pixels[start..start + far.width() as usize].fill([value, value, value, 255]);
+        }
+    }
+    let mut f = frozen(&[bounds], &[first]);
+    f.monitors[0].hdr = true;
+    f.clean_later_over(0, clean, None, mark).unwrap();
+    include(&mut f, cursor(mark));
+    f.settle();
+    assert!(matches!(f.notes()[0].clean_fit(), Some(CleanFit::Whole(_))));
+    let scan = analysis(&f, far);
+    assert_eq!(scan.pixel(0, 0), Some([202, 202, 202, 255]));
+    for show in [true, false, true] {
+        f.show_pointer(show);
+        let saved = read_region(&f, &Region::Rect(far)).unwrap();
+        assert!(
+            saved == scan,
+            "toggling the pointer changed pixels outside its patch"
+        );
+    }
+}
+
+#[test]
+fn stationary_pointer_missing_from_the_first_picture_is_drawn_on_the_clean_patch() {
+    check_embedded_pointer(false);
+}
+
+#[test]
+fn a_pointer_crossing_monitors_is_drawn_only_at_its_frozen_position() {
+    let a = rect(0, 0, 96, 64);
+    let b = a.translate(96, 0);
+    let mark = rect(32, 24, 48, 40);
+    let moved = mark.translate(96, 0);
+    let mut f = frozen(&[a, b], &[picture(a, None), picture(b, Some(moved))]);
+    let snapshot = cursor(mark);
+    for (index, bounds) in [a, b].into_iter().enumerate() {
+        // A driver with no pointer update cannot rule out a software pointer.
+        let p = DuplicationPointer {
+            drawn_here: bounds.contains(snapshot.at)
+                || snapshot.on_monitor(bounds, || {
+                    Some(CursorState {
+                        flags: 1,
+                        handle: 1,
+                        x: moved.left + 1,
+                        y: moved.top + 1,
+                    })
+                }),
+            updated: false,
+            separate: false,
+            x: 0,
+            y: 0,
+        };
+        if p.in_picture() {
+            f.clean_when_waited_for(index, picture(bounds, None))
+                .unwrap();
+        }
+    }
+    include(&mut f, snapshot);
+    f.settle_for_output(a.union(&b));
+    let right = read_region(&f, &Region::Rect(b)).unwrap();
+    assert_eq!(right.pixel(33, 25), picture(b, None).pixel(33, 25));
+    assert_eq!(
+        read_region(&f, &Region::Rect(a.union(&b))).unwrap(),
+        picture(a.union(&b), Some(mark))
+    );
 }
 
 #[test]
@@ -368,22 +441,27 @@ fn missing_or_rejected_background_keeps_the_embedded_frame_for_all_reads() {
 
 #[test]
 fn embedded_pointer_never_blends_twice_or_flickers_when_clean_pixels_arrive() {
+    check_embedded_pointer(true);
+}
+
+fn check_embedded_pointer(present: bool) {
     let bounds = rect(-16, -24, 80, 56);
     let mark = rect(-4, 5, 12, 21);
     let local = mark.translate(-bounds.left, -bounds.top);
     let shown = picture(bounds, Some(mark));
     let clean = picture(bounds, None);
     let region = Region::Rect(bounds);
+    let first = if present { &shown } else { &clean };
     for hdr in [false, true] {
         for hide_first in [false, true] {
-            let mut f = frozen(&[bounds], std::slice::from_ref(&shown));
+            let mut f = frozen(&[bounds], std::slice::from_ref(first));
             f.monitors[0].hdr = hdr;
             f.clean_later_with(0, Some(clean.clone()), None, Ok([local, Rect::default()]))
                 .unwrap();
             include(&mut f, cursor(mark));
             assert!(f.clean_pending());
             assert!(f.take_clean().is_empty());
-            assert_eq!(read_region(&f, &region).unwrap(), shown);
+            assert_eq!(&read_region(&f, &region).unwrap(), first);
             if hide_first {
                 f.show_pointer(false);
             }
