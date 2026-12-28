@@ -565,8 +565,7 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
                     .spawn(media_device);
             }
             Renderer::with_device(g.device()).map_err(|e| e.to_string())
-        })
-    {
+        }) {
         Ok(r) => r,
         Err(e) => {
             warn!("no video device ({e}); painting on a plain one");
