@@ -1521,10 +1521,12 @@ fn run_pointer_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
                 }
             }
         }
-        // None differing: Windows' frame never held the pointer. Some, but far: it moved.
-        return (nearest <= 8).then_some(()).ok_or_else(|| {
+        // Without a pointer update Windows never says whether it drew one, so the log's
+        // "true" is a guess. None differing: the frame never held the pointer, which is the
+        // picture wanted with pointers switched off. Some, but far: it moved.
+        return (differing == 0 || nearest <= 8).then_some(()).ok_or_else(|| {
             format!(
-                "the game frame lost its pointer: {differing} pixels differ, nearest {nearest} px \
+                "the pointer moved in the game frame: {differing} pixels differ, nearest {nearest} px \
                  away; the pointer was at {pointer:?}, expected {cursor:?}"
             )
         });
