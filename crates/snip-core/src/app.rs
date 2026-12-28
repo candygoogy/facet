@@ -8792,7 +8792,21 @@ impl App {
                         self.read_settings_off_thread(Event::SettingsLoaded);
                 }
             }
-            SettingsFound::Good(new, text) => self.apply_reading(*new, text),
+            SettingsFound::Good(new, text) => {
+                self.apply_reading(*new, text);
+                // Leave a fresh look for outstanding changes or failed
+                // shortcuts. A local write also changes the generation.
+                if self.deferred.is_none()
+                    && self.applied.failed_shortcuts.is_empty()
+                    && self.wrong_told.is_empty()
+                    && !self.not_saved_told
+                    && let Some(watcher) = &self.watcher
+                {
+                    watcher
+                        .seen
+                        .applied(look.order, look.write_gen, &self.settings_text);
+                }
+            }
             // The broken file was taken away: as with no file from the start.
             SettingsFound::Missing if self.settings_unreadable => {
                 self.apply_reading(SettingsRead::default(), Arc::default());
