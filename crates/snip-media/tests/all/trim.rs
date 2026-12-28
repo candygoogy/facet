@@ -84,6 +84,34 @@ fn recorded_clip(name: &str, still: fn(u64, u64) -> bool) -> Clip {
     clip
 }
 
+/// Both cuts decode the same sound from the same lead-in, even when the
+/// smart trim shares its file position with the video. Only offsets can differ.
+fn assert_same_sound(a: &Clip, b: &Clip) {
+    let audio = |clip: &Clip| {
+        let track = plain_tables(&clip.0)
+            .unwrap()
+            .into_iter()
+            .find(|t| t.handler == *b"soun")
+            .unwrap();
+        (track, std::fs::read(&clip.0).unwrap())
+    };
+    let ((a, left), (b, right)) = (audio(a), audio(b));
+    assert_eq!(a.timescale, b.timescale);
+    assert_eq!(a.samples.len(), b.samples.len());
+    let span = |s: &TableSample| {
+        let at = s.offset as usize;
+        at..at + s.size as usize
+    };
+    for (i, (x, y)) in a.samples.iter().zip(&b.samples).enumerate() {
+        assert_eq!(
+            (x.decode_time, x.duration, x.cto, x.sync),
+            (y.decode_time, y.duration, y.cto, y.sync),
+            "sound sample {i}"
+        );
+        assert_eq!(&left[span(x)], &right[span(y)], "sound sample {i}");
+    }
+}
+
 /// Each of `ranges` of a clip with frames left out takes the smart trim: encoded again only
 /// up to the next key frame, copied from there, with the very frames and sound the whole
 /// range encoded again has, each frame as near the source's own time.
@@ -124,6 +152,7 @@ fn smart_trims_match_the_whole_encode(src: &Clip, tag: &str, ranges: &[(u64, u64
         );
         assert_eq!(r.size, SIZE);
         assert!(!r.fragmented && r.has_audio, "{r:?}");
+        assert_same_sound(&dst, &whole);
         assert_eq!(
             r.worst_av_offset_ms.is_some_and(|o| o.abs() <= 40.0),
             again.worst_av_offset_ms.is_some_and(|o| o.abs() <= 40.0),
@@ -168,7 +197,9 @@ fn smart_trim_takes_a_clip_with_frames_left_out() {
     let src = recorded_clip("trim-src-still", |n, random| {
         random % 8 == 3 || (4 * u64::from(FPS)..5 * u64::from(FPS)).contains(&n)
     });
-    let ranges = [(137, 420), (179, 280), (290, 360), (61, 200)];
+    // At the same start, a short tail keeps two readers and a long
+    // tail can copy both tracks from a single position.
+    let ranges = [(137, 420), (179, 280), (290, 360), (61, 200), (61, 420)];
     smart_trims_match_the_whole_encode(&src, "still", &ranges);
 }
 
