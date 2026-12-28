@@ -3,12 +3,13 @@
 use proptest::prelude::*;
 
 use crate::common::{settings, shortcut};
-use snip_settings::{Shortcut, parse, set_value, to_toml};
+use snip_settings::{Shortcut, parse, read, set_value, to_toml};
 
 proptest! {
     #[test]
     fn parse_never_panics(text in any::<String>()) {
         let _ = parse(&text);
+        let _ = read(&text);
     }
 
     /// Mostly well-formed TOML, so the checks after the syntax pass get exercised too.
@@ -17,11 +18,16 @@ proptest! {
         text in r#"(\[(general|shortcuts|screenshots|recording|text)\]\n|[a-z_]{1,20} = ("[^"\n]{0,12}"|-?[0-9]{1,4}|true|fals|\[\]|\{\})\n){0,12}"#
     ) {
         let _ = parse(&text);
+        let _ = read(&text);
     }
 
     #[test]
     fn written_settings_read_back_the_same(s in settings()) {
-        prop_assert_eq!(parse(&to_toml(&s)), Ok(s));
+        let text = to_toml(&s);
+        let reading = read(&text).unwrap();
+        prop_assert!(reading.wrong.is_empty());
+        prop_assert_eq!(&reading.settings, &s);
+        prop_assert_eq!(parse(&text), Ok(s));
     }
 
     /// The toggle written into any settings file reads back as written, and changes nothing
