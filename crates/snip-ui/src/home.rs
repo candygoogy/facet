@@ -24,6 +24,7 @@
 //! windows is open (New closes the home window). The window starts
 //! Core when it does not answer; if that fails it says so and stays.
 
+use std::cell::Cell;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -461,6 +462,8 @@ pub struct Home {
     mode: Option<ModeName>,
     /// Core's shortcuts are paused, as Core last said; `None` until it answers.
     paused: Option<bool>,
+    /// Pause state used to draw the Shortcuts switch, absent while More is closed.
+    menu_pause: Cell<Option<Option<bool>>>,
     /// First run is done, as Core last said; `None` until it answers.
     setup_done: Option<bool>,
     /// Core's state is being asked (starting Core if need be): a second ask waits for it.
@@ -597,6 +600,7 @@ impl Home {
             remembered: ModeName::Rectangle,
             mode: None,
             paused: None,
+            menu_pause: Cell::new(None),
             setup_done: None,
             asking: false,
             bar_leaving: None,
@@ -1396,6 +1400,22 @@ impl Home {
         if self.down == down && self.paused == paused && self.setup_done == setup_done {
             return;
         }
+        // The first frame already shows enabled shortcuts. A normal first
+        // reply changes only the switch inside More, built when the menu
+        // opens. An open menu, a warning or a question still needs a frame.
+        if self.paused.is_none()
+            && self.setup_done.is_none()
+            && !self.down
+            && paused == Some(false)
+            && setup_done == Some(true)
+            && !self.question
+            && self.update.is_none()
+            && self.menu_pause.get().is_none()
+        {
+            self.paused = paused;
+            self.setup_done = setup_done;
+            return;
+        }
         self.change(
             |home| {
                 home.down = down;
@@ -1406,9 +1426,9 @@ impl Home {
         );
     }
 
-    /// Current shortcut pause state reported by Core (`None` until first reply).
-    pub(crate) fn paused(&self) -> Option<bool> {
-        self.paused
+    /// Home's host owns the title bar while the menu can be showing.
+    pub(crate) fn menu_needs_refresh(&self) -> bool {
+        self.menu_pause.get().is_some_and(|p| p != self.paused)
     }
 
     /// Tells Home whether it owns the window's TitleBar (`false` when hosted by `MainWindow`).
@@ -1650,6 +1670,7 @@ impl Home {
     /// uses compact `32×28` sizing (`14 px` glyph) and inactive-window dimming.
     fn more_button(&self, in_title_bar: bool, cx: &mut Context<Self>) -> AnyElement {
         let home = cx.entity().downgrade();
+        self.menu_pause.set(None);
         let paused = self.paused;
         let core = Arc::clone(&self.core);
         let mut btn = MenuButton::new("more", MORE, MORE_NAME);
@@ -1660,7 +1681,11 @@ impl Home {
             .facet_menu(Anchor::TopRight, menu::MORE_WIDTH, move |cx| {
                 let toggle = home.clone();
                 // The state shown now, which a turn of the switch changes at once.
-                let paused = home.upgrade().map_or(paused, |h| h.read(cx).paused);
+                let paused = home.upgrade().map_or(paused, |h| {
+                    let home = h.read(cx);
+                    home.menu_pause.set(Some(home.paused));
+                    home.paused
+                });
                 vec![
                     MenuEntry::Item(
                         MenuItem::new(SHORTCUTS)

@@ -166,7 +166,6 @@ pub struct MainWindow {
     resizes: usize,
     _activation: Subscription,
     _home_obs: Option<Subscription>,
-    last_home_paused: Option<Option<bool>>,
 }
 
 impl MainWindow {
@@ -199,7 +198,6 @@ impl MainWindow {
             resizes: 0,
             _activation: activation,
             _home_obs: None,
-            last_home_paused: None,
         };
         if let Open::Settings(page) = open {
             let settings = this.settings(true, page, window, cx);
@@ -299,14 +297,9 @@ impl MainWindow {
             h.set_own_title_bar(false);
             h
         });
-        // Only notify `MainWindow` when Home's `paused` state actually changes (which the
-        // title bar's `…` menu reflects if open), avoiding spurious TitleBar/MainWindow
-        // rebuilds on unrelated Home notifications (mode/delay changes, scene march, scroll).
-        self.last_home_paused = Some(home.read(cx).paused());
-        self._home_obs = Some(cx.observe(&home, |this, home, cx| {
-            let paused = home.read(cx).paused();
-            if this.last_home_paused != Some(paused) {
-                this.last_home_paused = Some(paused);
+        // Only a visible Shortcuts switch in the title bar reads Home's pause state.
+        self._home_obs = Some(cx.observe(&home, |_, home, cx| {
+            if home.read(cx).menu_needs_refresh() {
                 cx.notify();
             }
         }));

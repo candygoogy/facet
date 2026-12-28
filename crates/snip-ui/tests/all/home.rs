@@ -439,6 +439,56 @@ fn activation_shows_the_keys_and_the_pause_as_they_are_now(cx: &mut TestAppConte
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
 
+/// The first answer with shortcuts enabled and setup complete agrees with
+/// the frame already shown. A pause must still draw the warning and dim the keys.
+#[gpui::test]
+fn the_first_status_only_redraws_home_when_something_changes(cx: &mut TestAppContext) {
+    struct Ready {
+        paused: bool,
+        replied: AtomicBool,
+    }
+
+    impl CoreLink for Ready {
+        fn send(&self, request: Request) -> Result<Reply, IpcError> {
+            if matches!(request, Request::Status) {
+                self.replied.store(true, Ordering::SeqCst);
+                return Ok(status(self.paused, true));
+            }
+            Ok(Reply::Ok)
+        }
+
+        fn start_if_needed(&self) -> bool {
+            true
+        }
+    }
+
+    cx.update(snip_ui::init_keyboard);
+    for paused in [false, true] {
+        let (_dir, path) = common::scratch(
+            "home",
+            "first-status",
+            Some("[general]\nonline = \"off\"\n"),
+        );
+        let store = SettingsStore::open(Some(path), Box::new(Quiet));
+        let link = Arc::new(Ready {
+            paused,
+            replied: AtomicBool::new(false),
+        });
+        let core = link.clone();
+        let told = Arc::new(AtomicBool::new(false));
+        let changed = told.clone();
+        let (_, view) = cx.add_window_view(move |window, cx| {
+            let home = Home::new(core, store, |_, _| {}, window, cx).clipboard_with(|| false);
+            cx.observe_self(move |_, _| changed.store(true, Ordering::SeqCst))
+                .detach();
+            home
+        });
+        assert!(link.replied.load(Ordering::SeqCst));
+        assert_eq!(told.load(Ordering::SeqCst), paused);
+        view.update(|window, _| window.remove_window());
+    }
+}
+
 /// Coming back to the window when nothing changed (the same settings, Core's same answer)
 /// redraws nothing: its content is not told to; a change is (the pause, here).
 #[gpui::test]
