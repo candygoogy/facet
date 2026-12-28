@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Instant;
 
-use snip_capture::start_read_without_pointer;
+use snip_capture::{CaptureError, Frozen, Picture, Readback, start_read_without_pointer};
 use snip_draw::Document;
 use snip_geometry::{Layout, Point, PointF, Rect, RectF, Region, dip_to_px};
 use snip_render::{
@@ -18,7 +18,7 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
 
 use super::extractor::ToastOn;
-use super::{Cancel, PendingText, Session, State, TEXT_COPIED, region_bounds};
+use super::{Cancel, PendingText, Scan, Session, State, TEXT_COPIED, region_bounds};
 use crate::scan_state::{self, AfterScan, QuickRedact, remove_redactions_at};
 use crate::text_actions::{
     DRAG_TO_SELECT, QrClick, ScanMask, TextActions, TextState, chip_of, qr_click, qr_hidden,
@@ -30,6 +30,70 @@ pub(super) enum Confirmation {
     Words { extractor: bool },
     Code(ControlId),
     Colour { button: ControlId, colour: [u8; 4] },
+}
+
+/// Waiting for the clean worker owns no staging copy. Clearing this scan cancels
+/// the request, just as dropping an in-flight GPU read does.
+pub(super) enum ScanRead {
+    Pending(Option<snip_win::Wake>),
+    Staged(Readback),
+}
+
+impl ScanRead {
+    fn stage(
+        frozen: &Frozen,
+        region: &Region,
+        wake: Option<snip_win::Wake>,
+    ) -> Result<Self, CaptureError> {
+        let mut read = start_read_without_pointer(frozen, region)?;
+        if read.off_thread()
+            && let Some(wake) = wake
+        {
+            read.wake_with(wake);
+        }
+        Ok(Self::Staged(read))
+    }
+}
+
+impl Scan {
+    pub(super) fn begin_read(
+        &mut self,
+        frozen: &Frozen,
+        region: Region,
+        wake: Option<snip_win::Wake>,
+    ) -> Result<(), CaptureError> {
+        let b = region_bounds(&region);
+        let reading = if frozen.clean_pending_in(b) {
+            ScanRead::Pending(wake)
+        } else {
+            ScanRead::stage(frozen, &region, wake)?
+        };
+        self.shared.origin = Some(Point {
+            x: b.left,
+            y: b.top,
+        });
+        self.region = Some(region);
+        self.reading = Some(reading);
+        Ok(())
+    }
+
+    pub(super) fn poll_read(
+        &mut self,
+        frozen: Option<&Frozen>,
+    ) -> Result<Option<Picture>, CaptureError> {
+        if let Some(ScanRead::Pending(wake)) = &mut self.reading {
+            let frozen = frozen.ok_or(CaptureError::Unsupported)?;
+            let region = self.region.as_ref().ok_or(CaptureError::Unsupported)?;
+            if frozen.clean_pending_in(region_bounds(region)) {
+                return Ok(None);
+            }
+            self.reading = Some(ScanRead::stage(frozen, region, wake.take())?);
+        }
+        match &mut self.reading {
+            Some(ScanRead::Staged(read)) => read.poll(),
+            _ => Ok(None),
+        }
+    }
 }
 
 impl State {
@@ -60,24 +124,9 @@ impl State {
                 match s
                     .frozen
                     .as_ref()
-                    .map(|f| start_read_without_pointer(f, &region))
+                    .map(|f| s.scan.begin_read(f, region, wake))
                 {
-                    Some(Ok(mut reading)) => {
-                        // A large one is copied out on the copy thread, which wakes the
-                        // loop once it is done: the pixels then go to the recogniser on
-                        // that turn, not at the next frame's.
-                        if reading.off_thread()
-                            && let Some(wake) = wake
-                        {
-                            reading.wake_with(wake);
-                        }
-                        let b = region_bounds(&region);
-                        s.scan.shared.origin = Some(Point {
-                            x: b.left,
-                            y: b.top,
-                        });
-                        s.scan.region = Some(region);
-                        s.scan.reading = Some(reading);
+                    Some(Ok(())) => {
                         s.markup.set_scanning(true);
                         s.extraction.scan_started(Instant::now());
                     }
@@ -125,11 +174,15 @@ impl State {
     /// outside a freeform shape or between monitors turns white on the recognition worker.
     /// Its result comes back through [`State::text_done`].
     pub(super) fn poll_scan(&mut self) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| matches!(s.scan.reading, Some(ScanRead::Pending(_))))
+        {
+            self.take_clean();
+        }
         let Some(s) = &mut self.session else { return };
-        let Some(reading) = &mut s.scan.reading else {
-            return;
-        };
-        let picture = match reading.poll() {
+        let picture = match s.scan.poll_read(s.frozen.as_ref()) {
             Ok(None) => return,
             Ok(Some(picture)) => Some(picture.bitmap),
             Err(e) => {

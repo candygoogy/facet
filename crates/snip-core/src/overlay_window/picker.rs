@@ -291,7 +291,7 @@ impl State {
             .session
             .as_ref()
             .and_then(|s| s.frozen.as_ref())
-            .is_some_and(|f| f.clean_pending());
+            .is_some_and(|f| f.clean_pending_in(Rect::from_points(p, p)));
         if pending {
             self.settle_clean();
         }

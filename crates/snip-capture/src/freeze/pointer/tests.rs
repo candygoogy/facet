@@ -141,6 +141,10 @@ fn cached_edges_across_monitors_follow_their_own_pixels_and_exclude_pointer_chan
     let mut late = frozen(&[left], &[picture(left, Some(mark))]);
     late.clean_when_waited_for(0, picture(left, None)).unwrap();
     luma(&late, left);
+    assert_eq!(
+        read_region(&late, &Region::Rect(left)).unwrap(),
+        picture(left, Some(mark))
+    );
     assert_eq!(late.settle(), [MonitorId(1)]);
     assert_eq!(
         read_region(&late, &Region::Rect(left)).unwrap(),
@@ -164,7 +168,7 @@ fn separate_pointer_crosses_a_seam_and_is_clipped_only_for_output() {
     for (i, m) in f.monitors.iter_mut().enumerate() {
         m.method = Method::Duplication;
         m.hdr = i == 1;
-        m.pointer_in_picture = i == 1;
+        m.obscured = (i == 1).then_some(m.bounds);
         m.duplication_pointer = Some(DuplicationPointer {
             updated: true,
             separate: i == 0,
@@ -213,7 +217,14 @@ fn the_final_copy_waits_only_for_clean_pixels_it_will_use() {
         (false, false, both, vec![MonitorId(1), MonitorId(2)]),
     ] {
         let mut f = frozen(&[left, right], &original);
-        f.clean_when_waited_for(0, picture(left, None)).unwrap();
+        let local = mark.translate(-left.left, -left.top);
+        f.clean_later_with(
+            0,
+            Some(picture(left, None)),
+            None,
+            Ok([local, Rect::default()]),
+        )
+        .unwrap();
         f.clean_when_waited_for(1, picture(right, None)).unwrap();
         if include_pointer {
             include(&mut f, cursor(mark));
@@ -226,6 +237,132 @@ fn the_final_copy_waits_only_for_clean_pixels_it_will_use() {
             picture(bounds, show.then_some(mark))
         );
         assert!(!f.clean_pending());
+    }
+}
+
+#[test]
+fn a_preview_can_read_the_first_picture_without_caching_it_for_replacement() {
+    let bounds = rect(-16, -24, 80, 56);
+    let mark = rect(-4, 5, 12, 21);
+    let local = mark.translate(-bounds.left, -bounds.top);
+    let shown = picture(bounds, Some(mark));
+    let clean = picture(bounds, None);
+    for hide_first in [false, true] {
+        let mut f = frozen(&[bounds], std::slice::from_ref(&shown));
+        f.clean_later_with(0, Some(clean.clone()), None, Ok([local, Rect::default()]))
+            .unwrap();
+        include(&mut f, cursor(mark));
+        if hide_first {
+            f.show_pointer(false);
+        }
+        // The magnifier can preview the first frame. Retained analysis uses the
+        // pending area to decide whether to defer its own read.
+        assert!(f.clean_pending_in(mark));
+        assert_eq!(analysis(&f, bounds), shown);
+        let away = rect(40, 12, 72, 39);
+        assert!(!f.clean_pending_in(away));
+        assert_eq!(analysis(&f, away), picture(away, None));
+        assert!(f.clean_pending());
+        assert_eq!(f.settle(), [MonitorId(1)]);
+        assert!(!f.clean_pending_in(mark));
+        assert_eq!(analysis(&f, mark), picture(mark, None));
+    }
+}
+
+#[test]
+fn an_expired_worker_allows_reads_of_the_original_frame() {
+    let bounds = rect(-16, -24, 80, 56);
+    let mark = rect(-4, 5, 12, 21);
+    let shown = picture(bounds, Some(mark));
+    let mut f = frozen(&[bounds], std::slice::from_ref(&shown));
+    let expected = luma(&f, bounds);
+    f.clean_when_waited_for(0, picture(bounds, None)).unwrap();
+    assert!(f.clean_pending_in(mark));
+    // Let polling encounter an expired deadline without a real-time sleep.
+    let Clean::Pending { since, .. } = &mut f.monitors[0].clean else {
+        unreachable!();
+    };
+    *since -= super::super::CLEAN_WAIT;
+    assert_eq!(f.take_clean(), [MonitorId(1)]);
+    assert!(!f.clean_pending_in(mark));
+    assert_eq!(
+        f.notes()[0].clean(),
+        super::super::CleanPicture::NotDelivered
+    );
+    assert_eq!(analysis(&f, bounds), shown);
+    assert_eq!(luma(&f, bounds), expected);
+}
+
+#[test]
+fn a_moved_embedded_pointer_uses_the_snapshot_for_preview_and_immediate_output() {
+    let bounds = rect(-16, -24, 80, 56);
+    let at_freeze = rect(-4, 5, 12, 21);
+    let moved = rect(40, 21, 56, 37);
+    let expected = picture(bounds, Some(at_freeze));
+    let clean = picture(bounds, None);
+    for immediate in [false, true] {
+        let mut f = frozen(&[bounds], &[picture(bounds, Some(moved))]);
+        f.clean_later_with(
+            0,
+            Some(clean.clone()),
+            None,
+            Err("pointer moving at the freeze"),
+        )
+        .unwrap();
+        include(&mut f, cursor(at_freeze));
+        assert!(f.clean_pending());
+        assert_eq!(
+            read_region(&f, &Region::Rect(bounds)).unwrap(),
+            picture(bounds, Some(moved))
+        );
+        if immediate {
+            f.settle_for_output(bounds);
+        } else {
+            f.settle();
+        }
+        assert_eq!(f.pointer_at(), Some(Point { x: -3, y: 6 }));
+        assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), expected);
+        if !immediate {
+            f.show_pointer(false);
+            assert_eq!(analysis(&f, bounds), clean);
+            f.show_pointer(true);
+            assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), expected);
+        }
+    }
+    // Never paint A on top of B if the replacement failed.
+    let original = picture(bounds, Some(moved));
+    let mut f = frozen(&[bounds], std::slice::from_ref(&original));
+    f.clean_later_with(0, None, None, Err("pointer moving at the freeze"))
+        .unwrap();
+    include(&mut f, cursor(at_freeze));
+    f.settle_for_output(bounds);
+    assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), original);
+}
+
+#[test]
+fn missing_or_rejected_background_keeps_the_embedded_frame_for_all_reads() {
+    let bounds = rect(-16, -24, 80, 56);
+    let mark = rect(-4, 5, 12, 21);
+    let local = mark.translate(-bounds.left, -bounds.top);
+    let away = rect(55, 22, 65, 34);
+    let shown = picture(bounds, Some(mark));
+    let changed = picture(bounds, Some(bounds));
+    for answer in [None, Some(changed)] {
+        let mut f = frozen(&[bounds], std::slice::from_ref(&shown));
+        f.clean_later_with(0, answer, None, Ok([local, Rect::default()]))
+            .unwrap();
+        include(&mut f, cursor(mark));
+        f.show_pointer(false);
+        f.settle();
+        assert_eq!(
+            f.notes()[0].clean(),
+            super::super::CleanPicture::NotDelivered
+        );
+        assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), shown);
+        assert_eq!(analysis(&f, away), picture(away, None));
+        assert!(!f.clean_pending_in(mark));
+        assert_eq!(analysis(&f, mark), picture(mark, Some(mark)));
+        assert_eq!(analysis(&f, bounds), shown);
     }
 }
 

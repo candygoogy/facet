@@ -1555,8 +1555,8 @@ enum Press {
 struct Scan {
     /// The selection the words are read from: any change of it drops them.
     region: Option<Region>,
-    /// The selection's pixels on their way back from the graphics card, for the recogniser.
-    reading: Option<Readback>,
+    /// The selection's pixels on their way to the recogniser.
+    reading: Option<scan::ScanRead>,
     /// What the editor's scan keeps too: the picture's origin (the region's top-left), the
     /// words selected, the chip hovered, a Quick redact waiting.
     shared: ScanState,
@@ -1589,6 +1589,28 @@ impl Scan {
             ..Scan::default()
         }
     }
+}
+
+fn invalidate_analysis(
+    magnetic: &mut MagneticState,
+    scan: &mut Scan,
+    text: &mut TextActions,
+    bounds: Rect,
+) -> bool {
+    magnetic.invalidate_pixels();
+    // A replacement may cover more than the pointer, even a whole HDR monitor.
+    // A deferred scan has no old pixels, so let its first read go ahead.
+    if matches!(scan.reading, Some(scan::ScanRead::Pending(_)))
+        || !scan
+            .region
+            .as_ref()
+            .is_some_and(|r| region_bounds(r).intersect(&bounds).is_some())
+    {
+        return false;
+    }
+    text.cancel();
+    *scan = scan.cleared();
+    true
 }
 
 /// The tooltip of the control under the pointer: which it is, and whether it shows.
@@ -1780,7 +1802,7 @@ impl MagneticState {
     }
 
     fn start_pixels(&mut self, frozen: &Frozen, bounds: Rect) {
-        if !matches!(self.pixels, MagneticPixels::Idle) {
+        if !matches!(self.pixels, MagneticPixels::Idle) || frozen.clean_pending_in(bounds) {
             return;
         }
         self.origin = Point {
@@ -5922,7 +5944,8 @@ impl State {
 
     /// The pointer-free pictures in (with `wait`, waited for) replace the first ones.
     fn swap_clean(&mut self, wait: bool) {
-        let Some(frozen) = self.session.as_mut().and_then(|s| s.frozen.as_mut()) else {
+        let Some(s) = &mut self.session else { return };
+        let Some(frozen) = &mut s.frozen else {
             return;
         };
         let settled = if wait {
@@ -5930,6 +5953,11 @@ impl State {
         } else {
             frozen.take_clean()
         };
+        if settled.is_empty() {
+            return;
+        }
+        let mut restart = false;
+        let redact = s.scan.shared.redact_when_ready;
         let mut replaced = false;
         // The colour picker reads the frozen screen itself, shown or not.
         let mut swapped_any = false;
@@ -5940,6 +5968,20 @@ impl State {
             let clean = note.clean();
             let swapped = matches!(clean, CleanPicture::Replaced(_));
             swapped_any |= swapped;
+            if swapped {
+                let monitor = frozen.layout().monitors()[index].bounds;
+                let mut invalidate = |bounds| {
+                    restart |=
+                        invalidate_analysis(&mut s.magnetic, &mut s.scan, &mut self.text, bounds);
+                };
+                if let Some(snip_capture::CleanFit::Pointer(parts)) = note.clean_fit() {
+                    for part in parts.into_iter().filter(|r| !r.is_empty()) {
+                        invalidate(part.translate(monitor.left, monitor.top));
+                    }
+                } else {
+                    invalidate(monitor);
+                }
+            }
             info!(
                 monitor = index,
                 method = ?note.method,
@@ -5968,9 +6010,20 @@ impl State {
                 Err(e) => info!("overlay: cannot show the pointer-free picture: {e}"),
             }
         }
-        if replaced && let Some(s) = self.session.as_mut() {
-            s.magnetic.invalidate_pixels();
+        if restart {
+            s.copying_text = None;
+            s.markup.set_scanning(false);
+            s.extraction.scan_ended(Instant::now(), s.animations);
+            if s.is_extractor() {
+                self.extract();
+            } else if s.markup.scan_text_on() || redact {
+                self.start_scan();
+                if redact && let Some(s) = &mut self.session {
+                    s.scan.shared.redact_when_ready = s.scan.reading.is_some();
+                }
+            }
         }
+        self.poll_panels();
         if swapped_any && let Some(s) = self.session.as_mut() {
             // The magnifier stays where it is, showing the new pixels.
             let at = (self.pointer_now)().filter(|p| !over_capture_bar(s, *p));

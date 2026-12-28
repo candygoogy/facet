@@ -382,16 +382,37 @@ fn screenshot_pointer_matches_windows_before_and_after_cleaning() {
             note.pointer_in_picture(),
             different(&clean, &expected)
         );
-        results.push([changed, wrong, flicker, hide, restore]);
+        results.push([changed, wrong, flicker, hide, restore, pattern_errors]);
     }
     // Both cold and warm counts matter even when the first one fails.
-    for [changed, wrong, flicker, hide, restore] in results {
-        assert!(changed > 0, "pointer missing or no clean pixels available");
-        assert_eq!(wrong, 0, "the pointer differs from DrawIconEx");
-        assert_eq!(flicker, 0, "the pointer changed after the first frame");
-        assert_eq!(hide, 0, "hiding did not restore the clean picture");
-        assert_eq!(restore, 0, "showing did not restore the same pointer");
+    for counts in results {
+        assert_pointer_result(counts, monitor.hdr);
     }
+}
+
+fn assert_pointer_result(
+    [changed, wrong, flicker, hide, restore, pattern_errors]: [usize; 6],
+    hdr: bool,
+) {
+    assert!(changed > 0, "pointer missing or no clean pixels available");
+    assert_eq!(wrong, 0, "the pointer differs from DrawIconEx");
+    assert_eq!(flicker, 0, "the pointer changed after the first frame");
+    assert_eq!(hide, 0, "hiding did not restore the clean picture");
+    assert_eq!(restore, 0, "showing did not restore the same pointer");
+    if !hdr {
+        assert_eq!(
+            pattern_errors, 0,
+            "pointer-free SDR pixels differ from the pattern"
+        );
+    }
+}
+
+#[test]
+#[should_panic(expected = "pointer-free SDR pixels differ from the pattern")]
+fn an_opaque_pointer_cannot_hide_a_bad_background_in_the_fixture() {
+    // DrawIconEx covers the wrong pixel. Hide and restore are consistent with
+    // the same bad background. Only the independent pattern catches it.
+    assert_pointer_result([1, 0, 0, 0, 0, 1], false);
 }
 
 #[test]
