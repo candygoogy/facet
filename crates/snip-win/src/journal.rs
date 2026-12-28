@@ -8,14 +8,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_MORE_DATA, ERROR_SUCCESS,
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_MORE_DATA, ERROR_SUCCESS, WIN32_ERROR,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_QWORD, REG_SZ, REG_VALUE_TYPE,
     RRF_NOEXPAND, RRF_RT_ANY, RegCloseKey, RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW,
     RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegSetKeyValueW,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{Owned, PCWSTR, PWSTR};
 
 use crate::WinError;
 use crate::system::wide;
@@ -134,7 +134,7 @@ impl Store for RegistryStore {
     }
 
     fn has_key(&self, key: &str) -> bool {
-        hkcu_subkey(key).is_none_or(|subkey| key_counts(subkey).is_some())
+        hkcu_subkey(key).is_none_or(|subkey| keep_key(open_key(subkey)))
     }
 
     fn remove_empty_key(&mut self, key: &str) {
@@ -300,9 +300,17 @@ impl Store for TestRegistryStore {
     }
 }
 
-/// How many subkeys and values `subkey` (under HKEY_CURRENT_USER) holds; `None` when it
-/// cannot be opened (it does not exist, for one).
-pub(crate) fn key_counts(subkey: &str) -> Option<(u32, u32)> {
+/// Only a missing key can belong to this change. A refused open or a
+/// transient error must never mark an existing key for later removal.
+fn keep_key(opened: Result<Owned<HKEY>, WIN32_ERROR>) -> bool {
+    !matches!(opened, Err(ERROR_FILE_NOT_FOUND))
+}
+
+fn open_key(subkey: &str) -> Result<Owned<HKEY>, WIN32_ERROR> {
+    // An empty name would give us the predefined handle itself.
+    if subkey.is_empty() || subkey.contains('\0') {
+        return Err(ERROR_INVALID_DATA);
+    }
     let name = wide(subkey);
     let mut key = HKEY::default();
     // SAFETY: the name is NUL-terminated; `key` receives the opened handle.
@@ -316,13 +324,22 @@ pub(crate) fn key_counts(subkey: &str) -> Option<(u32, u32)> {
         )
     };
     if opened != ERROR_SUCCESS {
-        return None;
+        return Err(opened);
     }
+    // SAFETY: RegOpenKeyExW succeeded with a non-empty name. This is
+    // our handle, released by RegCloseKey when the owner drops.
+    Ok(unsafe { Owned::new(key) })
+}
+
+/// How many subkeys and values `subkey` (under HKEY_CURRENT_USER) holds; `None` when it
+/// cannot be opened (it does not exist, for one).
+pub(crate) fn key_counts(subkey: &str) -> Option<(u32, u32)> {
+    let key = open_key(subkey).ok()?;
     let (mut subkeys, mut values) = (0u32, 0u32);
     // SAFETY: `key` is open; only the two counts are asked for, into live locals.
     let queried = unsafe {
         RegQueryInfoKeyW(
-            key,
+            *key,
             None,
             None,
             None,
@@ -336,8 +353,6 @@ pub(crate) fn key_counts(subkey: &str) -> Option<(u32, u32)> {
             None,
         )
     };
-    // SAFETY: opened above and not used afterwards.
-    let _ = unsafe { RegCloseKey(key) };
     (queried == ERROR_SUCCESS).then_some((subkeys, values))
 }
 
@@ -761,6 +776,17 @@ mod tests {
                 let _ = std::fs::remove_dir_all(dir);
             }
         }
+    }
+
+    #[test]
+    fn only_a_missing_key_may_be_marked_for_removal() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+        assert!(!keep_key(Err(ERROR_FILE_NOT_FOUND)));
+        assert!(keep_key(Ok(Owned::default())));
+        assert!(keep_key(Err(ERROR_ACCESS_DENIED)));
+        assert!(keep_key(Err(ERROR_INVALID_DATA)));
+        assert!(keep_key(Err(ERROR_MORE_DATA)));
     }
 
     #[test]
