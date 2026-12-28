@@ -1652,9 +1652,8 @@ struct SeekTicks {
     picture: Option<(u64, Ticks)>,
     /// The engine's picture when the seek (or frame step) began.
     before: Option<u64>,
-    /// The newest frame (and its time) ticked since the seek began, a tick of `before`
-    /// only while nothing else ticked.
-    seen: Option<(u64, Ticks)>,
+    /// Whether a picture ticked since the seek or frame step began.
+    has_tick: bool,
 }
 
 impl SeekTicks {
@@ -1669,22 +1668,20 @@ impl SeekTicks {
     /// A seek or frame step begins (again when the engine says it is seeking).
     fn begin(&mut self) {
         self.before = self.picture.map(|(frame, _)| frame);
-        self.seen = None;
+        self.has_tick = false;
     }
 
     /// The engine ticked `frame` at `pts`: its picture is now that frame.
     fn ticked(&mut self, frame: u64, pts: Ticks) {
         self.picture = Some((frame, pts));
-        if Some(frame) != self.before || self.seen.is_none() {
-            self.seen = self.picture;
-        }
+        self.has_tick = true;
     }
 
-    /// The frame the seek for `at` landed on, as ticked since it began: never the picture
-    /// from before the seek, unless that is `at` itself.
+    /// Only the latest tick describes the picture the engine will hand over.
+    /// Ignore the picture from before the seek unless it is `at` itself.
     fn fresh(&self, at: u64) -> Option<(u64, Ticks)> {
-        self.seen
-            .filter(|(f, _)| Some(*f) != self.before || *f == at)
+        self.picture
+            .filter(|(f, _)| self.has_tick && (Some(*f) != self.before || *f == at))
     }
 }
 
@@ -1805,7 +1802,7 @@ mod tests {
 
     // At 1 fps a seek for 0 gets the very first tick of 1. Repeat the seek
     // one tick earlier, as the worker does, and let the retry settle.
-    fn boundary_retry(tick: Option<Ticks>) -> (u64, Ticks) {
+    fn boundary_retry(fed: &[Ticks]) -> (u64, Ticks) {
         let mut ticks = SeekTicks::default();
         ticks.ticked(2, time_of(2, 1));
         ticks.begin();
@@ -1815,7 +1812,7 @@ mod tests {
         ticks.begin();
         // The engine can also send SEEKING for the retry.
         ticks.begin();
-        if let Some(pts) = tick {
+        for &pts in fed {
             ticks.ticked(nearest_frame(pts, 1), pts);
         }
         let fresh = ticks.fresh(0);
@@ -1828,6 +1825,7 @@ mod tests {
             true,
         );
         if let Some(frame) = fresh {
+            assert_eq!(Some(frame), ticks.picture);
             assert_eq!(rule, Settle::Land(frame.0));
             frame
         } else {
@@ -1838,17 +1836,23 @@ mod tests {
 
     #[test]
     fn a_repeated_late_tick_cannot_stand_for_the_requested_picture() {
-        assert_eq!(boundary_retry(Some(5_000_000)), (1, 5_000_000));
+        assert_eq!(boundary_retry(&[5_000_000]), (1, 5_000_000));
     }
 
     #[test]
     fn a_silent_retry_does_not_forget_the_late_picture() {
-        assert_eq!(boundary_retry(None), (1, 5_000_000));
+        assert_eq!(boundary_retry(&[]), (1, 5_000_000));
     }
 
     #[test]
     fn a_tick_on_target_supersedes_the_late_picture() {
-        assert_eq!(boundary_retry(Some(4_999_998)), (0, 4_999_998));
+        assert_eq!(boundary_retry(&[4_999_998]), (0, 4_999_998));
+    }
+
+    #[test]
+    fn a_retry_cannot_confirm_a_picture_the_engine_has_already_replaced() {
+        assert_eq!(boundary_retry(&[0, 5_000_000]), (1, 5_000_000));
+        assert_eq!(boundary_retry(&[0, 5_000_000, 4_999_998]), (0, 4_999_998));
     }
 
     #[test]
@@ -1996,7 +2000,7 @@ mod tests {
         assert!(got.provisional, "no provisional picture while waiting");
         assert_eq!(ticks.picture, Some((24, time_of(24, 60))));
 
-        // A frame ticked, then the old picture again: the frame ticked stands.
+        // The seek lands at 3 ms, before the old picture ticks again at 4 ms.
         let mut ticks = SeekTicks::default();
         ticks.ticked(23, time_of(23, 60));
         ticks.begin();
