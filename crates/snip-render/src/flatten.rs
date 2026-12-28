@@ -659,6 +659,107 @@ fn marked_bands(
     Some((source, marked))
 }
 
+/// The same cuts on every pass, including the short last row or column.
+fn band_parts(bounds: Rect, bands: (u32, u32)) -> Vec<Rect> {
+    let size = bounds.size();
+    let (band, whole) = bands;
+    let band = band.clamp(1, crate::renderer::tiles::MAX_SIDE);
+    let cut = |len: u32| -> Vec<(u32, u32)> {
+        if len <= whole {
+            return vec![(0, len)];
+        }
+        (0..len.div_ceil(band))
+            .map(|k| (k * band, ((k + 1) * band).min(len)))
+            .collect()
+    };
+    let (cols, rows) = (cut(size.w), cut(size.h));
+    let mut parts = Vec::with_capacity(cols.len() * rows.len());
+    for &(y0, y1) in &rows {
+        for &(x0, x1) in &cols {
+            parts.push(Rect {
+                left: bounds.left + x0 as i32,
+                top: bounds.top + y0 as i32,
+                right: bounds.left + x1 as i32,
+                bottom: bounds.top + y1 as i32,
+            });
+        }
+    }
+    parts
+}
+
+/// For a save with few marks, return just the painted rows of the crop,
+/// in picture coordinates. Each strip includes the full width of the crop.
+/// The encoder can read every other row straight from `base`.
+///
+/// As in [`flatten_image`], `image` must hold the pixels of `base`. Use the
+/// ordinary flattening on `None`, including if any band could not be read.
+pub fn painted_rows(
+    r: &Renderer,
+    base: &Bitmap,
+    image: &Image,
+    doc: &Document,
+    bounds: Rect,
+) -> Option<Vec<(Rect, Bitmap)>> {
+    let size = bounds.size();
+    if bounds.top < 0
+        || bounds.bottom as u32 > base.size.h
+        || size.w == 0
+        || size.w > crate::renderer::tiles::MAX_SIDE
+        || size.h < 64
+        || u64::from(size.w) * u64::from(size.h) < 256 * 1024
+        || image.size() != base.size
+        || !std::rc::Rc::ptr_eq(&r.dev(), &image.dev)
+    {
+        return None;
+    }
+    image.dev.check().ok()?;
+    let origin = Point::default();
+    let banded = needs_bands(size);
+    let parts = if banded {
+        band_parts(bounds, BANDS)
+    } else {
+        vec![bounds]
+    };
+    let areas = painted_areas(base, doc, origin, bounds, &parts)?;
+    // A wide spread of marks is better served by the usual pipeline.
+    if areas.iter().map(Rect::height).sum::<u32>() > size.h / 4 {
+        return None;
+    }
+    let mut surface = None;
+    let mut rows = Vec::new();
+    for (part, area) in parts.into_iter().zip(areas) {
+        if area.is_empty() {
+            continue;
+        }
+        let target = match surface.as_mut() {
+            Some(t) => t,
+            None => surface.insert(r.offscreen(part.size()).ok()?),
+        };
+        // Changing the origin of the drawing to fit a smaller target can
+        // change a smoothed edge by a byte. Only reduce the read-back.
+        target.resize(part.size()).ok()?;
+        paint_band(
+            target,
+            base.size,
+            Some(image),
+            doc,
+            origin,
+            part,
+            banded.then_some(bounds),
+        )
+        .ok()?;
+        let strip = Rect {
+            top: area.top,
+            bottom: area.bottom,
+            ..part
+        };
+        let local = strip.translate(-part.left, -part.top);
+        let mut read = target.start_read_rect(local, None).ok()?;
+        rows.push((strip, read.wait().ok()??));
+    }
+    Some(rows)
+}
+
 impl<D: std::borrow::Borrow<Document>> Bands<D> {
     /// Cuts `bounds` into bands and paints the first.
     fn start(
@@ -671,28 +772,7 @@ impl<D: std::borrow::Borrow<Document>> Bands<D> {
         bands: (u32, u32),
     ) -> Result<Self, WinError> {
         let size = bounds.size();
-        let (band, whole) = bands;
-        let band = band.clamp(1, crate::renderer::tiles::MAX_SIDE);
-        let cut = |len: u32| -> Vec<(u32, u32)> {
-            if len <= whole {
-                return vec![(0, len)];
-            }
-            (0..len.div_ceil(band))
-                .map(|k| (k * band, ((k + 1) * band).min(len)))
-                .collect()
-        };
-        let (cols, rows) = (cut(size.w), cut(size.h));
-        let mut parts = Vec::with_capacity(cols.len() * rows.len());
-        for &(y0, y1) in &rows {
-            for &(x0, x1) in &cols {
-                parts.push(Rect {
-                    left: bounds.left + x0 as i32,
-                    top: bounds.top + y0 as i32,
-                    right: bounds.left + x1 as i32,
-                    bottom: bounds.top + y1 as i32,
-                });
-            }
-        }
+        let parts = band_parts(bounds, bands);
         let marks = image
             .filter(|i| i.size() == base)
             .and_then(|i| marked_bands(r, i, doc.borrow(), origin, bounds, &parts));
@@ -1097,6 +1177,70 @@ mod tests {
             }
         }
         b
+    }
+
+    #[test]
+    fn saving_only_the_painted_rows_matches_a_full_cropped_drawing() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 109, h: 21_511 };
+        let base = Arc::new(varied(size));
+        let crop = Rect {
+            left: 7,
+            top: 203,
+            right: 94,
+            bottom: 20919,
+        };
+        let image = r.image_of(&base).unwrap();
+        let mut doc = Document::new(size);
+        assert!(
+            painted_rows(&r, &base, &image, &doc, crop)
+                .unwrap()
+                .is_empty()
+        );
+        let invalid = Rect {
+            top: i32::MIN,
+            bottom: i32::MAX,
+            ..crop
+        };
+        assert!(painted_rows(&r, &base, &image, &doc, invalid).is_none());
+        let cut = (crop.top + BANDS.0 as i32) as f32;
+        let rect = RectF {
+            left: 33.5,
+            top: cut - 7.,
+            right: 63.,
+            bottom: cut + 18.,
+        };
+        doc.add(Object::Redaction(snip_draw::Redaction { rect }));
+        doc.add(Object::Blur(snip_draw::Blur {
+            rect: RectF {
+                top: 20_831.,
+                bottom: 20_933.,
+                ..rect
+            },
+            look: snip_draw::BlurLook::Blur,
+            strength: 4,
+        }));
+        let rows = painted_rows(&r, &base, &image, &doc, crop).unwrap();
+        assert_eq!(rows.len(), 3);
+        let mut actual = base.crop(crop).unwrap();
+        let mut next = crop.top;
+        for (area, pixels) in rows {
+            assert!(next <= area.top);
+            assert_eq!(area.left, crop.left);
+            assert_eq!(area.right, crop.right);
+            assert_eq!(area.size(), pixels.size);
+            let start = (area.top - crop.top) as usize * crop.width() as usize * 4;
+            actual.bgra[start..start + pixels.bgra.len()].copy_from_slice(&pixels.bgra);
+            next = area.bottom;
+        }
+        let expected = bands_one_at_a_time(&r, size, Some(&image), &doc, crop, BANDS.0);
+        assert_eq!(actual, expected);
+        doc.add(Object::Text(snip_draw::TextBox {
+            rect,
+            text: "test".into(),
+            ..Default::default()
+        }));
+        assert!(painted_rows(&r, &base, &image, &doc, crop).is_none());
     }
 
     #[test]
