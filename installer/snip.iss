@@ -85,10 +85,11 @@ Type: files; Name: "{code:LegacyDir}\unins000.dat"; Check: HasLegacyDir
 Type: dirifempty; Name: "{code:LegacyDir}"; Check: HasLegacyDir
 
 [Files]
+; Keep the smaller helpers next to core so solid compression can reuse shared code.
 Source: "{#FilesDir}\facet.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#FilesDir}\facet-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FilesDir}\facet-video.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FilesDir}\facet-update.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#FilesDir}\facet-ui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FilesDir}\text-find.onnx"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FilesDir}\text-read.onnx"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#FilesDir}\THIRD-PARTY.txt"; DestDir: "{app}"; Flags: ignoreversion
