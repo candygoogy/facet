@@ -373,20 +373,29 @@ fn thirty_seconds_high_at_640_exports_in_under_20_seconds() {
 #[ignore = "media: needs the GPU's video engine"]
 fn strip_thumbnails_decodes_opaque_frames_and_respects_cancel() {
     let clip = make_clip("strip", Size { w: 640, h: 360 }, 2, Pattern::Stripes);
+    let frames = [0, 30, 60, 90, 90, 119];
     let thumbs = strip_thumbnails(
         &clip.0,
         media_device().unwrap().device(),
-        &[0, 30, 60, 90],
+        &frames,
         48,
         &|| false,
     )
     .unwrap();
-    assert_eq!(thumbs.len(), 4);
-    for bmp in &thumbs {
+    assert_eq!(thumbs.len(), frames.len());
+    for (bmp, n) in thumbs.iter().zip(frames) {
         assert_eq!(bmp.size.h, 48);
         assert!(bmp.size.w > 0);
         assert_eq!(bmp.bgra.len(), (bmp.size.w * bmp.size.h * 4) as usize);
         assert!(bmp.bgra.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+        // A fifth of the way across is inside a stripe on each requested
+        // frame, including the repeated one and the last picture in the file.
+        let x = bmp.size.w / 5;
+        let at = ((24 * bmp.size.w + x) * 4) as usize;
+        let stripe = (640 / 5 + (n as u32 * 8) % 640) / STRIPE;
+        for (got, want) in bmp.bgra[at..at + 3].iter().zip(STRIPES[stripe as usize]) {
+            assert!(got.abs_diff(want) <= 8, "frame {n}, stripe {stripe}");
+        }
     }
     let cancelled = strip_thumbnails(
         &clip.0,

@@ -1031,7 +1031,26 @@ pub fn strip_thumbnails(
         return Ok(Vec::new());
     }
     let _mf = MfRuntime::start()?;
-    let mut video = Video::open(path, device, false)?;
+    // As for a GIF estimate, a seek usually needs just the first picture.
+    // Avoid reading ahead before the next seek. A decoder can reject low
+    // latency at setup or on a later read, so retry on the regular reader.
+    let load = |low_latency| {
+        let video = Video::open(path, device, low_latency)?;
+        decode_strip(video, device, frames, height, cancelled)
+    };
+    match load(true) {
+        Err(e) if !matches!(e, MediaError::Cancelled) && !cancelled() => load(false),
+        result => result,
+    }
+}
+
+fn decode_strip(
+    mut video: Video,
+    device: &GraphicsDevice,
+    frames: &[u64],
+    height: u32,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<snip_geometry::Bitmap>, MediaError> {
     let h = height.max(1);
     let w = (u64::from(h) * u64::from(video.shown.w) / u64::from(video.shown.h.max(1)))
         .clamp(1, 4096) as u32;
