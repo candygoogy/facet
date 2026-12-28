@@ -64,7 +64,15 @@ pub fn start_flatten_image(
     } else if needs_bands(size) {
         // Larger than one target can be: painted and read back band by band, one band a
         // turn, never all of it on this one ([`Bands`]).
-        let bands = Bands::start(r, base.size, Some(image), doc, origin, bounds, BANDS)?;
+        let bands = Bands::start(
+            r,
+            base.size,
+            Some(image),
+            doc.copy_for_painting(),
+            origin,
+            bounds,
+            BANDS,
+        )?;
         return Ok(Flattening {
             ready: None,
             reading: None,
@@ -91,7 +99,7 @@ pub struct Flattening {
     /// texture.
     reading: Option<ReadBack>,
     /// Painted and read back band by band, a flattening larger than one target can be.
-    bands: Option<Box<Bands>>,
+    bands: Option<Box<Bands<Document>>>,
     out: Region,
 }
 
@@ -463,13 +471,16 @@ const AHEAD: usize = 2;
 /// back, and once a band's pixels are back, the copy thread copies them straight into the
 /// picture while the card paints the next. The calling thread only paints
 /// and maps, a band at a time, so a picture of any size never holds it for long.
-struct Bands {
+///
+/// A blocking save borrows its drawing. A job that continues on later turns
+/// owns a snapshot, since the editor may change before the last band paints.
+struct Bands<D> {
     // Declared first, so dropped first: the copy thread stops reading the mapped rows of
     // its band's read-back before that read-back is unmapped and dropped.
     copying: Option<BandCopy>,
     target: Target,
     image: Option<Image>,
-    doc: Document,
+    doc: D,
     base: Size,
     origin: Point,
     bounds: Rect,
@@ -562,17 +573,17 @@ fn marked_bands(
     Some((source, marked))
 }
 
-impl Bands {
+impl<D: std::borrow::Borrow<Document>> Bands<D> {
     /// Cuts `bounds` into bands and paints the first.
     fn start(
         r: &Renderer,
         base: Size,
         image: Option<&Image>,
-        doc: &Document,
+        doc: D,
         origin: Point,
         bounds: Rect,
         bands: (u32, u32),
-    ) -> Result<Bands, WinError> {
+    ) -> Result<Self, WinError> {
         let size = bounds.size();
         let (band, whole) = bands;
         let band = band.clamp(1, crate::renderer::tiles::MAX_SIDE);
@@ -600,13 +611,13 @@ impl Bands {
         let target = r.offscreen(first)?;
         let marks = image
             .filter(|i| i.size() == base)
-            .and_then(|i| marked_bands(&target, i, doc, origin, bounds, &parts));
+            .and_then(|i| marked_bands(&target, i, doc.borrow(), origin, bounds, &parts));
         let mut work = Bands {
             copying: None,
             target,
             marks,
             image: image.cloned(),
-            doc: doc.copy_for_painting(),
+            doc,
             base,
             origin,
             bounds,
@@ -643,7 +654,7 @@ impl Bands {
             &mut self.target,
             self.base,
             self.image.as_ref(),
-            &self.doc,
+            self.doc.borrow(),
             self.origin,
             part,
             Some(self.bounds),
@@ -1124,6 +1135,50 @@ mod tests {
         drop(picture);
         assert!(weak.upgrade().is_none());
         assert!(image.tiles.as_ref().unwrap().source().is_none());
+    }
+
+    #[test]
+    fn blocking_output_borrows_the_drawing_while_queued_output_keeps_its_snapshot() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 12, h: 20_000 };
+        let picture = Arc::new(varied(size));
+        let image = r.image_of(&picture).unwrap();
+        let mut doc = Document::new(size);
+        doc.add(Object::Redaction(snip_draw::Redaction {
+            rect: RectF {
+                left: 3.,
+                top: 19_960.,
+                right: 9.,
+                bottom: 19_987.,
+            },
+        }));
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 12,
+            bottom: 20_000,
+        };
+        let origin = Point { x: 0, y: 0 };
+        let mut saving = Bands::start(&r, size, Some(&image), &doc, origin, bounds, BANDS).unwrap();
+        assert!(std::ptr::eq(
+            saving.doc.objects().next().unwrap().1,
+            doc.objects().next().unwrap().1
+        ));
+        let expected = saving.step(true).unwrap().unwrap();
+        drop(saving);
+        let mut queued = start_flatten_image(
+            &r,
+            &picture,
+            &image,
+            &doc,
+            origin,
+            &Region::Rect(bounds),
+            None,
+        )
+        .unwrap();
+        assert!(doc.undo());
+        assert!(doc.objects().next().is_none());
+        assert!(queued.wait().unwrap().unwrap() == expected);
     }
 
     #[test]
