@@ -15,7 +15,7 @@
 #![allow(unsafe_code)]
 
 use std::collections::BTreeMap;
-use std::io::{BufWriter, Sink, Write, sink};
+use std::io::{BufWriter, Write, sink};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
@@ -112,15 +112,16 @@ pub fn export_gif(
 ) -> Result<(), MediaError> {
     place_gif(dst, |mut file| {
         let disk = |e: std::io::Error| MediaError::Disk(format!("{}: {e}", dst.display()));
-        let write = |kept, file| {
-            let sink = BufWriter::with_capacity(64 * 1024, file);
-            encode(src, range, opts, 1, sink, &progress, kept)
+        let write = |kept, file| -> Result<_, MediaError> {
+            let mut sink = BufWriter::with_capacity(64 * 1024, file);
+            encode(src, range, opts, 1, &mut sink, &progress, kept)?;
+            Ok(sink)
         };
         let kept = KeptDevice::take()?;
         let (reused, generation) = (kept.reused, kept.generation);
         // A failure on a device kept from an earlier run (gone with a graphics reset) is
         // tried once more on a new one; a cancel or a disk error is not.
-        let done = match write(kept, file.try_clone().map_err(disk)?) {
+        let written = match write(kept, file.try_clone().map_err(disk)?) {
             Err(e) if reused && !matches!(e, MediaError::Cancelled | MediaError::Disk(_)) => {
                 tracing::warn!(
                     kind = e.category(),
@@ -133,7 +134,7 @@ pub fn export_gif(
             }
             r => r?,
         };
-        let file = done.sink.into_inner().map_err(|e| disk(e.into_error()))?;
+        let file = written.into_inner().map_err(|e| disk(e.into_error()))?;
         file.sync_all().map_err(disk)?;
         drop(file);
         if !progress(1.0) {
@@ -177,18 +178,34 @@ fn estimate(
     range: Option<TrimRange>,
     opts: GifOptions,
     cancel: &dyn Fn() -> bool,
-) -> Result<Done<Sink>, MediaError> {
+) -> Result<Done, MediaError> {
     let progress = |_| !cancel();
     let kept = KeptDevice::take()?;
     let (reused, generation) = (kept.reused, kept.generation);
-    match encode(src, range, opts, ESTIMATE_EVERY, sink(), &progress, kept) {
+    match encode(
+        src,
+        range,
+        opts,
+        ESTIMATE_EVERY,
+        &mut sink(),
+        &progress,
+        kept,
+    ) {
         Err(e) if reused && !matches!(e, MediaError::Cancelled) => {
             tracing::warn!(
                 kind = e.category(),
                 "GIF: estimate failed on the kept device, retrying"
             );
             let fresh = KeptDevice::replacement(generation)?;
-            encode(src, range, opts, ESTIMATE_EVERY, sink(), &progress, fresh)
+            encode(
+                src,
+                range,
+                opts,
+                ESTIMATE_EVERY,
+                &mut sink(),
+                &progress,
+                fresh,
+            )
         }
         r => r,
     }
@@ -196,7 +213,7 @@ fn estimate(
 
 /// The bytes of a GIF of `frames` frames, from the frames `done` made (one in
 /// `ESTIMATE_EVERY`): its header, the frames' mean size times `frames`, the trailer.
-fn extrapolate(done: &Done<Sink>, frames: u64) -> u64 {
+fn extrapolate(done: &Done, frames: u64) -> u64 {
     // The trailer is one byte; the frames are what lies between it and the header.
     let body = done.bytes.saturating_sub(done.header + 1);
     let made = (done.made as u64).max(1);
@@ -335,8 +352,7 @@ pub fn release_gif_device() {
 }
 
 /// What `encode` made.
-struct Done<W> {
-    sink: W,
+struct Done {
     /// Total bytes written, including the trailer.
     bytes: u64,
     /// Bytes before the first frame (header, screen descriptor, loop extension).
@@ -357,16 +373,17 @@ type Made = (usize, Option<gif::Frame<'static>>, u16);
 
 /// Makes the GIF into `sink` on `kept`'s device, writing GIF frames 0, `every`,
 /// 2 `every`, … (every one decoded with `every` 1, else sampled at key frames). The device is
-/// kept for the next run when this one went well.
-fn encode<W: Write + Send>(
+/// kept for the next run when this one went well. Borrowing the sink until the
+/// threads finish lets estimates and exports share one copy of the encoder.
+fn encode(
     src: &Path,
     range: Option<TrimRange>,
     opts: GifOptions,
     every: usize,
-    sink: W,
+    sink: &mut (dyn Write + Send),
     progress: &dyn Fn(f32) -> bool,
     kept: KeptDevice,
-) -> Result<Done<W>, MediaError> {
+) -> Result<Done, MediaError> {
     if let Some(r) = range
         && r.first > r.last
     {
@@ -379,15 +396,15 @@ fn encode<W: Write + Send>(
     Ok(done)
 }
 
-fn encode_on<W: Write + Send>(
+fn encode_on(
     src: &Path,
     range: Option<TrimRange>,
     opts: GifOptions,
     every: usize,
-    sink: W,
+    sink: &mut (dyn Write + Send),
     progress: &dyn Fn(f32) -> bool,
     device: &GraphicsDevice,
-) -> Result<Done<W>, MediaError> {
+) -> Result<Done, MediaError> {
     // An estimate seeks to each key frame it takes: the decoder hands each over at once.
     let mut video = Video::open(src, device, every > 1)?;
     let size = gif_size(video.shown, opts.width);
@@ -479,7 +496,6 @@ fn encode_on<W: Write + Send>(
                     Err(MediaError::Unsupported("no frames to make a GIF of"))
                 } else {
                     Ok(Done {
-                        sink: sink.inner,
                         bytes: sink.n,
                         header,
                         frames,
@@ -1882,6 +1898,22 @@ mod tests {
         let ordered = encode([0, 1, 2, 3, 4, 5]);
         assert_eq!(encode([1, 2, 0, 3, 5, 4]), ordered);
         assert_eq!(encode([5, 4, 3, 2, 1, 0]), ordered);
+    }
+
+    #[test]
+    fn a_full_gif_output_stops_the_workers_and_returns_the_write_error() {
+        let (tx, rx) = sync_channel(0);
+        drop(tx);
+        let stop = AtomicBool::new(false);
+        let mut bytes = [0; 16];
+        let mut short = bytes.as_mut_slice();
+        let output: &mut (dyn Write + Send) = &mut short;
+        assert!(matches!(
+            write_frames(output, 2, 1, rx, &stop),
+            Err(MediaError::Disk(_))
+        ));
+        assert!(stop.load(Ordering::Relaxed));
+        assert_eq!(&bytes[..3], b"GIF");
     }
 
     #[test]
