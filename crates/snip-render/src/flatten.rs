@@ -41,16 +41,36 @@ pub fn flatten_image(
     flatten_with(r, base, Some(image), doc, origin, out)
 }
 
+/// A drawing lent by the editor or a snapshot already taken for a pin.
+/// [`start_flatten_image`] only needs to own one for work that spans several turns.
+pub trait FlattenDrawing: std::borrow::Borrow<Document> {
+    /// Returns the supplied snapshot, or takes one without copying undo history.
+    fn into_snapshot(self) -> Document;
+}
+
+impl FlattenDrawing for &Document {
+    fn into_snapshot(self) -> Document {
+        self.copy_for_painting()
+    }
+}
+
+impl FlattenDrawing for Document {
+    fn into_snapshot(self) -> Document {
+        self
+    }
+}
+
 /// [`flatten_image`] without waiting for the graphics card: the drawing is painted now and
 /// [`Flattening::poll`] takes the result on a later turn, once the card has copied it
 /// back. `keep`, an earlier flattening's read-back ([`Flattening::into_kept`]), lends its
 /// staging texture when it fits. A drawing with no objects is copied on the processor at
-/// once, as [`flatten_image`] does.
+/// once, as [`flatten_image`] does. Pass a live drawing by reference, or hand over
+/// a [`Document::copy_for_painting`] snapshot by value to reuse it across turns.
 pub fn start_flatten_image(
     r: &Renderer,
     base: &Bitmap,
     image: &Image,
-    doc: &Document,
+    doc: impl FlattenDrawing,
     origin: Point,
     out: &Region,
     keep: Option<ReadBack>,
@@ -59,7 +79,7 @@ pub fn start_flatten_image(
     let size = bounds.size();
     let (ready, reading) = if size.w == 0 || size.h == 0 {
         (Some(Bitmap::new(size)), None)
-    } else if doc.objects().next().is_none() {
+    } else if doc.borrow().objects().next().is_none() {
         (Some(copy_part(base, origin, bounds)), None)
     } else if needs_bands(size) {
         // Larger than one target can be: painted and read back band by band, one band a
@@ -68,7 +88,7 @@ pub fn start_flatten_image(
             r,
             base.size,
             Some(image),
-            doc.copy_for_painting(),
+            doc.into_snapshot(),
             origin,
             bounds,
             BANDS,
@@ -80,7 +100,7 @@ pub fn start_flatten_image(
             out: out.clone(),
         });
     } else {
-        let target = paint_into(r, base.size, Some(image), doc, origin, bounds)?;
+        let target = paint_into(r, base.size, Some(image), doc.borrow(), origin, bounds)?;
         (None, Some(target.start_read_back(keep)?))
     };
     Ok(Flattening {
@@ -1166,6 +1186,22 @@ mod tests {
         ));
         let expected = saving.step(true).unwrap().unwrap();
         drop(saving);
+
+        let snapshot = doc.copy_for_painting();
+        let mark = std::ptr::from_ref(snapshot.objects().next().unwrap().1);
+        let mut pin = start_flatten_image(
+            &r,
+            &picture,
+            &image,
+            snapshot,
+            origin,
+            &Region::Rect(bounds),
+            None,
+        )
+        .unwrap();
+        let handed_over = &pin.bands.as_ref().unwrap().doc;
+        assert!(std::ptr::eq(handed_over.objects().next().unwrap().1, mark));
+
         let mut queued = start_flatten_image(
             &r,
             &picture,
@@ -1179,6 +1215,7 @@ mod tests {
         assert!(doc.undo());
         assert!(doc.objects().next().is_none());
         assert!(queued.wait().unwrap().unwrap() == expected);
+        assert!(pin.wait().unwrap().unwrap() == expected);
     }
 
     #[test]
