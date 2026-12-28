@@ -110,6 +110,22 @@ pub(super) fn lines(
     Some(ordered(found))
 }
 
+/// The pinned reader squeezes each step down to 120 features before
+/// scoring 18,710 classes. Finish the first run there so RTen can release
+/// its convolution buffers before it allocates the scores.
+fn staged_scores(reader: &rten::Model, input: &NdTensor<f32, 4>) -> Option<Tensor<f32>> {
+    let cut = reader.find_node("p2o.pd_op.squeeze.0.0")?;
+    let &start = reader.input_ids().first()?;
+    let &end = reader.output_ids().first()?;
+    let [features] = reader
+        .run_n(vec![(start, input.view().into())], [cut], None)
+        .ok()?;
+    let [scores] = reader
+        .run_n(vec![(cut, features.into())], [end], None)
+        .ok()?;
+    scores.try_into().ok()
+}
+
 fn recognise_batch(
     engine: &Engine,
     picture: &Bitmap,
@@ -147,12 +163,15 @@ fn recognise_batch(
         }
     }
     let input = NdTensor::from_data([batch.len(), 3, HEIGHT, stride], data);
-    let output: Tensor<f32> = engine
-        .reader
-        .run_one(input.view().into(), None)
-        .ok()?
-        .try_into()
-        .ok()?;
+    let output = staged_scores(&engine.reader, &input).or_else(|| {
+        // A different graph can still run end to end.
+        engine
+            .reader
+            .run_one(input.view().into(), None)
+            .ok()?
+            .try_into()
+            .ok()
+    })?;
     let classes = engine.alphabet.len();
     let steps = stride / STEP;
     if output.shape() != [batch.len(), steps, classes] {
@@ -427,6 +446,29 @@ fn ordered(mut found: Vec<(Strip, Line)>) -> Recognised {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_reader_gives_identical_scores_in_two_stages() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+        let reader = Engine::load(&folder).unwrap().reader;
+        let data: Vec<_> = (0..2 * 3 * HEIGHT * 160)
+            .map(|i| (i % 251) as f32 / 125. - 1.)
+            .collect();
+        let input = NdTensor::from_data([2, 3, HEIGHT, 160], data);
+        let staged = staged_scores(&reader, &input).unwrap();
+        let whole: Tensor<f32> = reader
+            .run_one(input.view().into(), None)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert_eq!(staged.shape(), whole.shape());
+        assert!(
+            staged
+                .iter()
+                .zip(whole.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
 
     #[test]
     fn both_ends_of_each_row_count_for_tilted_word_height() {
