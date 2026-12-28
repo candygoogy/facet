@@ -39,6 +39,22 @@ pub(super) enum ScanRead {
     Staged(Readback),
 }
 
+impl ScanRead {
+    fn stage(
+        frozen: &Frozen,
+        region: &Region,
+        wake: Option<snip_win::Wake>,
+    ) -> Result<Self, CaptureError> {
+        let mut read = start_read_without_pointer(frozen, region)?;
+        if read.off_thread()
+            && let Some(wake) = wake
+        {
+            read.wake_with(wake);
+        }
+        Ok(Self::Staged(read))
+    }
+}
+
 impl Scan {
     pub(super) fn begin_read(
         &mut self,
@@ -46,19 +62,12 @@ impl Scan {
         region: Region,
         wake: Option<snip_win::Wake>,
     ) -> Result<(), CaptureError> {
-        let reading = match start_read_without_pointer(frozen, &region) {
-            Ok(mut read) => {
-                if read.off_thread()
-                    && let Some(wake) = wake
-                {
-                    read.wake_with(wake);
-                }
-                ScanRead::Staged(read)
-            }
-            Err(CaptureError::PointerPending) => ScanRead::Pending(wake),
-            Err(e) => return Err(e),
-        };
         let b = region_bounds(&region);
+        let reading = if frozen.clean_pending_in(b) {
+            ScanRead::Pending(wake)
+        } else {
+            ScanRead::stage(frozen, &region, wake)?
+        };
         self.shared.origin = Some(Point {
             x: b.left,
             y: b.top,
@@ -78,9 +87,7 @@ impl Scan {
             if frozen.clean_pending_in(region_bounds(region)) {
                 return Ok(None);
             }
-            let wake = wake.take();
-            let region = self.region.take().ok_or(CaptureError::Unsupported)?;
-            self.begin_read(frozen, region, wake)?;
+            self.reading = Some(ScanRead::stage(frozen, region, wake.take())?);
         }
         match &mut self.reading {
             Some(ScanRead::Staged(read)) => read.poll(),

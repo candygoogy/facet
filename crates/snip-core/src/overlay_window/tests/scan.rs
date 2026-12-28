@@ -22,6 +22,110 @@ fn pointer_fixture() -> (Frozen, snip_geometry::Bitmap) {
     )
 }
 
+fn scan_pixels(scan: &mut Scan, frozen: &Frozen) -> snip_geometry::Bitmap {
+    let until = Instant::now() + Duration::from_secs(2);
+    loop {
+        if let Some(p) = scan.poll_read(Some(frozen)).unwrap() {
+            return p.bitmap;
+        }
+        assert!(
+            Instant::now() < until,
+            "the scan did not deliver any pixels"
+        );
+        std::thread::yield_now();
+    }
+}
+
+fn check_fallback_scan(scan: &mut Scan, frozen: &Frozen) {
+    let mut text = TextActions::with_submit(true, keep_job);
+    text.start(scan_pixels(scan, frozen), &TextSink::new(|_| {}))
+        .unwrap();
+    let jobs = take_jobs();
+    assert_eq!(jobs.len(), 1);
+    assert!(jobs[0].qr);
+    assert_eq!(jobs[0].picture.pixel(0, 0), Some([255; 4]));
+}
+
+#[test]
+fn clean_scan_starts_immediately_on_a_game_frame_with_no_clean_job() {
+    let (mut frozen, _) = pointer_fixture();
+    frozen.keep_immediate_pointer(0);
+    assert!(frozen.notes()[0].pointer_in_picture());
+    assert_eq!(frozen.notes()[0].clean(), CleanPicture::NotNeeded);
+    let mut scan = Scan::default();
+    scan.begin_read(&frozen, Region::Rect(rect(12, 4, 33, 24)), None)
+        .unwrap();
+    assert!(matches!(
+        scan.reading,
+        Some(super::super::scan::ScanRead::Staged(_))
+    ));
+    check_fallback_scan(&mut scan, &frozen);
+}
+
+#[test]
+fn clean_scan_and_edges_use_the_initial_picture_when_the_worker_fails() {
+    let (mut frozen, _) = pointer_fixture();
+    frozen.clean_later(0, None, Duration::ZERO).unwrap();
+    let bounds = frozen.layout().virtual_bounds();
+    let mut scan = Scan::default();
+    let mut magnetic = MagneticState::default();
+    scan.begin_read(&frozen, Region::Rect(bounds), None)
+        .unwrap();
+    assert!(scan.poll_read(Some(&frozen)).unwrap().is_none());
+    magnetic.start_pixels(&frozen, bounds);
+    magnetic.poll_pixels(true);
+    assert!(magnetic.ready_luma().is_none());
+
+    frozen.settle();
+    assert_eq!(frozen.notes()[0].clean(), CleanPicture::NotDelivered);
+    check_fallback_scan(&mut scan, &frozen);
+    magnetic.start_pixels(&frozen, bounds);
+    magnetic.poll_pixels(true);
+    assert!(
+        magnetic
+            .ready_luma()
+            .unwrap()
+            .luma
+            .iter()
+            .all(|l| *l == snip_geometry::luma_bgra([255; 4]))
+    );
+}
+
+#[test]
+fn clean_scan_magnifier_previews_the_first_frame_then_refreshes_before_a_pick() {
+    let (mut frozen, clean) = pointer_fixture();
+    frozen.clean_when_waited_for(0, clean).unwrap();
+    let layout = frozen.layout().clone();
+    let format = ColorFormat::Hex;
+    let bar = snip_render::color_picker_bar(&layout.monitors()[0], [0; 4], format, false);
+    let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 4);
+    let point = at(39, 31);
+    let mut picker = Picker::by_key(
+        &frozen,
+        &layout,
+        bar,
+        blank,
+        format,
+        Some(point),
+        false,
+        Duration::ZERO,
+    );
+    // No frozen source for follow: only the key's very first read can provide the pixels.
+    assert_eq!(picker.readbacks_started(), (true, false));
+    assert!(picker.follow(Some(point), &layout, None));
+    assert_eq!(picker.live(), Some([255; 4]));
+    assert!(picker.view(Instant::now()).is_some());
+    assert!(frozen.clean_pending_in(Rect::from_points(point, point)));
+    assert!(!picker.presented(&frozen, &layout));
+    assert_eq!(picker.readbacks_started(), (true, false));
+
+    frozen.settle();
+    picker.reread(&frozen, &layout, Some(point));
+    assert_eq!(picker.live(), Some([0, 0, 0, 255]));
+    assert_eq!(picker.fix(point, Some(&frozen), &layout), Some(true));
+    assert_eq!(picker.color, [0, 0, 0, 255]);
+}
+
 #[test]
 fn clean_scan_waits_for_the_worker_and_can_be_cancelled_before_it_answers() {
     for cancel in [true, false] {
@@ -51,15 +155,10 @@ fn clean_scan_waits_for_the_worker_and_can_be_cancelled_before_it_answers() {
             "started recognition before the clean pixels arrived"
         );
         assert_eq!(scan.region, Some(region));
-        let until = Instant::now() + Duration::from_secs(2);
-        let picture = loop {
-            if let Some(p) = scan.poll_read(Some(&frozen)).unwrap() {
-                break p;
-            }
-            assert!(Instant::now() < until, "the deferred read did not resume");
-            std::thread::yield_now();
-        };
-        assert_eq!(picture.bitmap.pixel(0, 0), Some([0, 0, 0, 255]));
+        assert_eq!(
+            scan_pixels(&mut scan, &frozen).pixel(0, 0),
+            Some([0, 0, 0, 255])
+        );
     }
 }
 
@@ -125,7 +224,7 @@ fn clean_scan_edges_cannot_lock_onto_an_early_cursor() {
 }
 
 #[test]
-fn clean_scan_picker_refuses_a_rejected_patch_but_can_pick_elsewhere() {
+fn clean_scan_picker_uses_the_shown_frame_when_a_patch_is_rejected() {
     let (mut frozen, changed) = pointer_fixture();
     frozen
         .clean_later_over(0, changed, None, rect(32, 24, 48, 40))
@@ -135,17 +234,18 @@ fn clean_scan_picker_refuses_a_rejected_patch_but_can_pick_elsewhere() {
     let bar = snip_render::color_picker_bar(&layout.monitors()[0], [0; 4], format, false);
     let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 4);
     let mut picker = Picker::new(&frozen, layout, bar, blank, format);
-    // The centre is clean even though the edge of the loupe crosses the mark.
+    // The first picture is available both beside and over the pointer.
+    assert!(!frozen.clean_pending_in(Rect::from_points(at(48, 31), at(48, 31))));
     picker.follow(Some(at(48, 31)), layout, Some(&frozen));
     assert_eq!(picker.live(), Some([255; 4]));
     picker.follow(Some(at(39, 31)), layout, Some(&frozen));
-    assert_eq!(picker.live(), None);
+    assert_eq!(picker.live(), Some([255; 4]));
     assert!(frozen.clean_pending());
     frozen.settle();
     assert_eq!(frozen.notes()[0].clean(), CleanPicture::NotDelivered);
-    assert_eq!(picker.fix(at(39, 31), Some(&frozen), layout), None);
-    assert!(picker.value().is_none());
-    assert_eq!(picker.fix(at(72, 43), Some(&frozen), layout), Some(true));
+    assert_eq!(picker.fix(at(39, 31), Some(&frozen), layout), Some(true));
+    assert!(picker.value().is_some());
+    assert_eq!(picker.fix(at(72, 43), Some(&frozen), layout), Some(false));
     assert_eq!(picker.color, [255; 4]);
 }
 

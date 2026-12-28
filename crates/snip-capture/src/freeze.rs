@@ -416,8 +416,8 @@ impl Frozen {
 
     /// Some monitor's pointer-free picture is still being fetched. Until
     /// it is in, that monitor's picture may hold the pointer. Take it with
-    /// [`Frozen::take_clean`] while it is only shown, and [`Frozen::settle`] before anything
-    /// is read back. Meanwhile the worker captures the live screen, so a window put over it
+    /// [`Frozen::take_clean`] while it is only shown, and [`Frozen::settle`] before keeping
+    /// a result from affected pixels. The worker captures the live screen, so a window put over it
     /// must be left out of captures (`WDA_EXCLUDEFROMCAPTURE`) or it would be in the picture.
     pub fn clean_pending(&self) -> bool {
         self.monitors
@@ -425,7 +425,8 @@ impl Frozen {
             .any(|m| matches!(m.clean, Clean::Pending { .. }))
     }
 
-    /// Would a read for analysis of these desktop pixels have to wait for the worker?
+    /// Is a replacement pending under these desktop pixels? Wait before keeping a
+    /// result there. A preview can use the first picture and refresh on replacement.
     pub fn clean_pending_in(&self, bounds: Rect) -> bool {
         self.monitors.iter().any(|m| {
             matches!(m.clean, Clean::Pending { .. })
@@ -464,7 +465,7 @@ impl Frozen {
     /// Waits for every pending pointer-free picture, each until [`CLEAN_WAIT`] after its
     /// first picture was kept; a monitor whose picture does not come by then keeps the
     /// first one (a capture with the pointer beats none). Returns the monitors settled, as
-    /// [`Frozen::take_clean`] does. Call it before reading anything back for analysis.
+    /// [`Frozen::take_clean`] does.
     pub fn settle(&mut self) -> Vec<MonitorId> {
         self.settle_needed(None)
     }
@@ -552,15 +553,6 @@ impl Frozen {
             let Some(part) = m.bounds.intersect(&bounds) else {
                 continue;
             };
-            // A GPU copy issued now would retain the pointer even if the worker
-            // replaces the texture before a caller first maps the staging buffer.
-            if clean && m.obscured.is_some_and(|r| r.intersect(&part).is_some()) {
-                return Err(if matches!(m.clean, Clean::Pending { .. }) {
-                    CaptureError::PointerPending
-                } else {
-                    CaptureError::PointerUnavailable
-                });
-            }
             let area = pointer::area(part, m.bounds);
             let mut cursor = m.cursor.as_deref().filter(|c| clean && c.shown());
             let source = if let Some(texture) = cursor.and_then(|c| c.whole_clean(m.bounds)) {
@@ -664,6 +656,14 @@ impl Frozen {
             context,
             monitors,
         })
+    }
+
+    /// Emulate a game frame with a possible embedded pointer and no clean job.
+    pub fn keep_immediate_pointer(&mut self, index: usize) {
+        let m = &mut self.monitors[index];
+        m.method = Method::Duplication;
+        m.obscured = Some(m.bounds);
+        m.clean = Clean::NotNeeded;
     }
 
     /// Makes the picture of the monitor at `index` (layout order) one that may hold the
@@ -820,7 +820,7 @@ pub fn freeze_with(
 /// Duplication's picture may hold the pointer, keep that picture and try Graphics Capture
 /// and screen copy on a worker when possible ([`Frozen::clean_pending`]). The possible
 /// pointer sits under the real one, so the picture can be shown at once. Call
-/// [`Frozen::settle`] before reading it back.
+/// [`Frozen::settle`] before keeping a result from pixels that can still change.
 ///
 /// Pass `false` over a full-screen game so Desktop Duplication's immediate frame stays
 /// final, without recapturing after focus changes, toggling `WDA_EXCLUDEFROMCAPTURE`
@@ -1131,8 +1131,8 @@ fn freeze_methods(
             hdr: shot.hdr || m.hdr,
             duplication_pointer,
             obscured: pointer_in_picture.then(|| {
-                if matches!(clean, Clean::Pending { moved: true, .. }) {
-                    // The embedded frame could show any point along its path.
+                // Only a stationary pointer with a pending reply can narrow the wait.
+                if !matches!(clean, Clean::Pending { moved: false, .. }) {
                     return m.bounds;
                 }
                 cursor

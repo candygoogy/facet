@@ -16,12 +16,9 @@ use crate::picker::{BarKey, Picker, bar_again, bar_key, copy_format, show_colour
 /// pointer (in place: no new bar). True when it changed. Not for Narrator: only a fixed
 /// colour is the bar's value.
 pub(super) fn show_live(s: &mut super::Session) -> bool {
-    match s.picker() {
-        Some(picker) if picker.color[3] == 0 => {
-            let colour = picker.live().unwrap_or([0; 4]);
-            show_colour(&mut s.bar, colour)
-        }
-        _ => false,
+    match s.picker().and_then(Picker::live) {
+        Some(c) => show_colour(&mut s.bar, c),
+        None => false,
     }
 }
 

@@ -3,7 +3,7 @@
 #![allow(clippy::unwrap_used)]
 
 use super::*;
-use crate::{CaptureError, read_region, start_luma_read, start_read, start_read_without_pointer};
+use crate::{read_region, start_luma_read, start_read, start_read_without_pointer};
 use snip_geometry::{Bitmap, Layout, Monitor, MonitorId, Region};
 use windows::Win32::Foundation::{HMODULE, POINT};
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
@@ -140,10 +140,7 @@ fn cached_edges_across_monitors_follow_their_own_pixels_and_exclude_pointer_chan
 
     let mut late = frozen(&[left], &[picture(left, Some(mark))]);
     late.clean_when_waited_for(0, picture(left, None)).unwrap();
-    assert!(matches!(
-        start_luma_read(&late, left, Vec::new()),
-        Err(CaptureError::PointerPending)
-    ));
+    luma(&late, left);
     assert_eq!(
         read_region(&late, &Region::Rect(left)).unwrap(),
         picture(left, Some(mark))
@@ -244,13 +241,12 @@ fn the_final_copy_waits_only_for_clean_pixels_it_will_use() {
 }
 
 #[test]
-fn an_early_analysis_read_never_captures_the_embedded_pointer() {
+fn a_preview_can_read_the_first_picture_without_caching_it_for_replacement() {
     let bounds = rect(-16, -24, 80, 56);
     let mark = rect(-4, 5, 12, 21);
     let local = mark.translate(-bounds.left, -bounds.top);
     let shown = picture(bounds, Some(mark));
     let clean = picture(bounds, None);
-    let region = Region::Rect(mark);
     for hide_first in [false, true] {
         let mut f = frozen(&[bounds], std::slice::from_ref(&shown));
         f.clean_later_with(0, Some(clean.clone()), None, Ok([local, Rect::default()]))
@@ -259,34 +255,41 @@ fn an_early_analysis_read_never_captures_the_embedded_pointer() {
         if hide_first {
             f.show_pointer(false);
         }
-        // Only a wait can release this worker. Even a read mapped after the
-        // replacement would contain the old pixels if it were staged now.
-        assert!(matches!(
-            start_read_without_pointer(&f, &region),
-            Err(CaptureError::PointerPending)
-        ));
+        // The magnifier can preview the first frame. Retained analysis uses the
+        // pending area to decide whether to defer its own read.
+        assert!(f.clean_pending_in(mark));
+        assert_eq!(analysis(&f, bounds), shown);
         let away = rect(40, 12, 72, 39);
+        assert!(!f.clean_pending_in(away));
         assert_eq!(analysis(&f, away), picture(away, None));
         assert!(f.clean_pending());
         assert_eq!(f.settle(), [MonitorId(1)]);
+        assert!(!f.clean_pending_in(mark));
         assert_eq!(analysis(&f, mark), picture(mark, None));
     }
 }
 
 #[test]
-fn the_initial_edge_grid_cannot_see_a_pending_embedded_pointer() {
+fn an_expired_worker_allows_reads_of_the_original_frame() {
     let bounds = rect(-16, -24, 80, 56);
     let mark = rect(-4, 5, 12, 21);
-    let clean = picture(bounds, None);
-    let mut f = frozen(&[bounds], &[picture(bounds, Some(mark))]);
-    f.clean_when_waited_for(0, clean.clone()).unwrap();
-    // Windows drew the pointer, even with screenshot inclusion off.
-    assert!(matches!(
-        start_luma_read(&f, bounds, Vec::new()),
-        Err(CaptureError::PointerPending)
-    ));
-    assert_eq!(f.settle(), [MonitorId(1)]);
-    let expected = luma(&frozen(&[bounds], &[clean]), bounds);
+    let shown = picture(bounds, Some(mark));
+    let mut f = frozen(&[bounds], std::slice::from_ref(&shown));
+    let expected = luma(&f, bounds);
+    f.clean_when_waited_for(0, picture(bounds, None)).unwrap();
+    assert!(f.clean_pending_in(mark));
+    // Let polling encounter an expired deadline without a real-time sleep.
+    let Clean::Pending { since, .. } = &mut f.monitors[0].clean else {
+        unreachable!();
+    };
+    *since -= super::super::CLEAN_WAIT;
+    assert_eq!(f.take_clean(), [MonitorId(1)]);
+    assert!(!f.clean_pending_in(mark));
+    assert_eq!(
+        f.notes()[0].clean(),
+        super::super::CleanPicture::NotDelivered
+    );
+    assert_eq!(analysis(&f, bounds), shown);
     assert_eq!(luma(&f, bounds), expected);
 }
 
@@ -337,7 +340,7 @@ fn a_moved_embedded_pointer_uses_the_snapshot_for_preview_and_immediate_output()
 }
 
 #[test]
-fn missing_or_rejected_background_is_not_a_valid_pointer_sample() {
+fn missing_or_rejected_background_keeps_the_embedded_frame_for_all_reads() {
     let bounds = rect(-16, -24, 80, 56);
     let mark = rect(-4, 5, 12, 21);
     let local = mark.translate(-bounds.left, -bounds.top);
@@ -357,10 +360,9 @@ fn missing_or_rejected_background_is_not_a_valid_pointer_sample() {
         );
         assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), shown);
         assert_eq!(analysis(&f, away), picture(away, None));
-        assert!(matches!(
-            start_read_without_pointer(&f, &Region::Rect(mark)),
-            Err(CaptureError::PointerUnavailable)
-        ));
+        assert!(!f.clean_pending_in(mark));
+        assert_eq!(analysis(&f, mark), picture(mark, Some(mark)));
+        assert_eq!(analysis(&f, bounds), shown);
     }
 }
 

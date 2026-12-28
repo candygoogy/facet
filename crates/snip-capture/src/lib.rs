@@ -60,12 +60,6 @@ pub enum CaptureError {
     /// No allowed capture method works for a monitor, or the request cannot be served.
     #[error("no capture method is available")]
     Unsupported,
-    /// A clean version of the requested pixels is still being fetched.
-    #[error("waiting for the pixels under the pointer")]
-    PointerPending,
-    /// Windows drew a pointer into this area and its background could not be recovered.
-    #[error("the pixels under the pointer are unavailable")]
-    PointerUnavailable,
     /// Another Windows failure.
     #[error(transparent)]
     Win(#[from] snip_win::WinError),
