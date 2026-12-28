@@ -178,6 +178,7 @@ p {color:var(--sub);text-wrap:pretty;font-size:clamp(16px,1.3vw,21px)}
 .version {margin-top:14px;font-size:clamp(13px,.9vw,15px);font-weight:540}
 .rail {position:absolute;bottom:clamp(16px,4svh,56px);inset-inline:0;justify-content:space-between;font-size:clamp(12px,1vw,16px);font-weight:650}
 .next {gap:11px;height:44px}
+.next .short {display:none}
 .steps {
   --key:clamp(28px,2.2vw,34px);--surface:var(--paper);
   position:relative;white-space:nowrap;user-select:none;-webkit-user-select:none;font-variant-numeric:tabular-nums
@@ -211,19 +212,8 @@ p {color:var(--sub);text-wrap:pretty;font-size:clamp(16px,1.3vw,21px)}
 .steps a:focus-visible {outline:none}
 .steps a:focus-visible span {outline:2px solid var(--ink);outline-offset:2px}
 .steps a:active span {scale:.94;transition-duration:65ms}
-@media (width <= 600px) {
-  .steps {--key:clamp(22px,7vw,28px);padding-bottom:14px}
-  .steps::before {display:none}
-  .steps a::before {inset:auto 0 0;width:auto;text-align:center}
-  .steps a::after {font-size:12px}
-  .next {align-self:end}
-}
 @supports (width:round(1px,1px)) {
   .steps {--key:clamp(28px,round(2.2vw,2px),34px)}
-  @media (width <= 600px) {
-    .steps {--key:clamp(22px,round(7vw,2px),28px)}
-    .steps a {width:clamp(24px,round(8.4vw,1px),44px)}
-  }
 }
 @media (forced-colors:active) {
   .steps,[data-theme=dark] .steps {
@@ -239,12 +229,31 @@ html:not(.motion) .rail {display:none}
   /* Reserve the toolbar's full travel once. Only the controls follow the
      visible bottom, so the camera, scroll stops and following sections stay put. */
   .motion .story {--travel:clamp(900px,160svh,1600px);--toolbar:calc(100lvh - 100svh)}
+  .story {--rail-gap:max(6px,env(safe-area-inset-bottom),4svh - 24px);--rail-space:calc(var(--rail-gap) + 46px)}
   .stage .links {margin-top:20px;gap:18px}
   .stage .primary {font-size:clamp(14px,2.4vw,16px);padding:12px 16px}
   .stage .source {font-size:clamp(14px,2.4vw,16px);min-height:44px}
   .version {margin-top:10px;font-size:12px}
-  .rail {bottom:max(6px,env(safe-area-inset-bottom),4svh - 24px);translate:0 calc(100dvh - 100lvh)}
+  .rail {bottom:var(--rail-gap);translate:0 calc(100dvh - 100lvh)}
   .next {gap:6px}
+}
+@media (width <= 600px) {
+  /* Keep the artwork 8px above the divider, even with a bottom safe area. */
+  .story {--rail-gap:max(13px,env(safe-area-inset-bottom),4svh - 24px);--rail-space:calc(var(--rail-gap) + 60px)}
+  .rail {border-top:1px solid var(--line);padding-top:7px;font-size:13px}
+  /* Reserve the width of Features so the numbers stay put at the last step. */
+  .next {flex:0 0 6.5em}
+  .next svg {color:var(--blue)}
+  .next span:first-of-type {display:none}
+  .next .short {display:inline}
+  .steps {flex:1;margin-inline:2vw -1.7vw;--key:clamp(24px,7.6vw,30px)}
+  @supports (width:round(1px,1px)) {
+    .steps {--key:clamp(24px,round(7.6vw,2px),30px)}
+  }
+  .steps::before {right:calc(100% + 2vw)}
+  .steps a {flex:1}
+  .steps a::before {content:none}
+  .steps a::after {font-size:12px}
 }
 /* All six captions share a row. The artwork stays put as shorter captions fade in. */
 @media (max-width:900px) and (aspect-ratio < 5/4), (width < 480px) {
@@ -252,7 +261,7 @@ html:not(.motion) .rail {display:none}
   .stage {
     display:grid;grid-template-columns:100%;grid-template-rows:auto minmax(0,min(88vw,44svh,590px));
     align-content:center;row-gap:clamp(8px,2svh,24px);
-    padding-block:calc(var(--header) + 14px) calc(max(56px,env(safe-area-inset-bottom) + 44px,40svh - 340px) + var(--toolbar))
+    padding-block:calc(var(--header) + 14px) calc(max(56px,var(--rail-space),40svh - 340px) + var(--toolbar))
   }
   .stage article {grid-area:1/1;position:relative;inset:auto;transform:none;width:min(var(--content),560px);margin-inline:auto;align-self:center}
   .stage article:not(:first-of-type) {align-self:start;margin-top:clamp(8px,105px - 10svh,42px)}
@@ -275,10 +284,9 @@ html:not(.motion) .rail {display:none}
   .stage p {font-size:14px;margin-top:12px}
   .stage .links {margin-top:14px}
   .stage .primary,.stage .source {font-size:13px}
-  .next {font-size:11px}
 }
 @media (min-width:480px) and (max-width:900px) and (min-aspect-ratio:5/4) {
-  .story {--screen:max(332px,100svh)}
+  .story {--screen:max(320px,100svh)}
   .stage article {width:44%;left:3.5%;top:calc(var(--screen)/2 + 6px)}
   .stage h1 {font-size:clamp(26px,min(4.85vw,8svh),44px)}
   .stage h2 {font-size:clamp(24px,4.2vw,38px)}
@@ -286,16 +294,24 @@ html:not(.motion) .rail {display:none}
   .stage .links {gap:12px;margin-top:16px}
   .stage .primary {font-size:13px;padding:12px 10px}
   .stage .source {font-size:13px}
-  .visual {inset:var(--header) 0 calc(46px + var(--toolbar)) 48%}
+  .visual {inset:var(--header) 0 calc(var(--rail-space) + var(--toolbar)) 48%}
   @media (max-width:600px) {
+    .stage .links {gap:8px}
+    .stage .primary {padding-inline:8px}
     .receipt {font-size:12px;gap:7px;padding-inline:9px}
   }
   @media (max-height:430px) {
+    .story {--rail-gap:env(safe-area-inset-bottom);--rail-space:calc(var(--rail-gap) + 46px)}
+    .stage article {top:calc((var(--screen) + var(--header) - 44px - var(--rail-gap))/2)}
     .stage p {font-size:14px;margin-top:10px}
     .stage .links {margin-top:12px}
     .stage .version[href="#get"] {display:none}
-    .rail {bottom:0}
+    .rail {border:0;padding:0}
     .receipt {height:32px;bottom:calc(50% + min(17cqw,29cqh) + 12px)}
+  }
+  @media (max-width:600px) and (max-height:350px) {
+    .stage p {font-size:13px;margin-top:8px}
+    .stage .links {margin-top:8px}
   }
 }
 

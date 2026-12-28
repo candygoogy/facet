@@ -680,8 +680,11 @@
         if (index === i) el.setAttribute('aria-current','step');
         else el.removeAttribute('aria-current');
       });
-      next.href = steps[index+1]?.hash || '#features';
+      const destination = steps[index+1];
+      next.href = destination?.hash || '#features';
+      next.ariaDescription = destination?.dataset.name ?? null;
       next.querySelector('span').textContent = ['Scroll to explore','Press the keys','See the setup','Select the map','Copy the map','Explore features'][index];
+      next.querySelector('.short').textContent = destination ? 'Next' : 'Features';
       if (!scene) {
         if (still.dataset.pose !== posters[index]) {
           // Phones and 1x screens take the 1200 px copy. The desk board is smaller than that.
