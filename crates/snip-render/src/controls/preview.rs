@@ -578,6 +578,30 @@ fn thumb_avg_channel(sum: u64, count: u64, recip: Option<(u64, u64)>) -> u8 {
     u8::try_from(q).unwrap_or(u8::MAX)
 }
 
+/// Every box covers one or two source pixels across and one or two down. Sampling
+/// both ends twice for a one-pixel span keeps the usual round-to-nearest average.
+fn small_boxes(spans: &[(usize, usize)], top: &[u8], bottom: &[u8], out: &mut [u8]) {
+    const BYTES: u64 = 0x00ff_00ff_00ff_00ff;
+    fn channels(pixel: [u8; 4]) -> u64 {
+        // Spread the four channels over separate 16-bit lanes. Even the largest
+        // rounded sum (4 * 255 + 2) fits without carrying into the next one.
+        let word = u64::from(u32::from_ne_bytes(pixel));
+        (word | (word << 24)) & BYTES
+    }
+
+    let top = top.as_chunks::<4>().0;
+    let bottom = bottom.as_chunks::<4>().0;
+    for (&(left, end), pixel) in spans.iter().zip(out.as_chunks_mut::<4>().0) {
+        let right = end - 1;
+        let sum = channels(top[left])
+            + channels(top[right])
+            + channels(bottom[left])
+            + channels(bottom[right]);
+        let rounded = ((sum + 0x0002_0002_0002_0002) >> 2) & BYTES;
+        *pixel = ((rounded | (rounded >> 24)) as u32).to_ne_bytes();
+    }
+}
+
 /// [`thumbnail`] of the part `part` of `src` (inside it), read in place: a 4K capture is
 /// not copied first.
 fn thumbnail_of(src: &Bitmap, part: Rect, max: Size) -> Bitmap {
@@ -625,7 +649,22 @@ fn thumbnail_of(src: &Bitmap, part: Rect, max: Size) -> Bitmap {
     // up to 66,051 of them fit. A wider span takes the 64-bit path.
     let narrow = (base_dx as u64 + 1) * 255 * 255 <= u64::from(u32::MAX);
 
+    // Tall pins often need only a slight reduction. When no span exceeds two
+    // pixels, skip the column buffers and division for each output pixel.
+    let small = sw <= 2 * dw && sh <= 2 * dh && src.bgra.len() / stride >= py0 + sh as usize;
     let render_band = |band: &mut [u8], first_y: usize| {
+        if small {
+            let row = |y: usize| {
+                let start = (py0 + y) * stride + px0 * 4;
+                &src.bgra[start..start + row_len]
+            };
+            for (dy, dest) in band.chunks_exact_mut(out_stride).enumerate() {
+                let (y0, y1) = span((first_y + dy) as u64, dh, sh);
+                small_boxes(&x_spans, row(y0), row(y1 - 1), dest);
+            }
+            return;
+        }
+
         let mut columns_u16 = vec![0u16; row_len];
         let mut columns_u32 = Vec::new();
         let mut row_ptrs: Vec<&[u8]> = Vec::new();
@@ -2152,6 +2191,31 @@ mod tests {
             thumbnail_of(&src, rect(500, 0, 600, 10), max).size,
             Size { w: 0, h: 0 }
         );
+    }
+
+    #[test]
+    fn small_boxes_match_the_reference_across_the_half_size_cutoff() {
+        let mut src = noise(Size { w: 47, h: 31 });
+        // Cover maximum sums and ties, including the alpha channel.
+        src.bgra[..47 * 12 * 4].fill(255);
+        src.bgra[47 * 3 * 4..47 * 4 * 4].fill(254);
+        for part in [
+            rect(1, 1, 45, 29),
+            rect(2, 2, 47, 31),
+            rect(0, 0, 1, 31),
+            rect(0, 12, 47, 13),
+        ] {
+            for w in 1..=47 {
+                for h in [1, 14, 15, 16, 29, 31] {
+                    let max = Size { w, h };
+                    assert_eq!(
+                        thumbnail_of(&src, part, max),
+                        reference_thumbnail(&src, part, max),
+                        "{part:?} into {max:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
