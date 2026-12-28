@@ -51,9 +51,46 @@ impl EditedPicture {
         let size = self.size();
         let mut bgra = Vec::new();
         // The crop is inside a validated bitmap, so this product fits.
-        bgra.try_reserve_exact(size.w as usize * size.h as usize * 4)
-            .ok()?;
-        for y in 0..size.h as usize {
+        let stride = size.w as usize * 4;
+        let height = size.h as usize;
+        let len = stride * height;
+        bgra.try_reserve_exact(len).ok()?;
+        // When another request needs the entire picture during Save, split
+        // the first writes to a large buffer among the copy helpers.
+        if len >= 96 * 1024 * 1024 {
+            let rows = height.div_ceil(16);
+            let chunk = stride * rows;
+            let work = std::sync::Mutex::new(
+                bgra.spare_capacity_mut()[..len]
+                    .chunks_mut(chunk)
+                    .enumerate(),
+            );
+            let done = snip_win::split(len.div_ceil(chunk), &|_| {
+                let part = work
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .next();
+                if let Some((i, dst)) = part {
+                    let start = i * rows;
+                    let end = start + dst.len() / stride;
+                    if let Some(band) = self.original_band(start, end) {
+                        dst.write_copy_of_slice(band);
+                    } else {
+                        for (j, row) in dst.chunks_exact_mut(stride).enumerate() {
+                            row.write_copy_of_slice(self.row(start + j));
+                        }
+                    }
+                }
+            });
+            if done && work.into_inner().is_ok_and(|left| left.len() == 0) {
+                // SAFETY: all disjoint chunks of len reserved bytes were taken
+                // and all tasks completed. Every chunk consists of whole rows
+                // and each write initialized its entire destination.
+                unsafe { bgra.set_len(len) };
+                return Some(Bitmap { size, bgra });
+            }
+        }
+        for y in 0..height {
             bgra.extend_from_slice(self.row(y));
         }
         Some(Bitmap { size, bgra })
@@ -65,9 +102,18 @@ impl EditedPicture {
         match format {
             ImageFormat::Jpg => crate::encode::jpg_with_rows(&self.base, JPG_QUALITY, Some(self))
                 .unwrap_or_default(),
-            ImageFormat::Png if crate::png_parallel::parallel_size(self.size()) => {
-                self.png().unwrap_or_default()
-            }
+            ImageFormat::Png if crate::png_parallel::parallel_size(self.size()) => self
+                .png(|colour| {
+                    crate::png_parallel::encode_with_rows(
+                        &self.base,
+                        false,
+                        colour,
+                        &|| false,
+                        None,
+                        Some(self),
+                    )
+                })
+                .unwrap_or_default(),
             ImageFormat::Png => self
                 .bitmap()
                 .map_or_else(Vec::new, |b| encode_for_file(&b, format)),
@@ -112,17 +158,25 @@ impl EditedPicture {
         Some(&self.base.bgra[start * stride..end * stride])
     }
 
-    fn png(&self) -> Result<Vec<u8>, Halt> {
-        let encode = |colour| {
-            crate::png_parallel::encode_with_rows(
-                &self.base,
-                false,
-                colour,
-                &|| false,
-                None,
-                Some(self),
-            )
-        };
+    /// Save a large PNG straight from its compressed stripes. The file is
+    /// still placed by the same ordered replacement as any other Save as.
+    pub fn write(&self, request: &super::Replacement, format: ImageFormat) -> super::SaveOutcome {
+        let size = self.size();
+        if format == ImageFormat::Png
+            && size.w as usize * size.h as usize >= 8_000_000
+            && crate::png_parallel::parallel_size(size)
+        {
+            let png =
+                self.png(|colour| crate::png_parallel::FilePng::encode(&self.base, self, colour));
+            return match png {
+                Ok(png) => request.place_encoded(super::Contents::Png(png), format),
+                Err(_) => request.write(&[], format),
+            };
+        }
+        request.write(&self.encode(format), format)
+    }
+
+    fn png<T>(&self, encode: impl Fn(png::ColorType) -> Result<T, Halt>) -> Result<T, Halt> {
         let last = self.size().h as usize - 1;
         if [self.row(0), self.row(last)]
             .iter()
@@ -183,6 +237,18 @@ mod tests {
             let bytes = encode_for_file(&expected, f);
             assert!(!bytes.is_empty());
             assert!(edited.encode(f) == bytes, "{crop:?} {f:?} alpha {alpha}");
+            if f == ImageFormat::Png && crate::png_parallel::parallel_size(crop.size()) {
+                let mut disk = Vec::new();
+                edited
+                    .png(|colour| {
+                        crate::png_parallel::FilePng::encode(&edited.base, &edited, colour)
+                    })
+                    .ok()
+                    .unwrap()
+                    .write(&mut disk)
+                    .unwrap();
+                assert!(disk == bytes, "{crop:?} saved PNG alpha {alpha}");
+            }
         }
     }
 
@@ -214,6 +280,72 @@ mod tests {
                 for row in [102, 103] {
                     compare(crop, crop.top + row, crop.bottom - 3, 51, alpha, 0);
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn png_write_and_flush_failures_preserve_the_system_error() {
+        struct FailAfter(usize);
+        impl std::io::Write for FailAfter {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                if self.0 == 0 {
+                    return Err(std::io::Error::from_raw_os_error(112));
+                }
+                let n = data.len().min(self.0);
+                self.0 -= n;
+                Ok(n)
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Err(std::io::Error::from_raw_os_error(5))
+            }
+        }
+
+        let crop = Rect {
+            left: 0,
+            top: 0,
+            right: 701,
+            bottom: 413,
+        };
+        let src = Arc::new(sample(crop.size(), 73, false));
+        let edited = EditedPicture::new(src, crop, Vec::new()).unwrap();
+        for (limit, expected) in [(0, 112), (88, 112), (usize::MAX, 5)] {
+            let png =
+                crate::png_parallel::FilePng::encode(&edited.base, &edited, png::ColorType::Rgb)
+                    .ok()
+                    .unwrap();
+            let error = png.write(FailAfter(limit)).unwrap_err();
+            assert_eq!(error.raw_os_error(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn copying_a_large_save_keeps_the_first_and_last_edited_rows() {
+        let base = Arc::new(sample(Size { w: 1539, h: 16_413 }, 29, true));
+        for left in [0, 3] {
+            let crop = Rect {
+                left,
+                top: 7,
+                right: 1539,
+                bottom: 16_408,
+            };
+            let mut bands = Vec::new();
+            for y in [crop.top, crop.top + 1025, crop.bottom - 2] {
+                let rect = Rect {
+                    top: y,
+                    bottom: y + 2,
+                    ..crop
+                };
+                bands.push((rect, sample(rect.size(), 73, false)));
+            }
+            let edited = EditedPicture::new(Arc::clone(&base), crop, bands).unwrap();
+            let got = edited.bitmap().unwrap();
+            assert_eq!(got.size, crop.size());
+            let stride = crop.width() as usize * 4;
+            assert_eq!(got.bgra.len(), stride * crop.height() as usize);
+            for (i, row) in got.bgra.chunks_exact(stride).enumerate() {
+                assert!(row == edited.row(i), "crop {crop:?}, row {i}");
             }
         }
     }

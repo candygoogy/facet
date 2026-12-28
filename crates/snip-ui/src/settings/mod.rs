@@ -458,8 +458,8 @@ impl Model {
                 self.store.settle(Some(settings), &self.queued);
                 self.problem = None;
                 self.retry = None;
-                self.audio_request += 1;
-                self.receive_status(self.audio_request, status, cx);
+                let request = self.next_status_request();
+                self.receive_status(request, status, cx);
             }
             Err(e) => {
                 self.store.settle(None, &self.queued);
@@ -597,20 +597,37 @@ impl Model {
         })
     }
 
+    fn next_status_request(&mut self) -> u64 {
+        self.audio_request += 1;
+        self.audio_request
+    }
+
     /// Refresh off the UI thread, keeping the previous answer usable until a new
     /// one arrives. A refresh never repeats a click.
     fn ask_status(&mut self, start: bool, cx: &mut Context<Self>) {
-        self.audio_request += 1;
-        let request = self.audio_request;
+        let mut request = self.next_status_request();
         let core = Arc::clone(&self.core);
         cx.spawn(async move |model, cx| {
-            let status = cx
+            let (mut status, retry) = cx
                 .background_executor()
                 .spawn(async move {
-                    let ask = || core.settings_status(false);
-                    ask().or_else(|| (start && core.start_if_needed()).then(ask).flatten())
+                    let status = core.settings_status(false);
+                    let retry = start && status.is_none() && core.start_if_needed();
+                    (status, retry.then_some(core))
                 })
                 .await;
+            if let Some(core) = retry {
+                // An activation or page change may have seen no server while
+                // Core was starting. Order the retry when it actually begins.
+                let Ok(next) = model.update(cx, |m, _| m.next_status_request()) else {
+                    return;
+                };
+                request = next;
+                status = cx
+                    .background_executor()
+                    .spawn(async move { core.settings_status(false) })
+                    .await;
+            }
             let _ = model.update(cx, |m, cx| {
                 if start && m.starting {
                     m.starting = false;
@@ -1745,6 +1762,59 @@ mod audio_tests {
             .debug_bounds("setting-recording.microphone.knob")
             .expect("knob disappeared");
         f32::from(knob.center().x - track.center().x)
+    }
+
+    #[gpui::test]
+    fn settings_sees_core_after_a_refresh_during_startup(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        #[derive(Default)]
+        struct Starting(AtomicBool);
+
+        impl CoreLink for Starting {
+            fn send(&self, request: Request) -> Result<Reply, IpcError> {
+                if self.0.load(Ordering::SeqCst) {
+                    Fake.send(request)
+                } else {
+                    Err(IpcError::NoServer)
+                }
+            }
+
+            fn start_if_needed(&self) -> bool {
+                assert!(!self.0.swap(true, Ordering::SeqCst), "started twice");
+                true
+            }
+        }
+
+        let core = Arc::new(Starting::default());
+        let store = SettingsStore::open(None, Box::new(Fake));
+        let model = cx.new(|_| Model::new(core.clone(), store));
+        model.update(cx, |m, cx| {
+            m.ask_status(true, cx);
+            // An activation or a turn to Recording asks again while the first
+            // request waits for Core. Deliver that second answer first.
+            let activation = m.next_status_request();
+            m.receive_status(activation, None, cx);
+            assert!(m.core_down);
+        });
+        cx.run_until_parked();
+        assert!(core.0.load(Ordering::SeqCst));
+        cx.read(|cx| {
+            let m = model.read(cx);
+            assert!(!m.core_down, "still showing Core as offline after startup");
+            assert_eq!(m.setup_done, Some(true));
+            assert!(m.audio.is_some());
+        });
+
+        // With Core already running, a late answer to the first read must
+        // still give way to a newer refresh.
+        model.update(cx, |m, cx| {
+            m.ask_status(true, cx);
+            let activation = m.next_status_request();
+            m.receive_status(activation, None, cx);
+        });
+        cx.run_until_parked();
+        assert!(cx.read(|cx| model.read(cx).core_down));
     }
 
     #[gpui::test]

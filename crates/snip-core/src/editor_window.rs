@@ -7869,11 +7869,12 @@ fn merge_into(parts: &[Rect], out: &mut Vec<Rect>) {
 
 /// Every editor save replaces the open file or the one chosen in Save as.
 fn write_over(b: &SaveInput, request: &Replacement, format: ImageFormat) -> SaveOutcome {
-    let bytes = match b {
-        SaveInput::Ready(pixels) => snip_output::encode_for_file(pixels, format),
-        SaveInput::Rows(rows) => rows.encode(format),
-    };
-    request.write(&bytes, format)
+    match b {
+        SaveInput::Ready(pixels) => {
+            request.write(&snip_output::encode_for_file(pixels, format), format)
+        }
+        SaveInput::Rows(rows) => rows.write(request, format),
+    }
 }
 
 #[cfg(test)]

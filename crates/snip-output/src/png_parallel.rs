@@ -46,6 +46,8 @@ const ADLER_BASE: u32 = 65521;
 
 /// Compressed raw deflate bytes, Adler-32 checksum, and uncompressed byte length for one stripe.
 type StripeOut = (Vec<u8>, u32, usize);
+/// A finished stripe, no output when RGB has to restart as RGBA, or failure.
+type StripeResult = Result<Option<StripeOut>, ()>;
 
 /// Reusable per-thread state for [`encode_default_stripe`]: avoids allocating and zeroing a
 /// ~256 KiB `zlib-rs` compressor and row scratch buffers on every stripe.
@@ -242,15 +244,7 @@ fn assemble_fast_parts(
     if stop_atomic.is_some_and(|flag| flag.load(Ordering::Acquire)) {
         return Err(Halt::Nothing);
     }
-    let mut combined_adler = 1u32;
-    for &(_, adler, len) in &parts {
-        if len > 0 {
-            combined_adler = adler32_combine(combined_adler, adler, len);
-        }
-    }
-    if let Some(last) = parts.last_mut() {
-        last.0.extend_from_slice(&combined_adler.to_be_bytes());
-    }
+    append_checksum(&mut parts);
 
     // Sum per-stripe chunk counts after appending Adler-32 so the reservation matches the exact
     // output size (signature 8 + IHDR 25 + 12 bytes per IDAT chunk + IEND 12) with zero growth.
@@ -279,6 +273,16 @@ fn write_fast_parts<W: std::io::Write>(
     out: W,
     stop_atomic: Option<&AtomicBool>,
 ) -> Result<(), Halt> {
+    write_parts(size, colour, parts, out, stop_atomic).map_err(Halt::from)
+}
+
+fn write_parts(
+    size: Size,
+    colour: png::ColorType,
+    parts: Vec<StripeOut>,
+    out: impl std::io::Write,
+    stop_atomic: Option<&AtomicBool>,
+) -> Result<(), png::EncodingError> {
     let mut encoder = png::Encoder::new(out, size.w, size.h);
     encoder.set_color(colour);
     encoder.set_depth(png::BitDepth::Eight);
@@ -286,17 +290,94 @@ fn write_fast_parts<W: std::io::Write>(
     for (bytes, _, _) in parts {
         for chunk in bytes.chunks(CHUNK_BYTES) {
             if stop_atomic.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-                return Err(Halt::Nothing);
+                return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
             }
             writer.write_chunk(png::chunk::IDAT, chunk)?;
         }
         drop(bytes);
     }
     if stop_atomic.is_some_and(|flag| flag.load(Ordering::Acquire)) {
-        return Err(Halt::Nothing);
+        return Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into());
     }
     writer.finish()?;
     Ok(())
+}
+
+fn append_checksum(parts: &mut [StripeOut]) {
+    let mut combined_adler = 1u32;
+    for &(_, adler, len) in parts.iter() {
+        if len > 0 {
+            combined_adler = adler32_combine(combined_adler, adler, len);
+        }
+    }
+    if let Some(last) = parts.last_mut() {
+        last.0.extend_from_slice(&combined_adler.to_be_bytes());
+    }
+}
+
+/// Compressed stripes of a large edited PNG. Only the temporary file needs
+/// the complete stream, so the encoder need not allocate it a second time.
+pub(crate) struct FilePng {
+    size: Size,
+    colour: png::ColorType,
+    parts: Vec<StripeOut>,
+}
+
+impl FilePng {
+    pub(crate) fn encode(
+        base: &Bitmap,
+        edited: &crate::save::EditedPicture,
+        colour: png::ColorType,
+    ) -> Result<Self, Halt> {
+        // EditedPicture already validated the base and the crop.
+        let size = edited.size();
+        let (w, h) = (size.w as usize, size.h as usize);
+        let rgb = colour == png::ColorType::Rgb;
+        let bpp = if rgb { 3 } else { 4 };
+        let row_bytes = w.checked_mul(bpp).ok_or(Halt::Nothing)?;
+        let filtered_row = row_bytes.checked_add(1).ok_or(Halt::Nothing)?;
+        let stripes = save_stripes(w * h).min(h);
+        let mut parts = collect_stripes(false, stripes, &|| false, None, &|s, not_opaque| {
+            encode_default_stripe(
+                base,
+                Some(edited),
+                w,
+                bpp,
+                row_bytes,
+                filtered_row,
+                s * h / stripes,
+                (s + 1) * h / stripes,
+                s == 0,
+                s + 1 == stripes,
+                rgb,
+                not_opaque,
+            )
+        })?;
+        append_checksum(&mut parts);
+        Ok(Self {
+            size,
+            colour,
+            parts,
+        })
+    }
+
+    pub(crate) fn write(self, out: impl std::io::Write) -> std::io::Result<()> {
+        // Keep OS errors intact for Save elsewhere. png's general io::Error
+        // conversion would retain only their description.
+        write_parts(self.size, self.colour, self.parts, out, None).map_err(|error| match error {
+            png::EncodingError::IoError(error) => error,
+            other => std::io::Error::other(other),
+        })
+    }
+}
+
+fn save_stripes(pixels: usize) -> usize {
+    if pixels >= 2 * 1024 * 1024 {
+        STRIPES
+    } else {
+        // Medium saves use four stripes to halve compressor setup costs.
+        4
+    }
 }
 
 /// Encodes `b` as a PNG in parallel row stripes.
@@ -339,12 +420,8 @@ pub(crate) fn encode_with_rows(
         } else {
             STRIPES
         }
-    } else if pixels >= 2 * 1024 * 1024 {
-        STRIPES
     } else {
-        // Medium saves (512K..2M px): 4 stripes match the 4 workers with half the compressor
-        // setup cost of 8 stripes.
-        4
+        save_stripes(pixels)
     };
     let stripes = target_stripes.min(h).max(1);
     let stream_as_ready = !fast || pixels >= FAST_STREAM_PIXELS;
@@ -450,6 +527,35 @@ pub(crate) fn encode_with_rows(
     // Cancellable fast encodes under `FAST_STREAM_PIXELS`: defer output allocation and IDAT
     // CRC32 until all stripes finish so cancellation pays zero assembly cost, then pre-size
     // `out` once and drop each stripe buffer immediately as its IDAT chunks are written.
+    let parts = collect_stripes(fast, stripes, stop, stop_atomic, &|s, not_opaque| {
+        let y0 = s * h / stripes;
+        let y1 = (s + 1) * h / stripes;
+        let is_last = s + 1 == stripes;
+        encode_fast_stripe(
+            b,
+            w,
+            bpp,
+            row_bytes,
+            filtered_row,
+            y0,
+            y1,
+            s == 0,
+            is_last,
+            rgb,
+            not_opaque,
+            stop_atomic,
+        )
+    })?;
+    assemble_fast_parts(b.size, colour, parts, stop_atomic)
+}
+
+fn collect_stripes(
+    fast: bool,
+    stripes: usize,
+    stop: &impl Fn() -> bool,
+    stop_atomic: Option<&AtomicBool>,
+    encode: &(dyn Fn(usize, &AtomicBool) -> StripeResult + Sync),
+) -> Result<Vec<StripeOut>, Halt> {
     let not_opaque = AtomicBool::new(false);
     let failed = AtomicBool::new(false);
     let results: Vec<Mutex<Option<StripeOut>>> = (0..stripes).map(|_| Mutex::new(None)).collect();
@@ -461,23 +567,7 @@ pub(crate) fn encode_with_rows(
         {
             return;
         }
-        let y0 = s * h / stripes;
-        let y1 = (s + 1) * h / stripes;
-        let is_last = s + 1 == stripes;
-        let stripe_out = encode_fast_stripe(
-            b,
-            w,
-            bpp,
-            row_bytes,
-            filtered_row,
-            y0,
-            y1,
-            s == 0,
-            is_last,
-            rgb,
-            &not_opaque,
-            stop_atomic,
-        );
+        let stripe_out = encode(s, &not_opaque);
         match stripe_out {
             Ok(Some(part)) => {
                 *results[s].lock().unwrap_or_else(PoisonError::into_inner) = Some(part);
@@ -506,7 +596,7 @@ pub(crate) fn encode_with_rows(
         };
         parts.push(part);
     }
-    assemble_fast_parts(b.size, colour, parts, stop_atomic)
+    Ok(parts)
 }
 
 fn run_stripes(
@@ -565,7 +655,7 @@ fn encode_default_stripe(
     is_last: bool,
     rgb: bool,
     not_opaque: &AtomicBool,
-) -> Result<Option<StripeOut>, ()> {
+) -> StripeResult {
     let mut tls = take_default_stripe_scratch();
     let Some(state) = tls.0.as_mut() else {
         return Err(());
@@ -688,7 +778,7 @@ fn encode_fast_stripe(
     rgb: bool,
     not_opaque: &AtomicBool,
     stop_atomic: Option<&AtomicBool>,
-) -> Result<Option<StripeOut>, ()> {
+) -> StripeResult {
     encode_fast_stripe_rows(
         b,
         w,
@@ -722,7 +812,7 @@ fn encode_fast_stripe_rows(
     not_opaque: &AtomicBool,
     stop_atomic: Option<&AtomicBool>,
     mut on_row: impl FnMut(usize),
-) -> Result<Option<StripeOut>, ()> {
+) -> StripeResult {
     let tables = fast_huff_tables();
     let mut tls = take_fast_stripe_scratch();
     let Some(state) = tls.0.as_mut() else {
