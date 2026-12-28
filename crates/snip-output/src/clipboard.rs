@@ -29,7 +29,7 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    GHND, GLOBAL_ALLOC_FLAGS, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -1629,6 +1629,16 @@ fn open_clipboard(owner: Option<HWND>) -> Result<Opened, ClipError> {
     }
 }
 
+/// Every block is handed to Rust as a byte slice before its caller writes it.
+/// GHND requests movable, zero-initialized storage. Even an empty slice needs
+/// a non-null data pointer from GlobalLock.
+fn global_layout(len: usize) -> Result<(GLOBAL_ALLOC_FLAGS, usize), WinError> {
+    if len > isize::MAX as usize {
+        return Err(WinError::new("clipboard: block too large", E_INVALIDARG.0));
+    }
+    Ok((GHND, len.max(1)))
+}
+
 /// A movable global memory block freed on drop unless handed to the clipboard via [`put`].
 pub(crate) struct OwnedGlobal(HGLOBAL);
 
@@ -1652,28 +1662,59 @@ impl OwnedGlobal {
     }
 }
 
+/// The lock is held while a slice can refer to this allocation.
+struct LockedGlobal {
+    memory: OwnedGlobal,
+    data: *mut u8,
+    len: usize,
+}
+
+impl LockedGlobal {
+    fn new(len: usize) -> Result<Self, WinError> {
+        let (flags, capacity) = global_layout(len)?;
+        // SAFETY: the movable allocation is freed by its owner until transferred.
+        let memory = OwnedGlobal(
+            unsafe { GlobalAlloc(flags, capacity) }.map_err(|e| win("GlobalAlloc", &e))?,
+        );
+        // SAFETY: `memory` was just allocated and is not locked.
+        let data = unsafe { GlobalLock(memory.0) }.cast::<u8>();
+        if data.is_null() {
+            return Err(win("GlobalLock", &windows::core::Error::from_thread()));
+        }
+        Ok(Self { memory, data, len })
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: the lock covers the slice's lifetime. The allocation holds
+        // at least `len` initialized bytes. Only this value refers to them.
+        unsafe { std::slice::from_raw_parts_mut(self.data, self.len) }
+    }
+
+    fn unlock(self) -> OwnedGlobal {
+        let raw = self.memory.0;
+        std::mem::forget(self);
+        // SAFETY: matches the lock in `new`. It reports a "failure" with no error code when
+        // the lock count reaches zero, which is the expected case.
+        let _ = unsafe { GlobalUnlock(raw) };
+        OwnedGlobal(raw)
+    }
+}
+
+impl Drop for LockedGlobal {
+    fn drop(&mut self) {
+        // SAFETY: matches the lock in `new`. Then `memory` frees the block.
+        let _ = unsafe { GlobalUnlock(self.memory.0) };
+    }
+}
+
 /// Movable global memory of `len` bytes, filled by `fill`, as SetClipboardData wants it.
 pub(crate) fn global_with(
     len: usize,
     fill: impl FnOnce(&mut [u8]),
 ) -> Result<OwnedGlobal, WinError> {
-    // SAFETY: plain allocation; freed on drop unless `put` hands it to the clipboard.
-    let memory = OwnedGlobal(
-        unsafe { GlobalAlloc(GMEM_MOVEABLE, len.max(1)) }.map_err(|e| win("GlobalAlloc", &e))?,
-    );
-    // SAFETY: `memory` was just allocated and is not locked.
-    let data = unsafe { GlobalLock(memory.0) }.cast::<u8>();
-    if data.is_null() {
-        let e = windows::core::Error::from_thread();
-        return Err(win("GlobalLock", &e));
-    }
-    // SAFETY: the locked block holds at least `len` bytes and only this slice refers to it
-    // until it is unlocked below.
-    fill(unsafe { std::slice::from_raw_parts_mut(data, len) });
-    // SAFETY: matches the lock above. It reports a "failure" with no error code when the
-    // lock count reaches zero, which is the expected case, so the result is ignored.
-    let _ = unsafe { GlobalUnlock(memory.0) };
-    Ok(memory)
+    let mut memory = LockedGlobal::new(len)?;
+    fill(memory.bytes());
+    Ok(memory.unlock())
 }
 
 /// SetClipboardData with `memory`; frees it if the clipboard did not take it.
@@ -1784,37 +1825,22 @@ fn dibv5_len(size: Size) -> Option<usize> {
 /// A picture's CF_DIBV5 in the movable memory the clipboard takes, made before the clipboard
 /// is opened. [`DibBlock::new`] writes the header and leaves the pixel rows to the caller, on
 /// any thread; [`copy_dib_then`] places it.
-pub struct DibBlock {
-    /// Locked until the block goes to the clipboard ([`DibBlock::into_global`]).
-    memory: OwnedGlobal,
-    data: *mut u8,
-    len: usize,
-}
+pub struct DibBlock(LockedGlobal);
 
 // SAFETY: the block is plain memory this value alone refers to; a lock count is not tied to
 // a thread.
 unsafe impl Send for DibBlock {}
 
 impl DibBlock {
-    /// A block for a picture of `size`, its header written, its pixel rows not yet
-    /// ([`DibBlock::pixels_mut`]).
+    /// A block for a picture of `size`, its header written, its pixel rows zeroed
+    /// for the caller to fill ([`DibBlock::pixels_mut`]).
     pub fn new(size: Size) -> Result<DibBlock, ClipError> {
         if size.w == 0 || size.h == 0 {
             return Err(WinError::new("copy_image: empty bitmap", E_INVALIDARG.0).into());
         }
         let len = dibv5_len(size)
             .ok_or_else(|| WinError::new("copy_image: bitmap too large", E_INVALIDARG.0))?;
-        // SAFETY: plain allocation; freed on drop unless `put` hands it to the clipboard.
-        let memory = OwnedGlobal(
-            unsafe { GlobalAlloc(GMEM_MOVEABLE, len) }.map_err(|e| win("GlobalAlloc", &e))?,
-        );
-        // SAFETY: `memory` was just allocated and is not locked.
-        let data = unsafe { GlobalLock(memory.0) }.cast::<u8>();
-        if data.is_null() {
-            let e = windows::core::Error::from_thread();
-            return Err(win("GlobalLock", &e).into());
-        }
-        let mut block = DibBlock { memory, data, len };
+        let mut block = DibBlock(LockedGlobal::new(len)?);
         write_dibv5_header(size, block.bytes());
         Ok(block)
     }
@@ -1839,26 +1865,12 @@ impl DibBlock {
     }
 
     fn bytes(&mut self) -> &mut [u8] {
-        // SAFETY: the block is locked while `self` lives, `len` bytes long, and only this
-        // value refers to it.
-        unsafe { std::slice::from_raw_parts_mut(self.data, self.len) }
+        self.0.bytes()
     }
 
     /// Unlocked, for SetClipboardData.
     fn into_global(self) -> OwnedGlobal {
-        let raw = self.memory.0;
-        std::mem::forget(self);
-        // SAFETY: matches the lock in `new`. It reports a "failure" with no error code when
-        // the lock count reaches zero, which is the expected case.
-        let _ = unsafe { GlobalUnlock(raw) };
-        OwnedGlobal(raw)
-    }
-}
-
-impl Drop for DibBlock {
-    fn drop(&mut self) {
-        // SAFETY: matches the lock in `new`; `memory` then frees the block as it drops.
-        let _ = unsafe { GlobalUnlock(self.memory.0) };
+        self.0.unlock()
     }
 }
 
@@ -3199,6 +3211,39 @@ mod tests {
         let newer = slot.take().unwrap();
         assert!(!newer.stop.load(Ordering::Relaxed));
         assert_eq!(decode_png(&newer.bytes()).as_ref(), Some(&*b));
+    }
+
+    #[test]
+    fn new_global_blocks_have_initialized_bytes_before_any_slice_is_exposed() {
+        use windows::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT};
+
+        // Do not read any memory unless the requested flags guarantee initialization.
+        for len in [0, 1, 257, 2048, 4097, 3840 * 2160 * 4 + V5_HEADER] {
+            let (flags, capacity) = global_layout(len).unwrap();
+            assert!(flags.contains(GMEM_MOVEABLE | GMEM_ZEROINIT));
+            assert_eq!(capacity, len.max(1));
+        }
+        assert!(global_layout(isize::MAX as usize + 1).is_err());
+        for len in [0, 1, 257, 2048, 4097] {
+            let _memory = global_with(len, |bytes| {
+                assert_eq!(bytes.len(), len);
+                assert!(bytes.iter().all(|b| *b == 0));
+            })
+            .unwrap();
+        }
+        let mut block = DibBlock::new(Size { w: 17, h: 11 }).unwrap();
+        let pixels = block.pixels_mut();
+        assert_eq!(pixels.len(), 17 * 11 * 4);
+        assert!(pixels.iter().all(|b| *b == 0));
+        pixels[0] = 37;
+        let memory = block.into_global();
+        // SAFETY: this test owns the block. It never gives it to Windows.
+        let data = unsafe { GlobalLock(memory.raw()) }.cast::<u8>();
+        assert!(!data.is_null());
+        // SAFETY: the header and the full pixel array are initialized and locked.
+        assert_eq!(unsafe { *data.add(V5_HEADER) }, 37);
+        // SAFETY: matches the test's lock above.
+        let _ = unsafe { GlobalUnlock(memory.raw()) };
     }
 
     /// A block whose rows were written straight (bottom-up, as a read back writes them) is
