@@ -555,7 +555,17 @@ pub fn run(launch: Launch, args: &[String], main_started: Instant) -> u8 {
     };
     let renderer = match GraphicsDevice::new()
         .map_err(|e| e.to_string())
-        .and_then(|g| Renderer::with_device(g.device()).map_err(|e| e.to_string()))
+        .and_then(|g| {
+            if matches!(launch, Launch::Clip(_)) {
+                // Start the player's device while the renderer and window are
+                // being made. The clip worker takes it or retries as usual if
+                // either the thread or the device could not start.
+                let _ = std::thread::Builder::new()
+                    .name("facet-clip-device".into())
+                    .spawn(media_device);
+            }
+            Renderer::with_device(g.device()).map_err(|e| e.to_string())
+        })
     {
         Ok(r) => r,
         Err(e) => {
