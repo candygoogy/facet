@@ -983,6 +983,9 @@ unsafe fn read_pixels(
     }
 }
 
+/// Keep small pictures and all metadata reads off the helper pool.
+const PARALLEL_ZERO_BYTES: usize = 16 * 1024 * 1024;
+
 /// Fallibly allocates a zero-filled `Vec<u8>` of `len` bytes without aborting on OOM.
 #[allow(
     clippy::slow_vector_initialization,
@@ -991,6 +994,33 @@ unsafe fn read_pixels(
 fn try_zeroed_vec(len: usize) -> Option<Vec<u8>> {
     let mut buf = Vec::new();
     buf.try_reserve_exact(len).ok()?;
+    if len >= PARALLEL_ZERO_BYTES {
+        // First touches of a large output picture are expensive on one
+        // thread. Keep metadata reads and small pictures on their caller.
+        let chunk = len / 12;
+        let work = std::sync::Mutex::new(buf.spare_capacity_mut()[..len].chunks_mut(chunk));
+        let done = snip_win::split_background(len.div_ceil(chunk), &|_| {
+            // Release the lock before touching any pages.
+            let part = work
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .next();
+            if let Some(part) = part {
+                part.fill(std::mem::MaybeUninit::new(0));
+            }
+        });
+        if done
+            && work
+                .into_inner()
+                .is_ok_and(|remaining| remaining.len() == 0)
+        {
+            // SAFETY: the work covered exactly len bytes of reserved storage.
+            // Every disjoint chunk was taken and its task finished without a
+            // panic, so all of those bytes now contain zero.
+            unsafe { buf.set_len(len) };
+            return Some(buf);
+        }
+    }
     buf.resize(len, 0);
     Some(buf)
 }
@@ -1722,6 +1752,19 @@ mod tests {
         let verbatim = PathBuf::from(format!(r"\\?\{}", real.display()));
         assert_eq!(open_picture(&verbatim).unwrap(), asymmetric_3x2());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_pixel_buffers_are_zero_including_the_last_partial_chunk() {
+        for len in [
+            MAX_METADATA_BYTES,
+            PARALLEL_ZERO_BYTES,
+            PARALLEL_ZERO_BYTES + 71,
+        ] {
+            let b = try_zeroed_vec(len).unwrap();
+            assert_eq!(b.len(), len);
+            assert!(b.iter().all(|v| *v == 0));
+        }
     }
 
     #[test]
