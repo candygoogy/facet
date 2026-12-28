@@ -654,7 +654,11 @@ impl LumaReadback {
                 let size = bounds.size();
                 let len = (size.w as usize).saturating_mul(size.h as usize);
                 let stopped = || stop.load(Ordering::Acquire);
-                if out.len() != len {
+                if out.capacity() == 0 {
+                    // A fresh grid can request zeroed storage directly. A cleared grid
+                    // still owns its buffer, even when a gap must start out black.
+                    out = vec![0; len];
+                } else if out.len() != len {
                     out.resize(len, 0);
                 }
                 if parts.is_empty() {

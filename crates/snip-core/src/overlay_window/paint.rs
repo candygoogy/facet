@@ -129,6 +129,18 @@ impl State {
         mut pick: impl FnMut(&mut Window) -> bool,
         mut ready: impl FnMut(&mut Target, bool, bool, bool) -> Go,
     ) -> Result<(), WinError> {
+        self.paint_selected(taker, &mut pick, &mut ready)
+    }
+
+    // Each caller supplies a different pair of callbacks. Share the painter
+    // across them. Each callback runs at most once per monitor, never per mark.
+    #[inline(never)]
+    fn paint_selected(
+        &mut self,
+        taker: Taker,
+        pick: &mut dyn FnMut(&mut Window) -> bool,
+        ready: &mut dyn FnMut(&mut Target, bool, bool, bool) -> Go,
+    ) -> Result<(), WinError> {
         // The paint's start, for the first frame's parts ([`super::FirstParts::prepare_ms`]).
         let mut entered = Some(Instant::now());
         self.refresh_screenshot_pointer()?;

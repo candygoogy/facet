@@ -34,8 +34,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use snip_capture::{
-    CaptureError, FreezeOptions, FreezeTiming, Frozen, Picture, Readback, WarmDuplication,
-    WindowProgress, start_read,
+    CaptureError, FreezeOptions, FreezeTiming, Frozen, Picture, Readback, SparePictures,
+    WarmDuplication, WindowProgress, start_read,
 };
 use snip_draw::Document;
 use snip_geometry::{Bitmap, Layout, Mode, Point, Rect, Region};
@@ -728,7 +728,11 @@ impl SettingsReloader {
                         && !stop.is_some_and(|s| s.load(Ordering::Acquire))
                     {
                         io_retries += 1;
-                        std::thread::sleep(SETTINGS_RETRY_GAP);
+                        if let Some(stop) = stop {
+                            crate::watch::wait_for_retry(stop, SETTINGS_RETRY_GAP);
+                        } else {
+                            std::thread::sleep(SETTINGS_RETRY_GAP);
+                        }
                         continue;
                     }
                     SettingsFound::error(e)
@@ -846,15 +850,17 @@ struct System {
 }
 
 impl System {
-    fn pending(&self, s: &SystemSetting) -> bool {
+    fn pending(&self, id: &str) -> bool {
         self.journal
             .as_ref()
-            .is_some_and(|j| j.pending().iter().any(|id| id == s.id))
+            .is_some_and(|j| j.recorded(id).is_some())
     }
 
     /// Makes `s` hold `data`, recording the old value first.
     fn set(&mut self, s: &SystemSetting, data: &str) {
-        if self.store.read(s.key, s.value).as_deref() == Some(data) && self.pending(s) {
+        // A first change needs the original even if it matches. The
+        // journal will read and verify it, so do not query it here too.
+        if self.pending(s.id) && self.store.read(s.key, s.value).as_deref() == Some(data) {
             return;
         }
         if !self.apply {
@@ -876,7 +882,7 @@ impl System {
 
     /// Puts `s` back as it was before Core changed it.
     fn restore(&mut self, s: &SystemSetting) {
-        if !self.pending(s) {
+        if !self.pending(s.id) {
             return;
         }
         if !self.apply {
@@ -899,11 +905,7 @@ impl System {
     /// gone otherwise, through the journal. Where the switch stands afterwards, or `None`
     /// when nothing was looked at: off with nothing recorded, no system changes, no journal.
     fn screenclip(&mut self, on: bool) -> Option<AlwaysStatus> {
-        let pending = self.journal.as_ref().is_some_and(|j| {
-            let ids = j.pending();
-            screenclip::journal_ids().any(|id| ids.iter().any(|p| p == id))
-        });
-        if !on && !pending {
+        if !on && !screenclip::journal_ids().any(|id| self.pending(id)) {
             return None;
         }
         if !self.apply {
@@ -945,11 +947,7 @@ impl System {
     /// notification while Core is not running. Nothing without system changes or a journal,
     /// or when off with nothing recorded.
     fn notification(&mut self, on: bool) {
-        let pending = self.journal.as_ref().is_some_and(|j| {
-            let ids = j.pending();
-            notification::journal_ids().any(|id| ids.iter().any(|p| p == id))
-        });
-        if !on && !pending {
+        if !on && !notification::journal_ids().any(|id| self.pending(id)) {
             return;
         }
         if !self.apply {
@@ -2670,6 +2668,8 @@ pub struct App {
     /// Preparation while the shortcut's modifiers are held. Even without duplication
     /// (over a game), the raised windows and priorities need the same expiry.
     warm: Warm<Option<WarmDuplication>>,
+    /// Only destinations, never duplication sessions. Released at the idle trim.
+    spare_pictures: Option<SparePictures>,
     /// Fresh non-fullscreen check captured when `on_prefix(true)` warmed Desktop Duplication,
     /// reused inside `capture()` if `S` follows within 100 ms on the same foreground window.
     warm_fs_check: Option<(Instant, isize, FullScreenCheck)>,
@@ -2814,10 +2814,9 @@ impl App {
             settings,
             first_run_done,
             last_tool,
-            wrong,
-            unreadable,
+            mut file,
         } = settings_at_start(&settings_path, ran_before);
-        let settings_unreadable = unreadable.is_some();
+        let settings_unreadable = file.unreadable.is_some();
         let journal_path = data_dir.join("journal.toml");
         // The recording helper is told the folders this run uses (the old snip ones while
         // they cannot move): it never looks for them itself.
@@ -2900,7 +2899,7 @@ impl App {
                 }
             })
         };
-        let (watcher, reread) = match watcher {
+        let (watcher, mut reread) = match watcher {
             Some((watcher, read)) => (Some(watcher), read),
             None => {
                 warn!("settings: the folder cannot be watched; changes need a restart");
@@ -3003,6 +3002,7 @@ impl App {
             #[cfg(test)]
             routing_probe: None,
             warm: Warm::default(),
+            spare_pictures: None,
             warm_fs_check: None,
             idle_trim: IdleTrim::default(),
             prefix_warm: PrefixWarm::default(),
@@ -3049,10 +3049,11 @@ impl App {
         app.sync_tray();
         // Pick up writes between settings_at_start and watch registration. Keep the
         // first reading on error, just as when the watch could not be started.
-        if let Some(text) = reread
-            && let Ok(read) = snip_settings::read(&text)
-        {
-            app.apply_reading(read, text);
+        if let Some(text) = file.take_unchanged(&mut reread) {
+            // These values are already in use and observed by the writer.
+            app.settings_text = text;
+        } else if let Some((read, text)) = file.after_watch(reread) {
+            app.keep_reading(read, text);
         }
         let t = Instant::now();
         app.prepare_transients();
@@ -3087,8 +3088,8 @@ impl App {
             Err(e) => warn!("display notices: cannot register ({e})"),
         }
         // After the lock state is known: on the lock screen these wait too.
-        app.tell_wrong(&wrong);
-        match unreadable {
+        app.tell_wrong(&file.wrong);
+        match file.unreadable {
             Some(Unreadable::Broken) => app.tell_unreadable(),
             // Tried again for a second before the user hears of it.
             Some(Unreadable::Refused) => app.reload_settings(),
@@ -3241,6 +3242,13 @@ impl App {
             let layout = snip_win::monitors().ok()?;
             let device = overlay.as_mut()?.device().ok()?;
             let mut warm = WarmDuplication::make(&device, &layout);
+            // A previous overlay can still be fading. Preparation only takes
+            // ownership of matching textures. The freeze overwrites them later.
+            if !warm.is_empty()
+                && let Some(spare) = self.spare_pictures.take()
+            {
+                warm = spare.attach(Some(warm));
+            }
             // The textures their frames go into, too: the first frame need not wait for a new
             // texture's first use on the graphics card.
             let pictures = warm.make_pictures(&layout);
@@ -3425,15 +3433,9 @@ impl App {
     /// The warm-up timer fired: drops the sessions if they are old enough.
     fn on_warm_timer(&mut self) {
         match self.warm.on_tick(Instant::now()) {
-            Some(kept) => {
-                self.stop_warm_timer();
+            Some((sessions, kept)) => {
                 self.warm_fs_check = None;
-                self.release_prefix();
-                info!(
-                    reason = ?DropReason::Expired,
-                    kept_ms = snip_capture::ms(kept),
-                    "warm-up: prefix released"
-                );
+                self.finish_prefix(sessions, kept, DropReason::Expired);
             }
             None if self.warm.deadline().is_none() => self.stop_warm_timer(),
             // Fired early: it fires again.
@@ -3457,18 +3459,42 @@ impl App {
         }
     }
 
-    /// Drops all preparation for a capture that didn't follow.
+    /// Keep at most one capture's destinations and only while they can
+    /// be released by the usual idle timer.
+    fn keep_pictures(&mut self, pictures: Option<SparePictures>) {
+        if pictures.is_some() && self.editors.is_empty() && !self.recorder.active() {
+            self.spare_pictures = pictures;
+            self.idle_trim.mark_used();
+        }
+    }
+
+    /// Drops the sessions for a capture that didn't follow.
     fn drop_warm(&mut self, reason: DropReason) {
         self.warm_fs_check = None;
-        if let Some(kept) = self.warm.drop_all(Instant::now()) {
-            self.stop_warm_timer();
-            self.release_prefix();
-            info!(
-                ?reason,
-                kept_ms = snip_capture::ms(kept),
-                "warm-up: prefix released"
-            );
+        if reason == DropReason::Changed {
+            self.spare_pictures = None;
         }
+        if let Some((sessions, kept)) = self.warm.release(Instant::now()) {
+            self.finish_prefix(sessions, kept, reason);
+        }
+    }
+
+    fn finish_prefix(
+        &mut self,
+        sessions: Option<WarmDuplication>,
+        kept: Duration,
+        reason: DropReason,
+    ) {
+        if let Some(sessions) = sessions.filter(|_| reason != DropReason::Changed) {
+            self.keep_pictures(sessions.into_pictures());
+        }
+        self.stop_warm_timer();
+        self.release_prefix();
+        info!(
+            ?reason,
+            kept_ms = snip_capture::ms(kept),
+            "warm-up: prefix released"
+        );
     }
 
     fn stop_warm_timer(&self) {
@@ -4466,6 +4492,7 @@ impl App {
         // By now any click queued for the old card has had a chance to run.
         self.forget_finished_capture();
         self.kept.trim_idle();
+        self.spare_pictures = None;
         snip_capture::trim_idle();
         if let Some(overlay) = self.overlay.as_ref() {
             overlay.trim_idle();
@@ -4511,6 +4538,7 @@ impl App {
         }
         self.mailbox.watch.working(Work::DEVICE);
         self.device_generation = generation;
+        self.spare_pictures = None;
         info!(generation, "graphics device made again: the windows follow");
         // The staging textures and the clean worker's WinRT wrapper can
         // each keep the old device alive without another capture.
@@ -4639,6 +4667,7 @@ impl App {
         };
         let window = Editor::open_while(picture, file, options, still_waiting)?;
         self.editors.push(window);
+        self.spare_pictures = None;
         // An open editor keeps the idle trim away; it reads nothing back through them. Those
         // of later captures stay: the next one is faster with them.
         snip_capture::release_kept_staging();
@@ -5166,7 +5195,10 @@ impl App {
         self.sync_display_hold();
         match started {
             // A recording keeps the idle trim away; it reads nothing back through them.
-            Ok(()) => snip_capture::release_kept_staging(),
+            Ok(()) => {
+                self.spare_pictures = None;
+                snip_capture::release_kept_staging();
+            }
             Err(RecordRefusal::AlreadyRunning) => self.say_already_running(),
             Err(RecordRefusal::NoFolder) => self.show_endings(vec![Ending::Message {
                 title: crate::record_flow::STOPPED_TITLE,
@@ -5961,6 +5993,12 @@ impl App {
         } else {
             0
         };
+        // The last fade has ended above. Even a capture without a keyboard
+        // prefix can use the previous frame's storage now, never its pixels.
+        let warm = match self.spare_pictures.take() {
+            Some(spare) => Some(spare.attach(warm)),
+            None => warm,
+        };
         let mut frozen = match freeze_now(overlay, &mut self.freeze, warm, freeze_options) {
             Ok(f) => f,
             Err(e) => {
@@ -6018,10 +6056,10 @@ impl App {
                 warm_sessions,
                 "capture: PrtScn; the whole screen at once"
             );
-            // Nothing shows before the read-back, so the pointer-free pictures are waited
-            // for here, for the log; the worker has been fetching them since the freeze.
+            // Nothing shows before readback. Finish only the pixels needed for
+            // this screenshot before logging the final capture method.
             let waited = Instant::now();
-            if !frozen.settle().is_empty() {
+            if !frozen.settle_for_output(region).is_empty() {
                 info!(
                     clean_wait_ms = ms_since(waited),
                     "capture: waited for the pointer-free picture"
@@ -6246,7 +6284,7 @@ impl App {
                 | OverlayResult::TextCopied { .. }
         );
         match result {
-            OverlayResult::Cancelled => {}
+            OverlayResult::Cancelled => self.keep_pictures(source.frozen.into_pictures()),
             OverlayResult::Record(selection) => {
                 // Before the recording's job is made from the settings.
                 if let Some(sound) = record_sound {
@@ -6308,9 +6346,11 @@ impl App {
             }
             OverlayResult::ColorCopied { colour, at } => {
                 self.copy_value(colour.value(), at, ToastSays::ColourCopied(colour));
+                self.keep_pictures(source.frozen.into_pictures());
             }
             OverlayResult::TextCopied { text, at } => {
                 self.copy_value(text, at, ToastSays::TextCopied);
+                self.keep_pictures(source.frozen.into_pictures());
             }
         }
         // A result without a clipboard reply (for example a pin) is delivered now.
@@ -6579,11 +6619,10 @@ impl App {
         // Taken first: a return below must not leave them set for the next capture.
         let pin = self.pin_delivery.take();
         let instant = std::mem::take(&mut self.instant_delivery);
-        // Confirmed before a pointer-free picture came in (a quick Enter in Full screen
-        // mode, a fast drag): Snipping Tool never has the pointer in a capture, so the
-        // read-back waits for it, no longer than the freeze would have.
+        // A fast confirmation can beat the worker. Wait only where the
+        // pointer-free pixels can still change this screenshot.
         if frozen.clean_pending() {
-            let settled = frozen.settle();
+            let settled = frozen.settle_for_output(region_bounds(&region));
             for (index, note) in frozen.notes().iter().enumerate() {
                 let clean = note.clean();
                 if settled.contains(&note.monitor) {
@@ -6654,7 +6693,13 @@ impl App {
                 }
             }
         };
-        drop(frozen);
+        // The GPU copies above precede any subsequent freeze on this
+        // device. A pin owns its own display lifetime, so leave it out.
+        if pin.is_none() {
+            self.keep_pictures(frozen.into_pictures());
+        } else {
+            drop(frozen);
+        }
         // A plain selection on its way to the clipboard: the clipboard's block is written
         // straight from the read back, ahead of the picture. A freeform's block is cut to its
         // shape there as its picture is (transparent outside), so the clipboard gets the bytes
@@ -7907,14 +7952,14 @@ impl App {
         // show is the suspected cause of a pin's rare 9.4 ms more (so the closing overlay
         // lets clicks through only after the pin is made, [`Overlay::hand_back_now`]).
         let pointer = snip_win::cursor_state().map(|c| c.handle);
-        // As for a copy: never the pointer in the picture.
+        // The pin and its saved picture need the same final pixels.
+        let bounds = region_bounds(&region);
         if frozen.clean_pending() {
-            frozen.settle();
+            frozen.settle_for_output(bounds);
         }
         let pinned = match self.overlay.as_ref() {
             Some(overlay) => {
                 let renderer = overlay.renderer();
-                let bounds = region_bounds(&region);
                 let mut images = Vec::new();
                 let mut failed = None;
                 for m in frozen.layout().monitors() {
@@ -8751,7 +8796,21 @@ impl App {
                         self.read_settings_off_thread(Event::SettingsLoaded);
                 }
             }
-            SettingsFound::Good(new, text) => self.apply_reading(*new, text),
+            SettingsFound::Good(new, text) => {
+                self.apply_reading(*new, text);
+                // Leave a fresh look for outstanding changes or failed
+                // shortcuts. A local write also changes the generation.
+                if self.deferred.is_none()
+                    && self.applied.failed_shortcuts.is_empty()
+                    && self.wrong_told.is_empty()
+                    && !self.not_saved_told
+                    && let Some(watcher) = &self.watcher
+                {
+                    watcher
+                        .seen
+                        .applied(look.order, look.write_gen, &self.settings_text);
+                }
+            }
             // The broken file was taken away: as with no file from the start.
             SettingsFound::Missing if self.settings_unreadable => {
                 self.apply_reading(SettingsRead::default(), Arc::default());
@@ -8855,13 +8914,19 @@ impl App {
     /// ([`snip_settings::Writer::keeping`]). The first good file after one that could not be
     /// read at the start also brings what waited for it ([`App::apply_now`]).
     fn apply_reading(&mut self, reading: SettingsRead, text: Arc<str>) {
+        self.tell_wrong(&reading.wrong);
+        self.keep_reading(reading, text);
+    }
+
+    /// Apply the values separately from reporting problems. At startup
+    /// the session lock is not yet known, so warnings must wait.
+    fn keep_reading(&mut self, reading: SettingsRead, text: Arc<str>) {
         self.unreadable_told = false;
         self.not_saved_told = self.not_saved_told && self.settings_text == text;
         self.settings_text = text;
         if std::mem::take(&mut self.settings_failing) {
             self.stop_settings_timer();
         }
-        self.tell_wrong(&reading.wrong);
         let chosen = std::mem::take(&mut self.pause_chosen);
         if !self.settings_read && !chosen {
             // Not written back: the file is not known to be readable yet.
@@ -9676,9 +9741,34 @@ struct AtStart {
     first_run_done: bool,
     /// The one the file names, if it does.
     last_tool: Option<ToolName>,
-    /// The keys with a wrong value ([`SettingsRead::wrong`]).
+    file: StartupFile,
+}
+
+/// Keep warnings from the latest usable startup reading until the session
+/// lock is known. A file can be edited between the first read and the watch.
+#[derive(Default)]
+struct StartupFile {
+    /// What we parsed, only if no keys were repaired or written at startup.
+    loaded: Option<String>,
     wrong: Vec<String>,
     unreadable: Option<Unreadable>,
+}
+
+impl StartupFile {
+    /// We still read again after registering the watch. Only identical
+    /// bytes can skip parsing and applying the same settings a second time.
+    fn take_unchanged(&mut self, reread: &mut Option<Arc<str>>) -> Option<Arc<str>> {
+        let loaded = self.loaded.take()?;
+        reread.take_if(|text| text.as_ref() == loaded)
+    }
+
+    fn after_watch(&mut self, reread: Option<Arc<str>>) -> Option<(SettingsRead, Arc<str>)> {
+        let text = reread?;
+        let read = snip_settings::read(&text).ok()?;
+        self.wrong.clone_from(&read.wrong);
+        self.unreadable = None;
+        Some((read, text))
+    }
 }
 
 /// Why the settings file could not be read at the start.
@@ -9702,8 +9792,10 @@ fn unreadable_settings(why: Unreadable) -> AtStart {
         settings,
         first_run_done: true,
         last_tool: None,
-        wrong: Vec::new(),
-        unreadable: Some(why),
+        file: StartupFile {
+            unreadable: Some(why),
+            ..StartupFile::default()
+        },
     }
 }
 
@@ -9748,6 +9840,11 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
     } else {
         snip_settings::first_run(text.as_deref(), ran_before)
     };
+    let loaded = if wrong.is_empty() && matches!(first_run, FirstRun::Done | FirstRun::NotDone) {
+        text
+    } else {
+        None
+    };
     let (settings, first_run_done) = match first_run {
         FirstRun::Done => (settings, true),
         FirstRun::NotDone => {
@@ -9770,8 +9867,11 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
         settings,
         first_run_done,
         last_tool,
-        wrong,
-        unreadable: None,
+        file: StartupFile {
+            loaded,
+            wrong,
+            unreadable: None,
+        },
     }
 }
 
@@ -10198,6 +10298,82 @@ mod tests {
     };
 
     #[test]
+    fn startup_warns_only_about_the_latest_settings_it_could_use() {
+        let good = "[general]\nfirst_run_done = true\n";
+        let wrong = "[general]\nfirst_run_done = true\ntray_icon = 1\n";
+        for initial in [Some(Unreadable::Broken), Some(Unreadable::Refused), None] {
+            for next in [Some(good), Some(wrong), Some("["), None] {
+                let mut file = StartupFile {
+                    loaded: None,
+                    wrong: if initial.is_none() {
+                        vec!["recording.fps".to_owned()]
+                    } else {
+                        Vec::new()
+                    },
+                    unreadable: initial,
+                };
+                let original = file.wrong.clone();
+                let result = file.after_watch(next.map(Arc::from));
+                if next == Some(good) || next == Some(wrong) {
+                    let (read, text) = result.unwrap();
+                    assert_eq!(text.as_ref(), next.unwrap());
+                    assert_eq!(file.unreadable, None);
+                    assert_eq!(file.wrong, read.wrong);
+                    if next == Some(good) {
+                        assert!(file.wrong.is_empty());
+                    } else {
+                        assert_eq!(file.wrong, ["general.tray_icon"]);
+                    }
+                } else {
+                    assert!(result.is_none());
+                    assert_eq!(file.unreadable, initial);
+                    assert_eq!(file.wrong, original);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn startup_only_reuses_identical_settings_that_needed_no_repairs() {
+        let dir = app_test_path("unchanged-settings");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let good =
+            "[general]\nfirst_run_done = true\npaused = true\n[screenshots]\nlast_tool = 'blur'\n";
+        let edited = "[general]\nfirst_run_done = true\npaused = false\n";
+        for (old, next, reuse) in [
+            (good, Some(good), true),
+            (good, Some(edited), false),
+            (good, Some("["), false),
+            (good, None, false),
+            ("[", Some("["), false),
+        ] {
+            std::fs::write(&path, old).unwrap();
+            let mut start = settings_at_start(&path, true);
+            let mut reread = next.map(Arc::from);
+            let same = start.file.take_unchanged(&mut reread);
+            assert_eq!(same.is_some(), reuse);
+            assert!(start.file.loaded.is_none());
+            if reuse {
+                assert!(reread.is_none());
+                assert_eq!(same.as_deref(), Some(good));
+                assert!(start.settings.general.paused);
+                assert_eq!(start.last_tool, Some(ToolName::Blur));
+                assert!(start.baseline.is_some());
+            } else {
+                assert_eq!(reread.as_deref(), next);
+                let result = start.file.after_watch(reread);
+                assert_eq!(result.is_some(), next == Some(edited));
+                if let Some((changed, _)) = result {
+                    assert!(!changed.settings.general.paused);
+                }
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn startup_distinguishes_a_missing_first_run_key_from_false() {
         let dir = app_test_path("first-run-key");
         std::fs::create_dir_all(&dir).unwrap();
@@ -10220,6 +10396,9 @@ mod tests {
                 let done = matches!(expected, FirstRun::Done | FirstRun::ExistingInstall);
                 assert_eq!(start.first_run_done, done, "{file:?}, logs {ran_before}");
                 assert_eq!(start.settings.general.first_run_done, done);
+                let reusable = matches!(expected, FirstRun::Done | FirstRun::NotDone)
+                    && start.file.wrong.is_empty();
+                assert_eq!(start.file.loaded.as_deref(), file.filter(|_| reusable));
                 if matches!(expected, FirstRun::Done | FirstRun::NotDone) {
                     assert_eq!(std::fs::read_to_string(&path).unwrap(), file.unwrap());
                 }
@@ -12561,7 +12740,7 @@ mod tests {
         assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Kill);
         assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Keep);
         let released = next + Duration::from_millis(1500);
-        assert!(prefix.drop_all(released).is_some());
+        assert!(prefix.release(released).is_some());
         assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Set);
         assert!(trim.on_timer(false));
         assert_eq!(trim.on_turn(false), Timer::Keep);
@@ -14278,6 +14457,67 @@ mod tests {
     }
 
     #[test]
+    fn applying_a_switch_reads_the_original_once_and_always_verifies_the_write() {
+        struct Count {
+            values: Values,
+            reads: Rc<Cell<usize>>,
+            keys: Rc<Cell<usize>>,
+        }
+        impl Store for Count {
+            fn read(&self, key: &str, value: &str) -> Option<String> {
+                self.reads.set(self.reads.get() + 1);
+                self.values.read(key, value)
+            }
+            fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
+                self.values.write(key, value, data);
+            }
+            fn has_key(&self, _: &str) -> bool {
+                self.keys.set(self.keys.get() + 1);
+                true
+            }
+        }
+
+        let dir = app_test_path("switch-reads");
+        let file = dir.join("journal.toml");
+        let _ = std::fs::remove_file(&file);
+        let mut values = Values::default();
+        values.write(PRINT_SCREEN.key, PRINT_SCREEN.value, Some("1"));
+        let reads = Rc::new(Cell::new(0));
+        let keys = Rc::new(Cell::new(0));
+        let mut system = System {
+            journal: Some(Journal::open(&file).unwrap()),
+            store: Box::new(Count {
+                values,
+                reads: Rc::clone(&reads),
+                keys: Rc::clone(&keys),
+            }),
+            apply: true,
+            notify_shell: false,
+            exited: true,
+        };
+        system.set(&PRINT_SCREEN, "0");
+        assert_eq!((reads.take(), keys.take()), (2, 0));
+        system.set(&PRINT_SCREEN, "0");
+        assert_eq!((reads.take(), keys.take()), (1, 0));
+        system.set(&STARTUP, "command");
+        assert_eq!((reads.take(), keys.take()), (2, 1));
+        system.restore(&PRINT_SCREEN);
+        system.restore(&STARTUP);
+        assert_eq!(reads.get(), 2);
+        assert!(Journal::open(&file).unwrap().pending().is_empty());
+        assert_eq!(
+            system
+                .store
+                .read(PRINT_SCREEN.key, PRINT_SCREEN.value)
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(system.store.read(STARTUP.key, STARTUP.value), None);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn a_trim_makes_the_next_prefix_warm_even_before_the_quiet_period_ends() {
         let dir = app_test_path("trim-prefix");
         let mut app = headless_app(&dir);
@@ -14858,9 +15098,9 @@ mod tests {
         let original = Arc::new(filled(23, 17, [17, 81, 200, 255]));
         let (release, gate) = mpsc::channel();
         let mut kept = Kept::new(1, Arc::clone(&original), None, true);
-        kept.let_go_with(move |source| {
+        kept.let_go_with(move |source, stop| {
             gate.recv().unwrap();
-            snip_output::encode::encode_png_fast(source, || false)
+            snip_output::encode::encode_png_fast(source, stop)
         });
         let (post, events) = mpsc::channel();
         let worker = SaveWorker::start_with(move |event| post.send(event).unwrap()).unwrap();

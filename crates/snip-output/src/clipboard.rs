@@ -29,7 +29,7 @@ use windows::Win32::System::DataExchange::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Memory::{
-    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+    GHND, GLOBAL_ALLOC_FLAGS, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
 use windows::Win32::System::Ole::{CF_DIB, CF_DIBV5, CF_HDROP, CF_UNICODETEXT, DROPEFFECT_COPY};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -366,7 +366,7 @@ pub fn flush_clipboard() {
         Some(Closing::Starting(done)) => {
             let _ = done.recv();
         }
-        None => {}
+        Some(Closing::Missed) | None => {}
     }
 }
 
@@ -374,39 +374,55 @@ pub fn flush_clipboard() {
 /// in time.
 pub fn flush_clipboard_within(limit: Duration) -> bool {
     let at = Instant::now();
-    close_owner(&OWNER).is_none_or(|closing| {
-        let ended = match closing {
-            Closing::Ready(o) => o.ended,
-            Closing::Starting(done) => done,
-        };
-        ended.recv_timeout(limit.saturating_sub(at.elapsed()))
-            == Err(mpsc::RecvTimeoutError::Disconnected)
-    })
+    close_owner(&OWNER).is_none_or(|closing| closing.within(limit.saturating_sub(at.elapsed())))
 }
 
 enum Closing {
     Ready(Owner),
     /// The starter will close the window behind the copies already in line,
     /// then disconnect this receiver, even if the caller's budget runs out.
+    /// An explicit message means posting the close failed instead.
     Starting(Receiver<()>),
+    /// The owner is still live. The next flush can try again.
+    Missed,
+}
+
+impl Closing {
+    fn within(self, limit: Duration) -> bool {
+        let ended = match self {
+            Self::Ready(o) => o.ended,
+            Self::Starting(done) => done,
+            Self::Missed => return false,
+        };
+        ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Disconnected)
+    }
 }
 
 /// Has the owner window close, if there is one: Windows sends WM_RENDERALLFORMATS before it
 /// goes. Its thread ends then.
 fn close_owner(service: &Mutex<Service>) -> Option<Closing> {
+    close_owner_with(service, post)
+}
+
+fn close_owner_with(
+    service: &Mutex<Service>,
+    post: impl FnOnce(isize, u32) -> Result<(), WinError>,
+) -> Option<Closing> {
     let mut slot = lock(service);
     if let Service::Starting { close, .. } = &mut *slot {
         let (done, ended) = mpsc::channel();
         close.push(done);
         return Some(Closing::Starting(ended));
     }
+    if let Service::Ready(owner) = &*slot
+        && !owner.request_close(post)
+    {
+        return Some(Closing::Missed);
+    }
     let Service::Ready(owner) = std::mem::take(&mut *slot) else {
         return None;
     };
-    drop(slot);
-    post(owner.hwnd, WM_CLOSE)
-        .is_ok()
-        .then_some(Closing::Ready(owner))
+    Some(Closing::Ready(owner))
 }
 
 /// The picture on the clipboard as a premultiplied bitmap, for tests.
@@ -725,7 +741,7 @@ pub struct PictureReceiver(Arc<(Mutex<LaterState>, Condvar)>);
 impl PictureReceiver {
     /// Waits up to `timeout` for the picture, returning immediately on delivery, sender drop,
     /// or cancellation.
-    fn recv_timeout(&self, timeout: Duration) -> Option<Arc<Bitmap>> {
+    fn recv_timeout(self, timeout: Duration) -> Option<Arc<Bitmap>> {
         let deadline = Instant::now() + timeout;
         let mut s = lock(&self.0.0);
         while s.bitmap.is_none() && !s.closed && !s.cancelled {
@@ -745,7 +761,15 @@ impl PictureReceiver {
                 break;
             }
         }
-        if s.cancelled { None } else { s.bitmap.take() }
+        // This was the only reader. PendingPng can keep its cancellation
+        // handle for the life of the clipboard. Reject a late picture while
+        // still holding the same lock as the sender.
+        if s.cancelled || s.bitmap.is_none() {
+            s.cancelled = true;
+            None
+        } else {
+            s.bitmap.take()
+        }
     }
 
     /// True once the sender has delivered a picture or been dropped.
@@ -837,9 +861,31 @@ struct Owner {
     /// The owner window, as a number so it can cross threads.
     hwnd: isize,
     requests: Sender<Request>,
+    /// True between a successful wake and the end of its drain.
+    awake: Arc<Mutex<bool>>,
     thread: JoinHandle<()>,
     /// Disconnected once the thread has ended; nothing is sent.
     ended: Receiver<()>,
+}
+
+struct Inbox {
+    requests: Receiver<Request>,
+    awake: Arc<Mutex<bool>>,
+}
+
+impl Inbox {
+    /// The last empty check and clearing the wake are one step with respect to senders.
+    /// Release the lock before serving a request, which can itself queue another copy.
+    fn try_iter(&self) -> impl Iterator<Item = Request> + '_ {
+        std::iter::from_fn(|| {
+            let mut awake = lock(&self.awake);
+            let request = self.requests.try_recv().ok();
+            if request.is_none() {
+                *awake = false;
+            }
+            request
+        })
+    }
 }
 
 /// Windows may take time to create the owner window. The lock protects only
@@ -1133,7 +1179,15 @@ fn hand_over(content: Content, ticket: ClipTicket, answer: Reply, claimed: Arc<A
 }
 
 /// Transfer a request. True makes this caller responsible for starting the owner.
-fn enqueue(service: &Mutex<Service>, mut request: Request) -> bool {
+fn enqueue(service: &Mutex<Service>, request: Request) -> bool {
+    enqueue_with(service, request, post)
+}
+
+fn enqueue_with(
+    service: &Mutex<Service>,
+    mut request: Request,
+    post: impl FnOnce(isize, u32) -> Result<(), WinError>,
+) -> bool {
     let mut slot = lock(service);
     request.started_owner = slot.begin();
     match &mut *slot {
@@ -1143,15 +1197,10 @@ fn enqueue(service: &Mutex<Service>, mut request: Request) -> bool {
             start
         }
         Service::Ready(running) => {
-            let sent = running.requests.send(request);
-            if sent.is_ok() {
-                let _ = post(running.hwnd, WM_SNIP_REQUEST);
-            }
+            let failed = running.submit([request], post);
             drop(slot);
-            if let Err(mpsc::SendError(r)) = sent {
-                r.answer.give(Err(
-                    WinError::new("clipboard: owner thread gone", E_FAIL.0).into()
-                ));
+            for (r, error) in failed {
+                r.answer.give(Err(error.into()));
             }
             false
         }
@@ -1180,41 +1229,77 @@ fn started(
             return;
         }
     };
-    let mut failed = Vec::new();
-    if !requests.is_empty() {
-        for request in requests {
-            if let Err(mpsc::SendError(r)) = running.requests.send(request) {
-                failed.push(r);
-            }
-        }
-        let _ = post(running.hwnd, WM_SNIP_REQUEST);
-    }
-    if close.is_empty() {
+    let failed = if requests.is_empty() {
+        Vec::new()
+    } else {
+        running.submit(requests, &post)
+    };
+    if close.is_empty() || !running.request_close(post) {
         *slot = Service::Ready(running);
         drop(slot);
+        for done in &close {
+            let _ = done.send(());
+        }
     } else {
         drop(slot);
-        if post(running.hwnd, WM_CLOSE).is_ok() {
-            let _ = running.thread.join();
-        }
+        let _ = running.thread.join();
     }
-    // Dropped requests answer failure. Callbacks can queue another request.
-    drop(failed);
+    // Callbacks can queue another request.
+    for (r, error) in failed {
+        r.answer.give(Err(error.into()));
+    }
 }
 
 impl Owner {
+    /// Keep ownership under the service lock until a close is actually queued.
+    fn request_close(&self, post: impl FnOnce(isize, u32) -> Result<(), WinError>) -> bool {
+        if !self.thread.is_finished()
+            && let Err(error) = post(self.hwnd, WM_CLOSE)
+        {
+            tracing::warn!("clipboard: could not close the owner: {error}");
+            return false;
+        }
+        true
+    }
+
+    /// Post before enqueuing, under the same lock as the receiver's empty check.
+    /// A failed post must never leave a request for a later wake to carry out.
+    fn submit(
+        &self,
+        requests: impl IntoIterator<Item = Request>,
+        post: impl FnOnce(isize, u32) -> Result<(), WinError>,
+    ) -> Vec<(Request, WinError)> {
+        let mut awake = lock(&self.awake);
+        if !*awake {
+            if let Err(error) = post(self.hwnd, WM_SNIP_REQUEST) {
+                return requests.into_iter().map(|r| (r, error)).collect();
+            }
+            *awake = true;
+        }
+        let mut failed = Vec::new();
+        for request in requests {
+            if let Err(mpsc::SendError(r)) = self.requests.send(request) {
+                failed.push((r, WinError::new("clipboard: owner thread gone", E_FAIL.0)));
+            }
+        }
+        failed
+    }
+
     fn start() -> Result<Owner, WinError> {
         Self::start_with(ANSWER_TIMEOUT, owner_thread)
     }
 
     fn start_with(
         timeout: Duration,
-        run: impl FnOnce(&mpsc::SyncSender<Result<isize, WinError>>, &Receiver<Request>)
-        + Send
-        + 'static,
+        run: impl FnOnce(&mpsc::SyncSender<Result<isize, WinError>>, &Inbox) + Send + 'static,
     ) -> Result<Owner, WinError> {
         let began = Instant::now();
-        let (requests, inbox) = mpsc::channel::<Request>();
+        let (requests, incoming) = mpsc::channel();
+        let awake = Arc::new(Mutex::new(false));
+        let inbox = Inbox {
+            requests: incoming,
+            awake: Arc::clone(&awake),
+        };
         // Rendezvous: the window joins its message loop only when the starter has
         // actually taken its address. No orphan owner if the deadline wins.
         let (ready, started) = mpsc::sync_channel::<Result<isize, WinError>>(0);
@@ -1239,6 +1324,7 @@ impl Owner {
         Ok(Owner {
             hwnd,
             requests,
+            awake,
             thread,
             ended,
         })
@@ -1247,7 +1333,7 @@ impl Owner {
 
 /// The owner thread: makes the window, reports it on `ready`, then serves `inbox` and the
 /// window's messages until the window is destroyed.
-fn owner_thread(ready: &mpsc::SyncSender<Result<isize, WinError>>, inbox: &Receiver<Request>) {
+fn owner_thread(ready: &mpsc::SyncSender<Result<isize, WinError>>, inbox: &Inbox) {
     let hwnd = match create_owner_window() {
         Ok(h) => h,
         Err(e) => {
@@ -1265,7 +1351,7 @@ fn owner_thread(ready: &mpsc::SyncSender<Result<isize, WinError>>, inbox: &Recei
     // SAFETY: `msg` is valid for each call; the loop ends on WM_QUIT (0) or an error (-1).
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         if msg.message == WM_SNIP_REQUEST && msg.hwnd == hwnd {
-            while let Ok(request) = inbox.try_recv() {
+            for request in inbox.try_iter() {
                 request.serve(|content, ticket, steps| place(hwnd, content, ticket, steps));
             }
             continue;
@@ -1551,6 +1637,16 @@ fn open_clipboard(owner: Option<HWND>) -> Result<Opened, ClipError> {
     }
 }
 
+/// Every block is handed to Rust as a byte slice before its caller writes it.
+/// GHND requests movable, zero-initialized storage. Even an empty slice needs
+/// a non-null data pointer from GlobalLock.
+fn global_layout(len: usize) -> Result<(GLOBAL_ALLOC_FLAGS, usize), WinError> {
+    if len > isize::MAX as usize {
+        return Err(WinError::new("clipboard: block too large", E_INVALIDARG.0));
+    }
+    Ok((GHND, len.max(1)))
+}
+
 /// A movable global memory block freed on drop unless handed to the clipboard via [`put`].
 pub(crate) struct OwnedGlobal(HGLOBAL);
 
@@ -1574,28 +1670,59 @@ impl OwnedGlobal {
     }
 }
 
+/// The lock is held while a slice can refer to this allocation.
+struct LockedGlobal {
+    memory: OwnedGlobal,
+    data: *mut u8,
+    len: usize,
+}
+
+impl LockedGlobal {
+    fn new(len: usize) -> Result<Self, WinError> {
+        let (flags, capacity) = global_layout(len)?;
+        // SAFETY: the movable allocation is freed by its owner until transferred.
+        let memory = OwnedGlobal(
+            unsafe { GlobalAlloc(flags, capacity) }.map_err(|e| win("GlobalAlloc", &e))?,
+        );
+        // SAFETY: `memory` was just allocated and is not locked.
+        let data = unsafe { GlobalLock(memory.0) }.cast::<u8>();
+        if data.is_null() {
+            return Err(win("GlobalLock", &windows::core::Error::from_thread()));
+        }
+        Ok(Self { memory, data, len })
+    }
+
+    fn bytes(&mut self) -> &mut [u8] {
+        // SAFETY: the lock covers the slice's lifetime. The allocation holds
+        // at least `len` initialized bytes. Only this value refers to them.
+        unsafe { std::slice::from_raw_parts_mut(self.data, self.len) }
+    }
+
+    fn unlock(self) -> OwnedGlobal {
+        let raw = self.memory.0;
+        std::mem::forget(self);
+        // SAFETY: matches the lock in `new`. It reports a "failure" with no error code when
+        // the lock count reaches zero, which is the expected case.
+        let _ = unsafe { GlobalUnlock(raw) };
+        OwnedGlobal(raw)
+    }
+}
+
+impl Drop for LockedGlobal {
+    fn drop(&mut self) {
+        // SAFETY: matches the lock in `new`. Then `memory` frees the block.
+        let _ = unsafe { GlobalUnlock(self.memory.0) };
+    }
+}
+
 /// Movable global memory of `len` bytes, filled by `fill`, as SetClipboardData wants it.
 pub(crate) fn global_with(
     len: usize,
     fill: impl FnOnce(&mut [u8]),
 ) -> Result<OwnedGlobal, WinError> {
-    // SAFETY: plain allocation; freed on drop unless `put` hands it to the clipboard.
-    let memory = OwnedGlobal(
-        unsafe { GlobalAlloc(GMEM_MOVEABLE, len.max(1)) }.map_err(|e| win("GlobalAlloc", &e))?,
-    );
-    // SAFETY: `memory` was just allocated and is not locked.
-    let data = unsafe { GlobalLock(memory.0) }.cast::<u8>();
-    if data.is_null() {
-        let e = windows::core::Error::from_thread();
-        return Err(win("GlobalLock", &e));
-    }
-    // SAFETY: the locked block holds at least `len` bytes and only this slice refers to it
-    // until it is unlocked below.
-    fill(unsafe { std::slice::from_raw_parts_mut(data, len) });
-    // SAFETY: matches the lock above. It reports a "failure" with no error code when the
-    // lock count reaches zero, which is the expected case, so the result is ignored.
-    let _ = unsafe { GlobalUnlock(memory.0) };
-    Ok(memory)
+    let mut memory = LockedGlobal::new(len)?;
+    fill(memory.bytes());
+    Ok(memory.unlock())
 }
 
 /// SetClipboardData with `memory`; frees it if the clipboard did not take it.
@@ -1706,37 +1833,22 @@ fn dibv5_len(size: Size) -> Option<usize> {
 /// A picture's CF_DIBV5 in the movable memory the clipboard takes, made before the clipboard
 /// is opened. [`DibBlock::new`] writes the header and leaves the pixel rows to the caller, on
 /// any thread; [`copy_dib_then`] places it.
-pub struct DibBlock {
-    /// Locked until the block goes to the clipboard ([`DibBlock::into_global`]).
-    memory: OwnedGlobal,
-    data: *mut u8,
-    len: usize,
-}
+pub struct DibBlock(LockedGlobal);
 
 // SAFETY: the block is plain memory this value alone refers to; a lock count is not tied to
 // a thread.
 unsafe impl Send for DibBlock {}
 
 impl DibBlock {
-    /// A block for a picture of `size`, its header written, its pixel rows not yet
-    /// ([`DibBlock::pixels_mut`]).
+    /// A block for a picture of `size`, its header written, its pixel rows zeroed
+    /// for the caller to fill ([`DibBlock::pixels_mut`]).
     pub fn new(size: Size) -> Result<DibBlock, ClipError> {
         if size.w == 0 || size.h == 0 {
             return Err(WinError::new("copy_image: empty bitmap", E_INVALIDARG.0).into());
         }
         let len = dibv5_len(size)
             .ok_or_else(|| WinError::new("copy_image: bitmap too large", E_INVALIDARG.0))?;
-        // SAFETY: plain allocation; freed on drop unless `put` hands it to the clipboard.
-        let memory = OwnedGlobal(
-            unsafe { GlobalAlloc(GMEM_MOVEABLE, len) }.map_err(|e| win("GlobalAlloc", &e))?,
-        );
-        // SAFETY: `memory` was just allocated and is not locked.
-        let data = unsafe { GlobalLock(memory.0) }.cast::<u8>();
-        if data.is_null() {
-            let e = windows::core::Error::from_thread();
-            return Err(win("GlobalLock", &e).into());
-        }
-        let mut block = DibBlock { memory, data, len };
+        let mut block = DibBlock(LockedGlobal::new(len)?);
         write_dibv5_header(size, block.bytes());
         Ok(block)
     }
@@ -1761,26 +1873,12 @@ impl DibBlock {
     }
 
     fn bytes(&mut self) -> &mut [u8] {
-        // SAFETY: the block is locked while `self` lives, `len` bytes long, and only this
-        // value refers to it.
-        unsafe { std::slice::from_raw_parts_mut(self.data, self.len) }
+        self.0.bytes()
     }
 
     /// Unlocked, for SetClipboardData.
     fn into_global(self) -> OwnedGlobal {
-        let raw = self.memory.0;
-        std::mem::forget(self);
-        // SAFETY: matches the lock in `new`. It reports a "failure" with no error code when
-        // the lock count reaches zero, which is the expected case.
-        let _ = unsafe { GlobalUnlock(raw) };
-        OwnedGlobal(raw)
-    }
-}
-
-impl Drop for DibBlock {
-    fn drop(&mut self) {
-        // SAFETY: matches the lock in `new`; `memory` then frees the block as it drops.
-        let _ = unsafe { GlobalUnlock(self.memory.0) };
+        self.0.unlock()
     }
 }
 
@@ -2454,6 +2552,176 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_wake_answers_now_and_cannot_place_the_copy_on_a_later_wake() {
+        let limit = Duration::from_secs(5);
+        let service = Arc::new(Mutex::new(Service::Idle));
+        let other = Arc::clone(&service);
+        let (send, answered) = mpsc::channel();
+        let reply = Reply(Some(Box::new(move |result, _| {
+            assert!(
+                other.try_lock().is_ok(),
+                "an answer can queue another request"
+            );
+            send.send(result).unwrap();
+        })));
+        assert!(enqueue(&service, text_request(1, reply)));
+        let (again, wake) = mpsc::channel();
+        let (sent, received) = mpsc::channel();
+        let owner = Owner::start_with(limit, move |ready, inbox| {
+            ready.send(Ok(7)).unwrap();
+            wake.recv_timeout(limit).unwrap();
+            let mut placed = 0;
+            for r in inbox.try_iter() {
+                r.serve(|_, _, _| {
+                    placed += 1;
+                    Ok(())
+                });
+            }
+            sent.send(placed).unwrap();
+        });
+        let error = WinError::new("test: message queue full", E_FAIL.0);
+        started(&service, owner, |_, msg| {
+            assert_eq!(msg, WM_SNIP_REQUEST);
+            Err(error)
+        });
+        let immediate = answered.try_recv();
+        again.send(()).unwrap();
+        assert_eq!(received.recv_timeout(limit).unwrap(), 0);
+        assert_eq!(immediate, Ok(Err(error.into())));
+        assert_eq!(answered.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn a_burst_needs_one_successful_wake_per_drain() {
+        let limit = Duration::from_secs(5);
+        let service = Mutex::new(Service::Idle);
+        assert!(lock(&service).begin());
+        let (resume, next) = mpsc::channel();
+        let (done, drains) = mpsc::channel();
+        let owner = Owner::start_with(limit, move |ready, inbox| {
+            ready.send(Ok(7)).unwrap();
+            for _ in 0..2 {
+                next.recv_timeout(limit).unwrap();
+                let mut orders = Vec::new();
+                for r in inbox.try_iter() {
+                    r.serve(|_, ticket, _| {
+                        orders.push(ticket.order);
+                        Ok(())
+                    });
+                }
+                done.send(orders).unwrap();
+            }
+        });
+        started(&service, owner, |_, _| panic!("nothing queued yet"));
+        let posts = std::cell::Cell::new(0);
+        let full = WinError::new("test: queue full", E_FAIL.0);
+        let post = |hwnd, msg| {
+            assert_eq!((hwnd, msg), (7, WM_SNIP_REQUEST));
+            posts.set(posts.get() + 1);
+            Ok(())
+        };
+        let (send, answers) = mpsc::channel();
+        let submit = |i| {
+            let tx = send.clone();
+            text_request(
+                i,
+                Reply(Some(Box::new(move |result, _| {
+                    tx.send((i, result)).unwrap();
+                }))),
+            )
+        };
+        for i in 1..=12 {
+            assert!(!enqueue_with(&service, submit(i), post));
+        }
+        resume.send(()).unwrap();
+        assert_eq!(
+            drains.recv_timeout(limit).unwrap(),
+            (1..=12).collect::<Vec<_>>()
+        );
+        for i in 1..=12 {
+            assert_eq!(answers.try_recv(), Ok((i, Ok(()))));
+        }
+        assert!(!enqueue_with(&service, submit(13), |_, _| Err(full)));
+        let failed = answers.try_recv();
+        assert!(!enqueue_with(&service, submit(14), post));
+        resume.send(()).unwrap();
+        assert_eq!(drains.recv_timeout(limit).unwrap(), [14]);
+        assert_eq!(failed, Ok((13, Err(full.into()))));
+        assert_eq!(answers.try_recv(), Ok((14, Ok(()))));
+        assert_eq!(posts.get(), 2);
+    }
+
+    #[test]
+    fn a_copy_requested_by_an_answer_joins_the_running_drain() {
+        let limit = Duration::from_secs(5);
+        let service = Arc::new(Mutex::new(Service::Idle));
+        let next = Arc::clone(&service);
+        let (resume, wake) = mpsc::channel();
+        let (report, orders) = mpsc::channel();
+        let reply = Reply(Some(Box::new(move |result, _| {
+            assert_eq!(result, Ok(()));
+            let again = text_request(2, Reply(None));
+            assert!(!enqueue_with(&next, again, |_, _| panic!("already awake")));
+        })));
+        assert!(enqueue(&service, text_request(1, reply)));
+        let owner = Owner::start_with(limit, move |ready, inbox| {
+            ready.send(Ok(7)).unwrap();
+            wake.recv_timeout(limit).unwrap();
+            let mut placed = Vec::new();
+            for r in inbox.try_iter() {
+                r.serve(|_, ticket, _| {
+                    placed.push(ticket.order);
+                    Ok(())
+                });
+            }
+            report.send(placed).unwrap();
+        });
+        started(&service, owner, |_, _| Ok(()));
+        resume.send(()).unwrap();
+        assert_eq!(orders.recv_timeout(limit).unwrap(), [1, 2]);
+    }
+
+    #[test]
+    fn a_failed_close_keeps_the_owner_available_for_another_flush() {
+        let limit = Duration::from_secs(5);
+        for starting in [false, true] {
+            let service = Mutex::new(Service::Idle);
+            assert!(lock(&service).begin());
+            let (end, close) = mpsc::channel();
+            let running = Owner::start_with(limit, move |ready, _| {
+                ready.send(Ok(7)).unwrap();
+                let _ = close.recv_timeout(limit);
+            });
+            let reject = |hwnd, msg| {
+                assert_eq!((hwnd, msg), (7, WM_CLOSE));
+                Err(WinError::new("test: close not posted", E_FAIL.0))
+            };
+            let first = if starting {
+                let pending = close_owner_with(&service, reject);
+                started(&service, running, reject);
+                pending
+            } else {
+                started(&service, running, |_, _| panic!("nothing queued"));
+                close_owner_with(&service, reject)
+            };
+            assert!(
+                matches!(*lock(&service), Service::Ready(_)),
+                "starting={starting}"
+            );
+            assert!(!first.unwrap().within(limit));
+            let Some(Closing::Ready(owner)) = close_owner_with(&service, |hwnd, msg| {
+                assert_eq!((hwnd, msg), (7, WM_CLOSE));
+                end.send(()).unwrap();
+                Ok(())
+            }) else {
+                panic!("could not retry the flush");
+            };
+            owner.thread.join().unwrap();
+            assert!(matches!(*lock(&service), Service::Idle));
+        }
+    }
+
+    #[test]
     fn copies_and_flush_during_startup_reach_the_owner_in_order() {
         let service = Mutex::new(Service::Idle);
         let (answer, replies) = mpsc::channel();
@@ -2953,6 +3221,39 @@ mod tests {
         assert_eq!(decode_png(&newer.bytes()).as_ref(), Some(&*b));
     }
 
+    #[test]
+    fn new_global_blocks_have_initialized_bytes_before_any_slice_is_exposed() {
+        use windows::Win32::System::Memory::{GMEM_MOVEABLE, GMEM_ZEROINIT};
+
+        // Do not read any memory unless the requested flags guarantee initialization.
+        for len in [0, 1, 257, 2048, 4097, 3840 * 2160 * 4 + V5_HEADER] {
+            let (flags, capacity) = global_layout(len).unwrap();
+            assert!(flags.contains(GMEM_MOVEABLE | GMEM_ZEROINIT));
+            assert_eq!(capacity, len.max(1));
+        }
+        assert!(global_layout(isize::MAX as usize + 1).is_err());
+        for len in [0, 1, 257, 2048, 4097] {
+            let _memory = global_with(len, |bytes| {
+                assert_eq!(bytes.len(), len);
+                assert!(bytes.iter().all(|b| *b == 0));
+            })
+            .unwrap();
+        }
+        let mut block = DibBlock::new(Size { w: 17, h: 11 }).unwrap();
+        let pixels = block.pixels_mut();
+        assert_eq!(pixels.len(), 17 * 11 * 4);
+        assert!(pixels.iter().all(|b| *b == 0));
+        pixels[0] = 37;
+        let memory = block.into_global();
+        // SAFETY: this test owns the block. It never gives it to Windows.
+        let data = unsafe { GlobalLock(memory.raw()) }.cast::<u8>();
+        assert!(!data.is_null());
+        // SAFETY: the header and the full pixel array are initialized and locked.
+        assert_eq!(unsafe { *data.add(V5_HEADER) }, 37);
+        // SAFETY: matches the test's lock above.
+        let _ = unsafe { GlobalUnlock(memory.raw()) };
+    }
+
     /// A block whose rows were written straight (bottom-up, as a read back writes them) is
     /// the CF_DIBV5 a copy of the picture makes; its PNG waits for the picture to come.
     #[test]
@@ -2994,6 +3295,30 @@ mod tests {
         let pending = PendingPng::start(PngSource::Later(rx), ClipPng::default());
         assert!(pending.bytes().is_empty());
         drop(tx);
+    }
+
+    #[test]
+    fn a_picture_arriving_after_the_png_deadline_is_released_without_a_paste() {
+        fn try_now(rx: PictureReceiver) -> Option<Arc<Bitmap>> {
+            rx.recv_timeout(Duration::ZERO)
+        }
+
+        let (tx, rx) = picture_channel();
+        // Just like PendingPng, keep the cancellation handle until the
+        // next paste or copy, even after the worker has given up.
+        let cancel = Arc::clone(&rx.0);
+        assert!(try_now(rx).is_none());
+        let picture = Arc::new(crate::encode::tests::pattern(41, 13));
+        let held = Arc::downgrade(&picture);
+        tx.send(picture);
+        assert_eq!(held.strong_count(), 0);
+        drop(cancel);
+
+        // A picture delivered before the last check still goes through.
+        let (tx, rx) = picture_channel();
+        let picture = Arc::new(crate::encode::tests::pattern(17, 29));
+        tx.send(Arc::clone(&picture));
+        assert!(Arc::ptr_eq(&try_now(rx).unwrap(), &picture));
     }
 
     #[test]

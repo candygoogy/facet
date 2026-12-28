@@ -108,6 +108,48 @@ fn luma(f: &Frozen, bounds: Rect) -> Vec<u8> {
 }
 
 #[test]
+fn cached_edges_across_monitors_follow_their_own_pixels_and_exclude_pointer_changes() {
+    let _serial = crate::staging::tests::SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let left = rect(-731, -241, 0, 350);
+    let right = rect(0, -241, 731, 350);
+    let all = rect(-731, -241, 731, 350);
+    let crop = rect(-621, -157, 608, 350);
+    let mark = rect(-24, 23, -8, 39);
+    let region = Region::Rect(crop);
+    let mut f = frozen(&[left, right], &[picture(left, None), picture(right, None)]);
+    luma(&f, all);
+    for (i, (_, staged)) in f.stage_parts(crop, false).unwrap().into_iter().enumerate() {
+        assert_eq!(staged.cached, Some(([110 * 4, 0][i], 84)));
+        drop(staged.map(true).unwrap().unwrap());
+    }
+    assert_eq!(read_region(&f, &region).unwrap(), picture(crop, None));
+
+    // Even an earlier analysis copy cannot supply the visible pointer once toggled.
+    include(&mut f, cursor(mark));
+    for show in [true, false, true] {
+        f.show_pointer(show);
+        assert_eq!(analysis(&f, all), picture(all, None));
+        assert_eq!(
+            read_region(&f, &region).unwrap(),
+            picture(crop, show.then_some(mark))
+        );
+    }
+    crate::staging::release_of(&f.device);
+
+    let mut late = frozen(&[left], &[picture(left, Some(mark))]);
+    late.clean_when_waited_for(0, picture(left, None)).unwrap();
+    luma(&late, left);
+    assert_eq!(late.settle(), [MonitorId(1)]);
+    assert_eq!(
+        read_region(&late, &Region::Rect(left)).unwrap(),
+        picture(left, None)
+    );
+    crate::staging::release_of(&late.device);
+}
+
+#[test]
 fn separate_pointer_crosses_a_seam_and_is_clipped_only_for_output() {
     let left = rect(-64, -8, 0, 40);
     let right = rect(0, -8, 64, 40);
@@ -152,6 +194,39 @@ fn separate_pointer_crosses_a_seam_and_is_clipped_only_for_output() {
         read_region(&f, &Region::Rect(crop)).unwrap(),
         picture(crop, Some(mark))
     );
+}
+
+#[test]
+fn the_final_copy_waits_only_for_clean_pixels_it_will_use() {
+    let left = rect(-64, 0, 0, 48);
+    let right = rect(0, 0, 64, 48);
+    let both = rect(left.left, left.top, right.right, right.bottom);
+    let mark = rect(-48, 4, -32, 20);
+    let original = [picture(left, Some(mark)), picture(right, None)];
+
+    for (include_pointer, show, bounds, expected) in [
+        (true, true, left, vec![]),
+        (true, false, left, vec![MonitorId(1)]),
+        (false, false, left, vec![MonitorId(1)]),
+        (false, false, right, vec![MonitorId(2)]),
+        (true, true, both, vec![MonitorId(2)]),
+        (false, false, both, vec![MonitorId(1), MonitorId(2)]),
+    ] {
+        let mut f = frozen(&[left, right], &original);
+        f.clean_when_waited_for(0, picture(left, None)).unwrap();
+        f.clean_when_waited_for(1, picture(right, None)).unwrap();
+        if include_pointer {
+            include(&mut f, cursor(mark));
+            f.show_pointer(show);
+        }
+        let waited = f.settle_for_output(bounds);
+        assert_eq!(waited, expected, "{include_pointer} {show} {bounds:?}");
+        assert_eq!(
+            read_region(&f, &Region::Rect(bounds)).unwrap(),
+            picture(bounds, show.then_some(mark))
+        );
+        assert!(!f.clean_pending());
+    }
 }
 
 #[test]

@@ -97,7 +97,7 @@ pub(crate) fn footprint(fp: &mut crate::Footprint) {
 /// what was written is put back.
 pub fn enable(journal: &mut Journal, store: &mut dyn Store, exe: &str) -> Result<(), String> {
     let data = server_command(exe);
-    let recorded = journal.pending().iter().any(|id| id == SERVER_ID);
+    let recorded = journal.recorded(SERVER_ID).is_some();
     if recorded && store.read(SERVER, "").as_deref() == Some(data.as_str()) {
         return Ok(());
     }

@@ -109,6 +109,7 @@ fn a_reused_luma_grid_has_no_old_edges_between_monitors() {
     assert_eq!(reference.sample(1024, 255), Some(0));
     for poll in [false, true] {
         let old = vec![211; reference.luma.len()];
+        let storage = old.as_ptr();
         let mut read = start_luma_read(&frozen, bounds, old).unwrap();
         let grid = if poll {
             let deadline = Instant::now() + Duration::from_secs(5);
@@ -123,6 +124,11 @@ fn a_reused_luma_grid_has_no_old_edges_between_monitors() {
             read.wait().unwrap()
         };
         assert_eq!(grid.sample(1024, 255), Some(0), "above the right monitor");
+        assert_eq!(
+            grid.luma.as_ptr(),
+            storage,
+            "reuse even after clearing gaps"
+        );
         assert!(grid == reference, "poll={poll}");
     }
 }

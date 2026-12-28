@@ -8,14 +8,14 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use windows::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_MORE_DATA, ERROR_SUCCESS,
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_MORE_DATA, ERROR_SUCCESS, WIN32_ERROR,
 };
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, REG_DWORD, REG_EXPAND_SZ, REG_QWORD, REG_SZ, REG_VALUE_TYPE,
     RRF_NOEXPAND, RRF_RT_ANY, RegCloseKey, RegDeleteKeyValueW, RegDeleteKeyW, RegDeleteTreeW,
     RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, RegQueryInfoKeyW, RegSetKeyValueW,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{Owned, PCWSTR, PWSTR};
 
 use crate::WinError;
 use crate::system::wide;
@@ -29,7 +29,7 @@ pub trait Store {
     fn read_checked(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
         Ok(self.read(key, value))
     }
-    /// Reads an original for a group of text registrations. Only a missing value may
+    /// Reads an original for a text registration. Only a missing value may
     /// give `Ok(None)`. Stores with fallible reads or non-text values must override this.
     fn read_registration(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
         self.read_checked(key, value)
@@ -113,18 +113,8 @@ impl Store for RegistryStore {
         let Ok(current) = reg_read_checked(subkey, value) else {
             return;
         };
-        let current = current.map(|(ty, _)| ty);
-        let number = (!data.is_empty() && data.bytes().all(|b| b.is_ascii_digit()))
-            .then(|| data.parse::<u64>().ok())
-            .flatten();
-        let dword = number.and_then(|n| u32::try_from(n).ok());
-        let (ty, bytes): (REG_VALUE_TYPE, Vec<u8>) = match (current, dword, number) {
-            (Some(REG_DWORD), Some(n), _) | (None, Some(n), _) => {
-                (REG_DWORD, n.to_le_bytes().to_vec())
-            }
-            (Some(REG_QWORD), _, Some(n)) => (REG_QWORD, n.to_le_bytes().to_vec()),
-            (Some(REG_EXPAND_SZ), _, _) => (REG_EXPAND_SZ, utf16_bytes(data)),
-            _ => (REG_SZ, utf16_bytes(data)),
+        let Some((ty, bytes)) = registry_data(current.map(|(ty, _)| ty), data) else {
+            return;
         };
         let Ok(size) = u32::try_from(bytes.len()) else {
             return;
@@ -144,7 +134,7 @@ impl Store for RegistryStore {
     }
 
     fn has_key(&self, key: &str) -> bool {
-        hkcu_subkey(key).is_none_or(|subkey| key_counts(subkey).is_some())
+        hkcu_subkey(key).is_none_or(|subkey| keep_key(open_key(subkey)))
     }
 
     fn remove_empty_key(&mut self, key: &str) {
@@ -310,9 +300,17 @@ impl Store for TestRegistryStore {
     }
 }
 
-/// How many subkeys and values `subkey` (under HKEY_CURRENT_USER) holds; `None` when it
-/// cannot be opened (it does not exist, for one).
-pub(crate) fn key_counts(subkey: &str) -> Option<(u32, u32)> {
+/// Only a missing key can belong to this change. A refused open or a
+/// transient error must never mark an existing key for later removal.
+fn keep_key(opened: Result<Owned<HKEY>, WIN32_ERROR>) -> bool {
+    !matches!(opened, Err(ERROR_FILE_NOT_FOUND))
+}
+
+fn open_key(subkey: &str) -> Result<Owned<HKEY>, WIN32_ERROR> {
+    // An empty name would give us the predefined handle itself.
+    if subkey.is_empty() || subkey.contains('\0') {
+        return Err(ERROR_INVALID_DATA);
+    }
     let name = wide(subkey);
     let mut key = HKEY::default();
     // SAFETY: the name is NUL-terminated; `key` receives the opened handle.
@@ -326,13 +324,22 @@ pub(crate) fn key_counts(subkey: &str) -> Option<(u32, u32)> {
         )
     };
     if opened != ERROR_SUCCESS {
-        return None;
+        return Err(opened);
     }
+    // SAFETY: RegOpenKeyExW succeeded with a non-empty name. This is
+    // our handle, released by RegCloseKey when the owner drops.
+    Ok(unsafe { Owned::new(key) })
+}
+
+/// How many subkeys and values `subkey` (under HKEY_CURRENT_USER) holds; `None` when it
+/// cannot be opened (it does not exist, for one).
+pub(crate) fn key_counts(subkey: &str) -> Option<(u32, u32)> {
+    let key = open_key(subkey).ok()?;
     let (mut subkeys, mut values) = (0u32, 0u32);
     // SAFETY: `key` is open; only the two counts are asked for, into live locals.
     let queried = unsafe {
         RegQueryInfoKeyW(
-            key,
+            *key,
             None,
             None,
             None,
@@ -346,8 +353,6 @@ pub(crate) fn key_counts(subkey: &str) -> Option<(u32, u32)> {
             None,
         )
     };
-    // SAFETY: opened above and not used afterwards.
-    let _ = unsafe { RegCloseKey(key) };
     (queried == ERROR_SUCCESS).then_some((subkeys, values))
 }
 
@@ -366,6 +371,28 @@ fn utf16_bytes(text: &str) -> Vec<u8> {
 }
 
 type RawValue = (REG_VALUE_TYPE, Vec<u8>);
+
+/// Decimal text that the registry writer can store as a number.
+fn registry_number(data: &str) -> Option<u64> {
+    data.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| data.parse().ok())
+        .flatten()
+}
+
+fn registry_data(current: Option<REG_VALUE_TYPE>, data: &str) -> Option<RawValue> {
+    let number = registry_number(data);
+    let dword = number.and_then(|n| u32::try_from(n).ok());
+    Some(match (current, dword, number) {
+        (Some(REG_DWORD), Some(n), _) | (None, Some(n), _) => (REG_DWORD, n.to_le_bytes().to_vec()),
+        (Some(REG_QWORD), _, Some(n)) => (REG_QWORD, n.to_le_bytes().to_vec()),
+        (Some(REG_EXPAND_SZ), _, _) => (REG_EXPAND_SZ, utf16_bytes(data)),
+        (Some(REG_SZ) | None, _, _) => (REG_SZ, utf16_bytes(data)),
+        // The value can change type even after we read the original. Never
+        // replace a number that cannot hold the new data, or an unknown type.
+        _ => return None,
+    })
+}
 
 /// Keep read errors distinct from absent values, both before a change and when
 /// checking that a restoration really took. Never save a lossy original.
@@ -573,7 +600,16 @@ impl Journal {
         new: Option<&str>,
     ) -> Result<(), WinError> {
         let (old, new_key) = if self.recorded(id).is_none() {
-            (store.read_checked(key, value)?, !store.has_key(key))
+            // A command cannot replace a numeric original. The journal
+            // holds its digits but could not give it its type back.
+            let old = if new.is_some_and(|s| registry_number(s).is_none()) {
+                store.read_registration(key, value)?
+            } else {
+                store.read_checked(key, value)?
+            };
+            // An existing value already proves the key exists.
+            let new_key = old.is_none() && !store.has_key(key);
+            (old, new_key)
         } else {
             (None, false)
         };
@@ -743,6 +779,17 @@ mod tests {
     }
 
     #[test]
+    fn only_a_missing_key_may_be_marked_for_removal() {
+        use windows::Win32::Foundation::ERROR_ACCESS_DENIED;
+
+        assert!(!keep_key(Err(ERROR_FILE_NOT_FOUND)));
+        assert!(keep_key(Ok(Owned::default())));
+        assert!(keep_key(Err(ERROR_ACCESS_DENIED)));
+        assert!(keep_key(Err(ERROR_INVALID_DATA)));
+        assert!(keep_key(Err(ERROR_MORE_DATA)));
+    }
+
+    #[test]
     fn the_test_store_stays_under_snip_test() {
         let s = TestRegistryStore::new(r"cleanup-1\..\x y");
         assert_eq!(s.root(), r"HKCU\Software\snip-test\cleanup-1xy");
@@ -778,6 +825,41 @@ mod tests {
         j.restore(&mut store, "print-screen").unwrap();
         assert_eq!(store.read(KEY, VALUE).as_deref(), Some("1"));
         assert!(Journal::open(&file.0).unwrap().pending().is_empty());
+    }
+
+    #[test]
+    fn a_command_must_not_turn_a_numeric_original_into_text() {
+        struct Numeric(FakeStore);
+
+        impl Store for Numeric {
+            fn read(&self, key: &str, value: &str) -> Option<String> {
+                self.0.read(key, value)
+            }
+            fn read_registration(&self, _: &str, _: &str) -> Result<Option<String>, WinError> {
+                Err(WinError::failed("numeric original"))
+            }
+            fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
+                self.0.write(key, value, data);
+            }
+        }
+
+        let file = TempFile::new("numeric-original");
+        let mut j = Journal::open(&file.0).unwrap();
+        let mut store = Numeric(FakeStore::with("1"));
+        let cmd = r#""D:\Tools\Facet.exe""#;
+        assert!(
+            j.change(&mut store, "startup", KEY, VALUE, Some(cmd))
+                .is_err()
+        );
+        assert_eq!(store.read(KEY, VALUE).as_deref(), Some("1"));
+        assert!(j.pending().is_empty());
+        assert!(!file.0.exists());
+
+        // A numeric switch still changes and restores a number.
+        j.change(&mut store, "print-screen", KEY, VALUE, Some("0"))
+            .unwrap();
+        j.restore(&mut store, "print-screen").unwrap();
+        assert_eq!(store.read(KEY, VALUE).as_deref(), Some("1"));
     }
 
     /// A failed query looks like a missing value to a best-effort reader.
@@ -836,6 +918,26 @@ mod tests {
         retry.restore(&mut store.data, "print-screen").unwrap();
         assert_eq!(store.data.read(KEY, VALUE), None);
         assert!(Journal::open(&file.0).unwrap().pending().is_empty());
+    }
+
+    #[test]
+    fn a_type_change_between_journalling_and_writing_cannot_destroy_that_type() {
+        for ty in [REG_DWORD, REG_QWORD] {
+            assert!(registry_data(Some(ty), "command").is_none());
+            assert_eq!(registry_data(Some(ty), "0").unwrap().0, ty);
+        }
+        assert!(registry_data(Some(REG_DWORD), "4294967296").is_none());
+        assert_eq!(
+            registry_data(Some(REG_QWORD), "4294967296").unwrap().0,
+            REG_QWORD
+        );
+        assert!(registry_data(Some(REG_VALUE_TYPE(0)), "text").is_none());
+        for ty in [REG_SZ, REG_EXPAND_SZ] {
+            assert_eq!(registry_data(Some(ty), "0").unwrap().0, ty);
+            assert_eq!(registry_data(Some(ty), "command").unwrap().0, ty);
+        }
+        assert_eq!(registry_data(None, "0").unwrap().0, REG_DWORD);
+        assert_eq!(registry_data(None, "command").unwrap().0, REG_SZ);
     }
 
     #[test]
