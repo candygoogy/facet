@@ -3173,6 +3173,18 @@ fn win(context: &'static str) -> impl FnOnce(windows::core::Error) -> WinError {
     move |e| WinError::new(context, e.code().0)
 }
 
+/// Run every release before deciding whether to submit the batch to DirectComposition.
+fn commit_idle_releases(
+    results: [Result<bool, WinError>; 4],
+    commit: impl FnOnce() -> Result<(), WinError>,
+) {
+    // Surface trims are batched too. A layer can fail after releasing
+    // some of its surfaces, so only skip an entirely untouched batch.
+    if results.into_iter().any(|r| r.unwrap_or(true)) {
+        let _ = commit();
+    }
+}
+
 impl Overlay {
     /// Makes a renderer of its own (on the graphics card that drives the primary monitor)
     /// and one hidden window per monitor of `layout`. Call `snip_win::set_dpi_awareness`
@@ -4253,18 +4265,15 @@ impl Overlay {
         let mut state = self.state.borrow_mut();
         for w in &mut state.windows {
             w.backdrop.trim_idle();
-            let _ = w.line_release();
-            let mut commit = false;
-            if let Ok(changed) = w.selection_line_release() {
-                commit |= changed;
-            }
-            if let Ok(changed) = w.underlay_release() {
-                commit |= changed;
-            }
-            let _ = w.hint_release();
-            if commit {
-                let _ = w.stack.commit();
-            }
+            commit_idle_releases(
+                [
+                    w.line_release(),
+                    w.selection_line_release(),
+                    w.underlay_release(),
+                    w.hint_release(),
+                ],
+                || w.stack.commit(),
+            );
         }
         if let Some(zones) = state.zone_source.as_mut() {
             zones.trim_idle();
