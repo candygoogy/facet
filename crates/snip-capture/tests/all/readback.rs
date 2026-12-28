@@ -338,6 +338,66 @@ fn a_tap_gets_the_rows_bottom_up_before_the_picture() {
     }
 }
 
+/// Both halves of this crop come from a full monitor read for magnetic edges.
+/// Keep the crop pending while a new frame needs staging space on the same device.
+#[test]
+fn a_pending_crop_and_its_clipboard_rows_keep_the_previous_frame() {
+    let device = device();
+    let layout = two_monitors(rect(-901, -200, 0, 501), rect(0, -117, 823, 513));
+    let bounds = layout.virtual_bounds();
+    let crop = rect(-761, -139, 707, 513);
+    let region = Region::Rect(crop);
+    let frozen = Frozen::from_pictures(&device, &layout, &pictures(&layout)).unwrap();
+    start_luma_read(&frozen, bounds, Vec::new())
+        .unwrap()
+        .wait()
+        .unwrap();
+
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut pending = start_read(&frozen, &region).unwrap();
+    pending.tap(Box::new(Rows {
+        rows: Vec::new(),
+        done: tx,
+    }));
+    drop(frozen);
+
+    let blank = layout
+        .monitors()
+        .iter()
+        .map(|m| Bitmap::new(m.bounds.size()))
+        .collect::<Vec<_>>();
+    let next = Frozen::from_pictures(&device, &layout, &blank).unwrap();
+    let black = read_region(&next, &Region::Rect(bounds)).unwrap();
+    assert_eq!(black.pixel(0, 0), Some([0, 0, 0, 255]));
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let image = loop {
+        if let Some(picture) = pending.poll().unwrap() {
+            break picture.bitmap;
+        }
+        assert!(Instant::now() < deadline, "the crop never became ready");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let rows = rx.try_recv().unwrap().unwrap();
+    let stride = crop.width() as usize * 4;
+    assert_eq!(image.size, crop.size());
+    assert_eq!(rows.len(), image.bgra.len());
+    for (i, row) in image.bgra.chunks_exact(stride).enumerate() {
+        let y = crop.top + i as i32;
+        let bottom_up = rows.len() - (i + 1) * stride;
+        assert_eq!(row, &rows[bottom_up..bottom_up + stride], "row {y}");
+        for (j, pixel) in row.as_chunks::<4>().0.iter().enumerate() {
+            let x = crop.left + j as i32;
+            let expected = match (x, y) {
+                (..0, 501..) | (0.., ..-117) => [0; 4],
+                (..0, _) => [x as u8, y as u8, 50, 255],
+                _ => [x as u8, y as u8, 100, 255],
+            };
+            assert_eq!(*pixel, expected, "desktop ({x}, {y})");
+        }
+    }
+}
+
 /// Magnetic edges' luma of a desktop over `OFF_THREAD_MIN` bytes is converted on the copy
 /// thread, the same grid a waited read gives; one dropped before its pass is done stops it.
 #[test]
