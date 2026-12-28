@@ -162,7 +162,7 @@ enum Clean {
     },
     /// It replaced the first picture this long after that one was kept.
     Replaced(Duration),
-    /// No method delivered one in time: the first picture stays.
+    /// None delivered or needed before the final copy. The first picture stays.
     NotDelivered,
 }
 
@@ -176,7 +176,7 @@ pub enum CleanPicture {
     Pending,
     /// It replaced the first picture this long after that one was kept.
     Replaced(Duration),
-    /// No method delivered one in time: the picture may hold the pointer.
+    /// None delivered or needed before the final copy. The picture may hold the pointer.
     NotDelivered,
 }
 
@@ -451,8 +451,20 @@ impl Frozen {
     /// Waits for every pending pointer-free picture, each until [`CLEAN_WAIT`] after its
     /// first picture was kept; a monitor whose picture does not come by then keeps the
     /// first one (a capture with the pointer beats none). Returns the monitors settled, as
-    /// [`Frozen::take_clean`] does. Call it before reading anything back.
+    /// [`Frozen::take_clean`] does. Call it before reading anything back for analysis.
     pub fn settle(&mut self) -> Vec<MonitorId> {
+        self.settle_needed(None)
+    }
+
+    /// Finish the picture for a final screenshot of `bounds`. Discard pending
+    /// answers for other monitors and for a pointer that is meant to stay
+    /// visible. Those answers cannot change the pixels being delivered.
+    /// Use [`Frozen::settle`] instead if analysis or a tool change can follow.
+    pub fn settle_for_output(&mut self, bounds: Rect) -> Vec<MonitorId> {
+        self.settle_needed(Some(bounds))
+    }
+
+    fn settle_needed(&mut self, output: Option<Rect>) -> Vec<MonitorId> {
         let gpu = Gpu {
             device: &self.device,
             context: &self.context,
@@ -465,6 +477,14 @@ impl Frozen {
                     Clean::Pending { since, .. } => *since + CLEAN_WAIT,
                     _ => return None,
                 };
+                if let Some(bounds) = output
+                    && (m.bounds.intersect(&bounds).is_none()
+                        || m.cursor.as_ref().is_some_and(|c| c.shown()))
+                {
+                    // Dropping the slot can also cancel a queued worker job.
+                    m.clean = Clean::NotDelivered;
+                    return None;
+                }
                 m.resolve_clean(&gpu, Some(until)).then_some(m.id)
             })
             .collect()

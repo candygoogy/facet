@@ -155,6 +155,39 @@ fn separate_pointer_crosses_a_seam_and_is_clipped_only_for_output() {
 }
 
 #[test]
+fn the_final_copy_waits_only_for_clean_pixels_it_will_use() {
+    let left = rect(-64, 0, 0, 48);
+    let right = rect(0, 0, 64, 48);
+    let both = rect(left.left, left.top, right.right, right.bottom);
+    let mark = rect(-48, 4, -32, 20);
+    let original = [picture(left, Some(mark)), picture(right, None)];
+
+    for (include_pointer, show, bounds, expected) in [
+        (true, true, left, vec![]),
+        (true, false, left, vec![MonitorId(1)]),
+        (false, false, left, vec![MonitorId(1)]),
+        (false, false, right, vec![MonitorId(2)]),
+        (true, true, both, vec![MonitorId(2)]),
+        (false, false, both, vec![MonitorId(1), MonitorId(2)]),
+    ] {
+        let mut f = frozen(&[left, right], &original);
+        f.clean_when_waited_for(0, picture(left, None)).unwrap();
+        f.clean_when_waited_for(1, picture(right, None)).unwrap();
+        if include_pointer {
+            include(&mut f, cursor(mark));
+            f.show_pointer(show);
+        }
+        let waited = f.settle_for_output(bounds);
+        assert_eq!(waited, expected, "{include_pointer} {show} {bounds:?}");
+        assert_eq!(
+            read_region(&f, &Region::Rect(bounds)).unwrap(),
+            picture(bounds, show.then_some(mark))
+        );
+        assert!(!f.clean_pending());
+    }
+}
+
+#[test]
 fn embedded_pointer_never_blends_twice_or_flickers_when_clean_pixels_arrive() {
     let bounds = rect(-16, -24, 80, 56);
     let mark = rect(-4, 5, 12, 21);

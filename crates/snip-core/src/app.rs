@@ -6018,10 +6018,10 @@ impl App {
                 warm_sessions,
                 "capture: PrtScn; the whole screen at once"
             );
-            // Nothing shows before the read-back, so the pointer-free pictures are waited
-            // for here, for the log; the worker has been fetching them since the freeze.
+            // Nothing shows before readback. Finish only the pixels needed for
+            // this screenshot before logging the final capture method.
             let waited = Instant::now();
-            if !frozen.settle().is_empty() {
+            if !frozen.settle_for_output(region).is_empty() {
                 info!(
                     clean_wait_ms = ms_since(waited),
                     "capture: waited for the pointer-free picture"
@@ -6579,11 +6579,10 @@ impl App {
         // Taken first: a return below must not leave them set for the next capture.
         let pin = self.pin_delivery.take();
         let instant = std::mem::take(&mut self.instant_delivery);
-        // Confirmed before a pointer-free picture came in (a quick Enter in Full screen
-        // mode, a fast drag): Snipping Tool never has the pointer in a capture, so the
-        // read-back waits for it, no longer than the freeze would have.
+        // A fast confirmation can beat the worker. Wait only where the
+        // pointer-free pixels can still change this screenshot.
         if frozen.clean_pending() {
-            let settled = frozen.settle();
+            let settled = frozen.settle_for_output(region_bounds(&region));
             for (index, note) in frozen.notes().iter().enumerate() {
                 let clean = note.clean();
                 if settled.contains(&note.monitor) {
@@ -7907,14 +7906,14 @@ impl App {
         // show is the suspected cause of a pin's rare 9.4 ms more (so the closing overlay
         // lets clicks through only after the pin is made, [`Overlay::hand_back_now`]).
         let pointer = snip_win::cursor_state().map(|c| c.handle);
-        // As for a copy: never the pointer in the picture.
+        // The pin and its saved picture need the same final pixels.
+        let bounds = region_bounds(&region);
         if frozen.clean_pending() {
-            frozen.settle();
+            frozen.settle_for_output(bounds);
         }
         let pinned = match self.overlay.as_ref() {
             Some(overlay) => {
                 let renderer = overlay.renderer();
-                let bounds = region_bounds(&region);
                 let mut images = Vec::new();
                 let mut failed = None;
                 for m in frozen.layout().monitors() {
