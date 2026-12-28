@@ -41,6 +41,8 @@ pub(crate) struct IdleTrim {
     used: bool,
     /// The timer is set.
     armed: bool,
+    /// New work while armed, even if it ended before the next turn.
+    restart: bool,
 }
 
 impl Default for IdleTrim {
@@ -49,6 +51,7 @@ impl Default for IdleTrim {
         IdleTrim {
             used: true,
             armed: false,
+            restart: false,
         }
     }
 }
@@ -58,6 +61,7 @@ impl IdleTrim {
     /// overlay, its fade, an editor, the card, the toast, the tray menu) or a capture or
     /// recording is under way.
     pub(crate) fn on_turn(&mut self, in_use: bool) -> Timer {
+        let restart = std::mem::take(&mut self.restart);
         if in_use {
             self.used = true;
             if self.armed {
@@ -66,7 +70,9 @@ impl IdleTrim {
             }
             return Timer::Keep;
         }
-        if self.used && !self.armed {
+        if self.used && (!self.armed || restart) {
+            // Both the work and its end may have arrived in this turn. SetTimer
+            // with the same window and id restarts an existing delay.
             self.armed = true;
             return Timer::Set;
         }
@@ -83,13 +89,14 @@ impl IdleTrim {
     /// the next idle turn arms the trim timer.
     pub(crate) fn mark_used(&mut self) {
         self.used = true;
+        self.restart = self.armed;
     }
 
     /// The timer ran out: true when the memory is to be given back now. In use again (a
     /// turn has not seen it yet), it is not; the next idle turn sets the timer again.
     pub(crate) fn on_timer(&mut self, in_use: bool) -> bool {
         self.armed = false;
-        if in_use {
+        if std::mem::take(&mut self.restart) || in_use {
             self.used = true;
             return false;
         }
@@ -198,6 +205,57 @@ mod tests {
         assert_eq!(t.on_turn(true), Timer::Keep);
         assert_eq!(t.on_turn(false), Timer::Set);
         assert!(t.on_timer(false));
+    }
+
+    #[test]
+    fn the_first_idle_tick_can_trim_the_startup_work_directly() {
+        // App can receive a tick before its first turn with a renderer.
+        let mut trim = IdleTrim::default();
+        assert!(trim.on_timer(false));
+        assert_eq!(trim.on_turn(false), Timer::Keep);
+        assert!(!trim.on_timer(false));
+    }
+
+    #[test]
+    fn drawing_between_idle_turns_restarts_the_delay_even_if_no_window_stays_open() {
+        let mut trim = IdleTrim::default();
+        assert_eq!(trim.on_turn(false), Timer::Set);
+        trim.timer_set(1);
+        // Both Win+Shift and its release may be in the same batch of events.
+        // Core marks the preparations as used, but only sees idle at each turn.
+        trim.mark_used();
+        trim.mark_used();
+        assert_eq!(trim.on_turn(false), Timer::Set);
+        trim.timer_set(1);
+        assert_eq!(trim.on_turn(false), Timer::Keep);
+        assert!(trim.on_timer(false));
+        assert_eq!(trim.on_turn(false), Timer::Keep);
+    }
+
+    #[test]
+    fn new_drawing_still_cancels_an_armed_timer_if_a_window_stays_open() {
+        let mut trim = IdleTrim::default();
+        assert_eq!(trim.on_turn(false), Timer::Set);
+        trim.timer_set(1);
+        trim.mark_used();
+        assert_eq!(trim.on_turn(true), Timer::Kill);
+        assert_eq!(trim.on_turn(true), Timer::Keep);
+        assert_eq!(trim.on_turn(false), Timer::Set);
+        trim.timer_set(1);
+        assert_eq!(trim.on_turn(false), Timer::Keep);
+        assert!(trim.on_timer(false));
+    }
+
+    #[test]
+    fn a_tick_after_new_drawing_cannot_trim_before_the_next_idle_turn() {
+        let mut trim = IdleTrim::default();
+        assert_eq!(trim.on_turn(false), Timer::Set);
+        trim.timer_set(1);
+        trim.mark_used();
+        assert!(!trim.on_timer(false));
+        assert_eq!(trim.on_turn(false), Timer::Set);
+        trim.timer_set(1);
+        assert!(trim.on_timer(false));
     }
 
     #[test]
