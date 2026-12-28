@@ -86,6 +86,8 @@ fn cursor(bounds: Rect) -> Snapshot {
             x: bounds.left + 1,
             y: bounds.top + 1,
         },
+        handle: 1,
+        moved: false,
         image,
         animated: false,
     }
@@ -279,7 +281,9 @@ fn an_expired_worker_allows_reads_of_the_original_frame() {
     assert!(f.clean_pending_in(mark));
     // Let polling encounter an expired deadline without a real-time sleep.
     f.expire_clean_for_test(0);
-    assert_eq!(f.take_clean(), [MonitorId(1)]);
+    let away = bounds.translate(bounds.width() as i32, 0);
+    assert!(f.take_clean_for(Some(away)).is_empty());
+    assert_eq!(f.take_clean_for(Some(bounds)), [MonitorId(1)]);
     assert!(!f.clean_pending_in(mark));
     assert_eq!(
         f.notes()[0].clean(),
@@ -296,6 +300,11 @@ fn hdr_screenshot_and_analysis_keep_the_same_scene_outside_the_pointer() {
     let far = rect(400, 260, 490, 290);
     let mut first = picture(bounds, Some(mark));
     let mut clean = picture(bounds, None);
+    // Different tone mapping affects the area around the pointer too. An SDR
+    // patch comparison would reject this valid whole HDR picture.
+    for pixel in clean.bgra.as_chunks_mut::<4>().0 {
+        pixel[2] = 199;
+    }
     for y in far.top..far.bottom {
         let start = y as usize * bounds.width() as usize + far.left as usize;
         for (frame, value) in [(&mut first, 101), (&mut clean, 202)] {
@@ -307,8 +316,16 @@ fn hdr_screenshot_and_analysis_keep_the_same_scene_outside_the_pointer() {
     f.monitors[0].hdr = true;
     f.clean_later_over(0, clean, None, mark).unwrap();
     include(&mut f, cursor(mark));
+    let before = read_region(&f, &Region::Rect(far)).unwrap();
+    assert_eq!(before.pixel(0, 0), Some([101, 101, 101, 255]));
     f.settle();
-    assert!(matches!(f.notes()[0].clean_fit(), Some(CleanFit::Whole(_))));
+    let note = f.notes()[0];
+    assert!(
+        matches!(note.clean_fit(), Some(CleanFit::Whole(_))),
+        "fit {:?}, clean {:?}",
+        note.clean_fit(),
+        note.clean()
+    );
     let scan = analysis(&f, far);
     assert_eq!(scan.pixel(0, 0), Some([202, 202, 202, 255]));
     for show in [true, false, true] {
@@ -327,30 +344,93 @@ fn stationary_pointer_missing_from_the_first_picture_is_drawn_on_the_clean_patch
 }
 
 #[test]
+fn an_idle_watch_before_a_late_reply_keeps_the_clean_picture() {
+    check_idle_watch(false);
+}
+
+#[test]
+fn a_late_reply_before_an_idle_watch_keeps_the_clean_picture() {
+    check_idle_watch(true);
+}
+
+fn check_idle_watch(reply_first: bool) {
+    let bounds = rect(0, 0, 96, 64);
+    let mark = rect(32, 24, 48, 40);
+    let clean = picture(bounds, None);
+    let mut f = frozen(&[bounds], &[picture(bounds, Some(mark))]);
+    f.clean_when_waited_for(0, clean.clone()).unwrap();
+    // Hold the worker's answer separately so both orders use the same picture
+    // and no amount of clock jitter can change which event happened first.
+    let Clean::Pending { slot, .. } = &mut f.monitors[0].clean else {
+        unreachable!()
+    };
+    let worker = std::mem::replace(slot, super::super::CleanSlot::new());
+    let slot = std::sync::Arc::clone(slot);
+    f.expire_clean_for_test(0);
+    if !reply_first {
+        f.take_clean();
+    }
+    slot.put(worker.wait_take(std::time::Instant::now()).unwrap());
+    f.take_clean();
+    f.settle_for_output(bounds);
+    let saved = read_region(&f, &Region::Rect(bounds)).unwrap();
+    let wrong = saved
+        .bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(clean.bgra.as_chunks::<4>().0)
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(
+        wrong,
+        0,
+        "reply first {reply_first}, {:?}",
+        f.notes()[0].clean()
+    );
+    assert_eq!(analysis(&f, bounds), clean);
+}
+
+#[test]
 fn a_pointer_crossing_monitors_is_drawn_only_at_its_frozen_position() {
+    check_crossing(32, 128, false);
+}
+
+#[test]
+fn a_moved_pointer_can_cross_the_seam_without_its_hotspot() {
+    check_crossing(32, 86, false);
+}
+
+#[test]
+fn a_separate_pointer_moving_off_the_seam_keeps_the_neighbours_job() {
+    check_crossing(86, 128, true);
+}
+
+fn check_crossing(from: i32, to: i32, separate: bool) {
     let a = rect(0, 0, 96, 64);
     let b = a.translate(96, 0);
-    let mark = rect(32, 24, 48, 40);
-    let moved = mark.translate(96, 0);
+    let mark = rect(from, 16, from + 32, 48);
+    let moved = mark.translate(to - from, 0);
     let mut f = frozen(&[a, b], &[picture(a, None), picture(b, Some(moved))]);
-    let snapshot = cursor(mark);
+    let mut snapshot = cursor(mark);
     for (index, bounds) in [a, b].into_iter().enumerate() {
-        // A driver with no pointer update cannot rule out a software pointer.
         let p = DuplicationPointer {
             drawn_here: bounds.contains(snapshot.at)
-                || snapshot.on_monitor(bounds, || {
+                || snapshot.on_monitor(
+                    bounds,
                     Some(CursorState {
                         flags: 1,
                         handle: 1,
                         x: moved.left + 1,
                         y: moved.top + 1,
-                    })
-                }),
-            updated: false,
-            separate: false,
-            x: 0,
-            y: 0,
+                    }),
+                ),
+            updated: index == 0 && separate,
+            separate: index == 0 && separate,
+            x: mark.left,
+            y: mark.top,
         };
+        f.monitors[index].duplication_pointer = Some(p);
         if p.in_picture() {
             f.clean_when_waited_for(index, picture(bounds, None))
                 .unwrap();
@@ -359,7 +439,17 @@ fn a_pointer_crossing_monitors_is_drawn_only_at_its_frozen_position() {
     include(&mut f, snapshot);
     f.settle_for_output(a.union(&b));
     let right = read_region(&f, &Region::Rect(b)).unwrap();
-    assert_eq!(right.pixel(33, 25), picture(b, None).pixel(33, 25));
+    let expected = picture(b, Some(mark));
+    let wrong = right
+        .bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.bgra.as_chunks::<4>().0)
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(wrong, 0, "wrong pixels on the second monitor");
+    assert_eq!(analysis(&f, b), picture(b, None));
     assert_eq!(
         read_region(&f, &Region::Rect(a.union(&b))).unwrap(),
         picture(a.union(&b), Some(mark))

@@ -169,6 +169,12 @@ enum Clean {
     NotDelivered,
 }
 
+enum CleanRequest {
+    /// Collect all replies, expiring only monitors needed by a blocked reader.
+    Poll(Option<Rect>),
+    Wait,
+}
+
 /// What became of a monitor's pointer-free picture, for the log ([`FreezeNote::clean`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CleanPicture {
@@ -203,9 +209,8 @@ impl FrozenMonitor {
         }
     }
 
-    /// Takes the pointer-free picture if it is in, or with `until`, waits for it until then.
-    /// True when this settled the matter, the picture replaced or given up.
-    fn resolve_clean(&mut self, gpu: &Gpu<'_>, until: Option<Instant>) -> bool {
+    /// True if this poll or wait resolved the pending picture.
+    fn resolve_clean(&mut self, gpu: &Gpu<'_>, request: CleanRequest) -> bool {
         let Clean::Pending {
             slot,
             since,
@@ -215,13 +220,17 @@ impl FrozenMonitor {
             return false;
         };
         let since = *since;
-        let outcome = match until {
-            None => match slot.take() {
+        let outcome = match request {
+            CleanRequest::Wait => slot.wait_take(since + CLEAN_WAIT),
+            CleanRequest::Poll(needed) => match slot.take() {
                 Some(r) => Some(r),
-                None if since.elapsed() >= CLEAN_WAIT => None,
+                None if needed.is_some_and(|area| self.bounds.intersect(&area).is_some())
+                    && since.elapsed() >= CLEAN_WAIT =>
+                {
+                    None
+                }
                 None => return false,
             },
-            Some(until) => slot.wait_take(until),
         };
         let outcome = outcome.map(|r| {
             r.and_then(|(method, shot, parts)| Ok((method, finish_shot(gpu, shot)?, parts)))
@@ -440,11 +449,15 @@ impl Frozen {
         }
     }
 
-    /// Takes the pointer-free pictures that came in, never waiting. A missing reply
-    /// expires at the same deadline as [`Frozen::settle`]. Returns the monitors
-    /// settled by this call; those whose [`FreezeNote::clean`] is [`CleanPicture::Replaced`]
-    /// have a new texture, and everything made from the old one must be made again.
+    /// Collect ready pictures without waiting or giving up on a late worker.
+    /// The returned monitors have settled. Rebuild any views of replaced pictures.
     pub fn take_clean(&mut self) -> Vec<MonitorId> {
+        self.take_clean_for(None)
+    }
+
+    /// Like [`Frozen::take_clean`], but let a blocked reader use the original
+    /// picture after the deadline on monitors touching `needed`.
+    pub fn take_clean_for(&mut self, needed: Option<Rect>) -> Vec<MonitorId> {
         let gpu = Gpu {
             device: &self.device,
             context: &self.context,
@@ -452,7 +465,10 @@ impl Frozen {
         };
         self.monitors
             .iter_mut()
-            .filter_map(|m| m.resolve_clean(&gpu, None).then_some(m.id))
+            .filter_map(|m| {
+                m.resolve_clean(&gpu, CleanRequest::Poll(needed))
+                    .then_some(m.id)
+            })
             .collect()
     }
 
@@ -480,16 +496,15 @@ impl Frozen {
         self.monitors
             .iter_mut()
             .filter_map(|m| {
-                let until = match &m.clean {
-                    Clean::Pending { since, .. } => *since + CLEAN_WAIT,
-                    _ => return None,
-                };
+                if !matches!(m.clean, Clean::Pending { .. }) {
+                    return None;
+                }
                 if output.is_some_and(|bounds| m.bounds.intersect(&bounds).is_none()) {
                     // Dropping the slot can also cancel a queued worker job.
                     m.clean = Clean::NotDelivered;
                     return None;
                 }
-                m.resolve_clean(&gpu, Some(until)).then_some(m.id)
+                m.resolve_clean(&gpu, CleanRequest::Wait).then_some(m.id)
             })
             .collect()
     }
@@ -709,6 +724,8 @@ impl Frozen {
             .ok_or(CaptureError::Unsupported)?;
         let frozen = m.texture.clone();
         let slot = CleanSlot::new();
+        // Like the worker, use a whole HDR picture without comparing an SDR patch.
+        let parts = if m.hdr { Err("HDR monitor") } else { parts };
         let size = m.bounds.size();
         let device = self.device.clone();
         let fill = move |slot: &CleanSlot| {
@@ -1044,8 +1061,8 @@ fn freeze_methods(
                 Ok(mut shot) => {
                     let drawn_here = at_freeze
                         || cursor
-                            .as_ref()
-                            .is_some_and(|c| c.on_monitor(m.bounds, snip_win::cursor_state));
+                            .as_mut()
+                            .is_some_and(|c| c.on_monitor(m.bounds, snip_win::cursor_state()));
                     if let Some(p) = &mut shot.pointer {
                         p.drawn_here = drawn_here;
                         duplication_pointer = Some(*p);

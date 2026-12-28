@@ -16,6 +16,8 @@ use windows::Win32::Graphics::Dxgi::{
 
 pub(super) struct Snapshot {
     at: Point,
+    handle: isize,
+    moved: bool,
     image: CursorImage,
     animated: bool,
 }
@@ -28,6 +30,8 @@ impl Snapshot {
                 x: live.x,
                 y: live.y,
             },
+            handle: live.handle,
+            moved: false,
             image,
             animated,
         })
@@ -35,13 +39,21 @@ impl Snapshot {
 
     /// The pointer can cross to a later output while the frames are acquired.
     /// Only the original shape is drawn, but either output may need cleaning.
-    pub(super) fn on_monitor(
-        &self,
-        monitor: Rect,
-        now: impl FnOnce() -> Option<CursorState>,
-    ) -> bool {
-        self.image.bounds().intersect(&monitor).is_some()
-            || now().is_some_and(|p| p.drawn() && monitor.contains(Point { x: p.x, y: p.y }))
+    pub(super) fn on_monitor(&mut self, monitor: Rect, now: Option<CursorState>) -> bool {
+        let overlaps = |bounds: Rect| bounds.intersect(&monitor).is_some();
+        let original = self.image.bounds();
+        let Some(p) = now.filter(CursorState::drawn) else {
+            return overlaps(original);
+        };
+        let dx = p.x.saturating_sub(self.at.x);
+        let dy = p.y.saturating_sub(self.at.y);
+        self.moved |= (dx, dy, p.handle) != (0, 0, self.handle);
+        overlaps(original)
+            || if p.handle == self.handle {
+                overlaps(original.translate(dx, dy))
+            } else {
+                p.copy_image().is_none_or(|image| overlaps(image.bounds()))
+            }
     }
 
     /// Only animations need a frame from the driver. A newer shape can have
@@ -120,7 +132,11 @@ impl Snapshot {
             if image.bounds().intersect(&m.bounds).is_none() {
                 continue;
             }
-            if separate && !m.bounds.contains(self.at) && m.method == Method::Duplication {
+            if separate
+                && !self.moved
+                && !m.bounds.contains(self.at)
+                && m.method == Method::Duplication
+            {
                 m.pointer_in_picture = false;
                 m.clean = Clean::NotNeeded;
             }
