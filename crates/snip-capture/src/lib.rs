@@ -30,7 +30,7 @@ pub use clean::forget_monitors;
 pub use freeze::{
     CleanPicture, DuplicationPointer, FreezeNote, FreezeOptions, FreezeTiming, Frozen, freeze,
     freeze_quick, freeze_quick_with_defer, freeze_with, ms, release_kept_staging,
-    release_staging_of, sdr_white_level, trim_idle, warm_hdr,
+    release_replaced_device, release_staging_of, sdr_white_level, trim_idle, warm_hdr,
 };
 pub use hdr::scrgb_to_srgb8;
 pub use patch::CleanFit;

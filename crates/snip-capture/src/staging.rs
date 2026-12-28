@@ -227,7 +227,7 @@ impl Drop for Lease {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::freeze::{Gpu, Use};
     use windows::Win32::Foundation::HMODULE;
@@ -239,7 +239,7 @@ mod tests {
 
     /// The idle trim empties every device's kept textures: the tests that count them take
     /// turns.
-    static SERIAL: Mutex<()> = Mutex::new(());
+    pub(crate) static SERIAL: Mutex<()> = Mutex::new(());
 
     fn area(left: u32, top: u32, right: u32, bottom: u32) -> D3D11_BOX {
         D3D11_BOX {
@@ -252,7 +252,7 @@ mod tests {
         }
     }
 
-    fn software_device() -> (ID3D11Device, ID3D11DeviceContext) {
+    pub(crate) fn software_device() -> (ID3D11Device, ID3D11DeviceContext) {
         let (mut device, mut context) = (None, None);
         // SAFETY: plain device creation; the out pointers are live locals.
         unsafe {

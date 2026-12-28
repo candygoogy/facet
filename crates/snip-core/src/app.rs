@@ -4488,24 +4488,23 @@ impl App {
     /// repaints, and a closed overlay makes its windows again. An open overlay closes as
     /// painting on its lost device fails. Only a number is compared on other turns.
     fn follow_device(&mut self) {
-        let Some(generation) = self.renderer.as_ref().map(|r| r.generation()) else {
+        let Some(renderer) = self.renderer.as_ref() else {
             return;
         };
+        let generation = renderer.generation();
         if generation == self.device_generation {
             return;
         }
         self.mailbox.watch.working(Work::DEVICE);
         self.device_generation = generation;
         info!(generation, "graphics device made again: the windows follow");
-        // The kept staging textures are the old device's, which they hold alive: no later
-        // read can take them.
-        snip_capture::release_kept_staging();
+        // The staging textures and the clean worker's WinRT wrapper can
+        // each keep the old device alive without another capture.
+        snip_capture::release_replaced_device(&renderer.device());
         // The pins' pictures were on the old device: each is made again from its PNG.
         self.pin_menu = None;
-        if self.pins.count() > 0
-            && let Some(renderer) = self.renderer.clone()
-        {
-            let (made, closed) = self.pins.rebuild(&renderer);
+        if self.pins.count() > 0 {
+            let (made, closed) = self.pins.rebuild(renderer);
             if !closed.is_empty() {
                 warn!(
                     made,

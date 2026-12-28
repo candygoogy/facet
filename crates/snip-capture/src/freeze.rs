@@ -1458,6 +1458,21 @@ pub(crate) struct WgcCache {
 }
 
 impl WgcCache {
+    pub(crate) fn keep_device(&mut self, current: &ID3D11Device) {
+        self.device.take_if(|(kept, _)| kept != current);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_device(
+        &mut self,
+        bind: Option<&ID3D11Device>,
+    ) -> Result<Option<ID3D11Device>, CaptureError> {
+        if let Some(device) = bind {
+            self.device(device)?;
+        }
+        Ok(self.device.as_ref().map(|(d, _)| d.clone()))
+    }
+
     fn item(&mut self, screen: &Screen, bounds: Rect) -> Result<GraphicsCaptureItem, CaptureError> {
         let key = screen.handle.0 as isize;
         if let Some((_, _, item)) = self
@@ -2046,6 +2061,15 @@ pub fn trim_idle() {
 /// a recording) and reads none. Call on the renderer's thread.
 pub fn release_kept_staging() {
     crate::staging::release_now();
+}
+
+/// Release references to the previous graphics device on renderer recovery.
+/// The clean worker might never be needed again. Its cached device must go
+/// even if no more captures use Graphics Capture. Keep the monitor items.
+pub fn release_replaced_device(current: &ID3D11Device) {
+    release_kept_staging();
+    crate::hdr_gpu::trim_idle();
+    crate::clean::keep_device(current);
 }
 
 /// Lets go of the staging textures kept for the next read back from `device`, and so of the
