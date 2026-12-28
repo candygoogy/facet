@@ -1,11 +1,10 @@
-//! The screenshot pointer. Capture and analysis share the original monitor texture.
-//! Only the parts under the pointer need two versions. Keep an embedded pointer
-//! as it is unless it changed during acquisition and we can redraw the snapshot.
+//! A screenshot and its analysis share one monitor texture. Only the small
+//! rectangle under the frozen pointer has a version with and without the ink.
 
 use super::{
-    Clean, CleanFit, CleanParts, D3D11_BOX, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_OUTDUPL_FRAME_INFO,
-    DuplicationPointer, Frozen, FrozenMonitor, Gpu, ID3D11DeviceContext, ID3D11Texture2D,
-    IDXGIOutputDuplication, Method, Rect, Use, box_of, duplication_place,
+    Clean, D3D11_BOX, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_OUTDUPL_FRAME_INFO, DuplicationPointer,
+    Frozen, FrozenMonitor, Gpu, ID3D11DeviceContext, ID3D11Texture2D, IDXGIOutputDuplication,
+    Method, Rect, Use, duplication_place,
 };
 use snip_geometry::Point;
 use snip_win::{CursorFormat, CursorImage, CursorState};
@@ -34,12 +33,15 @@ impl Snapshot {
         })
     }
 
-    pub(super) fn overlaps(&self, monitor: Rect) -> bool {
+    /// The pointer can cross to a later output while the frames are acquired.
+    /// Only the original shape is drawn, but either output may need cleaning.
+    pub(super) fn on_monitor(
+        &self,
+        monitor: Rect,
+        now: impl FnOnce() -> Option<CursorState>,
+    ) -> bool {
         self.image.bounds().intersect(&monitor).is_some()
-    }
-
-    pub(super) fn bounds(&self) -> Rect {
-        self.image.bounds()
+            || now().is_some_and(|p| p.drawn() && monitor.contains(Point { x: p.x, y: p.y }))
     }
 
     /// Only animations need a frame from the driver. A newer shape can have
@@ -113,43 +115,27 @@ impl Snapshot {
                 && m.duplication_pointer
                     .is_some_and(|p| p.updated && p.separate)
         });
-        let mut moved = Vec::new();
+        let image = Rc::new(self.image);
         for m in monitors {
-            let Some(part) = self.image.bounds().intersect(&m.bounds) else {
+            if image.bounds().intersect(&m.bounds).is_none() {
                 continue;
-            };
+            }
             if separate && !m.bounds.contains(self.at) && m.method == Method::Duplication {
-                m.obscured = None;
+                m.pointer_in_picture = false;
                 m.clean = Clean::NotNeeded;
             }
-            let parts = if m.obscured.is_some() {
-                // A worker may still be comparing this texture. Leave it untouched.
-                Vec::new()
-            } else {
-                // GDI or a graphics failure must not cost the user the capture.
-                let Some(views) = Views::draw(gpu, m.bounds, &m.texture, part, &self.image) else {
-                    continue;
-                };
-                views.apply(gpu.context, m.bounds, &mut m.texture, true);
-                vec![views]
-            };
-            let layer = m.cursor.insert(Box::new(Layer {
+            let mut layer = Box::new(Layer {
                 at: self.at,
                 shown: true,
-                parts,
-                redraw: None,
-            }));
-            if matches!(m.clean, Clean::Pending { moved: true, .. }) {
-                moved.push(layer);
+                views: None,
+            });
+            if let Clean::Pending { snapshot, .. } = &mut m.clean {
+                // Leave the worker's input untouched until it supplies the background.
+                *snapshot = Some(Rc::clone(&image));
+            } else if !m.pointer_in_picture {
+                layer.draw(gpu, m.bounds, &m.texture, &image);
             }
-        }
-        // Only a moving embedded pointer needs its private shape after the freeze.
-        // It can straddle monitors whose clean frames arrive independently.
-        if !moved.is_empty() {
-            let image = Rc::new(self.image);
-            for layer in moved {
-                layer.redraw = Some(Rc::clone(&image));
-            }
+            m.cursor = Some(layer);
         }
     }
 }
@@ -171,8 +157,8 @@ impl Frozen {
                 && layer.shown != show
             {
                 layer.shown = show;
-                for views in &layer.parts {
-                    views.apply(&self.context, m.bounds, &mut m.texture, show);
+                if let Some(views) = &layer.views {
+                    views.apply(&self.context, m.bounds, &m.texture, show);
                     changed = true;
                 }
             }
@@ -184,114 +170,37 @@ impl Frozen {
 pub(super) struct Layer {
     at: Point,
     shown: bool,
-    /// Empty only when Windows drew the pointer and there is no clean picture yet.
-    parts: Vec<Views>,
-    redraw: Option<Rc<CursorImage>>,
+    /// Absent while Windows may already have drawn the pointer.
+    views: Option<Views>,
 }
 
 impl Layer {
-    pub(super) fn shown(&self) -> bool {
-        self.shown
-    }
-
-    pub(super) fn needs_redraw(&self) -> bool {
-        self.redraw.is_some()
-    }
-
-    pub(super) fn whole_clean(&self, monitor: Rect) -> Option<&ID3D11Texture2D> {
-        self.parts
-            .first()
-            .filter(|v| v.bounds == monitor)
-            .map(|v| &v.clean)
-    }
-
-    /// The worker found matching pixels outside the pointer, or chose to take the
-    /// whole image. Keep the two matching regions only, except for a whole replacement
-    /// (HDR, for example), where both complete frames are already available.
-    pub(super) fn keep_clean(
+    /// Always draw on the settled background, including for a stationary
+    /// pointer that Windows may or may not have put in the first frame.
+    pub(super) fn draw(
         &mut self,
         gpu: &Gpu<'_>,
         monitor: Rect,
-        texture: &mut ID3D11Texture2D,
-        clean: &ID3D11Texture2D,
-        hdr: bool,
-        parts: CleanParts,
-    ) -> CleanFit {
-        let fit = match parts {
-            Ok(_) if hdr => CleanFit::Whole("HDR monitor"),
-            Ok(parts) => CleanFit::Pointer(parts),
-            Err(fit) => fit,
-        };
-        if matches!(fit, CleanFit::Kept(_)) {
-            return fit;
-        }
-        // The embedded shape or position changed during acquisition. Draw only
-        // on the worker's whole clean image, never on top of the old pointer.
-        if let Some(image) = self.redraw.take()
-            && let Some(part) = image.bounds().intersect(&monitor)
-            && let Some(views) = Views::draw(gpu, monitor, clean, part, &image)
+        texture: &ID3D11Texture2D,
+        image: &CursorImage,
+    ) {
+        self.views = Views::draw(gpu, monitor, texture, image);
+        if self.shown
+            && let Some(views) = &self.views
         {
-            *texture = clean.clone();
-            if self.shown {
-                views.apply(gpu.context, monitor, texture, true);
-            }
-            self.parts.push(views);
-            return fit;
-        }
-        if let CleanFit::Pointer(parts) = fit {
-            for part in parts.into_iter().filter(|r| !r.is_empty()) {
-                let Some(area) = box_of(part, monitor.width(), monitor.height()) else {
-                    continue;
-                };
-                let (Some(shown), Some(clean)) =
-                    (crop(gpu, texture, &area), crop(gpu, clean, &area))
-                else {
-                    self.parts.clear();
-                    break;
-                };
-                let bounds = part
-                    .translate(monitor.left, monitor.top)
-                    .intersect(&monitor);
-                if let Some(bounds) = bounds {
-                    self.parts.push(Views {
-                        bounds,
-                        shown,
-                        clean,
-                    });
-                }
-            }
-            if !self.parts.is_empty() {
-                if !self.shown {
-                    for views in &self.parts {
-                        views.apply(gpu.context, monitor, texture, false);
-                    }
-                }
-                return fit;
-            }
-        }
-        self.parts.push(Views {
-            bounds: monitor,
-            shown: texture.clone(),
-            clean: clean.clone(),
-        });
-        if !self.shown {
-            *texture = clean.clone();
-        }
-        match fit {
-            CleanFit::Pointer(_) => CleanFit::Whole("could not keep the pointer patch"),
-            _ => fit,
+            views.apply(gpu.context, monitor, texture, true);
         }
     }
 
-    /// Overlay just the original pixels on a readback for analysis. No change to
-    /// the picture being displayed, and no wait for the GPU.
     pub(super) fn clean_read(
         &self,
         context: &ID3D11DeviceContext,
         staged: &ID3D11Texture2D,
         read: Rect,
     ) {
-        for views in &self.parts {
+        if self.shown
+            && let Some(views) = &self.views
+        {
             copy_overlap(context, staged, read, &views.clean, views.bounds);
         }
     }
@@ -309,9 +218,9 @@ impl Views {
         gpu: &Gpu<'_>,
         monitor: Rect,
         source: &ID3D11Texture2D,
-        part: Rect,
         image: &CursorImage,
     ) -> Option<Self> {
+        let part = image.bounds().intersect(&monitor)?;
         // The kept texture is SDR even on an HDR monitor. Read only the cursor's
         // background after tone mapping, so AND/XOR and blending see the final colours.
         let area = area(part, monitor);
@@ -344,15 +253,11 @@ impl Views {
         &self,
         context: &ID3D11DeviceContext,
         monitor: Rect,
-        current: &mut ID3D11Texture2D,
+        current: &ID3D11Texture2D,
         show: bool,
     ) {
         let source = if show { &self.shown } else { &self.clean };
-        if self.bounds == monitor {
-            *current = source.clone();
-        } else {
-            copy_overlap(context, current, monitor, source, self.bounds);
-        }
+        copy_overlap(context, current, monitor, source, self.bounds);
     }
 }
 

@@ -82,17 +82,7 @@ impl CursorState {
         }
         .ok()?;
         let cursor = OwnedCursor(HCURSOR(copy.0));
-        let bounds = Self {
-            handle: copy.0 as isize,
-            ..self
-        }
-        .bounds()?;
-        Some(CursorImage { cursor, bounds })
-    }
-
-    /// Bounds of this shape in physical desktop pixels, while its handle is valid.
-    pub fn bounds(self) -> Option<Rect> {
-        let s = shape(self.handle)?;
+        let s = shape(copy.0 as isize)?;
         if s.w == 0 || s.h == 0 || s.w.max(s.h) > EXTENT_MAX || s.hot_x >= s.w || s.hot_y >= s.h {
             return None;
         }
@@ -100,12 +90,13 @@ impl CursorState {
         // either again for the monitor would move the tip on a mixed-DPI desktop.
         let left = self.x.checked_sub(s.hot_x as i32)?;
         let top = self.y.checked_sub(s.hot_y as i32)?;
-        Some(Rect {
+        let bounds = Rect {
             left,
             top,
             right: left.checked_add(s.w as i32)?,
             bottom: top.checked_add(s.h as i32)?,
-        })
+        };
+        Some(CursorImage { cursor, bounds })
     }
 
     /// Also tell the caller whether to look for an animation frame in Desktop

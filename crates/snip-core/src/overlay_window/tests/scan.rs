@@ -3,7 +3,7 @@
 use super::*;
 
 /// The same software device as the overlay, without creating a window.
-fn pointer_fixture() -> (Frozen, snip_geometry::Bitmap) {
+pub(super) fn pointer_fixture() -> (Frozen, snip_geometry::Bitmap) {
     let bounds = rect(0, 0, 96, 64);
     let layout = Layout::new(vec![Monitor {
         id: MonitorId(1),
@@ -209,6 +209,21 @@ fn clean_scan_replacement_discards_only_overlapping_recognition_and_late_words()
 }
 
 #[test]
+fn clean_scan_does_not_keep_pixels_outside_the_cursor_before_a_whole_replacement() {
+    let (mut frozen, clean) = pointer_fixture();
+    frozen.clean_when_waited_for(0, clean).unwrap();
+    let mut scan = Scan::default();
+    scan.begin_read(&frozen, Region::Rect(rect(80, 46, 90, 58)), None)
+        .unwrap();
+    assert!(scan.poll_read(Some(&frozen)).unwrap().is_none());
+    frozen.settle();
+    assert_eq!(
+        scan_pixels(&mut scan, &frozen).pixel(0, 0),
+        Some([0, 0, 0, 255])
+    );
+}
+
+#[test]
 fn clean_scan_edges_cannot_lock_onto_an_early_cursor() {
     let (mut frozen, clean) = pointer_fixture();
     let bounds = frozen.layout().virtual_bounds();
@@ -235,7 +250,7 @@ fn clean_scan_picker_uses_the_shown_frame_when_a_patch_is_rejected() {
     let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 4);
     let mut picker = Picker::new(&frozen, layout, bar, blank, format);
     // The first picture is available both beside and over the pointer.
-    assert!(!frozen.clean_pending_in(Rect::from_points(at(48, 31), at(48, 31))));
+    assert!(frozen.clean_pending_in(Rect::from_points(at(48, 31), at(48, 31))));
     picker.follow(Some(at(48, 31)), layout, Some(&frozen));
     assert_eq!(picker.live(), Some([255; 4]));
     picker.follow(Some(at(39, 31)), layout, Some(&frozen));

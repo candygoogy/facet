@@ -103,8 +103,7 @@ struct FrozenMonitor {
     method: Method,
     hdr: bool,
     duplication_pointer: Option<DuplicationPointer>,
-    /// Where Windows may have drawn a pointer we cannot yet remove, in desktop pixels.
-    obscured: Option<Rect>,
+    pointer_in_picture: bool,
     pointer_avoided: bool,
     /// Only for a screenshot that includes a visible pointer on this monitor.
     cursor: Option<Box<pointer::Layer>>,
@@ -161,7 +160,8 @@ enum Clean {
     Pending {
         slot: Arc<CleanSlot>,
         since: Instant,
-        moved: bool,
+        /// The original shape to draw once a trustworthy background arrives.
+        snapshot: Option<Rc<snip_win::CursorImage>>,
     },
     /// It replaced the first picture this long after that one was kept.
     Replaced(Duration),
@@ -206,7 +206,12 @@ impl FrozenMonitor {
     /// Takes the pointer-free picture if it is in, or with `until`, waits for it until then.
     /// True when this settled the matter, the picture replaced or given up.
     fn resolve_clean(&mut self, gpu: &Gpu<'_>, until: Option<Instant>) -> bool {
-        let Clean::Pending { slot, since, .. } = &self.clean else {
+        let Clean::Pending {
+            slot,
+            since,
+            snapshot,
+        } = &self.clean
+        else {
             return false;
         };
         let since = *since;
@@ -223,35 +228,24 @@ impl FrozenMonitor {
         });
         match outcome {
             Some(Ok((method, shot, parts))) => {
-                // Only the pointer's parts when they are known, so everything else stays as it
-                // was at the key; else the whole picture, as before.
-                let fit = if let Some(cursor) = &mut self.cursor {
-                    // Keep the embedded pixels unless the shape or position changed
-                    // while Windows was assembling the frame.
-                    cursor.keep_clean(
-                        gpu,
-                        self.bounds,
-                        &mut self.texture,
-                        &shot.texture,
-                        self.hdr,
-                        parts,
-                    )
-                } else {
-                    self.fit_clean(gpu, &shot.texture, parts)
-                };
+                // Use the same settled picture for display, analysis and delivery.
+                let fit = self.fit_clean(gpu, &shot.texture, parts);
                 if let CleanFit::Kept(_) = fit {
                     // The first picture stays, pointer and all, rather than a wrong patch.
                     self.clean_fit = Some(fit);
                     self.clean = Clean::NotDelivered;
                     return true;
                 }
-                if self.cursor.is_none() && matches!(fit, CleanFit::Whole(_)) {
+                if matches!(fit, CleanFit::Whole(_)) {
                     self.texture = shot.texture;
+                }
+                if let (Some(layer), Some(image)) = (&mut self.cursor, snapshot) {
+                    layer.draw(gpu, self.bounds, &self.texture, image);
                 }
                 self.clean_fit = Some(fit);
                 self.method = method;
                 self.hdr |= shot.hdr;
-                self.obscured = None;
+                self.pointer_in_picture = false;
                 self.pointer_avoided = true;
                 self.clean = Clean::Replaced(since.elapsed());
             }
@@ -405,7 +399,7 @@ impl Frozen {
                 monitor: m.id,
                 method: m.method,
                 duplication_pointer: m.duplication_pointer,
-                pointer_in_picture: m.obscured.is_some(),
+                pointer_in_picture: m.pointer_in_picture,
                 pointer_avoided: m.pointer_avoided,
                 clean: m.clean_note(),
                 clean_fit: m.clean_fit,
@@ -425,12 +419,12 @@ impl Frozen {
             .any(|m| matches!(m.clean, Clean::Pending { .. }))
     }
 
-    /// Is a replacement pending under these desktop pixels? Wait before keeping a
-    /// result there. A preview can use the first picture and refresh on replacement.
+    /// Could any monitor touching these pixels still be replaced? Until the worker
+    /// replies even a small pointer can require a new picture of the whole monitor.
+    /// Previews can refresh. A result we keep must wait.
     pub fn clean_pending_in(&self, bounds: Rect) -> bool {
         self.monitors.iter().any(|m| {
-            matches!(m.clean, Clean::Pending { .. })
-                && m.obscured.is_some_and(|r| r.intersect(&bounds).is_some())
+            matches!(m.clean, Clean::Pending { .. }) && m.bounds.intersect(&bounds).is_some()
         })
     }
 
@@ -470,9 +464,8 @@ impl Frozen {
         self.settle_needed(None)
     }
 
-    /// Finish the picture for a final screenshot of `bounds`. Discard pending
-    /// answers for other monitors and for an unchanged pointer that will stay
-    /// visible. A pointer that moved needs the background to restore its position.
+    /// Wait for every monitor used by the final screenshot, including those
+    /// showing the pointer. Discard pending answers outside the capture.
     /// Use [`Frozen::settle`] instead if analysis or a tool change can follow.
     pub fn settle_for_output(&mut self, bounds: Rect) -> Vec<MonitorId> {
         self.settle_needed(Some(bounds))
@@ -491,12 +484,7 @@ impl Frozen {
                     Clean::Pending { since, .. } => *since + CLEAN_WAIT,
                     _ => return None,
                 };
-                if let Some(bounds) = output
-                    && (m.bounds.intersect(&bounds).is_none()
-                        || m.cursor
-                            .as_ref()
-                            .is_some_and(|c| c.shown() && !c.needs_redraw()))
-                {
+                if output.is_some_and(|bounds| m.bounds.intersect(&bounds).is_none()) {
                     // Dropping the slot can also cancel a queued worker job.
                     m.clean = Clean::NotDelivered;
                     return None;
@@ -528,7 +516,7 @@ impl Frozen {
                     && f.method == Method::Duplication
                     && !f.hdr
                     && !m.hdr
-                    && f.obscured.is_none()
+                    && !f.pointer_in_picture
                     && matches!(f.clean, Clean::NotNeeded)
                     // Across a seam, a late answer may be ignored once
                     // another monitor reports the pointer separately. The
@@ -554,25 +542,18 @@ impl Frozen {
                 continue;
             };
             let area = pointer::area(part, m.bounds);
-            let mut cursor = m.cursor.as_deref().filter(|c| clean && c.shown());
-            let source = if let Some(texture) = cursor.and_then(|c| c.whole_clean(m.bounds)) {
-                cursor = None;
-                texture
-            } else {
-                &m.texture
-            };
             // A late clean picture can change the texture and a pointer can be toggled.
             // Only a full analysis read of an immutable picture can seed a later crop.
             let frame = (m.cursor.is_none() && matches!(m.clean, Clean::NotNeeded))
                 .then_some(&m.staged_frame);
             if let Some(staged) = gpu.stage_part(
-                source,
+                &m.texture,
                 &area,
                 DXGI_FORMAT_B8G8R8A8_UNORM,
                 frame,
                 clean && part == m.bounds,
             )? {
-                if let Some(c) = cursor {
+                if clean && let Some(c) = &m.cursor {
                     c.clean_read(gpu.context, &staged.texture, part);
                 }
                 parts.push((part, staged));
@@ -642,7 +623,7 @@ impl Frozen {
                 method: Method::ScreenCopy,
                 hdr: false,
                 duplication_pointer: None,
-                obscured: None,
+                pointer_in_picture: false,
                 pointer_avoided: false,
                 cursor: None,
                 clean: Clean::NotNeeded,
@@ -662,7 +643,7 @@ impl Frozen {
     pub fn keep_immediate_pointer(&mut self, index: usize) {
         let m = &mut self.monitors[index];
         m.method = Method::Duplication;
-        m.obscured = Some(m.bounds);
+        m.pointer_in_picture = true;
         m.clean = Clean::NotNeeded;
     }
 
@@ -776,13 +757,11 @@ impl Frozen {
             None => slot.on_wait(fill),
         }
         m.method = Method::Duplication;
-        m.obscured = Some(parts.map_or(m.bounds, |[a, b]| {
-            a.union(&b).translate(m.bounds.left, m.bounds.top)
-        }));
+        m.pointer_in_picture = true;
         m.clean = Clean::Pending {
             slot,
             since: Instant::now(),
-            moved: parts.is_err(),
+            snapshot: None,
         };
         Ok(())
     }
@@ -983,9 +962,8 @@ fn freeze_methods(
             None
         };
         let on_device_adapter = made_ahead.is_some() || output.is_some();
-        let drawn_here = live
-            .is_some_and(|c| m.bounds.contains(snip_geometry::Point { x: c.x, y: c.y }))
-            || cursor.as_ref().is_some_and(|c| c.overlaps(m.bounds));
+        let at_freeze =
+            live.is_some_and(|c| m.bounds.contains(snip_geometry::Point { x: c.x, y: c.y }));
         let mut first_error = None;
         let mut kept = None;
         let mut duplication_pointer = None;
@@ -1064,6 +1042,10 @@ fn freeze_methods(
             };
             match shot {
                 Ok(mut shot) => {
+                    let drawn_here = at_freeze
+                        || cursor
+                            .as_ref()
+                            .is_some_and(|c| c.on_monitor(m.bounds, snip_win::cursor_state));
                     if let Some(p) = &mut shot.pointer {
                         p.drawn_here = drawn_here;
                         duplication_pointer = Some(*p);
@@ -1101,7 +1083,7 @@ fn freeze_methods(
                                     clean = Clean::Pending {
                                         slot,
                                         since: Instant::now(),
-                                        moved: pointer.is_err(),
+                                        snapshot: None,
                                     };
                                     with_pointer = Some((method, shot));
                                     break;
@@ -1137,18 +1119,7 @@ fn freeze_methods(
             method,
             hdr: shot.hdr || m.hdr,
             duplication_pointer,
-            obscured: pointer_in_picture.then(|| {
-                // Only a stationary pointer with a pending reply can narrow the wait.
-                if !matches!(clean, Clean::Pending { moved: false, .. }) {
-                    return m.bounds;
-                }
-                cursor
-                    .as_ref()
-                    .map(pointer::Snapshot::bounds)
-                    .or_else(|| live?.bounds())
-                    .and_then(|r| r.intersect(&m.bounds))
-                    .unwrap_or(m.bounds)
-            }),
+            pointer_in_picture,
             pointer_avoided,
             cursor: None,
             clean,
