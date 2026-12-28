@@ -1850,6 +1850,12 @@ fn should_warm_duplication(full_screen_app: bool) -> bool {
     !full_screen_app
 }
 
+/// Trimming has to wait for prepared capture textures too. The prefix's own
+/// paint cooldown still depends only on drawing.
+fn graphics_in_use<T>(drawing: bool, prefix: &Warm<Option<T>>) -> bool {
+    drawing || prefix.has_sessions()
+}
+
 /// Env switch (`SNIP_FS_PREFIX_WARM=1`, builds with test hooks only) for screen A/B testing
 /// of off-screen marks warm-up (`Overlay::prefix_warm`) on `Win+Shift` over a full-screen
 /// app. Off by default so holding `Win+Shift` over a game submits zero GPU work.
@@ -3250,6 +3256,11 @@ impl App {
         let made = self
             .warm
             .on_held(ready, Instant::now(), || Some(make_sessions()));
+        // A release can be in this same batch, before the next idle check.
+        // The sessions can have full-size pictures even when paint is skipped.
+        if self.warm.has_sessions() {
+            self.idle_trim.mark_used();
+        }
         // After the sessions, which the freeze needs first: the first frame's painting.
         if paint && let Some(overlay) = self.overlay.as_mut() {
             match overlay.prefix_warm() {
@@ -4421,7 +4432,7 @@ impl App {
         if self.renderer.is_none() {
             return;
         }
-        match self.idle_trim.on_turn(in_use) {
+        match self.idle_trim.on_turn(graphics_in_use(in_use, &self.warm)) {
             // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to
             // it. If it fails, the memory is only kept until the next idle turn's timer.
             idle_trim::Timer::Set => unsafe {
@@ -4445,7 +4456,10 @@ impl App {
     fn on_idle_trim_timer(&mut self) {
         // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
         let _ = unsafe { KillTimer(Some(self.hwnd), IDLE_TRIM_TIMER) };
-        if !self.idle_trim.on_timer(self.renderer_in_use()) {
+        if !self
+            .idle_trim
+            .on_timer(graphics_in_use(self.renderer_in_use(), &self.warm))
+        {
             return;
         }
         // A recording can take over the corner card without dismissing the screenshot.
@@ -12488,6 +12502,50 @@ mod tests {
             None
         );
         assert_eq!(zone_game_window(None, Activation::Unfocused), None);
+    }
+
+    #[test]
+    fn a_cancelled_prefix_after_the_idle_trim_gives_back_its_pictures() {
+        use idle_trim::Timer;
+        let mut trim = IdleTrim::default();
+        let mut paint = PrefixWarm::default();
+        let mut prefix = Warm::default();
+        let at = Instant::now();
+        assert!(paint.on_prefix(at));
+        assert_eq!(trim.on_turn(false), Timer::Set);
+        assert!(trim.on_timer(false));
+        let next = at + idle_trim::DELAY + Duration::from_secs(1);
+        assert!(!paint.on_prefix(next), "the previous paint is still warm");
+        assert!(prefix.on_held(true, next, || Some(Some(()))));
+        assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Keep);
+        assert!(prefix.drop_all(next).is_some());
+        assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Set);
+        assert!(trim.on_timer(false));
+        assert_eq!(trim.on_turn(false), Timer::Keep);
+    }
+
+    #[test]
+    fn a_pending_trim_waits_for_real_prefix_sessions_but_not_for_a_keyboard_boost() {
+        use idle_trim::Timer;
+        for sessions in [Some(()), None] {
+            let mut trim = IdleTrim::default();
+            let mut prefix = Warm::default();
+            let now = Instant::now();
+            assert_eq!(trim.on_turn(false), Timer::Set);
+            assert!(prefix.on_held(true, now, || Some(sessions)));
+            assert_eq!(
+                trim.on_timer(graphics_in_use(false, &prefix)),
+                sessions.is_none()
+            );
+            assert!(prefix.on_tick(now + warm::LIFE).is_some());
+            let next = if sessions.is_some() {
+                Timer::Set
+            } else {
+                Timer::Keep
+            };
+            assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), next);
+            assert!(graphics_in_use(true, &prefix));
+        }
     }
 
     #[test]
