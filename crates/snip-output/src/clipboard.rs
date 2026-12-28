@@ -278,16 +278,13 @@ pub struct PlaceSteps {
 /// Starts the owner thread (with its window) and the PNG encoder's thread now, at an idle
 /// moment, rather than inside the first copy: a thread's start in a process with the
 /// graphics drivers loaded is slow (each loaded DLL is told of it), and the first copy
-/// after Core's start waited for both. Idle, they wait for work at no cost. Returns once
-/// the owner window exists.
+/// after Core's start waited for both. Idle, they wait for work at no cost. Copies
+/// arriving during startup can queue without waiting for the window.
 pub fn start_clipboard_thread() {
-    {
-        let mut owner = lock(&OWNER);
-        if owner.as_ref().is_none_or(|o| o.thread.is_finished())
-            && let Ok(o) = Owner::start()
-        {
-            *owner = Some(o);
-        }
+    let start = lock(&OWNER).begin();
+    if start {
+        // Core already calls this on its preload thread.
+        started(&OWNER, Owner::start(), post);
     }
     let _ = png_worker();
 }
@@ -346,24 +343,54 @@ pub fn clipboard_files() -> Option<Vec<PathBuf>> {
 /// (the bitmap stays). Blocks until a pending PNG is encoded and placed. A later copy starts
 /// a new owner thread.
 pub fn flush_clipboard() {
-    if let Some(owner) = close_owner() {
-        let _ = owner.thread.join();
+    match close_owner(&OWNER) {
+        Some(Closing::Ready(o)) => {
+            let _ = o.thread.join();
+        }
+        Some(Closing::Starting(done)) => {
+            let _ = done.recv();
+        }
+        None => {}
     }
 }
 
 /// [`flush_clipboard`], waiting at most `limit` (at the session's end). Whether it was done
 /// in time.
 pub fn flush_clipboard_within(limit: Duration) -> bool {
-    close_owner().is_none_or(|owner| {
-        owner.ended.recv_timeout(limit) == Err(mpsc::RecvTimeoutError::Disconnected)
+    let at = Instant::now();
+    close_owner(&OWNER).is_none_or(|closing| {
+        let ended = match closing {
+            Closing::Ready(o) => o.ended,
+            Closing::Starting(done) => done,
+        };
+        ended.recv_timeout(limit.saturating_sub(at.elapsed()))
+            == Err(mpsc::RecvTimeoutError::Disconnected)
     })
+}
+
+enum Closing {
+    Ready(Owner),
+    /// The starter will close the window behind the copies already in line,
+    /// then disconnect this receiver, even if the caller's budget runs out.
+    Starting(Receiver<()>),
 }
 
 /// Has the owner window close, if there is one: Windows sends WM_RENDERALLFORMATS before it
 /// goes. Its thread ends then.
-fn close_owner() -> Option<Owner> {
-    let owner = lock(&OWNER).take()?;
-    post(owner.hwnd, WM_CLOSE).is_ok().then_some(owner)
+fn close_owner(service: &Mutex<Service>) -> Option<Closing> {
+    let mut slot = lock(service);
+    if let Service::Starting { close, .. } = &mut *slot {
+        let (done, ended) = mpsc::channel();
+        close.push(done);
+        return Some(Closing::Starting(ended));
+    }
+    let Service::Ready(owner) = std::mem::take(&mut *slot) else {
+        return None;
+    };
+    drop(slot);
+    post(owner.hwnd, WM_CLOSE)
+        .is_ok()
+        .then_some(Closing::Ready(owner))
 }
 
 /// The picture on the clipboard as a premultiplied bitmap, for tests.
@@ -799,9 +826,35 @@ struct Owner {
     ended: Receiver<()>,
 }
 
-/// The owner thread, once started. Held while a copy is handed over; the thread then places
-/// copies one at a time, in the order they came.
-static OWNER: Mutex<Option<Owner>> = Mutex::new(None);
+/// Windows may take time to create the owner window. The lock protects only
+/// handoff and ordering. Never wait for a thread or call a reply while holding it.
+#[derive(Default)]
+enum Service {
+    #[default]
+    Idle,
+    Starting {
+        requests: Vec<Request>,
+        close: Vec<Sender<()>>,
+    },
+    Ready(Owner),
+}
+
+static OWNER: Mutex<Service> = Mutex::new(Service::Idle);
+
+impl Service {
+    /// Only the first caller starts the window. Later requests queue behind it.
+    fn begin(&mut self) -> bool {
+        if matches!(self, Self::Idle) || matches!(self, Self::Ready(o) if o.thread.is_finished()) {
+            *self = Self::Starting {
+                requests: Vec::new(),
+                close: Vec::new(),
+            };
+            true
+        } else {
+            false
+        }
+    }
+}
 
 /// A PNG announced with delayed rendering and not yet handed over.
 ///
@@ -1039,52 +1092,134 @@ fn wait_for_answer(
 /// Hands `content` to the owner thread (starting it if needed) without waiting; `answer`
 /// gets the result there, or here at once when it cannot be handed over.
 fn hand_over(content: Content, ticket: ClipTicket, answer: Reply, claimed: Arc<AtomicBool>) {
-    let asked = Instant::now();
-    let mut owner = lock(&OWNER);
-    let started_owner = owner.as_ref().is_none_or(|o| o.thread.is_finished());
-    if started_owner {
-        match Owner::start() {
-            Ok(o) => *owner = Some(o),
-            Err(e) => return answer.give(Err(e.into())),
-        }
-    }
-    let Some(running) = owner.as_ref() else {
-        return answer.give(Err(
-            WinError::new("clipboard: owner thread", E_FAIL.0).into()
-        ));
-    };
-    if let Err(mpsc::SendError(request)) = running.requests.send(Request {
+    let request = Request {
         content,
         ticket,
         answer,
-        asked,
-        started_owner,
+        asked: Instant::now(),
+        started_owner: false,
         claimed,
-    }) {
-        return request.answer.give(Err(
-            WinError::new("clipboard: owner thread gone", E_FAIL.0).into()
-        ));
+    };
+    if enqueue(&OWNER, request) {
+        // Cold copy before preload, or a previous owner ended. Keep startup and its
+        // deadline off the caller's thread. No extra thread survives startup.
+        let launch = std::thread::Builder::new()
+            .name("snip-clipboard-start".into())
+            .spawn(|| started(&OWNER, Owner::start(), post));
+        if launch.is_err() {
+            started(
+                &OWNER,
+                Err(WinError::new("clipboard: start the owner thread", E_FAIL.0)),
+                post,
+            );
+        }
     }
-    // A failed post means the window is gone and its thread is ending: the request is dropped
-    // with the thread's inbox, which answers it, and the next copy starts a new thread.
-    let _ = post(running.hwnd, WM_SNIP_REQUEST);
+}
+
+/// Transfer a request. True makes this caller responsible for starting the owner.
+fn enqueue(service: &Mutex<Service>, mut request: Request) -> bool {
+    let mut slot = lock(service);
+    request.started_owner = slot.begin();
+    match &mut *slot {
+        Service::Starting { requests, .. } => {
+            let start = request.started_owner;
+            requests.push(request);
+            start
+        }
+        Service::Ready(running) => {
+            let sent = running.requests.send(request);
+            if sent.is_ok() {
+                let _ = post(running.hwnd, WM_SNIP_REQUEST);
+            }
+            drop(slot);
+            if let Err(mpsc::SendError(r)) = sent {
+                r.answer.give(Err(
+                    WinError::new("clipboard: owner thread gone", E_FAIL.0).into()
+                ));
+            }
+            false
+        }
+        Service::Idle => unreachable!("begin changed an idle service to starting"),
+    }
+}
+
+/// Publish the window after handing it every earlier request, in order. A close
+/// during startup still renders delayed formats after those copies.
+fn started(
+    service: &Mutex<Service>,
+    result: Result<Owner, WinError>,
+    post: impl Fn(isize, u32) -> Result<(), WinError>,
+) {
+    let mut slot = lock(service);
+    let Service::Starting { requests, close } = std::mem::take(&mut *slot) else {
+        unreachable!("only the starter publishes the owner");
+    };
+    let running = match result {
+        Ok(running) => running,
+        Err(e) => {
+            drop(slot);
+            for r in requests {
+                r.answer.give(Err(e.into()));
+            }
+            return;
+        }
+    };
+    let mut failed = Vec::new();
+    if !requests.is_empty() {
+        for request in requests {
+            if let Err(mpsc::SendError(r)) = running.requests.send(request) {
+                failed.push(r);
+            }
+        }
+        let _ = post(running.hwnd, WM_SNIP_REQUEST);
+    }
+    if close.is_empty() {
+        *slot = Service::Ready(running);
+        drop(slot);
+    } else {
+        drop(slot);
+        if post(running.hwnd, WM_CLOSE).is_ok() {
+            let _ = running.thread.join();
+        }
+    }
+    // Dropped requests answer failure. Callbacks can queue another request.
+    drop(failed);
 }
 
 impl Owner {
     fn start() -> Result<Owner, WinError> {
+        Self::start_with(ANSWER_TIMEOUT, owner_thread)
+    }
+
+    fn start_with(
+        timeout: Duration,
+        run: impl FnOnce(&mpsc::SyncSender<Result<isize, WinError>>, &Receiver<Request>)
+        + Send
+        + 'static,
+    ) -> Result<Owner, WinError> {
+        let began = Instant::now();
         let (requests, inbox) = mpsc::channel::<Request>();
-        let (ready, started) = mpsc::channel::<Result<isize, WinError>>();
+        // Rendezvous: the window joins its message loop only when the starter has
+        // actually taken its address. No orphan owner if the deadline wins.
+        let (ready, started) = mpsc::sync_channel::<Result<isize, WinError>>(0);
         let (running, ended) = mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
             .name("snip-clipboard".into())
             .spawn(move || {
                 let _running = running;
-                owner_thread(&ready, &inbox);
+                run(&ready, &inbox);
             })
             .map_err(|_| WinError::new("clipboard: start the owner thread", E_FAIL.0))?;
         let hwnd = started
-            .recv()
-            .map_err(|_| WinError::new("clipboard: owner thread ended", E_FAIL.0))??;
+            .recv_timeout(timeout.saturating_sub(began.elapsed()))
+            .map_err(|err| match err {
+                mpsc::RecvTimeoutError::Timeout => {
+                    WinError::new("clipboard: owner startup timed out", E_FAIL.0)
+                }
+                mpsc::RecvTimeoutError::Disconnected => {
+                    WinError::new("clipboard: owner thread ended", E_FAIL.0)
+                }
+            })??;
         Ok(Owner {
             hwnd,
             requests,
@@ -1096,7 +1231,7 @@ impl Owner {
 
 /// The owner thread: makes the window, reports it on `ready`, then serves `inbox` and the
 /// window's messages until the window is destroyed.
-fn owner_thread(ready: &Sender<Result<isize, WinError>>, inbox: &Receiver<Request>) {
+fn owner_thread(ready: &mpsc::SyncSender<Result<isize, WinError>>, inbox: &Receiver<Request>) {
     let hwnd = match create_owner_window() {
         Ok(h) => h,
         Err(e) => {
@@ -1104,7 +1239,12 @@ fn owner_thread(ready: &Sender<Result<isize, WinError>>, inbox: &Receiver<Reques
             return;
         }
     };
-    let _ = ready.send(Ok(hwnd.0 as isize));
+    if ready.send(Ok(hwnd.0 as isize)).is_err() {
+        // SAFETY: this thread created the window. The starter timed out, so
+        // nothing could be queued to it and no delayed format can be pending.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        return;
+    }
     let mut msg = MSG::default();
     // SAFETY: `msg` is valid for each call; the loop ends on WM_QUIT (0) or an error (-1).
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
@@ -2285,6 +2425,115 @@ fn decode_dib24(b: &[u8]) -> Option<Bitmap> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn text_request(order: u64, reply: Reply) -> Request {
+        Request {
+            content: Content::Text(format!("item {order}")),
+            ticket: ClipTicket { sequence: 7, order },
+            answer: reply,
+            asked: Instant::now(),
+            started_owner: false,
+            claimed: Arc::default(),
+        }
+    }
+
+    #[test]
+    fn copies_and_flush_during_startup_reach_the_owner_in_order() {
+        let service = Mutex::new(Service::Idle);
+        let (answer, replies) = mpsc::channel();
+        for i in 1..=3 {
+            let tx = answer.clone();
+            let reply = Reply(Some(Box::new(move |result, timing| {
+                tx.send((i, result, timing.started_owner)).unwrap();
+            })));
+            assert_eq!(enqueue(&service, text_request(i, reply)), i == 1);
+        }
+        let Some(Closing::Starting(end)) = close_owner(&service) else {
+            panic!("must flush queued copies before closing");
+        };
+        assert!(replies.try_recv().is_err());
+        assert_eq!(end.try_recv(), Err(mpsc::TryRecvError::Empty));
+
+        // A private channel stands in for window messages. No actual window,
+        // clipboard or sequence number is needed.
+        let (send, posted) = mpsc::channel();
+        let limit = Duration::from_secs(5);
+        let owner = Owner::start_with(limit, move |ready, inbox| {
+            ready.send(Ok(7)).unwrap();
+            assert_eq!(posted.recv_timeout(limit).unwrap(), WM_SNIP_REQUEST);
+            for r in inbox.try_iter() {
+                r.serve(|content, ticket, _| {
+                    assert!(
+                        matches!(content, Content::Text(t) if t == format!("item {}", ticket.order))
+                    );
+                    if ticket.order == 2 {
+                        Err(ClipError::Busy)
+                    } else {
+                        Ok(())
+                    }
+                });
+            }
+            assert_eq!(posted.recv_timeout(limit).unwrap(), WM_CLOSE);
+        });
+        started(&service, owner, |hwnd, msg| {
+            assert_eq!(hwnd, 7);
+            send.send(msg).unwrap();
+            Ok(())
+        });
+        assert_eq!(end.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert_eq!(
+            replies.try_iter().collect::<Vec<_>>(),
+            [
+                (1, Ok(()), true),
+                (2, Err(ClipError::Busy), false),
+                (3, Ok(()), false)
+            ]
+        );
+        assert!(matches!(*lock(&service), Service::Idle));
+    }
+
+    #[test]
+    fn failed_preload_answers_queued_copies_unlocked_and_allows_retry() {
+        let service = Arc::new(Mutex::new(Service::Idle));
+        assert!(lock(&service).begin());
+        let other = service.clone();
+        let (answer, reply) = mpsc::channel();
+        let notify = Reply(Some(Box::new(move |result, _| {
+            assert!(
+                other.try_lock().is_ok(),
+                "an answer may ask for another copy"
+            );
+            answer.send(result).unwrap();
+        })));
+        assert!(!enqueue(&service, text_request(1, notify)));
+        let err = WinError::new("test: startup failed", E_FAIL.0);
+        started(&service, Err(err), |_, _| panic!("no window"));
+        assert_eq!(reply.try_recv(), Ok(Err(err.into())));
+        assert_eq!(reply.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+        assert!(lock(&service).begin());
+    }
+
+    #[test]
+    fn a_late_owner_cannot_accept_a_copy_after_startup_times_out() {
+        let (release, gate) = mpsc::channel::<()>();
+        let (offered, accepted) = mpsc::channel();
+        let (finished, result) = mpsc::channel();
+        let caller = std::thread::spawn(move || {
+            let started = Owner::start_with(Duration::ZERO, move |ready, _| {
+                let _ = gate.recv();
+                offered.send(ready.send(Ok(1)).is_ok()).unwrap();
+            });
+            finished.send(started.is_err()).unwrap();
+        });
+        // The channel holds creation until after the caller's deadline. This
+        // outer bound just lets the test release both threads on a regression.
+        let timed_out = result.recv_timeout(Duration::from_secs(2));
+        drop(release);
+        caller.join().unwrap();
+        let took_it = accepted.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(timed_out, Ok(true), "startup blocked past its deadline");
+        assert!(!took_it, "the owner outlived its caller");
+    }
 
     /// A copy that comes late gives way to anything copied after it was asked for, and to
     /// nothing else: this program's older copies and a paste of their PNG do not hold it up.
