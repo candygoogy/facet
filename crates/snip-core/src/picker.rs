@@ -17,17 +17,15 @@
 //! ([`snip_render::LOUPE`]), so the first frame does not wait for them: the magnifier
 //! appears at the frame they come in by (with "Animation effects" off, they are waited for
 //! and it shows in the first frame). The whole desktop is read once that first frame is
-//! out ([`Picker::presented`]). Until the pointer-free picture is in, the magnifier shows
-//! the first one, which may hold the pointer right under it; when it comes the pixels are
-//! read again ([`Picker::reread`]; the whole desktop's only from then), and a pick before
-//! then waits for it.
+//! out ([`Picker::presented`]). Pixels under an embedded pointer have to wait for the
+//! clean picture ([`Picker::reread`]). If it never arrives, other points still work.
 //!
 //! The editor shows the same bar for its colour picker; the functions at the end run it in
 //! both windows.
 
 use std::time::{Duration, Instant};
 
-use snip_capture::{Frozen, Readback, start_read_without_pointer};
+use snip_capture::{CaptureError, Frozen, Readback, start_read_without_pointer};
 use snip_geometry::{Bitmap, Layout, Point, Rect, Region, Selection};
 use snip_render::{
     Bar, BarResponse, Cells, ColorFormat, ControlId, ControlState, LOUPE, MAGNIFIER_CELLS,
@@ -49,7 +47,7 @@ enum Pixels {
     Reading(Readback),
     /// In memory: the virtual desktop's, its top-left at the picker's `origin`.
     Ready(Bitmap),
-    /// They could not be read: the picker shows no magnifier and picks no colour.
+    /// No complete desktop. The picker can still read individual areas.
     Failed,
 }
 
@@ -366,6 +364,9 @@ impl Picker {
             if c[3] > 0 {
                 self.live = c;
             }
+        } else if at.is_some() {
+            // A cached loupe may still belong to the previous, clean point.
+            self.live = [0; 4];
         }
         changed
     }
@@ -523,9 +524,22 @@ fn start_around(frozen: &Frozen, layout: &Layout, at: Point) -> Option<Around> {
         bottom: at.y + half + 1,
     };
     let part = around.intersect(&layout.virtual_bounds())?;
-    let read = start_read_without_pointer(frozen, &Region::Rect(part))
-        .inspect_err(|e| warn!("colour picker: cannot read the pixels at the pointer: {e}"))
-        .ok()?;
+    let (part, read) = match start_read_without_pointer(frozen, &Region::Rect(part)) {
+        Ok(read) => (part, read),
+        Err(CaptureError::PointerPending | CaptureError::PointerUnavailable) => {
+            // Only the edge of the loupe may touch the pointer. Keep a clean
+            // centre pickable and leave the other cells transparent.
+            let pixel = Rect::from_points(at, at);
+            (
+                pixel,
+                start_read_without_pointer(frozen, &Region::Rect(pixel)).ok()?,
+            )
+        }
+        Err(e) => {
+            warn!("colour picker: cannot read the pixels at the pointer: {e}");
+            return None;
+        }
+    };
     let origin = Point {
         x: part.left,
         y: part.top,
@@ -548,6 +562,8 @@ fn read_around(frozen: &Frozen, layout: &Layout, at: Point) -> Option<Bitmap> {
 fn read(frozen: &Frozen, bounds: Rect) -> Pixels {
     match start_read_without_pointer(frozen, &Region::Rect(bounds)) {
         Ok(r) => Pixels::Reading(r),
+        Err(CaptureError::PointerPending) => Pixels::Later,
+        Err(CaptureError::PointerUnavailable) => Pixels::Failed,
         Err(e) => {
             warn!("colour picker: cannot read the screen back: {e}");
             Pixels::Failed

@@ -337,6 +337,34 @@ fn a_moved_embedded_pointer_uses_the_snapshot_for_preview_and_immediate_output()
 }
 
 #[test]
+fn missing_or_rejected_background_is_not_a_valid_pointer_sample() {
+    let bounds = rect(-16, -24, 80, 56);
+    let mark = rect(-4, 5, 12, 21);
+    let local = mark.translate(-bounds.left, -bounds.top);
+    let away = rect(55, 22, 65, 34);
+    let shown = picture(bounds, Some(mark));
+    let changed = picture(bounds, Some(bounds));
+    for answer in [None, Some(changed)] {
+        let mut f = frozen(&[bounds], std::slice::from_ref(&shown));
+        f.clean_later_with(0, answer, None, Ok([local, Rect::default()]))
+            .unwrap();
+        include(&mut f, cursor(mark));
+        f.show_pointer(false);
+        f.settle();
+        assert_eq!(
+            f.notes()[0].clean(),
+            super::super::CleanPicture::NotDelivered
+        );
+        assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), shown);
+        assert_eq!(analysis(&f, away), picture(away, None));
+        assert!(matches!(
+            start_read_without_pointer(&f, &Region::Rect(mark)),
+            Err(CaptureError::PointerUnavailable)
+        ));
+    }
+}
+
+#[test]
 fn embedded_pointer_never_blends_twice_or_flickers_when_clean_pixels_arrive() {
     let bounds = rect(-16, -24, 80, 56);
     let mark = rect(-4, 5, 12, 21);

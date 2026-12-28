@@ -124,6 +124,31 @@ fn clean_scan_edges_cannot_lock_onto_an_early_cursor() {
     assert!(magnetic.ready_luma().unwrap().luma.iter().all(|l| *l == 0));
 }
 
+#[test]
+fn clean_scan_picker_refuses_a_rejected_patch_but_can_pick_elsewhere() {
+    let (mut frozen, changed) = pointer_fixture();
+    frozen
+        .clean_later_over(0, changed, None, rect(32, 24, 48, 40))
+        .unwrap();
+    let layout = &frozen.layout().clone();
+    let format = ColorFormat::Hex;
+    let bar = snip_render::color_picker_bar(&layout.monitors()[0], [0; 4], format, false);
+    let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 4);
+    let mut picker = Picker::new(&frozen, layout, bar, blank, format);
+    // The centre is clean even though the edge of the loupe crosses the mark.
+    picker.follow(Some(at(48, 31)), layout, Some(&frozen));
+    assert_eq!(picker.live(), Some([255; 4]));
+    picker.follow(Some(at(39, 31)), layout, Some(&frozen));
+    assert_eq!(picker.live(), None);
+    assert!(frozen.clean_pending());
+    frozen.settle();
+    assert_eq!(frozen.notes()[0].clean(), CleanPicture::NotDelivered);
+    assert_eq!(picker.fix(at(39, 31), Some(&frozen), layout), None);
+    assert!(picker.value().is_none());
+    assert_eq!(picker.fix(at(72, 43), Some(&frozen), layout), Some(true));
+    assert_eq!(picker.color, [255; 4]);
+}
+
 fn text_state(overlay: &Overlay) -> crate::text_actions::TextState {
     overlay.state.borrow().text.state().clone()
 }
