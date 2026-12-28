@@ -245,18 +245,23 @@ fn player_is_frame_exact() {
     assert_eq!(seen[0], Some(45), "{seen:?}");
     assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
 
-    // A loop range: nothing outside it shows.
+    // A loop range: nothing outside it shows, except one frame made just before the pause
+    // (see `Player::frame_shown`) that may still come first.
     p.set_loop_range(Some(TrimRange {
         first: 100,
         last: 160,
     }));
     p.play();
     let start = Instant::now();
-    let (mut shown, mut wraps, mut before) = (0u32, 0u32, None);
+    let (mut shown, mut wraps, mut before, mut early) = (0u32, 0u32, None, None);
     while start.elapsed() < Duration::from_secs(3) {
         if let Some(t) = p.frame() {
             let t = t.clone();
             let c = counter(&device, &t).expect("unreadable frame");
+            if before.is_none() && early.is_none() && c < 100 {
+                early = Some(c);
+                continue;
+            }
             assert!((100..=160).contains(&c), "frame {c} outside the loop");
             if before.is_some_and(|b| c < b) {
                 wraps += 1;
