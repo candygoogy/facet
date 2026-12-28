@@ -18,12 +18,19 @@ use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_NULL};
 
 use super::extractor::ToastOn;
-use super::{Cancel, Session, State, TEXT_COPIED, region_bounds};
+use super::{Cancel, PendingText, Session, State, TEXT_COPIED, region_bounds};
 use crate::scan_state::{self, AfterScan, QuickRedact, remove_redactions_at};
 use crate::text_actions::{
     DRAG_TO_SELECT, QrClick, ScanMask, TextActions, TextState, chip_of, qr_click, qr_hidden,
     redaction_kind, status_kind,
 };
+
+/// What acknowledges an in-place copy, as long as it still belongs to this view.
+pub(super) enum Confirmation {
+    Words { extractor: bool },
+    Code(ControlId),
+    Colour { button: ControlId, colour: [u8; 4] },
+}
 
 impl State {
     /// "Scan text" was clicked: Scan text mode starts, and unless this selection's words
@@ -48,6 +55,7 @@ impl State {
                 s.scan.shared.deselect();
             } else {
                 self.text.cancel();
+                s.copying_text = None;
                 s.scan = s.scan.cleared();
                 match s
                     .frozen
@@ -107,6 +115,7 @@ impl State {
     /// selected, so Ctrl+C copies the capture again.
     pub(super) fn leave_scan_text(&mut self) {
         let Some(s) = &mut self.session else { return };
+        s.copying_text = None;
         s.markup.set_scan_text(false);
         s.scan.shared.deselect();
         self.redraw();
@@ -247,6 +256,7 @@ impl State {
     pub(super) fn cancel_scan(&mut self) {
         self.text.cancel();
         let Some(s) = &mut self.session else { return };
+        s.copying_text = None;
         s.scan = s.scan.cleared();
         s.markup.set_scanning(false);
         s.extraction.scan_ended(Instant::now(), s.animations);
@@ -418,13 +428,7 @@ impl State {
         match qr_click(self.text.qr(), id, &hidden) {
             // The chip shows what it copies: its copy button confirms it with the check.
             Some(QrClick::Copy(text)) => {
-                if (self.copy_text)(&text)
-                    && let Some(s) = &mut self.session
-                {
-                    let now = Instant::now();
-                    s.copied.copied(id, now);
-                    self.arm_extract_timer(now);
-                }
+                self.copy_in_place(&text, Confirmation::Code(id));
                 self.redraw();
             }
             Some(QrClick::Open(address)) => {
@@ -441,13 +445,55 @@ impl State {
     /// Puts `text` on the clipboard and says so in a toast; as one line in the Text
     /// extractor with "Remove line breaks" on.
     fn copy_words(&mut self, text: &str) {
-        let text = match self.session.as_ref().and_then(Session::extractor_options) {
+        let options = self.session.as_ref().and_then(Session::extractor_options);
+        let text = match options {
             Some(o) => o.copied(text),
             None => Cow::Borrowed(text),
         };
-        if (self.copy_text)(&text) {
-            self.show_note(ToastKind::Done, TEXT_COPIED.into());
-        }
+        self.copy_in_place(
+            &text,
+            Confirmation::Words {
+                extractor: options.is_some(),
+            },
+        );
+    }
+
+    pub(super) fn copy_in_place(&mut self, text: &str, feedback: Confirmation) {
+        let wake = self.scan_wake();
+        let Some(s) = &mut self.session else { return };
+        s.copying_text = Some(PendingText::ask(self.copy_text, text, feedback, wake));
+        // A stand-in or an immediate failure can already have answered.
+        self.poll_text_copy();
+    }
+
+    pub(super) fn poll_text_copy(&mut self) {
+        let Some(s) = &mut self.session else { return };
+        let Some(feedback) = PendingText::take(&mut s.copying_text) else {
+            return;
+        };
+        let button = match feedback {
+            Confirmation::Words { extractor } => {
+                if extractor == s.is_extractor()
+                    && !s.is_picker()
+                    && (extractor || s.markup.scan_text_on())
+                {
+                    self.show_note(ToastKind::Done, TEXT_COPIED.into());
+                }
+                return;
+            }
+            Confirmation::Code(id) if shown_chips(s).iter().any(|c| c.copy.id == id) => id,
+            Confirmation::Colour { button, colour }
+                if s.picker()
+                    .is_some_and(|p| p.color == colour && p.format.value_id() == button) =>
+            {
+                button
+            }
+            _ => return,
+        };
+        let now = Instant::now();
+        s.copied.copied(button, now);
+        self.arm_extract_timer(now);
+        self.redraw();
     }
 
     /// Shows `text`, a text feature's message of `kind`, as the toast beside the bar the

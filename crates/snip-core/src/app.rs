@@ -2114,6 +2114,33 @@ struct Waiting {
     staged: Option<(u64, StagedToast)>,
 }
 
+/// A copy that closes the picker or extractor. A newer capture may already
+/// have started by the time the clipboard answers.
+#[derive(Clone, Copy)]
+struct TextNotice {
+    capture: u64,
+    at: Rect,
+    success: Option<ToastSays>,
+}
+
+impl TextNotice {
+    /// Only the current capture can put up a toast and return the foreground.
+    fn finish(self, current: u64, copied: bool, waiting: &mut Waiting) -> bool {
+        if self.capture != current {
+            return false;
+        }
+        let says = if copied {
+            self.success
+        } else {
+            Some(copy_failed_toast())
+        };
+        if let Some(says) = says {
+            waiting.toast = Some((self.at, says));
+        }
+        true
+    }
+}
+
 /// What came while the session was locked and shows at the unlock: the newest of each kind,
 /// so nothing piles up. A capture's own toast and card wait in [`Waiting`].
 #[derive(Default)]
@@ -6198,8 +6225,13 @@ impl App {
             .as_ref()
             .is_some_and(Overlay::hidden_scan_was_clear);
 
-        // A copy hands the foreground back once on the clipboard ([`App::on_copied`]).
-        let delivered_now = !matches!(result, OverlayResult::Copy(..));
+        // A copy hands the foreground back when the clipboard answers.
+        let delivered_now = !matches!(
+            result,
+            OverlayResult::Copy(..)
+                | OverlayResult::ColorCopied { .. }
+                | OverlayResult::TextCopied { .. }
+        );
         match result {
             OverlayResult::Cancelled => {}
             OverlayResult::Record(selection) => {
@@ -6262,14 +6294,13 @@ impl App {
                 self.pin_capture(region, drawing, source, skip_hidden_scan);
             }
             OverlayResult::ColorCopied { colour, at } => {
-                self.copy_colour(colour, at);
+                self.copy_value(colour.value(), at, ToastSays::ColourCopied(colour));
             }
             OverlayResult::TextCopied { text, at } => {
-                self.copy_extracted_text(&text, at);
+                self.copy_value(text, at, ToastSays::TextCopied);
             }
         }
-        // The result delivered (a colour or text on the clipboard, a pin shown): the fade
-        // gives the foreground back now, never ahead of the clipboard.
+        // A result without a clipboard reply (for example a pin) is delivered now.
         if delivered_now && let Some(o) = &mut self.overlay {
             o.hand_back_now();
         }
@@ -6477,43 +6508,34 @@ impl App {
         self.settings_write_gen.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// The colour picker's `colour` was copied, from its bar or by a click, at `at`: its
-    /// value goes to the clipboard as text and, when `copied_toast` is on, the toast says
-    /// "Colour copied" (`ColorPicker/ConfirmationMessage`) on that monitor, with the
-    /// colour's swatch and value. No sound and no corner card: no screenshot was taken.
-    fn copy_colour(&mut self, colour: snip_render::ToastColour, at: Rect) {
-        let text = colour.value();
-        match snip_output::clipboard::copy_text(&text) {
-            Ok(()) => {
-                info!("colour picker: the value is on the clipboard");
-                if toast_wanted(CopyEnd::Copied, &self.settings.screenshots) {
-                    self.waiting.toast = Some((at, ToastSays::ColourCopied(colour)));
+    /// A colour's value or the extractor's text goes to the clipboard. The
+    /// answer wakes Core as for a picture. No sound, card, save or text in logs.
+    fn copy_value(&self, text: String, at: Rect, says: ToastSays) {
+        let notice = TextNotice {
+            capture: self.captures_started,
+            at,
+            success: self.settings.screenshots.copied_toast.then_some(says),
+        };
+        let mb = self.mailbox.clone();
+        snip_output::clipboard::copy_text_then(text, move |result| {
+            match (says, result) {
+                (ToastSays::ColourCopied(_), Ok(())) => {
+                    info!("colour picker: the value is on the clipboard")
                 }
-            }
-            Err(e) => {
-                warn!("colour picker: cannot copy the value: {e}");
-                self.waiting.toast = Some((at, copy_failed_toast()));
-            }
-        }
-    }
-
-    /// The Text extractor's `text`: it goes to the clipboard as text and, when
-    /// `copied_toast` is on, the toast says "Text copied" on the monitor of `at`, the
-    /// extractor's bar. No sound, no corner card and no auto-save: no screenshot was taken.
-    /// The text is never logged.
-    fn copy_extracted_text(&mut self, text: &str, at: Rect) {
-        match snip_output::clipboard::copy_text(text) {
-            Ok(()) => {
-                info!("text extractor: the text is on the clipboard");
-                if toast_wanted(CopyEnd::Copied, &self.settings.screenshots) {
-                    self.waiting.toast = Some((at, ToastSays::TextCopied));
+                (ToastSays::ColourCopied(_), Err(e)) => {
+                    warn!("colour picker: cannot copy the value: {e}")
                 }
+                (_, Ok(())) => info!("text extractor: the text is on the clipboard"),
+                (_, Err(e)) => warn!("text extractor: cannot copy the text: {e}"),
             }
-            Err(e) => {
-                warn!("text extractor: cannot copy the text: {e}");
-                self.waiting.toast = Some((at, copy_failed_toast()));
-            }
-        }
+            mb.send(Event::Call(Box::new(move |app: &mut App| {
+                if notice.finish(app.captures_started, result.is_ok(), &mut app.waiting)
+                    && let Some(o) = &mut app.overlay
+                {
+                    o.hand_back_now();
+                }
+            })));
+        });
     }
 
     /// Starts delivery of `region` from the frozen screen. The overlay may already have
@@ -13744,6 +13766,36 @@ mod tests {
         // A picture arriving after the clipboard block leaves its answer as it is.
         assert_eq!(failed.read(7), failed);
         assert_eq!(copying.read(7), Stage::Copying(7));
+    }
+
+    #[test]
+    fn text_copy_toasts_and_hands_back_only_for_its_own_capture() {
+        let mut waiting = Waiting::default();
+        let at = Rect {
+            left: 10,
+            top: 20,
+            right: 12,
+            bottom: 22,
+        };
+        let text = TextNotice {
+            capture: 5,
+            at,
+            success: Some(ToastSays::TextCopied),
+        };
+        let quiet = TextNotice {
+            success: None,
+            ..text
+        };
+        assert!(quiet.finish(5, true, &mut waiting));
+        assert!(waiting.toast.is_none());
+        assert!(quiet.finish(5, false, &mut waiting));
+        assert_eq!(waiting.toast, Some((at, copy_failed_toast())));
+        assert!(!text.finish(6, true, &mut waiting));
+        assert_eq!(waiting.toast, Some((at, copy_failed_toast())));
+        assert!(text.finish(5, true, &mut waiting));
+        assert_eq!(waiting.toast, Some((at, ToastSays::TextCopied)));
+        assert!(!text.finish(6, false, &mut waiting));
+        assert_eq!(waiting.toast, Some((at, ToastSays::TextCopied)));
     }
 
     #[test]

@@ -464,6 +464,7 @@ impl State {
             true,
         );
         s.toast = None;
+        s.copying_text = None;
         s.copied.clear();
         s.focus = None;
         s.flyout_focus = None;
@@ -540,6 +541,7 @@ impl State {
             }
         }
         s.toast = None;
+        s.copying_text = None;
         s.copied.clear();
         s.focus = None;
         s.flyout_focus = None;

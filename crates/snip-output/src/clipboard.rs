@@ -300,6 +300,22 @@ pub fn copy_text(s: &str) -> Result<(), ClipError> {
     send(Content::Text(s.to_owned()))
 }
 
+/// Like [`copy_text`], without waiting. The request keeps its place among
+/// copies from the moment of this call. `done` receives the actual outcome
+/// on the clipboard thread or, on a handoff failure, on the reporting thread.
+pub fn copy_text_then(
+    text: impl Into<String>,
+    done: impl FnOnce(Result<(), ClipError>) + Send + 'static,
+) {
+    let ticket = ClipTicket::now();
+    hand_over(
+        Content::Text(text.into()),
+        ticket,
+        Reply(Some(Box::new(move |result, _| done(result)))),
+        Arc::default(),
+    );
+}
+
 /// Puts `paths` on the clipboard as files, replacing what was there: CF_HDROP plus
 /// "Preferred DropEffect" set to copy, so a paste in Explorer or a chat app copies the files.
 /// Retries as [`copy_image`] does. `paths` must not be empty.

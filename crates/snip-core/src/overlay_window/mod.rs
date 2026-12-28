@@ -78,7 +78,8 @@ use crate::text_actions::{TextActions, TextSink, TextState, remove_all_redaction
 use crate::tool_memory::ToolMemory;
 use crate::vblank_guard::{self, VblankClock};
 use crate::win_input::{
-    MK_LBUTTON, client_point, copy_text_now, ctrl_held, key_down, open_address_now,
+    CopyText, MK_LBUTTON, PendingText, client_point, copy_text_then, ctrl_held, key_down,
+    open_address_now,
 };
 
 mod cursor_trap;
@@ -2147,6 +2148,8 @@ struct Session {
     /// The copy button confirming a copy in place (the picker's value, a QR chip's Copy):
     /// its check instead of a toast.
     copied: CopiedCheck,
+    /// Only this session's latest text, QR code or colour can be confirmed.
+    copying_text: Option<PendingText<scan::Confirmation>>,
     /// The lasting message under the capture bar, while it shows.
     notice: Option<extractor::Notice>,
     /// Another program's window over a monitor hides itself from screenshots, as the scan
@@ -3083,9 +3086,8 @@ struct State {
     record_sound: (bool, bool),
     /// The last click of each Start bar sound switch, for Core when the overlay ends.
     record_sound_changed: Option<snip_ipc::AudioChanges>,
-    /// Puts text on the clipboard ("Copy on click"); `false` when it could not. Tests
-    /// replace it: they never touch the clipboard.
-    copy_text: fn(&str) -> bool,
+    /// Queues a copy. Tests answer directly, without touching the clipboard.
+    copy_text: CopyText,
     /// Hands a QR code's address to Windows (Open link, Send email, Call phone number);
     /// `false` when it could not. Tests replace it: nothing ever opens.
     open_address: fn(&str) -> bool,
@@ -3317,7 +3319,7 @@ impl Overlay {
             extractor_changed: None,
             record_sound: (true, false),
             record_sound_changed: None,
-            copy_text: |t| copy_text_now("overlay", t),
+            copy_text: |text, reply| copy_text_then("overlay", text, reply),
             open_address: |a| open_address_now("overlay", a),
             mouse_shift: false,
             mouse_ctrl: false,
@@ -4097,10 +4099,11 @@ impl Overlay {
         }
     }
 
-    /// Takes the pixels of a scan being read back once the graphics card has copied them,
-    /// without waiting, and hands them to the recogniser.
+    /// Takes a text copy's answer and any pixels ready for the recogniser,
+    /// without waiting for the clipboard or the graphics card.
     pub(crate) fn poll_text(&mut self) {
         if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.poll_text_copy();
             state.poll_scan();
         }
     }
@@ -5128,6 +5131,7 @@ impl State {
             extraction: Extraction::default(),
             toast: None,
             copied: CopiedCheck::default(),
+            copying_text: None,
             notice: None,
             hidden: None,
             hidden_scan: None,
