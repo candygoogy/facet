@@ -22,8 +22,8 @@ use windows::Win32::Graphics::Direct2D::{
     D2D1_LINE_JOIN_MITER_OR_BEVEL, D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES,
     D2D1_RADIAL_GRADIENT_BRUSH_PROPERTIES, D2D1_ROUNDED_RECT, D2D1_STROKE_STYLE_PROPERTIES1,
     D2D1_STROKE_TRANSFORM_TYPE_NORMAL, ID2D1BitmapBrush1, ID2D1Brush, ID2D1DeviceContext,
-    ID2D1Factory1, ID2D1Geometry, ID2D1GeometrySink, ID2D1LinearGradientBrush, ID2D1PathGeometry,
-    ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1StrokeStyle,
+    ID2D1Factory1, ID2D1Geometry, ID2D1GeometrySink, ID2D1Layer, ID2D1LinearGradientBrush,
+    ID2D1PathGeometry, ID2D1RadialGradientBrush, ID2D1RenderTarget, ID2D1StrokeStyle,
 };
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_TABULAR_FIGURES, DWRITE_FONT_STRETCH_NORMAL,
@@ -2777,6 +2777,24 @@ impl<'a> Painter<'a> {
     /// mask keeps. Fewer than three points: `f` paints unclipped. Should the shape fail, `f`
     /// paints unclipped and [`Painter::finish`] reports it.
     pub fn clip_polygon(&mut self, points: &[PointF], f: impl FnOnce(&mut Painter<'a>)) {
+        self.clip_polygon_on(points, None, f);
+    }
+
+    /// A pin's badge is drawn only once. Letting Direct2D cache its temporary
+    /// layer costs another 2 MiB after each pin and idle trim on some drivers.
+    pub(crate) fn clip_badge(&mut self, points: &[PointF], f: impl FnOnce(&mut Painter<'a>)) {
+        // SAFETY: the live drawing context makes the layer, held through PopLayer.
+        // Fall back to the automatic layer if the device cannot make one.
+        let layer = unsafe { self.target.res.ctx.CreateLayer(None) }.ok();
+        self.clip_polygon_on(points, layer.as_ref(), f);
+    }
+
+    fn clip_polygon_on(
+        &mut self,
+        points: &[PointF],
+        layer: Option<&ID2D1Layer>,
+        f: impl FnOnce(&mut Painter<'a>),
+    ) {
         let [first, rest @ ..] = points else {
             f(self);
             return;
@@ -2826,7 +2844,7 @@ impl<'a> Painter<'a> {
         params.maskTransform.M22 = 1.0;
         // SAFETY: pushed and popped around `f`; the layer keeps its own reference to the
         // shape while it is pushed.
-        unsafe { self.target.res.ctx.PushLayer(&params, None) };
+        unsafe { self.target.res.ctx.PushLayer(&params, layer) };
         self.layers += 1;
         f(self);
         self.layers -= 1;
