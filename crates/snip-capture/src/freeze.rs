@@ -226,8 +226,8 @@ impl FrozenMonitor {
                 // Only the pointer's parts when they are known, so everything else stays as it
                 // was at the key; else the whole picture, as before.
                 let fit = if let Some(cursor) = &mut self.cursor {
-                    // This monitor already showed Windows' pointer. Preserve those
-                    // exact pixels, even if the worker has a different whole frame.
+                    // Keep the embedded pixels unless the shape or position changed
+                    // while Windows was assembling the frame.
                     cursor.keep_clean(
                         gpu,
                         self.bounds,
@@ -470,8 +470,8 @@ impl Frozen {
     }
 
     /// Finish the picture for a final screenshot of `bounds`. Discard pending
-    /// answers for other monitors and for a pointer that is meant to stay
-    /// visible. Those answers cannot change the pixels being delivered.
+    /// answers for other monitors and for an unchanged pointer that will stay
+    /// visible. A pointer that moved needs the background to restore its position.
     /// Use [`Frozen::settle`] instead if analysis or a tool change can follow.
     pub fn settle_for_output(&mut self, bounds: Rect) -> Vec<MonitorId> {
         self.settle_needed(Some(bounds))
@@ -492,7 +492,9 @@ impl Frozen {
                 };
                 if let Some(bounds) = output
                     && (m.bounds.intersect(&bounds).is_none()
-                        || m.cursor.as_ref().is_some_and(|c| c.shown()))
+                        || m.cursor
+                            .as_ref()
+                            .is_some_and(|c| c.shown() && !c.needs_redraw()))
                 {
                     // Dropping the slot can also cancel a queued worker job.
                     m.clean = Clean::NotDelivered;

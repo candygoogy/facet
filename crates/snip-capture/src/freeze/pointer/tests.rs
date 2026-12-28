@@ -220,7 +220,14 @@ fn the_final_copy_waits_only_for_clean_pixels_it_will_use() {
         (false, false, both, vec![MonitorId(1), MonitorId(2)]),
     ] {
         let mut f = frozen(&[left, right], &original);
-        f.clean_when_waited_for(0, picture(left, None)).unwrap();
+        let local = mark.translate(-left.left, -left.top);
+        f.clean_later_with(
+            0,
+            Some(picture(left, None)),
+            None,
+            Ok([local, Rect::default()]),
+        )
+        .unwrap();
         f.clean_when_waited_for(1, picture(right, None)).unwrap();
         if include_pointer {
             include(&mut f, cursor(mark));
@@ -281,6 +288,52 @@ fn the_initial_edge_grid_cannot_see_a_pending_embedded_pointer() {
     assert_eq!(f.settle(), [MonitorId(1)]);
     let expected = luma(&frozen(&[bounds], &[clean]), bounds);
     assert_eq!(luma(&f, bounds), expected);
+}
+
+#[test]
+fn a_moved_embedded_pointer_uses_the_snapshot_for_preview_and_immediate_output() {
+    let bounds = rect(-16, -24, 80, 56);
+    let at_freeze = rect(-4, 5, 12, 21);
+    let moved = rect(40, 21, 56, 37);
+    let expected = picture(bounds, Some(at_freeze));
+    let clean = picture(bounds, None);
+    for immediate in [false, true] {
+        let mut f = frozen(&[bounds], &[picture(bounds, Some(moved))]);
+        f.clean_later_with(
+            0,
+            Some(clean.clone()),
+            None,
+            Err("pointer moving at the freeze"),
+        )
+        .unwrap();
+        include(&mut f, cursor(at_freeze));
+        assert!(f.clean_pending());
+        assert_eq!(
+            read_region(&f, &Region::Rect(bounds)).unwrap(),
+            picture(bounds, Some(moved))
+        );
+        if immediate {
+            f.settle_for_output(bounds);
+        } else {
+            f.settle();
+        }
+        assert_eq!(f.pointer_at(), Some(Point { x: -3, y: 6 }));
+        assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), expected);
+        if !immediate {
+            f.show_pointer(false);
+            assert_eq!(analysis(&f, bounds), clean);
+            f.show_pointer(true);
+            assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), expected);
+        }
+    }
+    // Never paint A on top of B if the replacement failed.
+    let original = picture(bounds, Some(moved));
+    let mut f = frozen(&[bounds], std::slice::from_ref(&original));
+    f.clean_later_with(0, None, None, Err("pointer moving at the freeze"))
+        .unwrap();
+    include(&mut f, cursor(at_freeze));
+    f.settle_for_output(bounds);
+    assert_eq!(read_region(&f, &Region::Rect(bounds)).unwrap(), original);
 }
 
 #[test]

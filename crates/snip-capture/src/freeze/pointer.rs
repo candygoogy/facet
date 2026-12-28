@@ -1,6 +1,6 @@
 //! The screenshot pointer. Capture and analysis share the original monitor texture.
-//! Only the parts under the pointer need two versions. When Windows already drew
-//! the pointer, keep that exact image on screen as the clean picture comes in.
+//! Only the parts under the pointer need two versions. Keep an embedded pointer
+//! as it is unless it changed during acquisition and we can redraw the snapshot.
 
 use super::{
     Clean, CleanFit, CleanParts, D3D11_BOX, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_OUTDUPL_FRAME_INFO,
@@ -9,6 +9,7 @@ use super::{
 };
 use snip_geometry::Point;
 use snip_win::{CursorFormat, CursorImage, CursorState};
+use std::rc::Rc;
 use windows::Win32::Graphics::Dxgi::{
     DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
     DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
@@ -112,6 +113,7 @@ impl Snapshot {
                 && m.duplication_pointer
                     .is_some_and(|p| p.updated && p.separate)
         });
+        let mut moved = Vec::new();
         for m in monitors {
             let Some(part) = self.image.bounds().intersect(&m.bounds) else {
                 continue;
@@ -125,17 +127,29 @@ impl Snapshot {
                 Vec::new()
             } else {
                 // GDI or a graphics failure must not cost the user the capture.
-                let Some(views) = Views::draw(gpu, m, part, &self.image) else {
+                let Some(views) = Views::draw(gpu, m.bounds, &m.texture, part, &self.image) else {
                     continue;
                 };
                 views.apply(gpu.context, m.bounds, &mut m.texture, true);
                 vec![views]
             };
-            m.cursor = Some(Box::new(Layer {
+            let layer = m.cursor.insert(Box::new(Layer {
                 at: self.at,
                 shown: true,
                 parts,
+                redraw: None,
             }));
+            if matches!(m.clean, Clean::Pending { moved: true, .. }) {
+                moved.push(layer);
+            }
+        }
+        // Only a moving embedded pointer needs its private shape after the freeze.
+        // It can straddle monitors whose clean frames arrive independently.
+        if !moved.is_empty() {
+            let image = Rc::new(self.image);
+            for layer in moved {
+                layer.redraw = Some(Rc::clone(&image));
+            }
         }
     }
 }
@@ -172,11 +186,16 @@ pub(super) struct Layer {
     shown: bool,
     /// Empty only when Windows drew the pointer and there is no clean picture yet.
     parts: Vec<Views>,
+    redraw: Option<Rc<CursorImage>>,
 }
 
 impl Layer {
     pub(super) fn shown(&self) -> bool {
         self.shown
+    }
+
+    pub(super) fn needs_redraw(&self) -> bool {
+        self.redraw.is_some()
     }
 
     pub(super) fn whole_clean(&self, monitor: Rect) -> Option<&ID3D11Texture2D> {
@@ -204,6 +223,19 @@ impl Layer {
             Err(fit) => fit,
         };
         if matches!(fit, CleanFit::Kept(_)) {
+            return fit;
+        }
+        // The embedded shape or position changed during acquisition. Draw only
+        // on the worker's whole clean image, never on top of the old pointer.
+        if let Some(image) = self.redraw.take()
+            && let Some(part) = image.bounds().intersect(&monitor)
+            && let Some(views) = Views::draw(gpu, monitor, clean, part, &image)
+        {
+            *texture = clean.clone();
+            if self.shown {
+                views.apply(gpu.context, monitor, texture, true);
+            }
+            self.parts.push(views);
             return fit;
         }
         if let CleanFit::Pointer(parts) = fit {
@@ -273,12 +305,18 @@ struct Views {
 }
 
 impl Views {
-    fn draw(gpu: &Gpu<'_>, m: &FrozenMonitor, part: Rect, image: &CursorImage) -> Option<Self> {
+    fn draw(
+        gpu: &Gpu<'_>,
+        monitor: Rect,
+        source: &ID3D11Texture2D,
+        part: Rect,
+        image: &CursorImage,
+    ) -> Option<Self> {
         // The kept texture is SDR even on an HDR monitor. Read only the cursor's
         // background after tone mapping, so AND/XOR and blending see the final colours.
-        let area = area(part, m.bounds);
+        let area = area(part, monitor);
         let format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        let staging = gpu.stage(&m.texture, &area, format).ok()??;
+        let staging = gpu.stage(source, &area, format).ok()??;
         let (w, h) = (part.width(), part.height());
         let row = w as usize * 4;
         let mut pixels = staging
@@ -294,7 +332,7 @@ impl Views {
             return None;
         }
         let shown = gpu.texture(w, h, format, Use::Shown, Some(&pixels)).ok()?;
-        let clean = crop(gpu, &m.texture, &area)?;
+        let clean = crop(gpu, source, &area)?;
         Some(Self {
             bounds: part,
             shown,
