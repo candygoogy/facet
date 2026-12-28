@@ -50,7 +50,7 @@ fn ready<T>(mut poll: impl FnMut() -> Result<Option<T>, CaptureError>) -> T {
 }
 
 #[test]
-#[ignore = "desktop: captures the screen; run with --ignored when the user is away"]
+#[ignore = "desktop-measure: captures the screen; run with --ignored when the user is away"]
 fn fifty_captures_on_the_card() {
     let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
     let layout = setup();

@@ -5900,9 +5900,10 @@ impl State {
     }
 
     /// A pointer-free picture came in ([`WM_OVERLAY_CLEAN`]): it replaces its monitor's
-    /// first picture, and what was made from that picture is made again (the image, the
-    /// bars' blurred backdrops and shadows), the monitor repainted whole once. The windows
-    /// stay out of captures until they are retired ([`State::hide`]).
+    /// first picture (or is kept beside it while the screenshot shows its pointer), and what
+    /// was made from that picture is made again (the image, the bars' blurred backdrops and
+    /// shadows), the monitor repainted whole once. The windows stay out of captures until they
+    /// are retired ([`State::hide`]).
     fn take_clean(&mut self) {
         self.swap_clean(false);
     }

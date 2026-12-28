@@ -1030,9 +1030,10 @@ fn freeze_methods(
                         duplication_pointer = Some(*p);
                     }
                     if holds_pointer(shot.pointer.as_ref(), shot.cursor_drawn, drawn_here) {
-                        // Snipping Tool never shows the pointer: the next method, which
-                        // leaves it out, takes this monitor; on the worker, when it can,
-                        // while this picture is shown. Over full-screen games (`KeepImmediate`),
+                        // The next method, which leaves the pointer out, takes this
+                        // monitor; on the worker, when it can, while this picture is
+                        // shown. Text, colours and zones need it even when the
+                        // screenshot keeps its pointer. Over full-screen games (`KeepImmediate`),
                         // keep Desktop Duplication's immediate frame final so a later live
                         // capture never overwrites it or stalls instant capture.
                         let rest = &order.as_slice()[index + 1..];
