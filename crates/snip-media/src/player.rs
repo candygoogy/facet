@@ -607,6 +607,42 @@ enum Seek {
     },
 }
 
+impl Seek {
+    /// On `SEEKED`, or when a retry times out, settle or return the next seek to issue.
+    fn finish(&mut self, wanted: &mut Option<u64>, seeked: bool) -> Option<(u64, Instant)> {
+        let Self::Running {
+            goal,
+            at,
+            started,
+            retried,
+            asked,
+        } = *self
+        else {
+            return None;
+        };
+        if seeked {
+            tracing::debug!("player: seeked to {at} (goal {goal})");
+        } else if retried && asked.elapsed() >= SETTLE_LIMIT {
+            tracing::debug!("player: no SEEKED for the seek to {at} asked again");
+        } else {
+            return None;
+        }
+        if let Some(next) = wanted.take() {
+            return Some((next, Instant::now()));
+        }
+        *self = Self::Settling {
+            goal,
+            at,
+            started,
+            since: if seeked { Instant::now() } else { asked },
+            last: false,
+            provisional: retried,
+            retried,
+        };
+        None
+    }
+}
+
 fn worker_main(job: Job, ready: &Sender<Result<Info, MediaError>>) {
     // First, so Media Foundation shuts down after the engine.
     let _mf = match MfRuntime::start() {
@@ -939,33 +975,7 @@ impl Worker {
                     tracing::debug!("player: seeking (picture {:?})", self.ticks.picture);
                 }
             }
-            MF_MEDIA_ENGINE_EVENT_SEEKED => {
-                if let Seek::Running {
-                    goal,
-                    at,
-                    started,
-                    retried,
-                    ..
-                } = self.seek
-                {
-                    tracing::debug!("player: seeked to {at} (goal {goal})");
-                    match self.wanted.take() {
-                        Some(next) => self.issue(next, next, Instant::now()),
-                        None => {
-                            self.seek = Seek::Settling {
-                                goal,
-                                at,
-                                started,
-                                since: Instant::now(),
-                                last: false,
-                                // Asked again: its provisional picture went over the first time.
-                                provisional: retried,
-                                retried,
-                            }
-                        }
-                    }
-                }
-            }
+            MF_MEDIA_ENGINE_EVENT_SEEKED => self.finish_seek(true),
             MF_MEDIA_ENGINE_EVENT_FRAMESTEPCOMPLETED => {
                 if let Seek::Waking {
                     goal,
@@ -1022,6 +1032,12 @@ impl Worker {
                 self.fail(format!("media engine error {param1} ({param2:#x})"));
             }
             _ => {}
+        }
+    }
+
+    fn finish_seek(&mut self, seeked: bool) {
+        if let Some((next, started)) = self.seek.finish(&mut self.wanted, seeked) {
+            self.issue(next, next, started);
         }
     }
 
@@ -1256,28 +1272,8 @@ impl Worker {
             tracing::debug!("player: the frame step before the seek to {at} did not end");
             self.woken(goal, at, started, retried, WAKE_STEPS);
         }
-        // Asked again, the engine may not say `SEEKED` for a seek so near the last one: it
-        // settles anyway, with its time up, so a new frame lands it and else it is assumed.
-        if let Seek::Running {
-            goal,
-            at,
-            started,
-            retried: true,
-            asked,
-        } = self.seek
-            && asked.elapsed() >= SETTLE_LIMIT
-        {
-            tracing::debug!("player: no SEEKED for the seek to {at} asked again");
-            self.seek = Seek::Settling {
-                goal,
-                at,
-                started,
-                since: asked,
-                last: false,
-                provisional: true,
-                retried: true,
-            };
-        }
+        // A seek so near the last one may not get a `SEEKED` event.
+        self.finish_seek(false);
         match self.seek {
             Seek::Running { .. } | Seek::Waking { .. } | Seek::Stepping { .. } => {}
             Seek::Settling {
@@ -1758,6 +1754,46 @@ impl EngineHeld {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_newer_scrub_wins_even_when_the_retry_gets_no_seeked_event() {
+        let asked = Instant::now() - SETTLE_LIMIT;
+        let running = Seek::Running {
+            goal: 0,
+            at: 0,
+            started: asked - SETTLE_LIMIT,
+            retried: true,
+            asked,
+        };
+        for seeked in [true, false] {
+            let mut seek = running;
+            let mut wanted = Some(3);
+            let now = Instant::now();
+            let next = seek.finish(&mut wanted, seeked);
+            assert!(matches!(next, Some((3, start)) if start >= now));
+            assert_eq!(wanted, None);
+        }
+    }
+
+    #[test]
+    fn a_retry_with_no_newer_scrub_keeps_its_original_deadline() {
+        let asked = Instant::now() - SETTLE_LIMIT;
+        let start = asked - SETTLE_LIMIT;
+        let mut seek = Seek::Running {
+            goal: 3,
+            at: 2,
+            started: start,
+            retried: true,
+            asked,
+        };
+        assert_eq!(seek.finish(&mut None, false), None);
+        assert!(matches!(
+            seek,
+            Seek::Settling {
+                goal: 3, at: 2, started, since, retried: true, provisional: true, last: false
+            } if started == start && since == asked
+        ));
+    }
 
     #[test]
     fn only_taking_a_current_frame_changes_the_shown_picture() {
