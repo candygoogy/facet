@@ -51,9 +51,46 @@ impl EditedPicture {
         let size = self.size();
         let mut bgra = Vec::new();
         // The crop is inside a validated bitmap, so this product fits.
-        bgra.try_reserve_exact(size.w as usize * size.h as usize * 4)
-            .ok()?;
-        for y in 0..size.h as usize {
+        let stride = size.w as usize * 4;
+        let height = size.h as usize;
+        let len = stride * height;
+        bgra.try_reserve_exact(len).ok()?;
+        // When another request needs the entire picture during Save, split
+        // the first writes to a large buffer among the copy helpers.
+        if len >= 96 * 1024 * 1024 {
+            let rows = height.div_ceil(16);
+            let chunk = stride * rows;
+            let work = std::sync::Mutex::new(
+                bgra.spare_capacity_mut()[..len]
+                    .chunks_mut(chunk)
+                    .enumerate(),
+            );
+            let done = snip_win::split(len.div_ceil(chunk), &|_| {
+                let part = work
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .next();
+                if let Some((i, dst)) = part {
+                    let start = i * rows;
+                    let end = start + dst.len() / stride;
+                    if let Some(band) = self.original_band(start, end) {
+                        dst.write_copy_of_slice(band);
+                    } else {
+                        for (j, row) in dst.chunks_exact_mut(stride).enumerate() {
+                            row.write_copy_of_slice(self.row(start + j));
+                        }
+                    }
+                }
+            });
+            if done && work.into_inner().is_ok_and(|left| left.len() == 0) {
+                // SAFETY: all disjoint chunks of len reserved bytes were taken
+                // and all tasks completed. Every chunk consists of whole rows
+                // and each write initialized its entire destination.
+                unsafe { bgra.set_len(len) };
+                return Some(Bitmap { size, bgra });
+            }
+        }
+        for y in 0..height {
             bgra.extend_from_slice(self.row(y));
         }
         Some(Bitmap { size, bgra })
@@ -280,6 +317,36 @@ mod tests {
                     .unwrap();
             let error = png.write(FailAfter(limit)).unwrap_err();
             assert_eq!(error.raw_os_error(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn copying_a_large_save_keeps_the_first_and_last_edited_rows() {
+        let base = Arc::new(sample(Size { w: 1539, h: 16_413 }, 29, true));
+        for left in [0, 3] {
+            let crop = Rect {
+                left,
+                top: 7,
+                right: 1539,
+                bottom: 16_408,
+            };
+            let mut bands = Vec::new();
+            for y in [crop.top, crop.top + 1025, crop.bottom - 2] {
+                let rect = Rect {
+                    top: y,
+                    bottom: y + 2,
+                    ..crop
+                };
+                bands.push((rect, sample(rect.size(), 73, false)));
+            }
+            let edited = EditedPicture::new(Arc::clone(&base), crop, bands).unwrap();
+            let got = edited.bitmap().unwrap();
+            assert_eq!(got.size, crop.size());
+            let stride = crop.width() as usize * 4;
+            assert_eq!(got.bgra.len(), stride * crop.height() as usize);
+            for (i, row) in got.bgra.chunks_exact(stride).enumerate() {
+                assert!(row == edited.row(i), "crop {crop:?}, row {i}");
+            }
         }
     }
 
