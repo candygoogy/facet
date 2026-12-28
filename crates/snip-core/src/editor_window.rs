@@ -535,6 +535,28 @@ impl SharedOutput {
         }
         self.pixels.upgrade()
     }
+
+    /// Use a read-back that already belongs to this edit. A different edit
+    /// leaves the pending copy untouched.
+    fn finish_for_save(
+        &mut self,
+        drawing: u64,
+        (revision, work): &mut (u64, Flattening),
+    ) -> Result<Option<Arc<Bitmap>>, WinError> {
+        if *revision != drawing {
+            return Ok(None);
+        }
+        if let Some(pixels) = self.get(drawing) {
+            return Ok(Some(pixels));
+        }
+        let b = work.wait()?.ok_or(WinError::new(
+            "editor: missing read-back",
+            windows::Win32::Foundation::E_FAIL.0,
+        ))?;
+        let pixels = Arc::new(b);
+        self.remember(drawing, &pixels);
+        Ok(Some(pixels))
+    }
 }
 
 /// The answers to this window's copies and scans, filled on the clipboard's and the
@@ -5134,21 +5156,52 @@ impl State {
         }
     }
 
+    /// The automatic copy can supply a save of the same edit. Keep its
+    /// ticket and timer in place until the usual handoff in `save_to`.
+    fn save_pixels(&mut self, drawing: u64) -> Option<Arc<Bitmap>> {
+        #[cfg(test)]
+        if self.fail_flatten {
+            return self.output_pixels();
+        }
+        if self.auto_copy
+            && self.image.is_some()
+            && !self.needs_recovery()
+            && let Some(pending) = &mut self.copy_back
+        {
+            match self.shared_output.finish_for_save(drawing, pending) {
+                Ok(Some(pixels)) => return Some(pixels),
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("editor: cannot finish the automatic copy for Save: {e}");
+                    // Retry normally. If this also fails, no timer can
+                    // finish the consumed read-back.
+                    let fresh = self.output_pixels();
+                    if fresh.is_none() {
+                        self.drop_copy_back();
+                        self.auto.not_copied();
+                    }
+                    return fresh;
+                }
+            }
+        }
+        self.output_pixels()
+    }
+
     /// Saves the picture as it is now to `path`. Waiting (`how`), true once saved; in the
     /// background, the file is encoded and written on a thread of its own and its answer
     /// comes through [`Answers::saves`] ([`State::saved`]): true once it is under way. Saves
     /// are written in the order asked for, so an older drawing never lands on a newer one.
     fn save_to(&mut self, path: PathBuf, format: ImageFormat, how: Saving) -> bool {
-        let Some(b) = self.output_pixels() else {
-            self.save_failed();
-            return false;
-        };
         if path.file_name().is_none() {
             self.save_failed();
             return false;
         }
-        let request = Replacement::new(path.clone());
         let drawing = self.markup.doc.revision();
+        let Some(b) = self.save_pixels(drawing) else {
+            self.save_failed();
+            return false;
+        };
+        let request = Replacement::new(path.clone());
         if self.auto_copy {
             if self.drop_copy_back() {
                 // The hold already ended. No reason to wait for the same pixels twice.
@@ -8909,6 +8962,59 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(s.copy_back.is_none(), "the picture came back");
+    }
+
+    #[test]
+    fn a_save_can_finish_the_automatic_read_back_only_for_its_edit() {
+        let r = Renderer::new(snip_render::Backend::Software).unwrap();
+        for size in [Size { w: 132, h: 148 }, Size { w: 132, h: 18_023 }] {
+            let picture = Arc::new(Bitmap::new(size));
+            let image = r.image_of(&picture).unwrap();
+            let mut doc = snip_draw::Document::new(size);
+            doc.add(snip_draw::Object::Redaction(snip_draw::Redaction {
+                rect: redaction(20.0),
+            }));
+            let origin = Point { x: 0, y: 0 };
+            let out = Region::Rect(rect(0, 0, 132, size.h as i32));
+            let before = r.copies().1;
+            let make = |doc: &snip_draw::Document| {
+                let work =
+                    start_flatten_image(&r, &picture, &image, doc, origin, &out, None).unwrap();
+                (doc.revision(), work)
+            };
+            let mut pending = make(&doc);
+            let mut shared = SharedOutput::default();
+            assert!(doc.set_crop(Some(rect(5, 6, 62, 70))));
+            assert!(
+                shared
+                    .finish_for_save(doc.revision(), &mut pending)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(doc.undo());
+            let pixels = shared
+                .finish_for_save(doc.revision(), &mut pending)
+                .unwrap()
+                .unwrap();
+            assert_eq!(pixels.size, size);
+            assert_eq!(pixels.pixel(30, 40), Some([0, 0, 0, 255]));
+            assert_eq!(r.copies().1 - before, 1, "read the same edit twice");
+            assert!(
+                pending.1.wait().unwrap().is_none(),
+                "read-back still pending"
+            );
+            assert!(Arc::ptr_eq(&pixels, &shared.get(doc.revision()).unwrap()));
+            drop(pending);
+            drop(pixels);
+            assert_eq!(r.staging_textures(), 0);
+            assert!(shared.get(doc.revision()).is_none());
+            if size.h > 16_384 {
+                let mut stuck = make(&doc);
+                stuck.1.hang_for_tests();
+                assert!(shared.finish_for_save(doc.revision(), &mut stuck).is_err());
+                assert!(shared.get(doc.revision()).is_none());
+            }
+        }
     }
 
     #[test]
