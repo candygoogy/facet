@@ -32,6 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+#[cfg(feature = "test-support")]
+mod memory;
+
 /// One desktop test at a time: they share the screen.
 static DESKTOP: Mutex<()> = Mutex::new(());
 
