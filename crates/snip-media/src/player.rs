@@ -1105,7 +1105,7 @@ impl Worker {
         // itself: only a seek after a frame ticked is woken for.
         // A retry one tick back can be dropped while the next picture
         // stays on screen. That gap is below seek_dropped's tolerance.
-        let dropped = self.ticks.picture.is_some_and(|frame| {
+        let dropped = self.ticks.picture.is_some_and(|(frame, _)| {
             seek_dropped(secs, now, seeking) || (retried && frame > at && !seeking && now > secs)
         });
         if dropped && steps < WAKE_STEPS {
@@ -1337,11 +1337,12 @@ impl Worker {
                         self.ask(goal, at, started, true, 0);
                     }
                     Settle::Assume => {
+                        let (frame, pts) = self.ticks.assumed(at, self.fps, retried);
                         tracing::info!(
-                            "player: no new frame ticked after the seek; taking {at} (picture {:?})",
+                            "player: no new tick after seek to {at}, taking {frame} (picture {:?})",
                             self.ticks.picture
                         );
-                        self.landed(goal, at, started, at, time_of(at, self.fps), last, false);
+                        self.landed(goal, at, started, frame, pts, last, false);
                     }
                     Settle::Wait => {}
                 }
@@ -1647,8 +1648,8 @@ fn seek_dropped(asked: f64, now: f64, seeking: bool) -> bool {
 /// the picture from before the seek is not where the seek landed, unless it is the frame sought.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct SeekTicks {
-    /// The frame of the engine's picture, as its last tick said.
-    picture: Option<u64>,
+    /// The frame and time of the engine's picture, as its last tick said.
+    picture: Option<(u64, Ticks)>,
     /// The engine's picture when the seek (or frame step) began.
     before: Option<u64>,
     /// The newest frame (and its time) ticked since the seek began, a tick of `before`
@@ -1657,17 +1658,25 @@ struct SeekTicks {
 }
 
 impl SeekTicks {
+    /// An earlier picture can cover a missing frame. If the retry still shows
+    /// a later one, recover from that picture with its actual timestamp.
+    fn assumed(&self, at: u64, fps: u8, retried: bool) -> (u64, Ticks) {
+        self.picture
+            .filter(|&(frame, _)| retried && frame > at)
+            .unwrap_or_else(|| (at, time_of(at, fps)))
+    }
+
     /// A seek or frame step begins (again when the engine says it is seeking).
     fn begin(&mut self) {
-        self.before = self.picture;
+        self.before = self.picture.map(|(frame, _)| frame);
         self.seen = None;
     }
 
     /// The engine ticked `frame` at `pts`: its picture is now that frame.
     fn ticked(&mut self, frame: u64, pts: Ticks) {
-        self.picture = Some(frame);
+        self.picture = Some((frame, pts));
         if Some(frame) != self.before || self.seen.is_none() {
-            self.seen = Some((frame, pts));
+            self.seen = self.picture;
         }
     }
 
@@ -1692,9 +1701,8 @@ enum Settle {
     /// Paused, nothing new ticked for `SETTLE_LIMIT`: ask the engine for the frame once more
     /// (the provisional picture stays), as it may not have shown the frame asked for.
     Retry,
-    /// Take the engine's picture as the frame sought: it was that frame before the seek
-    /// (`SETTLE`), or nothing new ticked for `SETTLE_LIMIT` once asked again (or playing), so
-    /// the frame sought was not stored and the one before stands for it.
+    /// Nothing new ticked for `SETTLE` when already at the target, or for `SETTLE_LIMIT`
+    /// after a retry or while playing. Use [`SeekTicks::assumed`] to decide where to land.
     Assume,
 }
 
@@ -1793,6 +1801,54 @@ mod tests {
                 goal: 3, at: 2, started, since, retried: true, provisional: true, last: false
             } if started == start && since == asked
         ));
+    }
+
+    // At 1 fps a seek for 0 gets the very first tick of 1. Repeat the seek
+    // one tick earlier, as the worker does, and let the retry settle.
+    fn boundary_retry(tick: Option<Ticks>) -> (u64, Ticks) {
+        let mut ticks = SeekTicks::default();
+        ticks.ticked(2, time_of(2, 1));
+        ticks.begin();
+        let late = last_time_of(0, 1) + 1;
+        ticks.ticked(nearest_frame(late, 1), late);
+        assert_eq!(ticks.fresh(0), Some((1, 5_000_000)));
+        ticks.begin();
+        // The engine can also send SEEKING for the retry.
+        ticks.begin();
+        if let Some(pts) = tick {
+            ticks.ticked(nearest_frame(pts, 1), pts);
+        }
+        let fresh = ticks.fresh(0);
+        let rule = settle(
+            fresh.map(|t| t.0),
+            ticks.before == Some(0),
+            SETTLE_LIMIT,
+            true,
+            false,
+            true,
+        );
+        if let Some(frame) = fresh {
+            assert_eq!(rule, Settle::Land(frame.0));
+            frame
+        } else {
+            assert_eq!(rule, Settle::Assume);
+            ticks.assumed(0, 1, true)
+        }
+    }
+
+    #[test]
+    fn a_repeated_late_tick_cannot_stand_for_the_requested_picture() {
+        assert_eq!(boundary_retry(Some(5_000_000)), (1, 5_000_000));
+    }
+
+    #[test]
+    fn a_silent_retry_does_not_forget_the_late_picture() {
+        assert_eq!(boundary_retry(None), (1, 5_000_000));
+    }
+
+    #[test]
+    fn a_tick_on_target_supersedes_the_late_picture() {
+        assert_eq!(boundary_retry(Some(4_999_998)), (0, 4_999_998));
     }
 
     #[test]
@@ -1938,7 +1994,7 @@ mod tests {
         let got = run_settle(&mut ticks, 24, &[(0, 23), (70, 24)], 2000);
         assert_eq!((got.rule, got.ms), (Settle::Land(24), 70), "{got:?}");
         assert!(got.provisional, "no provisional picture while waiting");
-        assert_eq!(ticks.picture, Some(24));
+        assert_eq!(ticks.picture, Some((24, time_of(24, 60))));
 
         // A frame ticked, then the old picture again: the frame ticked stands.
         let mut ticks = SeekTicks::default();
@@ -1962,6 +2018,7 @@ mod tests {
                 retried: true,
             }
         );
+        assert_eq!(ticks.assumed(24, 60, true), (24, time_of(24, 60)));
     }
 
     /// Screen session of 2026-12-04: one run in five, paused on 24, Right, and frame 25 had
@@ -1983,7 +2040,7 @@ mod tests {
                 retried: true,
             }
         );
-        assert_eq!(ticks.picture, Some(25));
+        assert_eq!(ticks.picture, Some((25, time_of(25, 60))));
     }
 
     /// Holding Right: five steps from 23 pressed while the first seek runs. The worker chains
