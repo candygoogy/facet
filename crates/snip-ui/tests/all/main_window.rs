@@ -1005,6 +1005,22 @@ fn opening_home_and_activating_only_asks_active_view(cx: &mut TestAppContext) {
         "activate_settings should ask Core once"
     );
     assert_eq!(go_settings_page, 1, "go_settings_page should ask Core once");
+
+    // Opening straight on Recording needs Core's live audio. The first request
+    // can start Core if needed, so changing pages mustn't supersede it.
+    cx2.update(|window, _| window.remove_window());
+    cx2.run_until_parked();
+    let link3 = Arc::new(CountingLink {
+        status_calls: Arc::clone(&calls),
+    });
+    let (_, cx3) = cx.add_window_view(|window, cx| {
+        let open = Open::Settings(Some(Page::Recording));
+        MainWindow::new(link3, store(&path), move || store(&path), open, window, cx)
+    });
+    cx3.simulate_resize(View::Settings.design_size());
+    draw(cx3);
+    assert!(present(cx3, page_selector(Page::Recording)));
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "open Recording");
 }
 
 /// Settings turned to while Facet is still starting waits for it, instead of saying that it
