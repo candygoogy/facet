@@ -117,7 +117,7 @@ pub fn export_gif(
             encode(src, range, opts, 1, sink, &progress, kept)
         };
         let kept = KeptDevice::take()?;
-        let reused = kept.reused;
+        let (reused, generation) = (kept.reused, kept.generation);
         // A failure on a device kept from an earlier run (gone with a graphics reset) is
         // tried once more on a new one; a cancel or a disk error is not.
         let done = match write(kept, file.try_clone().map_err(disk)?) {
@@ -129,7 +129,7 @@ pub fn export_gif(
                 use std::io::Seek;
                 file.set_len(0).map_err(disk)?;
                 file.rewind().map_err(disk)?;
-                write(KeptDevice::new()?, file)?
+                write(KeptDevice::replacement(generation)?, file)?
             }
             r => r?,
         };
@@ -180,14 +180,14 @@ fn estimate(
 ) -> Result<Done<Sink>, MediaError> {
     let progress = |_| !cancel();
     let kept = KeptDevice::take()?;
-    let reused = kept.reused;
+    let (reused, generation) = (kept.reused, kept.generation);
     match encode(src, range, opts, ESTIMATE_EVERY, sink(), &progress, kept) {
         Err(e) if reused && !matches!(e, MediaError::Cancelled) => {
             tracing::warn!(
                 kind = e.category(),
                 "GIF: estimate failed on the kept device, retrying"
             );
-            let fresh = KeptDevice::new()?;
+            let fresh = KeptDevice::replacement(generation)?;
             encode(src, range, opts, ESTIMATE_EVERY, sink(), &progress, fresh)
         }
         r => r,
@@ -264,6 +264,16 @@ struct Kept {
 // state of the thread that made it (`MFShutdown` may run on any thread).
 unsafe impl Send for Kept {}
 
+impl Kept {
+    fn new() -> Result<Kept, MediaError> {
+        let mf = MfRuntime::start()?;
+        Ok(Kept {
+            device: GraphicsDevice::new()?,
+            _mf: mf,
+        })
+    }
+}
+
 /// The device a GIF run uses: the kept one, else a new one.
 struct KeptDevice {
     kept: Kept,
@@ -275,29 +285,31 @@ struct KeptDevice {
 
 impl KeptDevice {
     fn take() -> Result<KeptDevice, MediaError> {
-        let taken = KEPT
-            .lock()
-            .ok()
-            .and_then(|mut k| Some((k.kept.take()?, k.generation)));
-        match taken {
-            Some((kept, generation)) => Ok(KeptDevice {
-                kept,
-                reused: true,
-                generation,
-            }),
-            None => KeptDevice::new(),
-        }
+        Self::take_with(Kept::new)
     }
 
-    fn new() -> Result<KeptDevice, MediaError> {
-        let mf = MfRuntime::start()?;
-        Ok(KeptDevice {
-            kept: Kept {
-                device: GraphicsDevice::new()?,
-                _mf: mf,
+    fn take_with(create: impl FnOnce() -> Result<Kept, MediaError>) -> Result<Self, MediaError> {
+        // The panel can close while the worker creates a device. Remember
+        // the start of this run even when the slot is empty.
+        let (taken, generation) = KEPT
+            .lock()
+            .map_or((None, u64::MAX), |mut k| (k.kept.take(), k.generation));
+        Ok(Self {
+            reused: taken.is_some(),
+            kept: match taken {
+                Some(device) => device,
+                None => create()?,
             },
+            generation,
+        })
+    }
+
+    /// A retry belongs to the same run even if the panel has since closed.
+    fn replacement(generation: u64) -> Result<Self, MediaError> {
+        Ok(Self {
+            kept: Kept::new()?,
             reused: false,
-            generation: KEPT.lock().map_or(u64::MAX, |k| k.generation),
+            generation,
         })
     }
 
@@ -1788,6 +1800,14 @@ mod tests {
     #[ignore = "media: makes a graphics device"]
     fn a_release_wins_over_a_late_keep() {
         release_gif_device();
+        let opening = KeptDevice::take_with(|| {
+            // The panel closes while the worker is making its first device.
+            release_gif_device();
+            Kept::new()
+        })
+        .unwrap();
+        opening.keep();
+        assert!(!kept(), "the closed panel retained a newly created device");
         let running = KeptDevice::take().unwrap();
         release_gif_device();
         running.keep();
@@ -1798,9 +1818,12 @@ mod tests {
         assert!(kept());
         let again = KeptDevice::take().unwrap();
         assert!(again.reused);
+        let generation = again.generation;
         release_gif_device();
         again.keep();
         assert!(!kept());
+        KeptDevice::replacement(generation).unwrap().keep();
+        assert!(!kept(), "a retry brought back the closed panel's device");
     }
 
     #[test]
