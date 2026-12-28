@@ -80,9 +80,13 @@ static PLACED: AtomicU64 = AtomicU64::new(0);
 impl ClipTicket {
     /// For a copy asked for now.
     pub fn now() -> ClipTicket {
+        Self::at_sequence(clipboard_number())
+    }
+
+    fn at_sequence(sequence: u32) -> ClipTicket {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         ClipTicket {
-            sequence: clipboard_number(),
+            sequence,
             order: NEXT.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -357,17 +361,26 @@ pub fn clipboard_files() -> Option<Vec<PathBuf>> {
 ///
 /// Core calls this once on exit, before the process ends: without it the PNG form is lost
 /// (the bitmap stays). Blocks until a pending PNG is encoded and placed. A later copy starts
-/// a new owner thread.
-pub fn flush_clipboard() {
-    match close_owner(&OWNER) {
-        Some(Closing::Ready(o)) => {
-            let _ = o.thread.join();
+/// a new owner thread. Returns false if the owner could not be closed cleanly.
+pub fn flush_clipboard() -> bool {
+    flush_owner(|| close_owner(&OWNER))
+}
+
+fn flush_owner(mut close: impl FnMut() -> Option<Closing>) -> bool {
+    for attempt in 0..2 {
+        if attempt != 0 {
+            // A full message queue can drain while we wait outside the service lock.
+            std::thread::sleep(Duration::from_millis(1));
         }
-        Some(Closing::Starting(done)) => {
-            let _ = done.recv();
+        match close() {
+            None => return true,
+            Some(Closing::Ready(owner)) => return owner.thread.join().is_ok(),
+            // The starter disconnects on completion and sends () only on refusal.
+            Some(Closing::Starting(done)) if done.recv().is_err() => return true,
+            Some(Closing::Starting(_) | Closing::Missed) => {}
         }
-        Some(Closing::Missed) | None => {}
     }
+    false
 }
 
 /// [`flush_clipboard`], waiting at most `limit` (at the session's end). Whether it was done
@@ -2681,6 +2694,75 @@ mod tests {
         assert_eq!(orders.recv_timeout(limit).unwrap(), [1, 2]);
     }
 
+    fn exit_with_one_refused_close(starting: bool) {
+        let limit = Duration::from_secs(5);
+        let service = Mutex::new(Service::Idle);
+        let (answer, replies) = mpsc::channel();
+        let reply = Reply(Some(Box::new(move |result, _| {
+            let _ = answer.send(result);
+        })));
+        assert!(enqueue(&service, text_request(1, reply)));
+
+        let (send, posted) = mpsc::channel();
+        let mut owner = Some(Owner::start_with(limit, move |ready, inbox| {
+            ready.send(Ok(7)).unwrap();
+            assert_eq!(posted.recv_timeout(limit).unwrap(), WM_SNIP_REQUEST);
+            // Hold the queued copy until the close has been posted behind it.
+            if posted.recv_timeout(limit) == Ok(WM_CLOSE) {
+                for r in inbox.try_iter() {
+                    r.serve(|_, _, _| Ok(()));
+                }
+            }
+        }));
+        let closes = Cell::new(0);
+        let post = |hwnd, msg| {
+            assert_eq!(hwnd, 7);
+            if msg == WM_CLOSE {
+                closes.set(closes.get() + 1);
+                if closes.get() == 1 {
+                    return Err(WinError::new("test: close not posted", E_FAIL.0));
+                }
+            }
+            send.send(msg).unwrap();
+            Ok(())
+        };
+        if !starting {
+            started(&service, owner.take().unwrap(), post);
+        }
+        let flushed = flush_owner(|| {
+            let closing = close_owner_with(&service, post);
+            if let Some(owner) = owner.take() {
+                started(&service, owner, post);
+            }
+            closing
+        });
+        assert_eq!(replies.try_recv(), Ok(Ok(())));
+        assert_eq!(closes.get(), 2);
+        assert!(flushed);
+        assert!(matches!(*lock(&service), Service::Idle));
+    }
+
+    #[test]
+    fn exit_retries_a_refused_close_and_finishes_the_queued_copy() {
+        exit_with_one_refused_close(false);
+    }
+
+    #[test]
+    fn exit_retries_a_refused_close_during_startup() {
+        exit_with_one_refused_close(true);
+    }
+
+    #[test]
+    fn exit_reports_a_second_refusal_without_trying_again() {
+        let mut attempts = 0;
+        assert!(!flush_owner(|| {
+            attempts += 1;
+            assert!(attempts <= 2);
+            Some(Closing::Missed)
+        }));
+        assert_eq!(attempts, 2);
+    }
+
     #[test]
     fn a_failed_close_keeps_the_owner_available_for_another_flush() {
         let limit = Duration::from_secs(5);
@@ -2823,7 +2905,7 @@ mod tests {
     /// nothing else: this program's older copies and a paste of their PNG do not hold it up.
     #[test]
     fn a_late_copy_never_replaces_a_newer_one() {
-        let (older, newer) = (ClipTicket::now(), ClipTicket::now());
+        let (older, newer) = (ClipTicket::at_sequence(5), ClipTicket::at_sequence(5));
         let at = |sequence, t: ClipTicket| ClipTicket { sequence, ..t };
         // Another program's, or nobody's: unchanged since, or changed.
         assert!(at(5, older).may_replace(false, 5, 0));
@@ -2846,7 +2928,7 @@ mod tests {
         let claimed = Arc::new(AtomicBool::new(false));
         let request = |claimed: &Arc<AtomicBool>, answer: Sender<_>| Request {
             content: Content::Files(Vec::new()),
-            ticket: ClipTicket::now(),
+            ticket: ClipTicket::at_sequence(7),
             answer: Reply(Some(Box::new(move |result, _| {
                 let _ = answer.send(result);
             }))),
@@ -3542,7 +3624,7 @@ mod tests {
         let (reply, rx) = counting();
         let request = Request {
             content: Content::Text(String::new()),
-            ticket: ClipTicket::now(),
+            ticket: ClipTicket::at_sequence(7),
             answer: reply,
             asked: Instant::now(),
             started_owner: false,
