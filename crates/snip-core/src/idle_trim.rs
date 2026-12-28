@@ -23,6 +23,10 @@ use std::time::Duration;
 /// taken in a row keep it.
 pub(crate) const DELAY: Duration = Duration::from_secs(10);
 
+/// One more chance to return allocations freed asynchronously by the driver.
+/// The UI thread never waits for a graphics query to complete.
+pub(crate) const DRIVER_DELAY: Duration = Duration::from_millis(250);
+
 /// What to do with the timer that runs out [`DELAY`] after the last drawing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Timer {
@@ -92,6 +96,12 @@ impl IdleTrim {
         self.restart = self.armed;
     }
 
+    /// Nothing has started drawing since the idle trim. Check both work
+    /// observed on previous turns and an opening on this very turn.
+    pub(crate) fn still_idle(&self, in_use: bool) -> bool {
+        !self.used && !in_use
+    }
+
     /// The timer ran out: true when the memory is to be given back now. In use again (a
     /// turn has not seen it yet), it is not; the next idle turn sets the timer again.
     pub(crate) fn on_timer(&mut self, in_use: bool) -> bool {
@@ -151,6 +161,24 @@ mod tests {
         assert_eq!(attempts, 2, "one failure and one successful retry");
         assert!(trim.on_timer(false));
         assert_eq!(trim.on_turn(false), Timer::Keep);
+    }
+
+    #[test]
+    fn a_late_driver_trim_cannot_run_after_drawing_resumes() {
+        let mut trim = IdleTrim::default();
+        assert!(!trim.still_idle(false));
+        assert_eq!(trim.on_turn(false), Timer::Set);
+        assert!(trim.on_timer(false));
+        assert!(trim.still_idle(false));
+        assert!(!trim.still_idle(true));
+        assert_eq!(trim.on_turn(true), Timer::Keep);
+        assert!(!trim.still_idle(false));
+        assert_eq!(trim.on_turn(false), Timer::Set);
+        assert!(!trim.still_idle(false));
+        assert!(trim.on_timer(false));
+        trim.mark_used();
+        assert!(!trim.still_idle(false));
+        assert_eq!(trim.on_turn(false), Timer::Set);
     }
 
     #[test]
