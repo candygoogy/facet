@@ -592,7 +592,9 @@ impl Journal {
             } else {
                 store.read_checked(key, value)?
             };
-            (old, !store.has_key(key))
+            // An existing value already proves the key exists.
+            let new_key = old.is_none() && !store.has_key(key);
+            (old, new_key)
         } else {
             (None, false)
         };

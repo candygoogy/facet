@@ -846,15 +846,17 @@ struct System {
 }
 
 impl System {
-    fn pending(&self, s: &SystemSetting) -> bool {
+    fn pending(&self, id: &str) -> bool {
         self.journal
             .as_ref()
-            .is_some_and(|j| j.pending().iter().any(|id| id == s.id))
+            .is_some_and(|j| j.recorded(id).is_some())
     }
 
     /// Makes `s` hold `data`, recording the old value first.
     fn set(&mut self, s: &SystemSetting, data: &str) {
-        if self.store.read(s.key, s.value).as_deref() == Some(data) && self.pending(s) {
+        // A first change needs the original even if it matches. The
+        // journal will read and verify it, so do not query it here too.
+        if self.pending(s.id) && self.store.read(s.key, s.value).as_deref() == Some(data) {
             return;
         }
         if !self.apply {
@@ -876,7 +878,7 @@ impl System {
 
     /// Puts `s` back as it was before Core changed it.
     fn restore(&mut self, s: &SystemSetting) {
-        if !self.pending(s) {
+        if !self.pending(s.id) {
             return;
         }
         if !self.apply {
@@ -899,11 +901,7 @@ impl System {
     /// gone otherwise, through the journal. Where the switch stands afterwards, or `None`
     /// when nothing was looked at: off with nothing recorded, no system changes, no journal.
     fn screenclip(&mut self, on: bool) -> Option<AlwaysStatus> {
-        let pending = self.journal.as_ref().is_some_and(|j| {
-            let ids = j.pending();
-            screenclip::journal_ids().any(|id| ids.iter().any(|p| p == id))
-        });
-        if !on && !pending {
+        if !on && !screenclip::journal_ids().any(|id| self.pending(id)) {
             return None;
         }
         if !self.apply {
@@ -945,11 +943,7 @@ impl System {
     /// notification while Core is not running. Nothing without system changes or a journal,
     /// or when off with nothing recorded.
     fn notification(&mut self, on: bool) {
-        let pending = self.journal.as_ref().is_some_and(|j| {
-            let ids = j.pending();
-            notification::journal_ids().any(|id| ids.iter().any(|p| p == id))
-        });
-        if !on && !pending {
+        if !on && !notification::journal_ids().any(|id| self.pending(id)) {
             return;
         }
         if !self.apply {
@@ -14380,6 +14374,67 @@ mod tests {
                 None => self.0.remove(&k),
             };
         }
+    }
+
+    #[test]
+    fn applying_a_switch_reads_the_original_once_and_always_verifies_the_write() {
+        struct Count {
+            values: Values,
+            reads: Rc<Cell<usize>>,
+            keys: Rc<Cell<usize>>,
+        }
+        impl Store for Count {
+            fn read(&self, key: &str, value: &str) -> Option<String> {
+                self.reads.set(self.reads.get() + 1);
+                self.values.read(key, value)
+            }
+            fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
+                self.values.write(key, value, data);
+            }
+            fn has_key(&self, _: &str) -> bool {
+                self.keys.set(self.keys.get() + 1);
+                true
+            }
+        }
+
+        let dir = app_test_path("switch-reads");
+        let file = dir.join("journal.toml");
+        let _ = std::fs::remove_file(&file);
+        let mut values = Values::default();
+        values.write(PRINT_SCREEN.key, PRINT_SCREEN.value, Some("1"));
+        let reads = Rc::new(Cell::new(0));
+        let keys = Rc::new(Cell::new(0));
+        let mut system = System {
+            journal: Some(Journal::open(&file).unwrap()),
+            store: Box::new(Count {
+                values,
+                reads: Rc::clone(&reads),
+                keys: Rc::clone(&keys),
+            }),
+            apply: true,
+            notify_shell: false,
+            exited: true,
+        };
+        system.set(&PRINT_SCREEN, "0");
+        assert_eq!((reads.take(), keys.take()), (2, 0));
+        system.set(&PRINT_SCREEN, "0");
+        assert_eq!((reads.take(), keys.take()), (1, 0));
+        system.set(&STARTUP, "command");
+        assert_eq!((reads.take(), keys.take()), (2, 1));
+        system.restore(&PRINT_SCREEN);
+        system.restore(&STARTUP);
+        assert_eq!(reads.get(), 2);
+        assert!(Journal::open(&file).unwrap().pending().is_empty());
+        assert_eq!(
+            system
+                .store
+                .read(PRINT_SCREEN.key, PRINT_SCREEN.value)
+                .as_deref(),
+            Some("1")
+        );
+        assert_eq!(system.store.read(STARTUP.key, STARTUP.value), None);
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     #[test]
