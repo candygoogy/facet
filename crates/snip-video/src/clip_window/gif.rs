@@ -273,6 +273,22 @@ fn width_index(width: u32) -> f32 {
     GIF_WIDTHS.iter().position(|&w| w == width).unwrap_or(0) as f32
 }
 
+fn gif_feedback(cancel: &AtomicBool, percent: &dyn Fn(u8)) -> impl Fn(f32) -> bool {
+    let told = Cell::new(0u8);
+    move |share| {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let p = ((share * 100.0).floor() as u32).min(100) as u8;
+        // A retry with a fresh device starts again at the first picture.
+        if p > told.get() {
+            told.set(p);
+            percent(p);
+        }
+        true
+    }
+}
+
 /// Export or Copy's GIF of `src` (`range`, `opts`) into `to` (through a temporary beside
 /// it); `percent` is told each whole percent; `cancel` stops it. A cancelled or failed
 /// job leaves no file, even one that finished as it was cancelled.
@@ -284,18 +300,7 @@ fn write_gif(
     cancel: &AtomicBool,
     percent: &dyn Fn(u8),
 ) -> GifEnd {
-    let told = Cell::new(0u8);
-    let r = export_gif(src, range, opts, to, |share| {
-        if cancel.load(Ordering::Relaxed) {
-            return false;
-        }
-        let p = ((share * 100.0).floor() as u32).min(100) as u8;
-        if p != told.get() {
-            told.set(p);
-            percent(p);
-        }
-        true
-    });
+    let r = export_gif(src, range, opts, to, gif_feedback(cancel, percent));
     match r {
         Ok(()) => GifEnd::Done(to.to_path_buf()),
         Err(MediaError::Cancelled) => GifEnd::Cancelled,
@@ -1292,6 +1297,20 @@ fn report_gif(end: GifEnd, send: impl FnOnce(GifEnd) -> bool) {
 mod tests {
     use super::*;
     use crate::test_dir::TestDir;
+
+    #[test]
+    fn a_device_retry_keeps_gif_progress_and_still_checks_for_cancel() {
+        let cancel = AtomicBool::new(false);
+        let seen = std::cell::RefCell::new(Vec::new());
+        let tell = |p| seen.borrow_mut().push(p);
+        let feedback = gif_feedback(&cancel, &tell);
+        for share in [0., 0.125, 0.25, 0., 0.125, 0.25, 0.5] {
+            assert!(feedback(share));
+        }
+        assert_eq!(*seen.borrow(), [12, 25, 50]);
+        cancel.store(true, Ordering::Relaxed);
+        assert!(!feedback(0.125));
+    }
 
     #[test]
     fn gif_log_omits_export_and_copy_paths() {

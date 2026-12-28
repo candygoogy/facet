@@ -1385,6 +1385,14 @@ impl ClipStack {
     }
 }
 
+/// A preview may draw a button inside a fade, so each needs its own
+/// layer. Reuse both for the animation, then let the target release them.
+#[derive(Default)]
+pub(crate) struct PreviewLayers {
+    fade: Option<ID2D1Layer>,
+    border: Option<ID2D1Layer>,
+}
+
 /// Paints into a [`Target`] between [`Target::begin`] and [`Painter::finish`].
 ///
 /// Coordinates are physical pixels; pixel `(x, y)` covers `x..x+1`, `y..y+1`, so a crisp
@@ -1406,6 +1414,8 @@ pub struct Painter<'a> {
     /// Layers pushed by [`Painter::opacity`] and [`Painter::clip_round_rect`] now: a blur
     /// cannot be made inside one.
     layers: u32,
+    /// This frame belongs to the corner preview.
+    preview: bool,
     /// It paints into a surface ([`Target::surface_area`]): `new` pushed its clip and moved
     /// the painting.
     surface: bool,
@@ -1461,6 +1471,7 @@ impl<'a> Painter<'a> {
             clips,
             transform,
             layers: 0,
+            preview: false,
             surface: surface.is_some(),
             band_of: None,
             offscreen_size: None,
@@ -2629,6 +2640,19 @@ impl<'a> Painter<'a> {
         };
     }
 
+    /// Reuse the corner preview's fade and button layers for these frames.
+    /// Automatic layers can outlive the card and the device's idle trim.
+    /// Leave the thumbnail's own clip unchanged at all display scales.
+    pub fn use_preview_layers(&mut self) {
+        self.preview = true;
+    }
+
+    fn temporary_layer(&self) -> Option<ID2D1Layer> {
+        // SAFETY: the live drawing context makes the layer, held through
+        // PopLayer. None requests the normal automatic layer on failure.
+        unsafe { self.target.res.ctx.CreateLayer(None) }.ok()
+    }
+
     /// Paints with `f`, then blends the result over what was there with `opacity`
     /// (0.0 to 1.0).
     pub fn opacity(&mut self, opacity: f32, f: impl FnOnce(&mut Painter<'a>)) {
@@ -2662,14 +2686,26 @@ impl<'a> Painter<'a> {
         };
         params.maskTransform.M11 = 1.0;
         params.maskTransform.M22 = 1.0;
-        // SAFETY: pushed and popped around `f`; the parameters hold no interfaces, so the
-        // `ManuallyDrop` fields leak nothing.
-        unsafe { self.target.res.ctx.PushLayer(&params, None) };
+        let layer = if self.preview {
+            self.target
+                .res
+                .preview
+                .fade
+                .take()
+                .or_else(|| self.temporary_layer())
+        } else {
+            None
+        };
+        // SAFETY: pushed and popped around `f`. The parameters hold no interfaces.
+        unsafe { self.target.res.ctx.PushLayer(&params, layer.as_ref()) };
         self.layers += 1;
         f(self);
         self.layers -= 1;
         // SAFETY: pops the layer pushed above.
         unsafe { self.target.res.ctx.PopLayer() };
+        if self.preview {
+            self.target.res.preview.fade = layer;
+        }
     }
 
     /// The pixels painting can show now, in the painter's coordinates: the clip of
@@ -2721,6 +2757,32 @@ impl<'a> Painter<'a> {
         opacity: f32,
         f: impl FnOnce(&mut Painter<'a>),
     ) {
+        self.clip_round_rect_on(r, radius, opacity, None, f);
+    }
+
+    pub(crate) fn clip_button(&mut self, r: RectF, radius: f32, f: impl FnOnce(&mut Painter<'a>)) {
+        if !self.preview {
+            return self.clip_round_rect(r, radius, f);
+        }
+        let layer = self
+            .target
+            .res
+            .preview
+            .border
+            .take()
+            .or_else(|| self.temporary_layer());
+        self.clip_round_rect_on(r, radius, 1.0, layer.as_ref(), f);
+        self.target.res.preview.border = layer;
+    }
+
+    fn clip_round_rect_on(
+        &mut self,
+        r: RectF,
+        radius: f32,
+        opacity: f32,
+        layer: Option<&ID2D1Layer>,
+        f: impl FnOnce(&mut Painter<'a>),
+    ) {
         let w = (r.right - r.left).max(0.0);
         let h = (r.bottom - r.top).max(0.0);
         let key = [
@@ -2762,7 +2824,7 @@ impl<'a> Painter<'a> {
         params.maskTransform.M32 = r.top;
         // SAFETY: pushed and popped around `f`; the layer keeps its own reference to the
         // shape while it is pushed.
-        unsafe { self.target.res.ctx.PushLayer(&params, None) };
+        unsafe { self.target.res.ctx.PushLayer(&params, layer) };
         self.layers += 1;
         f(self);
         self.layers -= 1;
@@ -2783,9 +2845,7 @@ impl<'a> Painter<'a> {
     /// A pin's badge is drawn only once. Letting Direct2D cache its temporary
     /// layer costs another 2 MiB after each pin and idle trim on some drivers.
     pub(crate) fn clip_badge(&mut self, points: &[PointF], f: impl FnOnce(&mut Painter<'a>)) {
-        // SAFETY: the live drawing context makes the layer, held through PopLayer.
-        // Fall back to the automatic layer if the device cannot make one.
-        let layer = unsafe { self.target.res.ctx.CreateLayer(None) }.ok();
+        let layer = self.temporary_layer();
         self.clip_polygon_on(points, layer.as_ref(), f);
     }
 
@@ -3326,6 +3386,56 @@ mod tests {
         drop(get);
         assert_eq!(made, 2);
         p.finish().unwrap();
+    }
+
+    #[test]
+    fn preview_layers_survive_a_fade_and_release_at_trim() {
+        let r = Renderer::new(Backend::Software).unwrap();
+        let size = Size { w: 360, h: 316 };
+        let mut automatic = r.offscreen(size).unwrap();
+        let mut preview = r.offscreen(size).unwrap();
+        let border = RectF {
+            left: 19.0,
+            top: 191.0,
+            right: 193.0,
+            bottom: 235.0,
+        };
+        let mut layers = None;
+        for (dy, opacity) in [(-7.75, 0.13), (3.0, 0.71), (0.0, 1.0)] {
+            for (target, keep) in [(&mut automatic, false), (&mut preview, true)] {
+                let mut p = target.begin().unwrap();
+                if keep {
+                    p.use_preview_layers();
+                }
+                p.clear([18, 30, 60, 170]);
+                p.opacity(opacity, |p| {
+                    p.translate(0.0, dy, |p| {
+                        p.clip_button(border, 6.0, |p| {
+                            p.fill_rect(
+                                RectF {
+                                    top: border.bottom - 1.0,
+                                    ..border
+                                },
+                                [19, 53, 87, 255],
+                            );
+                        });
+                    });
+                });
+                p.finish().unwrap();
+            }
+            assert!(automatic.read_back().unwrap() == preview.read_back().unwrap());
+            assert!(automatic.res.preview.fade.is_none() && automatic.res.preview.border.is_none());
+            let cached = &preview.res.preview;
+            let ids = (
+                cached.fade.as_ref().unwrap().as_raw(),
+                cached.border.as_ref().unwrap().as_raw(),
+            );
+            assert_ne!(ids.0, ids.1);
+            assert_eq!(ids, *layers.get_or_insert(ids));
+            r.trim_idle(0, true);
+        }
+        preview.trim();
+        assert!(preview.res.preview.fade.is_none() && preview.res.preview.border.is_none());
     }
 
     #[test]

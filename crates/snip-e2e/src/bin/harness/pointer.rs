@@ -29,6 +29,7 @@ enum Case {
     Delay,
     Picker,
     Off,
+    Changing,
 }
 
 struct Shot<'a> {
@@ -84,6 +85,7 @@ pub(super) fn run(ctx: &Ctx, pid: u32, report: &mut impl FnMut(String, Result<()
         (Case::Delay, "delay takes the pointer's last place"),
         (Case::Picker, "the colour picker reads under it"),
         (Case::Off, "switched off"),
+        (Case::Changing, "quick captures show what is there now"),
     ] {
         let result = shot.run_case(case, &reference);
         if result.is_err() {
@@ -137,8 +139,57 @@ impl Shot<'_> {
 
     fn full_screen(&self) -> Result<Bitmap, String> {
         self.settings("full-screen", false, true, false)?;
-        trigger_at(self.ctx, self.pid, false, self.at)?;
+        self.whole_at(self.at)
+    }
+
+    fn whole_at(&self, at: (i32, i32)) -> Result<Bitmap, String> {
+        trigger_at(self.ctx, self.pid, false, at)?;
         self.delivered()
+    }
+
+    /// Captures close together may share a texture. None may hold the pointer or the
+    /// screen of the one before.
+    fn check_changing(&self) -> Result<(), String> {
+        let ctx = self.ctx;
+        let (x, y) = self.at;
+        let places = [(x, y), (x + 9, y + 5), (x + 300, y - 20), (x - 150, y + 90)];
+        self.settings("full-screen", false, true, false)?;
+        for at in places {
+            self.check_pointer_at(&self.whole_at(at)?, at)?;
+        }
+        self.settings("full-screen", false, false, false)?;
+        let all = ctx.primary().bounds;
+        check_rect(ctx, &self.whole_at(self.at)?, all)?;
+        // Another pattern in front, with a patch of text; then gone again.
+        let patch = super::text::patch(ctx)?.patch;
+        let old = ctx.pattern_pid.get();
+        let shown = ctx.start_pattern(&["--text"]).and_then(|text| {
+            let whole = self.whole_at((all.left + 100, all.top + 100));
+            drop(text);
+            whole
+        });
+        ctx.pattern_pid.set(old);
+        let shown = shown?;
+        let (mut changed, mut outside) = (0u32, 0u32);
+        for py in all.top..all.bottom {
+            for px in all.left..all.right {
+                if self.drawn(&shown, px, py) {
+                    changed += 1;
+                    if !patch.contains(snip_geometry::Point { x: px, y: py }) {
+                        outside += 1;
+                    }
+                }
+            }
+        }
+        if changed < 1000 || outside > 0 {
+            return Err(format!(
+                "the new window: {changed} pixels of its text, {outside} outside it"
+            ));
+        }
+        wait::until(wait::LIMIT, "the first pattern in front again", || {
+            ctx.pattern_covers()
+        })?;
+        check_rect(ctx, &self.whole_at(self.at)?, all)
     }
 
     /// Whether a pixel of the primary monitor's picture differs from the pattern.
@@ -330,6 +381,7 @@ impl Shot<'_> {
                 self.settings("rectangle", true, true, false)?;
                 pick_colour(ctx, self.pid, self.at, at)
             }
+            Case::Changing => self.check_changing(),
             Case::Off => {
                 self.settings("rectangle", false, false, false)?;
                 trigger_at(ctx, self.pid, true, self.at)?;

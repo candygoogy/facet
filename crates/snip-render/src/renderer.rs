@@ -83,7 +83,9 @@ mod selection_line;
 pub(crate) mod tiles;
 mod underlay;
 mod zone_line;
-use crate::painter::{Backdrop, FormatCache, InkCache, Painter, Scratch, SharedFormats};
+use crate::painter::{
+    Backdrop, FormatCache, InkCache, Painter, PreviewLayers, Scratch, SharedFormats,
+};
 pub use dot::{Dot, DotOpacity, pulse_opacity};
 pub use hint_layer::{HintLayer, HintView};
 pub use selection_line::SelectionLine;
@@ -1330,6 +1332,7 @@ impl Renderer {
                 formats: FormatCache::new(Rc::clone(&self.shared_formats)),
                 ink: InkCache::default(),
                 scratch: Scratch::default(),
+                preview: PreviewLayers::default(),
             },
             bitmap,
             window,
@@ -3051,6 +3054,7 @@ pub(crate) struct TargetResources {
     pub(crate) ink: InkCache,
     /// Scratch bitmaps and effects for blurs.
     pub(crate) scratch: Scratch,
+    pub(crate) preview: PreviewLayers,
 }
 
 /// Something to paint into: an off-screen bitmap or a window.
@@ -3091,11 +3095,12 @@ pub struct Target {
 
 impl Target {
     /// Drops what the target keeps between frames to paint faster: the blurs' free scratch
-    /// bitmaps and the tessellated ink. For a window that is hidden or closing; the next
+    /// bitmaps, the tessellated ink and the preview layers. For a hidden or closing window, the next
     /// frame makes again what it needs. The blur effects stay (they hold no pixels).
     pub fn trim(&mut self) {
         self.res.scratch.trim();
         self.res.ink.clear();
+        self.res.preview = PreviewLayers::default();
     }
 
     /// The free blur scratch bitmaps and the ink tessellations kept, for tests of
@@ -3707,6 +3712,33 @@ impl Target {
     /// yet is replaced and never comes. For a window, call it before [`Target::present`].
     /// Fails for a surface, as [`Target::read_back`] does.
     pub fn start_read_back(&self, keep: Option<ReadBack>) -> Result<ReadBack, WinError> {
+        self.start_read_rect(
+            Rect {
+                left: 0,
+                top: 0,
+                right: self.size.w as i32,
+                bottom: self.size.h as i32,
+            },
+            keep,
+        )
+    }
+
+    /// Like [Self::start_read_back], limited to a rectangle in target pixels.
+    /// The result starts with that rectangle's top-left pixel.
+    pub(crate) fn start_read_rect(
+        &self,
+        part: Rect,
+        keep: Option<ReadBack>,
+    ) -> Result<ReadBack, WinError> {
+        if part.is_empty()
+            || part.left < 0
+            || part.top < 0
+            || part.right as u32 > self.size.w
+            || part.bottom as u32 > self.size.h
+        {
+            return Err(WinError::new("render: read-back rectangle", E_INVALIDARG));
+        }
+        let size = part.size();
         self.pending.map_or(Ok(()), Err)?;
         self.dev.check()?;
         self.readable()?;
@@ -3726,21 +3758,21 @@ impl Target {
         {
             return Err(WinError::new("render: read-back source", E_INVALIDARG));
         }
-        let mut rb = match keep.filter(|k| Rc::ptr_eq(&k.dev, &self.dev) && k.size == self.size) {
+        let mut rb = match keep.filter(|k| Rc::ptr_eq(&k.dev, &self.dev) && k.size == size) {
             Some(mut k) => {
                 // Its texture is copied into again: a copy of its pixels still on the copy
                 // thread stops first, and it is unmapped.
                 k.settle();
                 k
             }
-            None => ReadBack::new(&self.dev, self.size)?,
+            None => ReadBack::new(&self.dev, size)?,
         };
         let area = D3D11_BOX {
-            left: 0,
-            top: 0,
+            left: part.left as u32,
+            top: part.top as u32,
             front: 0,
-            right: self.size.w,
-            bottom: self.size.h,
+            right: part.right as u32,
+            bottom: part.bottom as u32,
             back: 1,
         };
         // SAFETY: both textures are on this device, BGRA8 (checked above); `area` lies
@@ -4233,9 +4265,9 @@ unsafe fn copy_rows(src: MappedRows, stop: &(dyn Fn() -> bool + Sync)) -> Option
 }
 
 /// A band to copy out of a painting, or straight from the picture where nothing is drawn.
-pub(crate) enum BandRows {
+pub(crate) enum BandRows<'a> {
     Mapped(MappedRows),
-    Picture(Arc<Bitmap>, Rect),
+    Picture(&'a Bitmap, Rect),
 }
 
 /// Copies the rows of `src` into `dst`, one row every `pitch` bytes from its start, shared
@@ -4247,7 +4279,7 @@ pub(crate) enum BandRows {
 /// A mapped source must stay mapped until this returns. Its `rows` rows must each
 /// hold `row` bytes, spaced by the source's pitch, independent of the destination.
 pub(crate) unsafe fn copy_rows_into(
-    src: BandRows,
+    src: BandRows<'_>,
     dst: &mut [u8],
     pitch: usize,
     stop: &(dyn Fn() -> bool + Sync),

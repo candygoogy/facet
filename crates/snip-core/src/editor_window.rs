@@ -521,19 +521,70 @@ struct PaintedKey {
 struct SharedOutput {
     revision: u64,
     pixels: Weak<Bitmap>,
+    rows: Weak<snip_output::save::EditedPicture>,
+}
+
+/// Both variants are immutable snapshots of the edit when Save was asked for.
+#[derive(Clone)]
+enum SaveInput {
+    Ready(Arc<Bitmap>),
+    Rows(Arc<snip_output::save::EditedPicture>),
 }
 
 impl SharedOutput {
     fn remember(&mut self, revision: u64, pixels: &Arc<Bitmap>) {
         self.revision = revision;
         self.pixels = Arc::downgrade(pixels);
+        self.rows = Weak::new();
     }
 
-    fn get(&self, revision: u64) -> Option<Arc<Bitmap>> {
+    fn remember_rows(&mut self, revision: u64, rows: &Arc<snip_output::save::EditedPicture>) {
+        self.revision = revision;
+        self.pixels = Weak::new();
+        self.rows = Arc::downgrade(rows);
+    }
+
+    fn for_save(&self, revision: u64) -> Option<SaveInput> {
         if self.revision != revision {
             return None;
         }
-        self.pixels.upgrade()
+        self.pixels
+            .upgrade()
+            .map(SaveInput::Ready)
+            .or_else(|| self.rows.upgrade().map(SaveInput::Rows))
+    }
+
+    fn get(&mut self, revision: u64) -> Option<Arc<Bitmap>> {
+        match self.for_save(revision)? {
+            SaveInput::Ready(pixels) => Some(pixels),
+            SaveInput::Rows(rows) => {
+                let pixels = Arc::new(rows.bitmap()?);
+                self.pixels = Arc::downgrade(&pixels);
+                Some(pixels)
+            }
+        }
+    }
+
+    /// Use a read-back that already belongs to this edit. A different edit
+    /// leaves the pending copy untouched.
+    fn finish_for_save(
+        &mut self,
+        drawing: u64,
+        (revision, work): &mut (u64, Flattening),
+    ) -> Result<Option<Arc<Bitmap>>, WinError> {
+        if *revision != drawing {
+            return Ok(None);
+        }
+        if let Some(pixels) = self.get(drawing) {
+            return Ok(Some(pixels));
+        }
+        let b = work.wait()?.ok_or(WinError::new(
+            "editor: missing read-back",
+            windows::Win32::Foundation::E_FAIL.0,
+        ))?;
+        let pixels = Arc::new(b);
+        self.remember(drawing, &pixels);
+        Ok(Some(pixels))
     }
 }
 
@@ -4663,9 +4714,9 @@ impl State {
         if self.fail_flatten {
             return self.flattened();
         }
-        if let Some(b) = self.shared_output.get(revision)
-            && self.image.is_some()
+        if self.image.is_some()
             && !self.needs_recovery()
+            && let Some(b) = self.shared_output.get(revision)
         {
             return Some(b);
         }
@@ -5134,27 +5185,97 @@ impl State {
         }
     }
 
+    /// A large save usually changes only a few rows. Keep those rows and
+    /// let the writer borrow the rest from the same immutable source. If an
+    /// automatic copy is due it needs a whole bitmap, so share that instead.
+    fn save_input(&mut self, drawing: u64, how: Saving) -> Option<SaveInput> {
+        #[cfg(test)]
+        if self.fail_flatten {
+            return self.save_pixels(drawing).map(SaveInput::Ready);
+        }
+        let copy =
+            self.auto_copy && (self.copy_due || self.auto.wanted() || self.copy_back.is_some());
+        if how == Saving::Background
+            && !copy
+            && !uses_original_pixels(&self.markup.doc)
+            && let Some(image) = &self.image
+            && !self.needs_recovery()
+        {
+            if let Some(saved) = self.shared_output.for_save(drawing) {
+                return Some(saved);
+            }
+            let bounds = self.markup.doc.crop().unwrap_or_else(|| self.full());
+            if let Some(rows) = snip_render::painted_rows(
+                &self.renderer,
+                &self.picture,
+                image,
+                &self.markup.doc,
+                bounds,
+            ) && let Some(picture) =
+                snip_output::save::EditedPicture::new(Arc::clone(&self.picture), bounds, rows)
+            {
+                let picture = Arc::new(picture);
+                self.shared_output.remember_rows(drawing, &picture);
+                return Some(SaveInput::Rows(picture));
+            }
+        }
+        self.save_pixels(drawing).map(SaveInput::Ready)
+    }
+
+    /// The automatic copy can supply a save of the same edit. Keep its
+    /// ticket and timer in place until the usual handoff in `save_to`.
+    fn save_pixels(&mut self, drawing: u64) -> Option<Arc<Bitmap>> {
+        #[cfg(test)]
+        if self.fail_flatten {
+            return self.output_pixels();
+        }
+        if self.auto_copy
+            && self.image.is_some()
+            && !self.needs_recovery()
+            && let Some(pending) = &mut self.copy_back
+        {
+            match self.shared_output.finish_for_save(drawing, pending) {
+                Ok(Some(pixels)) => return Some(pixels),
+                Ok(None) => {}
+                Err(e) => {
+                    warn!("editor: cannot finish the automatic copy for Save: {e}");
+                    // Retry normally. If this also fails, no timer can
+                    // finish the consumed read-back.
+                    let fresh = self.output_pixels();
+                    if fresh.is_none() {
+                        self.drop_copy_back();
+                        self.auto.not_copied();
+                    }
+                    return fresh;
+                }
+            }
+        }
+        self.output_pixels()
+    }
+
     /// Saves the picture as it is now to `path`. Waiting (`how`), true once saved; in the
     /// background, the file is encoded and written on a thread of its own and its answer
     /// comes through [`Answers::saves`] ([`State::saved`]): true once it is under way. Saves
     /// are written in the order asked for, so an older drawing never lands on a newer one.
     fn save_to(&mut self, path: PathBuf, format: ImageFormat, how: Saving) -> bool {
-        let Some(b) = self.output_pixels() else {
-            self.save_failed();
-            return false;
-        };
         if path.file_name().is_none() {
             self.save_failed();
             return false;
         }
-        let request = Replacement::new(path.clone());
         let drawing = self.markup.doc.revision();
-        if self.auto_copy {
+        let Some(b) = self.save_input(drawing, how) else {
+            self.save_failed();
+            return false;
+        };
+        let request = Replacement::new(path.clone());
+        if self.auto_copy
+            && let SaveInput::Ready(b) = &b
+        {
             if self.drop_copy_back() {
                 // The hold already ended. No reason to wait for the same pixels twice.
-                self.send_copy(Arc::clone(&b), self.auto_ticket, false);
+                self.send_copy(Arc::clone(b), self.auto_ticket, false);
             } else if self.copy_due || self.auto.wanted() {
-                self.saved_copy = Some((drawing, Arc::clone(&b)));
+                self.saved_copy = Some((drawing, Arc::clone(b)));
             }
         }
         if how == Saving::Background {
@@ -5168,7 +5289,7 @@ impl State {
             // The session's end waits for it.
             let counted = crate::app::CountedWork::save();
             let background = request.clone();
-            let pixels = Arc::clone(&b);
+            let pixels = b.clone();
             let job = move || {
                 let _counted = counted;
                 let earlier = earlier
@@ -7747,8 +7868,11 @@ fn merge_into(parts: &[Rect], out: &mut Vec<Rect>) {
 }
 
 /// Every editor save replaces the open file or the one chosen in Save as.
-fn write_over(b: &Bitmap, request: &Replacement, format: ImageFormat) -> SaveOutcome {
-    let bytes = snip_output::encode_for_file(b, format);
+fn write_over(b: &SaveInput, request: &Replacement, format: ImageFormat) -> SaveOutcome {
+    let bytes = match b {
+        SaveInput::Ready(pixels) => snip_output::encode_for_file(pixels, format),
+        SaveInput::Rows(rows) => rows.encode(format),
+    };
     request.write(&bytes, format)
 }
 
@@ -8909,6 +9033,88 @@ mod tests {
             std::thread::yield_now();
         }
         assert!(s.copy_back.is_none(), "the picture came back");
+    }
+
+    #[test]
+    fn a_save_can_finish_the_automatic_read_back_only_for_its_edit() {
+        let r = Renderer::new(snip_render::Backend::Software).unwrap();
+        for size in [Size { w: 132, h: 148 }, Size { w: 132, h: 18_023 }] {
+            let picture = Arc::new(Bitmap::new(size));
+            let image = r.image_of(&picture).unwrap();
+            let mut doc = snip_draw::Document::new(size);
+            doc.add(snip_draw::Object::Redaction(snip_draw::Redaction {
+                rect: redaction(20.0),
+            }));
+            let origin = Point { x: 0, y: 0 };
+            let out = Region::Rect(rect(0, 0, 132, size.h as i32));
+            let before = r.copies().1;
+            let make = |doc: &snip_draw::Document| {
+                let work =
+                    start_flatten_image(&r, &picture, &image, doc, origin, &out, None).unwrap();
+                (doc.revision(), work)
+            };
+            let mut pending = make(&doc);
+            let mut shared = SharedOutput::default();
+            assert!(doc.set_crop(Some(rect(5, 6, 62, 70))));
+            assert!(
+                shared
+                    .finish_for_save(doc.revision(), &mut pending)
+                    .unwrap()
+                    .is_none()
+            );
+            assert!(doc.undo());
+            let pixels = shared
+                .finish_for_save(doc.revision(), &mut pending)
+                .unwrap()
+                .unwrap();
+            assert_eq!(pixels.size, size);
+            assert_eq!(pixels.pixel(30, 40), Some([0, 0, 0, 255]));
+            assert_eq!(r.copies().1 - before, 1, "read the same edit twice");
+            assert!(
+                pending.1.wait().unwrap().is_none(),
+                "read-back still pending"
+            );
+            assert!(Arc::ptr_eq(&pixels, &shared.get(doc.revision()).unwrap()));
+            drop(pending);
+            drop(pixels);
+            assert_eq!(r.staging_textures(), 0);
+            assert!(shared.get(doc.revision()).is_none());
+            if size.h > 16_384 {
+                let mut stuck = make(&doc);
+                stuck.1.hang_for_tests();
+                assert!(shared.finish_for_save(doc.revision(), &mut stuck).is_err());
+                assert!(shared.get(doc.revision()).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn a_save_lends_its_changed_rows_only_to_copies_of_the_same_edit() {
+        let size = Size { w: 70, h: 90 };
+        let source = Arc::new(Bitmap::new(size));
+        let crop = rect(9, 8, 66, 79);
+        let rows = rect(9, 15, 66, 31);
+        let mut mark = Bitmap::new(rows.size());
+        mark.bgra.fill(255);
+        let edited = Arc::new(
+            snip_output::save::EditedPicture::new(Arc::clone(&source), crop, vec![(rows, mark)])
+                .unwrap(),
+        );
+        let mut shared = SharedOutput::default();
+        shared.remember_rows(7, &edited);
+        assert!(shared.get(8).is_none());
+        assert_eq!(Arc::strong_count(&edited), 1);
+        assert!(matches!(shared.for_save(7),Some(SaveInput::Rows(p)) if Arc::ptr_eq(&p,&edited)));
+        let pixels = shared.get(7).unwrap();
+        assert_eq!(pixels.size, crop.size());
+        assert_eq!(pixels.pixel(2, 6), Some([0; 4]));
+        assert_eq!(pixels.pixel(2, 7), Some([255; 4]));
+        assert!(Arc::ptr_eq(&pixels, &shared.get(7).unwrap()));
+        drop(edited);
+        assert_eq!(Arc::strong_count(&source), 1);
+        assert!(Arc::ptr_eq(&pixels, &shared.get(7).unwrap()));
+        drop(pixels);
+        assert!(shared.for_save(7).is_none());
     }
 
     #[test]

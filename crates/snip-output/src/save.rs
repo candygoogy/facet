@@ -25,6 +25,9 @@ use windows::core::PCWSTR;
 use crate::com::Com;
 use crate::encode::{encode_jpg, encode_png};
 
+mod rows;
+pub use rows::EditedPicture;
+
 // TODO: observe. Snipping Tool's JPEG quality is not known;
 // 90 until a JPEG it saved is read.
 /// JPEG quality of saved files.

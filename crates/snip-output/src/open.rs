@@ -907,6 +907,30 @@ unsafe fn decode_frame(
         if let Some(transform) = transform
             && transform != WICBitmapTransformRotate0
         {
+            // These two orientations need no extra full-size WIC cache.
+            // Decode once, forwards, then reverse whole pixels or swap rows.
+            // A failed read still has the usual WIC rotator below.
+            if (transform == WICBitmapTransformRotate180
+                || transform == WICBitmapTransformFlipVertical)
+                && let Ok(mut bitmap) = read_pixels(&source, fits)
+            {
+                let pixels = bitmap.bgra.as_chunks_mut::<4>().0;
+                if transform == WICBitmapTransformRotate180 {
+                    pixels.reverse();
+                } else {
+                    let width = bitmap.size.w as usize;
+                    let half = (bitmap.size.h / 2) as usize * width;
+                    let (top, bottom) = pixels.split_at_mut(half);
+                    // The middle row of an odd height stays where it is.
+                    for (a, b) in top
+                        .chunks_exact_mut(width)
+                        .zip(bottom.rchunks_exact_mut(width))
+                    {
+                        a.swap_with_slice(b);
+                    }
+                }
+                return Ok(bitmap);
+            }
             // Asking a lazy decoder for columns or rows in reverse can restart it
             // for every row. Upright pictures and horizontal flips read forwards.
             if transform != WICBitmapTransformFlipHorizontal {
@@ -931,6 +955,19 @@ unsafe fn decode_frame(
             source = rotator.cast().map_err(|_| OpenError::Broken)?;
         }
 
+        read_pixels(&source, fits)
+    }
+}
+
+/// Read all converted rows in one call. The caller holds COM and a
+/// valid WIC source with four bytes per pixel.
+unsafe fn read_pixels(
+    source: &IWICBitmapSource,
+    fits: fn(u32, u32) -> bool,
+) -> Result<Bitmap, OpenError> {
+    // SAFETY: the source is live. Check the dimensions before allocating
+    // and supply a whole bitmap with the stride of its premultiplied rows.
+    unsafe {
         let (mut out_w, mut out_h) = (0u32, 0u32);
         source
             .GetSize(&mut out_w, &mut out_h)
@@ -1323,6 +1360,44 @@ mod tests {
         let p1 = px_at(&got, 1, 0);
         assert!((i16::from(p1[3]) - 128).abs() <= 1, "16-bit alpha {p1:?}");
         assert!((i16::from(p1[1]) - 128).abs() <= 2, "16-bit green {p1:?}");
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(24))]
+
+        #[test]
+        fn upside_down_and_flipped_pngs_preserve_every_pixel(
+            w in 1u32..97, h in 1u32..103, bias in 0u8..=255
+        ) {
+            let rgba: Vec<u8> = (0..w * h).flat_map(|i| [
+                (i * 37) as u8, bias, (i * 67) as u8, (i * 11) as u8,
+            ]).collect();
+            let decode = |angle| {
+                let mut png = Vec::new();
+                {
+                    let mut e = png::Encoder::new(&mut png, w, h);
+                    e.set_color(png::ColorType::Rgba);
+                    let mut enc = e.write_header().unwrap();
+                    enc.write_chunk(
+                        png::chunk::ChunkType(*b"eXIf"),
+                        &tiff_orientation_bytes(angle),
+                    ).unwrap();
+                    enc.write_image_data(&rgba).unwrap();
+                }
+                open_picture_bytes(&png).unwrap()
+            };
+            let original = decode(1);
+            for orientation in [3, 4] {
+                let turned = decode(orientation);
+                proptest::prop_assert_eq!(turned.size, original.size);
+                for y in 0..h {
+                    for x in 0..w {
+                        let col = if orientation == 3 { w - 1 - x } else { x };
+                        proptest::prop_assert_eq!(turned.pixel(x, y), original.pixel(col, h - 1 - y));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

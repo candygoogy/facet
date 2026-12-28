@@ -93,7 +93,7 @@ pub(super) fn try_smart(
     let result = transcode_with_fallback(src, range, &head_path, &head_progress, Some(head))
         .and_then(|_| {
             let tail = Tail {
-                reader: &reader,
+                reader,
                 key: (key_time, key_sample),
                 last: range.last,
                 fps,
@@ -113,12 +113,60 @@ pub(super) fn try_smart(
 }
 
 /// The source's stored frames from the key frame on.
-struct Tail<'a> {
-    reader: &'a IMFSourceReader,
+struct Tail {
+    reader: IMFSourceReader,
     /// The key frame, already read: its time and sample.
     key: (Ticks, IMFSample),
     last: u64,
     fps: u8,
+}
+
+/// Sharing a reader means going back to the sound's lead-in. Only do
+/// that for a long tail, with a known, short group of pictures to reread.
+fn share_tail(
+    t0: Ticks,
+    t1: Ticks,
+    key: Ticks,
+    keys: impl FnOnce(Ticks) -> Option<(Ticks, Option<Ticks>)>,
+) -> bool {
+    let tail = t1 - key;
+    if tail < 5 * TICKS_PER_SECOND {
+        return false;
+    }
+    let Some((prev, Some(next))) = keys((t0 - super::AUDIO_LEAD).max(0)) else {
+        return false;
+    };
+    let rewind = key - prev;
+    next <= key && rewind <= 3 * TICKS_PER_SECOND && tail >= 2 * rewind
+}
+
+impl Tail {
+    /// Wait until the head encoder is gone before opening the sound decoder.
+    fn with_audio(&mut self, url: &HSTRING, t0: Ticks, t1: Ticks) -> Option<AudioIn> {
+        let key = self.key.0;
+        if !share_tail(t0, t1, key, |at| {
+            super::KeyFrames::for_reader(&self.reader)?.around(at)
+        }) {
+            return None;
+        }
+
+        let native = super::native_aac(&self.reader)?;
+        let reader = only_stream(url, VIDEO).ok()?;
+        let audio = super::enable_audio(&reader, &native, t0)?;
+        // Keep the original cursor intact until the new one has reached
+        // the very same key frame. Bound the work even for a bad index.
+        for _ in 0..=4 * usize::from(self.fps) {
+            let (time, sample) = read_stored(&reader).ok()??;
+            if time >= key {
+                if time == key && is_idr_sample(&sample) {
+                    self.reader = reader;
+                    return Some(audio);
+                }
+                break;
+            }
+        }
+        None
+    }
 }
 
 /// Writes the encoded head at `head_path`, its frames at `head_times` (the source's own,
@@ -128,7 +176,7 @@ fn join(
     url: &HSTRING,
     (head_path, head_times): (&Path, &[Ticks]),
     native: &IMFMediaType,
-    tail: Tail<'_>,
+    mut tail: Tail,
     (t0, t1): (Ticks, Ticks),
     out: &Path,
     progress: &dyn Fn(f32) -> bool,
@@ -165,7 +213,10 @@ fn join(
         f.0 = t;
     }
 
-    let mut audio = AudioIn::open(url, t0)?;
+    let mut audio = match tail.with_audio(url, t0, t1) {
+        Some(audio) => Some(audio),
+        None => AudioIn::open(url, t0)?,
+    };
     let mut writer = Writer::open_passthrough(out, native, audio.as_ref())?;
     let written = write_frames(
         &mut writer,
@@ -189,7 +240,7 @@ fn write_frames(
     writer: &mut Writer,
     audio: &mut Option<AudioIn>,
     head_frames: Vec<(Ticks, IMFSample)>,
-    tail: Tail<'_>,
+    tail: Tail,
     (t0, t1): (Ticks, Ticks),
     progress: &dyn Fn(f32) -> bool,
 ) -> Result<bool, MediaError> {
@@ -207,7 +258,7 @@ fn write_frames(
         }
         let next = match key.take() {
             Some(k) => Some(k),
-            None => read_stored(tail.reader)?,
+            None => read_stored(&tail.reader)?,
         };
         Ok(match next {
             Some((t, s)) if t <= last_tick => Some((t - t0, s)),
@@ -289,9 +340,28 @@ mod tests {
 
     use snip_geometry::Size;
 
-    use super::FAIL_LATE;
+    use super::{FAIL_LATE, TICKS_PER_SECOND, share_tail};
     use crate::timeline::TrimRange;
     use crate::{GraphicsDevice, TrimRoute, inspect, remux_to_plain, trim_by, write_pattern_clip};
+
+    #[test]
+    fn a_shared_tail_must_cover_the_rewind_to_the_sound_lead() {
+        let s = TICKS_PER_SECOND;
+        let cut = |end, previous, next| {
+            share_tail(6 * s, end, 7 * s, |at| {
+                assert_eq!(at, 6 * s - crate::trim::AUDIO_LEAD);
+                Some((previous, next))
+            })
+        };
+        assert!(cut(12 * s, 5 * s, Some(6 * s)));
+        assert!(cut(13 * s, 4 * s, Some(7 * s)));
+        assert!(!cut(13 * s - 1, 4 * s, Some(7 * s)));
+        assert!(!cut(20 * s, 4 * s - 1, Some(6 * s)));
+        assert!(!cut(20 * s, 5 * s, Some(8 * s)));
+        assert!(!cut(20 * s, 5 * s, None));
+        assert!(!share_tail(s, 7 * s - 1, 2 * s, |_| unreachable!()));
+        assert!(!share_tail(s, 7 * s, 2 * s, |_| None));
+    }
 
     /// A smart trim given up after its output was opened (the copied part found out of
     /// order) still ends as the whole range encoded again, with no temporary left behind.

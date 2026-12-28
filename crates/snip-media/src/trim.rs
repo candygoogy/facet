@@ -1333,24 +1333,31 @@ fn seek_for_copy<'a>(
     t0: Ticks,
     t1: Ticks,
 ) -> Result<CutAudio<'a>, MediaError> {
-    if share_position(t0, t1, |t| KeyFrames::for_reader(reader)?.around(t)) {
-        // SAFETY: local reader, before its first read. Both handles stay on this thread.
-        unsafe {
-            if let Ok(native) = reader.GetNativeMediaType(AUDIO, 0)
-                && native.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFAudioFormat_AAC)
-            {
-                if reader.SetStreamSelection(AUDIO, true).is_ok()
-                    && let Ok(Some(audio)) = AudioIn::on_reader(reader.clone(), &native, t0)
-                {
-                    return Ok(CutAudio::Shared(audio));
-                }
-                // Selection, conversion or seek failed. Start again with video alone.
-                *reader = only_stream(url, VIDEO)?;
-            }
+    if share_position(t0, t1, |t| KeyFrames::for_reader(reader)?.around(t))
+        && let Some(native) = native_aac(reader)
+    {
+        if let Some(audio) = enable_audio(reader, &native, t0) {
+            return Ok(CutAudio::Shared(audio));
         }
+        // Selection, conversion or seek failed. Start again with video alone.
+        *reader = only_stream(url, VIDEO)?;
     }
     seek(reader, t0)?;
     Ok(CutAudio::Separate(url, t0))
+}
+
+fn native_aac(reader: &IMFSourceReader) -> Option<IMFMediaType> {
+    // SAFETY: plain queries on this cut's reader and its source type.
+    unsafe {
+        let native = reader.GetNativeMediaType(AUDIO, 0).ok()?;
+        (native.GetGUID(&MF_MT_SUBTYPE).ok()? == MFAudioFormat_AAC).then_some(native)
+    }
+}
+
+fn enable_audio(reader: &IMFSourceReader, native: &IMFMediaType, t0: Ticks) -> Option<AudioIn> {
+    // SAFETY: local reader, before its first read. Both handles stay on this thread.
+    unsafe { reader.SetStreamSelection(AUDIO, true) }.ok()?;
+    AudioIn::on_reader(reader.clone(), native, t0).ok()?
 }
 
 /// The source's sound, decoded to 16-bit PCM, from a little before the cut.

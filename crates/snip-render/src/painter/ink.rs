@@ -15,11 +15,11 @@
 //! drawn whole and the stroke drawn as it grows are the same chunks; the tools repaint each
 //! whole once it is finished, so they end with the same pixels.
 //!
-//! When the scale passes a power of two every chunk shown needs making again, which took
-//! 30 ms for 100 of them, and 20 ms more for the graphics driver to take them in (measured
+//! When the scale passes a power of two, tessellated chunks need making again. For 100 of
+//! them that took 30 ms, and 20 ms more for the graphics driver to take them in (measured
 //! 2026-12-24). A frame that follows a zoom ([`crate::Target::limit_ink`]) makes none, or
 //! only a few, and draws the others as kept for a scale near it, until its caller has
-//! painted often enough to have them all.
+//! painted often enough to have them all. A path stroked plainly is exact at any scale.
 //!
 //! What a paint needs from a stroke's points (its reach, each chunk's reach and the hash of
 //! its points) is read once per stroke of the drawing and kept by the target under the
@@ -159,6 +159,15 @@ impl InkCache {
                 if let Some((kept, used)) = self.chunks.get_mut(&other) {
                     *used = frame;
                     draw(kept);
+                    if matches!(kept, Kept::Plain(_)) {
+                        // Only realizations have a tolerance. Keep the same path under the
+                        // new key so the next exact paint has nothing to make either.
+                        if let Some(path) = self.chunks.remove(&other) {
+                            self.chunks.insert(key, path);
+                        }
+                    } else {
+                        self.stood_in = true;
+                    }
                     return true;
                 }
             }
@@ -393,7 +402,6 @@ impl<'a> Painter<'a> {
         match &mut res.ink.may_make {
             Some(0) => {
                 if res.ink.draw_near(key, tolerance, draw) {
-                    res.ink.stood_in = true;
                     return Ok(());
                 }
             }

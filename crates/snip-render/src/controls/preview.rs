@@ -1351,7 +1351,7 @@ fn close_colors(t: &Theme, state: ControlState) -> ([u8; 4], [u8; 4]) {
 
 /// A Fluent control's elevation border: a 1-pixel ring, over a 1-pixel bottom edge.
 fn elevation_border(p: &mut Painter<'_>, r: RectF, radius: f32, ring: [u8; 4], bottom: [u8; 4]) {
-    p.clip_round_rect(r, radius, |p| {
+    p.clip_button(r, radius, |p| {
         p.fill_rect(
             RectF {
                 top: r.bottom - 1.0,
