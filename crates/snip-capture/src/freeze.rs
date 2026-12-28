@@ -1061,8 +1061,8 @@ fn freeze_methods(
                 Ok(mut shot) => {
                     let drawn_here = at_freeze
                         || cursor
-                            .as_ref()
-                            .is_some_and(|c| c.on_monitor(m.bounds, snip_win::cursor_state));
+                            .as_mut()
+                            .is_some_and(|c| c.on_monitor(m.bounds, snip_win::cursor_state()));
                     if let Some(p) = &mut shot.pointer {
                         p.drawn_here = drawn_here;
                         duplication_pointer = Some(*p);

@@ -86,6 +86,8 @@ fn cursor(bounds: Rect) -> Snapshot {
             x: bounds.left + 1,
             y: bounds.top + 1,
         },
+        handle: 1,
+        moved: false,
         image,
         animated: false,
     }
@@ -391,29 +393,44 @@ fn check_idle_watch(reply_first: bool) {
 
 #[test]
 fn a_pointer_crossing_monitors_is_drawn_only_at_its_frozen_position() {
+    check_crossing(32, 128, false);
+}
+
+#[test]
+fn a_moved_pointer_can_cross_the_seam_without_its_hotspot() {
+    check_crossing(32, 86, false);
+}
+
+#[test]
+fn a_separate_pointer_moving_off_the_seam_keeps_the_neighbours_job() {
+    check_crossing(86, 128, true);
+}
+
+fn check_crossing(from: i32, to: i32, separate: bool) {
     let a = rect(0, 0, 96, 64);
     let b = a.translate(96, 0);
-    let mark = rect(32, 24, 48, 40);
-    let moved = mark.translate(96, 0);
+    let mark = rect(from, 16, from + 32, 48);
+    let moved = mark.translate(to - from, 0);
     let mut f = frozen(&[a, b], &[picture(a, None), picture(b, Some(moved))]);
-    let snapshot = cursor(mark);
+    let mut snapshot = cursor(mark);
     for (index, bounds) in [a, b].into_iter().enumerate() {
-        // A driver with no pointer update cannot rule out a software pointer.
         let p = DuplicationPointer {
             drawn_here: bounds.contains(snapshot.at)
-                || snapshot.on_monitor(bounds, || {
+                || snapshot.on_monitor(
+                    bounds,
                     Some(CursorState {
                         flags: 1,
                         handle: 1,
                         x: moved.left + 1,
                         y: moved.top + 1,
-                    })
-                }),
-            updated: false,
-            separate: false,
-            x: 0,
-            y: 0,
+                    }),
+                ),
+            updated: index == 0 && separate,
+            separate: index == 0 && separate,
+            x: mark.left,
+            y: mark.top,
         };
+        f.monitors[index].duplication_pointer = Some(p);
         if p.in_picture() {
             f.clean_when_waited_for(index, picture(bounds, None))
                 .unwrap();
@@ -422,7 +439,17 @@ fn a_pointer_crossing_monitors_is_drawn_only_at_its_frozen_position() {
     include(&mut f, snapshot);
     f.settle_for_output(a.union(&b));
     let right = read_region(&f, &Region::Rect(b)).unwrap();
-    assert_eq!(right.pixel(33, 25), picture(b, None).pixel(33, 25));
+    let expected = picture(b, Some(mark));
+    let wrong = right
+        .bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.bgra.as_chunks::<4>().0)
+        .filter(|(a, b)| a != b)
+        .count();
+    assert_eq!(wrong, 0, "wrong pixels on the second monitor");
+    assert_eq!(analysis(&f, b), picture(b, None));
     assert_eq!(
         read_region(&f, &Region::Rect(a.union(&b))).unwrap(),
         picture(a.union(&b), Some(mark))
