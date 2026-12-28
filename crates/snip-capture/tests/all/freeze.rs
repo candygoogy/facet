@@ -32,6 +32,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+#[cfg(feature = "test-support")]
+mod memory;
+
 /// One desktop test at a time: they share the screen.
 static DESKTOP: Mutex<()> = Mutex::new(());
 
@@ -276,6 +279,119 @@ fn pointer_is_not_in_the_picture() {
     let region = region_on_first_monitor(&layout);
     let b = read_region(&frozen, &Region::Rect(region)).unwrap();
     assert_pattern(&b, region, &pattern);
+}
+
+#[test]
+#[ignore = "desktop: captures the screen; run with --ignored when the user is away"]
+fn screenshot_pointer_matches_windows_before_and_after_cleaning() {
+    use snip_capture::{FreezeOptions, WarmDuplication, freeze_quick, start_read_without_pointer};
+    use windows::Win32::Graphics::Direct3D11::ID3D11Multithread;
+    use windows::core::Interface;
+
+    let _one = DESKTOP.lock().unwrap_or_else(PoisonError::into_inner);
+    let layout = setup();
+    let pattern = Pattern::show(&layout);
+    let device = device();
+    let mt: ID3D11Multithread = device.cast().unwrap();
+    // SAFETY: enable the same protected immediate context the renderer uses.
+    let _ = unsafe { mt.SetMultithreadProtected(true) };
+    let state = snip_win::cursor_state().expect("a visible pointer on the test pattern");
+    let image = state.copy_image().expect("visible pointer with a shape");
+    let tip = snip_geometry::Point {
+        x: state.x,
+        y: state.y,
+    };
+    let monitor = layout.monitor_at(tip).unwrap();
+    let part = image.bounds().intersect(&monitor.bounds).unwrap();
+    let region = Region::Rect(part);
+    let different = |a: &Bitmap, b: &Bitmap| {
+        assert_eq!(a.size, b.size);
+        a.bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.bgra.as_chunks::<4>().0)
+            .filter(|(a, b)| a != b)
+            .count()
+    };
+    let mut results = Vec::new();
+    for warm in [false, true] {
+        let sessions = warm.then(|| {
+            let mut s = WarmDuplication::make(&device, &layout);
+            s.make_pictures(&layout);
+            s
+        });
+        let mut f = freeze_quick(
+            &device,
+            &layout,
+            sessions,
+            FreezeOptions {
+                defer_clean: true,
+                pointer: true,
+            },
+        )
+        .unwrap();
+        let note = f
+            .notes()
+            .into_iter()
+            .find(|n| n.monitor == monitor.id)
+            .unwrap();
+        let preview = read_region(&f, &region).unwrap();
+        f.settle();
+        let shown = read_region(&f, &region).unwrap();
+        let clean = start_read_without_pointer(&f, &region)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .bitmap;
+        let mut expected = clean.clone();
+        assert!(image.draw(part, &mut expected.bgra));
+        assert!(
+            snip_win::cursor_state() == Some(state),
+            "keep the pointer still during the check"
+        );
+        let changed = different(&shown, &clean);
+        let wrong = different(&shown, &expected);
+        let flicker = different(&preview, &shown);
+        let max_error = shown
+            .bgra
+            .iter()
+            .zip(&expected.bgra)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap();
+        let mut pattern_errors = 0;
+        for (i, &pixel) in clean.bgra.as_chunks::<4>().0.iter().enumerate() {
+            let x = (part.left - pattern.bounds.left) as u32 + i as u32 % part.width();
+            let y = (part.top - pattern.bounds.top) as u32 + i as u32 / part.width();
+            pattern_errors += usize::from(pixel != pattern_pixel(x, y));
+        }
+        f.show_pointer(false);
+        let hide = different(&read_region(&f, &region).unwrap(), &clean);
+        f.show_pointer(true);
+        let restore = different(&read_region(&f, &region).unwrap(), &shown);
+        // Report counts only. No desktop bytes, cursor handles or positions.
+        eprintln!(
+            "POINTER warm={warm} scale={} hdr={} changed={changed} wrong={wrong} flicker={flicker} \
+             method={:?} updated_separate={:?} embedded={} expected={} max_error={max_error} \
+             pattern_errors={pattern_errors} hide={hide} restore={restore}",
+            monitor.scale_percent,
+            monitor.hdr,
+            note.method,
+            note.duplication_pointer.map(|p| (p.updated, p.separate)),
+            note.pointer_in_picture(),
+            different(&clean, &expected)
+        );
+        results.push([changed, wrong, flicker, hide, restore]);
+    }
+    // Both cold and warm counts matter even when the first one fails.
+    for [changed, wrong, flicker, hide, restore] in results {
+        assert!(changed > 0, "pointer missing or no clean pixels available");
+        assert_eq!(wrong, 0, "the pointer differs from DrawIconEx");
+        assert_eq!(flicker, 0, "the pointer changed after the first frame");
+        assert_eq!(hide, 0, "hiding did not restore the clean picture");
+        assert_eq!(restore, 0, "showing did not restore the same pointer");
+    }
 }
 
 #[test]

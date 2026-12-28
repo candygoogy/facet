@@ -115,7 +115,7 @@ impl<T> Slot<T> {
     /// Has `fill` put the value as the first [`Slot::wait_take`] begins, on the thread that
     /// waits: a test's value that comes to whoever waits for it, never to one who does not,
     /// however slow the run.
-    #[cfg(feature = "test-support")]
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn on_wait(&self, fill: impl FnOnce(&Slot<T>) + Send + 'static) {
         self.state
             .lock()
@@ -171,6 +171,10 @@ enum Work {
     Clean(Job),
     /// The monitors changed: the capture items kept for them go.
     Forget,
+    /// The renderer changed devices. Drop its old WinRT wrapper on this thread.
+    KeepDevice(ID3D11Device),
+    #[cfg(test)]
+    Inspect(Box<dyn FnOnce(&mut WgcCache) + Send>),
 }
 
 static WORKER: OnceLock<Option<Sender<Work>>> = OnceLock::new();
@@ -202,6 +206,14 @@ pub fn forget_monitors() {
     }
 }
 
+/// Queue behind any clean already using the previous device. Never start a
+/// worker or wait for a capture to finish during recovery.
+pub(crate) fn keep_device(current: &ID3D11Device) {
+    if let Some(Some(w)) = WORKER.get() {
+        let _ = w.send(Work::KeepDevice(current.clone()));
+    }
+}
+
 fn run(rx: Receiver<Work>) {
     // SAFETY: plain call on this new thread. Graphics Capture's free-threaded frame pool works
     // in the multithreaded apartment; if this fails, windows-rs falls back to the implicit one.
@@ -210,6 +222,9 @@ fn run(rx: Receiver<Work>) {
     for work in rx {
         match work {
             Work::Forget => cache = WgcCache::default(),
+            Work::KeepDevice(current) => cache.keep_device(&current),
+            #[cfg(test)]
+            Work::Inspect(check) => check(&mut cache),
             Work::Clean(job) => {
                 let Some(slot) = job.slot.upgrade() else {
                     continue;
@@ -267,6 +282,36 @@ mod tests {
 
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
+
+    #[test]
+    fn replacing_the_device_releases_the_workers_wrapper_without_another_capture() {
+        use crate::staging::tests::{SERIAL, software_device};
+        let _serial = SERIAL.lock().unwrap_or_else(PoisonError::into_inner);
+        let (old, _) = software_device();
+        let (current, _) = software_device();
+        let probe = |bind: Option<&ID3D11Device>| {
+            let (answer, result) = mpsc::channel();
+            let bind = bind.cloned();
+            let work = Work::Inspect(Box::new(move |cache| {
+                let _ = answer.send(cache.probe_device(bind.as_ref()));
+            }));
+            worker().unwrap().send(work).unwrap();
+            result
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap()
+        };
+        // Only wrap two software devices. No monitor, session or frame is needed.
+        assert_eq!(probe(Some(&old)).as_ref(), Some(&old));
+        crate::release_replaced_device(&current);
+        assert!(probe(None).is_none(), "worker still holds the old device");
+        // The worker may have bound the new one before Core notices the change.
+        assert_eq!(probe(Some(&current)).as_ref(), Some(&current));
+        crate::release_replaced_device(&current);
+        assert_eq!(probe(None).as_ref(), Some(&current));
+        forget_monitors();
+        assert!(probe(None).is_none());
+    }
 
     #[test]
     fn a_value_put_later_is_waited_for_and_taken_once() {

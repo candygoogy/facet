@@ -481,6 +481,7 @@ pub fn edits_between(old: &Settings, new: &Settings) -> Vec<Edit> {
     );
     diff_fields!(edits, "screenshots", old.screenshots, new.screenshots;
         quick_markup => toml_bool,
+        pointer => toml_bool,
         auto_save => toml_bool,
         folder => toml_string,
         format => |v: &crate::ImageFormat| toml_quoted(v.as_str()),
@@ -1005,6 +1006,7 @@ mod tests {
         new.shortcuts.pin_clipboard = Some(alt_key);
         new.screenshots.quick_markup = !old.screenshots.quick_markup;
         new.screenshots.mode = ModeName::FullScreen;
+        new.screenshots.pointer = !old.screenshots.pointer;
         new.screenshots.auto_save = !old.screenshots.auto_save;
         new.screenshots.folder = r#"D:\Snips\"Quoted""#.to_owned();
         new.screenshots.format = crate::ImageFormat::Jpg;

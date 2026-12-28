@@ -131,6 +131,7 @@ impl State {
     ) -> Result<(), WinError> {
         // The paint's start, for the first frame's parts ([`super::FirstParts::prepare_ms`]).
         let mut entered = Some(Instant::now());
+        self.refresh_screenshot_pointer()?;
         // The end of the commit that brought the marks ([`super::FirstParts::tail_ms`]).
         let mut tail_from: Option<Instant> = None;
         if let Some(s) = &mut self.session

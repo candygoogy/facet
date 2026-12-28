@@ -2,6 +2,29 @@
 
 use super::*;
 
+#[test]
+fn idle_trim_submits_even_a_zone_line_or_hint_on_its_own() {
+    for layers in 0..16 {
+        let changed = std::array::from_fn(|i| Ok(layers & (1 << i) != 0));
+        let mut submitted = false;
+        commit_idle_releases(changed, || {
+            submitted = true;
+            Ok(())
+        });
+        assert_eq!(submitted, layers != 0, "layer mask {layers:04b}");
+    }
+    // A failed layer must not strand another layer's successful release.
+    let mut submitted = false;
+    commit_idle_releases(
+        [Err(failed("zone")), Ok(false), Ok(false), Ok(true)],
+        || {
+            submitted = true;
+            Ok(())
+        },
+    );
+    assert!(submitted);
+}
+
 /// A hidden overlay and a hidden editor on one renderer, as Core makes them.
 fn sharing_one_renderer() -> (Rc<Renderer>, Overlay, Layout, crate::Editor) {
     snip_win::set_dpi_awareness().unwrap();

@@ -107,7 +107,7 @@ pub fn picker_format() -> impl Strategy<Value = PickerCopyFormat> {
 
 pub fn screenshots() -> impl Strategy<Value = Screenshots> {
     (
-        (any::<[bool; 10]>(), picker_format()),
+        (any::<[bool; 11]>(), picker_format()),
         (magnifier_mode(), any::<bool>(), any::<u8>(), any::<bool>()),
         prop_oneof![
             Just(ModeName::Rectangle),
@@ -136,6 +136,7 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
                 (
                     [
                         quick_markup,
+                        pointer,
                         auto_save,
                         preview,
                         preview_errors,
@@ -158,6 +159,7 @@ pub fn screenshots() -> impl Strategy<Value = Screenshots> {
             )| Screenshots {
                 quick_markup,
                 mode,
+                pointer,
                 auto_save,
                 folder,
                 format,

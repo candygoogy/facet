@@ -346,7 +346,7 @@ fn hide_from_the_desktop(state: &mut State, animations: bool) {
     state.message_time = || 0;
     // Nor the real keyboard's Ctrl: a test holds it with [`CTRL_HELD`].
     state.ctrl_now = || CTRL_HELD.get();
-    state.copy_text = record_copy;
+    state.copy_text = |text, reply| reply(record_copy(text));
     state.open_address = record_open;
     // Frames as their signals come: the compositor's timing is the real display's.
     state.latch.timer = None;
