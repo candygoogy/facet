@@ -26,7 +26,7 @@
 
 <div align="center">
 
-**Status:** version 0.7.0, made by one person.
+**Status:** version 0.8.0, made by one person.
 
 </div>
 
@@ -89,7 +89,7 @@ You can [change or pause shortcuts](docs/guide.md#shortcuts). Keys pressed over 
 
 ## Features
 
-- <a id="screenshots" href="docs/guide.md#the-capture-screen"><strong>Screenshots</strong></a>. Capture a rectangle, a window, the full screen or a freeform shape.
+- <a id="screenshots" href="docs/guide.md#the-capture-screen"><strong>Screenshots</strong></a>. Capture a rectangle, a window, the full screen or a freeform shape, with the mouse pointer if you want it.
 - <a id="quick-mark-up" href="docs/guide.md#quick-mark-up"><strong>Quick mark-up</strong></a>. Draw on the selection before you copy it. For passwords and other secrets, use a black box. Even a strong blur can leave a trace of large characters.
 - <a id="open-a-picture" href="docs/guide.md#open-a-picture"><strong>Open a picture</strong></a>. Open a file or paste a picture to crop it, hide private details or copy the text in it. Save under a new name to keep the original.
 - <a id="pin-to-screen" href="docs/guide.md#pin-to-screen"><strong>Pin to screen</strong></a>. Keep a capture on top of your other windows, right where you took it.
@@ -199,10 +199,10 @@ Each release lists the SHA256 hash of its installer in `SHA256SUMS.txt`, signed 
 
 If the release notes say a release was signed with the backup key, use [`packaging/keys/release-backup.pub`](packaging/keys/release-backup.pub) instead.
 
-From 0.6.0 on, the [GitHub CLI](https://cli.github.com/) can also check that Facet's CI built your installer on `main` from the tagged commit. Replace `0.7.0` with your version.
+From 0.6.0 on, the [GitHub CLI](https://cli.github.com/) can also check that Facet's CI built your installer on `main` from the tagged commit. Replace `0.8.0` with your version.
 
 ```powershell
-$version = '0.7.0'
+$version = '0.8.0'
 $commit = gh api "repos/candygoogy/facet/commits/tags/v$version" --jq .sha
 if ($LASTEXITCODE -ne 0) { throw 'Could not find the release tag' }
 gh attestation verify "facet-setup-$version.exe" --repo candygoogy/facet --signer-workflow candygoogy/facet/.github/workflows/ci.yml --source-ref refs/heads/main --source-digest $commit

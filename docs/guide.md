@@ -1,6 +1,6 @@
 # Facet user guide
 
-The details behind the [README](../README.md), for Facet 0.7.0.
+The details behind the [README](../README.md), for Facet 0.8.0.
 
 ## The capture screen
 
@@ -41,9 +41,12 @@ The capture goes to the clipboard and, unless you turn off **Automatically save 
 | Setting | What it does |
 |---|---|
 | **Combined capture mode** | Select an area first, then copy, mark up, scan text or start recording it without switching modes. Off by default |
+| **Mouse pointer** | Adds the mouse pointer to screenshots, as it was when the screen froze. Off by default |
 | **Snap to borders** | Edges snap to nearby borders while you drag. Hold Ctrl to move an edge without snapping. Off by default |
 | **Pick windows and parts with a click** | What lights up in Rectangle mode: windows and parts, windows only, or nothing |
 | **Magnifier while selecting** | Shows while Ctrl is held, by itself when you drag slowly, or never |
+
+With a delay, the pointer is taken when the delay ends. In Window mode it shows only on the window it was over. Text recognition and the colour picker on the capture screen read what is under the pointer.
 
 ## Quick mark-up
 
