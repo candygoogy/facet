@@ -477,8 +477,8 @@ struct Bands {
     parts: Vec<Rect>,
     /// The next band to paint.
     next: usize,
-    /// For a tiled picture still in memory, the rows that need a painting.
-    marks: Option<(Arc<Bitmap>, std::ops::Range<f32>)>,
+    /// For a tiled picture still in memory, which parts need painting.
+    marks: Option<(Arc<Bitmap>, Vec<bool>)>,
     /// Bands on their way, oldest first. A band outside the marks needs no read-back.
     flying: VecDeque<(Rect, Option<ReadBack>)>,
     /// Read-backs done with, lent to the next bands.
@@ -503,17 +503,18 @@ struct BandCopy {
     rb: Option<ReadBack>,
 }
 
-/// At 1:1, unmarked rows are exactly the original premultiplied bytes. Keep the
+/// At 1:1, unmarked bands are exactly the original premultiplied bytes. Keep the
 /// ordinary painting for text (glyph overhang), translated or extended pictures,
 /// and for images with no shared source. Include all ink, arrow heads, redactions
 /// and blur feathers, plus two pixels for antialiasing and rounding.
-fn marked_rows(
+fn marked_bands(
     target: &Target,
     image: &Image,
     doc: &Document,
     origin: Point,
     bounds: Rect,
-) -> Option<(Arc<Bitmap>, std::ops::Range<f32>)> {
+    parts: &[Rect],
+) -> Option<(Arc<Bitmap>, Vec<bool>)> {
     let source = image.tiles.as_ref()?.source()?;
     if origin.x != 0
         || origin.y != 0
@@ -525,22 +526,40 @@ fn marked_rows(
     {
         return None;
     }
-    let mut rows = f32::INFINITY..f32::NEG_INFINITY;
+    let mut marked = vec![false; parts.len()];
+    let mut remaining = parts.len();
     for (_, object) in doc.objects() {
         if matches!(object, Object::Text(_)) {
             return None;
         }
         let b = snip_draw::bounds(object);
-        if !b.top.is_finite() || !b.bottom.is_finite() || b.top > b.bottom {
+        if !b.top.is_finite()
+            || !b.bottom.is_finite()
+            || !b.left.is_finite()
+            || !b.right.is_finite()
+            || b.top > b.bottom
+            || b.left > b.right
+        {
             return None;
         }
-        rows.start = rows.start.min(b.top - 2.0);
-        rows.end = rows.end.max(b.bottom + 2.0);
-        if rows.start <= bounds.top as f32 && rows.end >= bounds.bottom as f32 {
-            return None;
+        // Parts are in row order. Two far-apart marks leave the bands in
+        // between untouched, including on a picture cut into columns.
+        let area = b.grow(2.0).whole_pixels();
+        let first = parts.partition_point(|part| part.bottom <= area.top);
+        for (part, paint) in parts[first..].iter().zip(&mut marked[first..]) {
+            if part.top >= area.bottom {
+                break;
+            }
+            if !*paint && part.intersect(&area).is_some() {
+                *paint = true;
+                remaining -= 1;
+                if remaining == 0 {
+                    return None;
+                }
+            }
         }
     }
-    Some((source, rows))
+    Some((source, marked))
 }
 
 impl Bands {
@@ -581,7 +600,7 @@ impl Bands {
         let target = r.offscreen(first)?;
         let marks = image
             .filter(|i| i.size() == base)
-            .and_then(|i| marked_rows(&target, i, doc, origin, bounds));
+            .and_then(|i| marked_bands(&target, i, doc, origin, bounds, &parts));
         let mut work = Bands {
             copying: None,
             target,
@@ -612,8 +631,8 @@ impl Bands {
         let Some(&part) = self.parts.get(self.next) else {
             return Ok(());
         };
-        if let Some((_, rows)) = &self.marks
-            && (part.bottom as f32 <= rows.start || part.top as f32 >= rows.end)
+        if let Some((_, marked)) = &self.marks
+            && !marked[self.next]
         {
             self.flying.push_back((part, None));
             self.next += 1;
@@ -1000,6 +1019,55 @@ mod tests {
             assert!(lazy.tiles_made() > 0 && lazy.tiles_made() < eager.tiles_made());
             assert_eq!(got.size, expected.size);
             assert!(got.bgra == expected.bgra, "{backend:?}");
+            if r.backend() == crate::Backend::Software {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn only_bands_reached_by_distant_marks_are_read_back() {
+        use snip_draw::Redaction;
+
+        for backend in [crate::Backend::Hardware, crate::Backend::Software] {
+            let r = Renderer::new(backend).unwrap();
+            for size in [Size { w: 69, h: 22_000 }, Size { w: 22_000, h: 69 }] {
+                let mut picture = varied(size);
+                for (i, p) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let a = i as u8;
+                    *p = [p[0].min(a), p[1].min(a), p[2].min(a), a];
+                }
+                let picture = Arc::new(picture);
+                let mut doc = Document::new(size);
+                let bounds = Rect {
+                    left: 3,
+                    top: 5,
+                    right: size.w as i32 - 4,
+                    bottom: size.h as i32 - 8,
+                };
+                for (x, y) in [
+                    (7., 8.),
+                    (bounds.right as f32 - 21., bounds.bottom as f32 - 21.),
+                ] {
+                    doc.add(Object::Redaction(Redaction {
+                        rect: RectF {
+                            left: x,
+                            top: y,
+                            right: x + 17.,
+                            bottom: y + 17.,
+                        },
+                    }));
+                }
+                let origin = Point { x: 0, y: 0 };
+                let out = Region::Rect(bounds);
+                let all = r.image(&picture).unwrap();
+                let expected = flatten_image(&r, &picture, &all, &doc, origin, &out).unwrap();
+                let lazy = r.image_of(&picture).unwrap();
+                let before = r.copies().1;
+                let got = flatten_image(&r, &picture, &lazy, &doc, origin, &out).unwrap();
+                assert!(got == expected, "{backend:?} {size:?}");
+                assert_eq!(r.copies().1 - before, 2, "{backend:?} {size:?}");
+            }
             if r.backend() == crate::Backend::Software {
                 break;
             }
