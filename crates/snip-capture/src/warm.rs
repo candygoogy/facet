@@ -190,11 +190,11 @@ impl WarmDuplication {
         };
         let black = [0u8; 4];
         let mut previous = std::mem::take(&mut self.pictures);
-        let mut updated = false;
         for (_, bounds) in self.sessions.keys() {
             let Some(m) = layout.monitors().iter().find(|m| m.bounds == bounds) else {
                 continue;
             };
+            // Not written: the last overlay can still be fading with it.
             if let Some(texture) = take_picture(&mut previous, m) {
                 self.pictures.push((m.clone(), texture));
                 continue;
@@ -215,9 +215,10 @@ impl WarmDuplication {
                 context.UpdateSubresource(&texture, 0, Some(&pixel), black.as_ptr().cast(), 4, 4);
             }
             self.pictures.push((m.clone(), texture));
-            updated = true;
         }
-        if updated {
+        if !self.pictures.is_empty() {
+            // Also with reused pictures only: what the last capture left on the context would
+            // else go to the card in the freeze's first `AcquireNextFrame` (0.2 ms, 2026-12-28).
             // SAFETY: a plain call on the immediate context, on its own thread.
             unsafe { context.Flush() };
         }
