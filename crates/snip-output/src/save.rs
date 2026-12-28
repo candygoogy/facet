@@ -100,7 +100,7 @@ pub fn encode_for_file(b: &Bitmap, format: ImageFormat) -> Vec<u8> {
 /// same bytes can serve elsewhere (a pin's PNG) without a second encode.
 /// Never replaces a file ([`auto_save`]).
 pub fn save_encoded(bytes: &[u8], folder: &Path, name: &str, format: ImageFormat) -> SaveOutcome {
-    match save(bytes, folder, name, format, None) {
+    match save(Contents::Bytes(bytes), folder, name, format, None) {
         Ok(path) => SaveOutcome::Saved(path),
         Err(outcome) => outcome,
     }
@@ -148,6 +148,10 @@ impl Replacement {
 
     /// Write the encoded picture unless a newer save has already landed here.
     pub fn write(&self, bytes: &[u8], format: ImageFormat) -> SaveOutcome {
+        self.place_encoded(Contents::Bytes(bytes), format)
+    }
+
+    fn place_encoded(&self, contents: Contents<'_>, format: ImageFormat) -> SaveOutcome {
         let (Some(folder), Some(name)) = (self.path.parent(), self.path.file_name()) else {
             return SaveOutcome::NeedsOtherFolder {
                 reason: "not a file path".into(),
@@ -156,7 +160,13 @@ impl Replacement {
                 kind: SaveFailure::Other,
             };
         };
-        match save(bytes, folder, &name.to_string_lossy(), format, Some(self)) {
+        match save(
+            contents,
+            folder,
+            &name.to_string_lossy(),
+            format,
+            Some(self),
+        ) {
             Ok(path) => SaveOutcome::Saved(path),
             Err(outcome) => outcome,
         }
@@ -192,8 +202,26 @@ impl Replacement {
     }
 }
 
+enum Contents<'a> {
+    Bytes(&'a [u8]),
+    Png(crate::png_parallel::FilePng),
+}
+
+impl Contents<'_> {
+    fn write(self, file: &mut std::fs::File) -> std::io::Result<()> {
+        match self {
+            Self::Bytes(bytes) => file.write_all(bytes),
+            Self::Png(png) => {
+                let mut out = std::io::BufWriter::with_capacity(1024 * 1024, file);
+                png.write(&mut out)?;
+                out.flush()
+            }
+        }
+    }
+}
+
 fn save(
-    bytes: &[u8],
+    contents: Contents<'_>,
     folder: &Path,
     name: &str,
     format: ImageFormat,
@@ -208,7 +236,7 @@ fn save(
             code: e.raw_os_error(),
         }
     })?;
-    if bytes.is_empty() {
+    if matches!(contents, Contents::Bytes([])) {
         return Err(SaveOutcome::NeedsOtherFolder {
             kind: SaveFailure::Other,
             stage: SaveStage::Encode,
@@ -226,7 +254,7 @@ fn save(
     // Only a successful exclusive create gives us a file to clean up.
     let (temp, mut file) =
         create_temporary(folder, name).map_err(|e| failure(SaveStage::Write, e))?;
-    let written = file.write_all(bytes).and_then(|()| file.sync_all());
+    let written = contents.write(&mut file).and_then(|()| file.sync_all());
     drop(file);
     let placed = written
         .map_err(|e| failure(SaveStage::Write, e))
@@ -708,6 +736,43 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(left.len(), 2, "no temporary left");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_large_edited_png_honours_replacement_order_and_keeps_the_same_bytes() {
+        let dir = fresh_dir("edited-stripes");
+        let target = dir.join("test.png");
+        let early = Replacement::new(target.clone());
+        let latest = Replacement::new(target.clone());
+        let crop = snip_geometry::Rect {
+            left: 0,
+            top: 0,
+            right: 3840,
+            bottom: 2160,
+        };
+        let mut base = Bitmap::new(crop.size());
+        base.bgra.fill(255);
+        let edge = snip_geometry::Rect { top: 2159, ..crop };
+        let mark = Bitmap::new(edge.size());
+        let rows = EditedPicture::new(Arc::new(base), crop, vec![(edge, mark)]).unwrap();
+        assert_eq!(
+            rows.write(&latest, ImageFormat::Png),
+            SaveOutcome::Saved(target.clone())
+        );
+        let want = encode_png(&rows.bitmap().unwrap());
+        assert!(!want.is_empty());
+        assert!(std::fs::read(&target).unwrap() == want);
+        assert!(matches!(
+            rows.write(&early, ImageFormat::Png),
+            SaveOutcome::NeedsOtherFolder {
+                stage: SaveStage::Superseded,
+                ..
+            }
+        ));
+        assert!(std::fs::read(&target).unwrap() == want);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_file(target).unwrap();
+        std::fs::remove_dir(dir).unwrap();
     }
 
     /// A folder deeper than Windows' old 260-character limit takes automatic saves, and
