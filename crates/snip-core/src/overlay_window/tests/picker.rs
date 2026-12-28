@@ -871,18 +871,19 @@ fn the_key_opened_picker_s_magnifier_fades_in() {
 }
 
 /// [`picker_by_key`] (Copy on click, HEX, no animations) over a first picture that may
-/// hold the pointer: its pointer-free picture, all white, comes `after` the overlay opens,
+/// hold the pointer: the white background under it comes `after` the overlay opens,
 /// or with `None` as the overlay begins to wait for it (never, if it does not).
 fn picker_by_key_before_the_clean_picture(after: Option<Duration>) -> Overlay {
     let (mut overlay, layout) = hidden_overlay(rect(0, 0, 1280, 720), false);
     let mut frozen = pattern_frozen(&mut overlay, &layout);
-    let mut white = snip_geometry::Bitmap::new(layout.monitors()[0].bounds.size());
-    white.bgra.fill(0xff);
-    match after {
-        Some(after) => frozen.clean_later(0, Some(white), after),
-        None => frozen.clean_when_waited_for(0, white),
+    let mark = rect(296, 196, 328, 228);
+    let mut clean =
+        snip_capture::read_region(&frozen, &Region::Rect(layout.virtual_bounds())).unwrap();
+    for y in mark.top..mark.bottom {
+        let start = (y as usize * clean.size.w as usize + mark.left as usize) * 4;
+        clean.bgra[start..start + mark.width() as usize * 4].fill(0xff);
     }
-    .unwrap();
+    frozen.clean_later_over(0, clean, after, mark).unwrap();
     overlay.set_picker_options(true, PickerCopyFormat::Hex);
     overlay.state.borrow_mut().pointer_now = || Some(Point { x: 300, y: 200 });
     overlay.show_picker(frozen, Activation::Focused).unwrap();

@@ -86,6 +86,8 @@ pub fn start_read(frozen: &Frozen, region: &Region) -> Result<Readback, CaptureE
 
 /// As [`start_read`], excluding a screenshot's optional pointer. For scanning text,
 /// QR codes and sampling colours, including when the pointer is visible on the overlay.
+/// On [`CaptureError::PointerPending`], retry after [`Frozen::take_clean`] or
+/// [`Frozen::settle`]. [`CaptureError::PointerUnavailable`] is final.
 pub fn start_read_without_pointer(
     frozen: &Frozen,
     region: &Region,
@@ -516,6 +518,7 @@ pub struct LumaReadback {
 /// Starts copying `bounds` from `frozen` into staging textures for 1-byte/px luma
 /// extraction without waiting for the GPU or faulting `reuse` up front. Pixels between
 /// monitors are zero, even when reusing a grid from another layout.
+/// Like [`start_read_without_pointer`], never samples a pointer embedded by Windows.
 pub fn start_luma_read(
     frozen: &Frozen,
     bounds: Rect,

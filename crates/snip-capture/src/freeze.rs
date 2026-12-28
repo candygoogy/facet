@@ -103,7 +103,8 @@ struct FrozenMonitor {
     method: Method,
     hdr: bool,
     duplication_pointer: Option<DuplicationPointer>,
-    pointer_in_picture: bool,
+    /// Where Windows may have drawn a pointer we cannot yet remove, in desktop pixels.
+    obscured: Option<Rect>,
     pointer_avoided: bool,
     /// Only for a screenshot that includes a visible pointer on this monitor.
     cursor: Option<Box<pointer::Layer>>,
@@ -160,6 +161,7 @@ enum Clean {
     Pending {
         slot: Arc<CleanSlot>,
         since: Instant,
+        moved: bool,
     },
     /// It replaced the first picture this long after that one was kept.
     Replaced(Duration),
@@ -204,13 +206,14 @@ impl FrozenMonitor {
     /// Takes the pointer-free picture if it is in, or with `until`, waits for it until then.
     /// True when this settled the matter, the picture replaced or given up.
     fn resolve_clean(&mut self, gpu: &Gpu<'_>, until: Option<Instant>) -> bool {
-        let Clean::Pending { slot, since } = &self.clean else {
+        let Clean::Pending { slot, since, .. } = &self.clean else {
             return false;
         };
         let since = *since;
         let outcome = match until {
             None => match slot.take() {
                 Some(r) => Some(r),
+                None if since.elapsed() >= CLEAN_WAIT => None,
                 None => return false,
             },
             Some(until) => slot.wait_take(until),
@@ -248,7 +251,7 @@ impl FrozenMonitor {
                 self.clean_fit = Some(fit);
                 self.method = method;
                 self.hdr |= shot.hdr;
-                self.pointer_in_picture = false;
+                self.obscured = None;
                 self.pointer_avoided = true;
                 self.clean = Clean::Replaced(since.elapsed());
             }
@@ -402,7 +405,7 @@ impl Frozen {
                 monitor: m.id,
                 method: m.method,
                 duplication_pointer: m.duplication_pointer,
-                pointer_in_picture: m.pointer_in_picture,
+                pointer_in_picture: m.obscured.is_some(),
                 pointer_avoided: m.pointer_avoided,
                 clean: m.clean_note(),
                 clean_fit: m.clean_fit,
@@ -422,6 +425,14 @@ impl Frozen {
             .any(|m| matches!(m.clean, Clean::Pending { .. }))
     }
 
+    /// Would a read for analysis of these desktop pixels have to wait for the worker?
+    pub fn clean_pending_in(&self, bounds: Rect) -> bool {
+        self.monitors.iter().any(|m| {
+            matches!(m.clean, Clean::Pending { .. })
+                && m.obscured.is_some_and(|r| r.intersect(&bounds).is_some())
+        })
+    }
+
     /// Has `notify` called, on the worker thread, as each pending pointer-free picture comes
     /// in or is given up; at once for one already in. Then call [`Frozen::take_clean`] on
     /// this frozen screen's own thread.
@@ -434,7 +445,8 @@ impl Frozen {
         }
     }
 
-    /// Takes the pointer-free pictures that came in, never waiting. Returns the monitors
+    /// Takes the pointer-free pictures that came in, never waiting. A missing reply
+    /// expires at the same deadline as [`Frozen::settle`]. Returns the monitors
     /// settled by this call; those whose [`FreezeNote::clean`] is [`CleanPicture::Replaced`]
     /// have a new texture, and everything made from the old one must be made again.
     pub fn take_clean(&mut self) -> Vec<MonitorId> {
@@ -513,7 +525,7 @@ impl Frozen {
                     && f.method == Method::Duplication
                     && !f.hdr
                     && !m.hdr
-                    && !f.pointer_in_picture
+                    && f.obscured.is_none()
                     && matches!(f.clean, Clean::NotNeeded)
                     // Across a seam, a late answer may be ignored once
                     // another monitor reports the pointer separately. The
@@ -538,6 +550,15 @@ impl Frozen {
             let Some(part) = m.bounds.intersect(&bounds) else {
                 continue;
             };
+            // A GPU copy issued now would retain the pointer even if the worker
+            // replaces the texture before a caller first maps the staging buffer.
+            if clean && m.obscured.is_some_and(|r| r.intersect(&part).is_some()) {
+                return Err(if matches!(m.clean, Clean::Pending { .. }) {
+                    CaptureError::PointerPending
+                } else {
+                    CaptureError::PointerUnavailable
+                });
+            }
             let area = pointer::area(part, m.bounds);
             let mut cursor = m.cursor.as_deref().filter(|c| clean && c.shown());
             let source = if let Some(texture) = cursor.and_then(|c| c.whole_clean(m.bounds)) {
@@ -627,7 +648,7 @@ impl Frozen {
                 method: Method::ScreenCopy,
                 hdr: false,
                 duplication_pointer: None,
-                pointer_in_picture: false,
+                obscured: None,
                 pointer_avoided: false,
                 cursor: None,
                 clean: Clean::NotNeeded,
@@ -668,14 +689,20 @@ impl Frozen {
 
     /// [`Frozen::clean_later`] for a pointer that covered `part` (the monitor's own
     /// pixels): only that part of `clean` is copied in, as for a pointer Windows drew.
+    /// With `None`, the picture arrives as [`Frozen::settle`] begins waiting.
     pub fn clean_later_over(
         &mut self,
         index: usize,
         clean: snip_geometry::Bitmap,
-        after: Duration,
+        after: impl Into<Option<Duration>>,
         part: Rect,
     ) -> Result<(), CaptureError> {
-        self.clean_later_with(index, Some(clean), Some(after), Ok([part, Rect::default()]))
+        self.clean_later_with(
+            index,
+            Some(clean),
+            after.into(),
+            Ok([part, Rect::default()]),
+        )
     }
 
     /// `after` this call, or with `None` once it is waited for.
@@ -740,10 +767,13 @@ impl Frozen {
             None => slot.on_wait(fill),
         }
         m.method = Method::Duplication;
-        m.pointer_in_picture = true;
+        m.obscured = Some(parts.map_or(m.bounds, |[a, b]| {
+            a.union(&b).translate(m.bounds.left, m.bounds.top)
+        }));
         m.clean = Clean::Pending {
             slot,
             since: Instant::now(),
+            moved: parts.is_err(),
         };
         Ok(())
     }
@@ -1062,6 +1092,7 @@ fn freeze_methods(
                                     clean = Clean::Pending {
                                         slot,
                                         since: Instant::now(),
+                                        moved: pointer.is_err(),
                                     };
                                     with_pointer = Some((method, shot));
                                     break;
@@ -1097,7 +1128,18 @@ fn freeze_methods(
             method,
             hdr: shot.hdr || m.hdr,
             duplication_pointer,
-            pointer_in_picture,
+            obscured: pointer_in_picture.then(|| {
+                if matches!(clean, Clean::Pending { moved: true, .. }) {
+                    // The embedded frame could show any point along its path.
+                    return m.bounds;
+                }
+                cursor
+                    .as_ref()
+                    .map(pointer::Snapshot::bounds)
+                    .or_else(|| live?.bounds())
+                    .and_then(|r| r.intersect(&m.bounds))
+                    .unwrap_or(m.bounds)
+            }),
             pointer_avoided,
             cursor: None,
             clean,

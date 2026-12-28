@@ -37,6 +37,10 @@ impl Snapshot {
         self.image.bounds().intersect(&monitor).is_some()
     }
 
+    pub(super) fn bounds(&self) -> Rect {
+        self.image.bounds()
+    }
+
     /// Only animations need a frame from the driver. A newer shape can have
     /// exactly the same position as the one that was current at the freeze.
     pub(super) fn take_frame(
@@ -113,10 +117,10 @@ impl Snapshot {
                 continue;
             };
             if separate && !m.bounds.contains(self.at) && m.method == Method::Duplication {
-                m.pointer_in_picture = false;
+                m.obscured = None;
                 m.clean = Clean::NotNeeded;
             }
-            let parts = if m.pointer_in_picture {
+            let parts = if m.obscured.is_some() {
                 // A worker may still be comparing this texture. Leave it untouched.
                 Vec::new()
             } else {
