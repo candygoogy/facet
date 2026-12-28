@@ -291,18 +291,19 @@ fn launch(
     {
         // A free-instance check would race another cold start. Claim it directly or
         // keep trying the resolved request while the winner starts its pipe.
-        let end = Instant::now() + Duration::from_millis(u64::from(PIPE_TIMEOUT_MS));
+        let started = Instant::now();
         loop {
             match try_claim_instance(instance) {
                 Ok(Some(guard)) => return Ok(guard),
                 Ok(None) => {}
                 Err(e) => break Err(e),
             }
-            if Instant::now() >= end {
+            let delay = pipe_poll(started.elapsed());
+            if delay.is_zero() {
                 print_to_console("Facet did not answer\n");
                 return Err(ExitCode::FAILURE);
             }
-            std::thread::sleep(PIPE_POLL);
+            std::thread::sleep(delay);
             if let Some(code) = send(request, command) {
                 return Err(code);
             }
@@ -381,8 +382,19 @@ fn send_to_core(request: &snip_ipc::Request, command: &Command) -> Option<ExitCo
     }
 }
 
-/// How often [`launch`] asks a starting Core again.
-const PIPE_POLL: Duration = Duration::from_millis(100);
+/// A second launch can reach the instance before its pipe is listening.
+/// Match the Settings client's quick retries during those first 200 ms.
+/// Keep the old pace for a slow start and never sleep past the budget.
+fn pipe_poll(elapsed: Duration) -> Duration {
+    let quick = Duration::from_millis(200);
+    if elapsed < quick {
+        (quick - elapsed).min(Duration::from_millis(20))
+    } else {
+        Duration::from_millis(u64::from(PIPE_TIMEOUT_MS))
+            .saturating_sub(elapsed)
+            .min(Duration::from_millis(100))
+    }
+}
 
 /// `uninstall-cleanup`: ask Core and Settings to quit. Once both exit, close the recording
 /// helper beside this program ([`end_video_helper`]), then put back
@@ -908,6 +920,34 @@ mod tests {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
     use super::*;
+
+    #[test]
+    fn a_second_launch_checks_early_and_honours_the_pipe_deadline() {
+        let ms = Duration::from_millis;
+        let mut elapsed = Duration::ZERO;
+        let mut probes = vec![elapsed];
+        loop {
+            let delay = pipe_poll(elapsed);
+            if delay.is_zero() {
+                break;
+            }
+            elapsed += delay;
+            probes.push(elapsed);
+            assert!(elapsed <= ms(5000));
+        }
+        assert_eq!(
+            &probes[..=10],
+            &(0..=10).map(|i| ms(i * 20)).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            &probes[11..],
+            &(3..=50).map(|i| ms(i * 100)).collect::<Vec<_>>()
+        );
+        // Time already spent trying the pipe or claiming the instance counts.
+        assert_eq!(pipe_poll(ms(199)), ms(1));
+        assert_eq!(pipe_poll(ms(4997)), ms(3));
+        assert_eq!(pipe_poll(ms(5030)), Duration::ZERO);
+    }
 
     #[test]
     #[allow(clippy::unwrap_used, clippy::panic)]
