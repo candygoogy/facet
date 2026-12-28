@@ -539,7 +539,7 @@ struct BandCopy {
 /// and for images with no shared source. Include all ink, arrow heads, redactions
 /// and blur feathers, plus two pixels for antialiasing and rounding.
 fn marked_bands(
-    target: &Target,
+    r: &Renderer,
     image: &Image,
     doc: &Document,
     origin: Point,
@@ -553,7 +553,7 @@ fn marked_bands(
         || bounds.top < 0
         || bounds.right as u32 > source.size.w
         || bounds.bottom as u32 > source.size.h
-        || !std::rc::Rc::ptr_eq(&target.dev, &image.dev)
+        || !std::rc::Rc::ptr_eq(&r.dev(), &image.dev)
     {
         return None;
     }
@@ -627,11 +627,17 @@ impl<D: std::borrow::Borrow<Document>> Bands<D> {
                 });
             }
         }
-        let first = parts.first().map_or(size, Rect::size);
-        let target = r.offscreen(first)?;
         let marks = image
             .filter(|i| i.size() == base)
-            .and_then(|i| marked_bands(&target, i, doc.borrow(), origin, bounds, &parts));
+            .and_then(|i| marked_bands(r, i, doc.borrow(), origin, bounds, &parts));
+        // A mark near the end may need only the short last band. Use
+        // the smallest target for device checks when no mark reaches the crop.
+        let first = parts
+            .iter()
+            .enumerate()
+            .find(|(i, _)| marks.as_ref().is_none_or(|(_, marked)| marked[*i]))
+            .map_or(Size { w: 1, h: 1 }, |(_, part)| part.size());
+        let target = r.offscreen(first)?;
         let mut work = Bands {
             copying: None,
             target,
@@ -1180,12 +1186,29 @@ mod tests {
         };
         let origin = Point { x: 0, y: 0 };
         let mut saving = Bands::start(&r, size, Some(&image), &doc, origin, bounds, BANDS).unwrap();
+        assert_eq!(
+            saving.target.size(),
+            Size {
+                w: 12,
+                h: 20_000 % BANDS.0
+            },
+            "only the short last band needs a target"
+        );
         assert!(std::ptr::eq(
             saving.doc.objects().next().unwrap().1,
             doc.objects().next().unwrap().1
         ));
         let expected = saving.step(true).unwrap().unwrap();
         drop(saving);
+
+        let crop = Rect {
+            bottom: 18_000,
+            ..bounds
+        };
+        let mut cropped = Bands::start(&r, size, Some(&image), &doc, origin, crop, BANDS).unwrap();
+        assert_eq!(cropped.target.size(), Size { w: 1, h: 1 });
+        assert!(cropped.step(true).unwrap().unwrap() == picture.crop(crop).unwrap());
+        drop(cropped);
 
         let snapshot = doc.copy_for_painting();
         let mark = std::ptr::from_ref(snapshot.objects().next().unwrap().1);
