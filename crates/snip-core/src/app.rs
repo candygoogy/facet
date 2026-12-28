@@ -12505,20 +12505,24 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_prefix_after_the_idle_trim_gives_back_its_pictures() {
+    fn a_cancelled_prefix_just_before_the_idle_timer_restarts_the_delay_on_release() {
         use idle_trim::Timer;
         let mut trim = IdleTrim::default();
         let mut paint = PrefixWarm::default();
         let mut prefix = Warm::default();
         let at = Instant::now();
-        assert!(paint.on_prefix(at));
+        paint.on_turn(true, || at);
+        paint.on_turn(false, || at);
         assert_eq!(trim.on_turn(false), Timer::Set);
-        assert!(trim.on_timer(false));
-        let next = at + idle_trim::DELAY + Duration::from_secs(1);
+        // Hold the prefix across the original deadline. A completed trim would
+        // reset the paint cooldown, so it must not have fired yet here.
+        let next = at + idle_trim::DELAY - Duration::from_secs(1);
         assert!(!paint.on_prefix(next), "the previous paint is still warm");
         assert!(prefix.on_held(true, next, || Some(Some(()))));
+        assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Kill);
         assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Keep);
-        assert!(prefix.drop_all(next).is_some());
+        let released = next + Duration::from_millis(1500);
+        assert!(prefix.drop_all(released).is_some());
         assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Set);
         assert!(trim.on_timer(false));
         assert_eq!(trim.on_turn(false), Timer::Keep);
