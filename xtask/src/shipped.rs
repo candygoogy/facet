@@ -95,7 +95,12 @@ fn path_char(c: u8) -> bool {
 /// Left out: remapped folders ([`REMAPPED`]) and [`WINDOWS`].
 pub fn drive_paths(bytes: &[u8]) -> Vec<String> {
     let mut found = Vec::new();
-    for (colon, _) in bytes.iter().enumerate().filter(|(_, b)| **b == b':') {
+    use std::io::BufRead;
+    let mut unread = bytes;
+    // Skip to the next colon. At EOF there is no room for a separator
+    // even if the last byte was a colon.
+    while unread.skip_until(b':').is_ok() && !unread.is_empty() {
+        let colon = bytes.len() - unread.len() - 1;
         for step in [1, 2] {
             // The character `n` places after the colon; `None` when it is no character of
             // this width.
@@ -272,6 +277,20 @@ mod tests {
         ] {
             assert!(drive_paths(clean).is_empty(), "{:?}", drive_paths(clean));
         }
+    }
+
+    #[test]
+    fn paths_next_to_colons_and_at_the_end_are_still_found() {
+        let mut bytes = b":::X:/src/one:::".to_vec();
+        // Keep the UTF-16 drive letter at an odd byte offset.
+        bytes.push(0);
+        for c in r"Y:\lib\two".encode_utf16() {
+            bytes.extend(c.to_le_bytes());
+        }
+        let paths = ["X:/src/one", r"Y:\lib\two"];
+        assert_eq!(drive_paths(&bytes), paths);
+        bytes.extend(b":::");
+        assert_eq!(drive_paths(&bytes), paths);
     }
 
     #[test]
