@@ -1,0 +1,256 @@
+//! Synthetic monitors and cursor frames on the software device. No desktop API.
+
+#![allow(clippy::unwrap_used)]
+
+use super::*;
+use crate::{read_region, start_luma_read, start_read, start_read_without_pointer};
+use snip_geometry::{Bitmap, Layout, Monitor, MonitorId, Region};
+use windows::Win32::Foundation::{HMODULE, POINT};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_WARP;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_SDK_VERSION, D3D11CreateDevice,
+};
+
+fn rect(left: i32, top: i32, right: i32, bottom: i32) -> Rect {
+    Rect {
+        left,
+        top,
+        right,
+        bottom,
+    }
+}
+
+fn frozen(bounds: &[Rect], pictures: &[Bitmap]) -> Frozen {
+    let mut device = None;
+    // SAFETY: no adapter with WARP selects the software rasteriser. The device
+    // output is a live local.
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_WARP,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut device),
+            None,
+            None,
+        )
+    }
+    .unwrap();
+    let monitors = bounds
+        .iter()
+        .enumerate()
+        .map(|(i, &bounds)| Monitor {
+            id: MonitorId(i as u32 + 1),
+            bounds,
+            scale_percent: if i == 0 { 150 } else { 200 },
+            hdr: i == 1,
+        })
+        .collect();
+    Frozen::from_pictures(&device.unwrap(), &Layout::new(monitors).unwrap(), pictures).unwrap()
+}
+
+fn include(frozen: &mut Frozen, cursor: Snapshot) {
+    let gpu = Gpu {
+        device: &frozen.device,
+        context: &frozen.context,
+        owns_context: true,
+    };
+    cursor.include(&gpu, &mut frozen.monitors);
+}
+
+fn picture(bounds: Rect, invert: Option<Rect>) -> Bitmap {
+    let mut out = Bitmap::new(bounds.size());
+    for (i, p) in out.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let at = Point {
+            x: bounds.left + (i % bounds.width() as usize) as i32,
+            y: bounds.top + (i / bounds.width() as usize) as i32,
+        };
+        *p = [at.x as u8, at.y as u8, 41, 255];
+        if invert.is_some_and(|r| r.contains(at)) {
+            for c in &mut p[..3] {
+                *c = !*c;
+            }
+        }
+    }
+    out
+}
+
+fn cursor(bounds: Rect) -> Snapshot {
+    let pitch = bounds.width().div_ceil(8);
+    let bytes = vec![255; (pitch * bounds.height() * 2) as usize];
+    let image = CursorImage::from_frame(bounds, CursorFormat::Monochrome, pitch, &bytes).unwrap();
+    Snapshot {
+        at: Point {
+            x: bounds.left + 1,
+            y: bounds.top + 1,
+        },
+        image,
+    }
+}
+
+fn analysis(f: &Frozen, bounds: Rect) -> Bitmap {
+    start_read_without_pointer(f, &Region::Rect(bounds))
+        .unwrap()
+        .wait()
+        .unwrap()
+        .bitmap
+}
+
+fn luma(f: &Frozen, bounds: Rect) -> Vec<u8> {
+    start_luma_read(f, bounds, vec![])
+        .unwrap()
+        .wait()
+        .unwrap()
+        .luma
+}
+
+#[test]
+fn separate_pointer_crosses_a_seam_and_is_clipped_only_for_output() {
+    let left = rect(-64, -8, 0, 40);
+    let right = rect(0, -8, 64, 40);
+    let mark = rect(-7, 3, 9, 19);
+    let mut f = frozen(&[left, right], &[picture(left, None), picture(right, None)]);
+    let desktop = f.layout().virtual_bounds();
+    let edges = luma(&f, desktop);
+    let baseline = read_region(&f, &Region::Rect(desktop)).unwrap();
+    assert_eq!(baseline, picture(desktop, None));
+    assert!(!f.show_pointer(true));
+    assert_eq!(f.pointer_at(), None);
+    for (i, m) in f.monitors.iter_mut().enumerate() {
+        m.method = Method::Duplication;
+        m.hdr = i == 1;
+        m.pointer_in_picture = i == 1;
+        m.duplication_pointer = Some(DuplicationPointer {
+            updated: true,
+            separate: i == 0,
+            x: 57,
+            y: 11,
+            drawn_here: true,
+        });
+    }
+    include(&mut f, cursor(mark));
+    assert_eq!(f.pointer_at(), Some(Point { x: -6, y: 4 }));
+    assert_eq!(
+        read_region(&f, &Region::Rect(desktop)).unwrap(),
+        picture(desktop, Some(mark))
+    );
+    let crop = rect(-2, 1, 13, 14);
+    let mut queued = start_read(&f, &Region::Rect(crop)).unwrap();
+    assert_eq!(analysis(&f, crop), picture(crop, None));
+    assert_eq!(analysis(&f, desktop), baseline);
+    assert_eq!(luma(&f, desktop), edges);
+    assert!(f.show_pointer(false));
+    assert!(!f.show_pointer(false));
+    assert_eq!(queued.wait().unwrap().bitmap, picture(crop, Some(mark)));
+    assert_eq!(read_region(&f, &Region::Rect(desktop)).unwrap(), baseline);
+    assert!(f.show_pointer(true));
+    assert!(!f.show_pointer(true));
+    assert_eq!(
+        read_region(&f, &Region::Rect(crop)).unwrap(),
+        picture(crop, Some(mark))
+    );
+}
+
+#[test]
+fn embedded_pointer_never_blends_twice_or_flickers_when_clean_pixels_arrive() {
+    let bounds = rect(-16, -24, 80, 56);
+    let mark = rect(-4, 5, 12, 21);
+    let local = mark.translate(-bounds.left, -bounds.top);
+    let shown = picture(bounds, Some(mark));
+    let clean = picture(bounds, None);
+    let region = Region::Rect(bounds);
+    for hdr in [false, true] {
+        for hide_first in [false, true] {
+            let mut f = frozen(&[bounds], std::slice::from_ref(&shown));
+            f.monitors[0].hdr = hdr;
+            f.clean_later_with(0, Some(clean.clone()), None, Ok([local, Rect::default()]))
+                .unwrap();
+            include(&mut f, cursor(mark));
+            assert!(f.clean_pending());
+            assert!(f.take_clean().is_empty());
+            assert_eq!(read_region(&f, &region).unwrap(), shown);
+            if hide_first {
+                f.show_pointer(false);
+            }
+            assert_eq!(f.settle(), [MonitorId(1)]);
+            assert_eq!(
+                matches!(f.notes()[0].clean_fit(), Some(CleanFit::Whole(_))),
+                hdr
+            );
+            assert_eq!(analysis(&f, bounds), clean);
+            assert_eq!(
+                &read_region(&f, &region).unwrap(),
+                if hide_first { &clean } else { &shown }
+            );
+            f.show_pointer(false);
+            assert_eq!(read_region(&f, &region).unwrap(), clean);
+            f.show_pointer(true);
+            assert_eq!(read_region(&f, &region).unwrap(), shown);
+            assert!(f.take_clean().is_empty());
+        }
+    }
+}
+
+#[test]
+fn hdr_is_tone_mapped_before_the_pointer_inverts_it() {
+    let bounds = rect(0, 0, 32, 24);
+    let mark = rect(4, 3, 20, 19);
+    let mut f = frozen(&[bounds], &[picture(bounds, None)]);
+    // scRGB 2.0, 0.5, 0.125, 1.0, with 160 nits SDR white. Supply the white level
+    // here so this exercises the actual half-float path without asking a display.
+    let rgba = [0x4000u16, 0x3800, 0x3000, 0x3c00];
+    let data: Vec<_> = rgba.into_iter().flat_map(u16::to_le_bytes).collect();
+    let gpu = f.gpu();
+    let src = gpu
+        .texture(
+            32,
+            24,
+            super::super::DXGI_FORMAT_R16G16B16A16_FLOAT,
+            Use::Shown,
+            Some(&data.repeat(32 * 24)),
+        )
+        .unwrap();
+    let shot = super::super::keep_half_float(&gpu, &src, 32, 24, 160.0, true, &mut None).unwrap();
+    f.monitors[0].texture = shot.texture;
+    f.monitors[0].hdr = shot.hdr;
+    let clean = read_region(&f, &Region::Rect(bounds)).unwrap();
+    let [r, g, b, _] = crate::scrgb_to_srgb8([2.0, 0.5, 0.125, 1.0], 160.0);
+    for (actual, expected) in clean.bgra[..3].iter().zip([b, g, r]) {
+        assert!(actual.abs_diff(expected) <= 1);
+    }
+    include(&mut f, cursor(mark));
+    let shown = read_region(&f, &Region::Rect(bounds)).unwrap();
+    assert_eq!(analysis(&f, bounds), clean);
+    for (i, p) in shown.bgra.as_chunks::<4>().0.iter().enumerate() {
+        let invert = mark.contains(Point {
+            x: (i % 32) as i32,
+            y: (i / 32) as i32,
+        });
+        for (c, &v) in p[..3].iter().zip(&clean.bgra[i * 4..]) {
+            assert_eq!(*c, if invert { !v } else { v });
+        }
+    }
+}
+
+#[test]
+fn a_new_animation_step_replaces_the_fallback_but_a_later_move_does_not() {
+    let mark = rect(8, 10, 24, 26);
+    let mut c = cursor(mark);
+    let shape = DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+        Type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32,
+        Width: 16,
+        Height: 16,
+        Pitch: 64,
+        HotSpot: POINT { x: 1, y: 1 },
+    };
+    let correct = [88u8, 122, 214, 255].repeat(16 * 16);
+    c.take_shape(Point { x: 8, y: 10 }, &shape, &correct);
+    c.take_shape(Point { x: 9, y: 11 }, &shape, &[255; 16 * 16 * 4]);
+    c.take_shape(Point { x: 8, y: 10 }, &shape, &[0; 3]);
+    let mut f = frozen(&[mark], &[picture(mark, None)]);
+    include(&mut f, c);
+    assert_eq!(read_region(&f, &Region::Rect(mark)).unwrap().bgra, correct);
+    assert_eq!(analysis(&f, mark), picture(mark, None));
+}

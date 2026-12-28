@@ -81,20 +81,24 @@ pub struct Readback {
 /// Has the graphics card copy the pixels under `region` out of `frozen`, and returns without
 /// waiting for it. [`Readback::poll`] takes the pixels.
 pub fn start_read(frozen: &Frozen, region: &Region) -> Result<Readback, CaptureError> {
+    read(frozen, region, false)
+}
+
+/// As [`start_read`], excluding a screenshot's optional pointer. For scanning text,
+/// QR codes and sampling colours, including when the pointer is visible on the overlay.
+pub fn start_read_without_pointer(
+    frozen: &Frozen,
+    region: &Region,
+) -> Result<Readback, CaptureError> {
+    read(frozen, region, true)
+}
+
+fn read(frozen: &Frozen, region: &Region, clean: bool) -> Result<Readback, CaptureError> {
     let bounds = match region {
         Region::Rect(r) => *r,
         Region::Path(p) => p.bounds(),
     };
-    let mut parts = Vec::new();
-    for (monitor, texture) in frozen.parts() {
-        let Some(part) = monitor.intersect(&bounds) else {
-            continue;
-        };
-        if let Some(staged) = frozen.stage_part(texture, monitor, part)? {
-            parts.push((part, staged));
-        }
-    }
-    frozen.flush();
+    let parts = frozen.stage_parts(bounds, clean)?;
     Ok(Readback {
         bounds,
         region: region.clone(),
@@ -517,16 +521,7 @@ pub fn start_luma_read(
     bounds: Rect,
     mut reuse: Vec<u8>,
 ) -> Result<LumaReadback, CaptureError> {
-    let mut parts = Vec::new();
-    for (monitor, texture) in frozen.parts() {
-        let Some(part) = monitor.intersect(&bounds) else {
-            continue;
-        };
-        if let Some(staged) = frozen.stage_part(texture, monitor, part)? {
-            parts.push((part, staged));
-        }
-    }
-    frozen.flush();
+    let parts = frozen.stage_parts(bounds, true)?;
     if !reuse.is_empty() && !parts.is_empty() {
         // Layout excludes overlap. Where the parts leave gaps, keep the allocation
         // but let the first resize zero it on the thread that writes the grid.
