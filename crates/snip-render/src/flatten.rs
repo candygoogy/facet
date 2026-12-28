@@ -41,16 +41,36 @@ pub fn flatten_image(
     flatten_with(r, base, Some(image), doc, origin, out)
 }
 
+/// A drawing lent by the editor or a snapshot already taken for a pin.
+/// [`start_flatten_image`] only needs to own one for work that spans several turns.
+pub trait FlattenDrawing: std::borrow::Borrow<Document> {
+    /// Returns the supplied snapshot, or takes one without copying undo history.
+    fn into_snapshot(self) -> Document;
+}
+
+impl FlattenDrawing for &Document {
+    fn into_snapshot(self) -> Document {
+        self.copy_for_painting()
+    }
+}
+
+impl FlattenDrawing for Document {
+    fn into_snapshot(self) -> Document {
+        self
+    }
+}
+
 /// [`flatten_image`] without waiting for the graphics card: the drawing is painted now and
 /// [`Flattening::poll`] takes the result on a later turn, once the card has copied it
 /// back. `keep`, an earlier flattening's read-back ([`Flattening::into_kept`]), lends its
 /// staging texture when it fits. A drawing with no objects is copied on the processor at
-/// once, as [`flatten_image`] does.
+/// once, as [`flatten_image`] does. Pass a live drawing by reference, or hand over
+/// a [`Document::copy_for_painting`] snapshot by value to reuse it across turns.
 pub fn start_flatten_image(
     r: &Renderer,
     base: &Bitmap,
     image: &Image,
-    doc: &Document,
+    doc: impl FlattenDrawing,
     origin: Point,
     out: &Region,
     keep: Option<ReadBack>,
@@ -59,12 +79,20 @@ pub fn start_flatten_image(
     let size = bounds.size();
     let (ready, reading) = if size.w == 0 || size.h == 0 {
         (Some(Bitmap::new(size)), None)
-    } else if doc.objects().next().is_none() {
+    } else if doc.borrow().objects().next().is_none() {
         (Some(copy_part(base, origin, bounds)), None)
     } else if needs_bands(size) {
         // Larger than one target can be: painted and read back band by band, one band a
         // turn, never all of it on this one ([`Bands`]).
-        let bands = Bands::start(r, base.size, Some(image), doc, origin, bounds, BANDS)?;
+        let bands = Bands::start(
+            r,
+            base.size,
+            Some(image),
+            doc.into_snapshot(),
+            origin,
+            bounds,
+            BANDS,
+        )?;
         return Ok(Flattening {
             ready: None,
             reading: None,
@@ -72,7 +100,7 @@ pub fn start_flatten_image(
             out: out.clone(),
         });
     } else {
-        let target = paint_into(r, base.size, Some(image), doc, origin, bounds)?;
+        let target = paint_into(r, base.size, Some(image), doc.borrow(), origin, bounds)?;
         (None, Some(target.start_read_back(keep)?))
     };
     Ok(Flattening {
@@ -91,7 +119,7 @@ pub struct Flattening {
     /// texture.
     reading: Option<ReadBack>,
     /// Painted and read back band by band, a flattening larger than one target can be.
-    bands: Option<Box<Bands>>,
+    bands: Option<Box<Bands<Document>>>,
     out: Region,
 }
 
@@ -322,6 +350,33 @@ fn bounds_of(out: &Region) -> Rect {
     }
 }
 
+/// Copy the source while the graphics card finishes its painting. Read
+/// only the painted part back, without changing its transform or clip.
+fn read_marked(target: &Target, base: &Bitmap, bounds: Rect, area: Rect) -> Option<Bitmap> {
+    let patch = area.translate(-bounds.left, -bounds.top);
+    let mut read = target.start_read_rect(patch, None).ok()?;
+    let stride = bounds.width() as usize * 4;
+    let mut flat = Bitmap::new(bounds.size());
+    // SAFETY: this copies the borrowed source. The picture outlives all workers.
+    if !unsafe {
+        copy_rows_into(
+            BandRows::Picture(base, bounds),
+            &mut flat.bgra,
+            stride,
+            &|| false,
+        )
+    } {
+        return None;
+    }
+    let at = patch.top as usize * stride + patch.left as usize * 4;
+    let dst = flat.bgra.get_mut(at..)?;
+    let rows = read.map_rows(true).ok()??;
+    // SAFETY: all workers finish before the texture is unmapped below.
+    let copied = unsafe { copy_rows_into(BandRows::Mapped(rows), dst, stride, &|| false) };
+    read.unmap_rows();
+    copied.then_some(flat)
+}
+
 fn flatten_with(
     r: &Renderer,
     base: &Bitmap,
@@ -347,7 +402,23 @@ fn flatten_with(
             }
             None => None,
         };
-        paint(r, base.size, image, doc, origin, bounds)?
+        if !needs_bands(size)
+            && u64::from(size.w) * u64::from(size.h) >= 256 * 1024
+            && let Some(image) = image
+            && image.tiles.is_none()
+            && image.size() == base.size
+            && let Some(areas) = painted_areas(base, doc, origin, bounds, &[bounds])
+            && let [area] = areas.as_slice()
+            && !area.is_empty()
+        {
+            let target = paint_into(r, base.size, Some(image), doc, origin, bounds)?;
+            match read_marked(&target, base, bounds, *area) {
+                Some(flat) => flat,
+                None => target.read_back()?,
+            }
+        } else {
+            paint(r, base.size, image, doc, origin, bounds)?
+        }
     };
     cut_to(out, &mut flat);
     Ok(flat)
@@ -463,13 +534,16 @@ const AHEAD: usize = 2;
 /// back, and once a band's pixels are back, the copy thread copies them straight into the
 /// picture while the card paints the next. The calling thread only paints
 /// and maps, a band at a time, so a picture of any size never holds it for long.
-struct Bands {
+///
+/// A blocking save borrows its drawing. A job that continues on later turns
+/// owns a snapshot, since the editor may change before the last band paints.
+struct Bands<D> {
     // Declared first, so dropped first: the copy thread stops reading the mapped rows of
     // its band's read-back before that read-back is unmapped and dropped.
     copying: Option<BandCopy>,
     target: Target,
     image: Option<Image>,
-    doc: Document,
+    doc: D,
     base: Size,
     origin: Point,
     bounds: Rect,
@@ -477,8 +551,8 @@ struct Bands {
     parts: Vec<Rect>,
     /// The next band to paint.
     next: usize,
-    /// For a tiled picture still in memory, which parts need painting.
-    marks: Option<(Arc<Bitmap>, Vec<bool>)>,
+    /// For a tiled picture still in memory, the rectangle to read back per band.
+    marks: Option<(Arc<Bitmap>, Vec<Rect>)>,
     /// Bands on their way, oldest first. A band outside the marks needs no read-back.
     flying: VecDeque<(Rect, Option<ReadBack>)>,
     /// Read-backs done with, lent to the next bands.
@@ -503,30 +577,33 @@ struct BandCopy {
     rb: Option<ReadBack>,
 }
 
-/// At 1:1, unmarked bands are exactly the original premultiplied bytes. Keep the
-/// ordinary painting for text (glyph overhang), translated or extended pictures,
-/// and for images with no shared source. Include all ink, arrow heads, redactions
-/// and blur feathers, plus two pixels for antialiasing and rounding.
-fn marked_bands(
-    target: &Target,
-    image: &Image,
+/// At 1:1 the unpainted part of each band matches the premultiplied source.
+/// Keep the entire painting for text (glyph overhang), translated or extended
+/// pictures and questionable bounds. Two pixels allow for smoothed edges.
+fn painted_areas(
+    base: &Bitmap,
     doc: &Document,
     origin: Point,
     bounds: Rect,
     parts: &[Rect],
-) -> Option<(Arc<Bitmap>, Vec<bool>)> {
-    let source = image.tiles.as_ref()?.source()?;
+) -> Option<Vec<Rect>> {
     if origin.x != 0
         || origin.y != 0
         || bounds.left < 0
         || bounds.top < 0
-        || bounds.right as u32 > source.size.w
-        || bounds.bottom as u32 > source.size.h
-        || !std::rc::Rc::ptr_eq(&target.dev, &image.dev)
+        || bounds.right as u32 > base.size.w
+        || bounds.bottom as u32 > base.size.h
+        || (base.size.w as usize)
+            .checked_mul(base.size.h as usize)?
+            .checked_mul(4)?
+            != base.bgra.len()
     {
         return None;
     }
-    let mut marked = vec![false; parts.len()];
+    // An empty area needs no read-back. If the marks reach more than
+    // a quarter of a band, take it whole to avoid copying most of it twice.
+    let mut marked = vec![Rect::default(); parts.len()];
+    let pixels = |r: &Rect| u64::from(r.width()) * u64::from(r.height());
     let mut remaining = parts.len();
     for (_, object) in doc.objects() {
         if matches!(object, Object::Text(_)) {
@@ -542,71 +619,198 @@ fn marked_bands(
         {
             return None;
         }
-        // Parts are in row order. Two far-apart marks leave the bands in
-        // between untouched, including on a picture cut into columns.
+        // Parts are in row order, also when the picture is cut into columns.
         let area = b.grow(2.0).whole_pixels();
         let first = parts.partition_point(|part| part.bottom <= area.top);
         for (part, paint) in parts[first..].iter().zip(&mut marked[first..]) {
             if part.top >= area.bottom {
                 break;
             }
-            if !*paint && part.intersect(&area).is_some() {
-                *paint = true;
-                remaining -= 1;
-                if remaining == 0 {
-                    return None;
+            if *paint != *part
+                && let Some(overlap) = part.intersect(&area)
+            {
+                *paint = paint.union(&overlap);
+                if pixels(paint) * 4 > pixels(part) {
+                    *paint = *part;
+                    remaining -= 1;
+                    if remaining == 0 {
+                        return None;
+                    }
                 }
             }
         }
     }
+    Some(marked)
+}
+
+fn marked_bands(
+    r: &Renderer,
+    image: &Image,
+    doc: &Document,
+    origin: Point,
+    bounds: Rect,
+    parts: &[Rect],
+) -> Option<(Arc<Bitmap>, Vec<Rect>)> {
+    let source = image.tiles.as_ref()?.source()?;
+    if !std::rc::Rc::ptr_eq(&r.dev(), &image.dev) {
+        return None;
+    }
+    let marked = painted_areas(&source, doc, origin, bounds, parts)?;
     Some((source, marked))
 }
 
-impl Bands {
+/// The same cuts on every pass, including the short last row or column.
+fn band_parts(bounds: Rect, bands: (u32, u32)) -> Vec<Rect> {
+    let size = bounds.size();
+    let (band, whole) = bands;
+    let band = band.clamp(1, crate::renderer::tiles::MAX_SIDE);
+    let cut = |len: u32| -> Vec<(u32, u32)> {
+        if len <= whole {
+            return vec![(0, len)];
+        }
+        (0..len.div_ceil(band))
+            .map(|k| (k * band, ((k + 1) * band).min(len)))
+            .collect()
+    };
+    let (cols, rows) = (cut(size.w), cut(size.h));
+    let mut parts = Vec::with_capacity(cols.len() * rows.len());
+    for &(y0, y1) in &rows {
+        for &(x0, x1) in &cols {
+            parts.push(Rect {
+                left: bounds.left + x0 as i32,
+                top: bounds.top + y0 as i32,
+                right: bounds.left + x1 as i32,
+                bottom: bounds.top + y1 as i32,
+            });
+        }
+    }
+    parts
+}
+
+/// For a save with few marks, return just the painted rows of the crop,
+/// in picture coordinates. Each strip includes the full width of the crop.
+/// The encoder can read every other row straight from `base`.
+///
+/// As in [`flatten_image`], `image` must hold the pixels of `base`. Use the
+/// ordinary flattening on `None`, including if any band could not be read.
+pub fn painted_rows(
+    r: &Renderer,
+    base: &Bitmap,
+    image: &Image,
+    doc: &Document,
+    bounds: Rect,
+) -> Option<Vec<(Rect, Bitmap)>> {
+    let size = bounds.size();
+    if bounds.top < 0
+        || bounds.bottom as u32 > base.size.h
+        || size.w == 0
+        || size.w > crate::renderer::tiles::MAX_SIDE
+        || size.h < 64
+        || u64::from(size.w) * u64::from(size.h) < 256 * 1024
+        || image.size() != base.size
+        || !std::rc::Rc::ptr_eq(&r.dev(), &image.dev)
+    {
+        return None;
+    }
+    image.dev.check().ok()?;
+    let origin = Point::default();
+    let banded = needs_bands(size);
+    let parts = if banded {
+        band_parts(bounds, BANDS)
+    } else {
+        vec![bounds]
+    };
+    let areas = painted_areas(base, doc, origin, bounds, &parts)?;
+    // A wide spread of marks is better served by the usual pipeline.
+    if areas.iter().map(Rect::height).sum::<u32>() > size.h / 4 {
+        return None;
+    }
+    let mut surface = None;
+    let mut rows = Vec::new();
+    for (part, area) in parts.into_iter().zip(areas) {
+        if area.is_empty() {
+            continue;
+        }
+        let target = match surface.as_mut() {
+            Some(t) => t,
+            None => surface.insert(r.offscreen(part.size()).ok()?),
+        };
+        // Changing the origin of the drawing to fit a smaller target can
+        // change a smoothed edge by a byte. Only reduce the read-back.
+        target.resize(part.size()).ok()?;
+        let strip = Rect {
+            top: area.top,
+            bottom: area.bottom,
+            ..part
+        };
+        // A blur may sample rows outside the area that changes.
+        let small =
+            if image.tiles.is_some() && !doc.objects().any(|(_, o)| matches!(o, Object::Blur(_))) {
+                image.for_strip(part, strip)
+            } else {
+                None
+            };
+        let (source, at) = match &small {
+            Some(part) => (
+                part,
+                Point {
+                    x: strip.left,
+                    y: strip.top,
+                },
+            ),
+            None => (image, origin),
+        };
+        paint_band(
+            target,
+            source.size(),
+            Some(source),
+            doc,
+            at,
+            part,
+            banded.then_some(bounds),
+        )
+        .ok()?;
+        let local = strip.translate(-part.left, -part.top);
+        let mut read = target.start_read_rect(local, None).ok()?;
+        rows.push((strip, read.wait().ok()??));
+    }
+    Some(rows)
+}
+
+impl<D: std::borrow::Borrow<Document>> Bands<D> {
     /// Cuts `bounds` into bands and paints the first.
     fn start(
         r: &Renderer,
         base: Size,
         image: Option<&Image>,
-        doc: &Document,
+        doc: D,
         origin: Point,
         bounds: Rect,
         bands: (u32, u32),
-    ) -> Result<Bands, WinError> {
+    ) -> Result<Self, WinError> {
         let size = bounds.size();
-        let (band, whole) = bands;
-        let band = band.clamp(1, crate::renderer::tiles::MAX_SIDE);
-        let cut = |len: u32| -> Vec<(u32, u32)> {
-            if len <= whole {
-                return vec![(0, len)];
-            }
-            (0..len.div_ceil(band))
-                .map(|k| (k * band, ((k + 1) * band).min(len)))
-                .collect()
-        };
-        let (cols, rows) = (cut(size.w), cut(size.h));
-        let mut parts = Vec::with_capacity(cols.len() * rows.len());
-        for &(y0, y1) in &rows {
-            for &(x0, x1) in &cols {
-                parts.push(Rect {
-                    left: bounds.left + x0 as i32,
-                    top: bounds.top + y0 as i32,
-                    right: bounds.left + x1 as i32,
-                    bottom: bounds.top + y1 as i32,
-                });
-            }
-        }
-        let first = parts.first().map_or(size, Rect::size);
-        let target = r.offscreen(first)?;
+        let parts = band_parts(bounds, bands);
         let marks = image
             .filter(|i| i.size() == base)
-            .and_then(|i| marked_bands(&target, i, doc, origin, bounds, &parts));
+            .and_then(|i| marked_bands(r, i, doc.borrow(), origin, bounds, &parts));
+        // A mark near the end may need only the short last band. Use
+        // the smallest target for device checks when no mark reaches the crop.
+        let first = parts
+            .iter()
+            .enumerate()
+            .find(|(i, _)| {
+                marks
+                    .as_ref()
+                    .is_none_or(|(_, marked)| !marked[*i].is_empty())
+            })
+            .map_or(Size { w: 1, h: 1 }, |(_, part)| part.size());
+        let target = r.offscreen(first)?;
         let mut work = Bands {
             copying: None,
             target,
             marks,
             image: image.cloned(),
-            doc: doc.copy_for_painting(),
+            doc,
             base,
             origin,
             bounds,
@@ -632,7 +836,7 @@ impl Bands {
             return Ok(());
         };
         if let Some((_, marked)) = &self.marks
-            && !marked[self.next]
+            && marked[self.next].is_empty()
         {
             self.flying.push_back((part, None));
             self.next += 1;
@@ -643,12 +847,28 @@ impl Bands {
             &mut self.target,
             self.base,
             self.image.as_ref(),
-            &self.doc,
+            self.doc.borrow(),
             self.origin,
             part,
             Some(self.bounds),
         )?;
-        let rb = self.target.start_read_back(self.spare.pop())?;
+        let keep = self.spare.pop();
+        let rb = if let Some((_, marked)) = &mut self.marks
+            && marked[self.next] != part
+        {
+            // Keep the transform, clip and blur backing of the full band.
+            // Only the rectangle coming back to the processor changes.
+            let rect = marked[self.next].translate(-part.left, -part.top);
+            match self.target.start_read_rect(rect, keep) {
+                Ok(rb) => rb,
+                Err(_) => {
+                    marked[self.next] = part;
+                    self.target.start_read_back(None)?
+                }
+            }
+        } else {
+            self.target.start_read_back(keep)?
+        };
         self.flying.push_back((part, Some(rb)));
         self.next += 1;
         Ok(())
@@ -731,18 +951,24 @@ impl Bands {
                 Ok(false)
             };
         }
-        let rows = if let Some(rb) = rb {
+        let patch = if let Some(rb) = rb {
             let Some(rows) = rb.map_rows(wait)? else {
                 return Ok(false);
             };
-            BandRows::Mapped(rows)
+            Some(rows)
         } else {
             self.target.dev.check()?;
-            let Some((picture, _)) = &self.marks else {
-                return Err(WinError::new("render: band without a source", 0));
-            };
-            BandRows::Picture(Arc::clone(picture), part)
+            None
         };
+        let (area, original) = match &self.marks {
+            Some((picture, areas)) if areas[self.arrived] != part => {
+                (areas[self.arrived], Some(Arc::clone(picture)))
+            }
+            _ => (part, None),
+        };
+        if patch.is_none() != area.is_empty() {
+            return Err(WinError::new("render: missing painted pixels", 0));
+        }
         self.arrived += 1;
         let Some((_, rb)) = self.flying.pop_front() else {
             return Ok(false);
@@ -753,20 +979,29 @@ impl Bands {
                 0,
             ));
         };
-        let stride = self.bounds.width() as usize * 4;
-        let at = (part.top - self.bounds.top) as usize * stride
-            + (part.left - self.bounds.left) as usize * 4;
+        let bounds = self.bounds;
+        let stride = bounds.width() as usize * 4;
         let job = copy_off_thread(
             move |stop: &std::sync::atomic::AtomicBool| {
-                let dst = flat.get_mut(at..).unwrap_or_default();
-                // SAFETY: `rb` stays mapped until this job has ended: [`Bands::band_copied`]
-                // unmaps it only once the job's result is in, and dropping a `BandCopy`
-                // stops and waits for its job before its read-back goes.
-                let whole = unsafe {
-                    copy_rows_into(rows, dst, stride, &|| {
-                        stop.load(std::sync::atomic::Ordering::Acquire)
-                    })
+                let mut copy = |rows, rect: Rect| {
+                    let at = (rect.top - bounds.top) as usize * stride
+                        + (rect.left - bounds.left) as usize * 4;
+                    let dst = flat.get_mut(at..).unwrap_or_default();
+                    // SAFETY: `rb` stays mapped until the job ends. Taking its
+                    // result or dropping the job finishes every read before
+                    // the staging texture is unmapped.
+                    unsafe {
+                        copy_rows_into(rows, dst, stride, &|| {
+                            stop.load(std::sync::atomic::Ordering::Acquire)
+                        })
+                    }
                 };
+                // Unmarked band, complete read-back, or original plus a
+                // small patch. Both passes honour the same cancellation.
+                let whole = original
+                    .as_ref()
+                    .is_none_or(|b| copy(BandRows::Picture(b, part), part))
+                    && patch.is_none_or(|rows| copy(BandRows::Mapped(rows), area));
                 whole.then_some(flat)
             },
             self.wake.clone(),
@@ -962,6 +1197,224 @@ mod tests {
     }
 
     #[test]
+    fn saving_a_mark_out_of_view_leaves_the_other_tiles_unmade() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 97, h: 22_003 };
+        let base = Arc::new(varied(size));
+        let crop = Rect {
+            left: 4,
+            top: 24,
+            right: 88,
+            bottom: 21_980,
+        };
+        let image = r.image_of(&base).unwrap();
+        let tiles = image.tiles.as_ref().unwrap();
+        let first = tiles.bitmap(&image.dev, 0, 0).unwrap();
+        let mut doc = Document::new(size);
+        doc.add(Object::Redaction(snip_draw::Redaction {
+            rect: RectF {
+                left: 16.5,
+                top: 21_871.5,
+                right: 71.,
+                bottom: 21_956.75,
+            },
+        }));
+        let rows = painted_rows(&r, &base, &image, &doc, crop).unwrap();
+        assert_eq!(tiles.made(), 1);
+        assert!(first == tiles.bitmap(&image.dev, 0, 0).unwrap());
+        assert_eq!(rows.len(), 1);
+        let (strip, pixels) = &rows[0];
+        let full = bands_one_at_a_time(&r, size, Some(&image), &doc, crop, BANDS.0);
+        let expected = full.crop(strip.translate(-crop.left, -crop.top)).unwrap();
+        assert_eq!(pixels, &expected);
+        assert!(tiles.made() > 1);
+        assert_eq!(painted_rows(&r, &base, &image, &doc, crop).unwrap(), rows);
+    }
+
+    #[test]
+    fn saving_only_the_painted_rows_matches_a_full_cropped_drawing() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 109, h: 21_511 };
+        let base = Arc::new(varied(size));
+        let crop = Rect {
+            left: 7,
+            top: 203,
+            right: 94,
+            bottom: 20919,
+        };
+        let image = r.image_of(&base).unwrap();
+        let mut doc = Document::new(size);
+        assert!(
+            painted_rows(&r, &base, &image, &doc, crop)
+                .unwrap()
+                .is_empty()
+        );
+        let invalid = Rect {
+            top: i32::MIN,
+            bottom: i32::MAX,
+            ..crop
+        };
+        assert!(painted_rows(&r, &base, &image, &doc, invalid).is_none());
+        let cut = (crop.top + BANDS.0 as i32) as f32;
+        let rect = RectF {
+            left: 33.5,
+            top: cut - 7.,
+            right: 63.,
+            bottom: cut + 18.,
+        };
+        doc.add(Object::Redaction(snip_draw::Redaction { rect }));
+        doc.add(Object::Blur(snip_draw::Blur {
+            rect: RectF {
+                top: 20_831.,
+                bottom: 20_933.,
+                ..rect
+            },
+            look: snip_draw::BlurLook::Blur,
+            strength: 4,
+        }));
+        let rows = painted_rows(&r, &base, &image, &doc, crop).unwrap();
+        assert_eq!(rows.len(), 3);
+        let mut actual = base.crop(crop).unwrap();
+        let mut next = crop.top;
+        for (area, pixels) in rows {
+            assert!(next <= area.top);
+            assert_eq!(area.left, crop.left);
+            assert_eq!(area.right, crop.right);
+            assert_eq!(area.size(), pixels.size);
+            let start = (area.top - crop.top) as usize * crop.width() as usize * 4;
+            actual.bgra[start..start + pixels.bgra.len()].copy_from_slice(&pixels.bgra);
+            next = area.bottom;
+        }
+        let expected = bands_one_at_a_time(&r, size, Some(&image), &doc, crop, BANDS.0);
+        assert_eq!(actual, expected);
+        doc.add(Object::Text(snip_draw::TextBox {
+            rect,
+            text: "test".into(),
+            ..Default::default()
+        }));
+        assert!(painted_rows(&r, &base, &image, &doc, crop).is_none());
+    }
+
+    #[test]
+    fn small_edits_on_a_translucent_crop_keep_the_whole_paintings_pixels() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 1000, h: 800 };
+        let mut base = varied(size);
+        for p in base.bgra.as_chunks_mut::<4>().0.iter_mut().step_by(7) {
+            for c in p {
+                *c /= 2;
+            }
+        }
+        let image = r.image(&base).unwrap();
+        let mut doc = Document::new(size);
+        doc.add(Object::Shape(snip_draw::Shape {
+            kind: snip_draw::ShapeKind::Arrow,
+            a: PointF { x: 57.5, y: 91.25 },
+            b: PointF {
+                x: 115.7,
+                y: 178.25,
+            },
+            outline: snip_draw::Color {
+                r: 17,
+                g: 94,
+                b: 13,
+                a: 175,
+            },
+            width: 9.5,
+            fill: None,
+            angle: 0.,
+        }));
+        let rect = RectF {
+            left: 87.25,
+            top: 142.5,
+            right: 201.5,
+            bottom: 189.75,
+        };
+        doc.add(Object::Blur(snip_draw::Blur {
+            rect,
+            look: snip_draw::BlurLook::Blur,
+            strength: 7,
+        }));
+        let crop = Rect {
+            left: 61,
+            top: 73,
+            right: 850,
+            bottom: 699,
+        };
+        let origin = Point::default();
+        let target = paint_into(&r, size, Some(&image), &doc, origin, crop).unwrap();
+        let expected = target.read_back().unwrap();
+        let areas = painted_areas(&base, &doc, origin, crop, &[crop]).unwrap();
+        assert_ne!(areas[0], crop);
+        assert_eq!(
+            read_marked(&target, &base, crop, areas[0]).unwrap(),
+            expected
+        );
+        assert_eq!(
+            flatten_image(&r, &base, &image, &doc, origin, &Region::Rect(crop)).unwrap(),
+            expected
+        );
+        assert!(painted_areas(&base, &doc, Point { x: 1, y: 0 }, crop, &[crop]).is_none());
+        doc.add(Object::Text(snip_draw::TextBox {
+            rect,
+            text: "Overhang".into(),
+            ..Default::default()
+        }));
+        assert!(painted_areas(&base, &doc, origin, crop, &[crop]).is_none());
+    }
+
+    #[test]
+    fn reading_part_of_a_painting_keeps_its_offset_and_checks_every_edge() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 97, h: 71 };
+        let base = varied(size);
+        let image = r.image(&base).unwrap();
+        let whole = Rect {
+            left: 0,
+            top: 0,
+            right: 97,
+            bottom: 71,
+        };
+        let target = paint_into(
+            &r,
+            size,
+            Some(&image),
+            &Document::new(size),
+            Point::default(),
+            whole,
+        )
+        .unwrap();
+        let part = Rect {
+            left: 11,
+            top: 17,
+            right: 34,
+            bottom: 35,
+        };
+        let mut read = target.start_read_rect(part, None).unwrap();
+        assert_eq!(read.wait().unwrap().unwrap(), base.crop(part).unwrap());
+        let next = part.translate(63, 36);
+        let mut read = target.start_read_rect(next, Some(read)).unwrap();
+        assert_eq!(read.wait().unwrap().unwrap(), base.crop(next).unwrap());
+        for bad in [
+            Rect { left: -1, ..part },
+            Rect { top: -1, ..part },
+            Rect { right: 98, ..part },
+            Rect { bottom: 72, ..part },
+            Rect {
+                right: part.left,
+                ..part
+            },
+            Rect {
+                top: part.bottom,
+                ..part
+            },
+        ] {
+            assert!(target.start_read_rect(bad, None).is_err(), "{bad:?}");
+        }
+        assert_eq!(target.read_back().unwrap(), base);
+    }
+
+    #[test]
     fn a_tall_crop_copies_unmarked_bands_and_paints_both_sides_of_a_cut() {
         use snip_draw::{Blur, BlurLook, Redaction};
         let size = Size { w: 69, h: 22_000 };
@@ -1026,6 +1479,46 @@ mod tests {
     }
 
     #[test]
+    fn a_tall_picture_reads_only_the_painted_patch_inside_a_cropped_band() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 103, h: 21_000 };
+        let picture = Arc::new(varied(size));
+        let image = r.image_of(&picture).unwrap();
+        let mut doc = Document::new(size);
+        doc.add(Object::Redaction(snip_draw::Redaction {
+            rect: RectF {
+                left: 22.,
+                top: 113.,
+                right: 48.,
+                bottom: 164.,
+            },
+        }));
+        let crop = Rect {
+            left: 3,
+            top: 7,
+            right: 88,
+            bottom: 20_319,
+        };
+        let origin = Point::default();
+        let expected = bands_one_at_a_time(&r, size, Some(&image), &doc, crop, BANDS.0);
+        let mut work = Bands::start(&r, size, Some(&image), &doc, origin, crop, BANDS).unwrap();
+        let mut first = work.flying.pop_front().unwrap().1.unwrap();
+        // The redaction and a two-pixel margin, relative to the crop.
+        let patch = Rect {
+            left: 17,
+            top: 104,
+            right: 47,
+            bottom: 159,
+        };
+        assert_eq!(
+            first.wait().unwrap().unwrap(),
+            expected.crop(patch).unwrap()
+        );
+        let got = flatten_image(&r, &picture, &image, &doc, origin, &Region::Rect(crop)).unwrap();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
     fn only_bands_reached_by_distant_marks_are_read_back() {
         use snip_draw::Redaction;
 
@@ -1072,6 +1565,136 @@ mod tests {
                 break;
             }
         }
+    }
+
+    #[test]
+    fn fully_viewed_tiles_can_still_use_the_editors_picture_without_owning_it() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 22_000, h: 69 };
+        let picture = Arc::new(varied(size));
+        let image = r.image_of(&picture).unwrap();
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 22_000,
+            bottom: 69,
+        };
+        let mut t = r.offscreen(Size { w: 2_200, h: 69 }).unwrap();
+        let mut p = t.begin().unwrap();
+        p.bitmap(
+            &image,
+            bounds,
+            RectF {
+                left: 0.,
+                top: 0.,
+                right: 2_200.,
+                bottom: 69.,
+            },
+        );
+        p.finish().unwrap();
+        assert_eq!(Arc::strong_count(&picture), 1, "all tiles have been made");
+
+        let mut doc = Document::new(size);
+        doc.add(Object::Redaction(snip_draw::Redaction {
+            rect: RectF {
+                left: 33.,
+                top: 4.,
+                right: 48.,
+                bottom: 18.,
+            },
+        }));
+        let original = Point { x: 0, y: 0 };
+        let out = Region::Rect(bounds);
+        let before = r.copies().1;
+        let got = flatten_image(&r, &picture, &image, &doc, original, &out).unwrap();
+        let reads = r.copies().1 - before;
+        let eager = r.image(&picture).unwrap();
+        let expected = flatten_image(&r, &picture, &eager, &doc, original, &out).unwrap();
+        assert!(got == expected);
+        assert_eq!(reads, 1, "reading untouched tiles after zooming out");
+
+        let weak = Arc::downgrade(&picture);
+        drop(picture);
+        assert!(weak.upgrade().is_none());
+        assert!(image.tiles.as_ref().unwrap().source().is_none());
+    }
+
+    #[test]
+    fn blocking_output_borrows_the_drawing_while_queued_output_keeps_its_snapshot() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 12, h: 20_000 };
+        let picture = Arc::new(varied(size));
+        let image = r.image_of(&picture).unwrap();
+        let mut doc = Document::new(size);
+        doc.add(Object::Redaction(snip_draw::Redaction {
+            rect: RectF {
+                left: 3.,
+                top: 19_960.,
+                right: 9.,
+                bottom: 19_987.,
+            },
+        }));
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 12,
+            bottom: 20_000,
+        };
+        let origin = Point { x: 0, y: 0 };
+        let mut saving = Bands::start(&r, size, Some(&image), &doc, origin, bounds, BANDS).unwrap();
+        assert_eq!(
+            saving.target.size(),
+            Size {
+                w: 12,
+                h: 20_000 % BANDS.0
+            },
+            "only the short last band needs a target"
+        );
+        assert!(std::ptr::eq(
+            saving.doc.objects().next().unwrap().1,
+            doc.objects().next().unwrap().1
+        ));
+        let expected = saving.step(true).unwrap().unwrap();
+        drop(saving);
+
+        let crop = Rect {
+            bottom: 18_000,
+            ..bounds
+        };
+        let mut cropped = Bands::start(&r, size, Some(&image), &doc, origin, crop, BANDS).unwrap();
+        assert_eq!(cropped.target.size(), Size { w: 1, h: 1 });
+        assert!(cropped.step(true).unwrap().unwrap() == picture.crop(crop).unwrap());
+        drop(cropped);
+
+        let snapshot = doc.copy_for_painting();
+        let mark = std::ptr::from_ref(snapshot.objects().next().unwrap().1);
+        let mut pin = start_flatten_image(
+            &r,
+            &picture,
+            &image,
+            snapshot,
+            origin,
+            &Region::Rect(bounds),
+            None,
+        )
+        .unwrap();
+        let handed_over = &pin.bands.as_ref().unwrap().doc;
+        assert!(std::ptr::eq(handed_over.objects().next().unwrap().1, mark));
+
+        let mut queued = start_flatten_image(
+            &r,
+            &picture,
+            &image,
+            &doc,
+            origin,
+            &Region::Rect(bounds),
+            None,
+        )
+        .unwrap();
+        assert!(doc.undo());
+        assert!(doc.objects().next().is_none());
+        assert!(queued.wait().unwrap().unwrap() == expected);
+        assert!(pin.wait().unwrap().unwrap() == expected);
     }
 
     #[test]

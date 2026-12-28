@@ -881,7 +881,16 @@ fn bgra_to_bgr_over_white_scalar(bgra: &[u8], bgr: &mut [u8]) {
 }
 
 fn jpg_bytes(b: &Bitmap, quality: u8) -> WinResult<Vec<u8>> {
-    let (w, h) = (b.size.w, b.size.h);
+    jpg_with_rows(b, quality, None)
+}
+
+pub(crate) fn jpg_with_rows(
+    b: &Bitmap,
+    quality: u8,
+    edited: Option<&crate::save::EditedPicture>,
+) -> WinResult<Vec<u8>> {
+    let size = edited.map_or(b.size, crate::save::EditedPicture::size);
+    let (w, h) = (size.w, size.h);
     let stride = w.checked_mul(3).ok_or_else(failed)?;
     let row_bgra = (w as usize).checked_mul(4).ok_or_else(failed)?;
     let band_rows = BAND_ROWS.min(h as usize);
@@ -937,11 +946,27 @@ fn jpg_bytes(b: &Bitmap, quality: u8) -> WinResult<Vec<u8>> {
             return Err(failed());
         }
         with_band_scratch(band_bgr_bytes, |bgr| -> WinResult<()> {
-            for band in b.bgra.chunks(band_bgra) {
-                let rows = u32::try_from(band.len() / row_bgra).map_err(|_| failed())?;
-                let out_len = band.len() / 4 * 3;
-                bgra_to_bgr_over_white(band, &mut bgr[..out_len]);
-                frame.WritePixels(rows, stride, &bgr[..out_len])?;
+            if let Some(edited) = edited {
+                for start in (0..h as usize).step_by(band_rows) {
+                    let end = (start + band_rows).min(h as usize);
+                    let rows = u32::try_from(end - start).map_err(|_| failed())?;
+                    let out = &mut bgr[..(end - start) * stride as usize];
+                    if let Some(band) = edited.original_band(start, end) {
+                        bgra_to_bgr_over_white(band, out);
+                    } else {
+                        for (y, row) in (start..end).zip(out.chunks_exact_mut(stride as usize)) {
+                            bgra_to_bgr_over_white(edited.row(y), row);
+                        }
+                    }
+                    frame.WritePixels(rows, stride, out)?;
+                }
+            } else {
+                for band in b.bgra.chunks(band_bgra) {
+                    let rows = u32::try_from(band.len() / row_bgra).map_err(|_| failed())?;
+                    let out_len = band.len() / 4 * 3;
+                    bgra_to_bgr_over_white(band, &mut bgr[..out_len]);
+                    frame.WritePixels(rows, stride, &bgr[..out_len])?;
+                }
             }
             Ok(())
         })?;

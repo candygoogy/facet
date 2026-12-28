@@ -164,8 +164,12 @@ fn take_default_stripe_scratch() -> ReturnStripeScratch {
 
 /// Returns whether `b` should use the parallel stripe encoder.
 pub(crate) fn should_parallelize(b: &Bitmap, _fast: bool) -> bool {
-    let w = b.size.w as usize;
-    let h = b.size.h as usize;
+    parallel_size(b.size)
+}
+
+pub(crate) fn parallel_size(size: Size) -> bool {
+    let w = size.w as usize;
+    let h = size.h as usize;
     let pixels = w.saturating_mul(h);
     h >= MIN_PARALLEL_HEIGHT && pixels >= PARALLEL_PIXELS
 }
@@ -303,10 +307,22 @@ pub(crate) fn encode_parallel(
     stop: &impl Fn() -> bool,
     stop_atomic: Option<&AtomicBool>,
 ) -> Result<Vec<u8>, Halt> {
-    if !valid_png_geometry(b.size, b.bgra.len()) {
+    encode_with_rows(b, fast, colour, stop, stop_atomic, None)
+}
+
+pub(crate) fn encode_with_rows(
+    b: &Bitmap,
+    fast: bool,
+    colour: png::ColorType,
+    stop: &impl Fn() -> bool,
+    stop_atomic: Option<&AtomicBool>,
+    edited: Option<&crate::save::EditedPicture>,
+) -> Result<Vec<u8>, Halt> {
+    if !valid_png_geometry(b.size, b.bgra.len()) || (fast && edited.is_some()) {
         return Err(Halt::Nothing);
     }
-    let (w, h) = (b.size.w as usize, b.size.h as usize);
+    let size = edited.map_or(b.size, crate::save::EditedPicture::size);
+    let (w, h) = (size.w as usize, size.h as usize);
     if stop_atomic.is_some_and(|s| s.load(Ordering::Relaxed)) || stop() {
         return Err(Halt::Nothing);
     }
@@ -337,7 +353,7 @@ pub(crate) fn encode_parallel(
         let initial_cap = (pixels.saturating_mul(bpp) / 64).clamp(4096, 2 * 1024 * 1024);
         let mut out = Vec::with_capacity(initial_cap);
         {
-            let mut encoder = png::Encoder::new(&mut out, b.size.w, b.size.h);
+            let mut encoder = png::Encoder::new(&mut out, size.w, size.h);
             encoder.set_color(colour);
             encoder.set_depth(png::BitDepth::Eight);
             let writer = encoder.write_header()?;
@@ -379,6 +395,7 @@ pub(crate) fn encode_parallel(
                 } else {
                     encode_default_stripe(
                         b,
+                        edited,
                         w,
                         bpp,
                         row_bytes,
@@ -537,6 +554,7 @@ fn run_stripes(
 #[allow(clippy::too_many_arguments, reason = "stripe geometry and mode flags")]
 fn encode_default_stripe(
     b: &Bitmap,
+    edited: Option<&crate::save::EditedPicture>,
     w: usize,
     bpp: usize,
     row_bytes: usize,
@@ -555,8 +573,12 @@ fn encode_default_stripe(
     state.prev.resize(row_bytes, 0);
     state.cur.resize(row_bytes, 0);
     let stride = w * 4;
+    let row = |y: usize| match edited {
+        Some(edited) => edited.row(y),
+        None => &b.bgra[y * stride..(y + 1) * stride],
+    };
     if y0 > 0 {
-        let src = &b.bgra[(y0 - 1) * stride..y0 * stride];
+        let src = row(y0 - 1);
         if rgb {
             if !to_rgb(src, &mut state.prev) {
                 not_opaque.store(true, Ordering::Release);
@@ -595,8 +617,8 @@ fn encode_default_stripe(
         if not_opaque.load(Ordering::Relaxed) {
             return Ok(None);
         }
-        let src = &b.bgra[y * stride..(y + 1) * stride];
-        if y > 0 && src == &b.bgra[(y - 1) * stride..y * stride] {
+        let src = row(y);
+        if y > 0 && src == row(y - 1) {
             // Identical BGRA row: guaranteed opaque if `prev` was, and PNG Up (type 2) is all
             // zeros with SAD 0, so we skip colour conversion, all four filters, and swapping.
             state.band_filtered.push(2);

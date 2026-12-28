@@ -1044,7 +1044,7 @@ impl Reading {
 /// it takes its default and its key is named. An error only for text that is no TOML at all.
 pub fn read(text: &str) -> Result<Reading, SettingsError> {
     let says = parse_toml(text)?;
-    let mut table = says.clone();
+    let mut table = std::borrow::Cow::Borrowed(&says);
     let mut wrong = Vec::new();
     // One wrong value at a time, as `parse_table` names the first it meets; at most one turn
     // for each key there is.
@@ -1062,6 +1062,7 @@ pub fn read(text: &str) -> Result<Reading, SettingsError> {
                 });
             }
             Err(SettingsError::Invalid { key, message }) => {
+                let table = table.to_mut();
                 let gone = match key.split_once('.') {
                     Some((section, name)) => table
                         .get_mut(section)
@@ -1594,6 +1595,7 @@ mod read_tests {
     #[test]
     fn a_wrong_value_takes_its_default_and_no_other() {
         let r = read(WRONG).unwrap_or_default();
+        assert_eq!(r.says, parse_toml(WRONG).unwrap());
         let mut names = r.wrong.clone();
         names.sort();
         assert_eq!(
@@ -1629,6 +1631,7 @@ mod read_tests {
     fn a_good_file_reads_as_before_and_a_broken_one_not_at_all() {
         let good = "[recording]\nfps = 30\n";
         let r = read(good).expect("reads");
+        assert_eq!(r.says, parse_toml(good).unwrap());
         assert_eq!((Ok(r.settings), r.wrong), (parse(good), Vec::new()));
         assert!(matches!(
             read("[recording]\nfps = "),

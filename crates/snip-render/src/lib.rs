@@ -136,8 +136,8 @@ pub use easing::{
     snipping_dim, snipping_dim_curve, snipping_reveal,
 };
 pub use flatten::{
-    Flattening, flatten, flatten_image, flatten_parts, paint_capture, start_flatten_image,
-    start_flatten_parts,
+    FlattenDrawing, Flattening, flatten, flatten_image, flatten_parts, paint_capture, painted_rows,
+    start_flatten_image, start_flatten_parts,
 };
 #[cfg(feature = "test-support")]
 pub use last_frame::assert_last_frame_is_settled;

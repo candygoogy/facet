@@ -1034,6 +1034,7 @@ fn paint_card(inner: &mut Inner) -> Result<(), WinError> {
         blends: &blends,
     };
     let mut p = target.begin()?;
+    p.use_preview_layers();
     // Clear: Windows' material shows through wherever the card paints nothing.
     p.clear([0, 0, 0, 0]);
     match replacing {

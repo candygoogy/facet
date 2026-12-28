@@ -9,7 +9,7 @@
 //! one span, so a picture within it never comes here.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::thread::{Builder, JoinHandle};
 
 use snip_geometry::{Bitmap, Size};
@@ -117,6 +117,8 @@ pub(crate) struct Tiles {
     bitmaps: RefCell<Vec<Option<ID2D1Bitmap1>>>,
     /// The picture the tiles not made yet come from; let go once all are made.
     source: RefCell<Option<Arc<Bitmap>>>,
+    /// A fully viewed picture can still be open in the editor.
+    original: Weak<Bitmap>,
     pending: RefCell<Option<Upload>>,
 }
 
@@ -130,6 +132,7 @@ impl Tiles {
             cols,
             rows,
             bitmaps: RefCell::new(vec![None; n]),
+            original: source.as_ref().map(Arc::downgrade).unwrap_or_default(),
             source: RefCell::new(source),
             pending: RefCell::new(None),
         }
@@ -141,10 +144,10 @@ impl Tiles {
         self.bitmaps.borrow().iter().filter(|b| b.is_some()).count()
     }
 
-    /// The original pixels while there are still tiles to upload. A flattening can
-    /// copy unmarked rows straight from here without first uploading their tiles.
+    /// Flattening can copy unmarked bands from the original as long as it is
+    /// still around, even after the last tile releases its strong reference.
     pub(crate) fn source(&self) -> Option<Arc<Bitmap>> {
-        self.source.borrow().clone()
+        self.original.upgrade()
     }
 
     /// Makes every tile from `b` (the picture, `size` checked by the caller).
@@ -205,6 +208,56 @@ impl Tiles {
 }
 
 impl super::Image {
+    /// For a mark in a part of the picture that has never been shown,
+    /// upload just the rows that will go to the encoder. Keep the saved
+    /// tiles as they are and let the caller draw them if the upload fails.
+    pub(crate) fn for_strip(
+        &self,
+        part: snip_geometry::Rect,
+        strip: snip_geometry::Rect,
+    ) -> Option<Self> {
+        let tiles = self.tiles.as_deref()?;
+        if tiles.cols.len() != 1
+            || strip.is_empty()
+            || strip.left < 0
+            || strip.top < 0
+            || strip.right as u32 > self.size.w
+            || strip.bottom as u32 > self.size.h
+            || needs_tiles(strip.size())
+        {
+            return None;
+        }
+        let bitmaps = tiles.bitmaps.borrow();
+        let missing = tiles.rows.iter().zip(bitmaps.iter()).any(|(s, b)| {
+            b.is_none() && (s.core.0 as i32) < part.bottom && s.core.1 as i32 > part.top
+        });
+        if !missing {
+            return None;
+        }
+        let source = tiles.source.borrow();
+        let original = source.as_deref()?;
+        let span = |a: i32, b: i32| {
+            let range = (a as u32, b as u32);
+            Span {
+                core: range,
+                held: range,
+            }
+        };
+        let bitmap = upload(
+            &self.dev,
+            original,
+            span(strip.left, strip.right),
+            span(strip.top, strip.bottom),
+        )
+        .ok()?;
+        Some(Self {
+            dev: self.dev.clone(),
+            bitmap,
+            tiles: None,
+            size: strip.size(),
+        })
+    }
+
     /// Starts making the tile that draws picture row `y` on a thread, for a shared picture
     /// one tile across; nothing when it is made already or on its way. The painting that
     /// needs it waits for it, and makes any other tile, or one the thread could not make,
