@@ -728,7 +728,11 @@ impl SettingsReloader {
                         && !stop.is_some_and(|s| s.load(Ordering::Acquire))
                     {
                         io_retries += 1;
-                        std::thread::sleep(SETTINGS_RETRY_GAP);
+                        if let Some(stop) = stop {
+                            crate::watch::wait_for_retry(stop, SETTINGS_RETRY_GAP);
+                        } else {
+                            std::thread::sleep(SETTINGS_RETRY_GAP);
+                        }
                         continue;
                     }
                     SettingsFound::error(e)

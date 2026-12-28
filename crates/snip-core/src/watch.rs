@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows::Win32::Storage::FileSystem::{
@@ -186,10 +186,26 @@ impl Drop for SettingsWatcher {
         // SAFETY: the event lives until it is closed below, after the thread has ended.
         let _ = unsafe { SetEvent(stop) };
         if let Some(thread) = self.thread.take() {
+            // The event wakes the folder wait. A retry in the callback
+            // parks on the thread instead.
+            thread.thread().unpark();
             let _ = thread.join();
         }
         // SAFETY: the thread has ended; nothing else holds the event.
         let _ = unsafe { CloseHandle(stop) };
+    }
+}
+
+/// Wait out a transient file error unless the watcher is closing. A stray
+/// wake must not shorten the retry interval.
+pub(crate) fn wait_for_retry(stop: &AtomicBool, gap: Duration) {
+    let start = Instant::now();
+    while !stop.load(Ordering::Acquire) {
+        let left = gap.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        std::thread::park_timeout(left);
     }
 }
 
@@ -250,6 +266,40 @@ mod tests {
             .with_file_name(format!("watch-{tag}-{}.toml", std::process::id()));
         std::fs::write(&file, text).unwrap();
         file
+    }
+
+    #[test]
+    fn shutdown_wakes_a_watcher_parked_for_a_retry() {
+        use std::sync::mpsc;
+
+        let dir = std::env::current_exe()
+            .unwrap()
+            .with_file_name(format!("watch-retry-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        std::fs::write(&path, A).unwrap();
+        let (entered, waiting) = mpsc::channel();
+        let (watcher, _) = SettingsWatcher::start(&path, move |stop, _| {
+            // The stop may arrive just before park. Its token must last.
+            entered.send(()).unwrap();
+            wait_for_retry(stop, Duration::from_secs(8));
+        })
+        .unwrap();
+        let thread = watcher.thread.as_ref().unwrap().thread().clone();
+        std::fs::write(&path, B).unwrap();
+        waiting.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done, ended) = mpsc::channel();
+        let close = std::thread::spawn(move || {
+            drop(watcher);
+            done.send(()).unwrap();
+        });
+        let woke = ended.recv_timeout(Duration::from_secs(2)).is_ok();
+        // Even a broken implementation must let the test clean up.
+        thread.unpark();
+        close.join().unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert!(woke, "shutdown waited for the retry instead of waking it");
     }
 
     #[test]
