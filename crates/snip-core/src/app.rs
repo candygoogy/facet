@@ -255,6 +255,8 @@ const SETTINGS_SECOND_LOOK: Duration = Duration::from_secs(1);
 /// The hidden window's timer that gives the renderer's memory back ([`idle_trim::DELAY`]
 /// after the last drawing).
 const IDLE_TRIM_TIMER: usize = 0x5352;
+/// A separate id so a queued tick cannot end a new ten-second idle period early.
+const DRIVER_TRIM_TIMER: usize = 0x5357;
 /// The hidden window's timer that sweeps the temporary folder while Core runs
 /// ([`crate::record_flow::SWEEP_EVERY`]), so its copies go after about a day even when Core
 /// runs for weeks without a recording. A window timer: it never wakes a sleeping PC.
@@ -4371,6 +4373,8 @@ impl App {
             self.on_tool_timer();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == IDLE_TRIM_TIMER {
             self.on_idle_trim_timer();
+        } else if ours && msg.message == WM_TIMER && msg.wParam.0 == DRIVER_TRIM_TIMER {
+            self.on_driver_trim_timer();
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SWEEP_TIMER {
             crate::record_flow::sweep_temporary_soon(&self.data_dir);
         } else if ours && msg.message == WM_TIMER && msg.wParam.0 == SESSION_TIMER {
@@ -4531,6 +4535,39 @@ impl App {
                 private_mb = idle_trim::private_mb(),
                 timer_released,
                 "renderer: idle memory given back"
+            );
+            // The driver can still be retiring the resources just unbound.
+            // One later trim releases them without a wait on this thread.
+            // SAFETY: this window is ours. Failure just leaves the first trim.
+            unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    DRIVER_TRIM_TIMER,
+                    idle_trim::DRIVER_DELAY.as_millis() as u32,
+                    None,
+                );
+            }
+        }
+    }
+
+    /// Run once after an idle trim, never again until another drawing
+    /// and a full idle period. Skip it if a new capture has started.
+    fn on_driver_trim_timer(&mut self) {
+        // SAFETY: this window and its timer belong to this thread.
+        let _ = unsafe { KillTimer(Some(self.hwnd), DRIVER_TRIM_TIMER) };
+        if self
+            .idle_trim
+            .still_idle(graphics_in_use(self.renderer_in_use(), &self.warm))
+            && let Some(renderer) = self.renderer.as_ref()
+        {
+            let started = Instant::now();
+            renderer.trim_idle(0, true);
+            let timer_released = snip_win::release_timer_resolution();
+            info!(
+                ms = ms_since(started),
+                private_mb = idle_trim::private_mb(),
+                timer_released,
+                "renderer: returned late driver allocations"
             );
         }
     }
