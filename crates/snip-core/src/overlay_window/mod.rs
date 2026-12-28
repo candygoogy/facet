@@ -78,7 +78,8 @@ use crate::text_actions::{TextActions, TextSink, TextState, remove_all_redaction
 use crate::tool_memory::ToolMemory;
 use crate::vblank_guard::{self, VblankClock};
 use crate::win_input::{
-    MK_LBUTTON, client_point, copy_text_now, ctrl_held, key_down, open_address_now,
+    CopyText, MK_LBUTTON, PendingText, client_point, copy_text_then, ctrl_held, key_down,
+    open_address_now,
 };
 
 mod cursor_trap;
@@ -102,6 +103,7 @@ mod picker;
 mod prefix;
 mod record;
 mod scan;
+mod screenshot_pointer;
 mod selection_line;
 mod shell;
 mod slow_pointer;
@@ -2080,6 +2082,8 @@ impl MagneticState {
 struct Session {
     /// The frozen screen, until it goes to the caller with the result.
     frozen: Option<Frozen>,
+    /// Where the mouse pointer was at the freeze, only for screenshots including it.
+    screenshot_pointer: Option<Point>,
     selection: Selection,
     bar: Bar,
     /// Quick markup: the drawing, its tools, the toolbar and its flyout.
@@ -2144,6 +2148,8 @@ struct Session {
     /// The copy button confirming a copy in place (the picker's value, a QR chip's Copy):
     /// its check instead of a toast.
     copied: CopiedCheck,
+    /// Only this session's latest text, QR code or colour can be confirmed.
+    copying_text: Option<PendingText<scan::Confirmation>>,
     /// The lasting message under the capture bar, while it shows.
     notice: Option<extractor::Notice>,
     /// Another program's window over a monitor hides itself from screenshots, as the scan
@@ -3080,9 +3086,8 @@ struct State {
     record_sound: (bool, bool),
     /// The last click of each Start bar sound switch, for Core when the overlay ends.
     record_sound_changed: Option<snip_ipc::AudioChanges>,
-    /// Puts text on the clipboard ("Copy on click"); `false` when it could not. Tests
-    /// replace it: they never touch the clipboard.
-    copy_text: fn(&str) -> bool,
+    /// Queues a copy. Tests answer directly, without touching the clipboard.
+    copy_text: CopyText,
     /// Hands a QR code's address to Windows (Open link, Send email, Call phone number);
     /// `false` when it could not. Tests replace it: nothing ever opens.
     open_address: fn(&str) -> bool,
@@ -3166,6 +3171,18 @@ fn failed(context: &'static str) -> WinError {
 
 fn win(context: &'static str) -> impl FnOnce(windows::core::Error) -> WinError {
     move |e| WinError::new(context, e.code().0)
+}
+
+/// Run every release before deciding whether to submit the batch to DirectComposition.
+fn commit_idle_releases(
+    results: [Result<bool, WinError>; 4],
+    commit: impl FnOnce() -> Result<(), WinError>,
+) {
+    // Surface trims are batched too. A layer can fail after releasing
+    // some of its surfaces, so only skip an entirely untouched batch.
+    if results.into_iter().any(|r| r.unwrap_or(true)) {
+        let _ = commit();
+    }
 }
 
 impl Overlay {
@@ -3314,7 +3331,7 @@ impl Overlay {
             extractor_changed: None,
             record_sound: (true, false),
             record_sound_changed: None,
-            copy_text: |t| copy_text_now("overlay", t),
+            copy_text: |text, reply| copy_text_then("overlay", text, reply),
             open_address: |a| open_address_now("overlay", a),
             mouse_shift: false,
             mouse_ctrl: false,
@@ -4094,10 +4111,11 @@ impl Overlay {
         }
     }
 
-    /// Takes the pixels of a scan being read back once the graphics card has copied them,
-    /// without waiting, and hands them to the recogniser.
+    /// Takes a text copy's answer and any pixels ready for the recogniser,
+    /// without waiting for the clipboard or the graphics card.
     pub(crate) fn poll_text(&mut self) {
         if let Ok(mut state) = self.state.try_borrow_mut() {
+            state.poll_text_copy();
             state.poll_scan();
         }
     }
@@ -4247,18 +4265,15 @@ impl Overlay {
         let mut state = self.state.borrow_mut();
         for w in &mut state.windows {
             w.backdrop.trim_idle();
-            let _ = w.line_release();
-            let mut commit = false;
-            if let Ok(changed) = w.selection_line_release() {
-                commit |= changed;
-            }
-            if let Ok(changed) = w.underlay_release() {
-                commit |= changed;
-            }
-            let _ = w.hint_release();
-            if commit {
-                let _ = w.stack.commit();
-            }
+            commit_idle_releases(
+                [
+                    w.line_release(),
+                    w.selection_line_release(),
+                    w.underlay_release(),
+                    w.hint_release(),
+                ],
+                || w.stack.commit(),
+            );
         }
         if let Some(zones) = state.zone_source.as_mut() {
             zones.trim_idle();
@@ -5094,6 +5109,7 @@ impl State {
         });
         self.session = Some(Session {
             selection: Selection::new(mode, self.layout.clone(), windows, reach),
+            screenshot_pointer: frozen.pointer_at(),
             frozen: Some(frozen),
             bar,
             markup,
@@ -5124,6 +5140,7 @@ impl State {
             extraction: Extraction::default(),
             toast: None,
             copied: CopiedCheck::default(),
+            copying_text: None,
             notice: None,
             hidden: None,
             hidden_scan: None,

@@ -7,7 +7,7 @@
 //!
 //! The magnifier needs the frozen screen's pixels at every move. Reading 11 × 11 pixels
 //! back from the graphics card at each move would wait for the card each time, so the
-//! whole desktop is read back once when the picker opens ([`start_read`], without
+//! whole desktop is read back once when the picker opens ([`start_read_without_pointer`], without
 //! waiting), and each move then copies its pixels from memory. No move waits for the whole
 //! desktop: until it is in, a move reads the 11 × 11 pixels around its point.
 //!
@@ -27,7 +27,7 @@
 
 use std::time::{Duration, Instant};
 
-use snip_capture::{Frozen, Readback, start_read};
+use snip_capture::{Frozen, Readback, start_read_without_pointer};
 use snip_geometry::{Bitmap, Layout, Point, Rect, Region, Selection};
 use snip_render::{
     Bar, BarResponse, Cells, ColorFormat, ControlId, ControlState, LOUPE, MAGNIFIER_CELLS,
@@ -523,7 +523,7 @@ fn start_around(frozen: &Frozen, layout: &Layout, at: Point) -> Option<Around> {
         bottom: at.y + half + 1,
     };
     let part = around.intersect(&layout.virtual_bounds())?;
-    let read = start_read(frozen, &Region::Rect(part))
+    let read = start_read_without_pointer(frozen, &Region::Rect(part))
         .inspect_err(|e| warn!("colour picker: cannot read the pixels at the pointer: {e}"))
         .ok()?;
     let origin = Point {
@@ -546,7 +546,7 @@ fn read_around(frozen: &Frozen, layout: &Layout, at: Point) -> Option<Bitmap> {
 }
 
 fn read(frozen: &Frozen, bounds: Rect) -> Pixels {
-    match start_read(frozen, &Region::Rect(bounds)) {
+    match start_read_without_pointer(frozen, &Region::Rect(bounds)) {
         Ok(r) => Pixels::Reading(r),
         Err(e) => {
             warn!("colour picker: cannot read the screen back: {e}");

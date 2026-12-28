@@ -154,6 +154,123 @@ impl Drop for KillOnDrop {
     }
 }
 
+/// Time the native window as well as the view. A warm open starts with the helper
+/// already running, as when the tray menu has taken the GPU ahead of the click.
+#[test]
+#[ignore = "desktop-measure: shows Home and Settings repeatedly, run by hand"]
+fn measure_main_open_on_screen() {
+    use std::io::Read as _;
+
+    use snip_ipc::{RecordingAudio, Reply, Request, Server};
+
+    let (_folder, settings) = crate::common::scratch(
+        "open",
+        &std::process::id().to_string(),
+        Some("[general]\nonline = \"off\"\n"),
+    );
+    let dir = settings.parent().unwrap();
+    // Only the helper in this folder. Even a failed status call cannot launch a Core.
+    let exe = dir.join("facet-ui.exe");
+    std::fs::copy(EXE, &exe).unwrap();
+    let pipe = snip_ipc::session_pipe_name(Some(dir)).unwrap();
+    let _server = Server::listen(&pipe, |request| match request {
+        Request::Status | Request::SettingsStatus(_) => {
+            let mut reply = crate::common::status(false, true);
+            if let Reply::Status { audio, .. } = &mut reply {
+                *audio = Some(RecordingAudio {
+                    microphone: false,
+                    system_sound: true,
+                });
+            }
+            reply
+        }
+        _ => Reply::Ok,
+    })
+    .unwrap();
+    let instance = snip_ipc::ui_instance(Some(dir));
+    let launch = |args: &[&str]| {
+        let mut command = test_command_with_others(&exe, KeptApartBy::DataFolder).unwrap();
+        command
+            .args(args)
+            .env("SNIP_DATA_DIR", dir)
+            .env("SNIP_NO_SYSTEM_CHANGES", "1")
+            .env("SNIP_UI_MEASURE", "200")
+            .env("SNIP_UI_LINGER_MS", "0")
+            .env_remove("SNIP_UI_WARM_HEADLESS")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let at = std::time::UNIX_EPOCH.elapsed().unwrap().as_micros();
+        (KillOnDrop(command.spawn().unwrap()), at)
+    };
+    let finish = |child: &mut Child| {
+        assert!(within_wait(|| ended(child)), "helper did not exit");
+        assert!(child.wait().unwrap().success());
+    };
+    let mut pages = [
+        "home",
+        "general",
+        "shortcuts",
+        "screenshots",
+        "recording",
+        "text",
+        "about",
+    ];
+    for round in 0..3 {
+        for page in pages {
+            let settings = ["settings", page];
+            let args: &[&str] = if page == "home" { &["home"] } else { &settings };
+            for warm in [round == 1, round != 1] {
+                let (mut ui, at) = if warm {
+                    let (ui, _) = launch(&["warm"]);
+                    assert!(within_wait(|| !snip_win::wait_for_instance_free(
+                        &instance,
+                        Duration::ZERO
+                    )));
+                    // Give the real GPU a head start, outside the measured interval.
+                    std::thread::sleep(Duration::from_millis(500));
+                    let (mut request, at) = launch(args);
+                    finish(&mut request.0);
+                    (ui, at)
+                } else {
+                    launch(args)
+                };
+                finish(&mut ui.0);
+                let mut record = String::new();
+                ui.0.stdout
+                    .take()
+                    .unwrap()
+                    .read_to_string(&mut record)
+                    .unwrap();
+                let kind = if warm { "open=warm" } else { "open=cold" };
+                assert!(record.lines().any(|line| line == kind));
+                let ms = |phase: &str| {
+                    let stamp = record
+                        .lines()
+                        .filter_map(|line| line.split_once('='))
+                        .find(|(name, _)| *name == phase)
+                        .and_then(|(_, value)| value.parse::<u128>().ok())
+                        .unwrap_or_else(|| panic!("missing {phase}"));
+                    stamp.saturating_sub(at) as f64 / 1000.0
+                };
+                let ready = ms(if warm {
+                    "asked_unix_us"
+                } else {
+                    "app_ready_unix_us"
+                });
+                let made = ms("window_made_unix_us");
+                let first = ms("first_frame_unix_us");
+                let presented = ms("presented_unix_us");
+                println!(
+                    "round={round} page={page} {kind} ready_ms={ready:.3} made_ms={made:.3} \
+                     first_ms={first:.3} presented_ms={presented:.3}"
+                );
+            }
+        }
+        pages.rotate_left(2);
+    }
+}
+
 #[test]
 #[ignore = "desktop: shows a window; run with --ignored when the user is away"]
 fn settings_window_opens_once_and_closing_it_ends_the_program() {

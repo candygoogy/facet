@@ -87,6 +87,13 @@ impl<T> Warm<T> {
     }
 }
 
+impl<T> Warm<Option<T>> {
+    /// Core can hold the prefix over a game without opening any graphics sessions.
+    pub(crate) fn has_sessions(&self) -> bool {
+        matches!(self.kept, Some((Some(_), _)))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

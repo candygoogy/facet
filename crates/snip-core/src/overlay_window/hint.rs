@@ -327,14 +327,15 @@ impl Window {
     }
 
     /// Releases the hint layer's virtual surface tiles when the overlay goes idle.
-    pub(super) fn hint_release(&mut self) -> Result<(), WinError> {
+    pub(super) fn hint_release(&mut self) -> Result<bool, WinError> {
         self.hint.shown = false;
         self.hint.opacity = None;
         self.hint.repaint = false;
         if let Some(layer) = &mut self.hint.layer {
             layer.release()?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 }
 

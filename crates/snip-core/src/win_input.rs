@@ -2,6 +2,7 @@
 //! mouse message, a key's state, and the text actions' calls out of the window.
 
 use snip_geometry::Point;
+use std::sync::{Arc, OnceLock};
 use tracing::warn;
 use windows::Win32::Foundation::LPARAM;
 #[cfg(not(test))]
@@ -80,7 +81,63 @@ pub(crate) fn main_button_held() -> bool {
     }
 }
 
-/// Puts `text` on the clipboard, `false` when it could not (logged as `who`'s).
+/// The answer to a text copy. True only after Windows took it.
+pub(crate) type TextAnswer = Box<dyn FnOnce(bool) + Send>;
+
+/// A window's copy function, replaced by a stand-in in tests.
+pub(crate) type CopyText = fn(&str, TextAnswer);
+
+/// Queues a copy at the click, logging only the outcome. The window stays
+/// responsive even while another application holds the clipboard open.
+pub(crate) fn copy_text_then(who: &'static str, text: &str, answer: TextAnswer) {
+    snip_output::clipboard::copy_text_then(text, move |result| {
+        if let Err(e) = result {
+            warn!("{who}: cannot copy the text: {e}");
+        }
+        answer(result.is_ok());
+    });
+}
+
+/// The UI feedback for a pending copy. Replacing it, closing the window or
+/// leaving the tool discards just that feedback, never the requested copy.
+pub(crate) struct PendingText<T> {
+    done: Arc<OnceLock<bool>>,
+    feedback: T,
+}
+
+impl<T> PendingText<T> {
+    pub(crate) fn ask(
+        copy: impl FnOnce(&str, TextAnswer),
+        text: &str,
+        feedback: T,
+        wake: Option<snip_win::Wake>,
+    ) -> Self {
+        let done = Arc::new(OnceLock::new());
+        let live = Arc::downgrade(&done);
+        copy(
+            text,
+            Box::new(move |copied| {
+                if let Some(done) = live.upgrade() {
+                    let _ = done.set(copied);
+                    if let Some(wake) = wake {
+                        wake();
+                    }
+                }
+            }),
+        );
+        Self { done, feedback }
+    }
+
+    /// Once when successful, never on a failure. No waits or locks while pending.
+    pub(crate) fn take(pending: &mut Option<Self>) -> Option<T> {
+        let copied = *pending.as_ref()?.done.get()?;
+        let finished = pending.take()?;
+        copied.then_some(finished.feedback)
+    }
+}
+
+/// Synchronous for actions such as Cut that must not edit a draft unless the
+/// copy succeeded. Text tools use [`copy_text_then`] and [`PendingText`].
 pub(crate) fn copy_text_now(who: &str, text: &str) -> bool {
     snip_output::copy_text(text)
         .map_err(|e| warn!("{who}: cannot copy the text: {e}"))
@@ -92,4 +149,48 @@ pub(crate) fn open_address_now(who: &str, address: &str) -> bool {
     snip_win::open_address(address)
         .map_err(|e| warn!("{who}: cannot open the QR code's address: {e}"))
         .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn text_copy_confirms_only_the_current_success_after_the_answer() {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let counter = wakes.clone();
+        let wake: snip_win::Wake = Arc::new(move || {
+            counter.fetch_add(1, Ordering::Relaxed);
+        });
+        let ask = |id| {
+            let mut answer = None;
+            let pending = PendingText::ask(
+                |text, reply| {
+                    assert_eq!(text, "a\r\nb");
+                    answer = Some(reply);
+                },
+                "a\r\nb",
+                id,
+                Some(wake.clone()),
+            );
+            (Some(pending), answer.unwrap())
+        };
+        let (mut first, old) = ask(1);
+        assert_eq!(PendingText::take(&mut first), None);
+        drop(first);
+        let (mut second, current) = ask(2);
+        old(true);
+        assert_eq!(wakes.load(Ordering::Relaxed), 0);
+        assert_eq!(PendingText::take(&mut second), None);
+        current(true);
+        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(PendingText::take(&mut second), Some(2));
+        assert_eq!(PendingText::take(&mut second), None);
+        let (mut third, fail) = ask(3);
+        fail(false);
+        assert_eq!(PendingText::take(&mut third), None);
+        assert!(third.is_none());
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    }
 }

@@ -489,7 +489,7 @@ fn inspect_jpeg<R: BufRead + Seek>(r: &mut R) -> Result<HeaderInfo, OpenError> {
                 dimensions: (w, h),
             });
         }
-        r.seek(SeekFrom::Current(payload as i64))
+        r.seek_relative(payload as i64)
             .map_err(|_| OpenError::Broken)?;
         pos = pos.saturating_add(2 + payload);
     }
@@ -505,7 +505,7 @@ fn check_stream_completeness<R: BufRead + Seek>(
 ) -> Result<(), OpenError> {
     match kind {
         PictureKind::Jpg => {
-            check_jpeg_eoi(r)?;
+            check_jpeg_eoi(r, total_len)?;
         }
         PictureKind::Png => {
             // A complete PNG ends with the exact 12-byte IEND chunk (length 0, "IEND", CRC).
@@ -556,9 +556,8 @@ fn check_stream_completeness<R: BufRead + Seek>(
 }
 
 /// Verifies that a JPEG has an `EOI` (`FF D9`) marker following its first `SOS` (`FF DA`)
-/// scan in one plain buffered pass. Any trailing bytes after `FF D9` (padding zeros, motion
-/// photo trailers, etc.) are ignored.
-fn check_jpeg_eoi<R: BufRead + Seek>(r: &mut R) -> Result<(), OpenError> {
+/// header. Padding and motion photo trailers after the marker are allowed.
+fn check_jpeg_eoi<R: BufRead + Seek>(r: &mut R, total_len: u64) -> Result<(), OpenError> {
     r.seek(SeekFrom::Start(2)).map_err(|_| OpenError::Broken)?;
     let mut pos: u64 = 2;
     loop {
@@ -576,12 +575,26 @@ fn check_jpeg_eoi<R: BufRead + Seek>(r: &mut R) -> Result<(), OpenError> {
             return Err(OpenError::Broken);
         }
         let payload = u64::from(seg_len - 2);
-        r.seek(SeekFrom::Current(payload as i64))
+        r.seek_relative(payload as i64)
             .map_err(|_| OpenError::Broken)?;
         pos = pos.saturating_add(2 + payload);
         if marker == 0xDA {
             break;
         }
+    }
+    // A marker at the very end is enough, now that we know it follows SOS.
+    // For pictures with a trailer, scan as before from the first byte of image data.
+    if total_len.saturating_sub(pos) >= 2 {
+        let mut end = [0; 2];
+        if r.seek(SeekFrom::Start(total_len - 2))
+            .and_then(|_| r.read_exact(&mut end))
+            .is_ok()
+            && end == [0xFF, 0xD9]
+        {
+            return Ok(());
+        }
+        r.seek(SeekFrom::Start(pos))
+            .map_err(|_| OpenError::Broken)?;
     }
     let mut prev_ff = false;
     loop {
@@ -1442,6 +1455,37 @@ mod tests {
         assert_eq!(missing_or_broken(Broken, Png, || false), Broken);
         assert_eq!(missing_or_broken(NotFound, Webp, || false), NotFound);
         assert_eq!(SAMPLE_WEBP, make_webp_1x1_rgba(0, 0, 0, 255));
+    }
+
+    #[test]
+    fn jpeg_end_marker_must_follow_the_scan_header() {
+        // Both metadata and the scan header can contain FF D9. Neither counts.
+        let header = [
+            0xff, 0xd8, 0xff, 0xe1, 0, 4, 0xff, 0xd9, 0xff, 0xff, 0xda, 0, 4, 0xff, 0xd9,
+        ];
+        for gap in [0, 1, 7, 8192] {
+            for tail in [
+                &[][..],
+                &[0xff],
+                &[0xd9],
+                &[0xff, 0, 0xd9],
+                &[0xff, 0xd9],
+                &[0xff, 0xff, 0xd9, 0, 0],
+            ] {
+                let mut jpeg = header.to_vec();
+                jpeg.resize(header.len() + gap, 0);
+                jpeg.extend_from_slice(tail);
+                let expected = tail.windows(2).any(|w| w == [0xff, 0xd9]);
+                for capacity in [1, 2, 7, 8192] {
+                    let mut r = BufReader::with_capacity(capacity, Cursor::new(&jpeg));
+                    assert_eq!(
+                        check_jpeg_eoi(&mut r, jpeg.len() as u64).is_ok(),
+                        expected,
+                        "gap={gap}, tail={tail:?}, capacity={capacity}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

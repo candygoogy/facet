@@ -1,5 +1,8 @@
 //! The pointer as Windows shows it, for the overlay's log and the freeze.
 
+mod picture;
+pub use picture::{CursorFormat, CursorImage};
+
 use windows::Win32::Graphics::Gdi::{BITMAP, DeleteObject, GetObjectW, HMONITOR};
 use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD, RegGetValueW};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetSystemMetricsForDpi, MDT_EFFECTIVE_DPI};
