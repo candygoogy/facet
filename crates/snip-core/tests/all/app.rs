@@ -84,17 +84,24 @@ fn headless() -> Options {
     Options::headless(Box::new(MemoryStore::default()))
 }
 
+// A hang guard for a settings change, including the watcher's quiet period,
+// pending writes and file retries. Return as soon as Core applies the change.
+const SETTINGS_WAIT: Duration = Duration::from_secs(5);
+
 /// Handles Core's events for up to `limit`, until `done` is true.
 fn pump_until(app: &mut App, limit: Duration, mut done: impl FnMut(&App) -> bool) -> bool {
     let end = Instant::now() + limit;
-    while Instant::now() < end {
+    loop {
+        // A message may already be waiting when the test thread wakes up late.
         app.run_pending();
         if done(app) {
             return true;
         }
+        if Instant::now() >= end {
+            return false;
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
-    done(app)
 }
 
 #[test]
@@ -136,7 +143,7 @@ fn valid_change_is_applied_without_restart() {
     let mut app = sb.start(headless());
     assert_eq!(app.settings().screenshots.preview_seconds, 4);
     sb.write("[screenshots]\npreview_seconds = 9\n");
-    assert!(pump_until(&mut app, Duration::from_millis(500), |a| {
+    assert!(pump_until(&mut app, SETTINGS_WAIT, |a| {
         a.settings().screenshots.preview_seconds == 9
     }));
 }
@@ -227,7 +234,7 @@ quick_markup = true
 enabled = true
 ",
     );
-    assert!(pump_until(&mut app, Duration::from_millis(500), |a| {
+    assert!(pump_until(&mut app, SETTINGS_WAIT, |a| {
         a.settings().text.enabled
     }));
     assert!(app.markup_shows_scan_text());
@@ -1338,7 +1345,7 @@ fn settings_changed_during_a_recording_apply_after_it_ends() {
         thumbnail: None,
         opened: false,
     });
-    assert!(pump_until(&mut app, Duration::from_millis(500), |a| {
+    assert!(pump_until(&mut app, SETTINGS_WAIT, |a| {
         a.settings().recording.fps == 30
     }));
     assert!(!app.recording());
