@@ -6,10 +6,10 @@ use snip_capture::{
     CaptureError, Method, WarmDuplication, freeze_quick_with_defer, kept_staging, ms,
     start_luma_read, start_read, trim_idle,
 };
-use snip_geometry::{Bitmap, Rect, Region};
+use snip_geometry::{Bitmap, Layout, Rect, Region};
 use std::sync::PoisonError;
 use std::time::{Duration, Instant};
-use windows::Win32::Graphics::Direct3D11::ID3D11Multithread;
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Multithread};
 use windows::Win32::Graphics::Dxgi::{
     DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL,
     DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3, IDXGIDevice3,
@@ -92,24 +92,30 @@ fn fifty_captures_on_the_card() {
         bottom: monitor.bottom.min(monitor.top.saturating_add(900)),
         ..monitor
     };
-    let capture = || {
+    let capture = |pictures: bool, edges: bool| {
         let started = Instant::now();
         let mut warm = WarmDuplication::make(&device, &layout);
-        warm.make_pictures(&layout);
+        if pictures {
+            warm.make_pictures(&layout);
+        }
         let key = Instant::now();
         let mut frozen = freeze_quick_with_defer(&device, &layout, Some(warm), true).unwrap();
         let freeze = key.elapsed();
         frozen.settle();
         // Exercise the full read used for panels and the selection read used for copy.
-        let mut grid = start_luma_read(&frozen, layout.virtual_bounds(), Vec::new()).unwrap();
-        let luma = ready(|| grid.poll());
+        let luma = edges.then(|| {
+            let mut grid = start_luma_read(&frozen, layout.virtual_bounds(), Vec::new()).unwrap();
+            ready(|| grid.poll())
+        });
         let copy = Instant::now();
         let mut read = start_read(&frozen, &Region::Rect(crop)).unwrap();
         let picture = ready(|| read.poll());
         let times = [ms(freeze), ms(copy.elapsed()), ms(started.elapsed())];
         assert!(!picture.all_black, "the test pattern should be visible");
         assert_eq!(picture.bitmap.size, crop.size());
-        assert_eq!(luma.size, layout.virtual_bounds().size());
+        if let Some(luma) = luma {
+            assert_eq!(luma.size, layout.virtual_bounds().size());
+        }
         (picture.bitmap, frozen.method(), times)
     };
 
@@ -120,7 +126,7 @@ fn fifty_captures_on_the_card() {
         let mut methods = [0; 3];
         let mut times = Vec::with_capacity(n);
         for i in 1..=n {
-            let (bitmap, method, elapsed) = capture();
+            let (bitmap, method, elapsed) = capture(true, true);
             last = Some(bitmap);
             methods[match method {
                 Method::Duplication => 0,
@@ -135,14 +141,7 @@ fn fifty_captures_on_the_card() {
         sample(n, "last-picture");
         drop(last);
         sample(n, "dropped");
-        trim_idle();
-        // SAFETY: match the driver's part of Renderer::trim_idle on this thread
-        // after releasing every frozen picture, readback and staging texture.
-        unsafe {
-            context.ClearState();
-            context.Flush();
-            dxgi.Trim();
-        }
+        idle(&context, &dxgi);
         sample(n, "trim");
         assert_eq!(kept_staging(&device), 0);
         // The hardware driver may return memory asynchronously after Trim.
@@ -158,11 +157,130 @@ fn fifty_captures_on_the_card() {
         if n == 1 {
             single = idle;
         } else {
-            let (_, _, next) = capture();
+            let (_, _, next) = capture(true, true);
             eprintln!(
                 "CARD idle_delta={:.1} MiB next_ms freeze/copy/total={next:.3?}",
                 idle - single
             );
         }
     }
+    isolate_bursts(&device, &context, &dxgi, &layout, capture);
+}
+
+fn idle(context: &ID3D11DeviceContext, dxgi: &IDXGIDevice3) {
+    trim_idle();
+    // SAFETY: match the driver's part of Renderer::trim_idle on this thread
+    // after releasing every frozen picture, readback and staging texture.
+    unsafe {
+        context.ClearState();
+        context.Flush();
+        dxgi.Trim();
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Burst {
+    Normal,
+    NoPreparedPicture,
+    NoLuma,
+    TrimDriver,
+}
+
+/// Separate the sessions, picture warm-up, full staging read and driver caches.
+/// A successful map has waited for this frame's graphics work already. No new
+/// completion query, sleep or driver memory query between captures.
+fn isolate_bursts(
+    device: &ID3D11Device,
+    context: &ID3D11DeviceContext,
+    dxgi: &IDXGIDevice3,
+    layout: &Layout,
+    capture: impl Fn(bool, bool) -> (Bitmap, Method, [f64; 3]),
+) {
+    for pictures in [false, true] {
+        idle(context, dxgi);
+        let before = private_mib();
+        let (mut made, mut touched) = (0, 0);
+        let mut first = 0.0;
+        for i in 0..12 {
+            let mut warm = WarmDuplication::make(device, layout);
+            made += warm.len();
+            if pictures {
+                touched += warm.make_pictures(layout);
+            }
+            drop(warm);
+            if i == 0 {
+                first = private_mib();
+            }
+        }
+        let last = private_mib();
+        idle(context, dxgi);
+        eprintln!(
+            "PREFIX n=12 sessions={made} pictures={touched} MiB before={before:.1} \
+             first={first:.1} last={last:.1} idle={:.1}",
+            private_mib()
+        );
+    }
+
+    let mut cases = [
+        Burst::Normal,
+        Burst::NoPreparedPicture,
+        Burst::NoLuma,
+        Burst::TrimDriver,
+    ];
+    for round in 1..=2 {
+        for case in cases {
+            idle(context, dxgi);
+            let before = private_mib();
+            let mut usage = [0.0; 21];
+            let mut times = [[0.0; 3]; 21];
+            let mut next = Vec::new();
+            let mut trims = Vec::new();
+            let mut duplication = 0;
+            for (i, time) in times.iter_mut().enumerate() {
+                let (bitmap, method, elapsed) =
+                    capture(case != Burst::NoPreparedPicture, case != Burst::NoLuma);
+                drop(bitmap);
+                duplication += usize::from(method == Method::Duplication);
+                *time = elapsed;
+                usage[i] = private_mib();
+                if i > 0 && i % 4 == 0 {
+                    next.push(elapsed);
+                }
+                if case == Burst::TrimDriver && (i + 1) % 4 == 0 {
+                    let at = Instant::now();
+                    // SAFETY: between captures, with no pending read or drawing.
+                    // Keep the staging texture in the same cache as the control.
+                    unsafe { dxgi.Trim() };
+                    trims.push(ms(at.elapsed()));
+                }
+            }
+            let peak = usage.into_iter().fold(0.0, f64::max);
+            // SAFETY: the same live immediate context and device on this thread.
+            unsafe { context.Flush() };
+            let flushed = private_mib();
+            // SAFETY: the last frame and readbacks have been dropped.
+            unsafe { dxgi.Trim() };
+            let driver = private_mib();
+            eprintln!(
+                "BURST {round} {case:?} dda={duplication} MiB before={before:.1} \
+                 at1_5_10_21={:.1?} peak={peak:.1} flush={flushed:.1} driver={driver:.1} \
+                 staging={} ms_freeze_copy_total p50={:.3?} p95={:.3?} after_four={:.3?} trim_ms={trims:.3?}",
+                [usage[0], usage[4], usage[9], usage[20]],
+                kept_staging(device),
+                percentile(&mut times[1..], 50),
+                percentile(&mut times[1..], 95),
+                percentile(&mut next, 50)
+            );
+        }
+        cases.reverse();
+    }
+    idle(context, dxgi);
+}
+
+fn percentile(times: &mut [[f64; 3]], p: usize) -> [f64; 3] {
+    let index = (times.len() * p).div_ceil(100) - 1;
+    [0, 1, 2].map(|i| {
+        times.sort_unstable_by(|a, b| a[i].total_cmp(&b[i]));
+        times[index][i]
+    })
 }
