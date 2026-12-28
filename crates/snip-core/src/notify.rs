@@ -671,6 +671,12 @@ impl Gate {
         self.state().locks
     }
 
+    fn waiting_for_banner(&self, state: Option<i32>, elapsed: Duration) -> bool {
+        state.is_some_and(|s| s != ACCEPTS_NOTIFICATIONS)
+            && elapsed < QUIET_WAIT
+            && !self.state().ending
+    }
+
     fn end(&self) {
         self.state().ending = true;
     }
@@ -821,6 +827,10 @@ impl Worker {
         while let Ok(job) = inbox.recv() {
             match job {
                 Job::Show(queued, locks) => {
+                    // Still process explicit withdrawals and cleanup at exit.
+                    if self.gate.state().ending {
+                        continue;
+                    }
                     let Some(notice) = queued.take() else {
                         continue;
                     };
@@ -875,15 +885,12 @@ impl Worker {
         // Wait (from the hand-over) until Windows would show a banner, at most QUIET_WAIT.
         let state_first = user_notification_state();
         let mut state = state_first;
-        while state.is_some_and(|s| s != ACCEPTS_NOTIFICATIONS)
-            && started.elapsed() < QUIET_WAIT
-            && !queued.withdrawn()
-        {
+        while self.gate.waiting_for_banner(state, started.elapsed()) && !queued.withdrawn() {
             std::thread::sleep(QUIET_POLL);
             state = user_notification_state();
         }
-        if queued.withdrawn() {
-            // The matching Withdraw job also removes this notice's picture file.
+        if queued.withdrawn() || self.gate.state().ending {
+            // The matching Withdraw job or exit cleanup removes this picture file.
             return None;
         }
         let waited_ms = ms_since(started) - built_ms;
@@ -1574,6 +1581,18 @@ mod tests {
     use super::*;
 
     use snip_win::SaveFailure;
+
+    #[test]
+    fn a_quiet_desktop_does_not_hold_up_notification_shutdown() {
+        let gate = Gate::default();
+        let quiet = Some(ACCEPTS_NOTIFICATIONS + 1);
+        assert!(gate.waiting_for_banner(quiet, Duration::ZERO));
+        assert!(!gate.waiting_for_banner(None, Duration::ZERO));
+        assert!(!gate.waiting_for_banner(Some(ACCEPTS_NOTIFICATIONS), Duration::ZERO));
+        assert!(!gate.waiting_for_banner(quiet, QUIET_WAIT));
+        gate.end();
+        assert!(!gate.waiting_for_banner(quiet, QUIET_POLL));
+    }
 
     /// Only a session known to be unlocked lets a notice through, and no lock since the
     /// notice was given, not even one heard of while Windows is asked.
