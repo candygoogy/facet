@@ -359,6 +359,61 @@ test('intro steps stay put and clear of the next link when jumping by keyboard',
   }
 });
 
+test('phone links share one row and keep their positions through the last step', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:320,height:568},isMobile:true,hasTouch:true});
+  await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+  await page.goto(file('index.html'));
+  await page.evaluate(() => document.fonts.ready);
+  const next = page.locator('.next');
+  const links = page.locator('.steps a');
+  const row = () => links.evaluateAll(links => {
+    const box = document.querySelector('.next').getBoundingClientRect();
+    const rail = document.querySelector('.rail').getBoundingClientRect();
+    const art = document.querySelector('.visual').getBoundingClientRect();
+    if (rail.bottom > innerHeight || rail.top < art.bottom) throw Error('step row overlaps artwork or screen edge');
+    return links.map(link => {
+      const {x,y,width,height} = link.getBoundingClientRect();
+      if (y !== box.y || height !== box.height || width < 32) throw Error('misaligned or narrow step');
+      if (getComputedStyle(link,'::before').content !== 'none') throw Error('extra step caption');
+      return x;
+    });
+  });
+  await links.first().waitFor();
+  await page.setViewportSize({width:568,height:320});
+  await row();
+  await page.setViewportSize({width:320,height:568});
+  const start = await row();
+  assert.equal(await next.innerText(),'Next');
+  assert.equal(await next.getAttribute('aria-description'),'Shortcut');
+  await links.nth(4).tap();
+  await page.waitForSelector('.steps [href="#select"][aria-current]');
+  assert.equal(await next.getAttribute('aria-description'),'Clipboard');
+  assert.deepEqual(await row(),start);
+  await next.tap();
+  await page.waitForSelector('.steps [href="#copied"][aria-current]');
+  assert.equal(await next.innerText(),'Features');
+  assert.equal(await next.getAttribute('aria-description'),null);
+  assert.deepEqual(await row(),start);
+  await next.tap();
+  await page.waitForURL(/#features$/);
+});
+
+test('both return links on How we tested have the same space after their sections', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(file('how-we-tested.html'));
+  for (const width of [390,1440]) {
+    await page.setViewportSize({width,height:844});
+    const gaps = await page.locator('.method .source').evaluateAll(links => links.slice(1).map(link =>
+      link.getBoundingClientRect().top - link.previousElementSibling.getBoundingClientRect().bottom));
+    assert.equal(gaps.length,2);
+    assert.ok(gaps[0] >= 32 && Math.abs(gaps[1] - gaps[0]) < 1, 'return link gaps ' + gaps);
+  }
+});
+
 test('the step line turns back from where it is', async t => {
   const browser = await chromium.launch();
   t.after(() => browser.close());
