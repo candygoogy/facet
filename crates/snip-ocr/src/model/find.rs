@@ -88,16 +88,14 @@ fn tile(model: &Model, b: &Bitmap, grid: &Grid, top: usize, h: usize) -> Option<
             red[i] = (r / 255. - 0.406) / 0.225;
         },
     );
-    let input = NdTensor::from_data([1, 3, h, w], input);
-    let out: Tensor<f32> = model
-        .run_one(input.view().into(), None)
-        .ok()?
-        .try_into()
-        .ok()?;
-    if out.shape() != [1, 1, h, w] {
-        return None;
-    }
-    Some(out)
+    probabilities(model, NdTensor::from_data([1, 3, h, w], input))
+}
+
+/// The tile is no longer needed. Let RTen reuse its storage during inference.
+fn probabilities(model: &Model, input: NdTensor<f32, 4>) -> Option<Tensor<f32>> {
+    let [_, _, h, w] = input.shape();
+    let out: Tensor<f32> = model.run_one(input.into(), None).ok()?.try_into().ok()?;
+    (out.shape() == [1, 1, h, w]).then_some(out)
 }
 
 /// Eight-connected pixels above the model's DB threshold. Visit each once,
@@ -199,6 +197,29 @@ fn fit(pixels: &[(u16, u16)], dx: f32, dy: f32, pad: f32) -> Option<Strip> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reusing_a_tile_preserves_every_finder_probability() {
+        let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+        let finder = crate::model::Engine::load(&folder).unwrap().finder;
+        let data: Vec<_> = (0..3 * 64 * 96)
+            .map(|i| (i % 251) as f32 / 50. - 2.5)
+            .collect();
+        let input = NdTensor::from_data([1, 3, 64, 96], data);
+        let borrowed: Tensor<f32> = finder
+            .run_one(input.view().into(), None)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let owned = probabilities(&finder, input).unwrap();
+        assert_eq!(owned.shape(), borrowed.shape());
+        assert!(
+            owned
+                .iter()
+                .zip(borrowed.iter())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
+        );
+    }
 
     #[test]
     fn a_diagonal_region_survives_the_tile_seam_and_stops_at_the_row_edge() {
