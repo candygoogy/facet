@@ -83,7 +83,9 @@ mod selection_line;
 pub(crate) mod tiles;
 mod underlay;
 mod zone_line;
-use crate::painter::{Backdrop, FormatCache, InkCache, Painter, Scratch, SharedFormats};
+use crate::painter::{
+    Backdrop, FormatCache, InkCache, Painter, PreviewLayers, Scratch, SharedFormats,
+};
 pub use dot::{Dot, DotOpacity, pulse_opacity};
 pub use hint_layer::{HintLayer, HintView};
 pub use selection_line::SelectionLine;
@@ -1330,6 +1332,7 @@ impl Renderer {
                 formats: FormatCache::new(Rc::clone(&self.shared_formats)),
                 ink: InkCache::default(),
                 scratch: Scratch::default(),
+                preview: PreviewLayers::default(),
             },
             bitmap,
             window,
@@ -3051,6 +3054,7 @@ pub(crate) struct TargetResources {
     pub(crate) ink: InkCache,
     /// Scratch bitmaps and effects for blurs.
     pub(crate) scratch: Scratch,
+    pub(crate) preview: PreviewLayers,
 }
 
 /// Something to paint into: an off-screen bitmap or a window.
@@ -3091,11 +3095,12 @@ pub struct Target {
 
 impl Target {
     /// Drops what the target keeps between frames to paint faster: the blurs' free scratch
-    /// bitmaps and the tessellated ink. For a window that is hidden or closing; the next
+    /// bitmaps, the tessellated ink and the preview layers. For a hidden or closing window, the next
     /// frame makes again what it needs. The blur effects stay (they hold no pixels).
     pub fn trim(&mut self) {
         self.res.scratch.trim();
         self.res.ink.clear();
+        self.res.preview = PreviewLayers::default();
     }
 
     /// The free blur scratch bitmaps and the ink tessellations kept, for tests of
