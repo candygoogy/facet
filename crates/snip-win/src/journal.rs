@@ -24,10 +24,15 @@ use crate::system::wide;
 pub trait Store {
     /// The data of `value` under `key`, or `None` if it is absent.
     fn read(&self, key: &str, value: &str) -> Option<String>;
+    /// Only a missing value may give `Ok(None)`. A fallible store must override
+    /// this for journal writes and verification.
+    fn read_checked(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
+        Ok(self.read(key, value))
+    }
     /// Reads an original for a group of text registrations. Only a missing value may
     /// give `Ok(None)`. Stores with fallible reads or non-text values must override this.
     fn read_registration(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
-        Ok(self.read(key, value))
+        self.read_checked(key, value)
     }
     /// Sets the data of `value` under `key`; `None` deletes the value.
     fn write(&mut self, key: &str, value: &str, data: Option<&str>);
@@ -60,28 +65,13 @@ pub trait Store {
 pub struct RegistryStore;
 
 impl Store for RegistryStore {
+    fn read_checked(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
+        read_for_journal(key, value, true)
+    }
+
     fn read_registration(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
-        let invalid = WinError::failed("journal: cannot preserve registration value");
-        let Some((ty, bytes)) = reg_read_checked(hkcu_subkey(key).ok_or(invalid)?, value)? else {
-            return Ok(None);
-        };
-        // Writing a command over even a DWORD would turn it into REG_SZ. The journal
-        // stores text, so it could not put that original type back.
-        if !matches!(ty, REG_SZ | REG_EXPAND_SZ) || !bytes.len().is_multiple_of(2) {
-            return Err(invalid);
-        }
-        let units: Vec<_> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes)
-            .collect();
-        let text = units.strip_suffix(&[0]).ok_or(invalid)?;
-        if text.contains(&0) {
-            return Err(invalid);
-        }
-        String::from_utf16(text).map(Some).map_err(|_| invalid)
+        // A command written over a DWORD would change its type to REG_SZ.
+        read_for_journal(key, value, false)
     }
 
     fn read(&self, key: &str, value: &str) -> Option<String> {
@@ -119,7 +109,11 @@ impl Store for RegistryStore {
             };
             return;
         };
-        let current = reg_read(subkey, value).map(|(ty, _)| ty);
+        // A failed type lookup must not silently change a value's type.
+        let Ok(current) = reg_read_checked(subkey, value) else {
+            return;
+        };
+        let current = current.map(|(ty, _)| ty);
         let number = (!data.is_empty() && data.bytes().all(|b| b.is_ascii_digit()))
             .then(|| data.parse::<u64>().ok())
             .flatten();
@@ -268,6 +262,13 @@ impl TestRegistryStore {
 }
 
 impl Store for TestRegistryStore {
+    fn read_checked(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
+        let mapped = self
+            .map(key)
+            .ok_or_else(|| WinError::failed("invalid test key"))?;
+        RegistryStore.read_checked(&mapped, value)
+    }
+
     fn read_registration(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
         let mapped = self
             .map(key)
@@ -365,6 +366,42 @@ fn utf16_bytes(text: &str) -> Vec<u8> {
 }
 
 type RawValue = (REG_VALUE_TYPE, Vec<u8>);
+
+/// Keep read errors distinct from absent values, both before a change and when
+/// checking that a restoration really took. Never save a lossy original.
+fn read_for_journal(key: &str, value: &str, numbers: bool) -> Result<Option<String>, WinError> {
+    let subkey = hkcu_subkey(key).ok_or_else(|| WinError::failed("invalid journal key"))?;
+    reg_read_checked(subkey, value)?
+        .map(|raw| journal_data(raw, numbers))
+        .transpose()
+}
+
+fn journal_data((ty, bytes): RawValue, numbers: bool) -> Result<String, WinError> {
+    let invalid = WinError::failed("journal: cannot preserve setting value");
+    match ty {
+        REG_DWORD if numbers => {
+            Ok(u32::from_le_bytes(bytes.try_into().map_err(|_| invalid)?).to_string())
+        }
+        REG_QWORD if numbers => {
+            Ok(u64::from_le_bytes(bytes.try_into().map_err(|_| invalid)?).to_string())
+        }
+        REG_SZ | REG_EXPAND_SZ if bytes.len().is_multiple_of(2) => {
+            let units: Vec<_> = bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
+                .collect();
+            let text = units.strip_suffix(&[0]).ok_or(invalid)?;
+            if text.contains(&0) {
+                return Err(invalid);
+            }
+            String::from_utf16(text).map_err(|_| invalid)
+        }
+        _ => Err(invalid),
+    }
+}
 
 /// The type and raw bytes of a value under HKEY_CURRENT_USER.
 pub(crate) fn reg_read(subkey: &str, value: &str) -> Option<RawValue> {
@@ -536,13 +573,13 @@ impl Journal {
         new: Option<&str>,
     ) -> Result<(), WinError> {
         let (old, new_key) = if self.recorded(id).is_none() {
-            (store.read(key, value), !store.has_key(key))
+            (store.read_checked(key, value)?, !store.has_key(key))
         } else {
             (None, false)
         };
         self.record([(id, key, value, old, new_key)].into_iter())?;
         store.write(key, value, new);
-        if store.read(key, value).as_deref() != new {
+        if store.read_checked(key, value)?.as_deref() != new {
             return Err(WinError::failed("journal: the new value did not take"));
         }
         Ok(())
@@ -571,9 +608,17 @@ impl Journal {
             };
             let e = &self.entries[i];
             store.write(&e.key, &e.value, e.old.as_deref());
-            if store.read(&e.key, &e.value) != e.old {
-                first_error.get_or_insert(WinError::failed("journal: the old value did not take"));
-                continue;
+            match store.read_checked(&e.key, &e.value) {
+                Ok(actual) if actual == e.old => {}
+                Ok(_) => {
+                    first_error
+                        .get_or_insert(WinError::failed("journal: the old value did not take"));
+                    continue;
+                }
+                Err(err) => {
+                    first_error.get_or_insert(err);
+                    continue;
+                }
             }
             if e.new_key {
                 store.remove_empty_key(&e.key);
@@ -733,6 +778,101 @@ mod tests {
         j.restore(&mut store, "print-screen").unwrap();
         assert_eq!(store.read(KEY, VALUE).as_deref(), Some("1"));
         assert!(Journal::open(&file.0).unwrap().pending().is_empty());
+    }
+
+    /// A failed query looks like a missing value to a best-effort reader.
+    struct Unreadable {
+        data: FakeStore,
+        writable: bool,
+    }
+
+    impl Store for Unreadable {
+        fn read(&self, _: &str, _: &str) -> Option<String> {
+            None
+        }
+        fn read_checked(&self, _: &str, _: &str) -> Result<Option<String>, WinError> {
+            Err(WinError::failed("read refused"))
+        }
+        fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
+            if self.writable {
+                self.data.write(key, value, data);
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_original_read_leaves_the_store_and_journal_untouched() {
+        let file = TempFile::new("unreadable-original");
+        let mut j = Journal::open(&file.0).unwrap();
+        let mut store = Unreadable {
+            data: FakeStore::with("1"),
+            writable: true,
+        };
+        assert!(
+            j.change(&mut store, "print-screen", KEY, VALUE, Some("0"))
+                .is_err()
+        );
+        assert_eq!(store.data.read(KEY, VALUE).as_deref(), Some("1"));
+        assert!(j.pending().is_empty());
+        assert!(!file.0.exists());
+    }
+
+    #[test]
+    fn a_failed_read_cannot_confirm_that_a_restored_value_is_absent() {
+        let file = TempFile::new("unreadable-restore");
+        let mut j = Journal::open(&file.0).unwrap();
+        let mut data = FakeStore::default();
+        j.change(&mut data, "print-screen", KEY, VALUE, Some("0"))
+            .unwrap();
+        let mut store = Unreadable {
+            data,
+            writable: false,
+        };
+        assert!(j.restore(&mut store, "print-screen").is_err());
+        assert_eq!(store.data.read(KEY, VALUE).as_deref(), Some("0"));
+        assert_eq!(j.pending(), ["print-screen"]);
+        let mut retry = Journal::open(&file.0).unwrap();
+        assert_eq!(retry.pending(), ["print-screen"]);
+        retry.restore(&mut store.data, "print-screen").unwrap();
+        assert_eq!(store.data.read(KEY, VALUE), None);
+        assert!(Journal::open(&file.0).unwrap().pending().is_empty());
+    }
+
+    #[test]
+    fn only_lossless_originals_can_reach_the_journal() {
+        for ty in [REG_SZ, REG_EXPAND_SZ] {
+            for text in ["", "café", "%USERPROFILE%\\📷"] {
+                let raw = (ty, utf16_bytes(text));
+                assert_eq!(journal_data(raw.clone(), true).unwrap(), text);
+                assert_eq!(journal_data(raw, false).unwrap(), text);
+            }
+            for invalid in [
+                vec![],
+                vec![0],
+                vec![65, 0],
+                vec![0, 0, 0, 0],
+                vec![0, 216, 0, 0],
+            ] {
+                assert!(journal_data((ty, invalid), true).is_err());
+            }
+        }
+        for (ty, bytes, expected) in [
+            (
+                REG_DWORD,
+                u32::MAX.to_le_bytes().to_vec(),
+                u32::MAX.to_string(),
+            ),
+            (
+                REG_QWORD,
+                u64::MAX.to_le_bytes().to_vec(),
+                u64::MAX.to_string(),
+            ),
+        ] {
+            assert_eq!(journal_data((ty, bytes.clone()), true).unwrap(), expected);
+            assert!(journal_data((ty, bytes[1..].to_vec()), true).is_err());
+            assert!(journal_data((ty, bytes), false).is_err());
+        }
+        assert!(journal_data((REG_VALUE_TYPE(0), vec![0, 0]), true).is_err());
     }
 
     struct PanickingStore(FakeStore);
