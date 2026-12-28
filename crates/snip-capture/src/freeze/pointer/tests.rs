@@ -296,6 +296,11 @@ fn hdr_screenshot_and_analysis_keep_the_same_scene_outside_the_pointer() {
     let far = rect(400, 260, 490, 290);
     let mut first = picture(bounds, Some(mark));
     let mut clean = picture(bounds, None);
+    // Different tone mapping affects the area around the pointer too. An SDR
+    // patch comparison would reject this valid whole HDR picture.
+    for pixel in clean.bgra.as_chunks_mut::<4>().0 {
+        pixel[2] = 199;
+    }
     for y in far.top..far.bottom {
         let start = y as usize * bounds.width() as usize + far.left as usize;
         for (frame, value) in [(&mut first, 101), (&mut clean, 202)] {
@@ -307,8 +312,16 @@ fn hdr_screenshot_and_analysis_keep_the_same_scene_outside_the_pointer() {
     f.monitors[0].hdr = true;
     f.clean_later_over(0, clean, None, mark).unwrap();
     include(&mut f, cursor(mark));
+    let before = read_region(&f, &Region::Rect(far)).unwrap();
+    assert_eq!(before.pixel(0, 0), Some([101, 101, 101, 255]));
     f.settle();
-    assert!(matches!(f.notes()[0].clean_fit(), Some(CleanFit::Whole(_))));
+    let note = f.notes()[0];
+    assert!(
+        matches!(note.clean_fit(), Some(CleanFit::Whole(_))),
+        "fit {:?}, clean {:?}",
+        note.clean_fit(),
+        note.clean()
+    );
     let scan = analysis(&f, far);
     assert_eq!(scan.pixel(0, 0), Some([202, 202, 202, 255]));
     for show in [true, false, true] {

@@ -709,6 +709,8 @@ impl Frozen {
             .ok_or(CaptureError::Unsupported)?;
         let frozen = m.texture.clone();
         let slot = CleanSlot::new();
+        // Like the worker, use a whole HDR picture without comparing an SDR patch.
+        let parts = if m.hdr { Err("HDR monitor") } else { parts };
         let size = m.bounds.size();
         let device = self.device.clone();
         let fill = move |slot: &CleanSlot| {
