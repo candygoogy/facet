@@ -34,8 +34,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use snip_capture::{
-    CaptureError, FreezeTiming, Frozen, Picture, Readback, WarmDuplication, WindowProgress,
-    start_read,
+    CaptureError, FreezeOptions, FreezeTiming, Frozen, Picture, Readback, WarmDuplication,
+    WindowProgress, start_read,
 };
 use snip_draw::Document;
 use snip_geometry::{Bitmap, Layout, Mode, Point, Rect, Region};
@@ -260,16 +260,15 @@ const IDLE_TRIM_TIMER: usize = 0x5352;
 /// runs for weeks without a recording. A window timer: it never wakes a sleeping PC.
 const SWEEP_TIMER: usize = 0x5356;
 
-/// How the screen is frozen: `snip_capture::freeze_quick_with_defer` in the product, with
+/// How the screen is frozen: `snip_capture::freeze_quick` in the product, with
 /// the Desktop Duplication sessions made ahead when there are any (a freeze that does not
-/// use them drops them) and `defer_clean` controlling whether a pointer-free live-screen
-/// capture may replace Desktop Duplication's frame later.
+/// use them drops them) and the pointer and cleaning choices for this capture.
 pub type FreezeFn = Box<
     dyn FnMut(
         &ID3D11Device,
         &Layout,
         Option<WarmDuplication>,
-        bool,
+        FreezeOptions,
     ) -> Result<Frozen, CaptureError>,
 >;
 
@@ -423,7 +422,7 @@ impl Options {
             windows: true,
             store: Box::new(RegistryStore),
             system_changes: !skip,
-            freeze: Box::new(snip_capture::freeze_quick_with_defer),
+            freeze: Box::new(snip_capture::freeze_quick),
             tray: Box::new(|paused, on| Ok(Box::new(Tray::show(paused, on)?))),
             ran_before: false,
             first_run_page: true,
@@ -1851,6 +1850,12 @@ fn should_warm_duplication(full_screen_app: bool) -> bool {
     !full_screen_app
 }
 
+/// Trimming has to wait for prepared capture textures too. The prefix's own
+/// paint cooldown still depends only on drawing.
+fn graphics_in_use<T>(drawing: bool, prefix: &Warm<Option<T>>) -> bool {
+    drawing || prefix.has_sessions()
+}
+
 /// Env switch (`SNIP_FS_PREFIX_WARM=1`, builds with test hooks only) for screen A/B testing
 /// of off-screen marks warm-up (`Overlay::prefix_warm`) on `Win+Shift` over a full-screen
 /// app. Off by default so holding `Win+Shift` over a game submits zero GPU work.
@@ -1943,6 +1948,17 @@ fn link_mode(named: Option<ModeName>, remembered: Option<ModeName>, saved: ModeN
         ModeName::FullScreen => ModeName::Rectangle,
         mode => mode,
     }
+}
+
+/// Only a session that can deliver a screenshot needs a copy of the pointer.
+/// Classic Record can switch to Snip, but instant recording cannot.
+fn screenshot_pointer(start: Start, screenshots: &Screenshots) -> bool {
+    screenshots.pointer
+        && match start {
+            Start::Overlay(_) | Start::FullScreenNow => true,
+            Start::Record(_) => !screenshots.unified_overlay,
+            Start::TextExtractor | Start::ColorPicker => false,
+        }
 }
 
 /// The region a capture of `start` takes at once, with no overlay; `None` when the overlay
@@ -2102,6 +2118,33 @@ struct Waiting {
     timing: Option<Delivery>,
     /// The toast of capture `.0`, made ready while its copy runs ([`App::stage_toast`]).
     staged: Option<(u64, StagedToast)>,
+}
+
+/// A copy that closes the picker or extractor. A newer capture may already
+/// have started by the time the clipboard answers.
+#[derive(Clone, Copy)]
+struct TextNotice {
+    capture: u64,
+    at: Rect,
+    success: Option<ToastSays>,
+}
+
+impl TextNotice {
+    /// Only the current capture can put up a toast and return the foreground.
+    fn finish(self, current: u64, copied: bool, waiting: &mut Waiting) -> bool {
+        if self.capture != current {
+            return false;
+        }
+        let says = if copied {
+            self.success
+        } else {
+            Some(copy_failed_toast())
+        };
+        if let Some(says) = says {
+            waiting.toast = Some((self.at, says));
+        }
+        true
+    }
 }
 
 /// What came while the session was locked and shows at the unlock: the newest of each kind,
@@ -3213,6 +3256,11 @@ impl App {
         let made = self
             .warm
             .on_held(ready, Instant::now(), || Some(make_sessions()));
+        // A release can be in this same batch, before the next idle check.
+        // The sessions can have full-size pictures even when paint is skipped.
+        if self.warm.has_sessions() {
+            self.idle_trim.mark_used();
+        }
         // After the sessions, which the freeze needs first: the first frame's painting.
         if paint && let Some(overlay) = self.overlay.as_mut() {
             match overlay.prefix_warm() {
@@ -4384,7 +4432,7 @@ impl App {
         if self.renderer.is_none() {
             return;
         }
-        match self.idle_trim.on_turn(in_use) {
+        match self.idle_trim.on_turn(graphics_in_use(in_use, &self.warm)) {
             // SAFETY: our own window, on this thread; no callback, so WM_TIMER is posted to
             // it. If it fails, the memory is only kept until the next idle turn's timer.
             idle_trim::Timer::Set => unsafe {
@@ -4408,7 +4456,10 @@ impl App {
     fn on_idle_trim_timer(&mut self) {
         // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
         let _ = unsafe { KillTimer(Some(self.hwnd), IDLE_TRIM_TIMER) };
-        if !self.idle_trim.on_timer(self.renderer_in_use()) {
+        if !self
+            .idle_trim
+            .on_timer(graphics_in_use(self.renderer_in_use(), &self.warm))
+        {
             return;
         }
         // A recording can take over the corner card without dismissing the screenshot.
@@ -4451,24 +4502,23 @@ impl App {
     /// repaints, and a closed overlay makes its windows again. An open overlay closes as
     /// painting on its lost device fails. Only a number is compared on other turns.
     fn follow_device(&mut self) {
-        let Some(generation) = self.renderer.as_ref().map(|r| r.generation()) else {
+        let Some(renderer) = self.renderer.as_ref() else {
             return;
         };
+        let generation = renderer.generation();
         if generation == self.device_generation {
             return;
         }
         self.mailbox.watch.working(Work::DEVICE);
         self.device_generation = generation;
         info!(generation, "graphics device made again: the windows follow");
-        // The kept staging textures are the old device's, which they hold alive: no later
-        // read can take them.
-        snip_capture::release_kept_staging();
+        // The staging textures and the clean worker's WinRT wrapper can
+        // each keep the old device alive without another capture.
+        snip_capture::release_replaced_device(&renderer.device());
         // The pins' pictures were on the old device: each is made again from its PNG.
         self.pin_menu = None;
-        if self.pins.count() > 0
-            && let Some(renderer) = self.renderer.clone()
-        {
-            let (made, closed) = self.pins.rebuild(&renderer);
+        if self.pins.count() > 0 {
+            let (made, closed) = self.pins.rebuild(renderer);
             if !closed.is_empty() {
                 warn!(
                     made,
@@ -5879,7 +5929,10 @@ impl App {
         };
         let freeze_started = Instant::now();
         let warm_sessions = warm.as_ref().map_or(0, WarmDuplication::len);
-        let defer_clean = should_defer_clean(check.as_ref());
+        let freeze_options = FreezeOptions {
+            defer_clean: should_defer_clean(check.as_ref()),
+            pointer: screenshot_pointer(start, &self.settings.screenshots),
+        };
         // Without the prefix's sessions, after a quiet spell: the sessions are made now,
         // after everything that changes the screen went (the last overlay, the toast, the
         // menus), and the first frame is painted ahead while they wait for the compositor's
@@ -5908,7 +5961,7 @@ impl App {
         } else {
             0
         };
-        let mut frozen = match freeze_now(overlay, &mut self.freeze, warm, defer_clean) {
+        let mut frozen = match freeze_now(overlay, &mut self.freeze, warm, freeze_options) {
             Ok(f) => f,
             Err(e) => {
                 error!("capture: cannot freeze the screen: {e}");
@@ -6185,8 +6238,13 @@ impl App {
             .as_ref()
             .is_some_and(Overlay::hidden_scan_was_clear);
 
-        // A copy hands the foreground back once on the clipboard ([`App::on_copied`]).
-        let delivered_now = !matches!(result, OverlayResult::Copy(..));
+        // A copy hands the foreground back when the clipboard answers.
+        let delivered_now = !matches!(
+            result,
+            OverlayResult::Copy(..)
+                | OverlayResult::ColorCopied { .. }
+                | OverlayResult::TextCopied { .. }
+        );
         match result {
             OverlayResult::Cancelled => {}
             OverlayResult::Record(selection) => {
@@ -6249,14 +6307,13 @@ impl App {
                 self.pin_capture(region, drawing, source, skip_hidden_scan);
             }
             OverlayResult::ColorCopied { colour, at } => {
-                self.copy_colour(colour, at);
+                self.copy_value(colour.value(), at, ToastSays::ColourCopied(colour));
             }
             OverlayResult::TextCopied { text, at } => {
-                self.copy_extracted_text(&text, at);
+                self.copy_value(text, at, ToastSays::TextCopied);
             }
         }
-        // The result delivered (a colour or text on the clipboard, a pin shown): the fade
-        // gives the foreground back now, never ahead of the clipboard.
+        // A result without a clipboard reply (for example a pin) is delivered now.
         if delivered_now && let Some(o) = &mut self.overlay {
             o.hand_back_now();
         }
@@ -6464,43 +6521,34 @@ impl App {
         self.settings_write_gen.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// The colour picker's `colour` was copied, from its bar or by a click, at `at`: its
-    /// value goes to the clipboard as text and, when `copied_toast` is on, the toast says
-    /// "Colour copied" (`ColorPicker/ConfirmationMessage`) on that monitor, with the
-    /// colour's swatch and value. No sound and no corner card: no screenshot was taken.
-    fn copy_colour(&mut self, colour: snip_render::ToastColour, at: Rect) {
-        let text = colour.value();
-        match snip_output::clipboard::copy_text(&text) {
-            Ok(()) => {
-                info!("colour picker: the value is on the clipboard");
-                if toast_wanted(CopyEnd::Copied, &self.settings.screenshots) {
-                    self.waiting.toast = Some((at, ToastSays::ColourCopied(colour)));
+    /// A colour's value or the extractor's text goes to the clipboard. The
+    /// answer wakes Core as for a picture. No sound, card, save or text in logs.
+    fn copy_value(&self, text: String, at: Rect, says: ToastSays) {
+        let notice = TextNotice {
+            capture: self.captures_started,
+            at,
+            success: self.settings.screenshots.copied_toast.then_some(says),
+        };
+        let mb = self.mailbox.clone();
+        snip_output::clipboard::copy_text_then(text, move |result| {
+            match (says, result) {
+                (ToastSays::ColourCopied(_), Ok(())) => {
+                    info!("colour picker: the value is on the clipboard")
                 }
-            }
-            Err(e) => {
-                warn!("colour picker: cannot copy the value: {e}");
-                self.waiting.toast = Some((at, copy_failed_toast()));
-            }
-        }
-    }
-
-    /// The Text extractor's `text`: it goes to the clipboard as text and, when
-    /// `copied_toast` is on, the toast says "Text copied" on the monitor of `at`, the
-    /// extractor's bar. No sound, no corner card and no auto-save: no screenshot was taken.
-    /// The text is never logged.
-    fn copy_extracted_text(&mut self, text: &str, at: Rect) {
-        match snip_output::clipboard::copy_text(text) {
-            Ok(()) => {
-                info!("text extractor: the text is on the clipboard");
-                if toast_wanted(CopyEnd::Copied, &self.settings.screenshots) {
-                    self.waiting.toast = Some((at, ToastSays::TextCopied));
+                (ToastSays::ColourCopied(_), Err(e)) => {
+                    warn!("colour picker: cannot copy the value: {e}")
                 }
+                (_, Ok(())) => info!("text extractor: the text is on the clipboard"),
+                (_, Err(e)) => warn!("text extractor: cannot copy the text: {e}"),
             }
-            Err(e) => {
-                warn!("text extractor: cannot copy the text: {e}");
-                self.waiting.toast = Some((at, copy_failed_toast()));
-            }
-        }
+            mb.send(Event::Call(Box::new(move |app: &mut App| {
+                if notice.finish(app.captures_started, result.is_ok(), &mut app.waiting)
+                    && let Some(o) = &mut app.overlay
+                {
+                    o.hand_back_now();
+                }
+            })));
+        });
     }
 
     /// Starts delivery of `region` from the frozen screen. The overlay may already have
@@ -9595,13 +9643,13 @@ fn freeze_now(
     overlay: &mut Overlay,
     freeze: &mut FreezeFn,
     mut warm: Option<WarmDuplication>,
-    defer_clean: bool,
+    options: FreezeOptions,
 ) -> Result<Frozen, CaptureError> {
     let mut result = Err(CaptureError::NoDisplay);
     for _ in 0..2 {
         let layout = snip_win::monitors()?;
         let device = overlay.device()?;
-        result = freeze(&device, &layout, warm.take(), defer_clean);
+        result = freeze(&device, &layout, warm.take(), options);
         if !matches!(result, Err(CaptureError::NoDisplay)) {
             break;
         }
@@ -12303,6 +12351,32 @@ mod tests {
     }
 
     #[test]
+    fn only_a_session_that_can_take_a_screenshot_freezes_the_pointer() {
+        let off = Screenshots::default();
+        let mut on = Screenshots {
+            pointer: true,
+            ..Screenshots::default()
+        };
+        for start in [
+            Start::FullScreenNow,
+            Start::Overlay(None),
+            Start::Overlay(Some(ModeName::Rectangle)),
+            Start::Overlay(Some(ModeName::Window)),
+            Start::Overlay(Some(ModeName::FullScreen)),
+            Start::Overlay(Some(ModeName::Freeform)),
+            Start::Record(None),
+        ] {
+            assert!(!screenshot_pointer(start, &off));
+            assert!(screenshot_pointer(start, &on));
+        }
+        assert!(!screenshot_pointer(Start::TextExtractor, &on));
+        assert!(!screenshot_pointer(Start::ColorPicker, &on));
+        on.unified_overlay = true;
+        assert!(!screenshot_pointer(Start::Record(None), &on));
+        assert!(screenshot_pointer(Start::Overlay(None), &on));
+    }
+
+    #[test]
     fn overlay_keys_always_open_the_overlay() {
         let layout = two_monitors();
         for start in [
@@ -12428,6 +12502,54 @@ mod tests {
             None
         );
         assert_eq!(zone_game_window(None, Activation::Unfocused), None);
+    }
+
+    #[test]
+    fn a_cancelled_prefix_just_before_the_idle_timer_restarts_the_delay_on_release() {
+        use idle_trim::Timer;
+        let mut trim = IdleTrim::default();
+        let mut paint = PrefixWarm::default();
+        let mut prefix = Warm::default();
+        let at = Instant::now();
+        paint.on_turn(true, || at);
+        paint.on_turn(false, || at);
+        assert_eq!(trim.on_turn(false), Timer::Set);
+        // Hold the prefix across the original deadline. A completed trim would
+        // reset the paint cooldown, so it must not have fired yet here.
+        let next = at + idle_trim::DELAY - Duration::from_secs(1);
+        assert!(!paint.on_prefix(next), "the previous paint is still warm");
+        assert!(prefix.on_held(true, next, || Some(Some(()))));
+        assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Kill);
+        assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Keep);
+        let released = next + Duration::from_millis(1500);
+        assert!(prefix.drop_all(released).is_some());
+        assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Set);
+        assert!(trim.on_timer(false));
+        assert_eq!(trim.on_turn(false), Timer::Keep);
+    }
+
+    #[test]
+    fn a_pending_trim_waits_for_real_prefix_sessions_but_not_for_a_keyboard_boost() {
+        use idle_trim::Timer;
+        for sessions in [Some(()), None] {
+            let mut trim = IdleTrim::default();
+            let mut prefix = Warm::default();
+            let now = Instant::now();
+            assert_eq!(trim.on_turn(false), Timer::Set);
+            assert!(prefix.on_held(true, now, || Some(sessions)));
+            assert_eq!(
+                trim.on_timer(graphics_in_use(false, &prefix)),
+                sessions.is_none()
+            );
+            assert!(prefix.on_tick(now + warm::LIFE).is_some());
+            let next = if sessions.is_some() {
+                Timer::Set
+            } else {
+                Timer::Keep
+            };
+            assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), next);
+            assert!(graphics_in_use(true, &prefix));
+        }
     }
 
     #[test]
@@ -13705,6 +13827,36 @@ mod tests {
         // A picture arriving after the clipboard block leaves its answer as it is.
         assert_eq!(failed.read(7), failed);
         assert_eq!(copying.read(7), Stage::Copying(7));
+    }
+
+    #[test]
+    fn text_copy_toasts_and_hands_back_only_for_its_own_capture() {
+        let mut waiting = Waiting::default();
+        let at = Rect {
+            left: 10,
+            top: 20,
+            right: 12,
+            bottom: 22,
+        };
+        let text = TextNotice {
+            capture: 5,
+            at,
+            success: Some(ToastSays::TextCopied),
+        };
+        let quiet = TextNotice {
+            success: None,
+            ..text
+        };
+        assert!(quiet.finish(5, true, &mut waiting));
+        assert!(waiting.toast.is_none());
+        assert!(quiet.finish(5, false, &mut waiting));
+        assert_eq!(waiting.toast, Some((at, copy_failed_toast())));
+        assert!(!text.finish(6, true, &mut waiting));
+        assert_eq!(waiting.toast, Some((at, copy_failed_toast())));
+        assert!(text.finish(5, true, &mut waiting));
+        assert_eq!(waiting.toast, Some((at, ToastSays::TextCopied)));
+        assert!(!text.finish(6, false, &mut waiting));
+        assert_eq!(waiting.toast, Some((at, ToastSays::TextCopied)));
     }
 
     #[test]

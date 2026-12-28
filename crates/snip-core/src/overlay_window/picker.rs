@@ -58,6 +58,7 @@ impl State {
                 None
             };
             s.markup.close_flyout();
+            s.copying_text = None;
             s.magnetic.end_drag();
             let mut capture_bar = s.bar.clone();
             release_looks(&mut capture_bar);
@@ -194,6 +195,7 @@ impl State {
             let animations = s.animations;
             self.picker_format = picker.format;
             s.bar = picker.capture_bar;
+            s.copying_text = None;
             s.copied.clear();
             s.focus = None;
             s.tip = Tip::default();
@@ -293,7 +295,6 @@ impl State {
         if pending {
             self.settle_clean();
         }
-        let now = Instant::now();
         let Some(s) = &mut self.session else { return };
         let by_key = s.picker_by_key();
         let Some((picker, frozen)) = s.picker_and_frozen() else {
@@ -321,18 +322,19 @@ impl State {
             }
             return;
         }
-        let copy = (self.picker_copy_on_click && colour[3] > 0).then(|| format.text(colour));
-        let copied = copy.is_some_and(|text| (self.copy_text)(&text));
-        if copied {
-            s.copied.copied(value, now);
-        } else if changed {
-            s.copied.clear();
-        }
         if changed {
+            s.copying_text = None;
+            s.copied.clear();
             self.picker_bar();
         }
-        if copied {
-            self.arm_extract_timer(now);
+        if self.picker_copy_on_click && colour[3] > 0 {
+            self.copy_in_place(
+                &format.text(colour),
+                super::scan::Confirmation::Colour {
+                    button: value,
+                    colour,
+                },
+            );
         }
         self.redraw();
     }

@@ -108,6 +108,17 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
                 false,
             ))
             .into_any_element(),
+        switch_card(
+            model,
+            "screenshots.pointer",
+            "Mouse pointer",
+            |s| s.screenshots.pointer,
+            |s, v| s.screenshots.pointer = v,
+            cx,
+        )
+        .icon(glyph::MOUSE)
+        .description("Shown in screenshots")
+        .into_any_element(),
         CardGroup::new()
             .row(
                 SettingsCard::new(

@@ -104,7 +104,8 @@ pub use copier::{
 };
 pub use cover_window::{COVER_STYLE, hidden_caption};
 pub use cursor::{
-    CursorState, cursor_state, extent_from, hotspot_share, pointer_extent, pointer_hotspot,
+    CursorFormat, CursorImage, CursorState, cursor_state, extent_from, hotspot_share,
+    pointer_extent, pointer_hotspot,
 };
 pub use dialog::{
     CANCEL_LABEL, CloseChoice, DISCARD_LABEL, SAVE_LABEL, UNSAVED_TEXT, UNSAVED_TITLE, ask_unsaved,

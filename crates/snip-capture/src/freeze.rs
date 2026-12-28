@@ -9,6 +9,8 @@
 //! thread ([`crate::clean`]) if allowed. [`freeze_quick_with_defer`] returns with that picture
 //! and the pointer-free one replaces it when it arrives ([`Frozen::take_clean`], [`Frozen::settle`]).
 
+mod pointer;
+
 use std::fmt;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
@@ -102,6 +104,8 @@ struct FrozenMonitor {
     duplication_pointer: Option<DuplicationPointer>,
     pointer_in_picture: bool,
     pointer_avoided: bool,
+    /// Only for a screenshot that includes a visible pointer on this monitor.
+    cursor: Option<Box<pointer::Layer>>,
     clean: Clean,
     /// How the pointer-free picture was used, once it was.
     clean_fit: Option<CleanFit>,
@@ -217,14 +221,27 @@ impl FrozenMonitor {
             Some(Ok((method, shot, parts))) => {
                 // Only the pointer's parts when they are known, so everything else stays as it
                 // was at the key; else the whole picture, as before.
-                let fit = self.fit_clean(gpu, &shot.texture, parts);
+                let fit = if let Some(cursor) = &mut self.cursor {
+                    // This monitor already showed Windows' pointer. Preserve those
+                    // exact pixels, even if the worker has a different whole frame.
+                    cursor.keep_clean(
+                        gpu,
+                        self.bounds,
+                        &mut self.texture,
+                        &shot.texture,
+                        self.hdr,
+                        parts,
+                    )
+                } else {
+                    self.fit_clean(gpu, &shot.texture, parts)
+                };
                 if let CleanFit::Kept(_) = fit {
                     // The first picture stays, pointer and all, rather than a wrong patch.
                     self.clean_fit = Some(fit);
                     self.clean = Clean::NotDelivered;
                     return true;
                 }
-                if matches!(fit, CleanFit::Whole(_)) {
+                if self.cursor.is_none() && matches!(fit, CleanFit::Whole(_)) {
                     self.texture = shot.texture;
                 }
                 self.clean_fit = Some(fit);
@@ -458,32 +475,36 @@ impl Frozen {
         self.monitors.iter().find(|f| f.id == m).map(|f| &f.texture)
     }
 
-    /// Each monitor's bounds and texture.
-    pub(crate) fn parts(&self) -> impl Iterator<Item = (Rect, &ID3D11Texture2D)> {
-        self.monitors.iter().map(|m| (m.bounds, &m.texture))
-    }
-
-    /// Queues the copy of `part` (inside `monitor`, in desktop coordinates) of `texture` into
-    /// a staging texture, BGRA8 rows. [`Frozen::flush`] sends it to the graphics card.
-    pub(crate) fn stage_part(
+    /// Stage the parts of `bounds` on each monitor. Text, colours and edge detection
+    /// use the original pixels even while the overlay shows the screenshot pointer.
+    pub(crate) fn stage_parts(
         &self,
-        texture: &ID3D11Texture2D,
-        monitor: Rect,
-        part: Rect,
-    ) -> Result<Option<Staged>, CaptureError> {
-        let offset = |v: i32, origin: i32| u32::try_from(v - origin).ok();
-        let area = (|| {
-            Some(D3D11_BOX {
-                left: offset(part.left, monitor.left)?,
-                top: offset(part.top, monitor.top)?,
-                front: 0,
-                right: offset(part.right, monitor.left)?,
-                bottom: offset(part.bottom, monitor.top)?,
-                back: 1,
-            })
-        })()
-        .ok_or(CaptureError::Unsupported)?;
-        self.gpu().stage(texture, &area, DXGI_FORMAT_B8G8R8A8_UNORM)
+        bounds: Rect,
+        clean: bool,
+    ) -> Result<Vec<(Rect, Staged)>, CaptureError> {
+        let gpu = self.gpu();
+        let mut parts = Vec::new();
+        for m in &self.monitors {
+            let Some(part) = m.bounds.intersect(&bounds) else {
+                continue;
+            };
+            let area = pointer::area(part, m.bounds);
+            let mut cursor = m.cursor.as_deref().filter(|c| clean && c.shown());
+            let source = if let Some(texture) = cursor.and_then(|c| c.whole_clean(m.bounds)) {
+                cursor = None;
+                texture
+            } else {
+                &m.texture
+            };
+            if let Some(staged) = gpu.stage(source, &area, DXGI_FORMAT_B8G8R8A8_UNORM)? {
+                if let Some(c) = cursor {
+                    c.clean_read(gpu.context, &staged.texture, part);
+                }
+                parts.push((part, staged));
+            }
+        }
+        self.flush();
+        Ok(parts)
     }
 
     /// Sends the queued work to the graphics card without waiting for it, so staged copies
@@ -502,7 +523,7 @@ impl Frozen {
     }
 }
 
-#[cfg(feature = "test-support")]
+#[cfg(any(test, feature = "test-support"))]
 impl Frozen {
     /// A frozen screen made of `pictures`, one per monitor of `layout` in its order, each the
     /// size of its monitor: for tests that must not capture the real screen. The textures are
@@ -545,6 +566,7 @@ impl Frozen {
                 duplication_pointer: None,
                 pointer_in_picture: false,
                 pointer_avoided: false,
+                cursor: None,
                 clean: Clean::NotNeeded,
                 clean_fit: None,
                 timing: FreezeTiming::default(),
@@ -694,7 +716,7 @@ pub fn freeze_with(
     layout: &Layout,
     methods: &[Method],
 ) -> Result<Frozen, CaptureError> {
-    let mut frozen = freeze_methods(device, layout, methods, CleanPolicy::Defer, None)?;
+    let mut frozen = freeze_methods(device, layout, methods, CleanPolicy::Defer, None, false)?;
     frozen.settle();
     Ok(frozen)
 }
@@ -722,12 +744,39 @@ pub fn freeze_quick_with_defer(
     warm: Option<WarmDuplication>,
     defer_clean: bool,
 ) -> Result<Frozen, CaptureError> {
-    let policy = if defer_clean {
+    freeze_quick(
+        device,
+        layout,
+        warm,
+        FreezeOptions {
+            defer_clean,
+            pointer: false,
+        },
+    )
+}
+
+/// Choices made at the instant a screenshot is taken.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FreezeOptions {
+    /// Allow a worker to obtain a pointer-free image. Off over a full-screen game.
+    pub defer_clean: bool,
+    /// Include the pointer in the screenshot and keep clean pixels for analysis.
+    pub pointer: bool,
+}
+
+/// [`freeze_quick_with_defer`] with the option to freeze the mouse pointer as well.
+pub fn freeze_quick(
+    device: &ID3D11Device,
+    layout: &Layout,
+    warm: Option<WarmDuplication>,
+    options: FreezeOptions,
+) -> Result<Frozen, CaptureError> {
+    let policy = if options.defer_clean {
         CleanPolicy::Defer
     } else {
         CleanPolicy::KeepImmediate
     };
-    freeze_methods(device, layout, &Method::ALL, policy, warm)
+    freeze_methods(device, layout, &Method::ALL, policy, warm, options.pointer)
 }
 
 /// How [`freeze_methods`] handles a captured picture that may hold the pointer.
@@ -778,6 +827,7 @@ fn freeze_methods(
     methods: &[Method],
     policy: CleanPolicy,
     warm: Option<WarmDuplication>,
+    include_pointer: bool,
 ) -> Result<Frozen, CaptureError> {
     // SAFETY: a plain getter on a valid device.
     let context = unsafe { device.GetImmediateContext() }
@@ -802,6 +852,11 @@ fn freeze_methods(
             .map(|(_, o)| o.clone())
     };
     let live = snip_win::cursor_state().filter(|c| c.drawn());
+    let mut cursor = if include_pointer {
+        live.and_then(pointer::Snapshot::copy)
+    } else {
+        None
+    };
     // The worker shares the immediate context, which only a protected device allows.
     let multithread_ok = policy == CleanPolicy::Defer && multithread_protected(device);
     // Graphics Capture run here, when the worker does not take it.
@@ -826,8 +881,9 @@ fn freeze_methods(
             None
         };
         let on_device_adapter = made_ahead.is_some() || output.is_some();
-        let drawn_here =
-            live.is_some_and(|c| m.bounds.contains(snip_geometry::Point { x: c.x, y: c.y }));
+        let drawn_here = live
+            .is_some_and(|c| m.bounds.contains(snip_geometry::Point { x: c.x, y: c.y }))
+            || cursor.as_ref().is_some_and(|c| c.overlaps(m.bounds));
         let mut first_error = None;
         let mut kept = None;
         let mut duplication_pointer = None;
@@ -842,7 +898,15 @@ fn freeze_methods(
                 Method::Duplication => {
                     if let Some(session) = made_ahead.take() {
                         let picture = pictures.take(screen.handle.0 as isize, m.bounds);
-                        match first_frame(&gpu, &session, &screen, m.bounds, &mut timing, picture) {
+                        match first_frame(
+                            &gpu,
+                            &session,
+                            &screen,
+                            m.bounds,
+                            &mut timing,
+                            picture,
+                            cursor.as_mut(),
+                        ) {
                             Ok(shot) => {
                                 timing.warm = true;
                                 Ok(shot)
@@ -857,14 +921,23 @@ fn freeze_methods(
                                     .take()
                                     .or_else(|| find_output(&mut outputs, screen.handle));
                                 match fallback {
-                                    Some(o) => duplicate(&gpu, &o, &screen, m.bounds, &mut timing),
+                                    Some(o) => duplicate(
+                                        &gpu,
+                                        &o,
+                                        &screen,
+                                        m.bounds,
+                                        &mut timing,
+                                        cursor.as_mut(),
+                                    ),
                                     None => Err(CaptureError::Unsupported),
                                 }
                             }
                         }
                     } else {
                         match output.as_ref() {
-                            Some(o) => duplicate(&gpu, o, &screen, m.bounds, &mut timing),
+                            Some(o) => {
+                                duplicate(&gpu, o, &screen, m.bounds, &mut timing, cursor.as_mut())
+                            }
                             None => Err(CaptureError::Unsupported),
                         }
                     }
@@ -954,6 +1027,7 @@ fn freeze_methods(
             duplication_pointer,
             pointer_in_picture,
             pointer_avoided,
+            cursor: None,
             clean,
             clean_fit: None,
             timing,
@@ -961,6 +1035,9 @@ fn freeze_methods(
     }
     // Sessions made ahead for monitors that did not use one end here.
     drop(warm);
+    if let Some(cursor) = cursor {
+        cursor.include(&gpu, &mut monitors);
+    }
     Ok(Frozen {
         layout: layout.clone(),
         device: device.clone(),
@@ -1241,12 +1318,15 @@ fn duplicate(
     screen: &Screen,
     bounds: Rect,
     timing: &mut FreezeTiming,
+    mut cursor: Option<&mut pointer::Snapshot>,
 ) -> Result<Shot, CaptureError> {
     let output: IDXGIOutput5 = output
         .cast()
         .map_err(|e| capture_error("IDXGIOutput5", &e))?;
-    match duplicate_once(gpu, &output, screen, bounds, timing) {
-        Err(CaptureError::AccessLost) => duplicate_once(gpu, &output, screen, bounds, timing),
+    match duplicate_once(gpu, &output, screen, bounds, timing, cursor.as_deref_mut()) {
+        Err(CaptureError::AccessLost) => {
+            duplicate_once(gpu, &output, screen, bounds, timing, cursor)
+        }
         other => other,
     }
 }
@@ -1257,6 +1337,7 @@ fn duplicate_once(
     screen: &Screen,
     bounds: Rect,
     timing: &mut FreezeTiming,
+    cursor: Option<&mut pointer::Snapshot>,
 ) -> Result<Shot, CaptureError> {
     let started = Instant::now();
     // SAFETY: the device is valid and on the output's adapter; the format list outlives the
@@ -1264,7 +1345,7 @@ fn duplicate_once(
     let session = unsafe { output.DuplicateOutput1(gpu.device, 0, &DUPLICATION_FORMATS) }
         .map_err(|e| capture_error("DuplicateOutput1", &e));
     add(&mut timing.session, started.elapsed());
-    first_frame(gpu, &session?, screen, bounds, timing, None)
+    first_frame(gpu, &session?, screen, bounds, timing, None, cursor)
 }
 
 /// The first frame of `session` with a desktop image, copied into a texture of our own
@@ -1276,6 +1357,7 @@ fn first_frame(
     bounds: Rect,
     timing: &mut FreezeTiming,
     mut picture: Option<ID3D11Texture2D>,
+    mut cursor: Option<&mut pointer::Snapshot>,
 ) -> Result<Shot, CaptureError> {
     let started = Instant::now();
     // SAFETY: a plain getter on a valid session.
@@ -1306,6 +1388,9 @@ fn first_frame(
             Ok(()) => {
                 let held = HeldFrame(session);
                 pointer.take_frame(&info);
+                if let Some(cursor) = cursor.as_deref_mut() {
+                    cursor.take_frame(session, &info, pointer, bounds);
+                }
                 if !has_desktop_image(&info) {
                     // Only the pointer changed. On a session this new the frame holds no
                     // desktop image yet (all zero: a black capture), so wait for one; past
@@ -1373,6 +1458,21 @@ pub(crate) struct WgcCache {
 }
 
 impl WgcCache {
+    pub(crate) fn keep_device(&mut self, current: &ID3D11Device) {
+        self.device.take_if(|(kept, _)| kept != current);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn probe_device(
+        &mut self,
+        bind: Option<&ID3D11Device>,
+    ) -> Result<Option<ID3D11Device>, CaptureError> {
+        if let Some(device) = bind {
+            self.device(device)?;
+        }
+        Ok(self.device.as_ref().map(|(d, _)| d.clone()))
+    }
+
     fn item(&mut self, screen: &Screen, bounds: Rect) -> Result<GraphicsCaptureItem, CaptureError> {
         let key = screen.handle.0 as isize;
         if let Some((_, _, item)) = self
@@ -1961,6 +2061,15 @@ pub fn trim_idle() {
 /// a recording) and reads none. Call on the renderer's thread.
 pub fn release_kept_staging() {
     crate::staging::release_now();
+}
+
+/// Release references to the previous graphics device on renderer recovery.
+/// The clean worker might never be needed again. Its cached device must go
+/// even if no more captures use Graphics Capture. Keep the monitor items.
+pub fn release_replaced_device(current: &ID3D11Device) {
+    release_kept_staging();
+    crate::hdr_gpu::trim_idle();
+    crate::clean::keep_device(current);
 }
 
 /// Lets go of the staging textures kept for the next read back from `device`, and so of the

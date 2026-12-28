@@ -179,6 +179,8 @@ pub struct Screenshots {
     pub quick_markup: bool,
     /// The selection mode the overlay opens in; the last one used. Default Rectangle.
     pub mode: ModeName,
+    /// Include the mouse pointer as it was when the screen froze. Default off.
+    pub pointer: bool,
     /// Save every screenshot to `folder` too, besides the clipboard. Default on, as
     /// Snipping Tool's "Automatically save original screenshots".
     pub auto_save: bool,
@@ -261,6 +263,7 @@ impl Default for Screenshots {
         Self {
             quick_markup: true,
             mode: ModeName::Rectangle,
+            pointer: false,
             auto_save: true,
             folder: String::new(),
             format: ImageFormat::Png,
@@ -1295,6 +1298,23 @@ mod tests {
         assert_eq!(keys.menu_keys().color_picker, ["Win", "Shift", "C"]);
         keys.take_picker_key = false;
         assert!(keys.menu_keys().color_picker.is_empty());
+    }
+
+    #[test]
+    fn screenshot_and_recording_pointers_are_independent() {
+        let old = parse("[screenshots]\nmode = \"window\"\n").unwrap();
+        assert!(!old.screenshots.pointer);
+        assert!(old.recording.pointer);
+
+        let on = parse("[screenshots]\npointer = true\n[recording]\npointer = false\n").unwrap();
+        assert!(on.screenshots.pointer);
+        assert!(!on.recording.pointer);
+        assert_eq!(parse(&to_toml(&on)).unwrap(), on);
+
+        let bad = read("[screenshots]\npointer = 1\n").unwrap();
+        assert_eq!(bad.wrong, ["screenshots.pointer"]);
+        assert!(!bad.settings.screenshots.pointer);
+        assert!(bad.keeping(&on).screenshots.pointer);
     }
 
     #[test]

@@ -284,11 +284,12 @@ impl Window {
     }
 
     /// Releases the zone line template's virtual surface memory when the overlay goes idle.
-    pub(super) fn line_release(&mut self) -> Result<(), WinError> {
+    pub(super) fn line_release(&mut self) -> Result<bool, WinError> {
         if let Some(p) = &mut self.line.pieces {
             p.release()?;
+            return Ok(true);
         }
-        Ok(())
+        Ok(false)
     }
 }
 

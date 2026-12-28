@@ -1,4 +1,4 @@
-//! `cargo xtask e2e [--debug] [--unfocused] [--only zones] [--dir <folder>] [--build-only]`: builds `facet.exe`,
+//! `cargo xtask e2e [--debug] [--unfocused] [--only zones|pointer] [--dir <folder>] [--build-only]`: builds `facet.exe`,
 //! `facet-video.exe` (the recording helper, beside it), `facet-ui.exe` (the windows helper,
 //! beside it too), `pattern.exe` and the harness,
 //! optimised as `cargo xtask bench` and `cargo xtask smooth` build them (`--debug`: a debug
@@ -289,11 +289,10 @@ pub fn run_harness(
     }
 }
 
-const USAGE: &str =
-    "usage: cargo xtask e2e [--debug] [--unfocused] [--only zones] [--dir <folder>] [--build-only]";
+const USAGE: &str = "usage: cargo xtask e2e [--debug] [--unfocused] [--only zones|pointer] [--dir <folder>] [--build-only]";
 
 /// What the command line asks for: the scratch folder, whether to build optimised, and
-/// the arguments handed to the harness (`--unfocused`, `--only zones`).
+/// the arguments handed to the harness (`--unfocused`, `--only <group>`).
 fn parse(args: &[String]) -> Result<(PathBuf, bool, Vec<OsString>), String> {
     let (mut dir, mut release, mut extra) = (default_dir(""), true, Vec::new());
     let mut it = args.iter();
@@ -301,9 +300,12 @@ fn parse(args: &[String]) -> Result<(PathBuf, bool, Vec<OsString>), String> {
         match flag.as_str() {
             "--debug" => release = false,
             "--unfocused" => extra.push(OsString::from(flag)),
-            "--only" if it.next().map(String::as_str) == Some("zones") => {
-                extra.extend([OsString::from(flag), OsString::from("zones")]);
-            }
+            "--only" => match it.next().map(String::as_str) {
+                Some(group @ ("zones" | "pointer")) => {
+                    extra.extend([OsString::from(flag), OsString::from(group)]);
+                }
+                _ => return Err(USAGE.to_owned()),
+            },
             "--dir" => dir = PathBuf::from(it.next().ok_or(USAGE)?),
             _ => return Err(USAGE.to_owned()),
         }
@@ -311,7 +313,7 @@ fn parse(args: &[String]) -> Result<(PathBuf, bool, Vec<OsString>), String> {
     Ok((dir, release, extra))
 }
 
-/// `cargo xtask e2e [--debug] [--unfocused] [--only zones] [--dir <folder>]`.
+/// `cargo xtask e2e [--debug] [--unfocused] [--only zones|pointer] [--dir <folder>]`.
 pub fn e2e(cargo: &OsString, root: &Path, args: &[String]) -> Result<(), String> {
     // `--build-only`: build the programs and print their folder, for a run elsewhere (a
     // virtual machine or a hosted runner) where the harness is started by hand.
@@ -420,9 +422,10 @@ mod tests {
     }
 
     #[test]
-    fn zones_can_run_alone_with_or_without_focus() {
+    fn a_group_can_run_alone_with_or_without_focus() {
         for flags in [
             &["--only", "zones"][..],
+            &["--only", "pointer"],
             &["--unfocused", "--only", "zones"],
         ] {
             let (_, _, extra) = parse(&args(flags)).unwrap();
