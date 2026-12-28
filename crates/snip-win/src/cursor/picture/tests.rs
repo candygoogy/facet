@@ -110,15 +110,17 @@ fn state(cursor: &OwnedCursor) -> CursorState {
     }
 }
 
-// Two solid 32 px cursor frames in a RIFF ACON resource. No files, system scheme,
+// Solid 32 px cursor frames in a RIFF ACON resource. No files, system scheme,
 // animation timer or live cursor.
-fn animated() -> OwnedCursor {
+fn animated(repeat_first: bool) -> OwnedCursor {
     fn chunk(name: &[u8; 4], bytes: &[u8]) -> Vec<u8> {
         assert_eq!(bytes.len() % 2, 0);
         [name, &(bytes.len() as u32).to_le_bytes(), bytes].concat()
     }
     let mut frames = b"fram".to_vec();
-    for bgra in [[50u8, 67, 200, 255], [101, 200, 9, 255]] {
+    let first = [50u8, 67, 200, 255];
+    let steps = if repeat_first { 3 } else { 2 };
+    for &bgra in &[first, first, [101, 200, 9, 255]][3 - steps..] {
         let mut cur = vec![0, 0, 2, 0, 1, 0, 32, 32, 0, 0, 3, 0, 5, 0];
         for word in [
             40u32 + 32 * 32 * 4 + 128,
@@ -140,7 +142,7 @@ fn animated() -> OwnedCursor {
         cur.extend_from_slice(&[0; 128]);
         frames.extend(chunk(b"icon", &cur));
     }
-    let header: Vec<_> = [36u32, 2, 2, 0, 0, 0, 0, 6, 1]
+    let header: Vec<_> = [36u32, steps as u32, steps as u32, 0, 0, 0, 0, 6, 1]
         .into_iter()
         .flat_map(u32::to_le_bytes)
         .collect();
@@ -149,7 +151,7 @@ fn animated() -> OwnedCursor {
     body.extend(chunk(b"LIST", &frames));
     let resource = chunk(b"RIFF", &body);
     assert!(resource.as_ptr().cast::<u32>().is_aligned());
-    // SAFETY: the aligned resource and both of its complete frames are live for
+    // SAFETY: the aligned resource and all of its complete frames are live for
     // the call. With no LR_SHARED the resulting cursor belongs to us.
     let icon =
         unsafe { CreateIconFromResourceEx(&resource, false, 0x30000, 32, 32, LR_DEFAULTCOLOR) }
@@ -158,8 +160,17 @@ fn animated() -> OwnedCursor {
 }
 
 #[test]
+fn animated_pointer_can_pause_on_the_first_frame() {
+    let original = animated(true);
+    let first = reference(&original, 32, 0);
+    assert!(first == reference(&original, 32, 1));
+    assert!(first != reference(&original, 32, 2));
+    assert!(state(&original).copy_for_capture().unwrap().1);
+}
+
+#[test]
 fn animated_pointer_uses_the_current_frame_with_a_stable_fallback() {
-    let original = animated();
+    let original = animated(false);
     let first = reference(&original, 32, 0);
     let second = reference(&original, 32, 1);
     assert!(first != second);

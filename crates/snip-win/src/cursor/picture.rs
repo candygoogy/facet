@@ -109,17 +109,23 @@ impl CursorState {
     }
 
     /// Also tell the caller whether to look for an animation frame in Desktop
-    /// Duplication. CopyImage can flatten an animation, so compare two steps of
+    /// Duplication. CopyImage can flatten an animation, so compare up to three steps of
     /// the original while it is still available. Keep the copy on any failure.
     pub fn copy_for_capture(self) -> Option<(CursorImage, bool)> {
         let image = self.copy_image()?;
         let r = image.bounds;
         let cursor = HCURSOR(self.handle as *mut _);
         let mut first = vec![0x71; r.width() as usize * r.height() as usize * 4];
-        let mut second = first.clone();
-        let animated = CursorImage::draw_step(cursor, r, r, &mut first, 0)
-            && CursorImage::draw_step(cursor, r, r, &mut second, 1)
-            && first != second;
+        // An animation can hold its opening frame for two steps. Reuse the
+        // memory DC and draw every step against the same background.
+        let animated = Canvas::new(r).is_some_and(|mut dib| {
+            let mut next = first.clone();
+            dib.draw_step(cursor, r, &mut first, 0)
+                && (1..=2).any(|step| {
+                    next.fill(0x71);
+                    dib.draw_step(cursor, r, &mut next, step) && first != next
+                })
+        });
         Some((image, animated))
     }
 }
@@ -201,26 +207,26 @@ impl CursorImage {
     /// a colour cursor can blend with it. Returns false without altering the pixels
     /// when the part is invalid or Windows cannot draw the pointer.
     pub fn draw(&self, part: Rect, pixels: &mut [u8]) -> bool {
-        Self::draw_step(self.cursor.0, self.bounds, part, pixels, 0)
+        self.bounds.intersect(&part) == Some(part)
+            && Canvas::new(part)
+                .is_some_and(|mut dib| dib.draw_step(self.cursor.0, self.bounds, pixels, 0))
     }
+}
 
-    fn draw_step(cursor: HCURSOR, bounds: Rect, part: Rect, pixels: &mut [u8], step: u32) -> bool {
-        if bounds.intersect(&part) != Some(part)
-            || pixels.len() != part.width() as usize * part.height() as usize * 4
-        {
+impl Canvas {
+    fn draw_step(&mut self, cursor: HCURSOR, bounds: Rect, pixels: &mut [u8], step: u32) -> bool {
+        let part = self.part;
+        if pixels.len() != part.width() as usize * part.height() as usize * 4 {
             return false;
         }
-        let Some(dib) = Canvas::new(part) else {
-            return false;
-        };
         // SAFETY: the private 32-bit top-down DIB has exactly pixels.len() bytes.
-        // No GDI work has been issued to it yet. No slice into it spans a GDI call.
-        unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), dib.bits, pixels.len()) };
+        // Any previous step was flushed. No slice into it spans a GDI call.
+        unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), self.bits, pixels.len()) };
         // SAFETY: the live memory DC clips the full shape at its edges. USER32
         // validates the cursor handle, which its owner may already have released.
         let drawn = unsafe {
             DrawIconEx(
-                dib.dc,
+                self.dc,
                 bounds.left - part.left,
                 bounds.top - part.top,
                 HICON(cursor.0),
@@ -237,7 +243,7 @@ impl CursorImage {
             return false;
         }
         // SAFETY: the flushed DIB is still live and the same size as the slice.
-        unsafe { std::ptr::copy_nonoverlapping(dib.bits, pixels.as_mut_ptr(), pixels.len()) };
+        unsafe { std::ptr::copy_nonoverlapping(self.bits, pixels.as_mut_ptr(), pixels.len()) };
         // The unused high byte can be zero after a mask operation.
         for pixel in pixels.as_chunks_mut::<4>().0 {
             pixel[3] = 255;
@@ -248,6 +254,7 @@ impl CursorImage {
 
 /// A cursor-sized memory DC. Its bitmap is never selected into any other DC.
 struct Canvas {
+    part: Rect,
     dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
@@ -276,6 +283,7 @@ impl Canvas {
         // SAFETY: a new memory DC owned by this thread.
         let dc = unsafe { CreateCompatibleDC(None) };
         let mut canvas = Self {
+            part,
             dc,
             bitmap,
             old: HGDIOBJ::default(),
