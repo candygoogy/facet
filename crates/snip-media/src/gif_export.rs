@@ -47,7 +47,7 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
     MF_SOURCE_READERF_ERROR, MF2DBuffer_LockFlags_Read, MFCreateMediaType,
     MFCreateSourceReaderFromURL, MFMediaType_Video, MFSampleExtension_CleanPoint,
-    MFVideoFormat_NV12,
+    MFVideoFormat_H264, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::Win32::System::Variant::VT_I8;
@@ -55,11 +55,12 @@ use windows::core::{GUID, HSTRING, Interface};
 
 use crate::device::{GraphicsDevice, MediaError, dev_err};
 use crate::encoder::{MfRuntime, attributes, mf};
+use crate::keyframes::KeyFrames;
 use crate::remux::{reserve_temporary, temporary_path};
 use crate::timeline::{
     FALLBACK_FPS, GIF_DEFAULT_QUALITY, GIF_DEFAULT_WIDTH, GIF_MAX_SECONDS, GifQuality, Ticks,
     TrimRange, fps_from_ratio, frame_count, frame_duration, gif_delays, gif_frames, gif_size,
-    nearest_frame, time_of,
+    last_time_of, nearest_frame, time_of,
 };
 use crate::verify::picture_layout;
 
@@ -433,8 +434,7 @@ fn encode_on<W: Write + Send>(
         let decoded = if every <= 1 {
             decode(&mut video, &mut scaler, &picks, &delays, sending, progress)
         } else {
-            let last = picks.last().copied().unwrap_or(first);
-            stored_pictures(src, fps, time_of(first, fps), last, progress).and_then(|stored| {
+            estimate_pictures(src, &video, first, &picks, every, progress).and_then(|stored| {
                 let s = &stored;
                 sample(
                     &mut video,
@@ -551,10 +551,9 @@ fn decode(
     Ok((frames, sent))
 }
 
-/// For an estimate, `decode` without decoding every frame. The clip's pictures are listed
-/// first as the file stores them (`stored_pictures`: read, not decoded), which gives the
-/// GIF's frame count and, for GIF frames 0, `every`, 2 `every`, …, the picture each shows as
-/// `decode` finds it. Each of those is made from the key frame its picture is decoded from
+/// For an estimate, `decode` without decoding every frame. `estimate_pictures` gives the
+/// GIF's frame count and the key frames for GIF frames 0, `every`, 2 `every`, …
+/// Each of those is made from the key frame its picture is decoded from
 /// (a seek and one decode, as the trim strip's thumbnails are), and a key frame taken again
 /// is a repeat, as a picture shown by several GIF frames is in `decode`. Returns the GIF's
 /// frame count and how many were sent.
@@ -652,6 +651,78 @@ struct Stored {
     end: Ticks,
     /// Decoding can start at it.
     key: bool,
+}
+
+/// Only the last group of pictures needs durations. Before it, the estimate
+/// needs just the key frame at or before each sampled picture's last tick.
+fn indexed_prefix(
+    fps: u8,
+    duration: Ticks,
+    picks: &[u64],
+    every: usize,
+    previous: impl Fn(Ticks) -> Option<Ticks>,
+) -> Option<(Vec<Stored>, Ticks)> {
+    if picks.len() <= every {
+        return None;
+    }
+    // A source without a sync table can echo any time it is asked about.
+    let key_at = |at| previous(at).filter(|&key| key < at);
+    let tail = key_at(last_time_of(*picks.last()?, fps).min(duration - 1))?;
+    if tail <= time_of(picks[0], fps) {
+        return None;
+    }
+    let mut keys: Vec<Stored> = Vec::new();
+    for &pick in picks.iter().step_by(every) {
+        let at = last_time_of(pick, fps);
+        if at >= tail {
+            break;
+        }
+        let time = key_at(at)?;
+        if let Some(last) = keys.last() {
+            if time < last.time {
+                return None;
+            }
+            if time == last.time {
+                continue;
+            }
+        }
+        keys.push(Stored {
+            time,
+            end: time,
+            key: true,
+        });
+    }
+    Some((keys, tail))
+}
+
+/// Read the end of the last stored picture even when the container lasts
+/// longer (for example, because of sound). If seeking disagrees with the
+/// index, walk the original range as for a source without an index.
+fn estimate_pictures(
+    path: &Path,
+    video: &Video,
+    first: u64,
+    picks: &[u64],
+    every: usize,
+    progress: &dyn Fn(f32) -> bool,
+) -> Result<Vec<Stored>, MediaError> {
+    let fps = video.fps;
+    let last = picks.last().copied().unwrap_or(first);
+    if let Some(duration) = video.duration
+        && let Some(index) = video.key_frames()
+        && let Some((mut keys, start)) =
+            indexed_prefix(fps, duration, picks, every, |t| Some(index.around(t)?.0))
+    {
+        match stored_pictures(path, fps, start, last, progress) {
+            Ok(tail) if tail.first().is_some_and(|p| p.key && p.time == start) => {
+                keys.extend(tail);
+                return Ok(keys);
+            }
+            Err(MediaError::Cancelled) => return Err(MediaError::Cancelled),
+            _ => (),
+        }
+    }
+    stored_pictures(path, fps, time_of(first, fps), last, progress)
 }
 
 /// The pictures of the clip at `path` from the key frame at or before `from` up to the first
@@ -960,7 +1031,26 @@ pub fn strip_thumbnails(
         return Ok(Vec::new());
     }
     let _mf = MfRuntime::start()?;
-    let mut video = Video::open(path, device, false)?;
+    // As for a GIF estimate, a seek usually needs just the first picture.
+    // Avoid reading ahead before the next seek. A decoder can reject low
+    // latency at setup or on a later read, so retry on the regular reader.
+    let load = |low_latency| {
+        let video = Video::open(path, device, low_latency)?;
+        decode_strip(video, device, frames, height, cancelled)
+    };
+    match load(true) {
+        Err(e) if !matches!(e, MediaError::Cancelled) && !cancelled() => load(false),
+        result => result,
+    }
+}
+
+fn decode_strip(
+    mut video: Video,
+    device: &GraphicsDevice,
+    frames: &[u64],
+    height: u32,
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Vec<snip_geometry::Bitmap>, MediaError> {
     let h = height.max(1);
     let w = (u64::from(h) * u64::from(video.shown.w) / u64::from(video.shown.h.max(1)))
         .clamp(1, 4096) as u32;
@@ -1170,6 +1260,16 @@ impl Video {
                 duration,
             })
         }
+    }
+
+    fn key_frames(&self) -> Option<KeyFrames> {
+        // SAFETY: query the compressed type on the reader's selected stream.
+        let native = unsafe { self.reader.GetNativeMediaType(VIDEO, 0).ok()? };
+        // SAFETY: plain attribute query on a live type.
+        if unsafe { native.GetGUID(&MF_MT_SUBTYPE).ok()? } != MFVideoFormat_H264 {
+            return None;
+        }
+        KeyFrames::for_reader(&self.reader)
     }
 
     /// Moves to the key frame at or before `t`. On failure decoding goes on from the start
@@ -1618,6 +1718,36 @@ fn gpu_surface(s: &IMFSample) -> Option<(ID3D11Texture2D, u32)> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_estimate_looks_up_late_keys_and_reads_the_last_group() {
+        let at = |n| time_of(n, 60);
+        let keys = [0, at(60) + 1, at(120), at(180) + 1];
+        let picks = [0, 15, 30, 45, 60, 90, 120, 150, 180, 230];
+        let (prefix, tail) = indexed_prefix(60, at(210), &picks, 2, |t| {
+            assert!(t < at(210));
+            keys.iter().copied().rev().find(|&k| k <= t)
+        })
+        .unwrap();
+        assert_eq!(tail, keys[3]);
+        assert!(prefix.iter().all(|p| p.key && p.end <= tail));
+        assert_eq!(prefix.iter().map(|p| p.time).collect::<Vec<_>>(), keys[..3]);
+    }
+
+    #[test]
+    fn an_unusable_gif_index_leaves_the_original_scan_in_place() {
+        fn unusable(key: impl Fn(Ticks) -> Option<Ticks>) -> bool {
+            indexed_prefix(60, time_of(240, 60), &[60, 90, 120, 150], 1, key).is_none()
+        }
+        assert!(unusable(Some));
+        assert!(unusable(|_| None));
+        assert!(unusable(|_| Some(time_of(60, 60))));
+        assert!(unusable(|t| match nearest_frame(t, 60) {
+            60 => Some(time_of(60, 60)),
+            90 => Some(0),
+            _ => Some(time_of(120, 60)),
+        }));
+    }
 
     #[test]
     fn occupied_gif_temporaries_survive_an_export() -> std::io::Result<()> {

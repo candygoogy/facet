@@ -33,6 +33,7 @@ use windows::core::{GUID, HSTRING, Interface};
 
 use crate::MediaError;
 use crate::encoder::{MfRuntime, attributes, loaded_hardware_encoder, mf, mf_write, video_type};
+use crate::keyframes::KeyFrames;
 use crate::mp4box::{Child, Reader, children, first, header_timescale};
 use crate::remux::reserve_media_path;
 use crate::timeline::{
@@ -476,7 +477,7 @@ fn try_stream_copy(
     progress: &dyn Fn(f32) -> bool,
 ) -> Result<bool, MediaError> {
     let url = HSTRING::from(src.as_os_str());
-    let reader = only_stream(&url, VIDEO)?;
+    let mut reader = only_stream(&url, VIDEO)?;
     let Some((native, fps, duration)) = stored_h264(&reader)? else {
         return Ok(false);
     };
@@ -494,7 +495,7 @@ fn try_stream_copy(
     // seek lands on the key frame at or before `t0`, and a key frame stored a little after
     // `t0` (uneven capture times), or one before frames left out (a still screen), is still
     // the one shown there.
-    seek(&reader, t0)?;
+    let sound = seek_for_copy(&url, &mut reader, t0, t1)?;
     let Some(mut shown) = read_stored(&reader)? else {
         return Ok(false);
     };
@@ -518,7 +519,7 @@ fn try_stream_copy(
         return Ok(false);
     }
 
-    let mut audio = AudioIn::open(&url, t0)?;
+    let mut audio = sound.open()?;
     let mut writer = Writer::open_passthrough(out, &native, audio.as_ref())?;
     // The first sample is shown at zero but may have started before the cut.
     let mut cur = Some((0i64, first_time, first_sample));
@@ -1295,6 +1296,63 @@ impl VideoIn {
     }
 }
 
+/// A separate sound reader is opened only once the video can be copied.
+enum CutAudio<'a> {
+    Shared(AudioIn),
+    Separate(&'a HSTRING, Ticks),
+}
+
+impl CutAudio<'_> {
+    fn open(self) -> Result<Option<AudioIn>, MediaError> {
+        match self {
+            Self::Shared(audio) => Ok(Some(audio)),
+            Self::Separate(url, t0) => AudioIn::open(url, t0),
+        }
+    }
+}
+
+/// Seeking both streams to the sound's lead-in can add a group of pictures
+/// before the cut. For a still screen this can be minutes of sound. Keep
+/// independent seeks for short ranges and long or unknown key frame intervals.
+fn share_position(
+    t0: Ticks,
+    t1: Ticks,
+    keys: impl FnOnce(Ticks) -> Option<(Ticks, Option<Ticks>)>,
+) -> bool {
+    const LIMIT: Ticks = 2 * TICKS_PER_SECOND;
+    t0 == 0
+        || (t1 - t0 >= LIMIT
+            && matches!(keys((t0 - AUDIO_LEAD).max(0)), Some((prev, Some(next))) if next - prev <= LIMIT))
+}
+
+/// Read interleaved H.264 and AAC from one file position. The copy loop
+/// already advances the sound to the end of each picture.
+fn seek_for_copy<'a>(
+    url: &'a HSTRING,
+    reader: &mut IMFSourceReader,
+    t0: Ticks,
+    t1: Ticks,
+) -> Result<CutAudio<'a>, MediaError> {
+    if share_position(t0, t1, |t| KeyFrames::for_reader(reader)?.around(t)) {
+        // SAFETY: local reader, before its first read. Both handles stay on this thread.
+        unsafe {
+            if let Ok(native) = reader.GetNativeMediaType(AUDIO, 0)
+                && native.GetGUID(&MF_MT_SUBTYPE).ok() == Some(MFAudioFormat_AAC)
+            {
+                if reader.SetStreamSelection(AUDIO, true).is_ok()
+                    && let Ok(Some(audio)) = AudioIn::on_reader(reader.clone(), &native, t0)
+                {
+                    return Ok(CutAudio::Shared(audio));
+                }
+                // Selection, conversion or seek failed. Start again with video alone.
+                *reader = only_stream(url, VIDEO)?;
+            }
+        }
+    }
+    seek(reader, t0)?;
+    Ok(CutAudio::Separate(url, t0))
+}
+
 /// The source's sound, decoded to 16-bit PCM, from a little before the cut.
 struct AudioIn {
     reader: IMFSourceReader,
@@ -1314,11 +1372,20 @@ impl AudioIn {
         let Ok(reader) = only_stream(url, AUDIO) else {
             return Ok(None);
         };
+        // SAFETY: plain query on the reader just opened.
+        let Ok(native) = (unsafe { reader.GetNativeMediaType(AUDIO, 0) }) else {
+            return Ok(None);
+        };
+        Self::on_reader(reader, &native, t0)
+    }
+
+    fn on_reader(
+        reader: IMFSourceReader,
+        native: &IMFMediaType,
+        t0: Ticks,
+    ) -> Result<Option<AudioIn>, MediaError> {
         // SAFETY: plain Media Foundation calls on objects this function owns.
         unsafe {
-            let Ok(native) = reader.GetNativeMediaType(AUDIO, 0) else {
-                return Ok(None);
-            };
             let aac_bytes = native
                 .GetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND)
                 .ok()
@@ -1791,6 +1858,24 @@ mod tests {
         let mut file = mp4_box(b"ftyp", b"isom\0\0\0\0");
         file.extend_from_slice(&mp4_box(b"moov", &moov_body));
         file
+    }
+
+    #[test]
+    fn a_shared_seek_keeps_the_sound_lead_and_bounds_the_video_rewind() {
+        let s = TICKS_PER_SECOND;
+        assert!(share_position(0, s, |_| unreachable!()));
+        assert!(!share_position(s, 3 * s - 1, |_| unreachable!()));
+        assert!(share_position(60 * s, 78 * s, |at| {
+            assert_eq!(at, 60 * s - AUDIO_LEAD);
+            Some((58 * s, Some(60 * s)))
+        }));
+        assert!(!share_position(60 * s, 78 * s, |_| Some((0, Some(60 * s)))));
+        assert!(!share_position(61 * s, 79 * s, |_| Some((
+            60 * s,
+            Some(90 * s)
+        ))));
+        assert!(!share_position(60 * s, 78 * s, |_| Some((59 * s, None))));
+        assert!(!share_position(60 * s, 78 * s, |_| None));
     }
 
     #[test]
