@@ -1553,7 +1553,7 @@ fn the_pin_to_screen_switch_writes_pins_and_hides_the_pin_key(cx: &mut TestAppCo
     let core = FakeCore::start();
     let (_dir, path) = scratch("pins", None);
     let (view, cx) = open(cx, &core, &path, Some(Page::Shortcuts));
-    cx.simulate_resize(size(px(1000.0), px(1400.0)));
+    cx.simulate_resize(size(px(1000.0), px(1500.0)));
     draw(cx);
     let row = leak(setting_selector("shortcuts.pin_clipboard.keys"));
     assert!(cx.debug_bounds(row).is_some(), "Pin from clipboard's row");
