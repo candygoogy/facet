@@ -1553,7 +1553,7 @@ impl State {
                     self.refresh_zone();
                 }
             }
-            MagneticPixels::Idle => {}
+            MagneticPixels::Idle | MagneticPixels::Waiting(_) => {}
         }
     }
 

@@ -1633,6 +1633,8 @@ enum MagneticPixels {
     /// Neither a snap nor a window lacking native parts has needed the pixels.
     #[default]
     Idle,
+    /// An edge or panel needs this grid once the monitor pictures settle.
+    Waiting(Rect),
     /// GPU read-back in flight, started lazily on the first hover/drag.
     Reading(LumaReadback),
     /// 1-byte/px luma grid ready in CPU memory, anchored at `MagneticState::origin`.
@@ -1802,7 +1804,14 @@ impl MagneticState {
     }
 
     fn start_pixels(&mut self, frozen: &Frozen, bounds: Rect) {
-        if !matches!(self.pixels, MagneticPixels::Idle) || frozen.clean_pending_in(bounds) {
+        if !matches!(
+            self.pixels,
+            MagneticPixels::Idle | MagneticPixels::Waiting(_)
+        ) {
+            return;
+        }
+        if frozen.clean_pending_in(bounds) {
+            self.pixels = MagneticPixels::Waiting(bounds);
             return;
         }
         self.origin = Point {
@@ -1839,8 +1848,8 @@ impl MagneticState {
                     self.spare_luma = grid.luma;
                 }
             }
-            MagneticPixels::Idle => {}
-            MagneticPixels::Failed => self.pixels = MagneticPixels::Failed,
+            // A partial reply can leave the grid waiting for another monitor.
+            other => self.pixels = other,
         }
     }
 
@@ -1865,7 +1874,10 @@ impl MagneticState {
     fn ready_luma(&self) -> Option<&LumaGrid> {
         match &self.pixels {
             MagneticPixels::Ready(g) => Some(g),
-            MagneticPixels::Idle | MagneticPixels::Reading(_) | MagneticPixels::Failed => None,
+            MagneticPixels::Idle
+            | MagneticPixels::Waiting(_)
+            | MagneticPixels::Reading(_)
+            | MagneticPixels::Failed => None,
         }
     }
 
@@ -5949,7 +5961,16 @@ impl State {
         let settled = if wait {
             frozen.settle()
         } else {
-            frozen.take_clean()
+            // An idle watch tick may pick up a reply, but only a blocked read
+            // can give up on an empty slot.
+            let needed = if let MagneticPixels::Waiting(bounds) = s.magnetic.pixels {
+                Some(bounds)
+            } else if matches!(s.scan.reading, Some(scan::ScanRead::Pending(_))) {
+                s.scan.region.as_ref().map(region_bounds)
+            } else {
+                None
+            };
+            frozen.take_clean_for(needed)
         };
         if settled.is_empty() {
             return;
