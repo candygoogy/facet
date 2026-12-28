@@ -17,16 +17,19 @@ use windows::Win32::Graphics::Dxgi::{
 pub(super) struct Snapshot {
     at: Point,
     image: CursorImage,
+    animated: bool,
 }
 
 impl Snapshot {
     pub(super) fn copy(live: CursorState) -> Option<Self> {
+        let (image, animated) = live.copy_for_capture()?;
         Some(Self {
             at: Point {
                 x: live.x,
                 y: live.y,
             },
-            image: live.copy_image()?,
+            image,
+            animated,
         })
     }
 
@@ -34,8 +37,8 @@ impl Snapshot {
         self.image.bounds().intersect(&monitor).is_some()
     }
 
-    /// The frame can carry the actual animation step or a scaled accessibility
-    /// shape. Ask while the frame is held, including on a pointer-only update.
+    /// Only animations need a frame from the driver. A newer shape can have
+    /// exactly the same position as the one that was current at the freeze.
     pub(super) fn take_frame(
         &mut self,
         session: &IDXGIOutputDuplication,
@@ -44,7 +47,7 @@ impl Snapshot {
         monitor: Rect,
     ) {
         let n = info.PointerShapeBufferSize;
-        if n == 0 || n > 4 * 1024 * 1024 || !monitor.contains(self.at) {
+        if !self.animated || n == 0 || n > 4 * 1024 * 1024 || !monitor.contains(self.at) {
             return;
         }
         let Some(origin) = duplication_place(Some(pointer), monitor) else {
@@ -86,7 +89,8 @@ impl Snapshot {
             right: origin.x.saturating_add_unsigned(shape.Width),
             bottom: origin.y.saturating_add_unsigned(height),
         };
-        if bounds.contains(self.at)
+        if self.animated
+            && bounds.contains(self.at)
             && (bounds == self.image.bounds()
                 || (origin.x.checked_add(shape.HotSpot.x) == Some(self.at.x)
                     && origin.y.checked_add(shape.HotSpot.y) == Some(self.at.y)))

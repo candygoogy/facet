@@ -163,7 +163,8 @@ fn animated_pointer_uses_the_current_frame_with_a_stable_fallback() {
     let first = reference(&original, 32, 0);
     let second = reference(&original, 32, 1);
     assert!(first != second);
-    let fallback = state(&original).copy_image().unwrap();
+    let (fallback, animated) = state(&original).copy_for_capture().unwrap();
+    assert!(animated);
     // CopyImage on its own can return a static cursor even for an animated handle.
     // Desktop Duplication supplies the pixels of the currently displayed step.
     let current = [101, 200, 9, 255].repeat(32 * 32);
@@ -230,7 +231,8 @@ fn copied_pointer_matches_windows_after_its_owner_destroys_it() {
         for kind in [Kind::Arrow, Kind::Invert, Kind::Alpha, Kind::Masked] {
             let (live, format, pitch, data) = pointer(kind, n);
             let want = reference(&live, n, 0);
-            let image = state(&live).copy_image().unwrap();
+            let (image, animated) = state(&live).copy_for_capture().unwrap();
+            assert!(!animated, "{kind:?} at {n}px");
             drop(live);
             let r = image.bounds();
             let frame = CursorImage::from_frame(r, format, pitch, &data).unwrap();

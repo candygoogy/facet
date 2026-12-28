@@ -98,6 +98,21 @@ impl CursorState {
         };
         Some(CursorImage { cursor, bounds })
     }
+
+    /// Also tell the caller whether to look for an animation frame in Desktop
+    /// Duplication. CopyImage can flatten an animation, so compare two steps of
+    /// the original while it is still available. Keep the copy on any failure.
+    pub fn copy_for_capture(self) -> Option<(CursorImage, bool)> {
+        let image = self.copy_image()?;
+        let r = image.bounds;
+        let cursor = HCURSOR(self.handle as *mut _);
+        let mut first = vec![0x71; r.width() as usize * r.height() as usize * 4];
+        let mut second = first.clone();
+        let animated = CursorImage::draw_step(cursor, r, r, &mut first, 0)
+            && CursorImage::draw_step(cursor, r, r, &mut second, 1)
+            && first != second;
+        Some((image, animated))
+    }
 }
 
 impl CursorImage {
@@ -177,7 +192,11 @@ impl CursorImage {
     /// a colour cursor can blend with it. Returns false without altering the pixels
     /// when the part is invalid or Windows cannot draw the pointer.
     pub fn draw(&self, part: Rect, pixels: &mut [u8]) -> bool {
-        if self.bounds.intersect(&part) != Some(part)
+        Self::draw_step(self.cursor.0, self.bounds, part, pixels, 0)
+    }
+
+    fn draw_step(cursor: HCURSOR, bounds: Rect, part: Rect, pixels: &mut [u8], step: u32) -> bool {
+        if bounds.intersect(&part) != Some(part)
             || pixels.len() != part.width() as usize * part.height() as usize * 4
         {
             return false;
@@ -188,17 +207,17 @@ impl CursorImage {
         // SAFETY: the private 32-bit top-down DIB has exactly pixels.len() bytes.
         // No GDI work has been issued to it yet. No slice into it spans a GDI call.
         unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), dib.bits, pixels.len()) };
-        // SAFETY: both handles are live for the call. The memory DC clips the
-        // full-size shape at its edges, including negative origins.
+        // SAFETY: the live memory DC clips the full shape at its edges. USER32
+        // validates the cursor handle, which its owner may already have released.
         let drawn = unsafe {
             DrawIconEx(
                 dib.dc,
-                self.bounds.left - part.left,
-                self.bounds.top - part.top,
-                HICON(self.cursor.0.0),
-                self.bounds.width() as i32,
-                self.bounds.height() as i32,
-                0,
+                bounds.left - part.left,
+                bounds.top - part.top,
+                HICON(cursor.0),
+                bounds.width() as i32,
+                bounds.height() as i32,
+                step,
                 None,
                 DI_NORMAL,
             )

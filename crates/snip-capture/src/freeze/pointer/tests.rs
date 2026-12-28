@@ -87,6 +87,7 @@ fn cursor(bounds: Rect) -> Snapshot {
             y: bounds.top + 1,
         },
         image,
+        animated: false,
     }
 }
 
@@ -235,9 +236,29 @@ fn hdr_is_tone_mapped_before_the_pointer_inverts_it() {
 }
 
 #[test]
+fn a_later_static_shape_at_the_same_position_does_not_replace_the_frozen_copy() {
+    let mark = rect(8, 10, 24, 26);
+    let mut c = cursor(mark);
+    let mut want = picture(mark, None);
+    assert!(c.image.draw(mark, &mut want.bgra));
+    let shape = DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+        Type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32,
+        Width: 16,
+        Height: 16,
+        Pitch: 64,
+        HotSpot: POINT { x: 1, y: 1 },
+    };
+    c.take_shape(Point { x: 8, y: 10 }, &shape, &[255; 16 * 16 * 4]);
+    let mut shown = picture(mark, None);
+    assert!(c.image.draw(mark, &mut shown.bgra));
+    assert!(shown == want, "a later shape replaced the frozen pointer");
+}
+
+#[test]
 fn a_new_animation_step_replaces_the_fallback_but_a_later_move_does_not() {
     let mark = rect(8, 10, 24, 26);
     let mut c = cursor(mark);
+    c.animated = true;
     let shape = DXGI_OUTDUPL_POINTER_SHAPE_INFO {
         Type: DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32,
         Width: 16,
