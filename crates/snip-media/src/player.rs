@@ -1087,7 +1087,11 @@ impl Worker {
         };
         // Before its first frame the engine drops seeks too, but shows its first frame by
         // itself: only a seek after a frame ticked is woken for.
-        let dropped = self.ticks.picture.is_some() && seek_dropped(secs, now, seeking);
+        // A retry one tick back can be dropped while the next picture
+        // stays on screen. That gap is below seek_dropped's tolerance.
+        let dropped = self.ticks.picture.is_some_and(|frame| {
+            seek_dropped(secs, now, seeking) || (retried && frame > at && !seeking && now > secs)
+        });
         if dropped && steps < WAKE_STEPS {
             tracing::info!(
                 steps,
@@ -1306,7 +1310,14 @@ impl Worker {
                 match rule {
                     Settle::Land(f) => {
                         let p = fresh.map_or(time_of(f, self.fps), |t| t.1);
-                        self.landed(goal, at, started, f, p, last, true);
+                        // The engine can land a tick late, on the very first
+                        // tick of the next frame. Before stepping back a whole
+                        // second, retry this seek a tick earlier.
+                        if !retried && f > at && p - 1 == last_time_of(at, self.fps) {
+                            self.ask(goal, at, started, true, 0);
+                        } else {
+                            self.landed(goal, at, started, f, p, last, true);
+                        }
                     }
                     Settle::Provisional => {
                         tracing::debug!("player: no frame ticked yet after the seek to {at}");
