@@ -931,6 +931,14 @@ unsafe fn decode_frame(
                 }
                 return Ok(bitmap);
             }
+            // Quarter turns normally cost another full-size WIC cache.
+            // Overlap decoding and turning only on large pictures.
+            if u64::from(w) * u64::from(h) >= 3840 * 2160
+                && fits(h, w)
+                && let Some(bitmap) = read_sideways(&source, w, h, transform)
+            {
+                return Ok(bitmap);
+            }
             // Asking a lazy decoder for columns or rows in reverse can restart it
             // for every row. Upright pictures and horizontal flips read forwards.
             if transform != WICBitmapTransformFlipHorizontal {
@@ -956,6 +964,100 @@ unsafe fn decode_frame(
         }
 
         read_pixels(&source, fits)
+    }
+}
+
+/// Read sideways photos in order, while a worker turns the preceding rows.
+/// Keep both the decoder and all COM calls on the opening thread. If either
+/// side fails, discard the partial picture and use the usual WIC rotator.
+fn read_sideways(
+    source: &IWICBitmapSource,
+    w: u32,
+    h: u32,
+    transform: WICBitmapTransformOptions,
+) -> Option<Bitmap> {
+    use std::sync::mpsc::sync_channel;
+    use windows::Win32::Graphics::Imaging::WICRect;
+
+    let orientation = (5..=8).find(|n| exif_orientation_to_wic(*n) == transform)?;
+    let stride = w.checked_mul(4)?;
+    // Bound the two staging buffers even for panoramas.
+    let rows = (4 * 1024 * 1024 / stride as usize).clamp(1, 64);
+    let len = rows * stride as usize;
+    let (free, available) = sync_channel(2);
+    let (filled, incoming) = sync_channel::<Vec<u8>>(2);
+    for _ in 0..2 {
+        free.send(try_zeroed_vec(len)?).ok()?;
+    }
+    std::thread::scope(|scope| {
+        let turn = std::thread::Builder::new()
+            .name("snip-turn-picture".into())
+            .spawn_scoped(scope, move || {
+                let mut out = try_alloc_bitmap(h, w).ok()?;
+                let mut y = 0;
+                for data in incoming {
+                    let n = rows.min(h as usize - y);
+                    let strip = &data[..n * stride as usize];
+                    turn_rows(&mut out, strip, y, orientation);
+                    y += n;
+                    free.send(data).ok()?;
+                }
+                (y == h as usize).then_some(out)
+            })
+            .ok()?;
+        for y in (0..h as usize).step_by(rows) {
+            let Ok(mut data) = available.recv() else {
+                break;
+            };
+            let n = rows.min(h as usize - y);
+            let area = WICRect {
+                X: 0,
+                Y: y as i32,
+                Width: w as i32,
+                Height: n as i32,
+            };
+            // SAFETY: the source is the converted PBGRA frame on this COM
+            // thread. This strip is inside its checked size, with n full rows.
+            let read =
+                unsafe { source.CopyPixels(&area, stride, &mut data[..n * stride as usize]) };
+            if read.is_err() || filled.send(data).is_err() {
+                break;
+            }
+        }
+        // At most two buffers can be returned, so the worker can finish
+        // even after a failed read. An incomplete result never escapes.
+        drop(filled);
+        turn.join().ok()?
+    })
+}
+
+/// Each input row becomes one column. Write eight adjacent pixels at a
+/// time so neighbouring input rows and the output stay in cache together.
+fn turn_rows(out: &mut Bitmap, strip: &[u8], mut y: usize, orientation: u16) {
+    let width = out.size.w as usize;
+    let cols = out.size.h as usize;
+    let flip_x = matches!(orientation, 6 | 7);
+    let flip_y = matches!(orientation, 7 | 8);
+    let pixels = out.bgra.as_chunks_mut::<4>().0;
+    let mut groups = strip.as_chunks::<4>().0.chunks_exact(8 * cols);
+    for block in &mut groups {
+        let lines: [&[[u8; 4]]; 8] = std::array::from_fn(|i| &block[i * cols..(i + 1) * cols]);
+        let x = if flip_x { width - y - 8 } else { y };
+        for (dy, line) in pixels.chunks_exact_mut(width).enumerate() {
+            let col = if flip_y { cols - 1 - dy } else { dy };
+            let dst = &mut line[x..x + 8];
+            for i in 0..8 {
+                dst[i] = lines[if flip_x { 7 - i } else { i }][col];
+            }
+        }
+        y += 8;
+    }
+    for source in groups.remainder().chunks_exact(cols) {
+        let x = if flip_x { width - 1 - y } else { y };
+        for (dy, line) in pixels.chunks_exact_mut(width).enumerate() {
+            line[x] = source[if flip_y { cols - 1 - dy } else { dy }];
+        }
+        y += 1;
     }
 }
 
@@ -1427,6 +1529,63 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::test_runner::Config::with_cases(24))]
+
+        #[test]
+        fn sideways_strips_keep_every_pixel(
+            w in 1u32..93, h in 1u32..147, rows in 1usize..69
+        ) {
+            let mut original = Bitmap::new(Size { w, h });
+            for (i, p) in original.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                *p = (i as u32).to_le_bytes();
+            }
+            for orientation in 5..=8 {
+                let mut out = Bitmap::new(Size { w: h, h: w });
+                for (i, strip) in original.bgra.chunks(w as usize * 4 * rows).enumerate() {
+                    turn_rows(&mut out, strip, i * rows, orientation);
+                }
+                for y in 0..h {
+                    for x in 0..w {
+                        let (col, row) = match orientation {
+                            5 => (y, x),
+                            6 => (h - 1 - y, x),
+                            7 => (h - 1 - y, w - 1 - x),
+                            _ => (y, w - 1 - x),
+                        };
+                        proptest::prop_assert_eq!(out.pixel(col, row), original.pixel(x, y));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_sideways_png_keeps_its_last_partial_strip() {
+        let (w, h) = (3841, 2161);
+        let mut bytes = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut bytes, w, h);
+            encoder.set_color(png::ColorType::Grayscale);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_chunk(png::chunk::ChunkType(*b"eXIf"), &tiff_orientation_bytes(6))
+                .unwrap();
+            let mut pixels = vec![255; (w * h) as usize];
+            for y in [0, 7, 8, 63, 64, h - 2, h - 1] {
+                pixels[(y * w) as usize] = 18;
+                pixels[((y + 1) * w - 1) as usize] = 39;
+            }
+            writer.write_image_data(&pixels).unwrap();
+        }
+        let picture = open_picture_bytes(&bytes).unwrap();
+        assert_eq!(picture.size, Size { w: h, h: w });
+        for y in [0, 7, 8, 63, 64, h - 2, h - 1] {
+            assert_eq!(px_at(&picture, h - 1 - y, 0), [18, 18, 18, 255]);
+            assert_eq!(px_at(&picture, h - 1 - y, w - 1), [39, 39, 39, 255]);
         }
     }
 
