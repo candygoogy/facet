@@ -110,6 +110,34 @@ pub(super) fn lines(
     Some(ordered(found))
 }
 
+/// RTen runs the pointwise convolutions one image at a time. Feed
+/// two parts to the same worker pool and rejoin the small feature
+/// tensors before classification. Keep each line's padding unchanged.
+fn paired_features(
+    reader: &rten::Model,
+    input: &NdTensor<f32, 4>,
+    start: rten::NodeId,
+    cut: rten::NodeId,
+) -> Option<rten::Value> {
+    let n = input.size(0);
+    if n < 2 || std::thread::available_parallelism().ok()?.get() < 2 {
+        return None;
+    }
+    let (left, right) = input.view().split_at(0, n / 2);
+    let extract = |part: rten_tensor::NdTensorView<'_, f32, 4>| -> Option<Tensor<f32>> {
+        let [features] = reader.run_n(vec![(start, part.into())], [cut], None).ok()?;
+        features.try_into().ok()
+    };
+    let parts = std::thread::scope(|scope| {
+        let first = std::thread::Builder::new()
+            .spawn_scoped(scope, || extract(left))
+            .ok()?;
+        let second = extract(right);
+        Some([first.join().ok()??, second?])
+    })?;
+    Some(Tensor::concat(0, &parts).ok()?.into())
+}
+
 /// The pinned reader squeezes each step down to 120 features before
 /// scoring 18,710 classes. Finish the first run there so RTen can release
 /// its convolution buffers before it allocates the scores.
@@ -117,9 +145,12 @@ fn staged_scores(reader: &rten::Model, input: &NdTensor<f32, 4>) -> Option<Tenso
     let cut = reader.find_node("p2o.pd_op.squeeze.0.0")?;
     let &start = reader.input_ids().first()?;
     let &end = reader.output_ids().first()?;
-    let [features] = reader
-        .run_n(vec![(start, input.view().into())], [cut], None)
-        .ok()?;
+    let features = paired_features(reader, input, start, cut).or_else(|| {
+        let [features] = reader
+            .run_n(vec![(start, input.view().into())], [cut], None)
+            .ok()?;
+        Some(features)
+    })?;
     let [scores] = reader
         .run_n(vec![(cut, features.into())], [end], None)
         .ok()?;
@@ -451,23 +482,25 @@ mod tests {
     fn bundled_reader_gives_identical_scores_in_two_stages() {
         let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
         let reader = Engine::load(&folder).unwrap().reader;
-        let data: Vec<_> = (0..2 * 3 * HEIGHT * 160)
-            .map(|i| (i % 251) as f32 / 125. - 1.)
-            .collect();
-        let input = NdTensor::from_data([2, 3, HEIGHT, 160], data);
-        let staged = staged_scores(&reader, &input).unwrap();
-        let whole: Tensor<f32> = reader
-            .run_one(input.view().into(), None)
-            .unwrap()
-            .try_into()
-            .unwrap();
-        assert_eq!(staged.shape(), whole.shape());
-        assert!(
-            staged
-                .iter()
-                .zip(whole.iter())
-                .all(|(a, b)| a.to_bits() == b.to_bits())
-        );
+        for n in [1, 2, 3] {
+            let data: Vec<_> = (0..n * 3 * HEIGHT * 160)
+                .map(|i| (i % 251) as f32 / 125. - 1.)
+                .collect();
+            let input = NdTensor::from_data([n, 3, HEIGHT, 160], data);
+            let staged = staged_scores(&reader, &input).unwrap();
+            let whole: Tensor<f32> = reader
+                .run_one(input.view().into(), None)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(staged.shape(), whole.shape());
+            assert!(
+                staged
+                    .iter()
+                    .zip(whole.iter())
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            );
+        }
     }
 
     #[test]
