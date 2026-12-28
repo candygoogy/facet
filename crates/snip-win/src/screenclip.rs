@@ -194,12 +194,27 @@ pub fn enable(journal: &mut Journal, store: &mut dyn Store, exe: &str) -> Always
 /// empty. Windows' choice is not touched: if it still names snip, the result asks the user
 /// to choose Snipping Tool again.
 pub fn disable(journal: &mut Journal, store: &mut dyn Store) -> AlwaysStatus {
-    let mut first_error = None;
-    for e in entries("").iter().rev() {
-        if let Err(err) = journal.restore(store, e.id) {
-            first_error.get_or_insert(err);
+    let targets = entries("");
+    let first_error = if targets.iter().all(|e| {
+        journal
+            .recorded(e.id)
+            .is_none_or(|target| target == (e.key, e.value))
+    }) {
+        // The same seven Facet-owned values whose originals were saved together.
+        journal
+            .restore_together(store, targets.iter().rev().map(|e| e.id))
+            .err()
+    } else {
+        // An older installation can have recorded these ids for different keys.
+        // Keep restoring those exactly as recorded, one checkpoint per value.
+        let mut error = None;
+        for e in targets.iter().rev() {
+            if let Err(err) = journal.restore(store, e.id) {
+                error.get_or_insert(err);
+            }
         }
-    }
+        error
+    };
     for key in OWN_KEYS {
         store.remove_empty_key(key);
     }
@@ -464,27 +479,28 @@ mod tests {
         assert_eq!(std::fs::read(&file.0).unwrap(), before);
     }
 
+    // Keep only what would survive a crash: the file and the store at each write.
+    struct Snapshots<'a> {
+        file: &'a TempJournal,
+        store: FakeStore,
+        cuts: Vec<(Vec<u8>, FakeStore)>,
+    }
+    impl Store for Snapshots<'_> {
+        fn read(&self, key: &str, value: &str) -> Option<String> {
+            self.store.read(key, value)
+        }
+        fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
+            let bytes = std::fs::read(&self.file.0).unwrap();
+            if self.cuts.is_empty() {
+                self.cuts.push((bytes.clone(), self.store.clone()));
+            }
+            self.store.write(key, value, data);
+            self.cuts.push((bytes, self.store.clone()));
+        }
+    }
+
     #[test]
     fn every_interruption_of_registration_can_be_undone_from_disk() {
-        // Keep only what would survive a crash: the file and the store at each write.
-        struct Snapshots<'a> {
-            file: &'a TempJournal,
-            store: FakeStore,
-            cuts: Vec<(Vec<u8>, FakeStore)>,
-        }
-        impl Store for Snapshots<'_> {
-            fn read(&self, key: &str, value: &str) -> Option<String> {
-                self.store.read(key, value)
-            }
-            fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
-                let bytes = std::fs::read(&self.file.0).unwrap();
-                if self.cuts.is_empty() {
-                    self.cuts.push((bytes.clone(), self.store.clone()));
-                }
-                self.store.write(key, value, data);
-                self.cuts.push((bytes, self.store.clone()));
-            }
-        }
         let file = TempJournal::new("interrupt");
         let mut original = FakeStore::default();
         for e in entries(EXE).iter().step_by(2) {
@@ -515,6 +531,94 @@ mod tests {
             assert_eq!(store, original, "crash after {written} writes");
             assert!(file.open().pending().is_empty());
         }
+    }
+
+    #[test]
+    fn every_interruption_of_removal_keeps_the_complete_set_of_originals_until_verified() {
+        let file = TempJournal::new("interrupt-removal");
+        let mut store = FakeStore::default();
+        for e in entries(EXE).iter().step_by(2) {
+            store.write(e.key, e.value, Some(e.id));
+        }
+        choose(&mut store, 0, "Other");
+        let mut journal = file.open();
+        journal
+            .change(&mut store, "other", "unrelated", "value", Some("still set"))
+            .unwrap();
+        let original = store.clone();
+        assert!(!matches!(
+            enable(&mut journal, &mut store, EXE),
+            AlwaysStatus::Failed(_)
+        ));
+        let complete = std::fs::read(&file.0).unwrap();
+        let mut removal = Snapshots {
+            file: &file,
+            store,
+            cuts: Vec::new(),
+        };
+        assert!(!matches!(
+            disable(&mut journal, &mut removal),
+            AlwaysStatus::Failed(_)
+        ));
+        assert_eq!(removal.store, original);
+        assert_eq!(file.open().pending(), ["other"]);
+        assert_eq!(removal.cuts.len(), 1 + entries(EXE).len());
+        for (written, (bytes, mut store)) in removal.cuts.into_iter().enumerate() {
+            assert!(bytes == complete, "early checkpoint after {written} writes");
+            std::fs::write(&file.0, bytes).unwrap();
+            assert!(!matches!(
+                disable(&mut file.open(), &mut store),
+                AlwaysStatus::Failed(_)
+            ));
+            assert_eq!(store, original, "crash after {written} writes");
+            assert_eq!(file.open().pending(), ["other"]);
+        }
+    }
+
+    #[test]
+    fn removal_can_retry_a_failed_save_then_just_the_value_that_did_not_take() {
+        struct BusyCommand(FakeStore);
+        impl Store for BusyCommand {
+            fn read(&self, key: &str, value: &str) -> Option<String> {
+                self.0.read(key, value)
+            }
+            fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
+                if key != COMMAND {
+                    self.0.write(key, value, data);
+                }
+            }
+        }
+
+        let file = TempJournal::new("retry-removal");
+        let mut journal = file.open();
+        let mut store = FakeStore::default();
+        store.write(REGISTERED_APPS, "Facet", Some("prior"));
+        let original = store.clone();
+        assert!(!matches!(
+            enable(&mut journal, &mut store, EXE),
+            AlwaysStatus::Failed(_)
+        ));
+        let recorded = journal.pending();
+        let tmp = file.0.with_extension("toml.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let mut busy = BusyCommand(store);
+        assert!(matches!(
+            disable(&mut journal, &mut busy),
+            AlwaysStatus::Failed(_)
+        ));
+        assert_eq!(journal.pending(), recorded);
+        assert_eq!(file.open().pending(), recorded);
+
+        std::fs::remove_dir(tmp).unwrap();
+        assert!(matches!(
+            disable(&mut journal, &mut busy),
+            AlwaysStatus::Failed(_)
+        ));
+        assert_eq!(journal.pending(), ["screenclip-command"]);
+        assert_eq!(file.open().pending(), journal.pending());
+        assert_eq!(disable(&mut file.open(), &mut busy.0), AlwaysStatus::Off);
+        assert_eq!(busy.0, original);
+        assert!(file.open().pending().is_empty());
     }
 
     #[test]

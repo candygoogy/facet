@@ -552,24 +552,45 @@ impl Journal {
     /// goes too once it is empty. Nothing happens for an id that is not recorded. If the
     /// store does not take the old data, the id stays recorded.
     pub fn restore(&mut self, store: &mut dyn Store, id: &str) -> Result<(), WinError> {
-        let Some(i) = self.entries.iter().position(|e| e.id == id) else {
-            return Ok(());
-        };
-        let e = &self.entries[i];
-        store.write(&e.key, &e.value, e.old.as_deref());
-        if store.read(&e.key, &e.value) != e.old {
-            return Err(WinError::failed("journal: the old value did not take"));
+        self.restore_together(store, [id])
+    }
+
+    /// Put back a feature's own distinct values, in order. All originals
+    /// stay on disk until the last verification. A crash can replay earlier
+    /// writes, so never group an unrelated or shared setting with these.
+    pub(crate) fn restore_together<'a>(
+        &mut self,
+        store: &mut dyn Store,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<(), WinError> {
+        let mut first_error = None;
+        let mut restored = Vec::new();
+        for id in ids {
+            let Some(i) = self.entries.iter().position(|e| e.id == id) else {
+                continue;
+            };
+            let e = &self.entries[i];
+            store.write(&e.key, &e.value, e.old.as_deref());
+            if store.read(&e.key, &e.value) != e.old {
+                first_error.get_or_insert(WinError::failed("journal: the old value did not take"));
+                continue;
+            }
+            if e.new_key {
+                store.remove_empty_key(&e.key);
+            }
+            restored.push((i, self.entries.remove(i)));
         }
-        if e.new_key {
-            store.remove_empty_key(&e.key);
+        if !restored.is_empty()
+            && let Err(err) = self.save()
+        {
+            // The old file is still in force. Undo removals in reverse order
+            // so even an interleaved entry for another feature keeps its place.
+            for (i, entry) in restored.into_iter().rev() {
+                self.entries.insert(i, entry);
+            }
+            first_error.get_or_insert(err);
         }
-        let restored = self.entries.remove(i);
-        if let Err(err) = self.save() {
-            // Putting the old value back again later is harmless.
-            self.entries.insert(i, restored);
-            return Err(err);
-        }
-        Ok(())
+        first_error.map_or(Ok(()), Err)
     }
 
     /// Restores every recorded id. Goes on after a failure and returns the first one.
