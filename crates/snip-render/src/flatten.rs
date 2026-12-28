@@ -350,6 +350,33 @@ fn bounds_of(out: &Region) -> Rect {
     }
 }
 
+/// Copy the source while the graphics card finishes its painting. Read
+/// only the painted part back, without changing its transform or clip.
+fn read_marked(target: &Target, base: &Bitmap, bounds: Rect, area: Rect) -> Option<Bitmap> {
+    let patch = area.translate(-bounds.left, -bounds.top);
+    let mut read = target.start_read_rect(patch, None).ok()?;
+    let stride = bounds.width() as usize * 4;
+    let mut flat = Bitmap::new(bounds.size());
+    // SAFETY: this copies the borrowed source. The picture outlives all workers.
+    if !unsafe {
+        copy_rows_into(
+            BandRows::Picture(base, bounds),
+            &mut flat.bgra,
+            stride,
+            &|| false,
+        )
+    } {
+        return None;
+    }
+    let at = patch.top as usize * stride + patch.left as usize * 4;
+    let dst = flat.bgra.get_mut(at..)?;
+    let rows = read.map_rows(true).ok()??;
+    // SAFETY: all workers finish before the texture is unmapped below.
+    let copied = unsafe { copy_rows_into(BandRows::Mapped(rows), dst, stride, &|| false) };
+    read.unmap_rows();
+    copied.then_some(flat)
+}
+
 fn flatten_with(
     r: &Renderer,
     base: &Bitmap,
@@ -375,7 +402,23 @@ fn flatten_with(
             }
             None => None,
         };
-        paint(r, base.size, image, doc, origin, bounds)?
+        if !needs_bands(size)
+            && u64::from(size.w) * u64::from(size.h) >= 256 * 1024
+            && let Some(image) = image
+            && image.tiles.is_none()
+            && image.size() == base.size
+            && let Some(areas) = painted_areas(base, doc, origin, bounds, &[bounds])
+            && let [area] = areas.as_slice()
+            && !area.is_empty()
+        {
+            let target = paint_into(r, base.size, Some(image), doc, origin, bounds)?;
+            match read_marked(&target, base, bounds, *area) {
+                Some(flat) => flat,
+                None => target.read_back()?,
+            }
+        } else {
+            paint(r, base.size, image, doc, origin, bounds)?
+        }
     };
     cut_to(out, &mut flat);
     Ok(flat)
@@ -1054,6 +1097,74 @@ mod tests {
             }
         }
         b
+    }
+
+    #[test]
+    fn small_edits_on_a_translucent_crop_keep_the_whole_paintings_pixels() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 1000, h: 800 };
+        let mut base = varied(size);
+        for p in base.bgra.as_chunks_mut::<4>().0.iter_mut().step_by(7) {
+            for c in p {
+                *c /= 2;
+            }
+        }
+        let image = r.image(&base).unwrap();
+        let mut doc = Document::new(size);
+        doc.add(Object::Shape(snip_draw::Shape {
+            kind: snip_draw::ShapeKind::Arrow,
+            a: PointF { x: 57.5, y: 91.25 },
+            b: PointF {
+                x: 115.7,
+                y: 178.25,
+            },
+            outline: snip_draw::Color {
+                r: 17,
+                g: 94,
+                b: 13,
+                a: 175,
+            },
+            width: 9.5,
+            fill: None,
+            angle: 0.,
+        }));
+        let rect = RectF {
+            left: 87.25,
+            top: 142.5,
+            right: 201.5,
+            bottom: 189.75,
+        };
+        doc.add(Object::Blur(snip_draw::Blur {
+            rect,
+            look: snip_draw::BlurLook::Blur,
+            strength: 7,
+        }));
+        let crop = Rect {
+            left: 61,
+            top: 73,
+            right: 850,
+            bottom: 699,
+        };
+        let origin = Point::default();
+        let target = paint_into(&r, size, Some(&image), &doc, origin, crop).unwrap();
+        let expected = target.read_back().unwrap();
+        let areas = painted_areas(&base, &doc, origin, crop, &[crop]).unwrap();
+        assert_ne!(areas[0], crop);
+        assert_eq!(
+            read_marked(&target, &base, crop, areas[0]).unwrap(),
+            expected
+        );
+        assert_eq!(
+            flatten_image(&r, &base, &image, &doc, origin, &Region::Rect(crop)).unwrap(),
+            expected
+        );
+        assert!(painted_areas(&base, &doc, Point { x: 1, y: 0 }, crop, &[crop]).is_none());
+        doc.add(Object::Text(snip_draw::TextBox {
+            rect,
+            text: "Overhang".into(),
+            ..Default::default()
+        }));
+        assert!(painted_areas(&base, &doc, origin, crop, &[crop]).is_none());
     }
 
     #[test]
