@@ -490,6 +490,227 @@ test('contrast themes keep the speed bars and idle checkbox visible', async t =>
   const signs = await page.evaluate(() => [['#menu span','::before'],['summary','::before'],['summary','::after']].map(([sel,part]) =>
     getComputedStyle(document.querySelector(sel),part).backgroundColor !== getComputedStyle(document.body).backgroundColor));
   assert.deepEqual(signs,[true,true,true]);
+  assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).scrollbarColor),'auto');
+});
+
+for (const engine of [chromium, firefox, webkit]) {
+  test(engine.name() + ' keeps the theme button live through a fade and respects reduced motion', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({colorScheme:'light',viewport:{width:320,height:568}});
+    await page.goto(file('how-we-tested.html'));
+    await page.evaluate(() => document.fonts.ready);
+    const button = page.locator('#theme');
+    await button.focus();
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('.hint')).opacity === '1');
+    const hint = await page.locator('.hint').boundingBox();
+    assert.ok(hint.x >= 0 && hint.x + hint.width <= 320);
+    assert.deepEqual(await page.locator('.hint span').allTextContents(),['System','Light']);
+    await page.keyboard.press('Escape');
+    await page.waitForFunction(() => getComputedStyle(document.querySelector('.hint')).opacity === '0');
+
+    const result = await page.evaluate(async () => {
+      const root = document.documentElement, button = document.querySelector('#theme');
+      const palette = () => root.getAnimations().find(a => a.transitionProperty === '--bg');
+      const icon = () => button.querySelector('.modes').getAnimations({subtree:true});
+      const colour = () => getComputedStyle(document.body).backgroundColor;
+      const start = colour(), hint = button.querySelector('.hint');
+      const width = hint.offsetWidth;
+      button.click(); // System is already light. Only the icon should move.
+      const same = [!!palette(),icon().length > 0,colour() === start,hint.offsetWidth === width];
+      button.click();
+      const fade = palette();
+      if (!fade) throw Error('missing palette transition');
+      const rect = button.getBoundingClientRect();
+      const live = button.contains(document.elementFromPoint(rect.x + rect.width/2,rect.y + rect.height/2));
+      await fade.finished;
+      const changed = colour() !== start;
+      for (let i = 0; i < 4; i++) button.click();
+      await Promise.all(root.getAnimations().map(a => a.finished));
+      return {same,live,changed,choice:root.dataset.choice,restored:colour() === start};
+    });
+    assert.deepEqual(result,{same:[false,true,true,true],live:true,changed:true,choice:'system',restored:true});
+    await page.emulateMedia({reducedMotion:'reduce',colorScheme:'dark'});
+    await page.waitForFunction(() => document.documentElement.dataset.theme === 'dark');
+    await button.press('Enter');
+    assert.equal(await button.getAttribute('aria-label'),'Light theme. Switch to dark');
+    assert.deepEqual(await page.evaluate(() => [document.documentElement.dataset.theme,
+      document.documentElement.getAnimations().length,document.querySelector('.modes').getAnimations({subtree:true}).length]),
+      ['light',0,0]);
+  });
+}
+
+test('the navigation underline follows the label and fades at Download', async t => {
+  const browser = await chromium.launch({channel:'chromium'});
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(file('index.html'));
+  await page.evaluate(() => document.fonts.ready);
+  const aligned = hash => page.waitForFunction(hash => {
+    const nav = document.querySelector('nav'), link = nav.querySelector('[aria-current]');
+    if (link?.hash !== hash) return false;
+    const line = getComputedStyle(nav,'::after');
+    const left = nav.getBoundingClientRect().left + parseFloat(line.left) + parseFloat(line.translate);
+    const box = link.getBoundingClientRect(), pad = parseFloat(getComputedStyle(link).paddingLeft);
+    return line.opacity === '1' && Math.abs(left - box.left - pad) < 1 &&
+      Math.abs(parseFloat(line.width) - box.width + 2*pad) < 1;
+  },hash);
+  await aligned('#capture');
+  // Resize while at rest. Resizing during a native smooth scroll can interrupt it.
+  await page.setViewportSize({width:768,height:1024});
+  await page.locator('#menu').waitFor({state:'visible'});
+  await page.setViewportSize({width:1920,height:1080});
+  await aligned('#capture');
+  await page.locator('nav a[href="#speed"]').click();
+  await aligned('#speed');
+  await page.locator('header .compact').click();
+  await page.waitForFunction(() => getComputedStyle(document.querySelector('nav'),'::after').opacity === '0');
+});
+
+for (const engine of [chromium,webkit]) {
+  test(engine.name() + ' keeps the step controls at the visible bottom as phone toolbars hide', async t => {
+    const browser = await engine.launch(engine === chromium ? {channel:'chromium'} : {});
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:384,height:672},isMobile:true,hasTouch:true});
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForFunction(() => document.querySelector('#copied').offsetTop > 0);
+    // Headless browsers have no toolbar. Hold the small and large heights fixed
+    // while the actual viewport (and therefore dvh) grows and shrinks.
+    await page.evaluate(() => {
+      const style = document.querySelector('style');
+      style.textContent = style.textContent.replace(/([\d.]+)([sl])vh/g,
+        (_,n,unit) => n * (unit === 's' ? 672 : 782) / 100 + 'px');
+    });
+    const measure = () => page.evaluate(() => {
+      const box = selector => document.querySelector(selector).getBoundingClientRect();
+      return {
+        bottom:innerHeight - box('.rail').bottom,
+        scene:[box('.visual').top,box('.visual').height],
+        stops:[...document.querySelectorAll('.mark')].map(mark => mark.offsetTop),
+        features:document.querySelector('#features').offsetTop
+      };
+    });
+    for (const id of ['top','copied']) {
+      await page.evaluate(id => document.getElementById(id).scrollIntoView({behavior:'instant'}),id);
+      await page.waitForFunction(id => document.querySelector('[aria-current=step]').hash === '#' + id,id);
+      const original = await measure();
+      assert.ok(original.bottom >= 0 && original.bottom < 20);
+      for (const height of [727,782,672]) {
+        await page.setViewportSize({width:384,height});
+        assert.deepEqual(await measure(),original);
+      }
+    }
+  });
+}
+
+test('the mobile demo underline slides to the selected tab and follows a resize', async t => {
+  const browser = await chromium.launch({channel:'chromium'});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:390,height:844},hasTouch:true,isMobile:true});
+  await page.goto(file('index.html'));
+  await page.evaluate(() => document.querySelector('#features').scrollIntoView({behavior:'instant'}));
+  const tabs = page.locator('.choices');
+  const marker = () => tabs.evaluate(row => {
+    const line = getComputedStyle(row,'::after'), tab = row.querySelector('[aria-pressed=true]');
+    const width = parseFloat(line.width), box = tab.getBoundingClientRect();
+    const left = row.getBoundingClientRect().left + width * parseFloat(line.translate) / 100;
+    return line.content !== 'none' && Math.abs(left - box.left) < 1 && Math.abs(width - box.width) < 1;
+  });
+  assert.ok(await marker());
+  await tabs.evaluate(row => {
+    window.slide = new Promise(resolve => row.addEventListener('transitionend', event => {
+      if (event.pseudoElement === '::after' && event.propertyName === 'translate') resolve(true);
+    }));
+  });
+  await tabs.locator('[data-demo=record]').tap();
+  await page.evaluate(() => window.slide);
+  assert.ok(await marker());
+  await page.setViewportSize({width:768,height:1024});
+  assert.ok(await marker());
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await tabs.locator('[data-demo=markup]').press('Enter');
+  assert.ok(await marker());
+  // At double text size even the longest label must stay inside its column.
+  await page.setViewportSize({width:320,height:640});
+  await tabs.locator('button').evaluateAll(buttons => {
+    for (const button of buttons) button.style.fontSize = '24px';
+  });
+  await tabs.locator('[data-demo=record]').tap();
+  assert.ok(await marker());
+  assert.ok(await tabs.evaluate(row => [...row.querySelectorAll('button')].every(button =>
+    button.scrollWidth <= button.clientWidth + 1) && document.documentElement.scrollWidth <= innerWidth));
+  await page.setViewportSize({width:901,height:900});
+  assert.equal(await tabs.evaluate(row => getComputedStyle(row,'::after').content),'none');
+});
+
+test('WebKit reserves room for every demo description after a phone resize', async t => {
+  const browser = await webkit.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
+  await page.goto(file('index.html'));
+  await page.evaluate(() => document.fonts.ready);
+  const tabs = page.locator('.choices');
+  const before = await tabs.boundingBox();
+  await page.setViewportSize({width:320,height:844});
+  const resized = await tabs.boundingBox();
+  // The text recognition description gains a third line at this width.
+  assert.ok(resized.height > before.height);
+  assert.ok(await tabs.evaluate(row => [...row.querySelectorAll('p')].every(p => p.scrollHeight <= p.clientHeight)));
+  await tabs.locator('[data-demo=extractor]').tap();
+  assert.equal((await tabs.boundingBox()).height,resized.height);
+});
+
+test('the larger seek thumb keeps the same travel and keyboard increments', async t => {
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:320,height:640},reducedMotion:'reduce'});
+  await page.goto(file('index.html'));
+  await page.evaluate(() => document.querySelector('#features').scrollIntoView({behavior:'instant'}));
+  const seek = page.locator('.transport input');
+  const scale = () => seek.evaluate(el => getComputedStyle(el).getPropertyValue('--seek-scale'));
+  const box = await seek.boundingBox();
+  assert.equal(box.height,44);
+  assert.equal(await scale(),'');
+  await seek.hover();
+  const enlarged = await scale();
+  assert.ok(enlarged);
+  // The unscaled 12 px thumb travels between centres 6 px in from either end.
+  await page.mouse.click(box.x + 6 + (box.width - 12) / 4,box.y + 22);
+  assert.equal(await seek.inputValue(),'250');
+  await page.mouse.move(0,0);
+  await page.locator('.replay').focus();
+  await page.keyboard.press('Tab');
+  assert.equal(await scale(),enlarged);
+  await page.keyboard.press('ArrowRight');
+  assert.equal(await seek.inputValue(),'251');
+  assert.deepEqual(await seek.boundingBox(),box);
+});
+
+test('keyboard navigation highlights the comparison link and fades both demo icons', async t => {
+  const browser = await chromium.launch({channel:'chromium'});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:1440,height:900}});
+  await page.goto(file('index.html'));
+  await page.evaluate(() => document.querySelector('#desk').scrollIntoView({behavior:'instant'}));
+  const comparison = page.locator('.stage a[href="#speed"]');
+  await comparison.waitFor({state:'visible'});
+  await comparison.focus();
+  await page.waitForFunction(() => {
+    const link = document.querySelector('.stage a[href="#speed"]');
+    return link.matches(':focus-visible') && getComputedStyle(link).color === getComputedStyle(link).getPropertyValue('--blue');
+  });
+  const markup = page.locator('[data-demo="markup"]');
+  await markup.focus();
+  await page.evaluate(() => {
+    window.fadingIcons = new Set();
+    document.querySelector('.choices').addEventListener('transitionrun', event => {
+      if (event.target.localName === 'svg' && event.propertyName === 'color')
+        fadingIcons.add(event.target.closest('button').dataset.demo);
+    });
+  });
+  await markup.press('Enter');
+  await page.waitForFunction(() => fadingIcons.has('zones') && fadingIcons.has('markup'));
 });
 
 test('a vertical swipe on the slip scrolls the page and restores the selected words', async t => {

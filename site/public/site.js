@@ -389,13 +389,14 @@ function watch(element) {
 }
 watch(video);
 
-for (const button of demos) {
+for (const [index, button] of demos.entries()) {
   button.onclick = () => {
     if (currentDemo === button) return;
     coverVideo();
     currentDemo = button;
     fullFailed = false;
     for (const other of demos) other.setAttribute('aria-pressed', other === button);
+    button.parentElement.style.setProperty('--demo-index', index);
     video.poster = asset('media/' + button.dataset.demo + '.webp');
     video.setAttribute('aria-label', button.querySelector('span').textContent);
     video.setAttribute('aria-describedby', button.getAttribute('aria-describedby'));

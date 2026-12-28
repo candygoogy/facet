@@ -7,7 +7,6 @@ const header = one('header');
 const menu = one('#menu');
 const theme = one('#theme');
 const choices = ['system','light','dark'];
-const icons = {system:'system', light:'sun', dark:'moon'};
 const systemDark = matchMedia('(prefers-color-scheme: dark)');
 
 function setMenu(open) {
@@ -25,6 +24,7 @@ document.addEventListener('click', event => {
   if (!menu.contains(event.target)) setMenu(false);
 });
 document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') theme.classList.add('hide-hint');
   if (event.key === 'Escape' && header.classList.contains('open')) {
     setMenu(false);
     menu.focus();
@@ -40,15 +40,27 @@ compact.onchange = () => {
   if (!compact.matches) setMenu(false);
 };
 
+for (const type of ['pointerenter','focus']) {
+  theme.addEventListener(type, () => theme.classList.remove('hide-hint'));
+}
+
+// A hover transition on top of the palette would chase each intermediate colour.
+for (const type of ['transitionrun','transitionend','transitioncancel']) {
+  root.addEventListener(type, event => {
+    if (event.target === root && event.propertyName === '--bg')
+      root.classList.toggle('changing-theme', type === 'transitionrun');
+  });
+}
+
 function applyTheme(mode) {
   const appearance = mode === 'system' ? (systemDark.matches ? 'dark' : 'light') : mode;
   root.dataset.choice = mode;
   root.dataset.theme = appearance;
   const next = choices[(choices.indexOf(mode) + 1) % choices.length];
-  const label = mode[0].toUpperCase() + mode.slice(1);
-  one('#theme use').setAttribute('href', '#' + icons[mode]);
-  one('#theme .hint').textContent = label;
-  theme.setAttribute('aria-label', label + ' theme. Switch to ' + next);
+  const label = value => value[0].toUpperCase() + value.slice(1);
+  one('#theme .hint span:first-child').textContent = label(mode);
+  one('#theme .hint span:last-child').textContent = label(next);
+  theme.setAttribute('aria-label', label(mode) + ' theme. Switch to ' + next);
 }
 function chooseTheme(mode) {
   applyTheme(mode);
@@ -79,10 +91,19 @@ if (one('.method')) {
 }
 
 const navigation = all('nav a');
+const nav = one('nav');
 const sections = all('main:not(.method) > section');
 let activeSection;
 let destination;
 let sectionStarts = [];
+let underlines = [];
+
+function moveUnderline() {
+  const position = underlines[sections.indexOf(activeSection)];
+  if (!position) return;
+  nav.style.setProperty('--start', position.start + 'px');
+  nav.style.setProperty('--length', position.length + 'px');
+}
 
 function highlight(section) {
   if (section === activeSection) return;
@@ -91,6 +112,7 @@ function highlight(section) {
     if (section && sections[index] === section) link.setAttribute('aria-current', 'location');
     else link.removeAttribute('aria-current');
   });
+  moveUnderline();
 }
 
 function updateHeader() {
@@ -108,6 +130,18 @@ function resumeTracking() {
 }
 
 if (sections.length) {
+  // Keep scroll handling free of layout reads. Font loading can resize the labels.
+  const labels = new ResizeObserver(() => {
+    if (compact.matches) return;
+    const origin = nav.getBoundingClientRect().left;
+    underlines = navigation.map(link => {
+      const box = link.getBoundingClientRect();
+      return box.width ? {start:box.left - origin, length:box.width} : null;
+    });
+    moveUnderline();
+  });
+  labels.observe(nav);
+  for (const link of navigation) labels.observe(link);
   // Measure only when layout changes, including FAQ and demo expansion.
   // Scroll events only compare numbers, even while the model is moving.
   function measureSections() {
