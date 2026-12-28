@@ -15,7 +15,7 @@
 
 use std::cell::{Cell, RefCell, RefMut};
 use std::mem::ManuallyDrop;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 
 use snip_geometry::{Point, PointF, Rect, RectF};
 use snip_win::WinError;
@@ -139,7 +139,8 @@ pub struct Backdrop {
 
 #[derive(Default)]
 struct State {
-    dev: Option<Rc<DeviceState>>,
+    /// Identity only. The device itself owns the shared control shadows.
+    dev: Weak<DeviceState>,
     /// A device context of its own, to make pictures while a painter draws.
     ctx: Option<ID2D1DeviceContext>,
     /// Reusable Direct2D effects and brush for building acrylic backdrops; kept
@@ -285,9 +286,12 @@ impl Backdrop {
         dev: &Rc<DeviceState>,
     ) -> Result<RefMut<'_, State>, WinError> {
         let mut s = self.state.borrow_mut();
-        if !s.dev.as_ref().is_some_and(|d| Rc::ptr_eq(d, dev)) {
-            *s = State::default();
-            s.dev = Some(Rc::clone(dev));
+        // A weak reference keeps the address unique even after the old device is gone.
+        if !std::ptr::eq(s.dev.as_ptr(), Rc::as_ptr(dev)) {
+            *s = State {
+                dev: Rc::downgrade(dev),
+                ..State::default()
+            };
         }
         if s.ctx.is_none() {
             // SAFETY: plain calls on live objects.
@@ -306,6 +310,17 @@ impl Backdrop {
 }
 
 impl Painter<'_> {
+    /// Shadows only, never a frozen picture. The bounded shadow list can outlive
+    /// individual pins and their windows without keeping an old device alive.
+    pub(crate) fn control_shadows(&self) -> Rc<Backdrop> {
+        Rc::clone(
+            self.target
+                .dev
+                .control_shadows
+                .get_or_init(|| Rc::new(Backdrop::new(0.0))),
+        )
+    }
+
     /// Fills `shape` (corners rounded to `radius`) with acrylic over `under`, by `recipe`,
     /// with the blur's standard deviation `sigma` in pixels. `area` is the part of the
     /// picture, in the painter's coordinates, kept blurred for this panel: it should cover

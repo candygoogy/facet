@@ -1,6 +1,6 @@
 //! The device, the targets painted into, and images.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -83,7 +83,7 @@ mod selection_line;
 pub(crate) mod tiles;
 mod underlay;
 mod zone_line;
-use crate::painter::{FormatCache, InkCache, Painter, Scratch, SharedFormats};
+use crate::painter::{Backdrop, FormatCache, InkCache, Painter, Scratch, SharedFormats};
 pub use dot::{Dot, DotOpacity, pulse_opacity};
 pub use hint_layer::{HintLayer, HintView};
 pub use selection_line::SelectionLine;
@@ -128,6 +128,8 @@ pub(crate) struct DeviceState {
     /// A device context used only to make images; Direct2D bitmaps work in every
     /// device context of the same Direct2D device.
     resources: ID2D1DeviceContext,
+    /// The small, repeated shadows drawn into fresh controls on this device.
+    pub(crate) control_shadows: OnceCell<Rc<Backdrop>>,
     /// It is Windows' software renderer, however it was come by.
     pub(crate) software: bool,
     lost: Cell<bool>,
@@ -201,6 +203,7 @@ impl DeviceState {
             d3d,
             d2d,
             resources,
+            control_shadows: OnceCell::new(),
             // "Microsoft Basic Render Driver" has these two numbers on every PC.
             software: adapter.is_ok_and(|a| (a.VendorId, a.DeviceId) == (0x1414, 0x8c)),
             lost: Cell::new(false),
