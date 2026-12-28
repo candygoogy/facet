@@ -2895,7 +2895,7 @@ impl App {
                 }
             })
         };
-        let (watcher, reread) = match watcher {
+        let (watcher, mut reread) = match watcher {
             Some((watcher, read)) => (Some(watcher), read),
             None => {
                 warn!("settings: the folder cannot be watched; changes need a restart");
@@ -3045,7 +3045,10 @@ impl App {
         app.sync_tray();
         // Pick up writes between settings_at_start and watch registration. Keep the
         // first reading on error, just as when the watch could not be started.
-        if let Some((read, text)) = file.after_watch(reread) {
+        if let Some(text) = file.take_unchanged(&mut reread) {
+            // These values are already in use and observed by the writer.
+            app.settings_text = text;
+        } else if let Some((read, text)) = file.after_watch(reread) {
             app.keep_reading(read, text);
         }
         let t = Instant::now();
@@ -9727,11 +9730,20 @@ struct AtStart {
 /// lock is known. A file can be edited between the first read and the watch.
 #[derive(Default)]
 struct StartupFile {
+    /// What we parsed, only if no keys were repaired or written at startup.
+    loaded: Option<String>,
     wrong: Vec<String>,
     unreadable: Option<Unreadable>,
 }
 
 impl StartupFile {
+    /// We still read again after registering the watch. Only identical
+    /// bytes can skip parsing and applying the same settings a second time.
+    fn take_unchanged(&mut self, reread: &mut Option<Arc<str>>) -> Option<Arc<str>> {
+        let loaded = self.loaded.take()?;
+        reread.take_if(|text| text.as_ref() == loaded)
+    }
+
     fn after_watch(&mut self, reread: Option<Arc<str>>) -> Option<(SettingsRead, Arc<str>)> {
         let text = reread?;
         let read = snip_settings::read(&text).ok()?;
@@ -9810,6 +9822,11 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
     } else {
         snip_settings::first_run(text.as_deref(), ran_before)
     };
+    let loaded = if wrong.is_empty() && matches!(first_run, FirstRun::Done | FirstRun::NotDone) {
+        text
+    } else {
+        None
+    };
     let (settings, first_run_done) = match first_run {
         FirstRun::Done => (settings, true),
         FirstRun::NotDone => {
@@ -9833,6 +9850,7 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
         first_run_done,
         last_tool,
         file: StartupFile {
+            loaded,
             wrong,
             unreadable: None,
         },
@@ -10268,6 +10286,7 @@ mod tests {
         for initial in [Some(Unreadable::Broken), Some(Unreadable::Refused), None] {
             for next in [Some(good), Some(wrong), Some("["), None] {
                 let mut file = StartupFile {
+                    loaded: None,
                     wrong: if initial.is_none() {
                         vec!["recording.fps".to_owned()]
                     } else {
@@ -10297,6 +10316,46 @@ mod tests {
     }
 
     #[test]
+    fn startup_only_reuses_identical_settings_that_needed_no_repairs() {
+        let dir = app_test_path("unchanged-settings");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let good =
+            "[general]\nfirst_run_done = true\npaused = true\n[screenshots]\nlast_tool = 'blur'\n";
+        let edited = "[general]\nfirst_run_done = true\npaused = false\n";
+        for (old, next, reuse) in [
+            (good, Some(good), true),
+            (good, Some(edited), false),
+            (good, Some("["), false),
+            (good, None, false),
+            ("[", Some("["), false),
+        ] {
+            std::fs::write(&path, old).unwrap();
+            let mut start = settings_at_start(&path, true);
+            let mut reread = next.map(Arc::from);
+            let same = start.file.take_unchanged(&mut reread);
+            assert_eq!(same.is_some(), reuse);
+            assert!(start.file.loaded.is_none());
+            if reuse {
+                assert!(reread.is_none());
+                assert_eq!(same.as_deref(), Some(good));
+                assert!(start.settings.general.paused);
+                assert_eq!(start.last_tool, Some(ToolName::Blur));
+                assert!(start.baseline.is_some());
+            } else {
+                assert_eq!(reread.as_deref(), next);
+                let result = start.file.after_watch(reread);
+                assert_eq!(result.is_some(), next == Some(edited));
+                if let Some((changed, _)) = result {
+                    assert!(!changed.settings.general.paused);
+                }
+            }
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn startup_distinguishes_a_missing_first_run_key_from_false() {
         let dir = app_test_path("first-run-key");
         std::fs::create_dir_all(&dir).unwrap();
@@ -10319,6 +10378,9 @@ mod tests {
                 let done = matches!(expected, FirstRun::Done | FirstRun::ExistingInstall);
                 assert_eq!(start.first_run_done, done, "{file:?}, logs {ran_before}");
                 assert_eq!(start.settings.general.first_run_done, done);
+                let reusable = matches!(expected, FirstRun::Done | FirstRun::NotDone)
+                    && start.file.wrong.is_empty();
+                assert_eq!(start.file.loaded.as_deref(), file.filter(|_| reusable));
                 if matches!(expected, FirstRun::Done | FirstRun::NotDone) {
                     assert_eq!(std::fs::read_to_string(&path).unwrap(), file.unwrap());
                 }
