@@ -208,6 +208,56 @@ impl Tiles {
 }
 
 impl super::Image {
+    /// For a mark in a part of the picture that has never been shown,
+    /// upload just the rows that will go to the encoder. Keep the saved
+    /// tiles as they are and let the caller draw them if the upload fails.
+    pub(crate) fn for_strip(
+        &self,
+        part: snip_geometry::Rect,
+        strip: snip_geometry::Rect,
+    ) -> Option<Self> {
+        let tiles = self.tiles.as_deref()?;
+        if tiles.cols.len() != 1
+            || strip.is_empty()
+            || strip.left < 0
+            || strip.top < 0
+            || strip.right as u32 > self.size.w
+            || strip.bottom as u32 > self.size.h
+            || needs_tiles(strip.size())
+        {
+            return None;
+        }
+        let bitmaps = tiles.bitmaps.borrow();
+        let missing = tiles.rows.iter().zip(bitmaps.iter()).any(|(s, b)| {
+            b.is_none() && (s.core.0 as i32) < part.bottom && s.core.1 as i32 > part.top
+        });
+        if !missing {
+            return None;
+        }
+        let source = tiles.source.borrow();
+        let original = source.as_deref()?;
+        let span = |a: i32, b: i32| {
+            let range = (a as u32, b as u32);
+            Span {
+                core: range,
+                held: range,
+            }
+        };
+        let bitmap = upload(
+            &self.dev,
+            original,
+            span(strip.left, strip.right),
+            span(strip.top, strip.bottom),
+        )
+        .ok()?;
+        Some(Self {
+            dev: self.dev.clone(),
+            bitmap,
+            tiles: None,
+            size: strip.size(),
+        })
+    }
+
     /// Starts making the tile that draws picture row `y` on a thread, for a shared picture
     /// one tile across; nothing when it is made already or on its way. The painting that
     /// needs it waits for it, and makes any other tile, or one the thread could not make,

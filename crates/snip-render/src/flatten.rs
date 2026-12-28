@@ -738,21 +738,38 @@ pub fn painted_rows(
         // Changing the origin of the drawing to fit a smaller target can
         // change a smoothed edge by a byte. Only reduce the read-back.
         target.resize(part.size()).ok()?;
-        paint_band(
-            target,
-            base.size,
-            Some(image),
-            doc,
-            origin,
-            part,
-            banded.then_some(bounds),
-        )
-        .ok()?;
         let strip = Rect {
             top: area.top,
             bottom: area.bottom,
             ..part
         };
+        // A blur may sample rows outside the area that changes.
+        let small =
+            if image.tiles.is_some() && !doc.objects().any(|(_, o)| matches!(o, Object::Blur(_))) {
+                image.for_strip(part, strip)
+            } else {
+                None
+            };
+        let (source, at) = match &small {
+            Some(part) => (
+                part,
+                Point {
+                    x: strip.left,
+                    y: strip.top,
+                },
+            ),
+            None => (image, origin),
+        };
+        paint_band(
+            target,
+            source.size(),
+            Some(source),
+            doc,
+            at,
+            part,
+            banded.then_some(bounds),
+        )
+        .ok()?;
         let local = strip.translate(-part.left, -part.top);
         let mut read = target.start_read_rect(local, None).ok()?;
         rows.push((strip, read.wait().ok()??));
@@ -1177,6 +1194,41 @@ mod tests {
             }
         }
         b
+    }
+
+    #[test]
+    fn saving_a_mark_out_of_view_leaves_the_other_tiles_unmade() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 97, h: 22_003 };
+        let base = Arc::new(varied(size));
+        let crop = Rect {
+            left: 4,
+            top: 24,
+            right: 88,
+            bottom: 21_980,
+        };
+        let image = r.image_of(&base).unwrap();
+        let tiles = image.tiles.as_ref().unwrap();
+        let first = tiles.bitmap(&image.dev, 0, 0).unwrap();
+        let mut doc = Document::new(size);
+        doc.add(Object::Redaction(snip_draw::Redaction {
+            rect: RectF {
+                left: 16.5,
+                top: 21_871.5,
+                right: 71.,
+                bottom: 21_956.75,
+            },
+        }));
+        let rows = painted_rows(&r, &base, &image, &doc, crop).unwrap();
+        assert_eq!(tiles.made(), 1);
+        assert!(first == tiles.bitmap(&image.dev, 0, 0).unwrap());
+        assert_eq!(rows.len(), 1);
+        let (strip, pixels) = &rows[0];
+        let full = bands_one_at_a_time(&r, size, Some(&image), &doc, crop, BANDS.0);
+        let expected = full.crop(strip.translate(-crop.left, -crop.top)).unwrap();
+        assert_eq!(pixels, &expected);
+        assert!(tiles.made() > 1);
+        assert_eq!(painted_rows(&r, &base, &image, &doc, crop).unwrap(), rows);
     }
 
     #[test]
