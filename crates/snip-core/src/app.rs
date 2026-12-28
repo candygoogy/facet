@@ -9741,7 +9741,14 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
     let last_tool = reading.last_tool();
     let settings = std::mem::take(&mut reading.settings);
     let wrong = std::mem::take(&mut reading.wrong);
-    let (settings, first_run_done) = match snip_settings::first_run(text.as_deref(), ran_before) {
+    // The default is false, so true already proves that the file had this
+    // key. Only false still needs distinguishing from an absent or bad key.
+    let first_run = if settings.general.first_run_done {
+        FirstRun::Done
+    } else {
+        snip_settings::first_run(text.as_deref(), ran_before)
+    };
+    let (settings, first_run_done) = match first_run {
         FirstRun::Done => (settings, true),
         FirstRun::NotDone => {
             info!("first run: not done yet; the keys wait for the first-run page");
@@ -10189,6 +10196,38 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{
         PBT_APMSUSPEND, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
     };
+
+    #[test]
+    fn startup_distinguishes_a_missing_first_run_key_from_false() {
+        let dir = app_test_path("first-run-key");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        for ran_before in [false, true] {
+            for file in [
+                None,
+                Some(""),
+                Some("[general]\nfirst_run_done = false\n"),
+                Some("[general]\nfirst_run_done = true\n"),
+                Some("[general]\nfirst_run_done = 'true'\n"),
+                Some("[general]\n'first_run_done' = true\ntray_icon = 1\n"),
+                Some("[general]\nfirst_run_done = false\n[recording]\nfps = '24'\n"),
+            ] {
+                if let Some(text) = file {
+                    std::fs::write(&path, text).unwrap();
+                }
+                let expected = snip_settings::first_run(file, ran_before);
+                let start = settings_at_start(&path, ran_before);
+                let done = matches!(expected, FirstRun::Done | FirstRun::ExistingInstall);
+                assert_eq!(start.first_run_done, done, "{file:?}, logs {ran_before}");
+                assert_eq!(start.settings.general.first_run_done, done);
+                if matches!(expected, FirstRun::Done | FirstRun::NotDone) {
+                    assert_eq!(std::fs::read_to_string(&path).unwrap(), file.unwrap());
+                }
+                std::fs::remove_file(&path).unwrap();
+            }
+        }
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     /// [`windows_close_reason`] of a message that says nothing about the display's state.
     fn overlay_close_reason(msg: u32, wparam: usize) -> Option<CloseReason> {
