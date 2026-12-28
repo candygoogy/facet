@@ -225,7 +225,8 @@ p {color:var(--sub);text-wrap:pretty;font-size:clamp(16px,1.3vw,21px)}
   .steps [aria-current] span {outline:1px solid CanvasText}
 }
 html:not(.motion) .rail {display:none}
-@media (max-width:900px) {
+/* Wider phones still need the short intro in landscape. Match motion.js. */
+@media (max-width:900px), (pointer:coarse) and (max-height:500px) {
   /* Reserve the toolbar's full travel once. Only the controls follow the
      visible bottom, so the camera, scroll stops and following sections stay put. */
   .motion .story {--travel:clamp(900px,160svh,1600px);--toolbar:calc(100lvh - 100svh)}
@@ -233,8 +234,18 @@ html:not(.motion) .rail {display:none}
   .stage .links {margin-top:20px;gap:18px}
   .stage .primary {font-size:clamp(14px,2.4vw,16px);padding:12px 16px}
   .stage .source {font-size:clamp(14px,2.4vw,16px);min-height:44px}
-  .version {margin-top:10px;font-size:12px}
-  .rail {bottom:var(--rail-gap);translate:0 calc(100dvh - 100lvh)}
+  /* The browser moves fixed controls with its bars, even when dvh is stale.
+     Only the stage moving on or off screen offsets them from that edge. */
+  .rail {
+    position:fixed;bottom:var(--rail-gap);opacity:var(--rail-opacity,1);
+    translate:0 calc(var(--rail-shift,0) * var(--stage-height))
+  }
+  .rail.faded {position:absolute;translate:none;pointer-events:none}
+  /* Let the browser scroll offscreen keyboard targets into view, including
+     on phones shorter than the minimum height of the stage. */
+  .rail:has(:focus-visible) {
+    position:absolute;translate:0 calc(100dvh - 100lvh);opacity:1;pointer-events:auto
+  }
   .next {gap:6px}
 }
 @media (width <= 600px) {
@@ -285,7 +296,8 @@ html:not(.motion) .rail {display:none}
   .stage .links {margin-top:14px}
   .stage .primary,.stage .source {font-size:13px}
 }
-@media (min-width:480px) and (max-width:900px) and (min-aspect-ratio:5/4) {
+@media (min-width:480px) and (max-width:900px) and (min-aspect-ratio:5/4),
+       (width > 900px) and (pointer:coarse) and (max-height:500px) {
   .story {--screen:max(320px,100svh)}
   .stage article {width:44%;left:3.5%;top:calc(var(--screen)/2 + 6px)}
   .stage h1 {font-size:clamp(26px,min(4.85vw,8svh),44px)}
@@ -534,6 +546,7 @@ details a {text-decoration:underline;text-underline-offset:.2em;color:var(--ink)
   .choices button {padding-block:16px}
 }
 @media (max-width:900px) {
+  .version {margin-top:10px;font-size:12px}
   .block,#features {--block-space:clamp(44px,9vw,68px);padding-block:var(--block-space)}
   .block h2,#features-title,#get h2 {font-size:clamp(29px,8vw,46px);line-height:1.12;letter-spacing:-.034em}
   .split,.showcase {grid-template-columns:1fr;gap:36px}
