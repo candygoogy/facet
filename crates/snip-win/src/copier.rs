@@ -402,11 +402,40 @@ impl Split {
             }
             gate.active += 1;
         }
+        let _active = ActiveHelper(self);
         self.run();
-        let mut gate = self.gate.lock().unwrap_or_else(PoisonError::into_inner);
+    }
+}
+
+/// Dropping a caught panic payload can itself panic. Even then a helper
+/// must leave the count or the caller will wait for it forever.
+struct ActiveHelper<'a>(&'a Split);
+
+impl Drop for ActiveHelper<'_> {
+    fn drop(&mut self) {
+        let job = self.0;
+        if std::thread::panicking() {
+            job.failed.store(true, Ordering::Release);
+        }
+        let mut gate = job.gate.lock().unwrap_or_else(PoisonError::into_inner);
         gate.active -= 1;
         if gate.active == 0 {
-            self.left.notify_all();
+            job.left.notify_all();
+        }
+    }
+}
+
+/// Close the gate and join the active helpers before the borrowed task
+/// goes out of scope, on normal return and on unwind.
+struct JoinHelpers<'a>(&'a Split);
+
+impl Drop for JoinHelpers<'_> {
+    fn drop(&mut self) {
+        let job = self.0;
+        let mut gate = job.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        gate.closed = true;
+        while gate.active > 0 {
+            gate = job.left.wait(gate).unwrap_or_else(PoisonError::into_inner);
         }
     }
 }
@@ -474,6 +503,7 @@ fn split_on(
         }),
         left: Condvar::new(),
     });
+    let join = JoinHelpers(&shared);
     if count > 1 {
         for helper in pool.iter().take(count - 1) {
             // Non-blocking: if a helper's inbox is already full, the caller (and any free
@@ -482,14 +512,7 @@ fn split_on(
         }
     }
     shared.run();
-    let mut gate = shared.gate.lock().unwrap_or_else(PoisonError::into_inner);
-    gate.closed = true;
-    while gate.active > 0 {
-        gate = shared
-            .left
-            .wait(gate)
-            .unwrap_or_else(PoisonError::into_inner);
-    }
+    drop(join);
     !shared.failed.load(Ordering::Acquire)
 }
 
@@ -694,6 +717,57 @@ mod tests {
         *lock.lock().unwrap_or_else(PoisonError::into_inner) = true;
         cv.notify_all();
         assert!(bg_handle.join().is_ok());
+    }
+
+    // The task panic is caught, but dropping its payload can still unwind out of run().
+    #[allow(clippy::panic)]
+    fn fail_during_cleanup(_: usize) {
+        struct Payload;
+        impl Drop for Payload {
+            fn drop(&mut self) {
+                panic!("cleanup failed");
+            }
+        }
+        std::panic::panic_any(Payload);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used)]
+    fn a_late_helper_finds_a_closed_split_after_unwinding() {
+        let (tx, rx) = mpsc::sync_channel(1);
+        // Keep the queued work inert. Only inspect the gate after the caller unwinds.
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            split_on(&[tx], 2, &fail_during_cleanup, None)
+        }));
+        assert!(result.is_err());
+        let job = rx.try_recv().unwrap();
+        assert!(
+            job.gate
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .closed
+        );
+    }
+
+    #[test]
+    fn an_unwinding_helper_does_not_leave_the_caller_waiting() {
+        let job = Split {
+            next: AtomicUsize::new(0),
+            count: 1,
+            task: &fail_during_cleanup,
+            failed: AtomicBool::new(false),
+            copy_wait: None,
+            gate: Mutex::new(Gate {
+                active: 0,
+                closed: false,
+            }),
+            left: Condvar::new(),
+        };
+        let result = catch_unwind(AssertUnwindSafe(|| job.help()));
+        assert!(result.is_err());
+        let gate = job.gate.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(gate.active, 0);
+        assert!(job.failed.load(Ordering::Acquire));
     }
 
     #[test]
