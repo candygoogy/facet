@@ -2816,10 +2816,9 @@ impl App {
             settings,
             first_run_done,
             last_tool,
-            wrong,
-            unreadable,
+            mut file,
         } = settings_at_start(&settings_path, ran_before);
-        let settings_unreadable = unreadable.is_some();
+        let settings_unreadable = file.unreadable.is_some();
         let journal_path = data_dir.join("journal.toml");
         // The recording helper is told the folders this run uses (the old snip ones while
         // they cannot move): it never looks for them itself.
@@ -3052,10 +3051,8 @@ impl App {
         app.sync_tray();
         // Pick up writes between settings_at_start and watch registration. Keep the
         // first reading on error, just as when the watch could not be started.
-        if let Some(text) = reread
-            && let Ok(read) = snip_settings::read(&text)
-        {
-            app.apply_reading(read, text);
+        if let Some((read, text)) = file.after_watch(reread) {
+            app.keep_reading(read, text);
         }
         let t = Instant::now();
         app.prepare_transients();
@@ -3090,8 +3087,8 @@ impl App {
             Err(e) => warn!("display notices: cannot register ({e})"),
         }
         // After the lock state is known: on the lock screen these wait too.
-        app.tell_wrong(&wrong);
-        match unreadable {
+        app.tell_wrong(&file.wrong);
+        match file.unreadable {
             Some(Unreadable::Broken) => app.tell_unreadable(),
             // Tried again for a second before the user hears of it.
             Some(Unreadable::Refused) => app.reload_settings(),
@@ -8902,13 +8899,19 @@ impl App {
     /// ([`snip_settings::Writer::keeping`]). The first good file after one that could not be
     /// read at the start also brings what waited for it ([`App::apply_now`]).
     fn apply_reading(&mut self, reading: SettingsRead, text: Arc<str>) {
+        self.tell_wrong(&reading.wrong);
+        self.keep_reading(reading, text);
+    }
+
+    /// Apply the values separately from reporting problems. At startup
+    /// the session lock is not yet known, so warnings must wait.
+    fn keep_reading(&mut self, reading: SettingsRead, text: Arc<str>) {
         self.unreadable_told = false;
         self.not_saved_told = self.not_saved_told && self.settings_text == text;
         self.settings_text = text;
         if std::mem::take(&mut self.settings_failing) {
             self.stop_settings_timer();
         }
-        self.tell_wrong(&reading.wrong);
         let chosen = std::mem::take(&mut self.pause_chosen);
         if !self.settings_read && !chosen {
             // Not written back: the file is not known to be readable yet.
@@ -9723,9 +9726,25 @@ struct AtStart {
     first_run_done: bool,
     /// The one the file names, if it does.
     last_tool: Option<ToolName>,
-    /// The keys with a wrong value ([`SettingsRead::wrong`]).
+    file: StartupFile,
+}
+
+/// Keep warnings from the latest usable startup reading until the session
+/// lock is known. A file can be edited between the first read and the watch.
+#[derive(Default)]
+struct StartupFile {
     wrong: Vec<String>,
     unreadable: Option<Unreadable>,
+}
+
+impl StartupFile {
+    fn after_watch(&mut self, reread: Option<Arc<str>>) -> Option<(SettingsRead, Arc<str>)> {
+        let text = reread?;
+        let read = snip_settings::read(&text).ok()?;
+        self.wrong.clone_from(&read.wrong);
+        self.unreadable = None;
+        Some((read, text))
+    }
 }
 
 /// Why the settings file could not be read at the start.
@@ -9749,8 +9768,10 @@ fn unreadable_settings(why: Unreadable) -> AtStart {
         settings,
         first_run_done: true,
         last_tool: None,
-        wrong: Vec::new(),
-        unreadable: Some(why),
+        file: StartupFile {
+            unreadable: Some(why),
+            ..StartupFile::default()
+        },
     }
 }
 
@@ -9817,8 +9838,10 @@ fn settings_at_start(path: &Path, ran_before: bool) -> AtStart {
         settings,
         first_run_done,
         last_tool,
-        wrong,
-        unreadable: None,
+        file: StartupFile {
+            wrong,
+            unreadable: None,
+        },
     }
 }
 
@@ -10243,6 +10266,41 @@ mod tests {
     use windows::Win32::UI::WindowsAndMessaging::{
         PBT_APMSUSPEND, WTS_CONSOLE_DISCONNECT, WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
     };
+
+    #[test]
+    fn startup_warns_only_about_the_latest_settings_it_could_use() {
+        let good = "[general]\nfirst_run_done = true\n";
+        let wrong = "[general]\nfirst_run_done = true\ntray_icon = 1\n";
+        for initial in [Some(Unreadable::Broken), Some(Unreadable::Refused), None] {
+            for next in [Some(good), Some(wrong), Some("["), None] {
+                let mut file = StartupFile {
+                    wrong: if initial.is_none() {
+                        vec!["recording.fps".to_owned()]
+                    } else {
+                        Vec::new()
+                    },
+                    unreadable: initial,
+                };
+                let original = file.wrong.clone();
+                let result = file.after_watch(next.map(Arc::from));
+                if next == Some(good) || next == Some(wrong) {
+                    let (read, text) = result.unwrap();
+                    assert_eq!(text.as_ref(), next.unwrap());
+                    assert_eq!(file.unreadable, None);
+                    assert_eq!(file.wrong, read.wrong);
+                    if next == Some(good) {
+                        assert!(file.wrong.is_empty());
+                    } else {
+                        assert_eq!(file.wrong, ["general.tray_icon"]);
+                    }
+                } else {
+                    assert!(result.is_none());
+                    assert_eq!(file.unreadable, initial);
+                    assert_eq!(file.wrong, original);
+                }
+            }
+        }
+    }
 
     #[test]
     fn startup_distinguishes_a_missing_first_run_key_from_false() {
