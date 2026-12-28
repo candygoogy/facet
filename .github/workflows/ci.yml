@@ -146,15 +146,19 @@ jobs:
         shell: bash
         run: rustup toolchain install && cargo --version
 
+      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
+        with:
+          tool: nextest
+
+      # Install nextest first so an early download failure cannot save an empty
+      # cache under the primary key. save-if restricts writes to main, and
+      # cache-workspace-crates stays false so only compiled dependencies are saved.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: test
           cache-bin: false
+          cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - uses: taiki-e/install-action@43dc658ea8a4fa76c68a84c0acd17c34169b6e2a # v2.90.12
-        with:
-          tool: nextest
 
       - name: cargo nextest
         run: cargo nextest run --workspace --locked
