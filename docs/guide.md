@@ -20,9 +20,21 @@ Because the picture is frozen at the key press, you can also select inside the S
 
 The first button on the bar switches between **Rectangle**, **Window**, **Full screen** and **Freeform**. Facet opens in the one you used last.
 
+### Keys on the capture screen
+
+| Key | What it does |
+|---|---|
+| Enter or Ctrl+C | Copies the selection |
+| Ctrl+S | Saves it under a name you choose |
+| Ctrl+T | Pins it to the screen |
+| Arrow keys | Move the pointer, or the selection once there is one, a pixel at a time |
+| Hold Ctrl | Shows a magnifier while you select |
+| Alt | Shows a letter for each button, so you can work without the mouse |
+| Esc | Closes |
+
 ### Where the picture goes
 
-The capture goes to the clipboard and, while **Automatically save original screenshots** is on, to your Screenshots folder. A Windows notification follows. If you prefer a card in the corner of the screen, choose it under Settings > General > **Preview style**.
+The capture goes to the clipboard and, unless you turn off **Automatically save original screenshots**, to your Screenshots folder as PNG or JPG. A Windows notification follows. If you prefer a card in the corner of the screen, choose it under Settings > General > **Preview style**.
 
 ### Options under Settings > Screenshots
 
@@ -35,7 +47,7 @@ The capture goes to the clipboard and, while **Automatically save original scree
 
 ## Quick mark-up
 
-With **Quick mark-up** on (Ctrl+E on the capture screen), a toolbar appears beside the selection. You can draw, highlight and erase, add a square, oval, line or arrow, then move, resize or rotate it. Undo and redo cover every step. With it off, the capture is taken when you release the mouse.
+With **Quick mark-up** on (Ctrl+E on the capture screen), a toolbar appears beside the selection. You can draw, highlight and erase, add a square, rectangle, oval, line or arrow, then move, resize or rotate it. Undo and redo cover every step. With it off, the capture is taken when you release the mouse.
 
 <p align="center">
   <picture>
@@ -84,6 +96,10 @@ Open Facet from the Start menu. In its main window you can:
 
 Facet opens PNG, JPG, BMP and WebP files. WebP needs Windows' WebP Image Extension. The picture opens in a new editor window. Press Ctrl+S and choose a new name to save a copy.
 
+<p align="center">
+  <img src="images/editor.gif" width="720" alt="The editor window with a captured document: an arrow is chosen from the Shapes menu and drawn, a line of text is highlighted in yellow, then the picture is cropped.">
+</p>
+
 ## Colour picker
 
 Win+Shift+C opens the colour picker. Click a pixel to copy its colour as HEX or RGB and close. Shift+click copies and keeps picking. It is also under **More tools** on the capture bar.
@@ -119,6 +135,10 @@ The languages listed under Settings > Text recognition are the ones Windows has 
 
 **Scan text.** On a capture or a picture you opened, this button lets you select words and copy them, and open or copy what a QR code holds. **Quick redact** covers the email addresses or phone numbers it finds. Check the picture before sharing it. A misread letter or digit can leave an address or number visible.
 
+<p align="center">
+  <img src="images/extractor.gif" width="720" alt="Win+Shift+T: the screen dims, a rectangle is dragged over a paragraph, a light runs around it while Facet reads it, and with &quot;Automatically copy text&quot; on, a 'Text copied' notice appears.">
+</p>
+
 ## Screen recording
 
 Win+Shift+R opens the capture screen ready to record a rectangle, a window or the full screen. The file is an MP4 with H.264 video and AAC sound, at 60 or 30 frames per second.
@@ -131,6 +151,10 @@ Win+Shift+R opens the capture screen ready to record a rectangle, a window or th
 
 Encoding uses the graphics card's H.264 encoder. Windows' software encoder takes over when there is none, and for recordings under 146 by 50 pixels.
 
+<p align="center">
+  <img src="images/record.gif" width="520" alt="Win+Shift+R: a rectangle is dragged over a picture and a chart, the bar below it shows the size, the sound and microphone switches and Start; after Start it turns into the record bar with the time and Stop, and after Stop the clip window opens.">
+</p>
+
 ### The clip window
 
 When you stop, the recording opens in a clip window, where you can:
@@ -140,9 +164,17 @@ When you stop, the recording opens in a clip window, where you can:
 - copy the file, save it elsewhere or open its folder;
 - delete it. It goes to the Recycle Bin; if the Recycle Bin is off, Facet asks first.
 
+<p align="center">
+  <img src="images/clip.gif" width="520" alt="The clip window trimming a recording: the start and end handles are dragged along a strip of frames, with the exact time and frame number above each, and the length kept shown beside Cancel and Apply.">
+</p>
+
 ### Full-screen games
 
 In a full-screen game, Win+Shift+R starts recording at once, without a countdown and without taking you out of the game. A small badge in the corner and a soft tone tell you that it's running. Settings > Recording > **Full-screen games** turns each of these off.
+
+## Made for Windows 11
+
+Facet follows dark mode, light mode, contrast themes, your accent colour and Windows' "Animation effects" setting. Captures are sharp on monitors with different scaling, and HDR screens are converted to normal colours. The capture screen works from the keyboard and with Narrator.
 
 ## Facet's window and Settings
 
@@ -203,4 +235,4 @@ cd $env:LOCALAPPDATA\Programs\Facet
 
 ## About the pictures
 
-The animations in the README were filmed by `cargo xtask demo` over a made-up desktop that it draws itself. The toolbar above was drawn off-screen by the renderer's tests (the `readme_stills` ones in `crates/snip-render/tests/all`).
+The animations here and in the README were filmed by `cargo xtask demo` over a made-up desktop that it draws itself. The toolbar above was drawn off-screen by the renderer's tests (the `readme_stills` ones in `crates/snip-render/tests/all`).

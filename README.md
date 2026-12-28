@@ -1,16 +1,34 @@
-# Facet
+<h1 align="center" id="facet">
+  <img src="site/public/media/facet.png" width="72" alt="">
+  <img src="docs/images/facet-wordmark.svg" width="156" alt="Facet">
+</h1>
 
-Facet is a free, open source replacement for Windows 11's Snipping Tool. It takes screenshots and screen recordings with the keys you already use, and it doesn't make you wait.
+<p align="center">
+  <strong>A free, open source replacement for Windows 11's Snipping Tool.</strong><br>
+  Take screenshots and screen recordings with the keys you already use, without the wait.
+</p>
 
-**[Download for Windows 11](https://github.com/candygoogy/facet/releases/latest)** · [Website](https://facet.candygoogy.dev/) · [Demos](https://facet.candygoogy.dev/#features) · [User guide](docs/guide.md)
+<p align="center">
+  <a href="https://github.com/candygoogy/facet/releases/latest"><img src="docs/images/download.svg" alt="Download for Windows 11"></a>
+  <a href="https://facet.candygoogy.dev/"><img src="docs/images/website.svg" alt="Website"></a>&nbsp;<a href="docs/guide.md"><img src="docs/images/guide.svg" alt="User guide"></a>
+</p>
 
-[![Listed on Rustyard](https://rustyard.store/badge.svg)](https://rustyard.store/apps/facet/)
+<p align="center">
+  <a href="https://github.com/candygoogy/facet/releases/latest"><img src="https://img.shields.io/github/v/release/candygoogy/facet?label=release&amp;labelColor=141C26&amp;color=075BC9" alt="Latest release"></a>
+  <a href="#install"><img src="https://img.shields.io/badge/Windows-11%2022H2%2B%20%C2%B7%20x64-075BC9?labelColor=141C26" alt="Windows 11 22H2 or later, x64"></a>
+  <a href="#licence"><img src="https://img.shields.io/badge/licence-MIT%20or%20Apache--2.0-075BC9?labelColor=141C26" alt="MIT or Apache-2.0 licence"></a>
+  <a href="https://rustyard.store/apps/facet/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard"></a>
+</p>
 
 <p align="center">
   <img src="docs/images/hero.gif" width="800" alt="Win+Shift+S over a desktop with a document window: the screen dims, a rectangle is dragged over the document, a red arrow is drawn on its chart, and Enter copies it, with a 'Screenshot copied to clipboard' notice.">
 </p>
 
-**Status:** version 0.7.0, made by one person. For Windows 11 22H2 or later on x64 PCs. Licensed under MIT or Apache-2.0.
+<div align="center">
+
+**Status:** version 0.7.0, made by one person.
+
+</div>
 
 ## Why Facet
 
@@ -20,32 +38,39 @@ What I like about Snipping Tool is that it does what I ask and nothing else. Wha
 - **You already know it.** The keys and the quick editing are the ones you're used to. You choose which keys Facet takes over, and Snipping Tool stays installed.
 - **It catches what's on screen.** The picture freezes at the key press, so open menus, tooltips and notifications stay in the shot.
 - **It finds the edges for you.** Point at a window, a panel or a card on a web page and click to capture just that part.
-- **You can edit pictures you already have.** Open a file or paste a picture to draw on it, hide private details or copy the text in it.
-- **The rest is built in.** Pick a colour, pin a capture on top of your windows, record a clip, trim it or turn it into a GIF.
 - **It starts offline.** Facet asks once if it can check for updates. It never sends your captures. No account, no telemetry ([Privacy](#privacy)).
-- **It cleans up after itself.** Every Windows setting Facet changes goes back to its old value when you switch the feature off or uninstall.
 
-The interface is in English only. I left out cloud upload, sharing, online AI services and updates that install themselves.
+The interface is in English only. Facet doesn't yet take scrolling screenshots. I left out cloud upload, sharing, online AI services and updates that install themselves.
 
 ## Install
 
+For Windows 11 22H2 or later on x64 PCs. Facet installs for your user only, into `%LOCALAPPDATA%\Programs\Facet`, and asks for no administrator rights.
+
+### From GitHub
+
 1. Download `facet-setup-<version>.exe` from the [latest release](https://github.com/candygoogy/facet/releases/latest).
-2. Run it. The installer isn't code-signed, so Windows SmartScreen may show "Windows protected your PC". Click **More info**, then **Run anyway**. To make sure the file is the one that was published, [verify your download](#verify-your-download) first.
-3. On the Welcome page, choose which keys Facet takes over and whether it starts at sign-in. Click **Done**, then press Win+Shift+S.
+2. To make sure the file is the one that was published, [verify your download](#verify-your-download).
+3. Run the installer. It isn't code-signed, so Windows SmartScreen may show "Windows protected your PC". Click **More info**, then **Run anyway**.
 
-You can also install it from [Rustyard](https://rustyard.store/apps/facet/): search for **Facet** and click **Install**, or run `rustyard install facet`.
+### From Rustyard
 
-Facet installs for your user only, into `%LOCALAPPDATA%\Programs\Facet`, and asks for no administrator rights. It takes no key and changes no Windows setting until you click **Done** or close the Welcome page, which saves the choices on it too.
+Search for **Facet** on [Rustyard](https://rustyard.store/apps/facet/) and click **Install**, or run `rustyard install facet`.
 
-**Settings:** open Facet from the Start menu and click the gear at the top right.
+### First run and settings
 
-**Updating Facet**
+On the Welcome page, choose which keys Facet takes over and whether it starts at sign-in. Click **Done**, then press Win+Shift+S.
 
-If you let Facet check for updates, it tells you about new versions in its window. Choose **Download**, then **Install** when you're ready. Save or close open pictures, close pins, stop recording and close the clip window. The [update](docs/guide.md#updating-facet) waits for you, then runs the usual installer silently and starts the new version. Pictures you can still open only from a notification go away when Facet quits, as usual.
+Facet takes no key and changes no Windows setting until you click **Done** or close the Welcome page, which also saves your choices.
+
+For **Settings**, open Facet from the Start menu and click the gear at the top right.
+
+### Updates and removal
+
+When Facet offers an [update](docs/guide.md#updating-facet), choose **Download**. Save pictures you can still open only from a notification. They go away when Facet quits. Choose **Install** when you're ready.
 
 To update offline or finish an interrupted installation, run the installer again. You can get it from the [releases](https://github.com/candygoogy/facet/releases). Your settings stay.
 
-**Remove:** use Windows' Installed apps. The uninstaller puts back the Windows settings Facet changed and asks whether to delete your Facet settings too.
+To remove Facet, use **Installed apps** in Windows. Every Windows setting Facet changes goes back to its old value when you switch the feature off or uninstall. The uninstaller asks whether to delete your Facet settings too.
 
 ## Shortcuts
 
@@ -58,81 +83,21 @@ To update offline or finish an interrupted installation, run the installer again
 | Win+Shift+C | Colour picker: click a pixel to copy its colour as HEX or RGB |
 | Alt+PrtScn | Windows copies the active window, as it always did. Facet adds a short message to confirm it |
 
-In Facet's main window, **Ctrl+O** opens a picture file and **Ctrl+V** opens a picture from the clipboard.
+On the capture screen, **Enter** or **Ctrl+C** copies the selection, **Ctrl+S** saves it and **Esc** closes the screen. [More capture keys](docs/guide.md#keys-on-the-capture-screen).
 
-On the capture screen:
-
-| Key | What it does |
-|---|---|
-| Enter or Ctrl+C | Copies the selection |
-| Ctrl+S | Saves it under a name you choose |
-| Ctrl+T | Pins it to the screen |
-| Arrow keys | Move the pointer, or the selection once there is one, a pixel at a time |
-| Hold Ctrl | Shows a magnifier while you select |
-| Alt | Shows a letter for each button, so you can work without the mouse |
-| Esc | Closes |
-
-Under Settings > Shortcuts you can change the Win+Shift keys and switch each of Facet's keys off. To give them all back to Windows for a while, open Facet and turn off **Shortcuts** in the "…" menu.
-
-Keys pressed over a window that runs as administrator don't reach Facet. The guide shows [how to make Win+Shift+S work there too](docs/guide.md#keys-over-administrator-windows). Facet also has [commands for scripts and launchers](docs/guide.md#command-line).
+You can [change or pause shortcuts](docs/guide.md#shortcuts). Keys pressed over a window that runs as administrator don't reach Facet. The guide shows [how to make Win+Shift+S work there too](docs/guide.md#keys-over-administrator-windows). Facet also has [commands for scripts and launchers](docs/guide.md#command-line).
 
 ## Features
 
-The [user guide](docs/guide.md) covers all of this in detail.
+- <a id="screenshots" href="docs/guide.md#the-capture-screen"><strong>Screenshots</strong></a>. Capture a rectangle, a window, the full screen or a freeform shape.
+- <a id="quick-mark-up" href="docs/guide.md#quick-mark-up"><strong>Quick mark-up</strong></a>. Draw on the selection before you copy it. For passwords and other secrets, use a black box. Even a strong blur can leave a trace of large characters.
+- <a id="open-a-picture" href="docs/guide.md#open-a-picture"><strong>Open a picture</strong></a>. Open a file or paste a picture to crop it, hide private details or copy the text in it. Save under a new name to keep the original.
+- <a id="pin-to-screen" href="docs/guide.md#pin-to-screen"><strong>Pin to screen</strong></a>. Keep a capture on top of your other windows, right where you took it.
+- <a id="text-recognition" href="docs/guide.md#text-recognition"><strong>Text recognition</strong></a>. Copy words, cover email addresses or phone numbers, or read a QR code. Facet reads Latin script, Chinese and Japanese on your PC with [PP-OCRv6](crates/snip-ocr/models/SOURCE.md) by PaddlePaddle. It falls back to Windows for other scripts, very large pictures and text it's unsure about. [How we tested](docs/speed.md#reading-text).
+- <a id="screen-recording" href="docs/guide.md#screen-recording"><strong>Screen recording</strong></a>. Record a rectangle, a window or the full screen with system sound and an optional microphone. Trim the clip to an exact frame or turn up to 30 seconds into a GIF.
+- <a id="made-for-windows-11" href="docs/guide.md#made-for-windows-11"><strong>Made for Windows 11</strong></a>. Facet follows your theme and accent colour. You can use the capture screen with the keyboard and Narrator.
 
-### Screenshots
-
-Capture a rectangle, a window, the full screen or a freeform shape. In Rectangle mode, point at a picture in an article or a row in a table. Click to take the part that lights up, scroll to pick a larger or smaller one, or drag to draw your own.
-
-The picture goes to the clipboard and, unless you turn that off, to your Screenshots folder as PNG or JPG. From Facet's window you can delay a capture by 3, 5 or 10 seconds.
-
-### Quick mark-up
-
-Draw on the selection before you copy it: pen, highlighter, eraser, rectangles, ovals, lines, arrows and text. With **Quick mark-up** off, the capture is taken as soon as you release the mouse.
-
-Hide private details with blur, pixelation or a black box. For passwords, numbers and anything that must stay secret, use the black box: even a strong blur can leave a trace of large characters.
-
-Click the notification to open the capture in an editor window, which adds crop, zoom and a colour picker.
-
-### Open a picture
-
-Click **Open a picture** next to the gear in Facet's main window, drag a file onto the window or paste a picture. It opens in the same editor. Save your changes under a new name to keep the original. Facet reads PNG, JPG, BMP and, with Windows' WebP Image Extension, WebP.
-
-<p align="center">
-  <img src="docs/images/editor.gif" width="720" alt="The editor window with a captured document: an arrow is chosen from the Shapes menu and drawn, a line of text is highlighted in yellow, then the picture is cropped.">
-</p>
-
-### Pin to screen
-
-Keep a capture on top of your other windows, right where you took it. Drag it anywhere, Ctrl+scroll to zoom, Shift+scroll to make it see-through, and double-click to close it.
-
-### Text recognition
-
-Press Win+Shift+T and drag over some text, then pick the words you want or copy them all. In a picture, **Scan text** can also cover email addresses or phone numbers and let you open or copy what a QR code holds.
-
-Facet reads Latin script, Chinese and Japanese on your PC with [PP-OCRv6](crates/snip-ocr/models/SOURCE.md), an open-source model by PaddlePaddle. It falls back to Windows for other scripts, very large pictures and text it's unsure about. On clear English text, both Windows and PP-OCRv6 get nearly every letter right. The difference shows in very small text and code: [how we tested](docs/speed.md#reading-text).
-
-<p align="center">
-  <img src="docs/images/extractor.gif" width="720" alt="Win+Shift+T: the screen dims, a rectangle is dragged over a paragraph, a light runs around it while Facet reads it, and with &quot;Automatically copy text&quot; on, a 'Text copied' notice appears.">
-</p>
-
-### Screen recording
-
-Record a rectangle, a window or the full screen as MP4 at 60 or 30 frames per second, with system sound and, if you want it, your microphone. A recording cut short by a crash still plays.
-
-<p align="center">
-  <img src="docs/images/record.gif" width="520" alt="Win+Shift+R: a rectangle is dragged over a picture and a chart, the bar below it shows the size, the sound and microphone switches and Start; after Start it turns into the record bar with the time and Stop, and after Stop the clip window opens.">
-</p>
-
-When you stop, the clip opens so you can play it, trim it to an exact frame, or make a GIF of up to 30 seconds.
-
-<p align="center">
-  <img src="docs/images/clip.gif" width="520" alt="The clip window trimming a recording: the start and end handles are dragged along a strip of frames, with the exact time and frame number above each, and the length kept shown beside Cancel and Apply.">
-</p>
-
-### Made for Windows 11
-
-Facet follows dark mode, light mode, contrast themes, your accent colour and Windows' "Animation effects" setting. Captures are sharp on monitors with different scaling, and HDR screens are converted to normal colours. The capture screen works from the keyboard and with Narrator.
+Watch the [demos](https://facet.candygoogy.dev/#features) or read the [user guide](docs/guide.md).
 
 If the part of Facet that handles screenshots stops responding, it can [restart itself](docs/guide.md#if-facet-stops-responding). Saved files stay. Pins and unsaved edits are lost.
 
@@ -255,6 +220,9 @@ Copy-Item .\crates\snip-ocr\models\*.onnx .\target\release\
 .\target\release\facet.exe
 ```
 
+<details>
+<summary>What the four programs do</summary>
+
 | Program | What it is |
 |---|---|
 | `facet.exe` | Keys, capture screen and editor. A second copy runs briefly to read text |
@@ -266,15 +234,17 @@ Everything that shows a capture is drawn by Facet's own Direct2D renderer. In th
 
 The installer is built with `installer\build.ps1` and [Inno Setup](https://jrsoftware.org/isinfo.php) 6.
 
-## Contributing
-
-Bug reports, ideas and pull requests are welcome under [Issues](https://github.com/candygoogy/facet/issues). [CONTRIBUTING.md](CONTRIBUTING.md) has the code rules, a map of the crates and the tests. Run `cargo xtask check` before you send a change. Please report security problems privately, as [SECURITY.md](SECURITY.md) explains.
+</details>
 
 ## Website
 
 The source of the [website](https://facet.candygoogy.dev/) is in [`site/`](site/). It takes its charts from the [speed table](#speed) above, and its download link and file size from the latest stable release. The [Site workflow](.github/workflows/site.yml) tests it on pull requests and publishes it from `main`, after a change to the site or this README and after a release.
 
 To preview it with Node.js 26, run `node site/build.cjs` from the repository root and open `site/dist/index.html`. To test it, run `npm ci`, `npx playwright install chromium firefox webkit` and `npm test` from `site/`.
+
+## Contributing
+
+Bug reports, ideas and pull requests are welcome under [Issues](https://github.com/candygoogy/facet/issues). [CONTRIBUTING.md](CONTRIBUTING.md) has the code rules, a map of the crates and the tests. Run `cargo xtask check` before you send a change. Please report security problems privately, as [SECURITY.md](SECURITY.md) explains.
 
 ## Licence
 
