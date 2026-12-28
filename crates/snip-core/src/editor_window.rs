@@ -2127,7 +2127,6 @@ impl Editor {
             let Some(trigger) = trigger else {
                 return;
             };
-            let took_signal = s.target.as_mut().is_some_and(Target::frame_ready);
             if s.pacer.is_vrr_active() && s.driven() {
                 s.present_immediate_next = true;
             }
@@ -2135,15 +2134,14 @@ impl Editor {
                 s.trace_trigger = trigger;
                 s.trace_woke_qpc = woke_qpc.or_else(|| Some(vblank_guard::qpc_now()));
             }
-            s.paint_logged(took_signal);
+            s.paint_logged(false);
             return;
         }
         let mine = s.target.as_ref().and_then(Target::frame_waitable);
         let (trigger, took_signal) = if signalled.is_some() && signalled == mine {
             (Some(EditorTrigger::Signal), true)
         } else if signalled.is_none() {
-            let took = s.target.as_mut().is_some_and(Target::frame_ready);
-            (Some(EditorTrigger::Timeout), took)
+            (Some(EditorTrigger::Timeout), false)
         } else if s.target.as_mut().is_some_and(Target::frame_ready) {
             (Some(EditorTrigger::Ready), true)
         } else {
@@ -6372,13 +6370,12 @@ impl State {
                     self.deferred = false;
                     return;
                 }
-                let took_signal = self.target.as_mut().is_some_and(Target::frame_ready);
                 self.present_immediate_next = true;
                 if self.trace.is_some() {
                     self.trace_trigger = EditorTrigger::Input;
                     self.trace_woke_qpc = Some(vblank_guard::qpc_now());
                 }
-                self.paint_logged(took_signal);
+                self.paint_logged(false);
                 return;
             }
             if driven
@@ -6412,12 +6409,11 @@ impl State {
         }
         let target = &mut self.target;
         let mut took_signal = false;
-        // In hand, any signal over is taken too, so it does not count for a later frame.
-        if presents_now(self.show, driven && !in_hand, || {
-            let ready = target.as_mut().is_some_and(Target::frame_ready);
-            took_signal = ready;
-            ready
-        }) || in_hand
+        if in_hand
+            || presents_now(self.show, driven, || {
+                took_signal = target.as_mut().is_some_and(Target::frame_ready);
+                took_signal
+            })
         {
             if self.trace.is_some() {
                 self.trace_trigger = EditorTrigger::Input;
@@ -6805,7 +6801,9 @@ impl State {
     /// waitable signal so unchanged ticks never bank a fictitious [`State::frame_in_hand`] credit.
     fn paint_now_with(&mut self, took_signal: bool) -> Result<(), WinError> {
         let immediate = std::mem::take(&mut self.present_immediate_next);
-        let had_signal = took_signal || std::mem::take(&mut self.frame_in_hand);
+        let had_signal = signal_for_paint(took_signal, &mut self.frame_in_hand, || {
+            self.target.as_mut().is_some_and(Target::frame_ready)
+        });
         self.deferred = false;
         if std::mem::take(&mut self.schedule_pending) {
             self.collect_changes();
@@ -7773,6 +7771,14 @@ fn presents_now(show: bool, driven: bool, ready: impl FnOnce() -> bool) -> bool 
     !show || (!driven && ready())
 }
 
+/// Every paint that bypassed the wait takes any available signal, even the first paint
+/// before showing the window. Leaving that one for the next input can put a whole stroke
+/// one refresh behind. A signal kept from a skipped paint still counts if none is ready.
+fn signal_for_paint(took_signal: bool, in_hand: &mut bool, ready: impl FnOnce() -> bool) -> bool {
+    let kept = std::mem::take(in_hand);
+    took_signal || ready() || kept
+}
+
 /// Per-frame canvas data hoisted once before painting multiple dirty rectangles.
 struct CanvasFrame<'a> {
     now: Instant,
@@ -7914,6 +7920,41 @@ mod tests {
         assert!(!presents_now(true, false, || false));
         // A window never shown paints at once.
         assert!(presents_now(false, true, || false));
+    }
+
+    #[test]
+    fn the_first_paint_cannot_leave_its_signal_for_the_next_input() {
+        let available = Cell::new(true);
+        let ready = || available.replace(false);
+        let mut in_hand = false;
+        // The pre-show paint runs directly. Showing the window asks for another frame.
+        let first = signal_for_paint(false, &mut in_hand, ready);
+        assert!(
+            !presents_now(true, false, ready),
+            "two presents before the first frame retired"
+        );
+        assert!(first);
+
+        available.set(true);
+        assert!(presents_now(true, false, ready));
+        assert!(signal_for_paint(true, &mut in_hand, || panic!(
+            "already taken"
+        )));
+        assert!(!presents_now(true, false, ready));
+    }
+
+    #[test]
+    fn a_direct_paint_keeps_only_a_real_signal_if_it_skips_presenting() {
+        let mut in_hand = false;
+        assert!(!signal_for_paint(false, &mut in_hand, || false));
+        in_hand = true;
+        assert!(signal_for_paint(false, &mut in_hand, || false));
+        assert!(!in_hand);
+        let available = Cell::new(true);
+        in_hand = true;
+        assert!(signal_for_paint(false, &mut in_hand, || available.replace(false)));
+        assert!(!available.get());
+        assert!(!in_hand);
     }
 
     #[test]
