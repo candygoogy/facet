@@ -1195,6 +1195,12 @@ impl SavePicture {
     fn notification(kept: &Kept, format: ImageFormat) -> Self {
         Self::Notification(kept.picture(), format)
     }
+
+    fn format(&self) -> ImageFormat {
+        match self {
+            Self::Notification(_, f) | Self::Encode(_, f) | Self::Pin(_, f) => *f,
+        }
+    }
 }
 
 /// How many jobs of one kind are still in progress.
@@ -1274,13 +1280,14 @@ impl SaveWorker {
                 let mut swept = false;
                 for job in rx {
                     let started = Instant::now();
-                    let outcome = save(&job, |pin, png, thumb| {
+                    let format = job.picture.format();
+                    let outcome = save(job.picture, &job.target, job.pin, |pin, png, thumb| {
                         post(Event::Call(Box::new(move |app: &mut App| {
                             app.pin_png_made(pin, png, thumb);
                         })));
                     });
                     done.change(|n| n.saturating_sub(1));
-                    log_save(&job, &outcome, started);
+                    log_save(job.capture, &job.target, format, &outcome, started);
                     if let (SaveTarget::Auto { folder, .. }, SaveOutcome::Saved(_), false) =
                         (&job.target, &outcome, swept)
                     {
@@ -1347,15 +1354,17 @@ fn sweep_leftover_saves(folder: PathBuf) {
     }
 }
 
-fn log_save(job: &SaveJob, outcome: &SaveOutcome, started: Instant) {
-    let capture = job.capture;
-    let mode = if matches!(job.target, SaveTarget::Auto { .. }) {
+fn log_save(
+    capture: u64,
+    target: &SaveTarget,
+    format: ImageFormat,
+    outcome: &SaveOutcome,
+    started: Instant,
+) {
+    let mode = if matches!(target, SaveTarget::Auto { .. }) {
         "auto"
     } else {
         "dialog"
-    };
-    let format = match job.picture {
-        SavePicture::Notification(_, f) | SavePicture::Encode(_, f) | SavePicture::Pin(_, f) => f,
     };
     let ms = ms_since(started);
     match outcome {
@@ -1387,35 +1396,46 @@ fn log_save(job: &SaveJob, outcome: &SaveOutcome, started: Instant) {
 
 /// A pinned capture shares its PNG with the pin before writing the file. A later
 /// Save as PNG from the pin already has those bytes.
-fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> SaveOutcome {
+fn save(
+    picture: SavePicture,
+    target: &SaveTarget,
+    pin: Option<PinId>,
+    to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap),
+) -> SaveOutcome {
     let decode_failed = |reason: &str| SaveOutcome::NeedsOtherFolder {
         reason: reason.to_owned(),
         stage: snip_output::SaveStage::Decode,
         code: None,
         kind: SaveFailure::Other,
     };
-    let (bytes, format) = match &job.picture {
+    // Finish with the source before file I/O. It can be the last reference
+    // to the full bitmap if a newer capture arrived while this job waited.
+    let (bytes, format) = match picture {
         SavePicture::Notification(source, format) => {
             let Some(bitmap) = source.get() else {
                 return decode_failed("the notification picture no longer decodes");
             };
+            drop(source);
             (
-                Arc::new(snip_output::encode_for_file(&bitmap, *format)),
-                *format,
+                Arc::new(snip_output::encode_for_file(&bitmap, format)),
+                format,
             )
         }
         SavePicture::Encode(bitmap, format) => {
-            let bytes = Arc::new(snip_output::encode_for_file(bitmap, *format));
-            if let Some(pin) = job.pin {
-                to_pin(pin, Arc::clone(&bytes), snip_output::drag_thumbnail(bitmap));
+            let bytes = Arc::new(snip_output::encode_for_file(&bitmap, format));
+            if let Some(pin) = pin {
+                let thumb = snip_output::drag_thumbnail(&bitmap);
+                drop(bitmap);
+                to_pin(pin, Arc::clone(&bytes), thumb);
             }
-            (bytes, *format)
+            (bytes, format)
         }
-        SavePicture::Pin(png, ImageFormat::Png) => (Arc::clone(png), ImageFormat::Png),
+        SavePicture::Pin(png, ImageFormat::Png) => (png, ImageFormat::Png),
         SavePicture::Pin(png, ImageFormat::Jpg) => {
-            let Some(bitmap) = snip_output::encode::decode_png(png) else {
+            let Some(bitmap) = snip_output::encode::decode_png(&png) else {
                 return decode_failed("pin: cannot read its picture back");
             };
+            drop(png);
             (
                 Arc::new(snip_output::encode_for_file(&bitmap, ImageFormat::Jpg)),
                 ImageFormat::Jpg,
@@ -1424,7 +1444,7 @@ fn save(job: &SaveJob, to_pin: impl FnOnce(PinId, Arc<Vec<u8>>, Bitmap)) -> Save
     };
     // Save as replaces the file the user chose (its dialog asked); an automatic save never
     // replaces one: it takes the next free name, also when another save is just taking one.
-    match &job.target {
+    match target {
         SaveTarget::Auto { folder, name } => {
             snip_output::save_encoded(&bytes, folder, name, format)
         }
@@ -15157,6 +15177,37 @@ mod tests {
     }
 
     #[test]
+    fn a_pin_save_releases_the_full_bitmap_before_posting_its_png() {
+        let dir = app_test_path("save-source");
+        let picture = Arc::new(filled(23, 19, [10, 200, 30, 255]));
+        let original = Arc::downgrade(&picture);
+        let expected = snip_output::drag_thumbnail(&picture);
+        let pin = PinId(12);
+        let job = pinned_save_job(
+            9,
+            picture,
+            dir.clone(),
+            "picture.png".into(),
+            ImageFormat::Png,
+            pin,
+        );
+        let mut given = None;
+        let outcome = save(job.picture, &job.target, job.pin, |to, png, thumb| {
+            assert_eq!(to, pin);
+            assert!(thumb == expected);
+            given = Some((png, original.strong_count()));
+        });
+        let SaveOutcome::Saved(file) = outcome else {
+            panic!("not saved: {outcome:?}");
+        };
+        let (png, held) = given.unwrap();
+        assert_eq!(*png, std::fs::read(&file).unwrap());
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        assert_eq!(held, 0, "the encoded bytes are enough for the file write");
+    }
+
+    #[test]
     fn a_queued_pin_save_cannot_replace_a_newer_editor_save() {
         let dir = app_test_path("late-pin-save");
         let path = dir.join("picture.png");
@@ -15173,7 +15224,7 @@ mod tests {
         );
         drop(newer);
         assert!(matches!(
-            save(&job, |_, _, _| unreachable!()),
+            save(job.picture, &job.target, job.pin, |_, _, _| unreachable!()),
             SaveOutcome::NeedsOtherFolder {
                 stage: snip_output::SaveStage::Superseded,
                 ..
@@ -15213,33 +15264,37 @@ mod tests {
             true,
         ));
         kept.trim_idle();
-        let job = SaveJob {
-            capture: 1,
-            picture: SavePicture::notification(kept.get(1).unwrap(), ImageFormat::Png),
-            target: SaveTarget::Exact(Replacement::new(target.clone())),
-            pin: None,
-        };
-        let check = |job: &SaveJob, stage| {
+        let check = |picture: SavePicture, target: &SaveTarget, stage| {
             let start = Instant::now();
-            let out = save(job, |_, _, _| unreachable!());
+            let format = picture.format();
+            let out = save(picture, target, None, |_, _, _| unreachable!());
             assert!(
                 matches!(&out, SaveOutcome::NeedsOtherFolder { stage: actual, .. } if *actual == stage)
             );
-            let lines = crate::logging::events(|| log_save(job, &out, start));
+            let lines = crate::logging::events(|| log_save(1, target, format, &out, start));
             assert_eq!(lines.matches("save worker finished").count(), 1);
             assert!(lines.contains(&format!("stage={stage:?}")) && lines.contains("format=Png"));
             assert!(!lines.contains("existing.png") && !lines.contains("missing.png"));
         };
         use snip_output::SaveStage;
-        check(&job, SaveStage::Decode);
-        let mut job = job;
-        job.picture = SavePicture::Pin(Arc::new(Vec::new()), ImageFormat::Png);
-        check(&job, SaveStage::Encode);
-        job.picture = SavePicture::Pin(Arc::new(vec![1]), ImageFormat::Png);
+        let file = SaveTarget::Exact(Replacement::new(target.clone()));
+        check(
+            SavePicture::notification(kept.get(1).unwrap(), ImageFormat::Png),
+            &file,
+            SaveStage::Decode,
+        );
+        check(
+            SavePicture::Pin(Arc::new(Vec::new()), ImageFormat::Png),
+            &file,
+            SaveStage::Encode,
+        );
         let sub = dir.join("cannot-replace-directory");
         std::fs::create_dir_all(&sub).unwrap();
-        job.target = SaveTarget::Exact(Replacement::new(sub));
-        check(&job, SaveStage::Replace);
+        check(
+            SavePicture::Pin(Arc::new(vec![1]), ImageFormat::Png),
+            &SaveTarget::Exact(Replacement::new(sub)),
+            SaveStage::Replace,
+        );
         assert_eq!(std::fs::read(target).unwrap(), b"keep");
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -15259,22 +15314,20 @@ mod tests {
             minute: 30,
             second: 0,
         };
-        let job = |px: [u8; 4]| SaveJob {
-            capture: 1,
-            picture: SavePicture::Encode(Arc::new(filled(4, 4, px)), ImageFormat::Png),
-            target: SaveTarget::Auto {
-                folder: dir.clone(),
-                name: file_name(Kind::Screenshot, when, "png"),
-            },
-            pin: None,
+        let target = SaveTarget::Auto {
+            folder: dir.clone(),
+            name: file_name(Kind::Screenshot, when, "png"),
         };
-        let saved = |outcome: SaveOutcome| match outcome {
-            SaveOutcome::Saved(path) => path,
-            other => panic!("not saved: {other:?}"),
+        let saved = |px: [u8; 4]| {
+            let picture = SavePicture::Encode(Arc::new(filled(4, 4, px)), ImageFormat::Png);
+            match save(picture, &target, None, |_, _, _| {}) {
+                SaveOutcome::Saved(path) => path,
+                other => panic!("not saved: {other:?}"),
+            }
         };
-        let first = saved(save(&job([255, 0, 0, 255]), |_, _, _| {}));
+        let first = saved([255, 0, 0, 255]);
         let before = std::fs::read(&first).unwrap();
-        let second = saved(save(&job([0, 0, 255, 255]), |_, _, _| {}));
+        let second = saved([0, 0, 255, 255]);
         assert_eq!(
             second.file_name().unwrap(),
             "Screenshot 2026-10-25 023000 (2).png"
@@ -15357,7 +15410,10 @@ mod tests {
             pinned_save_job(9, Arc::clone(&picture), dir.clone(), name, format, pin)
         };
         let mut given = Vec::new();
-        let outcome = save(&job(ImageFormat::Png), |to, png, _| given.push((to, png)));
+        let png = job(ImageFormat::Png);
+        let outcome = save(png.picture, &png.target, png.pin, |to, png, _| {
+            given.push((to, png))
+        });
         let SaveOutcome::Saved(path) = outcome else {
             panic!("not saved: {outcome:?}");
         };
@@ -15367,7 +15423,9 @@ mod tests {
         let jpg = job(ImageFormat::Jpg);
         assert_eq!(jpg.pin, None);
         assert!(matches!(
-            save(&jpg, |_, _, _| panic!("a JPEG is no pin's PNG")),
+            save(jpg.picture, &jpg.target, jpg.pin, |_, _, _| panic!(
+                "a JPEG is no pin's PNG"
+            )),
             SaveOutcome::Saved(_)
         ));
         let _ = std::fs::remove_dir_all(&dir);
@@ -16748,7 +16806,7 @@ enabled = false
                     },
                     pin: Some(PinId(u64::from(i) + 1)),
                 };
-                save(&job, |_, _, _| {
+                save(job.picture, &job.target, job.pin, |_, _, _| {
                     barrier.wait();
                 })
             }));
