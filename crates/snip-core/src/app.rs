@@ -2130,6 +2130,8 @@ impl Delivery {
 /// What the last capture still shows once the copy has answered ([`next_show`]).
 #[derive(Default)]
 struct Waiting {
+    /// Attempt that produced the picture, distinct from its delivery id.
+    picture_attempt: Option<u64>,
     /// The toast, for a capture with these bounds, and what it says. Set when the picture
     /// is read back, dropped if the copy's answer says no toast ([`toast_wanted`]).
     toast: Option<(Rect, ToastSays)>,
@@ -2138,6 +2140,30 @@ struct Waiting {
     timing: Option<Delivery>,
     /// The toast of capture `.0`, made ready while its copy runs ([`App::stage_toast`]).
     staged: Option<(u64, StagedToast)>,
+}
+
+impl Waiting {
+    /// Accept a picture's answer even when a newer picker or extractor
+    /// has already started its own fade.
+    fn answer_picture(
+        &self,
+        stage: &mut Stage,
+        capture: u64,
+        copied: bool,
+        fading: Option<u64>,
+        hand_back: impl FnOnce(),
+    ) -> bool {
+        let Some(answer) = stage.answer(capture, copied) else {
+            return false;
+        };
+        *stage = answer;
+        // A colour or text confirmation can own the fade without replacing
+        // the picture that is waiting for its answer.
+        if self.picture_attempt.is_some() && self.picture_attempt == fading {
+            hand_back();
+        }
+        true
+    }
 }
 
 /// A copy that closes the picker or extractor. A newer capture may already
@@ -6795,6 +6821,7 @@ impl App {
             "capture delivery"
         );
         self.stage = Stage::Reading(id);
+        self.waiting.picture_attempt = attempt;
         self.waiting.timing = Some(Delivery {
             capture: id,
             confirmed,
@@ -7162,15 +7189,17 @@ impl App {
         steps: snip_output::PlaceSteps,
     ) {
         let copy = CopyEnd::from(&result);
-        let answer = self.stage.answer(capture, copy == CopyEnd::Copied);
-        let stale = answer.is_none();
-        if let Some(stage) = answer {
-            self.stage = stage;
-            // Return the foreground before formatting diagnostics.
-            if let Some(o) = &mut self.overlay {
-                o.hand_back_now();
-            }
-        }
+        let stale = !self.waiting.answer_picture(
+            &mut self.stage,
+            capture,
+            copy == CopyEnd::Copied,
+            self.overlay.as_ref().and_then(Overlay::fading_attempt),
+            || {
+                if let Some(o) = &mut self.overlay {
+                    o.hand_back_now();
+                }
+            },
+        );
         let size = self
             .last
             .as_ref()
@@ -14102,6 +14131,52 @@ mod tests {
         // A picture arriving after the clipboard block leaves its answer as it is.
         assert_eq!(failed.read(7), failed);
         assert_eq!(copying.read(7), Stage::Copying(7));
+    }
+
+    #[test]
+    fn a_picture_reply_cannot_return_focus_for_a_newer_text_or_colour_copy() {
+        let mut returns = Vec::new();
+        for copied in [true, false] {
+            let mut waiting = Waiting {
+                picture_attempt: Some(11),
+                ..Waiting::default()
+            };
+            // Picture 7 came from attempt 11. The next tool has confirmed
+            // during its exit fade, but its own clipboard answer is pending.
+            let mut stage = Stage::Copying(7);
+            let text = TextNotice {
+                capture: 12,
+                at: Rect::default(),
+                success: None,
+            };
+            let mut due = true;
+            assert!(waiting.answer_picture(&mut stage, 7, copied, Some(12), || {
+                if std::mem::take(&mut due) {
+                    returns.push((copied, 11));
+                }
+            }));
+            assert_eq!(stage, Stage::Answered(7, copied));
+            if text.finish(12, !copied, &mut waiting) && std::mem::take(&mut due) {
+                returns.push((copied, 12));
+            }
+            assert!(!due);
+        }
+        assert_eq!(returns, [(true, 12), (false, 12)]);
+    }
+
+    #[test]
+    fn a_picture_reply_hands_back_once_during_its_own_fade() {
+        for copied in [true, false] {
+            let waiting = Waiting {
+                picture_attempt: Some(11),
+                ..Waiting::default()
+            };
+            let mut stage = Stage::Copying(7);
+            let mut count = 0;
+            assert!(waiting.answer_picture(&mut stage, 7, copied, Some(11), || count += 1));
+            assert!(!waiting.answer_picture(&mut stage, 7, copied, Some(11), || count += 1));
+            assert_eq!(count, 1);
+        }
     }
 
     #[test]

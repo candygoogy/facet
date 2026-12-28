@@ -105,6 +105,16 @@ impl Overlay {
     pub fn hand_back_now(&mut self) {
         self.state.borrow_mut().hand_back_now();
     }
+
+    /// The attempt that owns the current fade, even if a later shortcut
+    /// failed before it could replace the overlay.
+    pub(crate) fn fading_attempt(&self) -> Option<u64> {
+        self.state
+            .borrow()
+            .exit
+            .as_ref()
+            .map(|exit| exit.session.zone_log.attempt)
+    }
 }
 
 impl State {
