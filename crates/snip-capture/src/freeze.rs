@@ -99,6 +99,7 @@ struct FrozenMonitor {
     id: MonitorId,
     bounds: Rect,
     texture: ID3D11Texture2D,
+    staged_frame: staging::Frame,
     method: Method,
     hdr: bool,
     duplication_pointer: Option<DuplicationPointer>,
@@ -491,6 +492,7 @@ impl Frozen {
     }
 
     /// Monitor `m`'s frozen picture, for drawing, or `None` if `m` is not in the layout.
+    /// Use it only as a source. Reads may share an earlier copy of the same pixels.
     pub fn texture(&self, m: MonitorId) -> Option<&ID3D11Texture2D> {
         self.monitors.iter().find(|f| f.id == m).map(|f| &f.texture)
     }
@@ -544,14 +546,26 @@ impl Frozen {
             } else {
                 &m.texture
             };
-            if let Some(staged) = gpu.stage(source, &area, DXGI_FORMAT_B8G8R8A8_UNORM)? {
+            // A late clean picture can change the texture and a pointer can be toggled.
+            // Only a full analysis read of an immutable picture can seed a later crop.
+            let frame = (m.cursor.is_none() && matches!(m.clean, Clean::NotNeeded))
+                .then_some(&m.staged_frame);
+            if let Some(staged) = gpu.stage_part(
+                source,
+                &area,
+                DXGI_FORMAT_B8G8R8A8_UNORM,
+                frame,
+                clean && part == m.bounds,
+            )? {
                 if let Some(c) = cursor {
                     c.clean_read(gpu.context, &staged.texture, part);
                 }
                 parts.push((part, staged));
             }
         }
-        self.flush();
+        if parts.iter().any(|(_, staged)| staged.cached.is_none()) {
+            self.flush();
+        }
         Ok(parts)
     }
 
@@ -609,6 +623,7 @@ impl Frozen {
                 id: m.id,
                 bounds: m.bounds,
                 texture,
+                staged_frame: staging::Frame::new(),
                 method: Method::ScreenCopy,
                 hdr: false,
                 duplication_pointer: None,
@@ -1077,6 +1092,7 @@ fn freeze_methods(
             id: m.id,
             bounds: m.bounds,
             texture: shot.texture,
+            staged_frame: staging::Frame::new(),
             method,
             hdr: shot.hdr || m.hdr,
             duplication_pointer,
@@ -2416,17 +2432,35 @@ impl Gpu<'_> {
         area: &D3D11_BOX,
         format: DXGI_FORMAT,
     ) -> Result<Option<Staged>, CaptureError> {
+        self.stage_part(src, area, format, None, false)
+    }
+
+    fn stage_part(
+        &self,
+        src: &ID3D11Texture2D,
+        area: &D3D11_BOX,
+        format: DXGI_FORMAT,
+        frame: Option<&staging::Frame>,
+        whole: bool,
+    ) -> Result<Option<Staged>, CaptureError> {
         let w = area.right.saturating_sub(area.left);
         let h = area.bottom.saturating_sub(area.top);
         if w == 0 || h == 0 {
             return Ok(None);
         }
         let row = w as usize * bytes_per_pixel(format) as usize;
+        let mut cached = None;
         // A large part goes into a kept texture of its size or larger (its top-left corner),
         // which goes back once its read is done ([`crate::staging`]).
         let (staging, lease) = if row.saturating_mul(h as usize) >= staging::KEEP_MIN {
             let need = staging::Shape::new(self.device, format, w, h);
-            let (shape, kept) = staging::take(need);
+            let (shape, kept, same) = staging::take(need, frame, whole);
+            if same {
+                if area.right > shape.w || area.bottom > shape.h {
+                    return Err(CaptureError::Unsupported);
+                }
+                cached = Some((area.left * bytes_per_pixel(format), area.top));
+            }
             let texture = match kept {
                 Some(texture) => texture,
                 None => self.texture(w, h, format, Use::Staging, None)?,
@@ -2438,16 +2472,18 @@ impl Gpu<'_> {
                 staging::Lease::none(),
             )
         };
-        // SAFETY: both textures are on our device with the same format; `area` lies inside
-        // `src` (callers derive it from its size) and fits the staging texture, which is at
-        // least `w` x `h`.
-        unsafe {
-            self.context
-                .CopySubresourceRegion(&staging, 0, 0, 0, 0, src, 0, Some(area))
-        };
+        if cached.is_none() {
+            // SAFETY: both textures are on our device with the same format. `area` lies inside
+            // `src` (callers derive it from its size) and fits the staging texture.
+            unsafe {
+                self.context
+                    .CopySubresourceRegion(&staging, 0, 0, 0, 0, src, 0, Some(area))
+            };
+        }
         Ok(Some(Staged {
             context: self.context.clone(),
             texture: staging,
+            cached,
             rows: h as usize,
             row,
             lease: Rc::new(lease),
@@ -2460,6 +2496,8 @@ impl Gpu<'_> {
 pub(crate) struct Staged {
     context: ID3D11DeviceContext,
     texture: ID3D11Texture2D,
+    /// Left offset in bytes and top row in an already completed whole image.
+    cached: Option<(u32, u32)>,
     rows: usize,
     /// Bytes of one row of pixels.
     row: usize,
@@ -2502,13 +2540,18 @@ impl Staged {
             Ok(()) => {}
         }
         let pitch = mapped.RowPitch as usize;
-        let usable = !mapped.pData.is_null() && pitch >= self.row && self.rows > 0;
+        let (left, top) = self.cached.unwrap_or_default();
+        let left = left as usize;
+        let usable = !mapped.pData.is_null() && pitch >= left + self.row && self.rows > 0;
+        // The entire crop was checked against the texture's dimensions in stage_part.
+        // Even a smaller selection still uses the whole image's (possibly padded) pitch.
+        let offset = top as usize * pitch + left;
         let m = Mapped {
             context: self.context.clone(),
             texture: self.texture.clone(),
             _lease: Rc::clone(&self.lease),
             rows: MappedRows {
-                data: mapped.pData.cast::<u8>().cast_const(),
+                data: mapped.pData.cast::<u8>().cast_const().wrapping_add(offset),
                 len: if usable {
                     pitch * (self.rows - 1) + self.row
                 } else {
@@ -2522,6 +2565,7 @@ impl Staged {
             drop(m);
             return Err(CaptureError::Unsupported);
         }
+        self.lease.mapped();
         Ok(Some(m))
     }
 }
@@ -2637,7 +2681,10 @@ mod tests {
     use Method::{Duplication as D, GraphicsCapture as G, ScreenCopy as S};
 
     fn generated_frame(device: &ID3D11Device, shade: u8) -> (Frozen, snip_geometry::Bitmap) {
-        let bounds = rect(-64, 0, 0, 32);
+        frame_at(device, shade, rect(-64, 0, 0, 32))
+    }
+
+    fn frame_at(device: &ID3D11Device, shade: u8, bounds: Rect) -> (Frozen, snip_geometry::Bitmap) {
         let layout = Layout::new(vec![snip_geometry::Monitor {
             id: MonitorId(7),
             bounds,
@@ -2653,6 +2700,106 @@ mod tests {
             Frozen::from_pictures(device, &layout, std::slice::from_ref(&picture)).unwrap();
         frozen.monitors[0].method = D;
         (frozen, picture)
+    }
+
+    #[test]
+    fn a_crop_can_use_only_a_completed_unmapped_copy_of_its_own_frame() {
+        let _serial = crate::staging::tests::SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (device, _) = crate::staging::tests::software_device();
+        let bounds = rect(-731, -241, 0, 350);
+        let crop = rect(-621, -157, 0, 350);
+        let (f, image) = frame_at(&device, 23, bounds);
+        let (other, changed) = frame_at(&device, 211, bounds);
+        let region = snip_geometry::Region::Rect(crop);
+        let expected = image.crop(crop.translate(731, 241)).unwrap();
+        let stage = |area, clean| f.stage_parts(area, clean).unwrap().pop().unwrap().1;
+
+        drop(stage(bounds, true)); // Cancelled before mapping.
+        assert_eq!(stage(crop, false).cached, None);
+        let all = stage(bounds, true);
+        let held = all.map(true).unwrap().unwrap();
+        drop(all);
+        assert_eq!(
+            stage(crop, false).cached,
+            None,
+            "the copy thread still owns the map"
+        );
+        drop(held);
+        let same = stage(crop, false);
+        assert_eq!(
+            same.cached,
+            Some((110 * 4, 84)),
+            "prefer the full image to a smaller spare"
+        );
+        drop(same.map(true).unwrap().unwrap());
+        drop(same);
+        assert_eq!(crate::read_region(&f, &region).unwrap(), expected);
+        assert_eq!(
+            crate::read_region(&other, &snip_geometry::Region::Rect(bounds)).unwrap(),
+            changed
+        );
+        assert_eq!(
+            stage(crop, false).cached,
+            None,
+            "a different frame overwrote it"
+        );
+        assert_eq!(crate::read_region(&f, &region).unwrap(), expected);
+        crate::start_luma_read(&f, bounds, vec![])
+            .unwrap()
+            .wait()
+            .unwrap();
+        staging::release_of(&device);
+        assert_eq!(stage(crop, false).cached, None, "trimmed");
+        staging::release_of(&device);
+    }
+
+    #[test]
+    fn a_reused_destination_never_identifies_the_old_staged_pixels() {
+        let _serial = crate::staging::tests::SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (device, _) = crate::staging::tests::software_device();
+        let bounds = rect(0, 0, 613, 571);
+        let (first, original) = frame_at(&device, 23, bounds);
+        let (mut second, expected) = frame_at(&device, 211, bounds);
+        let all = snip_geometry::Region::Rect(bounds);
+        assert_eq!(
+            crate::start_read_without_pointer(&first, &all)
+                .unwrap()
+                .wait()
+                .unwrap()
+                .bitmap,
+            original
+        );
+        let mut warm = first.into_pictures().unwrap().attach(None);
+        let mut ahead = take_picture(&mut warm.pictures, &second.layout.monitors()[0]);
+        let screen = Screen {
+            handle: HMONITOR::default(),
+            device: [0; 32],
+        };
+        let shot = keep(
+            &second.gpu(),
+            &second.monitors[0].texture,
+            &screen,
+            bounds,
+            false,
+            &mut ahead,
+        )
+        .unwrap();
+        assert!(ahead.is_none());
+        second.monitors[0].texture = shot.texture;
+        assert_eq!(
+            crate::start_read_without_pointer(&second, &all)
+                .unwrap()
+                .wait()
+                .unwrap()
+                .bitmap,
+            expected
+        );
+        assert_eq!(crate::read_region(&second, &all).unwrap(), expected);
+        staging::release_of(&device);
     }
 
     #[test]

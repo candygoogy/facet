@@ -108,6 +108,48 @@ fn luma(f: &Frozen, bounds: Rect) -> Vec<u8> {
 }
 
 #[test]
+fn cached_edges_across_monitors_follow_their_own_pixels_and_exclude_pointer_changes() {
+    let _serial = crate::staging::tests::SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let left = rect(-731, -241, 0, 350);
+    let right = rect(0, -241, 731, 350);
+    let all = rect(-731, -241, 731, 350);
+    let crop = rect(-621, -157, 608, 350);
+    let mark = rect(-24, 23, -8, 39);
+    let region = Region::Rect(crop);
+    let mut f = frozen(&[left, right], &[picture(left, None), picture(right, None)]);
+    luma(&f, all);
+    for (i, (_, staged)) in f.stage_parts(crop, false).unwrap().into_iter().enumerate() {
+        assert_eq!(staged.cached, Some(([110 * 4, 0][i], 84)));
+        drop(staged.map(true).unwrap().unwrap());
+    }
+    assert_eq!(read_region(&f, &region).unwrap(), picture(crop, None));
+
+    // Even an earlier analysis copy cannot supply the visible pointer once toggled.
+    include(&mut f, cursor(mark));
+    for show in [true, false, true] {
+        f.show_pointer(show);
+        assert_eq!(analysis(&f, all), picture(all, None));
+        assert_eq!(
+            read_region(&f, &region).unwrap(),
+            picture(crop, show.then_some(mark))
+        );
+    }
+    crate::staging::release_of(&f.device);
+
+    let mut late = frozen(&[left], &[picture(left, Some(mark))]);
+    late.clean_when_waited_for(0, picture(left, None)).unwrap();
+    luma(&late, left);
+    assert_eq!(late.settle(), [MonitorId(1)]);
+    assert_eq!(
+        read_region(&late, &Region::Rect(left)).unwrap(),
+        picture(left, None)
+    );
+    crate::staging::release_of(&late.device);
+}
+
+#[test]
 fn separate_pointer_crosses_a_seam_and_is_clipped_only_for_output() {
     let left = rect(-64, -8, 0, 40);
     let right = rect(0, -8, 64, 40);

@@ -5,8 +5,9 @@
 //! against 0.7 ms with a kept one, `measure_staging_fresh_against_reused`). So a large one is
 //! kept once its read back is done, and a later read of the same size or smaller on the same
 //! device and in the same format takes it: the part is copied into its top-left corner, and
-//! readers go by the row pitch the map gives. The overlay's edge read takes the whole monitor,
-//! so after it every selection on that monitor finds one.
+//! readers go by the row pitch the map gives. A completed edge read already contains the
+//! whole monitor. While those pixels still belong to the same frozen picture, a selection
+//! can map the relevant rows directly, without another copy.
 //!
 //! A texture goes back only once nothing uses it any more: neither its [`Staged`] nor a
 //! [`Mapped`] view of it, which may still be read on the copy thread. At most [`KEPT`] stay,
@@ -16,7 +17,9 @@
 //! [`Staged`]: crate::freeze::Staged
 //! [`Mapped`]: crate::freeze::Mapped
 
-use std::sync::{Mutex, PoisonError};
+use std::cell::Cell;
+use std::num::NonZeroU64;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
@@ -30,6 +33,10 @@ pub(crate) const KEEP_MIN: usize = 1 << 20;
 /// read's.
 const KEPT: usize = 3;
 
+/// Identity of one monitor in one freeze. Only assigned for a whole, immutable picture.
+/// A texture address would also identify the next freeze if its destination is reused.
+pub(crate) type Frame = OnceLock<NonZeroU64>;
+
 /// What a kept texture fits.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Shape {
@@ -38,6 +45,8 @@ pub(crate) struct Shape {
     device: usize,
     /// Assigned at checkout. A map can outlive a trim and even a new read on this device.
     generation: u64,
+    /// Full picture at (0, 0), cleared on any other write.
+    frame: Option<NonZeroU64>,
     format: DXGI_FORMAT,
     pub(crate) w: u32,
     pub(crate) h: u32,
@@ -48,6 +57,7 @@ impl Shape {
         Shape {
             device: device.as_raw() as usize,
             generation: 0,
+            frame: None,
             format,
             w,
             h,
@@ -79,28 +89,48 @@ struct Cache {
     /// Device address and generation, including while all its textures are in use.
     devices: Vec<(usize, u64)>,
     next: u64,
+    last_frame: u64,
 }
 
 static KEPT_TEXTURES: Mutex<Cache> = Mutex::new(Cache {
     kept: Vec::new(),
     devices: Vec::new(),
     next: 0,
+    last_frame: 0,
 });
 
-/// Take the smallest texture that fits, or mark the requested shape for a new one.
-/// Both get the current generation before the lock is released.
-pub(crate) fn take(mut need: Shape) -> (Shape, Option<ID3D11Texture2D>) {
+/// Prefer a completed read of this frame, otherwise take the smallest texture that fits.
+/// Only `whole` reads can establish a match for a later selection. The last result says
+/// whether the contents matched, so the caller can skip the copy.
+pub(crate) fn take(
+    mut need: Shape,
+    frame: Option<&Frame>,
+    whole: bool,
+) -> (Shape, Option<ID3D11Texture2D>, bool) {
     let mut cache = KEPT_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner);
+    let wanted = frame.and_then(|id| {
+        if whole && id.get().is_none() {
+            // Exhaustion disables new matches. Never reuse an identity, even after a trim.
+            cache.last_frame = cache.last_frame.checked_add(1)?;
+            let _ = id.set(NonZeroU64::new(cache.last_frame)?);
+        }
+        id.get().copied()
+    });
+    need.frame = if whole { wanted } else { None };
     if let Some(at) = cache
         .kept
         .iter()
         .enumerate()
         .filter(|(_, k)| k.0.holds(&need))
-        .min_by_key(|(_, k)| k.0.area())
+        .min_by_key(|(_, k)| (wanted.is_none() || k.0.frame != wanted, k.0.area()))
         .map(|(i, _)| i)
     {
-        let Kept(shape, texture) = cache.kept.swap_remove(at);
-        return (shape, Some(texture));
+        let Kept(mut shape, texture) = cache.kept.swap_remove(at);
+        let same = wanted.is_some() && shape.frame == wanted;
+        if !same {
+            shape.frame = need.frame;
+        }
+        return (shape, Some(texture), same);
     }
     if let Some(&(_, generation)) = cache.devices.iter().find(|(d, _)| *d == need.device) {
         need.generation = generation;
@@ -109,7 +139,7 @@ pub(crate) fn take(mut need: Shape) -> (Shape, Option<ID3D11Texture2D>) {
         need.generation = cache.next;
         cache.devices.push((need.device, need.generation));
     }
-    (need, None)
+    (need, None, false)
 }
 
 /// Lets go of the kept textures of `device`, which each hold it, as its owner goes.
@@ -202,6 +232,7 @@ pub fn kept_on(device: &ID3D11Device) -> usize {
 /// the last of them lets go of it ([`Lease::keep`]), else released as before.
 pub(crate) struct Lease {
     keep: Option<(Shape, ID3D11Texture2D)>,
+    mapped: Cell<bool>,
 }
 
 impl Lease {
@@ -209,18 +240,30 @@ impl Lease {
     pub(crate) fn keep(shape: Shape, texture: ID3D11Texture2D) -> Self {
         Lease {
             keep: Some((shape, texture)),
+            mapped: Cell::new(false),
         }
     }
 
     /// A texture that is not kept: released with its last reference, as before.
     pub(crate) fn none() -> Self {
-        Lease { keep: None }
+        Lease {
+            keep: None,
+            mapped: Cell::new(false),
+        }
+    }
+
+    /// A cancelled read can drop its lease before the copy has even been flushed.
+    pub(crate) fn mapped(&self) {
+        self.mapped.set(true);
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if let Some((shape, texture)) = self.keep.take() {
+        if let Some((mut shape, texture)) = self.keep.take() {
+            if !self.mapped.get() {
+                shape.frame = None;
+            }
             put_back(shape, texture);
         }
     }
