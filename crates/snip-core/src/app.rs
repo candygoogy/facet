@@ -999,7 +999,11 @@ impl System {
             return;
         }
         match limit {
-            None => snip_output::flush_clipboard(),
+            None => {
+                if !snip_output::flush_clipboard() {
+                    warn!("exit: the clipboard may lose a pending copy or its PNG");
+                }
+            }
             Some(limit) => {
                 if !snip_output::flush_clipboard_within(limit) {
                     warn!("session end: the clipboard may lose its PNG");
