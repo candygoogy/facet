@@ -158,6 +158,8 @@ impl State {
         );
         let Some(s) = &mut self.session else { return };
         let fade = !s.windows_hidden && fades_out(how, &result, s.animations, self.record_fades);
+        // A window can be chosen and copied before the next paint.
+        s.sync_screenshot_pointer();
         // Submit before releasing the pointer. Only a settled, unmarked picture is final.
         let read = match (&result, &s.frozen) {
             (OverlayResult::Copy(region, None), Some(frozen)) if !frozen.clean_pending() => Some(

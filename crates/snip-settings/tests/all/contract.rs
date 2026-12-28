@@ -108,6 +108,7 @@ extractor_remove_line_breaks = false
         screenshots: Screenshots {
             quick_markup: false,
             mode: ModeName::Window,
+            pointer: false,
             auto_save: true,
             folder: r"D:\Pictures\Snips".to_owned(),
             format: ImageFormat::Jpg,

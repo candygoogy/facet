@@ -34,8 +34,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use snip_capture::{
-    CaptureError, FreezeTiming, Frozen, Picture, Readback, WarmDuplication, WindowProgress,
-    start_read,
+    CaptureError, FreezeOptions, FreezeTiming, Frozen, Picture, Readback, WarmDuplication,
+    WindowProgress, start_read,
 };
 use snip_draw::Document;
 use snip_geometry::{Bitmap, Layout, Mode, Point, Rect, Region};
@@ -260,16 +260,15 @@ const IDLE_TRIM_TIMER: usize = 0x5352;
 /// runs for weeks without a recording. A window timer: it never wakes a sleeping PC.
 const SWEEP_TIMER: usize = 0x5356;
 
-/// How the screen is frozen: `snip_capture::freeze_quick_with_defer` in the product, with
+/// How the screen is frozen: `snip_capture::freeze_quick` in the product, with
 /// the Desktop Duplication sessions made ahead when there are any (a freeze that does not
-/// use them drops them) and `defer_clean` controlling whether a pointer-free live-screen
-/// capture may replace Desktop Duplication's frame later.
+/// use them drops them) and the pointer and cleaning choices for this capture.
 pub type FreezeFn = Box<
     dyn FnMut(
         &ID3D11Device,
         &Layout,
         Option<WarmDuplication>,
-        bool,
+        FreezeOptions,
     ) -> Result<Frozen, CaptureError>,
 >;
 
@@ -423,7 +422,7 @@ impl Options {
             windows: true,
             store: Box::new(RegistryStore),
             system_changes: !skip,
-            freeze: Box::new(snip_capture::freeze_quick_with_defer),
+            freeze: Box::new(snip_capture::freeze_quick),
             tray: Box::new(|paused, on| Ok(Box::new(Tray::show(paused, on)?))),
             ran_before: false,
             first_run_page: true,
@@ -1943,6 +1942,17 @@ fn link_mode(named: Option<ModeName>, remembered: Option<ModeName>, saved: ModeN
         ModeName::FullScreen => ModeName::Rectangle,
         mode => mode,
     }
+}
+
+/// Only a session that can deliver a screenshot needs a copy of the pointer.
+/// Classic Record can switch to Snip, but instant recording cannot.
+fn screenshot_pointer(start: Start, screenshots: &Screenshots) -> bool {
+    screenshots.pointer
+        && match start {
+            Start::Overlay(_) | Start::FullScreenNow => true,
+            Start::Record(_) => !screenshots.unified_overlay,
+            Start::TextExtractor | Start::ColorPicker => false,
+        }
 }
 
 /// The region a capture of `start` takes at once, with no overlay; `None` when the overlay
@@ -5879,7 +5889,10 @@ impl App {
         };
         let freeze_started = Instant::now();
         let warm_sessions = warm.as_ref().map_or(0, WarmDuplication::len);
-        let defer_clean = should_defer_clean(check.as_ref());
+        let freeze_options = FreezeOptions {
+            defer_clean: should_defer_clean(check.as_ref()),
+            pointer: screenshot_pointer(start, &self.settings.screenshots),
+        };
         // Without the prefix's sessions, after a quiet spell: the sessions are made now,
         // after everything that changes the screen went (the last overlay, the toast, the
         // menus), and the first frame is painted ahead while they wait for the compositor's
@@ -5908,7 +5921,7 @@ impl App {
         } else {
             0
         };
-        let mut frozen = match freeze_now(overlay, &mut self.freeze, warm, defer_clean) {
+        let mut frozen = match freeze_now(overlay, &mut self.freeze, warm, freeze_options) {
             Ok(f) => f,
             Err(e) => {
                 error!("capture: cannot freeze the screen: {e}");
@@ -9595,13 +9608,13 @@ fn freeze_now(
     overlay: &mut Overlay,
     freeze: &mut FreezeFn,
     mut warm: Option<WarmDuplication>,
-    defer_clean: bool,
+    options: FreezeOptions,
 ) -> Result<Frozen, CaptureError> {
     let mut result = Err(CaptureError::NoDisplay);
     for _ in 0..2 {
         let layout = snip_win::monitors()?;
         let device = overlay.device()?;
-        result = freeze(&device, &layout, warm.take(), defer_clean);
+        result = freeze(&device, &layout, warm.take(), options);
         if !matches!(result, Err(CaptureError::NoDisplay)) {
             break;
         }
@@ -12300,6 +12313,32 @@ mod tests {
                 bottom: 1440
             }
         );
+    }
+
+    #[test]
+    fn only_a_session_that_can_take_a_screenshot_freezes_the_pointer() {
+        let off = Screenshots::default();
+        let mut on = Screenshots {
+            pointer: true,
+            ..Screenshots::default()
+        };
+        for start in [
+            Start::FullScreenNow,
+            Start::Overlay(None),
+            Start::Overlay(Some(ModeName::Rectangle)),
+            Start::Overlay(Some(ModeName::Window)),
+            Start::Overlay(Some(ModeName::FullScreen)),
+            Start::Overlay(Some(ModeName::Freeform)),
+            Start::Record(None),
+        ] {
+            assert!(!screenshot_pointer(start, &off));
+            assert!(screenshot_pointer(start, &on));
+        }
+        assert!(!screenshot_pointer(Start::TextExtractor, &on));
+        assert!(!screenshot_pointer(Start::ColorPicker, &on));
+        on.unified_overlay = true;
+        assert!(!screenshot_pointer(Start::Record(None), &on));
+        assert!(screenshot_pointer(Start::Overlay(None), &on));
     }
 
     #[test]

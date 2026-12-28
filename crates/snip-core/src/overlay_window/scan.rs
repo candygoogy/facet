@@ -4,7 +4,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 use std::time::Instant;
 
-use snip_capture::start_read;
+use snip_capture::start_read_without_pointer;
 use snip_draw::Document;
 use snip_geometry::{Layout, Point, PointF, Rect, RectF, Region, dip_to_px};
 use snip_render::{
@@ -49,7 +49,11 @@ impl State {
             } else {
                 self.text.cancel();
                 s.scan = s.scan.cleared();
-                match s.frozen.as_ref().map(|f| start_read(f, &region)) {
+                match s
+                    .frozen
+                    .as_ref()
+                    .map(|f| start_read_without_pointer(f, &region))
+                {
                     Some(Ok(mut reading)) => {
                         // A large one is copied out on the copy thread, which wakes the
                         // loop once it is done: the pixels then go to the recogniser on

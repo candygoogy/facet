@@ -102,6 +102,7 @@ mod picker;
 mod prefix;
 mod record;
 mod scan;
+mod screenshot_pointer;
 mod selection_line;
 mod shell;
 mod slow_pointer;
@@ -2080,6 +2081,8 @@ impl MagneticState {
 struct Session {
     /// The frozen screen, until it goes to the caller with the result.
     frozen: Option<Frozen>,
+    /// Where the mouse pointer was at the freeze, only for screenshots including it.
+    screenshot_pointer: Option<Point>,
     selection: Selection,
     bar: Bar,
     /// Quick markup: the drawing, its tools, the toolbar and its flyout.
@@ -5094,6 +5097,7 @@ impl State {
         });
         self.session = Some(Session {
             selection: Selection::new(mode, self.layout.clone(), windows, reach),
+            screenshot_pointer: frozen.pointer_at(),
             frozen: Some(frozen),
             bar,
             markup,
