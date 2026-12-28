@@ -665,8 +665,9 @@ struct Stored {
     key: bool,
 }
 
-/// Only the last group of pictures needs durations. Before it, the estimate
-/// needs just the key frame at or before each sampled picture's last tick.
+/// Only the last group of pictures needs durations. If a later key
+/// already proves the requested range fits, the estimate needs just
+/// the keys at or before the sampled pictures' last ticks and that key.
 fn indexed_prefix(
     fps: u8,
     duration: Ticks,
@@ -679,7 +680,14 @@ fn indexed_prefix(
     }
     // A source without a sync table can echo any time it is asked about.
     let key_at = |at| previous(at).filter(|&key| key < at);
-    let tail = key_at(last_time_of(*picks.last()?, fps).min(duration - 1))?;
+    let last = last_time_of(*picks.last()?, fps);
+    let tail = if last < duration - 1 {
+        key_at(duration - 1)
+            .filter(|&t| t > last)
+            .or_else(|| key_at(last))?
+    } else {
+        key_at(duration - 1)?
+    };
     if tail <= time_of(picks[0], fps) {
         return None;
     }
@@ -725,6 +733,16 @@ fn estimate_pictures(
         && let Some((mut keys, start)) =
             indexed_prefix(fps, duration, picks, every, |t| Some(index.around(t)?.0))
     {
+        if nearest_frame(start, fps) > last {
+            // The final indexed picture is beyond the requested range.
+            // No duration is needed for it or for the earlier keys.
+            keys.push(Stored {
+                time: start,
+                end: start,
+                key: true,
+            });
+            return Ok(keys);
+        }
         match stored_pictures(path, fps, start, last, progress) {
             Ok(tail) if tail.first().is_some_and(|p| p.key && p.time == start) => {
                 keys.extend(tail);
@@ -1744,6 +1762,23 @@ mod tests {
         assert_eq!(tail, keys[3]);
         assert!(prefix.iter().all(|p| p.key && p.end <= tail));
         assert_eq!(prefix.iter().map(|p| p.time).collect::<Vec<_>>(), keys[..3]);
+    }
+
+    #[test]
+    fn a_later_key_proves_a_selection_inside_one_group_is_complete() {
+        let picks = [63, 70, 77, 84, 91];
+        let first = time_of(60, 60) + 1;
+        let after = last_time_of(91, 60) + 1;
+        let duration = time_of(150, 60);
+        let index = |t| Some(if t < after { first } else { after });
+        let (prefix, tail) = indexed_prefix(60, duration, &picks, 2, index).unwrap();
+        assert_eq!(prefix.len(), 1);
+        assert_eq!(prefix[0].time, first);
+        assert_eq!(tail, after);
+        assert_eq!(nearest_frame(tail, 60), 92);
+
+        // The same duration with only sound beyond the selection proves nothing.
+        assert!(indexed_prefix(60, duration, &picks, 2, |_| Some(first)).is_none());
     }
 
     #[test]
