@@ -20,7 +20,7 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use snip_geometry::{Layout, Rect};
+use snip_geometry::{Layout, Monitor, Rect};
 use windows::Win32::Graphics::Direct3D11::{D3D11_BOX, ID3D11Device, ID3D11Texture2D};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Dxgi::{IDXGIOutput5, IDXGIOutputDuplication};
@@ -66,6 +66,49 @@ impl<S> WarmSet<S> {
     }
 }
 
+/// Destinations from one finished capture or unused prefix. No duplication
+/// sessions are kept. Their next use overwrites every pixel on the same device.
+pub struct SparePictures {
+    device: ID3D11Device,
+    pictures: Vec<(Monitor, ID3D11Texture2D)>,
+}
+
+impl SparePictures {
+    pub(crate) fn new(
+        device: ID3D11Device,
+        pictures: Vec<(Monitor, ID3D11Texture2D)>,
+    ) -> Option<Self> {
+        (!pictures.is_empty()).then_some(Self { device, pictures })
+    }
+
+    /// Hand these destinations to sessions made ahead, or to a freeze
+    /// without sessions. Nothing is written until an actual frame arrives.
+    pub fn attach(self, sessions: Option<WarmDuplication>) -> WarmDuplication {
+        match sessions {
+            Some(mut warm) => {
+                if warm.device == self.device && warm.pictures.is_empty() {
+                    warm.pictures = self.pictures;
+                }
+                warm
+            }
+            None => WarmDuplication {
+                device: self.device,
+                sessions: WarmSet::default(),
+                pictures: self.pictures,
+                took: Duration::ZERO,
+            },
+        }
+    }
+}
+
+pub(crate) fn take_picture(
+    pictures: &mut Vec<(Monitor, ID3D11Texture2D)>,
+    monitor: &Monitor,
+) -> Option<ID3D11Texture2D> {
+    let i = pictures.iter().position(|(m, _)| m == monitor)?;
+    Some(pictures.swap_remove(i).1)
+}
+
 /// Desktop Duplication sessions made ahead for the monitors of a layout, for the next
 /// [`crate::freeze_quick_with_defer`]. Dropping it ends them.
 pub struct WarmDuplication {
@@ -73,7 +116,7 @@ pub struct WarmDuplication {
     pub(crate) sessions: WarmSet<IDXGIOutputDuplication>,
     /// The textures the frames of those sessions are copied into, made ahead
     /// ([`WarmDuplication::make_pictures`]).
-    pub(crate) pictures: WarmSet<ID3D11Texture2D>,
+    pub(crate) pictures: Vec<(Monitor, ID3D11Texture2D)>,
     took: Duration,
 }
 
@@ -112,7 +155,7 @@ impl WarmDuplication {
         WarmDuplication {
             device: device.clone(),
             sessions,
-            pictures: WarmSet::default(),
+            pictures: Vec::new(),
             took: started.elapsed(),
         }
     }
@@ -146,10 +189,16 @@ impl WarmDuplication {
             back: 1,
         };
         let black = [0u8; 4];
-        for (monitor, bounds) in self.sessions.keys() {
+        let mut previous = std::mem::take(&mut self.pictures);
+        let mut updated = false;
+        for (_, bounds) in self.sessions.keys() {
             let Some(m) = layout.monitors().iter().find(|m| m.bounds == bounds) else {
                 continue;
             };
+            if let Some(texture) = take_picture(&mut previous, m) {
+                self.pictures.push((m.clone(), texture));
+                continue;
+            }
             let usage = if m.hdr { Use::Target } else { Use::Shown };
             let Ok(texture) = gpu.texture(
                 bounds.width(),
@@ -165,14 +214,23 @@ impl WarmDuplication {
             unsafe {
                 context.UpdateSubresource(&texture, 0, Some(&pixel), black.as_ptr().cast(), 4, 4);
             }
-            self.pictures.push(monitor, bounds, texture);
+            self.pictures.push((m.clone(), texture));
+            updated = true;
         }
-        if self.pictures.len() > 0 {
+        if updated {
             // SAFETY: a plain call on the immediate context, on its own thread.
             unsafe { context.Flush() };
         }
         self.took += started.elapsed();
         self.pictures.len()
+    }
+
+    /// A prefix ended unused. Give up the sessions now, keeping only
+    /// prepared SDR destinations for the next shortcut. Leave HDR conversion
+    /// targets to their original capture, as for finished pictures.
+    pub fn into_pictures(mut self) -> Option<SparePictures> {
+        self.pictures.retain(|(m, _)| !m.hdr);
+        SparePictures::new(self.device, self.pictures)
     }
 
     /// How many monitors have a session.

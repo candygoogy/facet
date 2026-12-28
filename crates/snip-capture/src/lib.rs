@@ -40,7 +40,7 @@ pub use read::{
 };
 #[cfg(feature = "test-support")]
 pub use staging::kept_on as kept_staging;
-pub use warm::WarmDuplication;
+pub use warm::{SparePictures, WarmDuplication};
 pub use windows::{
     Hug, Hugged, title_of, window_rects_snapshot, window_snapshot, window_snapshot_quick,
 };

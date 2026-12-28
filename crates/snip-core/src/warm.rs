@@ -58,21 +58,22 @@ impl<T> Warm<T> {
         self.kept.is_some()
     }
 
-    /// Drops what is kept; with it, how long it was kept.
-    pub(crate) fn drop_all(&mut self, now: Instant) -> Option<Duration> {
+    /// Releases the prefix, returning the sessions and how long they were held.
+    /// The caller can keep their destinations without keeping the sessions.
+    pub(crate) fn release(&mut self, now: Instant) -> Option<(T, Duration)> {
         self.kept
             .take()
-            .map(|(_, made)| now.saturating_duration_since(made))
+            .map(|(value, made)| (value, now.saturating_duration_since(made)))
     }
 
-    /// Drops what is kept if it is [`LIFE`] old at `now`; with it, how long it was kept.
+    /// Releases the prefix if it is [`LIFE`] old at `now`.
     /// Timers can fire early: what is younger stays.
-    pub(crate) fn on_tick(&mut self, now: Instant) -> Option<Duration> {
+    pub(crate) fn on_tick(&mut self, now: Instant) -> Option<(T, Duration)> {
         let made = self.kept.as_ref()?.1;
         if now.saturating_duration_since(made) < LIFE {
             return None;
         }
-        self.drop_all(now)
+        self.release(now)
     }
 
     /// Takes what is kept, for the capture that uses it, whatever its age: the sessions are
@@ -113,7 +114,7 @@ mod tests {
         assert_eq!(w.take(), Some("sessions"));
         // Used once: nothing for the next capture, nothing left to drop.
         assert_eq!(w.take(), None);
-        assert_eq!(w.drop_all(at(10)), None);
+        assert_eq!(w.release(at(10)), None);
         assert_eq!(w.deadline(), None);
     }
 
@@ -121,7 +122,7 @@ mod tests {
     fn letting_go_without_the_key_drops_them() {
         let mut w = Warm::default();
         w.on_held(true, at(0), || Some(1));
-        assert_eq!(w.drop_all(at(150)), Some(Duration::from_millis(150)));
+        assert_eq!(w.release(at(150)), Some((1, Duration::from_millis(150))));
         assert_eq!(w.take(), None);
     }
 
@@ -131,7 +132,7 @@ mod tests {
         w.on_held(true, at(0), || Some(1));
         // An early timer leaves them.
         assert_eq!(w.on_tick(at(1990)), None);
-        assert_eq!(w.on_tick(at(2000)), Some(LIFE));
+        assert_eq!(w.on_tick(at(2000)), Some((1, LIFE)));
         assert_eq!(w.take(), None);
         // A tick with nothing kept does nothing.
         assert_eq!(w.on_tick(at(5000)), None);

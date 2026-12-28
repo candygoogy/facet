@@ -3,8 +3,8 @@
 
 use super::{DESKTOP, Pattern, device, setup};
 use snip_capture::{
-    CaptureError, Method, WarmDuplication, freeze_quick_with_defer, kept_staging, ms,
-    start_luma_read, start_read, trim_idle,
+    CaptureError, Method, SparePictures, WarmDuplication, freeze_quick_with_defer, kept_staging,
+    ms, start_luma_read, start_read, trim_idle,
 };
 use snip_geometry::{Bitmap, Layout, Rect, Region};
 use std::sync::PoisonError;
@@ -92,18 +92,26 @@ fn fifty_captures_on_the_card() {
         bottom: monitor.bottom.min(monitor.top.saturating_add(900)),
         ..monitor
     };
-    let capture = |pictures: bool, edges: bool| {
+    let capture = |case: Burst, spare: &mut Option<SparePictures>| {
         let started = Instant::now();
-        let mut warm = WarmDuplication::make(&device, &layout);
-        if pictures {
+        let mut warm = (!matches!(case, Burst::Cold | Burst::ColdReuse))
+            .then(|| WarmDuplication::make(&device, &layout));
+        if let Some(old) = spare.take() {
+            warm = Some(old.attach(warm));
+        }
+        if !matches!(
+            case,
+            Burst::NoPreparedPicture | Burst::Cold | Burst::ColdReuse
+        ) && let Some(warm) = &mut warm
+        {
             warm.make_pictures(&layout);
         }
         let key = Instant::now();
-        let mut frozen = freeze_quick_with_defer(&device, &layout, Some(warm), true).unwrap();
+        let mut frozen = freeze_quick_with_defer(&device, &layout, warm, true).unwrap();
         let freeze = key.elapsed();
         frozen.settle();
         // Exercise the full read used for panels and the selection read used for copy.
-        let luma = edges.then(|| {
+        let luma = (case != Burst::NoLuma).then(|| {
             let mut grid = start_luma_read(&frozen, layout.virtual_bounds(), Vec::new()).unwrap();
             ready(|| grid.poll())
         });
@@ -116,17 +124,23 @@ fn fifty_captures_on_the_card() {
         if let Some(luma) = luma {
             assert_eq!(luma.size, layout.virtual_bounds().size());
         }
-        (picture.bitmap, frozen.method(), times)
+        let method = frozen.method();
+        if matches!(case, Burst::Reuse | Burst::ColdReuse) {
+            *spare = frozen.into_pictures();
+        }
+        (picture.bitmap, method, times)
     };
 
     sample(0, "before");
     let mut single = 0.0;
-    for n in [1, 50] {
+    for (n, case) in [(1, Burst::Normal), (50, Burst::Normal), (50, Burst::Reuse)] {
+        eprintln!("CARD n={n} case={case:?}");
+        let mut spare = None;
         let mut last: Option<Bitmap> = None;
         let mut methods = [0; 3];
         let mut times = Vec::with_capacity(n);
         for i in 1..=n {
-            let (bitmap, method, elapsed) = capture(true, true);
+            let (bitmap, method, elapsed) = capture(case, &mut spare);
             last = Some(bitmap);
             methods[match method {
                 Method::Duplication => 0,
@@ -140,6 +154,7 @@ fn fifty_captures_on_the_card() {
         }
         sample(n, "last-picture");
         drop(last);
+        drop(spare);
         sample(n, "dropped");
         idle(&context, &dxgi);
         sample(n, "trim");
@@ -157,7 +172,7 @@ fn fifty_captures_on_the_card() {
         if n == 1 {
             single = idle;
         } else {
-            let (_, _, next) = capture(true, true);
+            let (_, _, next) = capture(Burst::Normal, &mut None);
             eprintln!(
                 "CARD idle_delta={:.1} MiB next_ms freeze/copy/total={next:.3?}",
                 idle - single
@@ -184,6 +199,9 @@ enum Burst {
     NoPreparedPicture,
     NoLuma,
     TrimDriver,
+    Reuse,
+    Cold,
+    ColdReuse,
 }
 
 /// Separate the sessions, picture warm-up, full staging read and driver caches.
@@ -194,28 +212,37 @@ fn isolate_bursts(
     context: &ID3D11DeviceContext,
     dxgi: &IDXGIDevice3,
     layout: &Layout,
-    capture: impl Fn(bool, bool) -> (Bitmap, Method, [f64; 3]),
+    capture: impl Fn(Burst, &mut Option<SparePictures>) -> (Bitmap, Method, [f64; 3]),
 ) {
-    for pictures in [false, true] {
+    for (pictures, reuse) in [(false, false), (true, false), (true, true)] {
         idle(context, dxgi);
         let before = private_mib();
+        let mut spare: Option<SparePictures> = None;
         let (mut made, mut touched) = (0, 0);
         let mut first = 0.0;
         for i in 0..12 {
             let mut warm = WarmDuplication::make(device, layout);
+            if let Some(old) = spare.take() {
+                warm = old.attach(Some(warm));
+            }
             made += warm.len();
             if pictures {
                 touched += warm.make_pictures(layout);
             }
-            drop(warm);
+            if reuse {
+                spare = warm.into_pictures();
+            } else {
+                drop(warm);
+            }
             if i == 0 {
                 first = private_mib();
             }
         }
         let last = private_mib();
+        drop(spare);
         idle(context, dxgi);
         eprintln!(
-            "PREFIX n=12 sessions={made} pictures={touched} MiB before={before:.1} \
+            "PREFIX n=12 sessions={made} pictures={touched} reuse={reuse} MiB before={before:.1} \
              first={first:.1} last={last:.1} idle={:.1}",
             private_mib()
         );
@@ -226,8 +253,11 @@ fn isolate_bursts(
         Burst::NoPreparedPicture,
         Burst::NoLuma,
         Burst::TrimDriver,
+        Burst::Reuse,
+        Burst::Cold,
+        Burst::ColdReuse,
     ];
-    for round in 1..=2 {
+    for round in 1..=4 {
         for case in cases {
             idle(context, dxgi);
             let before = private_mib();
@@ -236,9 +266,9 @@ fn isolate_bursts(
             let mut next = Vec::new();
             let mut trims = Vec::new();
             let mut duplication = 0;
+            let mut spare = None;
             for (i, time) in times.iter_mut().enumerate() {
-                let (bitmap, method, elapsed) =
-                    capture(case != Burst::NoPreparedPicture, case != Burst::NoLuma);
+                let (bitmap, method, elapsed) = capture(case, &mut spare);
                 drop(bitmap);
                 duplication += usize::from(method == Method::Duplication);
                 *time = elapsed;
@@ -254,6 +284,7 @@ fn isolate_bursts(
                     trims.push(ms(at.elapsed()));
                 }
             }
+            drop(spare);
             let peak = usage.into_iter().fold(0.0, f64::max);
             // SAFETY: the same live immediate context and device on this thread.
             unsafe { context.Flush() };

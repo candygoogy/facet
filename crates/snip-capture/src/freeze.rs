@@ -65,7 +65,7 @@ use crate::clean::{self, CleanParts, CleanSlot, Job, Notify};
 use crate::hdr::HalfToSrgb8;
 use crate::patch::{CleanFit, PointerAt, box_of, copy_parts, outside_agrees, ring_around};
 use crate::staging;
-use crate::warm::{WarmDuplication, WarmSet};
+use crate::warm::{SparePictures, WarmDuplication, take_picture};
 use crate::{CaptureError, Method};
 
 /// The formats a Desktop Duplication session hands frames in: normal colours, and
@@ -495,6 +495,34 @@ impl Frozen {
         self.monitors.iter().find(|f| f.id == m).map(|f| &f.texture)
     }
 
+    /// Retire this picture for reuse on the next freeze. Submit every draw and
+    /// read using the textures (including any cloned views) before that freeze.
+    /// The queued reads already have independent staging storage. Dropping a
+    /// Frozen normally never makes its textures available for reuse.
+    pub fn into_pictures(self) -> Option<SparePictures> {
+        let pictures = self
+            .layout
+            .monitors()
+            .iter()
+            .zip(self.monitors)
+            .filter(|(m, f)| {
+                m.id == f.id
+                    && m.bounds == f.bounds
+                    && f.method == Method::Duplication
+                    && !f.hdr
+                    && !m.hdr
+                    && !f.pointer_in_picture
+                    && matches!(f.clean, Clean::NotNeeded)
+                    // Across a seam, a late answer may be ignored once
+                    // another monitor reports the pointer separately. The
+                    // worker can still be examining the original texture.
+                    && !f.duplication_pointer.is_some_and(|p| p.in_picture())
+            })
+            .map(|(m, f)| (m.clone(), f.texture))
+            .collect();
+        SparePictures::new(self.device, pictures)
+    }
+
     /// Stage the parts of `bounds` on each monitor. Text, colours and edge detection
     /// use the original pixels even while the overlay shows the screenshot pointer.
     pub(crate) fn stage_parts(
@@ -858,10 +886,10 @@ fn freeze_methods(
         owns_context: true,
     };
     // Sessions made on another device (the renderer was made again since) are no use.
-    let (mut warm, mut pictures): (WarmSet<IDXGIOutputDuplication>, WarmSet<ID3D11Texture2D>) =
-        warm.filter(|w| w.device == *device)
-            .map(|w| (w.sessions, w.pictures))
-            .unwrap_or_default();
+    let (mut warm, mut pictures) = warm
+        .filter(|w| w.device == *device)
+        .map(|w| (w.sessions, w.pictures))
+        .unwrap_or_default();
     let mut outputs: Option<Vec<(HMONITOR, IDXGIOutput)>> = None;
     let find_output = |outputs: &mut Option<Vec<(HMONITOR, IDXGIOutput)>>,
                        handle: HMONITOR|
@@ -917,7 +945,7 @@ fn freeze_methods(
             let shot = match method {
                 Method::Duplication => {
                     if let Some(session) = made_ahead.take() {
-                        let picture = pictures.take(screen.handle.0 as isize, m.bounds);
+                        let picture = take_picture(&mut pictures, m);
                         match first_frame(
                             &gpu,
                             &session,
@@ -947,6 +975,7 @@ fn freeze_methods(
                                         &screen,
                                         m.bounds,
                                         &mut timing,
+                                        None,
                                         cursor.as_mut(),
                                     ),
                                     None => Err(CaptureError::Unsupported),
@@ -955,9 +984,15 @@ fn freeze_methods(
                         }
                     } else {
                         match output.as_ref() {
-                            Some(o) => {
-                                duplicate(&gpu, o, &screen, m.bounds, &mut timing, cursor.as_mut())
-                            }
+                            Some(o) => duplicate(
+                                &gpu,
+                                o,
+                                &screen,
+                                m.bounds,
+                                &mut timing,
+                                take_picture(&mut pictures, m),
+                                cursor.as_mut(),
+                            ),
                             None => Err(CaptureError::Unsupported),
                         }
                     }
@@ -1338,14 +1373,23 @@ fn duplicate(
     screen: &Screen,
     bounds: Rect,
     timing: &mut FreezeTiming,
+    picture: Option<ID3D11Texture2D>,
     mut cursor: Option<&mut pointer::Snapshot>,
 ) -> Result<Shot, CaptureError> {
     let output: IDXGIOutput5 = output
         .cast()
         .map_err(|e| capture_error("IDXGIOutput5", &e))?;
-    match duplicate_once(gpu, &output, screen, bounds, timing, cursor.as_deref_mut()) {
+    match duplicate_once(
+        gpu,
+        &output,
+        screen,
+        bounds,
+        timing,
+        picture,
+        cursor.as_deref_mut(),
+    ) {
         Err(CaptureError::AccessLost) => {
-            duplicate_once(gpu, &output, screen, bounds, timing, cursor)
+            duplicate_once(gpu, &output, screen, bounds, timing, None, cursor)
         }
         other => other,
     }
@@ -1357,6 +1401,7 @@ fn duplicate_once(
     screen: &Screen,
     bounds: Rect,
     timing: &mut FreezeTiming,
+    picture: Option<ID3D11Texture2D>,
     cursor: Option<&mut pointer::Snapshot>,
 ) -> Result<Shot, CaptureError> {
     let started = Instant::now();
@@ -1365,7 +1410,7 @@ fn duplicate_once(
     let session = unsafe { output.DuplicateOutput1(gpu.device, 0, &DUPLICATION_FORMATS) }
         .map_err(|e| capture_error("DuplicateOutput1", &e));
     add(&mut timing.session, started.elapsed());
-    first_frame(gpu, &session?, screen, bounds, timing, None, cursor)
+    first_frame(gpu, &session?, screen, bounds, timing, picture, cursor)
 }
 
 /// The first frame of `session` with a desktop image, copied into a texture of our own
@@ -2590,6 +2635,126 @@ mod tests {
     use crate::fixtures::rect;
 
     use Method::{Duplication as D, GraphicsCapture as G, ScreenCopy as S};
+
+    fn generated_frame(device: &ID3D11Device, shade: u8) -> (Frozen, snip_geometry::Bitmap) {
+        let bounds = rect(-64, 0, 0, 32);
+        let layout = Layout::new(vec![snip_geometry::Monitor {
+            id: MonitorId(7),
+            bounds,
+            scale_percent: 150,
+            hdr: false,
+        }])
+        .unwrap();
+        let mut picture = snip_geometry::Bitmap::new(bounds.size());
+        for (i, p) in picture.bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *p = [shade, (i % 251) as u8, 255 - shade, 255];
+        }
+        let mut frozen =
+            Frozen::from_pictures(device, &layout, std::slice::from_ref(&picture)).unwrap();
+        frozen.monitors[0].method = D;
+        (frozen, picture)
+    }
+
+    #[test]
+    fn recycling_a_finished_picture_keeps_reads_in_flight_separate() {
+        let (device, _) = crate::staging::tests::software_device();
+        let (first, original) = generated_frame(&device, 23);
+        let monitor = first.layout.monitors()[0].clone();
+        let region = snip_geometry::Region::Rect(monitor.bounds);
+        let crop = snip_geometry::Region::Rect(rect(-42, 4, -10, 25));
+        let cropped = crate::read_region(&first, &crop).unwrap();
+        let mut read = crate::start_read(&first, &region).unwrap();
+        let mut part = crate::start_read(&first, &crop).unwrap();
+        let address = first.monitors[0].texture.as_raw();
+        let spare = first.into_pictures().unwrap();
+        // A cancelled prefix hands the destinations back without using them.
+        let spare = spare.attach(None).into_pictures().unwrap();
+        let mut warm = spare.attach(None);
+        let mut ahead = take_picture(&mut warm.pictures, &monitor);
+        assert!(take_picture(&mut warm.pictures, &monitor).is_none());
+        let (mut second, expected) = generated_frame(&device, 211);
+        let screen = Screen {
+            handle: HMONITOR::default(),
+            device: [0; 32],
+        };
+        let shot = keep(
+            &second.gpu(),
+            &second.monitors[0].texture,
+            &screen,
+            monitor.bounds,
+            false,
+            &mut ahead,
+        )
+        .unwrap();
+        assert!(ahead.is_none());
+        assert_eq!(shot.texture.as_raw(), address);
+        second.monitors[0].texture = shot.texture;
+        assert_eq!(crate::read_region(&second, &region).unwrap(), expected);
+        assert_eq!(part.wait().unwrap().bitmap, cropped);
+        assert_eq!(read.wait().unwrap().bitmap, original);
+    }
+
+    #[test]
+    fn spare_pictures_reject_a_different_device_layout_or_capture_path() {
+        let (device, _) = crate::staging::tests::software_device();
+        let (other, _) = crate::staging::tests::software_device();
+        let (frame, _) = generated_frame(&device, 0);
+        let mut changed = frame.layout.monitors()[0].clone();
+        let spare = frame.into_pictures().unwrap();
+        let mut warm = spare.attach(None);
+        let same = changed.clone();
+        changed.id = MonitorId(8);
+        assert!(take_picture(&mut warm.pictures, &changed).is_none());
+        changed = same.clone();
+        changed.scale_percent = 200;
+        assert!(take_picture(&mut warm.pictures, &changed).is_none());
+        changed = same;
+        changed.hdr = true;
+        assert!(take_picture(&mut warm.pictures, &changed).is_none());
+        changed.hdr = false;
+        changed.bounds.left += 1;
+        assert!(take_picture(&mut warm.pictures, &changed).is_none());
+        let spare = warm.into_pictures().unwrap();
+        let (other_frame, _) = generated_frame(&other, 0);
+        let mut other_sessions = other_frame.into_pictures().unwrap().attach(None);
+        other_sessions.pictures.clear();
+        assert!(spare.attach(Some(other_sessions)).pictures.is_empty());
+        let (mut abandoned, _) = generated_frame(&device, 0);
+        abandoned.monitors[0].duplication_pointer = Some(dda(false));
+        assert!(abandoned.into_pictures().is_none());
+        for (method, hdr, clean) in [
+            (S, false, Clean::NotNeeded),
+            (G, false, Clean::NotNeeded),
+            (D, true, Clean::NotNeeded),
+            (D, false, Clean::Replaced(Duration::ZERO)),
+        ] {
+            let (mut frame, _) = generated_frame(&device, 0);
+            let m = &mut frame.monitors[0];
+            (m.method, m.hdr, m.clean) = (method, hdr, clean);
+            assert!(frame.into_pictures().is_none());
+        }
+    }
+
+    #[test]
+    fn spare_pictures_leave_out_worker_inputs_and_abandoned_hdr_targets() {
+        let (device, _) = crate::staging::tests::software_device();
+        for discard in [false, true] {
+            let (mut frame, clean) = generated_frame(&device, 1);
+            frame.clean_when_waited_for(0, clean).unwrap();
+            if discard {
+                // A worker might already hold its own reference even if we
+                // no longer need its answer for this crop.
+                frame.settle_for_output(rect(0, 0, 32, 32));
+                assert!(!frame.clean_pending());
+            }
+            assert!(frame.into_pictures().is_none());
+        }
+
+        let (frame, _) = generated_frame(&device, 2);
+        let mut warm = frame.into_pictures().unwrap().attach(None);
+        warm.pictures[0].0.hdr = true;
+        assert!(warm.into_pictures().is_none());
+    }
 
     fn dda(separate: bool) -> DuplicationPointer {
         DuplicationPointer {

@@ -34,8 +34,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use snip_capture::{
-    CaptureError, FreezeOptions, FreezeTiming, Frozen, Picture, Readback, WarmDuplication,
-    WindowProgress, start_read,
+    CaptureError, FreezeOptions, FreezeTiming, Frozen, Picture, Readback, SparePictures,
+    WarmDuplication, WindowProgress, start_read,
 };
 use snip_draw::Document;
 use snip_geometry::{Bitmap, Layout, Mode, Point, Rect, Region};
@@ -2670,6 +2670,8 @@ pub struct App {
     /// Preparation while the shortcut's modifiers are held. Even without duplication
     /// (over a game), the raised windows and priorities need the same expiry.
     warm: Warm<Option<WarmDuplication>>,
+    /// Only destinations, never duplication sessions. Released at the idle trim.
+    spare_pictures: Option<SparePictures>,
     /// Fresh non-fullscreen check captured when `on_prefix(true)` warmed Desktop Duplication,
     /// reused inside `capture()` if `S` follows within 100 ms on the same foreground window.
     warm_fs_check: Option<(Instant, isize, FullScreenCheck)>,
@@ -3003,6 +3005,7 @@ impl App {
             #[cfg(test)]
             routing_probe: None,
             warm: Warm::default(),
+            spare_pictures: None,
             warm_fs_check: None,
             idle_trim: IdleTrim::default(),
             prefix_warm: PrefixWarm::default(),
@@ -3241,6 +3244,13 @@ impl App {
             let layout = snip_win::monitors().ok()?;
             let device = overlay.as_mut()?.device().ok()?;
             let mut warm = WarmDuplication::make(&device, &layout);
+            // A previous overlay can still be fading. Preparation only takes
+            // ownership of matching textures. The freeze overwrites them later.
+            if !warm.is_empty()
+                && let Some(spare) = self.spare_pictures.take()
+            {
+                warm = spare.attach(Some(warm));
+            }
             // The textures their frames go into, too: the first frame need not wait for a new
             // texture's first use on the graphics card.
             let pictures = warm.make_pictures(&layout);
@@ -3425,15 +3435,9 @@ impl App {
     /// The warm-up timer fired: drops the sessions if they are old enough.
     fn on_warm_timer(&mut self) {
         match self.warm.on_tick(Instant::now()) {
-            Some(kept) => {
-                self.stop_warm_timer();
+            Some((sessions, kept)) => {
                 self.warm_fs_check = None;
-                self.release_prefix();
-                info!(
-                    reason = ?DropReason::Expired,
-                    kept_ms = snip_capture::ms(kept),
-                    "warm-up: prefix released"
-                );
+                self.finish_prefix(sessions, kept, DropReason::Expired);
             }
             None if self.warm.deadline().is_none() => self.stop_warm_timer(),
             // Fired early: it fires again.
@@ -3457,18 +3461,42 @@ impl App {
         }
     }
 
-    /// Drops all preparation for a capture that didn't follow.
+    /// Keep at most one capture's destinations and only while they can
+    /// be released by the usual idle timer.
+    fn keep_pictures(&mut self, pictures: Option<SparePictures>) {
+        if pictures.is_some() && self.editors.is_empty() && !self.recorder.active() {
+            self.spare_pictures = pictures;
+            self.idle_trim.mark_used();
+        }
+    }
+
+    /// Drops the sessions for a capture that didn't follow.
     fn drop_warm(&mut self, reason: DropReason) {
         self.warm_fs_check = None;
-        if let Some(kept) = self.warm.drop_all(Instant::now()) {
-            self.stop_warm_timer();
-            self.release_prefix();
-            info!(
-                ?reason,
-                kept_ms = snip_capture::ms(kept),
-                "warm-up: prefix released"
-            );
+        if reason == DropReason::Changed {
+            self.spare_pictures = None;
         }
+        if let Some((sessions, kept)) = self.warm.release(Instant::now()) {
+            self.finish_prefix(sessions, kept, reason);
+        }
+    }
+
+    fn finish_prefix(
+        &mut self,
+        sessions: Option<WarmDuplication>,
+        kept: Duration,
+        reason: DropReason,
+    ) {
+        if let Some(sessions) = sessions.filter(|_| reason != DropReason::Changed) {
+            self.keep_pictures(sessions.into_pictures());
+        }
+        self.stop_warm_timer();
+        self.release_prefix();
+        info!(
+            ?reason,
+            kept_ms = snip_capture::ms(kept),
+            "warm-up: prefix released"
+        );
     }
 
     fn stop_warm_timer(&self) {
@@ -4466,6 +4494,7 @@ impl App {
         // By now any click queued for the old card has had a chance to run.
         self.forget_finished_capture();
         self.kept.trim_idle();
+        self.spare_pictures = None;
         snip_capture::trim_idle();
         if let Some(overlay) = self.overlay.as_ref() {
             overlay.trim_idle();
@@ -4511,6 +4540,7 @@ impl App {
         }
         self.mailbox.watch.working(Work::DEVICE);
         self.device_generation = generation;
+        self.spare_pictures = None;
         info!(generation, "graphics device made again: the windows follow");
         // The staging textures and the clean worker's WinRT wrapper can
         // each keep the old device alive without another capture.
@@ -4639,6 +4669,7 @@ impl App {
         };
         let window = Editor::open_while(picture, file, options, still_waiting)?;
         self.editors.push(window);
+        self.spare_pictures = None;
         // An open editor keeps the idle trim away; it reads nothing back through them. Those
         // of later captures stay: the next one is faster with them.
         snip_capture::release_kept_staging();
@@ -5166,7 +5197,10 @@ impl App {
         self.sync_display_hold();
         match started {
             // A recording keeps the idle trim away; it reads nothing back through them.
-            Ok(()) => snip_capture::release_kept_staging(),
+            Ok(()) => {
+                self.spare_pictures = None;
+                snip_capture::release_kept_staging();
+            }
             Err(RecordRefusal::AlreadyRunning) => self.say_already_running(),
             Err(RecordRefusal::NoFolder) => self.show_endings(vec![Ending::Message {
                 title: crate::record_flow::STOPPED_TITLE,
@@ -5961,6 +5995,12 @@ impl App {
         } else {
             0
         };
+        // The last fade has ended above. Even a capture without a keyboard
+        // prefix can use the previous frame's storage now, never its pixels.
+        let warm = match self.spare_pictures.take() {
+            Some(spare) => Some(spare.attach(warm)),
+            None => warm,
+        };
         let mut frozen = match freeze_now(overlay, &mut self.freeze, warm, freeze_options) {
             Ok(f) => f,
             Err(e) => {
@@ -6246,7 +6286,7 @@ impl App {
                 | OverlayResult::TextCopied { .. }
         );
         match result {
-            OverlayResult::Cancelled => {}
+            OverlayResult::Cancelled => self.keep_pictures(source.frozen.into_pictures()),
             OverlayResult::Record(selection) => {
                 // Before the recording's job is made from the settings.
                 if let Some(sound) = record_sound {
@@ -6308,9 +6348,11 @@ impl App {
             }
             OverlayResult::ColorCopied { colour, at } => {
                 self.copy_value(colour.value(), at, ToastSays::ColourCopied(colour));
+                self.keep_pictures(source.frozen.into_pictures());
             }
             OverlayResult::TextCopied { text, at } => {
                 self.copy_value(text, at, ToastSays::TextCopied);
+                self.keep_pictures(source.frozen.into_pictures());
             }
         }
         // A result without a clipboard reply (for example a pin) is delivered now.
@@ -6653,7 +6695,13 @@ impl App {
                 }
             }
         };
-        drop(frozen);
+        // The GPU copies above precede any subsequent freeze on this
+        // device. A pin owns its own display lifetime, so leave it out.
+        if pin.is_none() {
+            self.keep_pictures(frozen.into_pictures());
+        } else {
+            drop(frozen);
+        }
         // A plain selection on its way to the clipboard: the clipboard's block is written
         // straight from the read back, ahead of the picture. A freeform's block is cut to its
         // shape there as its picture is (transparent outside), so the clipboard gets the bytes
@@ -12560,7 +12608,7 @@ mod tests {
         assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Kill);
         assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Keep);
         let released = next + Duration::from_millis(1500);
-        assert!(prefix.drop_all(released).is_some());
+        assert!(prefix.release(released).is_some());
         assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Set);
         assert!(trim.on_timer(false));
         assert_eq!(trim.on_turn(false), Timer::Keep);
