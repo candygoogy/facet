@@ -837,9 +837,31 @@ struct Owner {
     /// The owner window, as a number so it can cross threads.
     hwnd: isize,
     requests: Sender<Request>,
+    /// True between a successful wake and the end of its drain.
+    awake: Arc<Mutex<bool>>,
     thread: JoinHandle<()>,
     /// Disconnected once the thread has ended; nothing is sent.
     ended: Receiver<()>,
+}
+
+struct Inbox {
+    requests: Receiver<Request>,
+    awake: Arc<Mutex<bool>>,
+}
+
+impl Inbox {
+    /// The last empty check and clearing the wake are one step with respect to senders.
+    /// Release the lock before serving a request, which can itself queue another copy.
+    fn try_iter(&self) -> impl Iterator<Item = Request> + '_ {
+        std::iter::from_fn(|| {
+            let mut awake = lock(&self.awake);
+            let request = self.requests.try_recv().ok();
+            if request.is_none() {
+                *awake = false;
+            }
+            request
+        })
+    }
 }
 
 /// Windows may take time to create the owner window. The lock protects only
@@ -1133,7 +1155,15 @@ fn hand_over(content: Content, ticket: ClipTicket, answer: Reply, claimed: Arc<A
 }
 
 /// Transfer a request. True makes this caller responsible for starting the owner.
-fn enqueue(service: &Mutex<Service>, mut request: Request) -> bool {
+fn enqueue(service: &Mutex<Service>, request: Request) -> bool {
+    enqueue_with(service, request, post)
+}
+
+fn enqueue_with(
+    service: &Mutex<Service>,
+    mut request: Request,
+    post: impl FnOnce(isize, u32) -> Result<(), WinError>,
+) -> bool {
     let mut slot = lock(service);
     request.started_owner = slot.begin();
     match &mut *slot {
@@ -1143,15 +1173,10 @@ fn enqueue(service: &Mutex<Service>, mut request: Request) -> bool {
             start
         }
         Service::Ready(running) => {
-            let sent = running.requests.send(request);
-            if sent.is_ok() {
-                let _ = post(running.hwnd, WM_SNIP_REQUEST);
-            }
+            let failed = running.submit([request], post);
             drop(slot);
-            if let Err(mpsc::SendError(r)) = sent {
-                r.answer.give(Err(
-                    WinError::new("clipboard: owner thread gone", E_FAIL.0).into()
-                ));
+            for (r, error) in failed {
+                r.answer.give(Err(error.into()));
             }
             false
         }
@@ -1180,15 +1205,11 @@ fn started(
             return;
         }
     };
-    let mut failed = Vec::new();
-    if !requests.is_empty() {
-        for request in requests {
-            if let Err(mpsc::SendError(r)) = running.requests.send(request) {
-                failed.push(r);
-            }
-        }
-        let _ = post(running.hwnd, WM_SNIP_REQUEST);
-    }
+    let failed = if requests.is_empty() {
+        Vec::new()
+    } else {
+        running.submit(requests, &post)
+    };
     if close.is_empty() {
         *slot = Service::Ready(running);
         drop(slot);
@@ -1198,23 +1219,51 @@ fn started(
             let _ = running.thread.join();
         }
     }
-    // Dropped requests answer failure. Callbacks can queue another request.
-    drop(failed);
+    // Callbacks can queue another request.
+    for (r, error) in failed {
+        r.answer.give(Err(error.into()));
+    }
 }
 
 impl Owner {
+    /// Post before enqueuing, under the same lock as the receiver's empty check.
+    /// A failed post must never leave a request for a later wake to carry out.
+    fn submit(
+        &self,
+        requests: impl IntoIterator<Item = Request>,
+        post: impl FnOnce(isize, u32) -> Result<(), WinError>,
+    ) -> Vec<(Request, WinError)> {
+        let mut awake = lock(&self.awake);
+        if !*awake {
+            if let Err(error) = post(self.hwnd, WM_SNIP_REQUEST) {
+                return requests.into_iter().map(|r| (r, error)).collect();
+            }
+            *awake = true;
+        }
+        let mut failed = Vec::new();
+        for request in requests {
+            if let Err(mpsc::SendError(r)) = self.requests.send(request) {
+                failed.push((r, WinError::new("clipboard: owner thread gone", E_FAIL.0)));
+            }
+        }
+        failed
+    }
+
     fn start() -> Result<Owner, WinError> {
         Self::start_with(ANSWER_TIMEOUT, owner_thread)
     }
 
     fn start_with(
         timeout: Duration,
-        run: impl FnOnce(&mpsc::SyncSender<Result<isize, WinError>>, &Receiver<Request>)
-        + Send
-        + 'static,
+        run: impl FnOnce(&mpsc::SyncSender<Result<isize, WinError>>, &Inbox) + Send + 'static,
     ) -> Result<Owner, WinError> {
         let began = Instant::now();
-        let (requests, inbox) = mpsc::channel::<Request>();
+        let (requests, incoming) = mpsc::channel();
+        let awake = Arc::new(Mutex::new(false));
+        let inbox = Inbox {
+            requests: incoming,
+            awake: Arc::clone(&awake),
+        };
         // Rendezvous: the window joins its message loop only when the starter has
         // actually taken its address. No orphan owner if the deadline wins.
         let (ready, started) = mpsc::sync_channel::<Result<isize, WinError>>(0);
@@ -1239,6 +1288,7 @@ impl Owner {
         Ok(Owner {
             hwnd,
             requests,
+            awake,
             thread,
             ended,
         })
@@ -1247,7 +1297,7 @@ impl Owner {
 
 /// The owner thread: makes the window, reports it on `ready`, then serves `inbox` and the
 /// window's messages until the window is destroyed.
-fn owner_thread(ready: &mpsc::SyncSender<Result<isize, WinError>>, inbox: &Receiver<Request>) {
+fn owner_thread(ready: &mpsc::SyncSender<Result<isize, WinError>>, inbox: &Inbox) {
     let hwnd = match create_owner_window() {
         Ok(h) => h,
         Err(e) => {
@@ -1265,7 +1315,7 @@ fn owner_thread(ready: &mpsc::SyncSender<Result<isize, WinError>>, inbox: &Recei
     // SAFETY: `msg` is valid for each call; the loop ends on WM_QUIT (0) or an error (-1).
     while unsafe { GetMessageW(&mut msg, None, 0, 0) }.0 > 0 {
         if msg.message == WM_SNIP_REQUEST && msg.hwnd == hwnd {
-            while let Ok(request) = inbox.try_recv() {
+            for request in inbox.try_iter() {
                 request.serve(|content, ticket, steps| place(hwnd, content, ticket, steps));
             }
             continue;
@@ -2451,6 +2501,136 @@ mod tests {
             started_owner: false,
             claimed: Arc::default(),
         }
+    }
+
+    #[test]
+    fn a_failed_wake_answers_now_and_cannot_place_the_copy_on_a_later_wake() {
+        let limit = Duration::from_secs(5);
+        let service = Arc::new(Mutex::new(Service::Idle));
+        let other = Arc::clone(&service);
+        let (send, answered) = mpsc::channel();
+        let reply = Reply(Some(Box::new(move |result, _| {
+            assert!(
+                other.try_lock().is_ok(),
+                "an answer can queue another request"
+            );
+            send.send(result).unwrap();
+        })));
+        assert!(enqueue(&service, text_request(1, reply)));
+        let (again, wake) = mpsc::channel();
+        let (sent, received) = mpsc::channel();
+        let owner = Owner::start_with(limit, move |ready, inbox| {
+            ready.send(Ok(7)).unwrap();
+            wake.recv_timeout(limit).unwrap();
+            let mut placed = 0;
+            for r in inbox.try_iter() {
+                r.serve(|_, _, _| {
+                    placed += 1;
+                    Ok(())
+                });
+            }
+            sent.send(placed).unwrap();
+        });
+        let error = WinError::new("test: message queue full", E_FAIL.0);
+        started(&service, owner, |_, msg| {
+            assert_eq!(msg, WM_SNIP_REQUEST);
+            Err(error)
+        });
+        let immediate = answered.try_recv();
+        again.send(()).unwrap();
+        assert_eq!(received.recv_timeout(limit).unwrap(), 0);
+        assert_eq!(immediate, Ok(Err(error.into())));
+        assert_eq!(answered.try_recv(), Err(mpsc::TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn a_burst_needs_one_successful_wake_per_drain() {
+        let limit = Duration::from_secs(5);
+        let service = Mutex::new(Service::Idle);
+        assert!(lock(&service).begin());
+        let (resume, next) = mpsc::channel();
+        let (done, drains) = mpsc::channel();
+        let owner = Owner::start_with(limit, move |ready, inbox| {
+            ready.send(Ok(7)).unwrap();
+            for _ in 0..2 {
+                next.recv_timeout(limit).unwrap();
+                let mut orders = Vec::new();
+                for r in inbox.try_iter() {
+                    r.serve(|_, ticket, _| {
+                        orders.push(ticket.order);
+                        Ok(())
+                    });
+                }
+                done.send(orders).unwrap();
+            }
+        });
+        started(&service, owner, |_, _| panic!("nothing queued yet"));
+        let posts = std::cell::Cell::new(0);
+        let full = WinError::new("test: queue full", E_FAIL.0);
+        let post = |hwnd, msg| {
+            assert_eq!((hwnd, msg), (7, WM_SNIP_REQUEST));
+            posts.set(posts.get() + 1);
+            Ok(())
+        };
+        let (send, answers) = mpsc::channel();
+        let submit = |i| {
+            let tx = send.clone();
+            text_request(
+                i,
+                Reply(Some(Box::new(move |result, _| {
+                    tx.send((i, result)).unwrap();
+                }))),
+            )
+        };
+        for i in 1..=12 {
+            assert!(!enqueue_with(&service, submit(i), post));
+        }
+        resume.send(()).unwrap();
+        assert_eq!(
+            drains.recv_timeout(limit).unwrap(),
+            (1..=12).collect::<Vec<_>>()
+        );
+        for i in 1..=12 {
+            assert_eq!(answers.try_recv(), Ok((i, Ok(()))));
+        }
+        assert!(!enqueue_with(&service, submit(13), |_, _| Err(full)));
+        let failed = answers.try_recv();
+        assert!(!enqueue_with(&service, submit(14), post));
+        resume.send(()).unwrap();
+        assert_eq!(drains.recv_timeout(limit).unwrap(), [14]);
+        assert_eq!(failed, Ok((13, Err(full.into()))));
+        assert_eq!(answers.try_recv(), Ok((14, Ok(()))));
+        assert_eq!(posts.get(), 2);
+    }
+
+    #[test]
+    fn a_copy_requested_by_an_answer_joins_the_running_drain() {
+        let limit = Duration::from_secs(5);
+        let service = Arc::new(Mutex::new(Service::Idle));
+        let next = Arc::clone(&service);
+        let (resume, wake) = mpsc::channel();
+        let (report, orders) = mpsc::channel();
+        let reply = Reply(Some(Box::new(move |result, _| {
+            assert_eq!(result, Ok(()));
+            let again = text_request(2, Reply(None));
+            assert!(!enqueue_with(&next, again, |_, _| panic!("already awake")));
+        })));
+        assert!(enqueue(&service, text_request(1, reply)));
+        let owner = Owner::start_with(limit, move |ready, inbox| {
+            ready.send(Ok(7)).unwrap();
+            wake.recv_timeout(limit).unwrap();
+            let mut placed = Vec::new();
+            for r in inbox.try_iter() {
+                r.serve(|_, ticket, _| {
+                    placed.push(ticket.order);
+                    Ok(())
+                });
+            }
+            report.send(placed).unwrap();
+        });
+        started(&service, owner, |_, _| Ok(()));
+        resume.send(()).unwrap();
+        assert_eq!(orders.recv_timeout(limit).unwrap(), [1, 2]);
     }
 
     #[test]
