@@ -618,7 +618,8 @@ mod tests {
     /// A real access violation under [`install_crash_records`]: the record names the
     /// exception, its module and offset, and the stack, and the process still ends with the
     /// exception's code, Windows handling it. Ignored: it makes a Windows error report (its
-    /// dialog off). Run with `cargo test -p snip-win --lib crash_record -- --ignored`.
+    /// dialog off). Run just this test with
+    /// `cargo test -p snip-win --lib -- --ignored --exact restart::tests::an_access_violation_leaves_a_record_then_goes_to_windows`.
     #[test]
     #[ignore = "makes a Windows error report"]
     fn an_access_violation_leaves_a_record_then_goes_to_windows() {

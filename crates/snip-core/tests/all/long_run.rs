@@ -5,7 +5,9 @@
 //! (a pen stroke, a rectangle, undo, redo, saved over its file, closed) and a pin that is
 //! never shown (zoomed, faded, closed). Ignored; numbers only:
 //!
-//! `cargo test --release -p snip-core --test all long_run -- --ignored --nocapture`
+//! Use a debug build. The other tests in this target need the debug-only test registry.
+//! Compare growth across rounds within the same debug build.
+//! `cargo test -p snip-core --test all -- --ignored --exact long_run::hundreds_of_actions_in_one_process --nocapture`
 //!
 //! `SNIP_LONG_ROUNDS` rounds (300), figures every 25; then what Core's idle trim gives back.
 
