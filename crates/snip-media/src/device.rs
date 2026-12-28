@@ -321,10 +321,20 @@ mod tests {
     #[test]
     fn media_device_is_isolated_and_kept_across_threads() {
         let ui = GraphicsDevice::new().expect("UI device");
-        let pre = std::thread::spawn(media_device)
-            .join()
-            .expect("prewarm thread panicked")
-            .expect("media_device");
+        // The clip worker can ask for the device as the helper starts it.
+        let start = std::sync::Barrier::new(2);
+        let pre = std::thread::scope(|scope| {
+            let request = || {
+                start.wait();
+                media_device().expect("media_device")
+            };
+            let warm = scope.spawn(request);
+            let player = scope.spawn(request);
+            let device = warm.join().expect("prewarm thread panicked");
+            let playback = player.join().expect("clip thread panicked");
+            assert!(Arc::ptr_eq(&device, &playback));
+            device
+        });
         let again = std::thread::spawn(media_device)
             .join()
             .expect("second thread panicked")

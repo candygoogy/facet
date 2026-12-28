@@ -355,6 +355,35 @@ fn uneven_clip_seeks_show_the_frame_trim_keeps() {
     }
 }
 
+/// Four pictures in four seconds give the player a one-frame-per-second
+/// timeline. The picture at exactly half a second belongs to frame 1.
+#[test]
+#[ignore = "media: needs the GPU's video engine"]
+fn opening_a_sparse_clip_keeps_the_picture_before_the_half_second() {
+    let device = GraphicsDevice::new().unwrap();
+    let clip = Clip::new("player-sparse-first");
+    let mut writer = VideoWriter::create_without_hardware(&clip.0, SIZE, 30, &device).unwrap();
+    for n in [0, 14, 15, 119] {
+        let t = time_of(n, 30);
+        let frame = SourceFrame {
+            texture: pattern_texture(&device, SIZE, n),
+            capture_time: t,
+            content_size: SIZE,
+        };
+        writer.write_frame(&frame, t).unwrap();
+    }
+    let (result, written) = writer.finish_counting_at(4 * TICKS_PER_SECOND);
+    result.unwrap();
+    assert_eq!(written, 4);
+    remux_to_plain(&clip.0, Duration::from_secs(30)).unwrap();
+    let mut player = Player::open(&clip.0, &device).unwrap();
+    player.set_muted(true);
+    assert_eq!(player.fps(), 1);
+    let picture = next_frame(&mut player);
+    assert_eq!(counter(&device, &picture), Some(14));
+    assert_eq!(player.frame_shown(), Some(0));
+}
+
 /// Takes the player's frames for `d`, as the clip window does: the counter of the last one.
 fn pump(
     p: &mut Player,
