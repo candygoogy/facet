@@ -741,7 +741,7 @@ pub struct PictureReceiver(Arc<(Mutex<LaterState>, Condvar)>);
 impl PictureReceiver {
     /// Waits up to `timeout` for the picture, returning immediately on delivery, sender drop,
     /// or cancellation.
-    fn recv_timeout(&self, timeout: Duration) -> Option<Arc<Bitmap>> {
+    fn recv_timeout(self, timeout: Duration) -> Option<Arc<Bitmap>> {
         let deadline = Instant::now() + timeout;
         let mut s = lock(&self.0.0);
         while s.bitmap.is_none() && !s.closed && !s.cancelled {
@@ -761,7 +761,15 @@ impl PictureReceiver {
                 break;
             }
         }
-        if s.cancelled { None } else { s.bitmap.take() }
+        // This was the only reader. PendingPng can keep its cancellation
+        // handle for the life of the clipboard. Reject a late picture while
+        // still holding the same lock as the sender.
+        if s.cancelled || s.bitmap.is_none() {
+            s.cancelled = true;
+            None
+        } else {
+            s.bitmap.take()
+        }
     }
 
     /// True once the sender has delivered a picture or been dropped.
@@ -3287,6 +3295,30 @@ mod tests {
         let pending = PendingPng::start(PngSource::Later(rx), ClipPng::default());
         assert!(pending.bytes().is_empty());
         drop(tx);
+    }
+
+    #[test]
+    fn a_picture_arriving_after_the_png_deadline_is_released_without_a_paste() {
+        fn try_now(rx: PictureReceiver) -> Option<Arc<Bitmap>> {
+            rx.recv_timeout(Duration::ZERO)
+        }
+
+        let (tx, rx) = picture_channel();
+        // Just like PendingPng, keep the cancellation handle until the
+        // next paste or copy, even after the worker has given up.
+        let cancel = Arc::clone(&rx.0);
+        assert!(try_now(rx).is_none());
+        let picture = Arc::new(crate::encode::tests::pattern(41, 13));
+        let held = Arc::downgrade(&picture);
+        tx.send(picture);
+        assert_eq!(held.strong_count(), 0);
+        drop(cancel);
+
+        // A picture delivered before the last check still goes through.
+        let (tx, rx) = picture_channel();
+        let picture = Arc::new(crate::encode::tests::pattern(17, 29));
+        tx.send(Arc::clone(&picture));
+        assert!(Arc::ptr_eq(&try_now(rx).unwrap(), &picture));
     }
 
     #[test]
