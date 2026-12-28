@@ -8485,7 +8485,7 @@ impl App {
             renderer,
             &src.picture,
             &src.image,
-            &src.drawing,
+            src.drawing,
             Point { x: 0, y: 0 },
             &Region::Rect(src.part),
             None,
