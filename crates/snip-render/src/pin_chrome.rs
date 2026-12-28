@@ -54,7 +54,7 @@ use crate::controls::paint::{
 };
 use crate::controls::{Tooltip, hint_beside, hint_text_width, on_accent, paint_tooltip_with};
 use crate::easing::{CubicCurve, CubicPiece, decelerate, glide_curve, linear_curve, open_curve};
-use crate::painter::{Backdrop, ICON_FONT, Painter, TextAlign, TextStyle};
+use crate::painter::{ICON_FONT, Painter, TextAlign, TextStyle};
 use crate::pin_layer::{PinLayer, compositor_animation};
 use crate::renderer::{Renderer, SurfaceLayer, Targets, win};
 
@@ -502,8 +502,7 @@ pub(crate) fn paint_glow_art(
         (GLOW.1 * 255.0).round() as u8,
     ];
     let layers = shadow_layers([(0.0, GLOW.0, colour)], scale_percent);
-    // Kept only while painting: the glow is made once per scale and accent.
-    let backdrop = Backdrop::new(0.0);
+    let backdrop = p.control_shadows();
     for band in bands_outside(square, art.size() as f32) {
         p.clip(band, |p| {
             p.soft_shadow(&backdrop, outer, radius, &layers, 1.0)
@@ -521,8 +520,7 @@ fn paint_shadow_art(
 ) {
     let square = art.square();
     let layers = shadow_layers(layers, scale_percent);
-    // Kept only while painting: the shadow is made once per scale.
-    let backdrop = Backdrop::new(0.0);
+    let backdrop = p.control_shadows();
     for band in bands_outside(square, art.size() as f32) {
         p.clip(band, |p| {
             p.soft_shadow(&backdrop, square, 0.0, &layers, 1.0)
@@ -608,10 +606,10 @@ pub(crate) fn paint_badge_depth(p: &mut Painter<'_>, side: i32, small: bool, sca
         x: 0.0,
         y: centre.y,
     });
-    let backdrop = Backdrop::new(0.0);
+    let backdrop = p.control_shadows();
     let layers = shadow_layers([BADGE_SHADOW], scale_percent);
     let edge = (s.round()).max(1.0);
-    p.clip_polygon(&outline, |p| {
+    p.clip_badge(&outline, |p| {
         p.soft_shadow(&backdrop, circle, r, &layers, 1.0);
         p.fill_ellipse(centre, r + edge, r + edge, BADGE_EDGE);
     });
@@ -2416,9 +2414,8 @@ impl PinChrome {
             w: (w + 2 * pad) as u32,
             h: (h + 2 * pad) as u32,
         };
-        // Kept only while painting: the hint is made once per scale and theme.
-        let backdrop = Backdrop::new(0.0);
         self.paint_surface(renderer, &self.hint.visual, size, |p| {
+            let backdrop = p.control_shadows();
             paint_tooltip_with(p, &t, dark, scale, 1.0, &backdrop);
         })?;
         self.hint_metrics.set((text_px, pad));
@@ -3040,6 +3037,39 @@ pub(crate) mod tests {
     }
 
     const ACCENT: [u8; 4] = [0xd4, 0x78, 0x00, 0xff];
+
+    #[test]
+    fn fresh_pins_reuse_shadows_after_an_idle_trim() {
+        let renderer = Renderer::new(crate::Backend::Software).unwrap();
+        let device = std::rc::Rc::downgrade(&renderer.dev());
+        let paint = || {
+            let mut work = 0;
+            let mut pieces = Vec::new();
+            let mut piece = |side: i32, draw: &dyn Fn(&mut Painter<'_>)| {
+                let side = side as u32;
+                let mut t = renderer.offscreen(Size { w: side, h: side }).unwrap();
+                let mut p = t.begin().unwrap();
+                p.clear([0; 4]);
+                work += crate::allocations::during(|| draw(&mut p));
+                p.finish().unwrap();
+                pieces.push(t.read_back().unwrap());
+            };
+            for layers in [REST_SHADOW, UP_SHADOW] {
+                let art = FrameArt::shadow(&layers, 125);
+                piece(art.size(), &|p| paint_shadow_art(p, art, layers, 125));
+            }
+            let art = FrameArt::glow(125);
+            piece(art.size(), &|p| paint_glow_art(p, art, ACCENT, 125));
+            (pieces, work)
+        };
+        let (first, _) = paint();
+        renderer.trim_idle(0, true);
+        let (second, work) = paint();
+        assert_eq!(second, first);
+        assert_eq!(work, 0, "rebuilt the shadows for a new pin");
+        drop(renderer);
+        assert!(device.upgrade().is_none(), "shadow cache held the device");
+    }
 
     /// The pinned ring's art: a crisp accent border just outside the picture with round
     /// outer corners, nothing over the picture, and no glow at rest; its glow (hover, focus,
