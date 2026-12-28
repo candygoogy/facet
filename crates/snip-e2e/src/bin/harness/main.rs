@@ -1469,6 +1469,7 @@ fn run_pointer_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
     // Room for the pointer's part inside the selection up to 300 % (124 px every way).
     let cursor = (p.left + 160, p.top + 160);
     trigger_at(ctx, pid, true, cursor)?;
+    let pointer = sys::cursor_pos();
     let sel = Rect {
         left: p.left + 20,
         top: p.top + 20,
@@ -1506,7 +1507,7 @@ fn run_pointer_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
         // A software arrow must mark the hotspot, and leave the pattern untouched
         // outside the system arrow's 32 DIP and a margin for its shadow.
         let reach = dip_to_px(40.0, ctx.primary().scale_percent) as u32;
-        let mut tip = false;
+        let (mut differing, mut nearest) = (0, u32::MAX);
         for y in sel.top..sel.bottom {
             for x in sel.left..sel.right {
                 let got = clip.pixel((x - sel.left) as u32, (y - sel.top) as u32);
@@ -1515,13 +1516,18 @@ fn run_pointer_case(ctx: &Ctx, pid: u32) -> Result<(), String> {
                     if distance > reach {
                         return Err(format!("pixel ({x}, {y}) differs away from the pointer"));
                     }
-                    tip |= distance <= 8;
+                    differing += 1;
+                    nearest = nearest.min(distance);
                 }
             }
         }
-        return tip
-            .then_some(())
-            .ok_or_else(|| "the game frame lost its pointer".to_owned());
+        // None differing: Windows' frame never held the pointer. Some, but far: it moved.
+        return (nearest <= 8).then_some(()).ok_or_else(|| {
+            format!(
+                "the game frame lost its pointer: {differing} pixels differ, nearest {nearest} px \
+                 away; the pointer was at {pointer:?}, expected {cursor:?}"
+            )
+        });
     }
     let line = ctx
         .log

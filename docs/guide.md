@@ -46,7 +46,7 @@ The capture goes to the clipboard and, unless you turn off **Automatically save 
 | **Pick windows and parts with a click** | What lights up in Rectangle mode: windows and parts, windows only, or nothing |
 | **Magnifier while selecting** | Shows while Ctrl is held, by itself when you drag slowly, or never |
 
-With a delay, the pointer is taken when the delay ends. In Window mode it shows only on the window it was over. Text recognition and the colour picker on the capture screen read what is under the pointer.
+With a delay, the pointer is taken when the delay ends. In Window mode it shows only on the window it was over. Text recognition and the colour picker on the capture screen ignore it whenever Windows lets Facet take a picture without it.
 
 ## Quick mark-up
 
