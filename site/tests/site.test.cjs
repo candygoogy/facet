@@ -567,6 +567,43 @@ test('the navigation underline follows the label and fades at Download', async t
   await page.waitForFunction(() => getComputedStyle(document.querySelector('nav'),'::after').opacity === '0');
 });
 
+for (const engine of [chromium,webkit]) {
+  test(engine.name() + ' keeps the step controls at the visible bottom as phone toolbars hide', async t => {
+    const browser = await engine.launch(engine === chromium ? {channel:'chromium'} : {});
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:384,height:672},isMobile:true,hasTouch:true});
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForFunction(() => document.querySelector('#copied').offsetTop > 0);
+    // Headless browsers have no toolbar. Hold the small and large heights fixed
+    // while the actual viewport (and therefore dvh) grows and shrinks.
+    await page.evaluate(() => {
+      const style = document.querySelector('style');
+      style.textContent = style.textContent.replace(/([\d.]+)([sl])vh/g,
+        (_,n,unit) => n * (unit === 's' ? 672 : 782) / 100 + 'px');
+    });
+    const measure = () => page.evaluate(() => {
+      const box = selector => document.querySelector(selector).getBoundingClientRect();
+      return {
+        bottom:innerHeight - box('.rail').bottom,
+        scene:[box('.visual').top,box('.visual').height],
+        stops:[...document.querySelectorAll('.mark')].map(mark => mark.offsetTop),
+        features:document.querySelector('#features').offsetTop
+      };
+    });
+    for (const id of ['top','copied']) {
+      await page.evaluate(id => document.getElementById(id).scrollIntoView({behavior:'instant'}),id);
+      await page.waitForFunction(id => document.querySelector('[aria-current=step]').hash === '#' + id,id);
+      const original = await measure();
+      assert.ok(original.bottom >= 0 && original.bottom < 20);
+      for (const height of [727,782,672]) {
+        await page.setViewportSize({width:384,height});
+        assert.deepEqual(await measure(),original);
+      }
+    }
+  });
+}
+
 test('the mobile demo underline slides to the selected tab and follows a resize', async t => {
   const browser = await chromium.launch({channel:'chromium'});
   t.after(() => browser.close());
