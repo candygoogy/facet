@@ -444,6 +444,27 @@ fn zone_drag_past_the_threshold_draws_a_rectangle_from_the_press() {
 }
 
 #[test]
+fn the_watch_resumes_edge_snapping_after_a_lost_clean_message() {
+    let overlay = overlay_with_zones(false, RectangleZones::Windows);
+    let mut state = overlay.state.borrow_mut();
+    let bounds = state.layout.virtual_bounds();
+    let frozen = state.session.as_mut().unwrap().frozen.as_mut().unwrap();
+    frozen
+        .clean_when_waited_for(0, snip_geometry::Bitmap::new(bounds.size()))
+        .unwrap();
+    let mut magnetic = MagneticState::default();
+    magnetic.start_pixels(frozen, bounds);
+    assert!(matches!(magnetic.pixels, MagneticPixels::Idle));
+
+    frozen.expire_clean_for_test(0);
+    state.watch();
+    let frozen = state.session.as_ref().unwrap().frozen.as_ref().unwrap();
+    assert_eq!(frozen.notes()[0].clean(), CleanPicture::NotDelivered);
+    magnetic.start_pixels(frozen, bounds);
+    assert!(matches!(magnetic.pixels, MagneticPixels::Reading(_)));
+}
+
+#[test]
 fn deferred_windows_keep_zone_targets_after_the_monitors_until_the_next_tree() {
     let monitor = rect(0, 0, 1280, 720);
     let layout = single_monitor(monitor);

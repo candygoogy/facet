@@ -279,10 +279,7 @@ fn an_expired_worker_allows_reads_of_the_original_frame() {
     f.clean_when_waited_for(0, picture(bounds, None)).unwrap();
     assert!(f.clean_pending_in(mark));
     // Let polling encounter an expired deadline without a real-time sleep.
-    let Clean::Pending { since, .. } = &mut f.monitors[0].clean else {
-        unreachable!();
-    };
-    *since -= super::super::CLEAN_WAIT;
+    f.expire_clean_for_test(0);
     assert_eq!(f.take_clean(), [MonitorId(1)]);
     assert!(!f.clean_pending_in(mark));
     assert_eq!(

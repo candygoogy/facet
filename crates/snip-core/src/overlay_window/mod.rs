@@ -6340,6 +6340,8 @@ impl State {
         }
         self.focus_moved((self.foreground)(), true);
         self.repair_focus();
+        // A lost worker message must not leave the edge grid waiting past its deadline.
+        self.take_clean();
     }
 
     /// A focused session whose window is in front but without the keyboard focus (the

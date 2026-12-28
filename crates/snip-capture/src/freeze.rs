@@ -666,6 +666,13 @@ impl Frozen {
         m.clean = Clean::NotNeeded;
     }
 
+    /// Move the worker's deadline into the past without posting a notification.
+    pub fn expire_clean_for_test(&mut self, index: usize) {
+        if let Clean::Pending { since, .. } = &mut self.monitors[index].clean {
+            *since -= CLEAN_WAIT;
+        }
+    }
+
     /// Makes the picture of the monitor at `index` (layout order) one that may hold the
     /// pointer, replaced by `clean` (the monitor's size) `after` this call, as a freeze
     /// whose pointer-free picture comes from the worker; with `clean` `None`, none comes
