@@ -72,16 +72,16 @@ fn windows_of(pids: &[u32], title: &str) -> Vec<isize> {
         // SAFETY: `hwnd` comes from EnumWindows; `pid` and `text` are live locals.
         let (visible, len) = unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if !search.pids.contains(&pid) {
+                return BOOL::from(true);
+            }
             (
                 IsWindowVisible(hwnd).as_bool(),
                 GetWindowTextW(hwnd, &mut text),
             )
         };
         let len = usize::try_from(len).unwrap_or(0);
-        if visible
-            && search.pids.contains(&pid)
-            && String::from_utf16_lossy(&text[..len]) == search.title
-        {
+        if visible && String::from_utf16_lossy(&text[..len]) == search.title {
             search.found.push(hwnd.0 as isize);
         }
         BOOL::from(true)
@@ -159,12 +159,46 @@ impl Drop for KillOnDrop {
 #[test]
 #[ignore = "desktop-measure: shows Home and Settings repeatedly, run by hand"]
 fn measure_main_open_on_screen() {
+    measure_main(false);
+}
+
+/// Memory in the same process, after GPUI has let go of the window and GPU.
+#[test]
+#[ignore = "desktop-measure: repeatedly opens Home and Settings on the desktop"]
+fn measure_main_memory_on_screen() {
+    measure_main(true);
+}
+
+fn private_mib(child: &Child) -> f64 {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
+    };
+    let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: this test owns the child. Its process handle remains open
+    // and the extended counter buffer has the advertised size.
+    unsafe {
+        GetProcessMemoryInfo(
+            HANDLE(child.as_raw_handle()),
+            (&raw mut counters).cast::<PROCESS_MEMORY_COUNTERS>(),
+            counters.cb,
+        )
+    }
+    .unwrap();
+    counters.PrivateUsage as f64 / 1_048_576.0
+}
+
+fn measure_main(memory: bool) {
     use std::io::Read as _;
 
     use snip_ipc::{RecordingAudio, Reply, Request, Server};
 
     let (_folder, settings) = crate::common::scratch(
-        "open",
+        if memory { "memory" } else { "open" },
         &std::process::id().to_string(),
         Some("[general]\nonline = \"off\"\n"),
     );
@@ -194,11 +228,15 @@ fn measure_main_open_on_screen() {
             .args(args)
             .env("SNIP_DATA_DIR", dir)
             .env("SNIP_NO_SYSTEM_CHANGES", "1")
-            .env("SNIP_UI_MEASURE", "200")
-            .env("SNIP_UI_LINGER_MS", "0")
+            .env("SNIP_UI_MEASURE", if memory { "350" } else { "200" })
+            .env("SNIP_UI_LINGER_MS", if memory { "1300" } else { "0" })
             .env_remove("SNIP_UI_WARM_HEADLESS")
             .stdin(Stdio::null())
-            .stdout(Stdio::piped())
+            .stdout(if memory {
+                Stdio::null()
+            } else {
+                Stdio::piped()
+            })
             .stderr(Stdio::null());
         let at = std::time::UNIX_EPOCH.elapsed().unwrap().as_micros();
         (KillOnDrop(command.spawn().unwrap()), at)
@@ -207,6 +245,34 @@ fn measure_main_open_on_screen() {
         assert!(within_wait(|| ended(child)), "helper did not exit");
         assert!(child.wait().unwrap().success());
     };
+    if memory {
+        let (mut ui, _) = launch(&["home"]);
+        let pid = ui.0.id();
+        for round in 1..=12 {
+            for (page, title) in [
+                ("home", snip_ui::Open::Home.title()),
+                ("screenshots", TITLE),
+            ] {
+                if round > 1 || page != "home" {
+                    let settings = ["settings", page];
+                    let args: &[&str] = if page == "home" { &["home"] } else { &settings };
+                    let (mut request, _) = launch(args);
+                    finish(&mut request.0);
+                }
+                let shown = || !windows_of(&[pid], title).is_empty();
+                assert!(within_wait(shown), "opening {page} {round}");
+                let live = private_mib(&ui.0);
+                assert!(within_wait(|| !shown()), "closing {page} {round}");
+                // Allow the platform to detach before sampling the idle process.
+                std::thread::sleep(Duration::from_millis(300));
+                assert!(!ended(&mut ui.0));
+                let idle = private_mib(&ui.0);
+                println!("round={round} page={page} open_mib={live:.2} closed_mib={idle:.2}");
+            }
+        }
+        finish(&mut ui.0);
+        return;
+    }
     let mut pages = [
         "home",
         "general",
