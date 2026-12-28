@@ -9,6 +9,8 @@
   const steps = [...story.querySelectorAll('.steps a')];
   const line = story.querySelector('.step-line path');
   const next = story.querySelector('.next');
+  const rail = story.querySelector('.rail');
+  const mobile = matchMedia('(max-width:900px), (pointer:coarse) and (max-height:500px)');
   const reduced = matchMedia('(prefers-reduced-motion: reduce)');
   // Timings are distance along the scroll path. Give the panel a still
   // interval on the display and the clipboard a settled frame before exit.
@@ -478,12 +480,21 @@
       mesh.visible=a>.001;
       mesh.material.uniforms.reveal.value=a;
     };
-    let frameTop=0;
+    let frameTop=0, bufferWidth, bufferHeight, pixelRatio;
     function resize(){
       const w=view.clientWidth,h=view.clientHeight,tall=canvas.clientHeight;
-      if(!w||!h)return;
-      renderer.setPixelRatio(Math.min(2,devicePixelRatio,Math.sqrt(1850000/(w*tall))));
-      renderer.setSize(w,tall,false);
+      if(!w||!h||!tall)return;
+      // Both setters clear the canvas, even when the size is unchanged.
+      const ratio=Math.min(2,devicePixelRatio,Math.sqrt(1850000/(w*tall)));
+      if (ratio !== pixelRatio) {
+        renderer.setPixelRatio(ratio);
+        pixelRatio=ratio;
+      }
+      if (w !== bufferWidth || tall !== bufferHeight) {
+        renderer.setSize(w,tall,false);
+        bufferWidth=w;
+        bufferHeight=tall;
+      }
       // On phones the canvas reaches above the frame, into the space short captions
       // leave. The camera frames the scene as before and shows more of it there.
       frameTop=h-tall;
@@ -606,7 +617,9 @@
   const widths = {shortcut:1612, 'desk-board':1088, 'desk-map':1590, 'map-selected':1690, 'map-copied':1690};
   let positions, raises, dip, glide, lastFine = -Infinity;
   let scene, pending = false, lost = false, frame, lastTime, active = -1;
-  let start, end, distance, target = 0, progress = 0, velocity = 0;
+  let start, end, distance, stageHeight, stageWidth, offset;
+  let target = 0, progress = 0, velocity = 0;
+  let resizePending = false, exit = 0;
   let offscreen = false, place = 0, jump = null, keys, trace, marked = -1, wrap = 0, way = 1;
 
   // One line marks the current step. It unwinds from the old number, runs along the bottom
@@ -792,6 +805,11 @@
     view.style.setProperty('--mist',.08+.34*ease(t,.46,.6)-.62*ease(t,.67,.82));
     if (offscreen) return;
     if (scene) {
+      // Apply a real resize in the same frame that paints the new picture.
+      if (resizePending) {
+        scene.resize();
+        resizePending=false;
+      }
       scene.draw(t,raise);
       if (!view.classList.contains('ready')) view.classList.add('ready');
     }
@@ -803,13 +821,26 @@
       frame = requestAnimationFrame(tick);
     }
   }
+  function followStage(amount) {
+    if (exit === amount) return;
+    exit = amount;
+    rail.style.setProperty('--rail-shift',-amount);
+    view.style.opacity = 1-ease(amount,.16,.56);
+    const opacity = 1-ease(amount,.32,.76);
+    rail.style.setProperty('--rail-opacity',opacity);
+    rail.classList.toggle('faded',opacity === 0);
+  }
   function scroll() {
     // How far the reader is through the intro, to find the same spot in a new layout.
     // Past the last stop, the stage scrolls away over the rest of its height.
     // Rounding must not add up when the window is dragged through many sizes.
     const along = ((positions.find(y => Math.abs(y-scrollY) <= 1) ?? scrollY)-start)/distance;
-    if (!reduced.matches) place = scrollY >= end ? 0 : along <= 1 ? along :
-      1+(scrollY-start-distance)/stage.offsetHeight;
+    const pastLast = clamp((scrollY-start-distance)/stageHeight);
+    if (!reduced.matches) place = scrollY >= end ? 0 : along <= 1 ? along : 1+pastLast;
+    // On short screens the stage can scroll up a little before it sticks.
+    // After the last stop, the links leave with the picture.
+    const before = Math.min(0,Math.max(0,scrollY)-start)/stageHeight;
+    followStage(mobile.matches && !reduced.matches ? before + pastLast : 0);
     const value = reduced.matches ? 0 : sceneAt(clamp((scrollY-start)/distance)*scrollLength)/duration;
     const past = scrollY >= end;
     if(value===target && past===offscreen) return;
@@ -821,14 +852,17 @@
     }
     schedule();
   }
+  const stickyOffset = () => Math.max(0,-parseFloat(getComputedStyle(stage).top)||0);
   function measure() {
-    const offset=Math.max(0,-parseFloat(getComputedStyle(stage).top)||0);
+    offset=stickyOffset();
     const before=[start,distance].join();
     measureRaises();
     measureKeys();
     start=story.getBoundingClientRect().top+scrollY+offset;
     end=start-offset+story.offsetHeight;
-    distance=Math.max(1,story.offsetHeight-stage.offsetHeight);
+    stageWidth=stage.offsetWidth;
+    stageHeight=stage.offsetHeight;
+    distance=Math.max(1,story.offsetHeight-stageHeight);
     positions = stops.map(t => start + distance*(scrollAt(t)/scrollLength));
     for(const [i,mark] of [...story.querySelectorAll('.mark')].entries())
       mark.style.top=(positions[i+1]-start+offset)+'px';
@@ -838,15 +872,17 @@
     else if (moved && place > 0) {
       cancelGlide();
       scrollTo({top:reduced.matches ? start : start + Math.min(1,place)*distance +
-        Math.max(0,place-1)*stage.offsetHeight,behavior:'instant'});
+        Math.max(0,place-1)*stageHeight,behavior:'instant'});
       place = 0;
     }
     scroll();
-    if (!glide) {
+    // Phone browser bars trigger repeated resizes with the same scroll stops.
+    // Preserve the spring during that gesture. Desktop resizes settle as before.
+    if (!glide && (moved || !mobile.matches)) {
       progress=target;
       velocity=0;
     }
-    scene?.resize();
+    resizePending=true;
     schedule();
   }
   function script(src) {
@@ -913,9 +949,16 @@
   for (const type of ['scrollend','wheel','pointerdown','keydown'])
     addEventListener(type,() => { jump = null; },{passive:true});
   addEventListener('scroll',scroll,{passive:true});
-  addEventListener('resize',measure);
+  addEventListener('resize',() => {
+    // Update the scroll stops before a link can jump in the new layout.
+    // A moving toolbar alone leaves all these measurements unchanged.
+    if (!mobile.matches || stage.offsetWidth !== stageWidth || stage.offsetHeight !== stageHeight ||
+        story.offsetHeight !== stageHeight + distance || stickyOffset() !== offset) return measure();
+    resizePending=true;
+    schedule();
+  });
   const sizes = new ResizeObserver(measure);
-  for (const el of [story, ...captions]) sizes.observe(el);
+  for (const el of [story, stage, view, canvas, rail, ...captions]) sizes.observe(el);
   new MutationObserver(schedule).observe(document.documentElement,{attributes:true,attributeFilter:['data-theme']});
   reduced.addEventListener('change',()=>{ cancelGlide(); measure(); load(); });
   measure();

@@ -622,6 +622,31 @@ test('the navigation underline follows the label and fades at Download', async t
   await page.waitForFunction(() => getComputedStyle(document.querySelector('nav'),'::after').opacity === '0');
 });
 
+test('a toolbar resize neither clears the drawing nor skips the camera movement', async t => {
+  const browser = await chromium.launch({channel:'chromium'});
+  t.after(() => browser.close());
+  const page = await browser.newPage({viewport:{width:402,height:680},isMobile:true,hasTouch:true});
+  await page.goto(file('index.html'));
+  await page.evaluate(() => document.fonts.ready);
+  if (await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2')))
+    await page.waitForSelector('.visual.ready');
+  const first = await page.evaluate(async () => {
+    const canvas = document.querySelector('.visual canvas');
+    let writes = 0;
+    const observer = new MutationObserver(records => { writes += records.length; });
+    observer.observe(canvas,{attributes:true,attributeFilter:['width','height']});
+    document.getElementById('copied').scrollIntoView({behavior:'instant'});
+    dispatchEvent(new Event('resize'));
+    await new Promise(requestAnimationFrame);
+    await new Promise(requestAnimationFrame);
+    observer.disconnect();
+    return {writes,step:document.querySelector('[aria-current=step]').hash};
+  });
+  assert.equal(first.writes,0,'resizing a canvas clears the picture even at the same size');
+  assert.notEqual(first.step,'#copied');
+  await page.waitForSelector('.visual.copied');
+});
+
 for (const engine of [chromium,webkit]) {
   test(engine.name() + ' keeps the step controls at the visible bottom as phone toolbars hide', async t => {
     const browser = await engine.launch(engine === chromium ? {channel:'chromium'} : {});
@@ -641,6 +666,8 @@ for (const engine of [chromium,webkit]) {
       const box = selector => document.querySelector(selector).getBoundingClientRect();
       return {
         bottom:innerHeight - box('.rail').bottom,
+        next:innerHeight - box('.next').bottom,
+        steps:innerHeight - box('.steps').bottom,
         scene:[box('.visual').top,box('.visual').height],
         stops:[...document.querySelectorAll('.mark')].map(mark => mark.offsetTop),
         features:document.querySelector('#features').offsetTop
@@ -651,11 +678,120 @@ for (const engine of [chromium,webkit]) {
       await page.waitForFunction(id => document.querySelector('[aria-current=step]').hash === '#' + id,id);
       const original = await measure();
       assert.ok(original.bottom >= 0 && original.bottom < 20);
-      for (const height of [727,782,672]) {
+      for (const height of [727,782,727,672]) {
         await page.setViewportSize({width:384,height});
+        assert.deepEqual(await measure(),original);
+        await page.evaluate(() => new Promise(requestAnimationFrame));
         assert.deepEqual(await measure(),original);
       }
     }
+    const leave = offset => page.evaluate(async offset => {
+      const last = document.getElementById('copied').getBoundingClientRect().top + scrollY;
+      scrollTo({top:last + offset,behavior:'instant'});
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+    },offset);
+    // Focus keeps the row visible across the fade boundary, with no jump.
+    await page.setViewportSize({width:384,height:727});
+    await page.locator('.steps a').last().focus();
+    await leave(594);
+    const before = await measure();
+    await leave(595);
+    assert.equal((await measure()).steps,before.steps + 1);
+    await leave(0);
+    await page.evaluate(() => document.activeElement.blur());
+    // A browser can hold dvh until the toolbar finishes moving. The links must
+    // track the real midpoint and follow the stage as soon as it scrolls away.
+    const pinned = await measure();
+    await page.evaluate(() => {
+      const style = document.querySelector('style');
+      style.textContent = style.textContent.replaceAll('100dvh','672px');
+    });
+    for (const height of [727,782,727]) {
+      await page.setViewportSize({width:384,height});
+      assert.deepEqual(await measure(),pinned);
+    }
+    for (const offset of [25,100,25,0]) {
+      await leave(offset);
+      const now = await measure();
+      assert.ok(Math.abs(now.next - pinned.next - offset) < 1);
+      assert.equal(now.steps,now.next);
+    }
+  });
+
+  test(engine.name() + ' reveals focused controls and updates the sticky offset on short screens', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:844,height:260},isMobile:true,hasTouch:true});
+    await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    // Both sizes use the 320px minimum. Only the sticky top changes.
+    const last = await page.locator('#copied').evaluate(el => el.offsetTop);
+    for (const height of [260,320,260]) {
+      await page.setViewportSize({width:844,height});
+      const bounds = await page.evaluate(async () => {
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+        return [scrollY,document.querySelector('.next').getBoundingClientRect().bottom,
+          document.getElementById('copied').offsetTop];
+      });
+      assert.deepEqual(bounds,[0,320,last - (height - 260)]);
+    }
+    // Focusing the link may scroll the page. Do this after checking the initial positions.
+    await page.setViewportSize({width:375,height:410});
+    await page.locator('.next').focus();
+    await page.waitForFunction(() => {
+      const next = document.querySelector('.next'), box = next.getBoundingClientRect();
+      return next === document.activeElement && box.top >= document.querySelector('header').getBoundingClientRect().bottom
+        && box.bottom <= innerHeight;
+    },null,{timeout:3000});
+  });
+
+  test(engine.name() + ' keeps the intro controls in view on wide landscape phones', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:932,height:390},isMobile:true,hasTouch:true});
+    await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
+    const bounds = await page.evaluate(() => {
+      const box = selector => document.querySelector(selector).getBoundingClientRect();
+      return [box('.bar').bottom,box('h1').top,box('.stage .links').bottom,box('.next').top,box('.next').bottom];
+    });
+    const [bar,title,buttons,top,bottom] = bounds;
+    assert.ok(bar <= title && buttons <= top && bottom <= 390, 'intro fits ' + bounds);
+    await page.locator('.steps a').last().tap();
+    await page.waitForSelector('.visual.copied');
+    await page.evaluate(() => scrollBy({top:innerHeight * .8,behavior:'instant'}));
+    await page.waitForSelector('.rail.faded');
+  });
+
+  test(engine.name() + ' fades the map and step links only as the phone intro scrolls away', async t => {
+    const browser = await engine.launch();
+    t.after(() => browser.close());
+    const page = await browser.newPage({viewport:{width:402,height:680},isMobile:true,hasTouch:true});
+    await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+    await page.goto(file('index.html'));
+    await page.waitForFunction(() => document.querySelector('#copied').offsetTop > 0);
+    const leave = fraction => page.evaluate(async fraction => {
+      const rail = document.querySelector('.rail'), map = document.querySelector('.visual');
+      const start = document.getElementById('copied').getBoundingClientRect().top + scrollY;
+      scrollTo({top:start + innerHeight * fraction,behavior:'instant'});
+      await new Promise(requestAnimationFrame);
+      await new Promise(requestAnimationFrame);
+      return [+getComputedStyle(map).opacity,+getComputedStyle(rail).opacity,getComputedStyle(rail).pointerEvents];
+    },fraction);
+    assert.deepEqual(await leave(0),[1,1,'auto']);
+    await page.waitForSelector('.visual.copied');
+    const [map,links] = await leave(.45);
+    assert.ok(0 < map && map < links && links < 1,'map fades first ' + [map,links]);
+    assert.deepEqual(await leave(.8),[0,0,'none']);
+    await page.locator('.steps a').last().focus();
+    assert.equal(await page.locator('.rail').evaluate(el => getComputedStyle(el).opacity),'1');
+    assert.deepEqual(await leave(0),[1,1,'auto']);
+    await page.locator('.next').tap();
+    await page.waitForURL(/#features$/);
   });
 }
 
