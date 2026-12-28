@@ -1075,6 +1075,58 @@ mod tests {
     }
 
     #[test]
+    fn fully_viewed_tiles_can_still_use_the_editors_picture_without_owning_it() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 22_000, h: 69 };
+        let picture = Arc::new(varied(size));
+        let image = r.image_of(&picture).unwrap();
+        let bounds = Rect {
+            left: 0,
+            top: 0,
+            right: 22_000,
+            bottom: 69,
+        };
+        let mut t = r.offscreen(Size { w: 2_200, h: 69 }).unwrap();
+        let mut p = t.begin().unwrap();
+        p.bitmap(
+            &image,
+            bounds,
+            RectF {
+                left: 0.,
+                top: 0.,
+                right: 2_200.,
+                bottom: 69.,
+            },
+        );
+        p.finish().unwrap();
+        assert_eq!(Arc::strong_count(&picture), 1, "all tiles have been made");
+
+        let mut doc = Document::new(size);
+        doc.add(Object::Redaction(snip_draw::Redaction {
+            rect: RectF {
+                left: 33.,
+                top: 4.,
+                right: 48.,
+                bottom: 18.,
+            },
+        }));
+        let original = Point { x: 0, y: 0 };
+        let out = Region::Rect(bounds);
+        let before = r.copies().1;
+        let got = flatten_image(&r, &picture, &image, &doc, original, &out).unwrap();
+        let reads = r.copies().1 - before;
+        let eager = r.image(&picture).unwrap();
+        let expected = flatten_image(&r, &picture, &eager, &doc, original, &out).unwrap();
+        assert!(got == expected);
+        assert_eq!(reads, 1, "reading untouched tiles after zooming out");
+
+        let weak = Arc::downgrade(&picture);
+        drop(picture);
+        assert!(weak.upgrade().is_none());
+        assert!(image.tiles.as_ref().unwrap().source().is_none());
+    }
+
+    #[test]
     fn unmarked_bands_release_the_picture_on_cancel_and_fail_on_device_loss() {
         let r = Renderer::new(crate::Backend::Software).unwrap();
         let size = Size { w: 12, h: 20_000 };

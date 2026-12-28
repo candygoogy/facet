@@ -9,7 +9,7 @@
 //! one span, so a picture within it never comes here.
 
 use std::cell::RefCell;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::thread::{Builder, JoinHandle};
 
 use snip_geometry::{Bitmap, Size};
@@ -117,6 +117,8 @@ pub(crate) struct Tiles {
     bitmaps: RefCell<Vec<Option<ID2D1Bitmap1>>>,
     /// The picture the tiles not made yet come from; let go once all are made.
     source: RefCell<Option<Arc<Bitmap>>>,
+    /// A fully viewed picture can still be open in the editor.
+    original: Weak<Bitmap>,
     pending: RefCell<Option<Upload>>,
 }
 
@@ -130,6 +132,7 @@ impl Tiles {
             cols,
             rows,
             bitmaps: RefCell::new(vec![None; n]),
+            original: source.as_ref().map(Arc::downgrade).unwrap_or_default(),
             source: RefCell::new(source),
             pending: RefCell::new(None),
         }
@@ -141,10 +144,10 @@ impl Tiles {
         self.bitmaps.borrow().iter().filter(|b| b.is_some()).count()
     }
 
-    /// The original pixels while there are still tiles to upload. A flattening can
-    /// copy unmarked rows straight from here without first uploading their tiles.
+    /// Flattening can copy unmarked bands from the original as long as it is
+    /// still around, even after the last tile releases its strong reference.
     pub(crate) fn source(&self) -> Option<Arc<Bitmap>> {
-        self.source.borrow().clone()
+        self.original.upgrade()
     }
 
     /// Makes every tile from `b` (the picture, `size` checked by the caller).
