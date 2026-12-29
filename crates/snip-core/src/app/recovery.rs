@@ -349,20 +349,25 @@ impl App {
             || self.busy()
             || self.away()
             || self.editors.iter().any(Editor::asking)
-            || self.writes_pending()
+            || SAVES.with(|s| s.busy())
+            || self.capture_writes_pending()
             || self.waiting.recovery.cancel_update
         {
             return;
         }
-        self.offer_cards();
+        self.offer_cards(true);
         let pending = &self.waiting.recovery.pending;
         if pending.iter().any(|f| f.offer == Offer::Deferred) && !self.confirm_loss(true) {
             self.waiting.recovery.cancel_update = true;
         }
     }
 
-    pub(super) fn offer_cards(&mut self) {
+    pub(super) fn offer_cards(&mut self, install: bool) {
         for f in &mut self.waiting.recovery.pending {
+            // Cancel is a fresh request. Repeated installer polls are not.
+            if f.offer == Offer::Deferred && (!install || !f.local) {
+                f.offer = Offer::Waiting;
+            }
             f.local = true;
             f.warning = None;
             if matches!(f.offer, Offer::Windows | Offer::History) {
@@ -377,13 +382,12 @@ impl App {
         }
     }
 
-    pub(super) fn writes_pending(&self) -> bool {
+    pub(super) fn capture_writes_pending(&self) -> bool {
         self.reading.is_some()
             || !self.pin_saves.is_empty()
             || self.last.as_ref().is_some_and(|c| c.saving)
             || !self.waiting.earlier.is_empty()
             || self.waiting.recovery.pending.iter().any(|f| f.saving)
-            || SAVES.with(|s| s.busy())
     }
 
     pub(super) fn confirm_loss(&mut self, install: bool) -> bool {

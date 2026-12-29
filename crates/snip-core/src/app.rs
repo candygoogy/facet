@@ -3200,7 +3200,7 @@ pub struct App {
     /// pin's PNG ([`App::poll_pin_flattens`]).
     pin_flattens: Vec<PinWork>,
     /// Pin "Save as" keeps the existing PNG even if the pin closes before the reply.
-    pin_saves: Vec<(u64, PinId, Kept)>,
+    pin_saves: Vec<(u64, Kept)>,
     /// The count of the next pin's "Save as" job.
     next_pin_save: u64,
     /// Core asking the editors with unsaved edits, one after the other, before it quits or
@@ -5480,7 +5480,8 @@ impl App {
     /// Quit asks about changed documents and pastes without a file.
     pub(crate) fn has_unsaved_picture(&self) -> bool {
         self.busy()
-            || self.writes_pending()
+            || SAVES.with(|s| s.busy())
+            || self.capture_writes_pending()
             || self.stage.holds_windows()
             || !self.waiting.recovery.pending.is_empty()
             || self
@@ -5604,12 +5605,15 @@ impl App {
             info!(unsaved, "quit: cancelled, edits are unsaved");
             return;
         }
-        if self.writes_pending() || (!self.waiting.recovery.pending.is_empty() && self.away()) {
+        // Editor saves were joined above. Shutdown drains independent PNG copies.
+        if self.capture_writes_pending()
+            || (!self.waiting.recovery.pending.is_empty() && self.away())
+        {
             self.unsaved_round = Some(round);
         } else if self.confirm_loss(false) {
             self.finish_quit(false);
         } else {
-            self.offer_cards();
+            self.offer_cards(false);
         }
     }
 
@@ -8243,7 +8247,7 @@ impl App {
             self.finish_recovery(id);
         }
         let Some(path) = original else { return };
-        for (_, _, pin) in &mut self.pin_saves {
+        for (_, pin) in &mut self.pin_saves {
             if pin.id == id {
                 pin.saved = Some(path.clone());
             }
@@ -9487,9 +9491,7 @@ impl App {
         }
     }
 
-    /// "Save as": asks where, over the pin (the dialog's owner, so it shows above it), then
-    /// saves the pin's picture there. A failure says so in the
-    /// toast, as the editor's does.
+    /// The pin owns its Save as dialog so the dialog stays above it.
     fn save_pin_as(&mut self, id: PinId, png: Arc<Vec<u8>>, area: Rect) {
         let suggested = file_name(
             Kind::Screenshot,
@@ -9518,7 +9520,7 @@ impl App {
         let id = self.pins.picture_id(pin);
         self.new_attempt(id);
         self.pin_saves
-            .push((capture, pin, Kept::pin(id, Arc::clone(&png), area)));
+            .push((capture, Kept::pin(id, Arc::clone(&png), area)));
         let sent = self.send_save(SaveJob {
             capture,
             picture: SavePicture::Pin(png, format),
@@ -9542,12 +9544,10 @@ impl App {
         let Some(i) = self.pin_saves.iter().position(|save| save.0 == capture) else {
             return;
         };
-        let (_, pin, source) = self.pin_saves.swap_remove(i);
+        let (_, source) = self.pin_saves.swap_remove(i);
         match outcome {
             SaveOutcome::Saved(path) => self.resolve_capture(source.id, Instant::now(), Some(path)),
-            SaveOutcome::NeedsOtherFolder { .. }
-                if self.pins.is_open(pin) || source.saved.is_some() =>
-            {
+            SaveOutcome::NeedsOtherFolder { .. } if source.saved.is_some() => {
                 self.show_toast(
                     source.warning_area.unwrap_or_default(),
                     ToastSays::Say(
@@ -9814,18 +9814,15 @@ impl App {
             }
         };
         self.pins.set_opened_picture(id, editor.opened_picture);
-        if let Some(capture) = window.capture_id()
-            && (crate::editor_window::uses_original_pixels(&src.drawing)
-                || self.waiting.recovery.get(capture).is_some())
-        {
-            self.pins.track_capture(id, capture);
-        }
         info!(pin = id.0, "editor: pinned");
         // The editor stays: its own toast under its command row says it, as its Copy does.
         if self.settings.screenshots.copied_toast {
             window.say_pinned();
         }
         if crate::editor_window::uses_original_pixels(&src.drawing) {
+            if let Some(capture) = window.capture_id() {
+                self.pins.track_capture(id, capture);
+            }
             self.encode_pin_png(id, src.picture);
             return;
         }

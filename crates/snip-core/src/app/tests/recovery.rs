@@ -123,8 +123,7 @@ impl SaveProbe {
         path
     }
 
-    /// Edit from the ordinary banner while the automatic writer is pending.
-    fn ordinary_editor_at_failure(&mut self, save_edit: bool) {
+    fn ordinary_editor_before_failure(&mut self) {
         self.app.settings.screenshots.auto_copy_edits = false;
         self.app.settings.screenshots.preview = true;
         self.app.settings.screenshots.folder = self.blocked_folder().to_string_lossy().into_owned();
@@ -134,6 +133,11 @@ impl SaveProbe {
         self.app.show_waiting();
         drop(self.notices.try_recv().unwrap());
         self.click(1, Click::Open);
+    }
+
+    /// Edit from the ordinary banner while the automatic writer is pending.
+    fn ordinary_editor_at_failure(&mut self, save_edit: bool) {
+        self.ordinary_editor_before_failure();
         self.app.editors[0].mark_modified_for_tests();
         if save_edit {
             self.write_edit(1);
@@ -159,15 +163,19 @@ impl SaveProbe {
         self.app.on_saved(job.capture, answer);
     }
 
-    fn hidden_pin(&mut self) -> PinId {
+    fn enable_hidden_pins(&mut self) {
         self.app.settings.screenshots.auto_copy_edits = false;
         self.app.settings.screenshots.pins = true;
         self.app.settings.screenshots.copied_toast = false;
-        self.app.settings.screenshots.notification = Notification::Card;
         self.app.pins = PinManager::new(PinOptions {
             show: false,
             animate: Some(false),
         });
+    }
+
+    fn hidden_pin(&mut self) -> PinId {
+        self.enable_hidden_pins();
+        self.app.settings.screenshots.notification = Notification::Card;
         self.app
             .pins
             .pin_bitmap(
@@ -176,6 +184,234 @@ impl SaveProbe {
                 Point { x: 0, y: 0 },
             )
             .unwrap()
+    }
+
+    fn pin_snapshot(&mut self) -> PinId {
+        let before = self.app.pins.ids();
+        self.app.pin_from_editor(0);
+        let pin = self
+            .app
+            .pins
+            .ids()
+            .into_iter()
+            .find(|id| !before.contains(id))
+            .unwrap();
+        let limit = Instant::now() + Duration::from_secs(5);
+        while self.app.pins.png(pin).is_none() {
+            assert!(Instant::now() < limit);
+            self.app.run_pending();
+            self.app.wait_messages(5);
+        }
+        pin
+    }
+
+    fn use_software_renderer(&mut self) {
+        let renderer = Rc::new(Renderer::new(snip_render::Backend::Software).unwrap());
+        self.app.device_generation = renderer.generation();
+        self.app.renderer = Some(renderer);
+    }
+
+    fn queue_pin_write(&mut self, pin: PinId, path: PathBuf) {
+        let png = self.app.pins.png(pin).unwrap();
+        self.app
+            .save_pin_to(pin, png, path, ImageFormat::Png, Rect::default());
+    }
+}
+
+#[test]
+fn quit_counts_the_open_pin_when_its_only_write_fails() {
+    for reply_first in [true, false] {
+        let mut p = SaveProbe::new();
+        let pin = p.hidden_pin();
+        p.app.settings.screenshots.auto_save = false;
+        p.app.pin_delivery = Some(pin);
+        p.start_copy(1, CaptureOutput::Image);
+        while p.app.pins.png(pin).is_none() {
+            let event = p.app.events.recv_timeout(Duration::from_secs(5)).unwrap();
+            p.app.handle_event(event);
+        }
+        p.app.saver = None; // Use the real worker and process its reply on either side of Quit.
+        let path = p.blocked_folder().join("pin.png");
+        p.queue_pin_write(pin, path.clone());
+        if !reply_first {
+            p.app.on_command(Command::Quit);
+            assert!(p.app.unsaved_round.is_some() && !p.app.quit);
+        }
+        while !p.app.pin_saves.is_empty() {
+            let event = p.app.events.recv_timeout(Duration::from_secs(5)).unwrap();
+            p.app.handle_event(event);
+        }
+        if reply_first {
+            p.app.on_command(Command::Quit);
+        }
+        p.app.serve_editors();
+        assert!(!path.exists() && p.app.pins.ids() == [pin]);
+        assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+        assert!(!p.app.quit && p.app.unsaved_round.is_none());
+        assert_eq!(p.cards.try_recv().unwrap().0, 1);
+        p.expect_no_more();
+    }
+}
+
+#[test]
+fn saving_the_plain_pin_cannot_release_a_failed_redacted_pin() {
+    for failed_first in [false, true] {
+        let mut p = SaveProbe::new();
+        p.enable_hidden_pins();
+        p.use_software_renderer();
+        p.ordinary_editor_before_failure();
+        if failed_first {
+            p.write_job(false);
+        }
+        let plain = p.pin_snapshot();
+        p.app.editors[0].mark_modified_for_tests();
+        let edited = p.pin_snapshot();
+        if !failed_first {
+            p.write_job(false);
+        }
+        assert!(p.app.waiting.recovery.get(1).is_some());
+        assert!(!p.app.editors[0].ask_close());
+        p.app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Discard);
+        p.app.run_pending();
+        assert!(p.app.editors.is_empty() && p.app.waiting.recovery.pending.is_empty());
+
+        let id = p.app.pins.picture_id(edited);
+        let png = p.app.pins.png(edited).unwrap();
+        let expected = snip_output::encode::decode_png(&png).unwrap();
+        let weak = Arc::downgrade(&png);
+        drop(png);
+        p.queue_pin_write(edited, p.blocked_folder().join("edited.png"));
+        p.app.pins.close(edited);
+        p.app.run_pending();
+        p.write_job(false);
+        assert!(p.app.waiting.recovery.get(id).is_some());
+        let dest = p.dir.join("plain.png");
+        p.queue_pin_write(plain, dest.clone());
+        p.write_job(true);
+        p.app.pins.close(plain); // Replace the one-slot closed-pin backup.
+        p.app.run_pending();
+        let saved = snip_output::encode::decode_png(&std::fs::read(dest).unwrap()).unwrap();
+        assert!(saved == filled(32, 24, [1, 20, 30, 255]) && saved != expected);
+        assert!(weak.upgrade().is_some());
+        let kept = &p.app.waiting.recovery.get(id).unwrap().source;
+        assert!(*kept.picture().get().unwrap() == expected);
+        assert!(matches!(
+            p.poll_install(false),
+            snip_ipc::Reply::Refused { .. }
+        ));
+        p.app.on_command(Command::Quit);
+        assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+        assert!(!p.app.quit);
+    }
+}
+
+#[test]
+fn quit_leaves_a_closed_editors_png_copy_to_shutdown() {
+    let mut p = SaveProbe::new();
+    let (ready, entered) = mpsc::channel();
+    let (go, gate) = mpsc::channel();
+    let gate = Mutex::new(gate);
+    Rc::get_mut(&mut p.app.png_copies).unwrap().place = Arc::new(move |paths, _| {
+        let bytes = std::fs::read(&paths[0]).unwrap();
+        assert!(
+            snip_output::encode::decode_png(&bytes).unwrap() == filled(32, 24, [1, 20, 30, 255])
+        );
+        ready.send(()).unwrap();
+        gate.lock()
+            .unwrap()
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        Ok(())
+    });
+    p.app.settings.screenshots.auto_copy_edits = false;
+    p.app.settings.screenshots.preview = true;
+    for id in 1..=2 {
+        p.copy(id);
+        drop(p.notices.try_recv().unwrap());
+        p.app.on_saved(id, saved(id));
+        p.click(id, Click::Open);
+    }
+    p.app.editors[0].copy_file_for_tests();
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert!(p.app.editors[0].ask_close());
+    p.app.run_pending();
+    assert_eq!(p.app.editors.len(), 1);
+    assert!(
+        p.app.has_unsaved_picture(),
+        "Install still waits for the copy"
+    );
+    p.app.on_command(Command::Quit);
+    go.send(()).unwrap();
+    assert!(p.app.quit && p.app.unsaved_round.is_none());
+    drop(p);
+    assert!(finish_saves_for_session_end(Duration::ZERO));
+}
+
+#[test]
+fn cancel_or_install_retries_a_card_after_a_transient_failure() {
+    for install in [false, true] {
+        let mut p = SaveProbe::new();
+        p.app.settings.screenshots.notification = Notification::Card;
+        p.copy(1);
+        p.app.on_saved(1, disk_full());
+        let working = p.app.test_cards.take();
+        p.app.show_waiting();
+        p.app.show_waiting();
+        p.app.toast_ended();
+        assert_eq!(
+            p.app.toasts_said.pop(),
+            Some(crate::editor_window::SAVE_FAILED)
+        );
+        assert_eq!(
+            p.app.waiting.recovery.get(1).unwrap().offer,
+            Offer::Deferred
+        );
+        p.app.test_cards = working;
+        if install {
+            assert!(matches!(
+                p.poll_install(false),
+                snip_ipc::Reply::Refused { .. }
+            ));
+            p.app.run_pending();
+            assert!(p.app.waiting.recovery.questions.is_empty());
+        } else {
+            p.app.on_command(Command::Quit);
+            assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+        }
+        assert!(!p.app.quit && p.app.unsaved_round.is_none());
+        p.expect_first_error();
+        p.app.waiting.recovery.card_action.take().unwrap()(PreviewAction::Dismissed);
+        p.app.run_pending();
+        assert_eq!(p.poll_install(false), snip_ipc::Reply::Ok);
+    }
+}
+
+#[test]
+fn erase_all_and_undo_both_save_the_original_before_failure() {
+    for undo in [true, false] {
+        let mut p = SaveProbe::new();
+        p.ordinary_editor_before_failure();
+        let editor = &p.app.editors[0];
+        editor.mark_modified_for_tests();
+        editor.remove_mark_for_tests(undo);
+        let path = p.dir.join("original.png");
+        let (go, gate) = mpsc::channel();
+        editor.save_slowly_for_tests(&path, gate);
+        editor.mark_modified_for_tests(); // The document has changed by the time the reply arrives.
+        go.send(()).unwrap();
+        assert!(editor.settle_saves());
+        let bytes = std::fs::read(path).unwrap();
+        assert!(
+            snip_output::encode::decode_png(&bytes).unwrap() == filled(32, 24, [1, 20, 30, 255])
+        );
+        editor.remove_mark_for_tests(true);
+        assert!(editor.ask_close());
+        p.app.serve_editors();
+        p.write_job(false);
+        assert!(p.app.waiting.recovery.pending.is_empty());
+        assert_eq!(p.poll_install(false), snip_ipc::Reply::Ok);
+        p.app.on_command(Command::Quit);
+        assert!(p.app.quit && p.app.waiting.recovery.questions.is_empty());
     }
 }
 
@@ -261,26 +497,13 @@ fn one_question_pin_or_its_editor_can_save_the_same_picture() {
                 p.start_copy(1, CaptureOutput::Image);
             } else {
                 let png = Arc::new(snip_output::encode_png(&expected));
-                p.app.pins.set_png(pin, Arc::clone(&png));
-                p.app.save_pin_to(
-                    pin,
-                    png,
-                    blocked.join("file.png"),
-                    ImageFormat::Png,
-                    Rect::default(),
-                );
+                p.app.pins.set_png(pin, png);
+                p.queue_pin_write(pin, blocked.join("file.png"));
             }
             p.write_job(false);
             p.app.show_waiting();
-            if auto {
-                assert_eq!(p.cards.try_recv().unwrap().0, 1);
-            } else {
-                assert!(p.app.waiting.recovery.pending.is_empty());
-                assert!(matches!(
-                    p.toasts.try_recv(),
-                    Ok(ToastSays::Say(_, crate::editor_window::SAVE_FAILED))
-                ));
-            }
+            assert_eq!(p.cards.try_recv().unwrap().0, p.app.pins.picture_id(pin));
+            assert!(p.toasts.try_recv().is_err());
             let file = if from_editor {
                 p.app.pin_request(pin, PinRequest::Edit);
                 while p.app.editors.is_empty() {
@@ -294,9 +517,7 @@ fn one_question_pin_or_its_editor_can_save_the_same_picture() {
                 p.dir.join("editor-1.png")
             } else {
                 let file = p.dir.join("file.png");
-                let png = p.app.pins.png(pin).unwrap();
-                p.app
-                    .save_pin_to(pin, png, file.clone(), ImageFormat::Png, Rect::default());
+                p.queue_pin_write(pin, file.clone());
                 p.write_job(true);
                 file
             };
@@ -470,11 +691,13 @@ fn failed_save_model() {
         // action saves the edit directly or through the close question.
         let from_card = seed <= 2;
         let with_pin = matches!(seed, 3 | 6);
+        let mut edited_pin = None;
         let mut questions = 0;
         if from_card {
             pictures.insert(1, p.open_failed_capture());
             owed.insert(1);
         } else if with_pin {
+            p.use_software_renderer();
             let pin = p.hidden_pin();
             assert_eq!(pin, PinId(1));
             pictures.insert(1, p.deliver(1, CaptureOutput::Image, true));
@@ -482,7 +705,13 @@ fn failed_save_model() {
                 pin,
                 Arc::new(snip_output::encode_png(&filled(32, 24, [1, 20, 30, 255]))),
             );
-            p.app.on_saved(1, disk_full());
+            if seed == 3 {
+                p.app.on_saved(1, disk_full());
+            } else {
+                p.app.on_saved(1, saved(1));
+                p.queue_pin_write(pin, p.blocked_folder().join("pin.png"));
+                p.write_job(false);
+            }
             owed.insert(1);
         } else if seed % 4 < 2 {
             // Both answers are read late. Only an edit already on disk
@@ -496,8 +725,8 @@ fn failed_save_model() {
         for step in 0..96 {
             let action = if from_card && step == 0 {
                 25
-            } else if with_pin && step < 5 {
-                [28, 27, 15, 29, 30][step]
+            } else if with_pin && step < 7 {
+                [28, 31, 27, 15, 32, 29, 30][step]
             } else {
                 next() % 28
             };
@@ -744,14 +973,7 @@ fn failed_save_model() {
                         p.write_from_editor(0, 1);
                         owed.remove(&1);
                     } else {
-                        let png = p.app.pins.png(PinId(1)).unwrap();
-                        p.app.save_pin_to(
-                            PinId(1),
-                            png,
-                            p.dir.join("pin.png"),
-                            ImageFormat::Png,
-                            Rect::default(),
-                        );
+                        p.queue_pin_write(PinId(1), p.dir.join("pin.png"));
                         let job = p.jobs.try_recv().unwrap();
                         p.app.on_saved(job.capture, disk_full());
                         assert_eq!(p.app.waiting.recovery.pending.len(), 1);
@@ -761,6 +983,26 @@ fn failed_save_model() {
                     p.app.close_all_pins();
                     assert!(p.app.editors[0].ask_close());
                     p.app.run_pending();
+                }
+                31 => {
+                    p.app.editors[0].mark_modified_for_tests();
+                    let pin = p.pin_snapshot();
+                    p.app.editors[0].remove_mark_for_tests(true);
+                    let id = p.app.pins.picture_id(pin);
+                    let png = p.app.pins.png(pin).unwrap();
+                    let pixels = snip_output::encode::decode_png(&png).unwrap();
+                    assert!(pixels != filled(32, 24, [1, 20, 30, 255]));
+                    p.queue_pin_write(pin, p.blocked_folder().join("edited.png"));
+                    p.write_job(false);
+                    assert!(owed.insert(id), "different pinned pixels shared an id");
+                    edited_pin = Some((pin, id, pixels));
+                }
+                32 => {
+                    let (pin, id, _) = edited_pin.take().unwrap();
+                    assert_eq!(card.take(), Some(id));
+                    p.queue_pin_write(pin, p.dir.join("edited-pin.png"));
+                    p.write_job(true);
+                    owed.remove(&id);
                 }
                 _ => {}
             }
@@ -820,9 +1062,14 @@ fn failed_save_model() {
                 assert_eq!(matches!(f.offer, Offer::Card(_)), card == Some(id));
                 assert_eq!(f.offer == Offer::Windows, notices.contains_key(&id));
                 assert_eq!(f.saving, writes.contains(&id));
-                assert!(
-                    *f.source.picture().get().unwrap() == filled(32, 24, [id as u8, 20, 30, 255])
-                );
+                let picture = f.source.picture().get().unwrap();
+                if let Some((_, edited_id, pixels)) = &edited_pin
+                    && id == *edited_id
+                {
+                    assert!(*picture == *pixels);
+                } else {
+                    assert!(*picture == filled(32, 24, [id as u8, 20, 30, 255]));
+                }
             }
             pictures.retain(|id, picture| {
                 let needed = writes.contains(id) || owed.contains(id);
@@ -1395,12 +1642,28 @@ fn repeated_card_paint_failure_never_spins_or_stalls_install() {
     p.app.run_pending();
     p.app.show_waiting();
     p.app.toast_ended();
+    assert_eq!(
+        p.app.toasts_said.pop(),
+        Some(crate::editor_window::SAVE_FAILED)
+    );
     assert!(p.app.next_waiting().is_none());
     assert!(matches!(
         p.prepare_update(),
         snip_ipc::Reply::Refused { .. }
     ));
     p.app.run_pending();
+    p.expect_first_error();
+    assert!(p.app.waiting.recovery.questions.is_empty());
+    // The first poll retried it. After another failure the next poll must
+    // use the native fallback even if the card sink is available again.
+    p.app.defer_failure_card();
+    assert!(p.app.next_waiting().is_none());
+    assert!(matches!(
+        p.prepare_update(),
+        snip_ipc::Reply::Refused { .. }
+    ));
+    p.app.run_pending();
+    p.expect_no_more();
     assert!(p.app.editors.is_empty());
     assert_eq!(p.app.waiting.recovery.questions, [(1, true)]);
     assert!(p.app.has_unsaved_picture());

@@ -1263,10 +1263,6 @@ impl PinManager {
             .map_or(own, |p| *p.capture.get_or_insert(own))
     }
 
-    pub(crate) fn is_open(&self, id: PinId) -> bool {
-        self.find(id).is_some_and(|p| !p.window.state.closing.get())
-    }
-
     /// Keep the source editor's scan background when this pin is edited later.
     pub(crate) fn set_opened_picture(&mut self, id: PinId, opened: bool) {
         if let Some(pin) = self.find_mut(id) {

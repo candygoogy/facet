@@ -614,9 +614,9 @@ struct Answers {
     list: Mutex<Vec<(Option<ClipTicket>, CopyEnd)>>,
     /// The recognitions finished and not yet read ([`State::text_sink`]).
     texts: Mutex<Vec<Done>>,
-    /// Oldest first. Record completion on the writer, since the editor may
-    /// read an earlier result after Core learns of an automatic save failure.
-    saves: Mutex<Vec<(u64, SaveOutcome, Instant)>>,
+    /// Revision, whether it used the original pixels, result and completion time.
+    /// A reply can be read after Core learns of an automatic save failure.
+    saves: Mutex<Vec<(u64, bool, SaveOutcome, Instant)>>,
 }
 
 impl Answers {
@@ -777,8 +777,7 @@ struct State {
     picture: Arc<Bitmap>,
     file: Option<PathBuf>,
     source: EditorSource,
-    /// Capture id and opening revision.
-    capture: Option<(u64, u64)>,
+    capture: Option<u64>,
     markup: Markup,
     /// The client area as one "monitor", which flyouts and tooltips stay inside.
     layout: Layout,
@@ -1228,6 +1227,24 @@ fn update_waits_for_a_file_even_before_the_first_edit() {
 }
 
 impl Editor {
+    #[cfg(test)]
+    pub(crate) fn remove_mark_for_tests(&self, undo: bool) {
+        let doc = &mut self.state.borrow_mut().markup.doc;
+        assert!(if undo { doc.undo() } else { doc.clear() });
+        assert!(uses_original_pixels(doc));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn copy_file_for_tests(&self) {
+        let s = self.state.borrow();
+        let ticket = ClipTicket::at_sequence(0);
+        s.png_copies.as_ref().unwrap().copy(
+            Arc::clone(&s.picture),
+            ticket,
+            s.copy_reply(Some(ticket)),
+        );
+    }
+
     #[cfg(test)]
     pub(crate) fn start_crop_for_tests(&self) {
         self.state.borrow_mut().start_crop();
@@ -1742,13 +1759,12 @@ impl Editor {
     }
 
     pub(crate) fn track_capture(&self, id: u64) {
-        let mut s = self.state.borrow_mut();
-        s.capture = Some((id, s.markup.doc.revision()));
+        self.state.borrow_mut().capture = Some(id);
     }
 
     pub(crate) fn capture_id(&self) -> Option<u64> {
         let s = self.state.try_borrow().ok()?;
-        (!s.closed).then_some(s.capture?.0)
+        s.capture.filter(|_| !s.closed)
     }
 
     pub(crate) fn show_capture(&self) {
@@ -5350,8 +5366,8 @@ impl State {
             self.saving_to = None;
         }
         let mut all = true;
-        for (drawing, outcome, finished) in saves {
-            all &= self.saved(drawing, outcome, finished, newer_failed);
+        for (drawing, original, outcome, finished) in saves {
+            all &= self.saved(drawing, original, outcome, finished, newer_failed);
         }
         all
     }
@@ -5434,7 +5450,7 @@ impl State {
     /// A large save usually changes only a few rows. Keep those rows and
     /// let the writer borrow the rest from the same immutable source. If an
     /// automatic copy is due it needs a whole bitmap, so share that instead.
-    fn save_input(&mut self, drawing: u64, how: Saving) -> Option<SaveInput> {
+    fn save_input(&mut self, drawing: u64, original: bool, how: Saving) -> Option<SaveInput> {
         #[cfg(test)]
         if self.fail_flatten {
             return self.save_pixels(drawing).map(SaveInput::Ready);
@@ -5443,7 +5459,7 @@ impl State {
             self.auto_copy && (self.copy_due || self.auto.wanted() || self.copy_back.is_some());
         if how == Saving::Background
             && !copy
-            && !uses_original_pixels(&self.markup.doc)
+            && !original
             && let Some(image) = &self.image
             && !self.needs_recovery()
         {
@@ -5504,7 +5520,7 @@ impl State {
     /// comes through [`Answers::saves`] ([`State::saved`]): true once it is under way. Saves
     /// are written in the order asked for, so an older drawing never lands on a newer one.
     fn save_to(&mut self, path: PathBuf, format: ImageFormat, how: Saving) -> bool {
-        if let Some((id, _)) = self.capture {
+        if let Some(id) = self.capture {
             self.requests.push(EditorRequest::CaptureSaving(id));
         }
         self.saving_to = None;
@@ -5513,7 +5529,9 @@ impl State {
             return false;
         }
         let drawing = self.markup.doc.revision();
-        let Some(b) = self.save_input(drawing, how) else {
+        // Erase all can restore the original pixels at a different revision.
+        let original = uses_original_pixels(&self.markup.doc);
+        let Some(b) = self.save_input(drawing, original, how) else {
             self.save_failed();
             return false;
         };
@@ -5564,7 +5582,7 @@ impl State {
                     .saves
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .push((drawing, outcome, finished));
+                    .push((drawing, original, outcome, finished));
                 // The file is written even if the window closed in the meantime.
                 answers.wake(hwnd);
             };
@@ -5586,7 +5604,7 @@ impl State {
         }
         self.finish_saves();
         let outcome = write_over(&b, &request, format);
-        self.saved(drawing, outcome, Instant::now(), false)
+        self.saved(drawing, original, outcome, Instant::now(), false)
     }
 
     /// A successful write moves the clean point to its own revision, wherever
@@ -5594,6 +5612,7 @@ impl State {
     fn saved(
         &mut self,
         drawing: u64,
+        original: bool,
         outcome: SaveOutcome,
         finished: Instant,
         newer_failed: bool,
@@ -5602,8 +5621,8 @@ impl State {
         match outcome {
             SaveOutcome::Saved(saved) => {
                 info!("editor: saved");
-                if let Some((id, original)) = self.capture {
-                    let path = (original == drawing).then(|| saved.clone());
+                if let Some(id) = self.capture {
+                    let path = original.then(|| saved.clone());
                     self.requests
                         .push(EditorRequest::CaptureResolved(id, finished, path));
                 }
@@ -5939,7 +5958,7 @@ impl State {
     }
 
     fn discard_capture(&mut self) {
-        if let Some((id, _)) = self.capture.take() {
+        if let Some(id) = self.capture.take() {
             self.requests
                 .push(EditorRequest::CaptureResolved(id, Instant::now(), None));
         }
@@ -9199,6 +9218,7 @@ mod tests {
             s.saves_out = 1;
             s.answers.saves.lock().unwrap().push((
                 s.markup.doc.revision(),
+                false,
                 SaveOutcome::NeedsOtherFolder {
                     stage: snip_output::SaveStage::Write,
                     kind: snip_win::SaveFailure::DiskFull,
@@ -9225,6 +9245,7 @@ mod tests {
                 s.saves_out = 1;
                 s.answers.saves.lock().unwrap().push((
                     first,
+                    false,
                     SaveOutcome::Saved("first-export.png".into()),
                     Instant::now(),
                 ));
