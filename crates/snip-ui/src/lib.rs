@@ -124,6 +124,8 @@ impl Open {
 pub enum Ask {
     /// A window.
     Open(Open),
+    /// Reopen Home without foreground activation after installing this version.
+    Updated,
     /// `warm`: no window; be ready for one.
     Warm,
     /// `cool`: no window came of the last `warm`; the GPU held for it may go.
@@ -140,6 +142,7 @@ pub const USAGE: &str = "usage: facet-ui [home | settings \
 /// Reads the arguments after the program name, `warm` and `cool` included.
 pub fn parse_ask(args: &[String]) -> Result<Ask, String> {
     match args {
+        [word] if word == concat!("--after-update=", env!("CARGO_PKG_VERSION")) => Ok(Ask::Updated),
         [word] if word == "warm" => Ok(Ask::Warm),
         [word] if word == "cool" => Ok(Ask::Cool),
         [word] if word == "uninstall" => Ok(Ask::Uninstall),
@@ -193,6 +196,33 @@ mod tests {
         assert_ne!(Open::FirstRun.kind(), Kind::Main);
         assert_eq!(Open::Home.title(), "Facet");
         assert_eq!(Open::Settings(None).title(), "Facet Settings");
+    }
+
+    #[test]
+    fn only_a_matching_install_can_ask_for_a_passive_home() {
+        let own = concat!("--after-update=", env!("CARGO_PKG_VERSION"));
+        assert_eq!(parse_ask(&args(own)), Ok(Ask::Updated));
+        assert!(
+            parse_args(&args(own)).is_err(),
+            "never an ordinary active window"
+        );
+        for wrong in [
+            "--after-update",
+            "--after-update=",
+            "--after-update=0.0.0",
+            "--after-update=other",
+        ] {
+            assert!(parse_ask(&args(wrong)).is_err(), "{wrong}");
+        }
+        assert!(parse_ask(&args(&format!("{own} home"))).is_err());
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn extra_text_never_changes_a_version_into_a_relaunch(suffix in ".{1,40}") {
+            let word = format!("--after-update={}{}", env!("CARGO_PKG_VERSION"), suffix);
+            proptest::prop_assert!(parse_ask(&[word]).is_err());
+        }
     }
 
     #[test]

@@ -12,8 +12,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClientRect, GetWindowRect, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOOWNERZORDER,
-    SWP_NOZORDER, SetWindowPos, ShowWindow,
+    GetClientRect, GetWindowRect, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SetWindowPos, ShowWindow,
 };
 
 /// A window's client area on the screen, in physical pixels.
@@ -195,6 +195,30 @@ pub fn primary_scale() -> f32 {
     } else {
         1.0
     }
+}
+
+/// First show of the window reopened by an update. ShowWindow's first call
+/// can honour the launcher's show command instead of the one we pass.
+pub fn show_without_activation(hwnd: isize, rect: ClientRect) -> bool {
+    set_client_rect(hwnd, rect);
+    // SAFETY: no pointers, and a stale window handle makes the call fail.
+    unsafe {
+        SetWindowPos(
+            handle(hwnd),
+            None,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE
+                | SWP_NOZORDER
+                | SWP_NOOWNERZORDER
+                | SWP_NOMOVE
+                | SWP_NOSIZE
+                | SWP_SHOWWINDOW,
+        )
+    }
+    .is_ok()
 }
 
 /// Shows `hwnd`, made hidden and never shown yet, for the first time, its client area at

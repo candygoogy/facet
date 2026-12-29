@@ -371,6 +371,8 @@ enum Bar {
     Online,
     /// A new version, its download and its installation.
     Update(Now),
+    /// A successful install, only on the Home opened by Setup.
+    Updated,
 }
 
 impl Bar {
@@ -387,7 +389,7 @@ impl Bar {
         match self {
             Bar::NotRunning | Bar::Setup | Bar::Paused => 0,
             Bar::OpenProblem(p) => usize::from(p.has_open_another()),
-            Bar::NotSaved(_) => 1,
+            Bar::NotSaved(_) | Bar::Updated => 1,
             Bar::Online => 2,
             Bar::Update(now) => match now {
                 Now::Available { .. } | Now::Ready { .. } => 2,
@@ -443,6 +445,7 @@ pub struct Home {
     updates: Entity<Updates>,
     /// The bar the updates ask for.
     update: Option<Now>,
+    installed: bool,
     /// The question waits to be asked, or shows: until it is answered.
     question: bool,
     /// Choices on their way to the settings file, one write at a time.
@@ -590,6 +593,7 @@ impl Home {
             bar_focus: [cx.focus_handle(), cx.focus_handle()],
             updates,
             update: None,
+            installed: false,
             question: false,
             choices: Vec::new(),
             saving: false,
@@ -777,6 +781,10 @@ impl Home {
         });
     }
 
+    pub(crate) fn announce_update(&mut self, cx: &mut Context<Self>) {
+        self.change(|home| home.installed = true, cx);
+    }
+
     /// The updates changed: their bar, if any.
     fn show_update(&mut self, cx: &mut Context<Self>) {
         let (update, off) = {
@@ -936,6 +944,9 @@ impl Home {
         }
         if self.question {
             return Some(Bar::Online);
+        }
+        if self.installed {
+            return Some(Bar::Updated);
         }
         self.update.clone().map(Bar::Update)
     }
@@ -1409,6 +1420,7 @@ impl Home {
             && paused == Some(false)
             && setup_done == Some(true)
             && !self.question
+            && !self.installed
             && self.update.is_none()
             && self.menu_pause.get().is_none()
         {
@@ -2168,6 +2180,14 @@ impl Home {
                         .action(no),
                 )
             }
+            Bar::Updated => {
+                let text = concat!("Facet is now ", env!("CARGO_PKG_VERSION"));
+                let dismiss = self.bar_button(0, "Dismiss", showing, cx, |home, _, cx| {
+                    home.change(|home| home.installed = false, cx);
+                });
+                told(showing, UPDATE_SELECTOR, text, "")
+                    .child(InfoBar::new(Severity::Info, text).action(dismiss))
+            }
             Bar::Update(now) => self.update_view(&now, showing, cx),
         }
     }
@@ -2726,6 +2746,73 @@ pub(crate) fn reach(core: &dyn CoreLink) -> Option<Reply> {
 #[cfg(test)]
 mod tests {
     use super::Via;
+
+    #[gpui::test]
+    fn updated_home_announces_once_on_the_first_status_and_can_be_dismissed(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use super::{BAR_FIRST_SELECTOR, Bar, Home, SettingsStore, UPDATE_SELECTOR};
+        use crate::client::{CoreLink, Tell};
+        use snip_ipc::{Always, IpcError, Reply, Request};
+        use std::sync::Arc;
+
+        struct Ready;
+        impl Tell for Ready {
+            fn tell(&self, _: Request) {}
+        }
+        impl CoreLink for Ready {
+            fn send(&self, _: Request) -> Result<Reply, IpcError> {
+                Ok(Reply::Status {
+                    paused: false,
+                    first_run_done: true,
+                    recording: false,
+                    hook_alive: true,
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    always: Always::Off,
+                    failed_shortcuts: vec![],
+                    audio: None,
+                })
+            }
+            fn start_if_needed(&self) -> bool {
+                false
+            }
+        }
+
+        cx.update(crate::init_keyboard);
+        let mut settings = snip_settings::Settings::default();
+        settings.general.online = snip_settings::Online::Off;
+        let mut store = SettingsStore::open(None, Box::new(Ready));
+        store.settle(Some(settings), &[]);
+        let (home, cx) = cx.add_window_view(move |window, cx| {
+            let mut view =
+                Home::new(Arc::new(Ready), store, |_, _| {}, window, cx).clipboard_with(|| false);
+            assert!(!view.installed);
+            view.announce_update(cx);
+            view
+        });
+        cx.run_until_parked();
+        home.update(cx, |home, _| {
+            assert_eq!(home.current_bar(), Some(Bar::Updated));
+            assert_eq!(
+                home.bar_last,
+                Some(Bar::Updated),
+                "first status must request a frame"
+            );
+        });
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.debug_bounds(UPDATE_SELECTOR).is_some());
+        let button = cx.debug_bounds(BAR_FIRST_SELECTOR).expect("Dismiss");
+        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        home.update(cx, |home, cx| {
+            home.show_update(cx);
+            assert!(!home.installed);
+            assert_eq!(home.current_bar(), None);
+        });
+    }
 
     /// "Starting…" belongs to New: a capture begun from a row of New's options leaves
     /// "+ New" as it is however slowly Core starts.
