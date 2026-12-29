@@ -1,7 +1,8 @@
 //! A draft stays outside the document, including its cursor and range selection.
 //! Committing a draft creates a single undo step.
 use super::{
-    ControlId, Effect, FlyoutKind, Held, Markup, Object, Point, PointF, Rect, RectF, flyout,
+    CaptionCopy, ControlId, Effect, FlyoutKind, Held, Markup, Object, Point, PointF, Rect, RectF,
+    flyout,
 };
 pub(super) use selection::Click;
 use selection::SelectionUnit;
@@ -797,8 +798,8 @@ impl Markup {
         }
     }
 
-    pub(crate) fn take_caption_copy(&mut self) -> bool {
-        std::mem::take(&mut self.caption_copied)
+    pub(crate) fn take_caption_copy(&mut self) -> Option<CaptionCopy> {
+        self.caption_copy.take()
     }
 
     pub(crate) fn label_key(
@@ -873,11 +874,17 @@ impl Markup {
                 // Ctrl+C keeps copying the picture unless text is selected.
                 0x43 | 0x58 if !d.range().is_empty() => {
                     let text = d.label.text[d.range()].replace('\n', "\r\n");
+                    if vk == 0x43 && self.row_width.is_some() {
+                        self.caption_copy = Some(CaptionCopy::Selected(text));
+                        return Some(Effect::None);
+                    }
                     if !(self.copy_caption)(&text) {
                         return Some(Effect::None);
                     }
-                    self.caption_copied = true;
                     if vk == 0x58 {
+                        if self.row_width.is_some() {
+                            self.caption_copy = Some(CaptionCopy::Cut);
+                        }
                         d.checkpoint(Edit::Single, self.format.style);
                         d.insert("", self.format.style);
                         return Some(self.show_label(true));
