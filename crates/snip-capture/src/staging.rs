@@ -25,9 +25,9 @@ use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
 use windows::core::Interface;
 
-/// Parts smaller than this many bytes never use the kept textures: a small staging texture
-/// is quick to make and to fault in, and should not hold a large one up.
-pub(crate) const KEEP_MIN: usize = 1 << 20;
+/// A small part uses a kept texture only if the pixels are already there.
+/// Otherwise its own texture is quick to make and should not hold a large one up.
+const KEEP_MIN: usize = 1 << 20;
 
 /// How many textures of one device stay kept at most: one per monitor of a two-monitor read, and the edge
 /// read's.
@@ -101,12 +101,19 @@ static KEPT_TEXTURES: Mutex<Cache> = Mutex::new(Cache {
 
 /// Prefer a completed read of this frame, otherwise take the smallest texture that fits.
 /// Only `whole` reads can establish a match for a later selection. The last result says
-/// whether the contents matched, so the caller can skip the copy.
+/// whether the contents matched, so the caller can skip the copy. A small miss
+/// leaves the cache alone and uses a one-off texture.
 pub(crate) fn take(
     mut need: Shape,
     frame: Option<&Frame>,
     whole: bool,
-) -> (Shape, Option<ID3D11Texture2D>, bool) {
+    bytes: usize,
+) -> Option<(Shape, Option<ID3D11Texture2D>, bool)> {
+    let large = bytes >= KEEP_MIN;
+    if !large {
+        // Most small reads have no earlier edge read. Avoid the cache lock then.
+        frame?.get()?;
+    }
     let mut cache = KEPT_TEXTURES.lock().unwrap_or_else(PoisonError::into_inner);
     let wanted = frame.and_then(|id| {
         if whole && id.get().is_none() {
@@ -121,7 +128,7 @@ pub(crate) fn take(
         .kept
         .iter()
         .enumerate()
-        .filter(|(_, k)| k.0.holds(&need))
+        .filter(|(_, k)| k.0.holds(&need) && (large || k.0.frame == wanted))
         .min_by_key(|(_, k)| (wanted.is_none() || k.0.frame != wanted, k.0.area()))
         .map(|(i, _)| i)
     {
@@ -130,7 +137,10 @@ pub(crate) fn take(
         if !same {
             shape.frame = need.frame;
         }
-        return (shape, Some(texture), same);
+        return Some((shape, Some(texture), same));
+    }
+    if !large {
+        return None;
     }
     if let Some(&(_, generation)) = cache.devices.iter().find(|(d, _)| *d == need.device) {
         need.generation = generation;
@@ -139,7 +149,7 @@ pub(crate) fn take(
         need.generation = cache.next;
         cache.devices.push((need.device, need.generation));
     }
-    (need, None, false)
+    Some((need, None, false))
 }
 
 /// Lets go of the kept textures of `device`, which each hold it, as its owner goes.
@@ -237,10 +247,12 @@ pub(crate) struct Lease {
 
 impl Lease {
     /// Puts `texture` back when the lease drops.
-    pub(crate) fn keep(shape: Shape, texture: ID3D11Texture2D) -> Self {
+    pub(crate) fn keep(shape: Shape, texture: ID3D11Texture2D, completed: bool) -> Self {
         Lease {
             keep: Some((shape, texture)),
-            mapped: Cell::new(false),
+            // Cancelling a speculative read that queued no copy leaves the
+            // previous read's completed pixels intact.
+            mapped: Cell::new(completed),
         }
     }
 
@@ -252,9 +264,10 @@ impl Lease {
         }
     }
 
-    /// A cancelled read can drop its lease before the copy has even been flushed.
-    pub(crate) fn mapped(&self) {
-        self.mapped.set(true);
+    /// Only keep a frame match after a successful map. A cancelled read can
+    /// drop its lease before a fresh copy has even been flushed.
+    pub(crate) fn set_mapped(&self, mapped: bool) {
+        self.mapped.set(mapped);
     }
 }
 

@@ -2492,11 +2492,12 @@ impl Gpu<'_> {
         }
         let row = w as usize * bytes_per_pixel(format) as usize;
         let mut cached = None;
-        // A large part goes into a kept texture of its size or larger (its top-left corner),
-        // which goes back once its read is done ([`crate::staging`]).
-        let (staging, lease) = if row.saturating_mul(h as usize) >= staging::KEEP_MIN {
-            let need = staging::Shape::new(self.device, format, w, h);
-            let (shape, kept, same) = staging::take(need, frame, whole);
+        // A selection of any size can use a completed edge read. Otherwise only
+        // a large part borrows a texture and uses its top-left corner.
+        let need = staging::Shape::new(self.device, format, w, h);
+        let bytes = row.saturating_mul(h as usize);
+        let borrowed = staging::take(need, frame, whole, bytes);
+        let (staging, lease) = if let Some((shape, kept, same)) = borrowed {
             if same {
                 if area.right > shape.w || area.bottom > shape.h {
                     return Err(CaptureError::Unsupported);
@@ -2507,7 +2508,7 @@ impl Gpu<'_> {
                 Some(texture) => texture,
                 None => self.texture(w, h, format, Use::Staging, None)?,
             };
-            (texture.clone(), staging::Lease::keep(shape, texture))
+            (texture.clone(), staging::Lease::keep(shape, texture, same))
         } else {
             (
                 self.texture(w, h, format, Use::Staging, None)?,
@@ -2569,6 +2570,7 @@ impl Staged {
             D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
         };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        self.lease.set_mapped(false);
         // SAFETY: a staging texture with CPU read access, not mapped: each map's `Mapped`
         // unmaps it as it drops, and callers keep at most one at a time. Without DO_NOT_WAIT,
         // Map waits for the copy.
@@ -2607,7 +2609,7 @@ impl Staged {
             drop(m);
             return Err(CaptureError::Unsupported);
         }
-        self.lease.mapped();
+        self.lease.set_mapped(true);
         Ok(Some(m))
     }
 }
@@ -2742,6 +2744,49 @@ mod tests {
             Frozen::from_pictures(device, &layout, std::slice::from_ref(&picture)).unwrap();
         frozen.monitors[0].method = D;
         (frozen, picture)
+    }
+
+    #[test]
+    fn small_selections_use_their_own_finished_edge_read_even_after_a_cancelled_drag() {
+        let _serial = crate::staging::tests::SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (device, _) = crate::staging::tests::software_device();
+        let bounds = rect(-731, -241, 0, 350);
+        let (frame, image) = frame_at(&device, 23, bounds);
+        let (other, _) = frame_at(&device, 211, bounds);
+        let crop = rect(-400, 50, 0, 350);
+        let pixel = rect(-1, 349, 0, 350);
+        let stage = |f: &Frozen, area| f.stage_parts(area, false).unwrap().pop().unwrap().1;
+        assert_eq!(stage(&frame, crop).cached, None);
+        assert_eq!(staging::kept_on(&device), 0);
+
+        crate::start_luma_read(&frame, bounds, vec![])
+            .unwrap()
+            .wait()
+            .unwrap();
+        let unrelated = stage(&other, crop);
+        assert_eq!(unrelated.cached, None);
+        assert_eq!(staging::kept_on(&device), 1);
+        let drag = stage(&frame, crop);
+        assert_eq!(drag.cached, Some((331 * 4, 291)));
+        assert_eq!(stage(&frame, pixel).cached, None, "still on loan");
+        drop(drag);
+
+        for area in [pixel, crop] {
+            let local = area.translate(731, 241);
+            let part = stage(&frame, area);
+            assert_eq!(part.cached, Some((local.left as u32 * 4, local.top as u32)));
+            drop(part);
+            let selection = snip_geometry::Region::Rect(area);
+            assert_eq!(
+                crate::read_region(&frame, &selection).unwrap(),
+                image.crop(local).unwrap()
+            );
+        }
+        staging::release_of(&device);
+        assert_eq!(stage(&frame, crop).cached, None, "trimmed");
+        assert_eq!(staging::kept_on(&device), 0);
     }
 
     #[test]
