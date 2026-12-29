@@ -1712,7 +1712,6 @@ mod tests {
         let (plain_node, fresh_node) = cx.update(|_, cx| {
             let p = crate::theme::palette(cx);
             let plain = super::card_words(
-                "row",
                 "Mouse pointer".into(),
                 Some("Shown in screenshots".into()),
                 None,
@@ -1727,7 +1726,6 @@ mod tests {
                 p.text_secondary,
             );
             let fresh = super::card_words(
-                "updates",
                 "Facet is up to date".into(),
                 Some("Last checked today".into()),
                 None,
