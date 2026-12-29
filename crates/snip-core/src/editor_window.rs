@@ -980,8 +980,8 @@ struct State {
     first_frame: Option<Duration>,
     /// The newest background save's thread, which first waits for the one before it.
     save_running: Option<std::thread::JoinHandle<()>>,
-    /// The file the newest background save writes, until every answer is read: Save goes
-    /// there meanwhile, not to the file open before a Save as still being written.
+    /// The newest request's pending file. None if it failed before queuing,
+    /// even while older writers still have answers to send.
     saving_to: Option<PathBuf>,
     /// The background saves whose answer is not read yet.
     saves_out: usize,
@@ -5333,13 +5333,15 @@ impl State {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
+        // A newer export may have failed before it could start its writer.
+        let newer_failed = self.failed_save && self.saving_to.is_none();
         self.saves_out = self.saves_out.saturating_sub(saves.len());
         if self.saves_out == 0 {
             self.saving_to = None;
         }
         let mut all = true;
         for (drawing, outcome) in saves {
-            all &= self.saved(drawing, outcome);
+            all &= self.saved(drawing, outcome, newer_failed);
         }
         all
     }
@@ -5488,6 +5490,7 @@ impl State {
     /// comes through [`Answers::saves`] ([`State::saved`]): true once it is under way. Saves
     /// are written in the order asked for, so an older drawing never lands on a newer one.
     fn save_to(&mut self, path: PathBuf, format: ImageFormat, how: Saving) -> bool {
+        self.saving_to = None;
         if path.file_name().is_none() {
             self.save_failed();
             return false;
@@ -5565,17 +5568,19 @@ impl State {
         }
         self.finish_saves();
         let outcome = write_over(&b, &request, format);
-        self.saved(drawing, outcome)
+        self.saved(drawing, outcome, false)
     }
 
     /// A successful write moves the clean point to its own revision, wherever
     /// Undo or Redo took the drawing while it ran. A failure leaves it alone.
-    fn saved(&mut self, drawing: u64, outcome: SaveOutcome) -> bool {
-        self.failed_save = !matches!(outcome, SaveOutcome::Saved(_));
+    fn saved(&mut self, drawing: u64, outcome: SaveOutcome, newer_failed: bool) -> bool {
+        self.failed_save = newer_failed || !matches!(outcome, SaveOutcome::Saved(_));
         match outcome {
             SaveOutcome::Saved(saved) => {
                 info!("editor: saved");
-                self.show_toast(ToastKind::Done, "File saved".into());
+                if !newer_failed {
+                    self.show_toast(ToastKind::Done, "File saved".into());
+                }
                 self.markup.doc.mark_saved_revision(Some(drawing));
                 self.file = Some(saved);
                 let title = HSTRING::from(window_title(self.file.as_deref()));
@@ -9135,6 +9140,50 @@ mod tests {
             s.answers.pending.store(true, Ordering::Release);
         }
         send(e, WM_CLOSE, 0, Point { x: 0, y: 0 });
+    }
+
+    #[test]
+    fn older_export_success_cannot_redirect_a_newer_failed_export() {
+        for older_first in [false, true] {
+            let e = plain_editor(Some("original.jpg".into()), false);
+            e.mark_modified_for_tests();
+            let first = e.state.borrow().markup.doc.revision();
+            e.mark_modified_for_tests();
+            {
+                let mut s = e.state.borrow_mut();
+                s.saving_to = Some("first-export.png".into());
+                s.saves_out = 1;
+                s.answers
+                    .saves
+                    .lock()
+                    .unwrap()
+                    .push((first, SaveOutcome::Saved("first-export.png".into())));
+                if older_first {
+                    s.read_answers(true);
+                }
+                s.fail_flatten = true; // No disk write, even on a wrong destination.
+                s.test_picker_cancelled = Some(false);
+                assert!(!s.save_to(
+                    "revision-two.png".into(),
+                    ImageFormat::Png,
+                    Saving::Background
+                ));
+                s.read_answers(true);
+                assert_eq!(s.file.as_deref(), Some(Path::new("first-export.png")));
+                assert!(s.markup.doc.is_modified());
+                assert!(s.markup.doc.undo() && !s.markup.doc.is_modified());
+                assert!(s.markup.doc.redo());
+            }
+            assert_eq!(
+                e.toast().as_deref(),
+                Some(SAVE_FAILED.trim_end_matches('.'))
+            );
+            send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
+            assert!(e.asking());
+            e.answer_question_for_tests(CloseChoice::Save);
+            assert_eq!(e.state.borrow().test_picker_cancelled, Some(true));
+            assert!(e.is_open() && e.needs_save_on_exit());
+        }
     }
 
     #[test]
