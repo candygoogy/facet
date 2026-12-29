@@ -457,7 +457,8 @@ pub(super) fn folder_card(model: &Entity<Model>, card: FolderCard) -> AnyElement
         .state(state)
         .status(reason)
         .setting_selector_suffix(key, ".summary")
-        .description(div().truncate().type_caption().child(path))
+        .description(div().truncate().type_caption().child(path.clone()))
+        .line_text(path)
         .child(
             // `AutoSaveLocationButton`.
             PushButton::new("folder-change")

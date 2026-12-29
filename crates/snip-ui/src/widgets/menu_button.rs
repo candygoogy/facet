@@ -7,10 +7,10 @@ use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    Anchor, AnyElement, App, Div, Edges, ElementId, FocusHandle, Hsla, InteractiveElement,
-    Interactivity, IntoElement, KeyDownEvent, MouseButton, ParentElement, RenderOnce, Role,
-    SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled, Window,
-    anchored, canvas, deferred, div, point, px,
+    AccessibleAction, Anchor, AnyElement, App, Div, Edges, ElementId, FocusHandle, Hsla,
+    InteractiveElement, Interactivity, IntoElement, KeyDownEvent, MouseButton, ParentElement,
+    RenderOnce, Role, SharedString, Stateful, StatefulInteractiveElement as _, StyleRefinement,
+    Styled, Window, anchored, canvas, deferred, div, point, px,
 };
 
 use crate::theme::{RADIUS_CONTROL, palette};
@@ -107,6 +107,16 @@ impl MenuButton {
         self
     }
 
+    /// Registers a handler for an AccessKit action on this menu trigger button.
+    pub(crate) fn on_a11y_action(
+        mut self,
+        action: AccessibleAction,
+        listener: impl FnMut(Option<&gpui::accesskit::ActionData>, &mut Window, &mut App) + 'static,
+    ) -> MenuButton {
+        self.base = self.base.on_a11y_action(action, listener);
+        self
+    }
+
     /// The unified Facet menu this button opens, anchored at `anchor` below the button.
     pub fn facet_menu(
         self,
@@ -130,6 +140,22 @@ pub struct FacetMenuButton {
     anchor: Anchor,
     width: f32,
     entries: EntriesBuilder,
+}
+
+/// Index of the first (or last, when `from_end`) enabled item in `entries`.
+fn initial_enabled_ix(entries: &[MenuEntry], from_end: bool) -> Option<usize> {
+    let items: Vec<bool> = entries
+        .iter()
+        .filter_map(|e| match e {
+            MenuEntry::Item(it) => Some(it.disabled),
+            MenuEntry::Separator => None,
+        })
+        .collect();
+    if from_end {
+        items.iter().rposition(|disabled| !disabled)
+    } else {
+        items.iter().position(|disabled| !disabled)
+    }
 }
 
 impl RenderOnce for FacetMenuButton {
@@ -157,6 +183,12 @@ impl RenderOnce for FacetMenuButton {
 
         let slot_click = slot.clone();
         let slot_key = slot.clone();
+        let slot_a11y_click = slot.clone();
+        let slot_a11y_expand = slot.clone();
+        let slot_a11y_collapse = slot.clone();
+        let entries_key = Rc::clone(&self.entries);
+        let entries_a11y_click = Rc::clone(&self.entries);
+        let entries_a11y_expand = Rc::clone(&self.entries);
         let trigger = self
             .button
             .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -170,9 +202,36 @@ impl RenderOnce for FacetMenuButton {
                 window.refresh();
             })
             .on_key_down(move |e: &KeyDownEvent, window, cx| {
-                if matches!(e.keystroke.key.as_str(), "enter" | "space" | "down") {
-                    cx.stop_propagation();
-                    slot_key.update(cx, |s, cx| s.open_with(None, window, cx));
+                let from_end = match e.keystroke.key.as_str() {
+                    "enter" | "space" | "down" => false,
+                    "up" => true,
+                    _ => return,
+                };
+                cx.stop_propagation();
+                let first = initial_enabled_ix(&entries_key(cx), from_end);
+                slot_key.update(cx, |s, cx| s.open_with(first, window, cx));
+                window.refresh();
+            })
+            .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+                let was_open = slot_a11y_click.read(cx).open;
+                if was_open {
+                    slot_a11y_click.update(cx, |s, _| s.close());
+                } else {
+                    let first = initial_enabled_ix(&entries_a11y_click(cx), false);
+                    slot_a11y_click.update(cx, |s, cx| s.open_with(first, window, cx));
+                }
+                window.refresh();
+            })
+            .on_a11y_action(AccessibleAction::Expand, move |_, window, cx| {
+                if !slot_a11y_expand.read(cx).open {
+                    let first = initial_enabled_ix(&entries_a11y_expand(cx), false);
+                    slot_a11y_expand.update(cx, |s, cx| s.open_with(first, window, cx));
+                    window.refresh();
+                }
+            })
+            .on_a11y_action(AccessibleAction::Collapse, move |_, window, cx| {
+                if slot_a11y_collapse.read(cx).open {
+                    slot_a11y_collapse.update(cx, |s, _| s.close());
                     window.refresh();
                 }
             })
@@ -350,6 +409,7 @@ impl RenderOnce for MenuButton {
             text
         };
         let glyph_alpha = if self.dim_inactive
+            && !p.high_contrast
             && !window.is_window_active()
             && !hovered
             && !is_pressed
@@ -441,5 +501,66 @@ impl RenderOnce for MenuButton {
             )
             .children(self.children)
             .when(ring, |this| this.child(focus_ring(RADIUS_CONTROL, &p)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    use gpui::{Anchor, Context, IntoElement, Render, TestAppContext, Window, div, prelude::*};
+
+    use super::{MenuButton, MenuButtonKind};
+    use crate::widgets::draw;
+    use crate::widgets::facet_menu::{MenuEntry, MenuItem};
+    use crate::widgets::icon::glyph;
+
+    struct MenuBtnHost {
+        picked: Rc<Cell<u32>>,
+    }
+
+    impl Render for MenuBtnHost {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            let picked = Rc::clone(&self.picked);
+            div().p_4().child(
+                MenuButton::new("test-more", glyph::MORE, "More options")
+                    .kind(MenuButtonKind::Standard)
+                    .facet_menu(Anchor::TopLeft, 200.0, move |_| {
+                        let picked = Rc::clone(&picked);
+                        vec![
+                            MenuEntry::Item(MenuItem::new("Unavailable").disabled(true)),
+                            MenuEntry::Item(MenuItem::new("Run").on_select(move |_, _| {
+                                picked.set(picked.get() + 1);
+                            })),
+                        ]
+                    }),
+            )
+        }
+    }
+
+    #[gpui::test]
+    fn a11y_menu_button_keyboard_open_focuses_first_enabled_item(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            crate::app::init_keyboard(cx);
+            cx.set_reduce_motion(true);
+        });
+        let picked = Rc::new(Cell::new(0));
+        let picked_for_host = Rc::clone(&picked);
+        let (_, cx) = cx.add_window_view(move |_, _| MenuBtnHost {
+            picked: picked_for_host,
+        });
+        draw(cx);
+        cx.simulate_keystrokes("tab");
+        draw(cx);
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        cx.simulate_keystrokes("enter");
+        draw(cx);
+        assert_eq!(
+            picked.get(),
+            1,
+            "keyboard open on FacetMenuButton must focus the first enabled item"
+        );
     }
 }

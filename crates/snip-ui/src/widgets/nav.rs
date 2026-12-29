@@ -67,6 +67,7 @@ pub struct NavItem {
     tile: Tile,
     label: SharedString,
     selected: bool,
+    position: Option<(usize, usize)>,
     focus: FocusHandle,
     selector: Option<DebugSelector>,
     on_click: Option<ClickHandler>,
@@ -86,6 +87,7 @@ impl NavItem {
             tile,
             label: label.into(),
             selected: false,
+            position: None,
             focus: focus.clone(),
             selector: None,
             on_click: None,
@@ -95,6 +97,12 @@ impl NavItem {
     /// The page shown.
     pub fn selected(mut self, selected: bool) -> NavItem {
         self.selected = selected;
+        self
+    }
+
+    /// 1-based position in the navigation list and total item count for screen readers.
+    pub fn position(mut self, pos: usize, total: usize) -> NavItem {
+        self.position = Some((pos, total));
         self
     }
 
@@ -166,6 +174,10 @@ impl RenderOnce for NavItem {
             .cursor_pointer()
             .role(Role::Tab)
             .aria_label(self.label.clone())
+            .aria_selected(selected)
+            .when_some(self.position, |this, (pos, total)| {
+                this.aria_position_in_set(pos).aria_size_of_set(total)
+            })
             .text_color(fg)
             .bg(fill)
             .on_hover(set_hover(hover))
@@ -311,13 +323,18 @@ impl RenderOnce for NavPill {
     }
 }
 
-/// WinUI 3's 3-DIP vertical selection indicator pill in Windows' accent colour.
+/// WinUI 3's 3-DIP vertical selection indicator pill in Windows' accent colour (switches to
+/// `COLOR_HIGHLIGHTTEXT` in High Contrast so it stays visible over the `COLOR_HIGHLIGHT` row).
 fn accent_pill(height: f32, p: &crate::theme::Palette) -> gpui::Div {
     div()
         .w(px(PILL_WIDTH))
         .h(px(height))
         .rounded(px(PILL_RADIUS))
-        .bg(p.accent)
+        .bg(if p.high_contrast {
+            p.on_accent
+        } else {
+            p.accent
+        })
 }
 
 #[cfg(test)]
@@ -425,5 +442,54 @@ mod tests {
             .unwrap_or_else(|| panic!("settled pill on 2"));
         assert_eq!(f32::from(pill2.size.height), 16.0);
         assert_eq!(f32::from(pill2.top() - b2.top()), 12.0);
+    }
+
+    #[gpui::test]
+    #[allow(clippy::expect_used)]
+    fn a11y_nav_item_exposes_selected_state_and_hc_pill_contrasts(cx: &mut TestAppContext) {
+        use crate::theme::Palette;
+        use crate::widgets::a11y::{capture_in_render, inspect_node, windows_contrast_themes};
+
+        let (sel_node, unsel_node) = capture_in_render(cx, |window, cx| {
+            let f0 = cx.focus_handle();
+            let f1 = cx.focus_handle();
+            let a = NavItem::new("nav-a", Tile::General, "General", &f0)
+                .selected(true)
+                .position(1, 6)
+                .render(window, cx)
+                .into_element();
+            let b = NavItem::new("nav-b", Tile::Shortcuts, "Shortcuts", &f1)
+                .selected(false)
+                .position(2, 6)
+                .render(window, cx)
+                .into_element();
+            (inspect_node(&a), inspect_node(&b))
+        });
+        let sel = sel_node.expect("selected tab");
+        assert_eq!(
+            sel.is_selected(),
+            Some(true),
+            "selected NavItem must set aria_selected(true)"
+        );
+        assert_eq!(sel.position_in_set(), Some(1));
+        assert_eq!(sel.size_of_set(), Some(6));
+        let unsel = unsel_node.expect("unselected tab");
+        assert_eq!(
+            unsel.is_selected(),
+            Some(false),
+            "unselected NavItem must set aria_selected(false)"
+        );
+        assert_eq!(unsel.position_in_set(), Some(2));
+        assert_eq!(unsel.size_of_set(), Some(6));
+
+        for (name, hc) in windows_contrast_themes() {
+            let p = Palette::high_contrast(&hc);
+            let mut pill = super::accent_pill(16.0, &p);
+            assert_ne!(
+                pill.style().background,
+                Some(gpui::Fill::Color(p.subtle.into())),
+                "{name}: High Contrast NavPill must not match NavSelection fill (1:1)"
+            );
+        }
     }
 }
