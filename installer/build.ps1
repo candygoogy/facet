@@ -25,8 +25,9 @@
     Leaves out `cargo xtask check`, for a build whose checks already ran (CI runs them as
     jobs of their own).
 .PARAMETER CiStage
-    CoreVideo and UI stage one group each. Package checks and packages both
-    downloads from this CI run into target\ci-installer. Omit for local builds.
+    CoreVideo and UI stage one group each. Notices writes THIRD-PARTY.txt, version.txt,
+    root.txt and xtask.exe into target\ci-installer\notices. Package checks and packages
+    all downloads from this CI run into target\ci-installer. Omit for local builds.
 .PARAMETER CargoLock
     The build-lock script. Defaults to $env:SNIP_CARGO_LOCK. Skipped when it is empty, the
     file is missing or Git for Windows' bash is missing.
@@ -42,7 +43,7 @@ param(
 
     [string]$CargoLock = $env:SNIP_CARGO_LOCK,
     [switch]$SkipCheck,
-    [ValidateSet('CoreVideo', 'UI', 'Package')]
+    [ValidateSet('CoreVideo', 'UI', 'Notices', 'Package')]
     [string]$CiStage
 )
 
@@ -52,6 +53,7 @@ if ($CiStage -and -not $SkipCheck) {
     throw 'CI stages require -SkipCheck and separate workspace checks.'
 }
 $compileOnly = $CiStage -in @('CoreVideo', 'UI')
+$skipIscc = $compileOnly -or ($CiStage -eq 'Notices')
 
 $root = Split-Path -Parent $PSScriptRoot
 $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME }
@@ -313,19 +315,109 @@ function Get-LicenceText {
     }
 }
 
+# Reads [workspace.package].version from root Cargo.toml without invoking cargo.
+function Get-WorkspaceVersion {
+    $inSection = $false
+    foreach ($line in [System.IO.File]::ReadAllLines((Join-Path $root 'Cargo.toml'))) {
+        $trimmed = $line.Trim()
+        if ($trimmed -match '^\[(.+)\]$') {
+            $inSection = ($Matches[1] -eq 'workspace.package')
+            continue
+        }
+        if ($inSection -and $trimmed -match '^version\s*=\s*"(\d+\.\d+\.\d+)"\s*(?:#.*)?$') {
+            return $Matches[1]
+        }
+    }
+    throw 'Cannot read [workspace.package] version from Cargo.toml'
+}
+
+# Verifies THIRD-PARTY.txt is non-empty and lists the shipped executables, the Rust
+# standard library, the recognition models and the rten runtime crates.
+function Assert-ThirdPartyNotices {
+    param([Parameter(Mandatory = $true)][string]$Path)
+    if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
+        throw "THIRD-PARTY.txt is missing at $Path"
+    }
+    $text = [System.IO.File]::ReadAllText($Path)
+    foreach ($required in @('facet.exe', 'facet-ui.exe', 'facet-video.exe', 'facet-update.exe',
+            'Rust standard library', 'PP-OCRv6', 'rten v')) {
+        if ($text.IndexOf($required, [System.StringComparison]::Ordinal) -lt 0) {
+            throw "THIRD-PARTY.txt is missing required notice entry: $required"
+        }
+    }
+}
+
+# Generates THIRD-PARTY.txt from cargo tree and the downloaded crate licence files.
+function Write-ThirdPartyNotices {
+    param([Parameter(Mandatory = $true)][string]$Destination)
+    # The licences the About page opens: every crate compiled into the programs, as
+    # "name vX.Y.Z | licence", once each; the workspace's own crates (path in brackets) left out.
+    # Per invocation, as they are built (see above), then merged.
+    $crates = foreach ($group in $invocations) {
+        $tree = @('tree', '--locked', '-e', 'normal', '--prefix', 'none', '--format', '{p} | {l}')
+        foreach ($crate in $group) { $tree += @('-p', $crate) }
+        & cargo @tree
+        if ($LASTEXITCODE -ne 0) { throw 'cargo tree failed' }
+    }
+    $crates = @($crates |
+        ForEach-Object { ($_ -replace '\s*\(\*\)\s*$', '').Trim() } |
+        Where-Object { $_ -and $_ -notmatch '\([A-Za-z]:\\' } |
+        Sort-Object -Unique)
+    $names = ($programs | ForEach-Object { $_.Exe }) -join ', '
+    $notices = Get-LicenceText -Crates $crates
+    $lines = @(
+        "Third-party components in Facet ($names): the Rust standard library, the text recognition models and Rust crates,",
+        'with name, version and licence, then each licence text with the components it came with.',
+        'Each passes the licence check of Facet''s build (cargo xtask check).',
+        ''
+    ) + $notices.Components + @('') + $notices.Texts
+    $utf8 = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllLines($Destination, [string[]]$lines, $utf8)
+    Assert-ThirdPartyNotices -Path $Destination
+    Write-Host "THIRD-PARTY.txt: $($notices.Components.Count) components, $($notices.Count) texts"
+    Write-Host "Without a licence file of their own, given the standard text: $($notices.Without.Count)"
+    foreach ($name in $notices.Without) { Write-Host "  $name" }
+}
+
 Push-Location -LiteralPath $root
 $oldRustFlags = $env:RUSTFLAGS
 $oldEncodedRustFlags = $env:CARGO_ENCODED_RUSTFLAGS
 try {
-    if (-not $compileOnly -and -not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
+    if (-not $skipIscc -and -not (Test-Path -LiteralPath $Iscc -PathType Leaf)) {
         throw "Inno Setup's compiler is not at $Iscc"
     }
 
-    $metadata = (& cargo metadata --no-deps --format-version 1 --locked) -join "`n"
-    if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
-    $version = (ConvertFrom-Json $metadata).packages |
-        Where-Object { $_.name -eq 'snip-core' } |
-        Select-Object -First 1 -ExpandProperty version
+    $noticesDir = $null
+    $xtaskExe = $null
+    if ($CiStage -eq 'Package') {
+        if (-not $env:RUNNER_TEMP) { throw 'RUNNER_TEMP must be set for -CiStage Package' }
+        $noticesDir = Join-Path $env:RUNNER_TEMP 'programs\Notices'
+        $versionFile = Join-Path $noticesDir 'version.txt'
+        $rootFile = Join-Path $noticesDir 'root.txt'
+        $xtaskExe = Join-Path $noticesDir 'xtask.exe'
+        foreach ($requiredPath in @($versionFile, $rootFile, $xtaskExe, (Join-Path $noticesDir 'THIRD-PARTY.txt'))) {
+            if (-not (Test-Path -LiteralPath $requiredPath -PathType Leaf)) {
+                throw "Packaging notice artifact missing: $requiredPath"
+            }
+        }
+        $version = Get-WorkspaceVersion
+        $noticesVersion = ([System.IO.File]::ReadAllText($versionFile)).Trim()
+        if ($noticesVersion -ne $version) {
+            throw "Notices version '$noticesVersion' does not match Cargo.toml version '$version'"
+        }
+        $noticesRoot = ([System.IO.File]::ReadAllText($rootFile)).Trim()
+        $currentRoot = [System.IO.Path]::GetFullPath($root)
+        if (-not [System.String]::Equals($noticesRoot, $currentRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Notices xtask root '$noticesRoot' does not match workspace root '$currentRoot'"
+        }
+    }
+    else {
+        $metadata = (& cargo metadata --no-deps --format-version 1 --locked) -join "`n"
+        if ($LASTEXITCODE -ne 0) { throw 'cargo metadata failed' }
+        $version = (ConvertFrom-Json $metadata).packages |
+            Where-Object { $_.name -eq 'snip-core' } |
+            Select-Object -First 1 -ExpandProperty version
+    }
     # The installer's version info takes numbers only.
     if ($version -notmatch '^\d+\.\d+\.\d+$') {
         throw "snip-core's version '$version' is not x.y.z"
@@ -338,6 +430,26 @@ try {
     else {
         Write-Host '== cargo xtask check'
         Invoke-Cargo -Heavy -Arguments @('xtask', 'check')
+    }
+
+    if ($CiStage -eq 'Notices') {
+        Write-Host '== packaging notices and xtask'
+        Invoke-Cargo -Heavy -Arguments @('build', '--locked', '-p', 'xtask')
+        $builtXtask = Join-Path $target 'debug\xtask.exe'
+        if (-not (Test-Path -LiteralPath $builtXtask -PathType Leaf)) {
+            throw "xtask executable missing at $builtXtask"
+        }
+        $noticesOut = Join-Path $outDir 'notices'
+        if (Test-Path -LiteralPath $noticesOut) {
+            Remove-Item -LiteralPath $noticesOut -Recurse -Force
+        }
+        New-Item -ItemType Directory -Path $noticesOut -Force | Out-Null
+        Write-ThirdPartyNotices -Destination (Join-Path $noticesOut 'THIRD-PARTY.txt')
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText((Join-Path $noticesOut 'version.txt'), $version, $utf8)
+        [System.IO.File]::WriteAllText((Join-Path $noticesOut 'root.txt'), [System.IO.Path]::GetFullPath($root), $utf8)
+        Copy-Item -LiteralPath $builtXtask -Destination (Join-Path $noticesOut 'xtask.exe')
+        return
     }
 
     if ($compileOnly) {
@@ -374,34 +486,19 @@ try {
     }
     # Scan the exact files ISCC will read: no test hook, no developer variable, no path of
     # the PC they were built on.
-    Invoke-Cargo -Heavy -Arguments @('xtask', 'check-payload', $filesDir)
-
-    # The licences the About page opens: every crate compiled into the programs, as
-    # "name vX.Y.Z | licence", once each; the workspace's own crates (path in brackets) left out.
-    # Per invocation, as they are built (see above), then merged.
-    $crates = foreach ($group in $invocations) {
-        $tree = @('tree', '--locked', '-e', 'normal', '--prefix', 'none', '--format', '{p} | {l}')
-        foreach ($crate in $group) { $tree += @('-p', $crate) }
-        & cargo @tree
-        if ($LASTEXITCODE -ne 0) { throw 'cargo tree failed' }
+    if ($CiStage -eq 'Package') {
+        & $xtaskExe 'check-payload' $filesDir
+        if ($LASTEXITCODE -ne 0) {
+            throw "xtask check-payload failed (exit code $LASTEXITCODE)"
+        }
+        $noticesPath = Join-Path $filesDir 'THIRD-PARTY.txt'
+        Copy-Item -LiteralPath (Join-Path $noticesDir 'THIRD-PARTY.txt') -Destination $noticesPath
+        Assert-ThirdPartyNotices -Path $noticesPath
     }
-    $crates = @($crates |
-        ForEach-Object { ($_ -replace '\s*\(\*\)\s*$', '').Trim() } |
-        Where-Object { $_ -and $_ -notmatch '\([A-Za-z]:\\' } |
-        Sort-Object -Unique)
-    $names = ($programs | ForEach-Object { $_.Exe }) -join ', '
-    $notices = Get-LicenceText -Crates $crates
-    $lines = @(
-        "Third-party components in Facet ($names): the Rust standard library, the text recognition models and Rust crates,",
-        'with name, version and licence, then each licence text with the components it came with.',
-        'Each passes the licence check of Facet''s build (cargo xtask check).',
-        ''
-    ) + $notices.Components + @('') + $notices.Texts
-    $utf8 = New-Object System.Text.UTF8Encoding($false)
-    [System.IO.File]::WriteAllLines((Join-Path $filesDir 'THIRD-PARTY.txt'), [string[]]$lines, $utf8)
-    Write-Host "THIRD-PARTY.txt: $($notices.Components.Count) components, $($notices.Count) texts"
-    Write-Host "Without a licence file of their own, given the standard text: $($notices.Without.Count)"
-    foreach ($name in $notices.Without) { Write-Host "  $name" }
+    else {
+        Invoke-Cargo -Heavy -Arguments @('xtask', 'check-payload', $filesDir)
+        Write-ThirdPartyNotices -Destination (Join-Path $filesDir 'THIRD-PARTY.txt')
+    }
 
     Write-Host '== setup program'
     & $Iscc '/Qp' "/DAppVersion=$version" "/DFilesDir=$filesDir" "/O$outDir" $script
