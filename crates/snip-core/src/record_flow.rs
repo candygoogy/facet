@@ -8,6 +8,7 @@
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -260,9 +261,15 @@ enum Phase {
 struct PendingLaunch {
     since: Instant,
     wake: Option<mpsc::Sender<()>>,
+    /// Either the worker starts the process or Core cancels it, never both.
+    decided: Arc<AtomicBool>,
 }
 
 impl PendingLaunch {
+    fn cancel_if_waiting(&self) -> bool {
+        self.wake.is_some() && !self.decided.swap(true, Ordering::Relaxed)
+    }
+
     fn claim(&mut self) {
         if let Some(wake) = self.wake.take() {
             // After the delay the worker no longer needs the signal.
@@ -316,8 +323,8 @@ pub(crate) struct Recorder {
     /// The helper was started ahead for the overlay open now: once per opening, however
     /// often the sides are switched.
     ahead_tried: bool,
-    /// The job sent, until the helper reports a state for it: should the helper end before
-    /// then (one ending as the job reached it), a new one is started and given it, once.
+    /// The job eligible for one retry if its helper exits before reporting a state.
+    /// Asking it to stop also ends that eligibility.
     unreported: Option<RecordJob>,
     /// The clip's name taken with an empty file ([`clip_path`]) for the job sent, until its
     /// clip is reported: given back when the recording ends without one.
@@ -533,6 +540,15 @@ impl Recorder {
         if !open {
             let tried = std::mem::take(&mut self.ahead_tried);
             self.expected = None;
+            if !self.active()
+                && self
+                    .launching
+                    .as_ref()
+                    .is_some_and(PendingLaunch::cancel_if_waiting)
+            {
+                // Drop the sender so a waiting worker can finish immediately.
+                self.launching = None;
+            }
             if self.ahead.take().is_some() && !self.active() {
                 info!("record: the helper started ahead got no job; told to end");
                 self.send(VideoRequest::Finish);
@@ -588,11 +604,15 @@ impl Recorder {
             .map(str::to_owned)
             .collect();
         let (wake, needed) = mpsc::channel();
+        let decided = Arc::new(AtomicBool::new(false));
+        let launch = Arc::clone(&decided);
         let spawned = std::thread::Builder::new()
             .name("facet-video-ahead".into())
             .spawn(move || {
-                if needed.recv_timeout(delay) == Err(mpsc::RecvTimeoutError::Disconnected) {
-                    // Core ended before the speculative launch.
+                if needed.recv_timeout(delay) == Err(mpsc::RecvTimeoutError::Disconnected)
+                    || launch.swap(true, Ordering::Relaxed)
+                {
+                    // Core ended or the overlay closed, possibly just as the delay expired.
                     return;
                 }
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -607,8 +627,8 @@ impl Recorder {
                 self.launching = Some(PendingLaunch {
                     since: Instant::now(),
                     wake: Some(wake),
+                    decided,
                 });
-                self.adopt_wanted = false;
                 info!("record: starting the helper ahead of the job");
             }
             Err(e) => warn!("record: no thread to start the helper ahead: {e}"),
@@ -622,13 +642,14 @@ impl Recorder {
         child: u64,
         result: Result<VideoChild, snip_win::WinError>,
     ) -> Vec<Ending> {
-        let asked = self.launching.take();
         if child != self.serial {
             // Not reachable while one launch at a time is made; a helper left so ends by
             // itself once idle.
             warn!(child, "record: a helper started ahead is no longer wanted");
             return Vec::new();
         }
+        let asked = self.launching.take();
+        self.adopt_wanted = false;
         let launch_ms = asked.as_ref().map(|p| p.since.elapsed().as_millis() as u64);
         let taken = asked.is_some_and(|p| p.wake.is_none());
         match result {
@@ -804,7 +825,15 @@ impl Recorder {
     /// Sends `r` to the helper; its answer comes back as [`VideoEvent::Reply`].
     /// Also without a child of this Core's: a Core restarted after its own crash reaches
     /// the helper that kept recording through its pipe.
-    pub(crate) fn send(&self, r: VideoRequest) {
+    pub(crate) fn send(&mut self, r: VideoRequest) {
+        if matches!(
+            r,
+            VideoRequest::Stop | VideoRequest::Discard | VideoRequest::Finish
+        ) {
+            // The helper may already be gone, with its exit still in Core's queue.
+            // Keep watching for the clip or the exit, but never start this job again.
+            self.unreported = None;
+        }
         let start = matches!(r, VideoRequest::Start { .. });
         let clip = matches!(r, VideoRequest::OpenClip { .. });
         let (sink, child) = (Arc::clone(&self.sink), self.serial);
@@ -1225,7 +1254,7 @@ impl Recorder {
     /// Watches the helper last reached on the pipe as Core's own, while Core has none. One
     /// that has ended since records no more.
     fn adopt(&mut self) -> Vec<Ending> {
-        if self.child.is_some() || !self.adopt_wanted {
+        if self.child.is_some() || self.launching.is_some() || !self.adopt_wanted {
             return Vec::new();
         }
         let Some(pid) = self.server else {
@@ -2432,16 +2461,39 @@ pub(crate) mod tests {
             }
         }
 
-        /// No launch comes back for a while (other events are passed over).
-        fn no_launch(&self) {
-            let end = Instant::now() + AHEAD_DELAY * 4;
-            while let Some(left) = end.checked_duration_since(Instant::now()) {
-                match self.events.recv_timeout(left) {
-                    Ok(VideoEvent::Launched { .. }) => panic!("a second helper was started"),
-                    Ok(_) => {}
-                    Err(_) => return,
-                }
-            }
+        /// Both launch paths take a serial before starting any work.
+        #[track_caller]
+        fn no_launch_since(&self, serial: u64) {
+            assert_eq!(self.recorder.serial, serial);
+            assert!(self.recorder.launching.is_none());
+            assert!(
+                !self
+                    .events
+                    .try_iter()
+                    .any(|e| matches!(e, VideoEvent::Launched { .. }))
+            );
+        }
+
+        /// The sender handles one request at a time. Once this Report has a
+        /// reply, any earlier requests have reached the stand-in first.
+        #[track_caller]
+        fn no_request(&self) {
+            let (sent, reply) = mpsc::channel();
+            send_to_helper(
+                &self.recorder.core_pipe,
+                VideoRequest::Report,
+                move |r, _| {
+                    let _ = sent.send(r);
+                },
+            );
+            let answer = reply
+                .recv_timeout(Duration::from_secs(5))
+                .expect("no reply to Report");
+            assert_eq!(answer.expect("sending Report"), VideoReply::Ok);
+            assert_eq!(
+                self.requests.try_iter().collect::<Vec<_>>(),
+                [VideoRequest::Report]
+            );
         }
 
         /// The next request the stand-in helper got.
@@ -2460,9 +2512,10 @@ pub(crate) mod tests {
         a.recorder.sync_ahead(true, false, true);
         a.recorder.sync_ahead(true, true, true);
         a.take_launch();
+        let serial = a.recorder.serial;
         a.recorder.sync_ahead(true, false, true);
         a.recorder.sync_ahead(true, true, true);
-        a.no_launch();
+        a.no_launch_since(serial);
         assert_eq!(a.starts(), 1);
 
         let dir = record_path("ahead");
@@ -2474,7 +2527,7 @@ pub(crate) mod tests {
         assert_eq!(a.starts(), 1);
         // Closing the overlay after Start leaves the recording's helper alone.
         a.recorder.sync_ahead(false, false, true);
-        assert!(a.requests.recv_timeout(Duration::from_millis(300)).is_err());
+        a.no_request();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2511,8 +2564,38 @@ pub(crate) mod tests {
         a.start_zone(&settings, &dir.join("data"));
         assert!(matches!(a.next_request(), VideoRequest::Start { .. }));
         a.recorder.expect(Some(&first), 60);
-        assert!(a.requests.recv_timeout(Duration::from_millis(300)).is_err());
+        a.no_request();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn closing_before_the_speculative_launch_cancels_the_wait() {
+        for adopt_wanted in [true, false] {
+            let mut r = quiet_recorder();
+            r.adopt_wanted = adopt_wanted;
+            r.launch_ahead(Duration::from_secs(60));
+            assert!(r.blocks_update(|| true));
+            r.sync_ahead(false, false, true);
+            assert!(!r.blocks_update(|| true));
+            assert!(r.launching.is_none());
+            assert_eq!(r.adopt_wanted, adopt_wanted);
+        }
+    }
+
+    #[test]
+    fn closing_during_launch_keeps_the_helper_until_its_reply() {
+        let mut a = Ahead::new("ahead-started");
+        a.recorder.launch_ahead(Duration::ZERO);
+        let event = a.events.recv_timeout(Duration::from_secs(5)).unwrap();
+        let VideoEvent::Launched { child, result } = event else {
+            panic!("expected the launch result");
+        };
+        a.recorder.sync_ahead(false, false, true);
+        assert!(a.recorder.blocks_update(|| true));
+        assert!(a.recorder.on_launched(child, result).is_empty());
+        a.recorder.sync_ahead(false, false, true);
+        assert_eq!(a.next_request(), VideoRequest::Finish);
+        assert_eq!(a.starts(), 1);
     }
 
     #[test]
@@ -2609,7 +2692,7 @@ pub(crate) mod tests {
         assert_eq!(a.next_request(), VideoRequest::Finish);
         // Told once only.
         a.recorder.sync_ahead(false, false, true);
-        assert!(a.requests.recv_timeout(Duration::from_millis(300)).is_err());
+        a.no_request();
         assert!(a.recorder.on_exit(a.recorder.serial, 0).is_empty());
         a.recorder.sync_ahead(true, true, true);
         a.take_launch();
@@ -2618,9 +2701,39 @@ pub(crate) mod tests {
         a.recorder.sync_ahead(false, false, false);
         assert_eq!(a.next_request(), VideoRequest::Finish);
         assert!(a.recorder.on_exit(a.recorder.serial, 0).is_empty());
+        let serial = a.recorder.serial;
         a.recorder.sync_ahead(true, true, false);
-        a.no_launch();
+        a.no_launch_since(serial);
         assert_eq!(a.starts(), 2);
+    }
+
+    #[test]
+    fn a_stop_before_the_first_report_prevents_retrying_start() {
+        let mut a = Ahead::new("stop-before-report");
+        let dir = record_path("stop-before-report");
+        let mut settings = Settings::default();
+        settings.recording.folder = dir.join("videos").to_string_lossy().into_owned();
+        a.start_zone(&settings, &dir.join("data"));
+        let VideoRequest::Start { job } = a.next_request() else {
+            panic!("no job sent");
+        };
+        let child = a.recorder.serial;
+        // The helper closed its pipe before we could stop it. Its exit
+        // is still in the event queue when the Stop key or a lock arrives.
+        drop(a._server);
+        a.recorder.send(VideoRequest::Stop);
+        assert!(a.recorder.active() && job.out_path.exists());
+        let shown = a.recorder.on_exit(child, 0);
+        assert_eq!(*a.starts.lock().unwrap(), 1);
+        assert!(!a.recorder.active() && !job.out_path.exists());
+        assert_eq!(
+            shown,
+            [Ending::Message {
+                title: STOPPED_TITLE,
+                line: FAILED,
+            }]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The helper given the job ends before reporting any state for it (one that was

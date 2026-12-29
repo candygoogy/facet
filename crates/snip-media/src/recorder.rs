@@ -1091,17 +1091,11 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
         if !ctx.path.exists() {
             return Err(unkept_error(reason, stop_write_err, free_low(), false));
         }
-        if let Some(err) = &stop_write_err {
-            let classified = classify(err, free_low(), true);
-            if reason_rank(classified) > reason_rank(final_reason) {
-                final_reason = classified;
-            }
-        }
-    } else if let Some(err) = &stop_write_err {
+    }
+    // A successful close cannot restore a picture or sound block rejected at Stop.
+    if let Some(err) = &stop_write_err {
         let classified = classify(err, free_low(), true);
-        if matches!(classified, StopReason::DiskFull | StopReason::WriteFailed)
-            && reason_rank(classified) > reason_rank(final_reason)
-        {
+        if reason_rank(classified) > reason_rank(final_reason) {
             final_reason = classified;
         }
     }
@@ -3324,6 +3318,61 @@ mod tests {
             matches!(ended, Err(MediaError::DiskFull)),
             "audio DiskFull drained right after Stop must surface MediaError::DiskFull, got {ended:?}"
         );
+    }
+
+    #[test]
+    fn a_rejected_last_picture_is_reported_even_if_the_file_closes() {
+        let mut r = rig(u64::MAX);
+        r.ctx.path = clip_dir().join(format!("unit-last-video-{}.mp4", std::process::id()));
+        std::fs::write(&r.ctx.path, b"saved fragment").unwrap();
+        let s = audio::now() - 2 * S;
+        let steps = vec![
+            r.start(s),
+            Step::Frame(s),
+            Step::Frame(s + S),
+            Step::Send(ToFrames::Stop(s + 2 * S)),
+        ];
+        let mut out = Written {
+            deferred: true,
+            fail_deferred_write_at: Some(2),
+            ..Written::default()
+        };
+        let ended = r.run(steps, &mut out);
+        std::fs::remove_file(&r.ctx.path).unwrap();
+        let Ended::Kept(done) = ended else {
+            panic!("no clip")
+        };
+        assert_eq!(out.write_attempts, 2);
+        assert!(out.finished);
+        assert_eq!(done.written, 1);
+        assert_eq!(done.reason, StopReason::EncoderFailed);
+    }
+
+    #[test]
+    fn a_rejected_last_sound_block_is_reported_even_if_the_file_closes() {
+        let mut r = rig(u64::MAX);
+        r.ctx.path = clip_dir().join(format!("unit-last-audio-{}.mp4", std::process::id()));
+        std::fs::write(&r.ctx.path, b"saved fragment").unwrap();
+        let s = audio::now() - S;
+        // Stop and sound arrive together, before the next drain of the queue.
+        let Step::Send(start) = r.start(s) else {
+            unreachable!()
+        };
+        r.tx.send(start).unwrap();
+        r.tx.send(ToFrames::Stop(s + S)).unwrap();
+        r.tx.send(ToFrames::Sound(vec![0.1, -0.1], 0)).unwrap();
+        let mut out = Written {
+            sound_fails_from: Some(1),
+            ..Written::default()
+        };
+        let ended = r.run(vec![Step::Frame(s)], &mut out);
+        std::fs::remove_file(&r.ctx.path).unwrap();
+        let Ended::Kept(done) = ended else {
+            panic!("no clip")
+        };
+        assert_eq!(out.sound_blocks, 1);
+        assert!(out.finished && done.written > 0);
+        assert_eq!(done.reason, StopReason::EncoderFailed);
     }
 
     /// Bug 2: a user-stopped partial clip (>=1 submitted video sample) whose Finalize fails
