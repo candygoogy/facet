@@ -112,15 +112,20 @@ fn state(cursor: &OwnedCursor) -> CursorState {
 
 // Solid 32 px cursor frames in a RIFF ACON resource. No files, system scheme,
 // animation timer or live cursor.
-fn animated(repeat_first: bool) -> OwnedCursor {
+fn animated(opening_steps: u32) -> OwnedCursor {
     fn chunk(name: &[u8; 4], bytes: &[u8]) -> Vec<u8> {
         assert_eq!(bytes.len() % 2, 0);
         [name, &(bytes.len() as u32).to_le_bytes(), bytes].concat()
     }
     let mut frames = b"fram".to_vec();
     let first = [50u8, 67, 200, 255];
-    let steps = if repeat_first { 3 } else { 2 };
-    for &bgra in &[first, first, [101, 200, 9, 255]][3 - steps..] {
+    let steps = opening_steps + 1;
+    for step in 0..steps {
+        let bgra = if step < opening_steps {
+            first
+        } else {
+            [101, 200, 9, 255]
+        };
         let mut cur = vec![0, 0, 2, 0, 1, 0, 32, 32, 0, 0, 3, 0, 5, 0];
         for word in [
             40u32 + 32 * 32 * 4 + 128,
@@ -142,7 +147,7 @@ fn animated(repeat_first: bool) -> OwnedCursor {
         cur.extend_from_slice(&[0; 128]);
         frames.extend(chunk(b"icon", &cur));
     }
-    let header: Vec<_> = [36u32, steps as u32, steps as u32, 0, 0, 0, 0, 6, 1]
+    let header: Vec<_> = [36u32, steps, steps, 0, 0, 0, 0, 6, 1]
         .into_iter()
         .flat_map(u32::to_le_bytes)
         .collect();
@@ -161,16 +166,46 @@ fn animated(repeat_first: bool) -> OwnedCursor {
 
 #[test]
 fn animated_pointer_can_pause_on_the_first_frame() {
-    let original = animated(true);
-    let first = reference(&original, 32, 0);
-    assert!(first == reference(&original, 32, 1));
-    assert!(first != reference(&original, 32, 2));
-    assert!(state(&original).copy_for_capture().unwrap().1);
+    for opening in [2, 3, 7] {
+        let original = animated(opening);
+        let first = reference(&original, 32, 0);
+        for step in 1..opening {
+            assert!(first == reference(&original, 32, step));
+        }
+        assert!(first != reference(&original, 32, opening));
+        assert!(
+            state(&original).copy_for_capture().unwrap().1,
+            "{opening} opening steps"
+        );
+    }
+}
+
+#[test]
+fn animation_probes_are_bounded_and_only_a_new_picture_counts() {
+    let mut calls = 0;
+    assert!(!animation_changes(|_| {
+        calls += 1;
+        Some(false)
+    }));
+    assert_eq!(calls, 4);
+    assert!(!animation_changes(|_| None));
+
+    for opening in 1..=255 {
+        for changes in [false, true] {
+            let mut calls = 0;
+            let animated = animation_changes(|step| {
+                calls += 1;
+                (step <= opening).then_some(changes && step == opening)
+            });
+            assert_eq!(animated, changes, "{opening} opening steps");
+            assert!(calls <= 16);
+        }
+    }
 }
 
 #[test]
 fn animated_pointer_uses_the_current_frame_with_a_stable_fallback() {
-    let original = animated(false);
+    let original = animated(1);
     let first = reference(&original, 32, 0);
     let second = reference(&original, 32, 1);
     assert!(first != second);

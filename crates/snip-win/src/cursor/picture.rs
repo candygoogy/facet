@@ -113,25 +113,57 @@ impl CursorState {
     }
 
     /// Also tell the caller whether to look for an animation frame in Desktop
-    /// Duplication. CopyImage can flatten an animation, so compare up to three steps of
-    /// the original while it is still available. Keep the copy on any failure.
+    /// Duplication. CopyImage can flatten an animation. Compare the original's
+    /// frames on the same background, keeping the copy even if drawing fails.
     pub fn copy_for_capture(self) -> Option<(CursorImage, bool)> {
         let image = self.copy_image()?;
         let r = image.bounds;
         let cursor = HCURSOR(self.handle as *mut _);
-        let mut first = vec![0x71; r.width() as usize * r.height() as usize * 4];
-        // An animation can hold its opening frame for two steps. Reuse the
-        // memory DC and draw every step against the same background.
         let animated = Canvas::new(r).is_some_and(|mut dib| {
-            let mut next = first.clone();
-            dib.draw_step(cursor, r, &mut first, 0)
-                && (1..=2).any(|step| {
-                    next.fill(0x71);
-                    dib.draw_step(cursor, r, &mut next, step) && first != next
-                })
+            let mut first = vec![0x71; r.width() as usize * r.height() as usize * 4];
+            if !dib.draw_step(cursor, r, &mut first, 0) {
+                return false;
+            }
+            let mut next = vec![0; first.len()];
+            animation_changes(|step| {
+                next.fill(0x71);
+                dib.draw_step(cursor, r, &mut next, step)
+                    .then(|| first != next)
+            })
         });
         Some((image, animated))
     }
+}
+
+/// Only a different, successfully drawn frame proves animation. A cursor can
+/// pause for several steps at first, so always compare through step three.
+fn animation_changes(mut different: impl FnMut(u32) -> Option<bool>) -> bool {
+    if (1..=3).any(|step| different(step) == Some(true)) {
+        return true;
+    }
+
+    // DrawIconEx ignores the step for a static cursor. If a late step is
+    // rejected, look for a shorter animation. Check the first eight steps,
+    // then bisect for a different last frame. This bounds the work even on
+    // a broken handle. A change only at an unsampled step can still be missed.
+    let mut end = 255;
+    if let Some(changed) = different(end) {
+        return changed;
+    }
+    let mut next = 4;
+    while next < end {
+        let step = if next < 8 {
+            next
+        } else {
+            next + (end - next) / 2
+        };
+        match different(step) {
+            Some(true) => return true,
+            Some(false) => next = step + 1,
+            None => end = step,
+        }
+    }
+    false
 }
 
 impl CursorImage {
