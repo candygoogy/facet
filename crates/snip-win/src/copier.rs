@@ -13,7 +13,7 @@
 //! read backs or DIB conversion.
 
 use std::cell::{Cell, RefCell};
-use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
@@ -131,7 +131,9 @@ where
 {
     let (tx, rx) = mpsc::sync_channel(1);
     let task: Task = Box::new(move |stop| {
-        let result = catch_unwind(AssertUnwindSafe(|| job(stop)));
+        // The crash hook runs before unwinding. It must know that a failed
+        // job is handled here (the receiver gets Taken::Lost).
+        let result = crate::catch_panic(AssertUnwindSafe(|| job(stop)));
         if let Ok(result) = result {
             let _ = tx.send(result);
         }
@@ -398,7 +400,7 @@ impl Split {
             }
             // SAFETY: the caller of `split` is still inside it (see `task`).
             let task = unsafe { &*self.task };
-            if catch_unwind(AssertUnwindSafe(|| task(i))).is_err() {
+            if crate::catch_panic(AssertUnwindSafe(|| task(i))).is_err() {
                 self.failed.store(true, Ordering::Release);
             }
         }
@@ -487,7 +489,7 @@ pub fn split_background(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
 fn run_inline(count: usize, task: &(dyn Fn(usize) + Sync)) -> bool {
     let mut ok = true;
     for i in 0..count {
-        if catch_unwind(AssertUnwindSafe(|| task(i))).is_err() {
+        if crate::catch_panic(AssertUnwindSafe(|| task(i))).is_err() {
             ok = false;
         }
     }
@@ -578,6 +580,7 @@ fn background_helpers() -> &'static [SyncSender<Arc<Split>>] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::panic::catch_unwind;
     use std::sync::atomic::AtomicU8;
     use std::sync::mpsc::channel;
     use std::time::Duration;
