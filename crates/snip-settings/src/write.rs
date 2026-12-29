@@ -146,7 +146,13 @@ fn write_once(
         Some(value.clone()).filter(|v| v == value)
     };
     let says: Vec<Option<Value>> = edits.iter().map(says).collect();
-    let newer = *said.get_or_insert_with(|| says.clone()) != says;
+    let newer = match said {
+        Some(first) => *first != says,
+        None => {
+            *said = Some(says);
+            false
+        }
+    };
     let (text, settings) = edited(&before.0, table, edits, ok)?;
     // Skip temp-file creation, fsync, and atomic rename when the file already exists on disk
     // with identical bytes.
