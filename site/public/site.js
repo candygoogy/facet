@@ -204,6 +204,7 @@ function matchStill() {
 }
 
 function swapNext() {
+  stopFollow();
   const old = video;
   video = next;
   next = null;
@@ -280,10 +281,23 @@ seek.oninput = () => {
   seek.style.setProperty('--played', seek.value / 10 + '%');
   if (video.dataset.loaded) moveTo(seek.value / seek.max);
 };
-let frame;
+let frame, frameVideo;
+function stopFollow() {
+  if (!frame) return;
+  if (frameVideo?.cancelVideoFrameCallback) frameVideo.cancelVideoFrameCallback(frame);
+  else cancelAnimationFrame(frame);
+  frame = frameVideo = null;
+}
 function followPlayback() {
+  frame = frameVideo = null;
   progress();
-  if (!video.paused && !reduced.matches) frame = requestAnimationFrame(followPlayback);
+  if (video.paused || reduced.matches) return;
+  if (video.requestVideoFrameCallback) {
+    frameVideo = video;
+    frame = video.requestVideoFrameCallback(followPlayback);
+  } else {
+    frame = requestAnimationFrame(followPlayback);
+  }
 }
 movie.onclick = () => {
   autoPlay = video.paused;
@@ -346,6 +360,7 @@ function failDemo() {
     return;
   }
   // Nothing to play: back to the poster, as before the first Play. The next one asks again.
+  stopFollow();
   dropNext();
   autoPlay = fullFailed = false;
   delete video.dataset.loaded;
@@ -372,11 +387,12 @@ function watch(element) {
   handle('timeupdate', progress);
   handle('durationchange', progress);
   handle('playing', () => {
-    cancelAnimationFrame(frame);
+    stopFollow();
     followPlayback();
   });
   handle('play', () => control(movie, 'pause', 'Pause demonstration'));
   handle('pause', () => {
+    stopFollow();
     if (video.paused) control(movie, 'play', 'Play demonstration');
   });
   handle('click', movie.onclick);
@@ -424,6 +440,9 @@ theater.onclose = () => {
   expand.setAttribute('aria-label', 'Enlarge demonstration');
   expand.focus({preventScroll:true});
   resizeDemo();
+  requestAnimationFrame(() => {
+    if (!theater.open && document.activeElement === document.body) expand.focus({preventScroll:true});
+  });
 };
 new IntersectionObserver(entries => {
   // Reflow can move the player out and back in during one observer batch.
@@ -438,6 +457,7 @@ function motion() {
   const first = one('nav a');
   first.href = reduced.matches ? '#top' : '#capture';
   if (reduced.matches) {
+    stopFollow();
     clearCover();
     autoPlay = false;
     video.pause();

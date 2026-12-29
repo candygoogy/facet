@@ -1193,6 +1193,35 @@ function registerSharedEngineTests(engine, pool) {
     }
   });
 
+  test(engine.name() + ' keeps Shift+Tab focus clear of the fixed header with reduced motion', async t => {
+    const {page} = await openPage(t, pool, {viewport:{width:1280,height:800}, reducedMotion:'reduce'});
+    for (const [width, height] of [[1280,800],[320,568],[640,400]]) {
+      await page.setViewportSize({width, height});
+      await page.goto(file('index.html'));
+      await page.evaluate(() => document.fonts.ready);
+      await page.locator('.back').focus();
+      for (let i = 0; i < 45; i++) {
+        await page.keyboard.press('Shift+Tab');
+        await page.waitForTimeout(40);
+        const state = await page.evaluate(() => {
+          const el = document.activeElement;
+          const header = document.querySelector('header');
+          if (!el || header.contains(el) || el.classList.contains('skip') || el === document.body) return {done:true};
+          const box = el.getBoundingClientRect();
+          const nav = header.getBoundingClientRect();
+          return {done:false, tag:el.tagName + '.' + el.className, top:box.top, bottom:box.bottom, height:box.height, navBottom:nav.bottom, viewHeight:innerHeight};
+        });
+        if (state.done) break;
+        assert.ok(state.top >= state.navBottom - 0.5,
+          `${engine.name()} ${width}x${height} ${state.tag} top ${state.top} under header ${state.navBottom}`);
+        if (state.height <= state.viewHeight - state.navBottom) {
+          assert.ok(state.bottom <= state.viewHeight + 0.5,
+            `${engine.name()} ${width}x${height} ${state.tag} bottom ${state.bottom} past viewport ${state.viewHeight}`);
+        }
+      }
+    }
+  });
+
   // Dedicated browser instance: WEBGL_lose_context resets the GPU context intentionally.
   test(engine.name() + ' releases the decoded 3D pictures and draws them again after losing the GPU', async t => {
     const browser = await engine.launch(fullChromium);
