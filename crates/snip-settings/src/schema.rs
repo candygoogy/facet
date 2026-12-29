@@ -1026,6 +1026,16 @@ impl Reading {
     /// The settings, with what `current` has for each wrong key in place of the default: a
     /// slip in the file changes nothing that is in use.
     pub fn keeping(self, current: &Settings) -> Settings {
+        // A clean file has already been parsed and normalized. A caller can
+        // also build or edit a Reading by hand, so keep the round trip for
+        // keys or preview durations that parsing could change.
+        let seconds = self.settings.screenshots.preview_seconds;
+        if self.wrong.is_empty()
+            && seconds == preview_seconds(seconds)
+            && self.settings.shortcuts.has_canonical_keys()
+        {
+            return self.settings;
+        }
         let tables = (Table::try_from(&self.settings), Table::try_from(current));
         let (Ok(mut table), Ok(now)) = tables else {
             return self.settings;
@@ -1096,8 +1106,12 @@ fn validate(mut settings: Settings) -> Result<Settings, SettingsError> {
             message: format!("must be 30 or 60, not {}", settings.recording.fps),
         });
     }
-    settings.screenshots.preview_seconds = settings.screenshots.preview_seconds.clamp(1, 30);
+    settings.screenshots.preview_seconds = preview_seconds(settings.screenshots.preview_seconds);
     Ok(settings)
+}
+
+fn preview_seconds(seconds: u8) -> u8 {
+    seconds.clamp(1, 30)
 }
 
 fn parse_table(table: &Table) -> Result<Settings, SettingsError> {
@@ -1244,6 +1258,21 @@ pub struct MenuKeys {
 }
 
 impl Shortcuts {
+    fn has_canonical_keys(&self) -> bool {
+        [
+            Some(self.screenshot),
+            Some(self.record),
+            Some(self.text_extractor),
+            Some(self.color_picker),
+            self.extra_screenshot,
+            self.extra_record,
+            self.pin_clipboard,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|shortcut| shortcut.key.vk().is_some())
+    }
+
     /// The keys menus show for New screenshot, New recording, Text extractor, the colour
     /// picker and Pin from clipboard.
     pub fn menu_keys(&self) -> MenuKeys {
@@ -1583,6 +1612,38 @@ mod tests {
 #[cfg(test)]
 mod read_tests {
     use super::*;
+
+    #[test]
+    fn keeping_a_clean_reading_keeps_every_choice() {
+        let reading = read(
+            "[screenshots]\npreview_seconds = 40\npointer = true\n\
+             [shortcuts]\nrecord = \"ctrl+r\"\nextra_record = \"F9\"\npin_clipboard = \"Alt+0\"\n",
+        )
+        .unwrap();
+        assert!(reading.wrong.is_empty());
+        let expected = reading.settings.clone();
+        assert_eq!(expected.screenshots.preview_seconds, 30);
+        assert_eq!(expected.shortcuts.record.key, Key::Letter('R'));
+        assert_eq!(reading.keeping(&Settings::default()), expected);
+    }
+
+    #[test]
+    fn keeping_a_handwritten_reading_still_normalizes_it() {
+        let current = Settings::default();
+        for (requested, expected) in [(0, 1), (31, 30)] {
+            let mut settings = current.clone();
+            settings.screenshots.preview_seconds = requested;
+            let kept = Reading::from(settings).keeping(&current);
+            assert_eq!(kept.screenshots.preview_seconds, expected);
+        }
+
+        let mut reading = read("").unwrap();
+        let mut shortcut = reading.settings.shortcuts.record;
+        shortcut.key = Key::Letter('r');
+        reading.settings.shortcuts.extra_record = Some(shortcut);
+        let kept = reading.keeping(&current);
+        assert_eq!(kept.shortcuts.extra_record, Some(current.shortcuts.record));
+    }
 
     /// Only the word itself allows going online, and an older file has not been asked.
     #[test]
