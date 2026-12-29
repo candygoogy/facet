@@ -1,6 +1,6 @@
 //! One owner for failed saves. A card and a Windows notification are offers
 //! to recover a picture, never owners of it. Only a successful write, a real
-//! dismissal or a handoff to an unsaved editor finishes a recovery.
+//! dismissal or Don't save finishes a recovery.
 
 use super::*;
 
@@ -10,8 +10,9 @@ pub(super) enum Offer {
     New,
     Waiting,
     Windows,
+    /// An existing ordinary notification still offers Open, never Save elsewhere.
+    History,
     Card(u64),
-    Saving,
     Opening,
     /// No usable renderer, or a game that must not be covered.
     Deferred,
@@ -21,7 +22,8 @@ pub(super) struct Failure {
     pub(super) source: Kept,
     pub(super) note: PreviewNote,
     pub(super) auto_save: bool,
-    editors_waiting: Vec<isize>,
+    /// A retry can still be writing while the user opens the picture.
+    pub(super) saving: bool,
     pub(super) offer: Offer,
 }
 
@@ -79,54 +81,77 @@ impl Recoveries {
             .iter()
             .any(|f| matches!(f.offer, Offer::Card(_)))
     }
-
-    fn finish(&mut self, id: u64) {
-        if self.cancel_update == Some(id) {
-            self.cancel_update = None;
-        }
-        self.pending.retain(|f| f.source.id != id);
-    }
 }
 
 impl App {
+    /// End just the offer, invalidating a local ticket before retiring its window.
+    fn retire_offer(&mut self, id: u64) {
+        let Some(f) = self.waiting.recovery.get_mut(id) else {
+            return;
+        };
+        match std::mem::replace(&mut f.offer, Offer::Waiting) {
+            Offer::Windows | Offer::History => {
+                if let Some(n) = self.notifier.as_mut() {
+                    n.withdraw(id);
+                }
+            }
+            Offer::Card(_) => self.preview = Preview::rest(self.preview.take()),
+            _ => {}
+        }
+    }
+
+    /// The original was written, or the user explicitly dismissed or discarded it.
+    /// Retire the corresponding offer as well, including callbacks already in flight.
+    pub(super) fn finish_recovery(&mut self, id: u64) {
+        self.retire_offer(id);
+        let r = &mut self.waiting.recovery;
+        let Some(i) = r.pending.iter().position(|f| f.source.id == id) else {
+            return;
+        };
+        r.pending.remove(i);
+        if r.cancel_update == Some(id) {
+            r.cancel_update = None;
+        }
+    }
+
     pub(super) fn recover(&mut self, last: LastCapture) {
         let id = last.id;
-        // A pending ordinary notice may still refer to the same picture.
-        // Remove it before handing over the error so eviction can't cancel it.
-        if self.kept.take(id).is_some()
-            && let Some(n) = self.notifier.as_mut()
-        {
-            n.withdraw(id);
-        }
         let note = last.note();
         let mut source = Kept::new(id, last.bitmap, None, last.corner_card);
         source.warning_area = last.warning_area;
         if let Some(png) = last.clip_png {
             source = source.with_clip_png(png);
         }
-        self.recover_source(source, note, last.auto_save, last.editors_waiting);
+        self.recover_source(source, note, last.auto_save);
     }
 
-    pub(super) fn recover_source(
-        &mut self,
-        source: Kept,
-        note: PreviewNote,
-        auto_save: bool,
-        editors_waiting: Vec<isize>,
-    ) {
-        if !self.settings.screenshots.preview_errors {
-            if let Some(area) = source.warning_area {
-                self.waiting.warnings.push_back((source.id, area));
-            }
-            return;
+    pub(super) fn recover_source(&mut self, source: Kept, note: PreviewNote, auto_save: bool) {
+        let preview = self.settings.screenshots.preview_errors;
+        // Transfer an ordinary notice out of the three-entry history so a later
+        // capture can't evict it. Only a replacement error should withdraw it.
+        let ordinary = self.kept.take(source.id).is_some();
+        if ordinary
+            && preview
+            && let Some(n) = self.notifier.as_mut()
+        {
+            n.withdraw(source.id);
+        }
+        if !preview && let Some(area) = source.warning_area {
+            self.waiting.warnings.push_back((source.id, area));
         }
         let pending = &mut self.waiting.recovery.pending;
         pending.push(Failure {
             source,
             note,
             auto_save,
-            editors_waiting,
-            offer: Offer::New,
+            saving: false,
+            offer: if preview {
+                Offer::New
+            } else if ordinary {
+                Offer::History
+            } else {
+                Offer::Waiting
+            },
         });
         // The same off-thread PNG storage as notification history, without
         // eviction. Each additional failure puts just one older picture away.
@@ -137,12 +162,21 @@ impl App {
 
     pub(super) fn next_recovery(&self, installing: bool) -> Option<Show> {
         let r = &self.waiting.recovery;
-        if r.pending.is_empty() || self.unsaved_round.is_some() {
+        if r.pending.is_empty()
+            || self.unsaved_round.is_some()
+            || (!installing && !self.settings.screenshots.preview_errors)
+        {
             return None;
         }
         let mut offers = r.pending.iter().filter(|f| {
-            matches!(f.offer, Offer::New | Offer::Waiting)
-                || (installing && matches!(f.offer, Offer::Windows | Offer::Deferred))
+            !f.saving
+                && (matches!(f.offer, Offer::New | Offer::Waiting)
+                    || (installing
+                        && matches!(f.offer, Offer::Windows | Offer::History | Offer::Deferred)))
+                && !self
+                    .editors
+                    .iter()
+                    .any(|e| e.recovering_capture() == Some(f.source.id))
         });
         // Install follows Quit's queue order. Ordinary previews stay newest first.
         let next = if installing {
@@ -194,21 +228,18 @@ impl App {
     }
 
     pub(super) fn windows_failure_ended(&mut self, id: u64, dismissed: bool) {
-        let Some(f) = self
+        if !self
             .waiting
             .recovery
-            .get_mut(id)
-            .filter(|f| f.offer == Offer::Windows)
-        else {
+            .get(id)
+            .is_some_and(|f| f.offer == Offer::Windows)
+        {
             return;
-        };
-        if let Some(notifier) = self.notifier.as_mut() {
-            notifier.withdraw(id);
         }
         if dismissed {
-            self.waiting.recovery.finish(id);
+            self.finish_recovery(id);
         } else {
-            f.offer = Offer::Waiting;
+            self.retire_offer(id);
         }
     }
 
@@ -279,25 +310,19 @@ impl App {
     }
 
     pub(super) fn recovery_action(&mut self, id: u64, action: PreviewAction) {
-        let Some(f) = self.waiting.recovery.get_mut(id) else {
+        if !self
+            .waiting
+            .recovery
+            .get(id)
+            .is_some_and(|f| matches!(f.offer, Offer::Windows | Offer::Card(_)))
+        {
             return;
-        };
-        match f.offer {
-            Offer::Windows => {
-                if let Some(n) = self.notifier.as_mut() {
-                    n.withdraw(id);
-                }
-            }
-            Offer::Card(_) => {}
-            _ => return,
         }
-        // Cancel in the picker, a failed queue, and failed opens must leave
-        // a working offer even when no worker answer will come.
-        f.offer = Offer::Waiting;
         match action {
-            PreviewAction::Dismissed => self.waiting.recovery.finish(id),
+            PreviewAction::Dismissed => self.finish_recovery(id),
             PreviewAction::Open => self.open_recovery(id, false),
             PreviewAction::SaveElsewhere => {
+                self.retire_offer(id);
                 self.save_elsewhere(id);
             }
             PreviewAction::Folder | PreviewAction::Copy => {}
@@ -308,39 +333,56 @@ impl App {
         let Some(f) = self.waiting.recovery.get_mut(id) else {
             return false;
         };
-        if f.offer == Offer::Saving {
+        if f.saving {
+            f.saving = false;
             match outcome {
                 SaveOutcome::Saved(path) => {
-                    let editors = std::mem::take(&mut f.editors_waiting);
-                    self.waiting.recovery.finish(id);
-                    self.tell_editors_saved(&editors, path);
+                    self.finish_recovery(id);
+                    self.tell_editors_saved(id, path);
                 }
                 SaveOutcome::NeedsOtherFolder { reason, kind, .. } => {
                     f.note = PreviewNote::SaveFailed {
                         kind: *kind,
                         reason: reason.clone(),
                     };
-                    f.offer = Offer::Waiting;
+                    if !self.settings.screenshots.preview_errors
+                        && let Some(area) = f.source.warning_area
+                    {
+                        self.waiting.warnings.push_back((id, area));
+                    }
                 }
             }
         }
         true
     }
 
-    /// Hand off one picture at a time. Even a cancelled Quit then leaves
-    /// the editor responsible for asking before the picture can be discarded.
+    /// An editor can resolve a recovery, but opening one doesn't resolve it.
     pub(super) fn open_recovery(&mut self, id: u64, installing: bool) {
+        if self.locked == Some(true) || self.waiting.recovery.paused() {
+            return;
+        }
+        if self
+            .waiting
+            .recovery
+            .get(id)
+            .is_none_or(|f| f.offer == Offer::Opening)
+        {
+            return;
+        }
+        self.retire_offer(id);
+        let settling = installing || self.unsaved_round.is_some();
+        if let Some(e) = self
+            .editors
+            .iter()
+            .find(|e| e.capture_id() == Some(id) && (!settling || e.blocks_update()))
+        {
+            e.show_capture(true);
+            self.wake_quit();
+            return;
+        }
         let Some(f) = self.waiting.recovery.get_mut(id) else {
             return;
         };
-        if f.offer == Offer::Windows
-            && let Some(n) = self.notifier.as_mut()
-        {
-            n.withdraw(id);
-        }
-        if matches!(f.offer, Offer::Card(_)) {
-            self.preview = Preview::rest(self.preview.take());
-        }
         f.offer = Offer::Opening;
         match f.source.picture() {
             crate::notify::Picture::Whole(picture) => {
@@ -362,10 +404,11 @@ impl App {
     }
 
     fn recovery_editor(&mut self, id: u64, picture: Option<Arc<Bitmap>>, installing: bool) {
+        let Some(f) = self.waiting.recovery.get_mut(id) else {
+            return;
+        };
+        f.offer = Offer::Waiting;
         if self.locked == Some(true) || self.waiting.recovery.paused() {
-            if let Some(f) = self.waiting.recovery.get_mut(id) {
-                f.offer = Offer::Waiting;
-            }
             return;
         }
         #[cfg(test)]
@@ -375,12 +418,11 @@ impl App {
                 .open_editor_while(picture, None, None, EditorSource::UnsavedCapture, &|| true)
                 .is_ok()
         {
-            self.waiting.recovery.finish(id);
-        } else if let Some(f) = self.waiting.recovery.get_mut(id) {
-            f.offer = Offer::Waiting;
-            if installing || self.unsaved_round.as_ref().is_some_and(|r| r.quit) {
-                self.ask_without_renderer(id, installing);
+            if let Some(e) = self.editors.last() {
+                e.track_capture(id);
             }
+        } else if installing || self.unsaved_round.as_ref().is_some_and(|r| r.quit) {
+            self.ask_without_renderer(id, installing);
         }
     }
 
@@ -402,7 +444,7 @@ impl App {
         let choice = self.waiting.recovery.plain_choice.take().unwrap();
         match choice {
             CloseChoice::Discard => {
-                self.waiting.recovery.finish(id);
+                self.finish_recovery(id);
                 self.wake_quit();
                 return;
             }
@@ -448,7 +490,7 @@ impl App {
             || self
                 .editors
                 .iter()
-                .any(|e| e.asking() || e.recovering_capture())
+                .any(|e| e.asking() || e.recovering_capture().is_some())
             || self.waiting.warning == Warning::Showing
             || self
                 .waiting
@@ -471,6 +513,9 @@ impl App {
                     self.plain_warning();
                 }
             }
+            Some(Show::Failure(id)) if !self.settings.screenshots.preview_errors => {
+                self.open_recovery(id, true);
+            }
             Some(Show::Failure(id)) => {
                 // A failed card may fail on every first frame. Use the editor
                 // for that picture, even when the device hasn't changed.
@@ -481,7 +526,7 @@ impl App {
                         .is_some_and(|f| f.offer == Offer::Deferred)
                 };
                 if !deferred(self) {
-                    self.windows_failure_ended(id, false);
+                    self.retire_offer(id);
                     self.show_failure(id);
                 }
                 if deferred(self) {
@@ -509,7 +554,7 @@ impl App {
         let Some(f) = self.waiting.recovery.pending.first() else {
             return true;
         };
-        if away || matches!(f.offer, Offer::Saving | Offer::Opening) {
+        if away || f.saving || f.offer == Offer::Opening {
             return false;
         }
         self.open_recovery(f.source.id, false);

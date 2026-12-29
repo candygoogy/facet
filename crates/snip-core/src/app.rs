@@ -1716,9 +1716,6 @@ struct LastCapture {
     /// The corner preview may show. False for an instant capture over a full-screen game,
     /// which shows the toast only.
     corner_card: bool,
-    /// Editor windows opened from the card while the auto-save still ran: they take the
-    /// file's name when it is saved.
-    editors_waiting: Vec<isize>,
     /// When the picture reached the clipboard, for the notification's log; taken by the
     /// first notification.
     copied_at: Option<Instant>,
@@ -1807,7 +1804,6 @@ impl LastCapture {
             preview_open: false,
             auto_save,
             corner_card,
-            editors_waiting: Vec::new(),
             copied_at: None,
             clip_png: None,
         }
@@ -2507,7 +2503,7 @@ struct Waiting {
     /// Displaced writes awaiting a result. Failed writes move to recovery.
     earlier: Vec<LastCapture>,
     recovery: recovery::Recoveries,
-    /// Failed saves with no card. Never keep a picture just for a toast.
+    /// Warnings have their own delivery queue. Recovery owns the pictures.
     warnings: std::collections::VecDeque<(u64, Rect)>,
     /// Quit and update must let a warning finish, even if its first frame is still due.
     warning: Warning,
@@ -4683,7 +4679,9 @@ impl App {
         if let Some((id, _)) = self.waiting.warnings.front()
             && self.waiting.warning == Warning::Ready
             && self.toast.is_none()
-            && (!installing || self.waiting.recovery.get(*id).is_none())
+            && (!installing
+                || !self.settings.screenshots.preview_errors
+                || self.waiting.recovery.get(*id).is_none())
         {
             return Some(Show::SaveWarning);
         }
@@ -5433,10 +5431,8 @@ impl App {
         );
     }
 
-    /// Answers the editor windows' requests (the screenshots folder, which the asking
-    /// window says it could not open; Settings; the picker's "Copy on click") and lets go of the
-    /// ones the user closed.
-    fn serve_editors(&mut self) {
+    /// Read the editor's decisions before checking Quit or dropping closed windows.
+    fn serve_editor_requests(&mut self) {
         let requests: Vec<(usize, EditorRequest)> = self
             .editors
             .iter()
@@ -5445,6 +5441,16 @@ impl App {
             .collect();
         for (i, r) in requests {
             match r {
+                EditorRequest::CaptureSaved(id, path) => {
+                    if let Some(last) = self.capture_mut(id).filter(|c| c.saving) {
+                        last.saved = Some(path.clone());
+                        if let Some(k) = self.kept.get_mut(id) {
+                            k.saved = Some(path);
+                        }
+                    }
+                    self.finish_recovery(id);
+                }
+                EditorRequest::CaptureDiscarded(id) => self.finish_recovery(id),
                 EditorRequest::Pin => self.pin_from_editor(i),
                 EditorRequest::OpenFolder => {
                     let hwnd = self.editors.get(i).map_or(0, Editor::hwnd);
@@ -5468,6 +5474,10 @@ impl App {
                 EditorRequest::PickerCopyOnClick(on) => self.remember_copy_on_click(on),
             }
         }
+    }
+
+    fn serve_editors(&mut self) {
+        self.serve_editor_requests();
         self.advance_unsaved();
         self.editors.retain(Editor::is_open);
         let unsaved = self
@@ -5586,6 +5596,10 @@ impl App {
             if round.quit && !self.editors.iter().all(Editor::settle_saves) {
                 info!("quit: cancelled, a save failed");
                 return;
+            }
+            // A save just settled or a synchronous answer may have resolved a capture.
+            if round.quit {
+                self.serve_editor_requests();
             }
             // One that only waits for its save closes by itself (the session's end).
             let needs_question = |e: &&Editor| {
@@ -5843,12 +5857,7 @@ impl App {
                 // which has since taken its place. Mark up still owns its click.
                 match self.waiting.recovery.get(capture) {
                     None => self.on_preview(capture, action),
-                    Some(f)
-                        if action == PreviewAction::Open
-                            && !matches!(f.offer, Offer::Opening | Offer::Saving) =>
-                    {
-                        self.open_recovery(capture, false)
-                    }
+                    Some(_) if action == PreviewAction::Open => self.open_recovery(capture, false),
                     Some(_) => {}
                 }
             }
@@ -8217,7 +8226,7 @@ impl App {
         let picture = if let Some(f) = self.waiting.recovery.get_mut(capture) {
             // A previous attempt may already have used its warning.
             f.source.warning_area.get_or_insert_default();
-            f.offer = Offer::Saving;
+            f.saving = true;
             f.auto_save = false;
             SavePicture::notification(&f.source, format)
         } else if let Some(last) = self.capture_mut(capture) {
@@ -8244,6 +8253,7 @@ impl App {
                     Some((SaveFailure::Other, "the saving thread cannot start".into()));
             }
         } else if !sent && let Some(f) = self.waiting.recovery.get_mut(capture) {
+            f.saving = false;
             f.note = PreviewNote::SaveFailed {
                 kind: SaveFailure::Other,
                 reason: "the saving thread cannot start".into(),
@@ -8260,8 +8270,8 @@ impl App {
         self.saver.as_ref().is_some_and(|s| s.queue(job))
     }
 
-    fn tell_editors_saved(&self, waiting: &[isize], path: &Path) {
-        for e in self.editors.iter().filter(|e| waiting.contains(&e.hwnd())) {
+    fn tell_editors_saved(&self, id: u64, path: &Path) {
+        for e in self.editors.iter().filter(|e| e.capture_id() == Some(id)) {
             e.file_saved(path.to_owned());
         }
     }
@@ -8297,8 +8307,6 @@ impl App {
                 info!("capture: saved");
                 last.saved = Some(path.clone());
                 last.save_failed = None;
-                // Editors opened from the card while this save ran take the file's name.
-                let waiting = std::mem::take(&mut last.editors_waiting);
                 // A slow Save as can finish after a newer capture. Only the current
                 // one still wants its success preview. Failures always reach recovery.
                 if !last.auto_save
@@ -8306,7 +8314,7 @@ impl App {
                 {
                     self.waiting.card = true;
                 }
-                self.tell_editors_saved(&waiting, &path);
+                self.tell_editors_saved(capture, &path);
                 // A lock can keep an unwanted preview waiting indefinitely.
                 // Until the clipboard answers it could still need an error card.
                 if (self.locked == Some(true) || self.waiting.recovery.paused())
@@ -8318,6 +8326,8 @@ impl App {
                     self.waiting.card = false;
                 }
             }
+            // A user save of the unchanged original can beat this answer.
+            SaveOutcome::NeedsOtherFolder { .. } if last.saved.is_some() => {}
             SaveOutcome::NeedsOtherFolder { reason, kind, .. } => {
                 last.save_failed = Some((kind, reason));
                 if let Some(i) = self.waiting.earlier.iter().position(|c| c.id == capture) {
@@ -8519,7 +8529,8 @@ impl App {
             self.windows_failure_ended(n.capture, false);
             return;
         }
-        if n.capture != self.next_capture.saturating_sub(1)
+        if self.waiting.recovery.get(n.capture).is_some()
+            || n.capture != self.next_capture.saturating_sub(1)
             || self.last.as_ref().is_some_and(|l| l.id != n.capture)
         {
             return;
@@ -8566,19 +8577,17 @@ impl App {
             return;
         }
         if !earlier_run && let Some(f) = self.waiting.recovery.get(capture) {
-            if click == Click::Open && f.offer == Offer::New {
+            if click == Click::Open {
                 self.open_recovery(capture, false);
                 return;
             }
-            if f.offer != Offer::Windows {
-                return;
+            if click == Click::SaveElsewhere && f.offer == Offer::Windows {
+                self.recovery_action(capture, PreviewAction::SaveElsewhere);
             }
-            let action = match click {
-                Click::Open => PreviewAction::Open,
-                Click::SaveElsewhere => PreviewAction::SaveElsewhere,
-                _ => return,
-            };
-            self.recovery_action(capture, action);
+            return;
+        }
+        // Only a live Windows failure offer can request another write.
+        if click == Click::SaveElsewhere {
             return;
         }
         if earlier_run || self.kept.get(capture).is_none() {
@@ -8597,62 +8606,58 @@ impl App {
             );
             return;
         }
-        let action = match click {
-            Click::Open => PreviewAction::Open,
-            Click::SaveElsewhere => PreviewAction::SaveElsewhere,
-            Click::Clip | Click::Folder | Click::CopyFile => return,
-        };
-        info!(capture, ?action, "notification: clicked");
+        info!(capture, ?click, "notification: clicked");
         if self.capture_mut(capture).is_some() {
-            self.on_preview(capture, action);
+            self.on_preview(capture, PreviewAction::Open);
             return;
         }
-        match action {
-            PreviewAction::Open => {
-                let Some(kept) = self.kept.get(capture) else {
-                    return;
-                };
-                let picture = kept.picture();
-                let file = kept.saved.clone();
-                match picture {
-                    crate::notify::Picture::Whole(picture) => {
-                        self.open_notified_editor(picture, file);
-                    }
-                    // Wait for compression and decode off this thread.
-                    crate::notify::Picture::Decode(decode) => {
-                        let spawned = self.spawn_picture(
-                            "snip-notify-decode",
-                            move || {
-                                let started = Instant::now();
-                                let picture = decode.run()?;
-                                let decode_ms = ms_since(started);
-                                info!(capture, decode_ms, "notification: picture decoded");
-                                Some(picture)
-                            },
-                            move |app, picture| {
-                                if let Some(picture) = picture {
-                                    app.open_notified_editor(picture, file);
-                                }
-                            },
-                        );
-                        if let Err(e) = spawned {
-                            warn!("notification: cannot decode the picture: {e}");
+        let Some(kept) = self.kept.get(capture) else {
+            return;
+        };
+        let picture = kept.picture();
+        let file = kept.saved.clone();
+        match picture {
+            crate::notify::Picture::Whole(picture) => {
+                self.open_notified_editor(capture, picture, file);
+            }
+            // Wait for compression and decode off this thread.
+            crate::notify::Picture::Decode(decode) => {
+                let spawned = self.spawn_picture(
+                    "snip-notify-decode",
+                    move || {
+                        let started = Instant::now();
+                        let picture = decode.run()?;
+                        let decode_ms = ms_since(started);
+                        info!(capture, decode_ms, "notification: picture decoded");
+                        Some(picture)
+                    },
+                    move |app, picture| {
+                        if let Some(picture) = picture {
+                            app.open_notified_editor(capture, picture, file);
                         }
-                    }
+                    },
+                );
+                if let Err(e) = spawned {
+                    warn!("notification: cannot decode the picture: {e}");
                 }
             }
-            PreviewAction::SaveElsewhere => {
-                self.save_elsewhere(capture);
-            }
-            PreviewAction::Dismissed | PreviewAction::Folder | PreviewAction::Copy => {}
         }
     }
 
     /// Opens an editor on a notification's `picture` (saved as `file` if it was), near the
     /// notification: Windows shows those on the primary monitor.
-    fn open_notified_editor(&mut self, picture: Arc<Bitmap>, file: Option<PathBuf>) {
-        if let Err(e) = self.open_editor(picture, file, None) {
-            warn!("notification: cannot open the editor: {e}");
+    fn open_notified_editor(&mut self, id: u64, picture: Arc<Bitmap>, file: Option<PathBuf>) {
+        if let Some(editor) = self.editors.iter().find(|e| e.capture_id() == Some(id)) {
+            editor.show_capture(false);
+            return;
+        }
+        match self.open_editor(picture, file, None) {
+            Ok(()) => {
+                if let Some(e) = self.editors.last() {
+                    e.track_capture(id);
+                }
+            }
+            Err(e) => warn!("notification: cannot open the editor: {e}"),
         }
     }
 
@@ -8828,17 +8833,10 @@ impl App {
             PreviewAction::Dismissed | PreviewAction::Folder | PreviewAction::Copy => {}
             PreviewAction::Open => {
                 let Some(from) = from else { return };
-                // The card shows on the primary monitor's work area: the editor opens there.
-                match self.open_editor(from.picture, from.file, None) {
-                    Ok(()) => {
-                        let hwnd = self.editors.last().map(Editor::hwnd);
-                        if let (true, Some(hwnd)) = (from.file_coming, hwnd)
-                            && let Some(last) = self.capture_mut(capture)
-                        {
-                            last.editors_waiting.push(hwnd);
-                        }
-                    }
-                    Err(e) => warn!("preview: cannot open the editor: {e}"),
+                if from.file_coming || self.kept.get(capture).is_some() {
+                    self.open_notified_editor(capture, from.picture, from.file);
+                } else if let Err(e) = self.open_editor(from.picture, from.file, None) {
+                    warn!("preview: cannot open the editor: {e}");
                 }
             }
             PreviewAction::SaveElsewhere => {
@@ -9574,12 +9572,7 @@ impl App {
                 ..
             } => {
                 warn!(capture, ?stage, "pin: not saved");
-                self.recover_source(
-                    source,
-                    PreviewNote::SaveFailed { reason, kind },
-                    false,
-                    Vec::new(),
-                );
+                self.recover_source(source, PreviewNote::SaveFailed { reason, kind }, false);
             }
         }
     }
@@ -17678,12 +17671,12 @@ enabled = false
                 p.app.on_saved(1, SaveOutcome::Saved(p.dir.join("one.png")));
             } else {
                 p.app.on_saved(1, disk_full());
-                assert!(first.upgrade().is_none());
+                assert!(first.upgrade().is_some());
                 p.app.show_waiting();
                 assert_eq!(p.app.toasts_said, [crate::editor_window::SAVE_FAILED]);
                 p.app.toasts_said.clear();
             }
-            assert!(first.upgrade().is_none());
+            assert_eq!(first.upgrade().is_none(), success);
             p.expect_no_more();
         }
     }
@@ -17757,10 +17750,7 @@ enabled = false
         let picture = p.copy(1);
         assert_eq!(p.cards.try_recv().unwrap(), (1, PreviewNote::None));
         p.app.on_preview(1, PreviewAction::Open);
-        assert_eq!(
-            p.app.last.as_ref().unwrap().editors_waiting,
-            [p.app.editors[0].hwnd()]
-        );
+        assert_eq!(p.app.editors[0].capture_id(), Some(1));
         p.app.on_saved(1, disk_full());
         assert!(p.app.last.is_none());
         assert!(picture.upgrade().is_some());
@@ -17833,9 +17823,9 @@ enabled = false
 
     #[test]
     fn a_single_failed_instant_save_warns_once_with_or_without_previews() {
-        let mut p = SaveProbe::new();
         for missing_folder in [false, true] {
             for (preview, errors) in [(false, true), (false, false), (true, true), (true, false)] {
+                let mut p = SaveProbe::new();
                 p.app.settings.screenshots.preview = preview;
                 p.app.settings.screenshots.preview_errors = errors;
                 p.app.settings.screenshots.notification = Notification::Card;

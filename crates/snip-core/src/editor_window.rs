@@ -400,7 +400,7 @@ fn own_renderer() -> Result<Rc<Renderer>, WinError> {
 pub enum EditorSource {
     /// A capture, including one opened from a pin.
     Capture,
-    /// The editor is now the only owner of a failed automatic save.
+    /// The editor asks before discarding a failed capture that has no file.
     UnsavedCapture,
     /// A picture opened from a file or an artwork pin.
     Artwork,
@@ -504,6 +504,10 @@ fn picker_colour(pixel: [u8; 4]) -> [u8; 4] {
 /// What an editor window asks Core to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorRequest {
+    /// The exact revision opened from this capture reached disk.
+    CaptureSaved(u64, PathBuf),
+    /// The user chose Don't save for a recovered capture.
+    CaptureDiscarded(u64),
     /// Pin the picture as it is now to the screen ("Pin to screen" in More, Ctrl+T); the
     /// window stays open. Core reads it with [`Editor::pin_source`].
     Pin,
@@ -774,6 +778,8 @@ struct State {
     picture: Arc<Bitmap>,
     file: Option<PathBuf>,
     source: EditorSource,
+    /// Capture id and original revision. Saving an edit doesn't save the original.
+    capture: Option<(u64, u64)>,
     markup: Markup,
     /// The client area as one "monitor", which flyouts and tooltips stay inside.
     layout: Layout,
@@ -1517,6 +1523,7 @@ impl Editor {
             picture,
             file,
             source: options.source,
+            capture: None,
             markup,
             layout: single_layout(client, scale)?,
             scale,
@@ -1727,10 +1734,29 @@ impl Editor {
         })
     }
 
-    pub(crate) fn recovering_capture(&self) -> bool {
-        self.state.try_borrow().is_ok_and(|s| {
-            !s.closed && s.source == EditorSource::UnsavedCapture && s.file.is_none()
-        })
+    pub(crate) fn track_capture(&self, id: u64) {
+        let mut s = self.state.borrow_mut();
+        s.capture = Some((id, s.markup.doc.revision()));
+    }
+
+    pub(crate) fn capture_id(&self) -> Option<u64> {
+        let s = self.state.try_borrow().ok()?;
+        (!s.closed).then_some(s.capture?.0)
+    }
+
+    pub(crate) fn recovering_capture(&self) -> Option<u64> {
+        let s = self.state.try_borrow().ok()?;
+        (!s.closed && s.source == EditorSource::UnsavedCapture && s.file.is_none())
+            .then_some(s.capture?.0)
+    }
+
+    pub(crate) fn show_capture(&self, recover: bool) {
+        if let Ok(mut s) = self.state.try_borrow_mut() {
+            if recover && s.file.is_none() {
+                s.source = EditorSource::UnsavedCapture;
+            }
+            s.bring_forward("Open");
+        }
     }
 
     pub(crate) fn needs_save_on_exit(&self) -> bool {
@@ -1755,39 +1781,7 @@ impl Editor {
             s.finish_closing(true);
             return s.closed;
         }
-        if s.show {
-            let fs_before = (s.fg_hooks.full_screen_app)();
-            if (s.fg_hooks.is_iconic)(s.hwnd) {
-                (s.fg_hooks.show_window)(s.hwnd, SW_RESTORE);
-            }
-            let after_fg = (s.fg_hooks.foreground)();
-            match decide_editor_foreground(
-                s.hwnd.0 as isize,
-                fs_before,
-                after_fg,
-                s.fg_hooks.full_screen_app,
-                s.fg_hooks.foreground,
-            ) {
-                EditorForegroundDecision::AlreadyInFront { .. } => {}
-                EditorForegroundDecision::Skip => {
-                    info!(
-                        "editor: foreground switched away from full-screen game during ask_close; skipping takeover"
-                    );
-                }
-                EditorForegroundDecision::HelperThread { game_hwnd } => {
-                    let before = (s.fg_hooks.describe_window)(game_hwnd);
-                    if !s.queue_foreground_on_helper(game_hwnd, before.clone()) {
-                        warn!(
-                            before,
-                            "editor: ask_close could not queue foreground switch on helper"
-                        );
-                    }
-                }
-                EditorForegroundDecision::Sync => {
-                    let _ = (s.fg_hooks.set_foreground)(s.hwnd);
-                }
-            }
-        }
+        s.bring_forward("ask_close");
         s.close_asked(true);
         // No message to the window brought this, so nothing else paints the question.
         if !s.closed {
@@ -5584,6 +5578,12 @@ impl State {
         match outcome {
             SaveOutcome::Saved(saved) => {
                 info!("editor: saved");
+                if let Some((id, original)) = self.capture
+                    && original == drawing
+                {
+                    self.requests
+                        .push(EditorRequest::CaptureSaved(id, saved.clone()));
+                }
                 if !newer_failed {
                     self.show_toast(ToastKind::Done, "File saved".into());
                 }
@@ -5620,6 +5620,42 @@ impl State {
     }
 
     // ---------- Closing ----------
+
+    fn bring_forward(&mut self, action: &'static str) {
+        if self.show {
+            let fs_before = (self.fg_hooks.full_screen_app)();
+            if (self.fg_hooks.is_iconic)(self.hwnd) {
+                (self.fg_hooks.show_window)(self.hwnd, SW_RESTORE);
+            }
+            let after_fg = (self.fg_hooks.foreground)();
+            match decide_editor_foreground(
+                self.hwnd.0 as isize,
+                fs_before,
+                after_fg,
+                self.fg_hooks.full_screen_app,
+                self.fg_hooks.foreground,
+            ) {
+                EditorForegroundDecision::AlreadyInFront { .. } => {}
+                EditorForegroundDecision::Skip => {
+                    info!(
+                        "editor: foreground switched away from full-screen game during {action}; skipping takeover"
+                    );
+                }
+                EditorForegroundDecision::HelperThread { game_hwnd } => {
+                    let before = (self.fg_hooks.describe_window)(game_hwnd);
+                    if !self.queue_foreground_on_helper(game_hwnd, before.clone()) {
+                        warn!(
+                            before,
+                            "editor: {action} could not queue foreground switch on helper"
+                        );
+                    }
+                }
+                EditorForegroundDecision::Sync => {
+                    let _ = (self.fg_hooks.set_foreground)(self.hwnd);
+                }
+            }
+        }
+    }
 
     fn is_modified(&self) -> bool {
         self.saves_out != 0 || self.markup.doc.is_modified() || self.markup.label_modified()
@@ -5659,7 +5695,7 @@ impl State {
                         return;
                     }
                 }
-                CloseChoice::Discard => {}
+                CloseChoice::Discard => self.discard_capture(),
             }
         }
         self.close_now();
@@ -5880,6 +5916,14 @@ impl State {
             before = p.before,
             "editor: shown but not in front (helper)"
         );
+    }
+
+    fn discard_capture(&mut self) {
+        if self.source == EditorSource::UnsavedCapture
+            && let Some((id, _)) = self.capture.take()
+        {
+            self.requests.push(EditorRequest::CaptureDiscarded(id));
+        }
     }
 
     /// Closes the window, whatever its changes.

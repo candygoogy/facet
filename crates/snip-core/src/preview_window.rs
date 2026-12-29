@@ -1185,9 +1185,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
     }
 }
 
-/// Starts the stay: the full time from now, unless the pointer is over the card.
+/// Only an explicit action can dismiss a failed save. A stationary card needs no frames.
 fn start_stay(inner: &Inner, hwnd: HWND, timer: &CardTimer) {
-    if inner.hovered {
+    if inner.hovered || matches!(inner.note, PreviewNote::SaveFailed { .. }) {
         return;
     }
     let ms = u32::try_from(inner.stay.as_millis()).unwrap_or(u32::MAX);
@@ -1598,6 +1598,58 @@ fn leave_now(shared: &Shared) -> bool {
         };
     }
     true
+}
+
+#[cfg(test)]
+impl Preview {
+    pub(crate) fn paint_for_tests(
+        renderer: &Renderer,
+        picture: crate::notify::Picture,
+        note: PreviewNote,
+        action: Box<dyn Fn(PreviewAction)>,
+    ) -> Preview {
+        let p = Self::show_card(
+            renderer,
+            &HostSlot::default(),
+            Picture::Capture(picture),
+            Card {
+                hidden: true,
+                note,
+                auto_save: true,
+                name: NAME,
+            },
+            4,
+            action,
+            None,
+        )
+        .unwrap();
+        let hwnd = p.shared.hwnd.get().unwrap();
+        let timer = &p.shared.stay_timer;
+        {
+            let mut inner = p.shared.inner.borrow_mut();
+            assert!(inner.stale);
+            // A compressed picture still needs frames until the decoder replies.
+            if let Some(coming) = inner.coming.take() {
+                inner.arrived = Some(coming.recv_timeout(Duration::from_secs(5)).unwrap());
+            }
+            for _ in 0..=MAX_FRAME_DEFERS {
+                assert_eq!(tick(&mut inner, hwnd, Some(renderer), timer), None);
+                if !inner.stale {
+                    break;
+                }
+            }
+            assert!(!inner.stale && !inner.broken);
+        }
+        assert_eq!(timer.id.get(), 0);
+        assert!(timer.fallback.get().is_none() && !p.frame_due());
+        // A timer already in the queue from the previous card cannot end this one.
+        assert!(
+            handle(&p.shared, hwnd, WM_TIMER, WPARAM(2), LPARAM(0))
+                .1
+                .is_none()
+        );
+        p
+    }
 }
 
 #[cfg(test)]

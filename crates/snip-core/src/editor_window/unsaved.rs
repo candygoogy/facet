@@ -108,7 +108,10 @@ impl State {
         self.whole = true;
         match choice {
             CloseChoice::Cancel => note_kept(|k| k.cancelled = true),
-            CloseChoice::Discard => self.close_now(),
+            CloseChoice::Discard => {
+                self.discard_capture();
+                self.close_now();
+            }
             CloseChoice::Save => {
                 if self.file.is_none() {
                     // Save as's own dialog opens next: the question goes at once, so the
