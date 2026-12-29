@@ -1,6 +1,5 @@
 //! Writing a picture to a file, and the Save as dialog.
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -11,6 +10,9 @@ use snip_geometry::Bitmap;
 use snip_settings::ImageFormat;
 use snip_win::SaveFailure;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Globalization::{
+    CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal,
+};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance,
     CoTaskMemFree,
@@ -118,7 +120,12 @@ pub fn save_encoded_replacing(
 
 /// The last successful request per destination. Only overlapping requests
 /// need to remember one another, including a request still decoding a pin.
-type Placements = Mutex<HashMap<String, Arc<Mutex<u64>>>>;
+type Placements = Mutex<Vec<Placement>>;
+
+struct Placement {
+    path: Vec<u16>,
+    latest: Arc<Mutex<u64>>,
+}
 
 /// A Save or Save as, ordered when requested, before work leaves the UI thread.
 #[derive(Clone)]
@@ -172,26 +179,61 @@ impl Replacement {
         }
     }
 
-    /// Resolve the directory on the worker, after creating the temporary there.
-    /// Only the final rename holds the lock for this one destination.
-    fn place(&self, temp: &Path, folder: &Path, name: &str) -> std::io::Result<bool> {
+    /// Only saves still in flight need to agree on a destination. Compare
+    /// the original UTF-16 names with the Windows ordinal case table. Unicode
+    /// uppercasing can turn a single character into several (e.g. ß into SS),
+    /// and lossy string conversion can turn different file names into one.
+    fn destination(&self, folder: &Path) -> std::io::Result<Arc<Mutex<u64>>> {
         let folder = if folder.as_os_str().is_empty() {
             Path::new(".")
         } else {
             folder
         };
         let dir = std::fs::canonicalize(folder).or_else(|_| std::path::absolute(folder))?;
-        let key = dir
-            .join(name.trim_end_matches([' ', '.']))
-            .to_string_lossy()
-            .to_uppercase();
-        let destination = self
+        let name = self
+            .path
+            .file_name()
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        let mut path: Vec<u16> = dir.join(name).as_os_str().encode_wide().collect();
+        // Ordinary Windows paths discard trailing spaces and periods.
+        // An explicit verbatim path can name a different file with either.
+        if !matches!(
+            self.path.components().next(),
+            Some(std::path::Component::Prefix(prefix)) if prefix.kind().is_verbatim()
+        ) {
+            while matches!(path.last().copied(), Some(0x20 | 0x2e)) {
+                path.pop();
+            }
+        }
+        // CompareStringOrdinal takes signed 32-bit slice lengths.
+        if path.len() > i32::MAX as usize {
+            return Err(std::io::ErrorKind::InvalidInput.into());
+        }
+        let mut entries = self
             .placements
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entry(key)
-            .or_default()
-            .clone();
+            .unwrap_or_else(PoisonError::into_inner);
+        for entry in entries.iter() {
+            // SAFETY: both slices hold the complete names for the duration
+            // of the call. Explicit lengths exclude the need for terminators.
+            match unsafe { CompareStringOrdinal(&entry.path, &path, true) } {
+                CSTR_EQUAL => return Ok(Arc::clone(&entry.latest)),
+                CSTR_LESS_THAN | CSTR_GREATER_THAN => {}
+                _ => return Err(std::io::Error::last_os_error()),
+            }
+        }
+        let latest = Arc::new(Mutex::new(0));
+        entries.push(Placement {
+            path,
+            latest: Arc::clone(&latest),
+        });
+        Ok(latest)
+    }
+
+    /// Resolve the directory on the worker, after creating the temporary there.
+    /// Only the final rename holds the lock for this one destination.
+    fn place(&self, temp: &Path, folder: &Path) -> std::io::Result<bool> {
+        let destination = self.destination(folder)?;
         let mut latest = destination.lock().unwrap_or_else(PoisonError::into_inner);
         if *latest > self.order {
             return Ok(false);
@@ -260,7 +302,7 @@ fn save(
         .map_err(|e| failure(SaveStage::Write, e))
         .and_then(|()| {
             if let Some(request) = replace {
-                match request.place(&temp, folder, name) {
+                match request.place(&temp, folder) {
                     Ok(true) => Ok(request.path.clone()),
                     Ok(false) => {
                         return Err(SaveOutcome::NeedsOtherFolder {
@@ -736,6 +778,65 @@ mod tests {
         let left: Vec<_> = std::fs::read_dir(&dir).unwrap().collect();
         assert_eq!(left.len(), 2, "no temporary left");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn separate_windows_names_do_not_cancel_each_others_saves() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let dir = fresh_dir("separate-names");
+        // A verbatim path keeps its trailing period.
+        let literal = dir.canonicalize().unwrap();
+        let wide = |unit| {
+            let mut s = OsString::from_wide(&[unit]);
+            s.push(".png");
+            s
+        };
+        for (one, two) in [
+            (dir.join("Straße.png"), dir.join("STRASSE.PNG")),
+            (dir.join("Straße/test.png"), dir.join("STRASSE/test.png")),
+            (literal.join("verbatim.png."), literal.join("verbatim.png")),
+            (dir.join(wide(0xd800)), dir.join(wide(0xd801))),
+        ] {
+            let first = Replacement::new(one.clone());
+            let second = Replacement::new(two.clone());
+            assert_eq!(
+                second.write(b"two", ImageFormat::Png),
+                SaveOutcome::Saved(two.clone())
+            );
+            assert_eq!(
+                first.write(b"one", ImageFormat::Png),
+                SaveOutcome::Saved(one.clone())
+            );
+            assert_eq!(std::fs::read(one).unwrap(), b"one");
+            assert_eq!(std::fs::read(two).unwrap(), b"two");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_older_save_cannot_replace_the_same_windows_name() {
+        let dir = fresh_dir("same-name");
+        let target = dir.join("Zürich.png");
+        for name in ["ZÜRICH.PNG", "Zürich.png. "] {
+            let first = Replacement::new(dir.join(name));
+            let second = Replacement::new(target.clone());
+            assert_eq!(
+                second.write(b"two", ImageFormat::Png),
+                SaveOutcome::Saved(target.clone())
+            );
+            assert!(matches!(
+                first.write(b"one", ImageFormat::Png),
+                SaveOutcome::NeedsOtherFolder {
+                    stage: SaveStage::Superseded,
+                    ..
+                }
+            ));
+            assert_eq!(std::fs::read(&target).unwrap(), b"two");
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
