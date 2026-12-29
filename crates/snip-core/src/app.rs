@@ -5420,7 +5420,11 @@ impl App {
         }
         self.advance_unsaved();
         self.editors.retain(Editor::is_open);
-        let unsaved = self.unsaved_editors();
+        let unsaved = self
+            .editors
+            .iter()
+            .filter(|e| e.blocks_session_end())
+            .count();
         UNSAVED_EDITORS.set(unsaved);
         let mut block = END_BLOCK.get();
         if block.settle(unsaved) {
@@ -5508,6 +5512,9 @@ impl App {
     /// ask, Core quits if the round was for that and no edits are left unsaved. Quitting waits
     /// here for the saves still running, so no answer can change under the questions.
     fn advance_unsaved(&mut self) {
+        if self.locked == Some(true) || self.waiting.recovery.paused() {
+            return;
+        }
         let Some(mut round) = self.unsaved_round.take() else {
             return;
         };
@@ -5527,7 +5534,14 @@ impl App {
                 return;
             }
             // One that only waits for its save closes by itself (the session's end).
-            let needs_question = |e: &&Editor| !e.is_closing() && e.needs_save_on_exit();
+            let needs_question = |e: &&Editor| {
+                !e.is_closing()
+                    && if round.quit {
+                        e.needs_save_on_exit()
+                    } else {
+                        e.blocks_session_end()
+                    }
+            };
             let kept = self
                 .editors
                 .iter()

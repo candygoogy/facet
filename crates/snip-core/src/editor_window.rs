@@ -1002,6 +1002,8 @@ struct State {
     /// For tests: making the flattened picture fails, as a graphics error makes it.
     #[cfg(test)]
     fail_flatten: bool,
+    #[cfg(test)]
+    test_picker_cancelled: Option<bool>,
     /// For tests: a picture on its way back from the graphics card is not ready yet.
     #[cfg(test)]
     hold_read_back: bool,
@@ -1231,7 +1233,6 @@ impl Editor {
             !s.closed,
             s.file.is_some(),
             s.is_modified()
-                || s.failed_save
                 || s.markup.editing_label()
                 || s.markup.pressed()
                 || s.markup.tools.in_progress().is_some()
@@ -1630,6 +1631,8 @@ impl Editor {
             #[cfg(test)]
             fail_flatten: false,
             #[cfg(test)]
+            test_picker_cancelled: None,
+            #[cfg(test)]
             hold_read_back: false,
             #[cfg(test)]
             save_gate: None,
@@ -1716,8 +1719,14 @@ impl Editor {
         self.state.try_borrow().is_ok_and(|s| s.is_modified())
     }
 
-    /// When Facet itself ends, a paste without a file needs the same question
-    /// as a modified drawing. The window's own close button only asks about edits.
+    /// Only edits and unsaved pastes can delay Windows sign-out. Facet's own
+    /// Quit also offers to save a recovered capture that has no file.
+    pub(crate) fn blocks_session_end(&self) -> bool {
+        self.state.try_borrow().map_or(true, |s| {
+            !s.closed && (s.is_modified() || (s.file.is_none() && s.source == EditorSource::Paste))
+        })
+    }
+
     pub(crate) fn needs_save_on_exit(&self) -> bool {
         self.state.try_borrow().map_or(true, |s| {
             !s.closed && (s.is_modified() || s.needs_file(true))
@@ -2673,7 +2682,7 @@ impl State {
             self.pacer.invalidate_display();
         }
         self.sync_handle_scale();
-        self.read_answers(msg == WM_EDITOR_WAKE);
+        let saves_ok = self.read_answers(msg == WM_EDITOR_WAKE);
         if self.closed {
             // Its save's answer closed the window: nothing of it is left to act on.
             return Some(LRESULT(0));
@@ -2952,7 +2961,11 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_CLOSE => {
-                self.close_asked(false);
+                // If this message brought the failure of an export, leave
+                // the error visible even when the original is already safe.
+                if saves_ok || self.is_modified() || self.file.is_none() {
+                    self.close_asked(false);
+                }
                 Some(LRESULT(0))
             }
             _ => None,
@@ -5253,9 +5266,9 @@ impl State {
     /// meanwhile, which stays); an automatic one lets the newest
     /// wanted copy go. Finished recognitions go to the text state, which keeps only the one
     /// still running.
-    fn read_answers(&mut self, force: bool) {
+    fn read_answers(&mut self, force: bool) -> bool {
         if !force && !self.answers.pending.swap(false, Ordering::AcqRel) {
-            return;
+            return true;
         }
         if force {
             self.answers.pending.store(false, Ordering::Release);
@@ -5276,7 +5289,7 @@ impl State {
         if self.closing && (!all || self.saves_out == 0) {
             self.finish_closing(all);
             if self.closed {
-                return;
+                return all;
             }
         }
         let answers = std::mem::take(
@@ -5308,6 +5321,7 @@ impl State {
                 }
             }
         }
+        all
     }
 
     /// Takes the background saves' answers; false when one of them failed.
@@ -5356,6 +5370,11 @@ impl State {
     /// "Save as" (: Ctrl+S): the dialog opens in the file's folder with its name, or
     /// with a new screenshot name. True when the picture was saved.
     fn save_as(&mut self, how: Saving) -> bool {
+        #[cfg(test)]
+        if let Some(asked) = &mut self.test_picker_cancelled {
+            *asked = true;
+            return false;
+        }
         self.end_press();
         let folder = self
             .file
@@ -5382,6 +5401,11 @@ impl State {
     /// goes first, so nothing waits, and the file open before stays as it is should that one
     /// fail). Without one, Save as.
     fn save_over_file(&mut self, how: Saving) -> bool {
+        // After a failed Save as, accepting the close question must never
+        // redirect the failed write to the original file.
+        if self.failed_save && how == Saving::Wait {
+            return self.save_as(how);
+        }
         match self.saving_to.clone().or_else(|| self.file.clone()) {
             Some(path) => {
                 let format = snip_output::format_of(&path).unwrap_or(ImageFormat::Png);
@@ -5591,10 +5615,10 @@ impl State {
     }
 
     fn needs_file(&self, ending: bool) -> bool {
-        self.failed_save
-            || (self.file.is_none()
-                && (self.source == EditorSource::UnsavedCapture
-                    || (ending && self.source == EditorSource::Paste)))
+        self.file.is_none()
+            && (self.failed_save
+                || self.source == EditorSource::UnsavedCapture
+                || (ending && self.source == EditorSource::Paste))
     }
 
     /// The window's close button, Alt+F4: with unsaved changes, asks first (the question in
@@ -9095,12 +9119,9 @@ mod tests {
         e
     }
 
-    #[test]
-    fn closing_an_unchanged_editor_as_the_save_fails_keeps_the_picture() {
-        let e = plain_editor(None, false);
+    fn failed_write_at_close(e: &Editor) {
         {
             let mut s = e.state.borrow_mut();
-            assert!(!s.is_modified());
             s.saves_out = 1;
             s.answers.saves.lock().unwrap().push((
                 s.markup.doc.revision(),
@@ -9113,7 +9134,44 @@ mod tests {
             ));
             s.answers.pending.store(true, Ordering::Release);
         }
+        send(e, WM_CLOSE, 0, Point { x: 0, y: 0 });
+    }
+
+    #[test]
+    fn failed_save_as_on_a_clean_file_reports_once_and_does_not_need_a_decision() {
+        let e = plain_editor(Some("original.jpg".into()), false);
+        failed_write_at_close(&e);
+        assert!(e.is_open() && !e.asking());
+        assert_eq!(
+            e.toast().as_deref(),
+            Some(SAVE_FAILED.trim_end_matches('.'))
+        );
+        assert!(!e.needs_save_on_exit() && !e.blocks_update());
         send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
+        assert!(!e.is_open());
+    }
+
+    #[test]
+    fn failed_save_as_then_save_at_close_asks_for_a_target_again() {
+        let e = plain_editor(Some("original.jpg".into()), false);
+        e.mark_modified_for_tests();
+        failed_write_at_close(&e);
+        assert!(e.asking());
+        {
+            let mut s = e.state.borrow_mut();
+            s.fail_flatten = true; // No disk write even on the wrong branch.
+            s.test_picker_cancelled = Some(false);
+        }
+        e.answer_question_for_tests(CloseChoice::Save);
+        assert_eq!(e.state.borrow().test_picker_cancelled, Some(true));
+        assert!(e.is_open() && e.needs_save_on_exit());
+    }
+
+    #[test]
+    fn closing_an_unchanged_editor_as_the_save_fails_keeps_the_picture() {
+        let e = plain_editor(None, false);
+        assert!(!e.is_modified());
+        failed_write_at_close(&e);
         assert!(e.is_open() && e.asking() && e.needs_save_on_exit());
         e.answer_question_for_tests(CloseChoice::Cancel);
         assert!(e.is_open());

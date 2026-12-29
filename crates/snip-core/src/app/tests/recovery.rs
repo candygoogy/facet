@@ -558,3 +558,38 @@ fn retry_tells_an_editor_that_was_waiting_for_the_file() {
     p.app.on_saved(1, saved(1));
     assert!(!p.app.editors[0].blocks_update());
 }
+
+#[test]
+fn session_end_only_counts_edits_and_unsaved_pastes() {
+    let mut p = SaveProbe::new();
+    p.app.settings.screenshots.notification = Notification::Card;
+    p.copy(1);
+    p.app.on_saved(1, disk_full());
+    p.expect_first_error();
+    p.app.on_preview(1, PreviewAction::Open);
+    p.app.serve_editors();
+    assert!(p.app.editors[0].needs_save_on_exit());
+    assert_eq!(UNSAVED_EDITORS.get(), 0);
+    p.app.ask_unsaved_editors(false);
+    assert!(!p.app.editors[0].asking());
+    p.app.on_command(Command::Quit);
+    assert!(p.app.editors[0].asking());
+    p.app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Cancel);
+    p.app.editors[0].mark_modified_for_tests();
+    p.app.serve_editors();
+    assert_eq!(UNSAVED_EDITORS.get(), 1);
+}
+
+#[test]
+fn quit_does_not_ask_a_locked_editor() {
+    let mut p = SaveProbe::new();
+    p.copy(1);
+    p.fail_to_windows(1).receipt.take().unwrap().submitted();
+    p.click(1, Click::Open);
+    p.app.set_locked(true);
+    p.app.on_command(Command::Quit);
+    assert!(!p.app.quit && !p.app.editors[0].asking());
+    p.app.set_locked(false);
+    p.app.serve_editors();
+    assert!(p.app.editors[0].asking());
+}
