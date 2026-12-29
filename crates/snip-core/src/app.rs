@@ -2103,6 +2103,12 @@ impl DeviceRetry {
         software
     }
 
+    /// Even a prefix without duplication sessions holds the GPU priority
+    /// of the current device. Keep it until the boost is returned or used.
+    fn waits_for_prefix<T>(self, prefix: &Warm<T>) -> bool {
+        self == Self::Pending && prefix.deadline().is_some()
+    }
+
     fn take_if_idle(&mut self, busy: bool) -> bool {
         if busy || *self != Self::Pending {
             return false;
@@ -3808,10 +3814,13 @@ impl App {
     }
 
     /// [`LAYOUT_TIMER`] fired: the windows are made again when the monitors changed or
-    /// they were retired ([`Overlay::retired`]), then warmed. While a capture is under way
-    /// or the overlay fades out, it fires again later.
+    /// they were retired ([`Overlay::retired`]), then warmed. While a capture is under way,
+    /// the overlay fades out or a device change waits for a prefix, it fires again later.
     fn on_layout_timer(&mut self) {
-        if self.busy() || self.overlay.as_ref().is_some_and(Overlay::is_fading) {
+        if self.busy()
+            || self.overlay.as_ref().is_some_and(Overlay::is_fading)
+            || self.device_retry.waits_for_prefix(&self.warm)
+        {
             return;
         }
         // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
@@ -4910,10 +4919,9 @@ impl App {
     fn on_idle_trim_timer(&mut self) {
         // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
         let _ = unsafe { KillTimer(Some(self.hwnd), IDLE_TRIM_TIMER) };
-        if !self
-            .idle_trim
-            .on_timer(graphics_in_use(self.renderer_in_use(), &self.warm))
-        {
+        let busy = graphics_in_use(self.renderer_in_use(), &self.warm)
+            || self.device_retry.waits_for_prefix(&self.warm);
+        if !self.idle_trim.on_timer(busy) {
             return;
         }
         self.retry_display_device();
@@ -15284,6 +15292,28 @@ mod tests {
         assert_eq!(display(0), Some(CloseReason::DisplayOff));
         assert_eq!(display(1), None);
         assert_eq!(display(2), None);
+    }
+
+    #[test]
+    fn a_device_change_waits_for_the_prefix_even_without_duplication_sessions() {
+        use idle_trim::Timer;
+        let mut trim = IdleTrim::default();
+        let mut prefix = Warm::<Option<()>>::default();
+        let now = Instant::now();
+        let mut retry = DeviceRetry::DisplayOff;
+        assert!(prefix.on_held(true, now, || Some(None)));
+        assert!(!retry.waits_for_prefix(&prefix));
+        assert!(retry.display_on(true));
+        assert!(retry.waits_for_prefix(&prefix));
+
+        assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Set);
+        assert!(!trim.on_timer(retry.waits_for_prefix(&prefix)));
+        assert_eq!(trim.on_turn(graphics_in_use(false, &prefix)), Timer::Set);
+        assert!(prefix.on_tick(now + warm::LIFE).is_some());
+        assert!(!retry.waits_for_prefix(&prefix));
+        assert!(trim.on_timer(false));
+        assert!(retry.take_if_idle(false));
+        assert!(!retry.take_if_idle(false));
     }
 
     #[test]
