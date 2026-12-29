@@ -994,6 +994,9 @@ struct State {
     /// For tests: a background save waits for this before it encodes.
     #[cfg(test)]
     save_gate: Option<std::sync::mpsc::Receiver<()>>,
+    /// For tests: release a held save just as this editor starts waiting for it.
+    #[cfg(test)]
+    release_at_join: Option<std::sync::mpsc::Sender<()>>,
     /// For tests: what [`State::schedule`] last found changed (`None`: everything).
     #[cfg(test)]
     scheduled: Option<Vec<Rect>>,
@@ -1609,6 +1612,8 @@ impl Editor {
             hold_read_back: false,
             #[cfg(test)]
             save_gate: None,
+            #[cfg(test)]
+            release_at_join: None,
             #[cfg(test)]
             scheduled: None,
             #[cfg(test)]
@@ -2249,9 +2254,7 @@ impl Drop for Editor {
             // A manual copy can still be preparing a save's rows.
             s.row_copies.finish();
             // Core may end next: a file asked for is written first.
-            if let Some(running) = s.save_running.take() {
-                let _ = running.join();
-            }
+            s.join_save();
             (s.hwnd, s.closed)
         };
         if !closed {
@@ -5295,12 +5298,20 @@ impl State {
         all
     }
 
+    fn join_save(&mut self) {
+        if let Some(running) = self.save_running.take() {
+            #[cfg(test)]
+            if let Some(release) = self.release_at_join.take() {
+                assert!(release.send(()).is_ok(), "the save was no longer waiting");
+            }
+            let _ = running.join();
+        }
+    }
+
     /// Waits for the background saves still running and takes their answers; false when one
     /// of them failed.
     fn finish_saves(&mut self) -> bool {
-        if let Some(running) = self.save_running.take() {
-            let _ = running.join();
-        }
+        self.join_save();
         let all = self.read_saves();
         // None runs any more, also when one ended without an answer.
         if self.saves_out != 0 {
@@ -8528,16 +8539,6 @@ mod tests {
         let file = dir.join("picture.png");
         let e = plain_editor(Some(file.clone()), false);
         e.mark_modified_for_tests();
-        let answered = |e: &Editor| {
-            for _ in 0..2000 {
-                e.state.borrow_mut().read_answers(true);
-                if e.toast().is_some() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            panic!("no answer");
-        };
         // Held before it encodes: the call has returned with nothing written yet.
         let (release, gate) = std::sync::mpsc::channel();
         e.state.borrow_mut().save_gate = Some(gate);
@@ -8547,7 +8548,7 @@ mod tests {
         assert!(!session_may_end(Duration::ZERO), "a sign-out waits for it");
         release.send(()).unwrap();
         assert!(session_may_end(Duration::from_secs(10)) && file.exists());
-        answered(&e);
+        e.state.borrow_mut().read_answers(true);
         assert_eq!(e.toast().as_deref(), Some("File saved"));
         assert!(!e.is_modified(), "marked saved");
         let background = std::fs::read(&file).unwrap();
@@ -8567,7 +8568,9 @@ mod tests {
         assert!(e.state.borrow_mut().save_over_file(Saving::Background));
         e.mark_modified_for_tests();
         release.send(()).unwrap();
-        answered(&e);
+        e.state.borrow_mut().join_save();
+        assert!(session_may_end(Duration::ZERO));
+        e.state.borrow_mut().read_answers(true);
         assert_eq!(e.toast().as_deref(), Some("File saved"));
         assert!(e.is_modified(), "changed after the save took it");
         drop(e);
@@ -8692,15 +8695,12 @@ mod tests {
                     bottom: 90.0,
                 },
             }));
-        // The first is let go only while the second is being saved.
-        let let_go = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            release.send(()).unwrap();
-        });
+        // A blocking save has to wait for the earlier worker. Release
+        // it at that join and require the answer before the call returns.
+        e.state.borrow_mut().release_at_join = Some(release);
         assert!(e.state.borrow_mut().save_over_file(Saving::Wait));
-        let_go.join().unwrap();
-        // Time for a first save that did not go first to land.
-        std::thread::sleep(Duration::from_millis(200));
+        assert!(e.state.borrow().release_at_join.is_none());
+        assert!(crate::app::finish_saves_for_session_end(Duration::ZERO));
         e.state.borrow_mut().read_answers(true);
         assert!(!e.is_modified());
         let expected = dir.join("expected.png");
@@ -8794,11 +8794,12 @@ mod tests {
             .join(format!("snip-core-save-close-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // An editor whose save is held until the sender it comes with lets it go (or 5 s are
-        // up, so that waiting for it fails instead of hanging).
+        // A nonblocking close must leave the save held. A blocking
+        // close and Drop have to join it, which releases the worker.
         let saving = |file: &Path| {
             let e = plain_editor(Some(file.to_path_buf()), false);
             e.mark_modified_for_tests();
+            // Only a deadlock guard. No test depends on when it fires.
             let (release, held) = std::sync::mpsc::channel();
             let (open, gate) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -8807,11 +8808,16 @@ mod tests {
             });
             let mut s = e.state.borrow_mut();
             s.save_gate = Some(gate);
+            s.release_at_join = Some(release);
             assert!(s.save_over_file(Saving::Background));
             s.fg_hooks.show_window = |_, how| SHOWN.with_borrow_mut(|l| l.push(how));
             s.fg_hooks.full_screen_app = || None;
             drop(s);
-            (e, release)
+            e
+        };
+        let release = |e: &Editor| {
+            let held = e.state.borrow_mut().release_at_join.take().unwrap();
+            held.send(()).unwrap();
         };
         let close = |e: &Editor| {
             // As a shown window for the calls that hide it; the window itself stays hidden.
@@ -8831,7 +8837,7 @@ mod tests {
         let shown = || SHOWN.with_borrow_mut(std::mem::take);
 
         let closed = dir.join("closed.png");
-        let (e, release) = saving(&closed);
+        let e = saving(&closed);
         close(&e);
         assert!(!closed.exists(), "nothing waited for the file");
         assert_eq!(shown(), [SW_HIDE]);
@@ -8842,15 +8848,16 @@ mod tests {
         send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
         send(&e, WM_TIMER, CLOSING_TIMER, Point { x: 0, y: 0 });
         assert!(e.is_open(), "still being written");
-        release.send(()).unwrap();
+        assert!(e.state.borrow().release_at_join.is_some());
+        release(&e);
         answered(&e);
         assert!(!e.is_open() && closed.exists());
         assert_eq!(shown(), []);
 
         // A file where the folder should be: the save fails.
-        let (e, release) = saving(&closed.join("never.png"));
+        let e = saving(&closed.join("never.png"));
         close(&e);
-        release.send(()).unwrap();
+        release(&e);
         answered(&e);
         assert_eq!(shown(), [SW_HIDE, SW_SHOW], "back");
         assert!(e.is_open() && !e.asking() && e.is_modified());
@@ -8861,9 +8868,9 @@ mod tests {
         drop(e);
 
         // The save's thread is gone and never answered: the window asks again.
-        let (e, release) = saving(&dir.join("unanswered.png"));
+        let e = saving(&dir.join("unanswered.png"));
         close(&e);
-        release.send(()).unwrap();
+        release(&e);
         let running = e.state.borrow_mut().save_running.take();
         running.unwrap().join().unwrap();
         e.state.borrow().answers.saves.lock().unwrap().clear();
@@ -8877,31 +8884,24 @@ mod tests {
         drop(e);
 
         // Quitting asks each editor to close: this one waits for its file.
-        let later = |release: std::sync::mpsc::Sender<()>| {
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(100));
-                let _ = release.send(());
-            });
-        };
         let quit = dir.join("quit.png");
-        let (e, release) = saving(&quit);
+        let e = saving(&quit);
         close(&e);
-        later(release);
         assert!(e.ask_close() && quit.exists());
+        assert!(e.state.borrow().release_at_join.is_none());
         // Changed after the save took it: asked about once the file is written.
-        let (e, release) = saving(&quit);
+        let e = saving(&quit);
         e.mark_modified_for_tests();
-        later(release);
         close(&e);
         assert!(e.is_open() && e.asking());
+        assert!(e.state.borrow().release_at_join.is_none());
         drop(e);
         for hidden in [false, true] {
             let dropped = dir.join(format!("dropped-{hidden}.png"));
-            let (e, release) = saving(&dropped);
+            let e = saving(&dropped);
             if hidden {
                 close(&e);
             }
-            later(release);
             drop(e);
             assert!(dropped.exists(), "written before Core ends");
         }
