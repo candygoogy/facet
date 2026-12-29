@@ -8991,6 +8991,7 @@ impl App {
             Ok(true) => info!(pin = id.0, "pin: dropped"),
             Ok(false) => {
                 let _ = std::fs::remove_file(&path);
+                info!(pin = id.0, "pin: drag finished");
             }
             Err(e) => {
                 warn!("pin: cannot drag it out: {e}");
