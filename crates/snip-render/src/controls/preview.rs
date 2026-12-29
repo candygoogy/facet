@@ -578,6 +578,77 @@ fn thumb_avg_channel(sum: u64, count: u64, recip: Option<(u64, u64)>) -> u8 {
     u8::try_from(q).unwrap_or(u8::MAX)
 }
 
+/// Two consecutive output boxes take at most four source pixels per row.
+/// Precompute the row offsets once. A one-column box uses its pixel twice.
+#[cfg(target_arch = "x86_64")]
+struct BoxPair {
+    offset: usize,
+    shuffle: [u8; 16],
+}
+
+#[cfg(target_arch = "x86_64")]
+impl BoxPair {
+    fn plan(spans: &[(usize, usize)], width: usize) -> Vec<Self> {
+        spans
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| {
+                // Shift the last load left when fewer than four pixels remain.
+                let first = pair[0].0.min(width - 4);
+                let mut shuffle = [0; 16];
+                for (channels, &(x, end)) in shuffle.as_chunks_mut::<8>().0.iter_mut().zip(pair) {
+                    for (c, samples) in channels.as_chunks_mut::<2>().0.iter_mut().enumerate() {
+                        samples[0] = ((x - first) * 4 + c) as u8;
+                        samples[1] = ((end - 1 - first) * 4 + c) as u8;
+                    }
+                }
+                Self {
+                    offset: first * 4,
+                    shuffle,
+                }
+            })
+            .collect()
+    }
+
+    /// The caller checks for SSSE3. Each pair takes exactly 16 bytes from
+    /// either source row and produces eight sums in separate 16-bit lanes.
+    #[target_feature(enable = "ssse3")]
+    unsafe fn draw(pairs: &[Self], top: &[u8], bottom: &[u8], out: &mut [u8]) -> usize {
+        use std::arch::x86_64::{
+            _mm_add_epi16, _mm_loadu_si128, _mm_maddubs_epi16, _mm_packus_epi16, _mm_set1_epi8,
+            _mm_set1_epi16, _mm_shuffle_epi8, _mm_srli_epi16, _mm_storeu_si128,
+        };
+        let ones = _mm_set1_epi8(1);
+        let bias = _mm_set1_epi16(2);
+        let sum = |pair: &Self| {
+            let at = pair.offset;
+            let a = &top[at..at + 16];
+            let b = &bottom[at..at + 16];
+            // SAFETY: all three loads have 16 readable bytes and need no alignment.
+            let (a, b, shuffle) = unsafe {
+                (
+                    _mm_loadu_si128(a.as_ptr().cast()),
+                    _mm_loadu_si128(b.as_ptr().cast()),
+                    _mm_loadu_si128(pair.shuffle.as_ptr().cast()),
+                )
+            };
+            // Adjacent shuffled bytes are two samples of the same channel.
+            // Their sum cannot saturate an i16. Average all four samples once.
+            let t = _mm_maddubs_epi16(_mm_shuffle_epi8(a, shuffle), ones);
+            let u = _mm_maddubs_epi16(_mm_shuffle_epi8(b, shuffle), ones);
+            _mm_srli_epi16::<2>(_mm_add_epi16(_mm_add_epi16(t, u), bias))
+        };
+        let quads = pairs.as_chunks::<2>().0;
+        for ([a, b], dst) in quads.iter().zip(out.as_chunks_mut::<16>().0) {
+            let pixels = _mm_packus_epi16(sum(a), sum(b));
+            // SAFETY: dst is one whole 16-byte output chunk.
+            unsafe { _mm_storeu_si128(dst.as_mut_ptr().cast(), pixels) };
+        }
+        quads.len() * 4
+    }
+}
+
 /// Every box covers one or two source pixels across and one or two down. Sampling
 /// both ends twice for a one-pixel span keeps the usual round-to-nearest average.
 fn small_boxes(spans: &[(usize, usize)], top: &[u8], bottom: &[u8], out: &mut [u8]) {
@@ -652,6 +723,17 @@ fn thumbnail_of(src: &Bitmap, part: Rect, max: Size) -> Bitmap {
     // Tall pins often need only a slight reduction. When no span exceeds two
     // pixels, skip the column buffers and division for each output pixel.
     let small = sw <= 2 * dw && sh <= 2 * dh && src.bgra.len() / stride >= py0 + sh as usize;
+    #[cfg(target_arch = "x86_64")]
+    let pairs = if small
+        && dw >= 4
+        && dh >= 16
+        && sw * sh >= THUMB_SPLIT_MIN_PIXELS
+        && std::arch::is_x86_feature_detected!("ssse3")
+    {
+        BoxPair::plan(&x_spans, sw as usize)
+    } else {
+        Vec::new()
+    };
     let render_band = |band: &mut [u8], first_y: usize| {
         if small {
             let row = |y: usize| {
@@ -660,7 +742,16 @@ fn thumbnail_of(src: &Bitmap, part: Rect, max: Size) -> Bitmap {
             };
             for (dy, dest) in band.chunks_exact_mut(out_stride).enumerate() {
                 let (y0, y1) = span((first_y + dy) as u64, dh, sh);
-                small_boxes(&x_spans, row(y0), row(y1 - 1), dest);
+                let top = row(y0);
+                let bottom = row(y1 - 1);
+                #[cfg(target_arch = "x86_64")]
+                if !pairs.is_empty() {
+                    // SAFETY: a plan is built only when SSSE3 is available.
+                    let n = unsafe { BoxPair::draw(&pairs, top, bottom, dest) };
+                    small_boxes(&x_spans[n..], top, bottom, &mut dest[4 * n..]);
+                    continue;
+                }
+                small_boxes(&x_spans, top, bottom, dest);
             }
             return;
         }
@@ -2215,6 +2306,23 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn large_near_size_crops_match_the_reference_at_the_right_edge() {
+        let mut src = noise(Size { w: 747, h: 721 });
+        let part = rect(5, 3, 746, 718);
+        // Long runs of ties, alpha included. Keep a sentinel outside the crop.
+        src.bgra[747 * 6 * 4..747 * 9 * 4].fill(254);
+        src.bgra[747 * 9 * 4..747 * 11 * 4].fill(255);
+        for w in 736..=739 {
+            let max = Size { w, h: 715 };
+            assert_eq!(
+                thumbnail_of(&src, part, max),
+                reference_thumbnail(&src, part, max),
+                "{w}"
+            );
         }
     }
 
