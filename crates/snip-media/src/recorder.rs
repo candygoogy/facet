@@ -1754,6 +1754,20 @@ fn ms_of(t: Instant) -> f64 {
 
 type FrameReady = (Size, EncoderKind, FramePhases, Interrupter);
 
+/// The helper checked this name before starting the prepare worker. While it
+/// waited for the device and opened the capture, Core may have released the
+/// reservation and another file may have taken its place. Refuse it before
+/// the writer can truncate it or a failed start can remove it.
+fn check_recording_name(path: &Path) -> Result<(), MediaError> {
+    if snip_ipc::clip_name_is_free(path) {
+        Ok(())
+    } else {
+        Err(MediaError::Disk(
+            "the recording's file exists already".into(),
+        ))
+    }
+}
+
 fn frame_thread(
     device: ID3D11Device,
     job: RecordJob,
@@ -1778,6 +1792,7 @@ fn frame_thread(
         let mut source = Source::open_paced(&job.target, job.pointer, Some(job.fps), &g)?;
         phases.source_ms = ms_of(t);
         let size = source.video_size();
+        check_recording_name(&job.out_path)?;
         let done = AtomicBool::new(false);
         let (made, primed) = std::thread::scope(|s| {
             let shared = SharedDevice(&g);
@@ -3457,6 +3472,20 @@ mod tests {
             panic!("must keep a file still being written: {ended:?}");
         };
         assert_eq!(done.reason, StopReason::DiskFull);
+    }
+
+    #[test]
+    fn a_name_taken_while_capture_opens_is_no_longer_a_recording_target() {
+        let path = clip_dir().join(format!("unit-late-file-{}.mp4", std::process::id()));
+        check_recording_name(&path).unwrap();
+        std::fs::File::create_new(&path).unwrap();
+        check_recording_name(&path).unwrap();
+        std::fs::write(&path, b"another file").unwrap();
+        let checked = check_recording_name(&path);
+        let kept = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        assert!(matches!(checked, Err(MediaError::Disk(_))));
+        assert_eq!(kept, b"another file");
     }
 
     #[test]
