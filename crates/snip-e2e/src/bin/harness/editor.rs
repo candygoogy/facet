@@ -325,9 +325,7 @@ fn check_tall_sentinels(bmp: &Bitmap, expected_size: Size) -> Result<(), String>
         let want = tall_pixel(x, y);
         let got = bmp.pixel(x, y);
         if got != Some(want) {
-            return Err(format!(
-                "tall sentinel ({x},{y}) got {got:?}, want {want:?}"
-            ));
+            return Err(format!("tall sentinel mismatch at ({x},{y})"));
         }
     }
     Ok(())
@@ -347,11 +345,7 @@ pub(super) fn check_bitmaps_equal(label: &str, a: &Bitmap, b: &Bitmap) -> Result
     for y in 0..a.size.h {
         for x in 0..a.size.w {
             if a.pixel(x, y) != b.pixel(x, y) {
-                return Err(format!(
-                    "{label}: first pixel mismatch at ({x},{y}): {:?} vs {:?}",
-                    a.pixel(x, y),
-                    b.pixel(x, y)
-                ));
+                return Err(format!("{label}: first pixel mismatch at ({x},{y})"));
             }
         }
     }
@@ -1118,5 +1112,6 @@ mod tests {
         a.bgra[6 * 4] ^= 1;
         let err = check_bitmaps_equal("diff", &a, &b).unwrap_err();
         assert!(err.contains("(2,1)"), "{err}");
+        assert_eq!(err, "diff: first pixel mismatch at (2,1)");
     }
 }

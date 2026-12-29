@@ -1007,7 +1007,13 @@ impl Home {
             return Some(Bar::Setup);
         }
         if self.paused == Some(true) {
-            return Some(Bar::Paused);
+            // The one install notice also says the shortcuts are paused.
+            // Dismiss brings back Resume without changing the shortcut state.
+            return Some(if self.installed {
+                Bar::Updated
+            } else {
+                Bar::Paused
+            });
         }
         if let Some((problem, _)) = &self.not_saved {
             return Some(Bar::NotSaved(*problem));
@@ -2208,9 +2214,12 @@ impl Home {
                 let resume = PushButton::new("resume")
                     .label(RESUME)
                     .kind(ButtonKind::Standard)
-                    .on_click(
-                        cx.listener(|home, _, window, cx| home.set_paused(false, window, cx)),
-                    );
+                    .on_click(cx.listener(|home, e: &ClickEvent, window, cx| {
+                        // A double click on Dismiss must not resume shortcuts.
+                        if e.click_count() <= 1 {
+                            home.set_paused(false, window, cx);
+                        }
+                    }));
                 // The bar that fades away takes no input: it lies over the one that comes.
                 let resume = if showing {
                     resume
@@ -2292,8 +2301,16 @@ impl Home {
                 let dismiss = self.bar_button(0, "Dismiss", showing, cx, |home, _, cx| {
                     home.change(|home| home.installed = false, cx);
                 });
-                told(showing, false, UPDATE_SELECTOR, text, "")
-                    .child(InfoBar::new(Severity::Info, text).action(dismiss))
+                if self.paused == Some(true) {
+                    told(showing, false, UPDATE_SELECTOR, PAUSED_TITLE, text).child(
+                        InfoBar::new(Severity::Caution, text)
+                            .title(PAUSED_TITLE)
+                            .action(dismiss),
+                    )
+                } else {
+                    told(showing, false, UPDATE_SELECTOR, text, "")
+                        .child(InfoBar::new(Severity::Info, text).action(dismiss))
+                }
             }
             Bar::Update(now) => self.update_view(&now, showing, cx),
         }
@@ -2969,19 +2986,30 @@ mod tests {
     fn updated_home_announces_once_on_the_first_status_and_can_be_dismissed(
         cx: &mut gpui::TestAppContext,
     ) {
-        use super::{BAR_FIRST_SELECTOR, Bar, Home, SettingsStore, UPDATE_SELECTOR};
+        check_update_notice(cx, false);
+    }
+
+    #[gpui::test]
+    fn paused_shortcuts_do_not_hide_the_new_version(cx: &mut gpui::TestAppContext) {
+        check_update_notice(cx, true);
+    }
+
+    fn check_update_notice(cx: &mut gpui::TestAppContext, paused: bool) {
+        use super::{
+            BAR_FIRST_SELECTOR, Bar, Home, RESUME_SELECTOR, SettingsStore, UPDATE_SELECTOR,
+        };
         use crate::client::{CoreLink, Tell};
         use snip_ipc::{Always, IpcError, Reply, Request};
         use std::sync::Arc;
 
-        struct Ready;
+        struct Ready(bool);
         impl Tell for Ready {
             fn tell(&self, _: Request) {}
         }
         impl CoreLink for Ready {
             fn send(&self, _: Request) -> Result<Reply, IpcError> {
                 Ok(Reply::Status {
-                    paused: false,
+                    paused: self.0,
                     first_run_done: true,
                     recording: false,
                     hook_alive: true,
@@ -2999,11 +3027,11 @@ mod tests {
         cx.update(crate::init_keyboard);
         let mut settings = snip_settings::Settings::default();
         settings.general.online = snip_settings::Online::Off;
-        let mut store = SettingsStore::open(None, Box::new(Ready));
+        let mut store = SettingsStore::open(None, Box::new(Ready(paused)));
         store.settle(Some(settings), &[]);
         let (home, cx) = cx.add_window_view(move |window, cx| {
-            let mut view =
-                Home::new(Arc::new(Ready), store, |_, _| {}, window, cx).clipboard_with(|| false);
+            let mut view = Home::new(Arc::new(Ready(paused)), store, |_, _| {}, window, cx)
+                .clipboard_with(|| false);
             assert!(!view.installed);
             view.announce_update(cx);
             view
@@ -3022,14 +3050,45 @@ mod tests {
             window.draw(cx).clear(cx);
         });
         assert!(cx.debug_bounds(UPDATE_SELECTOR).is_some());
-        let button = cx.debug_bounds(BAR_FIRST_SELECTOR).expect("Dismiss");
-        cx.simulate_click(button.center(), gpui::Modifiers::default());
+        let position = cx
+            .debug_bounds(BAR_FIRST_SELECTOR)
+            .expect("Dismiss")
+            .center();
+        cx.simulate_click(position, gpui::Modifiers::default());
+        cx.executor()
+            .advance_clock(crate::widgets::motion::HOVER_FADE);
         cx.run_until_parked();
         home.update(cx, |home, cx| {
             home.show_update(cx);
             assert!(!home.installed);
-            assert_eq!(home.current_bar(), None);
+            assert_eq!(home.paused, Some(paused));
+            assert_eq!(home.current_bar(), paused.then_some(Bar::Paused));
         });
+        cx.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+        });
+        assert!(cx.debug_bounds(UPDATE_SELECTOR).is_none());
+        let resume = cx.debug_bounds(RESUME_SELECTOR);
+        assert_eq!(resume.is_some(), paused);
+        if let Some(resume) = resume {
+            // The second click of a double click lands where Dismiss was.
+            assert!(resume.contains(&position));
+            let button = gpui::MouseButton::Left;
+            cx.simulate_event(gpui::MouseDownEvent {
+                position,
+                button,
+                click_count: 2,
+                ..Default::default()
+            });
+            cx.simulate_event(gpui::MouseUpEvent {
+                position,
+                button,
+                click_count: 2,
+                ..Default::default()
+            });
+            cx.update(|_, cx| assert_eq!(super::Pauses::current(cx).generation, 0));
+        }
     }
 
     /// "Starting…" belongs to New: a capture begun from a row of New's options leaves
