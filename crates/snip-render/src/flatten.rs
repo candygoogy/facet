@@ -700,6 +700,50 @@ pub fn painted_rows(
     doc: &Document,
     bounds: Rect,
 ) -> Option<Vec<(Rect, Bitmap)>> {
+    let marked = row_areas(r, base, image, doc, bounds)?;
+    let mut rows = Vec::new();
+    let mut surface = None;
+    for (part, area) in marked {
+        let (strip, mut read) = start_strip(r, image, doc, bounds, part, area, &mut surface)?;
+        rows.push((strip, read.wait().ok()??));
+    }
+    Some(rows)
+}
+
+/// Starts reading the marked rows of a large pin when a single band
+/// covers the changes. The worker fits those rows and the original crop.
+/// Use a normal flattening when there is no such band or a read fails.
+pub fn start_painted_strip(
+    r: &Renderer,
+    base: &Bitmap,
+    image: &Image,
+    doc: &Document,
+    bounds: Rect,
+) -> Option<(Rect, Flattening)> {
+    let mut marked = row_areas(r, base, image, doc, bounds)?;
+    let (part, area) = marked.next()?;
+    if marked.next().is_some() {
+        return None;
+    }
+    let (strip, read) = start_strip(r, image, doc, bounds, part, area, &mut None)?;
+    Some((
+        strip,
+        Flattening {
+            ready: None,
+            reading: Some(read),
+            bands: None,
+            out: Region::Rect(strip),
+        },
+    ))
+}
+
+fn row_areas(
+    r: &Renderer,
+    base: &Bitmap,
+    image: &Image,
+    doc: &Document,
+    bounds: Rect,
+) -> Option<impl Iterator<Item = (Rect, Rect)>> {
     let size = bounds.size();
     if bounds.top < 0
         || bounds.bottom as u32 > base.size.h
@@ -725,56 +769,65 @@ pub fn painted_rows(
     if areas.iter().map(Rect::height).sum::<u32>() > size.h / 4 {
         return None;
     }
-    let mut surface = None;
-    let mut rows = Vec::new();
-    for (part, area) in parts.into_iter().zip(areas) {
-        if area.is_empty() {
-            continue;
-        }
-        let target = match surface.as_mut() {
-            Some(t) => t,
-            None => surface.insert(r.offscreen(part.size()).ok()?),
+    Some(
+        parts
+            .into_iter()
+            .zip(areas)
+            .filter(|(_, area)| !area.is_empty()),
+    )
+}
+
+fn start_strip(
+    r: &Renderer,
+    image: &Image,
+    doc: &Document,
+    bounds: Rect,
+    part: Rect,
+    area: Rect,
+    surface: &mut Option<Target>,
+) -> Option<(Rect, ReadBack)> {
+    let target = match surface.as_mut() {
+        Some(t) => t,
+        None => surface.insert(r.offscreen(part.size()).ok()?),
+    };
+    // Changing the origin of the drawing to fit a smaller target can
+    // change a smoothed edge by a byte. Only reduce the read-back.
+    target.resize(part.size()).ok()?;
+    let strip = Rect {
+        top: area.top,
+        bottom: area.bottom,
+        ..part
+    };
+    // A blur may sample rows outside the area that changes.
+    let small =
+        if image.tiles.is_some() && !doc.objects().any(|(_, o)| matches!(o, Object::Blur(_))) {
+            image.for_strip(part, strip)
+        } else {
+            None
         };
-        // Changing the origin of the drawing to fit a smaller target can
-        // change a smoothed edge by a byte. Only reduce the read-back.
-        target.resize(part.size()).ok()?;
-        let strip = Rect {
-            top: area.top,
-            bottom: area.bottom,
-            ..part
-        };
-        // A blur may sample rows outside the area that changes.
-        let small =
-            if image.tiles.is_some() && !doc.objects().any(|(_, o)| matches!(o, Object::Blur(_))) {
-                image.for_strip(part, strip)
-            } else {
-                None
-            };
-        let (source, at) = match &small {
-            Some(part) => (
-                part,
-                Point {
-                    x: strip.left,
-                    y: strip.top,
-                },
-            ),
-            None => (image, origin),
-        };
-        paint_band(
-            target,
-            source.size(),
-            Some(source),
-            doc,
-            at,
+    let (source, at) = match &small {
+        Some(part) => (
             part,
-            banded.then_some(bounds),
-        )
-        .ok()?;
-        let local = strip.translate(-part.left, -part.top);
-        let mut read = target.start_read_rect(local, None).ok()?;
-        rows.push((strip, read.wait().ok()??));
-    }
-    Some(rows)
+            Point {
+                x: strip.left,
+                y: strip.top,
+            },
+        ),
+        None => (image, Point::default()),
+    };
+    paint_band(
+        target,
+        source.size(),
+        Some(source),
+        doc,
+        at,
+        part,
+        needs_bands(bounds.size()).then_some(bounds),
+    )
+    .ok()?;
+    let local = strip.translate(-part.left, -part.top);
+    let read = target.start_read_rect(local, None).ok()?;
+    Some((strip, read))
 }
 
 impl<D: std::borrow::Borrow<Document>> Bands<D> {
@@ -1229,6 +1282,46 @@ mod tests {
         assert_eq!(pixels, &expected);
         assert!(tiles.made() > 1);
         assert_eq!(painted_rows(&r, &base, &image, &doc, crop).unwrap(), rows);
+    }
+
+    #[test]
+    fn fitting_a_single_pin_strip_matches_drawing_the_complete_crop() {
+        let r = Renderer::new(crate::Backend::Software).unwrap();
+        let size = Size { w: 109, h: 21_511 };
+        let base = Arc::new(varied(size));
+        let crop = Rect {
+            left: 7,
+            top: 203,
+            right: 94,
+            bottom: 20_919,
+        };
+        let image = r.image_of(&base).unwrap();
+        let mut doc = Document::new(size);
+        let mark = |top| {
+            Object::Redaction(snip_draw::Redaction {
+                rect: RectF {
+                    left: 21.25,
+                    top,
+                    right: 61.5,
+                    bottom: top + 81.75,
+                },
+            })
+        };
+        doc.add(mark(650.25));
+        let (strip, mut read) = start_painted_strip(&r, &base, &image, &doc, crop).unwrap();
+        let rows = read.wait().unwrap().unwrap();
+        assert_eq!(rows.size, strip.size());
+        assert!(strip.height() < crop.height() / 4);
+        assert!(read.poll().unwrap().is_none());
+        let painted = bands_one_at_a_time(&r, size, Some(&image), &doc, crop, BANDS.0);
+        let max = Size {
+            w: 16_384,
+            h: 16_384,
+        };
+        let actual = crate::thumbnail_with_strip(&base, crop, Some((strip, &rows)), max);
+        assert!(actual == crate::thumbnail(&painted, max));
+        doc.add(mark(18_530.5));
+        assert!(start_painted_strip(&r, &base, &image, &doc, crop).is_none());
     }
 
     #[test]

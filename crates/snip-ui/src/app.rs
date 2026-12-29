@@ -62,6 +62,14 @@ enum Event {
     Colours,
 }
 
+/// A failed write can be retried in an open window. Once the last
+/// window has closed and its idle count has expired, there is no
+/// window for a retry and no later count to end the helper.
+enum Exit {
+    Requested,
+    Idle,
+}
+
 /// The open windows, by kind, the theme they show, and the program's idle state.
 struct State {
     windows: HashMap<Kind, Opened>,
@@ -85,7 +93,7 @@ struct State {
     /// Settings and Welcome write off the UI thread. A queued batch starts
     /// before the previous batch reports completion here.
     writes: usize,
-    quit_after_writes: bool,
+    quit_after_writes: Option<Exit>,
     /// Waiting for a newly opened main window's initial `core.status()` reply to decide
     /// whether to show Welcome (avoids issuing a duplicate `Request::Status` pipe call).
     check_welcome_on_status: bool,
@@ -373,7 +381,7 @@ fn install(
         idle: None,
         ending: false,
         writes: 0,
-        quit_after_writes: false,
+        quit_after_writes: None,
         check_welcome_on_status: false,
         colour_watch: None,
         colour_watch_alive: false,
@@ -461,7 +469,12 @@ fn count_down(after: Duration, cx: &mut App) {
 /// The idle count ran out: the program ends, unless a window opened meanwhile.
 fn end_if_idle(cx: &mut App) {
     if cx.windows().is_empty() {
-        quit(cx);
+        let state = cx.global_mut::<State>();
+        if state.writes != 0 {
+            state.quit_after_writes = Some(Exit::Idle);
+        } else {
+            quit(cx);
+        }
     }
 }
 
@@ -479,10 +492,10 @@ pub(crate) fn write_finished(saved: bool, cx: &mut App) {
     let state = cx.global_mut::<State>();
     state.writes -= 1;
     // Keep the error and the option to try again in the open window.
-    if !saved {
-        state.quit_after_writes = false;
+    if !saved && matches!(state.quit_after_writes, Some(Exit::Requested)) {
+        state.quit_after_writes = None;
     }
-    if state.writes == 0 && state.quit_after_writes {
+    if state.writes == 0 && state.quit_after_writes.is_some() {
         quit(cx);
     }
 }
@@ -494,7 +507,7 @@ pub(crate) fn write_finished(saved: bool, cx: &mut App) {
 pub(crate) fn quit(cx: &mut App) {
     let state = cx.global_mut::<State>();
     if state.writes != 0 {
-        state.quit_after_writes = true;
+        state.quit_after_writes.get_or_insert(Exit::Requested);
         return;
     }
     state.ending = true;
@@ -532,7 +545,7 @@ fn take_ask(ask: Ask, cx: &mut App) -> Option<Launch> {
 fn wake(cx: &mut App) -> Option<Task<gpui::Result<()>>> {
     let state = cx.global_mut::<State>();
     state.idle = None;
-    state.quit_after_writes = false;
+    state.quit_after_writes = None;
     // The GPU stays for the window; it goes once the last window has closed.
     state.cooling = None;
     if std::mem::replace(&mut state.windowed, true) {
@@ -1097,6 +1110,34 @@ mod tests {
             take_ask(parse_ask(&["uninstall".to_owned()]).unwrap(), cx);
         });
         assert!(state(cx).2);
+    }
+
+    #[gpui::test]
+    fn idle_expiry_waits_for_the_last_write_even_when_one_fails(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            install(
+                Theme::standard(false, [0; 3]),
+                test_core(),
+                STAY,
+                false,
+                false,
+                cx,
+            );
+            write_started(cx);
+            count_down(STAY, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(STAY);
+        cx.run_until_parked();
+        assert!(!state(cx).2, "one write is still running");
+        cx.update(|cx| {
+            // Settings starts the next batch before reporting the first.
+            write_started(cx);
+            write_finished(false, cx);
+            assert!(!cx.global::<State>().ending);
+            write_finished(true, cx);
+        });
+        assert!(state(cx).2, "no window remains for a retry");
     }
 
     #[gpui::test]
