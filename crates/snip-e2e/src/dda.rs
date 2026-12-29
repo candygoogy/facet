@@ -2,7 +2,7 @@
 //! the screen and when that frame was presented. Only single pixels of frames that show the
 //! test pattern (or an overlay over it) are read; nothing is kept.
 
-use snip_geometry::Size;
+use snip_geometry::{Bitmap, Rect, Size};
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
 use windows::Win32::Graphics::Direct3D11::{
@@ -193,6 +193,50 @@ impl Duplication {
         Ok((info.LastPresentTime != 0).then_some((info.LastPresentTime, pixel)))
     }
 
+    /// Captures the composited primary-monitor pixels inside `rect` (in screen coordinates;
+    /// primary monitor origin is `(0, 0)`). Opens a fresh Desktop Duplication session so the
+    /// first acquired frame with `LastPresentTime != 0` reflects the current desktop even
+    /// when nothing is animating.
+    pub fn capture_rect(rect: Rect) -> Result<Bitmap, String> {
+        if rect.is_empty() || rect.left < 0 || rect.top < 0 {
+            return Err(format!("capture_rect: invalid rect {rect:?}"));
+        }
+        let p = open_primary(D3D11_CREATE_DEVICE_FLAG(0))?;
+        let (mw, mh) = (p.size.0 as i32, p.size.1 as i32);
+        if rect.right > mw || rect.bottom > mh {
+            return Err(format!(
+                "capture_rect: {rect:?} lies outside primary monitor {mw}x{mh}"
+            ));
+        }
+        let size = rect.size();
+        let staging = create_staging_texture(&p.device, size)?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource: Option<IDXGIResource> = None;
+            // SAFETY: both out pointers are live locals.
+            match unsafe { p.dup.AcquireNextFrame(100, &mut info, &mut resource) } {
+                Ok(()) => {
+                    let result = if info.LastPresentTime != 0 {
+                        Some(read_region(&p.context, &staging, resource, rect))
+                    } else {
+                        None
+                    };
+                    // SAFETY: a frame was acquired above.
+                    let _ = unsafe { p.dup.ReleaseFrame() };
+                    if let Some(bitmap) = result {
+                        return bitmap;
+                    }
+                }
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {}
+                Err(e) => return Err(format!("capture_rect AcquireNextFrame: {e}")),
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err("capture_rect: timed out waiting for desktop image".to_owned());
+            }
+        }
+    }
+
     fn read(&self, resource: Option<IDXGIResource>, x: u32, y: u32) -> Result<[u8; 4], String> {
         let texture: ID3D11Texture2D = resource
             .ok_or("no desktop picture")?
@@ -249,4 +293,77 @@ fn find_primary(
         }
     }
     Err("no output at 0,0".to_owned())
+}
+
+fn read_region(
+    context: &ID3D11DeviceContext,
+    staging: &ID3D11Texture2D,
+    resource: Option<IDXGIResource>,
+    rect: Rect,
+) -> Result<Bitmap, String> {
+    let texture: ID3D11Texture2D = resource
+        .ok_or("no desktop picture")?
+        .cast()
+        .map_err(err("desktop picture"))?;
+    let area = D3D11_BOX {
+        left: rect.left as u32,
+        top: rect.top as u32,
+        front: 0,
+        right: rect.right as u32,
+        bottom: rect.bottom as u32,
+        back: 1,
+    };
+    let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+    let size = rect.size();
+    // SAFETY: both textures belong to this device; `area` was bounds-checked against the
+    // primary monitor; `mapped` is read only while mapped.
+    unsafe {
+        context.CopySubresourceRegion(staging, 0, 0, 0, 0, &texture, 0, Some(&area));
+        context
+            .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(err("Map"))?;
+        let pitch = mapped.RowPitch as usize;
+        let row_bytes = size.w as usize * 4;
+        if pitch < row_bytes {
+            context.Unmap(staging, 0);
+            return Err(format!("mapped pitch {pitch} < row bytes {row_bytes}"));
+        }
+        let total = pitch
+            .checked_mul(size.h as usize)
+            .ok_or_else(|| "mapped buffer overflow".to_owned())?;
+        let src = std::slice::from_raw_parts(mapped.pData.cast::<u8>(), total);
+        let bgra = copy_pitched_rows(src, size, pitch);
+        context.Unmap(staging, 0);
+        Ok(Bitmap { size, bgra })
+    }
+}
+
+/// Copies `size.w * 4` bytes per row out of a pitched D3D11 staging buffer into a tight BGRA
+/// `Vec<u8>`.
+pub fn copy_pitched_rows(src: &[u8], size: Size, pitch: usize) -> Vec<u8> {
+    let row_bytes = size.w as usize * 4;
+    let mut out = Vec::with_capacity(row_bytes * size.h as usize);
+    for y in 0..size.h as usize {
+        let start = y * pitch;
+        out.extend_from_slice(&src[start..start + row_bytes]);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pitched_rows_strip_padding_bytes() {
+        // 2x2 BGRA with 16-byte pitch (8 bytes of row data + 8 bytes of padding per row).
+        let mut src = vec![0xAAu8; 32];
+        src[0..8].copy_from_slice(&[1, 2, 3, 255, 4, 5, 6, 255]);
+        src[16..24].copy_from_slice(&[7, 8, 9, 255, 10, 11, 12, 255]);
+        let tight = copy_pitched_rows(&src, Size { w: 2, h: 2 }, 16);
+        assert_eq!(
+            tight,
+            [1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255]
+        );
+    }
 }

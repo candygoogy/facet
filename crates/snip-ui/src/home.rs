@@ -52,6 +52,7 @@ use crate::open_picture::{
 };
 use crate::theme::{RADIUS_CONTROL, TypeRamp as _, palette};
 use crate::updates::{self, DOWNLOAD, Now, Updates};
+use crate::widgets::a11y::A11yExt as _;
 use crate::widgets::controls::{
     ACCENT_HOVER, ACCENT_PRESS, ButtonKind, PushButton, TextLink, accent_surface, accent_veil,
     focus_ring, shows_focus, swap_strengths,
@@ -387,7 +388,7 @@ impl Bar {
     /// How many buttons take the focus through [`Home::bar_focus`].
     fn buttons(&self) -> usize {
         match self {
-            Bar::NotRunning | Bar::Setup | Bar::Paused => 0,
+            Bar::NotRunning | Bar::Setup | Bar::Paused => 1,
             Bar::OpenProblem(p) => usize::from(p.has_open_another()),
             Bar::NotSaved(_) | Bar::Updated => 1,
             Bar::Online => 2,
@@ -396,6 +397,34 @@ impl Bar {
                 Now::Installing { .. } => 0,
                 _ => 1,
             },
+        }
+    }
+}
+
+/// Home and Settings both tell the update helper what they wrote.
+/// Keep replies in order too, so no late reply can undo Off, restore
+/// a dismissed update or bring back a question already answered.
+pub(crate) struct OnlineWrite(async_channel::Receiver<()>);
+
+impl gpui::Global for OnlineWrite {}
+
+impl OnlineWrite {
+    pub(crate) fn pending(cx: &App) -> Option<async_channel::Receiver<()>> {
+        let pending = &cx.try_global::<Self>()?.0;
+        (!pending.is_closed()).then(|| pending.clone())
+    }
+
+    /// Join the queue before the worker starts. Keep the sender through
+    /// the reply, then drop it to wake later writes and waiting windows.
+    pub(crate) fn begin(cx: &mut App) -> impl Future<Output = async_channel::Sender<()>> + use<> {
+        let earlier = Self::pending(cx);
+        let (done, pending) = async_channel::bounded(1);
+        cx.set_global(Self(pending));
+        async move {
+            if let Some(earlier) = earlier {
+                let _ = earlier.recv().await;
+            }
+            done
         }
     }
 }
@@ -413,6 +442,9 @@ impl Choice {
     fn apply(&self, s: &mut Settings) {
         let general = &mut s.general;
         match self {
+            // Home only answers an open question. Keep an explicit
+            // choice made in the file while the answer was waiting.
+            Choice::Online(_) if general.online != Online::Ask => {}
             Choice::Online(true) => general.online = Online::On,
             Choice::Online(false) => general.online = Online::Off,
             Choice::NotNow(version) => general.update_not_now = version.to_string(),
@@ -448,6 +480,7 @@ pub struct Home {
     installed: bool,
     /// The question waits to be asked, or shows: until it is answered.
     question: bool,
+    waiting_for_answer: bool,
     /// Choices on their way to the settings file, one write at a time.
     choices: Vec<Choice>,
     saving: bool,
@@ -601,6 +634,7 @@ impl Home {
             update: None,
             installed: false,
             question: false,
+            waiting_for_answer: false,
             choices: Vec::new(),
             saving: false,
             not_saved: None,
@@ -645,7 +679,7 @@ impl Home {
             _updates: watch_updates,
         };
         home.show_settings(cx);
-        home.read_question();
+        home.question = home.should_ask(cx);
         home.follow_updates(cx);
         // A job an earlier window started may be waiting, with nothing new to say.
         home.show_update(cx);
@@ -729,8 +763,23 @@ impl Home {
     }
 
     /// Whether the settings leave the question open.
-    fn read_question(&mut self) {
-        self.question = self.store.get().general.online == Online::Ask;
+    fn should_ask(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some(done) = OnlineWrite::pending(cx) {
+            if !self.waiting_for_answer {
+                self.waiting_for_answer = true;
+                cx.spawn(async move |home, cx| {
+                    let _ = done.recv().await;
+                    let _ = home.update(cx, |home, cx| {
+                        home.waiting_for_answer = false;
+                        home.refresh(cx);
+                    });
+                })
+                .detach();
+            }
+            return false;
+        }
+        self.store.get().general.online == Online::Ask
+            && !matches!(self.not_saved, Some((_, Choice::Online(_))))
     }
 
     /// Takes what the window shows from the settings.
@@ -773,7 +822,10 @@ impl Home {
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.store.reload() {
             self.show_settings(cx);
-            self.change(Home::read_question, cx);
+        }
+        let ask = self.should_ask(cx);
+        if ask != self.question {
+            self.change(|home| home.question = ask, cx);
         }
         self.follow_updates(cx);
         self.ask_status(cx);
@@ -841,8 +893,10 @@ impl Home {
         self.saving = true;
         // The write outlives the window: closing it right after a click keeps the answer.
         let home = cx.entity();
+        let order = OnlineWrite::begin(cx);
         crate::app::write_started(cx);
         cx.spawn(async move |_, cx| {
+            let written = order.await;
             let made = choice.clone();
             let result = cx
                 .background_executor()
@@ -853,6 +907,7 @@ impl Home {
                 .await;
             let saved = result.is_ok();
             home.update(cx, |home, cx| home.written(choice, result, cx));
+            drop(written);
             cx.update(|cx| crate::app::write_finished(saved, cx));
         })
         .detach();
@@ -867,7 +922,12 @@ impl Home {
         self.saving = false;
         match result {
             Ok((settings, wrote)) => {
-                self.store.settle(Some(settings), &[]);
+                // A refresh while the reply waited can already have
+                // read a later explicit answer. Resolve that conflict
+                // from the file before handing the switch to updates.
+                let current = self.store.saved().general.online;
+                let recheck = current != Online::Ask && current != settings.general.online;
+                self.store.settle((!recheck).then_some(settings), &[]);
                 if wrote {
                     self.store.tell_changed();
                 }
@@ -1631,6 +1691,7 @@ impl Home {
                     .cursor_pointer()
                     .role(Role::Button)
                     .aria_label(if busy { STARTING } else { NEW_NAME })
+                    .aria_keyshortcuts("Ctrl+N")
                     .debug_selector(|| NEW_SELECTOR.into())
                     .tooltip(tip(NEW_TIP))
                     .tooltip_show_delay(delay)
@@ -1994,8 +2055,10 @@ impl Home {
             )
             .child(headline_el)
             .child(keys_el)
-            .child(
+            .child({
+                let live_secs = (secs > 0 && words_now == StageWords::Rest).then_some(secs);
                 div()
+                    .id("home-countdown")
                     .mt(px(10.0))
                     .h(px(16.0))
                     .type_caption()
@@ -2003,10 +2066,15 @@ impl Home {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.accent_text)
                     .opacity(countdown)
+                    .when_some(live_secs, |this, s| {
+                        this.role(Role::Status)
+                            .aria_label(format!("New screenshot waits {s} seconds"))
+                    })
                     .when_some(shown_secs.filter(|_| countdown > 0.0), |this, secs| {
                         this.child(countdown_line(secs, step))
-                    }),
-            )
+                    })
+                    .a11y_live_if(live_secs.map(|_| gpui::accesskit::Live::Polite))
+            })
             .when_some(drop_layer, |this, layer| this.child(layer))
             .when_some(bar, |this, bar| {
                 this.child(
@@ -2110,28 +2178,32 @@ impl Home {
                     .disabled(starting)
                     .on_click(cx.listener(|home, _, _, cx| home.try_again(cx)));
                 let retry = if showing {
-                    retry.test_selector(TRY_AGAIN_SELECTOR)
+                    retry
+                        .focus(&self.bar_focus[0])
+                        .test_selector(TRY_AGAIN_SELECTOR)
                 } else {
                     retry.inert()
                 };
-                div()
-                    .when(showing, |this| {
-                        this.debug_selector(|| PROBLEM_SELECTOR.into())
-                    })
-                    .child(
-                        InfoBar::new(Severity::Critical, NOT_RUNNING)
-                            .title(NOT_RUNNING_TITLE)
-                            .action(retry),
-                    )
+                told(
+                    showing,
+                    true,
+                    PROBLEM_SELECTOR,
+                    NOT_RUNNING_TITLE,
+                    NOT_RUNNING,
+                )
+                .child(
+                    InfoBar::new(Severity::Critical, NOT_RUNNING)
+                        .title(NOT_RUNNING_TITLE)
+                        .action(retry),
+                )
             }
-            Bar::Setup => div()
-                .when(showing, |this| {
-                    this.debug_selector(|| SETUP_SELECTOR.into())
-                })
-                .child(setup_bar(
+            Bar::Setup => told(showing, false, SETUP_SELECTOR, SETUP_TITLE, SETUP_MESSAGE).child(
+                setup_bar_with_focus(
                     "finish-setup",
                     showing.then_some(FINISH_SETUP_SELECTOR),
-                )),
+                    showing.then_some(&self.bar_focus[0]),
+                ),
+            ),
             Bar::Paused => {
                 let resume = PushButton::new("resume")
                     .label(RESUME)
@@ -2141,23 +2213,29 @@ impl Home {
                     );
                 // The bar that fades away takes no input: it lies over the one that comes.
                 let resume = if showing {
-                    resume.test_selector(RESUME_SELECTOR)
+                    resume
+                        .focus(&self.bar_focus[0])
+                        .test_selector(RESUME_SELECTOR)
                 } else {
                     resume.inert()
                 };
-                div()
-                    .when(showing, |this| {
-                        this.debug_selector(|| PAUSED_SELECTOR.into())
-                    })
-                    .child(
-                        InfoBar::new(Severity::Caution, PAUSED_MESSAGE)
-                            .title(PAUSED_TITLE)
-                            .action(resume),
-                    )
+                told(
+                    showing,
+                    false,
+                    PAUSED_SELECTOR,
+                    PAUSED_TITLE,
+                    PAUSED_MESSAGE,
+                )
+                .child(
+                    InfoBar::new(Severity::Caution, PAUSED_MESSAGE)
+                        .title(PAUSED_TITLE)
+                        .action(resume),
+                )
             }
             Bar::OpenProblem(problem) => {
                 let title = problem.title();
                 let line = problem.message();
+                let assertive = problem.severity() == Severity::Critical;
                 let mut bar = InfoBar::new(problem.severity(), div().tnum().child(line.clone()))
                     .title(title.clone());
                 if problem.has_open_another() {
@@ -2169,21 +2247,24 @@ impl Home {
                         |home, window, cx| home.pick_picture(window, cx),
                     ));
                 }
-                told(showing, OPEN_PROBLEM_SELECTOR, &title, &line).child(bar)
+                told(showing, assertive, OPEN_PROBLEM_SELECTOR, &title, &line).child(bar)
             }
             Bar::NotSaved(problem) => {
                 let again = self.bar_button(0, TRY_AGAIN, showing, cx, |home, _, cx| {
                     home.save_again(cx);
                 });
-                div()
-                    .when(showing, |this| {
-                        this.debug_selector(|| NOT_SAVED_SELECTOR.into())
-                    })
-                    .child(
-                        InfoBar::new(Severity::Critical, problem.message)
-                            .title(problem.title)
-                            .action(again),
-                    )
+                told(
+                    showing,
+                    true,
+                    NOT_SAVED_SELECTOR,
+                    problem.title,
+                    problem.message,
+                )
+                .child(
+                    InfoBar::new(Severity::Critical, problem.message)
+                        .title(problem.title)
+                        .action(again),
+                )
             }
             Bar::Online => {
                 let yes = self.bar_button(0, ALLOW, showing, cx, |home, _, cx| {
@@ -2192,7 +2273,14 @@ impl Home {
                 let no = self.bar_button(1, NO_THANKS, showing, cx, |home, _, cx| {
                     home.answer(false, cx);
                 });
-                told(showing, ONLINE_SELECTOR, ONLINE_TITLE, ONLINE_MESSAGE).child(
+                told(
+                    showing,
+                    false,
+                    ONLINE_SELECTOR,
+                    ONLINE_TITLE,
+                    ONLINE_MESSAGE,
+                )
+                .child(
                     InfoBar::new(Severity::Info, ONLINE_MESSAGE)
                         .title(ONLINE_TITLE)
                         .action(yes)
@@ -2204,7 +2292,7 @@ impl Home {
                 let dismiss = self.bar_button(0, "Dismiss", showing, cx, |home, _, cx| {
                     home.change(|home| home.installed = false, cx);
                 });
-                told(showing, UPDATE_SELECTOR, text, "")
+                told(showing, false, UPDATE_SELECTOR, text, "")
                     .child(InfoBar::new(Severity::Info, text).action(dismiss))
             }
             Bar::Update(now) => self.update_view(&now, showing, cx),
@@ -2257,7 +2345,14 @@ impl Home {
                 home.not_now(cx);
             }));
         }
-        told(showing, UPDATE_SELECTOR, &title, &said).child(bar)
+        told(
+            showing,
+            severity == Severity::Critical,
+            UPDATE_SELECTOR,
+            &title,
+            &said,
+        )
+        .child(bar)
     }
 
     /// The first (0) or second (1) button of a bar whose buttons change with it.
@@ -2293,13 +2388,22 @@ impl Home {
 /// page; Home and Settings show the same. Its button is found by tests as `selector`, and
 /// takes no input without one (the bar fading away under another).
 pub(crate) fn setup_bar(id: &'static str, selector: Option<&'static str>) -> InfoBar {
+    setup_bar_with_focus(id, selector, None)
+}
+
+fn setup_bar_with_focus(
+    id: &'static str,
+    selector: Option<&'static str>,
+    focus: Option<&FocusHandle>,
+) -> InfoBar {
     let finish = PushButton::new(id)
         .label(FINISH_SETUP)
         .kind(ButtonKind::Standard)
         .on_click(|_, _, cx| crate::app::open_welcome(cx));
-    let finish = match selector {
-        Some(selector) => finish.test_selector(selector),
-        None => finish.inert(),
+    let finish = match (selector, focus) {
+        (Some(selector), Some(focus)) => finish.focus(focus).test_selector(selector),
+        (Some(selector), None) => finish.test_selector(selector),
+        (None, _) => finish.inert(),
     };
     InfoBar::new(Severity::Caution, SETUP_MESSAGE)
         .title(SETUP_TITLE)
@@ -2337,7 +2441,12 @@ fn headline_text(words: &StageWords) -> SharedString {
 
 fn stage_headline(step: &StageWordsStep, p: &crate::theme::Palette) -> AnyElement {
     let text = headline_text(&step.current);
+    let live = (step.current != StageWords::Rest).then_some(gpui::accesskit::Live::Polite);
     let base = div()
+        .id("home-headline")
+        .role(Role::Heading)
+        .aria_level(1)
+        .aria_label(text.clone())
         .relative()
         .mt(px(20.0))
         .h(px(28.0))
@@ -2349,7 +2458,7 @@ fn stage_headline(step: &StageWordsStep, p: &crate::theme::Palette) -> AnyElemen
         .text_color(p.text)
         .debug_selector(|| HEADLINE_SELECTOR.into());
     if step.turns == 0 {
-        return base.child(text).into_any_element();
+        return base.child(text).a11y_live_if(live).into_any_element();
     }
     let ease = crate::widgets::motion::decelerate_at;
     base.child(div().whitespace_nowrap().child(text).with_animation(
@@ -2374,6 +2483,7 @@ fn stage_headline(step: &StageWordsStep, p: &crate::theme::Palette) -> AnyElemen
                 ),
         )
     })
+    .a11y_live_if(live)
     .into_any_element()
 }
 
@@ -2674,20 +2784,32 @@ impl Render for Home {
     }
 }
 
-/// A bar that says `title` and `line` to screen readers as it comes, while it shows.
-fn told(showing: bool, selector: &'static str, title: &str, line: &str) -> gpui::Div {
+/// A bar that says `title` and `line` to screen readers as a live region while it shows.
+fn told(
+    showing: bool,
+    assertive: bool,
+    selector: &'static str,
+    title: &str,
+    line: &str,
+) -> gpui::Div {
     let words = format!("{title} {line}");
     let holder = div();
     if !showing {
         return holder;
     }
+    let (role, live) = if assertive {
+        (Role::Alert, gpui::accesskit::Live::Assertive)
+    } else {
+        (Role::Status, gpui::accesskit::Live::Polite)
+    };
     holder.debug_selector(|| selector.into()).child(
         div()
             .id(selector)
-            .role(Role::Status)
+            .role(role)
             .aria_label(words.trim_end().to_owned())
             .absolute()
-            .size_full(),
+            .size_full()
+            .a11y_live(live),
     )
 }
 
@@ -2814,6 +2936,34 @@ pub(crate) fn reach(core: &dyn CoreLink) -> Option<Reply> {
 #[cfg(test)]
 mod tests {
     use super::Via;
+
+    #[test]
+    fn home_keeps_the_action_in_the_tab_order_while_its_bar_shows() {
+        use super::Bar;
+        for bar in [Bar::NotRunning, Bar::Setup, Bar::Paused, Bar::Updated] {
+            assert_eq!(bar.buttons(), 1, "{bar:?}");
+        }
+        assert_eq!(Bar::Online.buttons(), 2);
+    }
+
+    #[test]
+    fn home_only_answers_when_the_file_still_says_ask() {
+        use super::{Choice, Online, Settings};
+        for online in [Online::Ask, Online::On, Online::Off] {
+            for yes in [false, true] {
+                let mut settings = Settings::default();
+                settings.general.online = online;
+                Choice::Online(yes).apply(&mut settings);
+                let answer = if yes { Online::On } else { Online::Off };
+                let expected = if online == Online::Ask {
+                    answer
+                } else {
+                    online
+                };
+                assert_eq!(settings.general.online, expected);
+            }
+        }
+    }
 
     #[gpui::test]
     fn updated_home_announces_once_on_the_first_status_and_can_be_dismissed(

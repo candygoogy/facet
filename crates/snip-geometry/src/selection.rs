@@ -1636,31 +1636,36 @@ mod tests {
     }
 
     #[test]
-    fn a_click_outside_the_selection_keeps_it() {
-        let mut s = with_selection();
-        let revision = s.revision();
-        assert_eq!(s.on_pointer(Pointer::Down(p(1000, 800))), Outcome::None);
-        assert_eq!(s.on_pointer(Pointer::Up(p(1000, 800))), Outcome::None);
-        assert_eq!(selected_rect(&s), Some(r(100, 100, 401, 301)));
-        assert_eq!(s.revision(), revision);
-        assert!(!s.follows_pointer());
-        // Still selected as before: its handles still resize it.
-        s.on_pointer(Pointer::Down(p(401, 200)));
-        s.on_pointer(Pointer::Up(p(451, 200)));
-        assert_eq!(selected_rect(&s), Some(r(100, 100, 451, 301)));
-    }
-
-    #[test]
-    fn a_tiny_drag_outside_the_selection_keeps_it() {
-        let mut s = with_selection();
-        let revision = s.revision();
-        s.on_pointer(Pointer::Down(p(1000, 800)));
-        assert_eq!(s.on_pointer(Pointer::Move(p(1002, 802))), Outcome::None);
-        // Far on one axis only: a thin drag counts no more than for a first selection.
-        assert_eq!(s.on_pointer(Pointer::Move(p(1300, 801))), Outcome::None);
-        assert_eq!(s.on_pointer(Pointer::Up(p(1300, 801))), Outcome::None);
-        assert_eq!(selected_rect(&s), Some(r(100, 100, 401, 301)));
-        assert_eq!(s.revision(), revision);
+    fn a_click_or_tiny_drag_outside_the_selection_keeps_it() {
+        let cases: [(&str, &[Point], Point); 2] = [
+            ("click", &[], p(1000, 800)),
+            // Under the minimum both ways, and far on one axis only (thin drag).
+            (
+                "tiny and thin drag",
+                &[p(1002, 802), p(1300, 801)],
+                p(1300, 801),
+            ),
+        ];
+        for (row, moves, up) in cases {
+            let mut s = with_selection();
+            let revision = s.revision();
+            assert_eq!(
+                s.on_pointer(Pointer::Down(p(1000, 800))),
+                Outcome::None,
+                "{row}"
+            );
+            for &m in moves {
+                assert_eq!(s.on_pointer(Pointer::Move(m)), Outcome::None, "{row} {m:?}");
+            }
+            assert_eq!(s.on_pointer(Pointer::Up(up)), Outcome::None, "{row}");
+            assert_eq!(selected_rect(&s), Some(r(100, 100, 401, 301)), "{row}");
+            assert_eq!(s.revision(), revision, "{row}");
+            assert!(!s.follows_pointer(), "{row}");
+            // Still selected as before: its handles still resize it.
+            s.on_pointer(Pointer::Down(p(401, 200)));
+            s.on_pointer(Pointer::Up(p(451, 200)));
+            assert_eq!(selected_rect(&s), Some(r(100, 100, 451, 301)), "{row}");
+        }
     }
 
     #[test]

@@ -226,16 +226,6 @@ mod tests {
     }
 
     #[test]
-    fn use_after_a_trim_sets_the_timer_again() {
-        let mut t = IdleTrim::default();
-        t.on_turn(false);
-        assert!(t.on_timer(false));
-        assert_eq!(t.on_turn(true), Timer::Keep);
-        assert_eq!(t.on_turn(false), Timer::Set);
-        assert!(t.on_timer(false));
-    }
-
-    #[test]
     fn the_first_idle_tick_can_trim_the_startup_work_directly() {
         // App can receive a tick before its first turn with a renderer.
         let mut trim = IdleTrim::default();

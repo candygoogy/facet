@@ -227,15 +227,16 @@ fn tile_edge_checks(across: bool) {
                 );
                 let b = draw_one(small, small_src);
                 let got = compare_tile_edge(&a, &b, across, smooth, zoom, from);
+                let dir = if across { "wide" } else { "tall" };
                 if shift == 0 {
                     assert!(
                         same(got),
-                        "{name} at {zoom} (smooth {smooth}): difference, pixel, rows off {got:?}"
+                        "{dir} {name} at {zoom} (smooth {smooth}): difference, pixel, rows off {got:?}"
                     );
                 } else {
                     assert!(
                         !same(got),
-                        "{name} at {zoom} (smooth {smooth}): shifted by {shift} passes, {got:?}"
+                        "{dir} {name} at {zoom} (smooth {smooth}): shifted by {shift} passes, {got:?}"
                     );
                 }
             }
@@ -244,13 +245,10 @@ fn tile_edge_checks(across: bool) {
 }
 
 #[test]
-fn a_tall_picture_draws_across_its_tile_edge_as_one_bitmap_does() {
-    tile_edge_checks(false);
-}
-
-#[test]
-fn a_wide_picture_draws_across_its_tile_edge_as_one_bitmap_does() {
-    tile_edge_checks(true);
+fn tiled_picture_draws_across_its_tile_edge_as_one_bitmap_does() {
+    for across in [false, true] {
+        tile_edge_checks(across);
+    }
 }
 
 #[test]

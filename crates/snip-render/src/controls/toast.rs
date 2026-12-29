@@ -49,6 +49,9 @@ pub const TOAST_TEXT_COLOUR: &str = "Colour copied";
 /// Tool).
 pub const TOAST_TEXT_WINDOW: &str = "Window copied to clipboard";
 
+/// What the toast says after copying a picture as a PNG file.
+pub const TOAST_TEXT_PNG_FILE: &str = "PNG file copied to clipboard";
+
 /// What the toast says when a picture was pinned to the screen ([`ToastKind::Pinned`]).
 pub const TOAST_TEXT_PINNED: &str = "Pinned to screen";
 

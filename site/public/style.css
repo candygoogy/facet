@@ -53,9 +53,9 @@ button {background:none;border:0;padding:0;cursor:pointer}
 button,.btn,.source {user-select:none;-webkit-user-select:none}
 svg {width:1.2em;height:1.2em;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round;fill:none;flex:none;vertical-align:middle}
 .symbols {position:absolute;width:0;height:0}
-:focus-visible {outline:3px solid var(--blue);outline-offset:5px}
-.skip {position:fixed;top:-99px;left:1rem;background:var(--bg);padding:10px;z-index:20}
-.skip:focus {top:8px}
+:focus-visible {outline:3px solid var(--blue);outline-offset:5px;scroll-margin-top:12px;scroll-margin-bottom:12px}
+.skip {position:fixed;top:-99px;left:1rem;background:var(--bg);padding:10px;border-radius:8px;z-index:20}
+.skip:focus {top:12px}
 .wrap {width:var(--content);margin-inline:auto}
 header {position:fixed;inset:0 0 auto;z-index:10}
 header::before {content:"";position:absolute;inset:0;z-index:-1;background:var(--glass);backdrop-filter:blur(24px) saturate(1.15);border-bottom:1px solid var(--line);opacity:0;transition:opacity .2s ease}
@@ -172,10 +172,11 @@ p {color:var(--sub);text-wrap:pretty;font-size:clamp(16px,1.3vw,21px)}
 .stage p {font-size:clamp(16px,1.21vw,22px);line-height:1.57;letter-spacing:-.008em;max-width:25em;width:97%;margin-top:clamp(20px,2.7svh,32px)}
 .links {gap:clamp(19px,1.9vw,34px);margin-top:clamp(24px,3.7svh,40px)}
 .primary {font-size:clamp(14px,1.06vw,19px);background:var(--ink);color:var(--bg);padding:.96em 1.52em}
-.source {gap:6px;font-size:clamp(14px,1.06vw,19px);font-weight:700}
+.source {gap:6px;font-size:clamp(14px,1.06vw,19px);font-weight:700;padding-block:3px;margin-block:-3px}
 .source svg,.note svg,.release svg,footer svg {width:1em;height:1em}
 .version,.note,.release {display:inline-block;font-size:13px;color:var(--sub);font-weight:600}
 .version {margin-top:14px;font-size:clamp(13px,.9vw,15px);font-weight:540}
+a.version {padding-block:3px;margin-top:11px;margin-bottom:-3px}
 .rail {position:absolute;bottom:clamp(16px,4svh,56px);inset-inline:0;justify-content:space-between;font-size:clamp(12px,1vw,16px);font-weight:650}
 .next {gap:11px;height:44px}
 .next .short {display:none}
@@ -233,7 +234,7 @@ html:not(.motion) .rail {display:none}
   .story {--rail-gap:max(6px,env(safe-area-inset-bottom),4svh - 24px);--rail-space:calc(var(--rail-gap) + 46px)}
   .stage .links {margin-top:20px;gap:18px}
   .stage .primary {font-size:clamp(14px,2.4vw,16px);padding:12px 16px}
-  .stage .source {font-size:clamp(14px,2.4vw,16px);min-height:44px}
+  .stage .source {font-size:clamp(14px,2.4vw,16px);min-height:44px;margin-block:0}
   /* The browser moves fixed controls with its bars, even when dvh is stale.
      Only the stage moving on or off screen offsets them from that edge. */
   .rail {
@@ -472,7 +473,7 @@ html:has(dialog[open]) {overflow:hidden}
 dialog .reel {inset:0 0 50px;width:min(94vw,1600px,calc((100dvh - 94px)*16/9));height:auto;aspect-ratio:16/9;margin:auto}
 dialog video {box-shadow:none;background:transparent}
 .intro p,#get p {margin-top:clamp(24px,2.1vw,40px);max-width:23em;font-size:clamp(17px,1.3vw,23px)}
-.intro a {display:inline-flex;margin-top:24px}
+.intro a {display:inline-flex;margin-top:21px}
 .benchmark {align-self:center;min-width:0}
 .settings,.settings label,.metric,.reading,.axis {display:flex;align-items:center}
 .settings,.axis {justify-content:space-between}
@@ -547,6 +548,7 @@ details a {text-decoration:underline;text-underline-offset:.2em;color:var(--ink)
 }
 @media (max-width:900px) {
   .version {margin-top:10px;font-size:12px}
+  a.version {margin-top:7px}
   .block,#features {--block-space:clamp(44px,9vw,68px);padding-block:var(--block-space)}
   .block h2,#features-title,#get h2 {font-size:clamp(29px,8vw,46px);line-height:1.12;letter-spacing:-.034em}
   .split,.showcase {grid-template-columns:1fr;gap:36px}
@@ -599,7 +601,7 @@ details a {text-decoration:underline;text-underline-offset:.2em;color:var(--ink)
   .axis span:nth-child(even) {display:none}
 
   #get .links {gap:16px}
-  #get .source {font-size:14px;min-height:44px}
+  #get .source {font-size:14px;min-height:44px;margin-block:0}
 }
 @media (max-width:440px) {
   #get .links {flex-direction:column;gap:4px}
@@ -610,7 +612,7 @@ footer .wrap {border-top:1px solid var(--line);padding-block:32px;gap:clamp(16px
 .resources {gap:clamp(22px,2.25vw,48px);margin-right:auto;color:var(--sub)}
 footer .brand {margin-right:1.3vw;font-size:22px}
 .resources svg {width:.86em;height:.86em;margin-left:.18em;vertical-align:-.03em}
-.back {border:1px solid var(--line);width:42px;height:42px}
+.back {border:1px solid var(--line)}
 .back svg {transform:rotate(180deg);width:18px}
 #speed .source svg {transform:rotate(-90deg);width:1.05em}
 #speed .intro h2 {max-width:9em}
@@ -620,7 +622,7 @@ footer .brand {margin-right:1.3vw;font-size:22px}
   height:100%;width:100%;object-fit:contain;mask-image:none;mix-blend-mode:normal
 }
 [data-theme=dark] .visual.still-map img {mask-image:none}
-.stage .version[href="#speed"] {font-size:clamp(14px,1vw,17px);color:var(--ink);font-weight:650;margin-top:22px}
+.stage .version[href="#speed"] {font-size:clamp(14px,1vw,17px);color:var(--ink);font-weight:650;margin-top:19px}
 #get {display:flex;align-items:center;min-height:min(760px,calc(100svh - var(--header) - 108px))}
 #speed .source,.method .source {gap:.6em}
 .method {max-width:850px;padding-block:calc(var(--header) + clamp(48px,6vw,120px)) clamp(80px,8vw,140px)}

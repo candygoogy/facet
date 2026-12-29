@@ -930,18 +930,28 @@ impl Scene {
 
     #[track_caller]
     fn marks(&self, before: &Frame, after: &Frame) -> Changed {
-        self.repaint(before, after, Layer::Marks)
+        self.repaint_labeled("", before, after, Layer::Marks)
+    }
+
+    #[track_caller]
+    fn marks_for(&self, row: &str, before: &Frame, after: &Frame) -> Changed {
+        self.repaint_labeled(row, before, after, Layer::Marks)
     }
 
     #[track_caller]
     fn underlay_only(&self, before: &Frame, after: &Frame) -> Changed {
         assert_eq!(self.marks(before, after), Changed::Parts(Vec::new()));
-        self.repaint(before, after, Layer::Underlay)
+        self.repaint_labeled("", before, after, Layer::Underlay)
+    }
+
+    #[track_caller]
+    fn repaint(&self, before: &Frame, after: &Frame, layer: Layer) -> Changed {
+        self.repaint_labeled("", before, after, layer)
     }
 
     /// Update just the changed parts and compare with a complete paint on a separate target.
     #[track_caller]
-    fn repaint(&self, before: &Frame, after: &Frame, layer: Layer) -> Changed {
+    fn repaint_labeled(&self, row: &str, before: &Frame, after: &Frame, layer: Layer) -> Changed {
         let backdrop = Backdrop::new(0.6);
         let before_m = before.motion();
         let after_m = after.motion();
@@ -980,7 +990,11 @@ impl Scene {
         let mut p = fresh.begin().unwrap();
         paint(&mut p, &self.image, &after);
         p.finish().unwrap();
-        same_pixels(&partial, &fresh.read_back().unwrap(), (layer, &changed));
+        same_pixels(
+            &partial,
+            &fresh.read_back().unwrap(),
+            (row, layer, &changed),
+        );
         changed
     }
 }
@@ -1039,19 +1053,31 @@ fn a_rectangle_being_dragged_repaints_only_around_its_edges() {
 }
 
 #[test]
-fn a_selected_rectangle_resized_by_its_corner() {
-    let start = selected_rectangle(at(200, 300), at(700, 650));
-    let before = start.clone();
-    let after = start.pointer(&[Pointer::Down(at(700, 650)), Pointer::Move(at(690, 640))]);
-    check(&before, &after);
-}
-
-#[test]
-fn a_selected_rectangle_moved_far() {
-    let start = selected_rectangle(at(100, 300), at(300, 450));
-    let before = start.clone();
-    let after = start.pointer(&[Pointer::Down(at(200, 400)), Pointer::Move(at(900, 500))]);
-    check(&before, &after);
+fn selected_rectangle_resized_or_moved_repaints_by_parts() {
+    let scene = Scene::new();
+    let cases = [
+        (
+            "resized by corner",
+            at(200, 300),
+            at(700, 650),
+            at(700, 650),
+            at(690, 640),
+        ),
+        (
+            "moved far",
+            at(100, 300),
+            at(300, 450),
+            at(200, 400),
+            at(900, 500),
+        ),
+    ];
+    for (row, a, b, down, to) in cases {
+        let before = selected_rectangle(a, b);
+        let after = before
+            .clone()
+            .pointer(&[Pointer::Down(down), Pointer::Move(to)]);
+        scene.marks_for(row, &before, &after);
+    }
 }
 
 /// Thin bands along the edges (including the 14-DIP outer cutout lift shadow), the label
@@ -1103,25 +1129,27 @@ fn a_large_selection_moved_in_steps_stays_exact() {
 }
 
 #[test]
-fn a_selection_dragged_under_the_bar_repaints_the_bar_right() {
-    // The capture bar sits at the top middle; the selection's hole shows through it.
-    let start = Frame::new(Mode::Rectangle, Vec::new());
-    let before = start
-        .clone()
-        .pointer(&[Pointer::Down(at(400, 0)), Pointer::Move(at(600, 30))]);
-    let after = start.pointer(&[Pointer::Down(at(400, 0)), Pointer::Move(at(660, 45))]);
-    check(&before, &after);
-}
-
-#[test]
-fn the_label_moves_inside_at_the_top_edge() {
-    let start = Frame::new(Mode::Rectangle, Vec::new());
-    let before = start
-        .clone()
-        .pointer(&[Pointer::Down(at(900, 200)), Pointer::Move(at(1100, 400))]);
-    // Dragged up to the monitor's top: the label goes inside the selection.
-    let after = start.pointer(&[Pointer::Down(at(900, 200)), Pointer::Move(at(1100, 2))]);
-    check(&before, &after);
+fn dragged_selection_near_bar_or_top_edge_repaints_by_parts() {
+    let scene = Scene::new();
+    let cases = [
+        // The capture bar sits at the top middle; the selection's hole shows through it.
+        ("under capture bar", at(400, 0), at(600, 30), at(660, 45)),
+        // Dragged up to the monitor's top: the label goes inside the selection.
+        (
+            "label moves inside at top edge",
+            at(900, 200),
+            at(1100, 400),
+            at(1100, 2),
+        ),
+    ];
+    for (row, down, mid, to) in cases {
+        let start = Frame::new(Mode::Rectangle, Vec::new());
+        let before = start
+            .clone()
+            .pointer(&[Pointer::Down(down), Pointer::Move(mid)]);
+        let after = start.pointer(&[Pointer::Down(down), Pointer::Move(to)]);
+        scene.marks_for(row, &before, &after);
+    }
 }
 
 #[test]

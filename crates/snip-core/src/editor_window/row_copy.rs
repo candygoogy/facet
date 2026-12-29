@@ -31,6 +31,11 @@ impl Building {
         if let Some(pending) = self.pending.upgrade() {
             return Some(Source::Pending(pending));
         }
+        // A copy can finish after this request found the saved rows
+        // but before it looked for a pending build.
+        if let Some(pixels) = self.ready() {
+            return Some(Source::Ready(pixels));
+        }
         let fill = Arc::clone(&rows).prepare_bitmap()?;
         let ready = Arc::new(OnceLock::new());
         let share = Arc::clone(&ready);
@@ -112,6 +117,7 @@ mod tests {
         let rows = Arc::new(EditedPicture::new(Arc::new(base), crop, vec![(band, mask)]).unwrap());
         let mut building = Building::default();
         let first = building.prepare(Arc::clone(&rows)).unwrap();
+        let late = Arc::clone(&rows);
         let second = building.prepare(rows).unwrap();
         assert!(building.ready().is_none());
 
@@ -133,7 +139,11 @@ mod tests {
         assert_eq!(a.pixel(0, 0), Some([255; 4]));
         assert_eq!(a.pixel(2, 1), Some([0, 0, 0, 255]));
         assert_eq!(a.pixel(0, 2), Some([255; 4]));
-        drop((a, b));
+        let Some(Source::Ready(c)) = building.prepare(late) else {
+            panic!("a request holding the same rows must reuse the finished picture");
+        };
+        assert!(Arc::ptr_eq(&a, &c));
+        drop((a, b, c));
         assert!(building.ready().is_none());
     }
 }

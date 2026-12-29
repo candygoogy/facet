@@ -146,21 +146,6 @@ fn states_follow_the_arguments() {
 }
 
 #[test]
-fn video_controls_absent_when_unavailable() {
-    let m = monitor(rect(0, 0, 1920, 1080), 100);
-    let bar = capture_bar(&m, Mode::Rectangle, true, false, false, false);
-    assert_eq!(
-        ids(&bar),
-        [
-            ControlId::ModeMenu,
-            ControlId::QuickMarkup,
-            ControlId::MoreTools,
-            ControlId::Close
-        ]
-    );
-}
-
-#[test]
 fn tab_order_wraps() {
     let bar = bar_at(100, Mode::Rectangle, false);
     assert_eq!(

@@ -265,6 +265,9 @@ const CHECK_TIMER: usize = 0x534E_434B;
 /// While the window is hidden until its save ends ([`State::closing`]): looks whether the
 /// save's thread ended without its answer coming.
 const CLOSING_TIMER: usize = 0x534E_434C;
+/// A target may still be unavailable just after the graphics device returns.
+const RECOVERY_TIMER: usize = 0x534E_4752;
+const RECOVERY_DELAY_MS: u32 = 500;
 /// The wheel's timer: no wheel message for [`WHEEL_SETTLE`], the picture is painted with
 /// its fine interpolation again.
 const WHEEL_TIMER: usize = 0x534E_5748;
@@ -602,8 +605,8 @@ struct Answers {
     /// Set by worker threads before posting `WM_EDITOR_WAKE`, avoiding two mutex locks on
     /// every Win32 message (1-8 kHz `WM_MOUSEMOVE` / `WM_SETCURSOR`) when idle.
     pending: AtomicBool,
-    /// `(by_hand, how it ended)` for each answer not yet read.
-    list: Mutex<Vec<(bool, CopyEnd)>>,
+    /// The ticket of a manual copy (None for automatic) and its result.
+    list: Mutex<Vec<(Option<ClipTicket>, CopyEnd)>>,
     /// The recognitions finished and not yet read ([`State::text_sink`]).
     texts: Mutex<Vec<Done>>,
     /// The saves done in the background and not yet read, oldest first, each with the
@@ -762,6 +765,8 @@ struct State {
     /// The renderer's [`Renderer::generation`] the swap chain and the picture were made
     /// at: another one means they are on a lost device ([`State::recover`]).
     built_on: u64,
+    /// When to retry a failed swap chain or picture, and on which generation it failed.
+    recover_after: Option<(Instant, u64)>,
     target: Option<Target>,
     image: Option<Image>,
     picture: Arc<Bitmap>,
@@ -854,6 +859,7 @@ struct State {
     /// How far the picture is zoomed, in the tooltip's look over the canvas's bottom
     /// ([`State::show_zoom_chip`]), while the zoom changes and [`ZOOM_CHIP_HOLD`] after.
     zoom_chip: Option<Tooltip>,
+    zoom_chip_until: Instant,
     /// What [`State::zoom_chip`] was made for: the percentage, the canvas and the scale. A
     /// zoom step that changes none of them (a slider drag between two percentages) leaves
     /// the chip and its hold alone.
@@ -921,6 +927,7 @@ struct State {
     /// A burst of wheel messages (zoom or scroll) goes on: the picture is drawn with
     /// linear interpolation until it settles ([`WHEEL_TIMER`]).
     wheeling: bool,
+    wheel_until: Instant,
     /// Some ink on the canvas is drawn as made for another zoom
     /// ([`snip_render::Target::limit_ink`]): frames follow until none is.
     ink_stands_in: bool,
@@ -933,6 +940,8 @@ struct State {
     auto_copy: bool,
     /// When the step the automatic copy shows was made: what was copied since stays.
     auto_ticket: ClipTicket,
+    /// Only this manual copy can still show its success message.
+    picture_notice: Option<(ClipTicket, &'static str)>,
     /// The automatic copy's picture on its way back from the graphics card, taken without
     /// waiting at a later message or [`COPY_TIMER`] ([`State::poll_copy`]).
     copy_back: Option<(u64, Flattening)>,
@@ -940,6 +949,7 @@ struct State {
     row_copies: row_copy::Copies,
     /// An automatic copy is held until [`AUTO_COPY_TIMER`] fires ([`State::auto_copy_soon`]).
     copy_due: bool,
+    copy_after: Instant,
     /// A pending automatic copy can share the pixels already flattened for Save,
     /// even if the device is lost before the hold ends.
     saved_copy: Option<(u64, Arc<Bitmap>)>,
@@ -994,6 +1004,9 @@ struct State {
     /// For tests: a background save waits for this before it encodes.
     #[cfg(test)]
     save_gate: Option<std::sync::mpsc::Receiver<()>>,
+    /// For tests: release a held save just as this editor starts waiting for it.
+    #[cfg(test)]
+    release_at_join: Option<std::sync::mpsc::Sender<()>>,
     /// For tests: what [`State::schedule`] last found changed (`None`: everything).
     #[cfg(test)]
     scheduled: Option<Vec<Rect>>,
@@ -1491,6 +1504,7 @@ impl Editor {
         let state = State {
             hwnd,
             built_on: renderer.generation(),
+            recover_after: None,
             renderer,
             target: Some(target),
             image: Some(image),
@@ -1541,6 +1555,7 @@ impl Editor {
             painted: None,
             tooltip: None,
             zoom_chip: None,
+            zoom_chip_until: opened,
             zoom_chip_key: None,
             tip_warm: None,
             hover_time_ms: snip_win::mouse_hover_time().as_millis() as u32,
@@ -1569,16 +1584,19 @@ impl Editor {
             frame_in_hand: false,
             wheeled: false,
             wheeling: false,
+            wheel_until: opened,
             ink_stands_in: false,
             painted_zoom: 0.0,
             ink: None,
             auto: AutoCopy::default(),
             auto_ticket: ClipTicket::now(),
+            picture_notice: None,
             auto_copy: options.auto_copy,
             copy_back: None,
             shared_output: SharedOutput::default(),
             row_copies: row_copy::Copies::default(),
             copy_due: false,
+            copy_after: opened,
             saved_copy: None,
             copy_hold: AUTO_COPY_HOLD,
             answers: Arc::new(Answers::default()),
@@ -1609,6 +1627,8 @@ impl Editor {
             hold_read_back: false,
             #[cfg(test)]
             save_gate: None,
+            #[cfg(test)]
+            release_at_join: None,
             #[cfg(test)]
             scheduled: None,
             #[cfg(test)]
@@ -2230,6 +2250,14 @@ impl Editor {
         if s.closed || !s.needs_recovery() {
             return;
         }
+        // A reset this editor handled can bring Core back here in
+        // the same turn. Preserve the retry if this device is not ready.
+        if let Some((after, generation)) = s.recover_after
+            && generation == s.renderer.generation()
+            && s.frame_now() < after
+        {
+            return;
+        }
         if s.recover() {
             s.paint_logged(false);
         }
@@ -2249,9 +2277,7 @@ impl Drop for Editor {
             // A manual copy can still be preparing a save's rows.
             s.row_copies.finish();
             // Core may end next: a file asked for is written first.
-            if let Some(running) = s.save_running.take() {
-                let _ = running.join();
-            }
+            s.join_save();
             (s.hwnd, s.closed)
         };
         if !closed {
@@ -2584,9 +2610,10 @@ impl State {
             self.scale,
             c,
         ));
-        let ms = u32::try_from(ZOOM_CHIP_HOLD.as_millis()).unwrap_or(800);
-        // SAFETY: our window and timer.
-        unsafe { SetTimer(Some(self.hwnd), ZOOM_CHIP_TIMER, ms, None) };
+        self.zoom_chip_until = self.frame_now() + ZOOM_CHIP_HOLD;
+        if !self.arm_timer(ZOOM_CHIP_TIMER, ZOOM_CHIP_HOLD) {
+            self.zoom_chip = None;
+        }
     }
 
     /// The view glides from `from` (zoom and pan), shown at `since` for the part of the
@@ -2748,7 +2775,7 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_MOUSEWHEEL | WM_MOUSEHWHEEL => {
-                self.wheel(msg == WM_MOUSEHWHEEL, wp, lp, Instant::now());
+                self.wheel(msg == WM_MOUSEHWHEEL, wp, lp, self.frame_now());
                 Some(LRESULT(0))
             }
             WM_MOUSELEAVE => {
@@ -2778,29 +2805,33 @@ impl State {
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == ZOOM_CHIP_TIMER => {
-                // SAFETY: our window and timer.
-                let _ = unsafe { KillTimer(Some(self.hwnd), ZOOM_CHIP_TIMER) };
-                self.zoom_chip = None;
-                if self.scan.chips_overflow {
-                    self.scan.chips_for = None;
+                if self.zoom_chip.is_none() || self.timer_due(ZOOM_CHIP_TIMER, self.zoom_chip_until)
+                {
+                    // SAFETY: our window and timer.
+                    let _ = unsafe { KillTimer(Some(self.hwnd), ZOOM_CHIP_TIMER) };
+                    self.zoom_chip = None;
+                    if self.scan.chips_overflow {
+                        self.scan.chips_for = None;
+                    }
                 }
                 Some(LRESULT(0))
             }
             WM_TIMER if wp.0 == WHEEL_TIMER => {
-                // SAFETY: our window and timer.
-                let _ = unsafe { KillTimer(Some(self.hwnd), WHEEL_TIMER) };
-                if std::mem::take(&mut self.wheeling) {
-                    // The settled frame: the picture with its fine interpolation.
-                    self.parts.push(self.canvas());
-                }
-                if self.pacer.is_vrr_active() {
-                    self.pacer
-                        .note_burst_settled(compositor_stats::detailed_counts_for_target(
-                            self.pacer.target_key(),
-                        ));
-                }
-                if let Some(trace) = &mut self.trace {
-                    trace.flush();
+                if !self.wheeling || self.timer_due(WHEEL_TIMER, self.wheel_until) {
+                    // SAFETY: our window and timer.
+                    let _ = unsafe { KillTimer(Some(self.hwnd), WHEEL_TIMER) };
+                    if std::mem::take(&mut self.wheeling) {
+                        // The settled frame: the picture with its fine interpolation.
+                        self.parts.push(self.canvas());
+                    }
+                    if self.pacer.is_vrr_active() {
+                        self.pacer.note_burst_settled(
+                            compositor_stats::detailed_counts_for_target(self.pacer.target_key()),
+                        );
+                    }
+                    if let Some(trace) = &mut self.trace {
+                        trace.flush();
+                    }
                 }
                 Some(LRESULT(0))
             }
@@ -2816,6 +2847,9 @@ impl State {
             }
             // Polled above.
             WM_TIMER if wp.0 == COPY_TIMER => Some(LRESULT(0)),
+            // schedule checks the deadline. An early or stale timer
+            // message cannot start a second recovery or cancel this one.
+            WM_TIMER if wp.0 == RECOVERY_TIMER => Some(LRESULT(0)),
             WM_TIMER if wp.0 == CLOSING_TIMER => {
                 let ended = |t: &std::thread::JoinHandle<()>| t.is_finished();
                 if self.closing && self.save_running.as_ref().is_none_or(ended) {
@@ -2881,11 +2915,10 @@ impl State {
                 } else {
                     match editor_key(vk, ctrl) {
                         Some(EditorKey::Copy)
-                            if shift
+                            if self.markup.copy_as_png_file(shift)
                                 && !mods.alt
                                 && self.crop.is_none()
                                 && self.picker.is_none()
-                                && !self.markup.scan_text_on()
                                 && !self.markup.editing_label()
                                 && !self.markup.format_field() =>
                         {
@@ -2948,6 +2981,7 @@ impl State {
                 self.ask_text_copy(&text, CopyConfirmation::Caption);
             }
             Some(CaptionCopy::Cut) => {
+                self.picture_notice = None;
                 self.forget_text_reply();
                 self.cancel_pending_picture();
                 self.auto.copied_by_hand();
@@ -3373,7 +3407,7 @@ impl State {
         self.unpress_buttons(Some(p));
         match route {
             Route::ToTool(e) => self.auto.note(e),
-            Route::ToToolbar(id) => self.click_toolbar(id),
+            Route::ToToolbar(id) => self.click_toolbar(id, mods.shift),
             Route::ToFlyout(ControlId::ZoomLevel) => self.zoom_slide(p.x),
             Route::ToFlyout(id) => self.click_flyout(id, p),
             Route::ToSelection | Route::ToText | Route::Swallowed => {}
@@ -3492,10 +3526,13 @@ impl State {
         }
         if self.show {
             // Never on a window that does not show (tests): no timer settles it there.
-            self.wheeling = true;
-            let ms = WHEEL_SETTLE.as_millis() as u32;
-            // SAFETY: our window and timer; a new SetTimer restarts it.
-            unsafe { SetTimer(Some(self.hwnd), WHEEL_TIMER, ms, None) };
+            if self.arm_timer(WHEEL_TIMER, WHEEL_SETTLE) {
+                self.wheeling = true;
+                self.wheel_until = now + WHEEL_SETTLE;
+            } else if std::mem::take(&mut self.wheeling) {
+                // A failed restart must not strand the picture in linear interpolation.
+                self.parts.push(self.canvas());
+            }
         }
         let keys = wp.0 & 0xffff;
         // The wheel's position is in screen coordinates.
@@ -3675,7 +3712,7 @@ impl State {
         self.glide_from(from, origin, now);
     }
 
-    fn click_toolbar(&mut self, id: ControlId) {
+    fn click_toolbar(&mut self, id: ControlId, shift: bool) {
         if !matches!(id, ControlId::AddText | ControlId::Undo | ControlId::Redo) {
             self.auto.note(self.markup.finish_label(true));
         }
@@ -3712,7 +3749,7 @@ impl State {
             }
             ControlId::Copy => {
                 self.markup.close_flyout();
-                self.copy(true);
+                self.copy_by_hand(self.markup.copy_as_png_file(shift));
             }
             _ => {
                 let crop = self.markup.doc.crop();
@@ -4067,6 +4104,9 @@ impl State {
         }
         let feedback = self.text_feedback.take();
         let Some(ticket) = ticket else { return };
+        // A later manual picture would have discarded this text reply.
+        // This success supersedes any picture confirmation still on its way.
+        self.picture_notice = None;
         if ticket == self.auto_ticket {
             self.cancel_pending_picture();
             if matches!(feedback, Some(CopyConfirmation::Caption)) {
@@ -4633,7 +4673,7 @@ impl State {
         let Some(mut k) = self.picker.take() else {
             return;
         };
-        let now = Instant::now();
+        let now = self.frame_now();
         k.motion.update(&k.bar, None, now);
         k.motion.leave(now);
         if k.motion.bar_ghost(now).is_some() {
@@ -4926,13 +4966,19 @@ impl State {
         self.cancel_pending_picture();
         self.schedule();
         let ticket = ClipTicket::now();
+        let message = if as_file {
+            snip_render::TOAST_TEXT_PNG_FILE
+        } else {
+            "Copied to clipboard"
+        };
+        self.picture_notice = Some((ticket, message));
         let Some(picture) = self.manual_picture() else {
             warn!("editor: nothing copied: the picture could not be flattened");
             self.show_toast(ToastKind::Problem, COPY_FAILED.into());
             return;
         };
         self.auto.copied_by_hand();
-        let done = self.copy_reply(true);
+        let done = self.copy_reply(Some(ticket));
         if as_file {
             if let Some(copies) = &self.png_copies {
                 self.row_copies
@@ -4971,6 +5017,19 @@ impl State {
         self.output_pixels().map(row_copy::Source::Ready)
     }
 
+    fn arm_timer(&self, id: usize, wait: Duration) -> bool {
+        let ms = u32::try_from(wait.as_nanos().div_ceil(1_000_000)).unwrap_or(u32::MAX);
+        // SAFETY: our window and timer, on its thread.
+        unsafe { SetTimer(Some(self.hwnd), id, ms, None) != 0 }
+    }
+
+    /// A message already in the queue survives cancelling or restarting its timer.
+    /// On an early wake, wait out the rest of the newest hold if Windows lets us.
+    fn timer_due(&self, id: usize, until: Instant) -> bool {
+        let remaining = until.saturating_duration_since(self.frame_now());
+        remaining.is_zero() || !self.arm_timer(id, remaining)
+    }
+
     /// An automatic copy is due: held for [`State::copy_hold`] after this step (a newer step
     /// restarts the wait), or at once when the hold is zero. A copy still on the graphics
     /// card is dropped meanwhile: the held one has a newer picture.
@@ -4981,9 +5040,8 @@ impl State {
         }
         self.drop_copy_back();
         self.copy_due = true;
-        let ms = u32::try_from(self.copy_hold.as_millis()).unwrap_or(u32::MAX);
-        // SAFETY: our window, on its thread; a new SetTimer of the same id restarts it.
-        if unsafe { SetTimer(Some(self.hwnd), AUTO_COPY_TIMER, ms, None) } == 0 {
+        self.copy_after = self.frame_now() + self.copy_hold;
+        if !self.arm_timer(AUTO_COPY_TIMER, self.copy_hold) {
             // No timer: the copy goes now rather than never.
             self.fire_held_copy(true);
         }
@@ -4993,14 +5051,12 @@ impl State {
     /// the editor loses the activation. While a press is under way (a stroke, a slider) it
     /// waits on: its timer looks again, and the press's own step restarts the wait.
     fn fire_held_copy(&mut self, now: bool) {
-        if !self.copy_due {
+        if !self.copy_due || (!now && !self.timer_due(AUTO_COPY_TIMER, self.copy_after)) {
             return;
         }
         if self.markup.pressed() || self.crop_drag.is_some() {
-            if !now {
-                let ms = u32::try_from(self.copy_hold.as_millis()).unwrap_or(u32::MAX);
-                // SAFETY: our window, on its thread.
-                unsafe { SetTimer(Some(self.hwnd), AUTO_COPY_TIMER, ms, None) };
+            if !now && self.arm_timer(AUTO_COPY_TIMER, self.copy_hold) {
+                self.copy_after = self.frame_now() + self.copy_hold;
             }
             return;
         }
@@ -5173,10 +5229,10 @@ impl State {
     /// Hands the flattened picture `b`, its copy asked for at `ticket`, to the clipboard's
     /// thread, whose answer comes back through [`Answers::list`].
     fn send_copy(&mut self, b: Arc<Bitmap>, ticket: ClipTicket, by_hand: bool) {
-        (self.copy_image)(b, ticket, self.copy_reply(by_hand));
+        (self.copy_image)(b, ticket, self.copy_reply(by_hand.then_some(ticket)));
     }
 
-    fn copy_reply(&self, by_hand: bool) -> crate::app::CopyDone {
+    fn copy_reply(&self, manual: Option<ClipTicket>) -> crate::app::CopyDone {
         let answers = Arc::clone(&self.answers);
         let hwnd = self.hwnd.0 as isize;
         Box::new(move |result| {
@@ -5187,7 +5243,7 @@ impl State {
                 .list
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-                .push((by_hand, CopyEnd::from(&result)));
+                .push((manual, CopyEnd::from(&result)));
             answers.wake(hwnd);
         })
     }
@@ -5248,18 +5304,22 @@ impl State {
                 return;
             }
         }
-        let answers: Vec<(bool, CopyEnd)> = std::mem::take(
+        let answers = std::mem::take(
             &mut *self
                 .answers
                 .list
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner),
         );
-        for (by_hand, copied) in answers {
-            if by_hand {
+        for (manual, copied) in answers {
+            if let Some(ticket) = manual {
                 match copied {
                     CopyEnd::Copied => {
-                        self.show_toast(ToastKind::Done, "Copied to clipboard".into());
+                        if let Some((latest, message)) = self.picture_notice
+                            && ticket == latest
+                        {
+                            self.show_toast(ToastKind::Done, message.into());
+                        }
                     }
                     CopyEnd::Newer => {}
                     CopyEnd::Failed => self.show_toast(ToastKind::Problem, COPY_FAILED.into()),
@@ -5295,12 +5355,20 @@ impl State {
         all
     }
 
+    fn join_save(&mut self) {
+        if let Some(running) = self.save_running.take() {
+            #[cfg(test)]
+            if let Some(release) = self.release_at_join.take() {
+                assert!(release.send(()).is_ok(), "the save was no longer waiting");
+            }
+            let _ = running.join();
+        }
+    }
+
     /// Waits for the background saves still running and takes their answers; false when one
     /// of them failed.
     fn finish_saves(&mut self) -> bool {
-        if let Some(running) = self.save_running.take() {
-            let _ = running.join();
-        }
+        self.join_save();
         let all = self.read_saves();
         // None runs any more, also when one ended without an answer.
         if self.saves_out != 0 {
@@ -6161,7 +6229,7 @@ impl State {
         let k = self.picker.as_ref()?;
         let mut r = k.bar.rect;
         // The menu while open, and while it fades out once closed.
-        if k.bar.menu_open() || k.motion.menu_closing(Instant::now()) {
+        if k.bar.menu_open() || k.motion.menu_closing(self.frame_now()) {
             r = r.union(&k.bar.menu.rect);
         }
         Some(grow(r, self.px(SHADOW_REACH_DIP)))
@@ -6188,15 +6256,20 @@ impl State {
     /// Paints what the window shows under the picker's bar and its menu off-screen, for
     /// their acrylic. None without acrylic or without the bar.
     fn make_picker_scene(&mut self) {
-        if self.picker.is_none() {
-            // A bar that goes keeps its acrylic until it has.
+        if self.picker.is_none() && self.picker_scene.is_some() {
+            // A departing bar keeps its picture until the fade ends.
             return;
         }
         self.picker_scene = None;
         if !self.acrylic {
             return;
         }
-        let Some(area) = self.picker_scene_area() else {
+        let area = self.picker_scene_area().or_else(|| {
+            // A graphics reset can also fall during the exit animation.
+            let (bar, _) = self.picker_leaving.as_ref()?.bar_ghost(self.frame_now())?;
+            self.picker_scene_area_of(&bar)
+        });
+        let Some(area) = area else {
             return;
         };
         match self.scene_under(area) {
@@ -6514,6 +6587,14 @@ impl State {
     /// Collects what changed since the last frame and paints it now if the display can
     /// take a frame, else when it can ([`Editor::on_frame`]).
     fn schedule(&mut self) {
+        // With no target there is no frame signal to wait for. Retry
+        // before deciding whether painting can be deferred.
+        if let Some((after, _)) = self.recover_after {
+            if !self.closed && !self.closing && self.frame_now() >= after && self.recover() {
+                self.paint_logged(false);
+            }
+            return;
+        }
         let driven = self.driven();
         let in_hand = self.frame_in_hand;
         if self.show && self.pacer.is_vrr_active() {
@@ -6914,6 +6995,16 @@ impl State {
     /// everything with, and the shared renderer's device first unless another window made
     /// it already. False when they cannot be made.
     fn recover(&mut self) -> bool {
+        // A failed attempt can itself make a new generation. Only a
+        // new device already available at entry gets a fresh timer.
+        let allow_timer = self
+            .recover_after
+            .is_none_or(|(_, failed)| failed != self.renderer.generation());
+        if self.recover_after.is_some() && self.show {
+            // SAFETY: our own window and timer, also when a new reset
+            // or user activity got here before the timer message.
+            let _ = unsafe { KillTimer(Some(self.hwnd), RECOVERY_TIMER) };
+        }
         crate::app::rebuilding_device();
         self.target = None;
         self.image = None;
@@ -6930,6 +7021,7 @@ impl State {
         });
         match made {
             Ok((t, i)) => {
+                self.recover_after = None;
                 self.built_on = self.renderer.generation();
                 self.pacer.reset_session();
                 self.waitable_stale = false;
@@ -6942,9 +7034,7 @@ impl State {
                 self.toast_backdrop = snip_render::Backdrop::new(0.0);
                 self.picker_backdrop = snip_render::Backdrop::new(0.0);
                 self.picker_ready = None;
-                if self.picker.is_none() && self.picker_leaving.is_none() {
-                    self.picker_scene = None;
-                }
+                self.picker_scene = None;
                 self.pinned_scene = None;
                 self.make_flyout_scene();
                 self.make_toast_scene();
@@ -6953,8 +7043,24 @@ impl State {
             }
             Err(e) => {
                 warn!("editor: cannot recover from the graphics reset: {e}");
+                self.recovery_failed(allow_timer);
                 false
             }
+        }
+    }
+
+    fn recovery_failed(&mut self, allow_timer: bool) {
+        self.deferred = false;
+        self.anim_boost = None;
+        self.pacer.disarm_cooldown();
+        // One automatic retry. On persistent failure let later activity
+        // retry at most twice a second. Never loop while idle.
+        let generation = self.renderer.generation();
+        let delay = Duration::from_millis(u64::from(RECOVERY_DELAY_MS));
+        self.recover_after = Some((self.frame_now() + delay, generation));
+        if allow_timer && self.show && !self.closing && !self.closed {
+            // SAFETY: this window is ours. Its destruction ends the timer.
+            unsafe { SetTimer(Some(self.hwnd), RECOVERY_TIMER, RECOVERY_DELAY_MS, None) };
         }
     }
 
@@ -7391,10 +7497,12 @@ impl State {
         if !self.acrylic {
             return;
         }
-        let Some(area) = self.scene_area() else {
-            return;
-        };
-        self.flyout_scene = self.flyout_sample(area);
+        let area = self.scene_area().or_else(|| {
+            // A reset can arrive between closing a flyout and its last frame.
+            let (closing, _) = self.flyout_motion.ghost(self.frame_now())?;
+            self.sample_area(closing.rect)
+        });
+        self.flyout_scene = area.and_then(|r| self.flyout_sample(r));
     }
 
     fn flyout_sample(&self, area: Rect) -> Option<FlyoutScene> {
@@ -8245,7 +8353,10 @@ mod tests {
                 e.on_frame(mine);
             }
         };
+        let due = e.state.borrow().wheel_until;
+        e.state.borrow_mut().frame_clock = Some(due);
         send(&e, WM_TIMER, WHEEL_TIMER, Point { x: 0, y: 0 });
+        e.state.borrow_mut().frame_clock = None;
         settle(&e);
         assert_eq!(made(&e), 60, "each stroke once for each of the two scales");
         // The slider's step: no timer follows it.
@@ -8310,7 +8421,14 @@ mod tests {
             send(&e, WM_MOUSEWHEEL, down, at);
             e.on_frame(mine);
             assert_eq!(look(&e), (Some(1), 1), "step {step}, short of the tile");
+            let due = e.state.borrow().wheel_until;
+            e.state.borrow_mut().frame_clock = Some(due - WHEEL_SETTLE / 2);
             send(&e, WM_TIMER, WHEEL_TIMER, at);
+            assert!(e.state.borrow().wheeling);
+            e.state.borrow_mut().frame_clock = Some(due);
+            send(&e, WM_TIMER, WHEEL_TIMER, at);
+            assert!(!e.state.borrow().wheeling);
+            e.state.borrow_mut().frame_clock = None;
             e.on_frame(mine);
             assert_eq!(look(&e), (Some(1), 1), "settled after step {step}");
         }
@@ -8406,6 +8524,105 @@ mod tests {
     }
 
     #[test]
+    fn a_reset_keeps_glass_until_the_flyout_finishes_closing() {
+        for expired in [false, true] {
+            let e = animated_editor_with_text(true);
+            let start = Instant::now();
+            e.state.borrow_mut().frame_clock = Some(start);
+            click(&e, ControlId::Pen);
+            click(&e, ControlId::Pen);
+            e.state.borrow_mut().paint_now().unwrap();
+            let leaving = start + Duration::from_secs(1);
+            e.state.borrow_mut().frame_clock = Some(leaving);
+            press_key(&e, VK_ESCAPE.0);
+            let mut s = e.state.borrow_mut();
+            s.paint_now().unwrap();
+            assert!(s.markup.flyout.is_none());
+            assert!(s.flyout_motion.ghost(leaving).is_some());
+            let picture = s.flyout_scene.as_ref().unwrap().target.read_back().unwrap();
+            if expired {
+                s.frame_clock = Some(leaving + snip_render::CLOSE);
+            }
+            s.renderer.simulate_device_lost();
+            assert!(s.recover());
+            if expired {
+                assert!(s.flyout_scene.is_none());
+            } else {
+                let restored = s
+                    .flyout_scene
+                    .as_ref()
+                    .expect("restore exiting flyout")
+                    .target
+                    .read_back()
+                    .unwrap();
+                assert!(restored == picture);
+            }
+            s.paint_now().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_reset_keeps_the_fading_picker_on_the_new_device() {
+        for expired in [false, true] {
+            let e = animated_editor_with_text(true);
+            let start = Instant::now();
+            e.state.borrow_mut().frame_clock = Some(start);
+            click(&e, ControlId::ColorPick);
+            e.state.borrow_mut().paint_now().unwrap();
+            let leaving = start + Duration::from_secs(1);
+            e.state.borrow_mut().frame_clock = Some(leaving);
+            click(&e, ControlId::Back);
+            let mut s = e.state.borrow_mut();
+            assert!(s.picker.is_none() && s.picker_leaving.is_some());
+            let picture = s.picker_scene.as_ref().unwrap().target.read_back().unwrap();
+            if expired {
+                s.frame_clock = Some(leaving + snip_render::CLOSE);
+            }
+            s.renderer.simulate_device_lost();
+            assert!(s.recover());
+            if expired {
+                assert!(s.picker_scene.is_none());
+            } else {
+                let restored = s.picker_scene.as_ref().unwrap().target.read_back().unwrap();
+                assert!(restored == picture);
+            }
+            s.paint_now().unwrap();
+        }
+    }
+
+    #[test]
+    fn a_failed_target_can_recover_without_a_display_signal() {
+        let e = animated_editor_with_text(true);
+        let mut s = e.state.borrow_mut();
+        let now = Instant::now();
+        s.frame_clock = Some(now);
+        // The shared renderer is back, but creating this window's target failed.
+        s.renderer.simulate_device_lost();
+        s.renderer.recover_if_lost().unwrap();
+        let generation = s.renderer.generation();
+        s.target = None;
+        s.image = None;
+        s.deferred = true;
+        s.recovery_failed(true);
+        let (after, failed) = s.recover_after.unwrap();
+        assert_eq!(failed, generation);
+        assert!(after > now && !s.deferred);
+        drop(s);
+        e.follow_device();
+        let mut s = e.state.borrow_mut();
+        assert!(s.target.is_none(), "Core just saw this editor's reset");
+        s.schedule();
+        assert!(s.target.is_none(), "no retry on every mouse move");
+        s.frame_clock = Some(after);
+        s.schedule();
+        assert!(s.recover_after.is_none());
+        assert!(s.target.is_some() && s.image.is_some());
+        assert_eq!(s.built_on, generation);
+        assert_eq!(s.renderer.generation(), generation);
+        assert!(!s.whole, "paint the frame without a display signal");
+    }
+
+    #[test]
     fn a_device_lost_again_while_recovering_gives_the_frame_up_after_one_retry() {
         // Recovery paints once, never recursing into itself.
         snip_win::set_dpi_awareness().unwrap();
@@ -8447,11 +8664,13 @@ mod tests {
         )
         .unwrap();
         let answer = |by_hand: bool, copied: CopyEnd| {
-            let (hwnd, answers) = {
-                let s = e.state.borrow();
-                (s.hwnd, Arc::clone(&s.answers))
+            let hwnd = {
+                let mut s = e.state.borrow_mut();
+                let manual = by_hand.then_some(s.auto_ticket);
+                s.picture_notice = manual.map(|ticket| (ticket, "Copied to clipboard"));
+                s.answers.list.lock().unwrap().push((manual, copied));
+                s.hwnd
             };
-            answers.list.lock().unwrap().push((by_hand, copied));
             // SAFETY: our own window, on its thread.
             unsafe { SendMessageW(hwnd, WM_EDITOR_WAKE, Some(WPARAM(0)), Some(LPARAM(0))) };
         };
@@ -8528,16 +8747,6 @@ mod tests {
         let file = dir.join("picture.png");
         let e = plain_editor(Some(file.clone()), false);
         e.mark_modified_for_tests();
-        let answered = |e: &Editor| {
-            for _ in 0..2000 {
-                e.state.borrow_mut().read_answers(true);
-                if e.toast().is_some() {
-                    return;
-                }
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            panic!("no answer");
-        };
         // Held before it encodes: the call has returned with nothing written yet.
         let (release, gate) = std::sync::mpsc::channel();
         e.state.borrow_mut().save_gate = Some(gate);
@@ -8547,7 +8756,7 @@ mod tests {
         assert!(!session_may_end(Duration::ZERO), "a sign-out waits for it");
         release.send(()).unwrap();
         assert!(session_may_end(Duration::from_secs(10)) && file.exists());
-        answered(&e);
+        e.state.borrow_mut().read_answers(true);
         assert_eq!(e.toast().as_deref(), Some("File saved"));
         assert!(!e.is_modified(), "marked saved");
         let background = std::fs::read(&file).unwrap();
@@ -8567,7 +8776,9 @@ mod tests {
         assert!(e.state.borrow_mut().save_over_file(Saving::Background));
         e.mark_modified_for_tests();
         release.send(()).unwrap();
-        answered(&e);
+        e.state.borrow_mut().join_save();
+        assert!(session_may_end(Duration::ZERO));
+        e.state.borrow_mut().read_answers(true);
         assert_eq!(e.toast().as_deref(), Some("File saved"));
         assert!(e.is_modified(), "changed after the save took it");
         drop(e);
@@ -8692,15 +8903,12 @@ mod tests {
                     bottom: 90.0,
                 },
             }));
-        // The first is let go only while the second is being saved.
-        let let_go = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(200));
-            release.send(()).unwrap();
-        });
+        // A blocking save has to wait for the earlier worker. Release
+        // it at that join and require the answer before the call returns.
+        e.state.borrow_mut().release_at_join = Some(release);
         assert!(e.state.borrow_mut().save_over_file(Saving::Wait));
-        let_go.join().unwrap();
-        // Time for a first save that did not go first to land.
-        std::thread::sleep(Duration::from_millis(200));
+        assert!(e.state.borrow().release_at_join.is_none());
+        assert!(crate::app::finish_saves_for_session_end(Duration::ZERO));
         e.state.borrow_mut().read_answers(true);
         assert!(!e.is_modified());
         let expected = dir.join("expected.png");
@@ -8794,11 +9002,12 @@ mod tests {
             .join(format!("snip-core-save-close-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        // An editor whose save is held until the sender it comes with lets it go (or 5 s are
-        // up, so that waiting for it fails instead of hanging).
+        // A nonblocking close must leave the save held. A blocking
+        // close and Drop have to join it, which releases the worker.
         let saving = |file: &Path| {
             let e = plain_editor(Some(file.to_path_buf()), false);
             e.mark_modified_for_tests();
+            // Only a deadlock guard. No test depends on when it fires.
             let (release, held) = std::sync::mpsc::channel();
             let (open, gate) = std::sync::mpsc::channel();
             std::thread::spawn(move || {
@@ -8807,11 +9016,16 @@ mod tests {
             });
             let mut s = e.state.borrow_mut();
             s.save_gate = Some(gate);
+            s.release_at_join = Some(release);
             assert!(s.save_over_file(Saving::Background));
             s.fg_hooks.show_window = |_, how| SHOWN.with_borrow_mut(|l| l.push(how));
             s.fg_hooks.full_screen_app = || None;
             drop(s);
-            (e, release)
+            e
+        };
+        let release = |e: &Editor| {
+            let held = e.state.borrow_mut().release_at_join.take().unwrap();
+            held.send(()).unwrap();
         };
         let close = |e: &Editor| {
             // As a shown window for the calls that hide it; the window itself stays hidden.
@@ -8831,7 +9045,7 @@ mod tests {
         let shown = || SHOWN.with_borrow_mut(std::mem::take);
 
         let closed = dir.join("closed.png");
-        let (e, release) = saving(&closed);
+        let e = saving(&closed);
         close(&e);
         assert!(!closed.exists(), "nothing waited for the file");
         assert_eq!(shown(), [SW_HIDE]);
@@ -8842,15 +9056,16 @@ mod tests {
         send(&e, WM_CLOSE, 0, Point { x: 0, y: 0 });
         send(&e, WM_TIMER, CLOSING_TIMER, Point { x: 0, y: 0 });
         assert!(e.is_open(), "still being written");
-        release.send(()).unwrap();
+        assert!(e.state.borrow().release_at_join.is_some());
+        release(&e);
         answered(&e);
         assert!(!e.is_open() && closed.exists());
         assert_eq!(shown(), []);
 
         // A file where the folder should be: the save fails.
-        let (e, release) = saving(&closed.join("never.png"));
+        let e = saving(&closed.join("never.png"));
         close(&e);
-        release.send(()).unwrap();
+        release(&e);
         answered(&e);
         assert_eq!(shown(), [SW_HIDE, SW_SHOW], "back");
         assert!(e.is_open() && !e.asking() && e.is_modified());
@@ -8861,9 +9076,9 @@ mod tests {
         drop(e);
 
         // The save's thread is gone and never answered: the window asks again.
-        let (e, release) = saving(&dir.join("unanswered.png"));
+        let e = saving(&dir.join("unanswered.png"));
         close(&e);
-        release.send(()).unwrap();
+        release(&e);
         let running = e.state.borrow_mut().save_running.take();
         running.unwrap().join().unwrap();
         e.state.borrow().answers.saves.lock().unwrap().clear();
@@ -8877,31 +9092,24 @@ mod tests {
         drop(e);
 
         // Quitting asks each editor to close: this one waits for its file.
-        let later = |release: std::sync::mpsc::Sender<()>| {
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(100));
-                let _ = release.send(());
-            });
-        };
         let quit = dir.join("quit.png");
-        let (e, release) = saving(&quit);
+        let e = saving(&quit);
         close(&e);
-        later(release);
         assert!(e.ask_close() && quit.exists());
+        assert!(e.state.borrow().release_at_join.is_none());
         // Changed after the save took it: asked about once the file is written.
-        let (e, release) = saving(&quit);
+        let e = saving(&quit);
         e.mark_modified_for_tests();
-        later(release);
         close(&e);
         assert!(e.is_open() && e.asking());
+        assert!(e.state.borrow().release_at_join.is_none());
         drop(e);
         for hidden in [false, true] {
             let dropped = dir.join(format!("dropped-{hidden}.png"));
-            let (e, release) = saving(&dropped);
+            let e = saving(&dropped);
             if hidden {
                 close(&e);
             }
-            later(release);
             drop(e);
             assert!(dropped.exists(), "written before Core ends");
         }
@@ -9099,18 +9307,68 @@ mod tests {
     }
 
     #[test]
+    fn picture_copy_uses_shift_on_release() {
+        for (down, up, scanning) in [
+            (false, true, false),
+            (true, true, false),
+            (true, false, false),
+            (false, false, false),
+            (true, true, true),
+        ] {
+            let e = editor_with_text(pattern(424, 274));
+            pictures();
+            {
+                let mut s = e.state.borrow_mut();
+                s.copy_image = keep_image;
+                s.markup.set_scan_text(scanning);
+                // No file worker here. A PNG request must report the missing
+                // worker, never silently put ordinary pixels on the clipboard.
+                assert!(s.png_copies.is_none());
+            }
+            let p = centre(e.control_rect(ControlId::Copy).unwrap());
+            let button = || {
+                let s = e.state.borrow();
+                state_of(s.markup.shown_toolbar().unwrap(), ControlId::Copy)
+            };
+            let shift = |held: bool| usize::from(held) << 2;
+            send(&e, WM_LBUTTONDOWN, MK_LBUTTON | shift(down), p);
+            assert_eq!(button(), Some(ControlState::Pressed));
+            send(&e, WM_LBUTTONUP, shift(up), p);
+            assert_eq!(button(), Some(ControlState::Hovered));
+            let sent = pictures();
+            if up && !scanning {
+                assert!(sent.is_empty());
+                assert_eq!(e.toast(), Some(as_toast(COPY_FAILED)));
+            } else {
+                assert_eq!(sent.len(), 1);
+                assert!(e.toast().is_none());
+            }
+        }
+    }
+
+    #[test]
     fn steps_in_a_row_copy_once_when_the_hold_ends_with_the_newest_picture() {
         let e = held_auto_copying();
         let mut s = e.state.borrow_mut();
+        let start = Instant::now();
+        s.frame_clock = Some(start);
         redact_step(&mut s, redaction(20.0));
+        s.frame_clock = Some(start + AUTO_COPY_HOLD / 2);
         redact_step(&mut s, redaction(120.0));
         assert!(
             s.copy_due && s.copy_back.is_none(),
             "held, nothing flattened yet"
         );
-        // The hold's timer fires (sent as Windows would, without waiting for it).
+        // A message queued for the first step cannot end the second step's hold.
+        s.frame_clock = Some(start + AUTO_COPY_HOLD);
         drop(s);
-        send(&e, WM_TIMER, AUTO_COPY_TIMER, Point { x: 0, y: 0 });
+        let tick = || send(&e, WM_TIMER, AUTO_COPY_TIMER, Point { x: 0, y: 0 });
+        tick();
+        let mut s = e.state.borrow_mut();
+        assert!(s.copy_due && s.copy_back.is_none() && pictures().is_empty());
+        s.frame_clock = Some(start + AUTO_COPY_HOLD + AUTO_COPY_HOLD / 2);
+        drop(s);
+        tick();
         let mut s = e.state.borrow_mut();
         assert!(!s.copy_due);
         poll_until_sent(&mut s);
@@ -9972,6 +10230,35 @@ mod tests {
     }
 
     #[test]
+    fn an_earlier_picture_confirmation_cannot_replace_text_copied() {
+        thread_local! {
+            static PICTURE: RefCell<Option<crate::app::CopyDone>> = const { RefCell::new(None) };
+        }
+        for late in [false, true] {
+            let e = editor_with_text(pattern(400, 300));
+            {
+                let mut s = e.state.borrow_mut();
+                s.copy_image = |_, _, done| PICTURE.with_borrow_mut(|p| *p = Some(done));
+                s.copy(true);
+                s.markup.set_scan_text(true);
+                s.copy_text = |_, answer| answer(true);
+                // The clipboard thread can have answered already, or a PNG
+                // worker can deliver its reply after the newer text is copied.
+                let picture_done = || PICTURE.with_borrow_mut(Option::take).unwrap()(Ok(()));
+                if !late {
+                    picture_done();
+                }
+                s.copy_words("later");
+                if late {
+                    picture_done();
+                }
+                s.read_answers(false);
+            }
+            assert_eq!(e.toast(), Some(as_toast("Text copied")));
+        }
+    }
+
+    #[test]
     fn every_text_copy_says_text_copied() {
         let e = editor_with_text(pattern(400, 300));
         let (job, reply) = scan(&e);
@@ -10511,6 +10798,8 @@ mod tests {
     fn a_zoom_shows_its_percentage_in_a_chip_until_the_hold_ends() {
         let e = plain_editor(None, false);
         assert!(e.state.borrow().zoom_chip.is_none());
+        let start = Instant::now();
+        e.state.borrow_mut().frame_clock = Some(start);
         key(&e, EditorKey::ZoomIn);
         let (text, rect, canvas, factor, above) = {
             let s = e.state.borrow();
@@ -10522,7 +10811,17 @@ mod tests {
         let centre = (rect.left + rect.right) / 2;
         assert!((centre - (canvas.left + canvas.right) / 2).abs() <= 1);
         assert_eq!(rect.bottom, canvas.bottom - above);
-        send(&e, WM_TIMER, ZOOM_CHIP_TIMER, Point { x: 0, y: 0 });
+        e.state.borrow_mut().frame_clock = Some(start + ZOOM_CHIP_HOLD / 2);
+        key(&e, EditorKey::ZoomIn);
+        let chip = || e.state.borrow().zoom_chip.as_ref().map(|t| t.text.clone());
+        let newest = chip().expect("a chip after the next zoom");
+        assert_ne!(text, newest);
+        let tick = || send(&e, WM_TIMER, ZOOM_CHIP_TIMER, Point { x: 0, y: 0 });
+        e.state.borrow_mut().frame_clock = Some(start + ZOOM_CHIP_HOLD);
+        tick();
+        assert_eq!(chip(), Some(newest));
+        e.state.borrow_mut().frame_clock = Some(start + ZOOM_CHIP_HOLD + ZOOM_CHIP_HOLD / 2);
+        tick();
         assert!(e.state.borrow().zoom_chip.is_none());
     }
 
@@ -11986,26 +12285,25 @@ mod tests {
         use ControlId::*;
         use std::time::{Duration, Instant};
         let e = animated_editor(true);
-        // Read the entrance at a moment no later than its start: the slide lands within
-        // its 83 ms fade now, which a loaded machine can pass before `paint_now` returns.
         let opened = Instant::now();
+        let close = opened + Duration::from_millis(367);
+        e.state.borrow_mut().frame_clock = Some(opened);
         click(&e, ColorPick);
         {
             let mut s = e.state.borrow_mut();
             s.paint_now().unwrap();
-            let now = Instant::now();
             let k = s.picker.as_ref().unwrap();
             let entering = k.motion.motion(opened).bar_entrance;
             assert!(entering.is_some_and(|e| e.slide < 1.0), "{entering:?}");
-            let later = now + Duration::from_millis(367);
-            assert_eq!(k.motion.motion(later).bar_entrance, None);
+            assert_eq!(k.motion.motion(close).bar_entrance, None);
             assert!(s.deferred, "its next frame waits for the display");
         }
+        e.state.borrow_mut().frame_clock = Some(close);
         click(&e, Back);
         {
             let s = e.state.borrow();
             assert!(s.picker.is_none(), "gone for input at once");
-            let now = Instant::now();
+            let now = close;
             let leaving = s.picker_leaving.as_ref().expect("it fades out");
             assert!(leaving.bar_ghost(now).is_some());
             assert!(leaving.bar_ghost(now + snip_render::CLOSE).is_none());
@@ -12014,8 +12312,10 @@ mod tests {
         // "Animation effects" off meanwhile: it is gone at once, its acrylic with it.
         {
             let gone = animated_editor_with_text(true);
+            gone.state.borrow_mut().frame_clock = Some(opened);
             click(&gone, ColorPick);
             gone.state.borrow_mut().paint_now().unwrap();
+            gone.state.borrow_mut().frame_clock = Some(close);
             click(&gone, Back);
             let mut s = gone.state.borrow_mut();
             assert!(s.picker_leaving.is_some() && s.picker_scene.is_some());
@@ -12023,7 +12323,8 @@ mod tests {
             assert!(s.picker_leaving.is_none() && s.picker_scene.is_none());
         }
         // Opened again while it fades: it comes back from there, not from nothing.
-        let reopened = Instant::now();
+        let reopened = close + snip_render::MOVING_FADE / 2;
+        e.state.borrow_mut().frame_clock = Some(reopened);
         click(&e, ColorPick);
         {
             let mut s = e.state.borrow_mut();
@@ -12035,12 +12336,13 @@ mod tests {
             assert!(m.bar_entrance.is_some() && m.bar_ghost.is_none(), "{m:?}");
         }
         let off = animated_editor(false);
+        off.state.borrow_mut().frame_clock = Some(opened);
         click(&off, ColorPick);
         {
             let mut s = off.state.borrow_mut();
             s.paint_now().unwrap();
             let k = s.picker.as_ref().unwrap();
-            assert_eq!(k.motion.motion(Instant::now()).bar_entrance, None);
+            assert_eq!(k.motion.motion(opened).bar_entrance, None);
         }
         click(&off, Back);
         assert!(off.state.borrow().picker_leaving.is_none(), "gone at once");
@@ -12055,6 +12357,11 @@ mod tests {
         use std::time::Instant;
         for on in [true, false] {
             let e = animated_editor(on);
+            // Even when painting finishes after the fade, the next frame
+            // must cover all the menu pixels drawn by this one.
+            let opening = Instant::now() - Duration::from_secs(3);
+            let closing = opening + Duration::from_secs(1);
+            e.state.borrow_mut().frame_clock = Some(opening);
             click(&e, ColorPick);
             click(&e, ColorFormat);
             let menu = {
@@ -12062,14 +12369,17 @@ mod tests {
                 s.paint_now().unwrap();
                 let k = s.picker.as_ref().unwrap();
                 assert!(k.bar.menu_open());
-                let reveal = k.motion.motion(Instant::now()).menu_reveal;
+                let reveal = k.motion.motion(opening).menu_reveal;
                 assert_eq!(reveal.is_some(), on, "{reveal:?}");
                 k.bar.menu.rect
             };
+            e.state.borrow_mut().frame_clock = Some(closing);
             click(&e, ColorFormat);
             let mut s = e.state.borrow_mut();
             s.paint_now().unwrap();
-            let now = Instant::now();
+            let now = closing + snip_render::MOVING_FADE / 2;
+            s.frame_clock = Some(now);
+            s.paint_now().unwrap();
             let k = s.picker.as_ref().unwrap();
             assert!(!k.bar.menu_open(), "closed for input at once");
             assert_eq!(k.motion.menu_closing(now), on);
@@ -12078,6 +12388,12 @@ mod tests {
                 let area = s.picker_area().unwrap();
                 assert_eq!(area.union(&menu), area, "its frames cover the menu");
                 assert!(s.deferred);
+                assert!(s.parts.iter().any(|r| r.union(&menu) == *r));
+                s.frame_clock = Some(closing + snip_render::CLOSE);
+                assert_ne!(
+                    s.picker_area().unwrap().union(&menu),
+                    s.picker_area().unwrap()
+                );
             }
         }
     }
@@ -12090,21 +12406,29 @@ mod tests {
         use std::time::Instant;
         for (on, settled) in [(true, false), (true, true), (false, false)] {
             let e = animated_editor(on);
+            let start = Instant::now();
+            e.state.borrow_mut().frame_clock = Some(start);
             click(&e, ControlId::Pen);
             click(&e, ControlId::Pen);
             assert_eq!(e.flyout(), Some(FlyoutKind::Pen));
             e.state.borrow_mut().paint_now().unwrap();
-            if settled {
-                std::thread::sleep(snip_render::FLYOUT_OPEN);
+            // Escape halfway through the fade, or on the last
+            // opening frame. Keep the same time for the first exit frame.
+            let now = start
+                + if settled {
+                    snip_render::FLYOUT_OPEN
+                } else {
+                    snip_render::MOVING_FADE / 2
+                };
+            {
                 let mut s = e.state.borrow_mut();
+                s.frame_clock = Some(now);
                 s.paint_now().unwrap();
-                assert!(!s.flyout_motion.running(Instant::now()), "settled open");
+                assert_eq!(s.flyout_motion.running(now), on && !settled);
             }
             press_key(&e, VK_ESCAPE.0);
             assert_eq!(e.flyout(), None);
             let mut s = e.state.borrow_mut();
-            // The frame's own time, however long it takes to paint.
-            let now = Instant::now();
             s.paint_now().unwrap();
             let ghost = s.flyout_motion.ghost(now).map(|(f, _)| f.kind);
             assert_eq!(ghost, on.then_some(FlyoutKind::Pen));
@@ -12113,7 +12437,7 @@ mod tests {
                 on && s.acrylic,
                 "kept while it fades"
             );
-            let gone = Instant::now() + snip_render::CLOSE;
+            let gone = now + snip_render::CLOSE;
             assert!(s.flyout_motion.ghost(gone).is_none());
         }
     }

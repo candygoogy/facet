@@ -3,7 +3,10 @@
 
 use super::{CursorState, EXTENT_MAX, shape};
 use snip_geometry::Rect;
-use windows::Win32::Foundation::HANDLE;
+use windows::Win32::Foundation::{
+    ERROR_INVALID_CURSOR_HANDLE, ERROR_INVALID_ICON_HANDLE, ERROR_INVALID_PARAMETER, ERROR_SUCCESS,
+    HANDLE, SetLastError,
+};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateBitmap, CreateCompatibleDC, CreateDIBSection,
     DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, HBITMAP, HDC, HGDIOBJ, SelectObject,
@@ -249,20 +252,46 @@ impl CursorImage {
     }
 }
 
+/// A draw on a private memory DC can fail during the exit of another
+/// process, leaving the calling thread's last error untouched. Try again on
+/// the same handles. Only trust an error code after clearing the old one.
+fn draw_flushed(mut draw: impl FnMut() -> windows::core::Result<()>) -> windows::core::Result<()> {
+    let mut retries = 0;
+    loop {
+        if retries != 0 {
+            // SAFETY: only changes the last error on this thread.
+            unsafe { SetLastError(ERROR_SUCCESS) };
+        }
+        let drawn = draw();
+        // SAFETY: finish this thread's GDI work before reading or restoring the DIB.
+        unsafe { GdiFlush() }.ok()?;
+        let Err(error) = drawn else {
+            return Ok(());
+        };
+        if retries != 0 {
+            // A stale handle or a step beyond an animation is a normal failure.
+            if retries == 2
+                || error.code() == ERROR_INVALID_PARAMETER.to_hresult()
+                || error.code() == ERROR_INVALID_CURSOR_HANDLE.to_hresult()
+                || error.code() == ERROR_INVALID_ICON_HANDLE.to_hresult()
+            {
+                return Err(error);
+            }
+            // A burst of failures can outlast several immediate attempts.
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        retries += 1;
+    }
+}
+
 impl Canvas {
     fn draw_step(&mut self, cursor: HCURSOR, bounds: Rect, pixels: &mut [u8], step: u32) -> bool {
         let part = self.part;
-        if pixels.len() != part.width() as usize * part.height() as usize * 4 {
-            return false;
-        }
-        // SAFETY: the private 32-bit top-down DIB has exactly pixels.len() bytes.
-        // Any previous step was flushed. No slice into it spans a GDI call.
-        unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), self.bits, pixels.len()) };
         // SAFETY: the live memory DC clips the full shape at its edges. USER32
         // validates the cursor handle, which its owner may already have released.
-        let drawn = unsafe {
+        self.draw_into(pixels, |dc| unsafe {
             DrawIconEx(
-                self.dc,
+                dc,
                 bounds.left - part.left,
                 bounds.top - part.top,
                 HICON(cursor.0),
@@ -272,10 +301,26 @@ impl Canvas {
                 None,
                 DI_NORMAL,
             )
-        };
-        // SAFETY: finish this thread's GDI drawing before reading the DIB.
-        let flushed = unsafe { GdiFlush() };
-        if drawn.is_err() || !flushed.as_bool() {
+        })
+    }
+
+    fn draw_into(
+        &mut self,
+        pixels: &mut [u8],
+        mut draw: impl FnMut(HDC) -> windows::core::Result<()>,
+    ) -> bool {
+        if pixels.len() != self.part.width() as usize * self.part.height() as usize * 4 {
+            return false;
+        }
+        let drawn = draw_flushed(|| {
+            // Start every attempt from the original background. An inverting
+            // cursor painted twice would disappear.
+            // SAFETY: the private 32-bit top-down DIB has exactly pixels.len() bytes.
+            // Any previous step was flushed. No slice into it spans a GDI call.
+            unsafe { std::ptr::copy_nonoverlapping(pixels.as_ptr(), self.bits, pixels.len()) };
+            draw(self.dc)
+        });
+        if drawn.is_err() {
             return false;
         }
         // SAFETY: the flushed DIB is still live and the same size as the slice.

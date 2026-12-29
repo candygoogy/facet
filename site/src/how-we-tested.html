@@ -74,17 +74,17 @@
       <a class="menu-download btn" href="index.html#get"><svg aria-hidden="true"><use href="#win"/></svg>Download for Windows</a>
     </nav>
     <div class="actions">
-      <button id="theme" class="disc" aria-label="Theme">
+      <button id="theme" class="disc" type="button" aria-label="Theme">
         <svg class="modes" aria-hidden="true"><use href="#system"/><use href="#sun"/><use href="#moon"/></svg>
-        <span class="hint" aria-hidden="true"><span></span><svg><use href="#down"/></svg><span></span></span>
+        <span class="hint" aria-hidden="true"><span></span><svg aria-hidden="true"><use href="#down"/></svg><span></span></span>
       </button>
       <a class="compact btn" href="index.html#get"><svg aria-hidden="true"><use href="#win"/></svg>Download</a>
-      <button id="menu" class="disc" aria-expanded="false" aria-controls="nav" aria-label="Open navigation"><span></span></button>
+      <button id="menu" class="disc" type="button" aria-expanded="false" aria-controls="nav" aria-label="Open navigation"><span></span></button>
     </div>
   </div>
 </header>
 <main id="top" class="method wrap">
-  <a class="source" href="index.html#speed"><svg><use href="#down"/></svg>Back to the comparison</a>
+  <a class="source" href="index.html#speed"><svg aria-hidden="true"><use href="#down"/></svg>Back to the comparison</a>
   <h1>How we tested.</h1>
   <p class="lead">We compared Facet and Snipping Tool on the same Windows 11 PC. We timed how quickly each app opened its capture screen and how soon the image was ready to paste.</p>
   <section aria-labelledby="results-title">
@@ -122,7 +122,7 @@
     <p>Warm runs repeated the shortcut in succession. Idle runs left 15 seconds between presses. We pooled {{warmRuns}} warm runs and {{idleRuns}} idle runs for Facet. Snipping Tool completed {{snipWarmRuns}} warm and {{snipIdleRuns}} idle runs. Both tools captured on every press.</p>
     <p>Hardware, display settings and background activity can all affect these times. To inspect the test, look for <code>cargo xtask bench</code> in the <a href="https://github.com/candygoogy/facet/tree/v{{tested}}">source for the tested release</a>.</p>
   </section>
-  <a class="source" href="index.html#speed"><svg><use href="#down"/></svg>Back to the comparison</a>
+  <a class="source" href="index.html#speed"><svg aria-hidden="true"><use href="#down"/></svg>Back to the comparison</a>
   <section id="accuracy" aria-labelledby="accuracy-title">
     <h2 id="accuracy-title">Reading text from pictures</h2>
     <p>On clear English text, Windows and PP-OCRv6 both got nearly every letter right. Small type and code were harder. We tested the same generated pictures with Windows’ built-in reader and with PP-OCRv6, the open-source model by PaddlePaddle that Facet uses.</p>
@@ -137,7 +137,7 @@
     </table>
     <p>Clear text included menus, chats, articles and samples of common fonts. The smallest type was 8 to 11 pixels high. Windows had only its English (UK) text recognition installed.</p>
   </section>
-  <a class="source" href="index.html#text"><svg><use href="#down"/></svg>Back to text recognition</a>
+  <a class="source" href="index.html#text"><svg aria-hidden="true"><use href="#down"/></svg>Back to text recognition</a>
   <section id="map" aria-labelledby="map-title">
     <h2 id="map-title">Map credits</h2>
     <p>The map in the introduction shows the Dolomites in Italy. The terrain uses the <a href="https://registry.opendata.aws/copernicus-dem/">Copernicus GLO-30 elevation model</a> with exaggerated relief, simulated lighting and illustrated vegetation.</p>
@@ -147,13 +147,13 @@
 </main>
 <footer>
   <div class="wrap">
-    <a class="brand" href="index.html"><img width="32" height="32" src="media/facet.png" alt="">Facet</a>
+    <a class="brand" href="index.html" aria-label="Facet home"><img width="32" height="32" src="media/facet.png" alt="">Facet</a>
     <div class="resources">
       <a href="index.html">Overview</a>
-      <a href="https://github.com/candygoogy/facet">GitHub <svg><use href="#out"/></svg></a>
-      <a href="https://github.com/candygoogy/facet/issues">Report an issue <svg><use href="#out"/></svg></a>
+      <a href="https://github.com/candygoogy/facet">GitHub <svg aria-hidden="true"><use href="#out"/></svg></a>
+      <a href="https://github.com/candygoogy/facet/issues">Report an issue <svg aria-hidden="true"><use href="#out"/></svg></a>
     </div>
-    <a class="back" href="#top" aria-label="Back to top" title="Back to top"><svg><use href="#down"/></svg></a>
+    <a class="back" href="#top" aria-label="Back to top" title="Back to top"><svg aria-hidden="true"><use href="#down"/></svg></a>
   </div>
 </footer>
 </body>

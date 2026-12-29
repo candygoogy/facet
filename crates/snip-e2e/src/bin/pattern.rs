@@ -633,9 +633,10 @@ fn show_window_target(monitor: snip_geometry::Rect) -> HWND {
         let bar = CreateMenu().unwrap();
         let file = CreatePopupMenu().unwrap();
         AppendMenuW(file, MF_STRING, 101, w!("Item")).unwrap();
-        // Keep a real menu and its activation messages. A mnemonic in the
-        // label would draw an underline only while Alt was down.
-        AppendMenuW(bar, MF_POPUP, file.0 as usize, w!("File")).unwrap();
+        // Keep a real menu and its activation messages, with a blank label. Windows
+        // clears the bar and draws its words in two steps, so a capture between
+        // them would lack the word, and a mnemonic underlines only while Alt is down.
+        AppendMenuW(bar, MF_POPUP, file.0 as usize, w!("    ")).unwrap();
 
         let target = CreateWindowExW(
             WS_EX_TOPMOST,
