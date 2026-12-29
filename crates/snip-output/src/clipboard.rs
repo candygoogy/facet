@@ -752,6 +752,19 @@ impl Drop for PictureSender {
 pub struct PictureReceiver(Arc<(Mutex<LaterState>, Condvar)>);
 
 impl PictureReceiver {
+    /// An immediate copy starts with its pixels already in the same cancellable
+    /// slot used for a picture that arrives after the DIB.
+    fn new(bitmap: Option<Arc<Bitmap>>) -> Self {
+        Self(Arc::new((
+            Mutex::new(LaterState {
+                closed: bitmap.is_some(),
+                bitmap,
+                cancelled: false,
+            }),
+            Condvar::new(),
+        )))
+    }
+
     /// Waits up to `timeout` for the picture, returning immediately on delivery, sender drop,
     /// or cancellation.
     fn recv_timeout(self, timeout: Duration) -> Option<Arc<Bitmap>> {
@@ -793,15 +806,8 @@ impl PictureReceiver {
 
 /// Creates a wakeable one-shot channel for [`copy_dib_then`].
 pub fn picture_channel() -> (PictureSender, PictureReceiver) {
-    let inner = Arc::new((
-        Mutex::new(LaterState {
-            bitmap: None,
-            closed: false,
-            cancelled: false,
-        }),
-        Condvar::new(),
-    ));
-    (PictureSender(Arc::clone(&inner)), PictureReceiver(inner))
+    let receiver = PictureReceiver::new(None);
+    (PictureSender(Arc::clone(&receiver.0)), receiver)
 }
 
 /// A copied picture's CF_DIBV5.
@@ -828,16 +834,6 @@ const PICTURE_WAIT: Duration = if cfg!(test) {
 } else {
     Duration::from_secs(2)
 };
-
-impl PngSource {
-    /// The picture, waiting for it (at most [`PICTURE_WAIT`]) if it is still on its way.
-    fn picture(self) -> Option<Arc<Bitmap>> {
-        match self {
-            PngSource::Ready(b) => Some(b),
-            PngSource::Later(rx) => rx.recv_timeout(PICTURE_WAIT),
-        }
-    }
-}
 
 /// What a copy's result is handed to.
 type Answer = Box<dyn FnOnce(Result<(), ClipError>, PlaceSteps) + Send>;
@@ -938,8 +934,7 @@ impl Service {
 struct PendingPng {
     /// Set when the PNG is not wanted any more; the encoder checks it between bands of rows.
     stop: Arc<AtomicBool>,
-    /// Shared condvar for a delayed [`PngSource::Later`] bitmap so dropping cancels the wait
-    /// immediately instead of blocking the shared PNG worker for [`PICTURE_WAIT`].
+    /// Dropping releases queued pixels immediately and wakes a worker waiting for them.
     cancel: Option<Arc<(Mutex<LaterState>, Condvar)>>,
     /// `None` only once [`PendingPng::bytes`] has taken it.
     job: Option<PngJob>,
@@ -951,11 +946,11 @@ enum PngJob {
     /// Being encoded on the shared PNG worker thread; the worker drops the bitmap once done.
     Encoding(mpsc::Receiver<Option<Arc<Vec<u8>>>>),
     /// The worker could not be started: the picture is kept and encoded on request.
-    NotStarted(PngSource, ClipPng),
+    NotStarted(PictureReceiver, ClipPng),
 }
 
 struct PngWork {
-    source: PngSource,
+    source: PictureReceiver,
     stop: Arc<AtomicBool>,
     /// Gets the PNG too, for the copy's owner ([`copy_image_then`]).
     shared: ClipPng,
@@ -984,7 +979,7 @@ fn png_worker() -> Option<&'static mpsc::Sender<PngWork>> {
                         let source = if stop.load(Ordering::Acquire) {
                             None
                         } else {
-                            source.picture()
+                            source.recv_timeout(PICTURE_WAIT)
                         };
                         let png = if stop.load(Ordering::Acquire) {
                             None
@@ -1032,20 +1027,27 @@ fn publish_png(
 impl PendingPng {
     /// Reuses a supplied PNG or starts encoding `source` in the background into `shared`.
     fn start(source: PngSource, shared: ClipPng) -> PendingPng {
-        let stop = Arc::new(AtomicBool::new(false));
         if let Some(png) = shared.get() {
             return PendingPng {
-                stop,
+                stop: Arc::new(AtomicBool::new(false)),
                 cancel: None,
                 job: Some(PngJob::Ready(png)),
             };
         }
-        let cancel = match &source {
-            PngSource::Ready(_) => None,
-            PngSource::Later(rx) => Some(Arc::clone(&rx.0)),
+        Self::encode(source, shared, png_worker())
+    }
+
+    fn encode(source: PngSource, shared: ClipPng, worker: Option<&mpsc::Sender<PngWork>>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        // The worker can still be encoding an older copy. Keep even a ready
+        // bitmap within reach of cancellation until the worker takes it.
+        let source = match source {
+            PngSource::Ready(bitmap) => PictureReceiver::new(Some(bitmap)),
+            PngSource::Later(rx) => rx,
         };
+        let cancel = Some(Arc::clone(&source.0));
         let (reply, rx) = mpsc::sync_channel(1);
-        let job = match png_worker() {
+        let job = match worker {
             Some(tx) => match tx.send(PngWork {
                 source,
                 stop: Arc::clone(&stop),
@@ -1071,7 +1073,7 @@ impl PendingPng {
             Some(PngJob::Encoding(rx)) => rx.recv().ok().flatten(),
             Some(PngJob::NotStarted(source, shared)) => {
                 let png = source
-                    .picture()
+                    .recv_timeout(PICTURE_WAIT)
                     .and_then(|b| encode_png_fast(&b, || false))
                     .map(Arc::new);
                 if let Some(png) = &png {
@@ -3276,6 +3278,64 @@ mod tests {
         assert_eq!(decode_png(&png), expected);
         // The copy's owner gets the very same bytes, not a second encode.
         assert!(shared.get().is_some_and(|s| Arc::ptr_eq(&s, &png)));
+    }
+
+    #[test]
+    fn cancelled_pngs_release_their_pixels_before_the_worker_is_free() {
+        let (sender, receiver) = picture_channel();
+        // Keep the worker at the first job without relying on the encoder's speed.
+        let blocked = lock(&sender.0.0);
+        let first = PendingPng::start(PngSource::Later(receiver), ClipPng::default());
+        let mut old = Vec::new();
+        for _ in 0..12 {
+            let picture = Arc::new(crate::encode::tests::pattern(400, 300));
+            old.push(Arc::downgrade(&picture));
+            drop(PendingPng::start(
+                PngSource::Ready(picture),
+                ClipPng::default(),
+            ));
+        }
+        let latest = Arc::new(crate::encode::tests::pattern(97, 81));
+        let pending = PendingPng::start(PngSource::Ready(Arc::clone(&latest)), ClipPng::default());
+        let held = old.iter().filter(|w| w.strong_count() != 0).count();
+        drop(blocked);
+        drop(first);
+        assert_eq!(decode_png(&pending.bytes()).as_ref(), Some(&*latest));
+        assert_eq!(held, 0, "superseded pictures held in the queue");
+    }
+
+    #[test]
+    fn a_missing_or_disconnected_png_worker_keeps_only_the_wanted_copy() {
+        let (worker, inbox) = mpsc::channel();
+        drop(inbox);
+        for worker in [None, Some(&worker)] {
+            for delayed in [false, true] {
+                for render in [false, true] {
+                    let original = crate::encode::tests::pattern(17, 29);
+                    let bitmap = Arc::new(original.clone());
+                    let pixels = Arc::downgrade(&bitmap);
+                    let source = if delayed {
+                        let (tx, rx) = picture_channel();
+                        tx.send(bitmap);
+                        PngSource::Later(rx)
+                    } else {
+                        PngSource::Ready(bitmap)
+                    };
+                    let shared = ClipPng::default();
+                    let pending = PendingPng::encode(source, shared.clone(), worker);
+                    assert_eq!(pixels.strong_count(), 1);
+                    if render {
+                        let png = pending.bytes();
+                        assert_eq!(decode_png(&png).as_ref(), Some(&original));
+                        assert!(Arc::ptr_eq(&shared.get().unwrap(), &png));
+                    } else {
+                        drop(pending);
+                        assert!(shared.get().is_none());
+                    }
+                    assert_eq!(pixels.strong_count(), 0);
+                }
+            }
+        }
     }
 
     #[test]
