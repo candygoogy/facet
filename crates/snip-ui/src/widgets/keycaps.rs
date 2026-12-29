@@ -47,8 +47,13 @@ impl CapSize {
 }
 
 /// One cap: the fill, a 1 px edge, the lip inside its bottom; semibold text.
-fn cap(label: SharedString, size: CapSize, p: &Palette) -> gpui::Div {
+fn cap(label: SharedString, size: CapSize, dim_hc: bool, p: &Palette) -> gpui::Div {
     let m = size.metrics();
+    let (stroke, lip, text) = if dim_hc {
+        (p.text_disabled, p.text_disabled, p.text_disabled)
+    } else {
+        (p.cap_stroke, p.cap_lip, p.cap_text)
+    };
     div()
         .flex()
         .flex_none()
@@ -61,16 +66,16 @@ fn cap(label: SharedString, size: CapSize, p: &Palette) -> gpui::Div {
         .rounded(px(m.radius))
         .bg(p.cap)
         .shadow(vec![
-            BoxShadow::new(px(0.0), px(0.0), p.cap_stroke)
+            BoxShadow::new(px(0.0), px(0.0), stroke)
                 .spread_radius(px(1.0))
                 .inset(),
-            BoxShadow::new(px(0.0), px(-m.lip), p.cap_lip).inset(),
+            BoxShadow::new(px(0.0), px(-m.lip), lip).inset(),
         ])
         .font_family(FONT_TEXT)
         .text_size(px(m.text))
         .line_height(px(m.text + 4.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(p.cap_text)
+        .text_color(text)
         .whitespace_nowrap()
         .child(label)
 }
@@ -202,11 +207,16 @@ impl Keycaps {
     }
 }
 
-impl RenderOnce for Keycaps {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+impl Keycaps {
+    fn build_element(self, window: &mut Window, cx: &mut App) -> impl gpui::Styled + gpui::Element {
         let p = palette(cx);
         let size = self.size;
-        let target = if self.dim { keycap::PAUSED } else { 1.0 };
+        let dim_hc = p.high_contrast && self.dim;
+        let target = if self.dim && !p.high_contrast {
+            keycap::PAUSED
+        } else {
+            1.0
+        };
         // With an id the caps fade to their strength (over 167 ms);
         // without one they show it at once.
         let strength = match self.id {
@@ -239,13 +249,27 @@ impl RenderOnce for Keycaps {
                     .rounded(px(m.radius))
                     .border_1()
                     .border_dashed()
-                    .border_color(p.ctrl_stroke_bottom)
+                    .border_color(if dim_hc {
+                        p.text_disabled
+                    } else {
+                        p.ctrl_stroke_bottom
+                    })
                     .type_caption()
-                    .text_color(p.text_secondary)
+                    .text_color(if dim_hc {
+                        p.text_disabled
+                    } else {
+                        p.text_secondary
+                    })
                     .child("None"),
             );
         }
-        row.children(self.keys.into_iter().map(|k| cap(k, size, &p)))
+        row.children(self.keys.into_iter().map(|k| cap(k, size, dim_hc, &p)))
+    }
+}
+
+impl RenderOnce for Keycaps {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        self.build_element(window, cx)
     }
 }
 
@@ -371,5 +395,37 @@ mod tests {
             "height {} != 32",
             f32::from(b.size.height)
         );
+    }
+
+    #[gpui::test]
+    fn a11y_high_contrast_dim_keycaps_avoid_alpha_dimming(cx: &mut gpui::TestAppContext) {
+        use crate::theme::{Palette, Theme};
+        use crate::widgets::a11y::windows_contrast_themes;
+
+        let (_, cx) = cx.add_window_view(|_, _| ListeningHost);
+        for (name, hc) in windows_contrast_themes() {
+            let p = Palette::high_contrast(&hc);
+            cx.update(|_, cx| {
+                crate::theme::apply(
+                    Theme {
+                        dark: p.dark,
+                        accent: hc.highlight,
+                        accent_text: snip_win::AccentTextColors::fallback(p.dark),
+                        high_contrast: Some(hc),
+                    },
+                    cx,
+                );
+            });
+            let opacity = cx.update(|window, cx| {
+                let mut el = Keycaps::new(keys_of("Win+Shift+S"))
+                    .dim(true)
+                    .build_element(window, cx);
+                el.style().opacity.unwrap_or(1.0)
+            });
+            assert!(
+                opacity >= 0.99,
+                "{name}: High Contrast dimmed keycaps must use GrayText instead of opacity {opacity}"
+            );
+        }
     }
 }

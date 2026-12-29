@@ -720,4 +720,57 @@ mod tests {
             assert!(warn_c >= 4.5, "dark={dark} warn contrast: {warn_c}");
         }
     }
+
+    #[test]
+    fn a11y_all_themes_meet_wcag_contrast() {
+        use crate::widgets::a11y::{contrast_ratio, windows_contrast_themes};
+
+        for (dark, layer_bg) in [(false, gpui::rgb(0xFAFAFA)), (true, gpui::rgb(0x2B2B2B))] {
+            let p = Palette::new(Theme::standard(dark, [0x00, 0x5f, 0xb8]));
+            for (name, fg) in [
+                ("text", p.text),
+                ("text_secondary", p.text_secondary),
+                ("text_tertiary", p.text_tertiary),
+                ("accent_text", p.accent_text),
+                ("cap_text", p.cap_text),
+            ] {
+                let c = contrast_ratio(fg, layer_bg);
+                assert!(c >= 4.5, "dark={dark} {name}: {c:.2} < 4.5");
+            }
+            for (name, fg) in [
+                ("toggle_stroke", p.toggle_stroke),
+                ("strong_fill", p.strong_fill),
+                ("focus_outer", p.focus_outer),
+            ] {
+                let c = contrast_ratio(fg, layer_bg);
+                assert!(c >= 3.0, "dark={dark} {name}: {c:.2} < 3.0");
+            }
+        }
+
+        for (theme_name, hc) in windows_contrast_themes() {
+            let p = Palette::high_contrast(&hc);
+            let layer = Rgba::from(p.layer);
+            let accent = Rgba::from(p.accent);
+            assert!(
+                contrast_ratio(p.text, layer) >= 4.5,
+                "{theme_name}: text on layer"
+            );
+            assert!(
+                contrast_ratio(p.accent_text, layer) >= 4.5,
+                "{theme_name}: hotlight on layer"
+            );
+            assert!(
+                contrast_ratio(p.text_disabled, layer) >= 4.5,
+                "{theme_name}: gray_text on layer"
+            );
+            assert!(
+                contrast_ratio(p.on_accent, accent) >= 4.5,
+                "{theme_name}: on_accent on accent"
+            );
+            assert!(
+                contrast_ratio(p.focus_outer, layer) >= 3.0,
+                "{theme_name}: focus_outer on layer"
+            );
+        }
+    }
 }

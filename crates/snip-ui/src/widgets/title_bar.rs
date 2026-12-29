@@ -499,12 +499,20 @@ fn render_caption_button(
         .into_any_element()
 }
 
+fn inactive_alpha(active: bool, p: &Palette) -> f32 {
+    if active || p.high_contrast {
+        1.0_f32
+    } else {
+        DEACTIVATED_OPACITY
+    }
+}
+
 impl RenderOnce for TitleBar {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let p = palette(cx);
         let active = window.is_window_active();
         let maximized = window.is_maximized();
-        let active_alpha = if active { 1.0_f32 } else { DEACTIVATED_OPACITY };
+        let active_alpha = inactive_alpha(active, &p);
         let has_back = self.back.is_some();
         let scale = window.scale_factor();
         let bar_h = snap_px(TITLE_BAR_HEIGHT, scale);
@@ -865,6 +873,21 @@ mod tests {
             assert_eq!(f32::from(btn.size.width), CAPTION_BUTTON_WIDTH);
             assert_eq!(f32::from(btn.size.height), CAPTION_BUTTON_HEIGHT);
             assert_eq!(f32::from(btn.center().y), 16.0);
+        }
+    }
+
+    #[test]
+    fn a11y_high_contrast_inactive_title_bar_keeps_full_opacity() {
+        use crate::theme::Palette;
+        use crate::widgets::a11y::windows_contrast_themes;
+
+        for (name, hc) in windows_contrast_themes() {
+            let p = Palette::high_contrast(&hc);
+            assert_eq!(
+                super::inactive_alpha(false, &p),
+                1.0,
+                "{name}: High Contrast inactive title bar must not dim below 1.0"
+            );
         }
     }
 }
