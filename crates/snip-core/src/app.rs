@@ -2502,6 +2502,15 @@ struct Waiting {
 }
 
 impl Waiting {
+    fn track_instant_save(&mut self, last: &LastCapture, area: Rect) {
+        self.instant_saves.push(InstantSave {
+            id: last.id,
+            area,
+            // No destination or the worker could not take the job.
+            failed: last.save_failed.is_some(),
+        });
+    }
+
     fn instant_saved(&mut self, capture: u64, outcome: &SaveOutcome) {
         let Some(i) = self
             .instant_saves
@@ -2515,6 +2524,16 @@ impl Waiting {
                 self.instant_saves.remove(i);
             }
             SaveOutcome::NeedsOtherFolder { .. } => self.instant_saves[i].failed = true,
+        }
+    }
+
+    /// A card or notification offering Save elsewhere already warned the user.
+    fn card_result(&mut self, last: Option<&LastCapture>, shown: bool) {
+        if shown
+            && let Some(last) = last
+            && last.save_failed.is_some()
+        {
+            self.instant_saves.retain(|save| save.id != last.id);
         }
     }
 
@@ -4688,12 +4707,7 @@ impl App {
     fn show_waiting_card(&mut self, at: Option<f64>, started: Instant) {
         self.waiting.card = false;
         let shown = self.show_card();
-        if shown
-            && let Some(last) = &self.last
-            && last.save_failed.is_some()
-        {
-            self.waiting.instant_saves.retain(|save| save.id != last.id);
-        }
+        self.waiting.card_result(self.last.as_ref(), shown);
         if let (Some(d), Some(at)) = (self.waiting.timing.as_mut(), at) {
             d.card = shown.then(|| (at, ms_since(started)));
         }
@@ -7806,16 +7820,11 @@ impl App {
                 }
             }
         }
-        if r.instant.is_some() && auto_save {
-            self.waiting.instant_saves.push(InstantSave {
-                id,
-                area: r.bounds,
-                // No destination or the worker could not take the job.
-                failed: self
-                    .last
-                    .as_ref()
-                    .is_some_and(|last| last.save_failed.is_some()),
-            });
+        if r.instant.is_some()
+            && auto_save
+            && let Some(last) = &self.last
+        {
+            self.waiting.track_instant_save(last, r.bounds);
         }
         if answered.is_some() && self.closed.iter().any(|c| c.id == id) {
             self.waiting.toast = self.closed_done(id);
@@ -17048,6 +17057,57 @@ enabled = false
         );
     }
 
+    fn disk_full() -> SaveOutcome {
+        SaveOutcome::NeedsOtherFolder {
+            kind: SaveFailure::DiskFull,
+            reason: "disk full".into(),
+            stage: snip_output::SaveStage::Write,
+            code: None,
+        }
+    }
+
+    #[test]
+    fn a_single_failed_instant_save_warns_once_with_or_without_previews() {
+        for missing_folder in [false, true] {
+            for (preview, errors) in [(false, true), (false, false), (true, true), (true, false)] {
+                let settings = screenshots(preview, errors);
+                let mut last = capture(true);
+                let mut waiting = Waiting::default();
+                if missing_folder {
+                    // There is no job to send and no reply to come.
+                    last.save_failed = Some((SaveFailure::FolderMissing, "no folder".into()));
+                }
+                waiting.track_instant_save(&last, Rect::default());
+                if !missing_folder {
+                    // The copy can show its own preview before the file fails.
+                    let shown = preview_wanted(&last.note(), &settings);
+                    assert_eq!(shown, preview);
+                    waiting.card_result(Some(&last), shown);
+                    assert!(!waiting.toast_ready(false));
+
+                    let reply = disk_full();
+                    waiting.instant_saved(last.id, &reply);
+                    let SaveOutcome::NeedsOtherFolder { kind, reason, .. } = reply else {
+                        unreachable!()
+                    };
+                    last.save_failed = Some((kind, reason));
+                }
+                waiting.card = true;
+                assert!(!waiting.toast_ready(false), "let the error card go first");
+                waiting.card = false;
+                let note = last.note();
+                assert!(matches!(note, PreviewNote::SaveFailed { .. }));
+                let shown = preview_wanted(&note, &settings);
+                waiting.card_result(Some(&last), shown);
+                assert_eq!(shown, errors);
+                assert_eq!(waiting.toast_ready(false), !shown);
+                assert_eq!(waiting.take_toast().is_some(), !shown);
+                assert!(waiting.take_toast().is_none());
+                assert!(waiting.instant_saves.is_empty());
+            }
+        }
+    }
+
     #[test]
     fn a_late_instant_save_failure_survives_the_next_copy() {
         let first = Rect {
@@ -17067,15 +17127,7 @@ enabled = false
         }
         waiting.toast = Some((second, ToastSays::Copied));
         waiting.card = true;
-        waiting.instant_saved(
-            1,
-            &SaveOutcome::NeedsOtherFolder {
-                kind: SaveFailure::DiskFull,
-                reason: "disk full".into(),
-                stage: snip_output::SaveStage::Write,
-                code: None,
-            },
-        );
+        waiting.instant_saved(1, &disk_full());
         waiting.instant_saved(2, &SaveOutcome::Saved("second.png".into()));
         assert!(waiting.toast_ready(false));
         assert_eq!(waiting.take_toast(), Some((second, ToastSays::Copied)));
