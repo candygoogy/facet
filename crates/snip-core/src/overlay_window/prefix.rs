@@ -76,12 +76,12 @@ impl Overlay {
         true
     }
 
-    /// Paints the last capture bar on the hidden marks layer under the pointer,
+    /// Paints the requested capture bar on the hidden marks layer under the pointer,
     /// without presenting. This wakes the graphics card and rebuilds the caches
     /// released at idle ([`snip_render::warm_marks`]). Nothing happens while the
     /// overlay is open or fading out. The ms it took, or why it did nothing.
-    pub fn prefix_warm(&mut self) -> Result<f64, &'static str> {
-        self.state.borrow_mut().prefix_warm()
+    pub fn prefix_warm(&mut self, mode: Mode, quick_markup: bool) -> Result<f64, &'static str> {
+        self.state.borrow_mut().prefix_warm(mode, quick_markup)
     }
 }
 
@@ -150,7 +150,7 @@ impl State {
     }
 
     /// [`Overlay::prefix_warm`].
-    fn prefix_warm(&mut self) -> Result<f64, &'static str> {
+    fn prefix_warm(&mut self, mode: Mode, quick_markup: bool) -> Result<f64, &'static str> {
         let started = Instant::now();
         if self.session.is_some() || self.exit.is_some() {
             return Err("the overlay is in use");
@@ -171,7 +171,6 @@ impl State {
             .ok_or("no window for the monitor")?;
         // The look the show reads, queried here if a broadcast let it go.
         let look = *self.system_look.get_or_insert_with(SystemLook::query);
-        let (mode, quick_markup) = self.last_choices.unwrap_or((Mode::Rectangle, false));
         let bar = capture_bar(
             &monitor,
             mode,

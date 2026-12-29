@@ -2069,6 +2069,23 @@ fn should_prefix_warm(ready: bool, full_screen_app: bool, fs_prefix_warm: bool) 
     ready && (!full_screen_app || fs_prefix_warm)
 }
 
+/// Prepare the same bar we will show. The last session may have reported no choices
+/// (for example a colour pick), or Settings may have changed since that session.
+fn capture_choices(
+    start: Start,
+    remembered: Option<(Mode, bool)>,
+    saved: &Screenshots,
+) -> (Mode, bool) {
+    let (mode, quick_markup) =
+        remembered.unwrap_or((mode_from_name(saved.mode), saved.quick_markup));
+    let mode = match start {
+        Start::Overlay(Some(named)) => mode_from_name(named),
+        Start::Record(Some(named)) => named,
+        _ => mode,
+    };
+    (mode, quick_markup)
+}
+
 /// Whether freezing the screen may schedule a deferred live-screen WGC capture to scrub a
 /// software pointer: disabled over full-screen games so Desktop Duplication's immediate
 /// frame is kept final (never overwritten after focus changes, never toggling
@@ -3569,7 +3586,12 @@ impl App {
         }
         // After the sessions, which the freeze needs first: the first frame's painting.
         if paint && let Some(overlay) = self.overlay.as_mut() {
-            match overlay.prefix_warm() {
+            let (mode, quick_markup) = capture_choices(
+                Start::Overlay(None),
+                self.remembered,
+                &self.settings.screenshots,
+            );
+            match overlay.prefix_warm(mode, quick_markup) {
                 Ok(ms) => {
                     info!(ms, "warm-up: first frame painted ahead at the prefix");
                     // What it made again is given back after the idle delay if no capture
@@ -6333,6 +6355,8 @@ impl App {
         // first frame; the freeze then takes it from them ([`prefix_warm::cold_open_overlaps`]).
         let overlap = prefix_warm::cold_open_overlaps(warm.is_some(), check.is_some())
             && self.prefix_warm.on_prefix(Instant::now());
+        let (mode, quick_markup) =
+            capture_choices(start, self.remembered, &self.settings.screenshots);
         let mut cold_warm_ms = None;
         let warm = if overlap {
             let made = snip_win::monitors()
@@ -6342,7 +6366,7 @@ impl App {
                 .filter(|w| !w.is_empty());
             if made.is_some() {
                 cold_warm_ms = overlay
-                    .prefix_warm()
+                    .prefix_warm(mode, quick_markup)
                     .map_err(|why| debug!(why, "warm-up: first frame not painted at the freeze"))
                     .ok();
             }
@@ -6488,21 +6512,6 @@ impl App {
             );
             return;
         }
-        let mode = match start {
-            Start::Overlay(mode) => mode.map(mode_from_name),
-            Start::Record(mode) => mode,
-            Start::FullScreenNow
-            | Start::WindowNow(_)
-            | Start::TextExtractor
-            | Start::ColorPicker => None,
-        };
-        let (mode, quick_markup) = match self.remembered {
-            Some((m, q)) => (mode.unwrap_or(m), q),
-            None => (
-                mode.unwrap_or(mode_from_name(self.settings.screenshots.mode)),
-                self.settings.screenshots.quick_markup,
-            ),
-        };
         // Shown with Desktop Duplication's picture while the pointer-free one is fetched.
         let clean_pending = frozen.clean_pending();
         // Logged once the overlay shows, not before.
@@ -13429,6 +13438,35 @@ mod tests {
     fn warm_duplication_is_skipped_over_full_screen_app() {
         assert!(!should_warm_duplication(true));
         assert!(should_warm_duplication(false));
+    }
+
+    #[test]
+    fn the_prefix_prepares_the_current_capture_choices_after_an_unrelated_session() {
+        // Recording, standalone extraction and colour picking report no capture choices.
+        let mut saved = Screenshots {
+            mode: ModeName::Window,
+            quick_markup: true,
+            ..Screenshots::default()
+        };
+        let prefix = Start::Overlay(None);
+        let recent = Some((Mode::FullScreen, false));
+        assert_eq!(
+            capture_choices(prefix, recent, &saved),
+            (Mode::FullScreen, false)
+        );
+        assert_eq!(capture_choices(prefix, None, &saved), (Mode::Window, true));
+        // Applying a change in Settings clears the remembered pair.
+        saved.mode = ModeName::Freeform;
+        saved.quick_markup = false;
+        assert_eq!(
+            capture_choices(prefix, None, &saved),
+            (Mode::Freeform, false)
+        );
+        let named = Start::Overlay(Some(ModeName::Rectangle));
+        assert_eq!(
+            capture_choices(named, Some((Mode::Window, true)), &saved),
+            (Mode::Rectangle, true)
+        );
     }
 
     #[test]
