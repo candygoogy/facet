@@ -328,6 +328,9 @@ fn estimate_of_a_clip_with_left_out_frames_is_near_the_result() {
     let again = estimate_gif_bytes(&clip.0, range, o, || false).unwrap();
     release_gif_device();
     assert_eq!(again, estimate);
+    let long = clip.long_copy("gif-estimate");
+    let deep = estimate_gif_bytes(&long.0, range, o, || false).unwrap();
+    assert_eq!(deep, estimate);
     let (out, g) = export(&clip, range, o);
     assert_eq!(g.delays.len(), 240);
     let real = std::fs::metadata(&out.0).unwrap().len();
@@ -396,6 +399,20 @@ fn strip_thumbnails_decodes_opaque_frames_and_respects_cancel() {
         for (got, want) in bmp.bgra[at..at + 3].iter().zip(STRIPES[stripe as usize]) {
             assert!(got.abs_diff(want) <= 8, "frame {n}, stripe {stripe}");
         }
+    }
+    let long = clip.long_copy("gif-strip");
+    let deep = strip_thumbnails(
+        &long.0,
+        media_device().unwrap().device(),
+        &frames,
+        48,
+        &|| false,
+    )
+    .unwrap();
+    assert_eq!(deep.len(), thumbs.len());
+    for (a, b) in deep.iter().zip(&thumbs) {
+        assert_eq!(a.size, b.size);
+        assert_eq!(a.bgra, b.bgra);
     }
     let cancelled = strip_thumbnails(
         &clip.0,

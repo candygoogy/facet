@@ -630,8 +630,26 @@ fn reason_rank(r: StopReason) -> u8 {
     }
 }
 
+/// A submitted picture need not have reached disk. After a failed finish, count
+/// an empty reservation only once the writer has let go. On any uncertainty,
+/// keep the file so a late or inaccessible fragment is not deleted.
+fn missing_or_empty(path: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+
+    match std::fs::File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ.0)
+        .open(path)
+        .and_then(|f| f.metadata())
+    {
+        Ok(meta) => meta.len() == 0,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// The error for a recording that left no kept clip (zero video samples submitted, or the
-/// file is missing after a failed finish), carrying the most specific stop reason through.
+/// file is missing or empty after a failed finish), carrying the most specific stop reason through.
 fn unkept_error(
     reason: StopReason,
     write_err: Option<MediaError>,
@@ -1088,7 +1106,7 @@ fn run<F: Feed, O: Out<Frame = F::Frame>>(
         // A fragmented file plays up to its last fragment: keep it if it is there.
         tracing::warn!("finishing the clip failed: {e}");
         merge_error(&mut stop_write_err, e);
-        if !ctx.path.exists() {
+        if missing_or_empty(&ctx.path) {
             return Err(unkept_error(reason, stop_write_err, free_low(), false));
         }
     }
@@ -3373,6 +3391,48 @@ mod tests {
         assert_eq!(out.sound_blocks, 1);
         assert!(out.finished && done.written > 0);
         assert_eq!(done.reason, StopReason::EncoderFailed);
+    }
+
+    #[test]
+    fn a_delayed_writer_can_still_leave_a_fragment_after_a_failed_finish() {
+        use std::io::Write;
+        let mut r = rig(u64::MAX);
+        r.ctx.path = clip_dir().join(format!("unit-busy-finish-{}.mp4", std::process::id()));
+        let mut file = std::fs::File::create_new(&r.ctx.path).unwrap();
+        let mut out = Written {
+            deferred: true,
+            fail_finalize: true,
+            finalize_err: SimErr::DiskFull,
+            ..Written::default()
+        };
+        let steps = r.paused_clip();
+        let ended = r.try_run(steps, &mut out);
+        file.write_all(b"late fragment").unwrap();
+        drop(file);
+        assert_eq!(std::fs::read(&r.ctx.path).unwrap(), b"late fragment");
+        std::fs::remove_file(&r.ctx.path).unwrap();
+        let Ok(Ended::Kept(done)) = ended else {
+            panic!("must keep a file still being written: {ended:?}");
+        };
+        assert_eq!(done.reason, StopReason::DiskFull);
+    }
+
+    #[test]
+    fn a_failed_finish_that_leaves_only_the_empty_reservation_is_not_a_saved_clip() {
+        let mut r = rig(u64::MAX);
+        r.ctx.path = clip_dir().join(format!("unit-empty-finish-{}.mp4", std::process::id()));
+        std::fs::File::create_new(&r.ctx.path).unwrap();
+        let mut out = Written {
+            deferred: true,
+            fail_finalize: true,
+            finalize_err: SimErr::DiskFull,
+            ..Written::default()
+        };
+        let steps = r.paused_clip();
+        let ended = r.try_run(steps, &mut out);
+        std::fs::remove_file(&r.ctx.path).unwrap();
+        assert_eq!(out.submitted, 1);
+        assert!(matches!(ended, Err(MediaError::DiskFull)), "{ended:?}");
     }
 
     /// Bug 2: a user-stopped partial clip (>=1 submitted video sample) whose Finalize fails

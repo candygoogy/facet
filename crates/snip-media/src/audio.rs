@@ -199,6 +199,8 @@ struct Lane {
     head: usize,
     /// When a device change left this source silent; `None` while it is not.
     changed_at: Option<Ticks>,
+    /// The current device change affected audio that went into the clip.
+    changed_in_clip: bool,
     /// When to try re-opening again after a device change.
     retry_at: Ticks,
     /// When a packet last came (or the stream opened), on the clock.
@@ -217,6 +219,7 @@ impl Lane {
             buf: Vec::new(),
             head: 0,
             changed_at: None,
+            changed_in_clip: false,
             retry_at: 0,
             heard_at: 0,
         }
@@ -241,6 +244,7 @@ impl Lane {
                 self.heard_at = now;
                 self.state = AudioSourceState::Active;
                 self.changed_at = None;
+                self.changed_in_clip = false;
                 Ok(())
             }
             Err(why) => {
@@ -273,7 +277,12 @@ impl Lane {
         self.next = None;
         self.buf.truncate(self.head.saturating_add(keep));
         self.changed_at = None;
+        self.changed_in_clip = false;
         self.state = AudioSourceState::Silent(Silent::Off);
+    }
+
+    fn unavailable(&self) -> bool {
+        matches!(self.state, AudioSourceState::Silent(s) if s != Silent::Off && s != Silent::DeviceChanged)
     }
 
     /// Puts `p` on the timeline; `pos` is the frame of its timestamp (`None`: unknown),
@@ -345,7 +354,8 @@ pub struct AudioCapture {
     base: i64,
     lanes: [Lane; 2],
     lost: bool,
-    changing: bool,
+    /// Missing sound before a mute that the mixer has not yet kept or discarded.
+    pending_losses: Vec<std::ops::Range<i64>>,
     scratch: Vec<Packet>,
     mic_level: MicLevel,
     /// [`AudioCapture::hurry`] was called: a source re-opened later is hurried too.
@@ -375,7 +385,7 @@ impl AudioCapture {
                 Lane::new(Source::Microphone),
             ],
             lost: false,
-            changing: false,
+            pending_losses: Vec::new(),
             scratch: Vec::new(),
             mic_level: MicLevel::default(),
             hurried: false,
@@ -465,7 +475,12 @@ impl AudioCapture {
             }
             self.scratch = packets;
         }
-        self.lanes[i].close(keep(self.base));
+        let lane = &mut self.lanes[i];
+        let start = lane.enabled_from.max(self.base);
+        if !self.lost && start < end && lane.unavailable() {
+            self.pending_losses.push(start..end);
+        }
+        lane.close(keep(self.base));
     }
 
     /// Mixed 48 kHz stereo covering exactly the time from the last read (or the open) to
@@ -535,6 +550,7 @@ impl AudioCapture {
         if len == 0 {
             return;
         }
+        self.pending_losses.retain(|span| span.end > end);
         for lane in &mut self.lanes {
             let have = len.min(lane.buf.len() - lane.head);
             if have > 0 {
@@ -587,11 +603,7 @@ impl AudioCapture {
     /// was saved without sound"). A device change counts only once the source has stayed
     /// silent for [`GRACE`], or while it is still silent (asked at Stop).
     pub fn lost_sound(&self) -> bool {
-        self.lost
-            || self.changing
-                && self.lanes.iter().any(|l| {
-                    l.wanted && matches!(l.state, AudioSourceState::Silent(s) if s != Silent::Off)
-                })
+        self.lost || self.lanes.iter().any(|l| l.changed_in_clip)
     }
 
     /// Frame of clock time `t` (rounded down).
@@ -657,15 +669,25 @@ impl AudioCapture {
     /// Records a wanted source silent for a lasting reason (a device change still within
     /// its grace is not one).
     fn note_lost(&mut self) {
-        self.changing = self
-            .lanes
+        if self.lost {
+            return;
+        }
+        // Discarding drops spans that have ended. Any remaining one whose
+        // start we have passed overlaps this kept block.
+        self.lost = self
+            .pending_losses
             .iter()
-            .any(|l| l.wanted && l.state == AudioSourceState::Silent(Silent::DeviceChanged));
-        self.lost |= self.lanes.iter().any(|l| {
-            l.wanted
-                && matches!(l.state,
-                    AudioSourceState::Silent(s) if s != Silent::Off && s != Silent::DeviceChanged)
-        });
+            .any(|span| span.start < self.base);
+        for lane in &mut self.lanes {
+            if lane.wanted && lane.enabled_from < self.base {
+                lane.changed_in_clip =
+                    lane.state == AudioSourceState::Silent(Silent::DeviceChanged);
+                self.lost |= lane.unavailable();
+            }
+        }
+        if self.lost {
+            self.pending_losses.clear();
+        }
     }
 }
 
@@ -1520,6 +1542,59 @@ mod tests {
             vec![0.25; 960]
         );
         assert!(!a.lost_sound(), "only the countdown lacked sound");
+    }
+
+    #[test]
+    fn a_blocked_microphone_switched_on_during_a_pause_does_not_spoil_earlier_audio() {
+        let (e, script) = stub(Mic::Denied);
+        let mut a = AudioCapture::open_with(e, false, false);
+        script.clock.store(at(12_000), Ordering::SeqCst);
+        // The switch has already changed when the mixer reaches the pause.
+        a.set_enabled_at(false, true, at(9_600));
+        assert_eq!(
+            a.microphone_state(),
+            AudioSourceState::Silent(Silent::Blocked)
+        );
+        assert_eq!(a.read(at(4_800)).len(), 9_600);
+        a.discard_until(at(12_000));
+        a.set_enabled_at(false, false, at(12_000));
+        assert!(!a.lost_sound());
+    }
+
+    #[test]
+    fn a_missing_source_muted_before_the_mixer_catches_up_counts_only_in_kept_audio() {
+        for paused in [false, true] {
+            let (e, script) = stub(Mic::Missing);
+            let mut a = AudioCapture::open_with(e, false, false);
+            script.clock.store(at(12_000), Ordering::SeqCst);
+            a.set_enabled_at(false, true, at(4_800));
+            a.set_enabled_at(false, false, at(9_600));
+            assert_eq!(a.read(at(4_800)).len(), 9_600);
+            assert!(!a.lost_sound());
+            if paused {
+                a.discard_until(at(9_600));
+            }
+            let _ = a.read(at(12_000));
+            assert_eq!(a.lost_sound(), !paused);
+        }
+    }
+
+    #[test]
+    fn a_recovered_output_and_a_blocked_mic_in_a_pause_do_not_share_a_warning() {
+        let (e, script) = stub(Mic::Denied);
+        let mut a = AudioCapture::open_with(e, true, false);
+        *script.system_failures.lock().unwrap() = 1;
+        script.changed.store(true, Ordering::SeqCst);
+        let _ = read_at(&mut a, &script, TICKS_PER_SECOND);
+        assert!(a.lost_sound(), "system sound is still changing");
+        let later = TICKS_PER_SECOND + RETRY;
+        script.clock.store(later, Ordering::SeqCst);
+        a.set_enabled_at(true, true, later);
+        a.discard_until(later);
+        assert_eq!(a.system_state(), AudioSourceState::Active);
+        assert!(!a.lost_sound(), "the mic was only enabled during the pause");
+        let _ = read_at(&mut a, &script, later + RETRY);
+        assert!(a.lost_sound(), "the mic is also blocked after resume");
     }
 
     #[test]

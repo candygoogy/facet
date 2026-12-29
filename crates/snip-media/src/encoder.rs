@@ -57,9 +57,10 @@ use windows::Win32::Media::MediaFoundation::{
 };
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::core::{GUID, HRESULT, HSTRING, Interface, PCWSTR};
+use windows::core::{GUID, HRESULT, Interface, PCWSTR};
 
 use crate::deferred::Deferred;
+use crate::media_file;
 use crate::timeline::{TICKS_PER_SECOND, Ticks, bitrate_bps, frame_duration, nearest_frame};
 use crate::{GraphicsDevice, MediaError, SourceFrame};
 
@@ -702,10 +703,8 @@ fn sink_writer_into(
             None => set(a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0))?,
         }
         let w = match into {
-            Output::File(path) => {
-                MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &a)
-                    .map_err(mf_write("MFCreateSinkWriterFromURL"))?
-            }
+            Output::File(path) => media_file::reserved_writer(path, &a)
+                .map_err(mf_write("MFCreateSinkWriterFromURL"))?,
             // No URL: the container type comes from the attributes.
             Output::Stream(bytes) => MFCreateSinkWriterFromURL(PCWSTR::null(), bytes, &a)
                 .map_err(mf("MFCreateSinkWriterFromURL"))?,
@@ -1750,6 +1749,22 @@ mod tests {
         let late = cell.finish(outcome);
         let used = recording.join().unwrap();
         (used, made.load(Ordering::SeqCst), late)
+    }
+
+    #[test]
+    fn a_cold_writer_opens_the_reserved_file_in_a_deep_folder()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let _mf = MfRuntime::start()?;
+        let dir =
+            std::env::temp_dir().join(format!("writer-{}-{}", std::process::id(), "x".repeat(234)));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("reserved-recording.mp4");
+        std::fs::File::create_new(&path)?;
+        let opened = sink_writer(&path, Size { w: 640, h: 360 }, 30, None).map(drop);
+        std::fs::remove_file(path)?;
+        std::fs::remove_dir(dir)?;
+        opened?;
+        Ok(())
     }
 
     /// Sound blocks of a few sizes, the writer holding on to the last two: three samples

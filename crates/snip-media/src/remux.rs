@@ -17,9 +17,8 @@ use windows::Win32::Foundation::{
 use windows::Win32::Media::MediaFoundation::{
     IMFSample, MF_E_INVALIDSTREAMNUMBER, MF_MT_SUBTYPE, MF_SINK_WRITER_DISABLE_THROTTLING,
     MF_SOURCE_READER_ANY_STREAM, MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR,
-    MF_SOURCE_READERF_STREAMTICK, MF_TRANSCODE_CONTAINERTYPE, MFCreateSinkWriterFromURL,
-    MFCreateSourceReaderFromURL, MFSampleExtension_CleanPoint, MFTranscodeContainerType_MPEG4,
-    MFVideoFormat_H264,
+    MF_SOURCE_READERF_STREAMTICK, MF_TRANSCODE_CONTAINERTYPE, MFSampleExtension_CleanPoint,
+    MFTranscodeContainerType_MPEG4, MFVideoFormat_H264,
 };
 use windows::Win32::System::Threading::{CreateMutexW, ReleaseMutex, WaitForSingleObject};
 use windows::core::HSTRING;
@@ -27,6 +26,7 @@ use windows::core::HSTRING;
 use crate::MediaError;
 use crate::encoder::{MfRuntime, attributes, mf, mf_write};
 use crate::finish::{InPlace, already_plain, finish_in_place};
+use crate::media_file;
 
 /// A temporary beside `path`, named as `snip-output` names its temporaries:
 /// `~<name>.<pid>-<n>.facet-tmp`, falling back to `~facet.<pid>-<n>.facet-tmp` when the name
@@ -303,14 +303,14 @@ fn copy(from: &Path, to: &Path, cancel: &AtomicBool) -> Result<(), MediaError> {
     // SAFETY: plain Media Foundation calls on objects this function owns; every out pointer is
     // valid for its call. The reader and writer are released before `_mf`.
     unsafe {
-        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(from.as_os_str()), None)
+        let reader = media_file::reader(&HSTRING::from(from.as_os_str()), None)
             .map_err(mf("MFCreateSourceReaderFromURL"))?;
         a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4)
             .map_err(mf("container type"))?;
         a.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)
             .map_err(mf("throttling"))?;
-        let writer = MFCreateSinkWriterFromURL(&HSTRING::from(to.as_os_str()), None, &a)
-            .map_err(mf_write("MFCreateSinkWriterFromURL"))?;
+        let writer =
+            media_file::reserved_writer(to, &a).map_err(mf_write("MFCreateSinkWriterFromURL"))?;
         // Each stream in its stored (compressed) type: without an input type the sink writer
         // passes the samples through.
         let mut streams = Vec::new();

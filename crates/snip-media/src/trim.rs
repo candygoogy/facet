@@ -23,10 +23,9 @@ use windows::Win32::Media::MediaFoundation::{
     MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
     MF_SOURCE_READERF_ENDOFSTREAM, MF_SOURCE_READERF_ERROR, MF_TRANSCODE_CONTAINERTYPE,
     MF2DBuffer_LockFlags_Read, MFAudioFormat_AAC, MFAudioFormat_PCM, MFCreateMediaType,
-    MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL, MFCreateSourceReaderFromURL,
-    MFMediaType_Audio, MFMediaType_Video, MFSampleExtension_CleanPoint,
-    MFTranscodeContainerType_MPEG4, MFVideoFormat_H264, MFVideoFormat_NV12,
-    eAVEncH264VProfile_High,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Audio, MFMediaType_Video,
+    MFSampleExtension_CleanPoint, MFTranscodeContainerType_MPEG4, MFVideoFormat_H264,
+    MFVideoFormat_NV12, eAVEncH264VProfile_High,
 };
 use windows::Win32::System::Com::StructuredStorage::PROPVARIANT;
 use windows::core::{GUID, HSTRING, Interface};
@@ -34,6 +33,7 @@ use windows::core::{GUID, HSTRING, Interface};
 use crate::MediaError;
 use crate::encoder::{MfRuntime, attributes, loaded_hardware_encoder, mf, mf_write, video_type};
 use crate::keyframes::KeyFrames;
+use crate::media_file;
 use crate::mp4box::{Child, Reader, children, first, header_timescale};
 use crate::remux::reserve_media_path;
 use crate::timeline::{
@@ -1554,8 +1554,8 @@ fn only_stream_with_hw(
     };
     // SAFETY: plain Media Foundation calls on objects this function owns.
     unsafe {
-        let r = MFCreateSourceReaderFromURL(url, attrs.as_ref())
-            .map_err(mf("MFCreateSourceReaderFromURL"))?;
+        let r =
+            media_file::reader(url, attrs.as_ref()).map_err(mf("MFCreateSourceReaderFromURL"))?;
         r.SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS.0 as u32, false)
             .map_err(mf("SetStreamSelection"))?;
         r.SetStreamSelection(stream, true)
@@ -1626,7 +1626,7 @@ impl Writer {
             let set = |r: windows::core::Result<()>| r.map_err(mf("sink writer attributes"));
             set(a.SetGUID(&MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4))?;
             set(a.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 0))?;
-            let w = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &a)
+            let w = media_file::reserved_writer(path, &a)
                 .map_err(mf_write("MFCreateSinkWriterFromURL"))?;
             let video = w.AddStream(native_video).map_err(mf("AddStream video"))?;
             let audio = Self::add_audio(&w, audio)?;
@@ -1683,7 +1683,7 @@ impl Writer {
                 &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
                 u32::from(hardware),
             ))?;
-            let w = MFCreateSinkWriterFromURL(&HSTRING::from(path.as_os_str()), None, &a)
+            let w = media_file::reserved_writer(path, &a)
                 .map_err(mf_write("MFCreateSinkWriterFromURL"))?;
 
             let h264 = video_type(&MFVideoFormat_H264, size, fps)?;
@@ -1785,6 +1785,28 @@ mod tests {
     use std::io::Cursor;
 
     use super::*;
+
+    #[test]
+    fn trim_opens_a_deep_source_and_temporary() -> Result<(), Box<dyn std::error::Error>> {
+        let _mf = MfRuntime::start()?;
+        let native = video_type(&MFVideoFormat_H264, Size { w: 640, h: 360 }, 30)?;
+        let dir =
+            std::env::temp_dir().join(format!("trim-{}-{}", std::process::id(), "x".repeat(235)));
+        std::fs::create_dir(&dir)?;
+        // A PCM file exercises the source reader without needing an encoder or a device.
+        let source = dir.join("sound-for-a-trim.wav");
+        let wav = b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x40\x1f\0\0\
+                    \x80\x3e\0\0\x02\0\x10\0data\x04\0\0\0\0\0\0\0";
+        std::fs::write(&source, wav)?;
+        let output = reserve_media_path(&dir.join("result.mp4"))?;
+        let read = only_stream(&HSTRING::from(source.as_os_str()), AUDIO).map(drop);
+        let write = Writer::open_passthrough(&output, &native, None).map(drop);
+        std::fs::remove_file(output)?;
+        std::fs::remove_file(source)?;
+        std::fs::remove_dir(dir)?;
+        assert!(read.is_ok() && write.is_ok(), "{read:?} {write:?}");
+        Ok(())
+    }
 
     #[test]
     fn copying_only_queries_the_duration_at_the_end_of_the_source() {

@@ -13,6 +13,7 @@ mod finish;
 mod gif_export;
 mod keyframes;
 pub mod marks;
+mod media_file;
 mod mp4box;
 mod player;
 mod recorder;
