@@ -234,6 +234,10 @@ pub fn run_trim(
     cancel: &AtomicBool,
     percent: &dyn Fn(u32),
 ) -> Result<PathBuf, MediaError> {
+    // A replacement trim waits for this worker to finish after Cancel.
+    if cancel.load(Ordering::Relaxed) {
+        return Err(MediaError::Cancelled);
+    }
     let (temp, reservation) = snip_media::reserve_temporary(|| trim_temp_path(src))
         .map_err(|e| MediaError::Disk(format!("cannot reserve a trimmed copy: {e}")))?;
     drop(reservation);
@@ -846,6 +850,18 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::test_dir::TestDir;
+
+    #[test]
+    fn a_cancelled_trim_never_tries_to_reserve_a_file() {
+        let dir = TestDir::new("trim-cancel");
+        let src = dir.join("missing").join("clip.mp4");
+        let range = TrimRange { first: 5, last: 90 };
+        let result = run_trim(&src, range, &AtomicBool::new(true), &|_| {
+            panic!("started a cancelled job")
+        });
+        assert!(matches!(result, Err(MediaError::Cancelled)));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    }
 
     #[test]
     fn trim_feedback_stays_in_order_when_the_encoder_starts_again() {

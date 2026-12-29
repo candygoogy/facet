@@ -302,6 +302,10 @@ fn write_gif(
     cancel: &AtomicBool,
     percent: &dyn Fn(u8),
 ) -> GifEnd {
+    // The job can be cancelled while the Save dialog is still open.
+    if cancel.load(Ordering::Relaxed) {
+        return GifEnd::Cancelled;
+    }
     let r = export_gif(src, range, opts, to, gif_feedback(cancel, percent));
     match r {
         Ok(()) => GifEnd::Done(to.to_path_buf()),
@@ -1197,6 +1201,9 @@ fn copy_gif(
     told: &dyn Fn(u8),
     publish: &Clipboard,
 ) -> GifEnd {
+    if cancel.load(Ordering::Relaxed) {
+        return GifEnd::Cancelled;
+    }
     let Some(folder) = seams
         .copy_folder
         .clone()
@@ -1299,6 +1306,29 @@ fn report_gif(end: GifEnd, send: impl FnOnce(GifEnd) -> bool) {
 mod tests {
     use super::*;
     use crate::test_dir::TestDir;
+
+    #[test]
+    fn a_cancelled_gif_never_starts_an_export_or_creates_the_copy_folder() {
+        let dir = TestDir::new("gif-cancel");
+        let src = dir.join("clip.mp4");
+        let folder = dir.join("missing");
+        let dest = folder.join("clip.gif");
+        let cancel = AtomicBool::new(true);
+        let opts = snip_media::GifOptions::default();
+        let told = |_| panic!("started a cancelled job");
+        let publish: Clipboard = Arc::new(|_| panic!("published a cancelled GIF"));
+        let seams = GifSeams {
+            copy_folder: Some(folder.clone()),
+            ..GifSeams::default()
+        };
+
+        // If we try to write, even reserving a file for Export would fail.
+        let export = write_gif(&src, None, opts, &dest, &cancel, &told);
+        assert_eq!(export, GifEnd::Cancelled);
+        let copy = copy_gif(&src, None, opts, &seams, &cancel, &told, &publish);
+        assert_eq!(copy, GifEnd::Cancelled);
+        assert!(!folder.exists());
+    }
 
     #[test]
     fn a_device_retry_keeps_gif_progress_and_still_checks_for_cancel() {
