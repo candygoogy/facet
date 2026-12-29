@@ -4042,52 +4042,10 @@ impl ReadBack {
                 bgra,
             }));
         }
-        if !self.pending {
+        let Some(rows) = self.map_rows(wait)? else {
             return Ok(None);
-        }
-        if let Err(e) = self.dev.check() {
-            self.pending = false;
-            return Err(e);
-        }
-        let flags = if wait {
-            0
-        } else {
-            D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
         };
-        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
-        // SAFETY: a staging texture with CPU read access on this context, not mapped (each
-        // map is undone below, or by `unmap` once the copy thread is done). Without
-        // DO_NOT_WAIT, Map waits for the copy.
-        let result = unsafe {
-            self.context
-                .Map(&self.staging, 0, D3D11_MAP_READ, flags, Some(&mut mapped))
-        };
-        match result {
-            Err(e) if e.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(None),
-            Err(e) => {
-                if is_loss(e.code().0) {
-                    self.dev.mark_lost();
-                }
-                self.pending = false;
-                return Err(win("render: ID3D11DeviceContext::Map")(e));
-            }
-            Ok(()) => {}
-        }
-        self.pending = false;
-        self.mapped = true;
-        let row = self.size.w as usize * 4;
-        let pitch = mapped.RowPitch as usize;
-        if mapped.pData.is_null() || pitch < row {
-            self.unmap();
-            return Err(WinError::new("render: read-back map", E_INVALIDARG));
-        }
-        let rows = MappedRows {
-            data: mapped.pData.cast::<u8>().cast_const(),
-            pitch,
-            row,
-            rows: self.size.h as usize,
-        };
-        if !wait && row.saturating_mul(rows.rows) >= OFF_THREAD_MIN {
+        if !wait && rows.row.saturating_mul(rows.rows) >= OFF_THREAD_MIN {
             self.copy = Some(copy_off_thread(
                 move |stop: &AtomicBool| {
                     // SAFETY: the texture stays mapped until this job has ended: `take`
@@ -4129,7 +4087,9 @@ impl ReadBack {
         };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
         // SAFETY: a staging texture with CPU read access on this context, not mapped
-        // (checked above; undone by `unmap_rows`). Without DO_NOT_WAIT, Map waits.
+        // (checked above). Either the caller unmaps with `unmap_rows`, or `take`
+        // unmaps after the last copy, including one running on the copy thread.
+        // Without DO_NOT_WAIT, Map waits.
         let result = unsafe {
             self.context
                 .Map(&self.staging, 0, D3D11_MAP_READ, flags, Some(&mut mapped))
