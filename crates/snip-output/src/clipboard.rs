@@ -101,6 +101,17 @@ impl ClipTicket {
             && (own || self.sequence == sequence || self.sequence == 0 || sequence == 0)
     }
 
+    /// A later copy from this process has already claimed the clipboard.
+    /// Use this to stop expensive preparation. A false result still needs
+    /// the full check under the clipboard lock, including the OS sequence.
+    pub fn superseded(self) -> bool {
+        self.superseded_by(PLACED.load(Ordering::Relaxed))
+    }
+
+    fn superseded_by(self, placed: u64) -> bool {
+        self.order < placed
+    }
+
     /// [`ClipTicket::may_replace`] for the clipboard as it is, open on this thread for the
     /// owner window `hwnd`, so that nothing changes it before it is emptied.
     fn check(self, hwnd: HWND) -> Result<(), ClipError> {
@@ -152,6 +163,9 @@ pub fn copy_image(b: Arc<Bitmap>) -> Result<(), ClipError> {
 /// the UI thread: the immediate bitmap is decoded here, and a delayed paste uses these same
 /// PNG bytes.
 pub fn copy_pin_png(png: Arc<Vec<u8>>, ticket: ClipTicket) -> Result<(), ClipError> {
+    if ticket.superseded() {
+        return Err(ClipError::Newer);
+    }
     send_asked(pin_image(png)?, ticket)
 }
 
@@ -721,7 +735,11 @@ impl Request {
             wait_ms: ms_since(self.asked),
             ..PlaceSteps::default()
         };
-        let result = place(self.content, self.ticket, &mut steps);
+        let result = if self.ticket.superseded() {
+            Err(ClipError::Newer)
+        } else {
+            place(self.content, self.ticket, &mut steps)
+        };
         self.answer.measured(result, steps);
     }
 }
@@ -3067,6 +3085,10 @@ mod tests {
     #[test]
     fn a_late_copy_never_replaces_a_newer_one() {
         let (older, newer) = (ClipTicket::at_sequence(5), ClipTicket::at_sequence(5));
+        // A later request alone is no reason to abandon preparation.
+        assert!(!older.superseded_by(0));
+        assert!(older.superseded_by(newer.order));
+        assert!(!newer.superseded_by(older.order));
         let at = |sequence, t: ClipTicket| ClipTicket { sequence, ..t };
         // Another program's, or nobody's: unchanged since, or changed.
         assert!(at(5, older).may_replace(false, 5, 0));

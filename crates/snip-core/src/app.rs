@@ -1414,6 +1414,21 @@ fn png_failure(why: &'static str) -> snip_output::ClipError {
     WinError::new(why, windows::Win32::Foundation::E_FAIL.0).into()
 }
 
+/// Pixels for a file copy can arrive after a later copy has already won.
+fn png_copy_bytes(
+    picture: &Bitmap,
+    superseded: impl Fn() -> bool,
+) -> Result<Vec<u8>, snip_output::ClipError> {
+    if superseded() {
+        return Err(snip_output::ClipError::Newer);
+    }
+    let bytes = snip_output::encode::encode_png_fast(picture, &superseded);
+    if superseded() {
+        return Err(snip_output::ClipError::Newer);
+    }
+    bytes.ok_or_else(|| png_failure("cannot encode PNG copy"))
+}
+
 fn place_png(
     folder: &Path,
     picture: Arc<Bitmap>,
@@ -1421,8 +1436,7 @@ fn place_png(
     place: &PlacePng,
 ) -> Result<(), snip_output::ClipError> {
     let name = file_name(Kind::Screenshot, local_now(), "png");
-    let bytes = snip_output::encode::encode_png_fast(&picture, || false)
-        .ok_or_else(|| png_failure("cannot encode PNG copy"))?;
+    let bytes = png_copy_bytes(&picture, || ticket.superseded())?;
     drop(picture);
     let path = snip_output::write_unique(folder, &name, &bytes)
         .map_err(|_| png_failure("cannot write PNG copy"))?;
@@ -16899,6 +16913,29 @@ enabled = false
             assert_eq!(sweep(vec![]), 1);
             drop(app);
             std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn png_file_copy_stops_before_writing_an_obsolete_picture() {
+        let mut picture = Bitmap::new(snip_geometry::Size { w: 17, h: 31 });
+        picture.bgra.fill(255);
+        let fresh = png_copy_bytes(&picture, || false).unwrap();
+        assert_eq!(
+            snip_output::encode::decode_png(&fresh),
+            Some(picture.clone())
+        );
+        for lost_at in [1, 2] {
+            let polls = Cell::new(0);
+            let result = png_copy_bytes(&picture, || {
+                polls.set(polls.get() + 1);
+                polls.get() >= lost_at
+            });
+            assert!(matches!(result, Err(snip_output::ClipError::Newer)));
+            assert!(polls.get() >= lost_at);
+            if lost_at == 1 {
+                assert_eq!(polls.get(), 1);
+            }
         }
     }
 
