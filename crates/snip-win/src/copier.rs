@@ -14,9 +14,9 @@
 
 use std::cell::{Cell, RefCell};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use windows::Win32::System::Threading::{
@@ -26,14 +26,17 @@ use windows::Win32::System::Threading::{
 /// Called on the copy thread once a job has ended, to wake the thread waiting for it.
 pub type Wake = Arc<dyn Fn() + Send + Sync>;
 
-type Work = Box<dyn FnOnce() + Send>;
+type Task = Box<dyn FnOnce(&AtomicBool) + Send>;
+type Work = Arc<Shared>;
 
 /// A job on the copy thread ([`copy_off_thread`]).
 ///
 /// Dropping it stops the job and waits for it to end, as [`CopyJob::stop`] does.
 pub struct CopyJob<T> {
     rx: Receiver<T>,
-    shared: Arc<Shared>,
+    // Only the queue or worker owns the job. A lost queue must drop the
+    // result sender even when this handle is waiting for it.
+    shared: Weak<Shared>,
     /// The job has ended (its result was taken, or it gave none).
     over: bool,
 }
@@ -42,16 +45,26 @@ pub struct CopyJob<T> {
 struct Shared {
     /// The job is no longer wanted.
     stop: AtomicBool,
-    /// [`QUEUED`], [`RUNNING`] or [`DROPPED`].
-    state: AtomicU8,
+    /// The worker takes the job to start it. Cancellation takes it instead
+    /// if still queued, releasing its buffers without waiting for earlier work.
+    queued: Mutex<Option<Task>>,
 }
 
-/// The job waits for the copy thread.
-const QUEUED: u8 = 0;
-/// The copy thread runs it.
-const RUNNING: u8 = 1;
-/// Dropped before it started: the copy thread skips it.
-const DROPPED: u8 = 2;
+impl Shared {
+    fn take(&self) -> Option<Task> {
+        self.queued
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+    }
+
+    fn run(&self) {
+        // Never hold the lock during the copy or its wake callback.
+        if let Some(task) = self.take() {
+            task(&self.stop);
+        }
+    }
+}
 
 /// What [`CopyJob::try_take`] finds.
 #[derive(Debug, PartialEq, Eq)]
@@ -100,22 +113,25 @@ where
     T: Send + 'static,
     F: FnOnce(&AtomicBool) -> T + Send + 'static,
 {
+    let (work, handle) = queued(job, wake);
+    let refused = match worker(lane) {
+        Some(inbox) => inbox.send(work).err().map(|mpsc::SendError(w)| w),
+        None => Some(work),
+    };
+    if let Some(work) = refused {
+        work.run();
+    }
+    handle
+}
+
+fn queued<T, F>(job: F, wake: Option<Wake>) -> (Work, CopyJob<T>)
+where
+    T: Send + 'static,
+    F: FnOnce(&AtomicBool) -> T + Send + 'static,
+{
     let (tx, rx) = mpsc::sync_channel(1);
-    let shared = Arc::new(Shared {
-        stop: AtomicBool::new(false),
-        state: AtomicU8::new(QUEUED),
-    });
-    let theirs = Arc::clone(&shared);
-    let work: Work = Box::new(move || {
-        let start =
-            theirs
-                .state
-                .compare_exchange(QUEUED, RUNNING, Ordering::AcqRel, Ordering::Acquire);
-        if start.is_err() {
-            // Dropped while it waited: it must not touch what it was lent.
-            return;
-        }
-        let result = catch_unwind(AssertUnwindSafe(|| job(&theirs.stop)));
+    let task: Task = Box::new(move |stop| {
+        let result = catch_unwind(AssertUnwindSafe(|| job(stop)));
         if let Ok(result) = result {
             let _ = tx.send(result);
         }
@@ -125,18 +141,16 @@ where
             wake();
         }
     });
-    let refused = match worker(lane) {
-        Some(inbox) => inbox.send(work).err().map(|mpsc::SendError(w)| w),
-        None => Some(work),
-    };
-    if let Some(work) = refused {
-        work();
-    }
-    CopyJob {
+    let work = Arc::new(Shared {
+        stop: AtomicBool::new(false),
+        queued: Mutex::new(Some(task)),
+    });
+    let handle = CopyJob {
         rx,
-        shared,
+        shared: Arc::downgrade(&work),
         over: false,
-    }
+    };
+    (work, handle)
 }
 
 impl<T> CopyJob<T> {
@@ -176,14 +190,11 @@ impl<T> Drop for CopyJob<T> {
         if self.over {
             return;
         }
-        self.shared.stop.store(true, Ordering::Release);
-        let skipped = self.shared.state.compare_exchange(
-            QUEUED,
-            DROPPED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-        if skipped.is_err() {
+        let Some(shared) = self.shared.upgrade() else {
+            return;
+        };
+        shared.stop.store(true, Ordering::Release);
+        if shared.take().is_none() {
             // Running (or done): ends when the job sends its result or drops its sender.
             let _ = self.rx.recv();
         }
@@ -223,7 +234,7 @@ fn worker(lane: Lane) -> Option<&'static Sender<Work>> {
                     };
                 }
                 for work in rx {
-                    work();
+                    work.run();
                 }
             })
             .ok()
@@ -567,8 +578,32 @@ fn background_helpers() -> &'static [SyncSender<Arc<Split>>] {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::AtomicU8;
     use std::sync::mpsc::channel;
     use std::time::Duration;
+
+    #[test]
+    fn stopping_a_queued_copy_releases_its_pixels_before_the_worker_is_free() {
+        let pixels = Arc::new(vec![37u8; 400 * 300 * 4]);
+        let weak = Arc::downgrade(&pixels);
+        let (sent, received) = channel();
+        let wake: Wake = Arc::new(move || {
+            let _ = sent.send(());
+        });
+        let (work, handle) = queued(move |_| pixels, Some(wake));
+        // A previous copy is busy. The worker has not taken this job.
+        handle.stop();
+        assert!(weak.upgrade().is_none());
+        work.run();
+        assert_eq!(received.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn a_queue_disconnected_before_the_worker_starts_reports_a_lost_copy() {
+        let (work, mut handle) = queued(|_| 7, None);
+        drop(work);
+        assert_eq!(handle.try_take(), Taken::Lost);
+    }
 
     #[test]
     fn a_job_runs_off_this_thread_and_wakes() {
