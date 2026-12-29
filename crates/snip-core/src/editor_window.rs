@@ -5718,9 +5718,11 @@ impl State {
         }
     }
 
-    /// Queues an off-thread foreground acquisition over `expected_foreground` so the UI
-    /// thread never attaches to a full-screen game's input queue.
-    fn queue_foreground_on_helper(&mut self, expected_foreground: isize, before: String) -> bool {
+    /// Initial requests and retries each need a fresh token and generation.
+    fn submit_foreground_request(
+        &mut self,
+        expected_foreground: isize,
+    ) -> Option<(usize, ForegroundReplySlot)> {
         self.foreground_gen = self.foreground_gen.wrapping_add(1).max(1);
         let generation = self.foreground_gen;
         let token = self.foreground_gate.next_token();
@@ -5738,9 +5740,18 @@ impl State {
         if !(self.fg_hooks.take_foreground_on_helper)(req) {
             self.recycle_reply(reply);
             self.foreground_gate.cancel();
+            return None;
+        }
+        Some((generation, reply))
+    }
+
+    /// Queues an off-thread foreground acquisition over `expected_foreground` so the UI
+    /// thread never attaches to a full-screen game's input queue.
+    fn queue_foreground_on_helper(&mut self, expected_foreground: isize, before: String) -> bool {
+        let Some((generation, reply)) = self.submit_foreground_request(expected_foreground) else {
             self.foreground_pending = None;
             return false;
-        }
+        };
         self.foreground_pending = Some(EditorForegroundPending {
             generation,
             expected_foreground,
@@ -5824,34 +5835,17 @@ impl State {
         if p.attempts < EDITOR_FOREGROUND_RETRIES
             && p.expected_foreground != 0
             && current == p.expected_foreground
+            && let Some((generation, reply)) = self.submit_foreground_request(p.expected_foreground)
         {
-            self.foreground_gen = self.foreground_gen.wrapping_add(1).max(1);
-            let next_gen = self.foreground_gen;
-            let token = self.foreground_gate.next_token();
-            let reply = self.take_or_alloc_reply();
-            let req = ForegroundRequest {
-                hwnd: self.hwnd.0 as isize,
-                msg: WM_EDITOR_FOREGROUND_DONE,
-                wparam: next_gen,
+            self.foreground_pending = Some(EditorForegroundPending {
+                generation,
                 expected_foreground: p.expected_foreground,
-                token,
-                reply: reply.clone(),
-                restore_revoke: None,
-                over_game: true,
-            };
-            if (self.fg_hooks.take_foreground_on_helper)(req) {
-                self.foreground_pending = Some(EditorForegroundPending {
-                    generation: next_gen,
-                    expected_foreground: p.expected_foreground,
-                    before: p.before,
-                    since: p.since,
-                    attempts: p.attempts + 1,
-                    reply,
-                });
-                return;
-            }
-            self.recycle_reply(reply);
-            self.foreground_gate.cancel();
+                before: p.before,
+                since: p.since,
+                attempts: p.attempts + 1,
+                reply,
+            });
+            return;
         }
         warn!(
             waited_ms,
