@@ -3633,7 +3633,7 @@ impl State {
             }
             EditorKey::Copy => {
                 self.finish_drag();
-                self.copy(true);
+                self.copy_by_hand(false);
             }
             EditorKey::SelectAll => {
                 if self.markup.scan_text_on() {
@@ -4935,16 +4935,6 @@ impl State {
         }
     }
 
-    fn copy(&mut self, by_hand: bool) {
-        if by_hand {
-            self.copy_by_hand(false);
-        } else {
-            // The frame first: the edit shows before the copy takes the thread.
-            self.schedule();
-            self.start_auto_copy();
-        }
-    }
-
     /// Both manual commands commit the same flattened crop. Cancel a pending
     /// automatic copy before taking the ticket, even if flattening takes time.
     fn copy_by_hand(&mut self, as_file: bool) {
@@ -5022,7 +5012,7 @@ impl State {
     /// card is dropped meanwhile: the held one has a newer picture.
     fn auto_copy_soon(&mut self) {
         if self.copy_hold.is_zero() {
-            self.copy(false);
+            self.start_auto_copy();
             return;
         }
         self.drop_copy_back();
@@ -5053,7 +5043,7 @@ impl State {
             return;
         }
         self.auto.held_copy_starts();
-        self.copy(false);
+        self.start_auto_copy();
     }
 
     /// Drops the held automatic copy and its timer; whether one was held.
@@ -5079,7 +5069,7 @@ impl State {
         }
         self.auto.held_copy_starts();
         match self.take_saved_copy().or_else(|| self.output_pixels()) {
-            Some(b) => self.send_copy(b, self.auto_ticket, false),
+            Some(b) => self.send_auto_copy(b),
             None => {
                 self.auto.not_copied();
                 warn!("editor: the last edits not copied: the picture could not be flattened");
@@ -5092,8 +5082,10 @@ impl State {
     /// for it and dropped once its pixels are delivered (a 4K one holds ~33 MB). A copy
     /// still on its way is replaced, in its texture: it never comes.
     fn start_auto_copy(&mut self) {
+        // The frame first: the edit shows before the copy takes the thread.
+        self.schedule();
         if let Some(b) = self.take_saved_copy() {
-            self.send_copy(b, self.auto_ticket, false);
+            self.send_auto_copy(b);
             return;
         }
         let original = self.image.is_some() && uses_original_pixels(&self.markup.doc);
@@ -5102,7 +5094,7 @@ impl State {
         if original {
             // Undo can remove the last edit while its read-back is still pending.
             self.drop_copy_back();
-            self.send_copy(Arc::clone(&self.picture), self.auto_ticket, false);
+            self.send_auto_copy(Arc::clone(&self.picture));
             return;
         }
         let keep = self.copy_back.take().and_then(|(_, f)| f.into_kept());
@@ -5199,7 +5191,7 @@ impl State {
         let b = Arc::new(b);
         self.shared_output.remember(*revision, &b);
         self.drop_copy_back();
-        self.send_copy(b, self.auto_ticket, false);
+        self.send_auto_copy(b);
     }
 
     /// Drops the automatic copy on its way back from the graphics card, with its staging
@@ -5213,10 +5205,10 @@ impl State {
         true
     }
 
-    /// Hands the flattened picture `b`, its copy asked for at `ticket`, to the clipboard's
-    /// thread, whose answer comes back through [`Answers::list`].
-    fn send_copy(&mut self, b: Arc<Bitmap>, ticket: ClipTicket, by_hand: bool) {
-        (self.copy_image)(b, ticket, self.copy_reply(by_hand.then_some(ticket)));
+    /// Deliver this edit with the ticket from when it was made. An automatic
+    /// reply releases the next copy without showing a manual confirmation.
+    fn send_auto_copy(&self, b: Arc<Bitmap>) {
+        (self.copy_image)(b, self.auto_ticket, self.copy_reply(None));
     }
 
     fn copy_reply(&self, manual: Option<ClipTicket>) -> crate::app::CopyDone {
@@ -5481,7 +5473,7 @@ impl State {
         {
             if self.drop_copy_back() {
                 // The hold already ended. No reason to wait for the same pixels twice.
-                self.send_copy(Arc::clone(b), self.auto_ticket, false);
+                self.send_auto_copy(Arc::clone(b));
             } else if self.copy_due || self.auto.wanted() {
                 self.saved_copy = Some((drawing, Arc::clone(b)));
             }
@@ -8658,7 +8650,7 @@ mod tests {
         );
         // The picture could not be made: nothing reaches the clipboard, the same message.
         e.state.borrow_mut().fail_flatten = true;
-        e.state.borrow_mut().copy(true);
+        e.state.borrow_mut().copy_by_hand(false);
         assert_eq!(
             e.toast().as_deref(),
             Some("Couldn\u{2019}t copy that image")
@@ -9143,7 +9135,7 @@ mod tests {
     fn an_automatic_copy_without_its_picture_says_something_went_wrong() {
         let e = plain_editor(None, true);
         e.state.borrow_mut().fail_flatten = true;
-        e.state.borrow_mut().copy(false);
+        e.state.borrow_mut().start_auto_copy();
         assert_eq!(e.toast().as_deref(), Some("Something went wrong"));
         assert_eq!(toast_kind(&e), Some(ToastKind::Problem));
     }
@@ -10205,7 +10197,7 @@ mod tests {
             {
                 let mut s = e.state.borrow_mut();
                 s.copy_image = |_, _, done| PICTURE.with_borrow_mut(|p| *p = Some(done));
-                s.copy(true);
+                s.copy_by_hand(false);
                 s.markup.set_scan_text(true);
                 s.copy_text = |_, answer| answer(true);
                 // The clipboard thread can have answered already, or a PNG
