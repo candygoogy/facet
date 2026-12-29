@@ -27,7 +27,8 @@ use windows::Win32::UI::Shell::{
     SIGDN_FILESYSPATH,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    IDNO, IDYES, MB_DEFBUTTON1, MB_ICONERROR, MB_OK, MB_YESNOCANCEL, MESSAGEBOX_RESULT, MessageBoxW,
+    IDNO, IDYES, MB_DEFBUTTON1, MB_DEFBUTTON2, MB_ICONERROR, MB_OK, MB_YESNO, MB_YESNOCANCEL,
+    MESSAGEBOX_RESULT, MessageBoxW,
 };
 use windows::core::{BOOL, HRESULT, HSTRING, PCWSTR, s, w};
 
@@ -102,7 +103,7 @@ fn task_dialog() -> Option<TaskDialogIndirectFn> {
 /// first and focused (TODO: observe which button Snipping Tool focuses). Blocks until
 /// answered; anything but Save or Don't save is Cancel.
 pub fn ask_unsaved(owner: isize) -> CloseChoice {
-    ask_unsaved_with_text(owner, UNSAVED_TEXT)
+    question(owner, UNSAVED_TITLE, UNSAVED_TEXT, None)
 }
 
 /// Reports an error even if the application has no working renderer.
@@ -118,30 +119,60 @@ pub fn show_error(text: &str) {
     };
 }
 
-/// The same save question with the reason the picture needs attention.
-pub fn ask_unsaved_with_text(owner: isize, reason: &str) -> CloseChoice {
+/// Confirm losing all remaining failed pictures. Cancel is the default.
+pub fn confirm_loss(count: usize, install: bool) -> bool {
+    let (title, text, action) = loss_text(count, install);
+    question(0, &title, &text, Some(action)) == CloseChoice::Discard
+}
+
+fn loss_text(count: usize, install: bool) -> (String, String, &'static str) {
+    let (verb, action) = if install {
+        ("install", "Install anyway")
+    } else {
+        ("quit", "Quit anyway")
+    };
+    let (subject, result) = if count == 1 {
+        ("A screenshot".into(), "it’s lost.")
+    } else {
+        (format!("{count} screenshots"), "they’re lost.")
+    };
+    (
+        format!("{subject} couldn’t be saved."),
+        format!("If you {verb} now, {result}"),
+        action,
+    )
+}
+
+fn question(owner: isize, title: &str, reason: &str, discard: Option<&str>) -> CloseChoice {
     let parent = HWND(owner as *mut core::ffi::c_void);
     let Some(dialog) = task_dialog() else {
-        let text = HSTRING::from(format!("{UNSAVED_TITLE}\n\n{reason}"));
-        // SAFETY: both strings live through the call; a stale owner only fails the call.
-        let answer = unsafe {
-            MessageBoxW(
-                Some(parent),
-                &text,
-                w!("Facet"),
+        let (text, buttons) = match discard {
+            Some(action) => (
+                format!("{title}\n\n{reason} {action}?"),
+                MB_YESNO | MB_DEFBUTTON2,
+            ),
+            None => (
+                format!("{title}\n\n{reason}"),
                 MB_YESNOCANCEL | MB_DEFBUTTON1,
-            )
+            ),
         };
-        return choice_of_box(answer);
+        // SAFETY: the text lives through the call and a stale owner only fails it.
+        let answer =
+            unsafe { MessageBoxW(Some(parent), &HSTRING::from(text), w!("Facet"), buttons) };
+        return match discard {
+            Some(_) if answer == IDYES => CloseChoice::Discard,
+            Some(_) => CloseChoice::Cancel,
+            None => choice_of_box(answer),
+        };
     };
     let wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
-    let (title, text, app) = (wide(UNSAVED_TITLE), wide(reason), wide("Facet"));
+    let (title, text, app) = (wide(title), wide(reason), wide("Facet"));
     let labels = [
         (SAVE_ID, wide(SAVE_LABEL)),
-        (DISCARD_ID, wide(DISCARD_LABEL)),
+        (DISCARD_ID, wide(discard.unwrap_or(DISCARD_LABEL))),
         (CANCEL_ID, wide(CANCEL_LABEL)),
     ];
-    let buttons: Vec<TASKDIALOG_BUTTON> = labels
+    let buttons: Vec<TASKDIALOG_BUTTON> = labels[usize::from(discard.is_some())..]
         .iter()
         .map(|(id, label)| TASKDIALOG_BUTTON {
             nButtonID: *id,
@@ -157,7 +188,11 @@ pub fn ask_unsaved_with_text(owner: isize, reason: &str) -> CloseChoice {
         pszContent: PCWSTR(text.as_ptr()),
         cButtons: buttons.len() as u32,
         pButtons: buttons.as_ptr(),
-        nDefaultButton: SAVE_ID,
+        nDefaultButton: if discard.is_some() {
+            CANCEL_ID
+        } else {
+            SAVE_ID
+        },
         ..Default::default()
     };
     let mut button = 0i32;
@@ -268,6 +303,23 @@ fn run_open_picture_dialog(owner: isize) -> Option<PathBuf> {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::IDCANCEL;
+
+    #[test]
+    fn loss_question_counts_the_pictures_and_names_the_action() {
+        for (install, verb, action) in [
+            (false, "quit", "Quit anyway"),
+            (true, "install", "Install anyway"),
+        ] {
+            let (title, text, label) = loss_text(1, install);
+            assert_eq!(title, "A screenshot couldn’t be saved.");
+            assert_eq!(text, format!("If you {verb} now, it’s lost."));
+            assert_eq!(label, action);
+            let (title, text, label) = loss_text(3, install);
+            assert_eq!(title, "3 screenshots couldn’t be saved.");
+            assert_eq!(text, format!("If you {verb} now, they’re lost."));
+            assert_eq!(label, action);
+        }
+    }
 
     #[test]
     fn the_buttons_mean_save_discard_and_cancel() {

@@ -400,8 +400,6 @@ fn own_renderer() -> Result<Rc<Renderer>, WinError> {
 pub enum EditorSource {
     /// A capture, including one opened from a pin.
     Capture,
-    /// The editor asks before discarding a failed capture that has no file.
-    UnsavedCapture,
     /// A picture opened from a file or an artwork pin.
     Artwork,
     /// Pixels pasted into a new window.
@@ -504,17 +502,11 @@ fn picker_colour(pixel: [u8; 4]) -> [u8; 4] {
 /// What an editor window asks Core to do.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EditorRequest {
-    /// An editor holding a capture successfully wrote a file.
-    CaptureSaved {
-        /// The capture being edited.
-        id: u64,
-        /// Present only when the file contains the exact opening revision.
-        original_path: Option<PathBuf>,
-        /// When the write succeeded, even if its answer waited in the inbox.
-        finished: Instant,
-    },
-    /// The user chose Don't save for a recovered capture.
-    CaptureDiscarded(u64),
+    /// A new attempt invalidates a delayed dismissal of an older failure.
+    CaptureSaving(u64),
+    /// Save succeeded or the user chose Don't save. Only an unchanged
+    /// original supplies a file that can stand in for a pending write.
+    CaptureResolved(u64, Instant, Option<PathBuf>),
     /// Pin the picture as it is now to the screen ("Pin to screen" in More, Ctrl+T); the
     /// window stays open. Core reads it with [`Editor::pin_source`].
     Pin,
@@ -1236,6 +1228,11 @@ fn update_waits_for_a_file_even_before_the_first_edit() {
 }
 
 impl Editor {
+    #[cfg(test)]
+    pub(crate) fn start_crop_for_tests(&self) {
+        self.state.borrow_mut().start_crop();
+    }
+
     pub(crate) fn set_png_copies(&self, copies: Rc<crate::app::PngCopies>) {
         self.state.borrow_mut().png_copies = Some(copies);
     }
@@ -1737,8 +1734,7 @@ impl Editor {
         self.state.try_borrow().is_ok_and(|s| s.is_modified())
     }
 
-    /// Only edits and unsaved pastes can delay Windows sign-out. Facet's own
-    /// Quit also offers to save a recovered capture that has no file.
+    /// Only edits and unsaved pastes can delay Windows sign-out.
     pub(crate) fn blocks_session_end(&self) -> bool {
         self.state.try_borrow().map_or(true, |s| {
             !s.closed && (s.is_modified() || (s.file.is_none() && s.source == EditorSource::Paste))
@@ -1755,17 +1751,8 @@ impl Editor {
         (!s.closed).then_some(s.capture?.0)
     }
 
-    pub(crate) fn recovering_capture(&self) -> Option<u64> {
-        let s = self.state.try_borrow().ok()?;
-        (!s.closed && s.source == EditorSource::UnsavedCapture && s.file.is_none())
-            .then_some(s.capture?.0)
-    }
-
-    pub(crate) fn show_capture(&self, recover: bool) {
+    pub(crate) fn show_capture(&self) {
         if let Ok(mut s) = self.state.try_borrow_mut() {
-            if recover && s.file.is_none() {
-                s.source = EditorSource::UnsavedCapture;
-            }
             s.bring_forward("Open");
         }
     }
@@ -5517,6 +5504,9 @@ impl State {
     /// comes through [`Answers::saves`] ([`State::saved`]): true once it is under way. Saves
     /// are written in the order asked for, so an older drawing never lands on a newer one.
     fn save_to(&mut self, path: PathBuf, format: ImageFormat, how: Saving) -> bool {
+        if let Some((id, _)) = self.capture {
+            self.requests.push(EditorRequest::CaptureSaving(id));
+        }
         self.saving_to = None;
         if path.file_name().is_none() {
             self.save_failed();
@@ -5613,11 +5603,9 @@ impl State {
             SaveOutcome::Saved(saved) => {
                 info!("editor: saved");
                 if let Some((id, original)) = self.capture {
-                    self.requests.push(EditorRequest::CaptureSaved {
-                        id,
-                        original_path: (original == drawing).then(|| saved.clone()),
-                        finished,
-                    });
+                    let path = (original == drawing).then(|| saved.clone());
+                    self.requests
+                        .push(EditorRequest::CaptureResolved(id, finished, path));
                 }
                 if !newer_failed {
                     self.show_toast(ToastKind::Done, "File saved".into());
@@ -5697,10 +5685,7 @@ impl State {
     }
 
     fn needs_file(&self, ending: bool) -> bool {
-        self.file.is_none()
-            && (self.failed_save
-                || self.source == EditorSource::UnsavedCapture
-                || (ending && self.source == EditorSource::Paste))
+        self.file.is_none() && (self.failed_save || (ending && self.source == EditorSource::Paste))
     }
 
     /// The window's close button, Alt+F4: with unsaved changes, asks first (the question in
@@ -5954,10 +5939,9 @@ impl State {
     }
 
     fn discard_capture(&mut self) {
-        if self.source == EditorSource::UnsavedCapture
-            && let Some((id, _)) = self.capture.take()
-        {
-            self.requests.push(EditorRequest::CaptureDiscarded(id));
+        if let Some((id, _)) = self.capture.take() {
+            self.requests
+                .push(EditorRequest::CaptureResolved(id, Instant::now(), None));
         }
     }
 

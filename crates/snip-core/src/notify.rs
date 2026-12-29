@@ -206,6 +206,11 @@ pub struct Notice {
 pub(crate) struct Receipt(Option<snip_win::notification::ToastEnded>);
 
 impl Receipt {
+    #[cfg(test)]
+    pub(crate) fn callback(mut self) -> snip_win::notification::ToastEnded {
+        self.0.take().unwrap()
+    }
+
     pub(crate) fn new(ended: impl Fn(bool) + Send + Sync + 'static) -> Self {
         Self(Some(Arc::new(ended)))
     }

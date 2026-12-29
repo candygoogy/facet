@@ -193,6 +193,8 @@ impl Default for PinOptions {
 /// picture as a PNG (not on the graphics card), its window's place, its zoom and opacity.
 #[derive(Debug, Clone)]
 pub struct ClosedPin {
+    /// Restoring starts a new pin for the same picture.
+    pub capture: Option<u64>,
     /// The picture.
     pub png: Arc<Vec<u8>>,
     /// The picture came from a file or the clipboard, so its alpha is part of the artwork.
@@ -211,6 +213,7 @@ pub struct ClosedPin {
 /// One pin.
 struct Pin {
     id: PinId,
+    capture: Option<u64>,
     window: PinWindow,
     opened_picture: bool,
     /// The picture as a PNG, for copying, saving or opening it in the editor; it comes a
@@ -598,6 +601,7 @@ impl PinManager {
         window::made(window.hwnd);
         self.pins.push_back(Pin {
             id,
+            capture: None,
             window,
             opened_picture: false,
             png: PinPng::default(),
@@ -851,7 +855,12 @@ impl PinManager {
                     s.placed.get().view,
                     s.zoom.get(),
                     s.opacity.get(),
-                    (p.png.bytes.clone(), p.thumb.clone(), p.opened_picture),
+                    (
+                        p.png.bytes.clone(),
+                        p.thumb.clone(),
+                        p.opened_picture,
+                        p.capture,
+                    ),
                     (s.through.get(), s.hidden.get()),
                 )
             })
@@ -863,7 +872,9 @@ impl PinManager {
         self.cover = None;
         let mut made = 0;
         let mut closed = Vec::new();
-        for (id, rect, zoom, opacity, (png, thumb, opened_picture), (through, hidden)) in old {
+        for (id, rect, zoom, opacity, (png, thumb, opened_picture, capture), (through, hidden)) in
+            old
+        {
             let bitmap = png
                 .as_deref()
                 .and_then(|b| snip_output::encode::decode_png(b));
@@ -898,6 +909,7 @@ impl PinManager {
                         p.png.bytes = png;
                         p.thumb = thumb;
                         p.opened_picture = opened_picture;
+                        p.capture = capture;
                         if through {
                             window::click_through(p.window.hwnd, &p.window.state, true);
                         }
@@ -1228,6 +1240,7 @@ impl PinManager {
         self.next_id += 1;
         if let Some(p) = self.find_mut(id) {
             p.png.bytes = Some(closed.png);
+            p.capture = closed.capture;
             p.thumb = closed.thumb;
             p.opened_picture = closed.opened_picture;
             window::keep_on_screen(p.window.hwnd, &p.window.state);
@@ -1235,6 +1248,23 @@ impl PinManager {
         self.show_all();
         info!(id = id.0, "pin: brought back");
         Ok(id)
+    }
+
+    pub(crate) fn track_capture(&mut self, id: PinId, capture: u64) {
+        if let Some(pin) = self.find_mut(id) {
+            pin.capture = Some(capture);
+        }
+    }
+
+    /// A picture pinned without a capture also needs a stable id across restores.
+    pub(crate) fn picture_id(&mut self, id: PinId) -> u64 {
+        let own = (1 << 62) | id.0;
+        self.find_mut(id)
+            .map_or(own, |p| *p.capture.get_or_insert(own))
+    }
+
+    pub(crate) fn is_open(&self, id: PinId) -> bool {
+        self.find(id).is_some_and(|p| !p.window.state.closing.get())
     }
 
     /// Keep the source editor's scan background when this pin is edited later.
@@ -1509,6 +1539,7 @@ impl PinManager {
                         // cannot be, and an older one is not the latest.
                         let s = &pin.window.state;
                         self.closed = pin.png.bytes.map(|png| ClosedPin {
+                            capture: pin.capture,
                             png,
                             opened_picture: pin.opened_picture,
                             rect: s.placed.get().view,
@@ -1538,7 +1569,7 @@ type Rebuilt = (
     Rect,
     f32,
     u8,
-    (Option<Arc<Vec<u8>>>, Option<Arc<Bitmap>>, bool),
+    (Option<Arc<Vec<u8>>>, Option<Arc<Bitmap>>, bool, Option<u64>),
     (bool, bool),
 );
 

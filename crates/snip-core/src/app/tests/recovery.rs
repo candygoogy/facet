@@ -35,6 +35,10 @@ impl SaveProbe {
     }
 
     fn prepare_update(&mut self) -> snip_ipc::Reply {
+        self.poll_install(true)
+    }
+
+    fn poll_install(&mut self, quit: bool) -> snip_ipc::Reply {
         // Run any previously refused request's delivery before waiting for
         // the IPC reply. It posts work only after answering the client.
         self.app.run_pending();
@@ -49,7 +53,7 @@ impl SaveProbe {
             snip_ipc::send(
                 &pipe,
                 &snip_ipc::Request::PrepareUpdate {
-                    quit: true,
+                    quit,
                     sent: snip_ipc::update::counter(),
                 },
                 2000,
@@ -112,6 +116,267 @@ fn windows_save_elsewhere_reports_a_second_failure_and_retries_the_same_picture(
     p.expect_no_more();
 }
 
+impl SaveProbe {
+    fn blocked_folder(&self) -> PathBuf {
+        let path = self.dir.join("blocked");
+        std::fs::write(&path, b"file").unwrap();
+        path
+    }
+
+    /// Edit from the ordinary banner while the automatic writer is pending.
+    fn ordinary_editor_at_failure(&mut self, save_edit: bool) {
+        self.app.settings.screenshots.auto_copy_edits = false;
+        self.app.settings.screenshots.preview = true;
+        self.app.settings.screenshots.folder = self.blocked_folder().to_string_lossy().into_owned();
+        self.app.instant_delivery = Some(InstantRequest::new(Some(23), 1));
+        self.start_copy(1, CaptureOutput::Image);
+        self.app.show_waiting();
+        self.app.show_waiting();
+        drop(self.notices.try_recv().unwrap());
+        self.click(1, Click::Open);
+        self.app.editors[0].mark_modified_for_tests();
+        if save_edit {
+            self.write_edit(1);
+        }
+        self.write_job(false);
+        self.app.show_waiting();
+        self.notices
+            .try_recv()
+            .unwrap()
+            .receipt
+            .take()
+            .unwrap()
+            .submitted();
+        assert!(self.app.waiting.recovery.get(1).is_some());
+    }
+
+    fn write_job(&mut self, success: bool) {
+        let job = self.jobs.try_recv().unwrap();
+        let answer = save(job.picture, &job.target, job.pin, |id, png, thumb| {
+            self.app.pin_png_made(id, png, thumb);
+        });
+        assert_eq!(matches!(answer, SaveOutcome::Saved(_)), success);
+        self.app.on_saved(job.capture, answer);
+    }
+
+    fn hidden_pin(&mut self) -> PinId {
+        self.app.settings.screenshots.auto_copy_edits = false;
+        self.app.settings.screenshots.pins = true;
+        self.app.settings.screenshots.copied_toast = false;
+        self.app.settings.screenshots.notification = Notification::Card;
+        self.app.pins = PinManager::new(PinOptions {
+            show: false,
+            animate: Some(false),
+        });
+        self.app
+            .pins
+            .pin_bitmap(
+                &self.renderer,
+                &filled(32, 24, [1, 20, 30, 255]),
+                Point { x: 0, y: 0 },
+            )
+            .unwrap()
+    }
+}
+
+#[test]
+fn one_question_with_crop_open_on_an_early_edit() {
+    let mut p = SaveProbe::new();
+    p.ordinary_editor_at_failure(true);
+    p.app.editors[0].start_crop_for_tests();
+    assert!(p.app.editors[0].blocks_update());
+    assert!(!p.app.editors[0].needs_save_on_exit());
+    let hwnd = p.app.hwnd;
+    let pop = |msg: &mut MSG| {
+        // SAFETY: only this test's own Core window's mailbox wake.
+        unsafe { PeekMessageW(msg, Some(hwnd), WM_SNIP_WAKE, WM_SNIP_WAKE, PM_REMOVE) }.as_bool()
+    };
+    let mut msg = MSG::default();
+    for _ in 0..64 {
+        if !pop(&mut msg) {
+            break;
+        }
+    }
+    assert!(!pop(&mut msg));
+    p.app.on_command(Command::Quit);
+    for _ in 0..32 {
+        if !pop(&mut msg) {
+            break;
+        }
+        p.app.handle_message(&msg);
+    }
+    assert!(!pop(&mut msg), "Quit rescheduled itself without progress");
+    assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+    assert!(!p.app.quit && p.app.unsaved_round.is_none());
+    assert_eq!(p.app.editors.len(), 1);
+    assert!(p.app.waiting.recovery.get(1).is_some());
+}
+
+#[test]
+fn one_question_when_discarding_an_editor_opened_before_failure() {
+    for click in [true, false] {
+        let mut p = SaveProbe::new();
+        p.ordinary_editor_at_failure(false);
+        if click {
+            p.click(1, Click::Open);
+        }
+        assert_eq!(p.app.editors.len(), 1);
+        p.app.on_command(Command::Quit);
+        p.app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Discard);
+        p.app.serve_editors();
+        assert!(p.app.quit && p.app.editors.is_empty());
+        assert!(p.app.waiting.recovery.questions.is_empty());
+        assert!(p.app.waiting.recovery.pending.is_empty());
+    }
+}
+
+#[test]
+fn one_question_cancel_then_save_has_no_sibling_blocking_install() {
+    let mut p = SaveProbe::new();
+    p.ordinary_editor_at_failure(true);
+    p.app.on_command(Command::Quit);
+    assert_eq!(p.app.editors.len(), 1);
+    assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+    assert!(!p.app.quit && p.app.unsaved_round.is_none());
+    p.click(1, Click::Open);
+    p.expect_no_more();
+    p.write_edit(1);
+    assert!(p.app.waiting.recovery.pending.is_empty());
+    assert_eq!(p.poll_install(false), snip_ipc::Reply::Ok);
+    p.app.on_command(Command::Quit);
+    assert!(p.app.quit);
+}
+
+#[test]
+fn one_question_pin_or_its_editor_can_save_the_same_picture() {
+    for auto in [true, false] {
+        for from_editor in [true, false] {
+            let mut p = SaveProbe::new();
+            let pin = p.hidden_pin();
+            let expected = filled(32, 24, [1, 20, 30, 255]);
+            let blocked = p.blocked_folder();
+            if auto {
+                p.app.settings.screenshots.folder = blocked.to_string_lossy().into_owned();
+                p.app.pin_delivery = Some(pin);
+                p.start_copy(1, CaptureOutput::Image);
+            } else {
+                let png = Arc::new(snip_output::encode_png(&expected));
+                p.app.pins.set_png(pin, Arc::clone(&png));
+                p.app.save_pin_to(
+                    pin,
+                    png,
+                    blocked.join("file.png"),
+                    ImageFormat::Png,
+                    Rect::default(),
+                );
+            }
+            p.write_job(false);
+            p.app.show_waiting();
+            if auto {
+                assert_eq!(p.cards.try_recv().unwrap().0, 1);
+            } else {
+                assert!(p.app.waiting.recovery.pending.is_empty());
+                assert!(matches!(
+                    p.toasts.try_recv(),
+                    Ok(ToastSays::Say(_, crate::editor_window::SAVE_FAILED))
+                ));
+            }
+            let file = if from_editor {
+                p.app.pin_request(pin, PinRequest::Edit);
+                while p.app.editors.is_empty() {
+                    let event = p.app.events.recv_timeout(Duration::from_secs(5)).unwrap();
+                    p.app.handle_event(event);
+                }
+                assert!(!p.app.waiting.recovery.card_open());
+                p.write_from_editor(0, 1);
+                assert!(p.app.editors[0].ask_close());
+                p.app.serve_editors();
+                p.dir.join("editor-1.png")
+            } else {
+                let file = p.dir.join("file.png");
+                let png = p.app.pins.png(pin).unwrap();
+                p.app
+                    .save_pin_to(pin, png, file.clone(), ImageFormat::Png, Rect::default());
+                p.write_job(true);
+                file
+            };
+            let disk = snip_output::encode::decode_png(&std::fs::read(file).unwrap()).unwrap();
+            assert!(disk == expected);
+            p.app.close_all_pins();
+            p.app.run_pending();
+            assert_eq!(p.app.pins.count(), 0);
+            assert!(p.app.editors.is_empty());
+            assert!(p.app.waiting.recovery.pending.is_empty());
+            assert_eq!(p.poll_install(false), snip_ipc::Reply::Ok);
+            p.app.on_command(Command::Quit);
+            assert!(p.app.quit);
+        }
+    }
+}
+
+#[test]
+fn closing_an_unchanged_editor_returns_the_card_without_a_question() {
+    let mut p = SaveProbe::new();
+    let first = p.open_failed_capture();
+    p.app.settings.screenshots.preview_errors = false;
+    p.expect_no_more();
+    assert!(p.app.editors[0].ask_close());
+    p.app.serve_editors();
+    p.expect_first_error();
+    assert!(first.upgrade().is_some() && p.app.editors.is_empty());
+    p.app.on_preview(1, PreviewAction::Dismissed);
+    assert!(first.upgrade().is_none());
+}
+
+#[test]
+fn a_manual_dismissal_cannot_discard_a_later_attempt() {
+    for editor in [false, true] {
+        let mut p = SaveProbe::new();
+        let picture = p.copy(1);
+        let dismissed = p.fail_to_windows(1).receipt.take().unwrap().callback();
+        if editor {
+            p.click(1, Click::Open);
+            let (send, gate) = mpsc::channel();
+            let path = p.blocked_folder().join("retry.png");
+            p.app.editors[0].save_slowly_for_tests(&path, gate);
+            dismissed(true);
+            p.app.run_pending();
+            send.send(()).unwrap();
+            assert!(!p.app.editors[0].settle_saves());
+        } else {
+            p.click(1, Click::SaveElsewhere);
+            p.retry(1);
+            p.app.on_saved(1, disk_full());
+            dismissed(true);
+            p.app.run_pending();
+            p.expect_first_error();
+        }
+        assert!(p.app.waiting.recovery.get(1).is_some() && picture.upgrade().is_some());
+    }
+}
+
+#[test]
+fn one_question_install_honours_a_manual_windows_dismissal_in_flight() {
+    for delayed in [false, true] {
+        let mut p = SaveProbe::new();
+        let picture = p.copy(1);
+        let dismissed = p.fail_to_windows(1).receipt.take().unwrap().callback();
+        if delayed {
+            assert!(matches!(
+                p.poll_install(false),
+                snip_ipc::Reply::Refused { .. }
+            ));
+        }
+        assert_eq!(p.app.waiting.recovery.get(1).unwrap().offer, Offer::Windows);
+        assert!(p.withdrawn.try_recv().is_err());
+        dismissed(true);
+        p.app.run_pending();
+        assert_eq!(p.withdrawn.try_recv().unwrap(), 1);
+        assert!(picture.upgrade().is_none() && !p.app.waiting.recovery.card_open());
+        assert_eq!(p.prepare_update(), snip_ipc::Reply::Ok);
+    }
+}
+
 #[test]
 fn prepare_update_cannot_cancel_a_queued_failure() {
     let mut p = SaveProbe::new();
@@ -145,10 +410,8 @@ fn quit_asks_about_the_failure_waiting_behind_a_newer_card() {
     p.expect_no_more();
     p.app.on_command(Command::Quit);
     assert!(!p.app.quit_requested());
-    assert!(p.app.editors[0].asking());
-    p.app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Cancel);
-    p.app.serve_editors();
-    assert!(!p.app.quit_requested());
+    assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+    assert!(p.app.editors.is_empty() && p.app.unsaved_round.is_none());
     assert!(first.upgrade().is_some() && p.app.has_unsaved_picture());
 }
 
@@ -206,8 +469,20 @@ fn failed_save_model() {
         // Start two traces in an editor opened from a card. Its first
         // action saves the edit directly or through the close question.
         let from_card = seed <= 2;
+        let with_pin = matches!(seed, 3 | 6);
+        let mut questions = 0;
         if from_card {
             pictures.insert(1, p.open_failed_capture());
+            owed.insert(1);
+        } else if with_pin {
+            let pin = p.hidden_pin();
+            assert_eq!(pin, PinId(1));
+            pictures.insert(1, p.deliver(1, CaptureOutput::Image, true));
+            p.app.pins.set_png(
+                pin,
+                Arc::new(snip_output::encode_png(&filled(32, 24, [1, 20, 30, 255]))),
+            );
+            p.app.on_saved(1, disk_full());
             owed.insert(1);
         } else if seed % 4 < 2 {
             // Both answers are read late. Only an edit already on disk
@@ -221,8 +496,10 @@ fn failed_save_model() {
         for step in 0..96 {
             let action = if from_card && step == 0 {
                 25
+            } else if with_pin && step < 5 {
+                [28, 27, 15, 29, 30][step]
             } else {
-                next() % 27
+                next() % 28
             };
             match action {
                 0..=2 | 16 | 17 => {
@@ -428,6 +705,7 @@ fn failed_save_model() {
                             edited_on_close = true;
                         }
                         _ => {
+                            p.app.editors[0].mark_modified_for_tests();
                             assert!(!p.app.editors[0].ask_close());
                             p.app.editors[0]
                                 .answer_question_for_tests(snip_win::CloseChoice::Discard);
@@ -435,6 +713,54 @@ fn failed_save_model() {
                     }
                     p.app.serve_editors();
                     owed.remove(&id);
+                }
+                27 if !owed.is_empty() && writes.is_empty() && p.app.locked != Some(true) => {
+                    // Cancel the one question. The set owed cannot change.
+                    p.app.on_command(Command::Quit);
+                    questions += 1;
+                    assert_eq!(
+                        p.app.waiting.recovery.questions.last(),
+                        Some(&(owed.len(), false))
+                    );
+                    assert!(p.app.unsaved_round.is_none());
+                }
+                28 => {
+                    for count in 1..=2 {
+                        p.app.pin_request(PinId(1), PinRequest::Edit);
+                        while p.app.editors.len() < count {
+                            let event = p.app.events.recv_timeout(Duration::from_secs(5)).unwrap();
+                            p.app.handle_event(event);
+                        }
+                    }
+                    assert!(p.app.editors.iter().all(|e| e.capture_id() == Some(1)));
+                }
+                29 => {
+                    p.app.run_pending();
+                    assert!(p.app.editors[0].ask_close());
+                    p.app.serve_editors();
+                    assert_eq!(p.app.editors.len(), 1);
+                    assert!(p.cards.try_recv().is_err());
+                    if seed == 3 {
+                        p.write_from_editor(0, 1);
+                        owed.remove(&1);
+                    } else {
+                        let png = p.app.pins.png(PinId(1)).unwrap();
+                        p.app.save_pin_to(
+                            PinId(1),
+                            png,
+                            p.dir.join("pin.png"),
+                            ImageFormat::Png,
+                            Rect::default(),
+                        );
+                        let job = p.jobs.try_recv().unwrap();
+                        p.app.on_saved(job.capture, disk_full());
+                        assert_eq!(p.app.waiting.recovery.pending.len(), 1);
+                    }
+                }
+                30 => {
+                    p.app.close_all_pins();
+                    assert!(p.app.editors[0].ask_close());
+                    p.app.run_pending();
                 }
                 _ => {}
             }
@@ -473,6 +799,11 @@ fn failed_save_model() {
             let recovery = &p.app.waiting.recovery;
             let ids: BTreeSet<_> = recovery.pending.iter().map(|f| f.source.id).collect();
             assert_eq!(ids, owed, "seed {seed}, step {step}, action {action}");
+            assert_eq!(
+                recovery.questions.len(),
+                questions,
+                "a second question on one Quit"
+            );
             assert_eq!(recovery.pending.len(), owed.len());
             assert!(!p.app.quit_requested());
             if !owed.is_empty() {
@@ -506,7 +837,7 @@ fn failed_save_model() {
                 .toasts
                 .try_iter()
                 .any(|t| matches!(t, ToastSays::Say(_, crate::editor_window::SAVE_FAILED)));
-            if p.app.waiting.warning == Warning::Showing {
+            if p.app.waiting.recovery.showing_warning().is_some() {
                 assert!(presented, "a warning was counted without presentation");
                 p.app.toast_ended();
             }
@@ -521,35 +852,26 @@ fn failed_save_model() {
                 owed.remove(&id);
             }
             p.app.set_locked(false);
-            for _ in 0..=p.app.waiting.warnings.len() {
-                if !p.app.waiting.warning_pending() {
-                    break;
-                }
-                p.app.show_waiting();
-                if p.toasts
-                    .try_iter()
-                    .any(|t| matches!(t, ToastSays::Say(_, crate::editor_window::SAVE_FAILED)))
-                {
-                    p.app.toast_ended();
-                }
-            }
             p.app.serve_editors();
             if !owed.is_empty() {
-                if let Some(f) = p
-                    .app
+                questions += 1;
+                assert_eq!(
+                    p.app.waiting.recovery.questions.last(),
+                    Some(&(owed.len(), false))
+                );
+                assert!(!p.app.quit_requested() && p.app.has_unsaved_picture());
+            }
+            assert_eq!(p.app.waiting.recovery.questions.len(), questions);
+            assert_eq!(
+                p.app
                     .waiting
                     .recovery
                     .pending
                     .iter()
-                    .find(|f| f.offer == Offer::Opening)
-                {
-                    p.finish_open(f.source.id);
-                }
-                let editor = p.app.editors.iter().find(|e| e.asking()).unwrap();
-                editor.answer_question_for_tests(snip_win::CloseChoice::Cancel);
-                p.app.serve_editors();
-                assert!(!p.app.quit_requested() && p.app.has_unsaved_picture());
-            }
+                    .map(|f| f.source.id)
+                    .collect::<BTreeSet<_>>(),
+                owed
+            );
         }
     }
     assert!(
@@ -559,42 +881,27 @@ fn failed_save_model() {
 }
 
 #[test]
-fn quit_waits_for_the_write_and_for_any_undelivered_warning() {
-    for errors in [true, false] {
-        let mut p = SaveProbe::new();
-        p.app.settings.screenshots.preview_errors = errors;
-        let picture = p.copy(1);
-        p.app.on_command(Command::Quit);
-        assert!(!p.app.quit_requested());
-        p.app.on_saved(1, disk_full());
+fn quit_waits_for_writes_then_cancel_shows_all_cards_even_with_previews_off() {
+    let mut p = SaveProbe::new();
+    p.app.settings.screenshots.preview_errors = false;
+    p.copy(1);
+    p.copy(2);
+    p.app.on_command(Command::Quit);
+    for id in [2, 1] {
         p.app.serve_editors();
-        assert!(!p.app.quit_requested());
-        if errors {
-            assert!(p.app.editors[0].asking());
-            p.app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Discard);
-        } else {
-            assert!(picture.upgrade().is_some());
-            assert!(p.app.has_unsaved_picture());
-            p.app.show_waiting();
-            assert_eq!(p.app.toasts_said, [crate::editor_window::SAVE_FAILED]);
-            // The first drain after starting the toast can precede its first paint.
-            p.app.serve_editors();
-            assert!(!p.app.quit_requested());
-            assert!(p.app.has_unsaved_picture());
-            p.app.set_locked(true);
-            p.app.toast_ended();
-            p.app.serve_editors();
-            assert!(!p.app.quit_requested());
-            p.app.set_locked(false);
-            assert_eq!(p.app.toasts_said, [crate::editor_window::SAVE_FAILED; 2]);
-            p.app.toast_ended();
-            p.app.serve_editors();
-            assert!(p.app.editors[0].asking());
-            p.app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Discard);
-        }
-        p.app.serve_editors();
-        assert!(p.app.quit_requested());
+        assert!(p.app.waiting.recovery.questions.is_empty() && !p.app.quit);
+        p.app.on_saved(id, disk_full());
     }
+    p.app.serve_editors();
+    assert_eq!(p.app.waiting.recovery.questions, [(2, false)]);
+    assert!(!p.app.quit && p.app.editors.is_empty());
+    for id in [2, 1] {
+        p.app.show_waiting();
+        assert_eq!(p.cards.try_recv().unwrap().0, id);
+        p.app.on_preview(id, PreviewAction::Dismissed);
+    }
+    p.expect_no_more();
+    assert!(!p.app.has_unsaved_picture());
 }
 
 #[test]
@@ -615,19 +922,60 @@ fn displaced_notification_editor_learns_the_file_name() {
 }
 
 #[test]
+fn pin_editor_writes_the_original_before_the_closed_pins_failure() {
+    let mut p = SaveProbe::new();
+    let pin = p.hidden_pin();
+    let png = Arc::new(snip_output::encode_png(&filled(32, 24, [1, 20, 30, 255])));
+    p.app.pins.set_png(pin, Arc::clone(&png));
+    p.app.save_pin_to(
+        pin,
+        png,
+        p.blocked_folder().join("pin.png"),
+        ImageFormat::Png,
+        Rect::default(),
+    );
+    p.app.pin_request(pin, PinRequest::Edit);
+    while p.app.editors.is_empty() {
+        let event = p.app.events.recv_timeout(Duration::from_secs(5)).unwrap();
+        p.app.handle_event(event);
+    }
+    p.write_from_editor(0, 1);
+    p.app.close_all_pins();
+    p.app.run_pending();
+    assert_eq!(p.app.pins.count(), 0);
+    p.write_job(false);
+    assert!(p.app.waiting.recovery.pending.is_empty());
+    assert_eq!(p.poll_install(false), snip_ipc::Reply::Ok);
+}
+
+#[test]
 fn pin_save_as_stays_recoverable_after_the_pin_is_gone() {
     let mut p = SaveProbe::new();
-    let picture = filled(32, 24, [0, 20, 30, 255]);
+    let pin = p.hidden_pin();
+    let picture = filled(32, 24, [1, 20, 30, 255]);
     let png = Arc::new(snip_output::encode_png(&picture));
     let bytes = Arc::downgrade(&png);
+    p.app.pins.set_png(pin, Arc::clone(&png));
     p.app.save_pin_to(
+        pin,
         png,
         p.dir.join("pin.png"),
         ImageFormat::Png,
         Rect::default(),
     );
-    let id = p.jobs.try_recv().unwrap().capture;
-    p.app.on_saved(id, disk_full());
+    let job = p.jobs.try_recv().unwrap().capture;
+    let id = p.app.pins.picture_id(pin);
+    p.app.close_all_pins();
+    p.app.run_pending();
+    assert_eq!(p.app.pins.count(), 0);
+    // Restore closed pin has its own reference, independent of recovery.
+    let closed = p.app.pins.take_closed().unwrap();
+    let restored = p.app.pins.restore(&p.renderer, &picture, closed).unwrap();
+    assert_eq!(p.app.pins.picture_id(restored), id);
+    p.app.close_all_pins();
+    p.app.run_pending();
+    drop(p.app.pins.take_closed().unwrap());
+    p.app.on_saved(job, disk_full());
     p.app.show_waiting();
     let (shown, note) = p.cards.try_recv().unwrap();
     assert_eq!(shown, id);
@@ -791,13 +1139,13 @@ fn session_end_only_counts_edits_and_unsaved_pastes() {
     p.expect_first_error();
     p.app.on_preview(1, PreviewAction::Open);
     p.app.serve_editors();
-    assert!(p.app.editors[0].needs_save_on_exit());
+    assert!(!p.app.editors[0].needs_save_on_exit());
     assert_eq!(UNSAVED_EDITORS.get(), 0);
     p.app.ask_unsaved_editors(false);
     assert!(!p.app.editors[0].asking());
     p.app.on_command(Command::Quit);
-    assert!(p.app.editors[0].asking());
-    p.app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Cancel);
+    assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
+    assert!(!p.app.editors[0].asking());
     p.app.editors[0].mark_modified_for_tests();
     p.app.serve_editors();
     assert_eq!(UNSAVED_EDITORS.get(), 1);
@@ -813,7 +1161,7 @@ fn a_warning_needs_a_successful_presentation() {
     p.app.on_saved(1, disk_full());
     assert!(first.upgrade().is_some());
     p.app.show_waiting();
-    assert!(p.app.waiting.warning_pending());
+    assert!(p.app.waiting.recovery.get(1).unwrap().warning.is_some());
     assert!(p.app.toasts_said.is_empty());
     assert!(p.app.next_waiting().is_none());
     assert!(p.toasts.try_recv().is_err());
@@ -827,7 +1175,9 @@ fn a_warning_needs_a_successful_presentation() {
         Ok(ToastSays::Say(_, crate::editor_window::SAVE_FAILED))
     ));
     p.app.waiting.finish_warning(true);
-    assert!(p.app.waiting.warning_pending() && p.app.next_waiting().is_none());
+    assert!(
+        p.app.waiting.recovery.get(1).unwrap().warning.is_some() && p.app.next_waiting().is_none()
+    );
     p.copy(2);
     p.app.on_saved(2, saved(2));
     p.app.show_waiting();
@@ -836,7 +1186,7 @@ fn a_warning_needs_a_successful_presentation() {
         Ok(ToastSays::Say(_, crate::editor_window::SAVE_FAILED))
     ));
     p.app.toast_ended();
-    assert!(!p.app.waiting.warning_pending());
+    assert!(p.app.waiting.recovery.get(1).unwrap().warning.is_none());
 }
 
 #[test]
@@ -855,12 +1205,11 @@ fn refusing_an_install_makes_an_unrenderable_failure_actionable() {
         snip_ipc::Reply::Refused { .. }
     ));
     p.app.run_pending();
-    assert_eq!(p.app.editors.len(), 1);
-    assert!(p.app.editors[0].needs_save_on_exit());
+    assert!(p.app.editors.is_empty());
+    assert_eq!(p.app.waiting.recovery.questions, [(1, true)]);
     assert!(first.upgrade().is_some());
+    p.app.waiting.recovery.confirm = true;
     p.app.on_command(Command::Quit);
-    p.app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Discard);
-    p.app.serve_editors();
     assert!(p.app.quit && first.upgrade().is_none());
 }
 
@@ -885,6 +1234,7 @@ fn quit_does_not_ask_a_locked_editor() {
     p.copy(1);
     p.fail_to_windows(1).receipt.take().unwrap().submitted();
     p.click(1, Click::Open);
+    p.app.editors[0].mark_modified_for_tests();
     p.app.set_locked(true);
     p.app.on_command(Command::Quit);
     assert!(!p.app.quit && !p.app.editors[0].asking());
@@ -915,10 +1265,11 @@ fn mark_up_clicked_just_before_failure_opens_the_same_picture() {
     p.app.on_saved(1, disk_full());
     p.app.handle_event(Event::Preview {
         capture: 1,
+        ticket: None,
         action: PreviewAction::Open,
     });
     assert_eq!(p.app.editors.len(), 1);
-    assert!(p.app.editors[0].needs_save_on_exit());
+    assert!(!p.app.editors[0].needs_save_on_exit());
     p.expect_no_more();
 }
 
@@ -975,9 +1326,10 @@ fn decoding_during_a_lock_resumes_the_quit_question_only_on_return() {
             wait.recv_timeout(Duration::from_secs(5)).unwrap();
             None // Keep the original in the decoder.
         });
-    p.app.on_command(Command::Quit);
+    p.click(1, Click::Open);
     assert_eq!(p.app.waiting.recovery.get(1).unwrap().offer, Offer::Opening);
     p.app.set_locked(true);
+    p.app.on_command(Command::Quit);
     p.app
         .handle_event(Event::CloseOverlay(CloseReason::Suspending));
     release.send(()).unwrap();
@@ -988,14 +1340,10 @@ fn decoding_during_a_lock_resumes_the_quit_question_only_on_return() {
     assert!(p.app.editors.is_empty() && !p.app.quit);
     p.app.handle_event(Event::Back(CloseReason::Suspending));
     p.app.serve_editors();
-    p.finish_open(1);
-    assert!(p.app.editors[0].asking());
-    p.app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Cancel);
-    p.app.serve_editors();
+    assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
     assert!(!p.app.quit && picture.upgrade().is_some());
+    p.app.waiting.recovery.confirm = true;
     p.app.on_command(Command::Quit);
-    p.app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Discard);
-    p.app.serve_editors();
     assert!(p.app.quit && picture.upgrade().is_none());
 }
 
@@ -1053,9 +1401,9 @@ fn repeated_card_paint_failure_never_spins_or_stalls_install() {
         snip_ipc::Reply::Refused { .. }
     ));
     p.app.run_pending();
-    assert!(p.app.editors[0].needs_save_on_exit());
-    p.write_from_editor(0, 1);
-    assert_eq!(p.prepare_update(), snip_ipc::Reply::Ok);
+    assert!(p.app.editors.is_empty());
+    assert_eq!(p.app.waiting.recovery.questions, [(1, true)]);
+    assert!(p.app.has_unsaved_picture());
 }
 
 #[test]
@@ -1081,68 +1429,36 @@ fn install_reaches_a_windows_failure_without_any_further_callback() {
 }
 
 #[test]
-fn quit_and_install_can_settle_failures_without_a_renderer() {
-    use snip_win::CloseChoice;
+fn quit_and_install_ask_once_for_all_failures_without_a_renderer() {
     for install in [false, true] {
-        for choice in [
-            None,
-            Some(CloseChoice::Cancel),
-            Some(CloseChoice::Discard),
-            Some(CloseChoice::Save),
-        ] {
-            let mut p = SaveProbe::new();
-            p.app.settings.screenshots.notification = Notification::Card;
-            p.app.settings.screenshots.preview_errors = choice.is_some();
-            let picture = p.copy(1);
-            p.app.test_cards = None;
-            p.app.test_toast = None;
-            p.app.on_saved(1, disk_full());
-            p.app.show_waiting();
-            p.app.show_waiting();
-            p.app.waiting.recovery.plain_choice = Some(choice.unwrap_or(CloseChoice::Discard));
+        for confirm in [false, true] {
+            let mut p = SaveProbe::failed_cards(3);
+            p.app.waiting.recovery.confirm = confirm;
             if install {
-                assert!(matches!(
-                    p.prepare_update(),
-                    snip_ipc::Reply::Refused { .. }
-                ));
-            } else {
-                p.app.on_command(Command::Quit);
-                p.app.show_waiting();
-            }
-            p.app.run_pending();
-            if choice.is_none() && install {
                 assert!(matches!(
                     p.prepare_update(),
                     snip_ipc::Reply::Refused { .. }
                 ));
                 p.app.run_pending();
+            } else {
+                p.app.on_command(Command::Quit);
             }
-            assert!(p.app.waiting.recovery.plain_choice.is_none());
-            match choice {
-                None => assert_eq!(p.app.waiting.recovery.plain_warnings, 1),
-                Some(CloseChoice::Save) => {
-                    p.retry(1);
-                    assert!(picture.upgrade().is_some() && !p.app.quit);
-                    p.app.on_saved(1, saved(1));
-                    p.app.serve_editors();
-                }
-                Some(CloseChoice::Discard) => {}
-                Some(CloseChoice::Cancel) => {
-                    assert!(picture.upgrade().is_some() && !p.app.quit);
-                    assert!(p.app.unsaved_round.is_none());
-                    if install {
-                        assert!(
-                            matches!(p.prepare_update(),snip_ipc::Reply::Refused {reason} if reason != snip_ipc::update::UNSAVED)
-                        );
-                    }
-                    continue;
-                }
-            }
-            assert!(picture.upgrade().is_none());
+            assert_eq!(p.app.waiting.recovery.questions, [(3, install)]);
+            assert!(p.app.editors.is_empty());
+            assert_eq!(
+                p.app.waiting.recovery.pending.len(),
+                if confirm { 0 } else { 3 }
+            );
             if install {
-                assert_eq!(p.prepare_update(), snip_ipc::Reply::Ok);
+                if confirm {
+                    assert_eq!(p.prepare_update(), snip_ipc::Reply::Ok);
+                } else {
+                    assert!(
+                        matches!(p.prepare_update(), snip_ipc::Reply::Refused {reason} if reason != snip_ipc::update::UNSAVED)
+                    );
+                }
             }
-            assert!(p.app.quit);
+            assert_eq!(p.app.quit, confirm);
         }
     }
 }
@@ -1160,14 +1476,9 @@ fn install_cannot_loop_on_a_toast_that_fails_after_creation() {
         snip_ipc::Reply::Refused { .. }
     ));
     p.app.run_pending();
-    assert_eq!(p.app.waiting.recovery.plain_warnings, 1);
-    assert!(!p.app.waiting.warning_pending());
-    assert!(matches!(
-        p.prepare_update(),
-        snip_ipc::Reply::Refused { .. }
-    ));
-    p.app.run_pending();
-    p.write_from_editor(0, 1);
+    assert_eq!(p.cards.try_recv().unwrap().0, 1);
+    assert!(p.app.editors.is_empty() && p.app.waiting.recovery.get(1).unwrap().warning.is_none());
+    p.app.on_preview(1, PreviewAction::Dismissed);
     assert_eq!(p.prepare_update(), snip_ipc::Reply::Ok);
 }
 
@@ -1202,7 +1513,7 @@ fn ordinary_windows_open_keeps_its_click_across_the_save_answer() {
     p.app.on_saved(1, disk_full());
     p.click(1, Click::Open);
     assert_eq!(p.app.editors.len(), 1);
-    assert!(p.app.editors[0].needs_save_on_exit() && picture.upgrade().is_some());
+    assert!(!p.app.editors[0].needs_save_on_exit() && picture.upgrade().is_some());
     p.expect_no_more();
 }
 
@@ -1251,73 +1562,6 @@ impl SaveProbe {
 }
 
 #[test]
-fn install_waits_for_one_recovery_editor_at_a_time() {
-    let mut p = SaveProbe::failed_cards(2);
-    for _ in 0..2 {
-        assert!(matches!(
-            p.prepare_update(),
-            snip_ipc::Reply::Refused { .. }
-        ));
-        p.app.run_pending();
-        assert_eq!(p.app.editors.len(), 1);
-    }
-    p.write_from_editor(0, 1);
-    assert!(matches!(
-        p.prepare_update(),
-        snip_ipc::Reply::Refused { .. }
-    ));
-    p.app.run_pending();
-    assert_eq!(p.app.editors.len(), 2);
-    assert!(p.app.editors[1].needs_save_on_exit());
-}
-
-#[test]
-fn native_questions_identify_the_same_picture_for_quit_and_install() {
-    for install in [true, false] {
-        let mut p = SaveProbe::failed_cards(2);
-        for id in 1..=2 {
-            p.app.waiting.recovery.plain_choice = Some(snip_win::CloseChoice::Discard);
-            if install {
-                assert!(matches!(
-                    p.prepare_update(),
-                    snip_ipc::Reply::Refused { .. }
-                ));
-                p.app.run_pending();
-            } else if id == 1 {
-                p.app.on_command(Command::Quit);
-            } else {
-                p.app.serve_editors();
-            }
-            assert!(p.app.waiting.recovery.get(id).is_none());
-            assert_eq!(
-                p.app.waiting.recovery.plain_reason,
-                format!("Capture {id}. Couldn’t save that image.")
-            );
-        }
-    }
-}
-
-#[test]
-fn a_rejected_native_save_does_not_cancel_install() {
-    let mut p = SaveProbe::failed_cards(1);
-    p.app.saver.as_mut().unwrap().jobs = None;
-    p.app.waiting.recovery.plain_choice = Some(snip_win::CloseChoice::Save);
-    let waiting = snip_ipc::Reply::Refused {
-        reason: snip_ipc::update::UNSAVED.into(),
-    };
-    assert_eq!(p.prepare_update(), waiting);
-    p.app.run_pending();
-    assert!(p.jobs.try_recv().is_err());
-    p.app.show_waiting();
-    p.app.show_waiting();
-    assert!(p.app.waiting.warning_pending());
-    assert_eq!(p.prepare_update(), waiting);
-    p.app.waiting.recovery.plain_choice = Some(snip_win::CloseChoice::Discard);
-    p.app.run_pending();
-    assert_eq!(p.prepare_update(), snip_ipc::Reply::Ok);
-}
-
-#[test]
 fn hiding_error_previews_keeps_the_picture_and_ordinary_windows_open() {
     for ordinary in [true, false] {
         let mut p = SaveProbe::new();
@@ -1345,10 +1589,13 @@ fn hiding_error_previews_keeps_the_picture_and_ordinary_windows_open() {
                 snip_ipc::Reply::Refused { .. }
             ));
             p.app.run_pending();
+            assert!(p.app.editors.is_empty());
+            p.expect_first_error();
+            p.app.on_preview(1, PreviewAction::Open);
         }
         p.finish_open(1);
         assert_eq!(p.app.editors.len(), 1);
-        assert!(p.app.editors[0].needs_save_on_exit());
+        assert!(!p.app.editors[0].needs_save_on_exit());
         assert!(first.upgrade().is_some());
     }
 }
@@ -1449,7 +1696,8 @@ fn painted_recovery_stays(install: bool) {
         ));
     }
     p.app.on_command(Command::Quit);
-    assert!(!p.app.quit && p.app.editors[0].asking());
+    assert!(!p.app.quit && p.app.editors.is_empty());
+    assert_eq!(p.app.waiting.recovery.questions, [(1, false)]);
 }
 
 #[test]

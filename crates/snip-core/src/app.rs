@@ -587,6 +587,7 @@ enum Event {
     },
     Preview {
         capture: u64,
+        ticket: Option<u64>,
         action: PreviewAction,
     },
     /// A recording's corner card ended with `action`.
@@ -1809,9 +1810,21 @@ impl LastCapture {
         }
     }
 
-    /// The preview's note. A failed save comes first, because only "Save elsewhere" can
-    /// still keep the picture; then a failed copy; then a window that hid itself from the
-    /// capture, which also tells why a picture came out black; then an all-black picture.
+    fn kept(&self) -> Kept {
+        let mut kept = Kept::new(
+            self.id,
+            Arc::clone(&self.bitmap),
+            self.saved.clone(),
+            self.corner_card,
+        );
+        kept.warning_area = self.warning_area;
+        if let Some(png) = &self.clip_png {
+            kept = kept.with_clip_png(png.clone());
+        }
+        kept
+    }
+
+    /// The preview gives a failed save priority over copy and capture warnings.
     fn note(&self) -> PreviewNote {
         let saved_as = !self.auto_save && self.saved.is_some();
         if let Some((kind, reason)) = &self.save_failed {
@@ -2357,7 +2370,7 @@ enum Show {
     Card,
     NotifyFailure(u64),
     Failure(u64),
-    SaveWarning,
+    SaveWarning(u64, Rect),
 }
 
 /// Where the last confirmed capture is on its way to the clipboard. The UI thread never
@@ -2488,10 +2501,9 @@ impl Delivery {
     }
 }
 
-/// Delivery of the warning at the front of the queue.
-#[derive(Default, PartialEq, Eq)]
+/// A failed capture can need a toast instead of a card.
+#[derive(PartialEq, Eq)]
 enum Warning {
-    #[default]
     Ready,
     Showing,
     Deferred,
@@ -2503,10 +2515,6 @@ struct Waiting {
     /// Displaced writes awaiting a result. Failed writes move to recovery.
     earlier: Vec<LastCapture>,
     recovery: recovery::Recoveries,
-    /// Warnings have their own delivery queue. Recovery owns the pictures.
-    warnings: std::collections::VecDeque<(u64, Rect)>,
-    /// Quit and update must let a warning finish, even if its first frame is still due.
-    warning: Warning,
     /// Attempt that produced the picture, distinct from its delivery id.
     picture_attempt: Option<u64>,
     /// The toast, for a capture with these bounds, and what it says. Set when the picture
@@ -2520,40 +2528,30 @@ struct Waiting {
 }
 
 impl Waiting {
-    fn warning_pending(&self) -> bool {
-        !self.warnings.is_empty()
-    }
-
     fn interrupt_warning(&mut self) {
-        if self.warning == Warning::Showing {
-            self.warning = Warning::Ready;
+        if let Some(f) = self.recovery.showing_warning() {
+            f.warning = Some(Warning::Ready);
         }
     }
 
     fn retry_delivery(&mut self) {
-        if self.warning == Warning::Deferred {
-            self.warning = Warning::Ready;
-        }
         for f in &mut self.recovery.pending {
             if f.offer == Offer::Deferred && f.source.corner_card {
                 f.offer = Offer::Waiting;
-                // Retry the card first. Restore its backup if it never showed.
-                if let Some(i) = self.warnings.iter().position(|(id, _)| *id == f.source.id)
-                    && (i != 0 || self.warning != Warning::Showing)
-                {
-                    f.source.warning_area = self.warnings.remove(i).map(|(_, area)| area);
+                if f.warning != Some(Warning::Showing) {
+                    f.warning = None;
                 }
+            } else if f.warning == Some(Warning::Deferred) {
+                f.warning = Some(Warning::Ready);
             }
         }
     }
 
     fn finish_warning(&mut self, failed: bool) {
-        if self.warning == Warning::Showing {
-            if failed {
-                self.warning = Warning::Deferred;
-            } else {
-                self.warnings.pop_front();
-                self.warning = Warning::Ready;
+        if let Some(f) = self.recovery.showing_warning() {
+            f.warning = failed.then_some(Warning::Deferred);
+            if !failed {
+                f.source.warning_area = None;
             }
         }
     }
@@ -3202,7 +3200,7 @@ pub struct App {
     /// pin's PNG ([`App::poll_pin_flattens`]).
     pin_flattens: Vec<PinWork>,
     /// Pin "Save as" keeps the existing PNG even if the pin closes before the reply.
-    pin_saves: Vec<Kept>,
+    pin_saves: Vec<(u64, PinId, Kept)>,
     /// The count of the next pin's "Save as" job.
     next_pin_save: u64,
     /// Core asking the editors with unsaved edits, one after the other, before it quits or
@@ -4627,14 +4625,6 @@ impl App {
     fn toast_ended(&mut self) {
         let failed = self.toast.take().is_some_and(|toast| !toast.presented());
         self.waiting.finish_warning(failed);
-        self.wake_quit();
-    }
-
-    // A warning or native dialog can end with no frame left to wake Quit.
-    fn wake_quit(&self) {
-        if self.unsaved_round.is_some() {
-            (self.mailbox.waker())();
-        }
     }
 
     /// Handles every message and event already waiting, without blocking. `false` on
@@ -4659,11 +4649,7 @@ impl App {
     /// show over it: `transient::Host::place` raises each to the top of the topmost
     /// windows, above the overlay's (raised once, when it opened), without the focus.
     fn next_waiting(&self) -> Option<Show> {
-        self.next_window(false)
-    }
-
-    fn next_window(&self, installing: bool) -> Option<Show> {
-        if self.locked == Some(true) || self.waiting.recovery.paused() {
+        if self.away() {
             return None;
         }
         let busy = self
@@ -4676,16 +4662,7 @@ impl App {
         if next.is_some() || busy || held {
             return next;
         }
-        if let Some((id, _)) = self.waiting.warnings.front()
-            && self.waiting.warning == Warning::Ready
-            && self.toast.is_none()
-            && (!installing
-                || !self.settings.screenshots.preview_errors
-                || self.waiting.recovery.get(*id).is_none())
-        {
-            return Some(Show::SaveWarning);
-        }
-        self.next_recovery(installing)
+        self.next_recovery()
     }
 
     /// Shows the next window that waits, if it may show now; logs the capture's breakdown
@@ -4732,19 +4709,20 @@ impl App {
             Some(Show::Card) => self.show_waiting_card(at, started),
             Some(Show::NotifyFailure(id)) => self.notify_failure(id),
             Some(Show::Failure(id)) => self.show_failure(id),
-            Some(Show::SaveWarning) => {
-                let (_, area) = self.waiting.warnings[0];
+            Some(Show::SaveWarning(id, area)) => {
                 let line = crate::editor_window::SAVE_FAILED;
                 let says = ToastSays::Say(snip_render::ToastKind::Problem, line);
                 let shown = self.try_toast(area, says);
-                self.waiting.warning = if shown {
+                let state = if shown {
                     #[cfg(test)]
                     self.toasts_said.push(line);
                     Warning::Showing
                 } else {
-                    self.wake_quit();
                     Warning::Deferred
                 };
+                if let Some(f) = self.waiting.recovery.get_mut(id) {
+                    f.warning = Some(state);
+                }
             }
             None => self.stage_toast(),
         }
@@ -5441,31 +5419,8 @@ impl App {
             .collect();
         for (i, r) in requests {
             match r {
-                EditorRequest::CaptureSaved {
-                    id,
-                    original_path,
-                    finished,
-                } => {
-                    // Once the failure is known, saving the user's edit also settles it.
-                    if original_path.is_some()
-                        || self
-                            .waiting
-                            .recovery
-                            .get(id)
-                            .is_some_and(|f| finished >= f.since)
-                    {
-                        self.finish_recovery(id);
-                    }
-                    if let Some(path) = original_path
-                        && let Some(last) = self.capture_mut(id).filter(|c| c.saving)
-                    {
-                        last.saved = Some(path.clone());
-                        if let Some(k) = self.kept.get_mut(id) {
-                            k.saved = Some(path);
-                        }
-                    }
-                }
-                EditorRequest::CaptureDiscarded(id) => self.finish_recovery(id),
+                EditorRequest::CaptureSaving(id) => self.new_attempt(id),
+                EditorRequest::CaptureResolved(id, at, path) => self.resolve_capture(id, at, path),
                 EditorRequest::Pin => self.pin_from_editor(i),
                 EditorRequest::OpenFolder => {
                     let hwnd = self.editors.get(i).map_or(0, Editor::hwnd);
@@ -5525,10 +5480,8 @@ impl App {
     /// Quit asks about changed documents and pastes without a file.
     pub(crate) fn has_unsaved_picture(&self) -> bool {
         self.busy()
-            || self.reading.is_some()
+            || self.writes_pending()
             || self.stage.holds_windows()
-            || !self.waiting.earlier.is_empty()
-            || self.waiting.warning_pending()
             || !self.waiting.recovery.pending.is_empty()
             || self
                 .last
@@ -5536,9 +5489,7 @@ impl App {
                 .is_some_and(|c| c.saving || c.saved.is_none())
             || !self.closed.is_empty()
             || !self.pin_flattens.is_empty()
-            || !self.pin_saves.is_empty()
             || self.pins.count() != 0
-            || SAVES.with(|s| s.busy())
             || PICTURES.with(|p| p.busy())
             || self.unsaved_round.is_some()
             || self.editors.iter().any(Editor::blocks_update)
@@ -5571,9 +5522,6 @@ impl App {
     /// other, then quits when `quit` and none is left unsaved. A round already under way
     /// goes on (quitting at its end if either asked for it).
     fn ask_unsaved_editors(&mut self, quit: bool) {
-        if quit {
-            self.waiting.retry_delivery();
-        }
         crate::editor_window::KEPT.take();
         match &mut self.unsaved_round {
             Some(round) => round.quit |= quit,
@@ -5637,29 +5585,12 @@ impl App {
                 .find(|e| !round.asked.contains(&e.hwnd()));
             match next {
                 Some(e) if !kept => {
-                    if self.locked == Some(true) || self.waiting.recovery.paused() {
+                    if self.away() {
                         self.unsaved_round = Some(round);
                         return;
                     }
                     round.asked.push(e.hwnd());
                     let _ = e.ask_close();
-                }
-                None if round.quit && !kept => {
-                    // Opening an editor can cancel the round synchronously or on
-                    // the decoder's return. Only a new editor needs a turn now.
-                    let before = self.editors.len();
-                    self.unsaved_round = Some(round);
-                    let ready = self.prepare_recovery_for_quit();
-                    if !ready && self.editors.len() == before {
-                        return;
-                    }
-                    let Some(resumed) = self.unsaved_round.take() else {
-                        return;
-                    };
-                    round = resumed;
-                    if ready {
-                        break;
-                    }
                 }
                 _ => break,
             }
@@ -5673,7 +5604,13 @@ impl App {
             info!(unsaved, "quit: cancelled, edits are unsaved");
             return;
         }
-        self.finish_quit(false);
+        if self.writes_pending() || (!self.waiting.recovery.pending.is_empty() && self.away()) {
+            self.unsaved_round = Some(round);
+        } else if self.confirm_loss(false) {
+            self.finish_quit(false);
+        } else {
+            self.offer_cards();
+        }
     }
 
     /// After either quit check. No further dialogs or queued work can
@@ -5867,13 +5804,19 @@ impl App {
                 self.capture(Start::Overlay(mode));
             }
             Event::Saved { capture, outcome } => self.on_saved(capture, outcome),
-            Event::Preview { capture, action } => {
-                // A normal preview's delayed close cannot dismiss the error
-                // which has since taken its place. Mark up still owns its click.
-                match self.waiting.recovery.get(capture) {
-                    None => self.on_preview(capture, action),
-                    Some(_) if action == PreviewAction::Open => self.open_recovery(capture, false),
-                    Some(_) => {}
+            Event::Preview {
+                capture,
+                ticket,
+                action,
+            } => {
+                // A late close from a replaced card is never the user's dismissal.
+                match (self.waiting.recovery.get(capture), ticket) {
+                    (Some(f), Some(t)) if f.offer == Offer::Card(t) => {
+                        self.on_preview(capture, action)
+                    }
+                    (Some(_), None) if action == PreviewAction::Open => self.open_kept(capture),
+                    (None, None) => self.on_preview(capture, action),
+                    _ => {}
                 }
             }
             Event::ClipCard { id, action } => self.on_clip_card(id, action),
@@ -6151,10 +6094,7 @@ impl App {
         if let Some((area, says)) = toast {
             self.show_toast(area, says);
         }
-        if self.waiting.card
-            || !self.waiting.recovery.pending.is_empty()
-            || !self.waiting.warnings.is_empty()
-        {
+        if self.waiting.card || !self.waiting.recovery.pending.is_empty() {
             self.show_waiting();
         }
     }
@@ -8160,7 +8100,11 @@ impl App {
         let area = c.area;
         // A copy-only close message must not replace the only warning that
         // this write failed. The warning can wait through a lock or another toast.
-        let warning = self.waiting.warnings.iter().any(|(id, _)| *id == capture);
+        let warning = self
+            .waiting
+            .recovery
+            .get(capture)
+            .is_some_and(|f| f.warning.is_some());
         let says = says.filter(|_| !(warning && copy == CopyEnd::Copied));
         self.closed.remove(i);
         // As for every capture, its "copied" shows only with `copied_toast` on.
@@ -8242,6 +8186,7 @@ impl App {
             // A previous attempt may already have used its warning.
             f.source.warning_area.get_or_insert_default();
             f.saving = true;
+            f.dismissible = false;
             f.auto_save = false;
             SavePicture::notification(&f.source, format)
         } else if let Some(last) = self.capture_mut(capture) {
@@ -8285,6 +8230,32 @@ impl App {
         self.saver.as_ref().is_some_and(|s| s.queue(job))
     }
 
+    fn new_attempt(&mut self, id: u64) {
+        if let Some(f) = self.waiting.recovery.get_mut(id) {
+            f.dismissible = false;
+        }
+    }
+
+    /// Before failure only an unchanged original can stand in for the pending write.
+    fn resolve_capture(&mut self, id: u64, at: Instant, original: Option<PathBuf>) {
+        let failure = self.waiting.recovery.get(id);
+        if original.is_some() || failure.is_some_and(|f| at >= f.since) {
+            self.finish_recovery(id);
+        }
+        let Some(path) = original else { return };
+        for (_, _, pin) in &mut self.pin_saves {
+            if pin.id == id {
+                pin.saved = Some(path.clone());
+            }
+        }
+        if let Some(last) = self.capture_mut(id).filter(|c| c.saving) {
+            last.saved = Some(path.clone());
+            if let Some(k) = self.kept.get_mut(id) {
+                k.saved = Some(path);
+            }
+        }
+    }
+
     fn tell_editors_saved(&self, id: u64, path: &Path) {
         for e in self.editors.iter().filter(|e| e.capture_id() == Some(id)) {
             e.file_saved(path.to_owned());
@@ -8292,7 +8263,20 @@ impl App {
     }
 
     fn on_saved(&mut self, capture: u64, outcome: SaveOutcome) {
-        if self.retry_answer(capture, &outcome) {
+        if let Some(f) = self.waiting.recovery.get_mut(capture).filter(|f| f.saving) {
+            f.saving = false;
+            match outcome {
+                SaveOutcome::Saved(path) => {
+                    self.finish_recovery(capture);
+                    self.tell_editors_saved(capture, &path);
+                }
+                SaveOutcome::NeedsOtherFolder { reason, kind, .. } => {
+                    f.note = PreviewNote::SaveFailed { reason, kind };
+                    if !f.local && !self.settings.screenshots.preview_errors {
+                        f.warning = Some(Warning::Ready);
+                    }
+                }
+            }
             return;
         }
         if capture & PIN_SAVE != 0 {
@@ -8332,7 +8316,7 @@ impl App {
                 self.tell_editors_saved(capture, &path);
                 // A lock can keep an unwanted preview waiting indefinitely.
                 // Until the clipboard answers it could still need an error card.
-                if (self.locked == Some(true) || self.waiting.recovery.paused())
+                if self.away()
                     && self.waiting.card
                     && !matches!(self.stage, Stage::Copying(id) if id == capture)
                     && let Some(last) = self.last.as_ref().filter(|l| l.id == capture)
@@ -8399,7 +8383,24 @@ impl App {
         if self.uses_notification() {
             return self.notify_last();
         }
-        self.show_local_card()
+        let card = self.last.as_mut().and_then(|last| {
+            last.preview_open = false;
+            let note = last.note();
+            (last.corner_card && preview_wanted(&note, &self.settings.screenshots))
+                .then(|| (last.id, note, last.auto_save, Arc::clone(&last.bitmap)))
+        });
+        let Some((id, note, auto_save, bitmap)) = card else {
+            if !self.waiting.recovery.card_open() {
+                self.preview = Preview::rest(self.take_preview());
+            }
+            return false;
+        };
+        let picture = crate::notify::Picture::Whole(bitmap);
+        let shown = self.show_local_card(id, picture, note, auto_save, None);
+        if let Some(last) = &mut self.last {
+            last.preview_open = shown;
+        }
+        shown
     }
 
     /// A replacement takes the old window without a Dismissed callback.
@@ -8414,70 +8415,56 @@ impl App {
         self.preview.take()
     }
 
-    fn show_local_card(&mut self) -> bool {
-        if self.waiting.recovery.card_open()
-            && !self.last.as_ref().is_some_and(|l| {
-                l.corner_card && preview_wanted(&l.note(), &self.settings.screenshots)
-            })
-        {
-            return false;
-        }
-        let old = self.take_preview();
-        let Some(last) = self.last.as_mut() else {
-            self.preview = Preview::rest(old);
-            return false;
+    fn show_local_card(
+        &mut self,
+        capture: u64,
+        picture: crate::notify::Picture,
+        note: PreviewNote,
+        auto_save: bool,
+        ticket: Option<u64>,
+    ) -> bool {
+        let old = if ticket.is_some() {
+            self.preview.take()
+        } else {
+            self.take_preview()
         };
-        let note = last.note();
-        if !last.corner_card || !preview_wanted(&note, &self.settings.screenshots) {
-            last.preview_open = false;
-            self.preview = Preview::rest(old);
-            return false;
-        }
+        let mb = self.mailbox.clone();
+        let on_action = move |action| {
+            mb.send(Event::Preview {
+                capture,
+                ticket,
+                action,
+            })
+        };
         #[cfg(test)]
         if let Some(cards) = &self.test_cards {
-            cards.send((last.id, note)).unwrap();
-            last.preview_open = true;
+            cards.send((capture, note)).unwrap();
+            if ticket.is_some() {
+                self.waiting.recovery.card_action = Some(Box::new(on_action));
+            }
             return true;
         }
-        let Some(overlay) = self.overlay.as_mut() else {
+        let Some(overlay) = self
+            .overlay
+            .as_mut()
+            .and_then(|o| o.device().ok().map(|_| o))
+        else {
             self.preview = Preview::rest(old);
             return false;
         };
-        if let Err(e) = overlay.device() {
-            warn!("preview: the renderer is lost: {e}");
-            last.preview_open = false;
-            self.preview = Preview::rest(old);
-            return false;
-        }
-        let mb = self.mailbox.clone();
-        let id = last.id;
-        let shown = Preview::show(
+        self.preview = Preview::show(
             &overlay.renderer(),
             &self.card_slot,
-            crate::notify::Picture::Whole(Arc::clone(&last.bitmap)),
+            picture,
             note,
-            last.auto_save,
+            auto_save,
             self.settings.screenshots.preview_seconds,
-            move |action| {
-                mb.send(Event::Preview {
-                    capture: id,
-                    action,
-                })
-            },
+            on_action,
             old,
-        );
-        match shown {
-            Ok(p) => {
-                self.preview = Some(p);
-                last.preview_open = true;
-                true
-            }
-            Err(e) => {
-                warn!("preview: cannot show: {e}");
-                last.preview_open = false;
-                false
-            }
-        }
+        )
+        .inspect_err(|e| warn!("preview: cannot show: {e}"))
+        .ok();
+        self.preview.is_some()
     }
 
     /// Hands the Windows notification of the last capture to the notifier, if `preview`
@@ -8497,18 +8484,7 @@ impl App {
         if !preview_wanted(&note, &self.settings.screenshots) {
             return false;
         }
-        let mut kept = Kept::new(
-            last.id,
-            Arc::clone(&last.bitmap),
-            last.saved.clone(),
-            last.corner_card,
-        );
-        if let Some(png) = &last.clip_png {
-            kept = kept.with_clip_png(png.clone());
-        }
-        kept.warning_area = last.warning_area;
-        let gone = self.kept.keep(kept);
-        if let Some(gone) = gone {
+        if let Some(gone) = self.kept.keep(last.kept()) {
             notifier.withdraw(gone);
         }
         notifier.show(Notice {
@@ -8593,11 +8569,11 @@ impl App {
         }
         if !earlier_run && let Some(f) = self.waiting.recovery.get(capture) {
             if click == Click::Open {
-                self.open_recovery(capture, false);
+                self.open_kept(capture);
                 return;
             }
             if click == Click::SaveElsewhere && f.offer == Offer::Windows {
-                self.recovery_action(capture, PreviewAction::SaveElsewhere);
+                self.on_preview(capture, PreviewAction::SaveElsewhere);
             }
             return;
         }
@@ -8626,46 +8602,17 @@ impl App {
             self.on_preview(capture, PreviewAction::Open);
             return;
         }
-        let Some(kept) = self.kept.get(capture) else {
-            return;
-        };
-        let picture = kept.picture();
-        let file = kept.saved.clone();
-        match picture {
-            crate::notify::Picture::Whole(picture) => {
-                self.open_notified_editor(capture, picture, file);
-            }
-            // Wait for compression and decode off this thread.
-            crate::notify::Picture::Decode(decode) => {
-                let spawned = self.spawn_picture(
-                    "snip-notify-decode",
-                    move || {
-                        let started = Instant::now();
-                        let picture = decode.run()?;
-                        let decode_ms = ms_since(started);
-                        info!(capture, decode_ms, "notification: picture decoded");
-                        Some(picture)
-                    },
-                    move |app, picture| {
-                        if let Some(picture) = picture {
-                            app.open_notified_editor(capture, picture, file);
-                        }
-                    },
-                );
-                if let Err(e) = spawned {
-                    warn!("notification: cannot decode the picture: {e}");
-                }
-            }
-        }
+        self.open_kept(capture);
     }
 
     /// Opens an editor on a notification's `picture` (saved as `file` if it was), near the
     /// notification: Windows shows those on the primary monitor.
     fn open_notified_editor(&mut self, id: u64, picture: Arc<Bitmap>, file: Option<PathBuf>) {
         if let Some(editor) = self.editors.iter().find(|e| e.capture_id() == Some(id)) {
-            editor.show_capture(false);
+            editor.show_capture();
             return;
         }
+        self.retire_offer(id);
         match self.open_editor(picture, file, None) {
             Ok(()) => {
                 if let Some(e) = self.editors.last() {
@@ -8829,8 +8776,18 @@ impl App {
     }
 
     fn on_preview(&mut self, capture: u64, action: PreviewAction) {
-        if self.waiting.recovery.get(capture).is_some() {
-            self.recovery_action(capture, action);
+        if let Some(f) = self.waiting.recovery.get(capture) {
+            if matches!(f.offer, Offer::Windows | Offer::Card(_)) {
+                match action {
+                    PreviewAction::Dismissed => self.finish_recovery(capture),
+                    PreviewAction::Open => self.open_kept(capture),
+                    PreviewAction::SaveElsewhere => {
+                        self.retire_offer(capture);
+                        self.save_elsewhere(capture);
+                    }
+                    PreviewAction::Folder | PreviewAction::Copy => {}
+                }
+            }
             return;
         }
         let Some(last) = self.capture_mut(capture) else {
@@ -8861,8 +8818,7 @@ impl App {
         self.forget_finished_capture();
     }
 
-    /// False only when the picker was cancelled. A refused write still needs recovery.
-    fn save_elsewhere(&mut self, capture: u64) -> bool {
+    fn save_elsewhere(&mut self, capture: u64) {
         // The dialog is modal: an overlay still fading out would stop under it.
         if let Some(overlay) = self.overlay.as_mut() {
             overlay.end_exit();
@@ -8873,10 +8829,9 @@ impl App {
             extension(self.settings.screenshots.format),
         );
         let Some((path, format)) = self.choose_save_path(&suggested) else {
-            return false;
+            return;
         };
         self.queue_save(capture, SaveTarget::Exact(Replacement::new(path)), format);
-        true
     }
 
     fn choose_save_path(&self, suggested: &str) -> Option<(PathBuf, ImageFormat)> {
@@ -9130,6 +9085,7 @@ impl App {
     /// the clipboard are left as they are.
     fn on_pin_read(&mut self, r: &Reading, pin: PinId, bitmap: Bitmap) {
         let id = r.id;
+        self.pins.track_capture(pin, id);
         if self.stage == Stage::Reading(id) {
             self.stage = Stage::Idle;
         }
@@ -9416,7 +9372,7 @@ impl App {
         match request {
             PinRequest::Copy(ticket) => self.copy_pin(png, area, ticket),
             PinRequest::SaveAs => self.save_pin_as(id, png, area),
-            PinRequest::Edit => self.edit_pin(png, area, self.pins.opened_picture(id)),
+            PinRequest::Edit => self.edit_pin(id, png, area),
             PinRequest::DragOut(at) => self.drag_pin_out(id, png, at),
         }
     }
@@ -9544,16 +9500,25 @@ impl App {
         let Some((path, format)) = snip_output::save_as_dialog(owner, &suggested) else {
             return;
         };
-        self.save_pin_to(png, path, format, area);
+        self.save_pin_to(id, png, path, format, area);
     }
 
     /// Queue the whole save now, including any decode. Session end waits for this
     /// worker and cannot dispatch another UI callback to start a write.
-    fn save_pin_to(&mut self, png: Arc<Vec<u8>>, path: PathBuf, format: ImageFormat, area: Rect) {
+    fn save_pin_to(
+        &mut self,
+        pin: PinId,
+        png: Arc<Vec<u8>>,
+        path: PathBuf,
+        format: ImageFormat,
+        area: Rect,
+    ) {
         let capture = PIN_SAVE | self.next_pin_save;
         self.next_pin_save += 1;
+        let id = self.pins.picture_id(pin);
+        self.new_attempt(id);
         self.pin_saves
-            .push(Kept::pin(capture, Arc::clone(&png), area));
+            .push((capture, pin, Kept::pin(id, Arc::clone(&png), area)));
         let sent = self.send_save(SaveJob {
             capture,
             picture: SavePicture::Pin(png, format),
@@ -9574,12 +9539,23 @@ impl App {
     }
 
     fn on_pin_saved(&mut self, capture: u64, outcome: SaveOutcome) {
-        let Some(i) = self.pin_saves.iter().position(|pin| pin.id == capture) else {
+        let Some(i) = self.pin_saves.iter().position(|save| save.0 == capture) else {
             return;
         };
-        let source = self.pin_saves.swap_remove(i);
+        let (_, pin, source) = self.pin_saves.swap_remove(i);
         match outcome {
-            SaveOutcome::Saved(_) => info!("pin: saved"),
+            SaveOutcome::Saved(path) => self.resolve_capture(source.id, Instant::now(), Some(path)),
+            SaveOutcome::NeedsOtherFolder { .. }
+                if self.pins.is_open(pin) || source.saved.is_some() =>
+            {
+                self.show_toast(
+                    source.warning_area.unwrap_or_default(),
+                    ToastSays::Say(
+                        snip_render::ToastKind::Problem,
+                        crate::editor_window::SAVE_FAILED,
+                    ),
+                );
+            }
             SaveOutcome::NeedsOtherFolder {
                 reason,
                 kind,
@@ -9594,8 +9570,9 @@ impl App {
 
     /// "Open in editor": the pin's picture in a new editor window, near the pin; the pin
     /// stays. The picture is decoded off this thread.
-    fn edit_pin(&mut self, png: Arc<Vec<u8>>, area: Rect, opened_picture: bool) {
-        let source = if opened_picture {
+    fn edit_pin(&mut self, pin: PinId, png: Arc<Vec<u8>>, area: Rect) {
+        let id = self.pins.picture_id(pin);
+        let source = if self.pins.opened_picture(pin) {
             EditorSource::Artwork
         } else {
             EditorSource::Capture
@@ -9603,6 +9580,9 @@ impl App {
         self.decode_pin(png, move |app, bitmap| {
             if let Err(e) = app.open_editor_while(bitmap, None, Some(area), source, &|| true) {
                 warn!("pin: cannot open the editor: {e}");
+            } else if let Some(editor) = app.editors.last() {
+                editor.track_capture(id);
+                app.retire_offer(id);
             }
         });
     }
@@ -9834,6 +9814,12 @@ impl App {
             }
         };
         self.pins.set_opened_picture(id, editor.opened_picture);
+        if let Some(capture) = window.capture_id()
+            && (crate::editor_window::uses_original_pixels(&src.drawing)
+                || self.waiting.recovery.get(capture).is_some())
+        {
+            self.pins.track_capture(id, capture);
+        }
         info!(pin = id.0, "editor: pinned");
         // The editor stays: its own toast under its command row says it, as its Copy does.
         if self.settings.screenshots.copied_toast {
@@ -15216,7 +15202,7 @@ mod tests {
         let dir = scratch_dir("update-pin");
         let mut app = headless_app(&dir);
         let png = Arc::new(snip_output::encode_png(&filled(5, 3, [255; 4])));
-        app.edit_pin(png, Rect::default(), true);
+        app.edit_pin(PinId(1), png, Rect::default());
         app.fit_large_pin(
             PinEditor {
                 hwnd: 0,
@@ -16955,7 +16941,13 @@ mod tests {
         let path = dir.join("pin.jpg");
         let picture = filled(17, 19, [10, 200, 30, 255]);
         let png = Arc::new(snip_output::encode_png(&picture));
-        app.save_pin_to(png, path.clone(), ImageFormat::Jpg, Rect::default());
+        app.save_pin_to(
+            PinId(1),
+            png,
+            path.clone(),
+            ImageFormat::Jpg,
+            Rect::default(),
+        );
         assert!(app.has_unsaved_picture(), "the pin itself is already gone");
         assert!(finish_saves_for_session_end(Duration::from_secs(5)));
         assert_eq!(
@@ -16977,7 +16969,13 @@ mod tests {
             let png = Arc::new(snip_output::encode_png(&picture));
             let decoded = snip_output::encode::decode_png(&png).unwrap();
             let expected = snip_output::encode_for_file(&decoded, ImageFormat::Png);
-            app.save_pin_to(png, path.clone(), ImageFormat::Png, Rect::default());
+            app.save_pin_to(
+                PinId(1),
+                png,
+                path.clone(),
+                ImageFormat::Png,
+                Rect::default(),
+            );
             // The save worker finishes queued writes on drop, without a UI turn.
             drop(app.saver.take());
             assert_eq!(std::fs::read(&path).unwrap(), expected);
