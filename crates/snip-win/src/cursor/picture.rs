@@ -63,6 +63,28 @@ impl Drop for OwnedCursor {
 }
 
 impl CursorState {
+    /// Physical bounds of the current pointer bitmap, including the part on a
+    /// neighbouring monitor. Does not copy or draw the cursor.
+    pub fn image_bounds(self) -> Option<Rect> {
+        if !self.drawn() || self.flags & CURSOR_SUPPRESSED.0 != 0 {
+            return None;
+        }
+        let s = shape(self.handle)?;
+        if s.w == 0 || s.h == 0 || s.w.max(s.h) > EXTENT_MAX || s.hot_x >= s.w || s.hot_y >= s.h {
+            return None;
+        }
+        // GetIconInfo reports physical bitmap pixels, including the hotspot. Scaling
+        // either again for the monitor would move the tip on a mixed-DPI desktop.
+        let left = self.x.checked_sub(s.hot_x as i32)?;
+        let top = self.y.checked_sub(s.hot_y as i32)?;
+        Some(Rect {
+            left,
+            top,
+            right: left.checked_add(s.w as i32)?,
+            bottom: top.checked_add(s.h as i32)?,
+        })
+    }
+
     /// Copies the shape while it is still current. A hidden or suppressed pointer,
     /// or one whose owner already destroyed it, contributes nothing.
     pub fn copy_image(self) -> Option<CursorImage> {
@@ -82,43 +104,66 @@ impl CursorState {
         }
         .ok()?;
         let cursor = OwnedCursor(HCURSOR(copy.0));
-        let s = shape(copy.0 as isize)?;
-        if s.w == 0 || s.h == 0 || s.w.max(s.h) > EXTENT_MAX || s.hot_x >= s.w || s.hot_y >= s.h {
-            return None;
+        let bounds = Self {
+            handle: copy.0 as isize,
+            ..self
         }
-        // GetIconInfo reports physical bitmap pixels, including the hotspot. Scaling
-        // either again for the monitor would move the tip on a mixed-DPI desktop.
-        let left = self.x.checked_sub(s.hot_x as i32)?;
-        let top = self.y.checked_sub(s.hot_y as i32)?;
-        let bounds = Rect {
-            left,
-            top,
-            right: left.checked_add(s.w as i32)?,
-            bottom: top.checked_add(s.h as i32)?,
-        };
+        .image_bounds()?;
         Some(CursorImage { cursor, bounds })
     }
 
     /// Also tell the caller whether to look for an animation frame in Desktop
-    /// Duplication. CopyImage can flatten an animation, so compare up to three steps of
-    /// the original while it is still available. Keep the copy on any failure.
+    /// Duplication. CopyImage can flatten an animation. Compare the original's
+    /// frames on the same background, keeping the copy even if drawing fails.
     pub fn copy_for_capture(self) -> Option<(CursorImage, bool)> {
         let image = self.copy_image()?;
         let r = image.bounds;
         let cursor = HCURSOR(self.handle as *mut _);
-        let mut first = vec![0x71; r.width() as usize * r.height() as usize * 4];
-        // An animation can hold its opening frame for two steps. Reuse the
-        // memory DC and draw every step against the same background.
         let animated = Canvas::new(r).is_some_and(|mut dib| {
-            let mut next = first.clone();
-            dib.draw_step(cursor, r, &mut first, 0)
-                && (1..=2).any(|step| {
-                    next.fill(0x71);
-                    dib.draw_step(cursor, r, &mut next, step) && first != next
-                })
+            let mut first = vec![0x71; r.width() as usize * r.height() as usize * 4];
+            if !dib.draw_step(cursor, r, &mut first, 0) {
+                return false;
+            }
+            let mut next = vec![0; first.len()];
+            animation_changes(|step| {
+                next.fill(0x71);
+                dib.draw_step(cursor, r, &mut next, step)
+                    .then(|| first != next)
+            })
         });
         Some((image, animated))
     }
+}
+
+/// Only a different, successfully drawn frame proves animation. A cursor can
+/// pause for several steps at first, so always compare through step three.
+fn animation_changes(mut different: impl FnMut(u32) -> Option<bool>) -> bool {
+    if (1..=3).any(|step| different(step) == Some(true)) {
+        return true;
+    }
+
+    // DrawIconEx ignores the step for a static cursor. If a late step is
+    // rejected, look for a shorter animation. Check the first eight steps,
+    // then bisect for a different last frame. This bounds the work even on
+    // a broken handle. A change only at an unsampled step can still be missed.
+    let mut end = 255;
+    if let Some(changed) = different(end) {
+        return changed;
+    }
+    let mut next = 4;
+    while next < end {
+        let step = if next < 8 {
+            next
+        } else {
+            next + (end - next) / 2
+        };
+        match different(step) {
+            Some(true) => return true,
+            Some(false) => next = step + 1,
+            None => end = step,
+        }
+    }
+    false
 }
 
 impl CursorImage {
