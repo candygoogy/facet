@@ -476,11 +476,25 @@ mod tests {
 
         // The first remux holds the lock (as Stop's pass, or another clip window, would).
         let first = super::RemuxLock::take(&clip, super::LOCK_WAIT, &|| false).unwrap();
+        const CHECKS: usize = 15;
+        let (check, checked) = std::sync::mpsc::sync_channel(CHECKS);
         let second = {
             let clip = clip.clone();
-            std::thread::spawn(move || super::remux_to_plain(&clip, Duration::from_secs(30)))
+            std::thread::spawn(move || {
+                super::remux_unless(&clip, Duration::from_secs(30), &|| {
+                    let _ = check.try_send(());
+                    false
+                })
+            })
         };
-        std::thread::sleep(Duration::from_millis(300));
+        // A sleeping thread may not have tried the lock yet. Observe 15
+        // actual waits (300 ms at CANCEL_CHECK) with the file untouched.
+        // The in-place pass on its own checks for cancellation only twice.
+        for _ in 0..CHECKS {
+            checked
+                .recv_timeout(super::LOCK_WAIT)
+                .expect("the second remux did not wait");
+        }
         assert!(!second.is_finished(), "the second remux did not wait");
         assert_eq!(std::fs::read(&clip).unwrap(), fragmented);
         crate::finish::finish_in_place(&clip, &|_| true, &|| false).unwrap();
