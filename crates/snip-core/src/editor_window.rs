@@ -7405,10 +7405,12 @@ impl State {
         if !self.acrylic {
             return;
         }
-        let Some(area) = self.scene_area() else {
-            return;
-        };
-        self.flyout_scene = self.flyout_sample(area);
+        let area = self.scene_area().or_else(|| {
+            // A reset can arrive between closing a flyout and its last frame.
+            let (closing, _) = self.flyout_motion.ghost(self.frame_now())?;
+            self.sample_area(closing.rect)
+        });
+        self.flyout_scene = area.and_then(|r| self.flyout_sample(r));
     }
 
     fn flyout_sample(&self, area: Rect) -> Option<FlyoutScene> {
@@ -8417,6 +8419,44 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reset_keeps_glass_until_the_flyout_finishes_closing() {
+        for expired in [false, true] {
+            let e = animated_editor_with_text(true);
+            let start = Instant::now();
+            e.state.borrow_mut().frame_clock = Some(start);
+            click(&e, ControlId::Pen);
+            click(&e, ControlId::Pen);
+            e.state.borrow_mut().paint_now().unwrap();
+            let leaving = start + Duration::from_secs(1);
+            e.state.borrow_mut().frame_clock = Some(leaving);
+            press_key(&e, VK_ESCAPE.0);
+            let mut s = e.state.borrow_mut();
+            s.paint_now().unwrap();
+            assert!(s.markup.flyout.is_none());
+            assert!(s.flyout_motion.ghost(leaving).is_some());
+            let picture = s.flyout_scene.as_ref().unwrap().target.read_back().unwrap();
+            if expired {
+                s.frame_clock = Some(leaving + snip_render::CLOSE);
+            }
+            s.renderer.simulate_device_lost();
+            assert!(s.recover());
+            if expired {
+                assert!(s.flyout_scene.is_none());
+            } else {
+                let restored = s
+                    .flyout_scene
+                    .as_ref()
+                    .expect("restore exiting flyout")
+                    .target
+                    .read_back()
+                    .unwrap();
+                assert!(restored == picture);
+            }
+            s.paint_now().unwrap();
+        }
     }
 
     #[test]
