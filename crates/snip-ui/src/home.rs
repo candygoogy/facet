@@ -469,8 +469,8 @@ pub struct Home {
     menu_pause: Cell<Option<Option<bool>>>,
     /// First run is done, as Core last said; `None` until it answers.
     setup_done: Option<bool>,
-    /// Core's state is being asked (starting Core if need be): a second ask waits for it.
-    asking: bool,
+    /// Only the latest status read or shortcut change can update the bar.
+    waiting: Option<HomeRequest>,
     /// The bar another one replaced, fading out under it.
     bar_leaving: Option<Bar>,
     /// The bar shown last, drawn while it slides away once no bar is due.
@@ -520,6 +520,12 @@ pub struct Home {
     _activation: Subscription,
     _ctrl_n: Subscription,
     _updates: Subscription,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HomeRequest {
+    Status(u64),
+    Pause(u64),
 }
 
 impl Home {
@@ -606,7 +612,7 @@ impl Home {
             paused: None,
             menu_pause: Cell::new(None),
             setup_done: None,
-            asking: false,
+            waiting: None,
             bar_leaving: None,
             bar_last: None,
             bar_turns: 0,
@@ -887,21 +893,29 @@ impl Home {
     /// Asks Core's state off the UI thread, starting Core if it does not answer; one ask at
     /// a time (the opening's and the first activation's are one).
     fn ask_status(&mut self, cx: &mut Context<Self>) {
-        if self.asking {
+        let pauses = Pauses::current(cx);
+        let request = HomeRequest::Status(pauses.generation);
+        if self.waiting == Some(request) {
             return;
         }
-        self.asking = true;
+        self.waiting = Some(request);
         let link = Arc::clone(&self.core);
         cx.spawn(async move |home, cx| {
             let status = cx
                 .background_executor()
-                .spawn(async move { reach(&*link) })
+                .spawn(async move {
+                    pauses.wait().await;
+                    reach(&*link)
+                })
                 .await;
             let _ = home.update(cx, |home, cx| {
-                home.asking = false;
+                if home.waiting != Some(request) {
+                    return;
+                }
+                home.waiting = None;
                 home.show_status(status, cx);
                 // Try again comes back even when nothing else changed: the one thing drawn
-                // from `asking`, on the "not running" bar wherever it shows (there, fading
+                // from `waiting`, on the "not running" bar wherever it shows (there, fading
                 // out, sliding away). Any other change has redrawn the window already
                 // (`show_status`); with no such bar a reply that changes nothing redraws
                 // nothing (one whole window's frame saved per activation).
@@ -1379,13 +1393,18 @@ impl Home {
     /// `Resume`, then shows the state Core reports.
     fn set_paused(&mut self, pause: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.show_paused(Some(pause), cx);
-        let core = Arc::clone(&self.core);
+        let (generation, command) =
+            Pauses::change(Arc::clone(&self.core), pause, |core| core.status(), cx);
+        let request = HomeRequest::Pause(generation);
+        self.waiting = Some(request);
         cx.spawn_in(window, async move |home, cx| {
-            let status = cx
-                .background_executor()
-                .spawn(async move { pause_shortcuts(&*core, pause) })
-                .await;
-            let _ = home.update(cx, |home, cx| home.show_status(status, cx));
+            let status = cx.background_executor().spawn(command).await;
+            let _ = home.update(cx, |home, cx| {
+                if home.waiting == Some(request) {
+                    home.waiting = None;
+                    home.show_status(status, cx);
+                }
+            });
         })
         .detach();
     }
@@ -2083,7 +2102,7 @@ impl Home {
             Bar::NotRunning => {
                 // Starts Core again; while it starts the words swap to "Starting…" and the
                 // button greys (the ask that runs as the window comes forward too).
-                let starting = self.asking;
+                let starting = matches!(self.waiting, Some(HomeRequest::Status(_)));
                 let retry = PushButton::new("try-again")
                     .label(TRY_AGAIN)
                     .kind(ButtonKind::Standard)
@@ -2718,23 +2737,72 @@ fn send_once_gone(
     .detach();
 }
 
-/// Pauses Core's shortcuts (`pause`) or resumes them, starting Core first if it does not
-/// answer, and returns Core's state after. Blocks: off the UI thread.
-pub(crate) fn pause_shortcuts(core: &dyn CoreLink, pause: bool) -> Option<Reply> {
-    if !core.start_if_needed() {
-        return None;
+/// Home and Settings share one Core and can replace one another while a
+/// command is still on its way. Take a place in line on the UI thread, then
+/// wait for earlier commands off it. Reads after a command wait for it too.
+#[derive(Clone, Default)]
+pub(crate) struct Pauses {
+    generation: u64,
+    sent: Option<async_channel::Receiver<()>>,
+}
+
+impl gpui::Global for Pauses {}
+
+impl Pauses {
+    pub(crate) fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().cloned().unwrap_or_default()
     }
-    let request = if pause {
-        Request::Pause
-    } else {
-        Request::Resume
-    };
-    match core.send(request) {
-        Ok(Reply::Refused { reason }) => warn!("pause refused: {reason}"),
-        Ok(_) => {}
-        Err(e) => warn!("pause not sent: {e:?}"),
+
+    pub(crate) fn pending(&self) -> bool {
+        self.sent.as_ref().is_some_and(|sent| !sent.is_closed())
     }
-    core.status()
+
+    pub(crate) async fn wait(self) {
+        if let Some(sent) = self.sent {
+            // Dropping the sole sender wakes all readers and the next
+            // command, including when Core could not be started.
+            let _ = sent.recv().await;
+        }
+    }
+
+    pub(crate) fn change<T>(
+        core: Arc<dyn CoreLink>,
+        pause: bool,
+        status: fn(&dyn CoreLink) -> Option<T>,
+        cx: &mut App,
+    ) -> (
+        u64,
+        impl Future<Output = Option<T>> + Send + 'static + use<T>,
+    )
+    where
+        T: Send + 'static,
+    {
+        let previous = Self::current(cx);
+        let (sent, wait) = async_channel::bounded(1);
+        let current = cx.default_global::<Self>();
+        current.generation += 1;
+        current.sent = Some(wait);
+        let command = async move {
+            previous.wait().await;
+            if !core.start_if_needed() {
+                return None;
+            }
+            let request = if pause {
+                Request::Pause
+            } else {
+                Request::Resume
+            };
+            match core.send(request) {
+                Ok(Reply::Refused { reason }) => warn!("pause refused: {reason}"),
+                Ok(_) => {}
+                Err(e) => warn!("pause not sent: {e:?}"),
+            }
+            // A slow status read must not hold up the next command.
+            drop(sent);
+            status(&*core)
+        };
+        (current.generation, command)
+    }
 }
 
 /// Core's state, starting Core first if it does not answer. Blocks: off the UI thread.
