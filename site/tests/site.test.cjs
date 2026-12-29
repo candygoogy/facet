@@ -3,13 +3,76 @@ const { createHash } = require('node:crypto');
 const { readFileSync, readdirSync, statSync } = require('node:fs');
 const { brotliDecompressSync } = require('node:zlib');
 const { join } = require('node:path');
-const { test: run } = require('node:test');
+const { after, describe, test: run } = require('node:test');
 const { pathToFileURL } = require('node:url');
 const { chromium, firefox, webkit } = require('playwright');
 
 const {render, releaseData, benchmarkData} = require('../build.cjs');
 // A frozen page never answers page.evaluate, so every test has a limit of its own.
 const test = (name, body) => run(name, {timeout:90000}, body);
+
+const browserFilter = process.env.FACET_TEST_BROWSER || '';
+const knownBrowsers = new Set(['chromium', 'firefox', 'webkit']);
+if (browserFilter && !knownBrowsers.has(browserFilter)) {
+  throw new Error('Invalid FACET_TEST_BROWSER "' + browserFilter + '": expected chromium, firefox, or webkit');
+}
+const wantBrowser = name => !browserFilter || browserFilter === name;
+const wantUnit = !browserFilter || browserFilter === 'chromium';
+
+// Reuse one browser process per engine suite with fresh isolated BrowserContexts.
+// Chromium uses the full headless channel so tests opening index.html never wedge
+// chrome-headless-shell on software WebGL.
+function createBrowserPool(engine, launchOptions = {}) {
+  let pending = null;
+  async function reset() {
+    const current = pending;
+    pending = null;
+    if (current) {
+      const browser = await current.catch(() => null);
+      if (browser) await browser.close().catch(() => {});
+    }
+  }
+  return {
+    async get() {
+      if (!pending) pending = engine.launch(launchOptions);
+      const browser = await pending;
+      if (!browser.isConnected()) {
+        pending = engine.launch(launchOptions);
+        return pending;
+      }
+      return browser;
+    },
+    reset,
+    closeAll: reset
+  };
+}
+
+async function openPage(t, pool, pageOptions = {}) {
+  const browser = await pool.get();
+  const context = await browser.newContext(pageOptions);
+  let closed = false;
+  const close = async () => {
+    if (closed) return;
+    closed = true;
+    let timer;
+    try {
+      await Promise.race([
+        context.close(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('context.close timed out')), 10000);
+          timer.unref();
+        })
+      ]);
+    } catch {
+      await pool.reset();
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+  t.after(close);
+  const page = await context.newPage();
+  return {page, close};
+}
 
 // Playwright's WebKit for Windows stops a looping video at its end. Play on, as Safari does.
 const keepLooping = page => page.addInitScript(() => {
@@ -35,107 +98,6 @@ function release(version) {
     assets: [{name:'facet-setup-' + version + '.exe', state:'uploaded', size:7864320}]
   };
 }
-
-test('changing the release updates the download without relabeling historical results', () => {
-  for (const version of ['0.1.9','1.10.100','23.45.67']) {
-    const pages = render(readme, release(version));
-    const home = pages['index.html'];
-    const url = 'https://github.com/candygoogy/facet/releases/download/v' + version + '/facet-setup-' + version + '.exe';
-    assert.equal(home.split(url).length - 1, 3);
-    assert.ok(home.includes('v' + version + ' · 7.50 MiB'));
-    assert.ok(home.includes('/releases/tag/v' + version + '"'));
-    assert.ok(home.includes('"softwareVersion": "' + version + '"'));
-    assert.ok(pages['how-we-tested.html'].includes('/tree/v' + comparison.tested + '"'));
-  }
-});
-
-test('drafts, missing assets and malformed benchmarks fail the build', () => {
-  const valid = release('1.0.0');
-  for (const change of [{draft:true},{prerelease:true},{assets:[]},{tag_name:'v1.0.1'},{tag_name:'nightly'}]) {
-    assert.throws(() => releaseData(readme, {...valid,...change}));
-  }
-  for (const change of [{size:0},{size:-1},{size:1.5},{state:'new'}]) {
-    const assets = [{...valid.assets[0], ...change}];
-    assert.throws(() => releaseData(readme, {...valid, assets}));
-  }
-  assert.throws(() => benchmarkData(readme.replace('→ capture screen visible', '→ unknown')));
-  assert.throws(() => benchmarkData(readme.replace('→ image on clipboard', '→ unknown')));
-  assert.throws(() => benchmarkData(readme.replace('4K, 240 Hz, idle PC', '4K, 144 Hz, idle PC')));
-});
-
-test('new measurements reach both pages and the chart scale still fits', () => {
-  for (const ms of [0.1,8,33.2,400,1170]) {
-    const updated = readme.replace(/(→ capture screen visible\*\* \(warm, [0-9]+ presses\) \| \*\*)[\d.]+ ms/, (_, prefix) => prefix + ms + ' ms');
-    const result = render(updated, release('1.2.3'));
-    assert.ok(result['index.html'].includes('<strong>' + ms + ' ms</strong> with Facet'));
-    assert.ok(result['how-we-tested.html'].includes('Warm</span></th><td>' + ms + ' ms</td>'));
-    const [opening] = JSON.parse(benchmarkData(updated).timings);
-    assert.equal(opening.values[0][0], ms);
-    assert.ok(opening.limit >= ms);
-  }
-});
-
-test('both pages are discoverable and their local links resolve', () => {
-  assert.ok(read('robots.txt').includes('Sitemap: ' + origin + 'sitemap.xml'));
-  const urls = Array.from(read('sitemap.xml').matchAll(/<loc>(.*?)<\/loc>/g), m => m[1]);
-  assert.deepEqual(urls, [...pages.values()]);
-  for (const [name, canonical] of pages) {
-    const html = read(name);
-    assert.ok(html.includes('rel="canonical" href="' + canonical + '"'));
-    const ids = Array.from(html.matchAll(/\bid="([^"]+)"/g), m => m[1]);
-    assert.equal(ids.length, new Set(ids).size);
-    // The inlined stylesheet has attribute selectors such as a[href="#get"]. They are not links.
-    for (const [, ref] of html.replace(/<style>[\s\S]*?<\/style>/, '').matchAll(/(?:src|href|poster)="([^"]+)"/g)) {
-      if (ref.startsWith('https://')) continue;
-      const [path, id] = ref.split('#');
-      if (path) assert.ok(statSync(join(root, path)).isFile(), path);
-      if (id) assert.ok(read(path || name).includes('id="' + id + '"'), ref);
-    }
-    const meta = JSON.parse(html.match(/<script type="application\/ld\+json">([^<]+)<\/script>/)[1]);
-    assert.equal(meta.url, canonical);
-    assert.equal(new URL(meta.image).origin, new URL(origin).origin);
-    assert.ok(statSync(join(root, new URL(meta.image).pathname)).size > 0);
-    for (const tag of ['og:image', 'twitter:image']) {
-      assert.ok(html.includes('="' + tag + '" content="' + meta.image + '"'));
-    }
-    if (name === 'index.html') {
-      assert.equal(meta['@type'], 'SoftwareApplication');
-      assert.ok(html.includes('href="' + meta.downloadUrl + '"'));
-      assert.ok(meta.downloadUrl.includes('/v' + meta.softwareVersion + '/'));
-    }
-  }
-});
-
-test('the first view stays light and every demo has both video formats', () => {
-  const size = path => statSync(join(root, path)).size;
-  const fingerprinted = Array.from(read('index.html').matchAll(/["(](assets\/[^")]+)/g), m => m[1]);
-  const initial = ['index.html', ...new Set(fingerprinted), 'media/shortcut.webp','media/zones.webp'];
-  assert.ok(initial.some(path => path.endsWith('.woff2')) && initial.filter(path => path.endsWith('.js')).length === 3);
-  assert.ok(initial.reduce((n, path) => n + size(path), 0) < 400 * 1024);
-  // motion.js loads the 3D by the names the build gave it.
-  const motion = read(fingerprinted.find(path => path.startsWith('assets/motion.')));
-  const [three, hardware] = Array.from(motion.matchAll(/script\('(assets\/(?:three|hardware)\.[0-9a-f]{10}\.js)'\)/g), m => m[1]);
-  // The mesh codec in motion.js keeps the 3D download near 1.4 MB. Repacking it
-  // in the old delta format would more than double it.
-  assert.ok(size(hardware) < 1.45 * 1024 * 1024);
-  // three.js is built without the shader chunks ShaderMaterial never uses.
-  assert.ok(size(three) < 450 * 1024);
-  const demos = Array.from(read('index.html').matchAll(/data-demo="(\w+)"/g), m => m[1]);
-  assert.equal(demos.length, 5);
-  for (const name of demos) {
-    for (const ext of ['mp4','webm']) {
-      const small = size('media/' + name + '-720.' + ext);
-      assert.ok(small > 50_000 && small < size('media/' + name + '.' + ext) / 2, name + '-720.' + ext);
-    }
-    // The H.264 level a decoder needs, from the avcC box. Older phones stop at 4.2.
-    const level = path => { const bytes = readFileSync(join(root, path)); return bytes[bytes.indexOf('avcC') + 7]; };
-    assert.ok(level('media/' + name + '-720.mp4') <= 32 && level('media/' + name + '.mp4') <= 42, name + ' level');
-    for (const ext of ['webp','mp4','webm']) {
-      const bytes = size('media/' + name + '.' + ext);
-      assert.ok(bytes > 0 && bytes < 2 * 1024 * 1024, name + '.' + ext);
-    }
-  }
-});
 
 // Characters mapped by a WOFF2 font: decompress the table data and read its cmap.
 function fontCharacters(file) {
@@ -182,66 +144,6 @@ function fontCharacters(file) {
   return chars;
 }
 
-test('the subset font covers every character the pages and scripts show', () => {
-  const font = fontCharacters(join(root, 'assets', readdirSync(join(root, 'assets')).find(name => name.endsWith('.woff2'))));
-  assert.ok(font.size > 95 && font.size < 240, 'font characters ' + font.size);
-  // A browser can translate the pages. Without these letters it mixes a second font into words.
-  assert.deepEqual([...'ÄÖÜäöüßÀÂÇÈÉÊËÎÏÔÙÛàâçèéêëîïôùûÿŒœÁÍÑÓÚáíñóú¿¡ÃÕãõÅÆØåæøªº'].filter(ch => !font.has(ch.codePointAt(0))), []);
-  const scripts = readdirSync(join(root, 'assets')).filter(name => name.endsWith('.js')).map(name => read('assets/' + name));
-  const pages = ['index.html', 'how-we-tested.html'].map(name => read(name)
-    .replace(/<(script|style|svg)\b[\s\S]*?<\/\1>/g, '').replace(/<[^>]+>/g, '')
-    .replace(/&#x([\da-f]+);/gi, (_, code) => String.fromCodePoint(parseInt(code, 16)))
-    .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(code))
-    .replace(/&(\w+);/g, (entity, name) => {
-      const known = {nbsp:'\u00a0', amp:'&', lt:'<', gt:'>', quot:'"', apos:"'", middot:'\u00b7', rarr:'\u2192', copy:'\u00a9'};
-      assert.ok(name in known, 'Add ' + entity + ' to this test');
-      return known[name];
-    }));
-  const missing = new Set([...[...pages, ...scripts].join('')].filter(ch => !/[ \r\n\t]/.test(ch) && !font.has(ch.codePointAt(0))));
-  // The font has ASCII, Latin-1 letters, punctuation and symbols. For other letters, subset the Manrope
-  // variable font again (pyftsubset --flavor=woff2 --layout-features='*') with them included.
-  assert.deepEqual([...missing], []);
-});
-
-test('the packed 3D model decodes to the same triangles', async () => {
-  const source = readFileSync(join(__dirname, '..', 'public', 'motion.js'), 'utf8').replaceAll('\r\n', '\n');
-  const decoder = source.slice(source.indexOf('  function decode64('), source.indexOf('  }\n', source.indexOf('    return parts;\n')) + 4);
-  const window = {DecompressionStream};
-  new Function('window', readFileSync(join(__dirname, '..', 'public', 'media', 'hardware.js'), 'utf8'))(window);
-  const digest = createHash('sha256');
-  class Store { constructor(array) { this.array = array; } }
-  const T = {BufferAttribute:Store, InterleavedBuffer:Store, InterleavedBufferAttribute:Store,
-    BufferGeometry:class { setAttribute(name, {array}) { if (ArrayBuffer.isView(array)) digest.update(array); else digest.update(array.array); }
-      setIndex({array}) { digest.update(array); } }};
-  const parts = await new Function('window', decoder + '\n  return unpack;')(window)(window.facetHardware, T);
-  assert.equal(Object.keys(parts).length, 11);
-  // All 250,337 triangles of this model were compared with the uncompressed original on 2026-12-22.
-  assert.equal(digest.digest('hex'), '367e2aaedb167555cd1624579cdf9612bf7f78be11a14d8a28463277889fdaa1');
-});
-
-test('the packed terrain decodes to the same heights', async () => {
-  const source = readFileSync(join(__dirname, '..', 'public', 'motion.js'), 'utf8').replaceAll('\r\n', '\n');
-  const part = (from, to) => source.slice(source.indexOf(from), source.indexOf(to));
-  const window = {DecompressionStream};
-  new Function('window', readFileSync(join(__dirname, '..', 'public', 'media', 'hardware.js'), 'utf8'))(window);
-  let positions;
-  class Stub { add() {} }
-  const T = {Scene:Stub, PerspectiveCamera:Stub, ShaderMaterial:Stub, WebGLRenderTarget:Stub, Mesh:Stub,
-    PlaneGeometry:class {
-      constructor(width, height, columns, rows) {
-        positions = new Float32Array(3 * (columns + 1) * (rows + 1));
-        this.attributes = {position:{array:positions}};
-      }
-      deleteAttribute() {}
-    }};
-  await new Function('window', 'T', part('  function decode64(', '  // Building the scene takes') + part('  function makeTerrain(', '  async function createScene(')
-    + '\n  return inflate(window.facetRelief).then(data => makeTerrain(T, null, null, data));')(window, T);
-  assert.equal(positions.length, 3 * 321 * 321);
-  // The digest is of the heights the uncompressed-delta decoder before 2026-12-22 gave for the same terrain.
-  const heights = positions.filter((_, i) => i % 3 === 2);
-  assert.equal(createHash('sha256').update(heights).digest('hex'), '3a2d7ebc0bd195bee41810e006f5b5337399bef7d6c1497a5e8de5e9d62e7d5c');
-});
-
 async function steadyExample(page, selector, interact) {
   await page.evaluate(async selector => {
     const section = document.querySelector(selector);
@@ -283,276 +185,11 @@ async function inspectExample(page, selector, check) {
   await check();
 }
 
-test('intro steps stay put and clear of the next link when jumping by keyboard', async t => {
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
-  const page = await browser.newPage();
-  await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
-  for (const [width,height] of [[320,568],[390,844],[1440,900]]) {
-    await page.setViewportSize({width,height});
-    await page.goto(file('index.html'));
-    await page.evaluate(() => document.fonts.ready);
-    const links = page.locator('.steps a');
-    await links.first().waitFor();
-    const positions = () => links.evaluateAll(links => {
-      const next = document.querySelector('.next').getBoundingClientRect();
-      const current = links.find(link => link.hasAttribute('aria-current'));
-      const name = getComputedStyle(current,'::before');
-      const targets = links.map((link,i) => {
-        const {x,y,width,height} = link.getBoundingClientRect();
-        if (x < next.right || x + width > innerWidth || width < 24 || height < 44) throw Error('step target');
-        if (link.ariaLabel !== (i+1) + '. ' + link.dataset.name) throw Error('step name');
-        return [x,y,width,height];
-      });
-      return {targets,name:[name.left,name.top,name.width,name.height]};
-    });
-    const start = await positions();
-    assert.equal(start.targets.length,6);
-    // The first number has its line before anything moves.
-    const first = await page.evaluate(() => {
-      const {width,height} = document.querySelector('.step-line path').getBBox();
-      return [width + 2,height + 2,document.querySelector('.steps span').offsetWidth];
-    });
-    assert.ok(first.every(size => Math.abs(size - first[2]) < 1),'first line ' + first);
-    await links.first().focus();
-    await page.keyboard.press('Tab');
-    await page.waitForFunction(() => {
-      const link = document.querySelector('.steps a:focus-visible');
-      return link?.hash === '#capture' && getComputedStyle(link,'::after').opacity === '1';
-    });
-    for (const hash of ['#copied','#desk','#top']) {
-      const link = page.locator('.steps [href="' + hash + '"]');
-      await link.press('Enter');
-      await page.waitForFunction(hash => {
-        const current = document.querySelectorAll('.steps [aria-current=step]');
-        return current.length === 1 && current[0].hash === hash &&
-          Math.abs(document.querySelector(hash).getBoundingClientRect().top) < 1;
-      },hash);
-      assert.deepEqual(await positions(),start);
-    }
-    // The line leaves the old number, forwards and back, and closes round the new one.
-    for (const hash of ['#capture','#press','#capture','#copied']) {
-      const {from,ends} = await page.evaluate(async hash => {
-        const area = document.querySelector('.steps'), line = area.querySelector('.step-line path');
-        const settle = () => area.getAnimations({subtree:true}).forEach(a => a.finish());
-        const middle = link => {
-          const {left,bottom,width} = link.firstElementChild.getBoundingClientRect(), {left:x,top:y} = area.getBoundingClientRect();
-          return [left - x + width/2,bottom - y - 1];
-        };
-        const at = length => { const {x,y} = line.getPointAtLength(length); return [x,y]; };
-        const apart = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1]);
-        settle();
-        const old = middle(area.querySelector('[aria-current]'));
-        scrollTo({top:document.querySelector(hash).getBoundingClientRect().top + scrollY,behavior:'instant'});
-        const link = area.querySelector('[href="' + hash + '"]');
-        while (!link.hasAttribute('aria-current')) await new Promise(requestAnimationFrame);
-        const from = apart(at(0),old);
-        settle();
-        const start = -parseFloat(getComputedStyle(line).strokeDashoffset), front = start + parseFloat(line.style.strokeDasharray);
-        // Lengths past the end of the path also give its last point, so check that the line fits.
-        return {from,ends:[...[start,front].map(length => apart(at(length),middle(link))),front - line.getTotalLength()]};
-      },hash);
-      // A long jump passes other numbers, so its line may already be a little on its way.
-      assert.ok(from < 20 && ends.every(off => off < .1),hash + ': ' + [from,...ends]);
-      assert.deepEqual(await positions(),start);
-    }
-  }
-});
+function registerSharedEngineTests(engine, pool) {
+  const fullChromium = engine === chromium ? {channel:'chromium'} : {};
 
-test('phone links share one row and keep their positions through the last step', async t => {
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
-  const page = await browser.newPage({viewport:{width:320,height:568},isMobile:true,hasTouch:true});
-  await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
-  await page.goto(file('index.html'));
-  await page.evaluate(() => document.fonts.ready);
-  const next = page.locator('.next');
-  const links = page.locator('.steps a');
-  const row = () => links.evaluateAll(links => {
-    const box = document.querySelector('.next').getBoundingClientRect();
-    const rail = document.querySelector('.rail').getBoundingClientRect();
-    const art = document.querySelector('.visual').getBoundingClientRect();
-    if (rail.bottom > innerHeight || rail.top < art.bottom) throw Error('step row overlaps artwork or screen edge');
-    return links.map(link => {
-      const {x,y,width,height} = link.getBoundingClientRect();
-      if (y !== box.y || height !== box.height || width < 32) throw Error('misaligned or narrow step');
-      if (getComputedStyle(link,'::before').content !== 'none') throw Error('extra step caption');
-      return x;
-    });
-  });
-  await links.first().waitFor();
-  await page.setViewportSize({width:568,height:320});
-  await row();
-  await page.setViewportSize({width:320,height:568});
-  const start = await row();
-  assert.equal(await next.innerText(),'Next');
-  assert.equal(await next.getAttribute('aria-description'),'Shortcut');
-  await links.nth(4).tap();
-  await page.waitForSelector('.steps [href="#select"][aria-current]');
-  assert.equal(await next.getAttribute('aria-description'),'Clipboard');
-  assert.deepEqual(await row(),start);
-  await next.tap();
-  await page.waitForSelector('.steps [href="#copied"][aria-current]');
-  assert.equal(await next.innerText(),'Features');
-  assert.equal(await next.getAttribute('aria-description'),null);
-  assert.deepEqual(await row(),start);
-  await next.tap();
-  await page.waitForURL(/#features$/);
-});
-
-test('both return links on How we tested have the same space after their sections', async t => {
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
-  const page = await browser.newPage();
-  await page.goto(file('how-we-tested.html'));
-  for (const width of [390,1440]) {
-    await page.setViewportSize({width,height:844});
-    const gaps = await page.locator('.method .source').evaluateAll(links => links.slice(1).map(link =>
-      link.getBoundingClientRect().top - link.previousElementSibling.getBoundingClientRect().bottom));
-    assert.equal(gaps.length,2);
-    assert.ok(gaps[0] >= 32 && Math.abs(gaps[1] - gaps[0]) < 1, 'return link gaps ' + gaps);
-  }
-});
-
-test('the step line turns back from where it is', async t => {
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
-  const page = await browser.newPage({viewport:{width:1200,height:760}});
-  await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
-  await page.goto(file('index.html'));
-  await page.waitForSelector('.steps [aria-current]');
-  const jumps = await page.evaluate(async () => {
-    const line = document.querySelector('.step-line path');
-    const shown = () => {
-      const from = -parseFloat(getComputedStyle(line).strokeDashoffset), length = parseFloat(line.style.strokeDasharray);
-      return Array.from({length:101},(_,i) => line.getPointAtLength(from + length*i/100));
-    };
-    const apart = (a,b) => Math.max(...a.map(p => Math.min(...b.map(q => Math.hypot(p.x-q.x,p.y-q.y)))));
-    const go = async (hash,time) => {
-      scrollTo({top:document.querySelector(hash).getBoundingClientRect().top + scrollY,behavior:'instant'});
-      while (!document.querySelector('.steps [href="' + hash + '"][aria-current]')) await new Promise(requestAnimationFrame);
-      const [move] = line.getAnimations();
-      move.playbackRate = 0;
-      const start = shown();
-      move.currentTime = time;
-      return start;
-    };
-    const jumps = [];
-    // From unwinding, from the run along the bottom and from halfway round the new number.
-    for (const time of [150,450,750]) {
-      await go('#press',time);
-      // One step at a time, so nothing moves on the way past other numbers.
-      for (const hash of ['#capture','#top','#capture']) {
-        const before = shown(), after = await go(hash,time);
-        jumps.push(Math.max(apart(before,after),apart(after,before)));
-      }
-      await go('#top',0);
-      line.getAnimations()[0].cancel();
-    }
-    return jumps;
-  });
-  assert.ok(jumps.every(jump => jump < 2),'jumps ' + jumps);
-});
-
-test('a jump to a step arrives when the layout changes on the way', async t => {
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
-  const page = await browser.newPage({viewport:{width:1440,height:900}});
-  await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
-  await page.goto(file('index.html'));
-  await page.locator('.steps [href="#copied"]').press('Enter');
-  await page.waitForFunction(() => scrollY > 50);
-  assert.ok(await page.evaluate(() => {
-    const story = document.querySelector('.story');
-    story.style.height = story.offsetHeight + 40 + 'px';
-    return document.querySelector('#copied').getBoundingClientRect().top;
-  }) > 1000,'still on the way');
-  await page.waitForFunction(() => Math.abs(document.querySelector('#copied').getBoundingClientRect().top) < 1,null,{timeout:5000});
-  // Arrived, the reader's own place counts again.
-  await page.waitForTimeout(300);
-  await page.evaluate(() => scrollBy({top:-900,behavior:'instant'}));
-  await page.waitForTimeout(100);
-  await page.evaluate(() => { document.querySelector('.story').style.height = ''; });
-  await page.waitForTimeout(300);
-  assert.ok(await page.evaluate(() => document.querySelector('#copied').getBoundingClientRect().top) > 600);
-});
-
-test('the intro keeps its step when the layout changes', async t => {
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
-  const page = await browser.newPage({viewport:{width:1440,height:900}});
-  await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
-  await page.goto(file('index.html'));
-  const at = hash => page.waitForFunction(hash => document.querySelector('.steps [aria-current]').hash === hash &&
-    Math.abs(document.querySelector(hash).getBoundingClientRect().top) <= 1, hash, {timeout:5000});
-  await page.evaluate(() => document.querySelector('#select').scrollIntoView({behavior:'instant'}));
-  await at('#select');
-  for (const [width,height] of [[880,900],[720,450],[390,844],[844,390],[1440,900]]) {
-    await page.setViewportSize({width,height});
-    await at('#select');
-  }
-  await page.emulateMedia({reducedMotion:'reduce'});
-  await page.waitForFunction(() => Math.abs(document.querySelector('.story').getBoundingClientRect().top) <= 1);
-});
-
-test('full-width sections alternate and the slip lines up with the speed comparison', async t => {
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
-  const page = await browser.newPage({reducedMotion:'reduce'});
-  await page.goto(file('index.html'));
-  await page.evaluate(() => document.fonts.ready);
-  for (const width of [320,390,1024,1440,2560,3840]) {
-    await page.setViewportSize({width,height:900});
-    const result = await page.evaluate(() => {
-      const box = sel => document.querySelector(sel).getBoundingClientRect();
-      const sample = box('#text .sample');
-      const space = box('#speed .intro').top - Math.max(box('#text .about').bottom,sample.bottom);
-      const sections = ['.story','#features','#text','#speed','#faq','#get','footer'];
-      const style = sel => getComputedStyle(document.querySelector(sel));
-      const inset = parseFloat(style('#speed').paddingTop);
-      const offsets = [sample.x - box('#speed .benchmark').x, space - 2*inset];
-      const colours = sections.map(sel => style(sel).backgroundColor);
-      return {offsets, colours, widths:sections.map(sel => box(sel).width)};
-    });
-    assert.ok(result.offsets.every(n => Math.abs(n) < 1), width + ' px, offsets ' + result.offsets);
-    assert.ok(result.widths.every(n => n === width));
-    const [pageColour,paper] = result.colours;
-    assert.notEqual(pageColour,paper);
-    assert.deepEqual(result.colours,[pageColour,paper,pageColour,paper,pageColour,paper,pageColour]);
-  }
-
-  // On a tall screen the last section cannot reach the top of the viewport.
-  await page.setViewportSize({width:2560,height:1440});
-  await page.locator('header .compact').click();
-  await page.waitForFunction(() => scrollY + innerHeight >= document.documentElement.scrollHeight - 1);
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  assert.equal(await page.locator('nav [aria-current=location]').getAttribute('href'),'#get');
-});
-
-test('contrast themes keep the speed bars and idle checkbox visible', async t => {
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
-  const page = await browser.newPage({forcedColors:'active',reducedMotion:'reduce'});
-  await page.goto(file('index.html'));
-  const painted = await page.evaluate(() => {
-    const css = sel => getComputedStyle(document.querySelector(sel));
-    return css('.track i').backgroundColor !== css('.track').backgroundColor &&
-      css('.settings input').appearance !== 'none' && css('.axis').backgroundImage !== 'none';
-  });
-  assert.ok(painted);
-  // Chromium paints ordinary backgrounds in the page colour.
-  await page.setViewportSize({width:390,height:844});
-  const signs = await page.evaluate(() => [['#menu span','::before'],['summary','::before'],['summary','::after']].map(([sel,part]) =>
-    getComputedStyle(document.querySelector(sel),part).backgroundColor !== getComputedStyle(document.body).backgroundColor));
-  assert.deepEqual(signs,[true,true,true]);
-  assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).scrollbarColor),'auto');
-});
-
-for (const engine of [chromium, firefox, webkit]) {
   test(engine.name() + ' keeps the theme button live through a fade and respects reduced motion', async t => {
-    const browser = await engine.launch();
-    t.after(() => browser.close());
-    const page = await browser.newPage({colorScheme:'light',viewport:{width:320,height:568}});
+    const {page} = await openPage(t, pool, {colorScheme:'light',viewport:{width:320,height:568}});
     await page.goto(file('how-we-tested.html'));
     await page.evaluate(() => document.fonts.ready);
     const button = page.locator('#theme');
@@ -593,368 +230,157 @@ for (const engine of [chromium, firefox, webkit]) {
       document.documentElement.getAnimations().length,document.querySelector('.modes').getAnimations({subtree:true}).length]),
       ['light',0,0]);
   });
-}
 
-test('the navigation underline follows the label and fades at Download', async t => {
-  const browser = await chromium.launch({channel:'chromium'});
-  t.after(() => browser.close());
-  const page = await browser.newPage();
-  await page.goto(file('index.html'));
-  await page.evaluate(() => document.fonts.ready);
-  const aligned = hash => page.waitForFunction(hash => {
-    const nav = document.querySelector('nav'), link = nav.querySelector('[aria-current]');
-    if (link?.hash !== hash) return false;
-    const line = getComputedStyle(nav,'::after');
-    const left = nav.getBoundingClientRect().left + parseFloat(line.left) + parseFloat(line.translate);
-    const box = link.getBoundingClientRect(), pad = parseFloat(getComputedStyle(link).paddingLeft);
-    return line.opacity === '1' && Math.abs(left - box.left - pad) < 1 &&
-      Math.abs(parseFloat(line.width) - box.width + 2*pad) < 1;
-  },hash);
-  await aligned('#capture');
-  // Resize while at rest. Resizing during a native smooth scroll can interrupt it.
-  await page.setViewportSize({width:768,height:1024});
-  await page.locator('#menu').waitFor({state:'visible'});
-  await page.setViewportSize({width:1920,height:1080});
-  await aligned('#capture');
-  await page.locator('nav a[href="#speed"]').click();
-  await aligned('#speed');
-  await page.locator('header .compact').click();
-  await page.waitForFunction(() => getComputedStyle(document.querySelector('nav'),'::after').opacity === '0');
-});
-
-test('a toolbar resize neither clears the drawing nor skips the camera movement', async t => {
-  const browser = await chromium.launch({channel:'chromium'});
-  t.after(() => browser.close());
-  const page = await browser.newPage({viewport:{width:402,height:680},isMobile:true,hasTouch:true});
-  await page.goto(file('index.html'));
-  await page.evaluate(() => document.fonts.ready);
-  if (await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2')))
-    await page.waitForSelector('.visual.ready');
-  const first = await page.evaluate(async () => {
-    const canvas = document.querySelector('.visual canvas');
-    let writes = 0;
-    const observer = new MutationObserver(records => { writes += records.length; });
-    observer.observe(canvas,{attributes:true,attributeFilter:['width','height']});
-    document.getElementById('copied').scrollIntoView({behavior:'instant'});
-    dispatchEvent(new Event('resize'));
-    await new Promise(requestAnimationFrame);
-    await new Promise(requestAnimationFrame);
-    observer.disconnect();
-    return {writes,step:document.querySelector('[aria-current=step]').hash};
-  });
-  assert.equal(first.writes,0,'resizing a canvas clears the picture even at the same size');
-  assert.notEqual(first.step,'#copied');
-  await page.waitForSelector('.visual.copied');
-});
-
-for (const engine of [chromium,webkit]) {
-  test(engine.name() + ' keeps the step controls at the visible bottom as phone toolbars hide', async t => {
-    const browser = await engine.launch(engine === chromium ? {channel:'chromium'} : {});
-    t.after(() => browser.close());
-    const page = await browser.newPage({viewport:{width:384,height:672},isMobile:true,hasTouch:true});
-    await page.goto(file('index.html'));
-    await page.evaluate(() => document.fonts.ready);
-    await page.waitForFunction(() => document.querySelector('#copied').offsetTop > 0);
-    // A replaced style block loads its font again. Until then the page uses the
-    // fallback font, which can make the text a pixel shorter.
-    const fonts = () => page.evaluate(async () => {
-      document.body.getBoundingClientRect();
-      await document.fonts.ready;
-    });
-    // Headless browsers have no toolbar. Hold the small and large heights fixed
-    // while the actual viewport (and therefore dvh) grows and shrinks.
-    await page.evaluate(() => {
-      const style = document.querySelector('style');
-      style.textContent = style.textContent.replace(/([\d.]+)([sl])vh/g,
-        (_,n,unit) => n * (unit === 's' ? 672 : 782) / 100 + 'px');
-    });
-    await fonts();
-    const measure = () => page.evaluate(() => {
-      const box = selector => document.querySelector(selector).getBoundingClientRect();
-      return {
-        bottom:innerHeight - box('.rail').bottom,
-        next:innerHeight - box('.next').bottom,
-        steps:innerHeight - box('.steps').bottom,
-        scene:[box('.visual').top,box('.visual').height],
-        stops:[...document.querySelectorAll('.mark')].map(mark => mark.offsetTop),
-        features:document.querySelector('#features').offsetTop
-      };
-    });
-    for (const id of ['top','copied']) {
-      await page.evaluate(id => document.getElementById(id).scrollIntoView({behavior:'instant'}),id);
-      await page.waitForFunction(id => document.querySelector('[aria-current=step]').hash === '#' + id,id);
-      const original = await measure();
-      assert.ok(original.bottom >= 0 && original.bottom < 20);
-      for (const height of [727,782,727,672]) {
-        await page.setViewportSize({width:384,height});
-        assert.deepEqual(await measure(),original);
-        await page.evaluate(() => new Promise(requestAnimationFrame));
-        assert.deepEqual(await measure(),original);
-      }
-    }
-    const leave = offset => page.evaluate(async offset => {
-      const last = document.getElementById('copied').getBoundingClientRect().top + scrollY;
-      scrollTo({top:last + offset,behavior:'instant'});
-      await new Promise(requestAnimationFrame);
-      await new Promise(requestAnimationFrame);
-    },offset);
-    // Focus keeps the row visible across the fade boundary, with no jump.
-    await page.setViewportSize({width:384,height:727});
-    await page.locator('.steps a').last().focus();
-    await leave(594);
-    const before = await measure();
-    await leave(595);
-    assert.equal((await measure()).steps,before.steps + 1);
-    await leave(0);
-    await page.evaluate(() => document.activeElement.blur());
-    // A browser can hold dvh until the toolbar finishes moving. The links must
-    // track the real midpoint and follow the stage as soon as it scrolls away.
-    const pinned = await measure();
-    await page.evaluate(() => {
-      const style = document.querySelector('style');
-      style.textContent = style.textContent.replaceAll('100dvh','672px');
-    });
-    await fonts();
-    for (const height of [727,782,727]) {
-      await page.setViewportSize({width:384,height});
-      assert.deepEqual(await measure(),pinned);
-    }
-    for (const offset of [25,100,25,0]) {
-      await leave(offset);
-      const now = await measure();
-      assert.ok(Math.abs(now.next - pinned.next - offset) < 1);
-      assert.equal(now.steps,now.next);
-    }
-  });
-
-  test(engine.name() + ' reveals focused controls and updates the sticky offset on short screens', async t => {
-    const browser = await engine.launch();
-    t.after(() => browser.close());
-    const page = await browser.newPage({viewport:{width:844,height:260},isMobile:true,hasTouch:true});
-    await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
-    await page.goto(file('index.html'));
-    await page.evaluate(() => document.fonts.ready);
-    // Both sizes use the 320px minimum. Only the sticky top changes.
-    const last = await page.locator('#copied').evaluate(el => el.offsetTop);
-    for (const height of [260,320,260]) {
-      await page.setViewportSize({width:844,height});
-      const bounds = await page.evaluate(async () => {
-        await new Promise(requestAnimationFrame);
-        await new Promise(requestAnimationFrame);
-        return [scrollY,document.querySelector('.next').getBoundingClientRect().bottom,
-          document.getElementById('copied').offsetTop];
+  if (engine === chromium || engine === webkit) {
+    test(engine.name() + ' keeps the step controls at the visible bottom as phone toolbars hide', async t => {
+      const {page} = await openPage(t, pool, {viewport:{width:384,height:672},isMobile:true,hasTouch:true});
+      await page.goto(file('index.html'));
+      await page.evaluate(() => document.fonts.ready);
+      await page.waitForFunction(() => document.querySelector('#copied').offsetTop > 0);
+      // A replaced style block loads its font again. Until then the page uses the
+      // fallback font, which can make the text a pixel shorter.
+      const fonts = () => page.evaluate(async () => {
+        document.body.getBoundingClientRect();
+        await document.fonts.ready;
       });
-      assert.deepEqual(bounds,[0,320,last - (height - 260)]);
-    }
-    // Focusing the link may scroll the page. Do this after checking the initial positions.
-    await page.setViewportSize({width:375,height:410});
-    await page.locator('.next').focus();
-    await page.waitForFunction(() => {
-      const next = document.querySelector('.next'), box = next.getBoundingClientRect();
-      return next === document.activeElement && box.top >= document.querySelector('header').getBoundingClientRect().bottom
-        && box.bottom <= innerHeight;
-    },null,{timeout:3000});
-  });
-
-  test(engine.name() + ' keeps the intro controls in view on wide landscape phones', async t => {
-    const browser = await engine.launch();
-    t.after(() => browser.close());
-    const page = await browser.newPage({viewport:{width:932,height:390},isMobile:true,hasTouch:true});
-    await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
-    await page.goto(file('index.html'));
-    await page.evaluate(() => document.fonts.ready);
-    const bounds = await page.evaluate(() => {
-      const box = selector => document.querySelector(selector).getBoundingClientRect();
-      return [box('.bar').bottom,box('h1').top,box('.stage .links').bottom,box('.next').top,box('.next').bottom];
+      // Headless browsers have no toolbar. Hold the small and large heights fixed
+      // while the actual viewport (and therefore dvh) grows and shrinks.
+      await page.evaluate(() => {
+        const style = document.querySelector('style');
+        style.textContent = style.textContent.replace(/([\d.]+)([sl])vh/g,
+          (_,n,unit) => n * (unit === 's' ? 672 : 782) / 100 + 'px');
+      });
+      await fonts();
+      const measure = () => page.evaluate(() => {
+        const box = selector => document.querySelector(selector).getBoundingClientRect();
+        return {
+          bottom:innerHeight - box('.rail').bottom,
+          next:innerHeight - box('.next').bottom,
+          steps:innerHeight - box('.steps').bottom,
+          scene:[box('.visual').top,box('.visual').height],
+          stops:[...document.querySelectorAll('.mark')].map(mark => mark.offsetTop),
+          features:document.querySelector('#features').offsetTop
+        };
+      });
+      for (const id of ['top','copied']) {
+        await page.evaluate(id => document.getElementById(id).scrollIntoView({behavior:'instant'}),id);
+        await page.waitForFunction(id => document.querySelector('[aria-current=step]').hash === '#' + id,id);
+        const original = await measure();
+        assert.ok(original.bottom >= 0 && original.bottom < 20);
+        for (const height of [727,782,727,672]) {
+          await page.setViewportSize({width:384,height});
+          assert.deepEqual(await measure(),original);
+          await page.evaluate(() => new Promise(requestAnimationFrame));
+          assert.deepEqual(await measure(),original);
+        }
+      }
+      const leave = offset => page.evaluate(async offset => {
+        const last = document.getElementById('copied').getBoundingClientRect().top + scrollY;
+        scrollTo({top:last + offset,behavior:'instant'});
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+      },offset);
+      // Focus keeps the row visible across the fade boundary, with no jump.
+      await page.setViewportSize({width:384,height:727});
+      await page.locator('.steps a').last().focus();
+      await leave(594);
+      const before = await measure();
+      await leave(595);
+      assert.equal((await measure()).steps,before.steps + 1);
+      await leave(0);
+      await page.evaluate(() => document.activeElement.blur());
+      // A browser can hold dvh until the toolbar finishes moving. The links must
+      // track the real midpoint and follow the stage as soon as it scrolls away.
+      const pinned = await measure();
+      await page.evaluate(() => {
+        const style = document.querySelector('style');
+        style.textContent = style.textContent.replaceAll('100dvh','672px');
+      });
+      await fonts();
+      for (const height of [727,782,727]) {
+        await page.setViewportSize({width:384,height});
+        assert.deepEqual(await measure(),pinned);
+      }
+      for (const offset of [25,100,25,0]) {
+        await leave(offset);
+        const now = await measure();
+        assert.ok(Math.abs(now.next - pinned.next - offset) < 1);
+        assert.equal(now.steps,now.next);
+      }
     });
-    const [bar,title,buttons,top,bottom] = bounds;
-    assert.ok(bar <= title && buttons <= top && bottom <= 390, 'intro fits ' + bounds);
-    await page.locator('.steps a').last().tap();
-    await page.waitForSelector('.visual.copied');
-    await page.evaluate(() => scrollBy({top:innerHeight * .8,behavior:'instant'}));
-    await page.waitForSelector('.rail.faded');
-  });
 
-  test(engine.name() + ' fades the map and step links only as the phone intro scrolls away', async t => {
-    const browser = await engine.launch();
-    t.after(() => browser.close());
-    const page = await browser.newPage({viewport:{width:402,height:680},isMobile:true,hasTouch:true});
-    await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
-    await page.goto(file('index.html'));
-    await page.waitForFunction(() => document.querySelector('#copied').offsetTop > 0);
-    const leave = fraction => page.evaluate(async fraction => {
-      const rail = document.querySelector('.rail'), map = document.querySelector('.visual');
-      const start = document.getElementById('copied').getBoundingClientRect().top + scrollY;
-      scrollTo({top:start + innerHeight * fraction,behavior:'instant'});
-      await new Promise(requestAnimationFrame);
-      await new Promise(requestAnimationFrame);
-      return [+getComputedStyle(map).opacity,+getComputedStyle(rail).opacity,getComputedStyle(rail).pointerEvents];
-    },fraction);
-    assert.deepEqual(await leave(0),[1,1,'auto']);
-    await page.waitForSelector('.visual.copied');
-    const [map,links] = await leave(.45);
-    assert.ok(0 < map && map < links && links < 1,'map fades first ' + [map,links]);
-    assert.deepEqual(await leave(.8),[0,0,'none']);
-    await page.locator('.steps a').last().focus();
-    assert.equal(await page.locator('.rail').evaluate(el => getComputedStyle(el).opacity),'1');
-    assert.deepEqual(await leave(0),[1,1,'auto']);
-    await page.locator('.next').tap();
-    await page.waitForURL(/#features$/);
-  });
-}
-
-test('the mobile demo underline slides to the selected tab and follows a resize', async t => {
-  const browser = await chromium.launch({channel:'chromium'});
-  t.after(() => browser.close());
-  const page = await browser.newPage({viewport:{width:390,height:844},hasTouch:true,isMobile:true});
-  await page.goto(file('index.html'));
-  await page.evaluate(() => document.querySelector('#features').scrollIntoView({behavior:'instant'}));
-  const tabs = page.locator('.choices');
-  const marker = () => tabs.evaluate(row => {
-    const line = getComputedStyle(row,'::after'), tab = row.querySelector('[aria-pressed=true]');
-    const width = parseFloat(line.width), box = tab.getBoundingClientRect();
-    const left = row.getBoundingClientRect().left + width * parseFloat(line.translate) / 100;
-    return line.content !== 'none' && Math.abs(left - box.left) < 1 && Math.abs(width - box.width) < 1;
-  });
-  assert.ok(await marker());
-  await tabs.evaluate(row => {
-    window.slide = new Promise(resolve => row.addEventListener('transitionend', event => {
-      if (event.pseudoElement === '::after' && event.propertyName === 'translate') resolve(true);
-    }));
-  });
-  await tabs.locator('[data-demo=record]').tap();
-  await page.evaluate(() => window.slide);
-  assert.ok(await marker());
-  await page.setViewportSize({width:768,height:1024});
-  assert.ok(await marker());
-  await page.emulateMedia({reducedMotion:'reduce'});
-  await tabs.locator('[data-demo=markup]').press('Enter');
-  assert.ok(await marker());
-  // At double text size even the longest label must stay inside its column.
-  await page.setViewportSize({width:320,height:640});
-  await tabs.locator('button').evaluateAll(buttons => {
-    for (const button of buttons) button.style.fontSize = '24px';
-  });
-  await tabs.locator('[data-demo=record]').tap();
-  assert.ok(await marker());
-  assert.ok(await tabs.evaluate(row => [...row.querySelectorAll('button')].every(button =>
-    button.scrollWidth <= button.clientWidth + 1) && document.documentElement.scrollWidth <= innerWidth));
-  await page.setViewportSize({width:901,height:900});
-  assert.equal(await tabs.evaluate(row => getComputedStyle(row,'::after').content),'none');
-});
-
-test('WebKit reserves room for every demo description after a phone resize', async t => {
-  const browser = await webkit.launch();
-  t.after(() => browser.close());
-  const page = await browser.newPage({viewport:{width:390,height:844},isMobile:true,hasTouch:true});
-  await page.goto(file('index.html'));
-  await page.evaluate(() => document.fonts.ready);
-  const tabs = page.locator('.choices');
-  const before = await tabs.boundingBox();
-  await page.setViewportSize({width:320,height:844});
-  const resized = await tabs.boundingBox();
-  // The text recognition description gains a third line at this width.
-  assert.ok(resized.height > before.height);
-  assert.ok(await tabs.evaluate(row => [...row.querySelectorAll('p')].every(p => p.scrollHeight <= p.clientHeight)));
-  await tabs.locator('[data-demo=extractor]').tap();
-  assert.equal((await tabs.boundingBox()).height,resized.height);
-});
-
-test('the larger seek thumb keeps the same travel and keyboard increments', async t => {
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
-  const page = await browser.newPage({viewport:{width:320,height:640},reducedMotion:'reduce'});
-  await page.goto(file('index.html'));
-  await page.evaluate(() => document.querySelector('#features').scrollIntoView({behavior:'instant'}));
-  const seek = page.locator('.transport input');
-  const scale = () => seek.evaluate(el => getComputedStyle(el).getPropertyValue('--seek-scale'));
-  const box = await seek.boundingBox();
-  assert.equal(box.height,44);
-  assert.equal(await scale(),'');
-  await seek.hover();
-  const enlarged = await scale();
-  assert.ok(enlarged);
-  // The unscaled 12 px thumb travels between centres 6 px in from either end.
-  await page.mouse.click(box.x + 6 + (box.width - 12) / 4,box.y + 22);
-  assert.equal(await seek.inputValue(),'250');
-  await page.mouse.move(0,0);
-  await page.locator('.replay').focus();
-  await page.keyboard.press('Tab');
-  assert.equal(await scale(),enlarged);
-  await page.keyboard.press('ArrowRight');
-  assert.equal(await seek.inputValue(),'251');
-  assert.deepEqual(await seek.boundingBox(),box);
-});
-
-test('keyboard navigation highlights the comparison link and fades both demo icons', async t => {
-  const browser = await chromium.launch({channel:'chromium'});
-  t.after(() => browser.close());
-  const page = await browser.newPage({viewport:{width:1440,height:900}});
-  await page.goto(file('index.html'));
-  await page.evaluate(() => document.querySelector('#desk').scrollIntoView({behavior:'instant'}));
-  const comparison = page.locator('.stage a[href="#speed"]');
-  await comparison.waitFor({state:'visible'});
-  await comparison.focus();
-  await page.waitForFunction(() => {
-    const link = document.querySelector('.stage a[href="#speed"]');
-    return link.matches(':focus-visible') && getComputedStyle(link).color === getComputedStyle(link).getPropertyValue('--blue');
-  });
-  const markup = page.locator('[data-demo="markup"]');
-  await markup.focus();
-  await page.evaluate(() => {
-    window.fadingIcons = new Set();
-    document.querySelector('.choices').addEventListener('transitionrun', event => {
-      if (event.target.localName === 'svg' && event.propertyName === 'color')
-        fadingIcons.add(event.target.closest('button').dataset.demo);
+    test(engine.name() + ' reveals focused controls and updates the sticky offset on short screens', async t => {
+      const {page} = await openPage(t, pool, {viewport:{width:844,height:260},isMobile:true,hasTouch:true});
+      await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+      await page.goto(file('index.html'));
+      await page.evaluate(() => document.fonts.ready);
+      // Both sizes use the 320px minimum. Only the sticky top changes.
+      const last = await page.locator('#copied').evaluate(el => el.offsetTop);
+      for (const height of [260,320,260]) {
+        await page.setViewportSize({width:844,height});
+        const bounds = await page.evaluate(async () => {
+          await new Promise(requestAnimationFrame);
+          await new Promise(requestAnimationFrame);
+          return [scrollY,document.querySelector('.next').getBoundingClientRect().bottom,
+            document.getElementById('copied').offsetTop];
+        });
+        assert.deepEqual(bounds,[0,320,last - (height - 260)]);
+      }
+      // Focusing the link may scroll the page. Do this after checking the initial positions.
+      await page.setViewportSize({width:375,height:410});
+      await page.locator('.next').focus();
+      await page.waitForFunction(() => {
+        const next = document.querySelector('.next'), box = next.getBoundingClientRect();
+        return next === document.activeElement && box.top >= document.querySelector('header').getBoundingClientRect().bottom
+          && box.bottom <= innerHeight;
+      },null,{timeout:3000});
     });
-  });
-  await markup.press('Enter');
-  await page.waitForFunction(() => fadingIcons.has('zones') && fadingIcons.has('markup'));
-});
 
-test('a vertical swipe on the slip scrolls the page and restores the selected words', async t => {
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
-  const page = await browser.newPage({viewport:{width:390,height:844},hasTouch:true,isMobile:true,reducedMotion:'reduce'});
-  await page.goto(file('index.html'));
-  await page.evaluate(() => document.fonts.ready);
-  const slip = page.locator('.extract');
-  await slip.evaluate(el => el.scrollIntoView({block:'center',behavior:'instant'}));
-  const box = await slip.boundingBox();
-  const client = await page.context().newCDPSession(page);
-  const start = await page.evaluate(() => scrollY);
-  const text = page.locator('#text output');
-  const before = await text.textContent();
-  for (let dy = 0; dy <= 180; dy += 20) {
-    await client.send('Input.dispatchTouchEvent', {type:dy ? 'touchMove' : 'touchStart',
-      touchPoints:[{x:box.x + box.width/2,y:box.y + box.height*.7 - dy}]});
+    test(engine.name() + ' keeps the intro controls in view on wide landscape phones', async t => {
+      const {page} = await openPage(t, pool, {viewport:{width:932,height:390},isMobile:true,hasTouch:true});
+      await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+      await page.goto(file('index.html'));
+      await page.evaluate(() => document.fonts.ready);
+      const bounds = await page.evaluate(() => {
+        const box = selector => document.querySelector(selector).getBoundingClientRect();
+        return [box('.bar').bottom,box('h1').top,box('.stage .links').bottom,box('.next').top,box('.next').bottom];
+      });
+      const [bar,title,buttons,top,bottom] = bounds;
+      assert.ok(bar <= title && buttons <= top && bottom <= 390, 'intro fits ' + bounds);
+      await page.locator('.steps a').last().tap();
+      await page.waitForSelector('.visual.copied');
+      await page.evaluate(() => scrollBy({top:innerHeight * .8,behavior:'instant'}));
+      await page.waitForSelector('.rail.faded');
+    });
+
+    test(engine.name() + ' fades the map and step links only as the phone intro scrolls away', async t => {
+      const {page} = await openPage(t, pool, {viewport:{width:402,height:680},isMobile:true,hasTouch:true});
+      await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+      await page.goto(file('index.html'));
+      await page.waitForFunction(() => document.querySelector('#copied').offsetTop > 0);
+      const leave = fraction => page.evaluate(async fraction => {
+        const rail = document.querySelector('.rail'), map = document.querySelector('.visual');
+        const start = document.getElementById('copied').getBoundingClientRect().top + scrollY;
+        scrollTo({top:start + innerHeight * fraction,behavior:'instant'});
+        await new Promise(requestAnimationFrame);
+        await new Promise(requestAnimationFrame);
+        return [+getComputedStyle(map).opacity,+getComputedStyle(rail).opacity,getComputedStyle(rail).pointerEvents];
+      },fraction);
+      assert.deepEqual(await leave(0),[1,1,'auto']);
+      await page.waitForSelector('.visual.copied');
+      const [map,links] = await leave(.45);
+      assert.ok(0 < map && map < links && links < 1,'map fades first ' + [map,links]);
+      assert.deepEqual(await leave(.8),[0,0,'none']);
+      await page.locator('.steps a').last().focus();
+      assert.equal(await page.locator('.rail').evaluate(el => getComputedStyle(el).opacity),'1');
+      assert.deepEqual(await leave(0),[1,1,'auto']);
+      await page.locator('.next').tap();
+      await page.waitForURL(/#features$/);
+    });
   }
-  await client.send('Input.dispatchTouchEvent', {type:'touchEnd',touchPoints:[]});
-  assert.ok(await page.evaluate(() => scrollY) > start + 80);
-  assert.equal(await text.textContent(),before);
-});
 
-test('the slip marks selected words in forced colours', async t => {
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
-  const page = await browser.newPage({forcedColors:'active'});
-  await page.goto(file('index.html'));
-  const marks = await page.locator('.picked span').evaluateAll(rows => rows.map(row => {
-    const style = getComputedStyle(row);
-    return {visible:style.opacity !== '0', width:row.offsetWidth,
-      outlined:parseFloat(style.outlineWidth) >= 2 && style.outlineStyle === 'solid',
-      transparent:style.backgroundColor.endsWith(', 0)')};
-  }));
-  const visible = marks.filter(mark => mark.visible);
-  assert.equal(visible.length,2);
-  assert.ok(visible.every(mark => mark.width > 0 && mark.outlined && mark.transparent));
-});
-
-for (const engine of [chromium, firefox, webkit]) {
   test(engine.name() + ' moves the highlight with the text before another frame can draw', async t => {
-    const browser = await engine.launch();
-    t.after(() => browser.close());
-    const page = await browser.newPage({viewport:{width:1000,height:800},reducedMotion:'reduce'});
+    const {page} = await openPage(t, pool, {viewport:{width:1000,height:800},reducedMotion:'reduce'});
     await page.goto(file('how-we-tested.html'));
     await page.evaluate(() => document.fonts.ready);
     const heading = page.locator('#results-title');
@@ -983,9 +409,7 @@ for (const engine of [chromium, firefox, webkit]) {
       [316,372,[59,211],[222,348],[365,454],[469,560],[578,678],[687,766]],
       [430,474,[59,160],[174,273],[287,334],[345,541],[556,692]]
     ];
-    const browser = await engine.launch();
-    t.after(() => browser.close());
-    const page = await browser.newPage({reducedMotion:'reduce'});
+    const {page} = await openPage(t, pool, {reducedMotion:'reduce'});
     await page.goto(file('index.html'));
     await page.evaluate(() => document.fonts.ready);
     const slip = page.locator('.extract');
@@ -1012,9 +436,7 @@ for (const engine of [chromium, firefox, webkit]) {
   });
 
   test(engine.name() + ' copies what was last marked on the slip', async t => {
-    const browser = await engine.launch();
-    t.after(() => browser.close());
-    const page = await browser.newPage({reducedMotion:'reduce'});
+    const {page} = await openPage(t, pool, {reducedMotion:'reduce'});
     await page.goto(file('index.html'));
     await page.evaluate(() => document.fonts.ready);
     await page.locator('#text .about strong').evaluate(el => getSelection().selectAllChildren(el));
@@ -1071,9 +493,7 @@ for (const engine of [chromium, firefox, webkit]) {
   });
 
   test(engine.name() + ' keeps the page still while selecting words and inspecting the parcel slip', async t => {
-    const browser = await engine.launch();
-    t.after(() => browser.close());
-    const page = await browser.newPage({reducedMotion:'reduce', hasTouch:true});
+    const {page} = await openPage(t, pool, {reducedMotion:'reduce', hasTouch:true});
     await page.goto(file('index.html'));
     await page.evaluate(() => document.fonts.ready);
     const slip = page.locator('.extract');
@@ -1126,9 +546,7 @@ for (const engine of [chromium, firefox, webkit]) {
   });
 
   test(engine.name() + ' wheel steps through the intro and releases the page', async t => {
-    const browser = await engine.launch();
-    t.after(() => browser.close());
-    const page = await browser.newPage({viewport:{width:1440,height:900}});
+    const {page} = await openPage(t, pool, {viewport:{width:1440,height:900}});
     // Exercise the same motion controller without a software 3D render on CI.
     await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
     const pictures = [];
@@ -1178,12 +596,10 @@ for (const engine of [chromium, firefox, webkit]) {
     assert.deepEqual(await nativeScroll(inputs), inputs.map(() => true));
   });
 
-  test(engine.name() + ' navigation, story, demos and comparison', async t => {
+  test(engine.name() + ' 3D story layout, canvas framing and step transitions', async t => {
     // The headless shell renders WebGL in software. Chromium's new headless
     // mode uses the GPU where there is one, without opening a window.
-    const browser = await engine.launch(engine === chromium ? {channel:'chromium'} : {});
-    t.after(() => browser.close());
-    const page = await browser.newPage({ viewport: {width:440,height:956}, hasTouch:true });
+    const {page} = await openPage(t, pool, { viewport: {width:440,height:956}, hasTouch:true });
     page.setDefaultTimeout(20000);
     const errors = [];
     page.on('pageerror', e => errors.push(e.message));
@@ -1249,9 +665,11 @@ for (const engine of [chromium, firefox, webkit]) {
     if (await page.locator('.visual.ready').count()) {
       // The camera moves the drawn map up by the same distance. Read it right after a new
       // drawing, in the same frame. The map hangs 2.7% of the frame below its middle.
-      const [middle, wanted, height] = await page.evaluate(() => new Promise(resolve => {
+      const [middle, wanted, height] = await page.evaluate(() => new Promise((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('3D canvas readback timed out waiting for animation frame')), 15000);
         dispatchEvent(new Event('resize'));
         requestAnimationFrame(() => {
+          clearTimeout(timer);
           const canvas = document.querySelector('.visual canvas'), view = document.querySelector('.visual');
           const copy = document.createElement('canvas');
           copy.width = 100;
@@ -1266,6 +684,25 @@ for (const engine of [chromium, firefox, webkit]) {
       }));
       assert.ok(height > 100 && Math.abs(middle - wanted) < 5, 'map drawn at ' + middle + ', wanted ' + wanted + ', ' + height + ' px high');
     }
+    assert.deepEqual(errors, []);
+  });
+
+  test(engine.name() + ' navigation, demos, speed comparison and methodology page', async t => {
+    const {page} = await openPage(t, pool, { viewport: {width:440,height:956}, hasTouch:true });
+    page.setDefaultTimeout(20000);
+    const errors = [];
+    page.on('pageerror', e => errors.push(e.message));
+    page.on('console', message => {
+      if (/Using the stills for the shortcut sequence|Shader Error/.test(message.text())) {
+        errors.push(message.text());
+      }
+    });
+    const jump = id => page.evaluate(id => {
+      document.getElementById(id).scrollIntoView({behavior:'instant'});
+    }, id);
+
+    await page.goto(file('index.html'));
+    await page.evaluate(() => document.fonts.ready);
 
     const menu = page.locator('#menu');
     const nav = page.locator('nav');
@@ -1284,6 +721,12 @@ for (const engine of [chromium, firefox, webkit]) {
     await page.locator('nav a[href="#features"]').tap();
     await nav.waitFor({state:'hidden'});
     await page.waitForFunction(() => document.querySelector('video').currentTime > 0);
+    // Playback starts as soon as the player intersects the window. Wait for
+    // the link to reach its destination before resizing the story above it.
+    await page.waitForFunction(() => {
+      const top = document.getElementById('features').getBoundingClientRect().top;
+      return Math.abs(top - parseFloat(getComputedStyle(document.documentElement).scrollPaddingTop)) <= 1;
+    });
 
     for (const [width, height] of [[320,568],[844,390],[390,844],[730,1820],[1440,900]]) {
       await page.setViewportSize({width,height});
@@ -1327,12 +770,12 @@ for (const engine of [chromium, firefox, webkit]) {
   });
 
   test(engine.name() + ' plays the small demo until the full one can take over at the same moment', async t => {
-    const browser = await engine.launch();
-    t.after(() => browser.close());
     // Reduced motion keeps the demo paused, so its moment is exact.
-    let page;
+    let page, closePage;
     const open = async options => {
-      page = await browser.newPage({...options, reducedMotion:'reduce'});
+      const opened = await openPage(t, pool, {...options, reducedMotion:'reduce'});
+      page = opened.page;
+      closePage = opened.close;
       page.setDefaultTimeout(15000);
       await page.addInitScript(() => {
         window.asked = [];
@@ -1351,13 +794,28 @@ for (const engine of [chromium, firefox, webkit]) {
       await page.goto(file('index.html'));
     };
     await open({viewport:{width:390,height:844}, deviceScaleFactor:3});
-    const shows = (name, time, within = .15) => page.waitForFunction(([name, time, within]) => {
-      const videos = document.querySelectorAll('video'), video = videos[0];
-      return videos.length === 1 && new RegExp('/' + name + '\\.(mp4|webm)$').test(video.currentSrc) && video.paused
-        && video.readyState >= 2 && !video.seeking && Math.abs(video.currentTime - time) < within
-        && document.querySelector('.movie').getAttribute('aria-label') === 'Play demonstration'
-        && !document.querySelector('.frame');
-    }, [name, time, within]);
+    const shows = async (name, time, within = .15) => {
+      try {
+        await page.waitForFunction(([name, time, within]) => {
+          const videos = document.querySelectorAll('video'), video = videos[0];
+          return videos.length === 1 && new RegExp('/' + name + '\\.(mp4|webm)$').test(video.currentSrc) && video.paused
+            && video.readyState >= 2 && !video.seeking && Math.abs(video.currentTime - time) < within
+            && document.querySelector('.movie').getAttribute('aria-label') === 'Play demonstration'
+            && !document.querySelector('.frame');
+        }, [name, time, within]);
+      } catch (err) {
+        const diag = await page.evaluate(() => ({
+          videos: [...document.querySelectorAll('video')].map(v => ({
+            cls: v.className, src: v.currentSrc.split('/').pop(), paused: v.paused,
+            readyState: v.readyState, seeking: v.seeking, currentTime: v.currentTime
+          })),
+          label: document.querySelector('.movie')?.getAttribute('aria-label'),
+          frame: document.querySelectorAll('.frame').length
+        })).catch(() => null);
+        err.message += ' [expected ' + name + '@' + time + '+/-' + within + ', got ' + JSON.stringify(diag) + ']';
+        throw err;
+      }
+    };
     const asked = () => page.evaluate(() => asked.splice(0));
     const at = time => page.evaluate(time => { document.querySelector('video').currentTime = time; }, time);
     await page.locator('.movie').click();
@@ -1370,7 +828,7 @@ for (const engine of [chromium, firefox, webkit]) {
     await page.waitForTimeout(300);
     await shows('zones-720', 2);
     assert.deepEqual(await asked(), ['zones-720']);
-    await page.close();
+    await closePage();
 
     // A laptop's enlarged player needs the full file. Closing keeps it. The next demo is small again.
     await open({viewport:{width:1440, height:900}});
@@ -1416,14 +874,8 @@ for (const engine of [chromium, firefox, webkit]) {
     }
   });
 
-  // On Windows the headless shell can stall in the WebGL intro before playback.
-  // Use the same headless Chromium as the 3D checks for these autoplay tests.
-  const playbackOptions = engine === chromium && process.platform === 'win32' ? {channel:'chromium'} : {};
-
   test(engine.name() + ' keeps the demo moving while the full one gets ready', async t => {
-    const browser = await engine.launch(playbackOptions);
-    t.after(() => browser.close());
-    const page = await browser.newPage({viewport:{width:1440,height:900}});
+    const {page} = await openPage(t, pool, {viewport:{width:1440,height:900}});
     page.setDefaultTimeout(15000);
     await keepLooping(page);
     await page.goto(file('index.html'));
@@ -1451,12 +903,10 @@ for (const engine of [chromium, firefox, webkit]) {
   });
 
   test(engine.name() + ' changes to the full demo on a slow player, and plays on alone if that never starts', async t => {
-    const browser = await engine.launch(playbackOptions);
-    t.after(() => browser.close());
     // A slow player, like WebKit on Linux: the hidden video takes `delay` ms to start, and
     // again after each change of speed. Without a delay it never starts.
     const open = async (demo, delay) => {
-      const page = await browser.newPage({viewport:{width:1440,height:900}});
+      const {page} = await openPage(t, pool, {viewport:{width:1440,height:900}});
       page.setDefaultTimeout(18000);
       await keepLooping(page);
       await page.addInitScript(delay => {
@@ -1506,10 +956,8 @@ for (const engine of [chromium, firefox, webkit]) {
   });
 
   test(engine.name() + ' plays on when the full demo fails, and waits for Play when both do', async t => {
-    const browser = await engine.launch(playbackOptions);
-    t.after(() => browser.close());
     // Inline this window needs the small file, enlarged the full one, and a wider window the full one inline.
-    const page = await browser.newPage({viewport:{width:1440,height:900}, deviceScaleFactor:1.4});
+    const {page} = await openPage(t, pool, {viewport:{width:1440,height:900}, deviceScaleFactor:1.4});
     page.setDefaultTimeout(10000);
     await keepLooping(page);
     // Files whose name matches `broken` are missing. `asked` lists every file the player opens.
@@ -1563,9 +1011,7 @@ for (const engine of [chromium, firefox, webkit]) {
   });
 
   test(engine.name() + ' frames the selected lines without moving the heading or joining table cells', async t => {
-    const browser = await engine.launch();
-    t.after(() => browser.close());
-    const page = await browser.newPage({reducedMotion:'reduce'});
+    const {page} = await openPage(t, pool, {reducedMotion:'reduce'});
     for (const [name, selector] of [['index.html','h1'], ['how-we-tested.html','[aria-labelledby=results-title] table']]) {
       await page.goto(file(name));
       await page.evaluate(() => document.fonts.ready);
@@ -1608,9 +1054,7 @@ for (const engine of [chromium, firefox, webkit]) {
   });
 
   test(engine.name() + ' keeps the slip selection separate from nearby page text', async t => {
-    const browser = await engine.launch();
-    t.after(() => browser.close());
-    const page = await browser.newPage({viewport:{width:1440,height:900},reducedMotion:'reduce'});
+    const {page} = await openPage(t, pool, {viewport:{width:1440,height:900},reducedMotion:'reduce'});
     await page.goto(file('index.html'));
     await page.evaluate(() => document.fonts.ready);
     await steadyExample(page, '#text', async check => {
@@ -1664,9 +1108,7 @@ for (const engine of [chromium, firefox, webkit]) {
   });
 
   test(engine.name() + ' a third click opens the paragraph from the exact selected word', async t => {
-    const browser = await engine.launch();
-    t.after(() => browser.close());
-    const page = await browser.newPage({viewport:{width:1440,height:900}});
+    const {page} = await openPage(t, pool, {viewport:{width:1440,height:900}});
     await page.goto(file('how-we-tested.html'));
     await page.evaluate(() => getSelection().selectAllChildren(document.querySelector('h1')));
     await page.waitForSelector('.selection span');
@@ -1724,9 +1166,7 @@ for (const engine of [chromium, firefox, webkit]) {
   });
 
   test(engine.name() + ' keeps the download section still as FAQ answers change', async t => {
-    const browser = await engine.launch();
-    t.after(() => browser.close());
-    const page = await browser.newPage({reducedMotion:'reduce'});
+    const {page} = await openPage(t, pool, {reducedMotion:'reduce'});
     await page.goto(file('index.html') + '#faq');
     await page.evaluate(() => document.fonts.ready);
     for (const [width, height] of [[2000,980], [390,844], [320,568]]) {
@@ -1752,38 +1192,10 @@ for (const engine of [chromium, firefox, webkit]) {
       assert.ok(gap <= 1, 'download section moved ' + gap + 'px at ' + width + 'px');
     }
   });
-}
 
-test('losing the GPU while the 3D is built keeps the still, and the 3D returns with it', async t => {
-  const browser = await chromium.launch({channel:'chromium'});
-  t.after(() => browser.close());
-  const page = await browser.newPage({viewport:{width:1440,height:900}});
-  await page.addInitScript(() => {
-    // Lose the context in the first pause after the renderer exists.
-    const create = WebGL2RenderingContext.prototype.createTexture;
-    let gl;
-    WebGL2RenderingContext.prototype.createTexture = function() { gl ??= this; return create.call(this); };
-    scheduler.yield = async () => {
-      await new Promise(resolve => setTimeout(resolve));
-      if (!gl || window.gpu) return;
-      window.gpu = gl.getExtension('WEBGL_lose_context');
-      gpu.loseContext();
-      await new Promise(resolve => setTimeout(resolve, 100));
-    };
-  });
-  await page.goto(file('index.html'));
-  if (!await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'))) return t.skip('no WebGL');
-  await page.waitForFunction(() => window.gpu);
-  await page.waitForTimeout(1500);
-  assert.equal(await page.locator('.still img').evaluate(img => getComputedStyle(img).visibility), 'visible');
-  assert.equal(await page.locator('.visual.ready').count(), 0);
-  await page.evaluate(() => gpu.restoreContext());
-  await page.locator('.visual.ready').waitFor({state:'attached'});
-});
-
-for (const engine of [chromium, firefox, webkit]) {
+  // Dedicated browser instance: WEBGL_lose_context resets the GPU context intentionally.
   test(engine.name() + ' releases the decoded 3D pictures and draws them again after losing the GPU', async t => {
-    const browser = await engine.launch(engine === chromium ? {channel:'chromium'} : {});
+    const browser = await engine.launch(fullChromium);
     t.after(() => browser.close());
     const page = await browser.newPage({viewport:{width:1000,height:700}});
     await page.addInitScript(() => {
@@ -1802,9 +1214,11 @@ for (const engine of [chromium, firefox, webkit]) {
     const drawn = count => page.waitForFunction(count => document.querySelector('.visual.ready') && document.querySelector('.stage a[aria-current]').hash === '#select'
       && bitmaps.length === count && bitmaps.every(bitmap => bitmap.width === 0), count);
     // Read the canvas right after a new drawing, in the same frame.
-    const picture = () => page.evaluate(() => new Promise(resolve => {
+    const picture = () => page.evaluate(() => new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('3D canvas picture readback timed out waiting for animation frame')), 15000);
       dispatchEvent(new Event('resize'));
       requestAnimationFrame(() => {
+        clearTimeout(timer);
         const copy = document.createElement('canvas');
         copy.width = copy.height = 64;
         const ctx = copy.getContext('2d', {willReadFrequently:true});
@@ -1828,58 +1242,719 @@ for (const engine of [chromium, firefox, webkit]) {
   });
 }
 
-// The local fallback uses Windows' Arial. Force the late swap even on a warm cache.
-if (process.platform === 'win32') test('the headline stays put when Manrope arrives', async t => {
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
-  const page = await browser.newPage({reducedMotion:'reduce'});
-  await page.goto(file('index.html'));
-  for (const [width,height] of [[390,844],[1440,900],[1920,1080],[2560,1440]]) {
-    await page.setViewportSize({width,height});
-    const [before,after] = await page.evaluate(async () => {
-      async function lines() {
-        const range = document.createRange();
-        range.selectNodeContents(document.querySelector('h1'));
-        range.getBoundingClientRect();
-        await document.fonts.ready;
-        return [...range.getClientRects()].filter(r => r.width).map(r => [r.x,r.y,r.height]);
-      }
-      document.body.style.fontFamily = '"Manrope fallback",Arial,sans-serif';
-      const local = await lines();
-      document.body.style.fontFamily = '';
-      return [local, await lines()];
+describe('site', {concurrency: false}, () => {
+  if (wantUnit) {
+    describe('unit', {concurrency: false}, () => {
+      test('changing the release updates the download without relabeling historical results', () => {
+        for (const version of ['0.1.9','1.10.100','23.45.67']) {
+          const pages = render(readme, release(version));
+          const home = pages['index.html'];
+          const url = 'https://github.com/candygoogy/facet/releases/download/v' + version + '/facet-setup-' + version + '.exe';
+          assert.equal(home.split(url).length - 1, 3);
+          assert.ok(home.includes('v' + version + ' · 7.50 MiB'));
+          assert.ok(home.includes('/releases/tag/v' + version + '"'));
+          assert.ok(home.includes('"softwareVersion": "' + version + '"'));
+          assert.ok(pages['how-we-tested.html'].includes('/tree/v' + comparison.tested + '"'));
+        }
+      });
+
+      test('drafts, missing assets and malformed benchmarks fail the build', () => {
+        const valid = release('1.0.0');
+        for (const change of [{draft:true},{prerelease:true},{assets:[]},{tag_name:'v1.0.1'},{tag_name:'nightly'}]) {
+          assert.throws(() => releaseData(readme, {...valid,...change}));
+        }
+        for (const change of [{size:0},{size:-1},{size:1.5},{state:'new'}]) {
+          const assets = [{...valid.assets[0], ...change}];
+          assert.throws(() => releaseData(readme, {...valid, assets}));
+        }
+        assert.throws(() => benchmarkData(readme.replace('→ capture screen visible', '→ unknown')));
+        assert.throws(() => benchmarkData(readme.replace('→ image on clipboard', '→ unknown')));
+        assert.throws(() => benchmarkData(readme.replace('4K, 240 Hz, idle PC', '4K, 144 Hz, idle PC')));
+      });
+
+      test('new measurements reach both pages and the chart scale still fits', () => {
+        for (const ms of [0.1,8,33.2,400,1170]) {
+          const updated = readme.replace(/(→ capture screen visible\*\* \(warm, [0-9]+ presses\) \| \*\*)[\d.]+ ms/, (_, prefix) => prefix + ms + ' ms');
+          const result = render(updated, release('1.2.3'));
+          assert.ok(result['index.html'].includes('<strong>' + ms + ' ms</strong> with Facet'));
+          assert.ok(result['how-we-tested.html'].includes('Warm</span></th><td>' + ms + ' ms</td>'));
+          const [opening] = JSON.parse(benchmarkData(updated).timings);
+          assert.equal(opening.values[0][0], ms);
+          assert.ok(opening.limit >= ms);
+        }
+      });
+
+      test('both pages are discoverable and their local links resolve', () => {
+        assert.ok(read('robots.txt').includes('Sitemap: ' + origin + 'sitemap.xml'));
+        const urls = Array.from(read('sitemap.xml').matchAll(/<loc>(.*?)<\/loc>/g), m => m[1]);
+        assert.deepEqual(urls, [...pages.values()]);
+        for (const [name, canonical] of pages) {
+          const html = read(name);
+          assert.ok(html.includes('rel="canonical" href="' + canonical + '"'));
+          const ids = Array.from(html.matchAll(/\bid="([^"]+)"/g), m => m[1]);
+          assert.equal(ids.length, new Set(ids).size);
+          // The inlined stylesheet has attribute selectors such as a[href="#get"]. They are not links.
+          for (const [, ref] of html.replace(/<style>[\s\S]*?<\/style>/, '').matchAll(/(?:src|href|poster)="([^"]+)"/g)) {
+            if (ref.startsWith('https://')) continue;
+            const [path, id] = ref.split('#');
+            if (path) assert.ok(statSync(join(root, path)).isFile(), path);
+            if (id) assert.ok(read(path || name).includes('id="' + id + '"'), ref);
+          }
+          const meta = JSON.parse(html.match(/<script type="application\/ld\+json">([^<]+)<\/script>/)[1]);
+          assert.equal(meta.url, canonical);
+          assert.equal(new URL(meta.image).origin, new URL(origin).origin);
+          assert.ok(statSync(join(root, new URL(meta.image).pathname)).size > 0);
+          for (const tag of ['og:image', 'twitter:image']) {
+            assert.ok(html.includes('="' + tag + '" content="' + meta.image + '"'));
+          }
+          if (name === 'index.html') {
+            assert.equal(meta['@type'], 'SoftwareApplication');
+            assert.ok(html.includes('href="' + meta.downloadUrl + '"'));
+            assert.ok(meta.downloadUrl.includes('/v' + meta.softwareVersion + '/'));
+          }
+        }
+      });
+
+      test('the first view stays light and every demo has both video formats', () => {
+        const size = path => statSync(join(root, path)).size;
+        const fingerprinted = Array.from(read('index.html').matchAll(/["(](assets\/[^")]+)/g), m => m[1]);
+        const initial = ['index.html', ...new Set(fingerprinted), 'media/shortcut.webp','media/zones.webp'];
+        assert.ok(initial.some(path => path.endsWith('.woff2')) && initial.filter(path => path.endsWith('.js')).length === 3);
+        assert.ok(initial.reduce((n, path) => n + size(path), 0) < 400 * 1024);
+        // motion.js loads the 3D by the names the build gave it.
+        const motion = read(fingerprinted.find(path => path.startsWith('assets/motion.')));
+        const [three, hardware] = Array.from(motion.matchAll(/script\('(assets\/(?:three|hardware)\.[0-9a-f]{10}\.js)'\)/g), m => m[1]);
+        // The mesh codec in motion.js keeps the 3D download near 1.4 MB. Repacking it
+        // in the old delta format would more than double it.
+        assert.ok(size(hardware) < 1.45 * 1024 * 1024);
+        // three.js is built without the shader chunks ShaderMaterial never uses.
+        assert.ok(size(three) < 450 * 1024);
+        const demos = Array.from(read('index.html').matchAll(/data-demo="(\w+)"/g), m => m[1]);
+        assert.equal(demos.length, 5);
+        for (const name of demos) {
+          for (const ext of ['mp4','webm']) {
+            const small = size('media/' + name + '-720.' + ext);
+            assert.ok(small > 50_000 && small < size('media/' + name + '.' + ext) / 2, name + '-720.' + ext);
+          }
+          // The H.264 level a decoder needs, from the avcC box. Older phones stop at 4.2.
+          const level = path => { const bytes = readFileSync(join(root, path)); return bytes[bytes.indexOf('avcC') + 7]; };
+          assert.ok(level('media/' + name + '-720.mp4') <= 32 && level('media/' + name + '.mp4') <= 42, name + ' level');
+          for (const ext of ['webp','mp4','webm']) {
+            const bytes = size('media/' + name + '.' + ext);
+            assert.ok(bytes > 0 && bytes < 2 * 1024 * 1024, name + '.' + ext);
+          }
+        }
+      });
+
+      test('the subset font covers every character the pages and scripts show', () => {
+        const font = fontCharacters(join(root, 'assets', readdirSync(join(root, 'assets')).find(name => name.endsWith('.woff2'))));
+        assert.ok(font.size > 95 && font.size < 240, 'font characters ' + font.size);
+        // A browser can translate the pages. Without these letters it mixes a second font into words.
+        assert.deepEqual([...'ÄÖÜäöüßÀÂÇÈÉÊËÎÏÔÙÛàâçèéêëîïôùûÿŒœÁÍÑÓÚáíñóú¿¡ÃÕãõÅÆØåæøªº'].filter(ch => !font.has(ch.codePointAt(0))), []);
+        const scripts = readdirSync(join(root, 'assets')).filter(name => name.endsWith('.js')).map(name => read('assets/' + name));
+        const pages = ['index.html', 'how-we-tested.html'].map(name => read(name)
+          .replace(/<(script|style|svg)\b[\s\S]*?<\/\1>/g, '').replace(/<[^>]+>/g, '')
+          .replace(/&#x([\da-f]+);/gi, (_, code) => String.fromCodePoint(parseInt(code, 16)))
+          .replace(/&#(\d+);/g, (_, code) => String.fromCodePoint(code))
+          .replace(/&(\w+);/g, (entity, name) => {
+            const known = {nbsp:'\u00a0', amp:'&', lt:'<', gt:'>', quot:'"', apos:"'", middot:'\u00b7', rarr:'\u2192', copy:'\u00a9'};
+            assert.ok(name in known, 'Add ' + entity + ' to this test');
+            return known[name];
+          }));
+        const missing = new Set([...[...pages, ...scripts].join('')].filter(ch => !/[ \r\n\t]/.test(ch) && !font.has(ch.codePointAt(0))));
+        // The font has ASCII, Latin-1 letters, punctuation and symbols. For other letters, subset the Manrope
+        // variable font again (pyftsubset --flavor=woff2 --layout-features='*') with them included.
+        assert.deepEqual([...missing], []);
+      });
+
+      test('the packed 3D model decodes to the same triangles', async () => {
+        const source = readFileSync(join(__dirname, '..', 'public', 'motion.js'), 'utf8').replaceAll('\r\n', '\n');
+        const decoder = source.slice(source.indexOf('  function decode64('), source.indexOf('  }\n', source.indexOf('    return parts;\n')) + 4);
+        const window = {DecompressionStream};
+        new Function('window', readFileSync(join(__dirname, '..', 'public', 'media', 'hardware.js'), 'utf8'))(window);
+        const digest = createHash('sha256');
+        class Store { constructor(array) { this.array = array; } }
+        const T = {BufferAttribute:Store, InterleavedBuffer:Store, InterleavedBufferAttribute:Store,
+          BufferGeometry:class { setAttribute(name, {array}) { if (ArrayBuffer.isView(array)) digest.update(array); else digest.update(array.array); }
+            setIndex({array}) { digest.update(array); } }};
+        const parts = await new Function('window', decoder + '\n  return unpack;')(window)(window.facetHardware, T);
+        assert.equal(Object.keys(parts).length, 11);
+        // All 250,337 triangles of this model were compared with the uncompressed original on 2026-12-22.
+        assert.equal(digest.digest('hex'), '367e2aaedb167555cd1624579cdf9612bf7f78be11a14d8a28463277889fdaa1');
+      });
+
+      test('the packed terrain decodes to the same heights', async () => {
+        const source = readFileSync(join(__dirname, '..', 'public', 'motion.js'), 'utf8').replaceAll('\r\n', '\n');
+        const part = (from, to) => source.slice(source.indexOf(from), source.indexOf(to));
+        const window = {DecompressionStream};
+        new Function('window', readFileSync(join(__dirname, '..', 'public', 'media', 'hardware.js'), 'utf8'))(window);
+        let positions;
+        class Stub { add() {} }
+        const T = {Scene:Stub, PerspectiveCamera:Stub, ShaderMaterial:Stub, WebGLRenderTarget:Stub, Mesh:Stub,
+          PlaneGeometry:class {
+            constructor(width, height, columns, rows) {
+              positions = new Float32Array(3 * (columns + 1) * (rows + 1));
+              this.attributes = {position:{array:positions}};
+            }
+            deleteAttribute() {}
+          }};
+        await new Function('window', 'T', part('  function decode64(', '  // Building the scene takes') + part('  function makeTerrain(', '  async function createScene(')
+          + '\n  return inflate(window.facetRelief).then(data => makeTerrain(T, null, null, data));')(window, T);
+        assert.equal(positions.length, 3 * 321 * 321);
+        // The digest is of the heights the uncompressed-delta decoder before 2026-12-22 gave for the same terrain.
+        const heights = positions.filter((_, i) => i % 3 === 2);
+        assert.equal(createHash('sha256').update(heights).digest('hex'), '3a2d7ebc0bd195bee41810e006f5b5337399bef7d6c1497a5e8de5e9d62e7d5c');
+      });
     });
-    assert.equal(after.length,2);
-    assert.deepEqual(before,after,width + ' px');
   }
-});
 
-test('the opening still fits the space it gets', async t => {
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
-  for (const [width, height, deviceScaleFactor, name] of [[390,844,3,'shortcut-1200'], [844,390,2,'shortcut-1200'],
-    [1920,1080,1,'shortcut-1200'], [1920,1080,2,'shortcut']]) {
-    const page = await browser.newPage({viewport:{width,height}, deviceScaleFactor, reducedMotion:'reduce'});
-    const images = [];
-    page.on('request', request => { if (/\/shortcut(-1200)?\.webp$/.test(request.url())) images.push(request.url().split('/').pop()); });
-    await page.goto(file('index.html'));
-    assert.equal(await page.locator('.still img').evaluate(img => img.currentSrc.split('/').pop()), name + '.webp', width + ' px');
-    assert.deepEqual([...new Set(images)], [name + '.webp']);
-    await page.close();
+  if (wantBrowser('chromium')) {
+    describe('chromium', {concurrency: false}, () => {
+      const pool = createBrowserPool(chromium, {channel:'chromium'});
+      after(() => pool.closeAll());
+
+      test('intro steps stay put and clear of the next link when jumping by keyboard', async t => {
+        const {page} = await openPage(t, pool);
+        await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+        for (const [width,height] of [[320,568],[390,844],[1440,900]]) {
+          await page.setViewportSize({width,height});
+          await page.goto(file('index.html'));
+          await page.evaluate(() => document.fonts.ready);
+          const links = page.locator('.steps a');
+          await links.first().waitFor();
+          const positions = () => links.evaluateAll(links => {
+            const next = document.querySelector('.next').getBoundingClientRect();
+            const current = links.find(link => link.hasAttribute('aria-current'));
+            const name = getComputedStyle(current,'::before');
+            const targets = links.map((link,i) => {
+              const {x,y,width,height} = link.getBoundingClientRect();
+              if (x < next.right || x + width > innerWidth || width < 24 || height < 44) throw Error('step target');
+              if (link.ariaLabel !== (i+1) + '. ' + link.dataset.name) throw Error('step name');
+              return [x,y,width,height];
+            });
+            return {targets,name:[name.left,name.top,name.width,name.height]};
+          });
+          const start = await positions();
+          assert.equal(start.targets.length,6);
+          // The first number has its line before anything moves.
+          const first = await page.evaluate(() => {
+            const {width,height} = document.querySelector('.step-line path').getBBox();
+            return [width + 2,height + 2,document.querySelector('.steps span').offsetWidth];
+          });
+          assert.ok(first.every(size => Math.abs(size - first[2]) < 1),'first line ' + first);
+          await links.first().focus();
+          await page.keyboard.press('Tab');
+          await page.waitForFunction(() => {
+            const link = document.querySelector('.steps a:focus-visible');
+            return link?.hash === '#capture' && getComputedStyle(link,'::after').opacity === '1';
+          });
+          for (const hash of ['#copied','#desk','#top']) {
+            const link = page.locator('.steps [href="' + hash + '"]');
+            await link.press('Enter');
+            await page.waitForFunction(hash => {
+              const current = document.querySelectorAll('.steps [aria-current=step]');
+              return current.length === 1 && current[0].hash === hash &&
+                Math.abs(document.querySelector(hash).getBoundingClientRect().top) < 1;
+            },hash);
+            assert.deepEqual(await positions(),start);
+          }
+          // The line leaves the old number, forwards and back, and closes round the new one.
+          for (const hash of ['#capture','#press','#capture','#copied']) {
+            const {from,ends} = await page.evaluate(async hash => {
+              const area = document.querySelector('.steps'), line = area.querySelector('.step-line path');
+              const settle = () => area.getAnimations({subtree:true}).forEach(a => a.finish());
+              const middle = link => {
+                const {left,bottom,width} = link.firstElementChild.getBoundingClientRect(), {left:x,top:y} = area.getBoundingClientRect();
+                return [left - x + width/2,bottom - y - 1];
+              };
+              const at = length => { const {x,y} = line.getPointAtLength(length); return [x,y]; };
+              const apart = (a,b) => Math.hypot(a[0]-b[0],a[1]-b[1]);
+              settle();
+              const old = middle(area.querySelector('[aria-current]'));
+              scrollTo({top:document.querySelector(hash).getBoundingClientRect().top + scrollY,behavior:'instant'});
+              const link = area.querySelector('[href="' + hash + '"]');
+              const deadline = performance.now() + 10000;
+              while (!link.hasAttribute('aria-current')) {
+                if (performance.now() > deadline) throw new Error('timed out waiting for aria-current on ' + hash);
+                await new Promise(requestAnimationFrame);
+              }
+              const from = apart(at(0),old);
+              settle();
+              const start = -parseFloat(getComputedStyle(line).strokeDashoffset), front = start + parseFloat(line.style.strokeDasharray);
+              // Lengths past the end of the path also give its last point, so check that the line fits.
+              return {from,ends:[...[start,front].map(length => apart(at(length),middle(link))),front - line.getTotalLength()]};
+            },hash);
+            // A long jump passes other numbers, so its line may already be a little on its way.
+            assert.ok(from < 20 && ends.every(off => off < .1),hash + ': ' + [from,...ends]);
+            assert.deepEqual(await positions(),start);
+          }
+        }
+      });
+
+      test('phone links share one row and keep their positions through the last step', async t => {
+        const {page} = await openPage(t, pool, {viewport:{width:320,height:568},isMobile:true,hasTouch:true});
+        await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+        await page.goto(file('index.html'));
+        await page.evaluate(() => document.fonts.ready);
+        const next = page.locator('.next');
+        const links = page.locator('.steps a');
+        const row = () => links.evaluateAll(links => {
+          const box = document.querySelector('.next').getBoundingClientRect();
+          const rail = document.querySelector('.rail').getBoundingClientRect();
+          const art = document.querySelector('.visual').getBoundingClientRect();
+          if (rail.bottom > innerHeight || rail.top < art.bottom) throw Error('step row overlaps artwork or screen edge');
+          return links.map(link => {
+            const {x,y,width,height} = link.getBoundingClientRect();
+            if (y !== box.y || height !== box.height || width < 32) throw Error('misaligned or narrow step');
+            if (getComputedStyle(link,'::before').content !== 'none') throw Error('extra step caption');
+            return x;
+          });
+        });
+        await links.first().waitFor();
+        await page.setViewportSize({width:568,height:320});
+        await row();
+        await page.setViewportSize({width:320,height:568});
+        const start = await row();
+        assert.equal(await next.innerText(),'Next');
+        assert.equal(await next.getAttribute('aria-description'),'Shortcut');
+        await links.nth(4).tap();
+        await page.waitForSelector('.steps [href="#select"][aria-current]');
+        assert.equal(await next.getAttribute('aria-description'),'Clipboard');
+        assert.deepEqual(await row(),start);
+        await next.tap();
+        await page.waitForSelector('.steps [href="#copied"][aria-current]');
+        assert.equal(await next.innerText(),'Features');
+        assert.equal(await next.getAttribute('aria-description'),null);
+        assert.deepEqual(await row(),start);
+        await next.tap();
+        await page.waitForURL(/#features$/);
+      });
+
+      test('both return links on How we tested have the same space after their sections', async t => {
+        const {page} = await openPage(t, pool);
+        await page.goto(file('how-we-tested.html'));
+        for (const width of [390,1440]) {
+          await page.setViewportSize({width,height:844});
+          const gaps = await page.locator('.method .source').evaluateAll(links => links.slice(1).map(link =>
+            link.getBoundingClientRect().top - link.previousElementSibling.getBoundingClientRect().bottom));
+          assert.equal(gaps.length,2);
+          assert.ok(gaps[0] >= 32 && Math.abs(gaps[1] - gaps[0]) < 1, 'return link gaps ' + gaps);
+        }
+      });
+
+      test('the step line turns back from where it is', async t => {
+        const {page} = await openPage(t, pool, {viewport:{width:1200,height:760}});
+        await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+        await page.goto(file('index.html'));
+        await page.waitForSelector('.steps [aria-current]');
+        const jumps = await page.evaluate(async () => {
+          const line = document.querySelector('.step-line path');
+          const shown = () => {
+            const from = -parseFloat(getComputedStyle(line).strokeDashoffset), length = parseFloat(line.style.strokeDasharray);
+            return Array.from({length:101},(_,i) => line.getPointAtLength(from + length*i/100));
+          };
+          const apart = (a,b) => Math.max(...a.map(p => Math.min(...b.map(q => Math.hypot(p.x-q.x,p.y-q.y)))));
+          const go = async (hash,time) => {
+            scrollTo({top:document.querySelector(hash).getBoundingClientRect().top + scrollY,behavior:'instant'});
+            const deadline = performance.now() + 10000;
+            while (!document.querySelector('.steps [href="' + hash + '"][aria-current]')) {
+              if (performance.now() > deadline) throw new Error('timed out waiting for step ' + hash);
+              await new Promise(requestAnimationFrame);
+            }
+            const [move] = line.getAnimations();
+            move.playbackRate = 0;
+            const start = shown();
+            move.currentTime = time;
+            return start;
+          };
+          const jumps = [];
+          // From unwinding, from the run along the bottom and from halfway round the new number.
+          for (const time of [150,450,750]) {
+            await go('#press',time);
+            // One step at a time, so nothing moves on the way past other numbers.
+            for (const hash of ['#capture','#top','#capture']) {
+              const before = shown(), after = await go(hash,time);
+              jumps.push(Math.max(apart(before,after),apart(after,before)));
+            }
+            await go('#top',0);
+            line.getAnimations()[0].cancel();
+          }
+          return jumps;
+        });
+        assert.ok(jumps.every(jump => jump < 2),'jumps ' + jumps);
+      });
+
+      test('a jump to a step arrives when the layout changes on the way', async t => {
+        const {page} = await openPage(t, pool, {viewport:{width:1440,height:900}});
+        await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+        await page.goto(file('index.html'));
+        await page.locator('.steps [href="#copied"]').press('Enter');
+        await page.waitForFunction(() => scrollY > 50);
+        assert.ok(await page.evaluate(() => {
+          const story = document.querySelector('.story');
+          story.style.height = story.offsetHeight + 40 + 'px';
+          return document.querySelector('#copied').getBoundingClientRect().top;
+        }) > 1000,'still on the way');
+        await page.waitForFunction(() => Math.abs(document.querySelector('#copied').getBoundingClientRect().top) < 1,null,{timeout:5000});
+        // Arrived, the reader's own place counts again.
+        await page.waitForTimeout(300);
+        await page.evaluate(() => scrollBy({top:-900,behavior:'instant'}));
+        await page.waitForTimeout(100);
+        await page.evaluate(() => { document.querySelector('.story').style.height = ''; });
+        await page.waitForTimeout(300);
+        assert.ok(await page.evaluate(() => document.querySelector('#copied').getBoundingClientRect().top) > 600);
+      });
+
+      test('the intro keeps its step when the layout changes', async t => {
+        const {page} = await openPage(t, pool, {viewport:{width:1440,height:900}});
+        await page.addInitScript(() => { HTMLCanvasElement.prototype.getContext = () => null; });
+        await page.goto(file('index.html'));
+        const at = hash => page.waitForFunction(hash => document.querySelector('.steps [aria-current]').hash === hash &&
+          Math.abs(document.querySelector(hash).getBoundingClientRect().top) <= 1, hash, {timeout:5000});
+        await page.evaluate(() => document.querySelector('#select').scrollIntoView({behavior:'instant'}));
+        await at('#select');
+        for (const [width,height] of [[880,900],[720,450],[390,844],[844,390],[1440,900]]) {
+          await page.setViewportSize({width,height});
+          await at('#select');
+        }
+        await page.emulateMedia({reducedMotion:'reduce'});
+        await page.waitForFunction(() => Math.abs(document.querySelector('.story').getBoundingClientRect().top) <= 1);
+      });
+
+      test('full-width sections alternate and the slip lines up with the speed comparison', async t => {
+        const {page} = await openPage(t, pool, {reducedMotion:'reduce'});
+        await page.goto(file('index.html'));
+        await page.evaluate(() => document.fonts.ready);
+        for (const width of [320,390,1024,1440,2560,3840]) {
+          await page.setViewportSize({width,height:900});
+          const result = await page.evaluate(() => {
+            const box = sel => document.querySelector(sel).getBoundingClientRect();
+            const sample = box('#text .sample');
+            const space = box('#speed .intro').top - Math.max(box('#text .about').bottom,sample.bottom);
+            const sections = ['.story','#features','#text','#speed','#faq','#get','footer'];
+            const style = sel => getComputedStyle(document.querySelector(sel));
+            const inset = parseFloat(style('#speed').paddingTop);
+            const offsets = [sample.x - box('#speed .benchmark').x, space - 2*inset];
+            const colours = sections.map(sel => style(sel).backgroundColor);
+            return {offsets, colours, widths:sections.map(sel => box(sel).width)};
+          });
+          assert.ok(result.offsets.every(n => Math.abs(n) < 1), width + ' px, offsets ' + result.offsets);
+          assert.ok(result.widths.every(n => n === width));
+          const [pageColour,paper] = result.colours;
+          assert.notEqual(pageColour,paper);
+          assert.deepEqual(result.colours,[pageColour,paper,pageColour,paper,pageColour,paper,pageColour]);
+        }
+
+        // On a tall screen the last section cannot reach the top of the viewport.
+        await page.setViewportSize({width:2560,height:1440});
+        await page.locator('header .compact').click();
+        await page.waitForFunction(() => scrollY + innerHeight >= document.documentElement.scrollHeight - 1);
+        await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+        assert.equal(await page.locator('nav [aria-current=location]').getAttribute('href'),'#get');
+      });
+
+      test('contrast themes keep the speed bars and idle checkbox visible', async t => {
+        const {page} = await openPage(t, pool, {forcedColors:'active',reducedMotion:'reduce'});
+        await page.goto(file('index.html'));
+        const painted = await page.evaluate(() => {
+          const css = sel => getComputedStyle(document.querySelector(sel));
+          return css('.track i').backgroundColor !== css('.track').backgroundColor &&
+            css('.settings input').appearance !== 'none' && css('.axis').backgroundImage !== 'none';
+        });
+        assert.ok(painted);
+        // Chromium paints ordinary backgrounds in the page colour.
+        await page.setViewportSize({width:390,height:844});
+        const signs = await page.evaluate(() => [['#menu span','::before'],['summary','::before'],['summary','::after']].map(([sel,part]) =>
+          getComputedStyle(document.querySelector(sel),part).backgroundColor !== getComputedStyle(document.body).backgroundColor));
+        assert.deepEqual(signs,[true,true,true]);
+        assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).scrollbarColor),'auto');
+      });
+
+      test('the navigation underline follows the label and fades at Download', async t => {
+        const {page} = await openPage(t, pool);
+        await page.goto(file('index.html'));
+        await page.evaluate(() => document.fonts.ready);
+        const aligned = hash => page.waitForFunction(hash => {
+          const nav = document.querySelector('nav'), link = nav.querySelector('[aria-current]');
+          if (link?.hash !== hash) return false;
+          const line = getComputedStyle(nav,'::after');
+          const left = nav.getBoundingClientRect().left + parseFloat(line.left) + parseFloat(line.translate);
+          const box = link.getBoundingClientRect(), pad = parseFloat(getComputedStyle(link).paddingLeft);
+          return line.opacity === '1' && Math.abs(left - box.left - pad) < 1 &&
+            Math.abs(parseFloat(line.width) - box.width + 2*pad) < 1;
+        },hash);
+        await aligned('#capture');
+        // Resize while at rest. Resizing during a native smooth scroll can interrupt it.
+        await page.setViewportSize({width:768,height:1024});
+        await page.locator('#menu').waitFor({state:'visible'});
+        await page.setViewportSize({width:1920,height:1080});
+        await aligned('#capture');
+        await page.locator('nav a[href="#speed"]').click();
+        await aligned('#speed');
+        await page.locator('header .compact').click();
+        await page.waitForFunction(() => getComputedStyle(document.querySelector('nav'),'::after').opacity === '0');
+      });
+
+      test('a toolbar resize neither clears the drawing nor skips the camera movement', async t => {
+        const {page} = await openPage(t, pool, {viewport:{width:402,height:680},isMobile:true,hasTouch:true});
+        await page.goto(file('index.html'));
+        await page.evaluate(() => document.fonts.ready);
+        if (await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2')))
+          await page.waitForSelector('.visual.ready');
+        const first = await page.evaluate(async () => {
+          const canvas = document.querySelector('.visual canvas');
+          let writes = 0;
+          const observer = new MutationObserver(records => { writes += records.length; });
+          observer.observe(canvas,{attributes:true,attributeFilter:['width','height']});
+          document.getElementById('copied').scrollIntoView({behavior:'instant'});
+          dispatchEvent(new Event('resize'));
+          await new Promise(requestAnimationFrame);
+          await new Promise(requestAnimationFrame);
+          observer.disconnect();
+          return {writes,step:document.querySelector('[aria-current=step]').hash};
+        });
+        assert.equal(first.writes,0,'resizing a canvas clears the picture even at the same size');
+        assert.notEqual(first.step,'#copied');
+        await page.waitForSelector('.visual.copied');
+      });
+
+      test('the mobile demo underline slides to the selected tab and follows a resize', async t => {
+        const {page} = await openPage(t, pool, {viewport:{width:390,height:844},hasTouch:true,isMobile:true});
+        await page.goto(file('index.html'));
+        await page.evaluate(() => document.querySelector('#features').scrollIntoView({behavior:'instant'}));
+        const tabs = page.locator('.choices');
+        const marker = () => tabs.evaluate(row => {
+          const line = getComputedStyle(row,'::after'), tab = row.querySelector('[aria-pressed=true]');
+          const width = parseFloat(line.width), box = tab.getBoundingClientRect();
+          const left = row.getBoundingClientRect().left + width * parseFloat(line.translate) / 100;
+          return line.content !== 'none' && Math.abs(left - box.left) < 1 && Math.abs(width - box.width) < 1;
+        });
+        assert.ok(await marker());
+        await tabs.evaluate(row => {
+          window.slide = new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error('demo underline transitionend timed out')), 10000);
+            row.addEventListener('transitionend', event => {
+              if (event.pseudoElement === '::after' && event.propertyName === 'translate') {
+                clearTimeout(timer);
+                resolve(true);
+              }
+            });
+          });
+        });
+        await tabs.locator('[data-demo=record]').tap();
+        await page.evaluate(() => window.slide);
+        assert.ok(await marker());
+        await page.setViewportSize({width:768,height:1024});
+        assert.ok(await marker());
+        await page.emulateMedia({reducedMotion:'reduce'});
+        await tabs.locator('[data-demo=markup]').press('Enter');
+        assert.ok(await marker());
+        // At double text size even the longest label must stay inside its column.
+        await page.setViewportSize({width:320,height:640});
+        await tabs.locator('button').evaluateAll(buttons => {
+          for (const button of buttons) button.style.fontSize = '24px';
+        });
+        await tabs.locator('[data-demo=record]').tap();
+        assert.ok(await marker());
+        assert.ok(await tabs.evaluate(row => [...row.querySelectorAll('button')].every(button =>
+          button.scrollWidth <= button.clientWidth + 1) && document.documentElement.scrollWidth <= innerWidth));
+        await page.setViewportSize({width:901,height:900});
+        assert.equal(await tabs.evaluate(row => getComputedStyle(row,'::after').content),'none');
+      });
+
+      test('the larger seek thumb keeps the same travel and keyboard increments', async t => {
+        const {page} = await openPage(t, pool, {viewport:{width:320,height:640},reducedMotion:'reduce'});
+        await page.goto(file('index.html'));
+        await page.evaluate(() => document.querySelector('#features').scrollIntoView({behavior:'instant'}));
+        const seek = page.locator('.transport input');
+        const scale = () => seek.evaluate(el => getComputedStyle(el).getPropertyValue('--seek-scale'));
+        const box = await seek.boundingBox();
+        assert.equal(box.height,44);
+        assert.equal(await scale(),'');
+        await seek.hover();
+        const enlarged = await scale();
+        assert.ok(enlarged);
+        // The unscaled 12 px thumb travels between centres 6 px in from either end.
+        await page.mouse.click(box.x + 6 + (box.width - 12) / 4,box.y + 22);
+        assert.equal(await seek.inputValue(),'250');
+        await page.mouse.move(0,0);
+        await page.locator('.replay').focus();
+        await page.keyboard.press('Tab');
+        assert.equal(await scale(),enlarged);
+        await page.keyboard.press('ArrowRight');
+        assert.equal(await seek.inputValue(),'251');
+        assert.deepEqual(await seek.boundingBox(),box);
+      });
+
+      test('keyboard navigation highlights the comparison link and fades both demo icons', async t => {
+        const {page} = await openPage(t, pool, {viewport:{width:1440,height:900}});
+        await page.goto(file('index.html'));
+        await page.evaluate(() => document.querySelector('#desk').scrollIntoView({behavior:'instant'}));
+        const comparison = page.locator('.stage a[href="#speed"]');
+        await comparison.waitFor({state:'visible'});
+        await comparison.focus();
+        await page.waitForFunction(() => {
+          const link = document.querySelector('.stage a[href="#speed"]');
+          return link.matches(':focus-visible') && getComputedStyle(link).color === getComputedStyle(link).getPropertyValue('--blue');
+        });
+        const markup = page.locator('[data-demo="markup"]');
+        await markup.focus();
+        await page.evaluate(() => {
+          window.fadingIcons = new Set();
+          document.querySelector('.choices').addEventListener('transitionrun', event => {
+            if (event.target.localName === 'svg' && event.propertyName === 'color')
+              fadingIcons.add(event.target.closest('button').dataset.demo);
+          });
+        });
+        await markup.press('Enter');
+        await page.waitForFunction(() => fadingIcons.has('zones') && fadingIcons.has('markup'));
+      });
+
+      test('a vertical swipe on the slip scrolls the page and restores the selected words', async t => {
+        const {page} = await openPage(t, pool, {viewport:{width:390,height:844},hasTouch:true,isMobile:true,reducedMotion:'reduce'});
+        await page.goto(file('index.html'));
+        await page.evaluate(() => document.fonts.ready);
+        const slip = page.locator('.extract');
+        await slip.evaluate(el => el.scrollIntoView({block:'center',behavior:'instant'}));
+        const box = await slip.boundingBox();
+        const client = await page.context().newCDPSession(page);
+        const start = await page.evaluate(() => scrollY);
+        const text = page.locator('#text output');
+        const before = await text.textContent();
+        for (let dy = 0; dy <= 180; dy += 20) {
+          await client.send('Input.dispatchTouchEvent', {type:dy ? 'touchMove' : 'touchStart',
+            touchPoints:[{x:box.x + box.width/2,y:box.y + box.height*.7 - dy}]});
+        }
+        await client.send('Input.dispatchTouchEvent', {type:'touchEnd',touchPoints:[]});
+        assert.ok(await page.evaluate(() => scrollY) > start + 80);
+        assert.equal(await text.textContent(),before);
+      });
+
+      test('the slip marks selected words in forced colours', async t => {
+        const {page} = await openPage(t, pool, {forcedColors:'active'});
+        await page.goto(file('index.html'));
+        const marks = await page.locator('.picked span').evaluateAll(rows => rows.map(row => {
+          const style = getComputedStyle(row);
+          return {visible:style.opacity !== '0', width:row.offsetWidth,
+            outlined:parseFloat(style.outlineWidth) >= 2 && style.outlineStyle === 'solid',
+            transparent:style.backgroundColor.endsWith(', 0)')};
+        }));
+        const visible = marks.filter(mark => mark.visible);
+        assert.equal(visible.length,2);
+        assert.ok(visible.every(mark => mark.width > 0 && mark.outlined && mark.transparent));
+      });
+
+      // Dedicated browser instance: WEBGL_lose_context resets the GPU context intentionally.
+      test('losing the GPU while the 3D is built keeps the still, and the 3D returns with it', async t => {
+        const browser = await chromium.launch({channel:'chromium'});
+        t.after(() => browser.close());
+        const page = await browser.newPage({viewport:{width:1440,height:900}});
+        await page.addInitScript(() => {
+          // Lose the context in the first pause after the renderer exists.
+          const create = WebGL2RenderingContext.prototype.createTexture;
+          let gl;
+          WebGL2RenderingContext.prototype.createTexture = function() { gl ??= this; return create.call(this); };
+          scheduler.yield = async () => {
+            await new Promise(resolve => setTimeout(resolve));
+            if (!gl || window.gpu) return;
+            window.gpu = gl.getExtension('WEBGL_lose_context');
+            gpu.loseContext();
+            await new Promise(resolve => setTimeout(resolve, 100));
+          };
+        });
+        await page.goto(file('index.html'));
+        if (!await page.evaluate(() => !!document.createElement('canvas').getContext('webgl2'))) return t.skip('no WebGL');
+        await page.waitForFunction(() => window.gpu);
+        await page.waitForTimeout(1500);
+        assert.equal(await page.locator('.still img').evaluate(img => getComputedStyle(img).visibility), 'visible');
+        assert.equal(await page.locator('.visual.ready').count(), 0);
+        await page.evaluate(() => gpu.restoreContext());
+        await page.locator('.visual.ready').waitFor({state:'attached'});
+      });
+
+      // The local fallback uses Windows' Arial. Force the late swap even on a warm cache.
+      if (process.platform === 'win32') test('the headline stays put when Manrope arrives', async t => {
+        const {page} = await openPage(t, pool, {reducedMotion:'reduce'});
+        await page.goto(file('index.html'));
+        for (const [width,height] of [[390,844],[1440,900],[1920,1080],[2560,1440]]) {
+          await page.setViewportSize({width,height});
+          const [before,after] = await page.evaluate(async () => {
+            async function lines() {
+              const range = document.createRange();
+              range.selectNodeContents(document.querySelector('h1'));
+              range.getBoundingClientRect();
+              await document.fonts.ready;
+              return [...range.getClientRects()].filter(r => r.width).map(r => [r.x,r.y,r.height]);
+            }
+            document.body.style.fontFamily = '"Manrope fallback",Arial,sans-serif';
+            const local = await lines();
+            document.body.style.fontFamily = '';
+            return [local, await lines()];
+          });
+          assert.equal(after.length,2);
+          assert.deepEqual(before,after,width + ' px');
+        }
+      });
+
+      test('the opening still fits the space it gets', async t => {
+        for (const [width, height, deviceScaleFactor, name] of [[390,844,3,'shortcut-1200'], [844,390,2,'shortcut-1200'],
+          [1920,1080,1,'shortcut-1200'], [1920,1080,2,'shortcut']]) {
+          const {page, close} = await openPage(t, pool, {viewport:{width,height}, deviceScaleFactor, reducedMotion:'reduce'});
+          const images = [];
+          page.on('request', request => { if (/\/shortcut(-1200)?\.webp$/.test(request.url())) images.push(request.url().split('/').pop()); });
+          await page.goto(file('index.html'));
+          assert.equal(await page.locator('.still img').evaluate(img => img.currentSrc.split('/').pop()), name + '.webp', width + ' px');
+          assert.deepEqual([...new Set(images)], [name + '.webp']);
+          await close();
+        }
+      });
+
+      test('reduced motion skips the 3D bundle and autoplay', async t => {
+        const {page} = await openPage(t, pool, { reducedMotion:'reduce' });
+        const requests = [];
+        page.on('request', request => requests.push(request.url()));
+        await page.goto(file('index.html'));
+        assert.ok(await page.locator('.stage').evaluate(stage =>
+          stage.dispatchEvent(new WheelEvent('wheel', {deltaY:120,cancelable:true}))));
+        await page.locator('nav a[href="#features"]').click();
+        await page.locator('video').waitFor();
+        assert.ok(await page.locator('video').evaluate(el => el.paused));
+        assert.deepEqual(requests.filter(u => /\/(hardware|three)\./.test(new URL(u).pathname)), []);
+      });
+
+      registerSharedEngineTests(chromium, pool);
+    });
   }
-});
 
-test('reduced motion skips the 3D bundle and autoplay', async t => {
-  const browser = await chromium.launch();
-  t.after(() => browser.close());
-  const page = await browser.newPage({ reducedMotion:'reduce' });
-  const requests = [];
-  page.on('request', request => requests.push(request.url()));
-  await page.goto(file('index.html'));
-  assert.ok(await page.locator('.stage').evaluate(stage =>
-    stage.dispatchEvent(new WheelEvent('wheel', {deltaY:120,cancelable:true}))));
-  await page.locator('nav a[href="#features"]').click();
-  await page.locator('video').waitFor();
-  assert.ok(await page.locator('video').evaluate(el => el.paused));
-  assert.deepEqual(requests.filter(u => /\/(hardware|three)\./.test(new URL(u).pathname)), []);
+  if (wantBrowser('firefox')) {
+    describe('firefox', {concurrency: false}, () => {
+      const pool = createBrowserPool(firefox);
+      after(() => pool.closeAll());
+      registerSharedEngineTests(firefox, pool);
+    });
+  }
+
+  if (wantBrowser('webkit')) {
+    describe('webkit', {concurrency: false}, () => {
+      const pool = createBrowserPool(webkit);
+      after(() => pool.closeAll());
+
+      test('WebKit reserves room for every demo description after a phone resize', async t => {
+        const {page} = await openPage(t, pool, {viewport:{width:390,height:844},isMobile:true,hasTouch:true});
+        await page.goto(file('index.html'));
+        await page.evaluate(() => document.fonts.ready);
+        const tabs = page.locator('.choices');
+        const before = await tabs.boundingBox();
+        await page.setViewportSize({width:320,height:844});
+        const resized = await tabs.boundingBox();
+        // The text recognition description gains a third line at this width.
+        assert.ok(resized.height > before.height);
+        assert.ok(await tabs.evaluate(row => [...row.querySelectorAll('p')].every(p => p.scrollHeight <= p.clientHeight)));
+        await tabs.locator('[data-demo=extractor]').tap();
+        assert.equal((await tabs.boundingBox()).height,resized.height);
+      });
+
+      registerSharedEngineTests(webkit, pool);
+    });
+  }
 });
