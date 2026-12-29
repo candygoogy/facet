@@ -669,3 +669,41 @@ fn framed_wire_bytes_decode_and_reject_invalid_frames_with_exact_errors() {
         Err(IpcError::InvalidField("fields"))
     );
 }
+
+#[test]
+fn turned_on_too_long_ago_handles_extreme_timestamps_without_overflow() {
+    use snip_ipc::{AudioChanges, AudioChoice};
+
+    for at in [i64::MIN, i64::MIN + 1, -1, 0] {
+        let ancient = AudioChanges {
+            microphone: Some(AudioChoice { value: true, at }),
+            system_sound: None,
+        };
+        assert!(
+            ancient.turned_on_too_long_ago(),
+            "ancient timestamp {at} must count as too long ago"
+        );
+        let turned_off = AudioChanges {
+            microphone: Some(AudioChoice { value: false, at }),
+            system_sound: None,
+        };
+        assert!(
+            !turned_off.turned_on_too_long_ago(),
+            "turned-off switch at {at} must not count as turned on too long ago"
+        );
+    }
+    let future = AudioChanges {
+        microphone: None,
+        system_sound: Some(AudioChoice {
+            value: true,
+            at: i64::MAX,
+        }),
+    };
+    assert!(!future.turned_on_too_long_ago());
+    let fresh = AudioChanges {
+        microphone: Some(AudioChoice::now(true)),
+        system_sound: None,
+    };
+    assert!(!fresh.turned_on_too_long_ago());
+}
+
