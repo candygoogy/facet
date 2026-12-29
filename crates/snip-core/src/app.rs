@@ -2476,9 +2476,19 @@ impl Delivery {
     }
 }
 
+/// An instant save can outlive its preview. Track only the capture and where
+/// to warn, without keeping the picture alive after the worker finishes.
+struct InstantSave {
+    id: u64,
+    area: Rect,
+    failed: bool,
+}
+
 /// What the last capture still shows once the copy has answered ([`next_show`]).
 #[derive(Default)]
 struct Waiting {
+    /// Outstanding instant saves and failures no card has shown yet.
+    instant_saves: Vec<InstantSave>,
     /// Attempt that produced the picture, distinct from its delivery id.
     picture_attempt: Option<u64>,
     /// The toast, for a capture with these bounds, and what it says. Set when the picture
@@ -2492,6 +2502,43 @@ struct Waiting {
 }
 
 impl Waiting {
+    fn instant_saved(&mut self, capture: u64, outcome: &SaveOutcome) {
+        let Some(i) = self
+            .instant_saves
+            .iter()
+            .position(|save| save.id == capture)
+        else {
+            return;
+        };
+        match outcome {
+            SaveOutcome::Saved(_) => {
+                self.instant_saves.remove(i);
+            }
+            SaveOutcome::NeedsOtherFolder { .. } => self.instant_saves[i].failed = true,
+        }
+    }
+
+    /// The copy gets its usual turn. Give a card the chance to offer Save
+    /// elsewhere, then show any missed warning when it can stay on screen.
+    fn toast_ready(&self, open: bool) -> bool {
+        self.toast.is_some()
+            || (!open && !self.card && self.instant_saves.iter().any(|save| save.failed))
+    }
+
+    fn take_toast(&mut self) -> Option<(Rect, ToastSays)> {
+        self.toast.take().or_else(|| {
+            let i = self.instant_saves.iter().position(|save| save.failed)?;
+            let save = self.instant_saves.remove(i);
+            Some((
+                save.area,
+                ToastSays::Say(
+                    snip_render::ToastKind::Problem,
+                    crate::editor_window::SAVE_FAILED,
+                ),
+            ))
+        })
+    }
+
     /// Accept a picture's answer even when a newer picker or extractor
     /// has already started its own fade.
     fn answer_picture(
@@ -2630,6 +2677,23 @@ enum CaptureOutput {
     Image,
     PngFile,
     SaveAs,
+}
+
+fn capture_toast(
+    instant: Option<InstantKind>,
+    output: CaptureOutput,
+    plan: &FilePlan,
+) -> ToastSays {
+    match instant {
+        _ if output == CaptureOutput::PngFile => ToastSays::Say(
+            snip_render::ToastKind::Done,
+            snip_render::TOAST_TEXT_PNG_FILE,
+        ),
+        // An instant copy can finish before its automatic save has even started.
+        Some(InstantKind::Window) => ToastSays::WindowCopied,
+        Some(InstantKind::FullScreen) => ToastSays::Copied,
+        None => ToastSays::screenshot(matches!(plan, FilePlan::AutoInto(_))),
+    }
 }
 
 /// A confirmed capture whose picture is still on its way back from the graphics card.
@@ -4557,7 +4621,7 @@ impl App {
             .as_ref()
             .is_some_and(|o| o.is_open() || o.exit_needs_frames());
         next_show(
-            self.waiting.toast.is_some(),
+            self.waiting.toast_ready(self.toast.is_some()),
             self.waiting.card,
             // The clipboard may answer before the picture is in ([`ClipFeed`]).
             self.stage.holds_windows() || self.reading.is_some(),
@@ -4584,7 +4648,7 @@ impl App {
         match next {
             Some(Show::Toast) => {
                 let mut staged = false;
-                if let Some((area, says)) = self.waiting.toast.take() {
+                if let Some((area, says)) = self.waiting.take_toast() {
                     match self.take_staged_toast(area, says) {
                         Some(s) => {
                             self.toast = Some(s.show());
@@ -4624,6 +4688,12 @@ impl App {
     fn show_waiting_card(&mut self, at: Option<f64>, started: Instant) {
         self.waiting.card = false;
         let shown = self.show_card();
+        if shown
+            && let Some(last) = &self.last
+            && last.save_failed.is_some()
+        {
+            self.waiting.instant_saves.retain(|save| save.id != last.id);
+        }
         if let (Some(d), Some(at)) = (self.waiting.timing.as_mut(), at) {
             d.card = shown.then(|| (at, ms_since(started)));
         }
@@ -4663,13 +4733,7 @@ impl App {
         if self.waiting.staged.is_some()
             || !matches!(
                 says,
-                ToastSays::Copied
-                    | ToastSays::CopiedAndSaved
-                    | ToastSays::WindowCopied
-                    | ToastSays::Say(
-                        snip_render::ToastKind::Done,
-                        crate::window_copy::WINDOW_COPIED_SAVED
-                    )
+                ToastSays::Copied | ToastSays::CopiedAndSaved | ToastSays::WindowCopied
             )
             || busy
             || !self.stage.holds_windows()
@@ -7697,16 +7761,7 @@ impl App {
         let auto_save = matches!(plan, FilePlan::AutoInto(_) | FilePlan::Cannot(_));
         // The toast shows once the copy has answered, over the overlay's exit fade if it
         // still runs (`show_waiting`); `on_copied` drops it if it is not wanted.
-        let toast = match r.instant {
-            _ if r.output == CaptureOutput::PngFile => ToastSays::Say(
-                snip_render::ToastKind::Done,
-                snip_render::TOAST_TEXT_PNG_FILE,
-            ),
-            Some(InstantKind::Window) => {
-                crate::window_copy::window_toast(matches!(plan, FilePlan::AutoInto(_)))
-            }
-            _ => ToastSays::screenshot(matches!(plan, FilePlan::AutoInto(_))),
-        };
+        let toast = capture_toast(r.instant, r.output, &plan);
         self.waiting.toast = Some((r.bounds, toast));
         // The reply can already be in the queue after the exit work. Prepare the hidden
         // toast before draining it, as show_waiting does while a later reply is on its way.
@@ -7750,6 +7805,17 @@ impl App {
                     last.save_failed = Some((SaveFailure::FolderMissing, reason));
                 }
             }
+        }
+        if r.instant.is_some() && auto_save {
+            self.waiting.instant_saves.push(InstantSave {
+                id,
+                area: r.bounds,
+                // No destination or the worker could not take the job.
+                failed: self
+                    .last
+                    .as_ref()
+                    .is_some_and(|last| last.save_failed.is_some()),
+            });
         }
         if answered.is_some() && self.closed.iter().any(|c| c.id == id) {
             self.waiting.toast = self.closed_done(id);
@@ -8002,6 +8068,8 @@ impl App {
             self.on_pin_saved(capture, outcome);
             return;
         }
+        // A second picture may already have replaced last.
+        self.waiting.instant_saved(capture, &outcome);
         if let Some(c) = self.closed.iter_mut().find(|c| c.id == capture) {
             (c.saving, c.saved) = (false, matches!(outcome, SaveOutcome::Saved(_)));
         }
@@ -8287,7 +8355,7 @@ impl App {
     }
 
     /// Shows the "copied" toast on the monitor that holds most of `area`, saying `says`
-    /// ("saved" too when an auto-save is under way). One still showing gives it its place
+    /// as soon as the copy has answered. One still showing gives it its place
     /// (no second entrance; [`Toast::show`]); a capture that opens the overlay drops it at
     /// once before this (`capture`, `clear_for_menu_capture`).
     fn show_toast(&mut self, area: Rect, says: ToastSays) {
@@ -16969,6 +17037,67 @@ enabled = false
     }
 
     #[test]
+    fn instant_copy_does_not_claim_a_planned_save_has_finished() {
+        let plan = FilePlan::AutoInto(PathBuf::from("shots"));
+        assert_eq!(
+            [
+                capture_toast(Some(InstantKind::Window), CaptureOutput::Image, &plan),
+                capture_toast(Some(InstantKind::FullScreen), CaptureOutput::Image, &plan),
+            ],
+            [ToastSays::WindowCopied, ToastSays::Copied]
+        );
+    }
+
+    #[test]
+    fn a_late_instant_save_failure_survives_the_next_copy() {
+        let first = Rect {
+            left: 3,
+            top: 4,
+            right: 55,
+            bottom: 60,
+        };
+        let second = Rect::default();
+        let mut waiting = Waiting::default();
+        for (id, area) in [(1, first), (2, second)] {
+            waiting.instant_saves.push(InstantSave {
+                id,
+                area,
+                failed: false,
+            });
+        }
+        waiting.toast = Some((second, ToastSays::Copied));
+        waiting.card = true;
+        waiting.instant_saved(
+            1,
+            &SaveOutcome::NeedsOtherFolder {
+                kind: SaveFailure::DiskFull,
+                reason: "disk full".into(),
+                stage: snip_output::SaveStage::Write,
+                code: None,
+            },
+        );
+        waiting.instant_saved(2, &SaveOutcome::Saved("second.png".into()));
+        assert!(waiting.toast_ready(false));
+        assert_eq!(waiting.take_toast(), Some((second, ToastSays::Copied)));
+        assert!(!waiting.toast_ready(false), "let the next card go first");
+        waiting.card = false; // No regular preview.
+        assert!(!waiting.toast_ready(true), "let the copy message finish");
+        assert!(waiting.toast_ready(false));
+        assert_eq!(
+            waiting.take_toast(),
+            Some((
+                first,
+                ToastSays::Say(
+                    snip_render::ToastKind::Problem,
+                    crate::editor_window::SAVE_FAILED
+                )
+            ))
+        );
+        assert!(!waiting.toast_ready(false));
+        assert!(waiting.instant_saves.is_empty());
+    }
+
+    #[test]
     fn alt_prt_scn_after_an_in_flight_full_screen_copy_keeps_its_own_answer() {
         let dir = app_test_path("instant-burst");
         let mut app = headless_app(&dir);
@@ -17467,7 +17596,7 @@ enabled = false
             assert_eq!(&bmp.bgra[overlap..overlap + 4], &[0x10, 0x20, 0xF0, 0xFF]);
             drop(got);
 
-            let want_toast = crate::window_copy::window_toast(auto_save);
+            let want_toast = ToastSays::WindowCopied;
             assert_eq!(
                 app.waiting.toast,
                 Some((
