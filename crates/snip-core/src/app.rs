@@ -2064,6 +2064,25 @@ fn should_warm_duplication(full_screen_app: bool) -> bool {
     !full_screen_app
 }
 
+/// Interactivity and the full-screen verdict at the start of the shortcut.
+/// Warming the device and raising the overlay can take longer than this check lasts.
+struct PrefixCheck {
+    started: Instant,
+    foreground: isize,
+    screen: FullScreenCheck,
+}
+
+impl PrefixCheck {
+    fn reuse(self, now: Instant, current: impl FnOnce() -> isize) -> Option<FullScreenCheck> {
+        // The foreground may have changed during the shell query and changed
+        // back while preparing the overlay. Check the actual verdict too.
+        (self.screen.verified_foreground() == Some(self.foreground)
+            && now.saturating_duration_since(self.started) <= Duration::from_millis(100)
+            && current() == self.foreground)
+            .then_some(self.screen)
+    }
+}
+
 /// A display's return is a chance to leave a working software fallback.
 /// Windows also reports the current state at registration. Only an off
 /// followed by on earns a retry, and a second off cancels a pending one.
@@ -3030,7 +3049,7 @@ pub struct App {
     spare_pictures: Option<SparePictures>,
     /// Fresh non-fullscreen check captured when `on_prefix(true)` warmed Desktop Duplication,
     /// reused inside `capture()` if `S` follows within 100 ms on the same foreground window.
-    warm_fs_check: Option<(Instant, isize, FullScreenCheck)>,
+    warm_fs_check: Option<PrefixCheck>,
     /// When the renderer gives back the memory it keeps between drawings.
     idle_trim: IdleTrim,
     /// When the Win+Shift prefix warms the overlay's first frame.
@@ -3594,6 +3613,7 @@ impl App {
         if self.warm.deadline().is_some() {
             return;
         }
+        let checked_at = Instant::now();
         let ready = !self.paused
             && !self.busy()
             && self.overlay.is_some()
@@ -3693,7 +3713,11 @@ impl App {
             self.pins.lend_ahead(&o.windows_for(&o.layout()));
         }
         self.warm_fs_check = if allowed && let Some(c) = check {
-            Some((Instant::now(), fg_now, c))
+            Some(PrefixCheck {
+                started: checked_at,
+                foreground: fg_now,
+                screen: c,
+            })
         } else {
             None
         };
@@ -6365,19 +6389,14 @@ impl App {
             info!("capture: no windows in this run");
             return;
         }
-        // When `on_prefix(true)` just warmed Desktop Duplication (< 100 ms ago) on the exact
-        // same foreground window, desktop interactivity and the non-fullscreen check are
-        // already verified; skip repeating `OpenInputDesktop` and `SHQueryUserNotificationState`.
-        let reused_check = warm
-            .as_ref()
-            .and(warm_check)
-            .filter(|(at, fg, _)| {
-                at.elapsed() <= Duration::from_millis(100) && *fg != 0 && {
-                    // SAFETY: plain Win32 query returning the current foreground HWND.
-                    unsafe { GetForegroundWindow() }.0 as isize == *fg
-                }
+        // A recent prefix check on the same window saves another desktop
+        // and full-screen query. Its age includes making the warm sessions.
+        let reused_check = warm.as_ref().and(warm_check).and_then(|check| {
+            check.reuse(Instant::now(), || {
+                // SAFETY: plain Win32 query returning the current foreground HWND.
+                unsafe { GetForegroundWindow() }.0 as isize
             })
-            .map(|(_, _, c)| c);
+        });
         if reused_check.is_none() && !snip_win::desktop_is_interactive() {
             info!("capture: the desktop is not the user's (lock screen?); nothing happens");
             return;
@@ -13448,6 +13467,30 @@ mod tests {
                 bottom: 2160,
             }),
         }
+    }
+
+    #[test]
+    fn a_prefix_check_has_to_be_fresh_and_about_the_same_window() {
+        let start = Instant::now();
+        let checked = |foreground| PrefixCheck {
+            started: start,
+            foreground: 31,
+            screen: FullScreenCheck {
+                foreground,
+                ..no_full_screen()
+            },
+        };
+        let latest = start + Duration::from_millis(100);
+        assert_eq!(
+            checked(Some(31)).reuse(latest, || 31),
+            Some(checked(Some(31)).screen)
+        );
+        assert!(checked(Some(31)).reuse(latest, || 32).is_none());
+        for other in [None, Some(0), Some(32)] {
+            assert!(checked(other).reuse(start, || 31).is_none());
+        }
+        let warmed = start + Duration::from_millis(125);
+        assert!(checked(Some(31)).reuse(warmed, || 31).is_none());
     }
 
     #[test]
