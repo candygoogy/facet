@@ -14,7 +14,8 @@ class InstallerTests(unittest.TestCase):
                 self.assertNotIn("Check:", line)
         for name in ("facet-update.exe", "text-find.onnx", "text-read.onnx"):
             self.assertIn(f'Source: "{{#FilesDir}}\\{name}"; DestDir: "{{app}}"; Flags: ignoreversion', SCRIPT)
-        self.assertIn('Filename: "{app}\\facet.exe"; Flags: nowait runasoriginaluser; Check: not HandElevated', SCRIPT)
+        self.assertIn('Filename: "{app}\\facet.exe"; Parameters: "{code:StartParameters}"; '
+                      'Flags: nowait runasoriginaluser; Check: not HandElevated', SCRIPT.splitlines())
         self.assertIn("WizardSilent", SCRIPT)
         self.assertIn("'/RELAUNCH'", SCRIPT)
         setup = SCRIPT.split("function InitializeSetup()", 1)[1].split("\nend;", 1)[0]
@@ -29,6 +30,22 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("'uninstall'", update)
         self.assertNotIn("QuitCore()", update)
         self.assertIn("snip-instance-snip-video", update)
+
+    def test_only_a_successful_update_with_the_original_window_open_reopens_home(self):
+        parameters = SCRIPT.split("function StartParameters(", 1)[1].split("\nend;", 1)[0]
+        self.assertRegex(parameters, r"Result := '';\s+if Relaunch and ReopenWindow then\s+"
+                                     r"Result := '--after-update=\{#AppVersion\}';$")
+        prepare = SCRIPT.split("function PrepareToInstall(", 1)[1].split("\nend;", 1)[0]
+        update, manual = prepare.split("\n  else\n", 1)
+        self.assertIn("ReopenWindow := False;", update)
+        self.assertIn("WindowProcess := StrToIntDef(GetEnv('FACET_INSTALL_UI'), 0);", update)
+        self.assertRegex(update, r"if WindowProcess > 0 then\s+"
+                                 r"ReopenWindow := CheckForMutexes\('Local\\Facet-Install-Window-\{#AppVersion\}-'"
+                                 r"\s+\+ IntToStr\(WindowProcess\)\);")
+        self.assertLess(update.index("ReopenWindow := CheckForMutexes"), update.index("'uninstall'"))
+        self.assertNotIn("ReopenWindow", manual)
+        failed = SCRIPT.split("procedure DeinitializeSetup()", 1)[1].split("\nend;", 1)[0]
+        self.assertIn("Exec(ExpandConstant('{app}\\facet.exe'), '', '', SW_SHOW, ewNoWait, Code);", failed)
 
     def test_manual_setup_needs_a_safe_quit_and_no_open_clip(self):
         prepare = SCRIPT.split("function PrepareToInstall(", 1)[1].split("\nend;", 1)[0]
