@@ -6,11 +6,13 @@
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AnyElement, App, Hsla, IntoElement, ParentElement as _, RenderOnce, SharedString, Styled as _,
-    Window, div, px,
+    AnyElement, App, ElementId, Hsla, InteractiveElement as _, IntoElement, ParentElement as _,
+    RenderOnce, Role, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    accesskit::Live, div, px,
 };
 
 use crate::theme::{Palette, TypeRamp as _, palette};
+use crate::widgets::a11y::A11yExt as _;
 use crate::widgets::icon::glyph;
 
 /// Something that went wrong, as an [`InfoBar`] says it: what happened (the title) and
@@ -27,7 +29,9 @@ pub struct Problem {
 impl Problem {
     /// The bar that says it, Critical.
     pub fn bar(self) -> InfoBar {
-        InfoBar::new(Severity::Critical, self.message).title(self.title)
+        InfoBar::new(Severity::Critical, self.message)
+            .title(self.title)
+            .accessible_text(format!("{}. {}", self.title, self.message))
     }
 }
 
@@ -123,8 +127,11 @@ fn colours(severity: Severity, p: &Palette) -> (Hsla, Hsla) {
 /// An InfoBar: a title, a message and its actions.
 #[derive(IntoElement)]
 pub struct InfoBar {
+    id: Option<ElementId>,
     severity: Severity,
     title: Option<SharedString>,
+    accessible: Option<SharedString>,
+    inert: bool,
     message: AnyElement,
     link: Option<AnyElement>,
     more: Vec<AnyElement>,
@@ -136,14 +143,36 @@ impl InfoBar {
     /// A bar saying `message`.
     pub fn new(severity: Severity, message: impl IntoElement) -> InfoBar {
         InfoBar {
+            id: None,
             severity,
             title: None,
+            accessible: None,
+            inert: false,
             message: message.into_any_element(),
             link: None,
             more: Vec::new(),
             progress: None,
             actions: Vec::new(),
         }
+    }
+
+    /// Stable element ID for this bar's accessibility node.
+    pub fn id(mut self, id: impl Into<ElementId>) -> InfoBar {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// Announces `text` to screen readers as a live `Alert` (Critical) or `Status` (Caution/Info)
+    /// region while the bar is not [`InfoBar::inert`].
+    pub fn accessible_text(mut self, text: impl Into<SharedString>) -> InfoBar {
+        self.accessible = Some(text.into());
+        self
+    }
+
+    /// Silences accessibility announcements while a bar is folding or fading away.
+    pub fn inert(mut self, inert: bool) -> InfoBar {
+        self.inert = inert;
+        self
     }
 
     /// Another line under the message.
@@ -210,7 +239,21 @@ impl RenderOnce for InfoBar {
                     })),
             );
         let has_action = !self.actions.is_empty();
+        let spoken = (!self.inert).then_some(self.accessible).flatten();
+        let live = spoken.as_ref().map(|_| match self.severity {
+            Severity::Critical => Live::Assertive,
+            Severity::Info | Severity::Caution => Live::Polite,
+        });
+        let role = match self.severity {
+            Severity::Critical => Role::Alert,
+            Severity::Info | Severity::Caution => Role::Status,
+        };
+        let id = self.id.unwrap_or_else(|| match &spoken {
+            Some(text) => ElementId::from(SharedString::from(format!("info-bar:{text}"))),
+            None => ElementId::from("info-bar-inert"),
+        });
         div()
+            .id(id)
             .flex()
             .items_start()
             .w_full()
@@ -232,6 +275,7 @@ impl RenderOnce for InfoBar {
                         })
                 }
             })
+            .when_some(spoken, |this, text| this.role(role).aria_label(text))
             .child(icon)
             .child(
                 div()
@@ -279,6 +323,7 @@ impl RenderOnce for InfoBar {
                         .children(self.actions),
                 )
             })
+            .a11y_live_if(live)
     }
 }
 
@@ -393,5 +438,46 @@ mod tests {
             "height {} < 48",
             f32::from(b.size.height)
         );
+    }
+
+    #[gpui::test]
+    #[allow(clippy::expect_used)]
+    fn a11y_problem_bar_exposes_assertive_alert_live_region(cx: &mut TestAppContext) {
+        use crate::widgets::a11y::inspect_node;
+
+        let (_, cx) = cx.add_window_view(|_, _| InfoHost);
+        let (alert, caution, inert) = cx.update(|window, cx| {
+            let a = super::Problem {
+                title: "Couldn\u{2019}t save the change",
+                message: "The disk is full.",
+            }
+            .bar()
+            .render(window, cx)
+            .into_element();
+            let c = InfoBar::new(Severity::Caution, "Shortcuts are paused")
+                .accessible_text("Shortcuts are paused")
+                .render(window, cx)
+                .into_element();
+            let i = super::Problem {
+                title: "Leaving",
+                message: "Gone.",
+            }
+            .bar()
+            .inert(true)
+            .render(window, cx)
+            .into_element();
+            (inspect_node(&a), inspect_node(&c), inspect_node(&i))
+        });
+        let node = alert.expect("Problem InfoBar must emit an accessibility node");
+        assert_eq!(node.role(), gpui::Role::Alert);
+        assert_eq!(node.live(), Some(gpui::accesskit::Live::Assertive));
+        let label = node.label().unwrap_or("");
+        assert!(label.contains("Couldn\u{2019}t save"), "{label}");
+        assert!(label.contains("The disk is full."), "{label}");
+
+        let c = caution.expect("Caution InfoBar with accessible_text must emit Status node");
+        assert_eq!(c.role(), gpui::Role::Status);
+        assert_eq!(c.live(), Some(gpui::accesskit::Live::Polite));
+        assert!(inert.is_none(), "inert InfoBar must stay silent");
     }
 }
