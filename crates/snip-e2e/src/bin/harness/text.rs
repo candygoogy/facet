@@ -139,7 +139,7 @@ fn copy_all(pid: u32, m: &snip_geometry::Monitor, bounds: Rect) -> Result<(), St
         .filter(|l| !got.contains(&squeeze(l)))
         .collect();
     if !missing.is_empty() {
-        return Err(format!("the copied text {text:?} lacks {missing:?}"));
+        return Err(format!("the copied text lacks {missing:?}"));
     }
     if !sys::any_visible(pid, "snip-overlay") {
         return Err("the overlay closed after Copy all text".to_owned());
@@ -245,7 +245,7 @@ fn qr_copy(
     let text =
         clipboard_text(TEXT_LIMIT).ok_or("no text on the clipboard after the chip's Copy")?;
     if text != QR_URL {
-        return Err(format!("clipboard text {text:?}, wanted {QR_URL:?}"));
+        return Err(format!("the clipboard text is not {QR_URL:?}"));
     }
     if !sys::any_visible(pid, "snip-overlay") {
         return Err("the overlay closed after the chip's Copy".to_owned());

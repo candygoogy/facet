@@ -3,7 +3,7 @@
 //! copy precedence, non-screenshot modes (text, colour picker, recording) and 20-press
 //! latency.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use snip_e2e::{is_provisional, is_screenshot_name, median_p95};
@@ -149,9 +149,30 @@ pub(super) fn close_all_snip_windows(pid: u32) {
     }
 }
 
-/// Waits for `CF_HDROP` with exactly one existing Screenshot PNG file, `DROPEFFECT_COPY`,
-/// and no picture formats on the clipboard. Returns `(path, raw_bytes, decoded_bitmap)`.
-pub(super) fn clipboard_png_file(limit: Duration) -> Result<(PathBuf, Vec<u8>, Bitmap), String> {
+/// Another program can win the clipboard during a run. Open only a file of
+/// this run, and keep a foreign path or name out of the message.
+fn check_run_file(path: &Path, run: &Path) -> Result<(), String> {
+    let full = |p| std::path::absolute(p).map_err(|_| "a path cannot be resolved".to_owned());
+    if !full(path)?.starts_with(full(run)?) {
+        return Err("the file on the clipboard is not from this test run".to_owned());
+    }
+    if !path
+        .file_name()
+        .is_some_and(|n| is_screenshot_name(&n.to_string_lossy(), "png"))
+    {
+        return Err("the file on the clipboard is not named as a Screenshot PNG".to_owned());
+    }
+    Ok(())
+}
+
+/// Waits for `CF_HDROP` with exactly one existing Screenshot PNG file of this run,
+/// `DROPEFFECT_COPY`, and no picture formats on the clipboard. Returns
+/// `(path, raw_bytes, decoded_bitmap)`.
+pub(super) fn clipboard_png_file(
+    ctx: &Ctx,
+    limit: Duration,
+) -> Result<(PathBuf, Vec<u8>, Bitmap), String> {
+    let run = ctx.data.parent().ok_or("the test data has no folder")?;
     let end = Instant::now() + limit;
     let mut last_err = "no file on the clipboard".to_owned();
     loop {
@@ -169,15 +190,7 @@ pub(super) fn clipboard_png_file(limit: Duration) -> Result<(PathBuf, Vec<u8>, B
                     ));
                 }
                 let path = paths.into_iter().next().unwrap();
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
-                if !is_screenshot_name(&name, "png") {
-                    return Err(format!(
-                        "clipboard file name {name:?} is not a Screenshot PNG"
-                    ));
-                }
+                check_run_file(&path, run)?;
                 let bytes = std::fs::read(&path)
                     .map_err(|e| format!("cannot read clipboard PNG {}: {e}", path.display()))?;
                 let bitmap = decode_png(&path)?;
@@ -262,7 +275,7 @@ impl FileRig<'_> {
         self.ctx
             .log
             .wait_for_more(ON_CLIPBOARD, &before, wait::LIMIT)?;
-        let (_, _, bmp) = clipboard_png_file(CLIPBOARD_LIMIT)?;
+        let (_, _, bmp) = clipboard_png_file(self.ctx, CLIPBOARD_LIMIT)?;
         check_rect(self.ctx, &bmp, bounds)?;
         wait_idle(self.pid);
         Ok(())
@@ -347,7 +360,7 @@ impl FileRig<'_> {
         self.ctx
             .log
             .wait_for_more(ON_CLIPBOARD, &before, wait::LIMIT)?;
-        let (path, bytes, bmp) = clipboard_png_file(CLIPBOARD_LIMIT)?;
+        let (path, bytes, bmp) = clipboard_png_file(self.ctx, CLIPBOARD_LIMIT)?;
         if bmp.size != bounds.size() {
             return Err(format!(
                 "PNG size {:?}, expected {:?}",
@@ -413,7 +426,7 @@ impl FileRig<'_> {
         self.ctx
             .log
             .wait_for_more(ON_CLIPBOARD, &before, wait::LIMIT)?;
-        let (path, bytes, bmp) = clipboard_png_file(CLIPBOARD_LIMIT)?;
+        let (path, bytes, bmp) = clipboard_png_file(self.ctx, CLIPBOARD_LIMIT)?;
         if bmp.size != bounds.size() {
             return Err(format!(
                 "Shift+click PNG size {:?}, expected {:?}",
@@ -531,7 +544,7 @@ impl FileRig<'_> {
                 return Err("editor Ctrl+Shift+C was refused".to_owned());
             }
             wait::clipboard_change(seq0, CLIPBOARD_LIMIT)?;
-            let (path1, bytes1, bmp1) = clipboard_png_file(CLIPBOARD_LIMIT)?;
+            let (path1, bytes1, bmp1) = clipboard_png_file(self.ctx, CLIPBOARD_LIMIT)?;
             check_rect(self.ctx, &bmp1, cropped)
                 .map_err(|e| format!("editor Ctrl+Shift+C crop: {e}"))?;
 
@@ -576,7 +589,7 @@ impl FileRig<'_> {
             let seq1 = sys::clipboard_sequence();
             click(centre_of(menu_row).0, centre_of(menu_row).1)?;
             wait::clipboard_change(seq1, CLIPBOARD_LIMIT)?;
-            let (path2, bytes2, bmp2) = clipboard_png_file(CLIPBOARD_LIMIT)?;
+            let (path2, bytes2, bmp2) = clipboard_png_file(self.ctx, CLIPBOARD_LIMIT)?;
             check_rect(self.ctx, &bmp2, cropped)
                 .map_err(|e| format!("editor menu Copy as PNG file: {e}"))?;
             if path2 == path1 {
@@ -757,7 +770,7 @@ impl FileRig<'_> {
             for line_text in snip_e2e::text_patch::LINES {
                 if !squeezed.contains(&squeeze(line_text)) {
                     return Err(format!(
-                        "Text extractor Ctrl+Shift+C text {copied_text:?} missed {line_text:?}"
+                        "Text extractor Ctrl+Shift+C missed the test line {line_text:?}"
                     ));
                 }
             }
@@ -886,7 +899,7 @@ impl FileRig<'_> {
         self.ctx
             .log
             .wait_for_more(ON_CLIPBOARD, &before, wait::LIMIT)?;
-        let (_, _, warm_bmp) = clipboard_png_file(CLIPBOARD_LIMIT)?;
+        let (_, _, warm_bmp) = clipboard_png_file(self.ctx, CLIPBOARD_LIMIT)?;
         check_rect(self.ctx, &warm_bmp, bounds)?;
 
         let mut times = Vec::with_capacity(TIMING_RUNS);
@@ -915,7 +928,7 @@ impl FileRig<'_> {
             times.push(self.ctx.clock.ms(t0, t1));
         }
 
-        let (_, _, last_bmp) = clipboard_png_file(CLIPBOARD_LIMIT)?;
+        let (_, _, last_bmp) = clipboard_png_file(self.ctx, CLIPBOARD_LIMIT)?;
         check_rect(self.ctx, &last_bmp, bounds)?;
         let (med, p95) = median_p95(&times).ok_or("no timing samples")?;
         let (class, pm, sm) = sys::own_priority();
@@ -937,4 +950,27 @@ pub(super) fn squeeze(s: &str) -> String {
         .filter(|c| !c.is_whitespace())
         .flat_map(char::to_lowercase)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_screenshot_of_this_run_is_opened_and_no_name_is_reported() {
+        let run = Path::new(r"D:\Runs\one");
+        let name = "Screenshot 2026-12-29 163000.png";
+        assert_eq!(check_run_file(&run.join("data").join(name), run), Ok(()));
+        for other in [
+            Path::new(r"D:\Runs\one-more").join(name),
+            Path::new(r"C:\Private").join(name),
+            run.join("..").join("two").join(name),
+            run.join("data").join("private notes.png"),
+        ] {
+            let why = check_run_file(&other, run).unwrap_err();
+            for part in ["2026", "Private", "private", "Runs"] {
+                assert!(!why.contains(part), "{why}");
+            }
+        }
+    }
 }

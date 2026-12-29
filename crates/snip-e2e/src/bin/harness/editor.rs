@@ -633,7 +633,7 @@ fn case_tall_copy_during_save(ctx: &Ctx, pid: u32) -> Result<(), String> {
                     clipboard_picture(Duration::from_secs(15))?
                 }
                 CopyKind::CtrlShiftC => {
-                    let (_, _, bmp) = clipboard_png_file(Duration::from_secs(15))?;
+                    let (_, _, bmp) = clipboard_png_file(ctx, Duration::from_secs(15))?;
                     bmp
                 }
             };

@@ -208,7 +208,7 @@ With permission, Facet checks GitHub at most once a day when you bring the main 
 1. Choose **Download** when Facet offers a new version. **Not now** hides the offer in the main window. You can still find it in Settings > About.
 2. Save any picture you can still open only from a notification. Those pictures go away when Facet quits.
 3. Choose **Install** when you're ready. Finish any capture, save or close unsaved pictures and close all pins. Stop recording and close the clip window. The update waits for you and for any saves to finish. You can choose **Cancel** while it waits.
-4. Facet closes, runs Setup silently and starts again with your settings. If you leave Facet's window open while it updates, Home opens again without taking focus and shows the new version; if you close it while the update waits, it stays closed.
+4. Facet closes, runs Setup silently and starts again with your settings. If you leave Facet's window open while it updates, Home opens again without taking focus and shows the new version; if you close it while the update waits, it stays closed. Updates you start from 0.8.0 or earlier don't open it again yet.
 
 You can also run Setup yourself from the [latest release](https://github.com/candygoogy/facet/releases/latest), including after an interrupted update. If the installed version is 0.7.0 or later and Facet is still in use, Setup asks you to save or close pictures and pins, stop recording and try again. An open clip also counts. Earlier versions don't have this check.
 

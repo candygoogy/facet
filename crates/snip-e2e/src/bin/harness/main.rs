@@ -2173,7 +2173,7 @@ fn pick_colour(ctx: &Ctx, pid: u32, opened: (i32, i32), picked: (i32, i32)) -> R
             return Ok(());
         }
         if Instant::now() >= end {
-            return Err(format!("clipboard text {text:?}, wanted {want}"));
+            return Err(format!("the clipboard text is not {want}"));
         }
         std::thread::sleep(Duration::from_millis(20));
     }
