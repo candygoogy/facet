@@ -317,15 +317,17 @@ mod tests {
     fn a_value_put_later_is_waited_for_and_taken_once() {
         let slot = Slot::<u32>::new();
         let other = Arc::clone(&slot);
+        let (waiting, start) = mpsc::channel();
+        slot.on_wait(move |_| waiting.send(()).unwrap());
         let putter = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(20));
+            start.recv().unwrap();
             other.put(7);
         });
         assert_eq!(slot.take(), None);
         let got = slot.wait_take(Instant::now() + Duration::from_secs(5));
         assert_eq!(got, Some(7));
         assert_eq!(slot.take(), None);
-        let _ = putter.join();
+        putter.join().unwrap();
     }
 
     #[test]
