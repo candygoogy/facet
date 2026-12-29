@@ -10,7 +10,7 @@
 //! (one process per test, in parallel) when it is installed, else under `cargo test`; doc
 //! tests are skipped either way, as the workspace has none.
 //! `cargo xtask quick` runs through the local-path check for the edit loop.
-//! The two release builds still run in `check` before every commit.
+//! The global shortcut tests and the two release builds still run in `check` before every commit.
 //!
 //! `cargo xtask boundaries` checks crate dependency boundaries (`boundaries.rs`),
 //! `cargo xtask paths` scans tracked files for local workspace paths (`paths.rs`),
@@ -235,7 +235,7 @@ fn check(quick: bool) -> Result<(), String> {
         let started = Instant::now();
         let result = match step {
             Step::Cargo(args) => run_cargo(&cargo, &root, args),
-            Step::Tests => run_tests(&cargo, &root),
+            Step::Tests => run_tests(&cargo, &root, quick),
             Step::Licences => {
                 cached_metadata(&mut metadata_cache, || cargo_metadata_value(&cargo, &root))
                     .and_then(check_licences)
@@ -259,8 +259,50 @@ fn check(quick: bool) -> Result<(), String> {
     Ok(())
 }
 
+// These integration checks need session-wide shortcuts. The Win helper registers
+// its key only when started by the contention test with its child role set.
+const GLOBAL_SHORTCUT_TESTS: &[&str] = &[
+    "keys::keys_helper_process",
+    "keys::taken_hotkey_is_listed",
+    "settings_apply::taken_shortcut_is_reported_and_others_still_apply",
+    "settings_apply::a_failed_key_is_tried_again_when_the_settings_change_or_status_is_asked",
+    "settings_apply::unchanged_keys_are_not_reregistered",
+    "settings_apply::no_key_is_registered_until_first_run_is_done",
+    "app::tests::change_during_capture_is_deferred",
+];
+
+/// Both runners use the same compiled names. Use nextest's own filterset:
+/// its emulation of libtest's exact skips can leave the tests selected.
+fn quick_test_args(nextest: bool, list: &str) -> Result<Vec<String>, String> {
+    for &name in GLOBAL_SHORTCUT_TESTS {
+        let matches = list
+            .lines()
+            .filter(|l| l.strip_suffix(": test") == Some(name))
+            .count();
+        if matches != 1 {
+            return Err(format!(
+                "quick expected one test named {name}, found {matches}"
+            ));
+        }
+    }
+    if nextest {
+        let tests = GLOBAL_SHORTCUT_TESTS
+            .iter()
+            .map(|name| format!("test(={name})"))
+            .collect::<Vec<_>>()
+            .join(" | ");
+        Ok(vec!["-E".into(), format!("not ({tests})")])
+    } else {
+        let mut args = vec!["--".into(), "--exact".into()];
+        for &name in GLOBAL_SHORTCUT_TESTS {
+            args.extend(["--skip".into(), name.into()]);
+        }
+        Ok(args)
+    }
+}
+
 /// The workspace's tests: under nextest when `cargo nextest` runs, else `cargo test`.
-fn run_tests(cargo: &OsString, root: &Path) -> Result<(), String> {
+fn run_tests(cargo: &OsString, root: &Path, quick: bool) -> Result<(), String> {
     let has_nextest = Command::new(cargo)
         .args(["nextest", "--version"])
         .current_dir(root)
@@ -268,16 +310,42 @@ fn run_tests(cargo: &OsString, root: &Path) -> Result<(), String> {
         .stderr(Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
-    if has_nextest {
-        run_cargo(cargo, root, NEXTEST)
+    let runner = if has_nextest {
+        NEXTEST
     } else {
         println!(
             "xtask: cargo-nextest not found (install it with `cargo install cargo-nextest`); \
              running `cargo {}` instead",
             CARGO_TEST.join(" ")
         );
-        run_cargo(cargo, root, CARGO_TEST)
+        CARGO_TEST
+    };
+    if !quick {
+        return run_cargo(cargo, root, runner);
     }
+
+    let list = Command::new(cargo)
+        .args(CARGO_TEST)
+        .args(["--", "--list", "--format", "terse", "--exact"])
+        .args(GLOBAL_SHORTCUT_TESTS)
+        .current_dir(root)
+        .output()
+        .map_err(|e| format!("cannot list the shortcut tests: {e}"))?;
+    if !list.status.success() {
+        return Err(format!(
+            "listing shortcut tests exited with {}: {}",
+            list.status,
+            String::from_utf8_lossy(&list.stderr).trim()
+        ));
+    }
+    let skips = quick_test_args(has_nextest, &String::from_utf8_lossy(&list.stdout))?;
+    let mut args = runner.to_vec();
+    args.extend(skips.iter().map(String::as_str));
+    println!(
+        "xtask: quick leaves out {} tests that can register global shortcuts. cargo xtask check runs them.",
+        GLOBAL_SHORTCUT_TESTS.len()
+    );
+    run_cargo(cargo, root, &args)
 }
 
 /// The workspace root: the parent of this crate's directory.
@@ -474,6 +542,33 @@ fn check_paths(root: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_skips_the_same_exact_names_with_either_runner() -> Result<(), String> {
+        let list = GLOBAL_SHORTCUT_TESTS
+            .iter()
+            .map(|name| format!("{name}: test\n"))
+            .collect::<String>();
+        let cargo = quick_test_args(false, &list)?;
+        let (flags, skips) = cargo.split_at(2);
+        assert_eq!(flags, ["--", "--exact"]);
+        let (pairs, rest) = skips.as_chunks::<2>();
+        assert!(rest.is_empty());
+        assert_eq!(pairs.len(), GLOBAL_SHORTCUT_TESTS.len());
+        for (pair, name) in pairs.iter().zip(GLOBAL_SHORTCUT_TESTS) {
+            assert_eq!(pair, &["--skip", *name]);
+        }
+        let names = GLOBAL_SHORTCUT_TESTS.join(") | test(=");
+        let filter = format!("not (test(={names}))");
+        assert_eq!(quick_test_args(true, &list)?, ["-E", &filter]);
+        for &name in GLOBAL_SHORTCUT_TESTS {
+            let changed = list.replace(&format!("{name}: test"), &format!("{name}_new: test"));
+            assert!(quick_test_args(true, &changed).is_err());
+            let duplicate = format!("{list}{name}: test\n");
+            assert!(quick_test_args(false, &duplicate).is_err());
+        }
+        Ok(())
+    }
 
     /// A failed `cargo metadata` must come back as the step's own result, so `check` names
     /// the step that failed; a fetched one is kept for the next step.

@@ -11,7 +11,7 @@ You need Windows 11, [rustup](https://rustup.rs) and the MSVC build tools. `rust
 | Command | Does |
 |---|---|
 | `cargo build --release` | Builds `facet.exe`, `facet-ui.exe`, `facet-video.exe` and `facet-update.exe` into `target\release` |
-| `cargo xtask quick` | Runs formatting, both Clippy checks, tests, licences, boundaries and local-path checks during development. Leaves both release builds for the full check |
+| `cargo xtask quick` | Runs formatting, both Clippy checks, tests, licences, boundaries and local-path checks during development. Leaves the global shortcut tests and both release builds for `cargo xtask check`, which is still required before committing or pushing |
 | `cargo xtask check` | Formatter check, clippy (also on the shipped build), the tests, the licence check, the boundary check, the local-path check, and two build checks: the tools' build carries the `test-hooks` marker, and the shipped build carries neither the marker nor any `SNIP_` name. Must pass before every commit |
 | `cargo xtask boundaries` | Verifies pure crates (`snip-geometry`, `snip-draw`, `snip-text`) have no Windows dependencies and no crate pulls network client crates |
 | `cargo xtask paths` | Scans git-tracked text files for local developer workspace paths |
@@ -31,11 +31,7 @@ GitHub Actions always scans for local paths. Changes limited to `site/`, `docs/`
 
 The picker and pin scenarios use a focused test copy of Facet. Quit the installed copy first. Both scenarios skip the idle hour unless you pass `--idle-minutes`. Neither requests a clipboard copy or saves a screenshot. The pin can look identical to the pattern underneath, so its timing is an upper bound. The harness checks which window is on top at the centre of the selection before and after two composition passes. The picker needs an unrotated primary display and aborts if the duplication session changes. Use `--out` to keep separate reports, then compare two runs of the same scenario with `bench-diff`. For comparable numbers, start the command yourself on an idle PC.
 
-`e2e`, `bench` and the desktop tests take over the screen, keyboard and clipboard, so run them only when you are not using the PC. They capture only while a full-screen test pattern covers every monitor, and they delete their captures. The desktop tests are marked `#[ignore = "desktop: ..."]`:
-
-```
-cargo test --workspace -- --ignored --test-threads=1
-```
+`e2e`, `bench` and the desktop tests take over the screen, keyboard and clipboard, so run them only when you are not using the PC. They capture only while a full-screen test pattern covers every monitor, and they delete their captures. List the ignored tests with `cargo nextest list --locked --workspace --run-ignored only`. Check the reason on each `#[ignore]` and the test's setup before selecting a single test by its exact name. Some entries are helpers that another test starts.
 
 Timing numbers count only from a run you start yourself, from your own terminal, on a quiet PC.
 
