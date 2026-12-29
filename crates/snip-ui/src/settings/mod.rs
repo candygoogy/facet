@@ -265,6 +265,8 @@ pub(crate) struct Model {
     queued: Vec<Change>,
     /// Changes being written now, off the UI thread; `None` while no write runs.
     writing: Option<Vec<Change>>,
+    /// The file was read again on refresh or reopen while a reply was pending.
+    read_during_write: bool,
     /// Requested on the first visit to Text recognition.
     languages: text::Languages,
     /// The Windows Screenshots folder, read the first time it is shown.
@@ -329,6 +331,7 @@ impl Model {
             retry: None,
             queued: Vec::new(),
             writing: None,
+            read_during_write: false,
             languages: text::Languages::Unread,
             windows_folder: OnceCell::new(),
             recordings_folder: OnceCell::new(),
@@ -361,6 +364,7 @@ impl Model {
                 m.core = core;
                 // Keep fresh choices made outside the window, with both
                 // the batch in flight and later clicks shown on top.
+                m.read_during_write = true;
                 m.store = store;
                 m.show_pending();
             });
@@ -489,12 +493,17 @@ impl Model {
             return;
         }
         let batch = self.writing.take();
+        let read = std::mem::take(&mut self.read_during_write);
         match result {
             Ok((settings, status)) => {
                 if settings.general.online == Online::Off {
                     updates::shared(cx).update(cx, |u, _| u.off_pending = false);
                 }
-                self.store.settle(Some(settings), &self.queued);
+                // A manual edit can land on either side of the write.
+                // Recheck only when a later read and this reply disagree.
+                let recheck = read && self.store.saved() != &settings;
+                self.store
+                    .settle((!recheck).then_some(settings), &self.queued);
                 self.problem = None;
                 self.retry = None;
                 let request = self.next_status_request();
@@ -570,6 +579,8 @@ impl Model {
     /// Reads the settings file again; the changes still on their way show on top.
     fn reload(&mut self, cx: &mut Context<Self>) {
         let before = self.store.get().clone();
+        // The user can restore exactly the bytes from before this write.
+        self.read_during_write |= self.writing.is_some();
         self.store.reload();
         self.show_pending();
         if *self.store.get() != before {
@@ -1935,6 +1946,34 @@ mod audio_tests {
         drop(home);
         cx.run_until_parked();
         assert!(cx.read(|cx| model.read(cx).writing.is_none()));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[gpui::test]
+    fn a_write_reply_keeps_later_settings_read_on_activation(cx: &mut TestAppContext) {
+        let (store, dir) = test_store("settings-activation");
+        let model = cx.new(|_| Model::new(Arc::new(Fake), store));
+        model.update(cx, |m, cx| {
+            m.held_replies = Some(vec![]);
+            m.set(|s| s.screenshots.preview_seconds = 7, cx);
+        });
+        cx.run_until_parked();
+        // The worker has saved the delay. A file edit comes before its reply.
+        std::fs::write(
+            dir.join("settings.toml"),
+            "[general]\nonline = \"off\"\n[screenshots]\npreview_seconds = 7\ncopied_toast = false\n",
+        )
+        .unwrap();
+        model.update(cx, |m, cx| {
+            m.reload(cx);
+            assert!(!m.settings().screenshots.copied_toast);
+            m.held_replies = None;
+            let done = m.held_write.take().unwrap();
+            m.written(Ok(done), cx);
+            assert_eq!(m.settings().general.online, Online::Off);
+            assert!(!m.settings().screenshots.copied_toast);
+            assert_eq!(m.settings().screenshots.preview_seconds, 7);
+        });
         std::fs::remove_dir_all(dir).unwrap();
     }
 
