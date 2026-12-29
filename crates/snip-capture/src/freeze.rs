@@ -169,9 +169,12 @@ enum Clean {
     NotDelivered,
 }
 
-enum CleanRequest {
+/// How to collect pointer-free pictures while the overlay is visible.
+#[derive(Debug, Clone, Copy)]
+pub enum CleanRequest {
     /// Collect all replies, expiring only monitors needed by a blocked reader.
     Poll(Option<Rect>),
+    /// Wait for pending pictures up to their original deadlines.
     Wait,
 }
 
@@ -210,7 +213,12 @@ impl FrozenMonitor {
     }
 
     /// True if this poll or wait resolved the pending picture.
-    fn resolve_clean(&mut self, gpu: &Gpu<'_>, request: CleanRequest) -> bool {
+    fn resolve_clean(
+        &mut self,
+        gpu: &Gpu<'_>,
+        request: CleanRequest,
+        bind: &mut impl FnMut(MonitorId, &ID3D11Texture2D) -> bool,
+    ) -> bool {
         let Clean::Pending {
             slot,
             since,
@@ -237,19 +245,56 @@ impl FrozenMonitor {
         });
         match outcome {
             Some(Ok((method, shot, parts))) => {
-                // Use the same settled picture for display, analysis and delivery.
-                let fit = self.fit_clean(gpu, &shot.texture, parts);
+                let mut fit = self.fit_clean(parts);
                 if let CleanFit::Kept(_) = fit {
                     // The first picture stays, pointer and all, rather than a wrong patch.
                     self.clean_fit = Some(fit);
                     self.clean = Clean::NotDelivered;
                     return true;
                 }
-                if matches!(fit, CleanFit::Whole(_)) {
-                    self.texture = shot.texture;
+                // A failed draw must not erase the only copy of an embedded
+                // pointer. Even an in-place patch covers the full snapshot.
+                let prepared = if let (Some(layer), Some(image)) = (&mut self.cursor, snapshot) {
+                    let Some(views) = layer.prepare(gpu, self.bounds, &shot.texture, image) else {
+                        self.clean_fit = Some(CleanFit::Kept("pointer drawing failed"));
+                        self.clean = Clean::NotDelivered;
+                        return true;
+                    };
+                    Some((layer, views))
+                } else {
+                    None
+                };
+                // Use the same settled picture for display, analysis and delivery.
+                if let CleanFit::Pointer(parts) = fit
+                    && let Err(why) = copy_parts(gpu.context, &self.texture, &shot.texture, &parts)
+                {
+                    fit = CleanFit::Whole(why);
                 }
-                if let (Some(layer), Some(image)) = (&mut self.cursor, snapshot) {
-                    layer.draw(gpu, self.bounds, &self.texture, image);
+                if matches!(fit, CleanFit::Whole(_)) {
+                    if bind(self.id, &shot.texture) {
+                        self.texture = shot.texture;
+                    } else {
+                        // The renderer still has a view of the first texture.
+                        // Fill that one instead, with the same checks as a patch.
+                        let whole = Rect {
+                            right: self.bounds.width() as i32,
+                            bottom: self.bounds.height() as i32,
+                            ..Rect::default()
+                        };
+                        if let Err(why) = copy_parts(
+                            gpu.context,
+                            &self.texture,
+                            &shot.texture,
+                            &[whole, Rect::default()],
+                        ) {
+                            self.clean_fit = Some(CleanFit::Kept(why));
+                            self.clean = Clean::NotDelivered;
+                            return true;
+                        }
+                    }
+                }
+                if let Some((layer, views)) = prepared {
+                    layer.install(gpu.context, self.bounds, &self.texture, views);
                 }
                 self.clean_fit = Some(fit);
                 self.method = method;
@@ -266,19 +311,30 @@ impl FrozenMonitor {
 }
 
 impl FrozenMonitor {
-    /// Copies `parts` of `clean` into this monitor's picture; else how the pointer-free
-    /// picture is used instead: whole, or not at all ([`CleanFit::Kept`], decided on the
-    /// worker by [`check_parts`]).
-    fn fit_clean(&self, gpu: &Gpu<'_>, clean: &ID3D11Texture2D, parts: CleanParts) -> CleanFit {
+    /// Check the worker's choice against the actual cursor before modifying the first picture.
+    fn fit_clean(&self, parts: CleanParts) -> CleanFit {
         let parts = match parts {
             Ok(_) if self.hdr => return CleanFit::Whole("HDR monitor"),
             Ok(parts) => parts,
             Err(fit) => return fit,
         };
-        match copy_parts(gpu.context, &self.texture, clean, &parts) {
-            Ok(()) => CleanFit::Pointer(parts),
-            Err(why) => CleanFit::Whole(why),
+        // A driver animation frame can be larger than the shape used to
+        // estimate the patch. Redrawing over ink outside it can undo an XOR
+        // pointer. Each possible position gets a complete patch, never tiles.
+        if let Clean::Pending {
+            snapshot: Some(image),
+            ..
+        } = &self.clean
+            && let Some(ink) = image.bounds().intersect(&self.bounds)
+            && !parts.iter().any(|r| {
+                r.translate(self.bounds.left, self.bounds.top)
+                    .intersect(&ink)
+                    == Some(ink)
+            })
+        {
+            return CleanFit::Kept("pointer extends outside the clean patch");
         }
+        CleanFit::Pointer(parts)
     }
 }
 
@@ -458,18 +514,20 @@ impl Frozen {
     /// Like [`Frozen::take_clean`], but let a blocked reader use the original
     /// picture after the deadline on monitors touching `needed`.
     pub fn take_clean_for(&mut self, needed: Option<Rect>) -> Vec<MonitorId> {
-        let gpu = Gpu {
-            device: &self.device,
-            context: &self.context,
-            owns_context: true,
-        };
-        self.monitors
-            .iter_mut()
-            .filter_map(|m| {
-                m.resolve_clean(&gpu, CleanRequest::Poll(needed))
-                    .then_some(m.id)
-            })
-            .collect()
+        self.collect_clean(CleanRequest::Poll(needed), None, |_, _| true)
+    }
+
+    /// Collect pictures for an overlay with live views into the monitor textures.
+    /// Before replacing a whole texture, ask the renderer to bind the new one.
+    /// Return false from `bind` to keep the existing view and update its pixels
+    /// in place. A patch always uses the existing view. Repaint every replaced
+    /// monitor in the returned list after this call, never inside `bind`.
+    pub fn refresh_display(
+        &mut self,
+        request: CleanRequest,
+        bind: impl FnMut(MonitorId, &ID3D11Texture2D) -> bool,
+    ) -> Vec<MonitorId> {
+        self.collect_clean(request, None, bind)
     }
 
     /// Waits for every pending pointer-free picture, each until [`CLEAN_WAIT`] after its
@@ -477,17 +535,22 @@ impl Frozen {
     /// first one (a capture with the pointer beats none). Returns the monitors settled, as
     /// [`Frozen::take_clean`] does.
     pub fn settle(&mut self) -> Vec<MonitorId> {
-        self.settle_needed(None)
+        self.collect_clean(CleanRequest::Wait, None, |_, _| true)
     }
 
     /// Wait for every monitor used by the final screenshot, including those
     /// showing the pointer. Discard pending answers outside the capture.
     /// Use [`Frozen::settle`] instead if analysis or a tool change can follow.
     pub fn settle_for_output(&mut self, bounds: Rect) -> Vec<MonitorId> {
-        self.settle_needed(Some(bounds))
+        self.collect_clean(CleanRequest::Wait, Some(bounds), |_, _| true)
     }
 
-    fn settle_needed(&mut self, output: Option<Rect>) -> Vec<MonitorId> {
+    fn collect_clean(
+        &mut self,
+        request: CleanRequest,
+        output: Option<Rect>,
+        mut bind: impl FnMut(MonitorId, &ID3D11Texture2D) -> bool,
+    ) -> Vec<MonitorId> {
         let gpu = Gpu {
             device: &self.device,
             context: &self.context,
@@ -504,7 +567,7 @@ impl Frozen {
                     m.clean = Clean::NotDelivered;
                     return None;
                 }
-                m.resolve_clean(&gpu, CleanRequest::Wait).then_some(m.id)
+                m.resolve_clean(&gpu, request, &mut bind).then_some(m.id)
             })
             .collect()
     }
@@ -956,7 +1019,9 @@ fn freeze_methods(
         None
     };
     // The worker shares the immediate context, which only a protected device allows.
-    let multithread_ok = policy == CleanPolicy::Defer && multithread_protected(device);
+    // A separate or hidden pointer needs no worker. Ask at most once per freeze.
+    let multithread_ok =
+        std::cell::LazyCell::new(|| policy == CleanPolicy::Defer && multithread_protected(device));
     // Graphics Capture run here, when the worker does not take it.
     let mut cache = WgcCache::default();
     let mut monitors = Vec::with_capacity(layout.monitors().len());
@@ -1075,7 +1140,7 @@ fn freeze_methods(
                         // keep Desktop Duplication's immediate frame final so a later live
                         // capture never overwrites it or stalls instant capture.
                         let rest = &order.as_slice()[index + 1..];
-                        match pointer_action(method, rest, policy, multithread_ok) {
+                        match pointer_action(method, rest, policy, *multithread_ok) {
                             PointerAction::KeepFinal => {
                                 with_pointer = Some((method, shot));
                                 break;
@@ -2490,11 +2555,12 @@ impl Gpu<'_> {
         }
         let row = w as usize * bytes_per_pixel(format) as usize;
         let mut cached = None;
-        // A large part goes into a kept texture of its size or larger (its top-left corner),
-        // which goes back once its read is done ([`crate::staging`]).
-        let (staging, lease) = if row.saturating_mul(h as usize) >= staging::KEEP_MIN {
-            let need = staging::Shape::new(self.device, format, w, h);
-            let (shape, kept, same) = staging::take(need, frame, whole);
+        // A selection of any size can use a completed edge read. Otherwise only
+        // a large part borrows a texture and uses its top-left corner.
+        let need = staging::Shape::new(self.device, format, w, h);
+        let bytes = row.saturating_mul(h as usize);
+        let borrowed = staging::take(need, frame, whole, bytes);
+        let (staging, lease) = if let Some((shape, kept, same)) = borrowed {
             if same {
                 if area.right > shape.w || area.bottom > shape.h {
                     return Err(CaptureError::Unsupported);
@@ -2505,7 +2571,7 @@ impl Gpu<'_> {
                 Some(texture) => texture,
                 None => self.texture(w, h, format, Use::Staging, None)?,
             };
-            (texture.clone(), staging::Lease::keep(shape, texture))
+            (texture.clone(), staging::Lease::keep(shape, texture, same))
         } else {
             (
                 self.texture(w, h, format, Use::Staging, None)?,
@@ -2567,6 +2633,7 @@ impl Staged {
             D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
         };
         let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        self.lease.set_mapped(false);
         // SAFETY: a staging texture with CPU read access, not mapped: each map's `Mapped`
         // unmaps it as it drops, and callers keep at most one at a time. Without DO_NOT_WAIT,
         // Map waits for the copy.
@@ -2605,7 +2672,7 @@ impl Staged {
             drop(m);
             return Err(CaptureError::Unsupported);
         }
-        self.lease.mapped();
+        self.lease.set_mapped(true);
         Ok(Some(m))
     }
 }
@@ -2740,6 +2807,49 @@ mod tests {
             Frozen::from_pictures(device, &layout, std::slice::from_ref(&picture)).unwrap();
         frozen.monitors[0].method = D;
         (frozen, picture)
+    }
+
+    #[test]
+    fn small_selections_use_their_own_finished_edge_read_even_after_a_cancelled_drag() {
+        let _serial = crate::staging::tests::SERIAL
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let (device, _) = crate::staging::tests::software_device();
+        let bounds = rect(-731, -241, 0, 350);
+        let (frame, image) = frame_at(&device, 23, bounds);
+        let (other, _) = frame_at(&device, 211, bounds);
+        let crop = rect(-400, 50, 0, 350);
+        let pixel = rect(-1, 349, 0, 350);
+        let stage = |f: &Frozen, area| f.stage_parts(area, false).unwrap().pop().unwrap().1;
+        assert_eq!(stage(&frame, crop).cached, None);
+        assert_eq!(staging::kept_on(&device), 0);
+
+        crate::start_luma_read(&frame, bounds, vec![])
+            .unwrap()
+            .wait()
+            .unwrap();
+        let unrelated = stage(&other, crop);
+        assert_eq!(unrelated.cached, None);
+        assert_eq!(staging::kept_on(&device), 1);
+        let drag = stage(&frame, crop);
+        assert_eq!(drag.cached, Some((331 * 4, 291)));
+        assert_eq!(stage(&frame, pixel).cached, None, "still on loan");
+        drop(drag);
+
+        for area in [pixel, crop] {
+            let local = area.translate(731, 241);
+            let part = stage(&frame, area);
+            assert_eq!(part.cached, Some((local.left as u32 * 4, local.top as u32)));
+            drop(part);
+            let selection = snip_geometry::Region::Rect(area);
+            assert_eq!(
+                crate::read_region(&frame, &selection).unwrap(),
+                image.crop(local).unwrap()
+            );
+        }
+        staging::release_of(&device);
+        assert_eq!(stage(&frame, crop).cached, None, "trimmed");
+        assert_eq!(staging::kept_on(&device), 0);
     }
 
     #[test]

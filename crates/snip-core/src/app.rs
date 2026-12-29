@@ -1362,23 +1362,40 @@ impl PngCopies {
         ticket: snip_output::ClipTicket,
         done: CopyDone,
     ) {
+        self.request(ticket, done)(picture);
+    }
+
+    /// Keep a place to send pixels being assembled off the UI thread.
+    /// The sender keeps the encoder running through Quit until those pixels
+    /// arrive. Reserve the work and the original ticket at the click.
+    pub(crate) fn request(
+        &self,
+        ticket: snip_output::ClipTicket,
+        done: CopyDone,
+    ) -> impl FnOnce(Arc<Bitmap>) + Send + 'static + use<> {
         let mut worker = self.worker.borrow_mut();
-        if worker.is_none() {
+        if worker
+            .as_ref()
+            .is_none_or(|running| running.thread.is_finished())
+        {
             *worker = self.start().ok();
         }
-        let Some(running) = &*worker else {
-            done(Err(png_failure("cannot start PNG copy")));
-            return;
-        };
-        let job = PngJob {
-            picture,
-            ticket,
-            done,
-            _work: CountedWork::save(),
-        };
-        if let Err(lost) = running.jobs.send(job) {
-            *worker = None;
-            (lost.0.done)(Err(png_failure("PNG copy worker stopped")));
+        let jobs = worker.as_ref().map(|running| running.jobs.clone());
+        let work = CountedWork::save();
+        move |picture| {
+            let Some(jobs) = jobs else {
+                done(Err(png_failure("cannot start PNG copy")));
+                return;
+            };
+            let job = PngJob {
+                picture,
+                ticket,
+                done,
+                _work: work,
+            };
+            if let Err(lost) = jobs.send(job) {
+                (lost.0.done)(Err(png_failure("PNG copy worker stopped")));
+            }
         }
     }
 
@@ -4982,6 +4999,14 @@ impl App {
         source: EditorSource,
         still_waiting: &dyn Fn() -> bool,
     ) -> Result<(), WinError> {
+        // A decoded paste can be queued behind Quit. Once the unsaved
+        // editors have been settled, never acknowledge another editor.
+        if self.quit {
+            return Err(WinError::new(
+                "editor: Core is closing",
+                windows::Win32::Foundation::E_ABORT.0,
+            ));
+        }
         self.mailbox.watch.working(Work::PICTURE);
         let options = EditorOptions {
             show: self.overlay.is_some(),
@@ -7047,6 +7072,9 @@ impl App {
                 }
             }
         }
+        if frozen.pointer_draw_failed() {
+            warn!("capture: could not draw the frozen pointer, kept the monitor's first picture");
+        }
         // An earlier capture still on the graphics card goes out first (two captures within
         // a frame or two).
         self.poll_reading(true);
@@ -8649,8 +8677,10 @@ impl App {
             PinEvent::HoverLeave(_)
             | PinEvent::Focus { .. }
             | PinEvent::Moved { .. }
-            | PinEvent::ClickThrough { .. }
-            | PinEvent::Closed(_) => {}
+            | PinEvent::ClickThrough { .. } => {}
+            // Pins can outlive an idle trim. Their surfaces have just
+            // been released, so give the driver another idle period.
+            PinEvent::Closed(_) => self.idle_trim.mark_used(),
         }
     }
 
@@ -13308,6 +13338,33 @@ mod tests {
     }
 
     #[test]
+    fn closing_pins_after_an_idle_trim_arms_one_more_idle_period() {
+        use idle_trim::Timer;
+
+        let dir = scratch_dir("pin-trim");
+        let mut app = headless_app(&dir);
+        app.idle_trim = IdleTrim::default();
+        assert_eq!(app.idle_trim.on_turn(false), Timer::Set);
+        app.idle_trim.timer_set(1);
+        assert!(app.idle_trim.on_timer(false));
+
+        app.on_pin_event(PinEvent::HoverLeave(PinId(1)));
+        assert_eq!(app.idle_trim.on_turn(false), Timer::Keep);
+        app.on_pin_event(PinEvent::Closed(PinId(1)));
+        assert!(!app.idle_trim.still_idle(false));
+        assert_eq!(app.idle_trim.on_turn(false), Timer::Set);
+        app.idle_trim.timer_set(2);
+        // A second close restarts the delay, even on an otherwise idle turn.
+        app.on_pin_event(PinEvent::Closed(PinId(2)));
+        assert_eq!(app.idle_trim.on_turn(false), Timer::Set);
+        assert_eq!(app.idle_trim.on_turn(false), Timer::Keep);
+        assert!(app.idle_trim.on_timer(false));
+        assert_eq!(app.idle_trim.on_turn(false), Timer::Keep);
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn a_pending_trim_waits_for_real_prefix_sessions_but_not_for_a_keyboard_boost() {
         use idle_trim::Timer;
         for sessions in [Some(()), None] {
@@ -15564,6 +15621,11 @@ mod tests {
         assert!(app.editors[1].settle_saves());
         app.on_command(Command::Quit);
         assert!(app.quit && UNSAVED_EDITORS.get() == 0);
+        let before = app.editors.len();
+        let late = (Arc::new(filled(64, 48, [255; 4])), EditorSource::Paste);
+        assert!(app.open_picture_while(late, &|| true).is_err());
+        assert_eq!(app.editors.len(), before);
+        assert_eq!(app.unsaved_editors(), 0);
         drop(app);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -16631,6 +16693,33 @@ enabled = false
         }
         assert!(bytes.windows(2).all(|pair| pair[0] == pair[1]));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn png_file_copy_counts_even_while_waiting_for_the_editor_pixels() {
+        let dir = scratch_dir("png-rows");
+        let mut copies = PngCopies::new(&dir);
+        let ticket = snip_output::ClipTicket::now();
+        let (placed, read) = mpsc::channel();
+        copies.place = Arc::new(move |paths, asked| {
+            assert_eq!(asked, ticket);
+            placed.send(std::fs::read(&paths[0]).unwrap()).unwrap();
+            Ok(())
+        });
+        let (reply, result) = mpsc::channel();
+        let send = copies.request(ticket, Box::new(move |answer| reply.send(answer).unwrap()));
+        assert!(!finish_saves_for_session_end(Duration::ZERO));
+        assert!(read.try_recv().is_err());
+
+        let picture = filled(5, 6, [128, 22, 14, 255]);
+        let pixels = Arc::new(picture.clone());
+        let build = std::thread::spawn(move || send(pixels));
+        copies.finish();
+        build.join().unwrap();
+        result.try_recv().unwrap().unwrap();
+        assert!(snip_output::encode::decode_png(&read.try_recv().unwrap()).unwrap() == picture);
+        assert!(finish_saves_for_session_end(Duration::ZERO));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
