@@ -11,7 +11,7 @@ Because the picture is frozen at the key press, you can also select inside the S
 ### Rectangle
 
 - **Click what is lit.** Point at a window, a button, a picture in an article or a row in a table. Click to take the part that lights up. Scroll to pick a larger or smaller part. For example, you can step from a picture to the column around it. A small label names the part and gives its size.
-- **Use it without clicking.** With a part lit, Ctrl+C copies it, Ctrl+S saves it and Ctrl+T pins it. Space lights the part under the pointer when nothing is lit, and turns the lighting off or on again after that.
+- **Use it without clicking.** With a part lit, Ctrl+C copies it, Ctrl+Shift+C copies it as a PNG file, Ctrl+S saves it and Ctrl+T pins it. Space lights the part under the pointer when nothing is lit, and turns the lighting off or on again after that.
 - **Or drag your own.** The rectangle has handles on its edges and corners, and a label with its size.
 - **Place it to the pixel.** Hold Ctrl while you select for a magnifier on the pixel under the corner you are placing. Ctrl+scroll switches between ×4, ×6 and ×10. The arrow keys move the pointer one pixel at a time, or ten with Shift.
 - **Adjust it afterwards.** On a finished rectangle, the arrow keys move it and Shift+arrow keys resize it, one pixel at a time, or ten with Ctrl.
@@ -88,7 +88,7 @@ With words selected, Ctrl+C copies those words. Otherwise it copies the picture,
 
 ## The editor
 
-Click the notification to open the capture in an editor window. It has the same tools, plus crop, zoom and a colour picker that copies a pixel's colour as HEX or RGB. While **Automatically copy changes** is on, each finished edit goes to the clipboard. Press Ctrl+Shift+C, or right-click the picture and choose **Copy as PNG file**, to copy the cropped and marked-up picture as a PNG file; later edits don't change that file. The "…" menu can pin the picture, open your Screenshots folder and open Settings.
+Click the notification to open the capture in an editor window. It has the same tools, plus crop, zoom and a colour picker that copies a pixel's colour as HEX or RGB. While **Automatically copy changes** is on, each finished edit goes to the clipboard. Press Ctrl+Shift+C, or right-click the picture and choose **Copy as PNG file**, to copy the cropped and marked-up picture as a PNG file; later edits don't change that file. The "…" menu can save over the current file (when editing one), pin the picture, open your Screenshots folder and open Settings.
 
 ### Open a picture
 
@@ -166,7 +166,7 @@ When you stop, the recording opens in a clip window, where you can:
 - play it, and trim it to an exact frame. The trimmed clip is a new file beside the original;
 - make a GIF at 12 or 24 frames per second, 480, 640 or 800 pixels wide and up to 30 seconds long;
 - copy the file, save it elsewhere or open its folder;
-- delete it. It goes to the Recycle Bin; if the Recycle Bin is off, Facet asks first.
+- delete it. It goes to the Recycle Bin; if the Recycle Bin is off or can't take the file, Facet asks first.
 
 <p align="center">
   <img src="images/clip.gif" width="520" alt="The clip window trimming a recording: the start and end handles are dragged along a strip of frames, with the exact time and frame number above each, and the length kept shown beside Cancel and Apply.">
@@ -192,7 +192,7 @@ If setup was cut short, Facet's window and Settings say so and offer **Finish se
 
 Each of Facet's keys has its own switch under Settings > Shortcuts, and you can change the Win+Shift ones. You can also add an extra shortcut for screenshots and one for recordings. **PrtScn takes the whole screen at once** makes plain PrtScn skip the capture screen. **Alt + PrtScn takes the active window**, on by default, captures the visible part of the front window straight to the clipboard (and your Screenshots folder when automatic save is on), with anything covering it visible and using your pointer, sound, notification and HDR settings. Turn it off to leave Alt+PrtScn to Windows.
 
-Turning off **Shortcuts** in the "…" menu pauses Facet's global shortcuts until you turn it on again, even across a restart. Ctrl+O and Ctrl+V still work in Facet's main window.
+Turning off **Shortcuts** in the "…" menu pauses Facet's global shortcuts until you turn it on again, even across a restart. Ctrl+N, Ctrl+O and Ctrl+V still work in Facet's main window.
 
 ### Keys over administrator windows
 
