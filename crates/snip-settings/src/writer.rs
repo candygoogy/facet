@@ -296,14 +296,7 @@ fn write_batch(shared: &Shared, path: &Path, mut batch: Vec<Queued>, refused: &R
                 .push((key, known.map_or(Baseline::Unknown, Baseline::Known)));
         } else {
             // A second choice can fail before the watcher sees this successful write.
-            let value = match &q.edit {
-                Edit::Remove { .. } => None,
-                Edit::Set { value, .. } => format!("v = {value}")
-                    .parse::<Table>()
-                    .ok()
-                    .and_then(|mut t| t.remove("v")),
-            };
-            state.recent.insert(key, value);
+            state.recent.insert(key, q.edit.parsed_value());
         }
     }
     if left_out {

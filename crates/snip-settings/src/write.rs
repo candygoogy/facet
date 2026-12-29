@@ -54,6 +54,14 @@ impl Edit {
         }
     }
 
+    /// The new value, or None for a removal or invalid TOML.
+    pub(crate) fn parsed_value(&self) -> Option<Value> {
+        match self {
+            Edit::Set { value, .. } => format!("v = {value}").parse::<Table>().ok()?.remove("v"),
+            Edit::Remove { .. } => None,
+        }
+    }
+
     /// Whether the value written is good, `wrong` naming the file's wrong ones
     /// ([`crate::Reading::wrong`]).
     fn reads_back(&self, wrong: &[String]) -> bool {
@@ -263,12 +271,8 @@ fn table_of(text: &str) -> Option<Table> {
 /// What the file should say after this edit changes just its own value.
 fn wanted(mut table: Table, edit: &Edit) -> Option<Table> {
     match edit {
-        Edit::Set {
-            section,
-            key,
-            value,
-        } => {
-            let value = format!("v = {value}").parse::<Table>().ok()?.remove("v")?;
+        Edit::Set { section, key, .. } => {
+            let value = edit.parsed_value()?;
             table
                 .entry(*section)
                 .or_insert_with(|| Table::new().into())
