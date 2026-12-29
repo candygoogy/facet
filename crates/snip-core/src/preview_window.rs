@@ -216,7 +216,11 @@ struct Carry {
 /// has been handed to another card. Give each wait on this thread
 /// a fresh id. Zero means that nothing is pending.
 #[derive(Default)]
-struct CardTimer(Cell<usize>);
+struct CardTimer {
+    id: Cell<usize>,
+    /// Only a refused Windows timer needs the frame clock.
+    fallback: Cell<Option<Instant>>,
+}
 
 impl CardTimer {
     fn reserve(&self) -> usize {
@@ -228,12 +232,12 @@ impl CardTimer {
             next.set(id.wrapping_add(1).max(2));
             id
         });
-        self.0.set(id);
+        self.id.set(id);
         id
     }
 
     fn matches(&self, id: usize) -> bool {
-        id != 0 && self.0.get() == id
+        id != 0 && self.id.get() == id
     }
 
     fn start(&self, hwnd: HWND, ms: u32) {
@@ -241,13 +245,19 @@ impl CardTimer {
         let id = self.reserve();
         // SAFETY: this card's window on its owning thread.
         if unsafe { SetTimer(Some(hwnd), id, ms, None) } == 0 {
-            self.0.set(0);
+            self.fallback
+                .set(Some(Instant::now() + Duration::from_millis(u64::from(ms))));
         }
     }
 
+    fn fallback_due(&self, now: impl FnOnce() -> Instant) -> Option<usize> {
+        let until = self.fallback.get()?;
+        (now() >= until).then(|| self.id.get())
+    }
+
     fn cancel(&self, hwnd: HWND) {
-        let id = self.0.take();
-        if id != 0 {
+        let id = self.id.take();
+        if self.fallback.take().is_none() && id != 0 {
             // SAFETY: our window and the id last reserved for it.
             let _ = unsafe { KillTimer(Some(hwnd), id) };
         }
@@ -785,11 +795,11 @@ impl Preview {
     fn frame_due(&self) -> bool {
         // Reported but still attached: a clicked card's leave.
         let own = self.shared.hwnd.get().is_some()
-            && self
-                .shared
-                .inner
-                .try_borrow()
-                .is_ok_and(|inner| needs_frame(&inner));
+            && self.shared.inner.try_borrow().is_ok_and(|inner| {
+                needs_frame(&inner)
+                    || self.shared.stay_timer.fallback.get().is_some()
+                    || self.shared.tip_timer.fallback.get().is_some()
+            });
         own || self
             .gone
             .try_borrow()
@@ -814,6 +824,17 @@ impl Preview {
         };
         if !transient::is_frame(signalled) {
             return;
+        }
+        // Keep the normal delay and the usual cancellation paths even
+        // if Windows could not install a timer. No painting while still.
+        for timer in [&self.shared.stay_timer, &self.shared.tip_timer] {
+            if let Some(id) = timer.fallback_due(Instant::now)
+                && let (_, Some(action)) =
+                    handle(&self.shared, hwnd, WM_TIMER, WPARAM(id), LPARAM(0))
+            {
+                finish(&self.shared, action);
+                return;
+            }
         }
         let finished = {
             let Ok(mut inner) = self.shared.inner.try_borrow_mut() else {
@@ -2109,5 +2130,19 @@ mod tests {
         assert!(!replacement.matches(hover));
         assert!(!replacement.matches(current));
         assert!(replacement.matches(next));
+    }
+
+    #[test]
+    fn a_refused_timer_still_respects_its_wait_and_can_be_cancelled() {
+        let timer = CardTimer::default();
+        let id = timer.reserve();
+        let now = Instant::now();
+        let due = now + Duration::from_secs(4);
+        timer.fallback.set(Some(due));
+        assert_eq!(timer.fallback_due(|| now), None);
+        assert_eq!(timer.fallback_due(|| due), Some(id));
+        timer.cancel(HWND::default());
+        assert_eq!(timer.fallback_due(|| due), None);
+        assert!(!timer.matches(id));
     }
 }
