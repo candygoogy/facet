@@ -5955,29 +5955,28 @@ impl State {
     /// After a replacement, rebuild the image, bar backdrops and shadows, then repaint
     /// the monitor once. Windows stay out of captures until [`State::hide`].
     fn take_clean(&mut self) {
-        self.swap_clean(false);
+        self.swap_clean(None);
     }
 
-    /// [`State::take_clean`], waiting for the pointer-free pictures still on their way
-    /// ([`Frozen::settle`], no longer than the freeze would have): before the colour
-    /// picker reads a colour to keep, which must not be the pointer's.
-    pub(super) fn settle_clean(&mut self) {
+    /// Wait for any monitor that can still change the colour being picked.
+    /// Other monitors may still deliver pictures after this click.
+    fn settle_clean(&mut self, sample: Rect) {
         let started = Instant::now();
-        self.swap_clean(true);
+        self.swap_clean(Some(sample));
         info!(
             ms = started.elapsed().as_secs_f64() * 1000.0,
             "overlay: waited for the pointer-free picture"
         );
     }
 
-    /// The pointer-free pictures in (with `wait`, waited for) replace the first ones.
-    fn swap_clean(&mut self, wait: bool) {
+    /// Replace the first pictures with the replies in, waiting only for a pick.
+    fn swap_clean(&mut self, wait_for: Option<Rect>) {
         let Some(s) = &mut self.session else { return };
         let Some(frozen) = &mut s.frozen else {
             return;
         };
-        let request = if wait {
-            CleanRequest::Wait
+        let request = if let Some(sample) = wait_for {
+            CleanRequest::WaitIn(sample)
         } else {
             // An idle watch tick may pick up a reply, but only a blocked read
             // can give up on an empty slot.
