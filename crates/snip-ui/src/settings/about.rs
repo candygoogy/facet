@@ -157,6 +157,7 @@ pub(super) fn page(model: &Entity<Model>, cx: &mut App) -> Vec<AnyElement> {
             .large_title()
             .lead(AppIcon::new(40.0))
             .description(div().tnum().child(VERSION_LINE))
+            .line_text(VERSION_LINE)
             .child(
                 // "Copied" swaps in as the renderer's Copied check does, the button as wide
                 // as "Copy version" throughout.
