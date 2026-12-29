@@ -7653,9 +7653,10 @@ impl App {
         // The toast shows once the copy has answered, over the overlay's exit fade if it
         // still runs (`show_waiting`); `on_copied` drops it if it is not wanted.
         let toast = match r.instant {
-            _ if r.output == CaptureOutput::PngFile => {
-                ToastSays::Say(snip_render::ToastKind::Done, "PNG file copied to clipboard")
-            }
+            _ if r.output == CaptureOutput::PngFile => ToastSays::Say(
+                snip_render::ToastKind::Done,
+                snip_render::TOAST_TEXT_PNG_FILE,
+            ),
             Some(InstantKind::Window) => {
                 crate::window_copy::window_toast(matches!(plan, FilePlan::AutoInto(_)))
             }
