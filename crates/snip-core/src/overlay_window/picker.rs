@@ -287,13 +287,14 @@ impl State {
     /// Before the pointer-free picture is in, the colour is read from it once it is: the
     /// first picture may hold the pointer, drawn right where it clicks.
     pub(super) fn pick_at(&mut self, p: Point, shift: bool) {
+        let sample = Rect::from_points(p, p);
         let pending = self
             .session
             .as_ref()
             .and_then(|s| s.frozen.as_ref())
-            .is_some_and(|f| f.clean_pending_in(Rect::from_points(p, p)));
+            .is_some_and(|f| f.clean_pending_in(sample));
         if pending {
-            self.settle_clean();
+            self.settle_clean(sample);
         }
         let Some(s) = &mut self.session else { return };
         let by_key = s.picker_by_key();

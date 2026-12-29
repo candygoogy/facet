@@ -176,6 +176,9 @@ pub enum CleanRequest {
     Poll(Option<Rect>),
     /// Wait for pending pictures up to their original deadlines.
     Wait,
+    /// Wait only on monitors touching these pixels. Collect other replies
+    /// that are already in, leaving the rest pending for later tools.
+    WaitIn(Rect),
 }
 
 /// What became of a monitor's pointer-free picture, for the log ([`FreezeNote::clean`]).
@@ -229,7 +232,13 @@ impl FrozenMonitor {
         };
         let since = *since;
         let outcome = match request {
-            CleanRequest::Wait => slot.wait_take(since + CLEAN_WAIT),
+            CleanRequest::WaitIn(area) if self.bounds.intersect(&area).is_none() => {
+                let Some(reply) = slot.take() else {
+                    return false;
+                };
+                Some(reply)
+            }
+            CleanRequest::Wait | CleanRequest::WaitIn(_) => slot.wait_take(since + CLEAN_WAIT),
             CleanRequest::Poll(needed) => match slot.take() {
                 Some(r) => Some(r),
                 None if needed.is_some_and(|area| self.bounds.intersect(&area).is_some())

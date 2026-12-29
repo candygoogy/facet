@@ -209,7 +209,14 @@ impl Picker {
     pub(crate) fn reread(&mut self, frozen: &Frozen, layout: &Layout, at: Option<Point>) {
         self.around =
             at.and_then(|at| read_around(frozen, layout, at).map(|c| (at, Around::Ready(c))));
-        self.pixels = read(frozen, layout.virtual_bounds());
+        // A pick may have waited for just one monitor. Refresh the magnifier
+        // now, but wait for the remaining answers before reading every pixel.
+        // Keep the whole-screen fallback if the small read failed.
+        self.pixels = if self.around.is_some() && frozen.clean_pending() {
+            Pixels::Later
+        } else {
+            read(frozen, layout.virtual_bounds())
+        };
         self.follow(at, layout, Some(frozen));
     }
 

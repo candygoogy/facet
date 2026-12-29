@@ -2,6 +2,63 @@
 
 use super::*;
 
+#[test]
+fn a_colour_pick_waits_only_for_its_own_display() {
+    let left = rect(-96, 0, 0, 64);
+    let right = left.translate(96, 0);
+    let layout = Layout::new(vec![
+        Monitor {
+            id: MonitorId(1),
+            bounds: left,
+            scale_percent: 100,
+            hdr: false,
+        },
+        Monitor {
+            id: MonitorId(2),
+            bounds: right,
+            scale_percent: 150,
+            hdr: false,
+        },
+    ])
+    .unwrap();
+    let renderer = Renderer::new(Backend::Software).unwrap();
+    let mut dirty = snip_geometry::Bitmap::new(left.size());
+    dirty.bgra.fill(255);
+    let mut frozen =
+        Frozen::from_pictures(&renderer.device(), &layout, &[dirty.clone(), dirty.clone()])
+            .unwrap();
+    for (index, shade) in [42, 84].into_iter().enumerate() {
+        let mut clean = dirty.clone();
+        for pixel in clean.bgra.as_chunks_mut::<4>().0 {
+            pixel[..3].fill(shade);
+        }
+        frozen.clean_when_waited_for(index, clean).unwrap();
+    }
+    let bar = snip_render::color_picker_bar(&layout.monitors()[0], [0; 4], ColorFormat::Hex, false);
+    let blank = Selection::new(Mode::Rectangle, layout.clone(), Vec::new(), 4);
+    let mut picker = Picker::new(&frozen, &layout, bar, blank, ColorFormat::Hex);
+    // The magnifier spans the seam. Only the centre determines the colour.
+    for (i, point, shade) in [(0, at(-1, 32), 42), (1, at(0, 32), 84)] {
+        let sample = Rect::from_points(point, point);
+        assert!(frozen.clean_pending_in(sample));
+        let settled = frozen.refresh_display(CleanRequest::WaitIn(sample), |_, _| true);
+        assert_eq!(settled, [layout.monitors()[i].id]);
+        assert!(!frozen.clean_pending_in(sample));
+        picker.reread(&frozen, &layout, Some(point));
+        assert_eq!(picker.readbacks_started().1, i == 1);
+        assert_eq!(picker.fix(point, Some(&frozen), &layout), Some(true));
+        assert_eq!(picker.color, [shade, shade, shade, 255]);
+        if i == 0 {
+            // A failed small read still gets the whole-screen fallback
+            // while the other monitor's answer is pending.
+            Picker::fail_start_around_for_test(1);
+            picker.reread(&frozen, &layout, Some(point));
+            assert!(picker.readbacks_started().1);
+        }
+    }
+    assert!(!frozen.clean_pending());
+}
+
 /// Read the initial sample, then keep the colour as the click handler does.
 /// The bitmap ends at x=48. A worker can replace a larger patch or all pixels.
 fn pick_during_replacement(point: Point, whole: bool) {
