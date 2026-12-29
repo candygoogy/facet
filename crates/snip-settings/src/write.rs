@@ -147,7 +147,7 @@ fn write_once(
     };
     let says: Vec<Option<Value>> = edits.iter().map(says).collect();
     let newer = *said.get_or_insert_with(|| says.clone()) != says;
-    let (text, settings) = edited(&before.0, edits, ok)?;
+    let (text, settings) = edited(&before.0, table, edits, ok)?;
     // Skip temp-file creation, fsync, and atomic rename when the file already exists on disk
     // with identical bytes.
     if before.1 && text == before.0 {
@@ -189,13 +189,16 @@ fn read_text(path: &Path) -> Result<(String, bool), WriteError> {
 /// elsewhere in the file stays as it is and holds nothing back.
 fn edited(
     original: &str,
+    mut table: Table,
     edits: &[Edit],
     ok: &impl Fn(&Settings) -> bool,
 ) -> Result<(String, Settings), WriteError> {
     let mut text = original.to_owned();
     for edit in edits {
-        text = with_edit(&text, edit).ok_or(WriteError::WouldNotRead)?;
+        // The check of each edit already parsed the next edit's input.
+        (text, table) = with_edit(&text, table, edit).ok_or(WriteError::WouldNotRead)?;
     }
+    drop(table);
     match read(&text) {
         Ok(r) if edits.iter().all(|e| e.reads_back(&r.wrong)) && ok(&r.settings) => {
             Ok((text, r.settings))
@@ -209,7 +212,7 @@ fn edited(
 /// `recording = { fps = 60 }`): when the line edit changes anything but the
 /// one value, or not that, the edit is made where the parser found the section. `None` when
 /// neither changes exactly that value: nothing is guessed.
-fn with_edit(text: &str, edit: &Edit) -> Option<String> {
+fn with_edit(text: &str, table: Table, edit: &Edit) -> Option<(String, Table)> {
     let lines = match edit {
         Edit::Set {
             section,
@@ -218,11 +221,12 @@ fn with_edit(text: &str, edit: &Edit) -> Option<String> {
         } => set_value(text, section, key, value),
         Edit::Remove { section, key } => remove_value(text, section, key),
     };
-    let wanted = wanted(text, edit)?;
-    let good = |t: &String| table_of(t).is_some_and(|t| same_table(&t, &wanted));
-    Some(lines)
-        .filter(good)
-        .or_else(|| in_place(text, edit).filter(good))
+    let wanted = wanted(table, edit)?;
+    let checked = |text: String| {
+        let table = table_of(&text)?;
+        same_table(&table, &wanted).then_some((text, table))
+    };
+    checked(lines).or_else(|| checked(in_place(text, edit)?))
 }
 
 /// Whether two tables say the same, a `nan` being the same as another.
@@ -250,9 +254,8 @@ fn table_of(text: &str) -> Option<Table> {
     Some(table)
 }
 
-/// What `text` says once `edit` is made: that value changed and nothing else.
-fn wanted(text: &str, edit: &Edit) -> Option<Table> {
-    let mut table = table_of(text)?;
+/// What the file should say after this edit changes just its own value.
+fn wanted(mut table: Table, edit: &Edit) -> Option<Table> {
     match edit {
         Edit::Set {
             section,
@@ -566,6 +569,41 @@ mod tests {
             .collect();
         names.sort();
         names
+    }
+
+    #[test]
+    fn each_edit_of_a_batch_sees_the_last_checked_file() {
+        let dir = scratch("checked-batch");
+        let file = dir.join("settings.toml");
+        let first = "# keep\r\nshortcuts = { extra_record = \"Ctrl+F7\", own = 1 }\r\n";
+        let last = "[other]\r\nunknown = [nan, 1, 2]\r\n";
+        std::fs::write(&file, format!("{first}{last}")).unwrap();
+        let edits = [
+            Edit::Remove {
+                section: "shortcuts",
+                key: "extra_record",
+            },
+            set("shortcuts", "take_text_key", "false"),
+            set("shortcuts", "take_text_key", "true"),
+        ];
+        write_values(&file, &edits, |_| true).unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(
+            saved,
+            format!("# keep\r\nshortcuts = {{ take_text_key = true, own = 1 }}\r\n{last}")
+        );
+        // A bad final choice leaves even the successful earlier edit out.
+        let invalid = [
+            set("shortcuts", "take_text_key", "false"),
+            set("shortcuts", "take_text_key", "99"),
+        ];
+        assert!(matches!(
+            write_values(&file, &invalid, |_| true),
+            Err(WriteError::WouldNotRead)
+        ));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+        assert_eq!(files(&dir), ["settings.toml"]);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
