@@ -3103,7 +3103,8 @@ pub struct App {
     newest_clip: u64,
     captures_started: u64,
     last_ignored_trigger: Option<Instant>,
-    delay_pending: bool,
+    /// The hook must leave Alt+PrtScn to Windows while this delay runs.
+    delay_pending: Arc<AtomicBool>,
     /// Dropped, it ends the waiting delay's thread before its time ([`App::cancel_delay`]).
     delay_cancel: Option<Sender<()>>,
     /// The number of the delay started last.
@@ -3481,7 +3482,7 @@ impl App {
             newest_clip: 0,
             captures_started: 0,
             last_ignored_trigger: None,
-            delay_pending: false,
+            delay_pending: Arc::default(),
             delay_cancel: None,
             delay_id: 0,
             locked: None,
@@ -4137,7 +4138,7 @@ impl App {
     pub(crate) fn request_screenshot(&mut self, mode: Option<ModeName>, delay: Option<u8>) {
         match delay {
             Some(seconds) if !self.busy() => {
-                self.delay_pending = true;
+                self.delay_pending.store(true, Ordering::Release);
                 self.delay_id += 1;
                 let id = self.delay_id;
                 let mb = self.mailbox.clone();
@@ -4988,7 +4989,7 @@ impl App {
     fn renderer_in_use(&self) -> bool {
         // The overlay covers its lens; `reading`, the stage and `waiting` cover a picture
         // read back from the renderer's device and its copy, before the toast and card show.
-        self.delay_pending
+        self.delay_pending()
             || self.reading.is_some()
             || !self.pin_flattens.is_empty()
             || self.stage.holds_windows()
@@ -5641,7 +5642,7 @@ impl App {
                 }
                 // The user left: the capture would start at a moment nobody chose, over
                 // whatever is there after the return. A monitor change alone is no leaving.
-                if self.delay_pending
+                if self.delay_pending()
                     && matches!(
                         reason,
                         CloseReason::SessionLocked
@@ -5700,7 +5701,7 @@ impl App {
             }
             Event::SettingsRetry => self.reload_settings(),
             // Cancelled when its time was already up.
-            Event::DelayOver(_, id) if !self.delay_pending || id != self.delay_id => {}
+            Event::DelayOver(_, id) if !self.delay_pending() || id != self.delay_id => {}
             Event::DelayOver(mode, _) => {
                 self.cancel_delay();
                 self.trigger_at = Some(Instant::now());
@@ -5784,10 +5785,14 @@ impl App {
         true
     }
 
+    fn delay_pending(&self) -> bool {
+        self.delay_pending.load(Ordering::Acquire)
+    }
+
     /// A capture is under way: the overlay is open or a delayed capture waits. A command
     /// line's capture works while paused; a key's does not (see `on_trigger`).
     fn busy(&self) -> bool {
-        self.delay_pending || self.capture_open()
+        self.delay_pending() || self.capture_open()
     }
 
     fn capture_open(&self) -> bool {
@@ -5949,7 +5954,7 @@ impl App {
 
     /// No delayed capture waits any more.
     fn cancel_delay(&mut self) {
-        self.delay_pending = false;
+        self.delay_pending.store(false, Ordering::Release);
         self.delay_cancel = None;
     }
 
@@ -6500,7 +6505,7 @@ impl App {
             };
             self.ignored_trigger(
                 action,
-                if self.delay_pending {
+                if self.delay_pending() {
                     "delayed"
                 } else {
                     "busy"
@@ -10288,7 +10293,11 @@ impl App {
     /// Installs a keyboard hook for `hooked` (none: routing only) and its watchdog.
     fn hook_with(&mut self, hooked: Bindings) {
         self.key_registrations += 1;
-        match KeyboardHook::install(hooked.clone(), hook_sink(self.mailbox.clone())) {
+        match KeyboardHook::install_with_delay(
+            hooked.clone(),
+            Arc::clone(&self.delay_pending),
+            hook_sink(self.mailbox.clone()),
+        ) {
             Ok(hook) => {
                 self.keys.hooked = hooked;
                 self.keys.routing = Some(hook.key_routing());
@@ -12799,16 +12808,16 @@ mod tests {
             CloseReason::DisplayOff,
         ] {
             app.on_command(delayed());
-            assert!(app.delay_pending);
+            assert!(app.delay_pending());
             app.handle_event(Event::CloseOverlay(reason));
-            assert!(!app.delay_pending, "{reason:?}");
+            assert!(!app.delay_pending(), "{reason:?}");
             // Its time was up just then.
             app.handle_event(Event::DelayOver(None, app.delay_id));
             assert_eq!(app.captures_started(), 0, "{reason:?}");
         }
         app.on_command(delayed());
         app.handle_event(Event::CloseOverlay(CloseReason::DisplayChanged));
-        assert!(app.delay_pending);
+        assert!(app.delay_pending());
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -12830,7 +12839,7 @@ mod tests {
         app.handle_event(Event::CloseOverlay(CloseReason::SessionLocked));
         app.on_command(delayed(250));
         app.handle_event(over);
-        assert!(app.delay_pending && app.captures_started() == 0);
+        assert!(app.delay_pending() && app.captures_started() == 0);
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -14880,9 +14889,9 @@ mod tests {
         let dir = update_test_dir("picture");
         let mut app = headless_app(&dir);
         assert!(!app.has_unsaved_picture());
-        app.delay_pending = true;
+        app.delay_pending.store(true, Ordering::Release);
         assert!(app.has_unsaved_picture());
-        app.delay_pending = false;
+        app.delay_pending.store(false, Ordering::Release);
         for stage in [Stage::Reading(1), Stage::Copying(1)] {
             app.stage = stage;
             assert!(app.has_unsaved_picture());
@@ -15005,9 +15014,9 @@ mod tests {
                 "pin" => app.on_trigger(Trigger::PinClipboard),
                 "record" => app.on_trigger(Trigger::Record),
                 "busy" => {
-                    app.delay_pending = true;
+                    app.delay_pending.store(true, Ordering::Release);
                     app.on_trigger(Trigger::Screenshot);
-                    app.delay_pending = false;
+                    app.delay_pending.store(false, Ordering::Release);
                 }
                 "pause" => app.on_command(Command::Pause),
                 "display" => app.handle_event(Event::CloseOverlay(CloseReason::DisplayChanged)),
@@ -15839,10 +15848,10 @@ mod tests {
         app.editors.push(hidden_editor(false));
 
         let device = renderer.device();
-        app.delay_pending = true;
+        app.delay_pending.store(true, Ordering::Release);
         app.schedule_idle_trim();
         read_a_capture_back(&renderer);
-        app.delay_pending = false;
+        app.delay_pending.store(false, Ordering::Release);
         app.schedule_idle_trim();
         app.on_idle_trim_timer();
         assert_eq!(snip_capture::kept_staging(&device), 1, "for the next one");
@@ -17775,12 +17784,29 @@ enabled = false
         assert!(copied.lock().unwrap().is_empty());
         app.paused = false;
 
-        // 5. While busy (delayed capture / capture screen open): trigger ignored as PrtScn.
-        app.delay_pending = true;
+        // 5. A new press during Home's delay belongs to Windows.
+        use snip_win::{Decision, KeyEvent, KeyMachine};
+
+        let delay = Arc::clone(&app.delay_pending);
+        app.request_screenshot(None, Some(250));
+        let (bindings, _) = key_bindings(&app.settings.shortcuts, true, true, true);
+        let mut keys = KeyMachine::new(bindings);
+        let press = |vk| KeyEvent {
+            vk,
+            down: true,
+            injected_by_us: false,
+        };
+        keys.on_event(press(0xA4)); // Left Alt
+        assert_eq!(
+            keys.on_event_with(press(0x2C), || !delay.load(Ordering::Acquire)),
+            Decision::PassWindowCopy
+        );
+        // A trigger already queued before the delay must not start a second capture.
         app.on_instant_capture(InstantRequest::new(Some(0x1234), 1), Instant::now());
         assert!(app.toasts_said.is_empty());
         assert!(copied.lock().unwrap().is_empty());
-        app.delay_pending = false;
+        app.cancel_delay();
+        assert!(!delay.load(Ordering::Acquire));
 
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

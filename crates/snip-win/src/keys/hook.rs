@@ -118,6 +118,8 @@ pub enum HookEvent {
 struct HookThread {
     bindings: Vec<(Shortcut, Trigger)>,
     machine: KeyMachine,
+    /// Only the delay before opening the capture overlay.
+    capture_delay: Arc<AtomicBool>,
     /// Runs inside the hook's callback ([`KeyboardHook::install`]).
     on_event: Box<dyn Fn(HookEvent) + Send>,
     shared: Arc<HookShared>,
@@ -201,9 +203,19 @@ impl KeyboardHook {
         bindings: Vec<(Shortcut, Trigger)>,
         on_event: impl Fn(HookEvent) + Send + 'static,
     ) -> Result<Self, WinError> {
+        Self::install_with_delay(bindings, Arc::default(), on_event)
+    }
+
+    /// Like [`Self::install`], sharing Core's countdown flag across hook replacements.
+    pub fn install_with_delay(
+        bindings: Vec<(Shortcut, Trigger)>,
+        capture_delay: Arc<AtomicBool>,
+        on_event: impl Fn(HookEvent) + Send + 'static,
+    ) -> Result<Self, WinError> {
         let shared = Arc::new(HookShared::default());
         let state = HookThread {
             machine: KeyMachine::new(bindings.clone()),
+            capture_delay,
             bindings,
             on_event: Box::new(on_event),
             shared: Arc::clone(&shared),
@@ -406,15 +418,15 @@ fn decide(k: &KBDLLHOOKSTRUCT) -> bool {
             .machine
             .set_pins(state.shared.pins.load(Ordering::Acquire));
         let mut window_hwnd: isize = 0;
-        let decision = state
-            .machine
-            .on_event_with(ev, || match usable_foreground_window() {
+        let decision = state.machine.on_event_with(ev, || {
+            match window_target(&state.capture_delay, usable_foreground_window) {
                 Some(hwnd) => {
                     window_hwnd = hwnd;
                     true
                 }
                 None => false,
-            });
+            }
+        });
         // A few bit tests; `on_event` only hands the event on, the receiver does the work.
         if let Some(held) = state.machine.take_prefix_change() {
             (state.on_event)(HookEvent::Prefix(held));
@@ -444,6 +456,54 @@ fn decide(k: &KBDLLHOOKSTRUCT) -> bool {
             }
         }
     })
+}
+
+fn window_target(
+    capture_delay: &AtomicBool,
+    foreground: impl FnOnce() -> Option<isize>,
+) -> Option<isize> {
+    if capture_delay.load(Ordering::Acquire) {
+        None
+    } else {
+        foreground()
+    }
+}
+
+#[test]
+fn only_the_window_shortcut_passes_to_windows_during_a_screenshot_delay() {
+    use Decision::{Pass, PassWindowCopy, SwallowAndTrigger};
+
+    let delay = AtomicBool::new(true);
+    let mut keys = KeyMachine::new(vec![
+        ("Alt+PrtScn".parse().unwrap(), Trigger::WindowNow),
+        ("PrtScn".parse().unwrap(), Trigger::FullScreenNow),
+    ]);
+    let mut event = |vk, down| {
+        let key = KeyEvent {
+            vk,
+            down,
+            injected_by_us: false,
+        };
+        keys.on_event_with(key, || window_target(&delay, || Some(42)).is_some())
+    };
+    let (alt, print) = (0xA4, 0x2C);
+    assert_eq!(event(alt, true), Pass);
+    assert_eq!(event(print, true), PassWindowCopy);
+    assert!(window_target(&delay, || panic!("foreground queried during the delay")).is_none());
+    delay.store(false, Ordering::Release);
+    // A repeat and release still belong to Windows after the delay ends.
+    assert_eq!(event(print, true), Pass);
+    assert_eq!(event(print, false), Pass);
+    assert_eq!(event(alt, false), Pass);
+    delay.store(true, Ordering::Release);
+    assert_eq!(
+        event(print, true),
+        SwallowAndTrigger(Trigger::FullScreenNow)
+    );
+    assert_eq!(event(print, false), Decision::Swallow);
+    delay.store(false, Ordering::Release);
+    assert_eq!(event(alt, true), Pass);
+    assert_eq!(event(print, true), SwallowAndTrigger(Trigger::WindowNow));
 }
 
 fn can_capture_frame(raw: RECT, affinity: u32) -> bool {
