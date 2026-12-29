@@ -956,7 +956,9 @@ fn freeze_methods(
         None
     };
     // The worker shares the immediate context, which only a protected device allows.
-    let multithread_ok = policy == CleanPolicy::Defer && multithread_protected(device);
+    // A separate or hidden pointer needs no worker. Ask at most once per freeze.
+    let multithread_ok =
+        std::cell::LazyCell::new(|| policy == CleanPolicy::Defer && multithread_protected(device));
     // Graphics Capture run here, when the worker does not take it.
     let mut cache = WgcCache::default();
     let mut monitors = Vec::with_capacity(layout.monitors().len());
@@ -1075,7 +1077,7 @@ fn freeze_methods(
                         // keep Desktop Duplication's immediate frame final so a later live
                         // capture never overwrites it or stalls instant capture.
                         let rest = &order.as_slice()[index + 1..];
-                        match pointer_action(method, rest, policy, multithread_ok) {
+                        match pointer_action(method, rest, policy, *multithread_ok) {
                             PointerAction::KeepFinal => {
                                 with_pointer = Some((method, shot));
                                 break;
