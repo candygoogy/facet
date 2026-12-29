@@ -712,14 +712,23 @@ impl Updates {
     /// "Install".
     pub fn install(&mut self, cx: &mut Context<Self>) {
         if let Some(offer) = self.offer.as_ref().filter(|o| o.ready) {
-            self.begin(Work::Install(offer.version.clone()), cx);
+            self.install_version(offer.version.clone(), cx);
+        }
+    }
+
+    // Only the click can mark a window for reopening. In particular,
+    // resuming a queued job or observing another install cannot mark one.
+    fn install_version(&mut self, version: SharedString, cx: &mut Context<Self>) {
+        if self.start(Work::Install(version.clone()), cx) {
+            crate::app::remember_install_window(&version, cx);
         }
     }
 
     /// "Try again", after a failure.
     pub fn try_again(&mut self, cx: &mut Context<Self>) {
         match self.again.clone() {
-            Some(task @ (Work::Download(_) | Work::Install(_))) => self.begin(task, cx),
+            Some(Work::Install(version)) => self.install_version(version, cx),
+            Some(task @ Work::Download(_)) => self.begin(task, cx),
             _ => self.check(cx),
         }
     }

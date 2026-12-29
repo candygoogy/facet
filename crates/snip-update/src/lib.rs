@@ -25,6 +25,25 @@ pub enum Job {
     Install(String),
 }
 
+/// Held by the original window until it closes. Setup tests this name only
+/// before closing the UI itself. A warm helper alone must never bring Home back.
+pub fn install_window(version: &str) -> Option<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::core::HSTRING;
+
+    let name = HSTRING::from(format!(
+        "Local\\Facet-Install-Window-{version}-{}",
+        std::process::id()
+    ));
+    // SAFETY: the name lives through the call. The handle is non-inheritable
+    // and transferred exactly once to the owner that closes it.
+    unsafe {
+        let handle = CreateMutexW(None, false, &name).ok()?;
+        Some(OwnedHandle::from_raw_handle(handle.0))
+    }
+}
+
 /// Start the sibling program. Poll [`status`] while it runs, then read
 /// [`last`]. Exit 0 means success, 2 means another job owns the cache.
 pub fn start(job: Job) -> io::Result<Child> {
@@ -39,7 +58,12 @@ pub fn start(job: Job) -> io::Result<Child> {
         Job::Daily => cmd.arg("daily"),
         Job::Check => cmd.arg("check"),
         Job::Download(version) => cmd.arg("download").arg(version),
-        Job::Install(version) => cmd.arg("install").arg(version),
+        // Setup uses this number to look for the window's sign. It never
+        // selects an executable, an argument to run, or a target version.
+        Job::Install(version) => cmd
+            .env("FACET_INSTALL_UI", std::process::id().to_string())
+            .arg("install")
+            .arg(version),
     }
     .spawn()
 }

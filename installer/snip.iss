@@ -105,7 +105,7 @@ Name: "{autoprograms}\Facet"; Filename: "{app}\facet-ui.exe"; Parameters: "home"
 ; rights than the user's other programs: runasoriginaluser has no effect when Setup itself was
 ; started with "Run as administrator" (Inno Setup's [Run] documentation), so such a Setup
 ; leaves the start to the Start menu entry.
-Filename: "{app}\facet.exe"; Flags: nowait runasoriginaluser; Check: not HandElevated
+Filename: "{app}\facet.exe"; Parameters: "{code:StartParameters}"; Flags: nowait runasoriginaluser; Check: not HandElevated
 
 [Code]
 const
@@ -122,7 +122,7 @@ const
 
 var
   DeleteSettings: Boolean;
-  Relaunch, RestartOnFailure: Boolean;
+  Relaunch, RestartOnFailure, ReopenWindow: Boolean;
   { The folder of the copy installed before this Setup ran, from its uninstall entry, without
     a trailing backslash; empty when there is none. }
   PreviousDir: String;
@@ -328,9 +328,18 @@ begin
     and not FileExists(Dir + 'text-read.onnx');
 end;
 
+{ Only the successful [Run] entry gets this word. The failure restart below
+  and a hand install still start just the background program. }
+function StartParameters(Param: String): String;
+begin
+  Result := '';
+  if Relaunch and ReopenWindow then
+    Result := '--after-update={#AppVersion}';
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
-  Code: Integer;
+  Code, WindowProcess: Integer;
   Prepared: Boolean;
 begin
   Result := 'Facet could not close safely.';
@@ -349,8 +358,15 @@ begin
       Exit;
     { The settings helper drains writes and stays open on a save failure.
       Never ask Restart Manager to end the viewer or override a refusal. }
+    ReopenWindow := False;
     if CheckForMutexes('Local\snip-instance-snip-ui') then
     begin
+      { An idle helper can outlive its last window. Check the original
+        window's sign immediately before asking the helper to exit. }
+      WindowProcess := StrToIntDef(GetEnv('FACET_INSTALL_UI'), 0);
+      if WindowProcess > 0 then
+        ReopenWindow := CheckForMutexes('Local\Facet-Install-Window-{#AppVersion}-'
+          + IntToStr(WindowProcess));
       if not Exec(ExpandConstant('{app}\facet-ui.exe'), 'uninstall', '', SW_HIDE,
         ewWaitUntilTerminated, Code) or (Code <> 0) then
         Exit;

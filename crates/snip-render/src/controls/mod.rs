@@ -275,6 +275,8 @@ pub enum ControlId {
     CopyOnClick,
     /// "Copy", in the editor's right-click menu.
     MenuCopy,
+    /// "Copy as PNG file", in the editor's right-click menu.
+    MenuCopyPngFile,
     /// "Save as", in the editor's right-click menu.
     MenuSaveAs,
     /// "Delete" (the selected shape), in the editor's right-click menu.

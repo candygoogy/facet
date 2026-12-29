@@ -153,6 +153,8 @@ pub enum OverlayResult {
     /// the drawing made on it, if any (virtual-desktop pixels, cut to the region when
     /// flattened).
     Copy(Region, Option<Document>),
+    /// Copy the flattened selection as one temporary PNG file.
+    CopyPngFile(Region, Option<Document>),
     /// Save this region as a file: Ctrl+S or Save as; with its drawing, as for `Copy`.
     SaveAs(Region, Option<Document>),
     /// Pin this region to the screen; with its drawing, as for `Copy`. Never copied to the
@@ -189,6 +191,9 @@ impl std::fmt::Debug for OverlayResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             OverlayResult::Copy(r, d) => f.debug_tuple("Copy").field(r).field(d).finish(),
+            OverlayResult::CopyPngFile(r, d) => {
+                f.debug_tuple("CopyPngFile").field(r).field(d).finish()
+            }
             OverlayResult::SaveAs(r, d) => f.debug_tuple("SaveAs").field(r).field(d).finish(),
             OverlayResult::Pin(r, d) => f.debug_tuple("Pin").field(r).field(d).finish(),
             OverlayResult::ColorCopied { colour, at } => f
@@ -2443,6 +2448,14 @@ impl Session {
         matches!(self.mode, SessionMode::Snip { .. })
     }
 
+    fn copy_action(&self, shift: bool) -> fn(Region, Option<Document>) -> OverlayResult {
+        if shift && self.is_snip() && !self.markup.scan_text_on() {
+            OverlayResult::CopyPngFile
+        } else {
+            OverlayResult::Copy
+        }
+    }
+
     /// Whether this session is on the Record (video) side.
     fn is_recording(&self) -> bool {
         self.mode.is_recording()
@@ -3923,7 +3936,11 @@ impl Overlay {
         // The hook passes Ctrl itself through. Take the painted target before
         // syncing the modifier, and only on the first chord of this hold.
         state.key_from_hook = true;
-        if key.ctrl && !key.ctrl_used && !key.shift && state.image_key(key.vk) {
+        if key.ctrl
+            && !key.ctrl_used
+            && (!key.shift || key.vk == u16::from(b'C'))
+            && state.image_key(key.vk)
+        {
             state.hold_zone_shortcut();
         }
         state.on_ctrl(key.ctrl);
@@ -9625,6 +9642,8 @@ impl State {
             WM_KEYUP | WM_SYSKEYUP => {
                 if is_ctrl(wp.0 as u16) {
                     self.on_ctrl(false);
+                } else if is_shift(wp.0 as u16) {
+                    self.cancel_zone_shortcut();
                 }
                 (is_alt(wp.0 as u16) && self.on_alt_up()).then_some(LRESULT(0))
             }
@@ -10551,7 +10570,7 @@ impl State {
                             self.drawn(effect, true);
                         }
                         // Copy, Save as, Discard.
-                        None => self.activate(id),
+                        None => self.activate_click(id, self.mouse_shift),
                     },
                     // The release may come with no move before it.
                     Route::ToFlyout(ControlId::Thickness | ControlId::BlurStrength) => {
@@ -11436,7 +11455,12 @@ impl State {
             }
         }
         let image_key = mods.ctrl && self.image_key(vk);
-        if !is_ctrl(vk) && (!image_key || mods.shift || mods.alt) {
+        // Shift can be the second modifier of Ctrl+Shift+C. Keep the
+        // painted zone until a chord uses it or either modifier goes up.
+        if !is_ctrl(vk)
+            && !is_shift(vk)
+            && (!image_key || (mods.shift && vk != u16::from(b'C')) || mods.alt)
+        {
             self.cancel_zone_shortcut();
         }
         self.hide_tip();
@@ -11621,7 +11645,7 @@ impl State {
                     || v == u16::from(b'Y')) => {}
             v if image_key => {
                 let result = if v == u16::from(b'C') {
-                    OverlayResult::Copy
+                    s.copy_action(shift && !alt)
                 } else if v == u16::from(b'S') {
                     OverlayResult::SaveAs
                 } else {
@@ -12051,6 +12075,10 @@ impl State {
     }
 
     fn activate(&mut self, id: ControlId) {
+        self.activate_click(id, false);
+    }
+
+    fn activate_click(&mut self, id: ControlId, shift: bool) {
         let Some(s) = &mut self.session else { return };
         let region = s.selection.region().cloned();
         let picked = id.mode();
@@ -12165,7 +12193,8 @@ impl State {
             }
             ControlId::Copy => {
                 if let Some(region) = region {
-                    self.commit_selection(region, OverlayResult::Copy);
+                    let action = s.copy_action(shift);
+                    self.commit_selection(region, action);
                 }
             }
             ControlId::Save => {
@@ -12538,6 +12567,10 @@ fn is_ctrl(vk: u16) -> bool {
     [VK_CONTROL, VK_LCONTROL, VK_RCONTROL]
         .iter()
         .any(|k| k.0 == vk)
+}
+
+fn is_shift(vk: u16) -> bool {
+    [VK_SHIFT, VK_LSHIFT, VK_RSHIFT].iter().any(|k| k.0 == vk)
 }
 
 /// Keys that only modify others: they leave a start-over to Ctrl+Z.

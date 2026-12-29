@@ -119,6 +119,16 @@ struct Opened {
     /// The window is on the screen: false until its first show ([`show_once_made`]), which
     /// brings it forward itself.
     shown: Rc<Cell<bool>>,
+    /// Dropped with the very window that asked to install, even if the helper stays warm.
+    install_window: Option<std::os::windows::io::OwnedHandle>,
+}
+
+pub(crate) fn remember_install_window(version: &str, cx: &mut App) {
+    if cx.has_global::<State>()
+        && let Some(main) = cx.global_mut::<State>().windows.get_mut(&Kind::Main)
+    {
+        main.install_window = snip_update::install_window(version);
+    }
 }
 
 /// What [`read_ahead`] reads.
@@ -135,7 +145,7 @@ pub struct ReadAhead(Option<JoinHandle<Reads>>);
 /// `ask` opens a window, the settings file, off the UI thread, so the reads overlap GPUI's
 /// own start. Call once this copy holds the single instance, before [`run`].
 pub fn read_ahead(ask: Ask) -> ReadAhead {
-    let settings = matches!(ask, Ask::Open(_));
+    let settings = matches!(ask, Ask::Open(_) | Ask::Updated);
     let thread = std::thread::Builder::new()
         .name("snip-ui-reads".into())
         .spawn(move || {
@@ -216,7 +226,7 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
     // `SNIP_UI_WARM_HEADLESS=1` starts headless as before, for an A/B of the open.
     let warm_ahead = !warm_starts_headless();
     let headless = match ask {
-        Ask::Open(_) => false,
+        Ask::Open(_) | Ask::Updated => false,
         Ask::Warm => !warm_ahead,
         // Not started for (`main` ends first); nothing to hold the GPU for.
         Ask::Cool | Ask::Uninstall => true,
@@ -240,7 +250,8 @@ pub fn run(ask: Ask, ahead: ReadAhead, guard: &InstanceGuard) {
         // mode also through GPUI).
         let watch = cx.background_spawn(async move { watch_colours(tx) });
         match ask {
-            Ask::Open(open) => show(open, measure, reads.settings, cx),
+            Ask::Open(open) => show(open, measure, reads.settings, false, cx),
+            Ask::Updated => show(Open::Home, measure, reads.settings, true, cx),
             // The GPU stays for the count: the window it is warm for may come any moment.
             Ask::Warm | Ask::Cool => count_down(WARM_LINGER, cx),
             Ask::Uninstall => quit(cx),
@@ -294,7 +305,7 @@ fn spawn_event_loop(
                     } else {
                         None
                     };
-                    cx.update(|cx| show(open, measure, settings, cx));
+                    cx.update(|cx| show(open, measure, settings, ask == Ask::Updated, cx));
                 }
                 Event::Colours => cx.update(|cx| {
                     follow_theme(cx);
@@ -499,6 +510,7 @@ fn take_ask(ask: Ask, cx: &mut App) -> Option<(Open, Option<Task<gpui::Result<()
             None
         }
         Ask::Open(open) => Some((open, wake(cx))),
+        Ask::Updated => Some((Open::Home, wake(cx))),
     }
 }
 
@@ -589,22 +601,33 @@ fn follow_theme_on_activate(cx: &mut App) {
 
 /// Brings the window `open` asks for forward (the main window turned to Home or Settings),
 /// or opens it (with the settings read ahead, if given, else read now).
-fn show(open: Open, measure: Option<Duration>, settings: Option<SettingsRead>, cx: &mut App) {
+fn show(
+    open: Open,
+    measure: Option<Duration>,
+    settings: Option<SettingsRead>,
+    after_update: bool,
+    cx: &mut App,
+) {
     let kind = open.kind();
     let wants_welcome_check = matches!(open, Open::Home | Open::Settings(_));
-    if bring_forward(open, cx) {
+    // A user launch that raced the restart already chose its window and focus.
+    if after_update {
+        if cx.global::<State>().windows.contains_key(&kind) {
+            return;
+        }
+    } else if bring_forward(open, cx) {
         if wants_welcome_check {
             welcome_if_setup_due(cx);
         }
         return;
     }
-    match open_window(open, measure, settings, cx) {
+    match open_window(open, measure, settings, after_update, cx) {
         Ok(opened) => {
             // A cold start's window comes forward by itself; a running program's needs the
             // right its asker handed over (`AllowSetForegroundWindow`), used here. Nothing
             // happens to a window that is in front already. A window made hidden does this
             // as it first shows.
-            if opened.shown.get() {
+            if !after_update && opened.shown.get() {
                 let _ = opened.handle.update(cx, |_, window, _| {
                     if let Some(hwnd) = hwnd(window) {
                         snip_win::bring_to_front(hwnd);
@@ -641,7 +664,7 @@ fn welcome_if_setup_due(cx: &mut App) {
         if due {
             cx.update(|cx| {
                 if !cx.global::<State>().ending && !cx.windows().is_empty() {
-                    show(Open::FirstRun, None, None, cx);
+                    show(Open::FirstRun, None, None, false, cx);
                 }
             });
         }
@@ -671,7 +694,7 @@ pub(crate) fn note_setup_status(first_run_done: bool, cx: &mut App) {
         return;
     }
     if !first_run_done && !state.ending && !cx.windows().is_empty() {
-        cx.defer(|cx| show(Open::FirstRun, None, None, cx));
+        cx.defer(|cx| show(Open::FirstRun, None, None, false, cx));
     }
 }
 
@@ -679,7 +702,7 @@ pub(crate) fn note_setup_status(first_run_done: bool, cx: &mut App) {
 /// made without the program around them (tests) open nothing.
 pub(crate) fn open_welcome(cx: &mut App) {
     if cx.has_global::<State>() {
-        cx.defer(|cx| show(Open::FirstRun, None, None, cx));
+        cx.defer(|cx| show(Open::FirstRun, None, None, false, cx));
     }
 }
 
@@ -731,6 +754,7 @@ fn open_window(
     open: Open,
     measure: Option<Duration>,
     settings: Option<SettingsRead>,
+    after_update: bool,
     cx: &mut App,
 ) -> Result<Opened, String> {
     // Each window reads the settings file as it opens (Core may have changed it while the
@@ -776,8 +800,14 @@ fn open_window(
                     shown.set(false);
                     let rect = client_rect_of(bounds, snip_win::primary_scale());
                     let show = Box::new(move || {
-                        snip_win::show_first_time(hwnd, rect);
-                        snip_win::bring_to_front(hwnd);
+                        if after_update {
+                            if !snip_win::show_without_activation(hwnd, rect) {
+                                warn!("window: cannot show Home after the update");
+                            }
+                        } else {
+                            snip_win::show_first_time(hwnd, rect);
+                            snip_win::bring_to_front(hwnd);
+                        }
                         if measure::close_after().is_some() {
                             out(&format!("shown_unix_us={}", measure::unix_us()));
                         }
@@ -808,6 +838,9 @@ fn open_window(
                                 cx,
                             )
                         });
+                        if after_update && let Some(home) = view.read(cx).home_view() {
+                            home.update(cx, |home, cx| home.announce_update(cx));
+                        }
                         main = Some(view.downgrade());
                         view.into()
                     }
@@ -835,6 +868,7 @@ fn open_window(
         handle,
         main,
         shown,
+        install_window: None,
     })
 }
 
@@ -947,6 +981,53 @@ mod tests {
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
         cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn install_window_marker_ends_with_the_requesting_window(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            install(
+                Theme::standard(false, [0; 3]),
+                test_core(),
+                STAY,
+                true,
+                true,
+                cx,
+            );
+            remember_install_window("99.7.1", cx);
+            assert!(cx.global::<State>().windows.is_empty());
+        });
+        let handle = cx.add_window(|_, cx| WindowShell(cx.new(|_| Blank).into()));
+        cx.update(|cx| {
+            cx.global_mut::<State>().windows.insert(
+                Kind::Main,
+                Opened {
+                    handle,
+                    main: None,
+                    shown: Rc::new(Cell::new(true)),
+                    install_window: None,
+                },
+            );
+            remember_install_window("99.7.1", cx);
+            assert!(
+                cx.global::<State>().windows[&Kind::Main]
+                    .install_window
+                    .is_some()
+            );
+            // A simultaneous user launch already opened Home. The update
+            // request cannot open it again or replace that window.
+            show(Open::Home, None, None, true, cx);
+            assert_eq!(
+                cx.global::<State>().windows[&Kind::Main].handle.window_id(),
+                handle.window_id()
+            );
+        });
+        handle
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        assert!(cx.read(|cx| cx.global::<State>().windows.is_empty()));
+        assert_eq!(state(cx), (false, true, false), "helper still alive");
     }
 
     #[gpui::test]

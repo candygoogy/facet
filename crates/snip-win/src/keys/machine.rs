@@ -314,7 +314,8 @@ impl KeyMachine {
         }
         if let Some(bit) = modifier_bit(ev.vk) {
             if ev.down {
-                if bit & CTRL == 0 && self.held & CTRL != 0 {
+                // Shift can still complete Ctrl+Shift+C on a painted zone.
+                if bit & (CTRL | SHIFT) == 0 && self.held & CTRL != 0 {
                     self.ctrl_used = true;
                 }
                 self.held |= bit;
@@ -323,6 +324,8 @@ impl KeyMachine {
             self.held &= !bit;
             if self.held & CTRL == 0 {
                 self.ctrl_used = false;
+            } else if bit & SHIFT != 0 {
+                self.ctrl_used = true;
             }
             if bit & WIN != 0 && self.win_fired {
                 self.win_fired = false;
@@ -402,6 +405,9 @@ impl KeyMachine {
         }
         // Used, not released: see `take_prefix_change`.
         self.prefix = false;
+        if trigger == Trigger::WindowNow && self.routing {
+            return Decision::Swallow;
+        }
         Decision::SwallowAndTrigger(trigger)
     }
 
@@ -817,9 +823,11 @@ mod tests {
         let mut m = with_alt_prt_scn();
         m.set_routing(true);
         assert_eq!(m.on_event_with(down(VK_LMENU), || false), Pass);
+        // Even if the overlay closes before Core drains its queue, this press belongs
+        // to the overlay. It must not enqueue a capture with no target window.
         assert_eq!(
-            m.on_event_with(down(PRT_SCN), || false),
-            SwallowAndTrigger(Trigger::WindowNow)
+            m.on_event_with(down(PRT_SCN), || panic!("probed the overlay")),
+            Swallow
         );
         assert_eq!(m.on_event(up(PRT_SCN)), Swallow);
         assert_eq!(m.on_event(up(VK_LMENU)), PassAfterDummy);
@@ -994,6 +1002,35 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn png_file_shortcut_reaches_the_overlay_once_in_either_order() {
+        for (first, second) in [(VK_LCONTROL, VK_LSHIFT), (VK_RSHIFT, VK_RCONTROL)] {
+            let mut m = routed();
+            assert_eq!(
+                run(
+                    &mut m,
+                    &[down(first), down(second), down(C), down(C), up(C)]
+                ),
+                [
+                    Pass,
+                    Pass,
+                    SwallowAndForward(key(C, true, true, false)),
+                    Swallow,
+                    Swallow
+                ]
+            );
+        }
+        let mut m = routed();
+        run(&mut m, &[down(VK_LCONTROL), down(VK_LSHIFT), up(VK_LSHIFT)]);
+        assert_eq!(
+            m.on_event(down(C)),
+            SwallowAndForward(OverlayKey {
+                ctrl_used: true,
+                ..key(C, true, false, false)
+            })
+        );
     }
 
     #[test]

@@ -40,9 +40,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use snip_core::logging::CrashLog;
 use snip_core::{
-    App, Command, Options, Switch, USAGE, cleanup, cli_error_message, core_pipe_name, keep_ipc,
-    logging, parse_command, ran_before, request_for, start_ui, system_store, test_registry,
-    video_helper_path, warm_capture_sound, window_may_carry,
+    App, Command, Options, Switch, USAGE, UiWindow, cleanup, cli_error_message, core_pipe_name,
+    keep_ipc, logging, parse_command, ran_before, request_for, start_ui, system_store,
+    test_registry, video_helper_path, warm_capture_sound, window_may_carry,
 };
 use snip_ipc::{IpcError, Reply, Request, data_dir_instance};
 use snip_win::legacy::{self, FolderMove};
@@ -96,6 +96,20 @@ const CORE_IMAGES: [&str; 2] = ["facet.exe", "snip.exe"];
 /// down is logged, and Core is not started again against the user's wish.
 static QUITTING: AtomicBool = AtomicBool::new(false);
 
+/// Setup always starts Core. Only the exact installed version can reopen
+/// Home, and the request never follows a crash restart or a forwarded launch.
+fn take_update(args: &mut Vec<String>, restarted: bool) -> bool {
+    let [word] = args.as_slice() else {
+        return false;
+    };
+    if !word.starts_with("--after-update=") {
+        return false;
+    }
+    let show = !restarted && word == UiWindow::Updated.word();
+    args.clear();
+    show
+}
+
 fn main() -> ExitCode {
     snip_win::mark_test_hooks!();
     // Windows' own error boxes stay away (Microsoft's advice for every program): a helper
@@ -124,6 +138,7 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    let after_update = take_update(&mut args, restarted);
     // Like --restarted, this is local to this launch and never forwarded.
     let silent_cleanup = args == ["uninstall-cleanup", "--silent"];
     if silent_cleanup {
@@ -244,6 +259,9 @@ fn main() -> ExitCode {
     // Tried again in the background while it cannot listen.
     let server = keep_ipc(Arc::new(app.handle()));
     guard.on_args(app.command_sender());
+    if after_update && app.first_run_done() {
+        app.on_command(Command::Window(UiWindow::Updated));
+    }
     let print_switch_after = matches!(command, Command::Screenclip(_));
     // A plain start has done its work: the first-run page, if due, opened with Core. Only
     // a later launch's plain start opens it again.
@@ -920,6 +938,27 @@ mod tests {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 
     use super::*;
+
+    #[test]
+    fn install_relaunch_is_local_and_bound_to_the_running_version() {
+        let own = UiWindow::Updated.word();
+        for (args, restarted, show) in [
+            (vec![own], false, true),
+            (vec![own], true, false),
+            (vec!["--after-update=0.0.0"], false, false),
+            (vec!["--after-update="], false, false),
+            (vec![], false, false),
+        ] {
+            let mut args: Vec<_> = args.into_iter().map(str::to_owned).collect();
+            assert_eq!(take_update(&mut args, restarted), show);
+            assert!(args.is_empty());
+            assert_eq!(parse_command(&args), Ok(Command::Start));
+            assert!(!take_update(&mut args, false));
+        }
+        let mut other = vec!["home".to_owned()];
+        assert!(!take_update(&mut other, false));
+        assert_eq!(parse_command(&other), Ok(Command::Window(UiWindow::Home)));
+    }
 
     #[test]
     fn a_second_launch_checks_early_and_honours_the_pipe_deadline() {
