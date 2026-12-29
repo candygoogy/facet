@@ -218,6 +218,8 @@ pub(crate) struct Model {
     /// Confirmed by Core, never inferred from a missing or invalid file value.
     audio: Option<snip_ipc::RecordingAudio>,
     audio_request: u64,
+    /// Only the latest Windows check can change the warnings.
+    windows_request: u64,
     #[cfg(test)]
     held_replies: Option<Vec<(u64, Option<SettingsStatus>)>>,
     #[cfg(test)]
@@ -300,6 +302,7 @@ impl Model {
             core,
             audio: None,
             audio_request: 0,
+            windows_request: 0,
             #[cfg(test)]
             held_replies: None,
             #[cfg(test)]
@@ -728,6 +731,7 @@ impl Model {
     /// Task Manager's Startup apps has disabled Facet's Run entry, and PowerToys' Color
     /// Picker's key while it is on.
     fn check_notified(&mut self, cx: &mut Context<Self>) {
+        let request = self.next_windows_request();
         cx.spawn(async move |model, cx| {
             let (notified, startup_off, powertoys_picker) = cx
                 .background_executor()
@@ -740,10 +744,28 @@ impl Model {
                 })
                 .await;
             let _ = model.update(cx, |m, cx| {
-                m.show_windows_status(notified, startup_off, powertoys_picker, cx);
+                m.receive_windows_status(request, notified, startup_off, powertoys_picker, cx);
             });
         })
         .detach();
+    }
+
+    fn next_windows_request(&mut self) -> u64 {
+        self.windows_request += 1;
+        self.windows_request
+    }
+
+    fn receive_windows_status(
+        &mut self,
+        request: u64,
+        notified: bool,
+        startup_off: bool,
+        powertoys_picker: Option<crate::powertoys::PowerToysKey>,
+        cx: &mut Context<Self>,
+    ) {
+        if request == self.windows_request {
+            self.show_windows_status(notified, startup_off, powertoys_picker, cx);
+        }
     }
 
     fn show_windows_status(
@@ -780,10 +802,10 @@ impl Model {
     /// asked for one first, and the page opens once Windows has taken it (or after
     /// [`NOTIFIED_WAIT`]). Off the UI thread.
     pub(crate) fn open_priority_settings(&mut self, cx: &mut Context<Self>) {
+        self.next_windows_request();
         let core = Arc::clone(&self.core);
         cx.spawn(async move |model, cx| {
-            let notified = cx
-                .background_executor()
+            cx.background_executor()
                 .spawn(async move {
                     let store = RegistryStore;
                     if !snip_win::windows_records::has_notified(&store) {
@@ -796,13 +818,11 @@ impl Model {
                     if let Err(e) = snip_win::open_address(general::NOTIFICATION_SETTINGS) {
                         warn!("settings: cannot open Windows' notification settings: {e}");
                     }
-                    snip_win::windows_records::has_notified(&store)
                 })
                 .await;
-            let _ = model.update(cx, |m, cx| {
-                m.notified = Some(notified);
-                cx.notify();
-            });
+            // Activation may have read the old state while the command ran.
+            // Refresh all three checks, including any we invalidated above.
+            let _ = model.update(cx, |m, cx| m.check_notified(cx));
         })
         .detach();
     }
@@ -1815,6 +1835,28 @@ mod audio_tests {
         });
         cx.run_until_parked();
         assert!(cx.read(|cx| model.read(cx).core_down));
+    }
+
+    #[gpui::test]
+    fn an_older_windows_check_cannot_restore_outdated_warnings(cx: &mut TestAppContext) {
+        let store = SettingsStore::open(None, Box::new(Fake));
+        let model = cx.new(|_| Model::new(Arc::new(Fake), store));
+        model.update(cx, |m, cx| {
+            let picker = crate::powertoys::PowerToysKey {
+                win: true,
+                ctrl: false,
+                shift: true,
+                alt: false,
+                vk: 0x43,
+            };
+            let older = m.next_windows_request();
+            let newer = m.next_windows_request();
+            m.receive_windows_status(newer, true, false, None, cx);
+            m.receive_windows_status(older, false, true, Some(picker), cx);
+            assert_eq!(m.notified, Some(true));
+            assert_eq!(m.startup_off, Some(false));
+            assert_eq!(m.powertoys_picker, None);
+        });
     }
 
     #[gpui::test]
