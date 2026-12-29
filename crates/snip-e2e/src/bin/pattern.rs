@@ -48,7 +48,8 @@ use snip_e2e::{
 };
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
-    DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DwmFlush, DwmSetWindowAttribute,
+    DWMWA_CAPTION_COLOR, DWMWA_TRANSITIONS_FORCEDISABLED, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWMWCP_DONOTROUND, DwmFlush, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, ClientToScreen, DIB_RGB_COLORS, DeleteObject,
@@ -73,7 +74,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ENTERMENULOOP, WM_INITMENUPOPUP, WM_PAINT, WM_SYSCOMMAND, WM_TIMER, WNDCLASSW, WS_CHILD,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_POPUP, WS_VISIBLE,
 };
-use windows::core::{HSTRING, PCWSTR, PWSTR, w};
+use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 
 /// Posted once the window is up, to open the menu from inside the message loop.
 const WM_OPEN_MENU: u32 = WM_APP + 1;
@@ -632,13 +633,15 @@ fn show_window_target(monitor: snip_geometry::Rect) -> HWND {
         let bar = CreateMenu().unwrap();
         let file = CreatePopupMenu().unwrap();
         AppendMenuW(file, MF_STRING, 101, w!("Item")).unwrap();
-        AppendMenuW(bar, MF_POPUP, file.0 as usize, w!("&File")).unwrap();
+        // Keep a real menu and its activation messages. A mnemonic in the
+        // label would draw an underline only while Alt was down.
+        AppendMenuW(bar, MF_POPUP, file.0 as usize, w!("File")).unwrap();
 
         let target = CreateWindowExW(
             WS_EX_TOPMOST,
             &target_class,
             w!("Facet Pattern Target"),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            WS_OVERLAPPEDWINDOW,
             x,
             y,
             w,
@@ -650,6 +653,23 @@ fn show_window_target(monitor: snip_geometry::Rect) -> HWND {
         )
         .unwrap();
         let _ = SetMenu(target, Some(bar));
+        // Two DwmFlush calls can still land in the maximise animation.
+        // The themed caption also changes colour after activation.
+        let no_transitions = BOOL::from(true);
+        DwmSetWindowAttribute(
+            target,
+            DWMWA_TRANSITIONS_FORCEDISABLED,
+            (&raw const no_transitions).cast(),
+            size_of_val(&no_transitions) as u32,
+        )
+        .unwrap();
+        let caption = COLORREF(0x00e0_e0e0);
+        let _ = DwmSetWindowAttribute(
+            target,
+            DWMWA_CAPTION_COLOR,
+            (&raw const caption).cast(),
+            size_of_val(&caption) as u32,
+        );
         let square = DWMWCP_DONOTROUND;
         let _ = DwmSetWindowAttribute(
             target,
@@ -658,6 +678,7 @@ fn show_window_target(monitor: snip_geometry::Rect) -> HWND {
             size_of_val(&square) as u32,
         );
 
+        let _ = ShowWindow(target, SW_RESTORE);
         let [cx, cy, cw, ch] = cover_rect_for(target);
         // Owned by `target` so Windows always keeps `cover` above `target` in Z-order even
         // when `target` takes the foreground; WS_EX_NOACTIVATE keeps it from stealing focus.
