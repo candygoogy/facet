@@ -172,12 +172,9 @@ impl State {
         s.sync_screenshot_pointer();
         // Submit before releasing the pointer. Only a settled, unmarked picture is final.
         let read = match (&result, &s.frozen) {
-            (OverlayResult::Copy(region, None), Some(frozen)) if !frozen.clean_pending() => Some(
-                s.drag_read
-                    .take()
-                    .and_then(|d| d.for_region(region))
-                    .map_or_else(|| snip_capture::start_read(frozen, region), Ok),
-            ),
+            (OverlayResult::Copy(region, None), Some(frozen)) => {
+                super::DragRead::start(frozen, region, &mut s.drag_read)
+            }
             _ => None,
         };
         s.copy_exit_pending = fade
