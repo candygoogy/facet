@@ -123,6 +123,7 @@ use crate::win_input::{
 mod keys;
 #[cfg(test)]
 mod measure;
+mod row_copy;
 mod scan_glow;
 mod unsaved;
 
@@ -524,6 +525,7 @@ struct SharedOutput {
     revision: u64,
     pixels: Weak<Bitmap>,
     rows: Weak<snip_output::save::EditedPicture>,
+    building: row_copy::Building,
 }
 
 /// Both variants are immutable snapshots of the edit when Save was asked for.
@@ -536,12 +538,14 @@ enum SaveInput {
 impl SharedOutput {
     fn remember(&mut self, revision: u64, pixels: &Arc<Bitmap>) {
         self.revision = revision;
+        self.building = row_copy::Building::default();
         self.pixels = Arc::downgrade(pixels);
         self.rows = Weak::new();
     }
 
     fn remember_rows(&mut self, revision: u64, rows: &Arc<snip_output::save::EditedPicture>) {
         self.revision = revision;
+        self.building = row_copy::Building::default();
         self.pixels = Weak::new();
         self.rows = Arc::downgrade(rows);
     }
@@ -552,6 +556,7 @@ impl SharedOutput {
         }
         self.pixels
             .upgrade()
+            .or_else(|| self.building.ready())
             .map(SaveInput::Ready)
             .or_else(|| self.rows.upgrade().map(SaveInput::Rows))
     }
@@ -932,6 +937,7 @@ struct State {
     /// waiting at a later message or [`COPY_TIMER`] ([`State::poll_copy`]).
     copy_back: Option<(u64, Flattening)>,
     shared_output: SharedOutput,
+    row_copies: row_copy::Copies,
     /// An automatic copy is held until [`AUTO_COPY_TIMER`] fires ([`State::auto_copy_soon`]).
     copy_due: bool,
     /// A pending automatic copy can share the pixels already flattened for Save,
@@ -1571,6 +1577,7 @@ impl Editor {
             auto_copy: options.auto_copy,
             copy_back: None,
             shared_output: SharedOutput::default(),
+            row_copies: row_copy::Copies::default(),
             copy_due: false,
             saved_copy: None,
             copy_hold: AUTO_COPY_HOLD,
@@ -2239,6 +2246,8 @@ impl Drop for Editor {
             if !s.closed && s.saved_copy.is_some() {
                 s.flush_closing_copy();
             }
+            // A manual copy can still be preparing a save's rows.
+            s.row_copies.finish();
             // Core may end next: a file asked for is written first.
             if let Some(running) = s.save_running.take() {
                 let _ = running.join();
@@ -4917,21 +4926,49 @@ impl State {
         self.cancel_pending_picture();
         self.schedule();
         let ticket = ClipTicket::now();
-        let Some(b) = self.output_pixels() else {
+        let Some(picture) = self.manual_picture() else {
             warn!("editor: nothing copied: the picture could not be flattened");
             self.show_toast(ToastKind::Problem, COPY_FAILED.into());
             return;
         };
         self.auto.copied_by_hand();
+        let done = self.copy_reply(true);
         if as_file {
             if let Some(copies) = &self.png_copies {
-                copies.copy(b, ticket, self.copy_reply(true));
+                self.row_copies
+                    .submit(picture, copies.request(ticket, done));
             } else {
                 self.show_toast(ToastKind::Problem, COPY_FAILED.into());
             }
         } else {
-            self.send_copy(b, ticket, true);
+            let copy = self.copy_image;
+            self.row_copies
+                .submit(picture, move |pixels| copy(pixels, ticket, done));
         }
+    }
+
+    /// During Save, assemble the saved rows off the window thread. Keep the
+    /// synchronous path for other edits, device recovery or allocation failure.
+    fn manual_picture(&mut self) -> Option<row_copy::Source> {
+        #[cfg(test)]
+        if self.fail_flatten {
+            return self.output_pixels().map(row_copy::Source::Ready);
+        }
+        if self.shared_output.rows.strong_count() != 0
+            && self.image.is_some()
+            && !self.needs_recovery()
+            && let Some(shared) = self.shared_output.for_save(self.markup.doc.revision())
+        {
+            match shared {
+                SaveInput::Ready(pixels) => return Some(row_copy::Source::Ready(pixels)),
+                SaveInput::Rows(rows) => {
+                    if let Some(pending) = self.shared_output.building.prepare(rows) {
+                        return Some(pending);
+                    }
+                }
+            }
+        }
+        self.output_pixels().map(row_copy::Source::Ready)
     }
 
     /// An automatic copy is due: held for [`State::copy_hold`] after this step (a newer step
@@ -5192,6 +5229,7 @@ impl State {
         if force {
             self.answers.pending.store(false, Ordering::Release);
         }
+        self.row_copies.reap();
         self.poll_text_copy();
         let texts: Vec<Done> = std::mem::take(
             &mut *self
