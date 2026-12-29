@@ -20,6 +20,37 @@ use windows::core::{Owned, PCWSTR, PWSTR};
 use crate::WinError;
 use crate::system::wide;
 
+/// The registry types whose original bytes the journal can reconstruct from text.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RegistryType {
+    /// An unsigned 32-bit integer.
+    #[serde(rename = "REG_DWORD")]
+    Dword,
+    /// An unsigned 64-bit integer.
+    #[serde(rename = "REG_QWORD")]
+    Qword,
+    /// Literal text.
+    #[serde(rename = "REG_SZ")]
+    String,
+    /// Text whose environment variables Windows expands on use.
+    #[serde(rename = "REG_EXPAND_SZ")]
+    ExpandString,
+}
+
+impl RegistryType {
+    fn raw(self) -> REG_VALUE_TYPE {
+        match self {
+            Self::Dword => REG_DWORD,
+            Self::Qword => REG_QWORD,
+            Self::String => REG_SZ,
+            Self::ExpandString => REG_EXPAND_SZ,
+        }
+    }
+}
+
+/// A missing value has neither text nor type. Text-only stores supply no type.
+type Original = (Option<String>, Option<RegistryType>);
+
 /// Where settings live: a key holds named values, each with text data.
 pub trait Store {
     /// The data of `value` under `key`, or `None` if it is absent.
@@ -33,6 +64,28 @@ pub trait Store {
     /// give `Ok(None)`. Stores with fallible reads or non-text values must override this.
     fn read_registration(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
         self.read_checked(key, value)
+    }
+    /// Reads the text and its type together. A command may replace only text.
+    fn read_original(&self, key: &str, value: &str, numbers: bool) -> Result<Original, WinError> {
+        let data = if numbers {
+            self.read_checked(key, value)?
+        } else {
+            self.read_registration(key, value)?
+        };
+        Ok((data, None))
+    }
+    /// Preserve the recorded type even if the value has disappeared. A text-only
+    /// store cannot safely restore a typed value. The journal verifies each write.
+    fn write_typed(
+        &mut self,
+        key: &str,
+        value: &str,
+        data: Option<&str>,
+        original: Option<RegistryType>,
+    ) {
+        if original.is_none() {
+            self.write(key, value, data);
+        }
     }
     /// Sets the data of `value` under `key`; `None` deletes the value.
     fn write(&mut self, key: &str, value: &str, data: Option<&str>);
@@ -65,13 +118,18 @@ pub trait Store {
 pub struct RegistryStore;
 
 impl Store for RegistryStore {
+    fn read_original(&self, key: &str, value: &str, numbers: bool) -> Result<Original, WinError> {
+        let subkey = hkcu_subkey(key).ok_or_else(|| WinError::failed("invalid journal key"))?;
+        journal_original(reg_read_checked(subkey, value)?, numbers)
+    }
+
     fn read_checked(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
-        read_for_journal(key, value, true)
+        self.read_original(key, value, true).map(|(data, _)| data)
     }
 
     fn read_registration(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
         // A command written over a DWORD would change its type to REG_SZ.
-        read_for_journal(key, value, false)
+        self.read_original(key, value, false).map(|(data, _)| data)
     }
 
     fn read(&self, key: &str, value: &str) -> Option<String> {
@@ -94,11 +152,33 @@ impl Store for RegistryStore {
     }
 
     fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
+        self.write_typed(key, value, data, None);
+    }
+
+    fn write_typed(
+        &mut self,
+        key: &str,
+        value: &str,
+        data: Option<&str>,
+        original: Option<RegistryType>,
+    ) {
         let Some(subkey) = hkcu_subkey(key) else {
             return;
         };
+        // A failed type lookup must not silently change a value's type.
+        let current = if data.is_some() || original.is_some() {
+            let Ok(raw) = reg_read_checked(subkey, value) else {
+                return;
+            };
+            raw.map(|(ty, _)| ty)
+        } else {
+            None
+        };
+        let Ok(raw) = registry_write(current, original, data) else {
+            return;
+        };
         let (subkey_w, value_w) = (wide(subkey), wide(value));
-        let Some(data) = data else {
+        let Some((ty, bytes)) = raw else {
             // SAFETY: both names are NUL-terminated. A missing value is not an error here.
             let _ = unsafe {
                 RegDeleteKeyValueW(
@@ -107,13 +187,6 @@ impl Store for RegistryStore {
                     PCWSTR(value_w.as_ptr()),
                 )
             };
-            return;
-        };
-        // A failed type lookup must not silently change a value's type.
-        let Ok(current) = reg_read_checked(subkey, value) else {
-            return;
-        };
-        let Some((ty, bytes)) = registry_data(current.map(|(ty, _)| ty), data) else {
             return;
         };
         let Ok(size) = u32::try_from(bytes.len()) else {
@@ -252,6 +325,25 @@ impl TestRegistryStore {
 }
 
 impl Store for TestRegistryStore {
+    fn read_original(&self, key: &str, value: &str, numbers: bool) -> Result<Original, WinError> {
+        let mapped = self
+            .map(key)
+            .ok_or_else(|| WinError::failed("invalid test key"))?;
+        RegistryStore.read_original(&mapped, value, numbers)
+    }
+
+    fn write_typed(
+        &mut self,
+        key: &str,
+        value: &str,
+        data: Option<&str>,
+        original: Option<RegistryType>,
+    ) {
+        if let Some(key) = self.map(key) {
+            RegistryStore.write_typed(&key, value, data, original);
+        }
+    }
+
     fn read_checked(&self, key: &str, value: &str) -> Result<Option<String>, WinError> {
         let mapped = self
             .map(key)
@@ -394,13 +486,38 @@ fn registry_data(current: Option<REG_VALUE_TYPE>, data: &str) -> Option<RawValue
     })
 }
 
+/// A value deleted since recording still has a known type. A different live
+/// type may belong to another writer and must be left alone for a retry.
+fn registry_write(
+    current: Option<REG_VALUE_TYPE>,
+    original: Option<RegistryType>,
+    data: Option<&str>,
+) -> Result<Option<RawValue>, WinError> {
+    let saved = original.map(RegistryType::raw);
+    if current.zip(saved).is_some_and(|(a, b)| a != b) {
+        return Err(WinError::failed("journal: the registry type changed"));
+    }
+    data.map(|s| {
+        registry_data(current.or(saved), s)
+            .ok_or_else(|| WinError::failed("journal: the value does not fit its registry type"))
+    })
+    .transpose()
+}
+
 /// Keep read errors distinct from absent values, both before a change and when
 /// checking that a restoration really took. Never save a lossy original.
-fn read_for_journal(key: &str, value: &str, numbers: bool) -> Result<Option<String>, WinError> {
-    let subkey = hkcu_subkey(key).ok_or_else(|| WinError::failed("invalid journal key"))?;
-    reg_read_checked(subkey, value)?
-        .map(|raw| journal_data(raw, numbers))
-        .transpose()
+fn journal_original(raw: Option<RawValue>, numbers: bool) -> Result<Original, WinError> {
+    let Some(raw) = raw else {
+        return Ok((None, None));
+    };
+    let kind = match raw.0 {
+        REG_DWORD => RegistryType::Dword,
+        REG_QWORD => RegistryType::Qword,
+        REG_SZ => RegistryType::String,
+        REG_EXPAND_SZ => RegistryType::ExpandString,
+        _ => return Err(WinError::failed("journal: cannot preserve setting value")),
+    };
+    Ok((Some(journal_data(raw, numbers)?), Some(kind)))
 }
 
 fn journal_data((ty, bytes): RawValue, numbers: bool) -> Result<String, WinError> {
@@ -493,6 +610,9 @@ struct Entry {
     /// The data before the first change; absent when the value did not exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     old: Option<String>,
+    /// Absent in older journals and for stores with text values only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    old_type: Option<RegistryType>,
     /// The key did not exist either: it goes again with the value, if nothing else is in it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     new_key: bool,
@@ -515,6 +635,24 @@ pub struct Journal {
     entries: Vec<Entry>,
 }
 
+/// Verify both fields from a single read. A journal written before types were
+/// recorded can only verify the text.
+fn write_and_verify(
+    store: &mut dyn Store,
+    key: &str,
+    value: &str,
+    data: Option<&str>,
+    original: Option<RegistryType>,
+    failure: &'static str,
+) -> Result<(), WinError> {
+    store.write_typed(key, value, data, original);
+    let (actual, kind) = store.read_original(key, value, true)?;
+    if actual.as_deref() != data || (data.is_some() && original.is_some() && kind != original) {
+        return Err(WinError::failed(failure));
+    }
+    Ok(())
+}
+
 impl Journal {
     /// Reads the journal file (normally `<data_dir>\journal.toml`). A missing file is an
     /// empty journal; a file that cannot be read or parsed is an error, so old values are
@@ -531,6 +669,15 @@ impl Journal {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(WinError::from_io("journal: read the file", &e)),
         };
+        if entries
+            .iter()
+            .any(|e| e.old_type.is_some() && e.old.is_none())
+        {
+            return Err(WinError::from_win32(
+                "journal: missing original data",
+                ERROR_INVALID_DATA,
+            ));
+        }
         Ok(Journal {
             file: file.to_path_buf(),
             entries,
@@ -542,7 +689,7 @@ impl Journal {
     /// harmless for a group of distinct values owned by that feature.
     pub(crate) fn record_originals<'a>(
         &mut self,
-        targets: impl IntoIterator<Item = (&'a str, &'a str, &'a str, Option<String>)>,
+        targets: impl IntoIterator<Item = (&'a str, &'a str, &'a str, Original)>,
     ) -> Result<(), WinError> {
         self.record(
             targets
@@ -554,10 +701,10 @@ impl Journal {
     /// [`Journal::record_originals`], with whether the key is missing too.
     fn record<'a>(
         &mut self,
-        targets: impl Iterator<Item = (&'a str, &'a str, &'a str, Option<String>, bool)>,
+        targets: impl Iterator<Item = (&'a str, &'a str, &'a str, Original, bool)>,
     ) -> Result<(), WinError> {
         let before = self.entries.len();
-        for (id, key, value, old, new_key) in targets {
+        for (id, key, value, (old, old_type), new_key) in targets {
             match self.recorded(id) {
                 Some(target) if target != (key, value) => {
                     self.entries.truncate(before);
@@ -571,6 +718,7 @@ impl Journal {
                     key: key.to_string(),
                     value: value.to_string(),
                     old,
+                    old_type,
                     new_key,
                 }),
             }
@@ -599,26 +747,28 @@ impl Journal {
         value: &str,
         new: Option<&str>,
     ) -> Result<(), WinError> {
-        let (old, new_key) = if self.recorded(id).is_none() {
-            // A command cannot replace a numeric original. The journal
-            // holds its digits but could not give it its type back.
-            let old = if new.is_some_and(|s| registry_number(s).is_none()) {
-                store.read_registration(key, value)?
-            } else {
-                store.read_checked(key, value)?
-            };
+        let prior = self.entries.iter().find(|e| e.id == id);
+        let (original, new_key) = if prior.is_none() {
+            // A command cannot replace a numeric original. Read both the
+            // data and its type before the journal reaches disk.
+            let numbers = new.is_none_or(|s| registry_number(s).is_some());
+            let original = store.read_original(key, value, numbers)?;
             // An existing value already proves the key exists.
-            let new_key = old.is_none() && !store.has_key(key);
-            (old, new_key)
+            let new_key = original.0.is_none() && !store.has_key(key);
+            (original, new_key)
         } else {
-            (None, false)
+            ((None, None), false)
         };
-        self.record([(id, key, value, old, new_key)].into_iter())?;
-        store.write(key, value, new);
-        if store.read_checked(key, value)?.as_deref() != new {
-            return Err(WinError::failed("journal: the new value did not take"));
-        }
-        Ok(())
+        let kind = prior.map_or(original.1, |e| e.old_type);
+        self.record([(id, key, value, original, new_key)].into_iter())?;
+        write_and_verify(
+            store,
+            key,
+            value,
+            new,
+            kind,
+            "journal: the new value did not take",
+        )
     }
 
     /// Puts back the old data of `id` and drops it from the journal; a key the change made
@@ -643,18 +793,16 @@ impl Journal {
                 continue;
             };
             let e = &self.entries[i];
-            store.write(&e.key, &e.value, e.old.as_deref());
-            match store.read_checked(&e.key, &e.value) {
-                Ok(actual) if actual == e.old => {}
-                Ok(_) => {
-                    first_error
-                        .get_or_insert(WinError::failed("journal: the old value did not take"));
-                    continue;
-                }
-                Err(err) => {
-                    first_error.get_or_insert(err);
-                    continue;
-                }
+            if let Err(err) = write_and_verify(
+                store,
+                &e.key,
+                &e.value,
+                e.old.as_deref(),
+                e.old_type,
+                "journal: the old value did not take",
+            ) {
+                first_error.get_or_insert(err);
+                continue;
             }
             if e.new_key {
                 store.remove_empty_key(&e.key);
@@ -825,6 +973,197 @@ mod tests {
         j.restore(&mut store, "print-screen").unwrap();
         assert_eq!(store.read(KEY, VALUE).as_deref(), Some("1"));
         assert!(Journal::open(&file.0).unwrap().pending().is_empty());
+    }
+
+    /// Raw registry values in memory. All calls use the production conversions.
+    #[derive(Default)]
+    struct TypedStore(HashMap<(String, String), RawValue>);
+
+    impl Store for TypedStore {
+        fn read(&self, key: &str, value: &str) -> Option<String> {
+            self.0
+                .get(&(key.to_owned(), value.to_owned()))
+                .map(|raw| journal_data(raw.clone(), true).unwrap())
+        }
+
+        fn read_original(
+            &self,
+            key: &str,
+            value: &str,
+            numbers: bool,
+        ) -> Result<Original, WinError> {
+            journal_original(
+                self.0.get(&(key.to_owned(), value.to_owned())).cloned(),
+                numbers,
+            )
+        }
+
+        fn write(&mut self, key: &str, value: &str, data: Option<&str>) {
+            self.write_typed(key, value, data, None);
+        }
+
+        fn write_typed(
+            &mut self,
+            key: &str,
+            value: &str,
+            data: Option<&str>,
+            original: Option<RegistryType>,
+        ) {
+            let at = (key.to_owned(), value.to_owned());
+            let current = self.0.get(&at).map(|(ty, _)| *ty);
+            match registry_write(current, original, data) {
+                Ok(Some(raw)) => self.0.insert(at, raw),
+                Ok(None) => self.0.remove(&at),
+                Err(_) => None,
+            };
+        }
+    }
+
+    #[test]
+    fn a_deleted_value_gets_its_original_type_back_after_reopening() {
+        let file = TempFile::new("deleted");
+        let at = (KEY.to_owned(), VALUE.to_owned());
+        let mut mismatches = Vec::new();
+        for (ty, text) in [
+            (REG_DWORD, "1"),
+            (REG_QWORD, "1"),
+            (REG_QWORD, "4294967296"),
+            (REG_SZ, "1"),
+            (REG_SZ, "café"),
+            (REG_EXPAND_SZ, r"%USERPROFILE%\📷"),
+        ] {
+            let original = registry_data(Some(ty), text).unwrap();
+            let mut store = TypedStore::default();
+            store.0.insert(at.clone(), original.clone());
+            Journal::open(&file.0)
+                .unwrap()
+                .change(&mut store, "switch", KEY, VALUE, Some("0"))
+                .unwrap();
+            assert_eq!(store.0.get(&at), registry_data(Some(ty), "0").as_ref());
+            // Another program deletes the value before Facet restores it.
+            store.0.clear();
+            Journal::open(&file.0)
+                .unwrap()
+                .restore(&mut store, "switch")
+                .unwrap();
+            assert!(Journal::open(&file.0).unwrap().pending().is_empty());
+            if store.0.get(&at) != Some(&original) {
+                mismatches.push((ty, text, store.0.get(&at).map(|(ty, _)| *ty)));
+            }
+        }
+        assert!(mismatches.is_empty(), "{mismatches:?}");
+    }
+
+    #[test]
+    fn a_different_type_stays_untouched_and_pending_even_if_the_text_matches() {
+        let file = TempFile::new("type-conflict");
+        let at = (KEY.to_owned(), VALUE.to_owned());
+        let mut store = TypedStore::default();
+        let original = registry_data(Some(REG_QWORD), "1").unwrap();
+        store.0.insert(at.clone(), original.clone());
+        let mut j = Journal::open(&file.0).unwrap();
+        j.change(&mut store, "switch", KEY, VALUE, Some("0"))
+            .unwrap();
+        for text in ["1", "2"] {
+            let other = registry_data(Some(REG_SZ), text).unwrap();
+            store.0.insert(at.clone(), other.clone());
+            assert!(j.restore(&mut store, "switch").is_err());
+            assert_eq!(store.0[&at], other);
+            j = Journal::open(&file.0).unwrap();
+            assert_eq!(j.pending(), ["switch"]);
+        }
+        store.0.clear();
+        j.restore(&mut store, "switch").unwrap();
+        assert_eq!(store.0[&at], original);
+    }
+
+    #[test]
+    fn writing_again_after_deletion_keeps_the_first_original_type() {
+        let file = TempFile::new("typed-again");
+        let at = (KEY.to_owned(), VALUE.to_owned());
+        let mut store = TypedStore::default();
+        let original = registry_data(Some(REG_SZ), "2").unwrap();
+        store.0.insert(at.clone(), original.clone());
+        let mut j = Journal::open(&file.0).unwrap();
+        j.change(&mut store, "switch", KEY, VALUE, None).unwrap();
+        assert!(store.0.is_empty());
+        j = Journal::open(&file.0).unwrap();
+        j.change(&mut store, "switch", KEY, VALUE, Some("1"))
+            .unwrap();
+        assert_eq!(store.0[&at].0, REG_SZ);
+        j.restore(&mut store, "switch").unwrap();
+        assert_eq!(store.0[&at], original);
+    }
+
+    #[test]
+    fn a_grouped_registration_restores_the_types_of_deleted_values() {
+        use crate::screenclip::{self, AlwaysStatus};
+
+        let file = TempFile::new("typed-group");
+        let mut store = TypedStore::default();
+        for (i, (_, key, name)) in screenclip::targets().enumerate() {
+            let raw = if i % 2 == 0 {
+                registry_data(Some(REG_SZ), "1")
+            } else {
+                registry_data(Some(REG_EXPAND_SZ), r"%USERPROFILE%\old")
+            };
+            store
+                .0
+                .insert((key.to_owned(), name.to_owned()), raw.unwrap());
+        }
+        let originals = store.0.clone();
+        let before = screenclip::status(&store);
+        let mut j = Journal::open(&file.0).unwrap();
+        assert!(matches!(
+            screenclip::enable(&mut j, &mut store, r"D:\Example\Facet.exe"),
+            AlwaysStatus::NeedsUserStep(_)
+        ));
+        assert_eq!(j.pending().len(), originals.len());
+        store.0.clear();
+        j = Journal::open(&file.0).unwrap();
+        assert_eq!(screenclip::disable(&mut j, &mut store), before);
+        assert!(j.pending().is_empty());
+        assert_eq!(store.0, originals);
+    }
+
+    #[test]
+    fn text_only_journals_still_restore_using_the_live_type() {
+        let file = TempFile::new("legacy-type");
+        let mut j = Journal::open(&file.0).unwrap();
+        j.change(&mut FakeStore::with("1"), "switch", KEY, VALUE, Some("0"))
+            .unwrap();
+        assert!(
+            !std::fs::read_to_string(&file.0)
+                .unwrap()
+                .contains("old_type")
+        );
+        let at = (KEY.to_owned(), VALUE.to_owned());
+        let mut store = TypedStore::default();
+        store
+            .0
+            .insert(at.clone(), registry_data(Some(REG_QWORD), "0").unwrap());
+        Journal::open(&file.0)
+            .unwrap()
+            .restore(&mut store, "switch")
+            .unwrap();
+        assert_eq!(store.0[&at], registry_data(Some(REG_QWORD), "1").unwrap());
+    }
+
+    #[test]
+    fn an_unknown_or_orphaned_type_cannot_turn_a_restore_into_a_deletion() {
+        let file = TempFile::new("bad-type");
+        std::fs::create_dir_all(file.0.parent().unwrap()).unwrap();
+        for change in [
+            "old_type = 'REG_QWORD'",
+            "old_type = 'REG_BINARY'\nold = 'ab'",
+        ] {
+            std::fs::write(
+                &file.0,
+                format!("[[change]]\nid = 'id'\nkey = 'key'\nvalue = 'value'\n{change}\n"),
+            )
+            .unwrap();
+            assert!(Journal::open(&file.0).is_err());
+        }
     }
 
     #[test]

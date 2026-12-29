@@ -106,7 +106,7 @@ use crate::editor::{
     window_size, window_title, zoom_at_slider, zoom_slider_position,
 };
 use crate::frame_trace::{EditorTrace, EditorTraceKind, EditorTraceRow, EditorTrigger};
-use crate::markup::{InkTrail, Markup, PointerKind, Route, TipTarget, text_tools_for};
+use crate::markup::{CaptionCopy, InkTrail, Markup, PointerKind, Route, TipTarget, text_tools_for};
 use crate::picker::{BarKey, bar_again, bar_key, copy_format, show_colour};
 use crate::scan_state::{self, AfterScan, QuickRedact, ScanState, remove_redactions_at};
 use crate::text_actions::{
@@ -123,6 +123,7 @@ use crate::win_input::{
 mod keys;
 #[cfg(test)]
 mod measure;
+mod row_copy;
 mod scan_glow;
 mod unsaved;
 
@@ -524,6 +525,7 @@ struct SharedOutput {
     revision: u64,
     pixels: Weak<Bitmap>,
     rows: Weak<snip_output::save::EditedPicture>,
+    building: row_copy::Building,
 }
 
 /// Both variants are immutable snapshots of the edit when Save was asked for.
@@ -536,12 +538,14 @@ enum SaveInput {
 impl SharedOutput {
     fn remember(&mut self, revision: u64, pixels: &Arc<Bitmap>) {
         self.revision = revision;
+        self.building = row_copy::Building::default();
         self.pixels = Arc::downgrade(pixels);
         self.rows = Weak::new();
     }
 
     fn remember_rows(&mut self, revision: u64, rows: &Arc<snip_output::save::EditedPicture>) {
         self.revision = revision;
+        self.building = row_copy::Building::default();
         self.pixels = Weak::new();
         self.rows = Arc::downgrade(rows);
     }
@@ -552,6 +556,7 @@ impl SharedOutput {
         }
         self.pixels
             .upgrade()
+            .or_else(|| self.building.ready())
             .map(SaveInput::Ready)
             .or_else(|| self.rows.upgrade().map(SaveInput::Rows))
     }
@@ -623,6 +628,7 @@ impl Answers {
 }
 
 enum CopyConfirmation {
+    Caption,
     Words,
     Code(ControlId),
     Colour { button: ControlId, colour: [u8; 4] },
@@ -931,6 +937,7 @@ struct State {
     /// waiting at a later message or [`COPY_TIMER`] ([`State::poll_copy`]).
     copy_back: Option<(u64, Flattening)>,
     shared_output: SharedOutput,
+    row_copies: row_copy::Copies,
     /// An automatic copy is held until [`AUTO_COPY_TIMER`] fires ([`State::auto_copy_soon`]).
     copy_due: bool,
     /// A pending automatic copy can share the pixels already flattened for Save,
@@ -1570,6 +1577,7 @@ impl Editor {
             auto_copy: options.auto_copy,
             copy_back: None,
             shared_output: SharedOutput::default(),
+            row_copies: row_copy::Copies::default(),
             copy_due: false,
             saved_copy: None,
             copy_hold: AUTO_COPY_HOLD,
@@ -2238,6 +2246,8 @@ impl Drop for Editor {
             if !s.closed && s.saved_copy.is_some() {
                 s.flush_closing_copy();
             }
+            // A manual copy can still be preparing a save's rows.
+            s.row_copies.finish();
             // Core may end next: a file asked for is written first.
             if let Some(running) = s.save_running.take() {
                 let _ = running.join();
@@ -2933,9 +2943,16 @@ impl State {
         if self.copying_text.is_some() && !self.markup.scan_text_on() {
             self.dismiss_scan_feedback();
         }
-        if self.markup.take_caption_copy() {
-            self.cancel_pending_picture();
-            self.auto.copied_by_hand();
+        match self.markup.take_caption_copy() {
+            Some(CaptionCopy::Selected(text)) => {
+                self.ask_text_copy(&text, CopyConfirmation::Caption);
+            }
+            Some(CaptionCopy::Cut) => {
+                self.forget_text_reply();
+                self.cancel_pending_picture();
+                self.auto.copied_by_hand();
+            }
+            None => {}
         }
         self.sync_handle_scale();
         let pressed = self.markup.pressed() || self.crop_drag.is_some();
@@ -4052,6 +4069,9 @@ impl State {
         let Some(ticket) = ticket else { return };
         if ticket == self.auto_ticket {
             self.cancel_pending_picture();
+            if matches!(feedback, Some(CopyConfirmation::Caption)) {
+                self.auto.copied_by_hand();
+            }
         }
         match feedback {
             Some(CopyConfirmation::Words) if self.markup.scan_text_on() => {
@@ -4075,7 +4095,7 @@ impl State {
     }
 
     /// The requested copy still goes ahead. Drop its reply when this
-    /// window closes or a manual picture takes its place.
+    /// window closes or a manual picture or cut takes its place.
     fn forget_text_reply(&mut self) {
         self.copying_text = None;
         self.text_feedback = None;
@@ -4906,21 +4926,49 @@ impl State {
         self.cancel_pending_picture();
         self.schedule();
         let ticket = ClipTicket::now();
-        let Some(b) = self.output_pixels() else {
+        let Some(picture) = self.manual_picture() else {
             warn!("editor: nothing copied: the picture could not be flattened");
             self.show_toast(ToastKind::Problem, COPY_FAILED.into());
             return;
         };
         self.auto.copied_by_hand();
+        let done = self.copy_reply(true);
         if as_file {
             if let Some(copies) = &self.png_copies {
-                copies.copy(b, ticket, self.copy_reply(true));
+                self.row_copies
+                    .submit(picture, copies.request(ticket, done));
             } else {
                 self.show_toast(ToastKind::Problem, COPY_FAILED.into());
             }
         } else {
-            self.send_copy(b, ticket, true);
+            let copy = self.copy_image;
+            self.row_copies
+                .submit(picture, move |pixels| copy(pixels, ticket, done));
         }
+    }
+
+    /// During Save, assemble the saved rows off the window thread. Keep the
+    /// synchronous path for other edits, device recovery or allocation failure.
+    fn manual_picture(&mut self) -> Option<row_copy::Source> {
+        #[cfg(test)]
+        if self.fail_flatten {
+            return self.output_pixels().map(row_copy::Source::Ready);
+        }
+        if self.shared_output.rows.strong_count() != 0
+            && self.image.is_some()
+            && !self.needs_recovery()
+            && let Some(shared) = self.shared_output.for_save(self.markup.doc.revision())
+        {
+            match shared {
+                SaveInput::Ready(pixels) => return Some(row_copy::Source::Ready(pixels)),
+                SaveInput::Rows(rows) => {
+                    if let Some(pending) = self.shared_output.building.prepare(rows) {
+                        return Some(pending);
+                    }
+                }
+            }
+        }
+        self.output_pixels().map(row_copy::Source::Ready)
     }
 
     /// An automatic copy is due: held for [`State::copy_hold`] after this step (a newer step
@@ -5181,6 +5229,7 @@ impl State {
         if force {
             self.answers.pending.store(false, Ordering::Release);
         }
+        self.row_copies.reap();
         self.poll_text_copy();
         let texts: Vec<Done> = std::mem::take(
             &mut *self
@@ -9379,7 +9428,8 @@ mod tests {
             (true, true, false),
             (true, false, true),
         ] {
-            let e = held_auto_copying();
+            let e = editor_with_text(pattern(300, 200));
+            e.set_auto_copy(true);
             let mut s = e.state.borrow_mut();
             redact_step(&mut s, redaction(20.0));
             s.copy_text = |text, reply| {
@@ -9387,6 +9437,7 @@ mod tests {
                 REPLY.with_borrow_mut(|r| *r = Some(reply));
             };
             s.markup.set_scan_text(true);
+            assert!(s.markup.scan_text_on());
             s.copy_words("copied words");
             assert!(s.copy_due && s.toast.is_none());
             if edited {
@@ -10631,6 +10682,7 @@ mod tests {
             {
                 let mut s = e.state.borrow_mut();
                 s.markup.copy_caption = |_| false;
+                s.copy_text = |_, reply| reply(false);
                 redact_step(&mut s, redaction(20.0));
             }
             click(&e, ControlId::AddText);
@@ -10654,6 +10706,7 @@ mod tests {
                     s.hold_read_back = true;
                 }
                 s.markup.copy_caption = record_copy;
+                s.copy_text = record_text;
                 s.auto.note(Effect::Changed);
             }
             ctrl(if readback { 0x58 } else { 0x43 });
@@ -12319,7 +12372,9 @@ mod tests {
     fn the_context_menu_key_opens_the_menu_and_the_keys_use_it() {
         use windows::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_UP};
         use windows::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU;
-        let e = plain_editor(None, false);
+        // The six-row menu opens above a selection near the bottom.
+        // Leave room below this shape to check its top-left anchor.
+        let e = editor_with_text(pattern(400, 600));
         click(&e, ControlId::Shapes);
         let (a, b) = (over(&e, 50.0, 20.0), over(&e, 150.0, 80.0));
         send(&e, WM_LBUTTONDOWN, MK_LBUTTON, a);

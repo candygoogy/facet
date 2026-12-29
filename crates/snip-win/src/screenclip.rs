@@ -165,11 +165,11 @@ pub fn enable(journal: &mut Journal, store: &mut dyn Store, exe: &str) -> Always
     for e in entries(exe) {
         // Check the whole group before changing anything. On a read error even
         // disabling could write over an entry recorded on an earlier run.
-        let old = match store.read_registration(e.key, e.value) {
+        let old = match store.read_original(e.key, e.value, false) {
             Ok(old) => old,
             Err(err) => return AlwaysStatus::Failed(err.to_string()),
         };
-        if journal.recorded(e.id).is_none() || old.as_deref() != Some(e.data.as_str()) {
+        if journal.recorded(e.id).is_none() || old.0.as_deref() != Some(e.data.as_str()) {
             changes.push((e, old));
         }
     }
@@ -177,7 +177,7 @@ pub fn enable(journal: &mut Journal, store: &mut dyn Store, exe: &str) -> Always
     // including when an older version stopped partway through registration.
     let targets = changes
         .iter_mut()
-        .map(|(e, old)| (e.id, e.key, e.value, old.take()));
+        .map(|(e, old)| (e.id, e.key, e.value, std::mem::take(old)));
     if let Err(err) = journal.record_originals(targets) {
         return AlwaysStatus::Failed(err.to_string());
     }

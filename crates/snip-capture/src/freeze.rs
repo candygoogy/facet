@@ -176,6 +176,9 @@ pub enum CleanRequest {
     Poll(Option<Rect>),
     /// Wait for pending pictures up to their original deadlines.
     Wait,
+    /// Wait only on monitors touching these pixels. Collect other replies
+    /// that are already in, leaving the rest pending for later tools.
+    WaitIn(Rect),
 }
 
 /// What became of a monitor's pointer-free picture, for the log ([`FreezeNote::clean`]).
@@ -229,7 +232,13 @@ impl FrozenMonitor {
         };
         let since = *since;
         let outcome = match request {
-            CleanRequest::Wait => slot.wait_take(since + CLEAN_WAIT),
+            CleanRequest::WaitIn(area) if self.bounds.intersect(&area).is_none() => {
+                let Some(reply) = slot.take() else {
+                    return false;
+                };
+                Some(reply)
+            }
+            CleanRequest::Wait | CleanRequest::WaitIn(_) => slot.wait_take(since + CLEAN_WAIT),
             CleanRequest::Poll(needed) => match slot.take() {
                 Some(r) => Some(r),
                 None if needed.is_some_and(|area| self.bounds.intersect(&area).is_some())
@@ -1022,6 +1031,34 @@ fn freeze_methods(
     // A separate or hidden pointer needs no worker. Ask at most once per freeze.
     let multithread_ok =
         std::cell::LazyCell::new(|| policy == CleanPolicy::Defer && multithread_protected(device));
+    let hidden_bounds = std::cell::LazyCell::new(|| live.and_then(|c| c.image_bounds()));
+    let queue_clean = |screen: &Screen,
+                       bounds: Rect,
+                       hdr: bool,
+                       texture: &ID3D11Texture2D,
+                       duplication,
+                       rest: &[Method]| {
+        let slot = CleanSlot::new();
+        let pointer = drawn_pointer(live, duplication, bounds);
+        let job = Job {
+            frozen: texture.clone(),
+            device: device.clone(),
+            context: context.clone(),
+            monitor: screen.handle.0 as isize,
+            monitor_name: screen.device,
+            bounds,
+            hdr,
+            drawn_here: true,
+            pointer,
+            methods: rest.to_vec(),
+            slot: Arc::downgrade(&slot),
+        };
+        clean::queue(job).then(|| Clean::Pending {
+            slot,
+            since: Instant::now(),
+            snapshot: None,
+        })
+    };
     // Graphics Capture run here, when the worker does not take it.
     let mut cache = WgcCache::default();
     let mut monitors = Vec::with_capacity(layout.monitors().len());
@@ -1125,9 +1162,17 @@ fn freeze_methods(
             match shot {
                 Ok(mut shot) => {
                     let drawn_here = at_freeze
-                        || cursor
-                            .as_mut()
-                            .is_some_and(|c| c.on_monitor(m.bounds, snip_win::cursor_state()));
+                        || match cursor.as_mut() {
+                            Some(c) => c.on_monitor(m.bounds, snip_win::cursor_state()),
+                            // Graphics Capture can explicitly say that it drew the
+                            // pointer. Duplication needs the other outputs' reports.
+                            None => {
+                                shot.cursor_drawn
+                                    && policy == CleanPolicy::Defer
+                                    && hidden_bounds
+                                        .is_some_and(|r| r.intersect(&m.bounds).is_some())
+                            }
+                        };
                     if let Some(p) = &mut shot.pointer {
                         p.drawn_here = drawn_here;
                         duplication_pointer = Some(*p);
@@ -1146,27 +1191,15 @@ fn freeze_methods(
                                 break;
                             }
                             PointerAction::DeferToWorker => {
-                                let slot = CleanSlot::new();
-                                let pointer = drawn_pointer(live, duplication_pointer, m.bounds);
-                                let job = Job {
-                                    frozen: shot.texture.clone(),
-                                    device: device.clone(),
-                                    context: context.clone(),
-                                    monitor: screen.handle.0 as isize,
-                                    monitor_name: screen.device,
-                                    bounds: m.bounds,
-                                    hdr: m.hdr,
-                                    drawn_here,
-                                    pointer,
-                                    methods: rest.to_vec(),
-                                    slot: Arc::downgrade(&slot),
-                                };
-                                if clean::queue(job) {
-                                    clean = Clean::Pending {
-                                        slot,
-                                        since: Instant::now(),
-                                        snapshot: None,
-                                    };
+                                if let Some(pending) = queue_clean(
+                                    &screen,
+                                    m.bounds,
+                                    m.hdr,
+                                    &shot.texture,
+                                    duplication_pointer,
+                                    rest,
+                                ) {
+                                    clean = pending;
                                     with_pointer = Some((method, shot));
                                     break;
                                 }
@@ -1213,6 +1246,56 @@ fn freeze_methods(
     drop(warm);
     if let Some(cursor) = cursor {
         cursor.include(&gpu, &mut monitors);
+    } else if policy == CleanPolicy::Defer
+        && monitors.len() > 1
+        && let Some(live) = live
+    {
+        let at = snip_geometry::Point {
+            x: live.x,
+            y: live.y,
+        };
+        for m in pointer::hidden_neighbours(&mut monitors, at, || *hidden_bounds) {
+            let started = Instant::now();
+            if let Some(p) = &mut m.duplication_pointer {
+                p.drawn_here = true;
+            }
+            m.pointer_in_picture = true;
+            let order = methods_for(methods, true);
+            let Some(index) = order
+                .as_slice()
+                .iter()
+                .position(|&x| x == Method::Duplication)
+            else {
+                continue;
+            };
+            let rest = &order.as_slice()[index + 1..];
+            // A disappearing neighbour cannot supply a replacement. Keep
+            // the first picture, as when all the remaining methods fail.
+            let Ok(screen) = screen_of(m.bounds) else {
+                continue;
+            };
+            if defers(m.method, rest, *multithread_ok)
+                && let Some(pending) = queue_clean(
+                    &screen,
+                    m.bounds,
+                    m.hdr,
+                    &m.texture,
+                    m.duplication_pointer,
+                    rest,
+                )
+            {
+                m.clean = pending;
+            } else if let Ok((method, shot)) =
+                clean_shot(&gpu, &screen, m.bounds, m.hdr, true, rest, &mut cache)
+            {
+                m.texture = shot.texture;
+                m.method = method;
+                m.hdr |= shot.hdr;
+                m.pointer_in_picture = false;
+                m.pointer_avoided = true;
+            }
+            m.timing.total += started.elapsed();
+        }
     }
     Ok(Frozen {
         layout: layout.clone(),

@@ -48,13 +48,30 @@ impl EditedPicture {
 
     /// The complete picture, for a copy requested while this save is in flight.
     pub fn bitmap(&self) -> Option<Bitmap> {
+        Some(self.fill_bitmap(self.reserve_bitmap()?))
+    }
+
+    /// Reserve storage before handing a copy to a worker. If allocation
+    /// fails the caller can still fall back to its normal read-back.
+    pub fn prepare_bitmap(self: Arc<Self>) -> Option<impl FnOnce() -> Bitmap + Send + 'static> {
+        let bgra = self.reserve_bitmap()?;
+        Some(move || self.fill_bitmap(bgra))
+    }
+
+    fn reserve_bitmap(&self) -> Option<Vec<u8>> {
         let size = self.size();
-        let mut bgra = Vec::new();
         // The crop is inside a validated bitmap, so this product fits.
+        let mut bgra = Vec::new();
+        bgra.try_reserve_exact(size.w as usize * size.h as usize * 4)
+            .ok()?;
+        Some(bgra)
+    }
+
+    fn fill_bitmap(&self, mut bgra: Vec<u8>) -> Bitmap {
+        let size = self.size();
         let stride = size.w as usize * 4;
         let height = size.h as usize;
         let len = stride * height;
-        bgra.try_reserve_exact(len).ok()?;
         // When another request needs the entire picture during Save, split
         // the first writes to a large buffer among the copy helpers.
         if len >= 96 * 1024 * 1024 {
@@ -87,13 +104,13 @@ impl EditedPicture {
                 // and all tasks completed. Every chunk consists of whole rows
                 // and each write initialized its entire destination.
                 unsafe { bgra.set_len(len) };
-                return Some(Bitmap { size, bgra });
+                return Bitmap { size, bgra };
             }
         }
         for y in 0..height {
             bgra.extend_from_slice(self.row(y));
         }
-        Some(Bitmap { size, bgra })
+        Bitmap { size, bgra }
     }
 
     /// The same bytes as [encode_for_file], borrowing the unchanged rows

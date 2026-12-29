@@ -22,6 +22,35 @@ pub(super) struct Snapshot {
     animated: bool,
 }
 
+// A hardware pointer is reported on the output with its hotspot. On the other
+// side of a seam the same pointer can be reported invisible.
+fn separate_at(monitors: &[FrozenMonitor], at: Point) -> bool {
+    monitors.iter().any(|m| {
+        m.bounds.contains(at)
+            && m.duplication_pointer
+                .is_some_and(|p| p.updated && p.separate)
+    })
+}
+
+/// With the screenshot pointer off there's no snapshot to tell us which other
+/// outputs the shape covers. Wait for the hotspot output's report before
+/// requesting any extra pictures, regardless of the order of the monitors.
+pub(super) fn hidden_neighbours(
+    monitors: &mut [FrozenMonitor],
+    at: Point,
+    bounds: impl Fn() -> Option<Rect>,
+) -> impl Iterator<Item = &mut FrozenMonitor> {
+    let separate = separate_at(monitors, at);
+    monitors.iter_mut().filter(move |m| {
+        !separate
+            && !m.bounds.contains(at)
+            && m.method == Method::Duplication
+            && m.duplication_pointer
+                .is_some_and(|p| !(p.updated && p.separate))
+            && bounds().is_some_and(|r| r.intersect(&m.bounds).is_some())
+    })
+}
+
 impl Snapshot {
     pub(super) fn copy(live: CursorState) -> Option<Self> {
         let (image, animated) = live.copy_for_capture()?;
@@ -120,13 +149,7 @@ impl Snapshot {
     }
 
     pub(super) fn include(self, gpu: &Gpu<'_>, monitors: &mut [FrozenMonitor]) {
-        // A separate hardware pointer is reported on the output with its hotspot.
-        // On the other side of a seam the same pointer can be reported invisible.
-        let separate = monitors.iter().any(|m| {
-            m.bounds.contains(self.at)
-                && m.duplication_pointer
-                    .is_some_and(|p| p.updated && p.separate)
-        });
+        let separate = separate_at(monitors, self.at);
         let image = Rc::new(self.image);
         for m in monitors {
             if image.bounds().intersect(&m.bounds).is_none() {

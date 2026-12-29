@@ -72,10 +72,6 @@ use crate::frame_pacing::{FramePacing, log_entrance};
 use crate::win_input::client_point;
 use snip_render::window::transient::{self, CARD_MOTION, Frame, Host, HostSlot, Phase, Placement};
 
-/// Timer id: the end of the stay.
-const TIMER_STAY: usize = 2;
-/// Timer id: Windows' hover time over an icon button, then its tooltip shows.
-const TIMER_TIP: usize = 3;
 /// The window class.
 const CLASS: PCWSTR = w!("snip.preview");
 /// The window's name, read by Narrator: the notification picture's description.
@@ -216,9 +212,63 @@ struct Carry {
     old: Replaced,
 }
 
+/// A queued timer message survives KillTimer, even when the window
+/// has been handed to another card. Give each wait on this thread
+/// a fresh id. Zero means that nothing is pending.
+#[derive(Default)]
+struct CardTimer {
+    id: Cell<usize>,
+    /// Only a refused Windows timer needs the frame clock.
+    fallback: Cell<Option<Instant>>,
+}
+
+impl CardTimer {
+    fn reserve(&self) -> usize {
+        thread_local! {
+            static NEXT: Cell<usize> = const { Cell::new(2) };
+        }
+        let id = NEXT.with(|next| {
+            let id = next.get();
+            next.set(id.wrapping_add(1).max(2));
+            id
+        });
+        self.id.set(id);
+        id
+    }
+
+    fn matches(&self, id: usize) -> bool {
+        id != 0 && self.id.get() == id
+    }
+
+    fn start(&self, hwnd: HWND, ms: u32) {
+        self.cancel(hwnd);
+        let id = self.reserve();
+        // SAFETY: this card's window on its owning thread.
+        if unsafe { SetTimer(Some(hwnd), id, ms, None) } == 0 {
+            self.fallback
+                .set(Some(Instant::now() + Duration::from_millis(u64::from(ms))));
+        }
+    }
+
+    fn fallback_due(&self, now: impl FnOnce() -> Instant) -> Option<usize> {
+        let until = self.fallback.get()?;
+        (now() >= until).then(|| self.id.get())
+    }
+
+    fn cancel(&self, hwnd: HWND) {
+        let id = self.id.take();
+        if self.fallback.take().is_none() && id != 0 {
+            // SAFETY: our window and the id last reserved for it.
+            let _ = unsafe { KillTimer(Some(hwnd), id) };
+        }
+    }
+}
+
 /// Shared between the [`Preview`] handle and the window procedure.
 struct Shared {
     inner: RefCell<Inner>,
+    stay_timer: CardTimer,
+    tip_timer: CardTimer,
     on_action: Box<dyn Fn(PreviewAction)>,
     /// Where the window goes back when the card ends.
     slot: HostSlot,
@@ -406,6 +456,8 @@ impl Preview {
         )?;
         let hwnd = host.hwnd();
         let shared = Rc::new(Shared {
+            stay_timer: CardTimer::default(),
+            tip_timer: CardTimer::default(),
             inner: RefCell::new(Inner {
                 host: Some(host),
                 broken: false,
@@ -479,8 +531,7 @@ impl Preview {
         }
         if first.done {
             // No animation: the stay starts now.
-            // SAFETY: our window, on this thread.
-            unsafe { SetTimer(Some(hwnd), TIMER_STAY, stay_ms(seconds), None) };
+            preview.shared.stay_timer.start(hwnd, stay_ms(seconds));
         }
         Ok(preview)
     }
@@ -540,6 +591,8 @@ impl Preview {
         let hwnd = host.hwnd();
         old.dy += (top - card.top) as f32;
         let shared = Rc::new(Shared {
+            stay_timer: CardTimer::default(),
+            tip_timer: CardTimer::default(),
             inner: RefCell::new(Inner {
                 host: Some(host),
                 broken: false,
@@ -597,7 +650,7 @@ impl Preview {
             paint(&mut inner)?;
             if inner.phase == Phase::Shown {
                 // The full stay again from now (none while the pointer is over the card).
-                start_stay(&inner, hwnd);
+                start_stay(&inner, hwnd, &preview.shared.stay_timer);
             }
             // A newer card: its own lines, once.
             speak_appearance(&mut inner, hwnd);
@@ -742,11 +795,11 @@ impl Preview {
     fn frame_due(&self) -> bool {
         // Reported but still attached: a clicked card's leave.
         let own = self.shared.hwnd.get().is_some()
-            && self
-                .shared
-                .inner
-                .try_borrow()
-                .is_ok_and(|inner| needs_frame(&inner));
+            && self.shared.inner.try_borrow().is_ok_and(|inner| {
+                needs_frame(&inner)
+                    || self.shared.stay_timer.fallback.get().is_some()
+                    || self.shared.tip_timer.fallback.get().is_some()
+            });
         own || self
             .gone
             .try_borrow()
@@ -772,6 +825,17 @@ impl Preview {
         if !transient::is_frame(signalled) {
             return;
         }
+        // Keep the normal delay and the usual cancellation paths even
+        // if Windows could not install a timer. No painting while still.
+        for timer in [&self.shared.stay_timer, &self.shared.tip_timer] {
+            if let Some(id) = timer.fallback_due(Instant::now)
+                && let (_, Some(action)) =
+                    handle(&self.shared, hwnd, WM_TIMER, WPARAM(id), LPARAM(0))
+            {
+                finish(&self.shared, action);
+                return;
+            }
+        }
         let finished = {
             let Ok(mut inner) = self.shared.inner.try_borrow_mut() else {
                 return;
@@ -779,7 +843,7 @@ impl Preview {
             if !needs_frame(&inner) {
                 return;
             }
-            tick(&mut inner, hwnd, renderer)
+            tick(&mut inner, hwnd, renderer, &self.shared.stay_timer)
         };
         if let Some(action) = finished {
             finish(&self.shared, action);
@@ -942,12 +1006,8 @@ fn detach(shared: &Shared) {
 /// newer card ([`Preview::give_up`]).
 fn release(shared: &Shared) -> Option<(Host, bool)> {
     let hwnd = shared.hwnd.take()?;
-    // SAFETY: our window and its timer, on this thread; a handle is used only on its own
-    // thread because `Preview` is neither Send nor Sync.
-    unsafe {
-        let _ = KillTimer(Some(hwnd), TIMER_STAY);
-        let _ = KillTimer(Some(hwnd), TIMER_TIP);
-    }
+    shared.stay_timer.cancel(hwnd);
+    shared.tip_timer.cancel(hwnd);
     let taken = shared.inner.try_borrow_mut().ok().and_then(|mut inner| {
         if std::mem::take(&mut inner.through) {
             transient::set_click_through(hwnd, false);
@@ -1113,13 +1173,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
 }
 
 /// Starts the stay: the full time from now, unless the pointer is over the card.
-fn start_stay(inner: &Inner, hwnd: HWND) {
+fn start_stay(inner: &Inner, hwnd: HWND, timer: &CardTimer) {
     if inner.hovered {
         return;
     }
     let ms = u32::try_from(inner.stay.as_millis()).unwrap_or(u32::MAX);
-    // SAFETY: our window.
-    unsafe { SetTimer(Some(hwnd), TIMER_STAY, ms, None) };
+    timer.start(hwnd, ms);
+}
+
+/// Only pause the stay if Windows will tell us when to resume it.
+/// A later move retries a failed tracking request.
+fn begin_hover(hovered: &mut bool, track: impl FnOnce() -> bool) -> bool {
+    if *hovered || !track() {
+        return false;
+    }
+    *hovered = true;
+    true
 }
 
 /// Handles `msg`. Returns the result (`None` for the default handling) and the action
@@ -1149,9 +1218,8 @@ fn handle(
     }
     let handled = Some(LRESULT(0));
     match msg {
-        WM_TIMER if wp.0 == TIMER_STAY => {
-            // SAFETY: our window and timer.
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_STAY) };
+        WM_TIMER if shared.stay_timer.matches(wp.0) => {
+            shared.stay_timer.cancel(hwnd);
             if inner.hovered || inner.phase != Phase::Shown {
                 return (handled, None);
             }
@@ -1167,8 +1235,7 @@ fn handle(
             (handled, None)
         }
         WM_MOUSEMOVE => {
-            if !inner.hovered {
-                inner.hovered = true;
+            if begin_hover(&mut inner.hovered, || {
                 let mut track = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -1176,10 +1243,10 @@ fn handle(
                     dwHoverTime: 0,
                 };
                 // SAFETY: `track` is a live, complete TRACKMOUSEEVENT for our window.
-                let _ = unsafe { TrackMouseEvent(&mut track) };
+                unsafe { TrackMouseEvent(&mut track) }.is_ok()
+            }) {
                 // Stay while the pointer is over the card; come back if it was going.
-                // SAFETY: our window and timer.
-                let _ = unsafe { KillTimer(Some(hwnd), TIMER_STAY) };
+                shared.stay_timer.cancel(hwnd);
                 if let Phase::Leaving { .. } = inner.phase {
                     inner.phase = Phase::Entering {
                         start: Instant::now(),
@@ -1193,19 +1260,13 @@ fn handle(
             speak_hover(&mut inner, hwnd, name);
             let resting = inner.layout.tip_at(p).map(|b| b.action);
             if resting != inner.tip.on {
-                hide_tip(&mut inner, hwnd);
+                hide_tip(&mut inner, hwnd, &shared.tip_timer);
                 if resting.is_some() {
                     inner.tip.on = resting;
                     let ms = snip_win::mouse_hover_time().as_millis();
-                    // SAFETY: our window and timer.
-                    unsafe {
-                        SetTimer(
-                            Some(hwnd),
-                            TIMER_TIP,
-                            u32::try_from(ms).unwrap_or(400),
-                            None,
-                        )
-                    };
+                    shared
+                        .tip_timer
+                        .start(hwnd, u32::try_from(ms).unwrap_or(400));
                 }
             }
             let hover = inner.layout.hit(p);
@@ -1216,16 +1277,15 @@ fn handle(
             }
             (handled, None)
         }
-        WM_TIMER if wp.0 == TIMER_TIP => {
-            // SAFETY: our window and timer.
-            let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
+        WM_TIMER if shared.tip_timer.matches(wp.0) => {
+            shared.tip_timer.cancel(hwnd);
             show_tip(&mut inner);
             (handled, None)
         }
         WM_MOUSELEAVE => {
             inner.hovered = false;
             speak_hover(&mut inner, hwnd, None);
-            hide_tip(&mut inner, hwnd);
+            hide_tip(&mut inner, hwnd, &shared.tip_timer);
             let had_hover = inner.hover.take().is_some();
             let had_press = inner.pressed.take().is_some();
             if had_hover || had_press {
@@ -1234,12 +1294,12 @@ fn handle(
             }
             if inner.phase == Phase::Shown {
                 // The full stay again from when the pointer leaves.
-                start_stay(&inner, hwnd);
+                start_stay(&inner, hwnd, &shared.stay_timer);
             }
             (handled, None)
         }
         WM_LBUTTONDOWN => {
-            hide_tip(&mut inner, hwnd);
+            hide_tip(&mut inner, hwnd, &shared.tip_timer);
             inner.pressed = inner.layout.hit(client_point(lp));
             inner.stale = true;
             sync_looks(&mut inner);
@@ -1334,11 +1394,9 @@ fn show_tip(inner: &mut Inner) {
 }
 
 /// The tooltip goes (fading out), and so does its wait for the hover time.
-fn hide_tip(inner: &mut Inner, hwnd: HWND) {
-    if inner.tip.on.take().is_some() {
-        // SAFETY: our window and timer.
-        let _ = unsafe { KillTimer(Some(hwnd), TIMER_TIP) };
-    }
+fn hide_tip(inner: &mut Inner, hwnd: HWND, timer: &CardTimer) {
+    inner.tip.on = None;
+    timer.cancel(hwnd);
     if inner.tip.shown.take().is_some() {
         inner.tip.motion.update(None, Instant::now());
         inner.tip.moving = inner.animate;
@@ -1393,7 +1451,12 @@ fn take_picture(inner: &mut Inner, renderer: Option<&Renderer>) {
 /// One frame: fades and moves the window while it enters or leaves, and paints the
 /// content only when it changed. Returns `Dismissed` when the leave has ended or painting
 /// failed.
-fn tick(inner: &mut Inner, hwnd: HWND, renderer: Option<&Renderer>) -> Option<PreviewAction> {
+fn tick(
+    inner: &mut Inner,
+    hwnd: HWND,
+    renderer: Option<&Renderer>,
+    timer: &CardTimer,
+) -> Option<PreviewAction> {
     let now = Instant::now();
     take_picture(inner, renderer);
     // The old card's content cross-fades out once the new picture is made, so it does not
@@ -1444,7 +1507,7 @@ fn tick(inner: &mut Inner, hwnd: HWND, renderer: Option<&Renderer>) -> Option<Pr
             match inner.phase {
                 Phase::Entering { .. } => {
                     inner.phase = Phase::Shown;
-                    start_stay(inner, hwnd);
+                    start_stay(inner, hwnd, timer);
                 }
                 Phase::Leaving { .. } => ended = Some(PreviewAction::Dismissed),
                 Phase::Shown => {}
@@ -1503,9 +1566,8 @@ fn leave_now(shared: &Shared) -> bool {
     if !inner.animate {
         return false;
     }
-    // SAFETY: our window and its timer, on this thread.
-    let _ = unsafe { KillTimer(Some(hwnd), TIMER_STAY) };
-    hide_tip(&mut inner, hwnd);
+    shared.stay_timer.cancel(hwnd);
+    hide_tip(&mut inner, hwnd, &shared.tip_timer);
     transient::click_through(hwnd);
     inner.through = true;
     if !matches!(inner.phase, Phase::Leaving { .. }) {
@@ -1674,6 +1736,8 @@ mod tests {
         let got = Rc::new(RefCell::new(Vec::new()));
         let sink = Rc::clone(&got);
         let shared = Rc::new(Shared {
+            stay_timer: CardTimer::default(),
+            tip_timer: CardTimer::default(),
             inner: RefCell::new(Inner {
                 host,
                 broken: false,
@@ -1998,12 +2062,18 @@ mod tests {
         tx.send(small).unwrap();
         let mut inner = shared.inner.borrow_mut();
         inner.coming = Some(rx);
-        assert_eq!(tick(&mut inner, hwnd, Some(&renderer)), None);
+        assert_eq!(
+            tick(&mut inner, hwnd, Some(&renderer), &shared.stay_timer),
+            None
+        );
         assert!(inner.thumb.is_some());
         let since = inner.picture_since.expect("it fades in");
         assert!(needs_frame(&inner));
         inner.picture_since = since.checked_sub(PREVIEW_BLEND);
-        assert_eq!(tick(&mut inner, hwnd, Some(&renderer)), None);
+        assert_eq!(
+            tick(&mut inner, hwnd, Some(&renderer), &shared.stay_timer),
+            None
+        );
         assert_eq!(inner.picture_since, None, "in once the blend is over");
         assert!(!needs_frame(&inner));
         drop(inner);
@@ -2024,5 +2094,55 @@ mod tests {
         assert!(!should_paint_frame(false, &mut deferred));
         assert!(should_paint_frame(true, &mut deferred));
         assert_eq!(deferred, 0);
+    }
+
+    #[test]
+    fn only_a_tracked_hover_pauses_the_stay() {
+        let mut hovered = false;
+        assert!(!begin_hover(&mut hovered, || false));
+        assert!(!hovered);
+        assert!(begin_hover(&mut hovered, || true));
+        assert!(hovered);
+        let mut asked = false;
+        assert!(!begin_hover(&mut hovered, || {
+            asked = true;
+            true
+        }));
+        assert!(!asked);
+        assert!(hovered);
+    }
+
+    #[test]
+    fn old_waits_cannot_fire_a_new_stay_or_tip_on_the_same_window() {
+        let stay = CardTimer::default();
+        let tip = CardTimer::default();
+        assert!(!stay.matches(0));
+        let old = stay.reserve();
+        let hover = tip.reserve();
+        let current = stay.reserve();
+        assert!(!stay.matches(old));
+        assert!(!stay.matches(hover));
+        assert!(!tip.matches(current));
+        assert!(tip.matches(hover));
+        assert!(stay.matches(current));
+        let replacement = CardTimer::default();
+        let next = replacement.reserve();
+        assert!(!replacement.matches(hover));
+        assert!(!replacement.matches(current));
+        assert!(replacement.matches(next));
+    }
+
+    #[test]
+    fn a_refused_timer_still_respects_its_wait_and_can_be_cancelled() {
+        let timer = CardTimer::default();
+        let id = timer.reserve();
+        let now = Instant::now();
+        let due = now + Duration::from_secs(4);
+        timer.fallback.set(Some(due));
+        assert_eq!(timer.fallback_due(|| now), None);
+        assert_eq!(timer.fallback_due(|| due), Some(id));
+        timer.cancel(HWND::default());
+        assert_eq!(timer.fallback_due(|| due), None);
+        assert!(!timer.matches(id));
     }
 }

@@ -11,9 +11,9 @@ Because the picture is frozen at the key press, you can also select inside the S
 ### Rectangle
 
 - **Click what is lit.** Point at a window, a button, a picture in an article or a row in a table. Click to take the part that lights up. Scroll to pick a larger or smaller part. For example, you can step from a picture to the column around it. A small label names the part and gives its size.
-- **Use it without clicking.** With a part lit, Ctrl+C copies it, Ctrl+S saves it and Ctrl+T pins it. Space lights the part under the pointer when nothing is lit, and turns the lighting off or on again after that.
+- **Use it without clicking.** With a part lit, Ctrl+C copies it, Ctrl+Shift+C copies it as a PNG file, Ctrl+S saves it and Ctrl+T pins it. Space lights the part under the pointer when nothing is lit, and turns the lighting off or on again after that.
 - **Or drag your own.** The rectangle has handles on its edges and corners, and a label with its size.
-- **Place it to the pixel.** Hold Ctrl while you select for a magnifier on the pixel under the corner you are placing. Ctrl+scroll switches between ×4, ×6 and ×10. The arrow keys move the pointer one pixel at a time, or ten with Shift.
+- **Place it to the pixel.** Hold Ctrl while you select for a magnifier on the pixel under the corner you are placing; by default it also slows the pointer (**Slow the pointer while magnifying** in Settings > Screenshots). Ctrl+scroll switches between ×4, ×6 and ×10. The arrow keys move the pointer one pixel at a time, or ten with Shift.
 - **Adjust it afterwards.** On a finished rectangle, the arrow keys move it and Shift+arrow keys resize it, one pixel at a time, or ten with Ctrl.
 
 ### Window, full screen and freeform
@@ -24,7 +24,7 @@ The first button on the bar switches between **Rectangle**, **Window**, **Full s
 
 | Key | What it does |
 |---|---|
-| Enter or Ctrl+C | Copies the selection |
+| Enter or Ctrl+C | Copies the selection (with nothing selected, Enter starts a keyboard selection) |
 | Ctrl+Shift+C | Copies the selection as a PNG file, with drawings and redactions flattened (paste it into a folder with Ctrl+V). You can also hold Shift while clicking **Copy** |
 | Ctrl+S | Saves it under a name you choose |
 | Ctrl+T | Pins it to the screen |
@@ -51,7 +51,7 @@ With a delay, the pointer is taken when the delay ends. In Window mode it shows 
 
 ## Quick mark-up
 
-With **Quick mark-up** on (Ctrl+E on the capture screen), a toolbar appears beside the selection. You can draw, highlight and erase, add a square, rectangle, oval, line or arrow, then move, resize or rotate it. Undo and redo cover every step. With it off, the capture is taken when you release the mouse.
+With **Quick mark-up** on (Ctrl+E on the capture screen), a toolbar appears beside the selection. You can draw, highlight and erase, add a square, rectangle, oval, line or arrow, then move, resize or rotate it. **Select** (Ctrl+W) picks existing shapes without drawing, **Delete** removes the selected shape, **Blur** (Ctrl+U) hides areas, and undo and redo cover every step. With it off, the capture is taken when you release the mouse.
 
 <p align="center">
   <picture>
@@ -88,7 +88,7 @@ With words selected, Ctrl+C copies those words. Otherwise it copies the picture,
 
 ## The editor
 
-Click the notification to open the capture in an editor window. It has the same tools, plus crop, zoom and a colour picker that copies a pixel's colour as HEX or RGB. While **Automatically copy changes** is on, each finished edit goes to the clipboard. Press Ctrl+Shift+C, or right-click the picture and choose **Copy as PNG file**, to copy the cropped and marked-up picture as a PNG file; later edits don't change that file. The "…" menu can pin the picture, open your Screenshots folder and open Settings.
+Click the notification to open the capture in an editor window. It has the same tools, plus crop, zoom and a colour picker that copies a pixel's colour as HEX or RGB. While **Automatically copy changes** is on, each finished edit goes to the clipboard. Press Ctrl+Shift+C, or right-click the picture and choose **Copy as PNG file**, to copy the cropped and marked-up picture as a PNG file; later edits don't change that file. The "…" menu can save over the current file (when editing one), pin the picture, open your Screenshots folder and open Settings.
 
 ### Open a picture
 
@@ -106,7 +106,7 @@ Facet opens PNG, JPG, BMP and WebP files. WebP needs Windows' WebP Image Extensi
 
 ## Colour picker
 
-Win+Shift+C opens the colour picker. Click a pixel to copy its colour as HEX or RGB and close. Shift+click copies and keeps picking. It is also under **More tools** on the capture bar.
+Win+Shift+C opens the colour picker. Click a pixel to copy its colour as HEX or RGB and close. Shift+click copies and keeps picking. Turn off **Copy on click** on its bar (or in Settings > Screenshots) to hold a colour on the bar before copying it. It is also under **More tools** on the capture bar.
 
 ## Pin to screen
 
@@ -114,11 +114,12 @@ The Pin button on the Quick mark-up toolbar, or Ctrl+T, keeps a capture on top o
 
 | To do this | Do that |
 |---|---|
-| Move it | Drag it, or use the arrow keys |
-| Zoom | Ctrl+scroll, up to the size of its screen |
-| Make it see-through | Shift+scroll |
-| Go back to full size and opacity | Middle-click |
-| Copy, save, open in the editor and more | Right-click |
+| Move it | Drag it, or use the arrow keys (Shift+arrow moves 10 pixels) |
+| Zoom | Ctrl+scroll, Ctrl++ / Ctrl+-, or pinch on a touchpad, up to the size of its screen (at most 800%) |
+| Make it see-through | Shift+scroll, or the mouse thumb wheel |
+| Go back to full size and opacity | Middle-click (Ctrl+0 resets zoom to 100%) |
+| Drag it into another app as a PNG file | Ctrl+drag |
+| Copy, save, open in the editor, hide or restore closed pins | Right-click (Ctrl+Shift+T on a focused pin restores the last closed pin) |
 | Let clicks through to the window below | Right-click > **Click-through**. Click the pin's badge to turn it off |
 | Close it | Double-click, or Esc |
 
@@ -166,7 +167,7 @@ When you stop, the recording opens in a clip window, where you can:
 - play it, and trim it to an exact frame. The trimmed clip is a new file beside the original;
 - make a GIF at 12 or 24 frames per second, 480, 640 or 800 pixels wide and up to 30 seconds long;
 - copy the file, save it elsewhere or open its folder;
-- delete it. It goes to the Recycle Bin; if the Recycle Bin is off, Facet asks first.
+- delete it. It goes to the Recycle Bin; if the Recycle Bin is off or can't take the file, Facet asks first.
 
 <p align="center">
   <img src="images/clip.gif" width="520" alt="The clip window trimming a recording: the start and end handles are dragged along a strip of frames, with the exact time and frame number above each, and the length kept shown beside Cancel and Apply.">
@@ -174,7 +175,7 @@ When you stop, the recording opens in a clip window, where you can:
 
 ### Full-screen games
 
-In a full-screen game, Win+Shift+R starts recording at once, without a countdown and without taking you out of the game. A small badge in the corner and a soft tone tell you that it's running. Settings > Recording > **Full-screen games** turns each of these off.
+In a full-screen game, Win+Shift+R starts recording at once, without a countdown and without taking you out of the game. A small badge in the corner and a soft tone tell you that it's running. Settings > Recording > **Full-screen games** turns each of these off. Even when **Automatically save screen recordings** is off, full-screen game clips still save by default unless you turn off **Save full-screen game clips** under Settings > Recording.
 
 ## Made for Windows 11
 
@@ -192,7 +193,7 @@ If setup was cut short, Facet's window and Settings say so and offer **Finish se
 
 Each of Facet's keys has its own switch under Settings > Shortcuts, and you can change the Win+Shift ones. You can also add an extra shortcut for screenshots and one for recordings. **PrtScn takes the whole screen at once** makes plain PrtScn skip the capture screen. **Alt + PrtScn takes the active window**, on by default, captures the visible part of the front window straight to the clipboard (and your Screenshots folder when automatic save is on), with anything covering it visible and using your pointer, sound, notification and HDR settings. Turn it off to leave Alt+PrtScn to Windows.
 
-Turning off **Shortcuts** in the "…" menu pauses Facet's global shortcuts until you turn it on again, even across a restart. Ctrl+O and Ctrl+V still work in Facet's main window.
+Turning off **Shortcuts** in the "…" menu pauses Facet's global shortcuts until you turn it on again, even across a restart. Ctrl+N, Ctrl+O and Ctrl+V still work in Facet's main window.
 
 ### Keys over administrator windows
 

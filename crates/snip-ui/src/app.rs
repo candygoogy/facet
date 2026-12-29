@@ -62,6 +62,14 @@ enum Event {
     Colours,
 }
 
+/// A failed write can be retried in an open window. Once the last
+/// window has closed and its idle count has expired, there is no
+/// window for a retry and no later count to end the helper.
+enum Exit {
+    Requested,
+    Idle,
+}
+
 /// The open windows, by kind, the theme they show, and the program's idle state.
 struct State {
     windows: HashMap<Kind, Opened>,
@@ -85,7 +93,7 @@ struct State {
     /// Settings and Welcome write off the UI thread. A queued batch starts
     /// before the previous batch reports completion here.
     writes: usize,
-    quit_after_writes: bool,
+    quit_after_writes: Option<Exit>,
     /// Waiting for a newly opened main window's initial `core.status()` reply to decide
     /// whether to show Welcome (avoids issuing a duplicate `Request::Status` pipe call).
     check_welcome_on_status: bool,
@@ -288,8 +296,24 @@ fn spawn_event_loop(
         while let Ok(event) = rx.recv().await {
             match event {
                 Event::Ask(ask) => {
-                    let Some((open, attach)) = cx.update(|cx| take_ask(ask, cx)) else {
-                        continue;
+                    let (open, attach) = match cx.update(|cx| take_ask(ask, cx)) {
+                        Some(Launch::Show(open, attach)) => (open, attach),
+                        Some(Launch::Warm(attach)) => {
+                            // A click can already be in the queue. Finish the warm-up
+                            // before deciding that click needs no device.
+                            if let Err(e) = attach.await {
+                                warn!("warm: cannot take the GPU: {e:#}");
+                                cx.update(|cx| {
+                                    if cx.graphical_environment().is_none() {
+                                        let state = cx.global_mut::<State>();
+                                        state.windowed = false;
+                                        state.cooling = None;
+                                    }
+                                });
+                            }
+                            continue;
+                        }
+                        None => continue,
                     };
                     let settings = if let Some(attach) = attach {
                         let read = cx.background_executor().spawn(async {
@@ -357,7 +381,7 @@ fn install(
         idle: None,
         ending: false,
         writes: 0,
-        quit_after_writes: false,
+        quit_after_writes: None,
         check_welcome_on_status: false,
         colour_watch: None,
         colour_watch_alive: false,
@@ -408,29 +432,25 @@ fn let_gpu_go(cx: &mut App) {
 /// away): an idle program takes the GPU back now, so the window that may follow opens
 /// without making the device after the click. Without a window the GPU goes again at
 /// `cool` ([`let_gpu_go`]) or after [`WARM_LINGER`]; the idle count goes on as it was.
-fn warm(cx: &mut App) {
+fn warm(cx: &mut App) -> Option<Task<gpui::Result<()>>> {
     let state = cx.global::<State>();
     if !state.warm_ahead || state.ending || !cx.windows().is_empty() {
-        return;
+        return None;
     }
-    if !std::mem::replace(&mut cx.global_mut::<State>().windowed, true) {
+    let attach = if state.windowed {
+        None
+    } else {
+        cx.global_mut::<State>().windowed = true;
         // As [`wake`] would, which finds the GPU held then and reads nothing.
         read_look_again(cx);
-        let attach =
-            cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect()));
-        cx.foreground_executor()
-            .spawn(async move {
-                if let Err(e) = attach.await {
-                    warn!("warm: cannot take the GPU: {e:#}");
-                }
-            })
-            .detach();
-    }
+        Some(cx.request_windowing(WindowingRequest::Windowed(GraphicalEnvironment::detect())))
+    };
     let cooling = cx.spawn(async move |cx| {
         cx.background_executor().timer(WARM_LINGER).await;
         cx.update(let_gpu_go);
     });
     cx.global_mut::<State>().cooling = Some(cooling);
+    attach
 }
 
 /// Ends the program `after` this unless a window is asked for meanwhile ([`wake`]); the GPU
@@ -449,7 +469,12 @@ fn count_down(after: Duration, cx: &mut App) {
 /// The idle count ran out: the program ends, unless a window opened meanwhile.
 fn end_if_idle(cx: &mut App) {
     if cx.windows().is_empty() {
-        quit(cx);
+        let state = cx.global_mut::<State>();
+        if state.writes != 0 {
+            state.quit_after_writes = Some(Exit::Idle);
+        } else {
+            quit(cx);
+        }
     }
 }
 
@@ -467,10 +492,10 @@ pub(crate) fn write_finished(saved: bool, cx: &mut App) {
     let state = cx.global_mut::<State>();
     state.writes -= 1;
     // Keep the error and the option to try again in the open window.
-    if !saved {
-        state.quit_after_writes = false;
+    if !saved && matches!(state.quit_after_writes, Some(Exit::Requested)) {
+        state.quit_after_writes = None;
     }
-    if state.writes == 0 && state.quit_after_writes {
+    if state.writes == 0 && state.quit_after_writes.is_some() {
         quit(cx);
     }
 }
@@ -482,7 +507,7 @@ pub(crate) fn write_finished(saved: bool, cx: &mut App) {
 pub(crate) fn quit(cx: &mut App) {
     let state = cx.global_mut::<State>();
     if state.writes != 0 {
-        state.quit_after_writes = true;
+        state.quit_after_writes.get_or_insert(Exit::Requested);
         return;
     }
     state.ending = true;
@@ -491,15 +516,16 @@ pub(crate) fn quit(cx: &mut App) {
     cx.quit();
 }
 
-/// What a later launch's `ask` does at once: `warm` takes the GPU ahead ([`warm`]), `cool`
-/// lets a GPU held for no window go ([`let_gpu_go`]), a window [`wake`]s the program. The
-/// window to open, and the GPU request to wait for before it opens.
-fn take_ask(ask: Ask, cx: &mut App) -> Option<(Open, Option<Task<gpui::Result<()>>>)> {
+/// A launch that needs the GPU or a window. The event loop finishes
+/// one before handling the next launch.
+enum Launch {
+    Warm(Task<gpui::Result<()>>),
+    Show(Open, Option<Task<gpui::Result<()>>>),
+}
+
+fn take_ask(ask: Ask, cx: &mut App) -> Option<Launch> {
     match ask {
-        Ask::Warm => {
-            warm(cx);
-            None
-        }
+        Ask::Warm => warm(cx).map(Launch::Warm),
         Ask::Cool => {
             cx.global_mut::<State>().cooling = None;
             let_gpu_go(cx);
@@ -509,8 +535,8 @@ fn take_ask(ask: Ask, cx: &mut App) -> Option<(Open, Option<Task<gpui::Result<()
             quit(cx);
             None
         }
-        Ask::Open(open) => Some((open, wake(cx))),
-        Ask::Updated => Some((Open::Home, wake(cx))),
+        Ask::Open(open) => Some(Launch::Show(open, wake(cx))),
+        Ask::Updated => Some(Launch::Show(Open::Home, wake(cx))),
     }
 }
 
@@ -519,7 +545,7 @@ fn take_ask(ask: Ask, cx: &mut App) -> Option<(Open, Option<Task<gpui::Result<()
 fn wake(cx: &mut App) -> Option<Task<gpui::Result<()>>> {
     let state = cx.global_mut::<State>();
     state.idle = None;
-    state.quit_after_writes = false;
+    state.quit_after_writes = None;
     // The GPU stays for the window; it goes once the last window has closed.
     state.cooling = None;
     if std::mem::replace(&mut state.windowed, true) {
@@ -1051,7 +1077,9 @@ mod tests {
         assert_eq!(state(cx), (false, true, false), "still there");
 
         let woken = cx.update(|cx| take_ask(Ask::Open(Open::Settings(None)), cx));
-        let (open, attach) = woken.unwrap();
+        let Some(Launch::Show(open, attach)) = woken else {
+            panic!("expected Settings to open");
+        };
         assert_eq!(open, Open::Settings(None));
         assert!(
             attach.is_some(),
@@ -1063,8 +1091,8 @@ mod tests {
         assert_eq!(state(cx), (true, false, false), "the count stopped");
 
         // Open already: nothing to take back.
-        let again = cx.update(|cx| take_ask(Ask::Open(Open::Home), cx)).unwrap();
-        assert!(again.1.is_none());
+        let again = cx.update(|cx| take_ask(Ask::Open(Open::Home), cx));
+        assert!(matches!(again, Some(Launch::Show(Open::Home, None))));
     }
 
     #[gpui::test]
@@ -1082,6 +1110,34 @@ mod tests {
             take_ask(parse_ask(&["uninstall".to_owned()]).unwrap(), cx);
         });
         assert!(state(cx).2);
+    }
+
+    #[gpui::test]
+    fn idle_expiry_waits_for_the_last_write_even_when_one_fails(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            install(
+                Theme::standard(false, [0; 3]),
+                test_core(),
+                STAY,
+                false,
+                false,
+                cx,
+            );
+            write_started(cx);
+            count_down(STAY, cx);
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(STAY);
+        cx.run_until_parked();
+        assert!(!state(cx).2, "one write is still running");
+        cx.update(|cx| {
+            // Settings starts the next batch before reporting the first.
+            write_started(cx);
+            write_finished(false, cx);
+            assert!(!cx.global::<State>().ending);
+            write_finished(true, cx);
+        });
+        assert!(state(cx).2, "no window remains for a retry");
     }
 
     #[gpui::test]
@@ -1173,7 +1229,10 @@ mod tests {
 
         close(cx, window);
         assert_eq!(state(cx), (false, true, false), "idle, headless");
-        assert!(cx.update(|cx| take_ask(Ask::Warm, cx)).is_none());
+        assert!(matches!(
+            cx.update(|cx| take_ask(Ask::Warm, cx)),
+            Some(Launch::Warm(_))
+        ));
         assert_eq!(
             state(cx),
             (true, true, false),
@@ -1197,12 +1256,48 @@ mod tests {
     }
 
     #[gpui::test]
+    fn a_failed_warm_can_retry_when_a_window_is_requested(cx: &mut TestAppContext) {
+        let (send, receive) = unbounded();
+        cx.update(|cx| {
+            install(
+                Theme::standard(false, [0; 3]),
+                test_core(),
+                STAY,
+                false,
+                true,
+                cx,
+            );
+            count_down(STAY, cx);
+            let watch = cx.background_spawn(async { None });
+            spawn_event_loop(watch, receive, None, cx);
+        });
+        // The test platform cannot attach a GPU. The user's next request
+        // needs a fresh attempt, even before the menu has sent Cool.
+        send.try_send(Event::Ask(Ask::Warm)).unwrap();
+        cx.run_until_parked();
+        assert!(send.is_empty());
+        assert_eq!(state(cx), (false, true, false), "still idle after failure");
+        cx.read(|cx| assert!(cx.global::<State>().cooling.is_none()));
+        let Some(Launch::Show(Open::Home, attach)) =
+            cx.update(|cx| take_ask(Ask::Open(Open::Home), cx))
+        else {
+            panic!("expected Home to open");
+        };
+        assert!(attach.is_some(), "Open skipped a needed GPU request");
+        assert_eq!(state(cx), (true, false, false));
+    }
+
+    #[gpui::test]
     fn a_window_after_warm_finds_the_gpu_and_keeps_it(cx: &mut TestAppContext) {
         start(cx);
         let first = cx.add_window(|_, _| Blank);
         close(cx, first);
         cx.update(|cx| take_ask(Ask::Warm, cx));
-        let (_, attach) = cx.update(|cx| take_ask(Ask::Open(Open::Home), cx)).unwrap();
+        let Some(Launch::Show(Open::Home, attach)) =
+            cx.update(|cx| take_ask(Ask::Open(Open::Home), cx))
+        else {
+            panic!("expected Home to open");
+        };
         assert!(attach.is_none(), "nothing to make after the click");
         let _window = cx.add_window(|_, _| Blank);
         cx.executor().advance_clock(WARM_LINGER);
