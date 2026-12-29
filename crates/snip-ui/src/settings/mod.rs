@@ -25,9 +25,9 @@ use std::time::{Duration, Instant};
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
     AnyElement, App, AppContext as _, BoxShadow, Context, Div, ElementId, Entity, FocusHandle,
-    InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Pixels, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription, Window,
-    div, px,
+    InteractiveElement as _, IntoElement, KeyDownEvent, Orientation, ParentElement as _, Pixels,
+    Render, Role, ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _,
+    Subscription, Window, div, px,
 };
 use snip_ipc::{Always, RecordingAudio, Reply, Request};
 use snip_settings::{Online, Settings, Shortcut};
@@ -151,8 +151,9 @@ fn posed(part: Div, pose: Pose) -> AnyElement {
         .into_any_element()
 }
 
-/// A page's title above its cards.
-fn title_block(page: Page, cx: &App) -> Div {
+/// A page's title above its cards (`live` exposes it as a level-1 heading).
+fn title_block(page: Page, live: bool, cx: &App) -> Div {
+    let title = page_title(page);
     div()
         .relative()
         .flex_none()
@@ -163,7 +164,20 @@ fn title_block(page: Page, cx: &App) -> Div {
         .pb(px(18.0))
         .type_title()
         .text_color(palette(cx).text)
-        .child(page_title(page))
+        .child(if live {
+            div()
+                .id(ElementId::from((
+                    ElementId::from("settings-title"),
+                    page.word(),
+                )))
+                .role(Role::Heading)
+                .aria_level(1)
+                .aria_label(title)
+                .child(title)
+                .into_any_element()
+        } else {
+            div().child(title).into_any_element()
+        })
 }
 
 /// The column of a page's cards.
@@ -1370,7 +1384,7 @@ impl SettingsWindow {
             .inset_0()
             .overflow_hidden()
             .opacity(pose.opacity)
-            .child(lowered(title_block(page, cx), pose.offset_y))
+            .child(lowered(title_block(page, false, cx), pose.offset_y))
             .child(
                 div().flex_1().min_h_0().w_full().overflow_hidden().child(
                     cards_column(self.body(page, cx))
@@ -1386,6 +1400,7 @@ impl SettingsWindow {
     /// and 200/300 ms stretching [`NavPill`] along the chosen item's left edge, `rise` DIPs
     /// below its place as Settings comes in.
     fn nav(&self, rise: f32, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let total = shown_pages().count();
         let items: Vec<AnyElement> = shown_pages()
             .enumerate()
             .map(|(ix, page)| {
@@ -1396,6 +1411,7 @@ impl SettingsWindow {
                     &self.nav_focus[ix],
                 )
                 .selected(ix == self.page_ix)
+                .position(ix + 1, total)
                 .prefixed_selector("settings-nav-", page.word())
                 .on_click(cx.listener(move |this, _, _, cx| this.choose(ix, cx)));
                 item.into_any_element()
@@ -1416,6 +1432,9 @@ impl SettingsWindow {
             .child(
                 div()
                     .id("settings-nav-list")
+                    .role(Role::TabList)
+                    .aria_label("Settings pages")
+                    .aria_orientation(Orientation::Vertical)
                     .relative()
                     .flex()
                     .flex_col()
@@ -1580,15 +1599,24 @@ impl Render for SettingsWindow {
                         .max_w(px(PAGE_MAX_W))
                         .px(px(PAGE_PAD_X))
                         .pt(px(16.0))
-                        .child(crate::home::setup_bar(
-                            "settings-finish-setup",
-                            setup_due.then_some(FINISH_SETUP_SELECTOR),
-                        ))
+                        .child(
+                            crate::home::setup_bar(
+                                "settings-finish-setup",
+                                setup_due.then_some(FINISH_SETUP_SELECTOR),
+                            )
+                            .id("settings-setup-bar")
+                            .accessible_text(format!(
+                                "{}. {}",
+                                crate::home::SETUP_TITLE,
+                                crate::home::SETUP_MESSAGE,
+                            ))
+                            .inert(!setup_due),
+                        )
                         .into_any_element(),
                 ),
             ))
             .child(posed(
-                title_block(page, cx).debug_selector(move || page_selector(page)),
+                title_block(page, true, cx).debug_selector(move || page_selector(page)),
                 page_pose,
             ))
             .child(page_area)
@@ -1596,7 +1624,7 @@ impl Render for SettingsWindow {
                 "settings-problem",
                 showing,
                 problem.map(|(problem, retry)| {
-                    let bar = problem.bar();
+                    let bar = problem.bar().id("settings-problem-bar").inert(!showing);
                     let bar = if retry {
                         let model = self.model.clone();
                         let again = PushButton::new("settings-retry")
