@@ -332,6 +332,8 @@ impl Preview {
         old: Option<Preview>,
     ) -> Result<Preview, WinError> {
         let card = Card {
+            #[cfg(test)]
+            hidden: false,
             note,
             auto_save,
             name: NAME,
@@ -375,6 +377,8 @@ impl Preview {
             _ => Picture::None,
         };
         let card = Card {
+            #[cfg(test)]
+            hidden: false,
             note,
             auto_save,
             name: CLIP_NAME,
@@ -400,10 +404,14 @@ impl Preview {
         old: Option<Preview>,
     ) -> Result<Preview, WinError> {
         let Card {
+            #[cfg(test)]
+            hidden,
             note,
             auto_save,
             name,
         } = card_of;
+        #[cfg(not(test))]
+        let hidden = false;
         let (work, scale) = transient::primary_work_area()?;
         let card = preview_rect(work, scale, &note);
         let local = Rect {
@@ -413,7 +421,7 @@ impl Preview {
             bottom: card.bottom - card.top,
         };
         let layout = preview_layout(local, scale, &note);
-        let animate = animations_enabled();
+        let animate = !hidden && animations_enabled();
         let (carry, gone) = hand_over(old, scale);
         // Without an entrance there are no nearly transparent frames to hide the picture's
         // arrival in: make it now.
@@ -484,7 +492,7 @@ impl Preview {
                 offset: first.offset,
                 opacity: first.opacity,
                 placed,
-                phase: if first.done { Phase::Shown } else { phase },
+                phase,
                 animate,
                 stay: Duration::from_secs(u64::from(seconds)),
                 hovered: false,
@@ -520,7 +528,9 @@ impl Preview {
             // On error, dropping `preview` hides the window and destroys it.
             paint(&mut inner)?;
         }
-        transient::show(hwnd);
+        if !hidden {
+            transient::show(hwnd);
+        }
         if let Ok(mut inner) = preview.shared.inner.try_borrow_mut() {
             // Once more at the first frame now that it shows: a flip-model swap chain may
             // show nothing presented while its window was hidden. Not now: a second present
@@ -530,11 +540,9 @@ impl Preview {
                 // The entrance counts from when the window shows.
                 inner.phase = Phase::enter(&CARD_MOTION, Instant::now());
             }
-            speak_appearance(&mut inner, hwnd);
-        }
-        if first.done {
-            // No animation: the stay starts now.
-            preview.shared.stay_timer.start(hwnd, stay_ms(seconds));
+            if !hidden {
+                speak_appearance(&mut inner, hwnd);
+            }
         }
         Ok(preview)
     }
@@ -896,6 +904,8 @@ struct Fresh {
 
 /// What a card is about, besides its picture.
 struct Card {
+    #[cfg(test)]
+    hidden: bool,
     note: PreviewNote,
     auto_save: bool,
     /// The window's name, for Narrator.
@@ -1031,10 +1041,6 @@ fn release(shared: &Shared) -> Option<(Host, bool)> {
         }
     }
     taken
-}
-
-fn stay_ms(seconds: u8) -> u32 {
-    u32::from(seconds) * 1000
 }
 
 /// Maximum consecutive compositor frames to defer painting while waiting for a waitable
@@ -1500,6 +1506,7 @@ fn tick(
         inner.tip.moving = inner.tip.motion.running(now);
     }
     let mut ended = None;
+    let mut entered = false;
     if inner.phase.moving() {
         let f = transient::frame(&CARD_MOTION, inner.phase, now, inner.animate);
         inner.opacity = f.opacity;
@@ -1516,10 +1523,7 @@ fn tick(
         }
         if f.done {
             match inner.phase {
-                Phase::Entering { .. } => {
-                    inner.phase = Phase::Shown;
-                    start_stay(inner, hwnd, timer);
-                }
+                Phase::Entering { .. } => entered = true,
                 Phase::Leaving { .. } => ended = Some(FrameEnd::Left),
                 Phase::Shown => {}
             }
@@ -1534,6 +1538,11 @@ fn tick(
         if should_paint_frame(ready, &mut inner.deferred) && paint(inner).is_err() {
             return Some(FrameEnd::PaintFailed);
         }
+    }
+    // With effects off, the entrance still needs its first visible present.
+    if entered && !inner.stale {
+        inner.phase = Phase::Shown;
+        start_stay(inner, hwnd, timer);
     }
     ended
 }
@@ -1619,6 +1628,40 @@ mod tests {
         assert!(voice.hover(None));
         assert!(!voice.hover(None));
         assert!(!voice.appear());
+    }
+
+    #[test]
+    fn card_timeout_waits_for_the_first_post_show_paint() {
+        let renderer = Renderer::new(Backend::Software).unwrap();
+        let card = Card {
+            hidden: true,
+            note: PreviewNote::None,
+            auto_save: true,
+            name: NAME,
+        };
+        let p = Preview::show_card(
+            &renderer,
+            &HostSlot::default(),
+            Picture::None,
+            card,
+            4,
+            Box::new(|_| {}),
+            None,
+        )
+        .unwrap();
+        let timer = &p.shared.stay_timer;
+        let hwnd = p.shared.hwnd.get().unwrap();
+        let mut inner = p.shared.inner.borrow_mut();
+        assert!(inner.stale && !inner.animate);
+        assert_eq!(timer.id.get(), 0);
+        for _ in 0..=MAX_FRAME_DEFERS {
+            assert_eq!(tick(&mut inner, hwnd, Some(&renderer), timer), None);
+            if !inner.stale {
+                break;
+            }
+            assert_eq!(timer.id.get(), 0);
+        }
+        assert!(!inner.stale && timer.id.get() != 0);
     }
 
     /// Shows a card of a grey picture for 1 second and pumps messages and frames until it
