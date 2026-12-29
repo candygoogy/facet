@@ -1122,6 +1122,16 @@ fn start_stay(inner: &Inner, hwnd: HWND) {
     unsafe { SetTimer(Some(hwnd), TIMER_STAY, ms, None) };
 }
 
+/// Only pause the stay if Windows will tell us when to resume it.
+/// A later move retries a failed tracking request.
+fn begin_hover(hovered: &mut bool, track: impl FnOnce() -> bool) -> bool {
+    if *hovered || !track() {
+        return false;
+    }
+    *hovered = true;
+    true
+}
+
 /// Handles `msg`. Returns the result (`None` for the default handling) and the action
 /// that ends the card, if any. Never ends the card itself, so no borrow of the state is
 /// held while the window is destroyed or `on_action` runs.
@@ -1167,8 +1177,7 @@ fn handle(
             (handled, None)
         }
         WM_MOUSEMOVE => {
-            if !inner.hovered {
-                inner.hovered = true;
+            if begin_hover(&mut inner.hovered, || {
                 let mut track = TRACKMOUSEEVENT {
                     cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
                     dwFlags: TME_LEAVE,
@@ -1176,7 +1185,8 @@ fn handle(
                     dwHoverTime: 0,
                 };
                 // SAFETY: `track` is a live, complete TRACKMOUSEEVENT for our window.
-                let _ = unsafe { TrackMouseEvent(&mut track) };
+                unsafe { TrackMouseEvent(&mut track) }.is_ok()
+            }) {
                 // Stay while the pointer is over the card; come back if it was going.
                 // SAFETY: our window and timer.
                 let _ = unsafe { KillTimer(Some(hwnd), TIMER_STAY) };
@@ -2024,5 +2034,21 @@ mod tests {
         assert!(!should_paint_frame(false, &mut deferred));
         assert!(should_paint_frame(true, &mut deferred));
         assert_eq!(deferred, 0);
+    }
+
+    #[test]
+    fn only_a_tracked_hover_pauses_the_stay() {
+        let mut hovered = false;
+        assert!(!begin_hover(&mut hovered, || false));
+        assert!(!hovered);
+        assert!(begin_hover(&mut hovered, || true));
+        assert!(hovered);
+        let mut asked = false;
+        assert!(!begin_hover(&mut hovered, || {
+            asked = true;
+            true
+        }));
+        assert!(!asked);
+        assert!(hovered);
     }
 }
