@@ -138,7 +138,12 @@ impl Session {
                 self.stopped = StopReason::User;
                 S::Finishing
             }
-            (Cmd::StoppedByItself(r), S::Recording { .. } | S::Paused { .. }) => {
+            // Stop can reach the helper while the recorder's own stop is
+            // still queued. Keep its reason even for a clip too short to
+            // have a summary. The first automatic stop wins.
+            (Cmd::StoppedByItself(r), S::Recording { .. } | S::Paused { .. } | S::Finishing)
+                if self.stopped == StopReason::User =>
+            {
                 self.stopped = r;
                 S::Finishing
             }

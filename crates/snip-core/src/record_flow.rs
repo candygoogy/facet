@@ -496,7 +496,14 @@ impl Recorder {
     /// Starts `facet-video.exe <command>` on this thread and watches its exit as the
     /// current child.
     fn launch(&mut self, command: &[&str]) -> Result<(), snip_win::WinError> {
-        let mut child = (self.launcher)(&self.helper_args(command))?;
+        let child = (self.launcher)(&self.helper_args(command))?;
+        self.watch_new_child(child);
+        Ok(())
+    }
+
+    /// Give a launched or adopted child its own number. A helper started ahead
+    /// already has one when `on_launched` runs.
+    fn watch_new_child(&mut self, mut child: VideoChild) {
         self.serial += 1;
         let (sink, serial) = (Arc::clone(&self.sink), self.serial);
         child.watch(move |code| {
@@ -507,7 +514,6 @@ impl Recorder {
         });
         self.child = Some(child);
         self.adopt_wanted = false;
-        Ok(())
     }
 
     /// The helper given the job ended (with `code`) before reporting any state for it: a
@@ -1268,7 +1274,7 @@ impl Recorder {
         let Some(pid) = self.server else {
             return Vec::new();
         };
-        let Some(mut child) = VideoChild::adopt(pid) else {
+        let Some(child) = VideoChild::adopt(pid) else {
             warn!(pid, "record: the helper that answered is gone");
             self.server = None;
             self.unsure = false;
@@ -1277,16 +1283,7 @@ impl Recorder {
                 _ => Vec::new(),
             };
         };
-        self.serial += 1;
-        let (sink, serial) = (Arc::clone(&self.sink), self.serial);
-        child.watch(move |code| {
-            sink(VideoEvent::Exited {
-                child: serial,
-                code,
-            })
-        });
-        self.child = Some(child);
-        self.adopt_wanted = false;
+        self.watch_new_child(child);
         info!(pid, "record: watching the helper that was already running");
         Vec::new()
     }

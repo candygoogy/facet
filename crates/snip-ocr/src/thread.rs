@@ -332,9 +332,10 @@ impl Work {
     }
 }
 
-/// Queues `job` on the recognition thread, starting the thread when it is not running. `done` is
-/// called there with the result, so it must not touch a window: it should post the result
-/// on to the window's thread. False when the thread cannot start.
+/// Queues `job` on the recognition thread, starting it if needed. That thread calls `done`
+/// with the first result. A second call with late QR codes can come from either the
+/// recognition thread or the QR reader. Post each result to the window's thread without
+/// touching the window here. Returns false if the thread cannot start.
 pub fn submit(job: Job, done: Deliver) -> bool {
     submit_opaque(job, false, done)
 }

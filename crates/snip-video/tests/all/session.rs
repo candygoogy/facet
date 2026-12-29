@@ -193,6 +193,25 @@ fn pause_and_resume() {
 }
 
 #[test]
+fn a_late_target_closed_report_still_explains_a_short_clip() {
+    for paused in [false, true] {
+        let mut s = recording_session(true);
+        if paused {
+            s.on(Cmd::Pause).unwrap();
+        }
+        assert_eq!(s.on(Cmd::Stop), Ok(RecState::Finishing));
+        assert!(s.will_review());
+        let reason = StopReason::TargetClosed;
+        assert_eq!(s.on(Cmd::StoppedByItself(reason)), Ok(RecState::Finishing));
+        assert!(!s.will_review());
+        assert_eq!(s.on(Cmd::TooShort), Ok(RecState::Failed { reason }));
+    }
+    let mut ordinary = recording_session(true);
+    ordinary.on(Cmd::Stop).unwrap();
+    assert_eq!(ordinary.on(Cmd::TooShort), Ok(RecState::TooShort));
+}
+
+#[test]
 fn stopped_by_itself_carries_the_reason() {
     let mut s = recording_session(false);
     assert_eq!(

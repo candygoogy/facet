@@ -27,13 +27,7 @@ pub(super) struct Engine {
 }
 
 impl Engine {
-    pub fn load(folder: &Path) -> Option<Self> {
-        // PP-OCRv6_small_rec's character_dict, with the CTC blank and
-        // the additional space at opposite ends.
-        let alphabet = std::iter::once('\0')
-            .chain(include_str!("alphabet.txt").chars())
-            .chain([' '])
-            .collect();
+    fn options() -> ModelOptions {
         // Only the operators in the two pinned ONNX graphs. Registering
         // every RTen operator also links them into ordinary Core launches.
         let mut options = ModelOptions::with_ops(rten::op_registry!(
@@ -69,18 +63,78 @@ impl Engine {
         ));
         // Pack constant matrices once in the worker, not once per batch.
         options.prepack_weights(true);
-        Some(Self {
-            finder: files::FINDER.load(folder, &options)?,
-            reader: files::READER.load(folder, &options)?,
-            alphabet,
-        })
+        options
     }
 
-    pub fn recognise(&self, b: &Bitmap) -> Option<Recognised> {
+    #[cfg(test)]
+    fn load(folder: &Path) -> Option<Self> {
+        Self::start(folder, || None).map(|(engine, _)| engine)
+    }
+
+    /// The two models are independent. While the larger one is loading,
+    /// receive the first picture and find its lines with the smaller one.
+    /// Both loads must succeed before we can report anything.
+    pub fn start(
+        folder: &Path,
+        receive: impl FnOnce() -> Option<(u64, Bitmap)>,
+    ) -> Option<(Self, Option<(u64, Recognised)>)> {
+        // PP-OCRv6_small_rec's character_dict, with the CTC blank and
+        // the additional space at opposite ends.
+        let alphabet = std::iter::once('\0')
+            .chain(include_str!("alphabet.txt").chars())
+            .chain([' '])
+            .collect();
+        let (finder, reader, first) = std::thread::scope(|scope| {
+            let loading = if std::thread::available_parallelism().is_ok_and(|n| n.get() > 1) {
+                std::thread::Builder::new()
+                    .name("snip-ocr-model".into())
+                    .spawn_scoped(scope, || files::READER.load(folder, &Self::options()))
+                    .ok()
+            } else {
+                None
+            };
+            let options = Self::options();
+            let finder = files::FINDER.load(folder, &options)?;
+            let prepare = |(id, picture)| {
+                let found = Self::locate(&finder, &picture);
+                (id, picture, found)
+            };
+            let (reader, first) = match loading {
+                Some(task) => {
+                    let first = receive().map(prepare);
+                    (task.join().ok()??, first)
+                }
+                // A single processor or no spare thread. Load the two models
+                // before waiting for a picture, including on a speculative start.
+                None => (
+                    files::READER.load(folder, &options)?,
+                    receive().map(prepare),
+                ),
+            };
+            Some((finder, reader, first))
+        })?;
+        let engine = Self {
+            finder,
+            reader,
+            alphabet,
+        };
+        let reply = first.map(|(id, picture, found)| {
+            let words =
+                found.and_then(|(strips, pixels)| read::lines(&engine, &picture, strips, pixels));
+            (id, words.unwrap_or_default())
+        });
+        Some((engine, reply))
+    }
+
+    fn locate(finder: &Model, b: &Bitmap) -> Option<(Vec<Strip>, usize)> {
         if !eligible(b.size) || !crate::recognise::valid_pixels(b) {
             return None;
         }
-        let (strips, pixels) = find::find(&self.finder, b)?;
+        find::find(finder, b)
+    }
+
+    pub fn recognise(&self, b: &Bitmap) -> Option<Recognised> {
+        let (strips, pixels) = Self::locate(&self.finder, b)?;
         read::lines(self, b, strips, pixels)
     }
 }
@@ -195,6 +249,18 @@ mod tests {
             assert_eq!(rows[4 * row + 3], [-1.; 3]);
         }
         assert_eq!(rows[5], [70., 74., 78.]);
+    }
+
+    #[test]
+    fn the_first_picture_keeps_its_request_id_and_the_usual_pixel_checks() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("models");
+        let truncated = Bitmap {
+            size: Size { w: 200, h: 60 },
+            bgra: vec![0; 31],
+        };
+        let (engine, first) = Engine::start(&folder, || Some((73, truncated.clone()))).unwrap();
+        assert_eq!(first, Some((73, Recognised::default())));
+        assert!(engine.recognise(&truncated).is_none());
     }
 
     #[test]

@@ -506,6 +506,17 @@ fn copied_until(
     if end <= at { span } else { end.min(span) }
 }
 
+/// The start and exclusive end for either way of copying stored frames.
+/// The half-second minimum applies to the whole cut, including any re-encoded head.
+fn copy_times(range: TrimRange, duration: Ticks, fps: u8) -> Option<(Ticks, Ticks)> {
+    if !valid_trim(range, frame_count(duration, fps)) {
+        return None;
+    }
+    let t0 = time_of(range.first, fps);
+    let t1 = time_of(range.last.saturating_add(1), fps);
+    (t1 - t0 >= TOO_SHORT).then_some((t0, t1))
+}
+
 /// Lossless compressed H.264 stream-copy fast-path when `range.first` lands directly on a
 /// true IDR keyframe (e.g. `range.first == 0` tail trims or 1 s GOP boundaries on Facet's
 /// 0-B-frame recordings). Returns `Ok(true)` when the trimmed file was written losslessly,
@@ -521,14 +532,9 @@ fn try_stream_copy(
     let Some((native, fps, duration)) = stored_h264(&reader)? else {
         return Ok(false);
     };
-    if !valid_trim(range, frame_count(duration, fps)) {
+    let Some((t0, t1)) = copy_times(range, duration, fps) else {
         return Ok(false);
-    }
-    let t0 = time_of(range.first, fps);
-    let t1 = time_of(range.last.saturating_add(1), fps);
-    if t1 - t0 < TOO_SHORT {
-        return Ok(false);
-    }
+    };
     let span = t1 - t0;
 
     // The frame shown at the cut is the last one stored with a number at most `first`: the

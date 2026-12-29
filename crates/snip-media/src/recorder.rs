@@ -1865,34 +1865,21 @@ fn frame_thread(
     let _ = ready.send(Ok((size, kind, phases, source.interrupter())));
     let ended = run(&mut source, &mut out, &ctx, primed);
     source.close();
-    let done = match ended {
-        Ok(Ended::Kept(d)) => d,
-        Ok(Ended::TooShort) => {
-            let thumbnail = out.thumbnail.take();
-            drop(out);
-            ctx.ending
-                .cleanup_unkept(&job.out_path, &job.thumbnail_path, thumbnail);
-            return Err(MediaError::TooShort);
-        }
-        Ok(Ended::Discarded) => {
-            let thumbnail = out.thumbnail.take();
-            drop(out);
-            ctx.ending
-                .cleanup_unkept(&job.out_path, &job.thumbnail_path, thumbnail);
-            return Err(MediaError::Cancelled);
-        }
-        Err(e) => {
-            // No clip: remove any partial clip file and thumbnail.
-            let thumbnail = out.thumbnail.take();
-            drop(out);
-            ctx.ending
-                .cleanup_unkept(&job.out_path, &job.thumbnail_path, thumbnail);
-            return Err(e);
-        }
-    };
-    let ending = || ctx.ending.mode.load(Ordering::SeqCst);
     let thumbnail = out.thumbnail.take();
     drop(out);
+    let unkept = |error, thumbnail| {
+        // No clip: remove any partial clip file and thumbnail.
+        ctx.ending
+            .cleanup_unkept(&job.out_path, &job.thumbnail_path, thumbnail);
+        Err(error)
+    };
+    let done = match ended {
+        Ok(Ended::Kept(d)) => d,
+        Ok(Ended::TooShort) => return unkept(MediaError::TooShort, thumbnail),
+        Ok(Ended::Discarded) => return unkept(MediaError::Cancelled, thumbnail),
+        Err(e) => return unkept(e, thumbnail),
+    };
+    let ending = || ctx.ending.mode.load(Ordering::SeqCst);
     // Capture and encoding are finished; release MMCSS priority before disk-bound remuxing.
     drop(mmcss);
     // Discarded while the clip was being finished: no remux, no thumbnail.

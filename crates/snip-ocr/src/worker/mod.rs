@@ -41,11 +41,41 @@ pub fn worker_main(args: &[String]) -> Option<ExitCode> {
     None
 }
 
+/// Only overlap a picture that has arrived. A worker started ahead of a
+/// selection must finish checking its models even if no picture ever comes.
+/// If the pipe cannot be queried, read normally after both models load.
+fn picture_waiting(input: &impl std::os::windows::io::AsHandle) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::Pipes::PeekNamedPipe;
+
+    let pipe = HANDLE(input.as_handle().as_raw_handle());
+    let mut available = 0;
+    // SAFETY: the reader owns the live handle. Ask only for a byte count,
+    // before the first read, with no other thread reading from this pipe.
+    unsafe { PeekNamedPipe(pipe, None, 0, None, Some(&mut available), None) }.is_ok()
+        && available != 0
+}
+
 fn serve() -> Option<()> {
     let path = std::env::current_exe().ok()?;
-    let engine = Engine::load(path.parent()?)?;
     let mut input = io::stdin().lock();
+    let mut tried_first = false;
+    let (engine, first) = Engine::start(path.parent()?, || {
+        tried_first = picture_waiting(&input);
+        if tried_first {
+            wire::receive_picture(&mut input).ok()
+        } else {
+            None
+        }
+    })?;
     let mut out = BufWriter::new(io::stdout().lock());
+    if let Some((id, words)) = first {
+        wire::send_words(&mut out, id, &words).ok()?;
+    } else if tried_first {
+        // A malformed or incomplete first request ends the stream.
+        return Some(());
+    }
     while let Ok((id, picture)) = wire::receive_picture(&mut input) {
         let words = engine.recognise(&picture).unwrap_or_default();
         wire::send_words(&mut out, id, &words).ok()?;
@@ -210,6 +240,23 @@ fn supervise(
 mod tests {
     use super::*;
     use std::os::windows::io::AsHandle;
+
+    #[test]
+    fn checking_for_a_waiting_picture_leaves_its_request_id_in_the_pipe() -> io::Result<()> {
+        use std::io::{Read, Write};
+
+        let (mut input, mut sender) = io::pipe()?;
+        assert!(!picture_waiting(&input));
+        let id = 73u64.to_le_bytes();
+        sender.write_all(&id)?;
+        assert!(picture_waiting(&input));
+        drop(sender);
+        let mut read = [0; 8];
+        input.read_exact(&mut read)?;
+        assert_eq!(read, id);
+        assert!(!picture_waiting(&input));
+        Ok(())
+    }
 
     #[test]
     fn dropping_the_unstarted_watch_closes_its_worker() {
