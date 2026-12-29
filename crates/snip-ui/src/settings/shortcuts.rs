@@ -54,6 +54,21 @@ const FADE_IN: Duration = crate::widgets::motion::FAST;
 pub(crate) const PRINT_SCREEN_TITLE: &str = "Use the Print screen key to open Facet";
 /// Its description.
 pub(crate) const PRINT_SCREEN_DESCRIPTION: &str = "Off leaves PrtScn to Windows";
+/// The Alt+PrtScn take-over's title.
+pub(crate) const WINDOW_KEY_TITLE: &str = "Alt + PrtScn takes the active window";
+/// Its description.
+pub(crate) const WINDOW_KEY_DESCRIPTION: &str =
+    "Captures through Facet at once. Off leaves it to Windows";
+/// Segoe Fluent Icons glyph (`WindowSnipping`), matching the capture bar's Window mode.
+const WINDOW_KEY_ICON: &str = "\u{F7ED}";
+/// Alt+PrtScn, as taken when `[shortcuts] take_window_key` is on.
+const ALT_PRINT_SCREEN: Shortcut = Shortcut {
+    ctrl: false,
+    alt: true,
+    shift: false,
+    win: false,
+    key: Key::PrintScreen,
+};
 /// How long new keys take to drop into place, faded in on the way ([`drop_in`]).
 const KEYS_IN: Duration = crate::widgets::motion::FAST;
 
@@ -551,6 +566,32 @@ fn held_of(state: &RecorderState) -> Vec<SharedString> {
     }
 }
 
+/// Conflicts between Alt+PrtScn (while `[shortcuts] take_window_key` is on) and any other
+/// live shortcut shown on the Shortcuts page.
+fn window_key_conflicts(s: &Settings) -> Vec<(String, String)> {
+    if !s.shortcuts.take_window_key {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for w in Which::shown(s) {
+        let live = match w {
+            Which::Screenshot => s.shortcuts.take_screenshot_key,
+            Which::Record => s.shortcuts.take_record_key,
+            Which::TextExtractor => s.shortcuts.take_text_key && s.text.enabled,
+            Which::ColorPicker => s.shortcuts.take_picker_key,
+            Which::PinClipboard => s.shortcuts.take_pin_clipboard_key,
+            Which::ExtraScreenshot | Which::ExtraRecord => true,
+        };
+        if live && w.get(s) == Some(ALT_PRINT_SCREEN) {
+            out.push((
+                format!("shortcuts-conflict-Alt+PrtScn-{}", w.name()),
+                format!("Alt + PrtScn and {} are the same keys", w.title()),
+            ));
+        }
+    }
+    out
+}
+
 /// The lines about keys that don't work: those Core could not register, and those two
 /// live settings share.
 fn problem_lines(m: &Model) -> Vec<(String, String)> {
@@ -566,6 +607,7 @@ fn problem_lines(m: &Model) -> Vec<(String, String)> {
             format!("{} and {} are the same keys", title(&a), title(&b)),
         ));
     }
+    lines.extend(window_key_conflicts(m.settings()));
     lines
 }
 
@@ -1232,6 +1274,19 @@ pub(super) fn page(model: &Entity<Model>, cx: &App) -> Vec<AnyElement> {
             )
             .into_any_element(),
     );
+    out.push(
+        switch_card(
+            model,
+            "shortcuts.take_window_key",
+            WINDOW_KEY_TITLE,
+            |s| s.shortcuts.take_window_key,
+            |s, v| s.shortcuts.take_window_key = v,
+            cx,
+        )
+        .icon(WINDOW_KEY_ICON)
+        .description(WINDOW_KEY_DESCRIPTION)
+        .into_any_element(),
+    );
 
     out.push(section_header("Administrator windows", false, cx));
     out.push(always_card(model, m));
@@ -1287,5 +1342,34 @@ mod tests {
             assert_eq!(w.reset_tip(), want_tip, "{w:?}");
             assert_eq!(w.change_label(), format!("Change the {}", w.title()));
         }
+    }
+
+    #[test]
+    fn alt_prt_scn_switch_and_conflict_detection() {
+        let mut s = Settings::default();
+        assert!(s.shortcuts.take_window_key);
+        assert_eq!(ALT_PRINT_SCREEN.to_string(), "Alt+PrtScn");
+        assert!(WINDOW_KEY_TITLE.contains("Alt + PrtScn"));
+        assert!(WINDOW_KEY_DESCRIPTION.contains("Off leaves it to Windows"));
+        assert!(window_key_conflicts(&s).is_empty());
+
+        s.shortcuts.extra_screenshot = Some(ALT_PRINT_SCREEN);
+        assert_eq!(
+            window_key_conflicts(&s),
+            [(
+                "shortcuts-conflict-Alt+PrtScn-extra_screenshot".to_owned(),
+                "Alt + PrtScn and Extra screenshot shortcut are the same keys".to_owned(),
+            )]
+        );
+
+        s.shortcuts.take_window_key = false;
+        assert!(window_key_conflicts(&s).is_empty());
+
+        s.shortcuts.take_window_key = true;
+        s.shortcuts.extra_screenshot = None;
+        s.shortcuts.text_extractor = ALT_PRINT_SCREEN;
+        assert_eq!(window_key_conflicts(&s).len(), 1);
+        s.text.enabled = false;
+        assert!(window_key_conflicts(&s).is_empty());
     }
 }
