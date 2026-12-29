@@ -31,6 +31,15 @@ How evenly the capture screen and the editor follow the pointer on a 240 Hz moni
 |---|---:|
 | **240 Hz drag & draw pacing** (`cargo xtask smooth`, 53 scenarios) | **53/53 pass** · **0 late frames after first 2** · **4.4 ms** gap p95 · **5.6 ms** input-to-screen |
 
+## 0.8.0 compared with 0.5.0
+
+Both versions measured on the same PC on the same day, in alternating rounds on a virtual 4K, 240 Hz screen, with release builds at normal priority on all cores:
+
+| Metric | 0.5.0 | **0.8.0** | Change |
+|---|---:|---:|---:|
+| **Capture screen visible, warm** (median / p95, 60 runs each) | 7.9 ms / 12.3 ms | **8.1 ms** / **12.7 ms** | no clear difference |
+| **Image on clipboard, warm** (median / p95, 60 runs each) | 1.19 ms / 1.78 ms | **1.33 ms** / **1.71 ms** | median 0.14 ms slower |
+
 ## 0.6.0 compared with 0.5.0
 
 Both versions measured on the same PC on the same day, alternating, with release builds at normal priority on all cores:

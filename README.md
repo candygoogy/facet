@@ -34,7 +34,7 @@
 
 What I like about Snipping Tool is that it does what I ask and nothing else. What annoys me is that it is sometimes slow. So I made the same simple tool without the wait, and tried to do a little better where Snipping Tool falls short.
 
-- **It's fast.** On the test PC, Facet's capture screen was up 7.3 ms after Win+Shift+S. Snipping Tool's took 302 ms ([measurements](#speed)).
+- **It's fast.** On the test PC, Facet's capture screen was up 8.1 ms after Win+Shift+S. Snipping Tool's took 302 ms ([measurements](#speed)).
 - **You already know it.** The keys and the quick editing are the ones you're used to. You choose which keys Facet takes over, and Snipping Tool stays installed.
 - **It catches what's on screen.** The picture freezes at the key press, so open menus, tooltips and notifications stay in the shot.
 - **It finds the edges for you.** Point at a window, a panel or a card on a web page and click to capture just that part.
@@ -107,23 +107,23 @@ Facet stays loaded in the background with its capture windows already made, so a
 
 <!-- site/build.cjs reads this table, the Status line and the setup and run counts below it. Keep their wording when you replace the numbers, then run `node site/build.cjs`. -->
 
-| Metric (4K, 240 Hz, idle PC) | **Facet 0.5.0** | Snipping Tool 11.2610.22.0 |
+| Metric (4K, 240 Hz, idle PC) | **Facet 0.8.0** | Snipping Tool 11.2610.22.0 |
 |---|---:|---:|
-| **Win+Shift+S → capture screen visible** (warm, 60 presses) | **7.3 ms** *(p95 9.1 ms)* | 302 ms *(p95 321 ms)* |
-| **Win+Shift+S → capture screen visible** (after 15 s idle, 30 presses) | **6.6 ms** *(p95 9.3 ms)* | 318 ms *(p95 326 ms)* |
-| **Confirm selection → image on clipboard** (warm / after 15 s idle) | **1.15 ms** / **1.14 ms** *(p95 1.57 / 1.52 ms)* | 48.5 ms / 47.3 ms *(p95 49.7 / 48.8 ms)* |
+| **Win+Shift+S → capture screen visible** (warm, 60 presses) | **8.1 ms** *(p95 12.7 ms)* | 302 ms *(p95 321 ms)* |
+| **Win+Shift+S → capture screen visible** (after 15 s idle, 30 presses) | **8.0 ms** *(p95 10.8 ms)* | 318 ms *(p95 326 ms)* |
+| **Confirm selection → image on clipboard** (warm / after 15 s idle) | **1.33 ms** / **1.24 ms** *(p95 1.71 / 1.65 ms)* | 48.5 ms / 47.3 ms *(p95 49.7 / 48.8 ms)* |
 
-These are medians; 95% of the runs were at or below the p95 value. "Warm" means one capture right after another. Another PC will give other numbers. The table was measured with Facet 0.5.0. Measured side by side later, 0.6.0 showed [no clear difference](docs/speed.md#060-compared-with-050) in the warm times.
+These are medians; 95% of the runs were at or below the p95 value. "Warm" means one capture right after another. Another PC will give other numbers. Facet was measured on a virtual screen and Snipping Tool on a monitor. Measured the same way on the same day, the capture screen of 0.5.0 took 7.9 ms, [no clear difference](docs/speed.md#080-compared-with-050).
 
 <details>
 <summary>How this was measured</summary>
 
 Both tools were measured with `cargo xtask bench`. It sends Win+Shift+S with `SendInput` and stops the first timer when Desktop Duplication delivers the first dimmed frame. Then it drags a rectangle and times how long the confirmed capture takes to land on the clipboard.
 
-Both ran at normal priority on all cores on the same idle PC (AMD Ryzen 7 9800X3D, Radeon RX 9070 XT, one 4K monitor at 240 Hz, Windows 11 build 26300), and completed a capture on every press:
+Both ran at normal priority on all cores on the same idle PC (AMD Ryzen 7 9800X3D, Radeon RX 9070 XT, 4K at 240 Hz, Windows 11 build 26300), and completed a capture on every press:
 
-- Facet 0.5.0, with its default settings: two rounds of 30 warm runs and 15 runs with 15 s idle gaps, pooled.
-- Snipping Tool: 40 warm and 20 idle runs; 0 missed. Measured earlier on the same PC, in Rectangle mode with Quick markup off and auto-copy on.
+- Facet 0.8.0, with its default settings, on a virtual screen (a display driver, no monitor): two rounds of 30 warm runs and 15 runs with 15 s idle gaps, pooled.
+- Snipping Tool: 40 warm and 20 idle runs; 0 missed. Measured earlier on the same PC, on its monitor, in Rectangle mode with Quick markup off and auto-copy on.
 
 </details>
 

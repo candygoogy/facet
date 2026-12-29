@@ -58,7 +58,7 @@ function benchmarkData(readme) {
   const [idleSnip,p95IdleSnip] = cell(idle[3],capturePattern);
   const [copyFacet,copyIdleFacet] = cell(copy[2],copyPattern);
   const [copySnip,copyIdleSnip] = cell(copy[3],copyPattern);
-  const setup = readme.match(/same idle PC \(([\w .+-]+), ([\w .+-]+), one 4K monitor at 240 Hz, Windows 11 build (\d+)\)/);
+  const setup = readme.match(/same idle PC \(([\w .+-]+), ([\w .+-]+), 4K at 240 Hz, Windows 11 build (\d+)\)/);
   const snipRuns = readme.match(/Snipping Tool: (\d+) warm and (\d+) idle runs; 0 missed/);
   const warmRuns = warm[1].match(/(\d+) presses\)/)?.[1];
   const idleRuns = idle[1].match(/(\d+) presses\)/)?.[1];
