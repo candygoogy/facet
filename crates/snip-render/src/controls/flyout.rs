@@ -477,7 +477,11 @@ pub fn flyout(
                     ids
                 }
                 FlyoutKind::Context { delete, undo, redo } => {
-                    let mut ids = vec![(ControlId::MenuCopy, true), (ControlId::MenuSaveAs, true)];
+                    let mut ids = vec![
+                        (ControlId::MenuCopy, true),
+                        (ControlId::MenuCopyPngFile, true),
+                        (ControlId::MenuSaveAs, true),
+                    ];
                     if delete {
                         ids.push((ControlId::MenuDelete, true));
                     }

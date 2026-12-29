@@ -424,7 +424,10 @@ fn tooltip_texts_match_the_reference() {
     let bar = toolbar(ToolbarKind::Overlay, Tool::Pen, true, true);
     assert_eq!(text(&bar, ControlId::Undo), "Undo (Ctrl + Z)");
     assert_eq!(text(&bar, ControlId::Redo), "Redo (Ctrl + Y)");
-    assert_eq!(text(&bar, ControlId::Copy), "Copy (Ctrl + C)");
+    assert_eq!(
+        text(&bar, ControlId::Copy),
+        "Copy (Ctrl + C) · Copy as PNG file (Ctrl + Shift + C)"
+    );
     assert_eq!(text(&bar, ControlId::Shapes), "Shapes");
     assert_eq!(text(&bar, ControlId::AddText), "Add text");
     assert_eq!(text(&bar, ControlId::Blur), "Blur (Ctrl + U)");

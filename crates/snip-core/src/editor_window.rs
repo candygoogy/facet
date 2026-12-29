@@ -927,6 +927,7 @@ struct State {
     open_address: fn(&str) -> bool,
     /// Copies the flattened picture (Ctrl+C, Copy, the automatic copy).
     copy_image: CopyImage,
+    png_copies: Option<Rc<crate::app::PngCopies>>,
     requests: Vec<EditorRequest>,
     show: bool,
     closed: bool,
@@ -1168,6 +1169,10 @@ fn update_waits_for_a_file_even_before_the_first_edit() {
 }
 
 impl Editor {
+    pub(crate) fn set_png_copies(&self, copies: Rc<crate::app::PngCopies>) {
+        self.state.borrow_mut().png_copies = Some(copies);
+    }
+
     pub(crate) fn blocks_update(&self) -> bool {
         let Ok(s) = self.state.try_borrow() else {
             return true;
@@ -1548,6 +1553,7 @@ impl Editor {
             copy_text: |t| copy_text_now("editor", t),
             open_address: |a| open_address_now("editor", a),
             copy_image: copy_image_now,
+            png_copies: None,
             requests: Vec::new(),
             show: options.show,
             closed: false,
@@ -2836,6 +2842,22 @@ impl State {
                     None
                 } else {
                     match editor_key(vk, ctrl) {
+                        Some(EditorKey::Copy)
+                            if shift
+                                && !mods.alt
+                                && self.crop.is_none()
+                                && self.picker.is_none()
+                                && !self.markup.scan_text_on()
+                                && !self.markup.editing_label()
+                                && !self.markup.format_field() =>
+                        {
+                            if !repeat {
+                                self.hide_tooltip();
+                                self.finish_drag();
+                                self.copy_by_hand(true);
+                            }
+                            Some(LRESULT(0))
+                        }
                         Some(k) => {
                             self.hide_tooltip();
                             self.key(k);
@@ -3710,9 +3732,9 @@ impl State {
                 close(self);
                 self.requests.push(EditorRequest::OpenSettings);
             }
-            ControlId::MenuCopy => {
+            ControlId::MenuCopy | ControlId::MenuCopyPngFile => {
                 close(self);
-                self.copy(true);
+                self.copy_by_hand(id == ControlId::MenuCopyPngFile);
             }
             ControlId::MenuSaveAs => {
                 close(self);
@@ -4773,21 +4795,22 @@ impl State {
         }
     }
 
-    /// Copies the flattened picture: by hand (Ctrl+C, Copy; the toast follows) or by
-    /// itself after an edit.
     fn copy(&mut self, by_hand: bool) {
         if by_hand {
-            // The picture goes out: its words go. The automatic copy of
-            // an edit leaves them.
-            self.drop_scan();
-            self.cancel_pending_picture();
-        }
-        // The frame first: the edit shows before the copy takes the thread.
-        self.schedule();
-        if !by_hand {
+            self.copy_by_hand(false);
+        } else {
+            // The frame first: the edit shows before the copy takes the thread.
+            self.schedule();
             self.start_auto_copy();
-            return;
         }
+    }
+
+    /// Both manual commands commit the same flattened crop. Cancel a pending
+    /// automatic copy before taking the ticket, even if flattening takes time.
+    fn copy_by_hand(&mut self, as_file: bool) {
+        self.drop_scan();
+        self.cancel_pending_picture();
+        self.schedule();
         let ticket = ClipTicket::now();
         let Some(b) = self.output_pixels() else {
             warn!("editor: nothing copied: the picture could not be flattened");
@@ -4795,7 +4818,15 @@ impl State {
             return;
         };
         self.auto.copied_by_hand();
-        self.send_copy(b, ticket, true);
+        if as_file {
+            if let Some(copies) = &self.png_copies {
+                copies.copy(b, ticket, self.copy_reply(true));
+            } else {
+                self.show_toast(ToastKind::Problem, COPY_FAILED.into());
+            }
+        } else {
+            self.send_copy(b, ticket, true);
+        }
     }
 
     /// An automatic copy is due: held for [`State::copy_hold`] after this step (a newer step
@@ -5000,33 +5031,33 @@ impl State {
     /// Hands the flattened picture `b`, its copy asked for at `ticket`, to the clipboard's
     /// thread, whose answer comes back through [`Answers::list`].
     fn send_copy(&mut self, b: Arc<Bitmap>, ticket: ClipTicket, by_hand: bool) {
+        (self.copy_image)(b, ticket, self.copy_reply(by_hand));
+    }
+
+    fn copy_reply(&self, by_hand: bool) -> crate::app::CopyDone {
         let answers = Arc::clone(&self.answers);
         let hwnd = self.hwnd.0 as isize;
-        (self.copy_image)(
-            b,
-            ticket,
-            Box::new(move |result| {
-                if let Err(e) = &result {
-                    warn!("editor: copy failed: {e}");
-                }
-                answers
-                    .list
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((by_hand, CopyEnd::from(&result)));
-                answers.pending.store(true, Ordering::Release);
-                // SAFETY: posting to a window handle is safe from any thread; a window gone
-                // meanwhile only makes the call fail.
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(HWND(hwnd as *mut core::ffi::c_void)),
-                        WM_EDITOR_WAKE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                };
-            }),
-        );
+        Box::new(move |result| {
+            if let Err(e) = &result {
+                warn!("editor: copy failed: {e}");
+            }
+            answers
+                .list
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push((by_hand, CopyEnd::from(&result)));
+            answers.pending.store(true, Ordering::Release);
+            // SAFETY: posting to a window handle is safe from any thread; a window gone
+            // meanwhile only makes the call fail.
+            let _ = unsafe {
+                PostMessageW(
+                    Some(HWND(hwnd as *mut core::ffi::c_void)),
+                    WM_EDITOR_WAKE,
+                    WPARAM(0),
+                    LPARAM(0),
+                )
+            };
+        })
     }
 
     /// Where this window's recognition results go: from the recognition thread into
