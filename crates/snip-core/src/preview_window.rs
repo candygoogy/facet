@@ -812,8 +812,8 @@ impl Preview {
     /// Makes the next frame when `signalled` is the frame clock's handle from
     /// [`Preview::frame_waits`], or `None` (the wait timed out): moves and fades the window,
     /// and repaints it if something changed. `renderer`, the one that showed the card,
-    /// makes the picture once it has arrived. May end the card and report its action.
-    pub fn on_frame(&self, signalled: Option<HANDLE>, renderer: Option<&Renderer>) {
+    /// makes the picture once it has arrived. Returns true only if painting failed.
+    pub fn on_frame(&self, signalled: Option<HANDLE>, renderer: Option<&Renderer>) -> bool {
         if let Ok(mut gone) = self.gone.try_borrow_mut()
             && let Some(g) = gone.as_ref()
         {
@@ -823,10 +823,10 @@ impl Preview {
             }
         }
         let Some(hwnd) = self.shared.hwnd.get() else {
-            return;
+            return false;
         };
         if !transient::is_frame(signalled) {
-            return;
+            return false;
         }
         // Keep the normal delay and the usual cancellation paths even
         // if Windows could not install a timer. No painting while still.
@@ -836,21 +836,22 @@ impl Preview {
                     handle(&self.shared, hwnd, WM_TIMER, WPARAM(id), LPARAM(0))
             {
                 finish(&self.shared, action);
-                return;
+                return false;
             }
         }
         let finished = {
             let Ok(mut inner) = self.shared.inner.try_borrow_mut() else {
-                return;
+                return false;
             };
             if !needs_frame(&inner) {
-                return;
+                return false;
             }
             tick(&mut inner, hwnd, renderer, &self.shared.stay_timer)
         };
-        if let Some(action) = finished {
-            finish(&self.shared, action);
+        if finished.is_some() {
+            finish(&self.shared, PreviewAction::Dismissed);
         }
+        finished == Some(FrameEnd::PaintFailed)
     }
 }
 
@@ -1454,15 +1455,19 @@ fn take_picture(inner: &mut Inner, renderer: Option<&Renderer>) {
     }
 }
 
-/// One frame: fades and moves the window while it enters or leaves, and paints the
-/// content only when it changed. Returns `Dismissed` when the leave has ended or painting
-/// failed.
+#[derive(PartialEq, Debug)]
+enum FrameEnd {
+    Left,
+    PaintFailed,
+}
+
+/// One frame. Losing the renderer must not count as dismissing a failed save.
 fn tick(
     inner: &mut Inner,
     hwnd: HWND,
     renderer: Option<&Renderer>,
     timer: &CardTimer,
-) -> Option<PreviewAction> {
+) -> Option<FrameEnd> {
     let now = Instant::now();
     take_picture(inner, renderer);
     // The old card's content cross-fades out once the new picture is made, so it does not
@@ -1515,7 +1520,7 @@ fn tick(
                     inner.phase = Phase::Shown;
                     start_stay(inner, hwnd, timer);
                 }
-                Phase::Leaving { .. } => ended = Some(PreviewAction::Dismissed),
+                Phase::Leaving { .. } => ended = Some(FrameEnd::Left),
                 Phase::Shown => {}
             }
         }
@@ -1527,7 +1532,7 @@ fn tick(
             .and_then(Host::target_mut)
             .is_none_or(|t| t.frame_waitable().is_none() || t.frame_ready());
         if should_paint_frame(ready, &mut inner.deferred) && paint(inner).is_err() {
-            return Some(PreviewAction::Dismissed);
+            return Some(FrameEnd::PaintFailed);
         }
     }
     ended

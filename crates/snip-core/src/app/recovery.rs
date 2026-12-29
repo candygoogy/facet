@@ -28,9 +28,34 @@ pub(super) struct Failure {
 pub(super) struct Recoveries {
     pub(super) pending: Vec<Failure>,
     generation: u64,
+    /// Sleep, disconnect and display power can overlap, in any order.
+    away: Vec<CloseReason>,
 }
 
 impl Recoveries {
+    pub(super) fn paused(&self) -> bool {
+        !self.away.is_empty()
+    }
+
+    pub(super) fn pause(&mut self, reason: CloseReason) {
+        if !self.away.contains(&reason) {
+            self.away.push(reason);
+        }
+    }
+
+    pub(super) fn resume(&mut self, reason: CloseReason) {
+        self.away.retain(|r| *r != reason);
+    }
+
+    pub(super) fn device_changed(&mut self) {
+        self.interrupt();
+        for f in &mut self.pending {
+            if f.offer == Offer::Deferred && f.source.corner_card {
+                f.offer = Offer::Waiting;
+            }
+        }
+    }
+
     pub(super) fn get(&self, id: u64) -> Option<&Failure> {
         self.pending.iter().find(|f| f.source.id == id)
     }
@@ -303,6 +328,7 @@ impl App {
 
     pub(super) fn prepare_recovery_for_quit(&mut self) -> bool {
         if self.reading.is_some()
+            || !self.waiting.warnings.is_empty()
             || self.last.as_ref().is_some_and(|c| c.saving)
             || !self.waiting.earlier.is_empty()
         {
@@ -311,7 +337,10 @@ impl App {
         let Some(f) = self.waiting.recovery.pending.first() else {
             return true;
         };
-        if self.locked == Some(true) || matches!(f.offer, Offer::Saving | Offer::Opening) {
+        if self.locked == Some(true)
+            || !self.waiting.recovery.away.is_empty()
+            || matches!(f.offer, Offer::Saving | Offer::Opening)
+        {
             return false;
         }
         self.open_recovery(f.source.id);

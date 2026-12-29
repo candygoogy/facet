@@ -197,16 +197,22 @@ fn failed_save_model() {
         let mut card = None;
         let mut checked_update = false;
         for step in 0..96 {
-            let action = next() % 16;
+            let action = next() % 24;
             match action {
-                0..=3 => {
+                0..=2 | 16 | 17 => {
                     let id = p.app.next_capture;
-                    pictures.insert(id, p.copy(id));
+                    let output = if action == 17 {
+                        card = None;
+                        CaptureOutput::SaveAs
+                    } else {
+                        CaptureOutput::Image
+                    };
+                    pictures.insert(id, p.deliver(id, output, action == 16));
                     writes.push(id);
                 }
-                4..=7 if !writes.is_empty() => {
+                3..=7 | 22 if !writes.is_empty() => {
                     let id = writes.swap_remove(next() % writes.len());
-                    if action == 4 {
+                    if action == 4 || action == 22 {
                         p.app.on_saved(id, saved(id));
                         owed.remove(&id);
                     } else {
@@ -293,6 +299,66 @@ fn failed_save_model() {
                     );
                     checked_update = true;
                 }
+                18 if card.is_some() => {
+                    for reason in [
+                        CloseReason::DisplayOff,
+                        CloseReason::SessionDisconnected,
+                        CloseReason::Suspending,
+                    ] {
+                        p.app.handle_event(Event::CloseOverlay(reason));
+                    }
+                    p.app.handle_event(Event::Back(CloseReason::Suspending));
+                    p.app
+                        .handle_event(Event::Back(CloseReason::SessionDisconnected));
+                    p.app.show_waiting();
+                    assert!(
+                        !p.app.waiting.recovery.card_open(),
+                        "a hidden timeout could lose the card"
+                    );
+                    card = None;
+                    p.app.handle_event(Event::DisplayOn);
+                }
+                19 if card.is_some() => {
+                    let path = p.app.test_save_elsewhere.take();
+                    p.app
+                        .on_preview(card.take().unwrap(), PreviewAction::SaveElsewhere);
+                    assert!(p.jobs.try_recv().is_err());
+                    p.app.test_save_elsewhere = path;
+                }
+                20 if card.is_some() => {
+                    let id = p.app.next_capture;
+                    p.app.settings.screenshots.preview = true;
+                    p.app.settings.screenshots.notification = Notification::Card;
+                    pictures.insert(id, p.copy(id));
+                    writes.push(id);
+                    assert_eq!(p.cards.try_recv().unwrap(), (id, PreviewNote::None));
+                    p.app.on_preview(id, PreviewAction::Dismissed);
+                    p.app.settings.screenshots.preview = false;
+                    card = None;
+                }
+                21 if card.is_some() => {
+                    let id = card.take().unwrap();
+                    if next() % 2 == 0 {
+                        p.app.waiting.recovery.device_changed();
+                    } else {
+                        p.app.waiting.recovery.interrupt();
+                    }
+                    // cover() and a failed paint can both post this stale callback.
+                    p.app.on_preview(id, PreviewAction::Dismissed);
+                }
+                23 if card.is_some() => {
+                    let id = card.unwrap();
+                    if matches!(
+                        p.app.waiting.recovery.get(id).unwrap().source.picture(),
+                        crate::notify::Picture::Whole(_)
+                    ) {
+                        // An open during shutdown is refused by open_editor_while.
+                        p.app.quit = true;
+                        p.app.on_preview(id, PreviewAction::Open);
+                        p.app.quit = false;
+                        card = None;
+                    }
+                }
                 _ => {}
             }
             p.app.show_waiting();
@@ -339,5 +405,30 @@ fn failed_save_model() {
             p.app.on_command(Command::Quit);
             assert!(!p.app.quit_requested());
         }
+    }
+}
+
+#[test]
+fn quit_waits_for_the_write_and_for_any_undelivered_warning() {
+    for errors in [true, false] {
+        let mut p = SaveProbe::new();
+        p.app.settings.screenshots.preview_errors = errors;
+        let picture = p.copy(1);
+        p.app.on_command(Command::Quit);
+        assert!(!p.app.quit_requested());
+        p.app.on_saved(1, disk_full());
+        p.app.serve_editors();
+        assert!(!p.app.quit_requested());
+        if errors {
+            assert!(p.app.editors[0].asking());
+            p.app.editors[0].answer_question_for_tests(snip_win::CloseChoice::Discard);
+        } else {
+            assert!(picture.upgrade().is_none());
+            assert!(p.app.has_unsaved_picture());
+            p.app.show_waiting();
+            assert_eq!(p.app.toasts_said, [crate::editor_window::SAVE_FAILED]);
+        }
+        p.app.serve_editors();
+        assert!(p.app.quit_requested());
     }
 }

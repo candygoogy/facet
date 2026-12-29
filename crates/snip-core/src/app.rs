@@ -566,6 +566,8 @@ enum Event {
     DisplayOn,
     /// The session unlocked.
     Unlocked,
+    /// The session reconnected or the computer woke up.
+    Back(CloseReason),
     Args(Vec<String>),
     /// A click or a menu choice of the tray icon.
     Tray(TrayCommand),
@@ -4545,7 +4547,10 @@ impl App {
         }
         if let Some(preview) = &self.preview {
             let renderer = self.overlay.as_ref().map(Overlay::renderer);
-            preview.on_frame(signalled, renderer.as_deref());
+            if preview.on_frame(signalled, renderer.as_deref()) {
+                // Invalidate the failure card before processing its close callback.
+                self.waiting.recovery.interrupt();
+            }
         }
         if let Some(toast) = self.toast.as_mut() {
             if toast.on_frame(signalled) {
@@ -4596,7 +4601,7 @@ impl App {
     /// show over it: `transient::Host::place` raises each to the top of the topmost
     /// windows, above the overlay's (raised once, when it opened), without the focus.
     fn next_waiting(&self) -> Option<Show> {
-        if self.locked == Some(true) {
+        if self.locked == Some(true) || self.waiting.recovery.paused() {
             return None;
         }
         let busy = self
@@ -5153,6 +5158,10 @@ impl App {
         }
         self.mailbox.watch.working(Work::DEVICE);
         self.device_generation = generation;
+        if self.waiting.recovery.card_open() {
+            self.preview = None;
+        }
+        self.waiting.recovery.device_changed();
         self.spare_pictures = None;
         info!(generation, "graphics device made again: the windows follow");
         // The staging textures and the clean worker's WinRT wrapper can
@@ -5413,6 +5422,7 @@ impl App {
             || self.reading.is_some()
             || self.stage.holds_windows()
             || !self.waiting.earlier.is_empty()
+            || !self.waiting.warnings.is_empty()
             || !self.waiting.recovery.pending.is_empty()
             || self
                 .last
@@ -5507,16 +5517,18 @@ impl App {
                     let _ = e.ask_close();
                 }
                 None if round.quit && !kept => {
-                    if self.prepare_recovery_for_quit() {
+                    // Opening an editor can cancel the round synchronously or on
+                    // the decoder's return. Only a new editor needs a turn now.
+                    let before = self.editors.len();
+                    self.unsaved_round = Some(round);
+                    let ready = self.prepare_recovery_for_quit();
+                    if !ready && self.editors.len() == before {
+                        return;
+                    }
+                    round = self.unsaved_round.take().unwrap();
+                    if ready {
                         break;
                     }
-                    // A decoded editor can be asked now. Otherwise the next
-                    // worker or session message continues this round.
-                    if self.editors.iter().any(|e| e.needs_save_on_exit()) {
-                        continue;
-                    }
-                    self.unsaved_round = Some(round);
-                    return;
                 }
                 _ => break,
             }
@@ -5626,6 +5638,17 @@ impl App {
                 info!(?reason, "test: the session's notice is ignored");
             }
             Event::CloseOverlay(reason) => {
+                if matches!(
+                    reason,
+                    CloseReason::DisplayOff
+                        | CloseReason::Suspending
+                        | CloseReason::SessionDisconnected
+                ) {
+                    self.waiting.recovery.pause(reason);
+                }
+                if self.waiting.recovery.card_open() {
+                    self.preview = Preview::rest(self.take_preview());
+                }
                 if reason == CloseReason::DisplayOff {
                     self.device_retry = DeviceRetry::DisplayOff;
                 }
@@ -5655,7 +5678,9 @@ impl App {
                 }
             }
             Event::StopRecording(why) => self.stop_recording_for(why),
+            Event::Back(reason) => self.waiting.recovery.resume(reason),
             Event::DisplayOn => {
+                self.waiting.recovery.resume(CloseReason::DisplayOff);
                 let software = self
                     .renderer
                     .as_ref()
@@ -5664,7 +5689,12 @@ impl App {
                     self.schedule_device_retry();
                 }
             }
-            Event::Unlocked => self.set_locked(false),
+            Event::Unlocked => {
+                self.waiting
+                    .recovery
+                    .resume(CloseReason::SessionDisconnected);
+                self.set_locked(false);
+            }
             Event::Args(args) => match parse_command(&args) {
                 Ok(c) if crate::command::window_may_carry(&c) => self.on_command(c),
                 Ok(_) => warn!("command line: only taken over the pipe; dropped"),
@@ -6864,6 +6894,9 @@ impl App {
             let started = Instant::now();
             let owners = overlay.windows_for(frozen.layout());
             let toast = self.toast.as_mut().map(|t| t.cover(&owners)).is_some();
+            // cover ends the window like a close click, but the user did not
+            // dismiss a failed save. Invalidate this turn before its callback.
+            self.waiting.recovery.interrupt();
             let card = self.preview.as_ref().map(|p| p.cover(&owners)).is_some();
             info!(
                 toast,
@@ -7845,7 +7878,7 @@ impl App {
         }
         if ask_where {
             let suggested = file_name(Kind::Screenshot, local_now(), extension(format));
-            if let Some((path, format)) = snip_output::save_as_dialog(0, &suggested) {
+            if let Some((path, format)) = self.choose_save_path(&suggested) {
                 self.queue_save(id, SaveTarget::Exact(Replacement::new(path)), format);
             }
         }
@@ -8666,8 +8699,11 @@ impl App {
 
     fn choose_save_path(&self, suggested: &str) -> Option<(PathBuf, ImageFormat)> {
         #[cfg(test)]
-        if let Some(path) = &self.test_save_elsewhere {
-            return Some((path.clone(), ImageFormat::Png));
+        if self.test_cards.is_some() {
+            return self
+                .test_save_elsewhere
+                .clone()
+                .map(|path| (path, ImageFormat::Png));
         }
         snip_output::save_as_dialog(0, suggested)
     }
@@ -8929,20 +8965,30 @@ impl App {
         });
         // A PNG auto-save hands its bytes to the pin: no encode of its own.
         let mut png_from_save = false;
-        match plan {
-            FilePlan::AutoInto(folder) => {
+        if !matches!(plan, FilePlan::Nothing | FilePlan::AskWhere) {
+            // Keep the write independent of the pin's lifetime. Closing a pin
+            // also clears its pending PNG and can happen before the reply.
+            let mut last = LastCapture::new(id, Arc::clone(&bitmap), false, true, true);
+            last.warning_area = Some(r.bounds);
+            if let FilePlan::AutoInto(folder) = plan {
                 let format = self.settings.screenshots.format;
                 let name = file_name(Kind::Screenshot, local_now(), extension(format));
                 let job = pinned_save_job(id, Arc::clone(&bitmap), folder, name, format, pin);
                 let shares = job.pin.is_some();
-                let sent = self.send_save(job);
-                png_from_save = sent && shares;
-                if !sent {
-                    warn!("capture: pinned, not saved: the saving thread cannot start");
+                last.saving = self.send_save(job);
+                png_from_save = last.saving && shares;
+                if !last.saving {
+                    last.save_failed =
+                        Some((SaveFailure::Other, "the saving thread cannot start".into()));
                 }
+            } else if let FilePlan::Cannot(reason) = plan {
+                last.save_failed = Some((SaveFailure::FolderMissing, reason));
             }
-            FilePlan::Cannot(_) => warn!("capture: pinned, not saved, no destination"),
-            FilePlan::Nothing | FilePlan::AskWhere => {}
+            if last.saving {
+                self.waiting.earlier.push(last);
+            } else {
+                self.recover(last);
+            }
         }
         // As Copy's toast, once the picture is back: never during the overlay's fade.
         if let Some(area) = self.pins.rect(pin) {
@@ -11115,11 +11161,20 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
         }
         WM_WTSSESSION_CHANGE | WM_POWERBROADCAST | WM_DISPLAYCHANGE => {
-            if msg == WM_POWERBROADCAST
-                && wp.0 == windows::Win32::UI::WindowsAndMessaging::PBT_APMRESUMEAUTOMATIC as usize
-            {
-                info!("system resumed from sleep");
-            }
+            use windows::Win32::UI::WindowsAndMessaging::{
+                PBT_APMRESUMEAUTOMATIC, PBT_APMRESUMESUSPEND, WTS_CONSOLE_CONNECT,
+                WTS_REMOTE_CONNECT,
+            };
+            let back = match (msg, wp.0 as u32) {
+                (WM_POWERBROADCAST, PBT_APMRESUMEAUTOMATIC | PBT_APMRESUMESUSPEND) => {
+                    info!("system resumed from sleep");
+                    Some(Event::Back(CloseReason::Suspending))
+                }
+                (WM_WTSSESSION_CHANGE, WTS_CONSOLE_CONNECT | WTS_REMOTE_CONNECT) => {
+                    Some(Event::Back(CloseReason::SessionDisconnected))
+                }
+                _ => None,
+            };
             // Often sent rather than posted, so the loop does not see them: the event goes
             // through the channel, whose wake-up message is posted.
             if msg == WM_DISPLAYCHANGE {
@@ -11149,12 +11204,22 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 });
             }
-            if close.is_some() || stop.is_some() || unlocked.is_some() || on.is_some() {
+            if close.is_some()
+                || stop.is_some()
+                || unlocked.is_some()
+                || on.is_some()
+                || back.is_some()
+            {
                 MAILBOX.with(|cell| {
                     if let Ok(slot) = cell.try_borrow()
                         && let Some(mailbox) = slot.as_ref()
                     {
-                        let events = close.into_iter().chain(stop).chain(unlocked).chain(on);
+                        let events = close
+                            .into_iter()
+                            .chain(stop)
+                            .chain(unlocked)
+                            .chain(on)
+                            .chain(back);
                         events.for_each(|e| mailbox.send(e));
                     }
                 });
@@ -17225,15 +17290,28 @@ enabled = false
         }
 
         fn copy(&mut self, id: u64) -> std::sync::Weak<Bitmap> {
+            self.deliver(id, CaptureOutput::Image, false)
+        }
+
+        fn deliver(
+            &mut self,
+            id: u64,
+            output: CaptureOutput,
+            pin: bool,
+        ) -> std::sync::Weak<Bitmap> {
             let layout = Layout::new(vec![monitor(1, 0, 32, 24)]).unwrap();
             let picture = filled(32, 24, [id as u8, 20, 30, 255]);
             let frozen =
                 Frozen::from_pictures(&self.renderer.device(), &layout, &[picture]).unwrap();
-            self.app.instant_delivery = Some(InstantRequest::new(Some(23), id as u32));
+            if pin {
+                self.app.pin_delivery = Some(PinId(id));
+            } else if output == CaptureOutput::Image {
+                self.app.instant_delivery = Some(InstantRequest::new(Some(23), id as u32));
+            }
             self.app.deliver(
                 Region::Rect(layout.virtual_bounds()),
                 None,
-                CaptureOutput::Image,
+                output,
                 CaptureSource {
                     frozen,
                     read: None,
@@ -17244,7 +17322,14 @@ enabled = false
             );
             self.app.poll_reading(true);
             self.app.run_pending();
-            assert_eq!(self.app.stage, Stage::Answered(id, true));
+            assert_eq!(
+                self.app.stage,
+                if pin {
+                    Stage::Idle
+                } else {
+                    Stage::Answered(id, true)
+                }
+            );
             let job = self.jobs.try_recv().unwrap();
             assert_eq!(job.capture, id);
             let SavePicture::Encode(bitmap, _) = job.picture else {
