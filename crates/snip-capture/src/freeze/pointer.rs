@@ -257,6 +257,15 @@ impl Layer {
         self.views = Some(views);
     }
 
+    /// Would a screenshot of this area differ from the analysis picture?
+    pub(super) fn drawn_in(&self, part: Rect) -> bool {
+        self.shown
+            && self
+                .views
+                .as_ref()
+                .is_some_and(|v| v.bounds.intersect(&part).is_some())
+    }
+
     pub(super) fn clean_read(
         &self,
         context: &ID3D11DeviceContext,
