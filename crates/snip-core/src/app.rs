@@ -560,6 +560,8 @@ enum Event {
     /// turned off (named for the log): a recording under way stops and keeps its file, a
     /// countdown is discarded.
     StopRecording(&'static str),
+    /// The session display is on, including the first notice at registration.
+    DisplayOn,
     /// The session unlocked.
     Unlocked,
     Args(Vec<String>),
@@ -2048,6 +2050,35 @@ fn should_warm_duplication(full_screen_app: bool) -> bool {
     !full_screen_app
 }
 
+/// A display's return is a chance to leave a working software fallback.
+/// Windows also reports the current state at registration. Only an off
+/// followed by on earns a retry, and a second off cancels a pending one.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum DeviceRetry {
+    #[default]
+    None,
+    DisplayOff,
+    Pending,
+}
+
+impl DeviceRetry {
+    fn display_on(&mut self, software: bool) -> bool {
+        if *self != Self::DisplayOff {
+            return false;
+        }
+        *self = if software { Self::Pending } else { Self::None };
+        software
+    }
+
+    fn take_if_idle(&mut self, busy: bool) -> bool {
+        if busy || *self != Self::Pending {
+            return false;
+        }
+        *self = Self::None;
+        true
+    }
+}
+
 /// Trimming has to wait for prepared capture textures too. The prefix's own
 /// paint cooldown still depends only on drawing.
 fn graphics_in_use<T>(drawing: bool, prefix: &Warm<Option<T>>) -> bool {
@@ -3017,6 +3048,8 @@ pub struct App {
     unsaved_round: Option<UnsavedRound>,
     /// The renderer the overlay and the editors share (none without windows).
     renderer: Option<Rc<Renderer>>,
+    /// A retry on hardware after the display returns while Core is on WARP.
+    device_retry: DeviceRetry,
     /// Its [`Renderer::generation`] the windows last followed ([`App::follow_device`]).
     device_generation: u64,
     /// Shows the Windows notification after a capture; none in this run: the card only.
@@ -3333,6 +3366,7 @@ impl App {
             pin_saves: Vec::new(),
             next_pin_save: 0,
             unsaved_round: None,
+            device_retry: DeviceRetry::default(),
             device_generation: renderer.as_ref().map_or(0, |r| r.generation()),
             renderer,
             notifier,
@@ -3399,7 +3433,7 @@ impl App {
         // Unregistered before the window is destroyed.
         app.watch_the_session();
         // The display turning off (WM_POWERBROADCAST, PBT_POWERSETTINGCHANGE) stops a
-        // recording. Windows also sends the state at once; on, it changes nothing.
+        // recording. Only a later return to on may retry a graphics device.
         // SAFETY: our own window, on this thread; the GUID is a static the call only reads.
         // Unregistered before the window is destroyed.
         match unsafe {
@@ -3744,6 +3778,7 @@ impl App {
         }
         // SAFETY: our own window, on this thread. Fails harmlessly when no timer is set.
         let _ = unsafe { KillTimer(Some(self.hwnd), LAYOUT_TIMER) };
+        self.retry_display_device();
         let Some(overlay) = self.overlay.as_mut() else {
             return;
         };
@@ -4843,6 +4878,7 @@ impl App {
         {
             return;
         }
+        self.retry_display_device();
         // A recording can take over the corner card without dismissing the screenshot.
         // By now any click queued for the old card has had a chance to run.
         self.forget_finished_capture();
@@ -4909,6 +4945,53 @@ impl App {
     fn renew_retired_overlay(&mut self) {
         if self.overlay.as_mut().is_some_and(Overlay::take_retired) {
             self.schedule_layout_warm();
+        }
+    }
+
+    /// A quiet pin may still be waiting for its PNG to rebuild from.
+    fn device_retry_blocked(&self) -> bool {
+        self.locked == Some(true)
+            || self.pins.count() != 0
+            || self.pins.is_covered()
+            || graphics_in_use(self.renderer_in_use(), &self.warm)
+    }
+
+    /// Wait for the new display layout to settle. If there is a capture,
+    /// pin or editor, the ordinary idle trim will try once it ends.
+    fn schedule_device_retry(&mut self) {
+        if self.device_retry == DeviceRetry::Pending {
+            self.idle_trim.mark_used();
+            if !self.device_retry_blocked() {
+                self.schedule_layout_warm();
+            }
+        }
+    }
+
+    /// Called only from the layout and idle timers.
+    fn retry_display_device(&mut self) {
+        if self.device_retry != DeviceRetry::Pending {
+            return;
+        }
+        let busy = self.device_retry_blocked();
+        if !self.device_retry.take_if_idle(busy) {
+            return;
+        }
+        let Some(renderer) = self.renderer.as_ref() else {
+            return;
+        };
+        self.mailbox.watch.working(Work::DEVICE);
+        match renderer.retry_hardware() {
+            Ok(true) => {
+                self.pins.defer_spare();
+                self.pin_menu_slot.borrow_mut().take();
+                self.toast_slot.borrow_mut().take();
+                self.card_slot.borrow_mut().take();
+                self.tray_menu_slot.borrow_mut().take();
+                self.follow_device();
+                self.prepare_transients();
+            }
+            Ok(false) => {}
+            Err(e) => warn!("display: keeping the software device: {e}"),
         }
     }
 
@@ -5385,6 +5468,9 @@ impl App {
                 info!(?reason, "test: the session's notice is ignored");
             }
             Event::CloseOverlay(reason) => {
+                if reason == CloseReason::DisplayOff {
+                    self.device_retry = DeviceRetry::DisplayOff;
+                }
                 if reason == CloseReason::SessionLocked {
                     self.set_locked(true);
                 }
@@ -5411,6 +5497,15 @@ impl App {
                 }
             }
             Event::StopRecording(why) => self.stop_recording_for(why),
+            Event::DisplayOn => {
+                let software = self
+                    .renderer
+                    .as_ref()
+                    .is_some_and(|r| r.backend() == snip_render::Backend::Software);
+                if self.device_retry.display_on(software) {
+                    self.schedule_device_retry();
+                }
+            }
             Event::Unlocked => self.set_locked(false),
             Event::Args(args) => match parse_command(&args) {
                 Ok(c) if crate::command::window_may_carry(&c) => self.on_command(c),
@@ -5705,6 +5800,7 @@ impl App {
         if before != Some(true) {
             return;
         }
+        self.schedule_device_retry();
         let Held { toast, clip } = std::mem::take(&mut self.held);
         if let Some((id, clip, auto_save)) = clip {
             self.show_clip_notice(id, clip, auto_save);
@@ -10746,6 +10842,8 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             } else {
                 None
             };
+            // PowerMonitorOn, from GUID_SESSION_DISPLAY_STATUS only.
+            let on = (display == Some(1)).then_some(Event::DisplayOn);
             let close = windows_close_reason(msg, wp.0, display).map(Event::CloseOverlay);
             let stop = recording_stop_reason(msg, wp.0, display).map(Event::StopRecording);
             let unlocked = (msg == WM_WTSSESSION_CHANGE && wp.0 == WTS_SESSION_UNLOCK as usize)
@@ -10761,12 +10859,12 @@ unsafe extern "system" fn core_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
                     }
                 });
             }
-            if close.is_some() || stop.is_some() || unlocked.is_some() {
+            if close.is_some() || stop.is_some() || unlocked.is_some() || on.is_some() {
                 MAILBOX.with(|cell| {
                     if let Ok(slot) = cell.try_borrow()
                         && let Some(mailbox) = slot.as_ref()
                     {
-                        let events = close.into_iter().chain(stop).chain(unlocked);
+                        let events = close.into_iter().chain(stop).chain(unlocked).chain(on);
                         events.for_each(|e| mailbox.send(e));
                     }
                 });
@@ -15129,6 +15227,32 @@ mod tests {
         assert_eq!(display(0), Some(CloseReason::DisplayOff));
         assert_eq!(display(1), None);
         assert_eq!(display(2), None);
+    }
+
+    #[test]
+    fn switch_back_once_after_display_on_when_the_software_device_is_idle() {
+        let mut retry = DeviceRetry::default();
+        // Windows sends the initial state when the window registers.
+        assert!(!retry.display_on(true));
+        retry = DeviceRetry::DisplayOff;
+        assert!(!retry.display_on(false));
+        assert!(!retry.take_if_idle(false));
+
+        retry = DeviceRetry::DisplayOff;
+        assert!(retry.display_on(true));
+        assert!(!retry.display_on(true));
+        // A capture, a pin or an editor is still using the device.
+        assert!(!retry.take_if_idle(true));
+        assert!(retry.take_if_idle(false));
+        assert!(!retry.take_if_idle(false));
+
+        // A second off notice cancels the queued retry until the next on.
+        retry = DeviceRetry::DisplayOff;
+        assert!(retry.display_on(true));
+        retry = DeviceRetry::DisplayOff;
+        assert!(!retry.take_if_idle(false));
+        assert!(retry.display_on(true));
+        assert!(retry.take_if_idle(false));
     }
 
     #[test]
