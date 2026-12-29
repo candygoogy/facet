@@ -245,9 +245,11 @@ fn reference(cursor: &OwnedCursor, n: i32, step: u32) -> Vec<u8> {
         bottom: side,
     })
     .unwrap();
-    // SAFETY: both buffers have side * side packed pixels. GDI completes its calls
-    // on the memory DC before we inspect its bytes.
-    unsafe {
+    // Keep the independent full-size drawing. It can meet the same temporary
+    // failure as a clipped draw, even while the test owns the original.
+    // SAFETY: both buffers have side * side packed pixels. Each attempt is
+    // flushed before the memory DC's bytes are read or written again.
+    draw_flushed(|| unsafe {
         std::ptr::copy_nonoverlapping(pixels.as_ptr(), dib.bits, pixels.len());
         DrawIconEx(
             dib.dc,
@@ -260,10 +262,10 @@ fn reference(cursor: &OwnedCursor, n: i32, step: u32) -> Vec<u8> {
             None,
             DI_NORMAL,
         )
-        .unwrap();
-        assert!(GdiFlush().as_bool());
-        std::ptr::copy_nonoverlapping(dib.bits, pixels.as_mut_ptr(), pixels.len());
-    }
+    })
+    .unwrap();
+    // SAFETY: the draw succeeded and was flushed into the live bitmap above.
+    unsafe { std::ptr::copy_nonoverlapping(dib.bits, pixels.as_mut_ptr(), pixels.len()) };
     for p in pixels.as_chunks_mut::<4>().0 {
         p[3] = 255;
     }
@@ -328,6 +330,54 @@ fn copied_pointer_matches_windows_after_its_owner_destroys_it() {
             }
         }
     }
+}
+
+#[test]
+fn retry_a_failed_draw_from_the_original_pixels_and_stop_on_a_bad_handle() {
+    use windows::Win32::Foundation::ERROR_INVALID_HANDLE;
+
+    let part = Rect {
+        left: 0,
+        top: 0,
+        right: 1,
+        bottom: 1,
+    };
+    let mut dib = Canvas::new(part).unwrap();
+    let bits = dib.bits;
+    for (failures, why, expected, drawn) in [
+        (0, ERROR_INVALID_HANDLE, 1, true),
+        (1, ERROR_INVALID_HANDLE, 2, true),
+        (1, ERROR_INVALID_PARAMETER, 2, true), // A stale error on the first failure.
+        (2, ERROR_INVALID_HANDLE, 3, true),
+        (3, ERROR_INVALID_HANDLE, 3, false),
+        (3, ERROR_INVALID_CURSOR_HANDLE, 2, false),
+        (3, ERROR_INVALID_ICON_HANDLE, 2, false),
+        (3, ERROR_INVALID_PARAMETER, 2, false),
+    ] {
+        let original = [38, 89, 134, 255];
+        let mut pixels = original;
+        let mut calls = 0;
+        let ok = dib.draw_into(&mut pixels, |_| {
+            calls += 1;
+            // SAFETY: this live, single-pixel DIB has no pending GDI work.
+            // Even a failed call could have inverted part of the background.
+            unsafe {
+                assert_eq!(*bits, original[0]);
+                *bits = !*bits;
+            }
+            if calls <= failures {
+                Err(windows::core::Error::from_hresult(why.to_hresult()))
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!((ok, calls), (drawn, expected));
+        assert_eq!(pixels, if drawn { [!38, 89, 134, 255] } else { original });
+    }
+
+    let mut pixels = [12; 4];
+    assert!(!dib.draw_step(HCURSOR::default(), part, &mut pixels, 0));
+    assert_eq!(pixels, [12; 4]);
 }
 
 #[test]
