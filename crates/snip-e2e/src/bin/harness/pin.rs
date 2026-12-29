@@ -1,8 +1,8 @@
 //! Pin on-screen checks (`--only pin`) for round 0.9.0 fixes:
 //! - A pin with a mark (`400 x 300` + pen stroke), a cropped pin from the editor (`300 x 220`),
 //!   and a tall pin (`1200 x 20000`, scaled down past `MAX_BITMAP_SIDE = 16384`) all show the
-//!   right pixels on screen, copy exact pixels (`Ctrl+C`), save exact PNGs (`Ctrl+S`), and are
-//!   drag-ready (`Ctrl+drag` -> `pin: dragged out`) (`dc4f5813`, `49deef0f`, `45aa3dc8`).
+//!   right pixels on screen and copy exact pixels (`Ctrl+C`). The marked and tall pins also
+//!   save exact PNGs (`Ctrl+S`) and complete a cancelled drag (`dc4f5813`, `49deef0f`, `45aa3dc8`).
 //! - Ten pins opened and closed return their memory after idle trim, and closing the last pin
 //!   after an earlier idle trim rearms a fresh idle trim (`883164d6`).
 
@@ -29,7 +29,7 @@ const PIN_CLASS: &str = "snip.pin";
 const PIN_SHOWN: &[&str] = &["pin: shown"];
 const PIN_CLOSED: &[&str] = &["pin: closed"];
 const PIN_SAVED: &[&str] = &["pin: saved"];
-const PIN_DRAGGED_OUT: &[&str] = &["pin: dragged out"];
+const PIN_DRAG_STARTED: &str = "pin: dragged out";
 const EDITOR_PINNED: &[&str] = &["editor: pinned"];
 const EDITOR_PINNED_SCALED: &[&str] = &["editor: pinned, scaled down"];
 const LARGE_PIN_SCALED: &[&str] = &["editor: large picture scaled down to pin"];
@@ -380,9 +380,34 @@ fn click_uncaptured_or_focus(pin_h: isize, cx: i32, cy: i32) -> Result<(), Strin
     })
 }
 
-/// Verifies a pin is drag-ready by performing `Ctrl+drag` past the drag slop, waiting for
-/// Core's `"pin: dragged out"` log line, then releasing cleanly over the pattern (not a drop
-/// target) and confirming the pin keeps answering `WM_NULL`.
+fn wait_for_pin_drag(log: &wait::Log, before: &wait::Mark, limit: Duration) -> Result<(), String> {
+    let mut result = Ok(());
+    wait::until(limit, "the pin drag to return without a drop", || {
+        let mut started = false;
+        let mut finished = false;
+        for line in log.lines_after(&["pin: "], before) {
+            if line.contains("pin: cannot drag it out") {
+                result = Err("pin: cannot drag it out".to_owned());
+                return true;
+            }
+            if line.contains("pin: dropped") {
+                result = Err("unexpected drop during the pin drag check".to_owned());
+                return true;
+            }
+            if line.contains(PIN_DRAG_STARTED) {
+                started = true;
+                finished = false;
+            } else if started && line.contains("pin: drag finished") {
+                finished = true;
+            }
+        }
+        finished
+    })?;
+    result
+}
+
+/// Hold until Core starts the drag, then release over the test surface.
+/// The shell can pump messages while dragging, so a ping alone cannot prove it returned.
 fn verify_pin_drag_ready(ctx: &Ctx, pin_h: isize) -> Result<(), String> {
     let r = rect_of(sys::window_rect(pin_h).ok_or("pin has no rect for drag")?);
     let (cx, cy) = centre_of(r);
@@ -407,14 +432,18 @@ fn verify_pin_drag_ready(ctx: &Ctx, pin_h: isize) -> Result<(), String> {
         let _ = sys::move_to(cx + 32, cy + 32);
         let logged = ctx
             .log
-            .wait_for_more(PIN_DRAGGED_OUT, &before_drag, wait::LIMIT);
-        let _ = sys::left_button(false);
-        let _ = wait::button_seen(false);
+            .wait_for_more(&[PIN_DRAG_STARTED], &before_drag, wait::LIMIT);
+        let released = sys::left_button(false);
+        let up = wait::button_seen(false);
         logged?;
-        Ok(())
+        if !released {
+            return Err("could not release the left button for pin drag".to_owned());
+        }
+        up
     })();
     let _ = sys::ctrl(false);
     drag_res?;
+    wait_for_pin_drag(&ctx.log, &before_drag, wait::LIMIT)?;
 
     // Confirm `SHDoDragDrop` exited cleanly and the pin is still open and responsive.
     sys::ping_window(pin_h, 2000, &ctx.clock)
@@ -768,6 +797,44 @@ fn case_ten_pins_memory(ctx: &Ctx, pid: u32) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pin_drag_needs_a_clean_return_after_this_press() -> std::io::Result<()> {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("facet-pin-drag-{}", std::process::id()));
+        fs::create_dir(&dir)?;
+        let logs = dir.join("logs");
+        fs::create_dir(&logs)?;
+        let path = logs.join("facet-2026-12-19_10-00-00.log");
+        let log = wait::Log::new(&dir);
+        let old = "pin: dragged out\npin: drag finished\n";
+        fs::write(&path, old)?;
+        let before = log.mark();
+        let mut results = Vec::new();
+        for tail in [
+            "",
+            "pin: drag finished",
+            "pin: cannot drag it out: test error\n",
+            "pin: dropped\n",
+            "pin: drag finished\n",
+            "pin: drag finished\npin: dragged out\npin: cannot drag it out\n",
+        ] {
+            fs::write(&path, format!("{old}pin: dragged out\n{tail}"))?;
+            results.push(wait_for_pin_drag(&log, &before, Duration::ZERO));
+        }
+        fs::remove_file(path)?;
+        fs::remove_dir(logs)?;
+        fs::remove_dir(dir)?;
+        assert!(
+            results[2]
+                .as_ref()
+                .is_err_and(|why| why.contains("cannot drag"))
+        );
+        assert!(results[0].is_err() && results[1].is_err() && results[3].is_err());
+        assert_eq!(results[4], Ok(()));
+        assert!(results[5].is_err());
+        Ok(())
+    }
 
     #[test]
     fn a_lost_pin_guard_stops_before_reading_or_using_the_next_frame() {
