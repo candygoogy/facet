@@ -1362,23 +1362,40 @@ impl PngCopies {
         ticket: snip_output::ClipTicket,
         done: CopyDone,
     ) {
+        self.request(ticket, done)(picture);
+    }
+
+    /// Keep a place to send pixels being assembled off the UI thread.
+    /// The sender keeps the encoder running through Quit until those pixels
+    /// arrive. Reserve the work and the original ticket at the click.
+    pub(crate) fn request(
+        &self,
+        ticket: snip_output::ClipTicket,
+        done: CopyDone,
+    ) -> impl FnOnce(Arc<Bitmap>) + Send + 'static + use<> {
         let mut worker = self.worker.borrow_mut();
-        if worker.is_none() {
+        if worker
+            .as_ref()
+            .is_none_or(|running| running.thread.is_finished())
+        {
             *worker = self.start().ok();
         }
-        let Some(running) = &*worker else {
-            done(Err(png_failure("cannot start PNG copy")));
-            return;
-        };
-        let job = PngJob {
-            picture,
-            ticket,
-            done,
-            _work: CountedWork::save(),
-        };
-        if let Err(lost) = running.jobs.send(job) {
-            *worker = None;
-            (lost.0.done)(Err(png_failure("PNG copy worker stopped")));
+        let jobs = worker.as_ref().map(|running| running.jobs.clone());
+        let work = CountedWork::save();
+        move |picture| {
+            let Some(jobs) = jobs else {
+                done(Err(png_failure("cannot start PNG copy")));
+                return;
+            };
+            let job = PngJob {
+                picture,
+                ticket,
+                done,
+                _work: work,
+            };
+            if let Err(lost) = jobs.send(job) {
+                (lost.0.done)(Err(png_failure("PNG copy worker stopped")));
+            }
         }
     }
 
@@ -16676,6 +16693,33 @@ enabled = false
         }
         assert!(bytes.windows(2).all(|pair| pair[0] == pair[1]));
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn png_file_copy_counts_even_while_waiting_for_the_editor_pixels() {
+        let dir = scratch_dir("png-rows");
+        let mut copies = PngCopies::new(&dir);
+        let ticket = snip_output::ClipTicket::now();
+        let (placed, read) = mpsc::channel();
+        copies.place = Arc::new(move |paths, asked| {
+            assert_eq!(asked, ticket);
+            placed.send(std::fs::read(&paths[0]).unwrap()).unwrap();
+            Ok(())
+        });
+        let (reply, result) = mpsc::channel();
+        let send = copies.request(ticket, Box::new(move |answer| reply.send(answer).unwrap()));
+        assert!(!finish_saves_for_session_end(Duration::ZERO));
+        assert!(read.try_recv().is_err());
+
+        let picture = filled(5, 6, [128, 22, 14, 255]);
+        let pixels = Arc::new(picture.clone());
+        let build = std::thread::spawn(move || send(pixels));
+        copies.finish();
+        build.join().unwrap();
+        result.try_recv().unwrap().unwrap();
+        assert!(snip_output::encode::decode_png(&read.try_recv().unwrap()).unwrap() == picture);
+        assert!(finish_saves_for_session_end(Duration::ZERO));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
