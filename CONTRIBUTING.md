@@ -72,6 +72,7 @@ The programs are called Facet; the code keeps its working name, so crates are `s
 | `snip-output` | Clipboard, opening pictures, PNG and JPEG encoding, file names and saving |
 | `snip-settings` | The settings file: schema, defaults, parsing and shortcut text |
 | `snip-ipc` | The messages the programs send each other over a named pipe |
+| `snip-names` | Facet's private object names and the check of another process's identity |
 | `snip-win` | Single instance, system queries, the journal of Windows-setting changes, keys, restart after a crash |
 | `snip-e2e` | The full-screen test pattern and the end-to-end, benchmark and recording harness |
 | `xtask` | The `cargo xtask` commands |
@@ -88,18 +89,21 @@ Before merging UI changes in `snip-ui`, verify the Home, Settings and first-run 
 
 ## Environment variables
 
-The variables that change what `facet.exe`, `facet-ui.exe` or `facet-video.exe` do
-(`SNIP_DATA_DIR`, `SNIP_NO_SYSTEM_CHANGES`, `SNIP_DEMO_SHOW_CHROME`, `SNIP_FRAME_TRACE`,
-`SNIP_FRAME_TRACE_COMPOSITOR`, `SNIP_UI_MEASURE`, `SNIP_UI_LINGER_MS` and the tests' own) are
-read only in builds with the crates' `test-hooks` feature: `cargo test`, nextest and every
-`cargo xtask` command that builds the programs turn it on; the installer's build leaves it
-off, and `cargo xtask check` (or `cargo xtask shipped` alone) fails if a variable's name is
-found in the programs built that way. Read a new one with `snip_win::test_var_os!`.
+The variables that change what `facet.exe`, `facet-ui.exe`, `facet-video.exe` or
+`facet-update.exe` do (`SNIP_DATA_DIR`, `SNIP_NO_SYSTEM_CHANGES`, `SNIP_TEST_REGISTRY`,
+`SNIP_DEMO_SHOW_CHROME`, `SNIP_FRAME_TRACE`, `SNIP_FRAME_TRACE_COMPOSITOR`,
+`SNIP_EDITOR_FRAME_TRACE`, `SNIP_PIN_FRAME_TRACE`, `SNIP_UI_MEASURE`, `SNIP_UI_LINGER_MS`
+and the tests' own) are read only in builds with the crates' `test-hooks` feature:
+`cargo test`, nextest and every `cargo xtask` command that builds the programs turn it on;
+the installer's build leaves it off, and `cargo xtask check` (or `cargo xtask shipped` alone)
+fails if a variable's name is found in the programs built that way. Read a new one with
+`snip_win::test_var_os!`.
 
 | Variable | Effect |
 |---|---|
 | `SNIP_DATA_DIR` | Settings, journal and logs go in this folder instead of `%APPDATA%\Facet` and `%LOCALAPPDATA%\Facet` |
 | `SNIP_NO_SYSTEM_CHANGES=1` | `facet` logs the Windows-setting changes it would make instead of making them |
+| `SNIP_TEST_REGISTRY` | `<tag>`: redirects `HKCU` journal reads and writes under `HKCU\Software\snip-test\<tag>` in test runs so the user's real registry stays untouched |
 | `SNIP_BLESS=1` | Picture tests write their reference picture instead of comparing; a failed picture test writes the actual picture to `target/picture-failures/` |
 | `SNIP_RESULTS_DIR` | Where `cargo xtask bench`, `smooth`, `rec-test` and `soak` write their reports without `--out` (default `target\results`) |
 | `SNIP_DEMO_SHOW_CHROME=1` | For demos only: Facet leaves its own windows (overlay, recording bar and border, corner card, toast) capturable instead of hiding them from screen captures. Never touches other programs' windows. `cargo xtask demo` sets it |
@@ -108,6 +112,8 @@ found in the programs built that way. Read a new one with `snip_win::test_var_os
 | `SNIP_CARGO_LOCK` | Optional script that `installer\build.ps1` runs heavy cargo commands through, for a machine-wide build lock |
 | `SNIP_FRAME_TRACE` | Path to a CSV file where `facet.exe` appends per-frame presentation timing while a pointer button is held on the overlay (selection drags, markup strokes, controls) |
 | `SNIP_FRAME_TRACE_COMPOSITOR` | Set to `1` alongside `SNIP_FRAME_TRACE` to also query `IDCompositionDevice::GetFrameStatistics` (`comp_next_frame_qpc`) after each traced frame |
+| `SNIP_EDITOR_FRAME_TRACE` | Path to a CSV file where `facet.exe` appends per-frame presentation timing in the editor window |
+| `SNIP_PIN_FRAME_TRACE` | Path to a CSV file where `facet.exe` appends per-frame presentation timing on pinned windows |
 | `SNIP_UI_MEASURE` | `<ms>`: `facet-ui.exe` prints cold/warm open phase timings (`first_frame_unix_us`, `presented_unix_us`) to stdout and closes each window `<ms>` after its first frame |
 | `SNIP_UI_LINGER_MS` | Overrides how long `facet-ui.exe` stays running after its last window closes (default `180000` ms / 3 min; set to `0` to exit immediately with the window) |
 

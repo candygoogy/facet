@@ -310,6 +310,8 @@ impl FrozenMonitor {
                 self.hdr |= shot.hdr;
                 self.pointer_in_picture = false;
                 self.pointer_avoided = true;
+                // No crop of the replacement may reuse an earlier background.
+                self.staged_frame.take();
                 self.clean = Clean::Replaced(since.elapsed());
             }
             // A capture with the pointer beats none: the first picture stays.
@@ -629,10 +631,12 @@ impl Frozen {
                 continue;
             };
             let area = pointer::area(part, m.bounds);
-            // A late clean picture can change the texture and a pointer can be toggled.
-            // Only a full analysis read of an immutable picture can seed a later crop.
-            let frame = (m.cursor.is_none() && matches!(m.clean, Clean::NotNeeded))
-                .then_some(&m.staged_frame);
+            // Only a settled, pointer-free analysis read can seed a match.
+            // A visible pointer may be toggled later. Never supply its pixels
+            // from the analysis picture when a screenshot needs them.
+            let frame = (!matches!(m.clean, Clean::Pending { .. })
+                && (clean || !m.cursor.as_ref().is_some_and(|c| c.drawn_in(part))))
+            .then_some(&m.staged_frame);
             if let Some(staged) = gpu.stage_part(
                 &m.texture,
                 &area,
@@ -640,7 +644,11 @@ impl Frozen {
                 frame,
                 clean && part == m.bounds,
             )? {
-                if clean && let Some(c) = &m.cursor {
+                // A match is already clean and can start at a nonzero offset.
+                if clean
+                    && staged.cached.is_none()
+                    && let Some(c) = &m.cursor
+                {
                     c.clean_read(gpu.context, &staged.texture, part);
                 }
                 parts.push((part, staged));

@@ -197,7 +197,8 @@ pub(crate) enum VideoEvent {
     /// The answer to a request sent while child `child` ran.
     Reply {
         child: u64,
-        start: bool,
+        /// Recording number for `Start`. The helper may stay open for the next job.
+        start: Option<u64>,
         /// The request was `OpenClip`.
         clip: bool,
         reply: Result<VideoReply, IpcError>,
@@ -294,8 +295,8 @@ pub(crate) struct Recorder {
     area: Option<Rect>,
     /// "We don't have access to your microphone" already said for this recording.
     mic_told: bool,
-    /// Thumbnails made so far, for their names.
-    thumbnails: u64,
+    /// Identifies each recording for its thumbnail and its Start reply.
+    recording_number: u64,
     /// The thumbnail file the recording under way was asked for: a report naming any other
     /// file is not read.
     thumbnail: Option<PathBuf>,
@@ -379,7 +380,7 @@ impl Recorder {
             phase: Phase::Idle,
             area: None,
             mic_told: false,
-            thumbnails: 0,
+            recording_number: 0,
             thumbnail: None,
             server: None,
             adopt_wanted: true,
@@ -727,10 +728,10 @@ impl Recorder {
             temporary.clone()
         };
         let out_path = clip_path(&folder, crate::app::local_now());
-        self.thumbnails += 1;
+        self.recording_number += 1;
         let thumbnail_path = data_dir
             .join("notifications")
-            .join(format!("{session}-clip-id-{}.png", self.thumbnails));
+            .join(format!("{session}-clip-id-{}.png", self.recording_number));
         let mut job = RecordJob {
             target,
             fps: r.fps,
@@ -834,7 +835,7 @@ impl Recorder {
             // Keep watching for the clip or the exit, but never start this job again.
             self.unreported = None;
         }
-        let start = matches!(r, VideoRequest::Start { .. });
+        let start = matches!(r, VideoRequest::Start { .. }).then_some(self.recording_number);
         let clip = matches!(r, VideoRequest::OpenClip { .. });
         let (sink, child) = (Arc::clone(&self.sink), self.serial);
         send_to_helper(&self.core_pipe, r, move |reply, server| {
@@ -1123,15 +1124,20 @@ impl Recorder {
     pub(crate) fn on_reply(
         &mut self,
         child: u64,
-        start: bool,
+        start: Option<u64>,
         clip: bool,
         reply: Result<VideoReply, IpcError>,
         server: Option<u32>,
     ) -> Vec<Ending> {
+        // A report can end a recording before its Start reply arrives. Even the same
+        // helper may already have the next recording by then.
+        if start.is_some_and(|job| job != self.recording_number) {
+            return Vec::new();
+        }
         // The answer is judged first, against the child it was sent to: adopting raises the
         // serial, and a refused Start judged after it would leave Core "starting".
         let current = child == self.serial;
-        let mut endings = self.judge_reply(child, start, clip, reply);
+        let mut endings = self.judge_reply(child, start.is_some(), clip, reply);
         if let Some(pid) = server
             && current
         {
@@ -1877,14 +1883,14 @@ pub(crate) mod tests {
         let late = Ok(VideoReply::State {
             state: RecState::Finishing,
         });
-        assert!(r.on_reply(0, false, false, late, None).is_empty());
+        assert!(r.on_reply(0, None, false, late, None).is_empty());
         assert!(!r.active());
         // A Start's answer before any report: taken.
         r.phase = Phase::Starting;
         let first = Ok(VideoReply::State {
             state: RecState::Countdown { seconds_left: 3 },
         });
-        let _ = r.on_reply(0, true, false, first, None);
+        let _ = r.on_reply(0, Some(r.recording_number), false, first, None);
         assert!(r.counting_down());
     }
 
@@ -1902,7 +1908,13 @@ pub(crate) mod tests {
             reason: ALREADY_RUNNING.into(),
         });
         // The answering helper: this test's own process stands in for it.
-        let shown = r.on_reply(1, true, false, refused, Some(std::process::id()));
+        let shown = r.on_reply(
+            1,
+            Some(r.recording_number),
+            false,
+            refused,
+            Some(std::process::id()),
+        );
         assert_eq!(
             shown,
             [Ending::Message {
@@ -2017,7 +2029,7 @@ pub(crate) mod tests {
         let mut r = asked();
         let _ = r.on_found(Err(IpcError::Truncated), None);
         assert!(r.may_record());
-        let _ = r.on_reply(r.serial, false, false, Err(IpcError::NoServer), None);
+        let _ = r.on_reply(r.serial, None, false, Err(IpcError::NoServer), None);
         assert!(!r.may_record());
     }
 
@@ -2254,7 +2266,7 @@ pub(crate) mod tests {
                 "refused",
                 Box::new(move |r| {
                     let child = r.serial;
-                    drop(r.on_reply(child, true, false, refused(), None));
+                    drop(r.on_reply(child, Some(r.recording_number), false, refused(), None));
                 }),
             ),
             (
@@ -2565,6 +2577,66 @@ pub(crate) mod tests {
         assert!(matches!(a.next_request(), VideoRequest::Start { .. }));
         a.recorder.expect(Some(&first), 60);
         a.no_request();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_delayed_start_reply_does_not_change_the_next_job_on_the_same_helper() {
+        let dir = record_path("delayed-start-reply");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut settings = Settings::default();
+        settings.recording.auto_save = false;
+        let mut a = Ahead::new("delayed-start-reply");
+        for old in [
+            Ok(VideoReply::State {
+                state: RecState::Countdown { seconds_left: 2 },
+            }),
+            Err(IpcError::Timeout),
+            Ok(VideoReply::Refused {
+                reason: ALREADY_RUNNING.into(),
+            }),
+        ] {
+            a.start_zone(&settings, &dir);
+            assert!(matches!(a.next_request(), VideoRequest::Start { .. }));
+            let VideoEvent::Reply {
+                child, start, clip, ..
+            } = a.events.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected the first job's reply");
+            };
+            // Reports arrive on another channel. Core has heard the end
+            // and started another job before processing that reply.
+            assert!(a.recorder.on_state(RecState::Discarded).is_empty());
+            a.start_zone(&settings, &dir);
+            let VideoRequest::Start { job } = a.next_request() else {
+                panic!("expected a second job");
+            };
+            assert_eq!(a.recorder.serial, child);
+            let shown = a.recorder.on_reply(child, start, clip, old, None);
+            assert!(shown.is_empty());
+            assert_eq!(a.recorder.phase, Phase::Starting);
+            assert_eq!(a.recorder.unreported.as_ref(), Some(&job));
+            assert!(job.out_path.exists());
+            // A reply to this job still takes effect.
+            let VideoEvent::Reply {
+                child, start, clip, ..
+            } = a.events.recv_timeout(Duration::from_secs(5)).unwrap()
+            else {
+                panic!("expected the second job's reply");
+            };
+            let state = RecState::Countdown { seconds_left: 2 };
+            let fresh = Ok(VideoReply::State {
+                state: state.clone(),
+            });
+            assert!(
+                a.recorder
+                    .on_reply(child, start, clip, fresh, None)
+                    .is_empty()
+            );
+            assert_eq!(a.recorder.phase, Phase::Live(state));
+            assert!(a.recorder.unreported.is_none());
+            assert!(a.recorder.on_state(RecState::Discarded).is_empty());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2922,7 +2994,8 @@ pub(crate) mod tests {
                     let refused = Ok(VideoReply::Refused {
                         reason: ALREADY_RUNNING.into(),
                     });
-                    let said = rec.on_reply(rec.serial, true, false, refused, None);
+                    let said =
+                        rec.on_reply(rec.serial, Some(rec.recording_number), false, refused, None);
                     assert!(matches!(said.as_slice(), [Ending::Message { .. }]));
                     assert!(!job.out_path.exists(), "the name is given back");
                 } else {

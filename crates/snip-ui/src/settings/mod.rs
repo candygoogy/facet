@@ -211,6 +211,13 @@ type RecordKeyCache = RefCell<
     )>,
 >;
 
+/// A write keeps its model alive until the last batch finishes. If the
+/// main window reopens earlier, it must join that queue. A weak handle
+/// lets the model go with the last reply when the window stays closed.
+struct Writing(gpui::WeakEntity<Model>);
+
+impl gpui::Global for Writing {}
+
 /// The settings, Core's state and what the pages show besides.
 pub(crate) struct Model {
     store: SettingsStore,
@@ -342,6 +349,26 @@ impl Model {
         }
     }
 
+    fn for_window(core: Arc<dyn CoreLink>, store: SettingsStore, cx: &mut App) -> Entity<Model> {
+        if let Some(model) = cx.try_global::<Writing>().and_then(|w| w.0.upgrade())
+            && model.read(cx).writing.is_some()
+            && model.read(cx).store.path() == store.path()
+        {
+            model.update(cx, |m, cx| {
+                m.stop_recording(cx);
+                m.drawn_page.set(None);
+                m.recording_page = false;
+                m.core = core;
+                // Keep fresh choices made outside the window, with both
+                // the batch in flight and later clicks shown on top.
+                m.store = store;
+                m.show_pending();
+            });
+            return model;
+        }
+        cx.new(|_| Self::new(core, store))
+    }
+
     /// The settings as last read or written.
     pub(crate) fn settings(&self) -> &Settings {
         self.store.get()
@@ -410,6 +437,7 @@ impl Model {
         let mut request = (!Pauses::current(cx).pending()).then_some(self.audio_request);
         // Keep the queue alive even if its window closes during this write.
         let model = cx.entity();
+        cx.set_global(Writing(model.downgrade()));
         crate::app::write_started(cx);
         cx.spawn(async move |_, cx| {
             let mut result = cx
@@ -528,13 +556,17 @@ impl Model {
         cx.notify();
     }
 
+    fn show_pending(&mut self) {
+        for change in self.writing.iter().flatten().chain(&self.queued) {
+            self.store.show(change);
+        }
+    }
+
     /// Reads the settings file again; the changes still on their way show on top.
     fn reload(&mut self, cx: &mut Context<Self>) {
         let before = self.store.get().clone();
         self.store.reload();
-        for change in self.writing.iter().flatten().chain(&self.queued) {
-            self.store.show(change);
-        }
+        self.show_pending();
         if *self.store.get() != before {
             cx.notify();
         }
@@ -1073,7 +1105,7 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> SettingsWindow {
-        let model = cx.new(|_| Model::new(core, store));
+        let model = Model::for_window(core, store, cx);
         let observe = cx.observe_in(&model, window, |_, _, _, cx| {
             cx.notify();
         });
@@ -1753,10 +1785,7 @@ mod audio_tests {
         }
     }
 
-    fn open<'a>(
-        cx: &'a mut TestAppContext,
-        tag: &str,
-    ) -> (Entity<Model>, std::path::PathBuf, &'a mut VisualTestContext) {
+    fn test_store(tag: &str) -> (SettingsStore, std::path::PathBuf) {
         let dir = std::env::current_exe()
             .unwrap()
             .parent()
@@ -1766,6 +1795,14 @@ mod audio_tests {
         let file = dir.join("settings.toml");
         std::fs::write(&file, "[recording]\nmicrophone = true\n").unwrap();
         let store = SettingsStore::open(Some(file), Box::new(Fake));
+        (store, dir)
+    }
+
+    fn open<'a>(
+        cx: &'a mut TestAppContext,
+        tag: &str,
+    ) -> (Entity<Model>, std::path::PathBuf, &'a mut VisualTestContext) {
+        let (store, dir) = test_store(tag);
         // Use the prebuilt view so registry and keyboard checks never start.
         let (view, cx) = cx.add_window_view(|window, cx| {
             SettingsWindow::new_hidden(Arc::new(Fake), store, Some(Page::Recording), window, cx)
@@ -1835,6 +1872,38 @@ mod audio_tests {
         cx.run_until_parked();
         assert_eq!(*core.0.lock().unwrap(), [true, false]);
         assert!(!cx.read(|cx| Pauses::current(cx).pending()));
+    }
+
+    #[gpui::test]
+    fn reopening_settings_keeps_pending_choices_in_order(cx: &mut TestAppContext) {
+        let (store, dir) = test_store("reopen");
+        let file = dir.join("settings.toml");
+        let load = || SettingsStore::open(Some(file.clone()), Box::new(Fake));
+        // No worker can answer during this update. The first choice
+        // is on its way and the second is waiting behind it.
+        let reopened = cx.update(|cx| {
+            let first = Model::for_window(Arc::new(Fake), store, cx);
+            first.update(cx, |m, cx| {
+                m.set(|s| s.screenshots.preview_seconds = 7, cx);
+                m.set(|s| s.screenshots.preview_seconds = 10, cx);
+            });
+            drop(first);
+            let reopened = Model::for_window(Arc::new(Fake), load(), cx);
+            reopened.update(cx, |m, cx| {
+                assert_eq!(m.settings().screenshots.preview_seconds, 10);
+                m.set(|s| s.screenshots.preview_seconds = 20, cx);
+                assert_eq!(m.queued.len(), 2);
+            });
+            reopened
+        });
+        cx.run_until_parked();
+        assert_eq!(load().get().screenshots.preview_seconds, 20);
+        cx.read(|cx| {
+            let model = reopened.read(cx);
+            assert!(model.writing.is_none() && model.queued.is_empty());
+            assert_eq!(model.settings().screenshots.preview_seconds, 20);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[gpui::test]

@@ -120,6 +120,55 @@ fn luma(f: &Frozen, bounds: Rect) -> Vec<u8> {
 }
 
 #[test]
+fn a_cached_background_serves_crops_that_do_not_need_the_shown_pointer() {
+    let _serial = crate::staging::tests::SERIAL
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let bounds = rect(-731, -241, 0, 350);
+    let mark = rect(-130, -8, -114, 8);
+    let far = rect(-670, -215, -270, 85);
+    let near = rect(-330, -160, -30, 112);
+    let mut f = frozen(&[bounds], &[picture(bounds, None)]);
+    include(&mut f, cursor(mark));
+    luma(&f, bounds);
+    let cached = |f: &Frozen, r: Rect, clean| {
+        let parts = f.stage_parts(r, clean).unwrap();
+        assert_eq!(parts.len(), 1);
+        let staged = &parts[0].1;
+        drop(staged.map(true).unwrap().unwrap());
+        staged.cached
+    };
+    assert_eq!(cached(&f, far, false), Some((61 * 4, 26)));
+    assert_eq!(cached(&f, near, true), Some((401 * 4, 81)));
+    // A clean read from a nonzero offset must leave the entire background intact.
+    assert_eq!(analysis(&f, bounds), picture(bounds, None));
+    for shown in [true, false, true] {
+        f.show_pointer(shown);
+        assert_eq!(cached(&f, near, false), (!shown).then_some((401 * 4, 81)));
+        assert_eq!(
+            read_region(&f, &Region::Rect(near)).unwrap(),
+            picture(near, shown.then_some(mark))
+        );
+    }
+    crate::staging::release_of(&f.device);
+
+    let mut late = frozen(&[bounds], &[picture(bounds, Some(mark))]);
+    luma(&late, bounds);
+    late.clean_when_waited_for(0, picture(bounds, None))
+        .unwrap();
+    assert_eq!(cached(&late, near, true), None);
+    assert_eq!(late.settle(), [MonitorId(1)]);
+    assert_eq!(cached(&late, near, false), None);
+    luma(&late, bounds);
+    assert_eq!(cached(&late, near, false), Some((401 * 4, 81)));
+    assert_eq!(
+        read_region(&late, &Region::Rect(near)).unwrap(),
+        picture(near, None)
+    );
+    crate::staging::release_of(&late.device);
+}
+
+#[test]
 fn cached_edges_across_monitors_follow_their_own_pixels_and_exclude_pointer_changes() {
     let _serial = crate::staging::tests::SERIAL
         .lock()
