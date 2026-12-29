@@ -598,11 +598,11 @@ impl SharedOutput {
     }
 }
 
-/// The answers to this window's copies and scans, filled on the clipboard's and the
-/// recognition thread; the window reads them at its next message.
+/// The workers leave copy, recognition and save results here for the
+/// editor to read at its next message.
 #[derive(Default)]
 struct Answers {
-    /// Set by worker threads before posting `WM_EDITOR_WAKE`, avoiding two mutex locks on
+    /// Set by worker threads before posting `WM_EDITOR_WAKE`, avoiding mutex locks on
     /// every Win32 message (1-8 kHz `WM_MOUSEMOVE` / `WM_SETCURSOR`) when idle.
     pending: AtomicBool,
     /// The ticket of a manual copy (None for automatic) and its result.
@@ -5259,17 +5259,7 @@ impl State {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(done);
-            answers.pending.store(true, Ordering::Release);
-            // SAFETY: posting to a window handle is safe from any thread; a window gone
-            // meanwhile only makes the call fail.
-            let _ = unsafe {
-                PostMessageW(
-                    Some(HWND(hwnd as *mut core::ffi::c_void)),
-                    WM_EDITOR_WAKE,
-                    WPARAM(0),
-                    LPARAM(0),
-                )
-            };
+            answers.wake(hwnd);
         })
     }
 
@@ -5545,17 +5535,8 @@ impl State {
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .push((drawing, outcome));
-                answers.pending.store(true, Ordering::Release);
-                // SAFETY: posting to a window handle is safe from any thread; a window gone
-                // meanwhile only makes the call fail (the file is written all the same).
-                let _ = unsafe {
-                    PostMessageW(
-                        Some(HWND(hwnd as *mut core::ffi::c_void)),
-                        WM_EDITOR_WAKE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    )
-                };
+                // The file is written even if the window closed in the meantime.
+                answers.wake(hwnd);
             };
             match std::thread::Builder::new()
                 .name("snip-editor-save".into())
